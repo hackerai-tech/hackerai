@@ -72,6 +72,7 @@ import {
   subscriptionPauseFromMetadata,
 } from "@/lib/billing/retention-offers";
 import { reconcilePaidPauseResume } from "@/lib/billing/pause-resume";
+import { checkoutRecoveryRequest } from "@/lib/billing/checkout-recovery";
 import {
   proMonthlyPricingAssignmentFromMetadata,
   proMonthlyPricingExperimentProperties,
@@ -3396,6 +3397,39 @@ async function handleSubscriptionWebhook(
     }
   }
 
+  // Abandoned-checkout reminders are queued by Checkout Session ID, so this
+  // event never touches the shared fulfillment idempotency record.
+  if (event.type === "checkout.session.expired") {
+    diagnostic.phase = "checkout_recovery";
+    const request = checkoutRecoveryRequest(
+      event.data.object as Stripe.Checkout.Session,
+    );
+    if (!request) return NextResponse.json({ received: true });
+    try {
+      const result = await getConvexClient().mutation(
+        api.checkoutRecovery.enqueue,
+        { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, ...request },
+      );
+      phLogger.info("checkout_recovery_email_queued", {
+        stripe_event_id: event.id,
+        requested_plan: request.requestedPlan,
+        queued: result.queued,
+        reason: result.reason,
+      });
+      after(() => phLogger.flush());
+      return NextResponse.json({ received: true });
+    } catch {
+      phLogger.warn("checkout_recovery_email_queue_failed", {
+        stripe_event_id: event.id,
+      });
+      after(() => phLogger.flush());
+      return NextResponse.json(
+        { error: "Failed to queue checkout recovery" },
+        { status: 500 },
+      );
+    }
+  }
+
   // Payment-mode Checkout Sessions are fulfilled by their own webhook routes.
   // Do not consume those event ids into the shared webhook idempotency table.
   if (
@@ -3582,6 +3616,7 @@ type SubscriptionWebhookPhase =
   | "read_body"
   | "verify_signature"
   | "checkout_payment_analytics"
+  | "checkout_recovery"
   | "idempotency_check"
   | "ignored_event"
   | "checkout_session"

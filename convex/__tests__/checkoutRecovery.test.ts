@@ -1,0 +1,177 @@
+/** @jest-environment node */
+
+jest.mock("../lib/serviceFunctions", () => ({
+  mutation: (definition: unknown) => definition,
+  internalAction: (definition: unknown) => definition,
+  internalMutation: (definition: unknown) => definition,
+}));
+
+const getUser = jest.fn();
+jest.mock("@workos-inc/node", () => ({
+  WorkOS: class {
+    userManagement = { getUser };
+  },
+}));
+
+const retrieveCustomer = jest.fn();
+const listSubscriptions = jest.fn();
+jest.mock("stripe", () =>
+  jest.fn().mockImplementation(() => ({
+    customers: { retrieve: retrieveCustomer },
+    subscriptions: { list: listSubscriptions },
+  })),
+);
+
+import { getFunctionName } from "convex/server";
+import { database } from "../../__mocks__/abuse-database";
+import * as recovery from "../checkoutRecovery";
+import { deliver } from "../checkoutRecoveryActions";
+
+const originalEnv = { ...process.env };
+const serviceKey = "synthetic-service-key";
+const recipient = "buyer@example.test";
+
+beforeEach(() => {
+  Object.assign(process.env, {
+    CONVEX_SERVICE_ROLE_KEY: serviceKey,
+    CLOUDFLARE_ACCOUNT_ID: "synthetic-account",
+    CLOUDFLARE_EMAIL_API_TOKEN: "synthetic-token",
+    STRIPE_SECRET_KEY: "sk_test_synthetic",
+    WORKOS_API_KEY: "synthetic-key",
+    WORKOS_CLIENT_ID: "synthetic-client",
+  });
+  getUser.mockReset().mockResolvedValue({
+    id: "user_1",
+    email: recipient,
+    emailVerified: true,
+  });
+  retrieveCustomer.mockReset().mockResolvedValue({ id: "cus_1", metadata: {} });
+  listSubscriptions.mockReset().mockResolvedValue({ data: [] });
+});
+
+afterEach(() => {
+  process.env = { ...originalEnv };
+  jest.restoreAllMocks();
+});
+
+const sent = () =>
+  Response.json({ success: true, result: { queued: [recipient] } });
+
+function harness() {
+  const ctx = database();
+  const run = (name: keyof typeof recovery, args: unknown) =>
+    (recovery[name] as any).handler(ctx, args);
+  const enqueue = (overrides: Record<string, unknown> = {}) =>
+    run("enqueue", {
+      serviceKey,
+      sessionId: `cs_${ctx.tables.checkout_recovery_emails?.length ?? 0}`,
+      userId: "user_1",
+      customerId: "cus_1",
+      requestedPlan: "pro-monthly-plan",
+      appUrl: "https://hackerai.co",
+      ...overrides,
+    });
+  const attempt = (recoveryId: string) =>
+    (deliver as any).handler(
+      {
+        runMutation: (ref: any, args: unknown) =>
+          run(getFunctionName(ref).split(":")[1] as any, args),
+      },
+      { recoveryId },
+    );
+  const rows = () => ctx.tables.checkout_recovery_emails ?? [];
+  return { ctx, run, enqueue, attempt, rows };
+}
+
+test("an abandoned checkout gets one reminder that links to pricing and can unsubscribe", async () => {
+  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+  const { ctx, enqueue, attempt, rows } = harness();
+
+  await expect(enqueue()).resolves.toEqual({ queued: true });
+  await attempt(rows()[0]._id);
+
+  expect(rows()[0]).toMatchObject({ status: "sent", attempts: 1 });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const body = JSON.parse(fetch.mock.calls[0][1]!.body as string);
+  expect(body.to).toBe(recipient);
+  expect(body.html).toContain(
+    "https://hackerai.co/?utm_source=hackerai&amp;utm_medium=email&amp;utm_campaign=checkout_recovery#pricing",
+  );
+  expect(body.headers).toEqual({
+    "List-Unsubscribe": `<https://hackerai.co/api/email/unsubscribe?token=${rows()[0].unsubscribe_token}>`,
+    "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+  });
+
+  // A second abandoned checkout inside the window gets no second email.
+  await expect(enqueue()).resolves.toEqual({
+    queued: false,
+    reason: "recently_reminded",
+  });
+  expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(2); // send + lease
+});
+
+test("a customer who subscribed after abandoning checkout gets no reminder", async () => {
+  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+  listSubscriptions.mockResolvedValue({ data: [{ status: "active" }] });
+  const { enqueue, attempt, rows } = harness();
+
+  await enqueue();
+  await attempt(rows()[0]._id);
+
+  expect(fetch).not.toHaveBeenCalled();
+  expect(rows()[0]).toMatchObject({
+    status: "canceled",
+    error: "already_subscribed",
+  });
+});
+
+test("a declined promotions checkbox or an unsubscribe stops the reminder", async () => {
+  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+  const { run, enqueue, attempt, rows } = harness();
+
+  await expect(enqueue({ promotionsConsent: "opt_out" })).resolves.toEqual({
+    queued: false,
+    reason: "consent_declined",
+  });
+
+  // Unsubscribing while a reminder is queued cancels it before sending.
+  await enqueue({ userId: "user_2" });
+  const queued = rows()[1];
+  await expect(
+    run("unsubscribe", { serviceKey, token: queued.unsubscribe_token }),
+  ).resolves.toEqual({ unsubscribed: true });
+  await attempt(queued._id);
+
+  expect(fetch).not.toHaveBeenCalled();
+  expect(queued).toMatchObject({ status: "canceled", error: "unsubscribed" });
+  await expect(
+    enqueue({ userId: "user_2", sessionId: "cs_later" }),
+  ).resolves.toEqual({ queued: false, reason: "unsubscribed" });
+});
+
+test("a throttled send is retried, and Stripe redelivery never queues twice", async () => {
+  const fetch = jest
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(
+      Response.json({ errors: [{ code: 10001 }] }, { status: 429 }),
+    )
+    .mockResolvedValueOnce(sent());
+  const { ctx, enqueue, attempt, rows } = harness();
+
+  await enqueue({ sessionId: "cs_same" });
+  await expect(enqueue({ sessionId: "cs_same" })).resolves.toEqual({
+    queued: false,
+    reason: "duplicate_session",
+  });
+  await attempt(rows()[0]._id);
+  expect(rows()[0]).toMatchObject({ status: "pending", attempts: 1 });
+  expect(ctx.scheduler.runAfter).toHaveBeenLastCalledWith(
+    60_000,
+    expect.anything(),
+    { recoveryId: rows()[0]._id },
+  );
+
+  await attempt(rows()[0]._id);
+  expect(rows()[0]).toMatchObject({ status: "sent", attempts: 2 });
+  expect(fetch).toHaveBeenCalledTimes(2);
+});

@@ -1188,6 +1188,35 @@ describe("POST /api/subscribe", () => {
     );
   });
 
+  it("still opens checkout when Stripe refuses the promotions checkbox", async () => {
+    mockListOrganizationMemberships.mockResolvedValue({ data: [] } as never);
+    mockCreateOrganization.mockResolvedValue({ id: "org_new" } as never);
+    mockCreateCustomer.mockResolvedValue({
+      id: "cus_new",
+      metadata: {},
+    } as never);
+    mockCreateCheckoutSession.mockRejectedValueOnce(
+      Object.assign(
+        new Error(
+          "To set `consent_collection.promotions`, agree to the Terms of Service.",
+        ),
+        {
+          type: "StripeInvalidRequestError",
+        },
+      ) as never,
+    );
+    const { POST } = await import("../route");
+    const response = await POST(makeRequest({ plan: "pro-monthly-plan" }));
+    expect(response.status).toBe(200);
+    expect(mockCreateCheckoutSession).toHaveBeenCalledTimes(2);
+    expect(mockCreateCheckoutSession.mock.calls[0][0]).toMatchObject({
+      consent_collection: { promotions: "auto" },
+    });
+    expect(mockCreateCheckoutSession.mock.calls[1][0]).not.toHaveProperty(
+      "consent_collection",
+    );
+  });
+
   it("fails closed if Pro monthly lookup still resolves to $25", async () => {
     mockListOrganizationMemberships.mockResolvedValue({ data: [] } as never);
     mockCreateOrganization.mockResolvedValue({ id: "org_new" } as never);

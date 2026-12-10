@@ -155,6 +155,15 @@ function getErrorString(error: unknown, key: string): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function isPromotionsConsentUnavailable(error: unknown): boolean {
+  return (
+    getErrorString(error, "type") === "StripeInvalidRequestError" &&
+    (getErrorString(error, "param")?.startsWith("consent_collection") ||
+      getErrorString(error, "message")?.includes("consent_collection") ||
+      false)
+  );
+}
+
 function getEnvironment(): string {
   return process.env.VERCEL_ENV ?? process.env.NODE_ENV ?? "unknown";
 }
@@ -754,7 +763,7 @@ const handleSubscribe = async (req: NextRequest) => {
     const reusedCheckoutSession = Boolean(session);
 
     if (!session) {
-      session = await stripe.checkout.sessions.create({
+      const sessionParams: Stripe.Checkout.SessionCreateParams = {
         customer: customer.id,
         billing_address_collection: "auto",
         ...(isTeamPlan && {
@@ -807,7 +816,28 @@ const handleSubscribe = async (req: NextRequest) => {
           },
         },
         integration_identifier: "hackerai_pricing_kqtmxvra",
-      });
+      };
+      try {
+        // Stripe shows a promotions checkbox only where opt-in is required.
+        // Declining it suppresses the abandoned-checkout reminder.
+        session = await stripe.checkout.sessions.create({
+          ...sessionParams,
+          consent_collection: { promotions: "auto" },
+        });
+      } catch (error) {
+        // Stripe refuses the checkbox until the account accepts its
+        // promotional email terms. Never let that block a purchase.
+        if (!isPromotionsConsentUnavailable(error)) throw error;
+        logger.warn("Checkout promotions consent unavailable", {
+          event: "billing.checkout_promotions_consent_unavailable",
+          request_id: requestId,
+          service: "hackerai-web",
+          environment: getEnvironment(),
+          route: "/api/subscribe",
+          checkout_attempt_id: checkoutAttemptId,
+        });
+        session = await stripe.checkout.sessions.create(sessionParams);
+      }
     } else {
       const previousCheckoutAttemptId = session.metadata?.checkoutAttemptId;
       session = await stripe.checkout.sessions.update(session.id, {
