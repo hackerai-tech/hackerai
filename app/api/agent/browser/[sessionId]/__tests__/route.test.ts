@@ -981,6 +981,138 @@ it.each<[string, Record<string, unknown>, boolean]>([
   },
 );
 
+/** The helper's typed live-other status deadline, with its delivered progress. */
+const liveOtherContext: Partial<BrowserCaptureFailureContext> = {
+  ...completedOpenContext,
+  capture_wrapper_phase: "started",
+  capture_wrapper_exit_code: "none",
+  capture_wrapper_age: "lt60s",
+  capture_wrapper_process_version: 1,
+  capture_wrapper_process_visibility: "same_incarnation_visible",
+  capture_wrapper_command_version: 1,
+  capture_wrapper_command_class: "other",
+  capture_completed_open_preconnect_held_v1: undefined,
+  capture_live_other_preconnect_held_v1: "present",
+};
+
+it.each([
+  ["no negotiation", ""],
+  ["an OPEN negotiation", "deferOpen=1&deferWait=1"],
+])(
+  "logs the live-other pre-connect state in the final spare slot only after %s, displacing nothing",
+  async (_case, query) => {
+    const filler = (count: number) =>
+      Object.fromEntries(
+        Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+      );
+    const base = await failedOpenGet(liveOtherContext, query);
+    expect(Object.entries(base).at(-1)).toEqual([
+      "capture_live_other_preconnect_held_v1",
+      "present",
+    ]);
+    expect(base).toMatchObject({
+      fresh_requested: true,
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      capture_wrapper_command_class: "other",
+      capture_daemon_socket_held_count: 1,
+    });
+    expect(base).not.toHaveProperty(
+      "capture_completed_open_preconnect_held_v1",
+    );
+    // Every other field, without the code, as the route logged it before.
+    const others = Object.keys(base).length - 1;
+    for (const [count, keeps] of [
+      [71 - others, true],
+      [72 - others, false],
+    ] as const) {
+      jest.mocked(phLogger.info).mockClear();
+      const fields = await failedOpenGet(
+        { ...filler(count), ...liveOtherContext },
+        query,
+      );
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(fields).toMatchObject({
+        ...filler(count),
+        capture_sdk_delivered_exit_progress_v1: "write_deadline",
+        request_id: previewRequestId,
+      });
+      if (keeps)
+        expect(Object.entries(fields).at(-1)).toEqual([
+          "capture_live_other_preconnect_held_v1",
+          "present",
+        ]);
+      else
+        expect(fields).not.toHaveProperty(
+          "capture_live_other_preconnect_held_v1",
+        );
+    }
+  },
+);
+
+it.each<[string, Record<string, unknown>, boolean]>([
+  ["a nonfresh GET", {}, false],
+  [
+    "an unsupported value",
+    { capture_live_other_preconnect_held_v1: "PRIVATE" },
+    true,
+  ],
+  ["a failed OPEN", { capture_open_exit_code: 1 }, true],
+  ["a still-started OPEN", { capture_open_phase: "started" }, true],
+  ["another session's OPEN", { capture_open_session_matches: false }, true],
+  [
+    "a completed latest wrapper",
+    { capture_wrapper_phase: "completed", capture_wrapper_exit_code: 1 },
+    true,
+  ],
+  ["a lt5m latest wrapper", { capture_wrapper_age: "lt5m" }, true],
+  ["a latest OPEN wrapper", { capture_wrapper_action: "open" }, true],
+  [
+    "another session's wrapper",
+    { capture_wrapper_session_matches: false },
+    true,
+  ],
+  [
+    "a wrapper no longer visible",
+    { capture_wrapper_process_visibility: "not_found" },
+    true,
+  ],
+  ["a declared WAIT", { capture_wrapper_command_class: "wait" }, true],
+  ["no declared class", { capture_wrapper_command_class: undefined }, true],
+  ["two held connections", { capture_daemon_socket_held_count: 2 }, true],
+  ["none pending", { capture_daemon_socket_pending_count: 0 }, true],
+  ["no queue counts", { capture_daemon_socket_queue_version: undefined }, true],
+  ["a connecting deadline", { capture_deadline_phase: "connecting" }, true],
+  ["another exit", { capture_command_exit_code: 6 }, true],
+  ["the fresh screenshot", { capture_stage: "fresh_screenshot" }, true],
+])(
+  "omits the live-other pre-connect state for %s, keeping the event otherwise unchanged",
+  async (_case, override, fresh) => {
+    const fields = await failedOpenGet(
+      { ...liveOtherContext, ...override },
+      "",
+      fresh,
+    );
+    expect(fields).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+    });
+  },
+);
+
+it("keeps the completed-OPEN pre-connect state exactly as before beside a stray live-other code", async () => {
+  const before = await failedOpenGet(completedOpenContext, "");
+  jest.mocked(phLogger.info).mockClear();
+  const fields = await failedOpenGet(
+    {
+      ...completedOpenContext,
+      capture_live_other_preconnect_held_v1: "present",
+    },
+    "",
+  );
+  expect(fields).toEqual(before);
+});
+
 /**
  * The status exit2 missing-socket packet whose close proof mismatched beside a
  * just-completed selected CLOSE. These requests carry no signal, so the owner
