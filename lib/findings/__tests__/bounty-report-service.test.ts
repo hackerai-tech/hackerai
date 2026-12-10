@@ -709,13 +709,15 @@ describe("per-step capture provenance", () => {
   const SETUP_REF = "/workspace/evidence/setup.http";
   const EXPLOIT_REF = "/workspace/evidence/exploit.http";
 
+  const setupBody = `{"title":"Q3 plan","build":"${BUILD_VALUE}"}`;
   const setupCapture = [
     "POST /api/v2/drafts HTTP/1.1",
     "Host: app.example.test",
     "Cookie: session=real_victim_session",
     "Content-Type: application/json",
+    `Content-Length: ${Buffer.byteLength(setupBody)}`,
     "",
-    `{"title":"Q3 plan","build":"${BUILD_VALUE}"}`,
+    setupBody,
     "",
     "HTTP/1.1 201 Created",
     "Content-Type: application/json",
@@ -894,6 +896,40 @@ describe("per-step capture provenance", () => {
     expect(
       (
         JSON.parse(tables.finding_bounty_reports[1].report) as BountyReport
+      ).steps.map((step) => step.provenance),
+    ).toEqual(["reconstructed", "reconstructed"]);
+
+    // Request header mismatch (Cookie / Authorization) yields reconstructed.
+    await compose({
+      readCaptureFile: filesReader({
+        [SETUP_REF]: setupCapture,
+        [EXPLOIT_REF]: exploitCapture,
+      }),
+      steps: [
+        {
+          ...base.steps[0],
+          request: {
+            ...base.steps[0].request!,
+            headers: [
+              ["Cookie", "session=wrong_cookie"],
+              ["Content-Type", "application/json"],
+            ],
+          },
+          capture_ref: SETUP_REF,
+        },
+        {
+          ...base.steps[1],
+          request: {
+            ...base.steps[1].request!,
+            headers: [["Authorization", "Bearer <USER_A_TOKEN>"]],
+          },
+          capture_ref: EXPLOIT_REF,
+        },
+      ],
+    });
+    expect(
+      (
+        JSON.parse(tables.finding_bounty_reports[2].report) as BountyReport
       ).steps.map((step) => step.provenance),
     ).toEqual(["reconstructed", "reconstructed"]);
   });

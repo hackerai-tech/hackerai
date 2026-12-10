@@ -107,6 +107,7 @@ describe("captureContainsStepExchange", () => {
 
     const absoluteUri = [
       "GET https://app.example.test/api/v2/drafts/10482 HTTP/1.1",
+      "Cookie: session=real_attacker_cookie_value",
       "",
       "HTTP/1.1 200 OK",
       "Content-Type: application/json",
@@ -219,6 +220,7 @@ describe("captureContainsStepExchange", () => {
     const requestOnly = [
       "GET /api/v2/drafts/10482 HTTP/1.1",
       "Host: app.example.test",
+      "Cookie: session=real_attacker_cookie_value",
       "",
     ].join("\n");
     expect(captureContainsStepExchange(requestOnly, { request })).toBe(true);
@@ -250,6 +252,91 @@ describe("captureContainsStepExchange", () => {
     expect(captureContainsStepExchange(rawCapture, {})).toBe(false);
     expect(
       captureContainsStepExchange(`${rawCapture}\0`, { request, response }),
+    ).toBe(false);
+  });
+
+  it("verifies provided request headers with placeholder support, Content-Length tolerance, and empty-header passthrough", () => {
+    const authCapture = [
+      "POST /api/v2/drafts HTTP/1.1",
+      "Host: app.example.test",
+      "Authorization: Bearer real_bearer_token_value",
+      "Cookie: session=real_attacker_cookie_value",
+      "Content-Type: application/json; charset=utf-8",
+      "Content-Length: 56",
+      "",
+      '{"title":"Q3 plan","token":"real_body_secret_value_123"}',
+      "",
+      "HTTP/1.1 201 Created",
+      "Content-Type: application/json",
+      "",
+      '{"id":10482}',
+    ].join("\n");
+
+    const basePost: BountyRequest = {
+      method: "POST",
+      url: "https://app.example.test/api/v2/drafts",
+      headers: [
+        ["Authorization", "Bearer <USER_A_TOKEN>"],
+        ["Cookie", "session=<USER_A_SESSION>"],
+        ["Content-Type", "application/json"],
+        ["Content-Length", "36"],
+      ],
+      body: '{"title":"Q3 plan","token":"<BODY_TOKEN>"}',
+    };
+
+    // Placeholder request headers match real captured values, and Content-Length
+    // differing due to a body placeholder does not block verification.
+    expect(
+      captureContainsStepExchange(authCapture, { request: basePost }),
+    ).toBe(true);
+
+    // Step with no request headers still matches the exchange.
+    expect(
+      captureContainsStepExchange(authCapture, {
+        request: { ...basePost, headers: [] },
+      }),
+    ).toBe(true);
+
+    // Mismatched literal Cookie or Authorization header yields false.
+    expect(
+      captureContainsStepExchange(authCapture, {
+        request: {
+          ...basePost,
+          headers: [["Cookie", "session=wrong_literal_cookie"]],
+        },
+      }),
+    ).toBe(false);
+    expect(
+      captureContainsStepExchange(authCapture, {
+        request: {
+          ...basePost,
+          headers: [["Authorization", "Basic <USER_A_TOKEN>"]],
+        },
+      }),
+    ).toBe(false);
+
+    // Request header absent from the capture yields false.
+    expect(
+      captureContainsStepExchange(authCapture, {
+        request: {
+          ...basePost,
+          headers: [["X-Admin-Bypass", "true"]],
+        },
+      }),
+    ).toBe(false);
+
+    // Content-Length still has to match when the step's body has no placeholders.
+    expect(
+      captureContainsStepExchange(authCapture, {
+        request: {
+          ...basePost,
+          headers: [
+            ["Authorization", "Bearer <USER_A_TOKEN>"],
+            ["Content-Length", "999"],
+          ],
+          body: '{"title":"Q3 plan","token":"real_body_secret_value_123"}',
+        },
+      }),
     ).toBe(false);
   });
 });

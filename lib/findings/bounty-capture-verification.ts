@@ -1,5 +1,9 @@
 import { evidenceFilePath } from "@/lib/ai/subagents/evidence-references";
-import type { BountyRequest, BountyResponse } from "./bounty-report";
+import type {
+  BountyHeader,
+  BountyRequest,
+  BountyResponse,
+} from "./bounty-report";
 
 /** Bounded read limit for saved capture files during compose-time verification. */
 export const MAX_CAPTURE_FILE_BYTES = 2 * 1024 * 1024;
@@ -124,11 +128,14 @@ const matchesAnchoredWithPlaceholders = (
 ): boolean => {
   const haystack = normalizeNewlines(haystackRaw).trim();
   const needle = normalizeNewlines(needleRaw).trim();
-  if (!needle) return true;
   const segments = needle.split(PLACEHOLDER_TOKEN);
   if (segments.length === 1) {
     if (haystack === needle) return true;
-    return allowSemicolonParams && haystack.startsWith(`${needle};`);
+    return (
+      needle.length > 0 &&
+      allowSemicolonParams &&
+      haystack.startsWith(`${needle};`)
+    );
   }
   const first = segments[0];
   if (first.length > 0 && !haystack.startsWith(first)) return false;
@@ -158,6 +165,34 @@ const matchesAnchoredWithPlaceholders = (
 const targetMatches = (capturedTarget: string, expectedTarget: string) => {
   const decodedExpected = decodePlaceholderEscapes(expectedTarget);
   return matchesAnchoredWithPlaceholders(capturedTarget, decodedExpected);
+};
+
+const hasPlaceholder = (value: string | undefined): boolean => {
+  if (!value) return false;
+  PLACEHOLDER_TOKEN.lastIndex = 0;
+  const matched = PLACEHOLDER_TOKEN.test(value);
+  PLACEHOLDER_TOKEN.lastIndex = 0;
+  return matched;
+};
+
+const headersMatch = (
+  capturedHeaders: readonly CapturedHeader[],
+  expectedHeaders: readonly BountyHeader[],
+  bodyHasPlaceholders: boolean,
+): boolean => {
+  for (const [rawName, rawValue] of expectedHeaders) {
+    const name = rawName.trim().toLowerCase();
+    if (!name) continue;
+    // Content-Length changes when a secret in the body is replaced by a placeholder.
+    if (name === "content-length" && bodyHasPlaceholders) continue;
+    const matched = capturedHeaders.some(
+      ([capturedName, capturedValue]) =>
+        capturedName === name &&
+        matchesAnchoredWithPlaceholders(capturedValue, rawValue, true),
+    );
+    if (!matched) return false;
+  }
+  return true;
 };
 
 const requestMatchesExchange = (
@@ -199,6 +234,16 @@ const requestMatchesExchange = (
     if (!hostHeader || !hostMatchesUrl(hostHeader, expectedUrl)) return false;
   }
 
+  if (
+    !headersMatch(
+      exchange.headers,
+      request.headers,
+      hasPlaceholder(request.body),
+    )
+  ) {
+    return false;
+  }
+
   if (request.body && request.body.trim().length > 0) {
     if (!matchesWithPlaceholders(exchange.body, request.body)) return false;
   }
@@ -227,24 +272,14 @@ const responseMatchesExchange = (
     return false;
   }
 
-  const bodyHasPlaceholders = Boolean(
-    expected.body &&
-    PLACEHOLDER_TOKEN.test(expected.body) &&
-    ((PLACEHOLDER_TOKEN.lastIndex = 0), true),
-  );
-  PLACEHOLDER_TOKEN.lastIndex = 0;
-
-  for (const [rawName, rawValue] of expected.headers) {
-    const name = rawName.trim().toLowerCase();
-    if (!name) continue;
-    // Content-Length changes when a secret in the body is replaced by a placeholder.
-    if (name === "content-length" && bodyHasPlaceholders) continue;
-    const matched = captured.headers.some(
-      ([capturedName, capturedValue]) =>
-        capturedName === name &&
-        matchesAnchoredWithPlaceholders(capturedValue, rawValue, true),
-    );
-    if (!matched) return false;
+  if (
+    !headersMatch(
+      captured.headers,
+      expected.headers,
+      hasPlaceholder(expected.body),
+    )
+  ) {
+    return false;
   }
 
   if (expected.body && expected.body.trim().length > 0) {
