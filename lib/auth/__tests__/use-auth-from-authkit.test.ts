@@ -1510,8 +1510,7 @@ describe("useAuthFromAuthKit", () => {
   });
 
   describe("useSharedTokenCleanup", () => {
-    it("should set up interval to clear expired tokens when feature enabled", () => {
-      // Set an expired token
+    it("clears an expired token once on mount when enabled without starting an interval", () => {
       mockStorage[sharedToken.SHARED_TOKEN_KEY] = JSON.stringify({
         token: "expired-token",
         refreshedAt: Date.now() - sharedToken.TOKEN_FRESHNESS_MS - 1000,
@@ -1519,40 +1518,31 @@ describe("useAuthFromAuthKit", () => {
 
       renderHook(() => useAuthFromAuthKit(mockDeps));
 
-      // Token should still exist before interval fires
-      expect(mockStorage[sharedToken.SHARED_TOKEN_KEY]).toBeDefined();
-
-      act(() => {
-        jest.advanceTimersByTime(sharedToken.TOKEN_FRESHNESS_MS);
-      });
-
-      // Token should be cleared by the interval
       expect(mockStorage[sharedToken.SHARED_TOKEN_KEY]).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(0);
     });
 
-    it("should clear interval on unmount", () => {
-      // Set an expired token
+    it("leaves a fresh token intact on mount without polling", () => {
       mockStorage[sharedToken.SHARED_TOKEN_KEY] = JSON.stringify({
-        token: "expired-token",
-        refreshedAt: Date.now() - sharedToken.TOKEN_FRESHNESS_MS - 1000,
+        token: "fresh-token",
+        refreshedAt: Date.now() - 1000,
       });
 
-      const { unmount } = renderHook(() => useAuthFromAuthKit(mockDeps));
+      renderHook(() => useAuthFromAuthKit(mockDeps));
 
-      unmount();
+      expect(mockStorage[sharedToken.SHARED_TOKEN_KEY]).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
 
+      // No background interval polls localStorage for tokens written elsewhere.
       act(() => {
         jest.advanceTimersByTime(sharedToken.TOKEN_FRESHNESS_MS * 3);
       });
-
-      // Token should still exist because interval was cleared
       expect(mockStorage[sharedToken.SHARED_TOKEN_KEY]).toBeDefined();
     });
 
-    it("should NOT set up interval when feature disabled", () => {
+    it("does not clear expired tokens when feature disabled", () => {
       mockDeps.isCrossTabEnabled = () => false;
 
-      // Set an expired token
       mockStorage[sharedToken.SHARED_TOKEN_KEY] = JSON.stringify({
         token: "expired-token",
         refreshedAt: Date.now() - sharedToken.TOKEN_FRESHNESS_MS - 1000,
@@ -1564,8 +1554,8 @@ describe("useAuthFromAuthKit", () => {
         jest.advanceTimersByTime(sharedToken.TOKEN_FRESHNESS_MS * 3);
       });
 
-      // Token should still exist because cleanup is disabled
       expect(mockStorage[sharedToken.SHARED_TOKEN_KEY]).toBeDefined();
+      expect(jest.getTimerCount()).toBe(0);
     });
   });
 

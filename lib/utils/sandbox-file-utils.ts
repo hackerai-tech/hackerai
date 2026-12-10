@@ -57,6 +57,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { UIMessage } from "ai";
 import type { SandboxPreference, SandboxReadinessFailureReason } from "@/types";
 import { validateDownloadUrl } from "@/lib/ai/tools/utils/path-validation";
+import {
+  classifyE2BTimeoutOwnMessage,
+  type E2BTimeoutOrigin,
+} from "@/lib/ai/tools/utils/e2b-timeout-message";
 import { classifySandboxReadinessFailureSignal } from "@/lib/ai/tools/utils/sandbox-readiness-failure";
 import {
   getSandboxLogFields,
@@ -394,6 +398,30 @@ function classifyE2BReadinessMissingPath(
   } catch {
     return;
   }
+}
+
+/** Which pinned-SDK TimeoutError text ends the E2B start rejection. Callers
+ * pass only the object the adapter recorded as the SDK's `start` timeout. The
+ * SDK is not loaded here, so identity is the shape its TimeoutError
+ * constructor gives: an Error with its own `name` and base-class `statusCode`
+ * fields and no `cause`. Wrappers and foreign errors are omitted; unsupported
+ * text is unclassified. No getter is called and no text is returned. */
+function classifyE2BReadinessStartTimeoutOrigin(
+  error: unknown,
+): E2BTimeoutOrigin | undefined {
+  try {
+    if (
+      !(error instanceof Error) ||
+      Object.getOwnPropertyDescriptor(error, "name")?.value !==
+        "TimeoutError" ||
+      !Object.prototype.hasOwnProperty.call(error, "statusCode") ||
+      Object.prototype.hasOwnProperty.call(error, "cause")
+    )
+      return;
+  } catch {
+    return;
+  }
+  return classifyE2BTimeoutOwnMessage(error);
 }
 
 /** E2B maps envd RPC errors to these own names before rejecting the command. */
@@ -1866,6 +1894,17 @@ const uploadSandboxFilesOnce = async (
       commandFailure.attachment_command_error_kind === "other"
         ? classifyE2BReadinessMissingPath(readinessFailure)
         : undefined;
+    // Only the readiness probe's own SDK start timeout: no PID, so no exit.
+    const readinessStartTimeoutOrigin =
+      readinessFailed &&
+      primaryFailure.readinessProbeReason === "operation_timeout" &&
+      primaryFailure.sandboxProvider === "e2b" &&
+      commandFailure?.attachment_command_stage === "start" &&
+      commandFailure.attachment_command_handle_acquired === false &&
+      commandFailure.attachment_command_error_kind === "timeout" &&
+      commandFailure.attachment_command_exit_observed === undefined
+        ? classifyE2BReadinessStartTimeoutOrigin(readinessFailure)
+        : undefined;
     logSandboxUploadEvent(
       "sandbox_attachment_failure_diagnostics",
       sandbox,
@@ -1882,6 +1921,9 @@ const uploadSandboxFilesOnce = async (
         ...readinessStartDiagnostics,
         ...(readinessMissingPath && {
           e2b_readiness_missing_path_v1: readinessMissingPath,
+        }),
+        ...(readinessStartTimeoutOrigin && {
+          e2b_readiness_start_timeout_origin_v1: readinessStartTimeoutOrigin,
         }),
         ...primaryFailure.commandFailureContext,
         ...primaryFailure.downloadFailureContext,

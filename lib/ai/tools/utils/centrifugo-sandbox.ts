@@ -166,6 +166,24 @@ const SETUP_COMMAND_MAX_ATTEMPTS = 2;
 const SETUP_COMMAND_RETRY_DELAY_MS = 500;
 const COMMAND_CANCEL_ACK_TIMEOUT_MS = 5000;
 const COMMAND_CANCEL_RETRY_MS = 1500;
+const COMMAND_CANCEL_TERMINAL_ACK_TIMEOUT_MS = 1000;
+const IGNORE_CLIENT_ERROR = () => {};
+
+function disposeCentrifugeClient(client: Centrifuge): void {
+  try {
+    client.disconnect();
+  } catch {
+    // Ignore errors during disconnect.
+  }
+  try {
+    client.removeAllListeners();
+    // Retain a zero-closure error listener so a late async transport error
+    // emitted after disconnect cannot throw an uncaught EventEmitter error.
+    client.on("error", IGNORE_CLIENT_ERROR);
+  } catch {
+    // Ignore errors during listener cleanup.
+  }
+}
 const TRANSIENT_COMMAND_TIMEOUT_ERROR_PATTERN =
   /\b(?:deadline_exceeded|operation timed out:.*\btimeoutMs\b|exceeding ['"]?timeoutMs['"]?|Command timeout after \d+ms)\b/i;
 
@@ -763,6 +781,19 @@ export class CentrifugoSandbox extends EventEmitter {
     };
   }
 
+  /** Track an externally created Centrifugo client so sandbox.close() tears it down. */
+  registerActiveClient(client: Centrifuge): () => void {
+    if (!this.activeClients.includes(client)) {
+      this.activeClients.push(client);
+    }
+    return () => {
+      const idx = this.activeClients.indexOf(client);
+      if (idx !== -1) {
+        this.activeClients.splice(idx, 1);
+      }
+    };
+  }
+
   supportsPty(): boolean {
     return this.connectionInfo.capabilities?.pty !== false;
   }
@@ -1153,11 +1184,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             // Ignore cleanup errors.
           }
         }
-        try {
-          client.disconnect();
-        } catch {
-          // Ignore disconnect errors.
-        }
+        disposeCentrifugeClient(client);
         const idx = this.activeClients.indexOf(client);
         if (idx !== -1) {
           this.activeClients.splice(idx, 1);
@@ -1497,6 +1524,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         let timeoutId: NodeJS.Timeout | undefined;
         let cancelAckTimeoutId: NodeJS.Timeout | undefined;
         let cancelRetryTimeoutId: NodeJS.Timeout | undefined;
+        let cancelTerminalAckTimeoutId: NodeJS.Timeout | undefined;
+        let cancelTerminalAckInFlight = false;
         let subscription: Subscription | undefined;
         let publishedCommand = false;
         let commandPublishInFlight = false;
@@ -1670,6 +1699,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           }
           clearTimeout(cancelRetryTimeoutId);
           cancelRetryTimeoutId = undefined;
+          if (cancelTerminalAckTimeoutId) {
+            clearTimeout(cancelTerminalAckTimeoutId);
+            cancelTerminalAckTimeoutId = undefined;
+          }
           if (subscription) {
             try {
               subscription.unsubscribe();
@@ -1678,11 +1711,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               // Ignore errors during cleanup
             }
           }
-          try {
-            client.disconnect();
-          } catch {
-            // Ignore errors during disconnect
-          }
+          disposeCentrifugeClient(client);
           const idx = this.activeClients.indexOf(client);
           if (idx !== -1) {
             this.activeClients.splice(idx, 1);
@@ -2025,9 +2054,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               if (!cancelRequested) break;
               diagnostics.cancelResult(message.canceled);
               if (terminalReceivedDuringCancellation && acknowledgedOutput) {
-                // A cancel reply does not acknowledge the sequenced terminal.
-                // Preserve receiver ownership until its ACK or the existing deadline.
+                if (cancelTerminalAckInFlight) break;
                 if (!message.canceled) {
+                  // A cancel reply does not acknowledge the sequenced terminal.
+                  // Preserve receiver ownership until its ACK or the existing deadline.
                   completeTerminal = () => {
                     const reason =
                       "Local command cancellation was not confirmed.";
@@ -2038,6 +2068,37 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                       reject(new Error(reason));
                     }
                   };
+                } else {
+                  // The host confirmed cancellation and calls stream.cancel() right
+                  // after publishing command_cancel_result, so no further terminal
+                  // replays will arrive. Clear the 5s cancel timeout, attempt one
+                  // bounded best-effort ACK, and resolve canceled even if that ACK
+                  // fails or hangs.
+                  cancelTerminalAckInFlight = true;
+                  clearTimeout(cancelRetryTimeoutId);
+                  cancelRetryTimeoutId = undefined;
+                  if (cancelAckTimeoutId) {
+                    clearTimeout(cancelAckTimeoutId);
+                    cancelAckTimeoutId = undefined;
+                  }
+                  clearTimeout(acknowledgementTimer);
+                  acknowledgementTimer = undefined;
+                  completeTerminal = resolveCanceled;
+                  void Promise.race([
+                    sendOutputCursor("command_output_ack"),
+                    new Promise<void>((resolveAckTimeout) => {
+                      cancelTerminalAckTimeoutId = setTimeout(
+                        resolveAckTimeout,
+                        COMMAND_CANCEL_TERMINAL_ACK_TIMEOUT_MS,
+                      );
+                    }),
+                  ]).finally(() => {
+                    if (cancelTerminalAckTimeoutId) {
+                      clearTimeout(cancelTerminalAckTimeoutId);
+                      cancelTerminalAckTimeoutId = undefined;
+                    }
+                    resolveCanceled();
+                  });
                 }
                 break;
               }
@@ -4272,14 +4333,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
   }
 
   async close(): Promise<void> {
-    for (const client of this.activeClients) {
-      try {
-        client.disconnect();
-      } catch {
-        // Ignore errors during cleanup
-      }
+    const clients = this.activeClients.splice(0);
+    for (const client of clients) {
+      disposeCentrifugeClient(client);
     }
-    this.activeClients = [];
     this.emit("close");
   }
 }

@@ -14,19 +14,28 @@ let mockCapturedTargetScrollTop:
       },
     ) => number)
   | undefined;
+let mockCapturedOptions:
+  | {
+      resize?: string;
+      targetScrollTop?: typeof mockCapturedTargetScrollTop;
+    }
+  | undefined;
 let mockScrollElement: HTMLElement | null = null;
+const mockStickScrollToBottom = jest.fn();
 const mockStopScroll = jest.fn();
 
 jest.mock("use-stick-to-bottom", () => ({
   useStickToBottom: (options: {
+    resize?: string;
     targetScrollTop?: typeof mockCapturedTargetScrollTop;
   }) => {
+    mockCapturedOptions = options;
     mockCapturedTargetScrollTop ??= options.targetScrollTop;
     return {
       scrollRef: { current: mockScrollElement },
       contentRef: { current: null },
       isAtBottom: true,
-      scrollToBottom: jest.fn(),
+      scrollToBottom: mockStickScrollToBottom,
       stopScroll: mockStopScroll,
     };
   },
@@ -60,7 +69,9 @@ const rect = (top: number, height: number): DOMRect =>
 describe("getMessageScrollTarget", () => {
   beforeEach(() => {
     mockCapturedTargetScrollTop = undefined;
+    mockCapturedOptions = undefined;
     mockScrollElement = null;
+    mockStickScrollToBottom.mockReset();
     mockStopScroll.mockReset();
   });
 
@@ -89,7 +100,7 @@ describe("getMessageScrollTarget", () => {
     ).toBe(200 + 100 - 50 - CHAT_TIMELINE_ANCHOR_OFFSET);
   });
 
-  it("follows the real end after the reserved trailing space is gone", () => {
+  it("follows the real end without querying layout when trailing anchor space is absent", () => {
     const scrollElement = document.createElement("div");
     const contentElement = document.createElement("div");
     const anchorElement = document.createElement("div");
@@ -97,6 +108,10 @@ describe("getMessageScrollTarget", () => {
     anchorElement.dataset.timelineMessageId = "user-2";
     scrollElement.dataset.timelineAnchoredEndSpace = "false";
     contentElement.append(anchorElement);
+
+    const querySpy = jest.spyOn(contentElement, "querySelector");
+    const scrollRectSpy = jest.spyOn(scrollElement, "getBoundingClientRect");
+    const anchorRectSpy = jest.spyOn(anchorElement, "getBoundingClientRect");
 
     expect(
       getMessageScrollTarget({
@@ -106,6 +121,9 @@ describe("getMessageScrollTarget", () => {
         contentElement,
       }),
     ).toBe(600);
+    expect(querySpy).not.toHaveBeenCalled();
+    expect(scrollRectSpy).not.toHaveBeenCalled();
+    expect(anchorRectSpy).not.toHaveBeenCalled();
   });
 
   it("uses the latest anchor through the callback captured on mount", () => {
@@ -209,5 +227,59 @@ describe("useMessageScroll touch navigation", () => {
 
     expect(mockStopScroll).not.toHaveBeenCalled();
     unmount();
+  });
+
+  it("avoids smooth scroll animations while hidden and snaps when visible again", () => {
+    const originalVisibility = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState",
+    );
+    const setVisibility = (state: DocumentVisibilityState) => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: state,
+      });
+    };
+
+    try {
+      setVisibility("visible");
+      const { result, unmount } = renderHook(() => useMessageScroll("user-2"));
+      expect(mockCapturedOptions?.resize).toBe("smooth");
+
+      // Hidden via visibilityState switches resize to instant and skips smooth scrollToBottom.
+      setVisibility("hidden");
+      expect(mockCapturedOptions?.resize).toBe("instant");
+      act(() => {
+        result.current.scrollToBottom({ animation: "smooth" });
+      });
+      expect(mockStickScrollToBottom).not.toHaveBeenCalled();
+
+      // Hidden via appHidden dataset also switches resize to instant.
+      setVisibility("visible");
+      document.documentElement.dataset.appHidden = "true";
+      expect(mockCapturedOptions?.resize).toBe("instant");
+      act(() => {
+        result.current.scrollToBottom();
+      });
+      expect(mockStickScrollToBottom).not.toHaveBeenCalled();
+
+      // Restoring visibility snaps cleanly with instant animation.
+      delete document.documentElement.dataset.appHidden;
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(mockStickScrollToBottom).toHaveBeenCalledWith({
+        animation: "instant",
+        preserveScrollPosition: true,
+      });
+      unmount();
+    } finally {
+      delete document.documentElement.dataset.appHidden;
+      if (originalVisibility) {
+        Object.defineProperty(document, "visibilityState", originalVisibility);
+      } else {
+        Reflect.deleteProperty(document, "visibilityState");
+      }
+    }
   });
 });

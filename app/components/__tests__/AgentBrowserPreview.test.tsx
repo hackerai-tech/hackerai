@@ -3,6 +3,10 @@ import React from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { AgentBrowserPreview } from "../AgentBrowserPreview";
 import { normalizeBrowserInputBatch } from "@/lib/ai/browser-handoff/input";
+import {
+  __resetVisualActivityForTests,
+  __setDesktopWindowVisibleForTests,
+} from "@/lib/utils/visual-activity";
 
 let mockSession: Record<string, unknown> | null;
 jest.mock("convex/react", () => ({ useQuery: () => mockSession }));
@@ -3806,5 +3810,113 @@ describe("wire-byte polling optimizations", () => {
       ifFrameHash: hashC,
       ifNoneMatch: etagC,
     });
+  });
+
+  it("arms zero timers when mounted without an active session", () => {
+    mockSession = null;
+    render(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested={false}
+      />,
+    );
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("pauses passive polling when the native Desktop window is occluded and resumes when visible", async () => {
+    const updated = { ...frame, image: "data:image/png;base64,after-desktop" };
+    let pollCount = 0;
+    global.fetch = jest.fn(async (_url, options) => {
+      if (options?.body) return response({ ok: true });
+      pollCount++;
+      return response({ frame: pollCount === 1 ? frame : updated });
+    });
+
+    try {
+      await mount();
+      expect(pollCount).toBe(1);
+
+      act(() => {
+        __setDesktopWindowVisibleForTests(false);
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(20_000);
+      });
+      expect(pollCount).toBe(1);
+
+      await act(async () => {
+        __setDesktopWindowVisibleForTests(true);
+      });
+      expect(pollCount).toBe(2);
+      expect(
+        screen.getByAltText("Current Agent browser viewport"),
+      ).toHaveAttribute("src", updated.image);
+    } finally {
+      __resetVisualActivityForTests();
+    }
+  });
+
+  it("pauses readBrowserRelay while hidden without losing the takeover grant and reconnects when visible", async () => {
+    handleAction = async (body) =>
+      response(
+        body.action === "take"
+          ? { grant: "grant-a", frame, relayUrl: "https://relay.example" }
+          : { state: "human", leaseValidForMs: 20_000, frame },
+      );
+    const defaultFetch = (global.fetch as jest.Mock).getMockImplementation()!;
+    const relaySignals: AbortSignal[] = [];
+    global.fetch = jest.fn(async (url, options) => {
+      if (url === "https://relay.example/frames") {
+        relaySignals.push(options?.signal as AbortSignal);
+        return {
+          ok: true,
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              options?.signal?.addEventListener("abort", () =>
+                controller.close(),
+              );
+            },
+          }),
+        } as Response;
+      }
+      return defaultFetch(url, options);
+    });
+
+    try {
+      await mount();
+      await takeControl();
+      expect(relaySignals).toHaveLength(1);
+      expect(relaySignals[0].aborted).toBe(false);
+
+      // Hide window: SSE relay stream aborts cleanly without dropping takeover control.
+      act(() => {
+        __setDesktopWindowVisibleForTests(false);
+      });
+      expect(relaySignals[0].aborted).toBe(true);
+      expect(
+        screen.queryByText(/Browser preview disconnected/),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Exit takeover" }),
+      ).toBeEnabled();
+
+      // Takeover lease heartbeat stays active while hidden so user control is preserved.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(2_000);
+      });
+      expect(actions.some((body) => body.action === "heartbeat")).toBe(true);
+      expect(actions.some((body) => body.action === "release")).toBe(false);
+
+      // Returning visible reconnects the relay SSE stream cleanly.
+      await act(async () => {
+        __setDesktopWindowVisibleForTests(true);
+      });
+      expect(relaySignals).toHaveLength(2);
+      expect(relaySignals[1].aborted).toBe(false);
+    } finally {
+      __resetVisualActivityForTests();
+    }
   });
 });

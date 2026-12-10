@@ -11,10 +11,12 @@ import {
   getPostHogRequestHeaders,
   newCheckoutAttemptId,
 } from "@/lib/analytics/client";
+import { openSubscriptionCheckout } from "@/app/hooks/useTauri";
 
 interface UpgradeConfirmationDialogProps {
   isOpen: boolean;
   onClose: () => void;
+  onExternalCheckoutOpened?: () => void;
   planName: string;
   price: number;
   targetPlan: string;
@@ -53,6 +55,7 @@ interface SubscriptionDetails {
 const UpgradeConfirmationDialog: React.FC<UpgradeConfirmationDialogProps> = ({
   isOpen,
   onClose,
+  onExternalCheckoutOpened,
   planName,
   price,
   targetPlan,
@@ -228,8 +231,19 @@ const UpgradeConfirmationDialog: React.FC<UpgradeConfirmationDialogProps> = ({
           window.location.href = url.toString();
         }, 500);
       } else if (result.requiresPayment && result.invoiceUrl) {
-        // Payment failed, redirect to invoice payment page
-        window.location.href = result.invoiceUrl;
+        // Payment failed, open hosted invoice payment page (system browser on Desktop)
+        const openedInBrowser = await openSubscriptionCheckout(
+          result.invoiceUrl,
+          {
+            nextStep:
+              "Finish paying the invoice in your browser, then return here.",
+          },
+        );
+        if (openedInBrowser) {
+          setConfirming(false);
+          onClose();
+          onExternalCheckoutOpened?.();
+        }
       } else {
         setError(result.message || "Failed to update subscription");
         setConfirming(false);

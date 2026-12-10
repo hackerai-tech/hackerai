@@ -584,4 +584,94 @@ describe("useAutoContinue", () => {
 
     expect(result.current.isAutoResuming).toBe(false);
   });
+
+  it("keeps a scheduled continuation alive across benign dependency changes during the 500ms window", () => {
+    const sendMessage = jest.fn();
+    let params = buildParams({
+      status: "streaming",
+      sendMessage,
+      sandboxPreference: "desktop",
+    });
+
+    const { result, rerender } = renderHook(
+      (p: UseAutoContinueParams) => useTestHarness(p),
+      { initialProps: params, wrapper: createWrapper() },
+    );
+
+    const stream = pushAutoContinue(result);
+    params = { ...params, status: "ready" };
+    rerender(params);
+
+    // Benign updates inside the 500ms window must not self-cancel the timer.
+    act(() => {
+      jest.advanceTimersByTime(150);
+    });
+    act(() => {
+      result.current.setDataStream([
+        ...stream,
+        { type: "data-progress", data: {} },
+      ] as any);
+    });
+    params = { ...params, sandboxPreference: "desktop-environment:env-1" };
+    rerender(params);
+
+    act(() => {
+      jest.advanceTimersByTime(350);
+    });
+
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledWith(
+      {
+        text: AUTO_CONTINUE_PROMPT,
+        metadata: { isAutoContinue: true },
+      },
+      {
+        body: expect.objectContaining({
+          sandboxPreference: "desktop-environment:env-1",
+          isAutoContinue: true,
+        }),
+      },
+    );
+  });
+
+  it.each(["chatMode", "manualStop"] as const)(
+    "cancels an already-scheduled continuation inside the 500ms window on %s",
+    (trigger) => {
+      const sendMessage = jest.fn();
+      const hasManuallyStoppedRef = { current: false };
+      let params = buildParams({
+        status: "streaming",
+        sendMessage,
+        hasManuallyStoppedRef,
+      });
+
+      const { result, rerender } = renderHook(
+        (p: UseAutoContinueParams) => useTestHarness(p),
+        { initialProps: params, wrapper: createWrapper() },
+      );
+
+      pushAutoContinue(result);
+      params = { ...params, status: "ready" };
+      rerender(params);
+      expect(result.current.autoContinueCount).toBe(1);
+
+      act(() => {
+        jest.advanceTimersByTime(200);
+      });
+      if (trigger === "chatMode") {
+        params = { ...params, chatMode: "ask" };
+        rerender(params);
+      } else {
+        hasManuallyStoppedRef.current = true;
+      }
+
+      act(() => {
+        jest.advanceTimersByTime(300);
+      });
+
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(result.current.autoContinueCount).toBe(0);
+      expect(result.current.isAutoContinuing).toBe(false);
+    },
+  );
 });

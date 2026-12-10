@@ -67,6 +67,7 @@ import {
 
 // Below Tailwind `sm`, previews replace the tab strip with back navigation.
 const PHONE_QUERY = "(width < 40rem)";
+const EMPTY_CAPTURED_FILES: CapturedFile[] = [];
 const shortTime = (time: number) =>
   new Date(time).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 
@@ -135,25 +136,30 @@ export function ComputerWorkspace({
   const [filesRequest, setFilesRequest] = useState(0);
   const [previousSelection, setPreviousSelection] = useState(selection);
   const ownedUrls = useRef(new Map<string, string>());
+  const activeFile = tabs.find((tab) => tab.id === active);
+  const hasOpenCapturedTab = tabs.some((tab) => tab.kind === "captured");
   // Saved files from pages outside the loaded history; Activity keeps using `messages`.
+  // Keep enabled while any captured tab stays open so switching to Activity does not
+  // drop saved-file metadata and unmount mounted previews.
   const saved = useSavedChatFiles({
     chatId,
     messages,
-    enabled: open && filesVisited,
+    enabled: open && (active === "files" || hasOpenCapturedTab),
   });
   const fileMessages = saved.messages;
   const captures = useMemo(
-    () => collectChatFiles(fileMessages),
-    [fileMessages],
+    () => (open ? collectChatFiles(fileMessages) : EMPTY_CAPTURED_FILES),
+    [open, fileMessages],
   );
   const activityContent = useMemo(() => {
+    if (!open) return null;
     if (activity) return activity;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const content = extractSidebarContentFromMessage(messages[index]);
       if (content.length) return content.at(-1) ?? null;
     }
     return null;
-  }, [activity, messages]);
+  }, [open, activity, messages]);
 
   const openFiles = useCallback(() => {
     setFilesVisited(true);
@@ -319,7 +325,6 @@ export function ComputerWorkspace({
     }
   }
 
-  const activeFile = tabs.find((tab) => tab.id === active);
   const activeSubagent = subagentTabs.find(
     (tab) => subagentTabId(tab.key) === active,
   );

@@ -33,6 +33,7 @@ import {
 } from "@/lib/goals/server";
 import { scheduleGoalContinuation } from "./agent-goal-dispatch";
 import { scheduleQueuedMessageDispatch } from "./agent-queue-dispatch";
+import { isInputlessProviderContinuation } from "./agent-long-provider-continuation";
 import { recordLocalAutoContinueStop } from "./agent-local-auto-continue";
 import { captureAgentFollowUp } from "@/lib/analytics/agent-follow-up";
 import { trace } from "@opentelemetry/api";
@@ -1720,6 +1721,7 @@ export const agentLongTask = task({
 
   /** The optional stamp marks app-hook entry, separate from SDK completion. */
   onSuccess: async ({ payload, ctx }) => {
+    if (isInputlessProviderContinuation(payload)) return;
     try {
       const clock = getAgentRunClockContext(ctx.attempt?.number);
       const span = clock ? trace.getActiveSpan() : undefined;
@@ -1764,6 +1766,7 @@ export const agentLongTask = task({
     await scheduleQueuedMessageDispatch(payload, ctx.run.id);
   },
   onFailure: async ({ payload, ctx }) => {
+    if (isInputlessProviderContinuation(payload)) return;
     const settledGoal = await finishGoalRun(payload, ctx.run.id, {
       canceled: false,
       failed: true,
@@ -1788,6 +1791,7 @@ export const agentLongTask = task({
     ctx: { run: { id: string } };
     runPromise: Promise<unknown>;
   }) => {
+    if (isInputlessProviderContinuation(payload)) return;
     const cleanup = runCleanupMap.get(ctx.run.id);
     await finishGoalRun(payload, ctx.run.id, {
       messageIds: cleanup?.goalMessageIds(),
@@ -1835,6 +1839,13 @@ export const agentLongTask = task({
   },
 
   run: async (payload: AgentLongPayload, { ctx, signal: triggerSignal }) => {
+    if (isInputlessProviderContinuation(payload)) {
+      triggerLogger.info("[agent-long] inputless provider continuation ended", {
+        event: "agent_long_inputless_provider_continuation_ended",
+        trigger_run_id: ctx.run.id,
+      });
+      return undefined;
+    }
     if (payload.goalGeneration !== undefined)
       payload.goalWorkerVersion ??= ctx.deployment?.version;
     const localConnectionPin =

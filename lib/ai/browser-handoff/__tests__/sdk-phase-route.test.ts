@@ -1777,54 +1777,117 @@ describe("passive fresh selected-CLOSE proof mismatch confirmation", () => {
     },
   );
 
-  it.each([
-    ["a missing or superseded row", async () => null],
+  it.each<[string, () => Promise<unknown>, string]>([
+    [
+      "the same owner's run still active",
+      async () => sessionRow({ state: "agent", runActive: true }),
+      "still_active",
+    ],
+    [
+      "the same owner's run still active in recovery",
+      async () => sessionRow({ state: "recovery", runActive: true }),
+      "still_active",
+    ],
+    ["a missing or superseded row", async () => null, "unconfirmed"],
     [
       "a closed row whose run is still active",
       async () => closedRow({ runActive: true }),
+      "unconfirmed",
     ],
     [
       "an inactive row still open",
       async () => sessionRow({ state: "agent", runActive: false }),
+      "unconfirmed",
     ],
-    ["another run", async () => closedRow({ runId: `run_${"b".repeat(26)}` })],
-    ["another owner", async () => closedRow({ userId: "different-owner" })],
+    [
+      "another run",
+      async () => closedRow({ runId: `run_${"b".repeat(26)}` }),
+      "unconfirmed",
+    ],
+    [
+      "another owner",
+      async () => closedRow({ userId: "different-owner" }),
+      "unconfirmed",
+    ],
+    [
+      "another owner's active run",
+      async () => sessionRow({ state: "agent", userId: "different-owner" }),
+      "unconfirmed",
+    ],
+    [
+      "an active run without a state",
+      async () => sessionRow({ state: undefined }),
+      "unconfirmed",
+    ],
     [
       "an unavailable lookup",
       async () => {
         throw new Error("PRIVATE database failure");
       },
+      "failed",
     ],
-  ] as const)(
+  ])(
     "retains the 503 and its diagnostic after %s",
-    async (_case, reread) => {
+    async (_case, reread, outcome) => {
       const { response, confirm } = await statusExitGet({ reread });
 
       expect(confirm).toHaveBeenCalledTimes(1);
-      expect(await expectExistingUnavailable(response)).toMatchObject({
+      const fields = await expectExistingUnavailable(response);
+      expect(fields).toMatchObject({
         handoff_state: "agent",
         run_active: true,
         capture_close_receipt_status: "recorded",
         capture_close_proof_failure_v1: "proof_mismatch",
       });
+      // Last, after every older diagnostic, with only its closed value.
+      expect(Object.entries(fields).at(-1)).toEqual([
+        "capture_selected_close_reread_v1",
+        outcome,
+      ]);
     },
   );
 
-  it("keeps the original 503 when the request aborts during confirmation", async () => {
-    const controller = new AbortController();
-    const { response, confirm } = await statusExitGet({
-      controller,
-      reread: async () => {
+  it.each([
+    [
+      "a closed row",
+      async (controller: AbortController) => {
         controller.abort();
         // Even a successful lookup can settle after the request ends.
         return closedRow();
       },
-    });
+    ],
+    [
+      "a still-active row",
+      async (controller: AbortController) => {
+        controller.abort();
+        return sessionRow({ state: "agent", runActive: true });
+      },
+    ],
+    [
+      "a rejected lookup",
+      async (controller: AbortController) => {
+        controller.abort();
+        throw new Error("PRIVATE aborted lookup");
+      },
+    ],
+  ])(
+    "keeps the original 503 when the request aborts during confirmation with %s",
+    async (_case, settle) => {
+      const controller = new AbortController();
+      const { response, confirm } = await statusExitGet({
+        controller,
+        reread: () => settle(controller),
+      });
 
-    await expectExistingUnavailable(response);
-    expect(confirm).toHaveBeenCalledTimes(1);
-    expect(confirm.mock.calls[0][2]?.aborted).toBe(true);
-  });
+      const fields = await expectExistingUnavailable(response);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(confirm.mock.calls[0][2]?.aborted).toBe(true);
+      expect(fields).toHaveProperty(
+        "capture_selected_close_reread_v1",
+        "aborted",
+      );
+    },
+  );
 
   it("does not reread after the request has already aborted", async () => {
     const controller = new AbortController();
@@ -1833,8 +1896,41 @@ describe("passive fresh selected-CLOSE proof mismatch confirmation", () => {
       beforeExit: () => controller.abort(),
     });
 
-    await expectExistingUnavailable(response);
+    const fields = await expectExistingUnavailable(response);
     expect(confirm).not.toHaveBeenCalled();
+    expect(fields).toHaveProperty(
+      "capture_selected_close_reread_v1",
+      "skipped",
+    );
+  });
+
+  it("reads only the existing result checks and reports nothing when they throw", async () => {
+    const reads: string[] = [];
+    const row = sessionRow({ state: "agent", runActive: true });
+    const { response, confirm } = await statusExitGet({
+      reread: async () =>
+        new Proxy(row, {
+          get(target, key, receiver) {
+            if (key === "then") return undefined;
+            reads.push(String(key));
+            if (key === "userId") throw new Error("PRIVATE getter");
+            return Reflect.get(target, key, receiver);
+          },
+        }),
+    });
+
+    expect(confirm).toHaveBeenCalledTimes(1);
+    const fields = await expectExistingUnavailable(response);
+    expect(fields).toHaveProperty(
+      "capture_close_proof_failure_v1",
+      "proof_mismatch",
+    );
+    expect(fields).not.toHaveProperty("capture_selected_close_reread_v1");
+    expect(
+      reads.every((key) =>
+        ["state", "runActive", "sessionId", "runId", "userId"].includes(key),
+      ),
+    ).toBe(true);
   });
 
   it.each<[string, Parameters<typeof statusExitGet>[0]]>([
@@ -1878,14 +1974,31 @@ describe("passive fresh selected-CLOSE proof mismatch confirmation", () => {
       { stdout: packet({ close_receipt: [1, "not_observed"] }) },
     ],
     ["a nonfresh request", { fresh: false }],
-    ["a recovery session", { initial: { state: "recovery", runActive: true } }],
-    ["an inactive run", { initial: { state: "agent", runActive: false } }],
   ])("leaves %s on the original 503 without a reread", async (_case, input) => {
     const { response, confirm } = await statusExitGet(input);
 
     expect(confirm).not.toHaveBeenCalled();
-    await expectExistingUnavailable(response);
+    expect(await expectExistingUnavailable(response)).not.toHaveProperty(
+      "capture_selected_close_reread_v1",
+    );
   });
+
+  it.each<[string, Parameters<typeof statusExitGet>[0]]>([
+    ["a recovery session", { initial: { state: "recovery", runActive: true } }],
+    ["an inactive run", { initial: { state: "agent", runActive: false } }],
+  ])(
+    "reports a skipped reread for %s on the original 503",
+    async (_case, input) => {
+      const { response, confirm } = await statusExitGet(input);
+
+      expect(confirm).not.toHaveBeenCalled();
+      const fields = await expectExistingUnavailable(response);
+      expect(Object.entries(fields).at(-1)).toEqual([
+        "capture_selected_close_reread_v1",
+        "skipped",
+      ]);
+    },
+  );
 
   it.each<[string, Parameters<typeof statusExitGet>[0]]>([
     ["a deadline exit", { exitCode: 3 }],

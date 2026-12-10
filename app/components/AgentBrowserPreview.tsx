@@ -35,6 +35,11 @@ import {
   readBrowserRelay,
   sendBrowserRelayInput,
 } from "@/lib/ai/browser-handoff/relay-client";
+import {
+  isVisuallyActive,
+  subscribeVisualActivity,
+  useIsVisuallyActive,
+} from "@/lib/utils/visual-activity";
 
 type BrowserFrame = {
   image: string;
@@ -220,11 +225,13 @@ export function AgentBrowserPreview({
       lastFreshFrameAt.current = Date.now();
       setFrame(next);
       setFrameSeenAt(lastFreshFrameAt.current);
+      setNow(lastFreshFrameAt.current);
       setPreviewState("ready");
     },
     [],
   );
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(Date.now);
+  const visuallyActive = useIsVisuallyActive();
   const [previewState, setPreviewState] = useState("loading");
   // The latest passive refresh yielded to the Agent's active browser WAIT, or
   // its status lookup was queued behind the Agent's still-running OPEN. It
@@ -523,7 +530,7 @@ export function AgentBrowserPreview({
     };
     const poll = async () => {
       if (stopped) return;
-      if (document.hidden) {
+      if (!isVisuallyActive()) {
         pausedForHiddenRef.current = true;
         return;
       }
@@ -614,6 +621,7 @@ export function AgentBrowserPreview({
               const nowAt = Date.now();
               lastFreshFrameAt.current = nowAt;
               setFrameSeenAt(nowAt);
+              setNow(nowAt);
               setPreviewState("ready");
             } else if (responseEtag) {
               lastObservedCacheRef.current = {
@@ -706,7 +714,7 @@ export function AgentBrowserPreview({
           });
         }
       } catch {
-        if (!stopped && !document.hidden && frameEpoch.current === epoch) {
+        if (!stopped && isVisuallyActive() && frameEpoch.current === epoch) {
           captureFailed = true;
           setRefreshDeferred(null);
           if (!relayActive) setPreviewState("disconnected");
@@ -714,7 +722,7 @@ export function AgentBrowserPreview({
       } finally {
         inFlight = false;
         clearTimeout(timeout);
-        if (!stopped && !document.hidden) {
+        if (!stopped && isVisuallyActive()) {
           if (refreshRequested) {
             refreshRequested = false;
             void poll();
@@ -732,7 +740,7 @@ export function AgentBrowserPreview({
     };
     const onVisibilityChange = () => {
       if (stopped) return;
-      if (document.hidden) {
+      if (!isVisuallyActive()) {
         pausedForHiddenRef.current = true;
         if (timer) {
           clearTimeout(timer);
@@ -753,8 +761,8 @@ export function AgentBrowserPreview({
         }
       }
     };
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    if (document.hidden) {
+    const unsubscribeVisibility = subscribeVisualActivity(onVisibilityChange);
+    if (!isVisuallyActive()) {
       pausedForHiddenRef.current = true;
     } else {
       void poll();
@@ -762,7 +770,7 @@ export function AgentBrowserPreview({
     return () => {
       stopped = true;
       pausedForHiddenRef.current = false;
-      document.removeEventListener("visibilitychange", onVisibilityChange);
+      unsubscribeVisibility();
       if (timer) clearTimeout(timer);
       controller?.abort();
     };
@@ -781,7 +789,7 @@ export function AgentBrowserPreview({
     if (!showPreview) return;
     let lastRestartAt = -Infinity;
     const wake = () => {
-      if (document.hidden) return;
+      if (!isVisuallyActive()) return;
       const wokeAt = Date.now();
       setNow(wokeAt);
       const health = previewHealthRef.current;
@@ -799,14 +807,16 @@ export function AgentBrowserPreview({
     };
     window.addEventListener("focus", wake);
     document.addEventListener("visibilitychange", wake);
+    const unsubscribeVisibility = subscribeVisualActivity(wake);
     return () => {
       window.removeEventListener("focus", wake);
       document.removeEventListener("visibilitychange", wake);
+      unsubscribeVisibility();
     };
   }, [showPreview]);
 
   useEffect(() => {
-    if (!relayUrl || !grant || !activeSessionId) return;
+    if (!relayUrl || !grant || !activeSessionId || !visuallyActive) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stream = async () => {
@@ -833,12 +843,83 @@ export function AgentBrowserPreview({
       controller.abort();
       if (timer) clearTimeout(timer);
     };
-  }, [relayUrl, grant, activeSessionId, relayReconnect, acceptFrame]);
+  }, [
+    relayUrl,
+    grant,
+    activeSessionId,
+    visuallyActive,
+    relayReconnect,
+    acceptFrame,
+  ]);
 
+  const hasSession = !!session;
+  const hasFrame = !!frame;
+  const sessionState = session?.state;
+  const sessionGrantExpiresAt = session?.grantExpiresAt;
+  const sessionUpdatedAt = session?.updatedAt;
+
+  // Schedule a single one-shot wake at the earliest relevant expiry or stale
+  // deadline instead of polling Date.now() every second unconditionally.
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
+    if (!visuallyActive || !hasSession) return;
+
+    const candidates: number[] = [];
+
+    if (
+      (sessionState === "human" || sessionState === "claiming") &&
+      typeof sessionGrantExpiresAt === "number"
+    ) {
+      candidates.push(sessionGrantExpiresAt);
+    }
+
+    if (sessionState === "resuming" && typeof sessionUpdatedAt === "number") {
+      candidates.push(sessionUpdatedAt + 30_000);
+    }
+
+    if (hasFrame && previewState === "ready" && frameSeenAt > 0) {
+      candidates.push(frameSeenAt + FRAME_STALE_MS + 1);
+    }
+
+    const deadlines = candidates
+      .filter((deadline) => deadline > now)
+      .sort((a, b) => a - b);
+
+    if (deadlines.length === 0) return;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = (targetIndex: number) => {
+      if (targetIndex >= deadlines.length) return;
+      const delay = Math.max(0, deadlines[targetIndex] - Date.now());
+      timer = setTimeout(() => {
+        const firedAt = Date.now();
+        setNow(firedAt);
+        let nextIndex = targetIndex + 1;
+        while (
+          nextIndex < deadlines.length &&
+          deadlines[nextIndex] <= firedAt
+        ) {
+          nextIndex++;
+        }
+        arm(nextIndex);
+      }, delay);
+    };
+
+    arm(0);
+
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [
+    visuallyActive,
+    hasSession,
+    sessionState,
+    sessionGrantExpiresAt,
+    sessionUpdatedAt,
+    hasFrame,
+    previewState,
+    frameSeenAt,
+    now,
+  ]);
 
   useEffect(() => {
     if (!endpoint || !grant || !activeSessionId) return;
@@ -929,18 +1010,18 @@ export function AgentBrowserPreview({
       }
     };
     const wake = () => {
-      if (!document.hidden) void renew();
+      if (isVisuallyActive()) void renew();
     };
     // Renew promptly after acquisition and after returning from a throttled tab.
     timer = setTimeout(renew, 1_000);
     window.addEventListener("focus", wake);
-    document.addEventListener("visibilitychange", wake);
+    const unsubscribeVisibility = subscribeVisualActivity(wake);
     return () => {
       stopped = true;
       clearTimeout(timer);
       controller?.abort();
       window.removeEventListener("focus", wake);
-      document.removeEventListener("visibilitychange", wake);
+      unsubscribeVisibility();
     };
   }, [endpoint, grant, post, sessionId, activeSessionId]);
 
@@ -1275,13 +1356,13 @@ export function AgentBrowserPreview({
   useEffect(() => {
     const release = () => releaseMouseRef.current?.();
     const visibility = () => {
-      if (document.hidden) release();
+      if (!isVisuallyActive()) release();
     };
     window.addEventListener("blur", release);
-    document.addEventListener("visibilitychange", visibility);
+    const unsubscribeVisibility = subscribeVisualActivity(visibility);
     return () => {
       window.removeEventListener("blur", release);
-      document.removeEventListener("visibilitychange", visibility);
+      unsubscribeVisibility();
     };
   }, []);
   useLayoutEffect(() => {

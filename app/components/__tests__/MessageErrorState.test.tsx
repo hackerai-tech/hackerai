@@ -14,12 +14,22 @@ import {
   it,
   jest,
 } from "@jest/globals";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { ChatSDKError, serializeChatSDKErrorForStream } from "@/lib/errors";
 import { getPaidDailyFreeAllowanceCtaText } from "@/lib/limit-pressure";
 import { resetExtraUsageResumeRetryGuardForTests } from "@/lib/chat/extra-usage-resume-retry";
+import {
+  __resetVisualActivityForTests,
+  __setDesktopWindowVisibleForTests,
+} from "@/lib/utils/visual-activity";
 
 let mockSubscription: "free" | "pro" = "pro";
 const mockSetSelectedModel = jest.fn();
@@ -739,5 +749,61 @@ describe("MessageErrorState", () => {
       limitRescue: { type: "paid_daily_free_allowance" },
       selectedModel: "auto",
     });
+  });
+
+  it("stops the reset countdown timer once resetTimestamp passes and pauses while hidden", () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(100_000);
+    mockSubscription = "free";
+
+    try {
+      const error = new ChatSDKError(
+        "rate_limit:chat",
+        "Rate limit exceeded.",
+        {
+          capReason: "daily_requests",
+          resetTimestamp: 105_000,
+        },
+      );
+
+      render(
+        <TestWrapper>
+          <MessageErrorState error={error} onRetry={jest.fn()} />
+        </TestWrapper>,
+      );
+
+      expect(screen.getByText("Resets in 5s")).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "Try again in 5s" }),
+      ).toBeDisabled();
+      expect(jest.getTimerCount()).toBe(1);
+
+      act(() => {
+        jest.advanceTimersByTime(2_000);
+      });
+      expect(screen.getByText("Resets in 3s")).toBeVisible();
+
+      // Hide window: shared countdown timer stops completely.
+      act(() => {
+        __setDesktopWindowVisibleForTests(false);
+      });
+      expect(jest.getTimerCount()).toBe(0);
+
+      // Advance past resetTimestamp while hidden.
+      act(() => {
+        jest.advanceTimersByTime(5_000);
+      });
+
+      // Returning visible snaps immediately to expired state and does not re-arm a timer.
+      act(() => {
+        __setDesktopWindowVisibleForTests(true);
+      });
+      expect(screen.queryByText(/Resets in/i)).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Try Again" })).toBeEnabled();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      __resetVisualActivityForTests();
+      jest.useRealTimers();
+    }
   });
 });

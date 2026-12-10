@@ -1,6 +1,11 @@
 import "@testing-library/jest-dom";
 import { act, render, screen } from "@testing-library/react";
 import { SummarizationStatusDivider } from "../SummarizationStatusDivider";
+import {
+  __resetVisualActivityForTests,
+  __setDesktopWindowVisibleForTests,
+  useVisibleSecondTick,
+} from "@/lib/utils/visual-activity";
 
 describe("SummarizationStatusDivider", () => {
   afterEach(() => jest.useRealTimers());
@@ -160,5 +165,48 @@ describe("SummarizationStatusDivider", () => {
     expect(
       screen.queryByTestId("summarization-status-icon"),
     ).not.toBeInTheDocument();
+  });
+
+  it("uses actual mount time when started without startedAt while hidden with a stale shared clock", () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(110_000);
+
+    function ActiveSubscriber() {
+      useVisibleSecondTick(true);
+      return null;
+    }
+
+    try {
+      const keepAlive = render(<ActiveSubscriber />);
+
+      act(() => {
+        __setDesktopWindowVisibleForTests(false);
+      });
+      act(() => {
+        jest.advanceTimersByTime(90_000); // Date.now() is now 200_000
+      });
+
+      const { unmount } = render(
+        <SummarizationStatusDivider status="started" />,
+      );
+
+      act(() => {
+        jest.advanceTimersByTime(10_000); // Date.now() is now 210_000
+      });
+      act(() => {
+        __setDesktopWindowVisibleForTests(true);
+      });
+
+      expect(screen.getByText("10s")).toBeVisible();
+      expect(
+        screen.queryByText("Compacting context · This can take a few minutes"),
+      ).not.toBeInTheDocument();
+
+      unmount();
+      keepAlive.unmount();
+    } finally {
+      __resetVisualActivityForTests();
+      jest.useRealTimers();
+    }
   });
 });

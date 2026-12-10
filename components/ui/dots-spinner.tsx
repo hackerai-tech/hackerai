@@ -43,7 +43,7 @@ const DotsSpinner = ({
     >
       <div
         className={cn(
-          "rounded-full animate-bounce",
+          "rounded-full animate-bounce motion-reduce:animate-none",
           sizeClasses[size],
           variantClasses[variant],
         )}
@@ -51,7 +51,7 @@ const DotsSpinner = ({
       />
       <div
         className={cn(
-          "rounded-full animate-bounce",
+          "rounded-full animate-bounce motion-reduce:animate-none",
           sizeClasses[size],
           variantClasses[variant],
         )}
@@ -59,7 +59,7 @@ const DotsSpinner = ({
       />
       <div
         className={cn(
-          "rounded-full animate-bounce",
+          "rounded-full animate-bounce motion-reduce:animate-none",
           sizeClasses[size],
           variantClasses[variant],
         )}

@@ -59,12 +59,14 @@ jest.mock("../lib/utils", () => ({
 jest.mock("../lib/suspensionGuards", () => ({
   CHAT_ACCESS_SUSPENDED_CODE: "CHAT_ACCESS_SUSPENDED",
   assertUserCanAccessChatHistory: jest.fn<any>().mockResolvedValue(undefined),
+  isUserBlockedFromChatHistory: jest.fn<any>().mockResolvedValue(false),
 }));
 
 const {
   deleteChatForBackend,
   deleteChatForBackendBatch,
   deleteAllChatsBatch,
+  deleteAllChatsForBackend,
   deleteAllChatsForUser,
   fenceChatsForDeletion,
   getActiveTriggerRunsForUser,
@@ -1178,6 +1180,66 @@ describe("Agent approval lifecycle guards", () => {
       ]);
     },
   );
+
+  it("refuses a banned account's chat deletion and stops purges already queued", async () => {
+    const guards = jest.requireMock("../lib/suspensionGuards") as {
+      assertUserCanAccessChatHistory: jest.Mock<any>;
+      isUserBlockedFromChatHistory: jest.Mock<any>;
+    };
+    const chat = { _id: "chat-doc-1", id: "chat-1", user_id: "user-1" };
+    const db = {
+      query: jest.fn(() => ({
+        withIndex: jest.fn(() => ({ first: jest.fn(async () => chat) })),
+      })),
+      delete: jest.fn<any>(),
+      patch: jest.fn<any>(),
+    };
+    const runAfter = jest.fn<any>();
+    const ctx = { db, scheduler: { runAfter } } as any;
+    const service = { serviceKey: "service-key", userId: "user-1" };
+    const banned = new Error("Account suspended");
+
+    guards.assertUserCanAccessChatHistory.mockRejectedValue(banned);
+    try {
+      for (const [fn, args] of [
+        [
+          deleteChatForBackend,
+          {
+            ...service,
+            chatId: "chat-1",
+            expectedTriggerRunId: null,
+            expectedApprovalSessionId: null,
+          },
+        ],
+        [fenceChatsForDeletion, { ...service, cursor: null }],
+        [deleteAllChatsForBackend, service],
+        [deleteAllChatsForUser, service],
+      ] as const)
+        await expect((fn as any).handler(ctx, args)).rejects.toBe(banned);
+    } finally {
+      guards.assertUserCanAccessChatHistory.mockResolvedValue(undefined);
+    }
+
+    // A ban that lands mid-deletion stops the queued batches.
+    guards.isUserBlockedFromChatHistory.mockResolvedValue(true);
+    try {
+      await expect(
+        deleteAllChatsBatch.handler(ctx, { userId: "user-1" }),
+      ).resolves.toBeNull();
+      await expect(
+        deleteChatForBackendBatch.handler(ctx, {
+          chatId: "chat-1",
+          userId: "user-1",
+        }),
+      ).resolves.toBeNull();
+    } finally {
+      guards.isUserBlockedFromChatHistory.mockResolvedValue(false);
+    }
+
+    expect(db.delete).not.toHaveBeenCalled();
+    expect(db.patch).not.toHaveBeenCalled();
+    expect(runAfter).not.toHaveBeenCalled();
+  });
 
   it("uses bounded continuation batches for service-key test cleanup", async () => {
     const chat = {

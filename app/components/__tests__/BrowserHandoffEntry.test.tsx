@@ -1,6 +1,19 @@
 import "@testing-library/jest-dom";
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { extractSidebarContentFromMessage } from "@/lib/utils/sidebar-utils";
 import { BrowserHandoffEntry } from "../BrowserHandoffEntry";
+
+jest.mock("@/lib/utils/sidebar-utils", () => {
+  const actual = jest.requireActual<typeof import("@/lib/utils/sidebar-utils")>(
+    "@/lib/utils/sidebar-utils",
+  );
+  return {
+    ...actual,
+    extractSidebarContentFromMessage: jest.fn(
+      actual.extractSidebarContentFromMessage,
+    ),
+  };
+});
 
 let mockSession: {
   state: string;
@@ -410,4 +423,46 @@ it("refreshes abandoned control on wake even when suspended timers have not fire
     view.unmount();
     jest.useRealTimers();
   }
+});
+
+it("short-circuits without scanning messages when there is no active handoff prompt", () => {
+  const extractSpy = jest.mocked(extractSidebarContentFromMessage);
+  extractSpy.mockClear();
+
+  mockSession = null;
+  const view = render(
+    <BrowserHandoffEntry chatId="chat" messages={messages} />,
+  );
+  expect(extractSpy).not.toHaveBeenCalled();
+
+  // Streaming updates while session is idle ("agent") must not scan messages.
+  mockSession = { state: "agent", sessionId: "session", updatedAt: 1 };
+  view.rerender(<BrowserHandoffEntry chatId="chat" messages={[...messages]} />);
+  expect(extractSpy).not.toHaveBeenCalled();
+
+  // Expired session or open non-goal sidebar also short-circuits before scanning.
+  mockSession = {
+    state: "waiting",
+    sessionId: "session",
+    updatedAt: 2,
+    expiresAt: Date.now() - 1_000,
+  };
+  view.rerender(<BrowserHandoffEntry chatId="chat" messages={[...messages]} />);
+  expect(extractSpy).not.toHaveBeenCalled();
+
+  mockSession = {
+    state: "waiting",
+    sessionId: "session",
+    updatedAt: 3,
+    expiresAt: Date.now() + 60_000,
+  };
+  mockSidebarOpen = true;
+  view.rerender(<BrowserHandoffEntry chatId="chat" messages={[...messages]} />);
+  expect(extractSpy).not.toHaveBeenCalled();
+
+  // Closing the sidebar activates scanning in reverse and stops at the browser tool.
+  mockSidebarOpen = false;
+  view.rerender(<BrowserHandoffEntry chatId="chat" messages={[...messages]} />);
+  expect(extractSpy).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("button", { name: "Take control" })).toBeEnabled();
 });

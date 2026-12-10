@@ -47,6 +47,7 @@ import {
 import type { RetryOptions } from "../hooks/useChatHandlers";
 import { decideExtraUsageResumeRetry } from "@/lib/chat/extra-usage-resume-retry";
 import { formatTaskUiCopy } from "@/app/utils/task-ui-copy";
+import { useVisibleSecondTick } from "@/lib/utils/visual-activity";
 
 interface MessageErrorStateProps {
   error: Error;
@@ -124,7 +125,20 @@ const MessageErrorContent = ({
   const addCreditImpressionRef = useRef(false);
   const paidDailyFreeAllowanceImpressionRef = useRef(false);
 
-  const [timeRemaining, setTimeRemaining] = useState<number>(0);
+  const hasResetTimestamp =
+    typeof resetTimestamp === "number" && Number.isFinite(resetTimestamp);
+  const [expiredResetTimestamp, setExpiredResetTimestamp] = useState<
+    number | null
+  >(null);
+  const isCountdownActive =
+    hasResetTimestamp && expiredResetTimestamp !== resetTimestamp;
+  const now = useVisibleSecondTick(isCountdownActive);
+  const timeRemaining = isCountdownActive
+    ? Math.max(0, resetTimestamp - now)
+    : 0;
+  if (isCountdownActive && now >= resetTimestamp) {
+    setExpiredResetTimestamp(resetTimestamp);
+  }
   const [showBuyDialog, setShowBuyDialog] = useState(false);
   const [isPurchasing, setIsPurchasing] = useState(false);
   // Desktop pays in the system browser and the chat doesn't retry by itself.
@@ -140,19 +154,6 @@ const MessageErrorContent = ({
     api.extraUsage.getExtraUsageSettings,
     showBuyDialog ? {} : "skip",
   );
-
-  useEffect(() => {
-    if (!resetTimestamp) return;
-
-    const update = () =>
-      setTimeRemaining(Math.max(0, resetTimestamp - Date.now()));
-    update();
-    const interval = setInterval(update, 1_000);
-    return () => {
-      clearInterval(interval);
-      setTimeRemaining(0);
-    };
-  }, [resetTimestamp]);
 
   // Extract error message - check for cause first, then message
   const errorMessage = formatTaskUiCopy(

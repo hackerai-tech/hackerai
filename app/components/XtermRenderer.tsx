@@ -20,6 +20,7 @@ export function XtermRenderer({
   const terminalRef = useRef<Terminal | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const previousLengthRef = useRef<number>(0);
+  const previousBytesRef = useRef<string>("");
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -66,27 +67,40 @@ export function XtermRenderer({
     terminalRef.current = terminal;
     fitAddonRef.current = fitAddon;
     previousLengthRef.current = 0;
+    previousBytesRef.current = "";
+
+    let fitFrameId: number | null = null;
+    const scheduleFit = () => {
+      if (fitFrameId !== null) {
+        cancelAnimationFrame(fitFrameId);
+      }
+      fitFrameId = requestAnimationFrame(() => {
+        fitFrameId = null;
+        if (!terminalRef.current || !fitAddonRef.current) return;
+        fitAddonRef.current.fit();
+      });
+    };
 
     // Use ResizeObserver to detect container size changes (sidebar open/close)
     const resizeObserver = new ResizeObserver(() => {
-      // Small delay to ensure container has final dimensions
-      requestAnimationFrame(() => {
-        fitAddon.fit();
-      });
+      scheduleFit();
     });
     resizeObserver.observe(containerRef.current);
 
     // Initial fit after a brief delay to ensure container is laid out
-    requestAnimationFrame(() => {
-      fitAddon.fit();
-    });
+    scheduleFit();
 
     return () => {
+      if (fitFrameId !== null) {
+        cancelAnimationFrame(fitFrameId);
+        fitFrameId = null;
+      }
       resizeObserver.disconnect();
       terminal.dispose();
       terminalRef.current = null;
       fitAddonRef.current = null;
       previousLengthRef.current = 0;
+      previousBytesRef.current = "";
     };
   }, []);
 
@@ -95,21 +109,46 @@ export function XtermRenderer({
     if (!terminal) return;
 
     if (!bytes) {
-      terminal.clear();
-      previousLengthRef.current = 0;
+      if (previousLengthRef.current > 0) {
+        terminal.reset();
+        previousLengthRef.current = 0;
+        previousBytesRef.current = "";
+      }
+      return;
+    }
+
+    // Skip redundant rewrite when bytes are unchanged (e.g., isStreaming true -> false).
+    if (
+      bytes === previousBytesRef.current &&
+      previousLengthRef.current === bytes.length
+    ) {
       return;
     }
 
     if (isStreaming) {
-      const newContent = bytes.slice(previousLengthRef.current);
-      if (newContent) {
-        terminal.write(newContent);
+      if (
+        previousLengthRef.current > 0 &&
+        bytes.startsWith(previousBytesRef.current)
+      ) {
+        const newContent = bytes.slice(previousLengthRef.current);
+        if (newContent) {
+          terminal.write(newContent);
+        }
+      } else {
+        if (previousLengthRef.current > 0) {
+          terminal.reset();
+        }
+        terminal.write(bytes);
       }
       previousLengthRef.current = bytes.length;
+      previousBytesRef.current = bytes;
     } else {
-      terminal.clear();
+      if (previousLengthRef.current > 0) {
+        terminal.reset();
+      }
       terminal.write(bytes);
       previousLengthRef.current = bytes.length;
+      previousBytesRef.current = bytes;
     }
   }, [bytes, isStreaming]);
 

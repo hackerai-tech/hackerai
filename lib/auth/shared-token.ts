@@ -8,6 +8,31 @@
 export const SHARED_TOKEN_KEY = "hackerai-shared-token";
 export const TOKEN_FRESHNESS_MS = 60000; // Consider token "fresh" if refreshed within 60s
 
+let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelScheduledCleanup(): void {
+  if (expiryTimer !== null) {
+    clearTimeout(expiryTimer);
+    expiryTimer = null;
+  }
+}
+
+function scheduleExpiredSharedTokenCleanup(): void {
+  cancelScheduledCleanup();
+  expiryTimer = setTimeout(() => {
+    expiryTimer = null;
+    clearExpiredSharedToken();
+  }, TOKEN_FRESHNESS_MS);
+  if (
+    typeof expiryTimer === "object" &&
+    expiryTimer !== null &&
+    "unref" in expiryTimer &&
+    typeof (expiryTimer as { unref?: () => void }).unref === "function"
+  ) {
+    (expiryTimer as { unref: () => void }).unref();
+  }
+}
+
 export type SharedToken = {
   token: string;
   refreshedAt: number;
@@ -48,6 +73,7 @@ export function setSharedToken(token: string): void {
   try {
     const data: SharedToken = { token, refreshedAt: Date.now() };
     localStorage.setItem(SHARED_TOKEN_KEY, JSON.stringify(data));
+    scheduleExpiredSharedTokenCleanup();
   } catch {
     // Ignore localStorage errors
   }
@@ -60,14 +86,17 @@ export function clearExpiredSharedToken(): void {
 
   try {
     const data = localStorage.getItem(SHARED_TOKEN_KEY);
-    if (data) {
-      const parsed: unknown = JSON.parse(data);
-      if (
-        isValidSharedToken(parsed) &&
-        Date.now() - parsed.refreshedAt >= TOKEN_FRESHNESS_MS
-      ) {
-        localStorage.removeItem(SHARED_TOKEN_KEY);
-      }
+    if (!data) {
+      cancelScheduledCleanup();
+      return;
+    }
+    const parsed: unknown = JSON.parse(data);
+    if (
+      isValidSharedToken(parsed) &&
+      Date.now() - parsed.refreshedAt >= TOKEN_FRESHNESS_MS
+    ) {
+      localStorage.removeItem(SHARED_TOKEN_KEY);
+      cancelScheduledCleanup();
     }
   } catch {
     // Ignore
@@ -80,6 +109,7 @@ export function isTokenFresh(sharedToken: SharedToken | null): boolean {
 }
 
 export function clearSharedToken(): void {
+  cancelScheduledCleanup();
   if (typeof localStorage === "undefined") {
     return;
   }

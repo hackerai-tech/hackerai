@@ -3,8 +3,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::authorization_connector_diagnostics::{
-    observe_connector_with_tcp_progress, observe_shared_send, shared_connector_layer,
-    ClientRetirement, ConnectorPhaseReport, ConnectorPhaseSnapshot,
+    observe_shared_send, shared_connector_layer, ClientRetirement, ConnectorPhaseReport,
+    ConnectorPhaseSnapshot,
 };
 
 #[derive(Clone, Copy)]
@@ -16,7 +16,7 @@ pub(crate) enum Operation {
 const STANDARD_DEADLINE: Duration = Duration::from_secs(8);
 const WINDOWS_STREAM_DEADLINE: Duration = Duration::from_secs(12);
 
-/// Windows streamed-command authorization reuses one client, so a POST can
+/// Authorization operations reuse one client per operation class, so a POST can
 /// take an idle connection to the same endpoint instead of setting up a new
 /// one. The client is rebuilt this long after it was built, which bounds how
 /// long its proxy, resolver and TLS configuration can be reused.
@@ -27,16 +27,24 @@ const SHARED_CLIENT_LIFETIME: Duration = Duration::from_secs(60);
 const SHARED_MAX_IDLE: usize = 2;
 const SHARED_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
-static SHARED: SharedClient = SharedClient::new();
+static SHARED_STANDARD: SharedClient = SharedClient::new();
+static SHARED_STREAM: SharedClient = SharedClient::new();
+
+/// Retires every cached pooled authorization client (for example after system
+/// wake) so the next POST never tries to reuse a stale half-open socket.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn retire_all() {
+    SHARED_STANDARD.retire_any();
+    SHARED_STREAM.retire_any();
+}
 
 /// The client for one authorization POST to `endpoint`, already derived from
 /// the validated loaded origin, with the connector report for that POST
-/// alone. Run the send `within` the report's scope. `pool_checkout` applies
-/// only to the shared Windows client, whose lease is returned for the send's
-/// result to be passed to `SharedLease::after_send`. `client_retirement`
-/// applies only beside `pool_checkout`; that settlement is then passed to the
-/// report's `after_lease`.
-pub(crate) fn client<H>(
+/// alone. Run the send `within` the report's scope. The returned lease must be
+/// settled with `SharedLease::after_send` so post-connect timeouts retire the
+/// cached client. `tcp_progress`, `pool_checkout`, and `client_retirement`
+/// diagnostics remain gated strictly to Windows `Operation::StreamCommand`.
+pub(crate) async fn client<H>(
     operation: Operation,
     endpoint: &str,
     connector_observer: Option<H>,
@@ -51,24 +59,22 @@ pub(crate) fn client<H>(
 where
     H: FnOnce(ConnectorPhaseSnapshot),
 {
-    if cfg!(windows) && matches!(operation, Operation::StreamCommand) {
-        let (client, lease) = SHARED.get(endpoint, Instant::now, || {
-            shared_builder(builder(operation)).build()
-        })?;
-        return Ok((
-            client,
-            observe_shared_send(
-                connector_observer,
-                tcp_progress,
-                pool_checkout,
-                client_retirement,
-            ),
-            Some(lease),
-        ));
-    }
-    let (builder, report) =
-        observe_connector_with_tcp_progress(builder(operation), connector_observer, tcp_progress);
-    Ok((builder.build()?, report, None))
+    let cache = match operation {
+        Operation::Standard => &SHARED_STANDARD,
+        Operation::StreamCommand => &SHARED_STREAM,
+    };
+    let (client, lease) = cache.get_async(endpoint, operation).await?;
+    let windows_stream = cfg!(windows) && matches!(operation, Operation::StreamCommand);
+    Ok((
+        client,
+        observe_shared_send(
+            connector_observer,
+            windows_stream && tcp_progress,
+            windows_stream && pool_checkout,
+            windows_stream && client_retirement,
+        ),
+        Some(lease),
+    ))
 }
 
 /// Only pool bounds and the per-send diagnostics layer are added; deadlines,
@@ -116,6 +122,7 @@ impl SharedClient {
         Self(Mutex::new(None), AtomicU64::new(0))
     }
 
+    #[cfg(test)]
     fn get(
         &self,
         endpoint: &str,
@@ -160,6 +167,62 @@ impl SharedClient {
             generation: self.1.fetch_add(1, Ordering::Relaxed),
             client,
         })))
+    }
+
+    async fn get_async(
+        &self,
+        endpoint: &str,
+        operation: Operation,
+    ) -> reqwest::Result<(reqwest::Client, SharedLease<'_>)> {
+        let reusable = |slot: &SharedSlot, now: Instant| {
+            slot.endpoint == endpoint
+                && now.saturating_duration_since(slot.built) < SHARED_CLIENT_LIFETIME
+        };
+        let leased = |slot: &SharedSlot| {
+            (
+                slot.client.clone(),
+                SharedLease {
+                    cache: self,
+                    generation: slot.generation,
+                },
+            )
+        };
+        if let Some(slot) = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|slot| reusable(slot, Instant::now()))
+        {
+            return Ok(leased(slot));
+        }
+        // Reading system proxy settings and initializing TLS root stores can
+        // block; build on the blocking thread pool outside the cache lock.
+        let client = match tokio::task::spawn_blocking(move || {
+            shared_builder(builder(operation)).build()
+        })
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => shared_builder(builder(operation)).build()?,
+        };
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let built = Instant::now();
+        if let Some(slot) = slot.as_ref().filter(|slot| reusable(slot, built)) {
+            return Ok(leased(slot));
+        }
+        Ok(leased(slot.insert(SharedSlot {
+            endpoint: endpoint.to_owned(),
+            built,
+            generation: self.1.fetch_add(1, Ordering::Relaxed),
+            client,
+        })))
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn retire_any(&self) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = None;
     }
 
     /// Empties the slot only if it still holds `generation`; a client that
@@ -1481,6 +1544,125 @@ mod shared_tests {
                 on(3, &["approve-rewarm", "close-pooled"]),
             ]
             .concat()
+        );
+    }
+
+    #[tokio::test]
+    async fn authorization_client_pools_both_operations_and_retire_all_evicts_both() {
+        let server = Server::start().await;
+        // Separate endpoints/pools: both Standard and StreamCommand reuse their
+        // own cached clients across calls, and retire_all() clears both pools.
+        let (std_client_1, _, std_lease_1) = client(
+            Operation::Standard,
+            &server.url,
+            None::<fn(ConnectorPhaseSnapshot)>,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let (std_client_2, _, std_lease_2) = client(
+            Operation::Standard,
+            &server.url,
+            None::<fn(ConnectorPhaseSnapshot)>,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let std_gen_1 = std_lease_1.unwrap().generation;
+        let std_gen_2 = std_lease_2.unwrap().generation;
+        assert_eq!(
+            std_gen_1, std_gen_2,
+            "Standard operation must reuse its pooled client across calls"
+        );
+        assert_eq!(
+            approval(post(&std_client_1, &server, "approve-std-1")).await,
+            Ok(())
+        );
+        assert_eq!(
+            approval(post(&std_client_2, &server, "approve-std-2")).await,
+            Ok(())
+        );
+        assert_eq!(
+            server.connections(),
+            1,
+            "reused Standard client must share one warm connection"
+        );
+
+        let (stream_client_1, _, stream_lease_1) = client(
+            Operation::StreamCommand,
+            &server.url,
+            None::<fn(ConnectorPhaseSnapshot)>,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let (stream_client_2, _, stream_lease_2) = client(
+            Operation::StreamCommand,
+            &server.url,
+            None::<fn(ConnectorPhaseSnapshot)>,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let stream_gen_1 = stream_lease_1.unwrap().generation;
+        let stream_gen_2 = stream_lease_2.unwrap().generation;
+        assert_eq!(
+            stream_gen_1, stream_gen_2,
+            "StreamCommand operation must reuse its pooled client across calls"
+        );
+        assert_eq!(
+            approval(post(&stream_client_1, &server, "approve-stream-1")).await,
+            Ok(())
+        );
+        assert_eq!(
+            approval(post(&stream_client_2, &server, "approve-stream-2")).await,
+            Ok(())
+        );
+        assert_eq!(
+            server.connections(),
+            2,
+            "StreamCommand pool should keep its own connection separate from Standard"
+        );
+
+        retire_all();
+
+        let (_, _, std_lease_after) = client(
+            Operation::Standard,
+            &server.url,
+            None::<fn(ConnectorPhaseSnapshot)>,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let (_, _, stream_lease_after) = client(
+            Operation::StreamCommand,
+            &server.url,
+            None::<fn(ConnectorPhaseSnapshot)>,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            std_lease_after.unwrap().generation,
+            std_gen_1,
+            "retire_all must evict SHARED_STANDARD"
+        );
+        assert_ne!(
+            stream_lease_after.unwrap().generation,
+            stream_gen_1,
+            "retire_all must evict SHARED_STREAM"
         );
     }
 }

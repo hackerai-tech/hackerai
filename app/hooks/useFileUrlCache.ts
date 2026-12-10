@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useCallback } from "react";
+import { useLayoutEffect, useRef, useCallback } from "react";
 import { useAction, useConvexAuth } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { Id } from "@/convex/_generated/dataModel";
@@ -12,6 +12,7 @@ interface CachedUrl {
 
 const URL_CACHE_EXPIRATION = 50 * 60 * 1000;
 const SIGNED_URL_SAFETY_MARGIN = 60 * 1000;
+export const MAX_CACHE_ENTRIES = 500;
 
 function getCacheLifetime(url: string): number {
   try {
@@ -94,7 +95,7 @@ function createRequest(): UrlRequest {
  * - Image URLs are signed lazily on demand as images approach the viewport
  *   rather than eagerly prefetching the entire chat history.
  * - Fresh URLs are cached for at most 50 minutes, shortened for their signed
- *   lifetime, and expired entries are cleaned up periodically.
+ *   lifetime, lazily evicted on access, and bounded to MAX_CACHE_ENTRIES.
  */
 export function useFileUrlCache(_messages?: ChatMessage[]) {
   void _messages;
@@ -132,27 +133,49 @@ export function useFileUrlCache(_messages?: ChatMessage[]) {
 
   // Get cached URL for a file (returns null if expired or not cached)
   const getCachedUrl = useCallback((fileId: string): string | null => {
-    const cached = urlCacheRef.current.get(fileId);
+    const cache = urlCacheRef.current;
+    const cached = cache.get(fileId);
     if (!cached) return null;
 
     if (Date.now() >= cached.expiresAt) {
-      urlCacheRef.current.delete(fileId);
+      cache.delete(fileId);
       return null;
     }
 
+    // Refresh recency for bounded LRU eviction.
+    cache.delete(fileId);
+    cache.set(fileId, cached);
     return cached.url;
   }, []);
 
   // Set/update cached URL for a file
   const setCachedUrl = useCallback((fileId: string, url: string) => {
+    const cache = urlCacheRef.current;
     const lifetime = getCacheLifetime(url);
     if (lifetime <= 0) {
-      urlCacheRef.current.delete(fileId);
+      cache.delete(fileId);
       return;
     }
+
+    const now = Date.now();
+    cache.delete(fileId);
+    if (cache.size >= MAX_CACHE_ENTRIES) {
+      // Lazily prune expired entries first before evicting active entries.
+      for (const [existingId, existing] of cache.entries()) {
+        if (now >= existing.expiresAt) {
+          cache.delete(existingId);
+        }
+      }
+      while (cache.size >= MAX_CACHE_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.delete(oldestKey);
+      }
+    }
+
     // Actions sign fresh URLs on demand. Start their TTL on receipt so server
     // and browser clock differences cannot extend or prematurely expire it.
-    urlCacheRef.current.set(fileId, { url, expiresAt: Date.now() + lifetime });
+    cache.set(fileId, { url, expiresAt: now + lifetime });
   }, []);
 
   const sendBatch = useCallback(
@@ -234,21 +257,6 @@ export function useFileUrlCache(_messages?: ChatMessage[]) {
     (fileId: string) => requestImageUrl(fileId, true),
     [requestImageUrl],
   );
-
-  // Cleanup expired URLs periodically
-  useEffect(() => {
-    const cleanupInterval = setInterval(
-      () => {
-        const now = Date.now();
-        for (const [fileId, cached] of urlCacheRef.current.entries()) {
-          if (now >= cached.expiresAt) urlCacheRef.current.delete(fileId);
-        }
-      },
-      5 * 60 * 1000,
-    ); // Clean up every 5 minutes
-
-    return () => clearInterval(cleanupInterval);
-  }, []);
 
   return { getCachedUrl, setCachedUrl, loadImageUrl };
 }

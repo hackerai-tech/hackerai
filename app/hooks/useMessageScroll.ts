@@ -5,6 +5,11 @@ import { STICKY_BOTTOM_ESCAPE_EVENT } from "@/lib/utils/scroll-events";
 export const CHAT_TIMELINE_ANCHOR_OFFSET = 16;
 const TOUCH_SCROLL_INTENT_THRESHOLD_PX = 4;
 
+const isDocumentHidden = () =>
+  typeof document !== "undefined" &&
+  (document.visibilityState === "hidden" ||
+    document.documentElement?.dataset?.appHidden === "true");
+
 export function getMessageScrollTarget({
   defaultTargetScrollTop,
   anchorMessageId,
@@ -16,7 +21,12 @@ export function getMessageScrollTarget({
   scrollElement: HTMLElement;
   contentElement: HTMLElement;
 }): number {
-  if (!anchorMessageId) return defaultTargetScrollTop;
+  if (
+    !anchorMessageId ||
+    scrollElement.dataset.timelineAnchoredEndSpace !== "true"
+  ) {
+    return defaultTargetScrollTop;
+  }
 
   const escapedAnchorMessageId =
     typeof CSS !== "undefined" && typeof CSS.escape === "function"
@@ -25,10 +35,8 @@ export function getMessageScrollTarget({
   const anchorElement = contentElement.querySelector<HTMLElement>(
     `[data-timeline-message-id="${escapedAnchorMessageId}"]`,
   );
-  const hasAnchoredEndSpace =
-    scrollElement.dataset.timelineAnchoredEndSpace === "true";
 
-  if (!anchorElement || !hasAnchoredEndSpace) {
+  if (!anchorElement) {
     return defaultTargetScrollTop;
   }
 
@@ -52,7 +60,9 @@ export const useMessageScroll = (anchorMessageId: string | null = null) => {
   }, [anchorMessageId]);
 
   const stickToBottom = useStickToBottom({
-    resize: "smooth",
+    get resize() {
+      return isDocumentHidden() ? "instant" : "smooth";
+    },
     initial: "instant",
     targetScrollTop: (defaultTargetScrollTop, elements) =>
       getMessageScrollTarget({
@@ -62,7 +72,12 @@ export const useMessageScroll = (anchorMessageId: string | null = null) => {
       }),
   });
   const stickyScrollRef = stickToBottom.scrollRef;
+  const stickyScrollToBottom = stickToBottom.scrollToBottom;
   const stopStickyScroll = stickToBottom.stopScroll;
+  const isAtBottomRef = useRef(stickToBottom.isAtBottom);
+  useLayoutEffect(() => {
+    isAtBottomRef.current = stickToBottom.isAtBottom;
+  }, [stickToBottom.isAtBottom]);
 
   const scrollToBottom = useCallback(
     (options?: {
@@ -70,21 +85,46 @@ export const useMessageScroll = (anchorMessageId: string | null = null) => {
       instant?: boolean;
     }): boolean | Promise<boolean> => {
       if (options?.instant) {
-        const scrollContainer = stickToBottom.scrollRef.current;
+        const scrollContainer = stickyScrollRef.current;
         if (scrollContainer) {
           scrollContainer.scrollTop = scrollContainer.scrollHeight;
         }
         return true;
       }
 
-      return stickToBottom.scrollToBottom({
+      if (isDocumentHidden()) {
+        if (options?.force || isAtBottomRef.current) {
+          const scrollContainer = stickyScrollRef.current;
+          if (scrollContainer) {
+            scrollContainer.scrollTop = scrollContainer.scrollHeight;
+          }
+        }
+        return true;
+      }
+
+      return stickyScrollToBottom({
         animation: "smooth",
         preserveScrollPosition: !options?.force,
       });
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [stickToBottom.scrollToBottom, stickToBottom.scrollRef],
+    [stickyScrollToBottom, stickyScrollRef],
   );
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const handleVisibilityChange = () => {
+      if (!isDocumentHidden() && isAtBottomRef.current) {
+        void stickyScrollToBottom({
+          animation: "instant",
+          preserveScrollPosition: true,
+        });
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [stickyScrollToBottom]);
 
   useEffect(() => {
     const scrollContainer = stickyScrollRef.current;

@@ -19,9 +19,7 @@ tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
 tauri = { version = "2.12", features = [] }
-tauri-plugin-os = "2"
 tauri-plugin-process = "2"
-tauri-plugin-shell = "2"
 tauri-plugin-updater = "2.14.1"
 tauri-plugin-deep-link = "2"
 tauri-plugin-opener = "2"
@@ -82,13 +80,25 @@ tracing = { version = "=0.1.43", default-features = false, features = ["std"] }
 hyper-util = { version = "=0.1.19", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "0.5"
-objc2-web-kit = { version = "0.2", features = ["WKWebView", "WKNavigation", "objc2-app-kit"] }
-# Agent input notifications use the 0.6 family already locked through Tauri.
-# Renamed so the existing objc2 0.5 web view code keeps its import path.
-objc2_06 = { package = "objc2", version = "0.6" }
+# Use the objc2 0.6 / 0.3 family already locked through Tauri/tao/wry.
+objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "std",
+  "block2",
+  "NSBundle",
+  "NSError",
+  "NSNotification",
+  "NSOperation",
+  "NSString",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSApplication",
+  "NSResponder",
+  "NSWindow",
+  "NSWorkspace",
+] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = [
   "std",
   "block2",

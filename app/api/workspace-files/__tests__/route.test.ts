@@ -1386,3 +1386,164 @@ describe("NBR workspace optimizations", () => {
     },
   );
 });
+
+describe("POST pending diagnostics", () => {
+  // Every user-controlled or identifying value below carries this marker.
+  const MARKER = "4d2b8a";
+  const PENDING = "workspace_files_request_pending";
+  let warn: jest.SpyInstance;
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ["nextTick", "queueMicrotask"] });
+    warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    jest.mocked(getUserIDAndPro).mockResolvedValue({
+      userId: `user-${MARKER}`,
+      subscription: "pro",
+      emailVerified: true,
+    });
+    jest.mocked(getChatById).mockResolvedValue({
+      user_id: `user-${MARKER}`,
+      sandbox_type: "e2b",
+    } as any);
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    warn.mockRestore();
+  });
+
+  const sensitive = () =>
+    request({
+      chatId: `chat-${MARKER}`,
+      sandboxId: `sbx-${MARKER}`,
+      path: `${MARKER}/dir`,
+      search: MARKER,
+    });
+  const deferred = <T>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((done) => (resolve = done));
+    return { promise, resolve };
+  };
+  const pendingWarnings = () =>
+    warn.mock.calls
+      .map(([line]) => String(line))
+      .filter((line) => line.includes(PENDING));
+  const expectOnePending = (fields: Record<string, unknown>) => {
+    expect(warn).toHaveBeenCalledTimes(1);
+    const line = String(warn.mock.calls[0][0]);
+    expect(line).not.toContain(MARKER);
+    expect(JSON.parse(line)).toEqual({
+      event: PENDING,
+      diagnostic_version: 1,
+      ...fields,
+    });
+  };
+
+  it("warns once at 45s with the reader step a pending Cloud reader entered", async () => {
+    const reader = deferred<{ state: "missing" }>();
+    jest
+      .mocked(accessCloudWorkspaceFiles)
+      .mockImplementation(async (_user, _region, _input, progress) => {
+        progress!.step = "run_reader";
+        return reader.promise;
+      });
+    const response = POST(sensitive());
+    await jest.advanceTimersByTimeAsync(44_999);
+    expect(accessCloudWorkspaceFiles).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expectOnePending({
+      stage: "workspace",
+      action: "list",
+      reader: "cloud",
+      step: "run_reader",
+    });
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    reader.resolve({ state: "missing" });
+    const resolved = await response;
+    expect(resolved.status).toBe(200);
+    expect(await resolved.json()).toEqual({ state: "missing" });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("reports the stage current when it fires, before any reader", async () => {
+    const chat = deferred<unknown>();
+    jest.mocked(getChatById).mockReturnValue(chat.promise as any);
+    const response = POST(sensitive());
+    await jest.advanceTimersByTimeAsync(45_000);
+    expectOnePending({ stage: "chat", action: "list" });
+    expect(accessCloudWorkspaceFiles).not.toHaveBeenCalled();
+
+    chat.resolve({ user_id: `user-${MARKER}`, sandbox_type: "e2b" });
+    expect((await response).status).toBe(200);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("omits the action while the body is still unread", async () => {
+    const body = deferred<string>();
+    const response = POST({
+      nextUrl: new URL("https://preview.example/api/workspace-files"),
+      headers: new Headers({ origin: "https://preview.example" }),
+      signal: new AbortController().signal,
+      text: () => body.promise,
+    } as unknown as NextRequest);
+    await jest.advanceTimersByTimeAsync(45_000);
+    expectOnePending({ stage: "request" });
+
+    body.resolve(JSON.stringify({ chatId: `chat-${MARKER}`, action: "list" }));
+    expect((await response).status).toBe(200);
+  });
+
+  it("clears the timer on early success, rejection, and failure", async () => {
+    expect((await POST(sensitive())).status).toBe(200);
+    expect(jest.getTimerCount()).toBe(0);
+    jest.mocked(getChatById).mockResolvedValueOnce({ user_id: "other" } as any);
+    expect((await POST(sensitive())).status).toBe(404);
+    expect(jest.getTimerCount()).toBe(0);
+    jest
+      .mocked(accessCloudWorkspaceFiles)
+      .mockRejectedValueOnce(new Error(`SECRET ${MARKER}`));
+    expect((await POST(sensitive())).status).toBe(503);
+    expect(jest.getTimerCount()).toBe(0);
+
+    await jest.advanceTimersByTimeAsync(120_000);
+    expect(pendingWarnings()).toEqual([]);
+    // The existing rejection log is unchanged: one line per rejection.
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not arm for the GET capability probe", async () => {
+    const chat = deferred<unknown>();
+    jest.mocked(getChatById).mockReturnValue(chat.promise as any);
+    const response = GET(
+      makeRequest("https://preview.example/api/workspace-files?chatId=chat"),
+    );
+    await jest.advanceTimersByTimeAsync(0);
+    expect(getChatById).toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(warn).not.toHaveBeenCalled();
+
+    chat.resolve({ user_id: `user-${MARKER}`, sandbox_type: "e2b" });
+    expect(await (await response).json()).toEqual({ enabled: true });
+  });
+
+  it("keeps the response when the pending logger throws", async () => {
+    warn.mockImplementation(() => {
+      throw new Error("logger down");
+    });
+    const reader = deferred<{ state: "missing" }>();
+    jest
+      .mocked(accessCloudWorkspaceFiles)
+      .mockReturnValue(reader.promise as any);
+    const response = POST(sensitive());
+    await jest.advanceTimersByTimeAsync(45_000);
+    expect(pendingWarnings()).toHaveLength(1);
+
+    reader.resolve({ state: "missing" });
+    const resolved = await response;
+    expect(resolved.status).toBe(200);
+    expect(await resolved.json()).toEqual({ state: "missing" });
+  });
+});

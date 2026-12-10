@@ -4,6 +4,13 @@ import {
   RelayOutputOverflowError,
 } from "./centrifugo-transport";
 
+const TEXT_ENCODER = new TextEncoder();
+// Step up slowly inside the 35s default file_stat/remove/list deadline (polls at
+// ~1s, 6s, 11s, 21s, 31s) before backing off to 20s and 30s for longer reads/writes.
+const FILE_RESPONSE_ABSENT_BACKOFF_MS = [
+  5_000, 5_000, 10_000, 10_000, 20_000, 30_000,
+] as const;
+
 type Message = Record<string, unknown>;
 export type Operation = { kind: "command" | "file" | "pty"; id: string };
 /** Client-side readiness step that rejected; never broker delivery or execution. */
@@ -146,6 +153,7 @@ type Route<S extends ChannelSubscription> = {
     message: Message;
     bytes: number;
     attempts: number;
+    absentPolls: number;
     timer?: ReturnType<typeof setTimeout>;
   };
 
@@ -435,7 +443,7 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
       // a successful filesystem mutation into a different file_error response.
       if (route.fileResponse) return;
       const serialized = JSON.stringify(message);
-      const bytes = new TextEncoder().encode(serialized).byteLength;
+      const bytes = TEXT_ENCODER.encode(serialized).byteLength;
       if (bytes + this.retainedFileBytes > 4 * 1024 * 1024) {
         this.failOutput(message, publishLegacy);
         throw new RelayOutputOverflowError();
@@ -444,6 +452,7 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
         message: JSON.parse(serialized),
         bytes,
         attempts: 0,
+        absentPolls: 0,
       };
       this.retainedFileBytes += bytes;
       await this.sendFileResponse(key, route);
@@ -478,6 +487,7 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
     if (this.stopped || this.routes.get(key) !== route || !route.fileResponse)
       return;
     const response = route.fileResponse;
+    let receiverAbsent = false;
     try {
       if (response.attempts++ > 0) {
         const presence = await route.subscription.presence();
@@ -494,8 +504,12 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
               )
             );
           })
-        )
+        ) {
+          receiverAbsent = true;
+          response.absentPolls++;
           return;
+        }
+        response.absentPolls = 0;
       }
       if (
         this.stopped ||
@@ -520,17 +534,22 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
       ) {
         // Even a successful broker publish can miss a disconnected receiver. Retry
         // until its explicit ACK or the original operation deadline releases state.
-        route.fileResponse.timer = setTimeout(
-          () => {
-            // Permanent failures are reported by failOutput; timer callers have
-            // no original publisher awaiting their rejection.
-            void this.sendFileResponse(key, route).catch(() => {});
-          },
-          Math.min(
-            5000,
-            1000 * 2 ** Math.min(route.fileResponse.attempts - 1, 3),
-          ),
-        );
+        const delay = receiverAbsent
+          ? FILE_RESPONSE_ABSENT_BACKOFF_MS[
+              Math.min(
+                route.fileResponse.absentPolls - 1,
+                FILE_RESPONSE_ABSENT_BACKOFF_MS.length - 1,
+              )
+            ]
+          : Math.min(
+              5000,
+              1000 * 2 ** Math.min(route.fileResponse.attempts - 1, 3),
+            );
+        route.fileResponse.timer = setTimeout(() => {
+          // Permanent failures are reported by failOutput; timer callers have
+          // no original publisher awaiting their rejection.
+          void this.sendFileResponse(key, route).catch(() => {});
+        }, delay);
       }
     }
   }

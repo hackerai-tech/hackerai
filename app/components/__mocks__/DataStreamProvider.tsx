@@ -17,6 +17,16 @@ export const useDataStream = () => ({
   setAutoContinueCount: mockSetAutoContinueCount,
 });
 
+export const useDataStreamParts = () => ({
+  dataStream: [],
+});
+
+export const useDataStreamStatus = () => ({
+  isAutoResuming: false,
+  isAutoContinuing: false,
+  autoContinueCount: 0,
+});
+
 export const useDataStreamState = () => ({
   dataStream: [],
   isAutoResuming: false,
