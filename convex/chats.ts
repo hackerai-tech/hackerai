@@ -17,7 +17,13 @@ import { deleteFindingBountyReportsForChatBatch } from "./findingBountyReports";
 import { query, mutation, internalMutation } from "./lib/serviceFunctions";
 import type { MutationCtx } from "./lib/serviceFunctions";
 import type { Doc, Id } from "./_generated/dataModel";
-import { v, ConvexError, type Value } from "convex/values";
+import { v, ConvexError } from "convex/values";
+import {
+  getConvexErrorCode,
+  getConvexErrorData,
+  getErrorMessage,
+  getErrorName,
+} from "../lib/utils/convex-error-helpers";
 import { paginationOptsValidator } from "convex/server";
 import { internal } from "./_generated/api";
 import { fileCountAggregate } from "./fileAggregate";
@@ -169,27 +175,6 @@ const activeAgentResourceValidator = v.object({
 });
 
 const MAX_AGENT_APPROVAL_GRANTS_PER_CHAT = 100;
-
-const getErrorName = (error: unknown): string =>
-  error instanceof Error ? error.name : typeof error;
-
-const getErrorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
-
-const getConvexErrorData = (error: unknown): Value | undefined => {
-  if (!error || typeof error !== "object") return undefined;
-  const data = (error as { data?: unknown }).data;
-  return data === undefined ? undefined : (data as Value);
-};
-
-const getConvexErrorCode = (data: Value | undefined): string | undefined => {
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
-    return undefined;
-  }
-
-  const code = (data as Record<string, unknown>).code;
-  return typeof code === "string" ? code : undefined;
-};
 
 function normalizeTelemetryCleanupBatchSize(batchSize?: number): number {
   if (!Number.isFinite(batchSize) || !batchSize) {

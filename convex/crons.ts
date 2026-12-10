@@ -9,6 +9,44 @@ import {
 } from "./savedLogins";
 
 const FEEDBACK_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
+const MAX_PURGE_BATCHES_PER_RUN = 10;
+const DEFAULT_PURGE_BATCH_LIMIT = 100;
+
+async function runResumablePurgeBatches(
+  retentionMs: number,
+  initialAfter: number | undefined,
+  runBatch: (
+    cutoffTimeMs: number,
+    limit: number,
+    after: number | undefined,
+  ) => Promise<{ resumeAfter: number | null }>,
+  limit = DEFAULT_PURGE_BATCH_LIMIT,
+): Promise<number | null> {
+  const cutoffTimeMs = Date.now() - retentionMs;
+  let after = initialAfter;
+  for (let i = 0; i < MAX_PURGE_BATCHES_PER_RUN; i++) {
+    const { resumeAfter } = await runBatch(cutoffTimeMs, limit, after);
+    if (resumeAfter === null) return null;
+    after = resumeAfter;
+  }
+  return after ?? null;
+}
+
+async function runCountedPurgeBatches(
+  retentionMs: number,
+  runBatch: (
+    cutoffTimeMs: number,
+    limit: number,
+  ) => Promise<{ deletedCount: number }>,
+  limit = DEFAULT_PURGE_BATCH_LIMIT,
+): Promise<boolean> {
+  const cutoffTimeMs = Date.now() - retentionMs;
+  for (let i = 0; i < MAX_PURGE_BATCHES_PER_RUN; i++) {
+    const { deletedCount } = await runBatch(cutoffTimeMs, limit);
+    if (deletedCount < limit) return false;
+  }
+  return true;
+}
 
 /**
  * Delete unattached files older than a day, up to 10 batches per run. Batches
@@ -19,17 +57,19 @@ export const runPurge = internalAction({
   args: { after: v.optional(v.number()) },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-    let after = args.after;
-    for (let i = 0; i < 10; i++) {
-      const { resumeAfter } = await ctx.runMutation(
-        internal.fileStorage.purgeExpiredUnattachedFiles,
-        { cutoffTimeMs: cutoff, limit: 100, after },
-      );
-      if (resumeAfter === null) return null;
-      after = resumeAfter;
+    const after = await runResumablePurgeBatches(
+      24 * 60 * 60 * 1000,
+      args.after,
+      (cutoffTimeMs, limit, cursor) =>
+        ctx.runMutation(internal.fileStorage.purgeExpiredUnattachedFiles, {
+          cutoffTimeMs,
+          limit,
+          after: cursor,
+        }),
+    );
+    if (after !== null) {
+      await ctx.scheduler.runAfter(0, internal.crons.runPurge, { after });
     }
-    await ctx.scheduler.runAfter(0, internal.crons.runPurge, { after });
     return null;
   },
 });
@@ -45,18 +85,16 @@ export const runProcessedWebhooksPurge = internalAction({
   args: {},
   returns: v.null(),
   handler: async (ctx) => {
-    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
-    const limit = 100;
-    let lastDeletedCount = 0;
-    for (let i = 0; i < 10; i++) {
-      const { deletedCount } = await ctx.runMutation(
-        internal.extraUsage.purgeOldProcessedWebhooks,
-        { cutoffTimeMs: cutoff, limit },
-      );
-      lastDeletedCount = deletedCount;
-      if (deletedCount < limit) break;
-    }
-    if (lastDeletedCount === limit) {
+    if (
+      await runCountedPurgeBatches(
+        7 * 24 * 60 * 60 * 1000,
+        (cutoffTimeMs, limit) =>
+          ctx.runMutation(internal.extraUsage.purgeOldProcessedWebhooks, {
+            cutoffTimeMs,
+            limit,
+          }),
+      )
+    ) {
       await ctx.scheduler.runAfter(
         0,
         internal.crons.runProcessedWebhooksPurge,
@@ -78,18 +116,16 @@ export const runStaleConnectionsPurge = internalAction({
   args: {},
   returns: v.null(),
   handler: async (ctx) => {
-    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
-    const limit = 100;
-    let lastDeletedCount = 0;
-    for (let i = 0; i < 10; i++) {
-      const { deletedCount } = await ctx.runMutation(
-        internal.localSandbox.purgeStaleDisconnectedConnections,
-        { cutoffTimeMs: cutoff, limit },
-      );
-      lastDeletedCount = deletedCount;
-      if (deletedCount < limit) break;
-    }
-    if (lastDeletedCount === limit) {
+    if (
+      await runCountedPurgeBatches(
+        30 * 24 * 60 * 60 * 1000,
+        (cutoffTimeMs, limit) =>
+          ctx.runMutation(
+            internal.localSandbox.purgeStaleDisconnectedConnections,
+            { cutoffTimeMs, limit },
+          ),
+      )
+    ) {
       await ctx.scheduler.runAfter(
         0,
         internal.crons.runStaleConnectionsPurge,
@@ -111,18 +147,16 @@ export const runOldFeedbackPurge = internalAction({
   args: {},
   returns: v.null(),
   handler: async (ctx) => {
-    const cutoff = Date.now() - FEEDBACK_RETENTION_MS;
-    const limit = 100;
-    let lastDeletedCount = 0;
-    for (let i = 0; i < 10; i++) {
-      const { deletedCount } = await ctx.runMutation(
-        internal.feedback.purgeOldFeedback,
-        { cutoffTimeMs: cutoff, limit },
-      );
-      lastDeletedCount = deletedCount;
-      if (deletedCount < limit) break;
-    }
-    if (lastDeletedCount === limit) {
+    if (
+      await runCountedPurgeBatches(
+        FEEDBACK_RETENTION_MS,
+        (cutoffTimeMs, limit) =>
+          ctx.runMutation(internal.feedback.purgeOldFeedback, {
+            cutoffTimeMs,
+            limit,
+          }),
+      )
+    ) {
       await ctx.scheduler.runAfter(0, internal.crons.runOldFeedbackPurge, {});
     }
     return null;
@@ -137,19 +171,21 @@ export const runNewPayerReviewPurge = internalAction({
   args: { after: v.optional(v.number()) },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const cutoff = Date.now() - NEW_PAYER_REVIEW_RETENTION_MS;
-    let after = args.after;
-    for (let i = 0; i < 10; i++) {
-      const { resumeAfter } = await ctx.runMutation(
-        internal.newPayerReviews.purgeExpired,
-        { cutoffTimeMs: cutoff, limit: 100, after },
-      );
-      if (resumeAfter === null) return null;
-      after = resumeAfter;
+    const after = await runResumablePurgeBatches(
+      NEW_PAYER_REVIEW_RETENTION_MS,
+      args.after,
+      (cutoffTimeMs, limit, cursor) =>
+        ctx.runMutation(internal.newPayerReviews.purgeExpired, {
+          cutoffTimeMs,
+          limit,
+          after: cursor,
+        }),
+    );
+    if (after !== null) {
+      await ctx.scheduler.runAfter(0, internal.crons.runNewPayerReviewPurge, {
+        after,
+      });
     }
-    await ctx.scheduler.runAfter(0, internal.crons.runNewPayerReviewPurge, {
-      after,
-    });
     return null;
   },
 });
@@ -162,18 +198,17 @@ export const runStaleSavedLoginsPurge = internalAction({
   args: {},
   returns: v.null(),
   handler: async (ctx) => {
-    const cutoff = Date.now() - SAVED_LOGIN_STALE_TTL_MS;
-    const limit = SAVED_LOGIN_PURGE_BATCH_SIZE;
-    let lastDeletedCount = 0;
-    for (let i = 0; i < 10; i++) {
-      const { deletedCount } = await ctx.runMutation(
-        internal.savedLogins.purgeStale,
-        { cutoffTimeMs: cutoff, limit },
-      );
-      lastDeletedCount = deletedCount;
-      if (deletedCount < limit) break;
-    }
-    if (lastDeletedCount === limit) {
+    if (
+      await runCountedPurgeBatches(
+        SAVED_LOGIN_STALE_TTL_MS,
+        (cutoffTimeMs, limit) =>
+          ctx.runMutation(internal.savedLogins.purgeStale, {
+            cutoffTimeMs,
+            limit,
+          }),
+        SAVED_LOGIN_PURGE_BATCH_SIZE,
+      )
+    ) {
       await ctx.scheduler.runAfter(
         0,
         internal.crons.runStaleSavedLoginsPurge,
