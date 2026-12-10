@@ -15,7 +15,6 @@ import { action } from "./lib/serviceFunctions";
 import { v, ConvexError } from "convex/values";
 import { decode } from "gpt-tokenizer";
 import { getDocument } from "pdfjs-serverless";
-import { CSVLoader } from "@langchain/community/document_loaders/fs/csv";
 import mammoth from "mammoth";
 import JSZip from "jszip";
 import WordExtractor from "word-extractor";
@@ -564,10 +563,70 @@ const processPdfFile = async (pdf: Blob): Promise<FileItemChunk[]> => {
   ];
 };
 
+const parseCsvRows = (raw: string): string[][] => {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (raw[i + 1] === '"') {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"' && cell.length === 0) {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && raw[i + 1] === "\n") i++;
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = "";
+    } else {
+      cell += ch;
+    }
+  }
+
+  if (row.length > 0 || cell.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+
+  return rows;
+};
+
 const processCsvFile = async (csv: Blob): Promise<FileItemChunk[]> => {
-  const loader = new CSVLoader(csv);
-  const docs = await loader.load();
-  const completeText = docs.map((doc) => doc.pageContent).join(" ");
+  const fileBuffer = Buffer.from(await csv.arrayBuffer());
+  const raw = decodeTextBytes(fileBuffer).trim();
+  if (!raw) {
+    return [{ content: "", tokens: 0 }];
+  }
+
+  const [headers, ...dataRows] = parseCsvRows(raw);
+  const formattedRows = dataRows.map((cells) => {
+    const record = new Map<string, string>();
+    for (let i = 0; i < headers.length; i++) {
+      record.set(headers[i], cells[i] ?? "");
+    }
+    return Array.from(record.entries())
+      .map(([key, value]) => `${key.trim()}: ${value.trim()}`)
+      .join("\n");
+  });
+  const completeText = formattedRows.join(" ");
 
   return [
     {

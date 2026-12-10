@@ -96,10 +96,6 @@ const mockPredictionCapability = (capable: boolean) => {
 };
 
 // Keep real providers; stub external services and sandbox lifecycle snapshots.
-jest.mock("react-hotkeys-hook", () => ({
-  useHotkeys: jest.fn(),
-}));
-
 // Mock Convex hooks used by useFileUpload
 jest.mock("convex/react", () => ({
   useAuth: () => ({ user: null, entitlements: [] }),

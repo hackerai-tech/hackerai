@@ -167,8 +167,21 @@ describe("Ask text attachments with a byte order mark", () => {
       "ports.csv",
       "text/csv",
     );
-    expect(content).toContain("10.0.0.5");
+    expect(content).toBe("host: 10.0.0.5\nport: 445");
     expect(content).not.toContain("\u0000");
+  });
+
+  it("parses quoted commas, escaped quotes, and multiline cells in a .csv file", async () => {
+    const csv =
+      'host,notes\r\n10.0.0.5,"open, ""smb""\r\nverified"\r\n10.0.0.6,closed\r\n';
+    const content = await saveAskFile(
+      Buffer.from(csv, "utf8"),
+      "findings.csv",
+      "text/csv",
+    );
+    expect(content).toBe(
+      'host: 10.0.0.5\nnotes: open, "smb"\r\nverified host: 10.0.0.6\nnotes: closed',
+    );
   });
 });
 
