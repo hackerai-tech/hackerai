@@ -3034,6 +3034,59 @@ describe("useSandboxPreference", () => {
       }
     });
 
+    it("stops an in-flight pending bridge immediately on owner switch before start() resolves, and keeps late-settlement cleanup", async () => {
+      const instances: Array<{ stop: jest.Mock }> = [];
+      let resolveFirstStart!: (id: string) => void;
+      (DesktopSandboxBridge as jest.Mock).mockImplementation(() => {
+        const index = instances.length;
+        const stop = jest.fn().mockResolvedValue(undefined);
+        instances.push({ stop });
+        return {
+          start: jest.fn(() =>
+            index === 0
+              ? new Promise<string>((resolve) => {
+                  resolveFirstStart = resolve;
+                })
+              : Promise.resolve(`conn-${index}`),
+          ),
+          stop,
+          getConnectionId: () => `conn-${index}`,
+        };
+      });
+      const view = renderHook(
+        ({ authenticated, ownerId }) =>
+          useSandboxPreference(authenticated, ownerId),
+        { initialProps: { authenticated: true, ownerId: "user-a" } },
+      );
+      try {
+        await waitFor(() => expect(instances).toHaveLength(1));
+        expect(instances[0].stop).not.toHaveBeenCalled();
+
+        // Owner changes while user-a's bridge is still awaiting relay readiness.
+        view.rerender({ authenticated: true, ownerId: "user-b" });
+        await waitFor(() => expect(instances).toHaveLength(2));
+        // Pending bridge for user-a must be stopped immediately before start() settles.
+        expect(instances[0].stop).toHaveBeenCalledTimes(1);
+        await waitFor(() =>
+          expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+        );
+
+        // If user-a's start() resolves late, late-settlement awaits the same
+        // stop cleanly without double-stopping or disturbing user-b's active bridge.
+        await act(async () => {
+          resolveFirstStart("conn-0");
+        });
+        expect(instances[0].stop).toHaveBeenCalledTimes(1);
+        expect(instances[1].stop).not.toHaveBeenCalled();
+        expect(view.result.current.desktopBridgeStatus).toBe("connected");
+      } finally {
+        await act(async () =>
+          view.rerender({ authenticated: false, ownerId: undefined as never }),
+        );
+        view.unmount();
+      }
+    });
+
     it("subscribes to desktop-system-wake, nudges active bridge on wake, and cleans up async unlisten on unmount", async () => {
       const handleSystemWake = jest.fn();
       (DesktopSandboxBridge as jest.Mock).mockImplementation(() => ({

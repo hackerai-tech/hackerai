@@ -17467,4 +17467,315 @@ describe("DPR bridge auth recovery, reconnect watchdog, PTY lifecycle, and clean
       jest.useRealTimers();
     }
   });
+
+  it("does not return a successful retried token to a stale Centrifuge client after bridge stop", async () => {
+    let frontend:
+      "owner_present_convex_authenticated" | "owner_present_convex_loading" =
+      "owner_present_convex_authenticated";
+    let provider: "ready" | "token_recovery" = "ready";
+    let wakeGate: (() => void) | undefined;
+    const heartbeatAuthGate = jest.fn(() => {
+      if (frontend === "owner_present_convex_authenticated") return true;
+      return new Promise<void>((resolve) => {
+        wakeGate = resolve;
+      });
+    });
+    let rejectFirst!: (err: unknown) => void;
+    let resolveRetry!: (res: { ok: true; centrifugoToken: string }) => void;
+    const refreshCentrifugoTokenDesktop = jest
+      .fn()
+      .mockReturnValueOnce(
+        new Promise((_, reject) => {
+          rejectFirst = reject;
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveRetry = resolve;
+        }),
+      );
+    const bridge = new DesktopSandboxBridge(
+      buildConfig({
+        heartbeatAuthGate,
+        readNativeAuthFrontendState: () => frontend,
+        readNativeAuthProviderState: () => provider,
+        refreshCentrifugoTokenDesktop,
+      }),
+    );
+    try {
+      await bridge.start();
+      const tokenPromise = mockClientOptions!.getToken!();
+      frontend = "owner_present_convex_loading";
+      provider = "token_recovery";
+      rejectFirst(UNAUTHORIZED);
+      await waitFor(() => expect(wakeGate).toBeDefined());
+
+      frontend = "owner_present_convex_authenticated";
+      provider = "ready";
+      wakeGate!();
+      await waitFor(() =>
+        expect(refreshCentrifugoTokenDesktop).toHaveBeenCalledTimes(2),
+      );
+
+      // Stop bridge while the retried refresh mutation is still pending.
+      await bridge.stop();
+      resolveRetry({ ok: true, centrifugoToken: "late-recovered-jwt" });
+
+      await expect(tokenPromise).rejects.toThrow("connectionId is null");
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("rechecks legacy command delivery deadline after hasCommandReceiver resolves before publishing", async () => {
+    jest.useFakeTimers();
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    const channels = new Map<
+      string,
+      { onmessage?: (event: unknown) => void; cleanupCallback: jest.Mock }
+    >();
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_stream_command") {
+        channels.set(
+          args!.commandId as string,
+          args!.onEvent as {
+            onmessage?: (event: unknown) => void;
+            cleanupCallback: jest.Mock;
+          },
+        );
+        return;
+      }
+      return native(cmd, args);
+    };
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await bridge.start();
+
+      // 1. Lookup resolves AFTER delivery deadline -> expired frame must be dropped.
+      let resolveExpiredPresence!: (value: {
+        clients: Record<
+          string,
+          { user: string; connInfo: { connectionId: string } }
+        >;
+      }) => void;
+      const expiredSub = {
+        ...mockSubscription,
+        on: jest.fn(),
+        publish: jest.fn().mockResolvedValue(undefined),
+        presence: jest.fn(
+          () =>
+            new Promise((resolve) => {
+              resolveExpiredPresence = resolve;
+            }),
+        ),
+        unsubscribe: jest.fn(),
+        removeAllListeners: jest.fn(),
+      };
+      mockClient.newSubscription.mockReturnValueOnce(expiredSub);
+
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-presence-expired",
+          command: "echo late",
+          timeout: 5_000,
+          operationChannel: true,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      // Simulate relay reconnect so forwardChunkWithRetry checks hasCommandReceiver.
+      getClientHandler("connected")({ client: "c-2", transport: "websocket" });
+
+      const deadlineMs = 5_000 + DESKTOP_COMMAND_DELIVERY_GRACE_MS;
+      await jest.advanceTimersByTimeAsync(deadlineMs - 500);
+      channels.get("cmd-presence-expired")!.onmessage?.({
+        type: "stdout",
+        data: "expired-frame",
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(expiredSub.presence).toHaveBeenCalledTimes(1);
+
+      // Advance past deadline while hasCommandReceiver is still awaiting presence.
+      await jest.advanceTimersByTimeAsync(600);
+      resolveExpiredPresence({
+        clients: {
+          worker: { user: "user-456", connInfo: { connectionId: "worker-1" } },
+        },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(expiredSub.publish).not.toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "stdout",
+          commandId: "cmd-presence-expired",
+          data: "expired-frame",
+        }),
+      );
+
+      // 2. Lookup resolves BEFORE delivery deadline -> frame publishes cleanly.
+      let resolveTimelyPresence!: (value: {
+        clients: Record<
+          string,
+          { user: string; connInfo: { connectionId: string } }
+        >;
+      }) => void;
+      const timelySub = {
+        ...mockSubscription,
+        on: jest.fn(),
+        publish: jest.fn().mockResolvedValue(undefined),
+        presence: jest.fn(
+          () =>
+            new Promise((resolve) => {
+              resolveTimelyPresence = resolve;
+            }),
+        ),
+        unsubscribe: jest.fn(),
+        removeAllListeners: jest.fn(),
+      };
+      mockClient.newSubscription.mockReturnValueOnce(timelySub);
+
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-presence-timely",
+          command: "echo ok",
+          timeout: 5_000,
+          operationChannel: true,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      getClientHandler("connected")({ client: "c-3", transport: "websocket" });
+      await jest.advanceTimersByTimeAsync(1_000);
+      channels.get("cmd-presence-timely")!.onmessage?.({
+        type: "stdout",
+        data: "timely-frame",
+      });
+      channels.get("cmd-presence-timely")!.onmessage?.({
+        type: "exit",
+        exitCode: 0,
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(timelySub.presence).toHaveBeenCalledTimes(1);
+      resolveTimelyPresence({
+        clients: {
+          worker: { user: "user-456", connInfo: { connectionId: "worker-1" } },
+        },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      // Resolve presence for exit chunk as well.
+      if (timelySub.presence.mock.calls.length > 1) {
+        resolveTimelyPresence({
+          clients: {
+            worker: {
+              user: "user-456",
+              connInfo: { connectionId: "worker-1" },
+            },
+          },
+        });
+        await jest.advanceTimersByTimeAsync(0);
+      }
+      expect(timelySub.publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "stdout",
+          commandId: "cmd-presence-timely",
+          data: "timely-frame",
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("keeps a live PTY tracked for bridge teardown when overflow kill IPC fails, while releasing its output channel immediately", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    const kills: string[] = [];
+    let failFirstOverflowKill = true;
+    let ptyChannel:
+      | { onmessage?: (chunk: string) => void; cleanupCallback: jest.Mock }
+      | undefined;
+    let releaseFirstPublish!: () => void;
+    const ptySub = {
+      ...mockSubscription,
+      on: jest.fn(),
+      publish: jest.fn(() => {
+        if (ptySub.publish.mock.calls.length === 1) {
+          return Promise.resolve();
+        }
+        // Stall subsequent publishes so the operation queue overflows.
+        return new Promise<void>((resolve) => {
+          releaseFirstPublish = resolve;
+        });
+      }),
+      unsubscribe: jest.fn(),
+      removeAllListeners: jest.fn(),
+    };
+    mockClient.newSubscription.mockReturnValueOnce(ptySub);
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_pty_create") {
+        ptyChannel = args!.onData as typeof ptyChannel;
+        return { pid: 6262, session_id: args!.sessionId as string };
+      }
+      if (cmd === "execute_pty_kill") {
+        const sid = args!.sessionId as string;
+        kills.push(sid);
+        if (failFirstOverflowKill) {
+          failFirstOverflowKill = false;
+          throw new Error("overflow kill IPC failed");
+        }
+        return;
+      }
+      return native(cmd, args);
+    };
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      getPublicationHandler()({
+        data: {
+          type: "pty_create",
+          sessionId: "pty-overflow-fail",
+          command: "bash",
+          operationChannel: true,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() =>
+        expect(ptySub.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "pty_ready",
+            sessionId: "pty-overflow-fail",
+          }),
+        ),
+      );
+      expect(ptyChannel).toBeDefined();
+
+      // Exceed the relay output queue byte budget with >16 KiB chunks (flushing synchronously).
+      const bigChunk = "x".repeat(256 * 1024);
+      for (let i = 0; i < 32; i++) {
+        ptyChannel!.onmessage!(bigChunk);
+      }
+
+      // Output channel is released immediately and overflow kill is attempted (and fails).
+      await waitFor(() =>
+        expect(ptyChannel!.cleanupCallback).toHaveBeenCalledTimes(1),
+      );
+      await waitFor(() => expect(kills).toEqual(["pty-overflow-fail"]));
+
+      // Because overflow kill IPC failed, bridge stop() must still kill the live PTY.
+      await bridge.stop();
+      await waitFor(() =>
+        expect(kills).toEqual(["pty-overflow-fail", "pty-overflow-fail"]),
+      );
+    } finally {
+      releaseFirstPublish?.();
+      errorSpy.mockRestore();
+      await bridge.stop();
+    }
+  });
 });

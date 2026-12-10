@@ -2117,7 +2117,14 @@ export class DesktopSandboxBridge {
         }
         throw error;
       }
-      if (result.ok) return result.centrifugoToken;
+      if (result.ok) {
+        if (alreadyHeld && !isCurrentTokenConnection()) {
+          throw new Error(
+            "[DesktopSandboxBridge] Cannot refresh token: connectionId is null",
+          );
+        }
+        return result.centrifugoToken;
+      }
       if (!isCurrentTokenConnection()) {
         throw new Error(`Centrifugo refresh aborted: ${result.reason}`);
       }
@@ -2428,9 +2435,14 @@ export class DesktopSandboxBridge {
             ? prepareDesktopStreamCancel(operation.id, "output_overflow")
             : null;
         void import("@tauri-apps/api/core")
-          .then(({ invoke }) => {
-            if (operation.kind === "pty")
-              return invoke("execute_pty_kill", { sessionId: operation.id });
+          .then(async ({ invoke }) => {
+            if (operation.kind === "pty") {
+              await invoke("execute_pty_kill", {
+                sessionId: operation.id,
+              });
+              this.activePtySessions.delete(operation.id);
+              return;
+            }
             if (cancelCommand) {
               this.markRendererCancelAttempt(
                 operation.id,
@@ -2438,7 +2450,7 @@ export class DesktopSandboxBridge {
                 "output_overflow",
                 operationRouter,
               );
-              return cancelCommand(invoke);
+              await cancelCommand(invoke);
             }
           })
           .catch(() => {
@@ -4784,19 +4796,21 @@ export class DesktopSandboxBridge {
         // The Desktop socket can reconnect before the worker. With broker
         // history disabled, flushing in that gap loses output despite publish
         // succeeding. Keep recovery bounded by the existing delivery deadline.
-        if (
+        const checkedReceiver =
           (recoveryState.failureReported ||
             this.successfulRelayConnections !==
               recoveryState.initialRelayGeneration) &&
-          this.operationRouter &&
-          !(await this.operationRouter
-            .hasCommandReceiver(commandId)
-            .catch((error: unknown) => {
+          Boolean(this.operationRouter);
+        if (
+          checkedReceiver &&
+          !(await this.operationRouter!.hasCommandReceiver(commandId).catch(
+            (error: unknown) => {
               if (classifyDesktopStreamPublishFailure(error)) throw error;
               // An inconclusive lookup is never proof of a receiver. Retain
               // output and retry within the same bounded delivery window.
               return false;
-            }))
+            },
+          ))
         ) {
           throw {
             code: errorCodes.timeout,
@@ -4804,6 +4818,12 @@ export class DesktopSandboxBridge {
           };
         }
         if (!canPublish()) return;
+        if (checkedReceiver && Date.now() >= recoveryDeadlineAt) {
+          throw {
+            code: errorCodes.timeout,
+            message: "Command delivery deadline expired",
+          };
+        }
         await this.forwardChunk(commandId, chunk, sequence);
         if (!canPublish()) return;
         recoveryState.publishedChunks += 1;
@@ -5060,7 +5080,6 @@ export class DesktopSandboxBridge {
         pendingChunks.length = 0;
         pendingBytes = 0;
         ptyBuffer = "";
-        this.activePtySessions.delete(sessionId);
         releaseChannel();
         router?.failOutput({ sessionId }, (value) =>
           subscription!.publish(value),

@@ -68,7 +68,23 @@ interface SandboxPreferenceState {
 
 // Module-level singleton to survive React strict mode double-mount
 let activeBridge: DesktopSandboxBridge | null = null;
+let pendingBridge: {
+  bridge: DesktopSandboxBridge;
+  generation: number;
+  stopPromise: Promise<void> | null;
+} | null = null;
 let bridgeStartPromise: Promise<DesktopSandboxBridge | null> | null = null;
+
+function stopPendingBridge(options?: {
+  pageUnloading?: boolean;
+  awaitDisconnect?: boolean;
+}): Promise<void> | undefined {
+  const pending = pendingBridge;
+  pendingBridge = null;
+  if (!pending) return undefined;
+  pending.stopPromise ??= pending.bridge.stop(options);
+  return pending.stopPromise;
+}
 let bridgeGeneration = 0;
 let bridgeStateListener:
   | ((
@@ -733,8 +749,10 @@ export function useSandboxPreference(
       bridgeStartPromise = null;
       const bridgeToStop = activeBridge;
       activeBridge = null;
+      const pendingStop = stopPendingBridge();
       clearBridgeRecovery(true);
       void bridgeToStop?.stop();
+      void pendingStop;
       syncBridgeState(false, "idle");
       return () => {
         cancelled = true;
@@ -760,8 +778,10 @@ export function useSandboxPreference(
       bridgeStartPromise = null;
       const bridgeToStop = activeBridge;
       activeBridge = null;
+      const pendingStop = stopPendingBridge();
       clearBridgeRecovery(true);
       void bridgeToStop?.stop();
+      void pendingStop;
     }
     if (committedOwnerId !== undefined) {
       activeBridgeOwnerId = committedOwnerId;
@@ -790,21 +810,37 @@ export function useSandboxPreference(
       bridgeEnvironmentId = undefined;
       const bridge = activeBridge;
       activeBridge = null;
-      return bridge;
+      const pending = pendingBridge;
+      pendingBridge = null;
+      return {
+        bridge,
+        pending: pending && pending.bridge !== bridge ? pending : null,
+      };
     };
     const handleBeforeUnload = () => {
       // A reload is not a quit: the run it stops may continue on the next
       // page. A sign-out that outran its own stop below still ends on purpose.
-      void releaseBridgeForPageExit()?.stop({
-        pageUnloading: !isSigningOut(),
-      });
+      const { bridge, pending } = releaseBridgeForPageExit();
+      const stopOptions = { pageUnloading: !isSigningOut() };
+      void bridge?.stop(stopOptions);
+      if (pending) {
+        pending.stopPromise ??= pending.bridge.stop(stopOptions);
+        void pending.stopPromise;
+      }
     };
     // An unloading page's notice may never leave it, so a sign-out ends the
     // bridge on purpose and waits for that notice before navigating. It also
     // waits for the disconnect, which Convex would otherwise ask to confirm.
     const handleSignOut = async () => {
       desktopReturnReporter.reset();
-      await releaseBridgeForPageExit()?.stop({ awaitDisconnect: true });
+      const { bridge, pending } = releaseBridgeForPageExit();
+      if (pending) {
+        pending.stopPromise ??= pending.bridge.stop({ awaitDisconnect: true });
+      }
+      await Promise.all([
+        bridge?.stop({ awaitDisconnect: true }),
+        pending?.stopPromise,
+      ]);
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     const removeSignOutHandler = onSignOut(handleSignOut);
@@ -943,18 +979,28 @@ export function useSandboxPreference(
                   },
                 });
 
+                const pendingEntry: {
+                  bridge: DesktopSandboxBridge;
+                  generation: number;
+                  stopPromise: Promise<void> | null;
+                } = { bridge, generation, stopPromise: null };
+                pendingBridge = pendingEntry;
                 try {
                   await bridge.start();
                 } catch (error) {
-                  await bridge.stop();
+                  if (pendingBridge === pendingEntry) pendingBridge = null;
+                  pendingEntry.stopPromise ??= bridge.stop();
+                  await pendingEntry.stopPromise;
                   // A start canceled during its registration wait must not
                   // report failure over the generation that replaced it.
                   if (generation !== bridgeGeneration) return null;
                   throw error;
                 }
 
+                if (pendingBridge === pendingEntry) pendingBridge = null;
                 if (generation !== bridgeGeneration) {
-                  await bridge.stop();
+                  pendingEntry.stopPromise ??= bridge.stop();
+                  await pendingEntry.stopPromise;
                   return null;
                 }
                 activeBridge = bridge;
