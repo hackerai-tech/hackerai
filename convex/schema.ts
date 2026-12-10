@@ -351,10 +351,16 @@ export default defineSchema({
     file_id: v.id("files"),
     s3_key: v.string(),
     scheduled_function_id: v.optional(v.id("_scheduled_functions")),
+    // Set while an evidence hold keeps the object, to when the hold may end.
+    // Nothing is scheduled until evidenceHolds.releaseHeldFileDeletions
+    // confirms the account is no longer held.
+    held_until: v.optional(v.number()),
   })
     .index("by_user", ["user_id"])
     .index("by_user_chat", ["user_id", "chat_id"])
-    .index("by_file", ["file_id"]),
+    .index("by_file", ["file_id"])
+    .index("by_held_until", ["held_until"])
+    .index("by_user_and_held_until", ["user_id", "held_until"]),
 
   projects: defineTable({
     user_id: v.string(),
@@ -1749,6 +1755,52 @@ export default defineSchema({
     user_id: v.string(),
     started_at: v.number(),
   }).index("by_user_id", ["user_id"]),
+
+  // Evidence holds placed by an operator, for example on a preservation
+  // request. Bans and flagged reviews hold accounts without a row here; see
+  // convex/lib/evidenceHolds.ts.
+  data_holds: defineTable({
+    user_id: v.string(),
+    reference: v.string(),
+    reason: v.string(),
+    actor: v.string(),
+    started_at: v.number(),
+    expires_at: v.number(),
+  })
+    .index("by_user_id", ["user_id"])
+    .index("by_reference", ["reference"]),
+
+  // An operator decision that holds starting before released_at no longer
+  // apply, for example a ban issued by mistake. An active suspension still
+  // holds until it is resolved.
+  data_hold_releases: defineTable({
+    user_id: v.string(),
+    released_at: v.number(),
+    actor: v.string(),
+    reason: v.string(),
+  }).index("by_user_and_released_at", ["user_id", "released_at"]),
+
+  // Copies of a held account's rows taken just before they were deleted or
+  // overwritten, purged once no hold covers the account. A large copy is
+  // split into parts.
+  data_hold_archive: defineTable({
+    user_id: v.string(),
+    table: v.string(),
+    document_id: v.string(),
+    change: v.union(v.literal("deleted"), v.literal("overwritten")),
+    archived_at: v.number(),
+    archived_by: v.string(),
+    preserve_until: v.number(),
+    part: v.number(),
+    parts: v.number(),
+    // Set on every part after the first, which identifies the copy.
+    first_part: v.optional(v.id("data_hold_archive")),
+    // UTF-8 JSON of convexToJson(document), so every value type round-trips.
+    data: v.bytes(),
+  })
+    .index("by_user_and_archived_at", ["user_id", "archived_at"])
+    .index("by_first_part", ["first_part", "part"])
+    .index("by_preserve_until", ["preserve_until"]),
 
   // Proof that an account agreed to a Terms version in the app. Kept after
   // account deletion as a dispute record; holds no user content.

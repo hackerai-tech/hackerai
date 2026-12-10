@@ -84,21 +84,30 @@ function createQueryBuilder(
 ) {
   const tableRows = () => tables[table] ?? [];
 
-  const filterRows = (filters: Array<{ field: string; value: any }>) =>
-    tableRows().filter((row) =>
-      filters.every(({ field, value }) => row[field] === value),
-    );
+  const filterRows = (filters: Array<(row: Row) => boolean>) =>
+    tableRows().filter((row) => filters.every((matches) => matches(row)));
 
   return {
     withIndex: jest.fn((_indexName: string, build: (q: any) => any) => {
-      const filters: Array<{ field: string; value: any }> = [];
+      const filters: Array<(row: Row) => boolean> = [];
       const q = {
         eq: (field: string, value: any) => {
-          filters.push({ field, value });
+          filters.push((row) => row[field] === value);
           return q;
         },
-        gte: () => q,
-        lte: () => q,
+        // Like Convex, a missing field sorts before every number.
+        gte: (field: string, value: any) => {
+          filters.push(
+            (row) => row[field] !== undefined && row[field] >= value,
+          );
+          return q;
+        },
+        lte: (field: string, value: any) => {
+          filters.push(
+            (row) => row[field] === undefined || row[field] <= value,
+          );
+          return q;
+        },
       };
       build(q);
       return createQueryResult(filterRows(filters), readCounter);
@@ -1308,6 +1317,68 @@ describe("userDeletion", () => {
     expect(scheduler.runAfter).not.toHaveBeenCalled();
   });
 
+  it("refuses to delete a flagged account with a neutral message", async () => {
+    const { beginUserDataDeletionByService, deleteAllUserDataByService } =
+      await import("../userDeletion");
+    const tables = seedTables();
+    tables.user_deletion_fences = [];
+    tables.user_suspensions = [];
+    tables.new_payer_reviews = [
+      {
+        _id: "review-user",
+        user_id: "user_123",
+        verdict: "suspicious",
+        reviewed_at: Date.now(),
+      },
+    ];
+    const { ctx, db, deletedIds, scheduler } = createMockCtx(tables);
+    const args = { serviceKey: "service_key", userId: "user_123" };
+
+    for (const fn of [
+      beginUserDataDeletionByService,
+      deleteAllUserDataByService,
+    ])
+      await expect(fn.handler(ctx as any, args)).rejects.toMatchObject({
+        data: { code: "EVIDENCE_HOLD" },
+      });
+
+    expect(tables.user_deletion_fences).toHaveLength(0);
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.patch).not.toHaveBeenCalled();
+    expect(deletedIds).toEqual([]);
+    expect(scheduler.runAfter).not.toHaveBeenCalled();
+  });
+
+  it("deletes kept files once a hold has ended, ten per batch", async () => {
+    const { deleteAllUserDataByService } = await import("../userDeletion");
+    const tables = seedTables();
+    // The hold was released before the daily job freed these files.
+    tables.pendingFileDeletions = Array.from({ length: 11 }, (_, i) => ({
+      _id: `kept-${i}`,
+      user_id: "user_123",
+      s3_key: `users/user_123/kept-${i}`,
+      held_until: Date.now() + 86_400_000,
+    }));
+    const { ctx, scheduler } = createMockCtx(tables);
+    const args = { serviceKey: "service_key", userId: "user_123" };
+    const stillKept = () =>
+      tables.pendingFileDeletions.filter((receipt) => receipt.held_until);
+
+    expect(await deleteAllUserDataByService.handler(ctx as any, args)).toEqual(
+      expect.objectContaining({ hasMore: true }),
+    );
+    expect(stillKept()).toHaveLength(1);
+
+    await deleteAllUserDataByService.handler(ctx as any, args);
+    expect(stillKept()).toHaveLength(0);
+    for (let i = 0; i < 11; i++)
+      expect(scheduler.runAfter).toHaveBeenCalledWith(
+        0,
+        "deleteTrackedS3Object",
+        { deletionId: `kept-${i}` },
+      );
+  });
+
   it("deletes user data through the service-key mutation without auth", async () => {
     const { deleteAllUserDataByService } = await import("../userDeletion");
     const tables = seedTables("service_user");
@@ -1679,12 +1750,14 @@ describe("userDeletion", () => {
       userId: "user_123",
     });
     const firstBatchReads = readCounter.value;
+    // Each batch also reads the account's hold records (one suspension and
+    // one review here), so it deletes one message fewer.
 
     expect(firstBatch.hasMore).toBe(true);
     expect(
       tables.messages.filter((candidate) => candidate.user_id === "user_123"),
-    ).toHaveLength(52);
-    expect(tables.feedback).toHaveLength(52);
+    ).toHaveLength(53);
+    expect(tables.feedback).toHaveLength(53);
     expect(firstBatchReads).toBeLessThanOrEqual(100);
     expect(row(tables, "chats", "chat-doc")).toBeTruthy();
 
@@ -1697,8 +1770,8 @@ describe("userDeletion", () => {
     expect(secondBatch.hasMore).toBe(true);
     expect(
       tables.messages.filter((candidate) => candidate.user_id === "user_123"),
-    ).toHaveLength(3);
-    expect(tables.feedback).toHaveLength(3);
+    ).toHaveLength(5);
+    expect(tables.feedback).toHaveLength(5);
     expect(secondBatchReads).toBeLessThanOrEqual(100);
     expect(row(tables, "chats", "chat-doc")).toBeTruthy();
 

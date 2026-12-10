@@ -1,4 +1,8 @@
-import { scheduleFileDeletion } from "./lib/fileDeletion";
+import {
+  releaseHeldFileDeletionsForUser,
+  scheduleFileDeletion,
+} from "./lib/fileDeletion";
+import { assertNoEvidenceHold } from "./lib/evidenceHolds";
 import { mutation, type MutationCtx } from "./lib/serviceFunctions";
 import { getDocumentSize, v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -54,6 +58,11 @@ export const USER_DELETION_TABLE_POLICY = {
     "new_payer_reviews",
     "saved_logins",
     "browser_handoffs",
+    // Account deletion is refused while a hold is active, so these rows
+    // describe holds that have already ended.
+    "data_holds",
+    "data_hold_releases",
+    "data_hold_archive",
   ],
   anonymize: [
     "usage_logs",
@@ -108,6 +117,7 @@ const MAX_DOCUMENT_BYTES = 1024 * 1024;
 const MAX_ORPHAN_DOCS_PER_MUTATION = 4;
 const MAX_RESIDUE_USER_IDS_PER_MUTATION = 1;
 const MAX_RESUME_CLAIMS_PER_DELETION_START = 20;
+const MAX_RELEASED_HELD_FILES_PER_MUTATION = 10;
 
 type ReadBudget = {
   remaining: number;
@@ -386,7 +396,8 @@ async function deleteFiles(
   if (mode === "dryRun") return;
 
   for (const file of unique) {
-    await scheduleFileDeletion(ctx, file);
+    // The pass already refused a held account.
+    await scheduleFileDeletion(ctx, file, undefined, { notHeld: true });
     await fileCountAggregate.deleteIfExists(ctx, file);
     await ctx.db.delete(file._id);
   }
@@ -400,8 +411,27 @@ async function cleanupUserDataForUser(
 ) {
   const stats = createStats();
   const now = Date.now();
+  let preflightReads = 0;
+  const countReads = (documents: number) => {
+    preflightReads += documents;
+  };
+  if (mode === "execute") {
+    // Deleting or anonymizing a held account would destroy its evidence.
+    await assertNoEvidenceHold(ctx.db, userId, countReads);
+    if (
+      await releaseHeldFileDeletionsForUser(
+        ctx,
+        userId,
+        MAX_RELEASED_HELD_FILES_PER_MUTATION,
+        countReads,
+      )
+    )
+      stats.hasMore = true;
+  }
   const budget: ReadBudget = {
-    remaining: MAX_CLEANUP_DOCS_PER_MUTATION,
+    // The hold check reads at most a few dozen small records, leaving most
+    // of the budget for cleanup.
+    remaining: MAX_CLEANUP_DOCS_PER_MUTATION - preflightReads,
     remainingBytes: MAX_CLEANUP_READ_BYTES,
   };
 
@@ -549,6 +579,23 @@ async function cleanupUserDataForUser(
   >(ctx, budget, "browser_handoffs", "by_user_id", (q) =>
     q.eq("user_id", userId),
   );
+  const dataHoldsBatch = await collectByIndexBatch<Doc<"data_holds">>(
+    ctx,
+    budget,
+    "data_holds",
+    "by_user_id",
+    (q) => q.eq("user_id", userId),
+  );
+  const dataHoldReleasesBatch = await collectByIndexBatch<
+    Doc<"data_hold_releases">
+  >(ctx, budget, "data_hold_releases", "by_user_and_released_at", (q) =>
+    q.eq("user_id", userId),
+  );
+  const dataHoldArchiveBatch = await collectByIndexBatch<
+    Doc<"data_hold_archive">
+  >(ctx, budget, "data_hold_archive", "by_user_and_archived_at", (q) =>
+    q.eq("user_id", userId),
+  );
   const localSandboxTokensBatch = await collectByIndexBatch<
     Doc<"local_sandbox_tokens">
   >(ctx, budget, "local_sandbox_tokens", "by_user_id", (q) =>
@@ -679,6 +726,9 @@ async function cleanupUserDataForUser(
     newPayerReviewBatch,
     savedLoginsBatch,
     browserHandoffsBatch,
+    dataHoldsBatch,
+    dataHoldReleasesBatch,
+    dataHoldArchiveBatch,
   ];
   stats.hasMore ||= deletionBatches.some((batch) => batch.hasMore);
 
@@ -931,6 +981,21 @@ async function cleanupUserDataForUser(
     stats,
     "browser_handoffs",
     browserHandoffsBatch.docs,
+    mode,
+  );
+  await deleteDocs(ctx, stats, "data_holds", dataHoldsBatch.docs, mode);
+  await deleteDocs(
+    ctx,
+    stats,
+    "data_hold_releases",
+    dataHoldReleasesBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "data_hold_archive",
+    dataHoldArchiveBatch.docs,
     mode,
   );
 
@@ -1370,8 +1435,10 @@ export const beginUserDataDeletionByService = mutation({
   returns: v.boolean(),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-    // A banned account cannot be deleted; check before the fence is written.
+    // A banned or held account cannot be deleted; check before the fence is
+    // written, and again on a retry after a later ban or hold.
     await assertUserCanAccessChatHistory(ctx, args.userId);
+    await assertNoEvidenceHold(ctx.db, args.userId);
     const existing = await ctx.db
       .query("user_deletion_fences")
       .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))

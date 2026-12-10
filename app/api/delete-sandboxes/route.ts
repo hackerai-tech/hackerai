@@ -9,6 +9,7 @@ import { getActiveTriggerRunsForUser } from "@/lib/db/actions";
 import { cancelSubagentsForUserDeletion } from "@/lib/db/subagents";
 import { closeAndCancelAgentResources } from "@/lib/api/agent-deletion-cleanup";
 import { phLogger } from "@/lib/posthog/server";
+import { getEvidenceHoldRefusal } from "@/lib/evidence-holds";
 import { ChatSDKError } from "@/lib/errors";
 import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
 
@@ -65,8 +66,11 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // A banned account's workspace is kept as evidence of the misuse.
+    // A banned or held account's workspace is kept as evidence of the
+    // misuse; it cannot be copied before deletion.
     await assertUserCanAccessChatHistory(userId);
+    const holdRefusal = await getEvidenceHoldRefusal(userId);
+    if (holdRefusal) return holdRefusal;
 
     // Check before stopping runs. The cleanup claim repeats this atomically.
     await assertNoCloudResumeFailureHold(userId);

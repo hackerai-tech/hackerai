@@ -3,7 +3,7 @@ import type { Doc } from "./_generated/dataModel";
 import { internalMutation, mutation } from "./lib/serviceFunctions";
 import { validateServiceKey } from "./lib/utils";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
-import { evidenceHoldChecker } from "./lib/evidenceHolds";
+import { evidenceHoldLookup } from "./lib/evidenceHolds";
 import {
   newPayerReviewStatusValidator,
   newPayerReviewVerdictValidator,
@@ -439,7 +439,7 @@ export const purgeExpired = internalMutation({
           : q.gt("reviewed_at", after).lt("reviewed_at", args.cutoffTimeMs),
       )
       .take(limit);
-    const held = evidenceHoldChecker(ctx.db, Date.now());
+    const held = evidenceHoldLookup(ctx.db);
     let deletedCount = 0;
     for (const row of expired) {
       if (await held(row.user_id)) continue;

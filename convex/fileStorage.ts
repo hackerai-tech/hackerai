@@ -12,7 +12,7 @@ import { isSupportedImageMediaType } from "../lib/utils/file-utils";
 import { fileCountAggregate } from "./fileAggregate";
 import { convexLogger } from "./lib/logger";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
-import { evidenceHoldChecker } from "./lib/evidenceHolds";
+import { evidenceHoldLookup } from "./lib/evidenceHolds";
 
 // Maximum storage per user: 10 GB
 const MAX_STORAGE_BYTES = 10 * 1024 * 1024 * 1024; // 10737418240 bytes
@@ -363,7 +363,7 @@ export const purgeExpiredUnattachedFiles = internalMutation({
       .order("asc")
       .take(limit);
 
-    const held = evidenceHoldChecker(ctx.db, Date.now());
+    const held = evidenceHoldLookup(ctx.db);
     let deletedCount = 0;
     for (const file of candidates) {
       if (await held(file.user_id)) continue;
