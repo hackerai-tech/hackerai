@@ -42,8 +42,21 @@ const SCHEDULES_GET_HISTORY_READ_ATTEMPT_TIMEOUT_MS = 4_000;
 
 type HistoryReadOptions = Parameters<typeof assertUserCanAccessChatHistory>[1];
 
-async function context(req: NextRequest, historyRead?: HistoryReadOptions) {
+type SchedulesGetStage =
+  | "authenticate"
+  | "history_access"
+  | "read_request"
+  | "read_report"
+  | "load_schedules"
+  | "response";
+
+async function context(
+  req: NextRequest,
+  historyRead?: HistoryReadOptions,
+  onHistoryAccess?: () => void,
+) {
   const { userId, subscription, organizationId } = await getUserIDAndPro(req);
+  onHistoryAccess?.();
   await assertUserCanAccessChatHistory(userId, historyRead);
   const enabled = canUseSchedules(subscription);
   return {
@@ -59,7 +72,7 @@ function failure(message: string, status: number) {
   return NextResponse.json({ message }, { status, headers: privateHeaders });
 }
 
-function handleError(error: unknown) {
+function handleError(error: unknown, getStage?: SchedulesGetStage) {
   if (error instanceof ChatSDKError) return error.toResponse();
   if (error instanceof ConvexError && typeof error.data === "string") {
     const status =
@@ -72,17 +85,26 @@ function handleError(error: unknown) {
   }
   console.error("Finding report schedules request failed", {
     errorType: error instanceof Error ? error.name : "unknown",
+    ...(getStage && { schedules_get_stage_v1: getStage }),
   });
   return failure("Could not update schedules. Try again.", 500);
 }
 
 export async function GET(req: NextRequest) {
+  let stage: SchedulesGetStage = "authenticate";
   try {
-    const { enabled, owner, subscription, userId } = await context(req, {
-      retryNetworkFailure: true,
-      signal: req.signal,
-      attemptTimeoutMs: SCHEDULES_GET_HISTORY_READ_ATTEMPT_TIMEOUT_MS,
-    });
+    const { enabled, owner, subscription, userId } = await context(
+      req,
+      {
+        retryNetworkFailure: true,
+        signal: req.signal,
+        attemptTimeoutMs: SCHEDULES_GET_HISTORY_READ_ATTEMPT_TIMEOUT_MS,
+      },
+      () => {
+        stage = "history_access";
+      },
+    );
+    stage = "read_request";
     const db = getConvexClient();
     const { searchParams } = req.nextUrl;
     const id = searchParams.get("id") as Id<"finding_report_schedules"> | null;
@@ -91,21 +113,25 @@ export async function GET(req: NextRequest) {
       if (!date || !Number.isSafeInteger(Number(date)) || Number(date) <= 0) {
         return failure("Choose a report.", 400);
       }
+      stage = "read_report";
       const entries = await db.query(api.findingReports.readRun, {
         ...owner,
         id,
         at: Number(date),
       });
+      stage = "response";
       return entries === null
         ? failure("Report not found.", 404)
         : privateConditionalJsonResponse(req, { entries });
     }
+    stage = "load_schedules";
     const [schedules, agentEnabled] = await Promise.all([
       db.query(api.findingReports.list, owner),
       enabled
         ? canUseScheduledAgentRuns(userId, subscription)
         : Promise.resolve(false),
     ]);
+    stage = "response";
     return privateConditionalJsonResponse(req, {
       enabled,
       agentEnabled,
@@ -113,7 +139,7 @@ export async function GET(req: NextRequest) {
       schedules,
     });
   } catch (error) {
-    return handleError(error);
+    return handleError(error, stage);
   }
 }
 

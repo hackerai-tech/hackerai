@@ -316,10 +316,11 @@ describe("/api/schedules history access read", () => {
   const get = (
     signal = new AbortController().signal,
     headers = new Headers(),
+    search = "",
   ) =>
     route.GET({
       headers,
-      nextUrl: new URL("https://app.test/api/schedules"),
+      nextUrl: new URL(`https://app.test/api/schedules${search}`),
       signal,
     } as unknown as NextRequest);
   let errorSpy: jest.SpyInstance, warnSpy: jest.SpyInstance;
@@ -380,7 +381,37 @@ describe("/api/schedules history access read", () => {
 
     expect(result.response?.status).toBe(500);
     expect(reads()).toEqual([HISTORY, HISTORY]);
+    expect(errorSpy).toHaveBeenCalledWith(
+      "Finding report schedules request failed",
+      { errorType: "TypeError", schedules_get_stage_v1: "history_access" },
+    );
   });
+
+  it.each([
+    ["", LIST, "load_schedules"],
+    ["?id=synthetic-report&at=123", "findingReports:readRun", "read_report"],
+  ])(
+    "GET identifies the failed read for search %j without logging the error text",
+    async (search, expectedRead, stage) => {
+      mockHistoryRead.mockResolvedValue(null);
+      mockQuery.mockImplementation((reference) =>
+        getFunctionName(reference as never) === HISTORY
+          ? mockHistoryRead()
+          : Promise.reject(new Error("private upstream detail")),
+      );
+
+      const response = await get(undefined, undefined, search);
+
+      expect(response.status).toBe(500);
+      expect(reads()).toEqual([HISTORY, expectedRead]);
+      expect(errorSpy.mock.calls).toEqual([
+        [
+          "Finding report schedules request failed",
+          { errorType: "Error", schedules_get_stage_v1: stage },
+        ],
+      ]);
+    },
+  );
 
   it("GET bounds two silent reads at 4s each and returns 503 without reading schedules", async () => {
     mockHistoryRead.mockImplementation(silentRead);
@@ -447,6 +478,10 @@ describe("/api/schedules history access read", () => {
     expect(result.response?.status).toBe(500);
     expect(reads()).toEqual([HISTORY]);
     expect(mockMutation).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledWith(
+      "Finding report schedules request failed",
+      { errorType: "TypeError" },
+    );
   });
 });
 
