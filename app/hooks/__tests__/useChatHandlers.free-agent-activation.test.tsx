@@ -46,8 +46,14 @@ let mockInput = "";
 let mockUploadedFiles: unknown[] = [];
 // GlobalState sets this for the test variant and for an unknown status.
 let mockAwaitsAdmission = true;
+let mockSubscription = "free";
+let mockAccountCreatedAt: string | undefined;
 let mockMessageQueue: unknown[] = [];
 const mockRemoveQueuedMessage = jest.fn();
+
+jest.mock("@workos-inc/authkit-nextjs/components", () => ({
+  useAuth: () => ({ user: { createdAt: mockAccountCreatedAt } }),
+}));
 
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({
@@ -60,7 +66,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     todos: savedTodos,
     setTodos: mockSetTodos,
     isUploadingFiles: false,
-    subscription: "free",
+    subscription: mockSubscription,
     queueMessage: jest.fn(),
     messageQueue: mockMessageQueue,
     removeQueuedMessage: mockRemoveQueuedMessage,
@@ -133,6 +139,8 @@ describe("useChatHandlers free Agent activation admission", () => {
     mockInput = "Summarize the recon notes";
     mockUploadedFiles = [attachment];
     mockAwaitsAdmission = true;
+    mockSubscription = "free";
+    mockAccountCreatedAt = undefined;
     Object.defineProperty(navigator, "onLine", {
       configurable: true,
       value: true,
@@ -169,6 +177,28 @@ describe("useChatHandlers free Agent activation admission", () => {
       "Continue with Agent to keep going.",
     );
     errorToast.mockRestore();
+  });
+
+  it("keeps a paid account's Ask draft when the Terms gate refuses it", async () => {
+    mockSubscription = "pro";
+    mockAccountCreatedAt = "2026-12-09T10:00:00.000Z";
+    mockAwaitsAdmission = false;
+    const refused = jest.fn(async () => {
+      throw new Error("Accept the Terms of Service to continue.");
+    });
+
+    try {
+      const { result } = renderHandlers(refused);
+      await act(async () => {
+        expect(await submit(result.current)).toBe(false);
+      });
+      expect(mockClearInput).not.toHaveBeenCalled();
+      expect(mockClearUploadedFiles).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+    } finally {
+      mockSubscription = "free";
+      mockAccountCreatedAt = undefined;
+    }
   });
 
   it("clears the draft once the Ask is admitted, without waiting for the reply", async () => {

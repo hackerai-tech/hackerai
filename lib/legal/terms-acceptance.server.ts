@@ -19,12 +19,7 @@ type AccountIdentity = {
   accountCreatedAt: string | undefined;
 };
 
-/**
- * What this account must accept before using the app. Older accounts return
- * without any read; the kill switch is evaluated only for accounts that still
- * owe acceptance, and an unavailable flag leaves the gate off.
- */
-export async function getTermsRequirementForUser({
+export async function getPendingTermsAcceptanceForUser({
   userId,
   accountCreatedAt,
   signal,
@@ -35,14 +30,21 @@ export async function getTermsRequirementForUser({
     api.termsAcceptances.getLatestForUser,
     { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, userId },
   );
-  const requirement = getTermsRequirement({
+  return getTermsRequirement({
     accountCreatedAt,
     acceptedVersion: latest?.termsVersion,
   });
+}
+
+/** The kill switch controls prompting and request admission. */
+export async function getTermsRequirementForUser(
+  identity: AccountIdentity & { signal?: AbortSignal },
+): Promise<TermsRequirement> {
+  const requirement = await getPendingTermsAcceptanceForUser(identity);
   if (requirement === "none") return "none";
   const gateEnabled = await getPostHogBooleanFlagDecisionForUser(
     TERMS_ACCEPTANCE_GATE_FLAG,
-    userId,
+    identity.userId,
     undefined,
     { sendFeatureFlagEvents: false },
   );

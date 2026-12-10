@@ -1,4 +1,11 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 import { TermsAcceptanceGate } from "../TermsAcceptanceGate";
 
 jest.mock("@/lib/analytics/client", () => ({
@@ -7,7 +14,7 @@ jest.mock("@/lib/analytics/client", () => ({
 
 describe("TermsAcceptanceGate", () => {
   it("keeps Continue disabled until both confirmations are checked", async () => {
-    const onAccept = jest.fn(async () => undefined);
+    const onAccept = jest.fn(async () => "accepted" as const);
     render(<TermsAcceptanceGate kind="new_account" onAccept={onAccept} />);
 
     const continueButton = screen.getByRole("button", { name: "Continue" });
@@ -25,9 +32,9 @@ describe("TermsAcceptanceGate", () => {
 
   it("lets the user retry when the agreement is not saved", async () => {
     const onAccept = jest
-      .fn<Promise<void>, [boolean]>()
+      .fn<Promise<"accepted">, [boolean]>()
       .mockRejectedValueOnce(new Error("offline"))
-      .mockResolvedValueOnce(undefined);
+      .mockResolvedValueOnce("accepted");
     render(<TermsAcceptanceGate kind="updated_terms" onAccept={onAccept} />);
 
     const agree = screen.getByRole("button", { name: "Agree and continue" });
@@ -37,5 +44,22 @@ describe("TermsAcceptanceGate", () => {
     fireEvent.click(agree);
     await waitFor(() => expect(onAccept).toHaveBeenCalledTimes(2));
     expect(onAccept).toHaveBeenLastCalledWith(false);
+  });
+
+  it("does not count a stale agreement when the page needs to reload", async () => {
+    jest.mocked(captureAuthenticatedEvent).mockClear();
+    const onAccept = jest.fn(async () => "reloading" as const);
+    render(<TermsAcceptanceGate kind="updated_terms" onAccept={onAccept} />);
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Agree and continue" }),
+      );
+    });
+    expect(onAccept).toHaveBeenCalledWith(false);
+    expect(captureAuthenticatedEvent).not.toHaveBeenCalledWith(
+      "terms_gate_accepted",
+      expect.anything(),
+    );
   });
 });

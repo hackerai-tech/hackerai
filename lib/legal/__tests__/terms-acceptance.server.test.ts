@@ -8,6 +8,7 @@ import {
 } from "../terms-acceptance";
 import {
   assertTermsAccepted,
+  getPendingTermsAcceptanceForUser,
   getTermsRequirementForUser,
 } from "../terms-acceptance.server";
 
@@ -71,6 +72,14 @@ describe("getTermsRequirementForUser", () => {
     });
     await expect(getTermsRequirementForUser(newAccount)).resolves.toBe("none");
     expect(mockFlag).not.toHaveBeenCalled();
+  });
+
+  it("allows an agreement already shown to be saved after the gate is disabled", async () => {
+    mockFlag.mockResolvedValue(false);
+    await expect(getTermsRequirementForUser(newAccount)).resolves.toBe("none");
+    await expect(getPendingTermsAcceptanceForUser(newAccount)).resolves.toBe(
+      "new_account",
+    );
   });
 });
 

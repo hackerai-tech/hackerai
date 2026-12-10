@@ -5,6 +5,7 @@ import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { HackerAISVG } from "@/components/icons/hackerai-svg";
+import type { TermsAcceptanceOutcome } from "@/app/hooks/useTermsAcceptance";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 import {
   CURRENT_TERMS_VERSION,
@@ -66,7 +67,9 @@ export function TermsAcceptanceGate({
   onAccept,
 }: {
   kind: TermsAcceptanceKind;
-  onAccept: (authorizedTestingConfirmed: boolean) => Promise<void>;
+  onAccept: (
+    authorizedTestingConfirmed: boolean,
+  ) => Promise<TermsAcceptanceOutcome>;
 }) {
   const { user } = useAuth();
   const [agreedToTerms, setAgreedToTerms] = useState(false);
@@ -101,7 +104,8 @@ export function TermsAcceptanceGate({
     setSubmitting(true);
     setFailed(false);
     try {
-      await onAccept(isNewAccount && authorizedTesting);
+      const outcome = await onAccept(isNewAccount && authorizedTesting);
+      if (outcome !== "accepted") return;
       captureAuthenticatedEvent("terms_gate_accepted", {
         terms_acceptance_kind: kind,
         terms_version: CURRENT_TERMS_VERSION,

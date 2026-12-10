@@ -13,7 +13,8 @@ jest.mock("@/lib/auth/get-user-id", () => ({
 const mockRequirement = jest.fn();
 const mockRecord = jest.fn();
 jest.mock("@/lib/legal/terms-acceptance.server", () => ({
-  getTermsRequirementForUser: (...args: unknown[]) => mockRequirement(...args),
+  getPendingTermsAcceptanceForUser: (...args: unknown[]) =>
+    mockRequirement(...args),
   recordTermsAcceptance: (...args: unknown[]) => mockRecord(...args),
 }));
 

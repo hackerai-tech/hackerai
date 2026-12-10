@@ -3,6 +3,7 @@ import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { ChatSDKError } from "@/lib/errors";
 import { CURRENT_TERMS_VERSION } from "@/lib/legal/terms-acceptance";
 import {
+  getPendingTermsAcceptanceForUser,
   getTermsRequirementForUser,
   recordTermsAcceptance,
 } from "@/lib/legal/terms-acceptance.server";
@@ -60,7 +61,7 @@ export async function POST(req: NextRequest) {
         { status: 409, headers: NO_STORE },
       );
     }
-    const requirement = await getTermsRequirementForUser({
+    const requirement = await getPendingTermsAcceptanceForUser({
       userId,
       accountCreatedAt,
     });

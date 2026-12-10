@@ -15,6 +15,8 @@ export type TermsAcceptanceState =
   | { status: "checking" }
   | { status: "required"; kind: TermsAcceptanceKind };
 
+export type TermsAcceptanceOutcome = "accepted" | "reloading";
+
 const isAcceptanceKind = (value: unknown): value is TermsAcceptanceKind =>
   value === "new_account" || value === "updated_terms";
 
@@ -104,7 +106,9 @@ export function useTermsAcceptance() {
   }, [shouldCheck, checkKey, userId]);
 
   const accept = useCallback(
-    async (authorizedTestingConfirmed: boolean) => {
+    async (
+      authorizedTestingConfirmed: boolean,
+    ): Promise<TermsAcceptanceOutcome> => {
       const response = await fetch("/api/terms-acceptance", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -117,7 +121,7 @@ export function useTermsAcceptance() {
       if (response.status === 409) {
         // This page predates the current Terms; reload to show them.
         window.location.reload();
-        return;
+        return "reloading";
       }
       if (!response.ok) throw new Error("Terms acceptance was not saved");
       if (userId) {
@@ -126,6 +130,7 @@ export function useTermsAcceptance() {
       }
       setRefusedByServer(false);
       setResult({ key: checkKey, state: { status: "clear" } });
+      return "accepted";
     },
     [checkKey, userId],
   );
