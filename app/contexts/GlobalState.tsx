@@ -823,6 +823,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   const handledDesktopCheckoutRefreshTickRef = useRef(0);
   const [desktopCheckoutRefreshWakeup, setDesktopCheckoutRefreshWakeup] =
     useState(0);
+  const suppressedAutomaticEntitlementScopeRef = useRef<string | null>(null);
   const entitlementRefreshFailureRef = useRef<{
     scope: string;
     count: number;
@@ -1447,6 +1448,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
 
     const refreshEntitlements = async () => {
       if (!user || scope === null || typeof window === "undefined") {
+        suppressedAutomaticEntitlementScopeRef.current = null;
         setIsCheckingProPlan(false);
         return;
       }
@@ -1455,6 +1457,9 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         !automaticEntitlementRefreshNeeded ||
         (entitlementApiResolved && !entitlementRecheckDue)
       ) {
+        if (suppressedAutomaticEntitlementScopeRef.current === scope) {
+          suppressedAutomaticEntitlementScopeRef.current = null;
+        }
         setIsCheckingProPlan(false);
         return;
       }
@@ -1462,15 +1467,21 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       if (entitlementRefreshScopeRef.current === scope) {
         return;
       }
-      // A checkout refresh retry or pending desktop-return refresh owns this
-      // scope until it settles; the two never ask concurrently.
+      // A checkout refresh retry owns this scope until it settles; the two
+      // never ask concurrently.
+      if (explicitEntitlementRetryOwnsScope) return;
+      // A pending or active desktop-return refresh also owns this scope;
+      // remember the suppressed automatic check so release restarts recovery.
       if (
-        explicitEntitlementRetryOwnsScope ||
         desktopCheckoutRefreshTickRef.current >
           handledDesktopCheckoutRefreshTickRef.current ||
         explicitEntitlementOperationRef.current?.scopes.includes(scope)
       ) {
+        suppressedAutomaticEntitlementScopeRef.current = scope;
         return;
+      }
+      if (suppressedAutomaticEntitlementScopeRef.current === scope) {
+        suppressedAutomaticEntitlementScopeRef.current = null;
       }
 
       // The server asked this scope to wait (Retry-After or recheckAfterMs).
@@ -2013,6 +2024,14 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
             handledDesktopCheckoutRefreshTickRef.current
           ) {
             setDesktopCheckoutRefreshWakeup((n) => n + 1);
+          } else if (
+            suppressedAutomaticEntitlementScopeRef.current !== null &&
+            operation.scopes.includes(
+              suppressedAutomaticEntitlementScopeRef.current,
+            )
+          ) {
+            suppressedAutomaticEntitlementScopeRef.current = null;
+            setEntitlementRefreshRetryNonce((nonce) => nonce + 1);
           }
         }
       }
