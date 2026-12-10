@@ -568,6 +568,7 @@ const parseCsvRows = (raw: string): string[][] => {
   let row: string[] = [];
   let cell = "";
   let inQuotes = false;
+  let rowStarted = false;
 
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
@@ -587,21 +588,25 @@ const parseCsvRows = (raw: string): string[][] => {
 
     if (ch === '"' && cell.length === 0) {
       inQuotes = true;
+      rowStarted = true;
     } else if (ch === ",") {
       row.push(cell);
       cell = "";
+      rowStarted = true;
     } else if (ch === "\r" || ch === "\n") {
       if (ch === "\r" && raw[i + 1] === "\n") i++;
       row.push(cell);
       rows.push(row);
       row = [];
       cell = "";
+      rowStarted = false;
     } else {
       cell += ch;
+      rowStarted = true;
     }
   }
 
-  if (row.length > 0 || cell.length > 0) {
+  if (rowStarted) {
     row.push(cell);
     rows.push(row);
   }

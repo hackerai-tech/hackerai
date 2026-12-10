@@ -183,6 +183,15 @@ describe("Ask text attachments with a byte order mark", () => {
       'host: 10.0.0.5\nnotes: open, "smb"\r\nverified host: 10.0.0.6\nnotes: closed',
     );
   });
+
+  it("preserves a trailing quoted empty record in a single-column .csv file", async () => {
+    const content = await saveAskFile(
+      Buffer.from('host\r\n""\r\n', "utf8"),
+      "empty-record.csv",
+      "text/csv",
+    );
+    expect(content).toBe("host: ");
+  });
 });
 
 it("includes footnote text in a saved .docx attachment", async () => {
