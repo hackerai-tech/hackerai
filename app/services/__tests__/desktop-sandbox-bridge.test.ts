@@ -51,6 +51,7 @@ import {
 // ── Mocks ─────────────────────────────────────────────────────────────
 
 const mockSubscription = {
+  state: "subscribed" as "unsubscribed" | "subscribing" | "subscribed",
   on: jest.fn(),
   subscribe: jest.fn(),
   unsubscribe: jest.fn(),
@@ -63,9 +64,11 @@ const mockSubscription = {
 };
 
 const mockClient = {
+  state: "connected" as "disconnected" | "connecting" | "connected",
   newSubscription: jest.fn().mockReturnValue(mockSubscription),
   connect: jest.fn(),
   disconnect: jest.fn(),
+  removeAllListeners: jest.fn(),
   removeSubscription: jest.fn(),
   on: jest.fn(),
   ready: jest.fn().mockResolvedValue(undefined),
@@ -73,6 +76,7 @@ const mockClient = {
 let mockClientOptions: {
   getToken?: () => Promise<string>;
   emulationEndpoint?: string;
+  maxReconnectDelay?: number;
 } | null = null;
 let mockClientEndpoint: unknown = null;
 
@@ -82,6 +86,16 @@ jest.mock("centrifuge", () => ({
     mockClientOptions = options;
     return mockClient;
   }),
+  State: {
+    Disconnected: "disconnected",
+    Connecting: "connecting",
+    Connected: "connected",
+  },
+  SubscriptionState: {
+    Unsubscribed: "unsubscribed",
+    Subscribing: "subscribing",
+    Subscribed: "subscribed",
+  },
   errorCodes: {
     timeout: 1,
     connectionClosed: 11,
@@ -244,6 +258,8 @@ function getPublicationHandler(): (ctx: { data: unknown }) => void {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockClient.state = "connected";
+  mockSubscription.state = "subscribed";
   mockUseAuthorizedNative = false;
   capturedChannel = null;
   mockClientEndpoint = null;
@@ -16706,4 +16722,472 @@ describe("native authorization send receipt", () => {
       }
     },
   );
+});
+
+describe("DPR bridge auth recovery, reconnect watchdog, PTY lifecycle, and cleanup", () => {
+  const UNAUTHORIZED = { data: { code: "UNAUTHORIZED" } };
+
+  it("configures Centrifuge with maxReconnectDelay of 5 seconds", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    try {
+      await bridge.start();
+      expect(mockClientOptions?.maxReconnectDelay).toBe(5_000);
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("holds getToken() during Convex token recovery and returns fresh token without terminating", async () => {
+    jest.useFakeTimers();
+    const onTerminated = jest.fn();
+    let wakeGate!: () => void;
+    let recovered = false;
+    const heartbeatAuthGate = jest.fn(
+      (_signal: AbortSignal, previouslyDeferred: boolean) => {
+        if (recovered) return true;
+        if (!previouslyDeferred) {
+          return new Promise<void>((resolve) => {
+            wakeGate = resolve;
+          });
+        }
+        return new Promise<void>((resolve) => {
+          wakeGate = resolve;
+        });
+      },
+    );
+    const config = buildConfig({
+      onTerminated,
+      heartbeatAuthGate,
+      refreshCentrifugoTokenDesktop: jest
+        .fn()
+        .mockResolvedValue({ ok: true, centrifugoToken: "recovered-jwt" }),
+    });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      recovered = true;
+      await bridge.start();
+      recovered = false;
+
+      const tokenPromise = mockClientOptions!.getToken!();
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(config.refreshCentrifugoTokenDesktop).not.toHaveBeenCalled();
+      expect(onTerminated).not.toHaveBeenCalled();
+
+      recovered = true;
+      wakeGate();
+      await expect(tokenPromise).resolves.toBe("recovered-jwt");
+      expect(config.refreshCentrifugoTokenDesktop).toHaveBeenCalledTimes(1);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+    } finally {
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("recovers getToken() when UNAUTHORIZED races Convex token_recovery, and terminates if bounded hold expires", async () => {
+    jest.useFakeTimers();
+    const onTerminated = jest.fn();
+    let frontend:
+      "owner_present_convex_authenticated" | "owner_present_convex_loading" =
+      "owner_present_convex_authenticated";
+    let provider: "ready" | "token_recovery" = "ready";
+    let wakeGate: (() => void) | undefined;
+    const heartbeatAuthGate = jest.fn(
+      (_signal: AbortSignal, previouslyDeferred: boolean) => {
+        if (
+          !previouslyDeferred &&
+          frontend === "owner_present_convex_authenticated"
+        )
+          return true;
+        if (
+          previouslyDeferred &&
+          frontend === "owner_present_convex_authenticated"
+        )
+          return true;
+        return new Promise<void>((resolve) => {
+          wakeGate = resolve;
+        });
+      },
+    );
+    let rejectFirst!: (err: unknown) => void;
+    const refreshCentrifugoTokenDesktop = jest
+      .fn()
+      .mockReturnValueOnce(
+        new Promise((_, reject) => {
+          rejectFirst = reject;
+        }),
+      )
+      .mockResolvedValueOnce({ ok: true, centrifugoToken: "retried-jwt" });
+    const config = buildConfig({
+      onTerminated,
+      heartbeatAuthGate,
+      readNativeAuthFrontendState: () => frontend,
+      readNativeAuthProviderState: () => provider,
+      refreshCentrifugoTokenDesktop,
+    });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      const tokenPromise = mockClientOptions!.getToken!();
+      // Convex enters token_recovery while refresh is in flight.
+      frontend = "owner_present_convex_loading";
+      provider = "token_recovery";
+      rejectFirst(UNAUTHORIZED);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+
+      // Convex recovers -> getToken retries once and succeeds.
+      frontend = "owner_present_convex_authenticated";
+      provider = "ready";
+      wakeGate?.();
+      await expect(tokenPromise).resolves.toBe("retried-jwt");
+      expect(refreshCentrifugoTokenDesktop).toHaveBeenCalledTimes(2);
+      expect(onTerminated).not.toHaveBeenCalled();
+
+      // When a held getToken hits the 30s hold deadline, it terminates as unauthenticated.
+      frontend = "owner_present_convex_loading";
+      provider = "token_recovery";
+      const expiredPromise = mockClientOptions!.getToken!();
+      const caught = expiredPromise.catch((err: unknown) => err);
+      await jest.advanceTimersByTimeAsync(LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS);
+      expect(await caught).toBeInstanceOf(Error);
+      expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+      expect(bridge.getConnectionId()).toBeNull();
+    } finally {
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("ignores stale getToken() calls and late rejections after stop/restart", async () => {
+    const onTerminated = jest.fn();
+    let rejectStale!: (err: unknown) => void;
+    const config = buildConfig({
+      onTerminated,
+      refreshCentrifugoTokenDesktop: jest.fn().mockReturnValueOnce(
+        new Promise((_, reject) => {
+          rejectStale = reject;
+        }),
+      ),
+    });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      const staleGetToken = mockClientOptions!.getToken!;
+      const inFlight = staleGetToken();
+      await bridge.stop();
+      config.connectDesktop.mockResolvedValueOnce({
+        connectionId: "conn-new",
+        centrifugoToken: createTestJwt("user-456"),
+        centrifugoWsUrl: "ws://localhost:8000/connection/websocket",
+      });
+      await bridge.start();
+      rejectStale(UNAUTHORIZED);
+      await expect(inFlight).rejects.toBe(UNAUTHORIZED);
+      await expect(staleGetToken()).rejects.toThrow("connectionId is null");
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-new");
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("does not tear down a valid connectionId while offline and negotiates fresh after long offline sleep", async () => {
+    jest.useFakeTimers();
+    const online = jest
+      .spyOn(navigator, "onLine", "get")
+      .mockReturnValue(false);
+    const onTerminated = jest.fn();
+    const bridge = new DesktopSandboxBridge(buildConfig({ onTerminated }));
+    try {
+      await bridge.start();
+      getClientHandler("connecting")({ code: 1, reason: "offline" });
+
+      // Stay offline past 30s -> must NOT terminate while offline.
+      await jest.advanceTimersByTimeAsync(90_000);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+
+      // Return online before 4-min retire window -> re-arms 30s online watchdog.
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      await jest.advanceTimersByTimeAsync(10_000);
+      getSubscriptionHandler("subscribed")({
+        recovered: true,
+        wasRecovering: true,
+      });
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+
+      // Long offline sleep (> 4 min) -> negotiates fresh immediately on online return.
+      online.mockReturnValue(false);
+      getClientHandler("connecting")({ code: 1, reason: "sleep" });
+      await jest.advanceTimersByTimeAsync(250_000);
+      expect(onTerminated).not.toHaveBeenCalled();
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      expect(onTerminated).toHaveBeenCalledWith("transport_disconnected");
+      expect(bridge.getConnectionId()).toBeNull();
+    } finally {
+      online.mockRestore();
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("reports connecting and arms reconnect watchdog when start() finishes after socket dropped", async () => {
+    jest.useFakeTimers();
+    const onConnectionState = jest.fn();
+    const onTerminated = jest.fn();
+    mockClient.ready.mockImplementationOnce(async () => {
+      mockClient.state = "connecting";
+      mockSubscription.state = "subscribing";
+    });
+    const bridge = new DesktopSandboxBridge(
+      buildConfig({ onConnectionState, onTerminated }),
+    );
+    try {
+      await bridge.start();
+      expect(onConnectionState).not.toHaveBeenCalledWith("connected");
+      expect(onConnectionState).toHaveBeenLastCalledWith("connecting");
+      expect(bridge.isRelayConnected()).toBe(false);
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(onTerminated).toHaveBeenCalledWith("transport_disconnected");
+    } finally {
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("nudges heartbeat and reconnects same connection on handleSystemWake when presence probe fails", async () => {
+    jest.useFakeTimers();
+    const onTerminated = jest.fn();
+    const config = buildConfig({ onTerminated });
+    const bridge = new DesktopSandboxBridge(config);
+    try {
+      await bridge.start();
+      await jest.advanceTimersByTimeAsync(0);
+      const heartbeatsBefore = config.heartbeatDesktop.mock.calls.length;
+      mockClient.connect.mockClear();
+      mockClient.disconnect.mockClear();
+      mockSubscription.presence.mockRejectedValueOnce(new Error("half-open"));
+
+      bridge.handleSystemWake();
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(config.heartbeatDesktop).toHaveBeenCalledTimes(
+        heartbeatsBefore + 1,
+      );
+      expect(mockClient.disconnect).toHaveBeenCalledTimes(1);
+      expect(mockClient.connect).toHaveBeenCalledTimes(1);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+    } finally {
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("cancels native command when acknowledged output hits buffer_limit while still active", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    const cancels: string[] = [];
+    let releaseCommand!: () => void;
+    const commandChannel = {
+      ...mockSubscription,
+      on: jest.fn(),
+      publish: jest.fn().mockResolvedValue(undefined),
+      unsubscribe: jest.fn(),
+      removeAllListeners: jest.fn(),
+    };
+    mockClient.newSubscription.mockReturnValueOnce(commandChannel);
+    const native = mockInvokeHandler;
+    let outputChannel: {
+      onmessage?: (event: unknown) => void;
+      cleanupCallback?: jest.Mock;
+    } | null = null;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_stream_command") {
+        outputChannel = args?.onEvent as typeof outputChannel;
+        await new Promise<void>((resolve) => {
+          releaseCommand = resolve;
+        });
+        return;
+      }
+      if (cmd === "cancel_stream_command") {
+        cancels.push(args!.commandId as string);
+        return true;
+      }
+      return native(cmd, args);
+    };
+    try {
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-overflow-ack",
+          command: "yes",
+          outputProtocol: "ack-v1",
+          operationChannel: true,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() => expect(outputChannel?.onmessage).toBeDefined());
+      // Exceed AcknowledgedCommandOutput's 8 MiB buffer limit with unacked frames.
+      const oneMiB = "a".repeat(1024 * 1024);
+      for (let i = 0; i < 9; i++) {
+        outputChannel!.onmessage!({ type: "stdout", data: oneMiB });
+      }
+      await waitFor(() => expect(cancels).toContain("cmd-overflow-ack"));
+      releaseCommand();
+      await waitFor(() =>
+        expect(outputChannel!.cleanupCallback).toHaveBeenCalledTimes(1),
+      );
+    } finally {
+      releaseCommand?.();
+      await bridge.stop();
+    }
+  });
+
+  it("cleans up output Channel on legacy executeCommand settlement", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    let outputChannel: {
+      onmessage?: (event: unknown) => void;
+      cleanupCallback?: jest.Mock;
+    } | null = null;
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_stream_command") {
+        outputChannel = args?.onEvent as typeof outputChannel;
+        outputChannel?.onmessage?.({ type: "exit", exitCode: 0 });
+        return;
+      }
+      return native(cmd, args);
+    };
+    try {
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-legacy-cleanup",
+          command: "echo ok",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() =>
+        expect(outputChannel?.cleanupCallback).toHaveBeenCalledTimes(1),
+      );
+    } finally {
+      await bridge.stop();
+    }
+  });
+
+  it("handles pre-kill PTY tombstone race, kills active PTYs on stop, and cleans up PTY channels without JSON.parse on raw output", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    const kills: string[] = [];
+    const createdChannels = new Map<
+      string,
+      { onmessage?: (chunk: string) => void; cleanupCallback: jest.Mock }
+    >();
+    let resolvePreKilledCreate!: () => void;
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_pty_create") {
+        const sid = args!.sessionId as string;
+        createdChannels.set(
+          sid,
+          args!.onData as {
+            onmessage?: (chunk: string) => void;
+            cleanupCallback: jest.Mock;
+          },
+        );
+        if (sid === "pty-pre-killed") {
+          await new Promise<void>((resolve) => {
+            resolvePreKilledCreate = resolve;
+          });
+        }
+        return { pid: 4242, session_id: sid };
+      }
+      if (cmd === "execute_pty_kill") {
+        kills.push(args!.sessionId as string);
+        return;
+      }
+      return native(cmd, args);
+    };
+    const parseSpy = jest.spyOn(JSON, "parse");
+    try {
+      // 1. Pre-kill tombstone race: pty_kill arrives while execute_pty_create is pending.
+      getPublicationHandler()({
+        data: {
+          type: "pty_create",
+          sessionId: "pty-pre-killed",
+          command: "bash",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() =>
+        expect(createdChannels.has("pty-pre-killed")).toBe(true),
+      );
+      getPublicationHandler()({
+        data: {
+          type: "pty_kill",
+          sessionId: "pty-pre-killed",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() => expect(kills).toEqual(["pty-pre-killed"]));
+      resolvePreKilledCreate();
+      await waitFor(() =>
+        expect(
+          createdChannels.get("pty-pre-killed")!.cleanupCallback,
+        ).toHaveBeenCalledTimes(1),
+      );
+      // Newly spawned PTY is immediately killed again and pty_ready is never sent.
+      expect(kills.filter((id) => id === "pty-pre-killed")).toHaveLength(2);
+      expect(mockSubscription.publish).not.toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "pty_ready",
+          sessionId: "pty-pre-killed",
+        }),
+      );
+
+      // 2. Live PTY: raw terminal output never invokes JSON.parse; stop() kills it & cleans channel.
+      getPublicationHandler()({
+        data: {
+          type: "pty_create",
+          sessionId: "pty-live",
+          command: "bash",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() =>
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "pty_ready", sessionId: "pty-live" }),
+        ),
+      );
+      parseSpy.mockClear();
+      createdChannels.get("pty-live")!.onmessage!("plain terminal output\n");
+      createdChannels.get("pty-live")!.onmessage!('{"not_exit":true}\n');
+      expect(parseSpy).not.toHaveBeenCalled();
+      expect(
+        createdChannels.get("pty-live")!.cleanupCallback,
+      ).not.toHaveBeenCalled();
+
+      await bridge.stop();
+      await waitFor(() => expect(kills).toContain("pty-live"));
+      expect(
+        createdChannels.get("pty-live")!.cleanupCallback,
+      ).toHaveBeenCalledTimes(1);
+      expect(mockClient.removeSubscription).toHaveBeenCalledWith(
+        mockSubscription,
+      );
+      expect(mockClient.removeAllListeners).toHaveBeenCalledTimes(1);
+    } finally {
+      parseSpy.mockRestore();
+      resolvePreKilledCreate?.();
+      await bridge.stop();
+    }
+  });
 });

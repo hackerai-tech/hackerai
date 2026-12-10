@@ -67,6 +67,21 @@ const mockOpenInBrowser = jest
   .fn<() => Promise<boolean>>()
   .mockResolvedValue(true);
 
+const mockListenHandlers = new Map<string, Set<() => void>>();
+const mockListen = jest.fn<
+  (event: string, handler: () => void) => Promise<() => void>
+>(async (event, handler) => {
+  let handlers = mockListenHandlers.get(event);
+  if (!handlers) mockListenHandlers.set(event, (handlers = new Set()));
+  handlers.add(handler);
+  return () => {
+    handlers?.delete(handler);
+  };
+});
+jest.mock("@tauri-apps/api/event", () => ({
+  listen: (...args: [string, () => void]) => mockListen(...args),
+}));
+
 jest.mock("@/app/hooks/useTauri", () => ({
   isTauriEnvironment: mockIsTauriEnvironment,
   DESKTOP_UPDATE_URL:
@@ -136,6 +151,7 @@ type BridgeConfig = {
 describe("useSandboxPreference", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockListenHandlers.clear();
     mockIsTauriEnvironment.mockReturnValue(true);
     window.localStorage.clear();
     window.sessionStorage.clear();
@@ -1246,27 +1262,27 @@ describe("useSandboxPreference", () => {
       return { view, report };
     }
 
-    // The existing terminal path is unchanged: failed, no restart or retry.
-    const expectExistingStop = (view: View) => {
-      expect(view.result.current.desktopBridgeStatus).toBe("failed");
-      expect(configs).toHaveLength(1);
-    };
-
     it.each<[string, boolean, Outcome]>([
       ["authenticated", true, "authenticated"],
       ["unauthenticated", false, "unauthenticated"],
     ])(
-      "reports the first committed %s result for the same owner, once",
+      "reports the first committed %s result for the same owner, once, and auto-recovers once when Convex authenticates",
       async (_label, isAuthenticated, outcome) => {
         const { view, report } = await stopDuringRecovery();
         try {
           expect(report).not.toHaveBeenCalled();
           commit(view, false, isAuthenticated);
           expect(report.mock.calls).toEqual([[outcome]]);
+          if (!isAuthenticated) {
+            expect(view.result.current.desktopBridgeStatus).toBe("failed");
+            expect(configs).toHaveLength(1);
+          }
           commit(view, true, false);
           commit(view, false, !isAuthenticated);
           expect(report).toHaveBeenCalledTimes(1);
-          expectExistingStop(view);
+          // Once Convex transitions into authenticated for the same owner, one
+          // bounded automatic bridge restart is triggered.
+          await waitFor(() => expect(configs).toHaveLength(2));
         } finally {
           view.unmount();
         }
@@ -1282,10 +1298,12 @@ describe("useSandboxPreference", () => {
         expect(report).not.toHaveBeenCalled();
         act(() => jest.advanceTimersByTime(1));
         expect(report.mock.calls).toEqual([["unsettled"]]);
-        // Released: a later commit is not associated with the stop.
+        expect(view.result.current.desktopBridgeStatus).toBe("failed");
+        expect(configs).toHaveLength(1);
+        // Released: a later commit is not associated with the stop's report,
+        // while Convex auth recovery can restart the stopped bridge.
         commit(view, false, true);
         expect(report).toHaveBeenCalledTimes(1);
-        expectExistingStop(view);
       } finally {
         view.unmount();
       }
@@ -1331,11 +1349,8 @@ describe("useSandboxPreference", () => {
       convexAuth = signedInConvexAuth();
       const replacement = mountConsumer();
       try {
-        await waitFor(() =>
-          expect(replacement.result.current.desktopBridgeStatus).toBe("failed"),
-        );
+        await waitFor(() => expect(configs).toHaveLength(2));
         expect(report).not.toHaveBeenCalled();
-        expectExistingStop(replacement);
       } finally {
         replacement.unmount();
       }
@@ -1403,10 +1418,11 @@ describe("useSandboxPreference", () => {
           configs[0].onTerminated?.("unauthenticated");
           configs[0].observeHeartbeatAuthSettlement?.(report);
         });
+        expect(view.result.current.desktopBridgeStatus).toBe("failed");
+        expect(configs).toHaveLength(1);
         commit(view, true, false);
         commit(view, false, true);
         expect(report).not.toHaveBeenCalled();
-        expectExistingStop(view);
       } finally {
         view.unmount();
       }
@@ -2682,4 +2698,297 @@ describe("useSandboxPreference", () => {
       });
     },
   );
+
+  describe("Convex auth auto-recovery, owner switch, start race, and native wake", () => {
+    afterEach(() => {
+      mockIsSigningOut.mockReturnValue(false);
+      mockConvexAuth = signedInConvexAuth;
+      renderHook(() => useSandboxPreference(false)).unmount();
+    });
+
+    it("auto-restarts once on Convex auth recovery after unauthenticated termination and never loops on real rejection", async () => {
+      let convexAuth: ConvexAuthState = signedInConvexAuth();
+      mockConvexAuth = () => convexAuth;
+      const configs: BridgeConfig[] = [];
+      (DesktopSandboxBridge as jest.Mock).mockImplementation(
+        (config: BridgeConfig) => {
+          const index = configs.length;
+          configs.push(config);
+          return {
+            start: jest.fn(() =>
+              index === 1
+                ? Promise.reject(
+                    Object.assign(new Error("Backend revoked"), {
+                      data: { code: "UNAUTHORIZED" },
+                    }),
+                  )
+                : Promise.resolve(`conn-${index}`),
+            ),
+            stop: jest.fn().mockResolvedValue(undefined),
+            getConnectionId: () => (index === 0 ? "conn-0" : null),
+          };
+        },
+      );
+      const errorSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const view = renderHook(
+        ({ authenticated, ownerId }) =>
+          useSandboxPreference(authenticated, ownerId),
+        { initialProps: { authenticated: true, ownerId: "user-a" } },
+      );
+      try {
+        await waitFor(() =>
+          expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+        );
+        // Enter Convex token recovery, then simulate unauthenticated termination.
+        convexAuth = { isLoading: true, isAuthenticated: false };
+        view.rerender({ authenticated: true, ownerId: "user-a" });
+        act(() => configs[0].onTerminated?.("unauthenticated"));
+        expect(view.result.current.desktopBridgeStatus).toBe("failed");
+
+        // Still refreshing: must NOT restart yet.
+        convexAuth = {
+          isLoading: false,
+          isAuthenticated: true,
+          isRefreshing: true,
+        };
+        view.rerender({ authenticated: true, ownerId: "user-a" });
+        expect(configs).toHaveLength(1);
+
+        // Convex settles authenticated with !isRefreshing -> auto-restarts once.
+        convexAuth = {
+          isLoading: false,
+          isAuthenticated: true,
+          isRefreshing: false,
+        };
+        view.rerender({ authenticated: true, ownerId: "user-a" });
+        await waitFor(() => expect(configs).toHaveLength(2));
+        await waitFor(() =>
+          expect(view.result.current.desktopBridgeStatus).toBe("failed"),
+        );
+
+        // Even if Convex toggles loading -> authenticated again after the real
+        // backend rejection, the bounded recovery flag prevents any loop.
+        convexAuth = { isLoading: true, isAuthenticated: false };
+        view.rerender({ authenticated: true, ownerId: "user-a" });
+        convexAuth = { isLoading: false, isAuthenticated: true };
+        view.rerender({ authenticated: true, ownerId: "user-a" });
+        await act(async () => {});
+        expect(configs).toHaveLength(2);
+        expect(view.result.current.desktopBridgeStatus).toBe("failed");
+      } finally {
+        errorSpy.mockRestore();
+        await act(async () =>
+          view.rerender({ authenticated: false, ownerId: undefined as never }),
+        );
+        view.unmount();
+      }
+    });
+
+    it("auto-restarts once after startup UNAUTHORIZED when Convex transitions to authenticated", async () => {
+      let convexAuth: ConvexAuthState = {
+        isLoading: true,
+        isAuthenticated: false,
+      };
+      mockConvexAuth = () => convexAuth;
+      const configs: BridgeConfig[] = [];
+      (DesktopSandboxBridge as jest.Mock).mockImplementation(
+        (config: BridgeConfig) => {
+          const index = configs.length;
+          configs.push(config);
+          return {
+            start: jest.fn(() =>
+              index === 0
+                ? Promise.reject(
+                    Object.assign(new Error("Unauthorized"), {
+                      data: { code: "UNAUTHORIZED" },
+                    }),
+                  )
+                : Promise.resolve("conn-recovered"),
+            ),
+            stop: jest.fn().mockResolvedValue(undefined),
+            getConnectionId: () => (index === 0 ? null : "conn-recovered"),
+          };
+        },
+      );
+      const errorSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const view = renderHook(
+        ({ authenticated, ownerId }) =>
+          useSandboxPreference(authenticated, ownerId),
+        { initialProps: { authenticated: true, ownerId: "user-a" } },
+      );
+      try {
+        await waitFor(() =>
+          expect(view.result.current.desktopBridgeStatus).toBe("failed"),
+        );
+        expect(configs).toHaveLength(1);
+
+        convexAuth = { isLoading: false, isAuthenticated: true };
+        view.rerender({ authenticated: true, ownerId: "user-a" });
+        await waitFor(() =>
+          expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+        );
+        expect(configs).toHaveLength(2);
+      } finally {
+        errorSpy.mockRestore();
+        await act(async () =>
+          view.rerender({ authenticated: false, ownerId: undefined as never }),
+        );
+        view.unmount();
+      }
+    });
+
+    it("does not overwrite failed or connecting state after bridgeStartPromise resolves", async () => {
+      let relayConnected = false;
+      (DesktopSandboxBridge as jest.Mock).mockImplementation(
+        (config: BridgeConfig) => ({
+          start: jest.fn(async () => {
+            if (!relayConnected) {
+              config.onConnectionState?.("connecting");
+            }
+            return "conn-1";
+          }),
+          stop: jest.fn().mockResolvedValue(undefined),
+          getConnectionId: () => "conn-1",
+          isRelayConnected: () => relayConnected,
+        }),
+      );
+      const view = renderHook(
+        ({ authenticated }) => useSandboxPreference(authenticated, "user-a"),
+        { initialProps: { authenticated: true } },
+      );
+      try {
+        await act(async () => {});
+        // Because bridge.isRelayConnected() is false, resolving bridgeStartPromise
+        // must not overwrite "connecting" with a false "connected".
+        expect(view.result.current.desktopBridgeStatus).toBe("connecting");
+        expect(view.result.current.desktopBridgeActive).toBe(false);
+        relayConnected = true;
+      } finally {
+        await act(async () => view.rerender({ authenticated: false }));
+        view.unmount();
+      }
+    });
+
+    it("stops the old owner's live bridge and starts a fresh bridge when ownerId switches without signing out", async () => {
+      type GateConfig = BridgeConfig & {
+        heartbeatAuthGate?: (
+          signal: AbortSignal,
+          previouslyDeferred: boolean,
+        ) => boolean | Promise<void>;
+      };
+      const instances: Array<{
+        config: GateConfig;
+        stop: jest.Mock;
+      }> = [];
+      (DesktopSandboxBridge as jest.Mock).mockImplementation(
+        (config: GateConfig) => {
+          const id = `conn-${instances.length}`;
+          const stop = jest.fn().mockResolvedValue(undefined);
+          instances.push({ config, stop });
+          return {
+            start: jest.fn().mockResolvedValue(id),
+            stop,
+            getConnectionId: () => id,
+          };
+        },
+      );
+      const view = renderHook(
+        ({ authenticated, ownerId }) =>
+          useSandboxPreference(authenticated, ownerId),
+        { initialProps: { authenticated: true, ownerId: "user-a" } },
+      );
+      try {
+        await waitFor(() =>
+          expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+        );
+        expect(instances).toHaveLength(1);
+        const oldGate = instances[0].config.heartbeatAuthGate!;
+        expect(oldGate(new AbortController().signal, false)).toBe(true);
+
+        // Switch directly from user-a to user-b while isAuthenticated stays true.
+        view.rerender({ authenticated: true, ownerId: "user-b" });
+        await waitFor(() => expect(instances).toHaveLength(2));
+        expect(instances[0].stop).toHaveBeenCalledTimes(1);
+        // Old owner's heartbeat gate must immediately return false even on
+        // previouslyDeferred === false so it cannot send under user-b.
+        expect(oldGate(new AbortController().signal, false)).toBe(false);
+        await waitFor(() =>
+          expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+        );
+      } finally {
+        await act(async () =>
+          view.rerender({ authenticated: false, ownerId: undefined as never }),
+        );
+        view.unmount();
+      }
+    });
+
+    it("subscribes to desktop-system-wake, nudges active bridge on wake, and cleans up async unlisten on unmount", async () => {
+      const handleSystemWake = jest.fn();
+      (DesktopSandboxBridge as jest.Mock).mockImplementation(() => ({
+        start: jest.fn().mockResolvedValue("conn-wake"),
+        stop: jest.fn().mockResolvedValue(undefined),
+        getConnectionId: () => "conn-wake",
+        handleSystemWake,
+      }));
+      const unlisten = jest.fn();
+      let resolveListen!: (fn: () => void) => void;
+      mockListen.mockImplementationOnce(async (event, handler) => {
+        let handlers = mockListenHandlers.get(event);
+        if (!handlers) mockListenHandlers.set(event, (handlers = new Set()));
+        handlers.add(handler);
+        return () => {
+          handlers?.delete(handler);
+          unlisten();
+        };
+      });
+
+      const view = renderHook(
+        ({ authenticated }) => useSandboxPreference(authenticated, "user-a"),
+        { initialProps: { authenticated: true } },
+      );
+      await waitFor(() =>
+        expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+      );
+      await waitFor(() =>
+        expect(mockListen).toHaveBeenCalledWith(
+          "desktop-system-wake",
+          expect.any(Function),
+        ),
+      );
+
+      act(() => {
+        for (const handler of mockListenHandlers.get("desktop-system-wake") ??
+          []) {
+          handler();
+        }
+      });
+      expect(handleSystemWake).toHaveBeenCalledTimes(1);
+
+      view.unmount();
+      expect(unlisten).toHaveBeenCalledTimes(1);
+
+      // Verify async cleanup when unmounted AFTER listen() starts but BEFORE it resolves.
+      const lateUnlisten = jest.fn();
+      mockListen.mockImplementationOnce(
+        () =>
+          new Promise<() => void>((resolve) => {
+            resolveListen = resolve;
+          }),
+      );
+      const fastUnmount = renderHook(() =>
+        useSandboxPreference(true, "user-a"),
+      );
+      await waitFor(() => expect(resolveListen).toBeDefined());
+      fastUnmount.unmount();
+      await act(async () => {
+        resolveListen(lateUnlisten);
+      });
+      expect(lateUnlisten).toHaveBeenCalledTimes(1);
+    });
+  });
 });

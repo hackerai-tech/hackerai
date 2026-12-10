@@ -15,8 +15,8 @@ import { CrossTabMutex } from "@/lib/auth/cross-tab-mutex";
 import {
   clearExpiredSharedToken,
   getFreshSharedTokenWithFallback,
-  TOKEN_FRESHNESS_MS,
 } from "@/lib/auth/shared-token";
+import { isTauriEnvironment } from "@/app/hooks/useTauri";
 import { isCrossTabTokenSharingEnabled } from "@/lib/auth/feature-flags";
 import { tokenMatchesWorkOSSession } from "@/lib/auth/workos-token-scope";
 import {
@@ -36,6 +36,9 @@ const refreshMutex = new CrossTabMutex({
 });
 
 const REFRESH_COOLDOWN_MS = 10_000;
+const DESKTOP_HIDDEN_RECOVERY_BACKOFF_MS = [
+  10_000, 20_000, 40_000, 60_000,
+] as const;
 
 /**
  * Next's client rejection of a Server Action reference this document's build
@@ -84,8 +87,7 @@ function observeAuthKitTokenCall<T>(
 export function useSharedTokenCleanup(enabled: boolean): void {
   useEffect(() => {
     if (!enabled) return;
-    const interval = setInterval(clearExpiredSharedToken, TOKEN_FRESHNESS_MS);
-    return () => clearInterval(interval);
+    clearExpiredSharedToken();
   }, [enabled]);
 }
 
@@ -297,18 +299,35 @@ export function useAuthFromAuthKit(
     let cancelled = false;
     let pending = false;
     let refreshMismatchedToken = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let hiddenDesktopFailureCount = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let nextAttemptAt = lastRefreshErrorAt.current + REFRESH_COOLDOWN_MS;
 
+    const isOffline = () => navigator.onLine === false;
     const retry = async () => {
       clearTimeout(timer);
+      timer = undefined;
       if (cancelled || pending) return;
-      if (
-        navigator.onLine === false ||
-        document.visibilityState === "hidden" ||
-        Date.now() < nextAttemptAt
-      ) {
-        timer = setTimeout(retry, REFRESH_COOLDOWN_MS);
+      if (isOffline()) {
+        // Event-driven: the `online` listener wakes retry() when connectivity returns.
+        return;
+      }
+      const isHidden = document.visibilityState === "hidden";
+      const isDesktop = isTauriEnvironment();
+      if (isHidden && !isDesktop) {
+        // Event-driven on hidden web tabs: visibility/focus/pageshow wake retry().
+        return;
+      }
+      if (!isHidden && hiddenDesktopFailureCount > 0) {
+        hiddenDesktopFailureCount = 0;
+        nextAttemptAt = Math.min(
+          nextAttemptAt,
+          lastRefreshErrorAt.current + REFRESH_COOLDOWN_MS,
+        );
+      }
+      const remainingMs = nextAttemptAt - Date.now();
+      if (remainingMs > 0) {
+        timer = setTimeout(retry, remainingMs);
         return;
       }
       pending = true;
@@ -366,9 +385,33 @@ export function useAuthFromAuthKit(
         pending = false;
       }
       if (!cancelled) {
-        lastRefreshErrorAt.current = Date.now();
-        nextAttemptAt = Date.now() + REFRESH_COOLDOWN_MS;
-        timer = setTimeout(retry, REFRESH_COOLDOWN_MS);
+        const now = Date.now();
+        lastRefreshErrorAt.current = now;
+        if (isOffline()) {
+          nextAttemptAt = now + REFRESH_COOLDOWN_MS;
+          return;
+        }
+        const hiddenAfterAttempt = document.visibilityState === "hidden";
+        const desktopAfterAttempt = isTauriEnvironment();
+        if (hiddenAfterAttempt && !desktopAfterAttempt) {
+          nextAttemptAt = now + REFRESH_COOLDOWN_MS;
+          return;
+        }
+        let delayMs = REFRESH_COOLDOWN_MS;
+        if (hiddenAfterAttempt && desktopAfterAttempt) {
+          delayMs =
+            DESKTOP_HIDDEN_RECOVERY_BACKOFF_MS[
+              Math.min(
+                hiddenDesktopFailureCount,
+                DESKTOP_HIDDEN_RECOVERY_BACKOFF_MS.length - 1,
+              )
+            ];
+          hiddenDesktopFailureCount += 1;
+        } else {
+          hiddenDesktopFailureCount = 0;
+        }
+        nextAttemptAt = now + delayMs;
+        timer = setTimeout(retry, delayMs);
       }
     };
 

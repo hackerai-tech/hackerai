@@ -2,7 +2,7 @@
 
 import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { isTauriEnvironment } from "./useTauri";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
@@ -35,7 +35,6 @@ export function useSelectedComputerConnection() {
     (sandboxPreference === "desktop" ||
       (desktopEnvironmentId !== undefined &&
         sandboxPreference === `desktop-environment:${desktopEnvironmentId}`));
-  const [now, setNow] = useState(Date.now);
   const selectedDesktopIds = (localConnections ?? [])
     .filter(
       (connection) =>
@@ -62,28 +61,48 @@ export function useSelectedComputerConnection() {
     !selectedNativeDesktop &&
     selectedDesktopIds.length > 0 &&
     heartbeats === undefined;
-  useEffect(() => {
-    if (selectedNativeDesktop || !Number.isFinite(latestHeartbeat)) return;
-    // A closed/crashed computer may never persist its disconnect. Age the
-    // last heartbeat even when Convex has no new row update to push.
-    // CLI clients have no periodic heartbeat, so only Desktop rows expire here.
-    const timer = window.setTimeout(
-      () => setNow(Date.now()),
-      Math.max(
-        0,
-        latestHeartbeat + LOCAL_SANDBOX_PRESENCE_GRACE_MS - Date.now() + 1,
-      ),
-    );
-    return () => window.clearTimeout(timer);
-  }, [selectedNativeDesktop, latestHeartbeat]);
+  const subscribeToHeartbeatExpiry = useCallback(
+    (onStoreChange: () => void) => {
+      if (selectedNativeDesktop || !Number.isFinite(latestHeartbeat)) {
+        return () => {};
+      }
+      // A closed/crashed computer may never persist its disconnect. Age the
+      // last heartbeat even when Convex has no new row update to push.
+      // CLI clients have no periodic heartbeat, so only Desktop rows expire here.
+      let timer: number | undefined;
+      const schedule = () => {
+        const remainingMs =
+          latestHeartbeat + LOCAL_SANDBOX_PRESENCE_GRACE_MS - Date.now() + 1;
+        if (remainingMs <= 0) {
+          onStoreChange();
+          return;
+        }
+        timer = window.setTimeout(schedule, remainingMs);
+      };
+      const initialRemainingMs =
+        latestHeartbeat + LOCAL_SANDBOX_PRESENCE_GRACE_MS - Date.now() + 1;
+      if (initialRemainingMs <= 0) return () => {};
+      timer = window.setTimeout(schedule, initialRemainingMs);
+      return () => {
+        if (timer !== undefined) window.clearTimeout(timer);
+      };
+    },
+    [selectedNativeDesktop, latestHeartbeat],
+  );
+  const isSelectedHeartbeatFresh = useSyncExternalStore(
+    subscribeToHeartbeatExpiry,
+    () =>
+      !selectedNativeDesktop &&
+      Number.isFinite(latestHeartbeat) &&
+      Date.now() - latestHeartbeat <= LOCAL_SANDBOX_PRESENCE_GRACE_MS,
+    () => !selectedNativeDesktop && Number.isFinite(latestHeartbeat),
+  );
   const connected = selectedNativeDesktop
     ? desktopBridgeStatus === "connected"
     : localConnections?.some(
         (connection) =>
           connectionMatchesPreference(connection, sandboxPreference) &&
-          (!connection.isDesktop ||
-            (Number.isFinite(latestHeartbeat) &&
-              now - latestHeartbeat <= LOCAL_SANDBOX_PRESENCE_GRACE_MS)),
+          (!connection.isDesktop || isSelectedHeartbeatFresh),
       );
 
   const initialConnectionPending = useInitialConnectionPending({

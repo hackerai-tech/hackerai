@@ -270,3 +270,38 @@ it("does not subscribe to heartbeat updates for the native bridge or Cloud", () 
     "skip",
   );
 });
+
+it("immediately marks a stale remote Desktop disconnected on switch without a 1-frame connected flicker", () => {
+  jest.useFakeTimers();
+  mockIsTauriEnvironment.mockReturnValue(false);
+  const startTime = Date.now();
+  mockGlobalState.sandboxPreference = "e2b";
+  mockGlobalState.localConnections = [
+    {
+      connectionId: "dead-desktop",
+      environmentId: "machine-dead",
+      isDesktop: true,
+    },
+  ];
+  mockHeartbeats = [
+    {
+      connectionId: "dead-desktop",
+      lastSeen: startTime + 10_000,
+    },
+  ];
+
+  const { result, rerender } = renderHook(useSelectedComputerConnection);
+  expect(result.current.selectedComputerUnavailable).toBe(false);
+
+  // Advance well past the heartbeat grace window while still on Cloud.
+  act(() => {
+    jest.advanceTimersByTime(LOCAL_SANDBOX_PRESENCE_GRACE_MS + 60_000);
+  });
+
+  // Switching to the stale remote Desktop must report unavailable on the very
+  // first render without waiting for a post-render effect tick.
+  mockGlobalState.sandboxPreference = "desktop-environment:machine-dead";
+  rerender();
+  expect(result.current.selectedComputerUnavailable).toBe(true);
+  expect(result.current.sendDisabledReason).toContain("Reconnect");
+});
