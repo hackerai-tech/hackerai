@@ -67,10 +67,14 @@ async function getStatus(
     if (project && project.user_id !== userId) throw new Error("Forbidden");
     return project ? "pending" : "complete";
   }
+  // Deleted content reads as complete while an evidence hold keeps its
+  // object, so the hold is not revealed. Account deletion is refused during a
+  // hold and releases held receipts first, so it still waits for every object.
   const pendingFile = scope.fileId
     ? await ctx.db
         .query("pendingFileDeletions")
         .withIndex("by_file", (q) => q.eq("file_id", scope.fileId!))
+        .filter((q) => q.eq(q.field("held_until"), undefined))
         .first()
     : scope.chatId
       ? await ctx.db
@@ -78,10 +82,13 @@ async function getStatus(
           .withIndex("by_user_chat", (q) =>
             q.eq("user_id", userId).eq("chat_id", scope.chatId),
           )
+          .filter((q) => q.eq(q.field("held_until"), undefined))
           .first()
       : await ctx.db
           .query("pendingFileDeletions")
-          .withIndex("by_user", (q) => q.eq("user_id", userId))
+          .withIndex("by_user_and_held_until", (q) =>
+            q.eq("user_id", userId).eq("held_until", undefined),
+          )
           .first();
   if (pendingFile) {
     if (pendingFile.user_id !== userId) throw new Error("Forbidden");

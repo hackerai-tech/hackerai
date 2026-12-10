@@ -74,8 +74,9 @@ const DataControlsTab = () => {
       if (!response.ok) {
         const data = await response.json();
         if (
-          response.status === 409 &&
-          data?.code === "workspace_recovery_hold" &&
+          ((response.status === 409 &&
+            data?.code === "workspace_recovery_hold") ||
+            (response.status === 403 && data?.code === "EVIDENCE_HOLD")) &&
           typeof data.error === "string"
         ) {
           toast.error(data.error);

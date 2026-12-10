@@ -1,12 +1,26 @@
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 
+// Hold lookups need tables this mock DB doesn't model; evidenceHolds.test.ts
+// covers them. Edits record what they hand over to be kept.
+const mockPreserved: Array<Record<string, unknown>> = [];
+jest.mock("../lib/evidenceHolds", () => ({
+  evidenceHoldLookup: () => async () => null,
+  preserveBeforeOverwrite: async (
+    _db: unknown,
+    table: string,
+    doc: object,
+    by: string,
+  ) => {
+    mockPreserved.push({ table, by, ...doc });
+  },
+}));
 jest.mock("../lib/serviceFunctions", () => ({
   query: (config: unknown) => config,
   mutation: (config: unknown) => config,
 }));
 jest.mock("../lib/utils", () => ({ validateServiceKey: jest.fn() }));
 // These accounts are not banned; ban refusals are covered in
-// bannedUserDeletionGuard.test.ts.
+// contentDeletionGuard.test.ts.
 jest.mock("../lib/suspensionGuards", () => ({
   assertUserCanAccessChatHistory: jest.fn(async () => {}),
 }));
@@ -226,6 +240,7 @@ describe("notes recall backend", () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    mockPreserved.length = 0;
     db = createDb();
     projectAlpha = await db.ctx.db.insert("projects", { user_id: "user-1" });
     projectOther = await db.ctx.db.insert("projects", { user_id: "user-2" });
@@ -615,6 +630,35 @@ describe("notes recall backend", () => {
       tags: ["mobile"],
     });
     expect(uiNote().search_metadata).toBe("UI note mobile");
+  });
+
+  it("hands the pre-edit note to be kept on both edit paths", async () => {
+    const { note_id } = await create({ title: "IDOR", content: "v1" });
+    await run(notes.updateNoteForBackend, db.ctx, {
+      userId: "user-1",
+      noteId: note_id,
+      content: "v2",
+    });
+    await (notes.updateUserNote as any).handler(
+      {
+        db: db.ctx.db,
+        auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
+      },
+      { noteId: note_id, content: "v3" },
+    );
+
+    expect(mockPreserved).toEqual([
+      expect.objectContaining({
+        table: "notes",
+        by: "notes:updateNoteForBackend",
+        content: "v1",
+      }),
+      expect.objectContaining({
+        table: "notes",
+        by: "notes:updateUserNote",
+        content: "v2",
+      }),
+    ]);
   });
 
   it("refuses a banned account's note edits before changing anything", async () => {

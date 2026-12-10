@@ -18,10 +18,14 @@ function context({
     db: {
       get: async (id: string) => (id.startsWith("project") ? project : file),
       query: (table: string) => ({
-        withIndex: () => ({
-          first: async () =>
-            table === "pendingFileDeletions" ? receipt : chat,
-        }),
+        withIndex: () => {
+          const results = {
+            filter: () => results,
+            first: async () =>
+              table === "pendingFileDeletions" ? receipt : chat,
+          };
+          return results;
+        },
       }),
       system: { get: async () => job },
     },

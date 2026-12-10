@@ -184,6 +184,40 @@ export const runStaleSavedLoginsPurge = internalAction({
   },
 });
 
+/**
+ * End evidence holds: delete kept copies and schedule deletion of kept files
+ * once their account is no longer held. Bounded per run; the next daily run
+ * continues. A failure in one does not stop the other.
+ */
+export const runEvidenceHoldMaintenance = internalAction({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    const purgeCopies = async () => {
+      for (let i = 0; i < 100; i++) {
+        const { deleted, extended } = await ctx.runMutation(
+          internal.evidenceHolds.purgeExpiredArchive,
+          { limit: 16 },
+        );
+        if (deleted + extended < 16) break;
+      }
+    };
+    const releaseFiles = async () => {
+      for (let i = 0; i < 10; i++) {
+        const { released, extended } = await ctx.runMutation(
+          internal.evidenceHolds.releaseHeldFileDeletions,
+          { limit: 100 },
+        );
+        if (released + extended < 100) break;
+      }
+    };
+    const results = await Promise.allSettled([purgeCopies(), releaseFiles()]);
+    for (const result of results)
+      if (result.status === "rejected") throw result.reason;
+    return null;
+  },
+});
+
 const crons = cronJobs();
 crons.interval(
   "maintain temporary abuse email queue",
@@ -231,6 +265,13 @@ crons.interval(
   "purge saved logins unused for 90d",
   { hours: 24 },
   internal.crons.runStaleSavedLoginsPurge,
+  {},
+);
+
+crons.interval(
+  "end expired evidence holds",
+  { hours: 24 },
+  internal.crons.runEvidenceHoldMaintenance,
   {},
 );
 

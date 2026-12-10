@@ -13,7 +13,7 @@ import {
   NEW_PAYER_REPORT_FUNCTION,
   newPayerReportKey,
 } from "./newPayerReportAuth";
-import { guardDatabaseAgainstBannedUserDeletes } from "./bannedUserDeletionGuard";
+import { guardContentDeletes } from "./contentDeletionGuard";
 export type {
   QueryCtx,
   MutationCtx,
@@ -82,19 +82,33 @@ function warnServiceProofRejected(observation: ServiceProofObservation) {
   }
 }
 
-// Public mutations are user requests; a banned owner's content cannot be
-// deleted through them. See bannedUserDeletionGuard.ts.
-function withBannedUserDeleteGuard<T extends Context>(ctx: T): T {
+// Every mutation's database refuses a banned owner's own content deletions
+// and copies a held owner's deleted content. See contentDeletionGuard.ts.
+function withContentDeleteGuard<T extends Context>(
+  ctx: T,
+  visibility: "public" | "internal",
+): T {
   if (!("db" in ctx)) return ctx;
+  const functionName = async () => {
+    try {
+      return (await ctx.meta.getFunctionMetadata()).name;
+    } catch {
+      return "unknown";
+    }
+  };
   return {
     ...ctx,
-    db: guardDatabaseAgainstBannedUserDeletes(
-      ctx.db as generated.DatabaseWriter,
-    ),
+    db: guardContentDeletes(ctx.db as generated.DatabaseWriter, {
+      visibility,
+      functionName,
+    }),
   };
 }
 
-function wrapBuilder<T>(builder: T, guardBannedUserDeletes = false): T {
+function wrapBuilder<T>(
+  builder: T,
+  contentDeleteGuard?: "public" | "internal",
+): T {
   return ((definition: Definition) => {
     const handler = async (ctx: Context, args: Record<string, unknown>) => {
       let authorizedArgs = args;
@@ -149,7 +163,9 @@ function wrapBuilder<T>(builder: T, guardBannedUserDeletes = false): T {
       try {
         const context = serviceContext(ctx);
         return await definition.handler(
-          guardBannedUserDeletes ? withBannedUserDeleteGuard(context) : context,
+          contentDeleteGuard
+            ? withContentDeleteGuard(context, contentDeleteGuard)
+            : context,
           authorizedArgs,
         );
       } catch (error) {
@@ -197,8 +213,11 @@ function wrapBuilder<T>(builder: T, guardBannedUserDeletes = false): T {
 }
 
 export const query = wrapBuilder(generated.query);
-export const mutation = wrapBuilder(generated.mutation, true);
+export const mutation = wrapBuilder(generated.mutation, "public");
 export const action = wrapBuilder(generated.action);
 export const internalQuery = wrapBuilder(generated.internalQuery);
-export const internalMutation = wrapBuilder(generated.internalMutation);
+export const internalMutation = wrapBuilder(
+  generated.internalMutation,
+  "internal",
+);
 export const internalAction = wrapBuilder(generated.internalAction);
