@@ -164,6 +164,7 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
       <UpgradeConfirmationDialog
         isOpen={showUpgradeConfirmation}
         onClose={handleCloseConfirmation}
+        onExternalCheckoutOpened={onClose}
         planName="Team"
         price={
           billingPeriod === "yearly"

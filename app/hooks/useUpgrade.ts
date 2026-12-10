@@ -23,10 +23,7 @@ import {
   proMonthlyPricingExperimentProperties,
   type ProMonthlyPricingExperimentPresentation,
 } from "@/lib/experiments/pro-monthly-pricing";
-import {
-  DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
-  openSubscriptionCheckout,
-} from "./useTauri";
+import { openSubscriptionCheckout } from "./useTauri";
 
 // Keep a tab's upgrade ownership across pricing dialog remounts. Server routes
 // remain authoritative across page loads and tabs, including open-session reuse.
@@ -251,9 +248,6 @@ export const useUpgrade = () => {
             ...(openedInBrowser && { opened_in_browser: true }),
           });
           if (openedInBrowser) {
-            window.dispatchEvent(
-              new Event(DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT),
-            );
             return { openedInBrowser: true };
           }
           navigationStarted = true;
@@ -328,9 +322,6 @@ export const useUpgrade = () => {
             },
           );
           if (openedInBrowser) {
-            window.dispatchEvent(
-              new Event(DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT),
-            );
             return { openedInBrowser: true };
           }
           navigationStarted = true;

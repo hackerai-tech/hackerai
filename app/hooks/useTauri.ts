@@ -92,7 +92,11 @@ export async function openSubscriptionCheckout(
     nextStep = "Finish paying there. Return here and your plan will update automatically.",
   }: { nextStep?: string } = {},
 ): Promise<boolean> {
-  return openExternalCheckout(url, nextStep);
+  const openedInBrowser = await openExternalCheckout(url, nextStep);
+  if (openedInBrowser) {
+    window.dispatchEvent(new Event(DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT));
+  }
+  return openedInBrowser;
 }
 
 async function promptDesktopUpdate(): Promise<void> {

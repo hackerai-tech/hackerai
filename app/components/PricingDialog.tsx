@@ -641,6 +641,7 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
       <UpgradeConfirmationDialog
         isOpen={showConfirmDialog}
         onClose={handleCloseConfirmDialog}
+        onExternalCheckoutOpened={onClose}
         planName={pendingUpgrade?.planName || ""}
         price={pendingUpgrade?.price || 0}
         targetPlan={pendingUpgrade?.plan || ""}

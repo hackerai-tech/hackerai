@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
 import {
+  DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
   DESKTOP_UPDATE_URL,
   getLocalFileMetadata,
   navigateToAuth,
@@ -365,33 +366,79 @@ describe("openSubscriptionCheckout", () => {
   it("opens Desktop subscription checkout in the system browser and informs the user", async () => {
     setTauriEnvironment();
     const url = checkoutUrl();
-
-    await expect(openSubscriptionCheckout(url)).resolves.toBe(true);
-
-    expect(mockOpenUrl).toHaveBeenCalledWith(url);
-    expect(window.location.hash).toBe("");
-    expect(toast.success).toHaveBeenCalledWith(
-      "Checkout opened in your browser",
-      expect.objectContaining({
-        description: expect.stringContaining("plan will update automatically"),
-      }),
+    const onCheckoutOpened = jest.fn();
+    window.addEventListener(
+      DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+      onCheckoutOpened,
     );
+
+    try {
+      await expect(openSubscriptionCheckout(url)).resolves.toBe(true);
+
+      expect(mockOpenUrl).toHaveBeenCalledWith(url);
+      expect(window.location.hash).toBe("");
+      expect(onCheckoutOpened).toHaveBeenCalledTimes(1);
+      expect(toast.success).toHaveBeenCalledWith(
+        "Checkout opened in your browser",
+        expect.objectContaining({
+          description: expect.stringContaining(
+            "plan will update automatically",
+          ),
+        }),
+      );
+    } finally {
+      window.removeEventListener(
+        DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+        onCheckoutOpened,
+      );
+    }
   });
 
   it("falls back to in-window navigation when Desktop cannot open the browser", async () => {
     setTauriEnvironment();
     mockOpenUrl.mockRejectedValue(new Error("no browser"));
+    const onCheckoutOpened = jest.fn();
+    window.addEventListener(
+      DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+      onCheckoutOpened,
+    );
 
-    await expect(openSubscriptionCheckout(checkoutUrl())).resolves.toBe(false);
+    try {
+      await expect(openSubscriptionCheckout(checkoutUrl())).resolves.toBe(
+        false,
+      );
 
-    expect(window.location.hash).toBe("#stripe-subscription-checkout");
-    expect(toast.success).not.toHaveBeenCalled();
+      expect(window.location.hash).toBe("#stripe-subscription-checkout");
+      expect(onCheckoutOpened).not.toHaveBeenCalled();
+      expect(toast.success).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener(
+        DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+        onCheckoutOpened,
+      );
+    }
   });
 
   it("navigates in-window on the web", async () => {
-    await expect(openSubscriptionCheckout(checkoutUrl())).resolves.toBe(false);
+    const onCheckoutOpened = jest.fn();
+    window.addEventListener(
+      DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+      onCheckoutOpened,
+    );
 
-    expect(mockOpenUrl).not.toHaveBeenCalled();
-    expect(window.location.hash).toBe("#stripe-subscription-checkout");
+    try {
+      await expect(openSubscriptionCheckout(checkoutUrl())).resolves.toBe(
+        false,
+      );
+
+      expect(mockOpenUrl).not.toHaveBeenCalled();
+      expect(window.location.hash).toBe("#stripe-subscription-checkout");
+      expect(onCheckoutOpened).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener(
+        DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+        onCheckoutOpened,
+      );
+    }
   });
 });
