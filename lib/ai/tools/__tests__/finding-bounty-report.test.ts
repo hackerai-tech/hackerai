@@ -213,6 +213,73 @@ describe("compose_bounty_report", () => {
     expect(schema.safeParse(input({ steps: [] })).success).toBe(false);
   });
 
+  it("rejects any model-supplied provenance field and forwards optional capture_ref with a lazy sandbox reader", async () => {
+    const { createComposeBountyReport } = await tools();
+    const schema = (createComposeBountyReport(context) as any)
+      .inputSchema as z.ZodType;
+    for (const provenance of ["captured", "reconstructed"]) {
+      expect(
+        schema.safeParse(
+          input({
+            steps: [{ ...input().steps[0], provenance }],
+          }),
+        ).success,
+      ).toBe(false);
+    }
+    const withRef = input({
+      steps: [
+        { ...input().steps[0], capture_ref: "/workspace/evidence/idor.http" },
+      ],
+    });
+    expect(schema.safeParse(withRef).success).toBe(true);
+
+    const streamOf = (text: string) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(text));
+          controller.close();
+        },
+      });
+    const read = jest.fn(async () =>
+      streamOf("GET /api/v2/drafts/10482 HTTP/1.1\n"),
+    );
+    const getSandbox = jest.fn(async () => ({ sandbox: { files: { read } } }));
+    compose.mockResolvedValue({
+      success: false,
+      error: "conflict",
+      message: "x",
+    });
+
+    await run(withRef, { ...context, sandboxManager: { getSandbox } });
+    expect(getSandbox).not.toHaveBeenCalled();
+    const passed = compose.mock.calls[0][0] as {
+      input: { steps: Array<{ capture_ref?: string }> };
+      readCaptureFile?: (path: string) => Promise<string | null>;
+    };
+    expect(passed.input.steps[0].capture_ref).toBe(
+      "/workspace/evidence/idor.http",
+    );
+    expect(typeof passed.readCaptureFile).toBe("function");
+    expect(await passed.readCaptureFile!("/workspace/evidence/idor.http")).toBe(
+      "GET /api/v2/drafts/10482 HTTP/1.1\n",
+    );
+    expect(getSandbox).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith(
+      "/workspace/evidence/idor.http",
+      expect.objectContaining({ format: "stream", user: "user" }),
+    );
+
+    // Binary content and failing sandbox reads fail closed as null.
+    read.mockResolvedValueOnce(streamOf("HTTP/1.1 200 OK\0binary"));
+    expect(
+      await passed.readCaptureFile!("/workspace/evidence/binary.bin"),
+    ).toBeNull();
+    read.mockRejectedValueOnce(new Error("ENOENT"));
+    expect(
+      await passed.readCaptureFile!("/workspace/evidence/missing.http"),
+    ).toBeNull();
+  });
+
   it("takes the response's HTTP version and refuses HTTP/2 with a reason", async () => {
     const { createComposeBountyReport } = await tools();
     const schema = (createComposeBountyReport(context) as any)
