@@ -347,6 +347,13 @@ describe("agent approval grants", () => {
     ).toBeNull();
   });
 
+  it("checks a very long first token in linear time", () => {
+    const target = `${".".repeat(60_000)}x --version`;
+    const started = performance.now();
+    deriveAgentApprovalTargetGrant(request("terminal_execute", target));
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+
   it("does not let a stored run-wrapper prefix approve another wrapped command", () => {
     expect(
       matchesAgentApprovalTargetGrant(
