@@ -1,7 +1,7 @@
 import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
 import { streams } from "@trigger.dev/sdk";
 import {
-  readUIMessageStream,
+  createUIMessageStream,
   uiMessageChunkSchema,
   UIMessageStreamError,
   type UIMessage,
@@ -20,6 +20,108 @@ const MAX_REPLAY_RECORDS = 100_000;
 const MAX_REPLAY_CHUNKS = 4096;
 const MAX_REPLAY_MESSAGES = 16;
 const REPLAY_TIMEOUT_MS = 15_000;
+
+/** The reducer did not prove that it consumed this exact message to its end. */
+class IncompleteReconstructionError extends Error {}
+
+// readUIMessageStream publishes a snapshot after every chunk except these.
+// Reconstruction must persist exactly that last published snapshot.
+const isUnpublishedChunk = (chunk: UIMessageChunk) =>
+  chunk.type === "start-step" ||
+  chunk.type === "finish-step" ||
+  chunk.type === "abort" ||
+  ((chunk.type === "finish" || chunk.type === "message-metadata") &&
+    chunk.messageMetadata == null);
+
+/**
+ * Reduce one complete, already bounded message group with the SDK's own UI
+ * message reducer. readUIMessageStream structured-clones the message's
+ * non-text parts after every chunk, which is quadratic for tool-heavy turns
+ * even though recovery needs only the final message. createUIMessageStream
+ * runs the same reducer with no-op snapshot writes and reports its outcome.
+ *
+ * Success requires a positive EOF after every input chunk was reduced, one
+ * finish callback with a non-failed outcome, and no SDK error callback.
+ * Cancellation, deadline expiry and reducer errors never produce a message.
+ */
+async function reduceMessageGroup(
+  group: UIMessageChunk[],
+  signal: AbortSignal,
+  assertWithinBudget: () => void,
+): Promise<UIMessage> {
+  const first = group[0];
+  const messageId = first?.type === "start" ? first.messageId : undefined;
+  if (!messageId) throw new IncompleteReconstructionError();
+  let finishCount = 0;
+  let sdkErrorCount = 0;
+  let finished: { outcome: string; message: UIMessage } | undefined;
+  const reader = createUIMessageStream<UIMessage>({
+    execute: ({ writer }) => {
+      for (const chunk of group) writer.write(chunk);
+    },
+    // Defense in depth: replay never contains error chunks or merged streams,
+    // so any SDK-reported error makes the reconstruction unusable.
+    onError: () => {
+      sdkErrorCount++;
+      return "";
+    },
+    onFinish: ({ outcome, responseMessage }) => {
+      finishCount++;
+      finished = { outcome: outcome.status, message: responseMessage };
+    },
+  }).getReader();
+  let eof = false;
+  let canceled = false;
+  const cancel = () => {
+    if (eof || canceled) return;
+    // A canceled reducer still reports a finish; never accept that as EOF.
+    canceled = true;
+    void reader.cancel().catch(() => {});
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  let reduced = 0;
+  let unpublishedStepStarts = 0;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      // Checked after every reduced chunk, and before accepting EOF.
+      assertWithinBudget();
+      if (canceled) throw new IncompleteReconstructionError();
+      if (next.done) {
+        eof = true;
+        break;
+      }
+      if (++reduced > group.length) throw new IncompleteReconstructionError();
+      if (next.value.type === "start-step") unpublishedStepStarts++;
+      else if (!isUnpublishedChunk(next.value)) unpublishedStepStarts = 0;
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    cancel();
+  }
+  if (
+    reduced !== group.length ||
+    finishCount !== 1 ||
+    sdkErrorCount !== 0 ||
+    !finished ||
+    (finished.outcome !== "unknown" && finished.outcome !== "aborted") ||
+    finished.message.id !== messageId
+  )
+    throw new IncompleteReconstructionError();
+  // One detached copy of the final state, as the last published snapshot was.
+  const message = structuredClone(finished.message);
+  // start-step mutates state without publishing; drop only that unpublished
+  // tail so persisted parts match the last snapshot exactly.
+  if (unpublishedStepStarts > 0) {
+    const tail = message.parts.splice(-unpublishedStepStarts);
+    if (tail.length !== unpublishedStepStarts)
+      throw new IncompleteReconstructionError();
+    if (tail.some((part) => part.type !== "step-start"))
+      throw new IncompleteReconstructionError();
+  }
+  assertWithinBudget();
+  return message;
+}
 
 export async function recoverCrashedAgentRun({
   chatId,
@@ -153,23 +255,15 @@ export async function recoverCrashedAgentRun({
     assertWithinBudget();
     const recovered: UIMessage[] = [];
     for (const group of groups) {
-      let latest: UIMessage | undefined;
-      // An OOM need not emit a finish chunk. The SDK reducer can reconstruct
-      // that interrupted message without calling a model or executing tools.
-      const stream = new ReadableStream<UIMessageChunk>({
-        start(c) {
-          group.forEach((chunk) => c.enqueue(chunk));
-          c.close();
-        },
-      });
+      let latest: UIMessage;
       try {
-        for await (const message of readUIMessageStream({
-          stream,
-          terminateOnError: true,
-        })) {
-          assertWithinBudget();
-          latest = message;
-        }
+        // An OOM need not emit a finish chunk. The SDK reducer can reconstruct
+        // that interrupted message without calling a model or executing tools.
+        latest = await reduceMessageGroup(
+          group,
+          controller.signal,
+          assertWithinBudget,
+        );
       } catch (error) {
         try {
           const expired = controller.signal.aborted || Date.now() >= deadline;
@@ -198,7 +292,9 @@ export async function recoverCrashedAgentRun({
                 ? "deadline_exceeded"
                 : invalidState
                   ? "invalid_stream_state"
-                  : "unknown",
+                  : error instanceof IncompleteReconstructionError
+                    ? "incomplete_reconstruction"
+                    : "unknown",
               chunk_type: invalidState
                 ? knownChunkType
                   ? chunkType
@@ -217,8 +313,7 @@ export async function recoverCrashedAgentRun({
         // Reducer errors may contain streamed tool inputs or provider material.
         throw new Error("Agent crash recovery message reconstruction failed");
       }
-      if (latest && hasVisibleAssistantContent([latest]))
-        recovered.push(latest);
+      if (hasVisibleAssistantContent([latest])) recovered.push(latest);
     }
     assertWithinBudget();
     for (const message of recovered) {
