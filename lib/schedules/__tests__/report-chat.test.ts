@@ -1,3 +1,4 @@
+import { marked } from "marked";
 import {
   formatReportMessage,
   isReportChatId,
@@ -24,6 +25,31 @@ describe("schedule report chats", () => {
     expect(text).toContain(
       "- [XSS\\]\\(https://evil.example\\) in \\<search\\>](/findings?finding=f%201) · [source](/c/task#message=m)",
     );
+  });
+
+  it("shows entity-like text in names and Finding titles as written", () => {
+    const name = "R&amp;D weekly";
+    const title = "Filter bypass via &lt;svg&gt; & &#x3C;img&#x3E;";
+    const html = marked.parse(
+      formatReportMessage({
+        name,
+        clipped: false,
+        entries: [
+          {
+            title,
+            findingId: "f",
+            chatId: "task",
+            messageId: "m",
+            repeated: false,
+          },
+        ],
+      }),
+      { async: false },
+    );
+    const asHtml = (text: string) =>
+      text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    expect(html).toContain(`<strong>${asHtml(name)}</strong>`);
+    expect(html).toContain(`>${asHtml(title)}</a>`);
   });
 
   it("posts the first report and later only news", () => {
