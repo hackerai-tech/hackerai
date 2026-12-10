@@ -352,7 +352,7 @@ describe("getSharedSnapshot", () => {
 });
 
 describe("getUserSharedChats", () => {
-  it("queries user chats via the non-staged by_user_and_updated index while by_user_and_share_date is staged", async () => {
+  it("queries only shared chats via by_user_and_share_date instead of scanning all user chats", async () => {
     const sharedRows = [
       {
         _id: "chat-doc-2",
@@ -364,13 +364,6 @@ describe("getUserSharedChats", () => {
         update_time: 2100,
       },
       {
-        _id: "chat-doc-unshared",
-        id: "chat-3",
-        title: "Unshared chat",
-        user_id: "user-1",
-        update_time: 2200,
-      },
-      {
         _id: "chat-doc-1",
         id: "chat-1",
         title: "Older shared",
@@ -380,7 +373,8 @@ describe("getUserSharedChats", () => {
         update_time: 1100,
       },
     ];
-    const eq = jest.fn<any>();
+    const gt = jest.fn<any>().mockReturnThis();
+    const eq = jest.fn<any>().mockReturnValue({ gt });
     const collect = jest.fn<any>().mockResolvedValue(sharedRows);
     const order = jest.fn<any>().mockReturnValue({ collect });
     const withIndex = jest.fn<any>((indexName: string, applyIndex: any) => {
@@ -401,10 +395,11 @@ describe("getUserSharedChats", () => {
     const result = await getUserSharedChats.handler(ctx as any, {});
 
     expect(withIndex).toHaveBeenCalledWith(
-      "by_user_and_updated",
+      "by_user_and_share_date",
       expect.any(Function),
     );
     expect(eq).toHaveBeenCalledWith("user_id", "user-1");
+    expect(gt).toHaveBeenCalledWith("share_date", 0);
     expect(order).toHaveBeenCalledWith("desc");
     expect(result).toEqual([
       {
@@ -459,7 +454,7 @@ describe("unshareAllChats", () => {
     await expect(unshareAllChats.handler(ctx as any, {})).resolves.toBeNull();
 
     expect(withIndex).toHaveBeenCalledWith(
-      "by_user_and_updated",
+      "by_user_and_share_date",
       expect.any(Function),
     );
     expect(eq).toHaveBeenCalledWith("user_id", "user-1");
