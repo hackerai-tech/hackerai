@@ -646,5 +646,223 @@ describe("captureContainsStepExchange", () => {
         response: { status: 200, reason: "OK", headers: [], body: "ok" },
       }),
     ).toBe(false);
+
+    // Invalid UTF-8 bytes in base64 HAR content fail closed instead of decoding as U+FFFD.
+    const invalidUtf8Har = JSON.stringify({
+      log: {
+        entries: [
+          {
+            request: {
+              method: "GET",
+              url: "https://app.example.test/bad-utf8",
+              headers: [],
+            },
+            response: {
+              httpVersion: "HTTP/1.1",
+              status: 200,
+              headers: [],
+              content: { text: "//4=", encoding: "base64" },
+            },
+          },
+        ],
+      },
+    });
+    expect(
+      captureContainsStepExchange(invalidUtf8Har, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/bad-utf8",
+          headers: [],
+        },
+        response: { status: 200, headers: [], body: "\uFFFD\uFFFD" },
+      }),
+    ).toBe(false);
+  });
+
+  it("handles truncated Content-Length, chunked requests, malformed chunked responses, and bodyless responses", () => {
+    // 1. Truncated Content-Length fails closed while exact Content-Length matches.
+    const truncatedRes = [
+      "GET /short HTTP/1.1",
+      "Host: app.example.test",
+      "",
+      "HTTP/1.1 200 OK",
+      "Content-Length: 500",
+      "",
+      "short",
+    ].join("\n");
+    expect(
+      captureContainsStepExchange(truncatedRes, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/short",
+          headers: [],
+        },
+        response: { status: 200, headers: [], body: "short" },
+      }),
+    ).toBe(false);
+    expect(
+      captureContainsStepExchange(
+        truncatedRes.replace("Content-Length: 500", "Content-Length: 5"),
+        {
+          request: {
+            method: "GET",
+            url: "https://app.example.test/short",
+            headers: [],
+          },
+          response: { status: 200, headers: [], body: "short" },
+        },
+      ),
+    ).toBe(true);
+
+    const truncatedReq = [
+      "POST /short HTTP/1.1",
+      "Host: app.example.test",
+      "Content-Length: 500",
+      "",
+      "short",
+    ].join("\n");
+    expect(
+      captureContainsStepExchange(truncatedReq, {
+        request: {
+          method: "POST",
+          url: "https://app.example.test/short",
+          headers: [],
+          body: "short",
+        },
+      }),
+    ).toBe(false);
+
+    // 2. Raw chunked request body is decoded before matching.
+    const chunkedRequestCapture = [
+      "POST /upload HTTP/1.1",
+      "Host: app.example.test",
+      "Transfer-Encoding: chunked",
+      "",
+      "5",
+      "hello",
+      "6",
+      " world",
+      "0",
+      "",
+      "HTTP/1.1 201 Created",
+      "Content-Length: 2",
+      "",
+      "ok",
+    ].join("\r\n");
+    expect(
+      captureContainsStepExchange(chunkedRequestCapture, {
+        request: {
+          method: "POST",
+          url: "https://app.example.test/upload",
+          headers: [],
+          body: "hello world",
+        },
+        response: { status: 201, headers: [], body: "ok" },
+      }),
+    ).toBe(true);
+
+    // 3. HEAD, 204, and 304 responses with Content-Length do not consume the following exchange.
+    const bodylessThenNext = [
+      "HEAD /check HTTP/1.1",
+      "Host: app.example.test",
+      "",
+      "HTTP/1.1 200 OK",
+      "Content-Length: 4096",
+      "",
+      "GET /empty HTTP/1.1",
+      "Host: app.example.test",
+      "",
+      "HTTP/1.1 204 No Content",
+      "Content-Length: 500",
+      "",
+      "GET /cached HTTP/1.1",
+      "Host: app.example.test",
+      "",
+      "HTTP/1.1 304 Not Modified",
+      "Content-Length: 500",
+      "",
+      "GET /after HTTP/1.1",
+      "Host: app.example.test",
+      "",
+      "HTTP/1.1 200 OK",
+      "Content-Length: 4",
+      "",
+      "done",
+    ].join("\r\n");
+    expect(
+      captureContainsStepExchange(bodylessThenNext, {
+        request: {
+          method: "HEAD",
+          url: "https://app.example.test/check",
+          headers: [],
+        },
+        response: { status: 200, headers: [["Content-Length", "4096"]] },
+      }),
+    ).toBe(true);
+    expect(
+      captureContainsStepExchange(bodylessThenNext, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/empty",
+          headers: [],
+        },
+        response: { status: 204, headers: [] },
+      }),
+    ).toBe(true);
+    expect(
+      captureContainsStepExchange(bodylessThenNext, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/cached",
+          headers: [],
+        },
+        response: { status: 304, headers: [] },
+      }),
+    ).toBe(true);
+    expect(
+      captureContainsStepExchange(bodylessThenNext, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/after",
+          headers: [],
+        },
+        response: { status: 200, headers: [], body: "done" },
+      }),
+    ).toBe(true);
+
+    // 4. Malformed chunked response neither verifies its undecoded body nor spawns a synthetic exchange.
+    const malformedChunkedRes = [
+      "GET /broken HTTP/1.1",
+      "Host: app.example.test",
+      "",
+      "HTTP/1.1 200 OK",
+      "Transfer-Encoding: chunked",
+      "",
+      "5",
+      "hello",
+      "not-hex",
+      "GET /fake HTTP/1.1",
+      "Host: evil.test",
+      "",
+    ].join("\r\n");
+    expect(
+      captureContainsStepExchange(malformedChunkedRes, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/broken",
+          headers: [],
+        },
+        response: { status: 200, headers: [], body: "hello" },
+      }),
+    ).toBe(false);
+    expect(
+      captureContainsStepExchange(malformedChunkedRes, {
+        request: {
+          method: "GET",
+          url: "https://evil.test/fake",
+          headers: [],
+        },
+      }),
+    ).toBe(false);
   });
 });

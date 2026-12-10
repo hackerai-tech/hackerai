@@ -32,7 +32,8 @@ type CapturedExchange = {
   method: string;
   target: string;
   headers: readonly CapturedHeader[];
-  body: string;
+  /** Null when framing is truncated or malformed (fails closed for steps claiming a body). */
+  body: string | null;
   response?: CapturedResponse;
 };
 
@@ -270,7 +271,12 @@ const requestMatchesExchange = (
   }
 
   if (request.body && request.body.trim().length > 0) {
-    if (!matchesWithPlaceholders(exchange.body, request.body)) return false;
+    if (
+      exchange.body === null ||
+      !matchesWithPlaceholders(exchange.body, request.body)
+    ) {
+      return false;
+    }
   }
   return true;
 };
@@ -382,7 +388,7 @@ const consumeUtf8Bytes = (
   content: string,
   startOffset: number,
   byteCount: number,
-): { body: string; nextOffset: number } => {
+): { body: string; nextOffset: number; complete: boolean } => {
   let pos = startOffset;
   let bytes = 0;
   while (pos < content.length && bytes < byteCount) {
@@ -392,7 +398,11 @@ const consumeUtf8Bytes = (
     bytes += cpBytes;
     pos += cp > 0xffff ? 2 : 1;
   }
-  return { body: content.slice(startOffset, pos), nextOffset: pos };
+  return {
+    body: content.slice(startOffset, pos),
+    nextOffset: pos,
+    complete: bytes === byteCount,
+  };
 };
 
 const parseContentLength = (
@@ -442,16 +452,22 @@ const consumeChunkedBody = (
       return { body: parts.join(""), nextOffset: pos };
     }
     const consumed = consumeUtf8Bytes(content, pos, chunkSize);
+    if (!consumed.complete) return null;
     parts.push(consumed.body);
     pos = consumed.nextOffset;
-    if (pos < content.length) {
-      const sep = readRawLine(content, pos);
-      if (sep.line !== "") return null;
-      pos = sep.nextOffset;
-    }
+    if (pos >= content.length) return null;
+    const sep = readRawLine(content, pos);
+    if (sep.line !== "") return null;
+    pos = sep.nextOffset;
   }
   return null;
 };
+
+const isBodylessResponse = (requestMethod: string, status: number): boolean =>
+  requestMethod === "HEAD" ||
+  (status >= 100 && status < 200) ||
+  status === 204 ||
+  status === 304;
 
 /**
  * Checks whether `offset` begins a genuine new raw HTTP request block rather
@@ -527,16 +543,13 @@ const parseRawHttpExchanges = (content: string): CapturedExchange[] => {
       }
     }
 
-    let requestBody = "";
+    let requestBody: string | null = "";
     let resStart: ReturnType<typeof matchResponseStatusLine> = null;
-    const reqContentLength = req.isCurl ? null : parseContentLength(headers);
+    const reqChunked = !req.isCurl && hasChunkedEncoding(headers);
+    const reqContentLength =
+      req.isCurl || reqChunked ? null : parseContentLength(headers);
 
-    if (reqContentLength !== null) {
-      // Bound the request body by Content-Length so request-line-shaped body
-      // content cannot split the body or create a synthetic exchange.
-      const consumed = consumeUtf8Bytes(content, offset, reqContentLength);
-      requestBody = consumed.body;
-      offset = consumed.nextOffset;
+    const advanceToOptionalResponse = () => {
       while (offset < content.length) {
         const sep = readRawLine(content, offset);
         if (sep.line.trim() === "") {
@@ -546,6 +559,30 @@ const parseRawHttpExchanges = (content: string): CapturedExchange[] => {
         const nextRes = matchResponseStatusLine(sep.line);
         if (nextRes) resStart = nextRes;
         break;
+      }
+    };
+
+    if (reqChunked) {
+      const consumed = consumeChunkedBody(content, offset);
+      if (consumed) {
+        requestBody = consumed.body;
+        offset = consumed.nextOffset;
+        advanceToOptionalResponse();
+      } else {
+        requestBody = null;
+        offset = content.length;
+      }
+    } else if (reqContentLength !== null) {
+      // Bound the request body by Content-Length so request-line-shaped body
+      // content cannot split the body or create a synthetic exchange.
+      const consumed = consumeUtf8Bytes(content, offset, reqContentLength);
+      offset = consumed.nextOffset;
+      if (consumed.complete) {
+        requestBody = consumed.body;
+        advanceToOptionalResponse();
+      } else {
+        requestBody = null;
+        offset = content.length;
       }
     } else {
       const requestBodyLines: string[] = [];
@@ -633,49 +670,58 @@ const parseRawHttpExchanges = (content: string): CapturedExchange[] => {
         break;
       }
 
-      let responseBody = "";
-      const resContentLength = statusLine.isCurl
-        ? null
-        : parseContentLength(responseHeaders);
-      const resChunked =
-        !statusLine.isCurl &&
-        resContentLength === null &&
-        hasChunkedEncoding(responseHeaders);
-
-      if (resContentLength !== null) {
-        const consumed = consumeUtf8Bytes(content, offset, resContentLength);
-        responseBody = consumed.body;
-        offset = consumed.nextOffset;
-      } else if (resChunked) {
-        const consumed = consumeChunkedBody(content, offset);
-        if (consumed) {
-          responseBody = consumed.body;
-          offset = consumed.nextOffset;
-        } else {
-          // Malformed chunked framing: consume remaining bytes without creating
-          // a synthetic exchange from ambiguous body text.
-          responseBody = content.slice(offset);
-          offset = content.length;
-        }
+      let responseBody: string | null = "";
+      if (isBodylessResponse(req.method, statusLine.status)) {
+        responseBody = "";
       } else {
-        const responseBodyLines: string[] = [];
-        let prevBlank = true;
-        while (offset < content.length) {
-          const current = readRawLine(content, offset);
-          if (statusLine.isCurl) {
-            if (matchRequestLine(current.line)?.isCurl) break;
-            if (current.line.startsWith("* ")) {
-              offset = current.nextOffset;
-              continue;
-            }
-          } else if (prevBlank && startsNewRawRequest(content, offset)) {
-            break;
+        const resChunked =
+          !statusLine.isCurl && hasChunkedEncoding(responseHeaders);
+        const resContentLength =
+          statusLine.isCurl || resChunked
+            ? null
+            : parseContentLength(responseHeaders);
+
+        if (resContentLength !== null) {
+          const consumed = consumeUtf8Bytes(content, offset, resContentLength);
+          offset = consumed.nextOffset;
+          if (consumed.complete) {
+            responseBody = consumed.body;
+          } else {
+            responseBody = null;
+            offset = content.length;
           }
-          responseBodyLines.push(current.line);
-          prevBlank = current.line.trim() === "";
-          offset = current.nextOffset;
+        } else if (resChunked) {
+          const consumed = consumeChunkedBody(content, offset);
+          if (consumed) {
+            responseBody = consumed.body;
+            offset = consumed.nextOffset;
+          } else {
+            // Malformed chunked framing: consume remaining bytes so they cannot
+            // spawn a synthetic exchange, and mark the body unreadable so no
+            // step body can match undecoded chunk framing.
+            responseBody = null;
+            offset = content.length;
+          }
+        } else {
+          const responseBodyLines: string[] = [];
+          let prevBlank = true;
+          while (offset < content.length) {
+            const current = readRawLine(content, offset);
+            if (statusLine.isCurl) {
+              if (matchRequestLine(current.line)?.isCurl) break;
+              if (current.line.startsWith("* ")) {
+                offset = current.nextOffset;
+                continue;
+              }
+            } else if (prevBlank && startsNewRawRequest(content, offset)) {
+              break;
+            }
+            responseBodyLines.push(current.line);
+            prevBlank = current.line.trim() === "";
+            offset = current.nextOffset;
+          }
+          responseBody = responseBodyLines.join("\n");
         }
-        responseBody = responseBodyLines.join("\n");
       }
 
       response = {
@@ -751,7 +797,11 @@ const decodeHarContentText = (
   }
   const decoded = Buffer.from(compact, "base64");
   if (decoded.includes(0)) return null;
-  return decoded.toString("utf8");
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(decoded);
+  } catch {
+    return null;
+  }
 };
 
 const toJsonExchange = (entry: unknown): CapturedExchange | null => {
