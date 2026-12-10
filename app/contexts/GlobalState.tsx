@@ -81,6 +81,7 @@ import {
 
 const ENTITLEMENT_REFRESH_TIMEOUT_MS = 5_000;
 const ENTITLEMENT_REFRESH_RETRY_DELAYS_MS = [1_000, 3_000] as const;
+const EMPTY_MESSAGE_QUEUE: QueuedMessage[] = [];
 
 const entitlementScopeKey = (userId: string, organizationId?: string | null) =>
   JSON.stringify([userId, organizationId ?? null]);
@@ -390,23 +391,53 @@ interface GlobalStateType {
   setChatNavigationHandler: (fn: ((nextChatId: string) => void) | null) => void;
 }
 
+export interface SidebarContentContextType {
+  sidebarOpen: boolean;
+  sidebarOpenRequest: number;
+  setSidebarOpen: (open: boolean) => void;
+  sidebarContent: SidebarContent | null;
+  setSidebarContent: (content: SidebarContent | null) => void;
+  openSidebar: (content: SidebarContent) => void;
+  updateSidebarContent: (updates: Partial<SidebarContent>) => void;
+  consumeBrowserTakeoverRequest: (requestId: string) => void;
+  closeSidebar: () => void;
+}
+
+type GlobalStateBaseType = Omit<
+  GlobalStateType,
+  keyof SidebarContentContextType | "optimisticChatId"
+>;
+
 type GlobalStateActionsType = Pick<
   GlobalStateType,
   | "closeSidebar"
+  | "consumeBrowserTakeoverRequest"
+  | "getChatNavigationRevision"
   | "initializeChat"
   | "initializeNewChat"
   | "markChatNavigationStarted"
+  | "openSidebar"
   | "setActiveProjectId"
   | "setChatSidebarOpen"
+  | "setOptimisticChatId"
   | "setSandboxPreference"
+  | "setSidebarContent"
+  | "setSidebarOpen"
+  | "updateSidebarContent"
 >;
 
-const GlobalStateContext = createContext<GlobalStateType | undefined>(
+const GlobalStateContext = createContext<GlobalStateBaseType | undefined>(
   undefined,
 );
 const GlobalStateActionsContext = createContext<
   GlobalStateActionsType | undefined
 >(undefined);
+const SidebarContentContext = createContext<
+  SidebarContentContextType | undefined
+>(undefined);
+const OptimisticChatIdContext = createContext<string | null | undefined>(
+  undefined,
+);
 
 interface GlobalStateProviderProps {
   children: ReactNode;
@@ -786,7 +817,8 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   const queueKey = JSON.stringify([user?.id ?? null, queueChatId]);
   const queuesRef = useRef(new Map<string, QueuedMessage[]>());
   const [, refreshQueues] = useState(0);
-  const localMessageQueue = queuesRef.current.get(queueKey) ?? [];
+  const localMessageQueue =
+    queuesRef.current.get(queueKey) ?? EMPTY_MESSAGE_QUEUE;
   const setMessageQueue = useCallback(
     (
       update: QueuedMessage[] | ((queue: QueuedMessage[]) => QueuedMessage[]),
@@ -1921,9 +1953,9 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     };
   }, [migrateFromPentestgptDialogOpen]);
 
-  const clearUploadedFiles = () => {
+  const clearUploadedFiles = useCallback(() => {
     setUploadedFiles([]);
-  };
+  }, [setUploadedFiles]);
 
   // Calculate total tokens from all files that have tokens
   const getTotalTokens = useCallback((): number => {
@@ -2190,9 +2222,9 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     setSidebarContent(null);
   }, []);
 
-  const toggleChatSidebar = () => {
+  const toggleChatSidebar = useCallback(() => {
     setChatSidebarOpen((prev: boolean) => !prev);
-  };
+  }, []);
 
   // Custom setter for team welcome dialog that also updates URL
   const setTeamWelcomeDialogOpenWithUrl = useCallback((open: boolean) => {
@@ -2229,130 +2261,231 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   const actionsValue = useMemo<GlobalStateActionsType>(
     () => ({
       closeSidebar,
+      consumeBrowserTakeoverRequest,
+      getChatNavigationRevision,
       initializeChat,
       initializeNewChat,
       markChatNavigationStarted,
+      openSidebar,
       setActiveProjectId,
       setChatSidebarOpen,
+      setOptimisticChatId,
       setSandboxPreference,
+      setSidebarContent,
+      setSidebarOpen,
+      updateSidebarContent,
     }),
     [
       closeSidebar,
+      consumeBrowserTakeoverRequest,
+      getChatNavigationRevision,
       initializeChat,
       initializeNewChat,
       markChatNavigationStarted,
+      openSidebar,
       setActiveProjectId,
       setChatSidebarOpen,
+      setOptimisticChatId,
       setSandboxPreference,
+      setSidebarContent,
+      setSidebarOpen,
+      updateSidebarContent,
     ],
   );
 
-  const value: GlobalStateType = {
-    uploadedFiles,
-    getUploadedFiles,
-    setUploadedFiles,
-    addUploadedFile,
-    removeUploadedFile,
-    updateUploadedFile,
-    getTotalTokens,
-    isUploadingFiles,
-    chatMode: accessibleChatMode,
-    setChatMode,
-    chatModeAccessResolved,
-    paidAgentOnlyActive,
-    freeDesktopAgentOnlyActive,
-    freeAgentActivationStatus,
-    freeAgentGateActive,
-    freeAskAwaitsAdmission,
-    refreshFreeAgentActivation,
-    sidebarOpen,
-    sidebarOpenRequest,
-    setSidebarOpen,
-    sidebarContent,
-    setSidebarContent,
-    chatSidebarOpen,
-    setChatSidebarOpen,
-    optimisticChatId,
-    setOptimisticChatId,
-    activeProjectId,
-    setActiveProjectId,
-    todos,
-    setTodos,
-    mergeTodos,
-    replaceAssistantTodos,
+  const sidebarContentValue = useMemo<SidebarContentContextType>(
+    () => ({
+      sidebarOpen,
+      sidebarOpenRequest,
+      setSidebarOpen,
+      sidebarContent,
+      setSidebarContent,
+      openSidebar,
+      updateSidebarContent,
+      consumeBrowserTakeoverRequest,
+      closeSidebar,
+    }),
+    [
+      sidebarOpen,
+      sidebarOpenRequest,
+      sidebarContent,
+      openSidebar,
+      updateSidebarContent,
+      consumeBrowserTakeoverRequest,
+      closeSidebar,
+    ],
+  );
 
-    isTodoPanelExpanded,
-    setIsTodoPanelExpanded,
+  const value = useMemo<GlobalStateBaseType>(
+    () => ({
+      uploadedFiles,
+      getUploadedFiles,
+      setUploadedFiles,
+      addUploadedFile,
+      removeUploadedFile,
+      updateUploadedFile,
+      getTotalTokens,
+      isUploadingFiles,
+      chatMode: accessibleChatMode,
+      setChatMode,
+      chatModeAccessResolved,
+      paidAgentOnlyActive,
+      freeDesktopAgentOnlyActive,
+      freeAgentActivationStatus,
+      freeAgentGateActive,
+      freeAskAwaitsAdmission,
+      refreshFreeAgentActivation,
+      chatSidebarOpen,
+      setChatSidebarOpen,
+      setOptimisticChatId,
+      activeProjectId,
+      setActiveProjectId,
+      todos,
+      setTodos,
+      mergeTodos,
+      replaceAssistantTodos,
 
-    subscription,
-    isCheckingProPlan,
+      isTodoPanelExpanded,
+      setIsTodoPanelExpanded,
 
-    getInput,
-    clearInput,
-    clearUploadedFiles,
-    openSidebar,
-    updateSidebarContent,
-    consumeBrowserTakeoverRequest,
-    closeSidebar,
-    toggleChatSidebar,
-    initializeChat,
-    initializeNewChat,
-    markChatNavigationStarted,
-    getChatNavigationRevision,
+      subscription,
+      isCheckingProPlan,
 
-    teamPricingDialogOpen,
-    setTeamPricingDialogOpen,
+      getInput,
+      clearInput,
+      clearUploadedFiles,
+      toggleChatSidebar,
+      initializeChat,
+      initializeNewChat,
+      markChatNavigationStarted,
+      getChatNavigationRevision,
 
-    teamWelcomeDialogOpen,
-    setTeamWelcomeDialogOpen: setTeamWelcomeDialogOpenWithUrl,
+      teamPricingDialogOpen,
+      setTeamPricingDialogOpen,
 
-    migrateFromPentestgptDialogOpen,
-    setMigrateFromPentestgptDialogOpen:
+      teamWelcomeDialogOpen,
+      setTeamWelcomeDialogOpen: setTeamWelcomeDialogOpenWithUrl,
+
+      migrateFromPentestgptDialogOpen,
+      setMigrateFromPentestgptDialogOpen:
+        setMigrateFromPentestgptDialogOpenWithUrl,
+
+      setChatReset,
+      setChatNavigationHandler,
+
+      hasUserDismissedRateLimitWarning,
+      setHasUserDismissedRateLimitWarning,
+
+      messageQueue,
+      queueChatId,
+      selectMessageQueue,
+      queueMessage,
+      updateQueuedMessage,
+      editingQueuedMessageId,
+      setEditingQueuedMessageId,
+      removeQueuedMessage,
+      setQueuedMessageDelivery,
+      clearQueue,
+
+      queueBehavior,
+      setQueueBehavior,
+      agentSteeringEnabled,
+
+      sandboxPreference,
+      setSandboxPreference,
+      resetSandboxPreference,
+      agentPermissionMode,
+      setAgentPermissionMode,
+      desktopBridgeActive,
+      desktopBridgeStatus,
+      desktopEnvironmentId,
+      retryDesktopBridge,
+      hasLocalSandbox,
+      localConnections,
+      defaultLocalSandboxPreference,
+
+      selectedModel,
+      setSelectedModel: setSelectedModelState,
+    }),
+    [
+      uploadedFiles,
+      getUploadedFiles,
+      setUploadedFiles,
+      addUploadedFile,
+      removeUploadedFile,
+      updateUploadedFile,
+      getTotalTokens,
+      isUploadingFiles,
+      accessibleChatMode,
+      setChatMode,
+      chatModeAccessResolved,
+      paidAgentOnlyActive,
+      freeDesktopAgentOnlyActive,
+      freeAgentActivationStatus,
+      freeAgentGateActive,
+      freeAskAwaitsAdmission,
+      refreshFreeAgentActivation,
+      chatSidebarOpen,
+      activeProjectId,
+      todos,
+      mergeTodos,
+      replaceAssistantTodos,
+      isTodoPanelExpanded,
+      subscription,
+      isCheckingProPlan,
+      getInput,
+      clearInput,
+      clearUploadedFiles,
+      toggleChatSidebar,
+      initializeChat,
+      initializeNewChat,
+      markChatNavigationStarted,
+      getChatNavigationRevision,
+      teamPricingDialogOpen,
+      teamWelcomeDialogOpen,
+      setTeamWelcomeDialogOpenWithUrl,
+      migrateFromPentestgptDialogOpen,
       setMigrateFromPentestgptDialogOpenWithUrl,
-
-    setChatReset,
-    setChatNavigationHandler,
-
-    hasUserDismissedRateLimitWarning,
-    setHasUserDismissedRateLimitWarning,
-
-    messageQueue,
-    queueChatId,
-    selectMessageQueue,
-    queueMessage,
-    updateQueuedMessage,
-    editingQueuedMessageId,
-    setEditingQueuedMessageId,
-    removeQueuedMessage,
-    setQueuedMessageDelivery,
-    clearQueue,
-
-    queueBehavior,
-    setQueueBehavior,
-    agentSteeringEnabled,
-
-    sandboxPreference,
-    setSandboxPreference,
-    resetSandboxPreference,
-    agentPermissionMode,
-    setAgentPermissionMode,
-    desktopBridgeActive,
-    desktopBridgeStatus,
-    desktopEnvironmentId,
-    retryDesktopBridge,
-    hasLocalSandbox,
-    localConnections,
-    defaultLocalSandboxPreference,
-
-    selectedModel,
-    setSelectedModel: setSelectedModelState,
-  };
+      setChatReset,
+      setChatNavigationHandler,
+      hasUserDismissedRateLimitWarning,
+      messageQueue,
+      queueChatId,
+      selectMessageQueue,
+      queueMessage,
+      updateQueuedMessage,
+      editingQueuedMessageId,
+      removeQueuedMessage,
+      setQueuedMessageDelivery,
+      clearQueue,
+      queueBehavior,
+      setQueueBehavior,
+      agentSteeringEnabled,
+      sandboxPreference,
+      setSandboxPreference,
+      resetSandboxPreference,
+      agentPermissionMode,
+      desktopBridgeActive,
+      desktopBridgeStatus,
+      desktopEnvironmentId,
+      retryDesktopBridge,
+      hasLocalSandbox,
+      localConnections,
+      defaultLocalSandboxPreference,
+      selectedModel,
+      setSelectedModelState,
+    ],
+  );
 
   return (
     <GlobalStateActionsContext.Provider value={actionsValue}>
-      <GlobalStateContext.Provider value={value}>
-        {children}
-      </GlobalStateContext.Provider>
+      <OptimisticChatIdContext.Provider value={optimisticChatId}>
+        <SidebarContentContext.Provider value={sidebarContentValue}>
+          <GlobalStateContext.Provider value={value}>
+            {children}
+          </GlobalStateContext.Provider>
+        </SidebarContentContext.Provider>
+      </OptimisticChatIdContext.Provider>
     </GlobalStateActionsContext.Provider>
   );
 };
@@ -2370,12 +2503,45 @@ export const GlobalStateProvider: React.FC<GlobalStateProviderProps> = ({
   </ComposerStateProvider>
 );
 
-export const useGlobalState = (): GlobalStateType => {
-  const context = useContext(GlobalStateContext);
+export const useSidebarContent = (): SidebarContentContextType => {
+  const context = useContext(SidebarContentContext);
   if (context === undefined) {
-    throw new Error("useGlobalState must be used within a GlobalStateProvider");
+    throw new Error(
+      "useSidebarContent must be used within a GlobalStateProvider",
+    );
   }
   return context;
+};
+
+export const useOptimisticChatId = (): string | null => {
+  const context = useContext(OptimisticChatIdContext);
+  if (context === undefined) {
+    throw new Error(
+      "useOptimisticChatId must be used within a GlobalStateProvider",
+    );
+  }
+  return context;
+};
+
+export const useGlobalState = (): GlobalStateType => {
+  const base = useContext(GlobalStateContext);
+  const sidebar = useContext(SidebarContentContext);
+  const optimisticChatId = useContext(OptimisticChatIdContext);
+  if (
+    base === undefined ||
+    sidebar === undefined ||
+    optimisticChatId === undefined
+  ) {
+    throw new Error("useGlobalState must be used within a GlobalStateProvider");
+  }
+  return useMemo(
+    () => ({
+      ...base,
+      ...sidebar,
+      optimisticChatId,
+    }),
+    [base, sidebar, optimisticChatId],
+  );
 };
 
 export const useGlobalStateActions = (): GlobalStateActionsType => {

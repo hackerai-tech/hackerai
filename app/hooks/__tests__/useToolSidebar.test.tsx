@@ -21,14 +21,17 @@ const mockCloseSidebar = jest.fn(() => {
 });
 const mockUpdateSidebarContent = jest.fn();
 
+const getMockSidebarState = () => ({
+  openSidebar: mockOpenSidebar,
+  closeSidebar: mockCloseSidebar,
+  sidebarOpen: mockSidebarOpen,
+  sidebarContent: mockSidebarContent,
+  updateSidebarContent: mockUpdateSidebarContent,
+});
+
 jest.mock("@/app/contexts/GlobalState", () => ({
-  useGlobalState: () => ({
-    openSidebar: mockOpenSidebar,
-    closeSidebar: mockCloseSidebar,
-    sidebarOpen: mockSidebarOpen,
-    sidebarContent: mockSidebarContent,
-    updateSidebarContent: mockUpdateSidebarContent,
-  }),
+  useGlobalState: () => getMockSidebarState(),
+  useSidebarContent: () => getMockSidebarState(),
 }));
 
 const { useToolSidebar } =

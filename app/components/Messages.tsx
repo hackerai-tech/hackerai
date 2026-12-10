@@ -4,6 +4,7 @@ import { requiresManualAgentResume } from "@/lib/chat/manual-agent-resume";
 import { FinishReasonNotice } from "./FinishReasonNotice";
 import { TaskOutcomeFeedback } from "./TaskOutcomeFeedback";
 import {
+  memo,
   useState,
   useEffect,
   useLayoutEffect,
@@ -43,7 +44,7 @@ import { toast } from "sonner";
 import { getBranchErrorMessage } from "@/lib/chat/branch-error";
 import DotsSpinner from "@/components/ui/dots-spinner";
 import { hasTextContent } from "@/lib/utils/message-utils";
-import { useDataStreamState } from "./DataStreamProvider";
+import { useDataStreamStatus } from "./DataStreamProvider";
 import type { RateLimitWarningData } from "./RateLimitWarning";
 import type { SelectedModel } from "@/types";
 import { cn } from "@/lib/utils";
@@ -51,7 +52,10 @@ import { getChatMessageElementId } from "@/lib/findings/source-message";
 import { useSourceMessageNavigation } from "../hooks/useSourceMessageNavigation";
 import { STICKY_BOTTOM_ESCAPE_EVENT } from "@/lib/utils/scroll-events";
 import { MessageNavigator } from "./MessageNavigator";
-import { deriveMessageNavigatorItems } from "./message-navigator";
+import {
+  deriveMessageNavigatorItems,
+  type MessageNavigatorItem,
+} from "./message-navigator";
 import {
   createStableChatTimelineRowsState,
   deriveChatTimelineRows,
@@ -59,6 +63,7 @@ import {
   getChatTimelineRowType,
   stabilizeChatTimelineRows,
   type ChatTimelineRow,
+  type StableChatTimelineRowsState,
 } from "./message-timeline-rows";
 import { CHAT_TIMELINE_ANCHOR_OFFSET } from "../hooks/useMessageScroll";
 
@@ -250,8 +255,44 @@ interface MessagesProps {
 }
 
 const EMPTY_PENDING_STEERS: Array<{ id: string; text: string }> = [];
+const EMPTY_STABLE_TIMELINE_ROWS_STATE = createStableChatTimelineRowsState();
+const TIMELINE_MAINTAIN_VISIBLE_CONTENT_POSITION = { data: true, size: true };
+const TIMELINE_STYLE = { height: "100%", minHeight: 0 };
+const TIMELINE_CONTENT_CONTAINER_STYLE = {
+  paddingTop: 16,
+  paddingRight: 16,
+  paddingBottom: 0,
+  paddingLeft: 16,
+};
 
-export const Messages = ({
+function createRowStabilizer() {
+  let committed = EMPTY_STABLE_TIMELINE_ROWS_STATE;
+  return {
+    stabilize(rows: ChatTimelineRow[]): StableChatTimelineRowsState {
+      return stabilizeChatTimelineRows(rows, committed);
+    },
+    commit(state: StableChatTimelineRowsState) {
+      committed = state;
+    },
+  };
+}
+
+function createNavigatorItemsStabilizer() {
+  let committed: ReadonlyArray<MessageNavigatorItem> | undefined;
+  return {
+    derive(
+      messages: ReadonlyArray<ChatMessage>,
+      rows: ReadonlyArray<ChatTimelineRow>,
+    ): MessageNavigatorItem[] {
+      return deriveMessageNavigatorItems(messages, rows, committed);
+    },
+    commit(items: ReadonlyArray<MessageNavigatorItem>) {
+      committed = items;
+    },
+  };
+}
+
+export const Messages = memo(function Messages({
   chatId,
   messages,
   setMessages,
@@ -283,8 +324,8 @@ export const Messages = ({
   anchorMessageId = null,
   contentInsetEndAdjustment = 0,
   pendingSteers = EMPTY_PENDING_STEERS,
-}: MessagesProps) => {
-  const { isAutoResuming } = useDataStreamState();
+}: MessagesProps) {
+  const { isAutoResuming } = useDataStreamStatus();
   // Prefetch and cache image URLs for better performance
   const { getCachedUrl, setCachedUrl, loadImageUrl } =
     useFileUrlCache(messages);
@@ -410,22 +451,20 @@ export const Messages = ({
     status,
     visibleMessages,
   ]);
-  const [stableRows, setStableRows] = useState(() => ({
-    source: rawTimelineRows,
-    state: stabilizeChatTimelineRows(
-      rawTimelineRows,
-      createStableChatTimelineRowsState(),
-    ),
-  }));
-  let stableTimelineRowsState = stableRows.state;
-  if (stableRows.source !== rawTimelineRows) {
-    stableTimelineRowsState = stabilizeChatTimelineRows(
-      rawTimelineRows,
-      stableRows.state,
-    );
-    setStableRows({ source: rawTimelineRows, state: stableTimelineRowsState });
-  }
+  const [rowStabilizer] = useState(createRowStabilizer);
+  const stableTimelineRowsState = useMemo(
+    () => rowStabilizer.stabilize(rawTimelineRows),
+    [rawTimelineRows, rowStabilizer],
+  );
+  const timelineRows = stableTimelineRowsState.result;
+  const [navigatorItemsStabilizer] = useState(createNavigatorItemsStabilizer);
+  const navigatorItems = useMemo(
+    () => navigatorItemsStabilizer.derive(visibleMessages, timelineRows),
+    [navigatorItemsStabilizer, timelineRows, visibleMessages],
+  );
   useLayoutEffect(() => {
+    rowStabilizer.commit(stableTimelineRowsState);
+    navigatorItemsStabilizer.commit(navigatorItems);
     restoredAgentMessageStore.commit(
       chatId,
       stableTimelineRowsState.result,
@@ -434,14 +473,12 @@ export const Messages = ({
   }, [
     chatId,
     isAutoResuming,
+    navigatorItems,
+    navigatorItemsStabilizer,
     restoredAgentMessageStore,
+    rowStabilizer,
     stableTimelineRowsState,
   ]);
-  const timelineRows = stableTimelineRowsState.result;
-  const navigatorItems = useMemo(
-    () => deriveMessageNavigatorItems(visibleMessages, timelineRows),
-    [timelineRows, visibleMessages],
-  );
   // Track edit state for messages
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
 
@@ -1089,15 +1126,12 @@ export const Messages = ({
           initialScrollAtEnd
           anchoredEndSpace={anchoredEndSpace}
           contentInsetEndAdjustment={contentInsetEndAdjustment}
-          maintainVisibleContentPosition={{ data: true, size: true }}
-          style={{ height: "100%", minHeight: 0 }}
+          maintainVisibleContentPosition={
+            TIMELINE_MAINTAIN_VISIBLE_CONTENT_POSITION
+          }
+          style={TIMELINE_STYLE}
           className="h-full min-h-0 overflow-x-hidden"
-          contentContainerStyle={{
-            paddingTop: 16,
-            paddingRight: 16,
-            paddingBottom: 0,
-            paddingLeft: 16,
-          }}
+          contentContainerStyle={TIMELINE_CONTENT_CONTAINER_STYLE}
           ListHeaderComponent={timelineHeader}
           ListFooterComponent={timelineFooter}
           data-testid="messages-container"
@@ -1123,4 +1157,4 @@ export const Messages = ({
       </div>
     </FileUrlCacheProvider>
   );
-};
+});

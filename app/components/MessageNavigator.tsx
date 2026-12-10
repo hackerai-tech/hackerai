@@ -11,6 +11,7 @@ import {
   type MouseEvent,
 } from "react";
 import { cn } from "@/lib/utils";
+import { useCommittedRef } from "@/app/hooks/useLatestRef";
 import {
   MESSAGE_NAVIGATOR_MIN_ITEMS,
   resolveMessageNavigatorHasPersistentGutter,
@@ -20,6 +21,11 @@ import {
   resolveMessageNavigatorTopPercent,
   type MessageNavigatorItem,
 } from "./message-navigator";
+
+const isDocumentHidden = () =>
+  typeof document !== "undefined" &&
+  (document.visibilityState === "hidden" ||
+    document.documentElement?.dataset?.appHidden === "true");
 
 interface MessageNavigatorProps {
   items: ReadonlyArray<MessageNavigatorItem>;
@@ -35,8 +41,15 @@ export const MessageNavigator = memo(function MessageNavigator({
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [viewportWidth, setViewportWidth] = useState(0);
   const stripMapRef = useRef(new Map<string, HTMLSpanElement>());
+  const inViewFrameRef = useRef<number | null>(null);
 
   const itemIds = useMemo(() => new Set(items.map((item) => item.id)), [items]);
+  const itemIdsSignature = useMemo(
+    () => items.map((item) => item.id).join("\0"),
+    [items],
+  );
+  const itemsRef = useCommittedRef(items);
+  const itemIdsRef = useCommittedRef(itemIds);
   const resolvedActiveIndex =
     activeIndex !== null && activeIndex < items.length ? activeIndex : null;
   const activeItem =
@@ -45,11 +58,25 @@ export const MessageNavigator = memo(function MessageNavigator({
     resolveMessageNavigatorHasPersistentGutter(viewportWidth);
   const hitStripWidth = resolveMessageNavigatorHitStripWidth(viewportWidth);
 
+  const setStripRef = useCallback((node: HTMLSpanElement | null) => {
+    if (!node) return;
+    const id = node.dataset.messageNavigatorId;
+    if (!id) return;
+    stripMapRef.current.set(id, node);
+    return () => {
+      if (stripMapRef.current.get(id) === node) {
+        stripMapRef.current.delete(id);
+      }
+    };
+  }, []);
+
   const updateInViewMarkers = useCallback(() => {
-    if (!scrollElement) {
+    if (!scrollElement || isDocumentHidden()) {
       return;
     }
 
+    const currentItems = itemsRef.current;
+    const currentItemIds = itemIdsRef.current;
     const viewportRect = scrollElement.getBoundingClientRect();
     const inViewIds = new Set<string>();
     const messageRows =
@@ -57,7 +84,7 @@ export const MessageNavigator = memo(function MessageNavigator({
 
     for (const row of messageRows) {
       const messageId = row.dataset.messageId;
-      if (!messageId || !itemIds.has(messageId)) {
+      if (!messageId || !currentItemIds.has(messageId)) {
         continue;
       }
 
@@ -70,13 +97,30 @@ export const MessageNavigator = memo(function MessageNavigator({
       }
     }
 
-    for (const item of items) {
+    for (const item of currentItems) {
       const strip = stripMapRef.current.get(item.id);
       if (strip) {
-        strip.dataset.inView = inViewIds.has(item.id) ? "true" : "false";
+        const nextInView = inViewIds.has(item.id) ? "true" : "false";
+        if (strip.dataset.inView !== nextInView) {
+          strip.dataset.inView = nextInView;
+        }
       }
     }
-  }, [itemIds, items, scrollElement]);
+  }, [itemIdsRef, itemsRef, scrollElement]);
+
+  const scheduleInViewUpdate = useCallback(() => {
+    if (
+      !scrollElement ||
+      isDocumentHidden() ||
+      inViewFrameRef.current !== null
+    ) {
+      return;
+    }
+    inViewFrameRef.current = requestAnimationFrame(() => {
+      inViewFrameRef.current = null;
+      updateInViewMarkers();
+    });
+  }, [scrollElement, updateInViewMarkers]);
 
   useEffect(() => {
     if (!scrollElement) {
@@ -84,6 +128,9 @@ export const MessageNavigator = memo(function MessageNavigator({
     }
 
     const measure = () => {
+      if (isDocumentHidden()) {
+        return;
+      }
       const nextWidth = scrollElement.getBoundingClientRect().width;
       setViewportWidth((current) =>
         current === nextWidth ? current : nextWidth,
@@ -109,15 +156,34 @@ export const MessageNavigator = memo(function MessageNavigator({
       return;
     }
 
-    const frame = requestAnimationFrame(updateInViewMarkers);
-    scrollElement.addEventListener("scroll", updateInViewMarkers, {
+    scheduleInViewUpdate();
+    scrollElement.addEventListener("scroll", scheduleInViewUpdate, {
       passive: true,
     });
-    return () => {
-      cancelAnimationFrame(frame);
-      scrollElement.removeEventListener("scroll", updateInViewMarkers);
+    const handleVisibilityChange = () => {
+      if (!isDocumentHidden()) {
+        scheduleInViewUpdate();
+      }
     };
-  }, [scrollElement, updateInViewMarkers]);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      if (inViewFrameRef.current !== null) {
+        cancelAnimationFrame(inViewFrameRef.current);
+        inViewFrameRef.current = null;
+      }
+      scrollElement.removeEventListener("scroll", scheduleInViewUpdate);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [scrollElement, scheduleInViewUpdate]);
+
+  // Refresh markers when user turns are added or paginated in without
+  // tearing down ResizeObserver or scroll listeners.
+  useEffect(() => {
+    if (!scrollElement) {
+      return;
+    }
+    scheduleInViewUpdate();
+  }, [itemIdsSignature, scheduleInViewUpdate, scrollElement]);
 
   const resolveActiveIndexFromPointer = useCallback(
     (event: MouseEvent<HTMLElement>) => {
@@ -245,14 +311,9 @@ export const MessageNavigator = memo(function MessageNavigator({
                         : "w-2",
                 )}
                 data-in-view="false"
+                data-message-navigator-id={item.id}
                 data-message-navigator-strip
-                ref={(node) => {
-                  if (node) {
-                    stripMapRef.current.set(item.id, node);
-                  } else {
-                    stripMapRef.current.delete(item.id);
-                  }
-                }}
+                ref={setStripRef}
                 style={{
                   top: `${resolveMessageNavigatorTopPercent(index, items.length)}%`,
                 }}

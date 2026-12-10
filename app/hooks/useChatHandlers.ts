@@ -1,5 +1,12 @@
 import { parseGoalCommand, goalResumeMessage } from "@/lib/goals/commands";
-import { useRef, RefObject, useEffect, useLayoutEffect, useState } from "react";
+import {
+  useCallback,
+  useRef,
+  RefObject,
+  useEffect,
+  useLayoutEffect,
+  useState,
+} from "react";
 import { flushSync } from "react-dom";
 
 import { useMutation } from "convex/react";
@@ -1909,7 +1916,7 @@ export const useChatHandlers = ({
   };
   type ReplacementAction = ReturnType<typeof captureReplacementAction>;
 
-  const handleRegenerate = async () => {
+  const handleRegenerateImpl = async () => {
     if (sendDisabledReasonRef.current) return;
     if (refuseUnboundedFreeAskRerun(getAutoContinueChainAssistantIds(messages)))
       return;
@@ -2000,7 +2007,7 @@ export const useChatHandlers = ({
     runChatAction("regenerate response", () => regenerate({ body }));
   };
 
-  const handleRetry = async (options: RetryOptions = {}) => {
+  const handleRetryImpl = async (options: RetryOptions = {}) => {
     if (sendDisabledReasonRef.current || retryPendingRef.current) return;
     retryPendingRef.current = true;
     const action = captureReplacementAction();
@@ -2140,7 +2147,7 @@ export const useChatHandlers = ({
     }
   };
 
-  const handleEditMessage = async (
+  const handleEditMessageImpl = async (
     messageId: string,
     newContent: string,
     remainingFileIds?: string[],
@@ -2431,10 +2438,56 @@ export const useChatHandlers = ({
     }
   };
 
-  const handleContinue = (
+  const handleContinueImpl = (
     selectedModelOverride?: SelectedModel,
     limitRescue?: LimitRescueRequest,
   ) => continueSavedTask({ selectedModel: selectedModelOverride, limitRescue });
+
+  // Stabilize callbacks passed to Messages / MessageItem / LegendList across
+  // 150ms streaming chunks while reading the latest committed closures on call.
+  const handleRegenerateRef = useCommittedRef(handleRegenerateImpl);
+  const handleRegenerate = useCallback(async () => {
+    if (currentChatIdRef.current !== chatId) return;
+    return handleRegenerateRef.current();
+  }, [chatId, currentChatIdRef, handleRegenerateRef]);
+
+  const handleRetryRef = useCommittedRef(handleRetryImpl);
+  const handleRetry = useCallback(
+    async (options: RetryOptions = {}) => {
+      if (currentChatIdRef.current !== chatId) return;
+      return handleRetryRef.current(options);
+    },
+    [chatId, currentChatIdRef, handleRetryRef],
+  );
+
+  const handleEditMessageRef = useCommittedRef(handleEditMessageImpl);
+  const handleEditMessage = useCallback(
+    async (
+      messageId: string,
+      newContent: string,
+      remainingFileIds?: string[],
+    ) => {
+      if (currentChatIdRef.current !== chatId) return;
+      return handleEditMessageRef.current(
+        messageId,
+        newContent,
+        remainingFileIds,
+      );
+    },
+    [chatId, currentChatIdRef, handleEditMessageRef],
+  );
+
+  const handleContinueRef = useCommittedRef(handleContinueImpl);
+  const handleContinue = useCallback(
+    async (
+      selectedModelOverride?: SelectedModel,
+      limitRescue?: LimitRescueRequest,
+    ) => {
+      if (currentChatIdRef.current !== chatId) return;
+      return handleContinueRef.current(selectedModelOverride, limitRescue);
+    },
+    [chatId, currentChatIdRef, handleContinueRef],
+  );
 
   /** A Retry passes its captured action so a queued resend keeps its settings. */
   const handleSendNow = async (

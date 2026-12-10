@@ -5,7 +5,10 @@ import React, { useEffect, useId, useState, useRef } from "react";
 import dynamic from "next/dynamic";
 import { useRouter, usePathname } from "next/navigation";
 import { ConvexError } from "convex/values";
-import { useGlobalState } from "../contexts/GlobalState";
+import {
+  useGlobalStateActions,
+  useOptimisticChatId,
+} from "../contexts/GlobalState";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -150,9 +153,9 @@ const ChatItem: React.FC<ChatItemProps> = ({
     initializeNewChat,
     initializeChat,
     getChatNavigationRevision,
-    optimisticChatId,
     setOptimisticChatId,
-  } = useGlobalState();
+  } = useGlobalStateActions();
+  const optimisticChatId = useOptimisticChatId();
   const isMobile = useIsMobile();
   const renameChat = useMutation(api.chats.renameChat);
   const pinChat = usePinChat();
@@ -582,7 +585,7 @@ const ChatItem: React.FC<ChatItemProps> = ({
         {showStreamingIndicator ? (
           <div className="flex size-8 flex-shrink-0 items-center justify-center">
             <LoaderCircle
-              className="size-4 animate-spin text-muted-foreground"
+              className="size-4 animate-spin motion-reduce:animate-none text-muted-foreground"
               data-testid="chat-item-streaming-icon"
               aria-hidden="true"
             />
@@ -730,7 +733,7 @@ const ChatItem: React.FC<ChatItemProps> = ({
                         disabled
                       >
                         <LoaderCircle
-                          className={`${CHAT_OPTION_ICON_CLASS} animate-spin`}
+                          className={`${CHAT_OPTION_ICON_CLASS} animate-spin motion-reduce:animate-none`}
                           aria-hidden="true"
                         />
                         Loading more projects…

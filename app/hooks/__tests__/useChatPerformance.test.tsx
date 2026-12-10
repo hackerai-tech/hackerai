@@ -112,4 +112,132 @@ describe("rendered response measurement", () => {
       }),
     );
   });
+
+  it("skips double-RAF measurement while hidden and still finishes on terminal status", () => {
+    const rafSpy = jest.spyOn(window, "requestAnimationFrame");
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+
+    const tracker = new ChatPerformanceTracker();
+    const messages = [
+      {
+        id: "assistant",
+        role: "assistant",
+        parts: [{ type: "text", text: "OK" }],
+      },
+    ] as ChatMessage[];
+
+    const hook = renderHook(
+      ({ status }) =>
+        useChatPerformance({ tracker, chatId: "chat", messages, status }),
+      { initialProps: { status: "streaming" } },
+    );
+    act(() => {
+      tracker.start("chat", "ask", []);
+    });
+    hook.rerender({ status: "streaming" });
+    expect(rafSpy).not.toHaveBeenCalled();
+
+    hook.rerender({ status: "ready" });
+    expect(rafSpy).not.toHaveBeenCalled();
+    expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
+      "chat_visible_response_performance",
+      expect.objectContaining({
+        visible_text_observed: false,
+        first_visible_text_ms: null,
+      }),
+    );
+    hook.unmount();
+  });
+
+  it("hoists viewport rect lookup across multiple nodes and throttles rapid streaming chunks", async () => {
+    document.body.innerHTML =
+      '<div data-testid="messages-container">' +
+      '<div data-performance-message-id="assistant" data-performance-text-length="2"></div>' +
+      '<div data-performance-message-id="assistant" data-performance-text-length="3"></div>' +
+      '<div data-performance-message-id="assistant" data-performance-text-length="4"></div>' +
+      "</div>";
+
+    const viewport = document.querySelector(
+      '[data-testid="messages-container"]',
+    )!;
+    const viewportRectSpy = jest
+      .spyOn(viewport, "getBoundingClientRect")
+      .mockReturnValue({
+        top: 0,
+        bottom: 600,
+        left: 0,
+        right: 800,
+        width: 800,
+        height: 600,
+      } as DOMRect);
+    for (const node of document.querySelectorAll(
+      "[data-performance-message-id]",
+    )) {
+      jest.spyOn(node, "getBoundingClientRect").mockReturnValue({
+        width: 100,
+        height: 30,
+        top: 10,
+        bottom: 40,
+        left: 0,
+        right: 100,
+      } as DOMRect);
+    }
+
+    const tracker = new ChatPerformanceTracker();
+    const makeMessages = (text: string) =>
+      [
+        {
+          id: "assistant",
+          role: "assistant",
+          parts: [{ type: "text", text }],
+        },
+      ] as ChatMessage[];
+
+    const hook = renderHook(
+      ({ messages, status }) =>
+        useChatPerformance({ tracker, chatId: "chat", messages, status }),
+      {
+        initialProps: {
+          messages: makeMessages("first"),
+          status: "submitted",
+        },
+      },
+    );
+    act(() => {
+      tracker.start("chat", "ask", []);
+    });
+
+    // First visible chunk measures immediately (no throttle delay) and reads
+    // viewport rect once for all 3 nodes.
+    hook.rerender({
+      messages: makeMessages("first chunk"),
+      status: "streaming",
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(50);
+    });
+    expect(viewportRectSpy).toHaveBeenCalledTimes(1);
+
+    // Rapid chunks within 200ms are throttled instead of measuring on every chunk.
+    viewportRectSpy.mockClear();
+    hook.rerender({ messages: makeMessages("chunk 2"), status: "streaming" });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(50);
+    });
+    hook.rerender({ messages: makeMessages("chunk 3"), status: "streaming" });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(50);
+    });
+    expect(viewportRectSpy).not.toHaveBeenCalled();
+
+    // After the throttle window elapses, the trailing measurement executes once.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(200);
+    });
+    expect(viewportRectSpy).toHaveBeenCalledTimes(1);
+    hook.unmount();
+  });
 });

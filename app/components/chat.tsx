@@ -177,6 +177,18 @@ const AGENT_LONG_SILENT_COMPLETION_POLL_INTERVAL_MS = 5_000;
 const AGENT_LONG_ACTIVE_COMPLETION_POLL_INTERVAL_MS = 15_000;
 const AGENT_LONG_COMPLETION_STOP_GRACE_MS = 2_000;
 const AGENT_LONG_COMPLETION_REQUEST_TIMEOUT_MS = 8_000;
+// Only stream parts read from DataStreamProvider (by useAutoResume and
+// useAutoContinue) belong in shared dataStream state. High-volume parts such as
+// data-terminal, data-subagent-lifecycle, and data-file-metadata are handled
+// directly in onData / message.parts and must not be duplicated into state.
+const SHARED_DATA_STREAM_PART_TYPES = new Set<string>([
+  "data-appendMessage",
+  "data-auto-continue",
+]);
+
+export const shouldAppendToSharedDataStream = (partType: string): boolean =>
+  SHARED_DATA_STREAM_PART_TYPES.has(partType);
+
 type MessagePaginationStatus =
   "LoadingFirstPage" | "CanLoadMore" | "LoadingMore" | "Exhausted";
 
@@ -1515,7 +1527,9 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       // display diagnostics, neither Agent progress nor shared stream data.
       if (dataPart.type === CONTEXT_USAGE_PART_TYPE) return;
       agentLongHasVisibleProgressRef.current = true;
-      appendDataPart({ ...dataPart, __chatId: chatId });
+      if (shouldAppendToSharedDataStream(dataPart.type)) {
+        appendDataPart({ ...dataPart, __chatId: chatId });
+      }
       switch (dataPart.type) {
         case "data-cloud-connection-error": {
           setCloudConnectionFailure((prior) => ({

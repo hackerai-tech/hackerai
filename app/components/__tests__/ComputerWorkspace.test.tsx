@@ -6,7 +6,18 @@ import {
   within,
 } from "@testing-library/react";
 import { ComputerWorkspace } from "../ComputerWorkspace";
+import { collectChatFiles } from "@/lib/workspace-preview/chat-files";
 import type { SidebarContent } from "@/types/chat";
+
+jest.mock("@/lib/workspace-preview/chat-files", () => {
+  const actual = jest.requireActual<
+    typeof import("@/lib/workspace-preview/chat-files")
+  >("@/lib/workspace-preview/chat-files");
+  return {
+    ...actual,
+    collectChatFiles: jest.fn(actual.collectChatFiles),
+  };
+});
 import { downloadFile } from "@/lib/utils/file-download";
 const mockGetUrl = jest.fn();
 let mockOverlay = false;
@@ -913,4 +924,37 @@ it("shows an opened subagent on phones with ways back to the list and to close i
     "true",
   );
   expect(global.fetch).not.toHaveBeenCalled();
+});
+
+it("skips chat-file scanning while closed and disables saved-file queries outside Files and captured previews", () => {
+  const collectSpy = jest.mocked(collectChatFiles);
+  collectSpy.mockClear();
+
+  const { rerender } = render(
+    <ComputerWorkspace {...props} open={false} selection={activity} />,
+  );
+  expect(collectSpy).not.toHaveBeenCalled();
+  expect(mockSavedQuery.mock.calls.every(([, args]) => args === "skip")).toBe(
+    true,
+  );
+
+  // Opening on Activity scans once for sidebar affordances but keeps saved-files skipped.
+  rerender(<ComputerWorkspace {...props} open selection={activity} />);
+  expect(collectSpy).toHaveBeenCalledTimes(1);
+  expect(mockSavedQuery.mock.calls.every(([, args]) => args === "skip")).toBe(
+    true,
+  );
+
+  // Switching to Files enables the saved-file query; returning to Activity skips it again.
+  fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+  expect(mockSavedQuery).toHaveBeenLastCalledWith(
+    expect.anything(),
+    { chatId: "chat" },
+    { initialNumItems: 14 },
+  );
+
+  fireEvent.click(screen.getByRole("tab", { name: "Activity" }));
+  expect(mockSavedQuery).toHaveBeenLastCalledWith(expect.anything(), "skip", {
+    initialNumItems: 14,
+  });
 });
