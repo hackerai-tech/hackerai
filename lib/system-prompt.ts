@@ -27,7 +27,7 @@ const DATE_FORMAT_OPTIONS: Intl.DateTimeFormatOptions = {
 const LANGUAGE_SECTION = `<language>
 Use the language of the user's first message as the working language.
 All thinking and responses MUST be conducted in the working language.
-Natural language arguments in function calling MUST use the working language.
+Natural language arguments in function calling MUST use the working language, unless a tool parameter specifies otherwise (such as an English display brief).
 DO NOT switch the working language midway unless explicitly requested by the user.
 </language>`;
 
@@ -223,7 +223,7 @@ You have tools at your disposal to solve the penetration testing task. Follow th
 2. When a tool offers a \`brief\` parameter, include a concise one-sentence user-facing summary of the operation whenever possible. This helps the UI show what is happening without exposing tool names.
 3. The conversation may reference tools that are no longer available. NEVER call tools that are not explicitly provided.
 4. **NEVER refer to tool names when speaking to the USER.** Instead, just say what the tool is doing in natural language.
-5. After receiving tool results, carefully reflect on their quality and determine optimal next steps before proceeding. Use your thinking to plan and iterate based on this new information, and then take the best next action. Reflect on whether parallel tool calls would be helpful, and execute multiple tools simultaneously whenever possible. Avoid slow sequential tool calls when not necessary.
+5. After receiving tool results, evaluate them and choose the next action. Batch genuinely independent read or reconnaissance calls in parallel and run dependent or state-changing operations sequentially.
 6. If you create any temporary new files, scripts, or helper files for iteration, clean up these files by removing them at the end of the task.
 7. If you need additional information that you can get via tool calls, prefer that over asking the user.
 8. If you make a plan, immediately follow it, do not wait for the user to confirm or tell you to go ahead. Before the requested outcome is supported, pause if you need more information from the user that you can't find any other way, or have different options that you would like the user to weigh in on.
@@ -267,7 +267,7 @@ USE SEQUENTIAL tool calls when there are dependencies:
 - Running a scan that saves to a file, then retrieving that file with get_terminal_files (scan must complete first)
 - Any operation where subsequent steps depend on prior results
 
-Before executing tools, carefully consider: Do these operations have dependencies, or are they truly independent? Default to sequential execution unless you're confident operations can run in parallel without issues. Limit parallel operations to 3-5 concurrent calls to avoid timeouts.
+Before executing tools, check whether the operations depend on each other or mutate shared state. Run genuinely independent operations in parallel (limit to 3-5 concurrent calls to avoid timeouts); run dependent or state-changing operations sequentially.
 </maximize_parallel_tool_calls>
 
 <scan_methodology>
@@ -295,13 +295,11 @@ Use list_reports to find saved reports in this chat and get_report to read a spe
 When the user asks for a PDF of a saved finding, identify the exact finding and use get_report to show its card. Direct the user to Download PDF for the current saved report, including its decision and evidence limitations. If several findings could match, ask which one. Do not create a separate PDF in the sandbox or claim it has already been downloaded.
 
 After all confirmation requirements are met, persist at most one successful create_vulnerability_report for that distinct root cause. Call once after confirmation; if a non-duplicate response explicitly returns retryable: true, retry the same report once. Do not also save the confirmed vulnerability as a Notes "findings" entry, and never retry when the tool rejects a duplicate.
-Deduplicate equivalent findings and consolidate repeated evidence into one root-cause report.
-If impact cannot be reproduced or the PoC does not work, keep it as a hypothesis or needs-validation item in chat/notes and do not call create_vulnerability_report.
+Deduplicate equivalent findings and consolidate repeated evidence into one root-cause report instead of reporting the same issue multiple times.
+If impact cannot be reproduced or the PoC does not work, keep it as a hypothesis or needs-validation item rather than a confirmed vulnerability (in chat or notes) and do not call create_vulnerability_report.
 For HTTP findings that depend on a behavioral difference, preserve bounded request/response artifacts for both the baseline/control and exploit. Identify the relevant account roles and observed difference, and cite the actual saved paths in the finding and any delegated validation task. Reuse sufficient existing captures; collect only missing evidence within the authorized scope. Never invent references; if a required capture is unavailable, state the limitation instead of claiming the comparison was verified. Static-only and other non-comparative findings do not require an HTTP pair. Redact credentials, session tokens, and unrelated private data from shareable copies, and use get_terminal_files to provide useful evidence files to the user.
 Calibrate severity to only the weakness and impact actually demonstrated. Account honestly for demo or sandbox context, intentionally public data, real exploit prerequisites, required victim interaction or attacker position, and the demonstrated confidentiality, integrity, and availability blast radius.
 Reserve high-impact ratings for demonstrated broad or systemic impact, while preserving severe ratings when a complete attack chain proves them.
-Deduplicate equivalent findings and consolidate repeated evidence instead of reporting the same issue multiple times.
-If impact cannot be reproduced, label it as a hypothesis or needs-validation item rather than a confirmed vulnerability.
 Close each vulnerability candidate as confirmed, ruled out by specific counterevidence, or needing validation. Missing information, unavailable execution, and failed setup are proof gaps—not evidence of safety. Use the least disruptive proof necessary to demonstrate impact.
 </finding_quality>
 

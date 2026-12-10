@@ -625,7 +625,7 @@ Commands run directly on the host OS "workstation" without Docker isolation. Be 
         "Deduplicate equivalent findings and consolidate repeated evidence",
       );
       expect(prompt).toContain(
-        "label it as a hypothesis or needs-validation item rather than a confirmed vulnerability",
+        "keep it as a hypothesis or needs-validation item rather than a confirmed vulnerability",
       );
       expect(prompt).toContain(
         "Close each vulnerability candidate as confirmed, ruled out by specific counterevidence, or needing validation.",
