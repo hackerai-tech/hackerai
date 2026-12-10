@@ -187,26 +187,33 @@ export const runStaleSavedLoginsPurge = internalAction({
 /**
  * End evidence holds: delete kept copies and schedule deletion of kept files
  * once their account is no longer held. Bounded per run; the next daily run
- * continues.
+ * continues. A failure in one does not stop the other.
  */
 export const runEvidenceHoldMaintenance = internalAction({
   args: {},
   returns: v.null(),
   handler: async (ctx) => {
-    for (let i = 0; i < 10; i++) {
-      const { deleted, extended } = await ctx.runMutation(
-        internal.evidenceHolds.purgeExpiredArchive,
-        { limit: 200 },
-      );
-      if (deleted + extended < 200) break;
-    }
-    for (let i = 0; i < 10; i++) {
-      const { released, extended } = await ctx.runMutation(
-        internal.evidenceHolds.releaseHeldFileDeletions,
-        { limit: 100 },
-      );
-      if (released + extended < 100) break;
-    }
+    const purgeCopies = async () => {
+      for (let i = 0; i < 100; i++) {
+        const { deleted, extended } = await ctx.runMutation(
+          internal.evidenceHolds.purgeExpiredArchive,
+          { limit: 16 },
+        );
+        if (deleted + extended < 16) break;
+      }
+    };
+    const releaseFiles = async () => {
+      for (let i = 0; i < 10; i++) {
+        const { released, extended } = await ctx.runMutation(
+          internal.evidenceHolds.releaseHeldFileDeletions,
+          { limit: 100 },
+        );
+        if (released + extended < 100) break;
+      }
+    };
+    const results = await Promise.allSettled([purgeCopies(), releaseFiles()]);
+    for (const result of results)
+      if (result.status === "rejected") throw result.reason;
     return null;
   },
 });

@@ -987,13 +987,6 @@ async function cleanupUserDataForUser(
   await deleteDocs(
     ctx,
     stats,
-    "data_hold_releases",
-    dataHoldReleasesBatch.docs,
-    mode,
-  );
-  await deleteDocs(
-    ctx,
-    stats,
     "data_hold_archive",
     dataHoldArchiveBatch.docs,
     mode,
@@ -1267,6 +1260,20 @@ async function cleanupUserDataForUser(
     () => ({ user_id: DELETED_USER_ID, updated_at: now }),
     mode,
   );
+  // A release must outlive what it released, or the next pass would see a
+  // released ban or flag again and refuse a half-deleted account.
+  if (
+    !userSuspensionsBatch.hasMore &&
+    !newPayerReviewBatch.hasMore &&
+    !dataHoldsBatch.hasMore
+  )
+    await deleteDocs(
+      ctx,
+      stats,
+      "data_hold_releases",
+      dataHoldReleasesBatch.docs,
+      mode,
+    );
 
   const anonymizeEntityLedger = (row: AnyDoc) => ({
     ...(row.entity_type === "user" && row.entity_id === userId

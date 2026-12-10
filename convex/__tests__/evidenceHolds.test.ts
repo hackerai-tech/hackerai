@@ -495,5 +495,79 @@ describe("operator holds", () => {
     await expect(holdOf(fake, "short")).resolves.toEqual({
       preserveUntil: NOW + 90 * DAY,
     });
+
+    // Placing a released hold again starts it over.
+    await run(holds.release, fake, {
+      ...operator,
+      userId: "flagged",
+      reason: "Resolved",
+    });
+    await expect(holdOf(fake, "flagged")).resolves.toBeNull();
+    jest.spyOn(Date, "now").mockReturnValue(NOW + DAY);
+    await expect(place(fake)).resolves.toBe(first);
+    await expect(holdOf(fake, "flagged")).resolves.toEqual({
+      preserveUntil: yearsAfter(NOW + DAY, 1),
+    });
+  });
+
+  it("frees kept copies and files on release, keeping what a ban still holds", async () => {
+    const fake = database();
+    await review(fake, "flagged", "in_1", "suspicious", NOW - DAY);
+    await suspend(fake, "banned", "security_abuse", {
+      status: "active",
+      created_at: NOW - DAY,
+    });
+    const stampedUntil = yearsAfter(NOW, 3);
+    for (const userId of ["flagged", "banned"])
+      // More than one batch of each, so the release continues where it left off.
+      for (let i = 0; i < 101; i++) {
+        if (i < 17)
+          await archiveDocument(fake.db as any, {
+            userId,
+            table: "notes",
+            doc: { _id: `note-${userId}-${i}`, user_id: userId },
+            change: "deleted",
+            archivedBy: "notes:deleteUserNote",
+            preserveUntil: stampedUntil,
+          });
+        await fake.db.insert("pendingFileDeletions", {
+          user_id: userId,
+          s3_key: `users/${userId}/${i}`,
+          held_until: stampedUntil,
+        });
+      }
+
+    for (const userId of ["flagged", "banned"]) {
+      fake.scheduler.runAfter.mockClear();
+      await run(holds.release, fake, {
+        ...operator,
+        userId,
+        reason: "Mistake",
+      });
+      for (let next; (next = fake.scheduler.runAfter.mock.calls.shift());) {
+        expect(next[1]).toBe("evidenceHolds.shortenAfterRelease");
+        await run(holds.shortenAfterRelease, fake, next[2]);
+      }
+    }
+
+    const keptUntil = (userId: string) =>
+      new Set([
+        ...fake.tables.data_hold_archive
+          .filter((row) => row.user_id === userId)
+          .map((row) => row.preserve_until),
+        ...fake.tables.pendingFileDeletions
+          .filter((row) => row.user_id === userId)
+          .map((row) => row.held_until),
+      ]);
+    expect(keptUntil("flagged")).toEqual(new Set([NOW]));
+    expect(keptUntil("banned")).toEqual(new Set([yearsAfter(NOW - DAY, 3)]));
+
+    // The next daily run deletes the released account's copies.
+    jest.spyOn(Date, "now").mockReturnValue(NOW + 1);
+    while ((await run(holds.purgeExpiredArchive, fake, { limit: 16 })).deleted);
+    expect(
+      fake.tables.data_hold_archive.map((row) => row.user_id),
+    ).not.toContain("flagged");
+    expect(fake.tables.data_hold_archive).toHaveLength(17);
   });
 });

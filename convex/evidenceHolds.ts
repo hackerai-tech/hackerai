@@ -19,6 +19,10 @@ const holdValidator = v.union(
 );
 const MAX_REASON_LENGTH = 500;
 const DAY_MS = 24 * 60 * 60 * 1000;
+// Copy parts are up to 512 KiB, so 16 rows stay well inside a mutation's
+// read and write limits even when every one is rewritten.
+const ARCHIVE_ROWS_PER_BATCH = 16;
+const RECEIPTS_PER_BATCH = 100;
 
 function boundedReason(reason: string) {
   const trimmed = reason.trim();
@@ -67,37 +71,47 @@ export const place = mutation({
   returns: v.id("data_holds"),
   handler: async (ctx, args) => {
     assertAbuseOperator(args.serviceKey, args.actor);
-    const existing = await ctx.db
-      .query("data_holds")
-      .withIndex("by_reference", (q) => q.eq("reference", args.reference))
-      .unique();
-    if (existing) {
-      if (existing.user_id !== args.userId)
-        throw new Error("Reference already holds another account");
-      return existing._id;
-    }
     const now = Date.now();
-    const longest = yearsAfter(now, BAN_HOLD_YEARS);
     const expiresAt =
       args.days === undefined
         ? yearsAfter(now, FLAG_HOLD_YEARS)
         : now + Math.round(args.days) * DAY_MS;
-    if (!(expiresAt > now && expiresAt <= longest))
+    if (!(expiresAt > now && expiresAt <= yearsAfter(now, BAN_HOLD_YEARS)))
       throw new Error("A hold lasts 1 day to 3 years");
-    return await ctx.db.insert("data_holds", {
+    const hold = {
       user_id: args.userId,
       reference: args.reference,
       reason: boundedReason(args.reason),
       actor: args.actor,
       started_at: now,
       expires_at: expiresAt,
-    });
+    };
+
+    const existing = await ctx.db
+      .query("data_holds")
+      .withIndex("by_reference", (q) => q.eq("reference", args.reference))
+      .unique();
+    if (!existing) return await ctx.db.insert("data_holds", hold);
+    if (existing.user_id !== args.userId)
+      throw new Error("Reference already holds another account");
+    const release = await ctx.db
+      .query("data_hold_releases")
+      .withIndex("by_user_and_released_at", (q) => q.eq("user_id", args.userId))
+      .order("desc")
+      .first();
+    const stillHolding =
+      existing.expires_at > now &&
+      existing.started_at > (release?.released_at ?? 0);
+    // Placing an ended or released hold again starts it over.
+    if (!stillHolding) await ctx.db.replace(existing._id, hold);
+    return existing._id;
   },
 });
 
 /**
  * End every hold that began before now, for example after a ban issued by
  * mistake. A suspension that is still active keeps holding until resolved.
+ * Copies and files already kept become due by the end of what still holds.
  */
 export const release = mutation({
   args: { ...operatorArgs, userId: v.string(), reason: v.string() },
@@ -110,7 +124,64 @@ export const release = mutation({
       actor: args.actor,
       reason: boundedReason(args.reason),
     });
+    await ctx.scheduler.runAfter(
+      0,
+      internal.evidenceHolds.shortenAfterRelease,
+      {
+        userId: args.userId,
+      },
+    );
     return await getEvidenceHold(ctx.db, args.userId);
+  },
+});
+
+/**
+ * Bring forward the keep-until dates of a released account's copies and
+ * files to the end of any hold that remains, or now. The daily maintenance
+ * then deletes them, or keeps them if the account is held again by then.
+ * Files first, then copies one page at a time.
+ */
+export const shortenAfterRelease = internalMutation({
+  args: { userId: v.string(), archiveCursor: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, { userId, archiveCursor }) => {
+    const hold = await getEvidenceHold(ctx.db, userId);
+    const keepUntil = hold?.preserveUntil ?? Date.now();
+    if (archiveCursor === undefined) {
+      const receipts = await ctx.db
+        .query("pendingFileDeletions")
+        .withIndex("by_user_and_held_until", (q) =>
+          q.eq("user_id", userId).gt("held_until", keepUntil),
+        )
+        .take(RECEIPTS_PER_BATCH);
+      for (const receipt of receipts)
+        await ctx.db.patch(receipt._id, { held_until: keepUntil });
+      if (receipts.length === RECEIPTS_PER_BATCH) {
+        await ctx.scheduler.runAfter(
+          0,
+          internal.evidenceHolds.shortenAfterRelease,
+          { userId },
+        );
+        return null;
+      }
+    }
+    const page = await ctx.db
+      .query("data_hold_archive")
+      .withIndex("by_user_and_archived_at", (q) => q.eq("user_id", userId))
+      .paginate({
+        cursor: archiveCursor ?? null,
+        numItems: ARCHIVE_ROWS_PER_BATCH,
+      });
+    for (const row of page.page)
+      if (row.preserve_until > keepUntil)
+        await ctx.db.patch(row._id, { preserve_until: keepUntil });
+    if (!page.isDone)
+      await ctx.scheduler.runAfter(
+        0,
+        internal.evidenceHolds.shortenAfterRelease,
+        { userId, archiveCursor: page.continueCursor },
+      );
+    return null;
   },
 });
 
@@ -183,7 +254,7 @@ export const purgeExpiredArchive = internalMutation({
     const rows = await ctx.db
       .query("data_hold_archive")
       .withIndex("by_preserve_until", (q) => q.lt("preserve_until", now))
-      .take(Math.max(1, Math.min(args.limit, 200)));
+      .take(Math.max(1, Math.min(args.limit, ARCHIVE_ROWS_PER_BATCH)));
     const holdFor = evidenceHoldLookup(ctx.db);
     let deleted = 0;
     let extended = 0;
@@ -216,7 +287,7 @@ export const releaseHeldFileDeletions = internalMutation({
       .withIndex("by_held_until", (q) =>
         q.gte("held_until", 0).lt("held_until", now),
       )
-      .take(Math.max(1, Math.min(args.limit, 100)));
+      .take(Math.max(1, Math.min(args.limit, RECEIPTS_PER_BATCH)));
     const holdFor = evidenceHoldLookup(ctx.db);
     let released = 0;
     let extended = 0;

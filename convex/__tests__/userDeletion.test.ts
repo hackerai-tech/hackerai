@@ -1349,6 +1349,48 @@ describe("userDeletion", () => {
     expect(scheduler.runAfter).not.toHaveBeenCalled();
   });
 
+  it("finishes deleting an account whose ban was released, across passes", async () => {
+    const { deleteAllUserDataByService, DELETED_USER_ID } =
+      await import("../userDeletion");
+    const tables = seedTables();
+    const now = Date.now();
+    tables.user_suspensions = [
+      {
+        _id: "lifted-ban",
+        user_id: "user_123",
+        status: "resolved",
+        category: "security_abuse",
+        created_at: now - 2 * 86_400_000,
+        resolved_at: now - 86_400_000,
+        updated_at: now - 86_400_000,
+      },
+    ];
+    tables.data_hold_releases = [
+      { _id: "release-user", user_id: "user_123", released_at: now - 1000 },
+    ];
+    // Enough usage to leave the suspension for a later pass.
+    tables.usage_logs = Array.from({ length: 150 }, (_, i) => ({
+      _id: `usage-${i}`,
+      user_id: "user_123",
+    }));
+    const { ctx } = createMockCtx(tables);
+    const args = { serviceKey: "service_key", userId: "user_123" };
+
+    let passes = 0;
+    let stats: { hasMore: boolean };
+    do {
+      stats = await deleteAllUserDataByService.handler(ctx as any, args);
+      passes++;
+    } while (stats.hasMore && passes < 10);
+
+    expect(passes).toBeGreaterThan(1);
+    expect(stats.hasMore).toBe(false);
+    expect(row(tables, "user_suspensions", "lifted-ban")).toMatchObject({
+      user_id: DELETED_USER_ID,
+    });
+    expect(tables.data_hold_releases).toEqual([]);
+  });
+
   it("deletes kept files once a hold has ended, ten per batch", async () => {
     const { deleteAllUserDataByService } = await import("../userDeletion");
     const tables = seedTables();
