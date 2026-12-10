@@ -100,7 +100,7 @@ patchedDependencies:
     hash: c21475a6dddf7d6e51aea14c31c14bb4cd80eeafb6f8ea8b669cb8985d98429e
     path: patches/brace-expansion@5.0.12.patch
   convex@1.51.0:
-    hash: c93828b110099b0aad7753174144850943b1981ea88fc24d7bb85b615275a361
+    hash: b6d60f12fe50007d39cb7beb609b257cf1c5ba27fc974e39d6e82d17df83f270
     path: patches/convex@1.51.0.patch
   resumable-stream@2.2.13:
     hash: 10637d9574b54edf9e3632eb1e4bfad1f106af41b3a8227a04a2d3d81a204995
@@ -139,10 +139,10 @@ importers:
         version: 3.1185.0
       '@convex-dev/aggregate':
         specifier: ^0.2.2
-        version: 0.2.2(convex@1.51.0(patch_hash=c93828b110099b0aad7753174144850943b1981ea88fc24d7bb85b615275a361)(react@19.3.1))
+        version: 0.2.2(convex@1.51.0(patch_hash=b6d60f12fe50007d39cb7beb609b257cf1c5ba27fc974e39d6e82d17df83f270)(react@19.3.1))
       '@convex-dev/workos':
         specifier: ^0.0.3
-        version: 0.0.3(convex@1.51.0(patch_hash=c93828b110099b0aad7753174144850943b1981ea88fc24d7bb85b615275a361)(react@19.3.1))(react@19.3.1)
+        version: 0.0.3(convex@1.51.0(patch_hash=b6d60f12fe50007d39cb7beb609b257cf1c5ba27fc974e39d6e82d17df83f270)(react@19.3.1))(react@19.3.1)
       '@dnd-kit/core':
         specifier: 6.3.1
         version: 6.3.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -292,7 +292,7 @@ importers:
         version: 2.1.1
       convex:
         specifier: 1.51.0
-        version: 1.51.0(patch_hash=c93828b110099b0aad7753174144850943b1981ea88fc24d7bb85b615275a361)(react@19.3.1)
+        version: 1.51.0(patch_hash=b6d60f12fe50007d39cb7beb609b257cf1c5ba27fc974e39d6e82d17df83f270)(react@19.3.1)
       date-fns:
         specifier: 4.4.0
         version: 4.4.0
@@ -9504,14 +9504,14 @@ snapshots:
     dependencies:
       '@bufbuild/protobuf': 2.17.0
 
-  '@convex-dev/aggregate@0.2.2(convex@1.51.0(patch_hash=c93828b110099b0aad7753174144850943b1981ea88fc24d7bb85b615275a361)(react@19.3.1))':
+  '@convex-dev/aggregate@0.2.2(convex@1.51.0(patch_hash=b6d60f12fe50007d39cb7beb609b257cf1c5ba27fc974e39d6e82d17df83f270)(react@19.3.1))':
     dependencies:
-      convex: 1.51.0(patch_hash=c93828b110099b0aad7753174144850943b1981ea88fc24d7bb85b615275a361)(react@19.3.1)
+      convex: 1.51.0(patch_hash=b6d60f12fe50007d39cb7beb609b257cf1c5ba27fc974e39d6e82d17df83f270)(react@19.3.1)
 
-  '@convex-dev/workos@0.0.3(convex@1.51.0(patch_hash=c93828b110099b0aad7753174144850943b1981ea88fc24d7bb85b615275a361)(react@19.3.1))(react@19.3.1)':
+  '@convex-dev/workos@0.0.3(convex@1.51.0(patch_hash=b6d60f12fe50007d39cb7beb609b257cf1c5ba27fc974e39d6e82d17df83f270)(react@19.3.1))(react@19.3.1)':
     dependencies:
       '@workos-inc/authkit-react': 0.16.1(react@19.3.1)
-      convex: 1.51.0(patch_hash=c93828b110099b0aad7753174144850943b1981ea88fc24d7bb85b615275a361)(react@19.3.1)
+      convex: 1.51.0(patch_hash=b6d60f12fe50007d39cb7beb609b257cf1c5ba27fc974e39d6e82d17df83f270)(react@19.3.1)
       react: 19.3.1
 
   '@cspotcode/source-map-support@0.8.1':
@@ -10489,7 +10489,7 @@ snapshots:
       '@smithy/util-utf8': 4.2.2
       '@upstash/ratelimit': 2.2.4(@upstash/redis@1.41.1)
       '@upstash/redis': 1.41.1
-      convex: 1.51.0(patch_hash=c93828b110099b0aad7753174144850943b1981ea88fc24d7bb85b615275a361)(react@19.3.1)
+      convex: 1.51.0(patch_hash=b6d60f12fe50007d39cb7beb609b257cf1c5ba27fc974e39d6e82d17df83f270)(react@19.3.1)
       d3-dsv: 3.0.1
       google-auth-library: 10.5.0
       ignore: 7.0.5
@@ -13251,7 +13251,7 @@ snapshots:
       - bufferutil
       - utf-8-validate
 
-  convex@1.51.0(patch_hash=c93828b110099b0aad7753174144850943b1981ea88fc24d7bb85b615275a361)(react@19.3.1):
+  convex@1.51.0(patch_hash=b6d60f12fe50007d39cb7beb609b257cf1c5ba27fc974e39d6e82d17df83f270)(react@19.3.1):
     dependencies:
       esbuild: 0.27.0
       prettier: 3.10.2
