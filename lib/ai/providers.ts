@@ -1589,6 +1589,7 @@ export const modelCutoffDates: Partial<Record<ModelName, string>> &
   "model-glm-5.3-flash": "August 2026",
   "model-glm-5.3-flash-pro": "August 2026",
   "model-glm-5.3-flash-agent": "August 2026",
+  [DEEPSEEK_1017_MODEL_KEY]: "August 2026",
   "model-deepseek-v4-flash-vision": "August 2026",
   "model-deepseek-v4-flash-vision-pro": "August 2026",
   "fallback-agent-model": "August 2026",
