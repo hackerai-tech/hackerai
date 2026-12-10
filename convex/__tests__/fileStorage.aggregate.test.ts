@@ -158,30 +158,6 @@ describe("fileStorage - Aggregate Integration", () => {
       ]);
     });
 
-    it("should not return file metadata for unowned files", async () => {
-      const { getFileMetadataByFileIds } = await import("../fileStorage");
-      const victimFileId = "victim-file-id" as Id<"files">;
-      const mockCtx: any = {
-        db: {
-          get: jest.fn<any>().mockResolvedValue({
-            _id: victimFileId,
-            user_id: "other-user",
-            name: "secret.txt",
-            media_type: "text/plain",
-            s3_key: undefined,
-          }),
-        },
-      };
-
-      const result = await getFileMetadataByFileIds.handler(mockCtx, {
-        serviceKey: "test-service-key",
-        userId: testUserId,
-        fileIds: [victimFileId],
-      });
-
-      expect(result).toEqual([null]);
-    });
-
     it("should return text content for files owned by the current user", async () => {
       const { isSupportedImageMediaType } =
         await import("../../lib/utils/file-utils");

@@ -20,23 +20,6 @@ import {
 
 const auth = { serviceKey: v.string() };
 
-export const recordLinkOpen = mutation({
-  args: { ...auth, code: v.string() },
-  returns: v.null(),
-  handler: async (ctx, args) => {
-    validateServiceKey(args.serviceKey);
-    const partner = await ctx.db
-      .query("influencer_partners")
-      .withIndex("by_code", (q) => q.eq("code", args.code))
-      .unique();
-    if (partner?.active)
-      await ctx.db.patch(partner._id, {
-        link_opens: (partner.link_opens ?? 0) + 1,
-      });
-    return null;
-  },
-});
-
 export const createPartner = mutation({
   args: {
     ...auth,

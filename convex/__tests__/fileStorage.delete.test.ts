@@ -52,8 +52,6 @@ jest.mock("../_generated/api", () => ({
     s3Cleanup: {
       deleteTrackedS3Object: "internal.s3Cleanup.deleteTrackedS3Object",
       deleteS3ObjectAction: "internal.s3Cleanup.deleteS3ObjectAction",
-      deleteS3ObjectsBatchAction:
-        "internal.s3Cleanup.deleteS3ObjectsBatchAction",
     },
   },
 }));

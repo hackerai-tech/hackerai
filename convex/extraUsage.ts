@@ -1,8 +1,5 @@
 import { recordWalletDebit } from "./lib/settlementReceipts";
-import {
-  extraUsageBundlesEnabled,
-  getExtraUsageBundle,
-} from "../lib/billing/extra-usage-bundles";
+import { getExtraUsageBundle } from "../lib/billing/extra-usage-bundles";
 import {
   internalMutation,
   mutation,
@@ -1847,15 +1844,5 @@ export const recordAutoReloadOutcome = internalMutation({
     });
 
     return { autoReloadDisabled: shouldDisable, consecutiveFailures: next };
-  },
-});
-
-/** Same server gate used for displaying offers and creating checkout sessions. */
-export const areBundlesAvailable = query({
-  args: {},
-  returns: v.boolean(),
-  handler: async (ctx) => {
-    const identity = await ctx.auth.getUserIdentity();
-    return !!identity && extraUsageBundlesEnabled(identity.subject);
   },
 });

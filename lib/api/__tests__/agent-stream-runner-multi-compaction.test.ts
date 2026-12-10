@@ -57,8 +57,6 @@ jest.mock("@/lib/db/model-history", () => ({
 jest.mock("@/lib/posthog/server", () => ({
   getPostHogBooleanFlagDecisionForUser: (...args: unknown[]) =>
     mockHistoryFlag(...args),
-  getPostHogFeatureFlagForUser: (...args: unknown[]) =>
-    mockHistoryFlag(...args),
   phLogger: { event: jest.fn(), warn: jest.fn(), info: jest.fn() },
 }));
 const mockDescribeImage = jest.fn(async () => ({
