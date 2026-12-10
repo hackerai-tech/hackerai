@@ -3,6 +3,7 @@ import type { Doc } from "./_generated/dataModel";
 import { internalMutation, mutation } from "./lib/serviceFunctions";
 import { validateServiceKey } from "./lib/utils";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
+import { evidenceHoldChecker } from "./lib/evidenceHolds";
 import {
   newPayerReviewStatusValidator,
   newPayerReviewVerdictValidator,
@@ -20,7 +21,10 @@ import {
 } from "../lib/abuse/new-payer-review-facts";
 import { NEW_PAYER_SCORE_DELAY_MS } from "../lib/abuse/new-payer-risk";
 
-/** Receipts are kept this long, then removed by the daily purge. */
+/**
+ * Receipts are kept this long, then removed by the daily purge, unless an
+ * evidence hold keeps them longer (see lib/evidenceHolds.ts).
+ */
 export const NEW_PAYER_REVIEW_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 /** A scheduled review runs a day after payment; later than this is not one. */
 const MAX_REVIEW_DELAY_MS = 7 * 24 * 60 * 60 * 1000;
@@ -409,18 +413,45 @@ export const recordExplanation = mutation({
   },
 });
 
-/** Delete receipts reviewed before the cutoff, oldest first. */
+/**
+ * Delete receipts reviewed before the cutoff, oldest first, except those of
+ * accounts under an evidence hold. Held receipts stay in the index range, so a
+ * full batch returns `resumeAfter` for the next batch to start past them.
+ */
 export const purgeExpired = internalMutation({
-  args: { cutoffTimeMs: v.number(), limit: v.number() },
-  returns: v.object({ deletedCount: v.number() }),
+  args: {
+    cutoffTimeMs: v.number(),
+    limit: v.number(),
+    after: v.optional(v.number()),
+  },
+  returns: v.object({
+    deletedCount: v.number(),
+    resumeAfter: v.union(v.number(), v.null()),
+  }),
   handler: async (ctx, args) => {
+    const limit = Math.max(1, Math.min(args.limit, 500));
+    const after = args.after;
     const expired = await ctx.db
       .query("new_payer_reviews")
       .withIndex("by_reviewed_at", (q) =>
-        q.lt("reviewed_at", args.cutoffTimeMs),
+        after === undefined
+          ? q.lt("reviewed_at", args.cutoffTimeMs)
+          : q.gt("reviewed_at", after).lt("reviewed_at", args.cutoffTimeMs),
       )
-      .take(Math.max(1, Math.min(args.limit, 500)));
-    for (const row of expired) await ctx.db.delete(row._id);
-    return { deletedCount: expired.length };
+      .take(limit);
+    const held = evidenceHoldChecker(ctx.db, Date.now());
+    let deletedCount = 0;
+    for (const row of expired) {
+      if (await held(row.user_id)) continue;
+      await ctx.db.delete(row._id);
+      deletedCount++;
+    }
+    return {
+      deletedCount,
+      resumeAfter:
+        expired.length === limit
+          ? expired[expired.length - 1].reviewed_at
+          : null,
+    };
   },
 });
