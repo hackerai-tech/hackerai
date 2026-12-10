@@ -994,10 +994,10 @@ describe("new payer review receipts", () => {
       });
     await expect(
       run(reviews.purgeExpired, ctx, { cutoffTimeMs: 10, limit: 1 }),
-    ).resolves.toEqual({ deletedCount: 1 });
+    ).resolves.toEqual({ deletedCount: 1, resumeAfter: 1 });
     await expect(
       run(reviews.purgeExpired, ctx, { cutoffTimeMs: 10, limit: 100 }),
-    ).resolves.toEqual({ deletedCount: 1 });
+    ).resolves.toEqual({ deletedCount: 1, resumeAfter: null });
     expect(stored(ctx).map((row: any) => row.stripe_invoice_id)).toEqual([
       "in_new1",
     ]);

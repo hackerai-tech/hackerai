@@ -63,6 +63,7 @@ import type * as lib_branchedChatTitle from "../lib/branchedChatTitle.js";
 import type * as lib_browserHandoffState from "../lib/browserHandoffState.js";
 import type * as lib_chatAccessSuspensions from "../lib/chatAccessSuspensions.js";
 import type * as lib_chatHistoryAccess from "../lib/chatHistoryAccess.js";
+import type * as lib_evidenceHolds from "../lib/evidenceHolds.js";
 import type * as lib_extraUsageBundleCap from "../lib/extraUsageBundleCap.js";
 import type * as lib_extraUsagePricing from "../lib/extraUsagePricing.js";
 import type * as lib_extraUsageValidation from "../lib/extraUsageValidation.js";
@@ -201,6 +202,7 @@ declare const fullApi: ApiFromModules<{
   "lib/browserHandoffState": typeof lib_browserHandoffState;
   "lib/chatAccessSuspensions": typeof lib_chatAccessSuspensions;
   "lib/chatHistoryAccess": typeof lib_chatHistoryAccess;
+  "lib/evidenceHolds": typeof lib_evidenceHolds;
   "lib/extraUsageBundleCap": typeof lib_extraUsageBundleCap;
   "lib/extraUsagePricing": typeof lib_extraUsagePricing;
   "lib/extraUsageValidation": typeof lib_extraUsageValidation;

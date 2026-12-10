@@ -709,7 +709,7 @@ describe("fileStorage - Aggregate Integration", () => {
         cutoffTimeMs: cutoffTime,
       });
 
-      expect(result).toEqual({ deletedCount: 1 });
+      expect(result).toEqual({ deletedCount: 1, resumeAfter: null });
       expect(mockFileCountAggregate.deleteIfExists).toHaveBeenCalledWith(
         mockCtx,
         mockFiles[0],
