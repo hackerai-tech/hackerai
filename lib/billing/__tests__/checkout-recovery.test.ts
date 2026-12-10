@@ -65,7 +65,10 @@ it("sends Team buyers back to seat selection without unsafe local unsubscribe he
     unsubscribeToken: "a".repeat(64),
   });
   expect(message.subject).toBe("Finish upgrading to HackerAI Team");
-  expect(message.text).toContain("#team-pricing-seat-selection");
+  // Signed-out buyers keep the yearly interval through sign-in.
+  expect(message.text).toContain(
+    "&selectedPlan=yearly#team-pricing-seat-selection",
+  );
   // Cloudflare rejects a non-HTTPS List-Unsubscribe and the whole email with it.
   expect(message.headers).toBeUndefined();
 });

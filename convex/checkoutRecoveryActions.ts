@@ -58,7 +58,12 @@ type Outcome = Omit<NoticeOutcome, "status"> & {
   status: NoticeOutcome["status"] | "canceled";
 };
 
+// Stop paging well inside the claim lease, leaving room for one more Stripe
+// page, the WorkOS lookup and the send.
+const SUBSCRIPTION_SCAN_BUDGET_MS = 30_000;
+
 async function checkCustomer(customerId: string): Promise<Outcome | null> {
+  const deadline = Date.now() + SUBSCRIPTION_SCAN_BUDGET_MS;
   try {
     const stripe = getStripe();
     const customer = await stripe.customers.retrieve(customerId);
@@ -69,6 +74,8 @@ async function checkCustomer(customerId: string): Promise<Outcome | null> {
     // Newest first; an older live subscription can sit behind canceled ones.
     let startingAfter: string | undefined;
     for (;;) {
+      if (Date.now() > deadline)
+        return { status: "retry", error: "stripe_lookup_slow" };
       const page = await stripe.subscriptions.list({
         customer: customerId,
         status: "all",

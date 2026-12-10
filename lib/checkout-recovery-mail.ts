@@ -41,9 +41,16 @@ export function checkoutRecoveryResumeUrl(
   url.searchParams.set("utm_source", "hackerai");
   url.searchParams.set("utm_medium", "email");
   url.searchParams.set("utm_campaign", "checkout_recovery");
-  url.hash = planCopy(requestedPlan).team
-    ? "team-pricing-seat-selection"
-    : "pricing";
+  if (planCopy(requestedPlan).team) {
+    // Seat selection and the sign-in handoff both read the billing interval.
+    url.searchParams.set(
+      "selectedPlan",
+      requestedPlan.includes("yearly") ? "yearly" : "monthly",
+    );
+    url.hash = "team-pricing-seat-selection";
+  } else {
+    url.hash = "pricing";
+  }
   return url.toString();
 }
 

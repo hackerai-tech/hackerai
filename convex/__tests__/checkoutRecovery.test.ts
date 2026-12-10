@@ -313,6 +313,32 @@ test("an older live subscription behind a page of canceled ones still blocks the
   expect(rows()[0]).toMatchObject({ error: "already_subscribed" });
 });
 
+test("a subscription scan that runs long is retried instead of outlasting the send lease", async () => {
+  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+  const now = jest.spyOn(Date, "now");
+  let clock = 1_800_000_000_000;
+  now.mockImplementation(() => clock);
+  // Every page is slow and another page always follows.
+  listSubscriptions.mockImplementation(async () => {
+    clock += 20_000;
+    return {
+      data: [{ id: `sub_${clock}`, status: "canceled" }],
+      has_more: true,
+    };
+  });
+  const { enqueue, attempt, rows } = harness();
+
+  await enqueue();
+  await attempt(rows()[0]._id);
+
+  expect(fetch).not.toHaveBeenCalled();
+  expect(listSubscriptions).toHaveBeenCalledTimes(2);
+  expect(rows()[0]).toMatchObject({
+    status: "pending",
+    error: "stripe_lookup_slow",
+  });
+});
+
 test("a billing hold, an unsubscribe during the lookups, or account deletion stops the reminder", async () => {
   const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
   const { ctx, run, enqueue, attempt, rows } = harness();
