@@ -240,9 +240,8 @@ export const createAgentApprovalPost =
         },
       };
       const signedInput = signAgentToolApprovalInput(unsignedInput);
-      const approvalInput = sessions.open(approvalSessionId).in;
       try {
-        await approvalInput.send(signedInput, {
+        await sessions.open(approvalSessionId).in.send(signedInput, {
           additionalHeaders: { "X-Part-Id": partId },
         });
       } catch (error) {
