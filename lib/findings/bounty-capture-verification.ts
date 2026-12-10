@@ -139,9 +139,12 @@ const matchesAnchoredWithPlaceholders = (
   haystackRaw: string,
   needleRaw: string,
   allowSemicolonParams = false,
+  trimValues = true,
 ): boolean => {
-  const haystack = normalizeNewlines(haystackRaw).trim();
-  const needle = normalizeNewlines(needleRaw).trim();
+  const haystackNorm = normalizeNewlines(haystackRaw);
+  const needleNorm = normalizeNewlines(needleRaw);
+  const haystack = trimValues ? haystackNorm.trim() : haystackNorm;
+  const needle = trimValues ? needleNorm.trim() : needleNorm;
   const segments = needle.split(PLACEHOLDER_TOKEN);
   if (segments.length === 1) {
     if (haystack === needle) return true;
@@ -194,20 +197,24 @@ const headersMatch = (
   expectedHeaders: readonly BountyHeader[],
   bodyHasPlaceholders: boolean,
 ): boolean => {
+  const used = new Set<number>();
   for (const [rawName, rawValue] of expectedHeaders) {
     const name = rawName.trim().toLowerCase();
     if (!name) continue;
     // Content-Length value changes when a secret in the body is replaced by a
     // placeholder, but the header must still exist in the capture.
     if (name === "content-length" && bodyHasPlaceholders) {
-      if (!capturedHeaders.some(([capturedName]) => capturedName === name)) {
-        return false;
-      }
+      const index = capturedHeaders.findIndex(
+        ([capturedName], idx) => !used.has(idx) && capturedName === name,
+      );
+      if (index < 0) return false;
+      used.add(index);
       continue;
     }
     const allowSemicolonParams = name === "content-type";
-    const matched = capturedHeaders.some(
-      ([capturedName, capturedValue]) =>
+    const index = capturedHeaders.findIndex(
+      ([capturedName, capturedValue], idx) =>
+        !used.has(idx) &&
         capturedName === name &&
         matchesAnchoredWithPlaceholders(
           capturedValue,
@@ -215,7 +222,8 @@ const headersMatch = (
           allowSemicolonParams,
         ),
     );
-    if (!matched) return false;
+    if (index < 0) return false;
+    used.add(index);
   }
   return true;
 };
@@ -270,13 +278,20 @@ const requestMatchesExchange = (
     return false;
   }
 
-  if (request.body && request.body.trim().length > 0) {
+  if (request.body !== undefined) {
     if (
       exchange.body === null ||
-      !matchesWithPlaceholders(exchange.body, request.body)
+      !matchesAnchoredWithPlaceholders(
+        exchange.body,
+        request.body,
+        false,
+        false,
+      )
     ) {
       return false;
     }
+  } else if (exchange.body === null || exchange.body !== "") {
+    return false;
   }
   return true;
 };
@@ -405,18 +420,23 @@ const consumeUtf8Bytes = (
   };
 };
 
+type ParsedContentLength =
+  { kind: "absent" } | { kind: "valid"; length: number } | { kind: "invalid" };
+
 const parseContentLength = (
   headers: readonly CapturedHeader[],
-): number | null => {
+): ParsedContentLength => {
   const values = headers
     .filter(([name]) => name === "content-length")
     .map(([, value]) => value.trim());
-  if (values.length === 0) return null;
-  if (!values.every((value) => /^\d+$/.test(value))) return null;
+  if (values.length === 0) return { kind: "absent" };
+  if (!values.every((value) => /^\d+$/.test(value))) return { kind: "invalid" };
   const parsed = Number(values[0]);
-  if (!Number.isSafeInteger(parsed)) return null;
-  if (values.some((value) => Number(value) !== parsed)) return null;
-  return parsed;
+  if (!Number.isSafeInteger(parsed)) return { kind: "invalid" };
+  if (values.some((value) => Number(value) !== parsed)) {
+    return { kind: "invalid" };
+  }
+  return { kind: "valid", length: parsed };
 };
 
 const hasChunkedEncoding = (headers: readonly CapturedHeader[]): boolean =>
@@ -443,13 +463,15 @@ const consumeChunkedBody = (
     if (!Number.isSafeInteger(chunkSize)) return null;
     pos = nextOffset;
     if (chunkSize === 0) {
-      // Consume optional trailers through the terminating empty line.
+      // Consume optional trailers and require the terminating empty line.
       while (pos < content.length) {
         const trailer = readRawLine(content, pos);
         pos = trailer.nextOffset;
-        if (trailer.line.trim() === "") break;
+        if (trailer.line === "") {
+          return { body: parts.join(""), nextOffset: pos };
+        }
       }
-      return { body: parts.join(""), nextOffset: pos };
+      return null;
     }
     const consumed = consumeUtf8Bytes(content, pos, chunkSize);
     if (!consumed.complete) return null;
@@ -546,8 +568,10 @@ const parseRawHttpExchanges = (content: string): CapturedExchange[] => {
     let requestBody: string | null = "";
     let resStart: ReturnType<typeof matchResponseStatusLine> = null;
     const reqChunked = !req.isCurl && hasChunkedEncoding(headers);
-    const reqContentLength =
-      req.isCurl || reqChunked ? null : parseContentLength(headers);
+    const reqContentLength: ParsedContentLength =
+      req.isCurl || reqChunked
+        ? { kind: "absent" }
+        : parseContentLength(headers);
 
     const advanceToOptionalResponse = () => {
       while (offset < content.length) {
@@ -572,10 +596,17 @@ const parseRawHttpExchanges = (content: string): CapturedExchange[] => {
         requestBody = null;
         offset = content.length;
       }
-    } else if (reqContentLength !== null) {
+    } else if (reqContentLength.kind === "invalid") {
+      requestBody = null;
+      offset = content.length;
+    } else if (reqContentLength.kind === "valid") {
       // Bound the request body by Content-Length so request-line-shaped body
       // content cannot split the body or create a synthetic exchange.
-      const consumed = consumeUtf8Bytes(content, offset, reqContentLength);
+      const consumed = consumeUtf8Bytes(
+        content,
+        offset,
+        reqContentLength.length,
+      );
       offset = consumed.nextOffset;
       if (consumed.complete) {
         requestBody = consumed.body;
@@ -676,13 +707,20 @@ const parseRawHttpExchanges = (content: string): CapturedExchange[] => {
       } else {
         const resChunked =
           !statusLine.isCurl && hasChunkedEncoding(responseHeaders);
-        const resContentLength =
+        const resContentLength: ParsedContentLength =
           statusLine.isCurl || resChunked
-            ? null
+            ? { kind: "absent" }
             : parseContentLength(responseHeaders);
 
-        if (resContentLength !== null) {
-          const consumed = consumeUtf8Bytes(content, offset, resContentLength);
+        if (resContentLength.kind === "invalid") {
+          responseBody = null;
+          offset = content.length;
+        } else if (resContentLength.kind === "valid") {
+          const consumed = consumeUtf8Bytes(
+            content,
+            offset,
+            resContentLength.length,
+          );
           offset = consumed.nextOffset;
           if (consumed.complete) {
             responseBody = consumed.body;

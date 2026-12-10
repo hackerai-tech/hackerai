@@ -865,4 +865,120 @@ describe("captureContainsStepExchange", () => {
       }),
     ).toBe(false);
   });
+
+  it("requires full request body match, distinct repeated headers, valid Content-Length, and final chunked empty line", () => {
+    // Full request body match: substring, omitted body, and whitespace-only mismatch fail closed.
+    const postCapture = [
+      "POST /items HTTP/1.1",
+      "Host: app.example.test",
+      "X-Tag: a",
+      "Content-Length: 27",
+      "",
+      '{"id":1,"role":"admin_val"}',
+    ].join("\n");
+    expect(
+      captureContainsStepExchange(postCapture, {
+        request: {
+          method: "POST",
+          url: "https://app.example.test/items",
+          headers: [],
+          body: '{"id":1',
+        },
+      }),
+    ).toBe(false);
+    expect(
+      captureContainsStepExchange(postCapture, {
+        request: {
+          method: "POST",
+          url: "https://app.example.test/items",
+          headers: [],
+        },
+      }),
+    ).toBe(false);
+    expect(
+      captureContainsStepExchange(postCapture, {
+        request: {
+          method: "POST",
+          url: "https://app.example.test/items",
+          headers: [],
+          body: '{"id":1,"role":"<ROLE_VAL>"}',
+        },
+      }),
+    ).toBe(true);
+
+    // Distinct repeated headers: two supplied X-Tag: a headers require two captured entries.
+    expect(
+      captureContainsStepExchange(postCapture, {
+        request: {
+          method: "POST",
+          url: "https://app.example.test/items",
+          headers: [
+            ["X-Tag", "a"],
+            ["X-Tag", "a"],
+          ],
+          body: '{"id":1,"role":"admin_val"}',
+        },
+      }),
+    ).toBe(false);
+    expect(
+      captureContainsStepExchange(
+        postCapture.replace("X-Tag: a\n", "X-Tag: a\nX-Tag: a\n"),
+        {
+          request: {
+            method: "POST",
+            url: "https://app.example.test/items",
+            headers: [
+              ["X-Tag", "a"],
+              ["X-Tag", "a"],
+            ],
+            body: '{"id":1,"role":"admin_val"}',
+          },
+        },
+      ),
+    ).toBe(true);
+
+    // Invalid Content-Length fails closed instead of falling back to unframed parsing.
+    const invalidCl = [
+      "GET /bad-cl HTTP/1.1",
+      "Host: app.example.test",
+      "",
+      "HTTP/1.1 200 OK",
+      "Content-Length: abc",
+      "",
+      "ok",
+    ].join("\n");
+    expect(
+      captureContainsStepExchange(invalidCl, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/bad-cl",
+          headers: [],
+        },
+        response: { status: 200, headers: [], body: "ok" },
+      }),
+    ).toBe(false);
+
+    // Chunked body missing the terminating empty line after 0\r\n fails closed.
+    const unterminatedChunked = [
+      "GET /unterminated HTTP/1.1",
+      "Host: app.example.test",
+      "",
+      "HTTP/1.1 200 OK",
+      "Transfer-Encoding: chunked",
+      "",
+      "2",
+      "ok",
+      "0",
+    ].join("\r\n");
+    expect(
+      captureContainsStepExchange(unterminatedChunked, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/unterminated",
+          headers: [],
+        },
+        response: { status: 200, headers: [], body: "ok" },
+      }),
+    ).toBe(false);
+  });
 });
