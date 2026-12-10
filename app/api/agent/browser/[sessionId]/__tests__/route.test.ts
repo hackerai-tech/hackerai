@@ -981,6 +981,88 @@ it.each<[string, Record<string, unknown>, boolean]>([
   },
 );
 
+/**
+ * The status exit2 missing-socket packet whose close proof mismatched beside a
+ * just-completed selected CLOSE. These requests carry no signal, so the owner
+ * reread's existing prerequisites fail and it is skipped.
+ */
+const selectedCloseContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "stream_status",
+  capture_error_kind: "command_exit",
+  capture_command_exit_code: 2,
+  capture_precondition_reason: "socket_stat",
+  capture_precondition_error: "missing",
+  capture_close_proof_failure_v1: "proof_mismatch",
+  capture_close_receipt_version: 1,
+  capture_close_receipt_status: "recorded",
+  capture_close_scope: "selected_session",
+  capture_close_phase: "completed",
+  capture_close_exit_code: 0,
+  capture_close_age: "lt10s",
+};
+
+it("logs the skipped selected-CLOSE reread last in spare budget only, displacing nothing", async () => {
+  const filler = (count: number) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+    );
+  const base = await failedOpenGet(selectedCloseContext, "");
+  expect(Object.entries(base).at(-1)).toEqual([
+    "capture_selected_close_reread_v1",
+    "skipped",
+  ]);
+  expect(base).toMatchObject({
+    fresh_requested: true,
+    capture_close_proof_failure_v1: "proof_mismatch",
+  });
+  // Every other field, without the outcome, as the route logged it before.
+  const others = Object.keys(base).length - 1;
+  for (const [count, keeps] of [
+    [71 - others, true],
+    [72 - others, false],
+  ] as const) {
+    jest.mocked(phLogger.info).mockClear();
+    const fields = await failedOpenGet(
+      { ...filler(count), ...selectedCloseContext },
+      "",
+    );
+    expect(Object.keys(fields)).toHaveLength(72);
+    expect(fields).toMatchObject({
+      ...filler(count),
+      capture_close_proof_failure_v1: "proof_mismatch",
+      request_id: previewRequestId,
+    });
+    if (keeps)
+      expect(Object.entries(fields).at(-1)).toEqual([
+        "capture_selected_close_reread_v1",
+        "skipped",
+      ]);
+    else expect(fields).not.toHaveProperty("capture_selected_close_reread_v1");
+  }
+});
+
+it.each<[string, Record<string, unknown>, boolean]>([
+  ["a nonfresh GET", {}, false],
+  // The higher-priority optional field displaces the proof it would sit beside.
+  ["an active eval", { capture_active_other_command_v1: "eval" }, true],
+  ["an absent proof", { capture_close_proof_failure_v1: "proof_absent" }, true],
+  ["an older CLOSE", { capture_close_age: "lt60s" }, true],
+])(
+  "omits the selected-CLOSE reread outcome for %s",
+  async (_case, override, fresh) => {
+    const fields = await failedOpenGet(
+      { ...selectedCloseContext, ...override },
+      "",
+      fresh,
+    );
+    expect(fields).not.toHaveProperty("capture_selected_close_reread_v1");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_stage: "stream_status",
+    });
+  },
+);
+
 /** A fresh GET capture's SDK stat rejection with its closed group. */
 const freshStatContext: Partial<BrowserCaptureFailureContext> = {
   capture_stage: "fresh_stat",
