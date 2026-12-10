@@ -1,3 +1,5 @@
+/** @jest-environment node */
+
 import { gunzipSync } from "node:zlib";
 import {
   emitPostHogLog,
