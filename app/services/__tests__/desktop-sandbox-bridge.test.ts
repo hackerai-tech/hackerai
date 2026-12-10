@@ -41,7 +41,11 @@ import {
   NATIVE_AUTHORIZATION_RESPONSE_READ_TIMING_PROPERTIES,
   NATIVE_AUTHORIZATION_TRANSPORT_PROPERTIES,
 } from "@/lib/analytics/native-authorization-diagnostics";
-import { LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS } from "@/lib/centrifugo/presence";
+import {
+  LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+  LOCAL_SANDBOX_RETIRE_AFTER_MS,
+} from "@/lib/centrifugo/presence";
+import { DESKTOP_COMMAND_DELIVERY_GRACE_MS } from "@/lib/centrifugo/types";
 import {
   beginConvexAuthTokenDecision,
   createConvexAuthTokenDecisionOwner,
@@ -17188,6 +17192,279 @@ describe("DPR bridge auth recovery, reconnect watchdog, PTY lifecycle, and clean
       parseSpy.mockRestore();
       resolvePreKilledCreate?.();
       await bridge.stop();
+    }
+  });
+
+  it("keeps legacy executeCommand output Channel registered for late output/exit frames after invoke resolves, and cleans up on settle, deadline, or teardown", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    const channels = new Map<
+      string,
+      { onmessage?: (event: unknown) => void; cleanupCallback: jest.Mock }
+    >();
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_stream_command") {
+        const commandId = args!.commandId as string;
+        const channel = args!.onEvent as {
+          onmessage?: (event: unknown) => void;
+          cleanupCallback: jest.Mock;
+        };
+        channels.set(commandId, channel);
+        if (commandId === "cmd-late-fail") {
+          throw new Error("spawn denied");
+        }
+        // Return BEFORE Tauri finishes delivering async channel frames.
+        return;
+      }
+      return native(cmd, args);
+    };
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // 1. Late stdout + exit arriving after invoke resolves still deliver and then clean up.
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-late-settle",
+          command: "echo trailing",
+          timeout: 5_000,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() => expect(channels.has("cmd-late-settle")).toBe(true));
+      // Allow executeCommand's finally block to run before frames arrive.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const settleChannel = channels.get("cmd-late-settle")!;
+      expect(settleChannel.cleanupCallback).not.toHaveBeenCalled();
+
+      settleChannel.onmessage?.({ type: "stdout", data: "trailing-frame\n" });
+      settleChannel.onmessage?.({ type: "exit", exitCode: 0 });
+      await waitFor(() =>
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "stdout",
+            commandId: "cmd-late-settle",
+            data: "trailing-frame\n",
+          }),
+        ),
+      );
+      await waitFor(() =>
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "exit",
+            commandId: "cmd-late-settle",
+            exitCode: 0,
+          }),
+        ),
+      );
+      await waitFor(() =>
+        expect(settleChannel.cleanupCallback).toHaveBeenCalledTimes(1),
+      );
+
+      // 2. Invocation rejection cleans up output Channel immediately.
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-late-fail",
+          command: "bad",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() =>
+        expect(
+          channels.get("cmd-late-fail")?.cleanupCallback,
+        ).toHaveBeenCalledTimes(1),
+      );
+
+      // 3. If terminal frame never arrives, bridge stop() tears down the Channel.
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-late-teardown",
+          command: "hang-frame",
+          timeout: 5_000,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() => expect(channels.has("cmd-late-teardown")).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const teardownChannel = channels.get("cmd-late-teardown")!;
+      expect(teardownChannel.cleanupCallback).not.toHaveBeenCalled();
+
+      await bridge.stop();
+      expect(teardownChannel.cleanupCallback).toHaveBeenCalledTimes(1);
+    } finally {
+      errorSpy.mockRestore();
+      await bridge.stop();
+    }
+  });
+
+  it("releases legacy executeCommand output Channel at the delivery deadline when terminal frame never arrives", async () => {
+    jest.useFakeTimers();
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    let channel:
+      | { onmessage?: (event: unknown) => void; cleanupCallback: jest.Mock }
+      | undefined;
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_stream_command") {
+        channel = args!.onEvent as typeof channel;
+        return;
+      }
+      return native(cmd, args);
+    };
+    try {
+      await bridge.start();
+      getPublicationHandler()({
+        data: {
+          type: "command",
+          commandId: "cmd-late-deadline",
+          command: "silent",
+          timeout: 5_000,
+          targetConnectionId: "conn-123",
+        },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(channel).toBeDefined();
+      expect(channel!.cleanupCallback).not.toHaveBeenCalled();
+
+      await jest.advanceTimersByTimeAsync(
+        5_000 + DESKTOP_COMMAND_DELIVERY_GRACE_MS - 1,
+      );
+      expect(channel!.cleanupCallback).not.toHaveBeenCalled();
+
+      await jest.advanceTimersByTimeAsync(1);
+      expect(channel!.cleanupCallback).toHaveBeenCalledTimes(1);
+    } finally {
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("keeps a live PTY tracked for bridge teardown when pty_kill fails, and stops tracking it once pty_kill succeeds", async () => {
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    await bridge.start();
+    const killAttempts: string[] = [];
+    let failNextKill = true;
+    const createdChannels = new Map<
+      string,
+      { onmessage?: (chunk: string) => void; cleanupCallback: jest.Mock }
+    >();
+    const native = mockInvokeHandler;
+    mockInvokeHandler = async (cmd, args) => {
+      if (cmd === "execute_pty_create") {
+        const sid = args!.sessionId as string;
+        createdChannels.set(
+          sid,
+          args!.onData as {
+            onmessage?: (chunk: string) => void;
+            cleanupCallback: jest.Mock;
+          },
+        );
+        return { pid: 5150, session_id: sid };
+      }
+      if (cmd === "execute_pty_kill") {
+        const sid = args!.sessionId as string;
+        killAttempts.push(sid);
+        if (sid === "pty-kill-fail" && failNextKill) {
+          failNextKill = false;
+          throw new Error("authorization POST failed");
+        }
+        return;
+      }
+      return native(cmd, args);
+    };
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // Spawn two live PTYs.
+      for (const sessionId of ["pty-kill-fail", "pty-kill-ok"]) {
+        getPublicationHandler()({
+          data: {
+            type: "pty_create",
+            sessionId,
+            command: "bash",
+            targetConnectionId: "conn-123",
+          },
+        });
+        await waitFor(() =>
+          expect(mockSubscription.publish).toHaveBeenCalledWith(
+            expect.objectContaining({ type: "pty_ready", sessionId }),
+          ),
+        );
+      }
+
+      // First PTY kill fails -> pty_error published, PTY must stay tracked for teardown.
+      getPublicationHandler()({
+        data: {
+          type: "pty_kill",
+          sessionId: "pty-kill-fail",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() =>
+        expect(mockSubscription.publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "pty_error",
+            sessionId: "pty-kill-fail",
+          }),
+        ),
+      );
+
+      // Second PTY kill succeeds -> removed from activePtySessions so teardown does not re-kill it.
+      getPublicationHandler()({
+        data: {
+          type: "pty_kill",
+          sessionId: "pty-kill-ok",
+          targetConnectionId: "conn-123",
+        },
+      });
+      await waitFor(() => expect(killAttempts).toContain("pty-kill-ok"));
+      // Flush microtasks so activePtySessions.delete completes.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      killAttempts.length = 0;
+
+      await bridge.stop();
+      await waitFor(() => expect(killAttempts).toEqual(["pty-kill-fail"]));
+      expect(
+        createdChannels.get("pty-kill-fail")!.cleanupCallback,
+      ).toHaveBeenCalledTimes(1);
+      expect(
+        createdChannels.get("pty-kill-ok")!.cleanupCallback,
+      ).toHaveBeenCalledTimes(1);
+    } finally {
+      errorSpy.mockRestore();
+      await bridge.stop();
+    }
+  });
+
+  it("defers offline retirement until connectivity returns even when sleeping past 4 minutes before the first watchdog tick", async () => {
+    jest.useFakeTimers();
+    const online = jest
+      .spyOn(navigator, "onLine", "get")
+      .mockReturnValue(false);
+    const onTerminated = jest.fn();
+    const bridge = new DesktopSandboxBridge(buildConfig({ onTerminated }));
+    try {
+      await bridge.start();
+      const sleepStart = Date.now();
+      getClientHandler("connecting")({ code: 1, reason: "sleep" });
+
+      // Simulate OS sleep jumping wall clock > 4 minutes BEFORE the 30s watchdog tick runs
+      // while navigator.onLine is still false.
+      jest.setSystemTime(sleepStart + LOCAL_SANDBOX_RETIRE_AFTER_MS + 10_000);
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(onTerminated).not.toHaveBeenCalled();
+      expect(bridge.getConnectionId()).toBe("conn-123");
+
+      // Once connectivity returns, apply the 4-minute retirement bound and renegotiate fresh.
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      expect(onTerminated).toHaveBeenCalledWith("transport_disconnected");
+      expect(bridge.getConnectionId()).toBeNull();
+    } finally {
+      online.mockRestore();
+      await bridge.stop();
+      jest.useRealTimers();
     }
   });
 });

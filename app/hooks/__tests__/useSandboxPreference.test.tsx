@@ -2841,6 +2841,113 @@ describe("useSandboxPreference", () => {
       }
     });
 
+    it("restarts once immediately when startup UNAUTHORIZED lands after Convex already committed authenticated for the same owner, and never loops on a second rejection", async () => {
+      let convexAuth: ConvexAuthState = {
+        isLoading: true,
+        isAuthenticated: false,
+      };
+      mockConvexAuth = () => convexAuth;
+      const configs: BridgeConfig[] = [];
+      let rejectFirstStart!: (err: unknown) => void;
+      let secondStartShouldFail = false;
+      (DesktopSandboxBridge as jest.Mock).mockImplementation(
+        (config: BridgeConfig) => {
+          const index = configs.length;
+          configs.push(config);
+          return {
+            start: jest.fn(() => {
+              if (index === 0) {
+                return new Promise<string>((_resolve, reject) => {
+                  rejectFirstStart = reject;
+                });
+              }
+              if (secondStartShouldFail) {
+                return Promise.reject(
+                  Object.assign(new Error("Still rejected"), {
+                    data: { code: "UNAUTHORIZED" },
+                  }),
+                );
+              }
+              return Promise.resolve(`conn-${index}`);
+            }),
+            stop: jest.fn().mockResolvedValue(undefined),
+            getConnectionId: () =>
+              index === 0 || secondStartShouldFail ? null : `conn-${index}`,
+          };
+        },
+      );
+      const errorSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const view = renderHook(
+        ({ authenticated, ownerId }) =>
+          useSandboxPreference(authenticated, ownerId),
+        { initialProps: { authenticated: true, ownerId: "user-a" } },
+      );
+      try {
+        await waitFor(() => expect(configs).toHaveLength(1));
+
+        // Convex commits authenticated BEFORE the in-flight startup UNAUTHORIZED lands.
+        convexAuth = {
+          isLoading: false,
+          isAuthenticated: true,
+          isRefreshing: false,
+        };
+        view.rerender({ authenticated: true, ownerId: "user-a" });
+
+        // First start rejects with UNAUTHORIZED while Convex is already ready:
+        // must restart once immediately without waiting for another non-ready transition.
+        await act(async () => {
+          rejectFirstStart(
+            Object.assign(new Error("Stale unauthorized"), {
+              data: { code: "UNAUTHORIZED" },
+            }),
+          );
+        });
+        await waitFor(() => expect(configs).toHaveLength(2));
+        await waitFor(() =>
+          expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+        );
+
+        // Verify the one-time guard prevents looping if the immediate restart
+        // ALSO rejects with UNAUTHORIZED (real backend rejection).
+        await act(async () =>
+          view.rerender({ authenticated: false, ownerId: undefined as never }),
+        );
+        configs.length = 0;
+        secondStartShouldFail = true;
+        convexAuth = { isLoading: true, isAuthenticated: false };
+        view.rerender({ authenticated: true, ownerId: "user-a" });
+        await waitFor(() => expect(configs).toHaveLength(1));
+
+        convexAuth = {
+          isLoading: false,
+          isAuthenticated: true,
+          isRefreshing: false,
+        };
+        view.rerender({ authenticated: true, ownerId: "user-a" });
+        await act(async () => {
+          rejectFirstStart(
+            Object.assign(new Error("Stale unauthorized"), {
+              data: { code: "UNAUTHORIZED" },
+            }),
+          );
+        });
+        await waitFor(() => expect(configs).toHaveLength(2));
+        await waitFor(() =>
+          expect(view.result.current.desktopBridgeStatus).toBe("failed"),
+        );
+        await act(async () => {});
+        expect(configs).toHaveLength(2);
+      } finally {
+        errorSpy.mockRestore();
+        await act(async () =>
+          view.rerender({ authenticated: false, ownerId: undefined as never }),
+        );
+        view.unmount();
+      }
+    });
+
     it("does not overwrite failed or connecting state after bridgeStartPromise resolves", async () => {
       let relayConnected = false;
       (DesktopSandboxBridge as jest.Mock).mockImplementation(

@@ -862,6 +862,7 @@ export class DesktopSandboxBridge {
   private commandDeliveryCleanupTimers = new Set<
     ReturnType<typeof setTimeout>
   >();
+  private activeCommandChannelCleanups = new Set<() => void>();
   private isStoppingOrStopped = true;
   private commandOutputStopSource: DesktopAckStopSource = "command_cleanup";
   private startupGeneration = 0;
@@ -1676,13 +1677,20 @@ export class DesktopSandboxBridge {
     this.terminateClient("unauthenticated");
   }
 
-  private markPtyKilled(sessionId: string): void {
-    this.activePtySessions.delete(sessionId);
+  private recordPendingPtyKillTombstone(sessionId: string): void {
     this.killedPtySessions.delete(sessionId);
     this.killedPtySessions.add(sessionId);
     if (this.killedPtySessions.size > MAX_KILLED_PTY_TOMBSTONES) {
       const oldest = this.killedPtySessions.values().next().value;
       if (oldest !== undefined) this.killedPtySessions.delete(oldest);
+    }
+  }
+
+  private cleanupActiveCommandChannels(): void {
+    const cleanups = [...this.activeCommandChannelCleanups];
+    this.activeCommandChannelCleanups.clear();
+    for (const cleanup of cleanups) {
+      cleanup();
     }
   }
 
@@ -1761,46 +1769,39 @@ export class DesktopSandboxBridge {
           (deadline) => deadline > now,
         ) || this.runMayAwaitConnection(now);
 
-      if (typeof navigator !== "undefined" && navigator.onLine === false) {
-        const elapsedMs =
-          this.reconnectWaitStartedAt !== null
-            ? now - this.reconnectWaitStartedAt
-            : 0;
-        if (
-          (heldForRunOrCommand || elapsedMs < LOCAL_SANDBOX_RETIRE_AFTER_MS) &&
-          typeof window !== "undefined"
-        ) {
-          // Do not tear down a valid connectionId while offline; wait until
-          // connectivity returns, bounded by LOCAL_SANDBOX_RETIRE_AFTER_MS.
-          const onOnline = () => {
-            if (this.reconnectOnlineListener === onOnline) {
-              this.reconnectOnlineListener = null;
-            }
-            window.removeEventListener("online", onOnline);
-            if (this.isStoppingOrStopped || !this.relayStarted) return;
-            const returnedAt = Date.now();
-            const offlineElapsedMs =
-              this.reconnectWaitStartedAt !== null
-                ? returnedAt - this.reconnectWaitStartedAt
-                : 0;
-            const stillHeld =
-              [...this.commandDeliveryDeadlines.values()].some(
-                (deadline) => deadline > returnedAt,
-              ) || this.runMayAwaitConnection(returnedAt);
-            if (
-              !stillHeld &&
-              offlineElapsedMs >= LOCAL_SANDBOX_RETIRE_AFTER_MS
-            ) {
-              this.logRelayState("error", { errorType: "reconnect_readiness" });
-              this.terminateClient("transport_disconnected");
-              return;
-            }
-            this.watchRelayReconnect();
-          };
-          this.reconnectOnlineListener = onOnline;
-          window.addEventListener("online", onOnline, { once: true });
-          return;
-        }
+      if (
+        typeof navigator !== "undefined" &&
+        navigator.onLine === false &&
+        typeof window !== "undefined"
+      ) {
+        // Do not tear down the bridge while still offline. Always wait for
+        // connectivity to return, then apply the retirement bound (preserving
+        // active run/command holds) once online.
+        const onOnline = () => {
+          if (this.reconnectOnlineListener === onOnline) {
+            this.reconnectOnlineListener = null;
+          }
+          window.removeEventListener("online", onOnline);
+          if (this.isStoppingOrStopped || !this.relayStarted) return;
+          const returnedAt = Date.now();
+          const offlineElapsedMs =
+            this.reconnectWaitStartedAt !== null
+              ? returnedAt - this.reconnectWaitStartedAt
+              : 0;
+          const stillHeld =
+            [...this.commandDeliveryDeadlines.values()].some(
+              (deadline) => deadline > returnedAt,
+            ) || this.runMayAwaitConnection(returnedAt);
+          if (!stillHeld && offlineElapsedMs >= LOCAL_SANDBOX_RETIRE_AFTER_MS) {
+            this.logRelayState("error", { errorType: "reconnect_readiness" });
+            this.terminateClient("transport_disconnected");
+            return;
+          }
+          this.watchRelayReconnect();
+        };
+        this.reconnectOnlineListener = onOnline;
+        window.addEventListener("online", onOnline, { once: true });
+        return;
       }
 
       if (heldForRunOrCommand) {
@@ -1819,6 +1820,7 @@ export class DesktopSandboxBridge {
     this.wakeReconnectInProgress = false;
     this.abortTokenAuthHolds();
     this.killTrackedPtySessions();
+    this.cleanupActiveCommandChannels();
     for (const stream of this.acknowledgedOutputs.values()) stream.stop();
     this.ackTelemetry.dispose();
     this.acknowledgedOutputs.clear();
@@ -3722,6 +3724,29 @@ export class DesktopSandboxBridge {
     let nativeInvocationSettled = false;
     let terminalDeliverySettled = false;
     let settlementReported = false;
+    let invocationFailed = false;
+    let outputChannel: object | undefined;
+    let outputChannelCleanedUp = false;
+    let deliveryCleanupTimer: ReturnType<typeof setTimeout> | null = null;
+    let deferredDeliveryCleanup = false;
+    let commandRecoveryDeadlineAt: number | undefined;
+    const releaseOutputChannel = () => {
+      if (deliveryCleanupTimer) {
+        clearTimeout(deliveryCleanupTimer);
+        this.commandDeliveryCleanupTimers.delete(deliveryCleanupTimer);
+        deliveryCleanupTimer = null;
+      }
+      this.activeCommandChannelCleanups.delete(releaseOutputChannel);
+      if (outputChannelCleanedUp) return;
+      outputChannelCleanedUp = true;
+      try {
+        (
+          outputChannel as { cleanupCallback?: () => void } | undefined
+        )?.cleanupCallback?.();
+      } catch {
+        // Channel cleanup must never affect command settlement.
+      }
+    };
     const reportSettlement = (deadlineReached = false) => {
       if (
         !recoveryState.failureReported ||
@@ -3739,17 +3764,32 @@ export class DesktopSandboxBridge {
         telemetryContext,
       );
     };
+    const markTerminalDeliverySettled = () => {
+      terminalDeliverySettled = true;
+      if (nativeInvocationSettled) reportSettlement();
+      if (deferredDeliveryCleanup) {
+        if (
+          commandRecoveryDeadlineAt !== undefined &&
+          this.commandDeliveryDeadlines.get(commandId) ===
+            commandRecoveryDeadlineAt
+        ) {
+          this.commandDeliveryDeadlines.delete(commandId);
+        }
+        releaseOutputChannel();
+      }
+    };
 
-    let outputChannel: object | undefined;
     try {
       const { Channel } = await import("@tauri-apps/api/core");
 
       const channel = new Channel<StreamChunk>();
       outputChannel = channel;
+      this.activeCommandChannelCleanups.add(releaseOutputChannel);
       const recoveryDeadlineAt =
         Date.now() +
         (command.timeout ?? 30_000) +
         DESKTOP_COMMAND_DELIVERY_GRACE_MS;
+      commandRecoveryDeadlineAt = recoveryDeadlineAt;
       this.commandDeliveryDeadlines.set(commandId, recoveryDeadlineAt);
       let nextSequence = 0;
       let streamPublishTail: Promise<void> = Promise.resolve();
@@ -3839,8 +3879,7 @@ export class DesktopSandboxBridge {
                 recoveryState.terminalChunkObserved !== null &&
                 !recoveryTask
               ) {
-                terminalDeliverySettled = true;
-                if (nativeInvocationSettled) reportSettlement();
+                markTerminalDeliverySettled();
               }
             });
           });
@@ -3891,8 +3930,7 @@ export class DesktopSandboxBridge {
             (chunk.type === "exit" || chunk.type === "error") &&
             !recoveryTask
           ) {
-            terminalDeliverySettled = true;
-            if (nativeInvocationSettled) reportSettlement();
+            markTerminalDeliverySettled();
           }
         });
         return operation;
@@ -3944,6 +3982,7 @@ export class DesktopSandboxBridge {
         });
       }
     } catch (error) {
+      invocationFailed = true;
       const message = error instanceof Error ? error.message : String(error);
       console.error(
         "[desktop-bridge]",
@@ -3963,31 +4002,36 @@ export class DesktopSandboxBridge {
       }
     } finally {
       const deadline = this.commandDeliveryDeadlines.get(commandId);
-      if (!terminalDeliverySettled && deadline !== undefined) {
+      if (
+        !terminalDeliverySettled &&
+        !invocationFailed &&
+        canPublish() &&
+        deadline !== undefined
+      ) {
         // IPC invocation completion does not wait for Channel delivery. Preserve
-        // ownership for callbacks still in transit, but never beyond the window.
+        // both ownership and the Tauri Channel callback for frames still in
+        // transit, releasing them once terminal delivery settles, at the
+        // deadline, or on bridge teardown.
+        deferredDeliveryCleanup = true;
         const timer = setTimeout(
           () => {
+            if (deliveryCleanupTimer === timer) deliveryCleanupTimer = null;
             this.commandDeliveryCleanupTimers.delete(timer);
             if (this.commandDeliveryDeadlines.get(commandId) === deadline) {
               this.commandDeliveryDeadlines.delete(commandId);
             }
             reportSettlement(true);
+            releaseOutputChannel();
           },
           Math.max(0, deadline - Date.now()),
         );
+        deliveryCleanupTimer = timer;
         this.commandDeliveryCleanupTimers.add(timer);
       } else {
         this.commandDeliveryDeadlines.delete(commandId);
+        releaseOutputChannel();
       }
       reportSettlement(!canPublish());
-      try {
-        (
-          outputChannel as { cleanupCallback?: () => void } | undefined
-        )?.cleanupCallback?.();
-      } catch {
-        // Channel cleanup must never affect command settlement.
-      }
       this.activeCommands.delete(commandId);
     }
   }
@@ -5260,7 +5304,12 @@ export class DesktopSandboxBridge {
 
   private async handlePtyKill(msg: PtyKillMessage): Promise<void> {
     const { sessionId } = msg;
-    this.markPtyKilled(sessionId);
+    const isLiveSession = this.activePtySessions.has(sessionId);
+    if (!isLiveSession) {
+      // Track pending-create tombstones separately from live PTYs so a kill
+      // racing with execute_pty_create still cleans up after spawn.
+      this.recordPendingPtyKillTombstone(sessionId);
+    }
     try {
       await this.invokeAuthorizedDesktopOperation(
         msg,
@@ -5268,6 +5317,9 @@ export class DesktopSandboxBridge {
         "execute_pty_kill",
         { sessionId },
       );
+      // Only stop tracking a live PTY after native kill succeeds (or on
+      // pty_exit), so bridge teardown still stops it if kill auth fails.
+      this.activePtySessions.delete(sessionId);
     } catch (err) {
       const message =
         err instanceof Error
@@ -5307,6 +5359,7 @@ export class DesktopSandboxBridge {
     this.registrationAuthWait = null;
     this.abortTokenAuthHolds();
     this.killTrackedPtySessions();
+    this.cleanupActiveCommandChannels();
     for (const stream of this.acknowledgedOutputs.values()) stream.stop();
     this.ackTelemetry.dispose();
     this.acknowledgedOutputs.clear();
