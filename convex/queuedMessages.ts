@@ -16,6 +16,7 @@ import {
   saveQueuedMessageSettings,
 } from "./lib/queuedMessageSettings";
 import { settleSteer } from "./lib/agentSteers";
+import { hasRequiredTermsReceipt } from "./termsAcceptances";
 
 const queuedMessageValidator = v.object({
   id: v.string(),
@@ -136,7 +137,8 @@ const ACTIVE_GOAL_STATES = new Set([
  * After a run finishes normally, claims the chat's next queued message for
  * the server to send, as T3 Code does. Nothing is claimed when the user must
  * act first: the run stopped or failed (no normal finish), the Agent waits for
- * a reply, a goal owns the chat, or another run already started. Steers the
+ * a reply, a goal owns the chat, another run already started, or the account
+ * owes acceptance of the current Terms. Steers the
  * finished run never read join the queue first, in send order.
  */
 export const claimNextForDispatch = mutation({
@@ -216,7 +218,9 @@ export const claimNextForDispatch = mutation({
       // Local Desktop attachments exist only in the browser that queued them.
       next.files?.some(
         (file) => (file as { storage?: unknown })?.storage === "local-desktop",
-      )
+      ) ||
+      // The browser sends it once the account accepts the current Terms.
+      !(await hasRequiredTermsReceipt(ctx.db, args.userId))
     )
       return null;
     await ctx.db.patch(next._id, {

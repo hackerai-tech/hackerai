@@ -1,40 +1,53 @@
 /**
  * In-app acceptance of the Terms of Service and Privacy Policy.
  *
- * To publish a material Terms change, update this file in the same PR as the
- * Terms page: set `CURRENT_TERMS_VERSION` and `TERMS_UPDATE` to the new
- * effective date and summary. Every account that accepted an older version is
- * asked once to agree to the new one. Wording-only edits keep the version so
- * nobody is prompted.
+ * A Terms release edits the Terms page and `TERMS_RELEASE` in the same PR.
+ * Any version after the introductory one asks every account for a receipt of
+ * that exact version. See docs/terms-releases.md.
  */
 
-/** The Terms page date of the text users accept. */
-export const CURRENT_TERMS_VERSION = "2026-11-10";
+/** The version that introduced in-app acceptance for new accounts. */
+export const INTRODUCTORY_TERMS_VERSION = "2026-11-10";
 
-/** Shown on the "We've updated our Terms" screen after a version bump. */
+type IsoDate = `${number}-${number}-${number}`;
+
+/**
+ * `version` is the Terms effective date (UTC) and the public page date.
+ * A later release needs a nonempty approved summary for the update screen.
+ */
+export type TermsRelease =
+  | { version: typeof INTRODUCTORY_TERMS_VERSION; summary: readonly [] }
+  | { version: IsoDate; summary: readonly [string, ...string[]] };
+
+export const TERMS_RELEASE: TermsRelease = {
+  version: INTRODUCTORY_TERMS_VERSION,
+  summary: [],
+};
+
+/** The Terms page date of the text users accept. */
+export const CURRENT_TERMS_VERSION: string = TERMS_RELEASE.version;
+
+/** Shown on the "We've updated our Terms" screen. */
 export const TERMS_UPDATE: {
   effectiveDate: string;
   changes: readonly string[];
 } = {
-  effectiveDate: CURRENT_TERMS_VERSION,
-  changes: [],
+  effectiveDate: TERMS_RELEASE.version,
+  changes: TERMS_RELEASE.summary,
 };
 
 /**
- * Accounts created at or after this time accept in the app before first use.
- * Older accounts agreed through the sign-up notice only.
+ * For the introductory version, accounts created at or after this time accept
+ * in the app before first use. Older accounts agreed through the sign-up notice.
  */
 export const TERMS_GATE_NEW_ACCOUNTS_SINCE = Date.parse(
   "2026-12-09T00:00:00.000Z",
 );
 
 /**
- * Also ask accounts that predate the gate and have never accepted in the app.
- * Turn on with the next material Terms update.
+ * Kill switch for the introductory version only. A later release requires a
+ * receipt from every account whatever the flag says.
  */
-export const PROMPT_ACCOUNTS_WITHOUT_ACCEPTANCE = false;
-
-/** Server-side kill switch; the gate stays off if it cannot be evaluated. */
 export const TERMS_ACCEPTANCE_GATE_FLAG = "terms-acceptance-gate";
 
 /** Dispatched on window when the API refuses a request for missing acceptance. */
@@ -45,36 +58,60 @@ export type TermsAcceptanceKind = "new_account" | "updated_terms";
 export type TermsRequirement = "none" | TermsAcceptanceKind;
 export type TermsAcceptanceSurface = "web" | "desktop";
 
-const parseAccountCreatedAt = (accountCreatedAt: string | undefined) => {
-  if (!accountCreatedAt) return undefined;
-  const createdAt = Date.parse(accountCreatedAt);
-  return Number.isFinite(createdAt) ? createdAt : undefined;
+/** Whether every account needs a receipt for this exact version. */
+export const termsReleaseRequiresEveryAccount = (
+  release: TermsRelease = TERMS_RELEASE,
+) => release.version !== INTRODUCTORY_TERMS_VERSION;
+
+const newAccountsSince = (release: TermsRelease) =>
+  release.version === INTRODUCTORY_TERMS_VERSION
+    ? TERMS_GATE_NEW_ACCOUNTS_SINCE
+    : Date.parse(`${release.version}T00:00:00.000Z`);
+
+/** A missing or malformed creation time never counts as a new account. */
+const isNewAccount = (
+  accountCreatedAt: string | undefined,
+  release: TermsRelease,
+) => {
+  const createdAt = accountCreatedAt ? Date.parse(accountCreatedAt) : NaN;
+  return Number.isFinite(createdAt) && createdAt >= newAccountsSince(release);
 };
 
 /**
- * Whether this account could owe acceptance, decided from its creation time
- * alone so most requests skip the acceptance read.
+ * Whether this account could owe acceptance, decided without reading its
+ * receipts so most requests skip the read while the introductory version is
+ * current.
  */
 export function accountMayRequireTerms(
   accountCreatedAt: string | undefined,
+  release: TermsRelease = TERMS_RELEASE,
 ): boolean {
-  if (PROMPT_ACCOUNTS_WITHOUT_ACCEPTANCE) return true;
-  const createdAt = parseAccountCreatedAt(accountCreatedAt);
-  return createdAt !== undefined && createdAt >= TERMS_GATE_NEW_ACCOUNTS_SINCE;
+  return (
+    termsReleaseRequiresEveryAccount(release) ||
+    isNewAccount(accountCreatedAt, release)
+  );
 }
 
+/**
+ * A new account without any receipt confirms both statements. Everyone else
+ * who owes acceptance gets the one-click update.
+ */
 export function getTermsRequirement({
   accountCreatedAt,
-  acceptedVersion,
+  acceptedCurrent,
+  hasAnyReceipt,
+  release = TERMS_RELEASE,
 }: {
   accountCreatedAt: string | undefined;
-  acceptedVersion: string | undefined;
+  /** A receipt exists for exactly `release.version`. */
+  acceptedCurrent: boolean;
+  /** A receipt exists for any version. */
+  hasAnyReceipt: boolean;
+  release?: TermsRelease;
 }): TermsRequirement {
-  if (!accountMayRequireTerms(accountCreatedAt)) return "none";
-  if (acceptedVersion === CURRENT_TERMS_VERSION) return "none";
-  if (acceptedVersion !== undefined) return "updated_terms";
-  const createdAt = parseAccountCreatedAt(accountCreatedAt);
-  return createdAt !== undefined && createdAt >= TERMS_GATE_NEW_ACCOUNTS_SINCE
+  if (acceptedCurrent || !accountMayRequireTerms(accountCreatedAt, release))
+    return "none";
+  return !hasAnyReceipt && isNewAccount(accountCreatedAt, release)
     ? "new_account"
     : "updated_terms";
 }

@@ -1765,7 +1765,9 @@ export default defineSchema({
     authorized_testing_confirmed: v.boolean(),
     surface: v.union(v.literal("web"), v.literal("desktop")),
     accepted_at: v.number(),
-  }).index("by_user_id_and_accepted_at", ["user_id", "accepted_at"]),
+  })
+    .index("by_user_id_and_accepted_at", ["user_id", "accepted_at"])
+    .index("by_user_id_and_terms_version", ["user_id", "terms_version"]),
 
   user_suspensions: defineTable({
     user_id: v.string(),
