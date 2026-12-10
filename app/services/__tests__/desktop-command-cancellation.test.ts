@@ -2,7 +2,9 @@ import {
   cancelDesktopRunLocally,
   prepareDesktopStreamCancel,
   registerDesktopCommand,
+  wasDesktopRunStopped,
 } from "../desktop-command-cancellation";
+import { runSignOutHandlers } from "@/lib/utils/sign-out-intent";
 import {
   captureAuthenticatedEvent,
   getIdentifiedAnalyticsUserId,
@@ -584,5 +586,28 @@ describe("prepareDesktopStreamCancel", () => {
     } finally {
       unregister();
     }
+  });
+});
+
+describe("stoppedRuns lifecycle and bounds", () => {
+  it("clears stopped runs on sign-out so a later session does not inherit them", async () => {
+    const { chatId, runId } = fresh();
+    await cancelDesktopRunLocally(chatId, runId);
+    expect(wasDesktopRunStopped(chatId, runId)).toBe(true);
+
+    await runSignOutHandlers();
+    expect(wasDesktopRunStopped(chatId, runId)).toBe(false);
+  });
+
+  it("caps stoppedRuns at 500 entries and evicts the oldest entries", async () => {
+    await runSignOutHandlers();
+    for (let i = 0; i < 505; i++) {
+      await cancelDesktopRunLocally(`cap-chat-${i}`, `cap-run-${i}`);
+    }
+    expect(wasDesktopRunStopped("cap-chat-0", "cap-run-0")).toBe(false);
+    expect(wasDesktopRunStopped("cap-chat-4", "cap-run-4")).toBe(false);
+    expect(wasDesktopRunStopped("cap-chat-5", "cap-run-5")).toBe(true);
+    expect(wasDesktopRunStopped("cap-chat-504", "cap-run-504")).toBe(true);
+    await runSignOutHandlers();
   });
 });

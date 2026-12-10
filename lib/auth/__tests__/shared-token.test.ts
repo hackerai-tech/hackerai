@@ -40,7 +40,9 @@ describe("shared-token", () => {
   });
 
   afterEach(() => {
+    clearSharedToken();
     jest.restoreAllMocks();
+    jest.useRealTimers();
   });
 
   describe("constants", () => {
@@ -501,6 +503,48 @@ describe("shared-token", () => {
         getFreshSharedTokenWithFallback(fallback, isAccepted),
       ).resolves.toBe("stale-store-token");
       expect(getSharedToken()?.token).toBe("other-account-token");
+    });
+  });
+
+  describe("one-shot expiry cleanup", () => {
+    it("clears a stored token once after TOKEN_FRESHNESS_MS without polling", () => {
+      jest.useFakeTimers();
+      setSharedToken("ephemeral-token");
+      expect(mockStorage[SHARED_TOKEN_KEY]).toBeDefined();
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(TOKEN_FRESHNESS_MS - 1);
+      expect(mockStorage[SHARED_TOKEN_KEY]).toBeDefined();
+
+      jest.advanceTimersByTime(1);
+      expect(mockStorage[SHARED_TOKEN_KEY]).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("replaces the scheduled cleanup timer on subsequent writes", () => {
+      jest.useFakeTimers();
+      setSharedToken("first-token");
+      jest.advanceTimersByTime(TOKEN_FRESHNESS_MS / 2);
+      setSharedToken("second-token");
+      expect(jest.getTimerCount()).toBe(1);
+
+      jest.advanceTimersByTime(TOKEN_FRESHNESS_MS / 2);
+      // First write's deadline passed, but the newer token must still be fresh.
+      expect(getSharedToken()?.token).toBe("second-token");
+
+      jest.advanceTimersByTime(TOKEN_FRESHNESS_MS / 2);
+      expect(mockStorage[SHARED_TOKEN_KEY]).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("cancels the scheduled cleanup timer when cleared explicitly", () => {
+      jest.useFakeTimers();
+      setSharedToken("to-clear");
+      expect(jest.getTimerCount()).toBe(1);
+
+      clearSharedToken();
+      expect(mockStorage[SHARED_TOKEN_KEY]).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(0);
     });
   });
 });
