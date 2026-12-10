@@ -102,6 +102,9 @@ type PreviewDeferralReason = "wait" | "open";
 type NegotiatedPreviewDeferrals = "neither" | PreviewDeferralReason | "both";
 /** Which qualifying setup-only capture shape held; closed for telemetry. */
 type SetupOnlyCondition = "version_only" | "open_pre_socket";
+/** How the selected-CLOSE owner reread ended without a 410; closed for telemetry. */
+type SelectedCloseReread =
+  "skipped" | "still_active" | "unconfirmed" | "failed" | "aborted";
 
 // The OTLP logger caps records at 80 attributes, seven of them supplied by the logger.
 const MAX_BROWSER_PREVIEW_LOG_FIELDS = 72;
@@ -347,6 +350,7 @@ const unavailableGet = (
   session?: NonNullable<Awaited<ReturnType<typeof resolveSession>>>["session"],
   captureContext?: BrowserCaptureFailureContext,
   negotiatedDeferrals?: NegotiatedPreviewDeferrals,
+  selectedCloseReread?: SelectedCloseReread,
 ) => {
   const response = unavailable(error);
   if (response.status !== 503) return response;
@@ -518,7 +522,7 @@ const unavailableGet = (
       ...(Object.keys(bridgeFields).length + Object.keys(lookup).length <=
         MAX_BROWSER_PREVIEW_LOG_FIELDS && lookup),
     };
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const heldFields = {
       ...lookupFields,
       // Only a fresh GET's completed-OPEN status deadline, with or without a
       // negotiated deferral, in a slot left after every other field.
@@ -530,6 +534,18 @@ const unavailableGet = (
         Object.keys(lookupFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
           capture_completed_open_preconnect_held_v1:
             completedOpenPreconnectHeld,
+        }),
+    };
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...heldFields,
+      // Lowest priority: only beside the retained proof mismatch that admitted
+      // the selected-CLOSE reread, in a slot left after every other field.
+      ...(stage === "capture_frame" &&
+        selectedCloseReread !== undefined &&
+        closeProofFailure === "proof_mismatch" &&
+        "capture_close_proof_failure_v1" in heldFields &&
+        Object.keys(heldFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_selected_close_reread_v1: selectedCloseReread,
         }),
     });
     after(async () => {
@@ -926,6 +942,9 @@ export const GET = withServiceQueryRecovery(async function GET(
       stage === "capture_frame" &&
       request.nextUrl.searchParams.get("fresh") === "1" &&
       hasRecentSelectedCloseReceipt(captureContext);
+    // Only this exact path reports how its reread ended; "skipped" until attempted.
+    let selectedCloseReread: SelectedCloseReread | undefined =
+      missingSocketAfterSelectedClose ? "skipped" : undefined;
     if (
       (missingActiveSession ||
         missingFreshFrame ||
@@ -942,6 +961,7 @@ export const GET = withServiceQueryRecovery(async function GET(
         request.signal,
         AbortSignal.timeout(1_500),
       ]);
+      let rereadReturned = false;
       try {
         const current = await getConvexClient(signal).query(
           api.browserHandoffs.getForBackend,
@@ -952,6 +972,7 @@ export const GET = withServiceQueryRecovery(async function GET(
             allowEnded: true,
           },
         );
+        rereadReturned = true;
         if (
           !signal.aborted &&
           current?.state === "closed" &&
@@ -962,8 +983,26 @@ export const GET = withServiceQueryRecovery(async function GET(
         ) {
           return json({ state: "closed" }, 410);
         }
+        if (missingSocketAfterSelectedClose)
+          selectedCloseReread = signal.aborted
+            ? "aborted"
+            : current?.sessionId === session.sessionId &&
+                current.runId === session.runId &&
+                current.userId === resolved.userId &&
+                current.runActive === true &&
+                typeof current.state === "string" &&
+                current.state !== "closed"
+              ? "still_active"
+              : "unconfirmed";
       } catch {
         // Retain the original capture failure if closure cannot be confirmed.
+        // A returned row whose checks threw reports nothing rather than a guess.
+        if (missingSocketAfterSelectedClose)
+          selectedCloseReread = rereadReturned
+            ? undefined
+            : signal.aborted
+              ? "aborted"
+              : "failed";
       }
     }
     return unavailableGet(
@@ -974,6 +1013,7 @@ export const GET = withServiceQueryRecovery(async function GET(
       resolved.session,
       captureContext,
       negotiatedDeferrals,
+      selectedCloseReread,
     );
   }
 });
