@@ -1,4 +1,4 @@
-#!/usr/bin/env ts-node
+#!/usr/bin/env tsx
 /**
  * S3 Security Validation Script
  *
@@ -13,7 +13,7 @@
  * Usage:
  *   pnpm s3:validate
  *   or
- *   npx ts-node scripts/validate-s3-security.ts
+ *   npx tsx scripts/validate-s3-security.ts
  */
 
 import * as dotenv from "dotenv";

@@ -13,7 +13,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 test("native build checking preserves compiler-API tools", async () => {
   assert.match(require("typescript-build/package.json").version, /^7\./);
-  for (const name of ["eslint-config-next", "ts-node", "@trigger.dev/build"]) {
+  for (const name of ["eslint-config-next", "@trigger.dev/build"]) {
     const toolRequire = createRequire(require.resolve(name));
     const compiler = toolRequire("typescript");
     assert.match(compiler.version, /^6\./, name);
@@ -33,27 +33,6 @@ test("native build checking preserves compiler-API tools", async () => {
   assert.ok(
     result.messages.some((message) => message.ruleId === "no-debugger"),
   );
-
-  const script = "const answer: number = 42; console.log(answer);";
-  const execution = spawnSync(
-    process.execPath,
-    [
-      require.resolve("ts-node/dist/bin.js"),
-      "--skip-project",
-      "--transpile-only",
-      "--compiler-options",
-      JSON.stringify({
-        module: "CommonJS",
-        moduleResolution: "node",
-        ignoreDeprecations: "6.0",
-      }),
-      "-e",
-      script,
-    ],
-    { cwd: root, encoding: "utf8" },
-  );
-  assert.equal(execution.status, 0, execution.stderr);
-  assert.equal(execution.stdout.trim(), "42");
 
   const classic = spawnSync(
     process.execPath,
