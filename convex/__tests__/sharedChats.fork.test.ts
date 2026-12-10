@@ -352,8 +352,8 @@ describe("getSharedSnapshot", () => {
 });
 
 describe("getUserSharedChats", () => {
-  it("queries only shared chats via by_user_and_share_date instead of scanning all user chats", async () => {
-    const sharedRows = [
+  it("queries positive and legacy negative shared chats via by_user_and_share_date while excluding zero and missing dates", async () => {
+    const positiveRows = [
       {
         _id: "chat-doc-2",
         id: "chat-2",
@@ -373,12 +373,49 @@ describe("getUserSharedChats", () => {
         update_time: 1100,
       },
     ];
-    const gt = jest.fn<any>().mockReturnThis();
-    const eq = jest.fn<any>().mockReturnValue({ gt });
-    const collect = jest.fn<any>().mockResolvedValue(sharedRows);
-    const order = jest.fn<any>().mockReturnValue({ collect });
+    const negativeRows = [
+      {
+        _id: "chat-doc-legacy",
+        id: "chat-legacy",
+        title: "Legacy negative share date",
+        user_id: "user-1",
+        share_id: "33333333-3333-4333-8333-333333333333",
+        share_date: -100,
+        update_time: 500,
+      },
+    ];
+    const indexCalls: Array<{
+      indexName: string;
+      ops: Array<[string, ...unknown[]]>;
+    }> = [];
+    const order = jest.fn<any>();
     const withIndex = jest.fn<any>((indexName: string, applyIndex: any) => {
-      applyIndex({ eq });
+      const ops: Array<[string, ...unknown[]]> = [];
+      const builder = {
+        eq: (...args: unknown[]) => {
+          ops.push(["eq", ...args]);
+          return builder;
+        },
+        gt: (...args: unknown[]) => {
+          ops.push(["gt", ...args]);
+          return builder;
+        },
+        gte: (...args: unknown[]) => {
+          ops.push(["gte", ...args]);
+          return builder;
+        },
+        lt: (...args: unknown[]) => {
+          ops.push(["lt", ...args]);
+          return builder;
+        },
+      };
+      applyIndex(builder);
+      indexCalls.push({ indexName, ops });
+      const rows = ops.some(([op]) => op === "lt")
+        ? negativeRows
+        : positiveRows;
+      const collect = jest.fn<any>().mockResolvedValue(rows);
+      order.mockReturnValueOnce({ collect });
       return { order };
     });
     const ctx = {
@@ -394,13 +431,26 @@ describe("getUserSharedChats", () => {
 
     const result = await getUserSharedChats.handler(ctx as any, {});
 
-    expect(withIndex).toHaveBeenCalledWith(
-      "by_user_and_share_date",
-      expect.any(Function),
-    );
-    expect(eq).toHaveBeenCalledWith("user_id", "user-1");
-    expect(gt).toHaveBeenCalledWith("share_date", 0);
-    expect(order).toHaveBeenCalledWith("desc");
+    expect(indexCalls).toEqual([
+      {
+        indexName: "by_user_and_share_date",
+        ops: [
+          ["eq", "user_id", "user-1"],
+          ["gt", "share_date", 0],
+        ],
+      },
+      {
+        indexName: "by_user_and_share_date",
+        ops: [
+          ["eq", "user_id", "user-1"],
+          ["gte", "share_date", Number.NEGATIVE_INFINITY],
+          ["lt", "share_date", 0],
+        ],
+      },
+    ]);
+    expect(order).toHaveBeenCalledTimes(2);
+    expect(order).toHaveBeenNthCalledWith(1, "desc");
+    expect(order).toHaveBeenNthCalledWith(2, "desc");
     expect(result).toEqual([
       {
         _id: "chat-doc-2",
@@ -417,6 +467,14 @@ describe("getUserSharedChats", () => {
         share_id: "11111111-1111-4111-8111-111111111111",
         share_date: 1000,
         update_time: 1100,
+      },
+      {
+        _id: "chat-doc-legacy",
+        id: "chat-legacy",
+        title: "Legacy negative share date",
+        share_id: "33333333-3333-4333-8333-333333333333",
+        share_date: -100,
+        update_time: 500,
       },
     ]);
   });
