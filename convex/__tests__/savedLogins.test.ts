@@ -7,6 +7,9 @@ import {
   jest,
 } from "@jest/globals";
 
+jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
+  hasSavedLoginRuntimeIsolation: jest.fn(() => true),
+}));
 jest.mock("../lib/serviceFunctions", () => ({
   internalMutation: jest.fn((config: unknown) => config),
   mutation: jest.fn((config: unknown) => config),
@@ -40,6 +43,8 @@ jest.mock("../lib/sidebarChatAttention", () => ({
 
 const savedLogins =
   require("../savedLogins") as typeof import("../savedLogins");
+const { hasSavedLoginRuntimeIsolation } =
+  require("@/lib/security/saved-login-runtime-isolation") as typeof import("@/lib/security/saved-login-runtime-isolation");
 const { detachProjectTasksBatch } =
   require("../projects") as typeof import("../projects");
 
@@ -703,6 +708,22 @@ describe("saved logins", () => {
         { db } as any,
         { serviceKey: "service-key", userId: "user-1", ...args } as any,
       );
+
+    it("withholds an existing envelope from an authenticated worker while the runtime shares the Agent sandbox", async () => {
+      const actual = jest.requireActual<
+        typeof import("@/lib/security/saved-login-runtime-isolation")
+      >("@/lib/security/saved-login-runtime-isolation");
+      jest
+        .mocked(hasSavedLoginRuntimeIsolation)
+        .mockImplementationOnce(actual.hasSavedLoginRuntimeIsolation);
+      const db = setup();
+
+      await expect(
+        get(db, { savedLoginId: project._id, chatProjectId: PROJECT_A }),
+      ).resolves.toBeNull();
+      expect(db.reads.saved_login_envelopes).toBeUndefined();
+      expect(db.tables.saved_login_envelopes).toHaveLength(2);
+    });
 
     it("returns a project login with its envelope only in its own project", async () => {
       const db = setup();

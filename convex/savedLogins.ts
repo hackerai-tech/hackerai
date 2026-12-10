@@ -12,6 +12,7 @@ import { validateServiceKey } from "./lib/utils";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { isSavedLoginEnvelope } from "./lib/savedLoginEnvelope";
 import { deleteSavedLogin } from "./lib/savedLoginCascade";
+import { hasSavedLoginRuntimeIsolation } from "../lib/security/saved-login-runtime-isolation";
 import {
   invalid,
   normalizeAccountRole,
@@ -448,6 +449,8 @@ export const getForWorker = query({
   returns: v.union(savedLoginForWorker, v.null()),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    // A worker running an older release can still ask for a selected login.
+    if (!hasSavedLoginRuntimeIsolation()) return null;
     const row = await usableInChat(
       ctx,
       args.userId,

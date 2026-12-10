@@ -1,4 +1,5 @@
 import { getPostHogBooleanFlagDecisionForUser } from "@/lib/posthog/server";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 
 export const SAVED_TEST_LOGINS_FLAG = "saved_test_logins_v1";
 const FLAG_TIMEOUT_MS = 1_000;
@@ -11,7 +12,7 @@ const FLAG_TIMEOUT_MS = 1_000;
 export async function isSavedTestLoginsEnabled(
   userId: string,
 ): Promise<boolean> {
-  if (!userId.trim()) return false;
+  if (!hasSavedLoginRuntimeIsolation() || !userId.trim()) return false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return (
