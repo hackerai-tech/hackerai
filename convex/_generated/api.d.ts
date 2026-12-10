@@ -58,6 +58,7 @@ import type * as lib_abuseQueue from "../lib/abuseQueue.js";
 import type * as lib_abuseResponse from "../lib/abuseResponse.js";
 import type * as lib_abuseValidators from "../lib/abuseValidators.js";
 import type * as lib_agentSteers from "../lib/agentSteers.js";
+import type * as lib_bannedUserDeletionGuard from "../lib/bannedUserDeletionGuard.js";
 import type * as lib_branchedChatTitle from "../lib/branchedChatTitle.js";
 import type * as lib_browserHandoffState from "../lib/browserHandoffState.js";
 import type * as lib_chatAccessSuspensions from "../lib/chatAccessSuspensions.js";
@@ -195,6 +196,7 @@ declare const fullApi: ApiFromModules<{
   "lib/abuseResponse": typeof lib_abuseResponse;
   "lib/abuseValidators": typeof lib_abuseValidators;
   "lib/agentSteers": typeof lib_agentSteers;
+  "lib/bannedUserDeletionGuard": typeof lib_bannedUserDeletionGuard;
   "lib/branchedChatTitle": typeof lib_branchedChatTitle;
   "lib/browserHandoffState": typeof lib_browserHandoffState;
   "lib/chatAccessSuspensions": typeof lib_chatAccessSuspensions;

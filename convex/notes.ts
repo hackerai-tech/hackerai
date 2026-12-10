@@ -2,6 +2,7 @@ import { mutation, query } from "./lib/serviceFunctions";
 import { v, ConvexError } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
 import { validateServiceKey } from "./lib/utils";
+import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
   buildNoteSearchMetadata,
@@ -856,6 +857,8 @@ export const updateNoteForBackend = mutation({
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    // Editing replaces content; a banned account keeps what it had.
+    await assertUserCanAccessChatHistory(ctx, args.userId);
 
     try {
       // Find the note
@@ -1345,6 +1348,8 @@ export const updateUserNote = mutation({
         message: "Unauthorized: User not authenticated",
       });
     }
+    // Editing replaces content; a banned account keeps what it had.
+    await assertUserCanAccessChatHistory(ctx, identity.subject);
 
     try {
       const note = await ctx.db
