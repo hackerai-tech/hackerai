@@ -566,48 +566,83 @@ const processPdfFile = async (pdf: Blob): Promise<FileItemChunk[]> => {
 const parseCsvRows = (raw: string): string[][] => {
   const rows: string[][] = [];
   let row: string[] = [];
-  let cell = "";
-  let inQuotes = false;
   let rowStarted = false;
+  let i = 0;
+  const len = raw.length;
 
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (raw[i + 1] === '"') {
-          cell += '"';
-          i++;
+  while (i < len) {
+    if (raw[i] === '"') {
+      rowStarted = true;
+      i++; // skip opening quote
+      let segmentStart = i;
+      let parts: string[] | null = null;
+      while (i < len) {
+        if (raw[i] === '"') {
+          if (raw[i + 1] === '"') {
+            parts ??= [];
+            parts.push(raw.slice(segmentStart, i + 1));
+            i += 2;
+            segmentStart = i;
+          } else {
+            break;
+          }
         } else {
-          inQuotes = false;
+          i++;
         }
-      } else {
-        cell += ch;
       }
-      continue;
-    }
-
-    if (ch === '"' && cell.length === 0) {
-      inQuotes = true;
-      rowStarted = true;
-    } else if (ch === ",") {
+      const tail = raw.slice(segmentStart, i);
+      let cell = parts ? (parts.push(tail), parts.join("")) : tail;
+      if (i < len && raw[i] === '"') i++; // skip closing quote
+      const extraStart = i;
+      while (i < len && raw[i] !== "," && raw[i] !== "\r" && raw[i] !== "\n") {
+        i++;
+      }
+      if (i > extraStart) {
+        cell += raw.slice(extraStart, i);
+      }
       row.push(cell);
-      cell = "";
-      rowStarted = true;
-    } else if (ch === "\r" || ch === "\n") {
-      if (ch === "\r" && raw[i + 1] === "\n") i++;
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-      rowStarted = false;
+      if (i < len && raw[i] === ",") {
+        i++;
+        if (i === len) {
+          row.push("");
+        }
+      } else if (i < len) {
+        if (raw[i] === "\r" && raw[i + 1] === "\n") i += 2;
+        else i++;
+        rows.push(row);
+        row = [];
+        rowStarted = false;
+      }
     } else {
-      cell += ch;
-      rowStarted = true;
+      const fieldStart = i;
+      while (i < len && raw[i] !== "," && raw[i] !== "\r" && raw[i] !== "\n") {
+        i++;
+      }
+      if (i > fieldStart) {
+        rowStarted = true;
+      }
+      const cell = raw.slice(fieldStart, i);
+      if (i < len && raw[i] === ",") {
+        rowStarted = true;
+        row.push(cell);
+        i++;
+        if (i === len) {
+          row.push("");
+        }
+      } else if (i < len) {
+        row.push(cell);
+        rows.push(row);
+        row = [];
+        rowStarted = false;
+        if (raw[i] === "\r" && raw[i + 1] === "\n") i += 2;
+        else i++;
+      } else if (rowStarted) {
+        row.push(cell);
+      }
     }
   }
 
-  if (rowStarted) {
-    row.push(cell);
+  if (row.length > 0) {
     rows.push(row);
   }
 
