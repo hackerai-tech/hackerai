@@ -261,14 +261,14 @@ let deferOpen = false;
 // Only that opted-in status beside the selected still-running plain OPEN: one bounded
 // sample taken before this helper connects, compared once at its own deadline. Local only.
 let preconnect;
-// Whether preconnectQueue took its one listener sample, so no second sample can run.
+// Whether the started-OPEN sample ran, so no second sample can run.
 let preconnectSampled = false;
 // Only the Browser GET's opted-in fresh status (observe_progress, no owned_port).
 let observedStatus = false;
-// Only that status beside the selected session's older successful sticky OPEN and its older
-// completed exit-1 other wrapper: one bounded sample taken before this helper connects,
-// compared once at its own deadline. Local only; the PID and start ticks never leave.
-let completedPreconnect;
+// One pre-connect sample beside a selected successful sticky OPEN and either an
+// older completed exit-1 other wrapper or a recent live STARTED other wrapper.
+// PID, start ticks and wrapper identity stay local.
+let otherPreconnect;
 // Only a recognize_closed screenshot: this guest's wall-clock ms just before its
 // one local write attempt (not daemon receipt). Compared locally, never exported.
 let screenshotWriteAt;
@@ -509,6 +509,32 @@ function completedOpenPairStill(latestAt, stickyAt, sessionKey) {
       sticky.at === stickyAt;
   } catch { return false; }
 }
+/** The g scope: the selected session's latest wrapper is a recent STARTED other command of
+ * class other (k1 6) whose exact incarnation is visible, beside its sticky OPEN that
+ * completed with exit 0 no later than that wrapper's record. Any doubt is false.
+ */
+function liveOtherPair(latest, sticky, sessionKey) {
+  return validReceipt(latest) && latest.action === 'other' && latest.phase === 'started' &&
+    latest.session_key === sessionKey && latest.open_receipt_support === 1 && latest.k1 === 6 &&
+    recent(latest.at) &&
+    validReceipt(sticky) && sticky.action === 'open' && sticky.phase === 'completed' &&
+    sticky.exit === 0 && sticky.session_key === sessionKey && sticky.at <= latest.at &&
+    wrapperProcess(latest.process) === 3;
+}
+const sameIdentity = (identity, before) => Array.isArray(identity) && Array.isArray(before) &&
+  identity.length === 3 && before.length === 3 && identity.every((value, index) => value === before[index]);
+/** Reread both bounded receipts once: true only when they still show that same scoped pair
+ * (wrapper timestamp and PID/start identity, sticky OPEN timestamp) with that exact wrapper
+ * incarnation still visible. Consistent observations, not a cause. Any doubt is false.
+ */
+function liveOtherPairStill(before, sessionKey) {
+  try {
+    const latest = readReceipt('wrapper-receipt.json');
+    const sticky = readReceipt('open-receipt.json');
+    return liveOtherPair(latest, sticky, sessionKey) && latest.at === before.latestAt &&
+      sameIdentity(latest.process, before.process) && sticky.at === before.stickyAt;
+  } catch { return false; }
+}
 /** The sampled daemon PID's start ticks from one bounded owned procfs read; a foreign,
  * missing or malformed view is undefined. Local only, never exported.
  */
@@ -641,7 +667,7 @@ function wrapperReceipt() {
           // start ticks, the listener and this same scoped pair of records, which a reread
           // after this sample still shows. A timing observation, not which client it is, the
           // lock owner, request acceptance or a cause; never the inodes. Any doubt omits it.
-          const before = completedPreconnect;
+          const before = otherPreconnect?.scope === 'completed' ? otherPreconnect : undefined;
           if (before && queue.held.size === 1 && queue.pending >= 1 &&
               before.queue.pid === queue.pid && before.queue.listener === queue.listener &&
               completedOpenPair(receipt, open, sessionKey) && receipt.at === before.latestAt &&
@@ -650,6 +676,22 @@ function wrapperReceipt() {
             if (start !== undefined && start === before.start &&
                 completedOpenPairStill(before.latestAt, before.stickyAt, sessionKey))
               result.h = before.queue.held.has([...queue.held][0]) ? 1 : 2;
+          }
+          // g: likewise beside the selected session's recent live STARTED other wrapper
+          // (class other) and its older-or-current successful sticky OPEN. Both samples matched
+          // the selected socket's start lstat and share the daemon PID, its start ticks, the
+          // listener and that same wrapper record, identity and sticky OPEN, which a reread
+          // after this sample still shows live. A timing observation, not which client it is,
+          // the lock owner, the wrapper's command, request acceptance or a cause; never the
+          // inodes. Any doubt omits it.
+          const live = otherPreconnect?.scope === 'started' ? otherPreconnect : undefined;
+          if (live && queue.held.size === 1 && queue.pending >= 1 &&
+              live.queue.pid === queue.pid && live.queue.listener === queue.listener &&
+              liveOtherPair(receipt, open, sessionKey) && receipt.at === live.latestAt &&
+              sameIdentity(receipt.process, live.process) && open.at === live.stickyAt) {
+            const start = daemonStart(queue.pid);
+            if (start !== undefined && start === live.start && liveOtherPairStill(live, sessionKey))
+              result.g = live.queue.held.has([...queue.held][0]) ? 1 : 2;
           }
         }
       }
@@ -871,28 +913,34 @@ function preconnectQueue() {
         process.hrtime.bigint() - started <= 20000000n) return { queue, receipt };
   } catch {}
 }
-/** Before connecting, the opted-in fresh status samples the selected daemon's accepted
- * connections once with the deadline scanner, only between two reads showing the selected
- * session's same older completed exit-1 other wrapper beside its older successful sticky
- * OPEN. Keeps those timestamps, the sample and the sampled daemon PID's start ticks; the
- * whole read, sample and reread share one 20 ms budget. Any doubt is undefined. Never exported.
+/** Read the two private records once to choose a scope. Sample the daemon's accepted
+ * connections before connecting, then verify that the selected records still match.
+ * A late or uncertain observation is undefined. The sample never leaves the helper.
  */
-function completedOpenPreconnect() {
+function otherPreconnectQueue() {
   try {
     const started = process.hrtime.bigint();
+    const budget = 20000000n;
     if (!argumentsValid || !rootInfo?.isDirectory() || rootInfo.uid !== process.getuid() ||
         (rootInfo.mode & 0o077) !== 0 || typeof fs.constants?.O_NOFOLLOW !== 'number' ||
         typeof fs.constants.O_NONBLOCK !== 'number') return;
     const sessionKey = createHash('sha256').update(name, 'utf8').digest('hex');
     const latest = readReceipt('wrapper-receipt.json');
     const sticky = readReceipt('open-receipt.json');
-    if (!completedOpenPair(latest, sticky, sessionKey)) return;
-    const queue = listenerQueue(20000000n);
+    const completed = completedOpenPair(latest, sticky, sessionKey);
+    if (!completed && !liveOtherPair(latest, sticky, sessionKey)) return;
+    const scanBudget = completed ? budget : budget - (process.hrtime.bigint() - started);
+    if (scanBudget <= 0n) return;
+    const queue = listenerQueue(scanBudget);
     if (!queue) return;
     const start = daemonStart(queue.pid);
-    if (start !== undefined && completedOpenPairStill(latest.at, sticky.at, sessionKey) &&
-        process.hrtime.bigint() - started <= 20000000n)
-      return { queue, start, latestAt: latest.at, stickyAt: sticky.at };
+    if (start === undefined) return;
+    const before = { latestAt: latest.at, process: latest.process, stickyAt: sticky.at };
+    const stillSelected = completed
+      ? completedOpenPairStill(before.latestAt, before.stickyAt, sessionKey)
+      : liveOtherPairStill(before, sessionKey);
+    if (stillSelected && process.hrtime.bigint() - started <= budget)
+      return { scope: completed ? 'completed' : 'started', queue, start, ...before };
   } catch {}
 }
 /** Only the selected session's still-STARTED WAIT whose exact wrapper incarnation
@@ -992,6 +1040,9 @@ function finish(code, value) {
     // packet. It needs a successful OPEN and never appears beside fq1.
     const completedPreconnectHeld = value?.h;
     if (completedPreconnectHeld !== undefined) delete value.h;
+    // g likewise, after it: a started other wrapper, so the two never share a packet.
+    const liveOtherPreconnectHeld = value?.g;
+    if (liveOtherPreconnectHeld !== undefined) delete value.g;
     // Drop optional codes newest first at the parser cap. The unchecked CLI
     // fallback [1, 0] yields to cp1 (exit2) or e1 (exit3) when that swap alone fits.
     if (value?.op1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.op1;
@@ -1024,6 +1075,9 @@ function finish(code, value) {
     if (completedPreconnectHeld !== undefined && value?.q1 !== undefined &&
         Buffer.byteLength(JSON.stringify({ ...value, h: completedPreconnectHeld })) <= 544)
       value = { ...value, h: completedPreconnectHeld };
+    if (liveOtherPreconnectHeld !== undefined && value?.q1 !== undefined &&
+        Buffer.byteLength(JSON.stringify({ ...value, g: liveOtherPreconnectHeld })) <= 544)
+      value = { ...value, g: liveOtherPreconnectHeld };
   }
   // Helper-selected disposition, not actual exit delivery; exit3 is only this
   // helper's own deadline.
@@ -1096,8 +1150,8 @@ try {
     }, 6000);
     // With the unchanged deadline already armed and before any daemon traffic.
     if (deferOpen) preconnect = preconnectQueue();
-    // At most one pre-connect sample per helper: only when no started-OPEN sample ran.
-    if (observedStatus && !preconnectSampled) completedPreconnect = completedOpenPreconnect();
+    // At most one pre-connect sample per helper.
+    if (observedStatus && !preconnectSampled) otherPreconnect = otherPreconnectQueue();
     socket = net.createConnection(address);
     socket.setEncoding('utf8');
     // The socket path is initialized with the 6s deadline already armed.
@@ -1203,8 +1257,8 @@ type BrowserDaemonRequest =
   // verified close answer; the helper strips it before any daemon traffic.
   // observe_progress (either status form) only adds stderr progress frames and,
   // on the fresh form below without owned_port, one local pre-connect queue sample
-  // beside an older successful OPEN and older failed other command for an exit3
-  // code; the helper strips it before any daemon traffic.
+  // beside a successful OPEN and either an older failed other command or a recent
+  // live other command for an exit3 code; the helper strips it before any daemon traffic.
   | {
       action: "stream_status";
       owned_port?: true;

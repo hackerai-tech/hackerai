@@ -7093,3 +7093,246 @@ it.each<[number, string | undefined]>([
     );
   },
 );
+
+/** The live-other regime: a delivered status deadline with one held beside pending
+ * connections after the selected session's successful sticky OPEN, while its latest
+ * wrapper is a recent live STARTED other command of class other. */
+const liveOtherPacket = (override: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    deadline: [1, "awaiting_response"],
+    ...startedSelectedWrapper,
+    wrapper_action: "other",
+    w1: 3,
+    k1: 6,
+    l1: [1, 1, 1],
+    ...successfulSelectedOpen,
+    open_age: "older",
+    close_receipt: [1, "not_observed"],
+    q1: [1, 2, 1],
+    cv: [1, 0],
+    g: 1,
+    private: "PRIVATE",
+    ...override,
+  });
+
+it.each<
+  [number, string, Record<string, boolean>, Record<string, unknown>, string]
+>([
+  [
+    1,
+    "present",
+    observedGetOptions,
+    { action: "stream_status", recognize_closed: true, observe_progress: true },
+    "lt60s",
+  ],
+  [
+    2,
+    "absent",
+    observedGetOptions,
+    { action: "stream_status", recognize_closed: true, observe_progress: true },
+    "lt10s",
+  ],
+  [
+    1,
+    "present",
+    openGetOptions,
+    {
+      action: "stream_status",
+      defer_wait: true,
+      defer_open: true,
+      recognize_closed: true,
+      observe_progress: true,
+    },
+    "lt60s",
+  ],
+])(
+  "projects the live-other pre-connect code %i as %s at the observed status deadline",
+  async (g, label, options, request, wrapperAge) => {
+    const packet = (override: Record<string, unknown>) =>
+      liveOtherPacket({ wrapper_age: wrapperAge, ...override });
+    const { context, requests } = await observeCompletedOpen(packet({ g }), {
+      options,
+    });
+    const { capture_live_other_preconnect_held_v1: projected, ...rest } =
+      context;
+    expect(projected).toBe(label);
+    // The same strict rejection and context as an older helper's packet.
+    expect(rest).toEqual(
+      (await observeCompletedOpen(packet({ g: undefined }), { options }))
+        .context,
+    );
+    expect(rest).toMatchObject({
+      capture_stage: "stream_status",
+      capture_error_kind: "command_exit",
+      capture_command_exit_code: 3,
+      capture_deadline_phase: "awaiting_response",
+      capture_wrapper_action: "other",
+      capture_wrapper_phase: "started",
+      capture_wrapper_age: wrapperAge,
+      capture_wrapper_process_visibility: "same_incarnation_visible",
+      capture_wrapper_command_class: "other",
+      capture_open_phase: "completed",
+      capture_open_exit_code: 0,
+      capture_daemon_socket_pending_count: 2,
+      capture_daemon_socket_held_count: 1,
+    });
+    for (const key of [
+      "capture_open_preconnect_held_v1",
+      "capture_completed_open_preconnect_held_v1",
+      "capture_active_other_command_v1",
+      "capture_failed_open_listener_queue_v1",
+    ])
+      expect(rest).not.toHaveProperty(key);
+    // One unchanged status request; no bridge, screenshot or retry.
+    expect(requests).toEqual([request]);
+    expect(JSON.stringify(context)).not.toContain("PRIVATE");
+  },
+);
+
+it.each(["lt10s", "lt60s", "lt5m"])(
+  "projects the live-other code beside a %s sticky OPEN",
+  async (open_age) => {
+    const { context } = await observeCompletedOpen(
+      liveOtherPacket({ open_age }),
+    );
+    expect(context.capture_live_other_preconnect_held_v1).toBe("present");
+  },
+);
+
+it.each([0, 3, -1, 1.5, "1", true, [1], null, {}])(
+  "keeps every prior field and omits the live-other label for the malformed code %j",
+  async (g) => {
+    const { context } = await observeCompletedOpen(liveOtherPacket({ g }));
+    expect(context).toEqual(
+      (await observeCompletedOpen(liveOtherPacket({ g: undefined }))).context,
+    );
+    expect(context).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+  },
+);
+
+it.each<[string, ObservedOpenGet]>([
+  ...(
+    [
+      ["an older helper", { g: undefined }],
+      ["a packet that also carries the completed-OPEN code", { h: 1 }],
+      ["a failed OPEN", { open_exit: 1, q1: undefined }],
+      ["a still-started OPEN", { open_phase: "started", open_exit: "none" }],
+      ["an unknown OPEN age", { open_age: "unknown" }],
+      ["another session's OPEN", { open_session_matches: false }],
+      ["no sticky OPEN record", { open_receipt_status: "not_observed" }],
+      [
+        "a completed latest wrapper",
+        { wrapper_phase: "completed", wrapper_exit: 1 },
+      ],
+      ["a lt5m latest wrapper", { wrapper_age: "lt5m" }],
+      ["an older latest wrapper", { wrapper_age: "older" }],
+      ["another session's wrapper", { wrapper_session_matches: false }],
+      ["a latest OPEN wrapper", { wrapper_action: "open" }],
+      ["a declared WAIT", { k1: 0 }],
+      ["an unparsed command", { k1: 7 }],
+      ["no declared class", { k1: undefined }],
+      ["a wrapper no longer visible", { w1: 1 }],
+      ["a replaced wrapper incarnation", { w1: 2 }],
+      ["a zombie wrapper", { w1: 4 }],
+      ["no wrapper visibility", { w1: undefined }],
+      ["two held connections", { q1: [1, 1, 2] }],
+      ["none pending", { q1: [1, 0, 1] }],
+      ["no queue counts", { q1: undefined }],
+      ["a connecting deadline", { deadline: [1, "connecting"] }],
+      ["a partial-response deadline", { deadline: [1, "partial_response"] }],
+    ] as Array<[string, Record<string, unknown>]>
+  ).map(
+    ([name, override]) =>
+      [name, () => observeCompletedOpen(liveOtherPacket(override))] as [
+        string,
+        ObservedOpenGet,
+      ],
+  ),
+  ...[2, 4, 5, 6].map(
+    (exitCode) =>
+      [
+        `a delivered exit ${exitCode}`,
+        () => observeCompletedOpen(liveOtherPacket(), { exitCode }),
+      ] as [string, ObservedOpenGet],
+  ),
+  [
+    "a status without the progress opt-in",
+    () =>
+      observeCompletedOpen(liveOtherPacket(), {
+        options: { recognizeClosed: true },
+      }),
+  ],
+  [
+    "the owned-port lookup",
+    () => observeCompletedOpen(liveOtherPacket(), { fresh: false }),
+  ],
+  [
+    "the fresh screenshot",
+    () => observeCompletedOpen(liveOtherPacket(), { action: "screenshot" }),
+  ],
+])("omits the live-other label for %s", async (_case, observe) => {
+  const { context } = await observe();
+  expect(context).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+  expect(JSON.stringify(context)).not.toContain("PRIVATE");
+});
+
+it("omits the live-other label when the start request itself rejects with the packet", async () => {
+  const sandbox = fixture();
+  const error = new CommandExitError({
+    exitCode: 3,
+    stderr: "PRIVATE",
+    stdout: liveOtherPacket(),
+  });
+  // No handle is returned, so no delivered helper exit is observed.
+  sandbox.commands.run.mockRejectedValue(error);
+  const observe = jest.fn();
+  await expect(
+    captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      true,
+      undefined,
+      observe,
+      observedGetOptions,
+    ),
+  ).rejects.toBe(error);
+  const context = observe.mock.calls[0][0];
+  expect(context).toMatchObject({
+    capture_stage: "stream_status",
+    capture_command_exit_code: 3,
+    capture_wrapper_phase: "started",
+    capture_daemon_socket_held_count: 1,
+  });
+  expect(context).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+});
+
+it.each<[number, string | undefined]>([
+  [544, "present"],
+  [545, undefined],
+])(
+  "applies the UTF-8 byte cap only to the live-other code in a %i-byte packet",
+  async (bytes, label) => {
+    const padding = bytes - Buffer.byteLength(liveOtherPacket({ pad: "é" }));
+    const packet = liveOtherPacket({ pad: "é" + " ".repeat(padding) });
+    expect(Buffer.byteLength(packet)).toBe(bytes);
+    expect(packet.length).toBe(bytes - 1);
+
+    const { context } = await observeCompletedOpen(packet);
+    const { capture_live_other_preconnect_held_v1: projected, ...priorFields } =
+      context;
+    expect(projected).toBe(label);
+    expect(priorFields).toEqual(
+      (await observeCompletedOpen(liveOtherPacket({ g: undefined }))).context,
+    );
+  },
+);
+
+it("keeps the completed-OPEN label exactly as before beside a stray live-other code", async () => {
+  const { context } = await observeCompletedOpen(completedOpenPacket({ g: 1 }));
+  expect(context).toEqual(
+    (await observeCompletedOpen(completedOpenPacket())).context,
+  );
+  expect(context.capture_completed_open_preconnect_held_v1).toBe("present");
+  expect(context).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+});
