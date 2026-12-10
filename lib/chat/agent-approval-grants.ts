@@ -141,6 +141,8 @@ const NON_REUSABLE_COMMAND_WRAPPERS = new Set([
   "powershell.exe",
   "pwsh",
   "pwsh.exe",
+  "script",
+  "script.exe",
   "setsid",
   "sh",
   "sh.exe",
@@ -160,13 +162,27 @@ const NON_REUSABLE_COMMAND_WRAPPERS = new Set([
 const isShellWhitespace = (character: string): boolean =>
   character === " " || character === "\t";
 
+/**
+ * Windows runs `C:script.exe`, `script.exe.` and `"script.exe "` as
+ * `script.exe`, so drop a drive designator and trailing dots and spaces. The
+ * trim is a loop because `/[. ]+$/` backtracks quadratically on long tokens.
+ */
+const getExecutableBasename = (executable: string): string => {
+  const name =
+    executable
+      .replace(/\\/g, "/")
+      .replace(/^[A-Za-z]:/, "")
+      .split("/")
+      .pop() ?? "";
+  let end = name.length;
+  while (end > 0 && (name[end - 1] === "." || name[end - 1] === " ")) end -= 1;
+  return name.slice(0, end).toLowerCase();
+};
+
 const getRawExecutableBasename = (command: string): string | null => {
   const match = /^\s*(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(command);
   const rawExecutable = match?.[1] ?? match?.[2] ?? match?.[3];
-  if (!rawExecutable) return null;
-  return (
-    rawExecutable.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? null
-  );
+  return rawExecutable ? getExecutableBasename(rawExecutable) : null;
 };
 
 /**
@@ -271,11 +287,7 @@ export const parseStaticCommandArgv = (command: string): string[] | null => {
   if (!executable) return null;
   if (/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(executable)) return null;
   if (NON_EXECUTABLE_SHELL_TOKENS.has(executable.toLowerCase())) return null;
-  const executableBasename = executable
-    .replace(/\\/g, "/")
-    .split("/")
-    .pop()
-    ?.toLowerCase();
+  const executableBasename = getExecutableBasename(executable);
   const rawExecutableBasename = getRawExecutableBasename(command);
   if (
     (executableBasename &&
