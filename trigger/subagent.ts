@@ -41,7 +41,6 @@ import {
   createTrackedProvider,
   supportsMultimodalToolResults,
 } from "@/lib/ai/providers";
-import { createOpenRouterCacheSessionId } from "@/lib/ai/openrouter-cache-session";
 import { addPromptCacheBreakpoints } from "@/lib/ai/prompt-cache";
 import {
   createLoadSkillTool,
@@ -94,6 +93,10 @@ import {
   resolveSubagentAllowedToolNamesForPermissionMode,
 } from "@/lib/ai/subagents/profiles";
 import { isAgentPermissionMode, type AgentPermissionMode } from "@/types/chat";
+import {
+  buildSubagentProviderOptions,
+  getSubagentDeadlineReminder,
+} from "@/lib/ai/subagents/request-options";
 import {
   resolveSubagentModelForImageToolResults,
   resolveSubagentTextModel,
@@ -153,7 +156,6 @@ import {
 } from "@/lib/ai/subagents/rate-limit-finalization";
 import {
   buildExtraUsageConfig,
-  buildProviderOptions,
   getContentFilterRetryModel,
 } from "@/lib/api/chat-stream-helpers";
 import { getPaidRecoveryBillingRateCap } from "@/lib/chat/paid-deepseek-recovery";
@@ -1417,25 +1419,14 @@ export const subagentTask = task({
             const tools = authorizedTools;
 
             const provider = createTrackedProvider();
-            const getProviderOptions = (modelName: string) => {
-              const requestedModelSlug =
-                provider.languageModel(modelName).modelId;
-              return buildProviderOptions(
-                true,
-                row.user_id,
+            const getProviderOptions = (modelName: string) =>
+              buildSubagentProviderOptions({
+                userId: row.user_id,
+                subagentId: row.subagent_id,
                 modelName,
-                "agent",
-                {
-                  requestedModelSlug,
-                  subscription: row.subscription,
-                  cacheSessionId: createOpenRouterCacheSessionId({
-                    chatId: row.subagent_id,
-                    mode: "subagent",
-                    requestedModelSlug,
-                  }),
-                },
-              );
-            };
+                requestedModelSlug: provider.languageModel(modelName).modelId,
+                subscription: row.subscription,
+              });
             const getGuardedLanguageModel = (
               modelName: string,
               generationAttempt: number,
@@ -1737,17 +1728,17 @@ export const subagentTask = task({
                   await fenceProviderRequest();
                   const activeElapsedMs =
                     activeRuntimeBudget.getElapsedTimeMs();
-                  if (
-                    !deadlineReminderSent &&
-                    activeElapsedMs >= SUBAGENT_RESULT_DEADLINE_SECONDS * 1_000
-                  ) {
+                  const deadlineReminder = getSubagentDeadlineReminder({
+                    profile: row.profile,
+                    activeElapsedMs,
+                    deadlineReminderSent,
+                    deadlineSeconds: SUBAGENT_RESULT_DEADLINE_SECONDS,
+                  });
+                  if (deadlineReminder) {
                     deadlineReminderSent = true;
                     modelContext.inject({
                       role: "user",
-                      content:
-                        row.profile === "security_task"
-                          ? "Runtime deadline approaching. Stop further exploration and submit the best supported structured result now. Use a partial or blocked status when the investigation is incomplete."
-                          : "Runtime deadline approaching. Stop further exploration and submit the best supported structured result now. Use an inconclusive verdict when the validation is incomplete.",
+                      content: deadlineReminder,
                     });
                     metadata
                       .set("deadlineReminderSent", true)
