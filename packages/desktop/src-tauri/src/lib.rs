@@ -1,4 +1,7 @@
 mod authorization_client;
+// Unpooled connector helper remains for diagnostic unit tests now that all
+// authorization operations share pooled clients.
+#[allow(dead_code)]
 mod authorization_connector_diagnostics;
 mod authorization_response_diagnostics;
 mod authorization_send_diagnostics;
@@ -12,6 +15,8 @@ mod file_read_tests;
 mod file_save;
 mod keep_awake;
 mod lifecycle_diagnostics;
+#[cfg(target_os = "macos")]
+mod macos_lifecycle;
 mod notifications;
 mod platform;
 mod pty;
@@ -117,26 +122,34 @@ async fn save_binary_file_with_dialog(
     filename: String,
     content_base64: String,
 ) -> Result<Option<String>, String> {
-    use base64::Engine;
     if content_base64.len() > 24 * 1024 * 1024 {
         return Err("Report is too large".to_string());
     }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(content_base64)
-        .map_err(|_| "Invalid report encoding".to_string())?;
+    let bytes = tokio::task::spawn_blocking(move || {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(content_base64)
+            .map_err(|_| "Invalid report encoding".to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     save_report_with_dialog(app, window, filename, bytes).await
 }
 
 #[tauri::command]
-fn open_downloads_folder(app: tauri::AppHandle) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
-    let path = app
-        .path()
-        .download_dir()
-        .map_err(|error| error.to_string())?;
-    app.opener()
-        .open_path(path.to_string_lossy().into_owned(), None::<&str>)
-        .map_err(|error| error.to_string())
+async fn open_downloads_folder(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_opener::OpenerExt;
+        let path = app
+            .path()
+            .download_dir()
+            .map_err(|error| error.to_string())?;
+        app.opener()
+            .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 async fn save_report_with_dialog(
@@ -285,12 +298,17 @@ fn guess_media_type(path: &std::path::Path) -> String {
 }
 
 #[tauri::command]
-fn get_local_file_metadata(
+async fn get_local_file_metadata<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     path: String,
-    grants: tauri::State<'_, SelectedLocalFiles>,
 ) -> Result<LocalFileMetadata, String> {
-    let path_buf = selected_file_path(&grants, &path)?;
-    local_file_metadata(&path, &path_buf)
+    tauri::async_runtime::spawn_blocking(move || {
+        let grants = app.state::<SelectedLocalFiles>();
+        let path_buf = selected_file_path(&grants, &path)?;
+        local_file_metadata(&path, &path_buf)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn local_file_metadata(path: &str, path_buf: &Path) -> Result<LocalFileMetadata, String> {
@@ -363,67 +381,99 @@ fn generated_text_attachment_path(
 }
 
 #[tauri::command]
-fn write_generated_text_attachment(
+async fn write_generated_text_attachment(
     app: tauri::AppHandle,
     attachment_id: String,
     file_name: String,
     content: String,
 ) -> Result<LocalFileMetadata, String> {
-    let _operation = update_safety::UPDATE_GATE.operation()?;
-    let path = generated_text_attachment_path(&app, &attachment_id, &file_name, true)?;
-    fs::write(&path, content.as_bytes()).map_err(|e| format!("Write error: {}", e))?;
-    local_file_metadata(&path.to_string_lossy(), &path)
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = update_safety::UPDATE_GATE.operation()?;
+        let path = generated_text_attachment_path(&app, &attachment_id, &file_name, true)?;
+        fs::write(&path, content.as_bytes()).map_err(|e| format!("Write error: {}", e))?;
+        local_file_metadata(&path.to_string_lossy(), &path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn read_generated_text_attachment(
+async fn read_generated_text_attachment(
     app: tauri::AppHandle,
     attachment_id: String,
     file_name: String,
 ) -> Result<LocalTextFileData, String> {
-    let path = generated_text_attachment_path(&app, &attachment_id, &file_name, false)?;
-    let metadata = local_file_metadata(&path.to_string_lossy(), &path)?;
-    let content = fs::read_to_string(&metadata.path).map_err(|e| format!("Read error: {}", e))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = generated_text_attachment_path(&app, &attachment_id, &file_name, false)?;
+        let metadata = local_file_metadata(&path.to_string_lossy(), &path)?;
+        let content =
+            fs::read_to_string(&metadata.path).map_err(|e| format!("Read error: {}", e))?;
 
-    Ok(LocalTextFileData {
-        path: metadata.path,
-        name: metadata.name,
-        media_type: metadata.media_type,
-        size: metadata.size,
-        last_modified: metadata.last_modified,
-        content,
+        Ok(LocalTextFileData {
+            path: metadata.path,
+            name: metadata.name,
+            media_type: metadata.media_type,
+            size: metadata.size,
+            last_modified: metadata.last_modified,
+            content,
+        })
     })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn remove_generated_text_attachment_at(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Remove error: {}", error)),
+    }
+    // Remove the empty `<attachment_id>` directory when no sibling files remain.
+    if let Some(parent) = path.parent() {
+        let _ = fs::remove_dir(parent);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn remove_generated_text_attachment(
+async fn remove_generated_text_attachment(
     app: tauri::AppHandle,
     attachment_id: String,
     file_name: String,
 ) -> Result<(), String> {
-    let _operation = update_safety::UPDATE_GATE.operation()?;
-    let path = generated_text_attachment_path(&app, &attachment_id, &file_name, false)?;
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("Remove error: {}", error)),
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = update_safety::UPDATE_GATE.operation()?;
+        let path = generated_text_attachment_path(&app, &attachment_id, &file_name, false)?;
+        remove_generated_text_attachment_at(&path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn read_local_file(
+async fn read_local_file<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     path: String,
-    grants: tauri::State<'_, SelectedLocalFiles>,
 ) -> Result<LocalFileData, String> {
-    read_local_file_data(path, None, &grants)
+    tauri::async_runtime::spawn_blocking(move || {
+        let grants = app.state::<SelectedLocalFiles>();
+        read_local_file_data(path, None, &grants)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
-#[tauri::command(async)]
-fn read_local_preview_file(
+#[tauri::command]
+async fn read_local_preview_file<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     path: String,
-    grants: tauri::State<'_, SelectedLocalFiles>,
 ) -> Result<LocalFileData, String> {
-    read_local_file_data(path, Some(10 * 1024 * 1024), &grants)
+    tauri::async_runtime::spawn_blocking(move || {
+        let grants = app.state::<SelectedLocalFiles>();
+        read_local_file_data(path, Some(10 * 1024 * 1024), &grants)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn read_local_file_data(
@@ -825,6 +875,52 @@ fn push_lossy_utf8_within(out: &mut String, bytes: &[u8], max_len: usize) -> boo
     true
 }
 
+/// Reads at most `max_bytes` bytes of one line (through `b'\n'` or EOF) into
+/// `line`, preventing unbounded memory allocation on multi-GB single-line files.
+/// Returns `true` when the line still had unread bytes past `max_bytes`.
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<bool> {
+    line.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(false);
+        }
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let line_chunk_len = newline_pos + 1;
+            let allowed = max_bytes.saturating_sub(total);
+            if line_chunk_len <= allowed {
+                line.extend_from_slice(&available[..line_chunk_len]);
+                reader.consume(line_chunk_len);
+                return Ok(false);
+            } else {
+                line.extend_from_slice(&available[..allowed]);
+                reader.consume(allowed);
+                return Ok(true);
+            }
+        }
+        let allowed = max_bytes.saturating_sub(total);
+        if available.len() <= allowed {
+            let take = available.len();
+            line.extend_from_slice(available);
+            total += take;
+            reader.consume(take);
+            if total == max_bytes {
+                let next = reader.fill_buf().await?;
+                return Ok(!next.is_empty());
+            }
+        } else {
+            line.extend_from_slice(&available[..allowed]);
+            reader.consume(allowed);
+            return Ok(true);
+        }
+    }
+}
+
 async fn handle_file_read(body: &str) -> Result<String, String> {
     let req: FileReadRequest =
         serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
@@ -882,43 +978,71 @@ async fn handle_file_read(body: &str) -> Result<String, String> {
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|e| format!("Open error: {}", e))?;
-    let mut reader = tokio::io::BufReader::new(file);
-    let mut line = Vec::<u8>::new();
+    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, file);
     let mut line_no = 0u64;
+
+    // Scan skipped prefix lines in fixed 64 KiB chunks counting `b'\n'`
+    // without allocating any per-line buffer.
+    if range_start > 1 {
+        let target_skips = range_start - 1;
+        while line_no < target_skips {
+            let available = reader
+                .fill_buf()
+                .await
+                .map_err(|e| format!("Read error: {}", e))?;
+            if available.is_empty() {
+                break;
+            }
+            let mut consumed = 0usize;
+            for (idx, &byte) in available.iter().enumerate() {
+                if byte == b'\n' {
+                    line_no += 1;
+                    consumed = idx + 1;
+                    if line_no == target_skips {
+                        break;
+                    }
+                }
+            }
+            if line_no < target_skips {
+                consumed = available.len();
+            }
+            reader.consume(consumed);
+        }
+    }
+
+    let mut line = Vec::<u8>::new();
     let mut content = String::new();
     let mut truncated = false;
     let start_line = if range_start > 0 { range_start } else { 1 };
 
     loop {
-        line.clear();
-        let bytes_read = reader
-            .read_until(b'\n', &mut line)
+        if range_start > 0 && range_end != -1 && line_no >= range_end as u64 {
+            break;
+        }
+        // Check EOF before checking `remaining == 0` so an exact-fit read is
+        // never falsely marked truncated.
+        let available = reader
+            .fill_buf()
             .await
             .map_err(|e| format!("Read error: {}", e))?;
-        if bytes_read == 0 {
+        if available.is_empty() {
             break;
         }
         line_no += 1;
-
-        if range_start > 0 && line_no < range_start {
-            continue;
-        }
-        if range_start > 0 && range_end != -1 && line_no > range_end as u64 {
-            break;
-        }
 
         let remaining = max_result_bytes.saturating_sub(content.len());
         if remaining == 0 {
             truncated = true;
             break;
         }
-        // Each source byte decodes to at least one output byte, so `remaining`
-        // bytes (plus room for one incomplete trailing character) always reach
-        // the cap; the rest of a long line is never decoded.
-        let window = &line[..line.len().min(remaining.saturating_add(3))];
-        if !push_lossy_utf8_within(&mut content, window, max_result_bytes)
-            || window.len() < line.len()
-        {
+        // Each source byte decodes to at least one output byte, and `+ 4` keeps
+        // any valid UTF-8 scalar starting before the cap intact so it is dropped
+        // whole rather than turned into a false replacement character.
+        let cap = remaining.saturating_add(4);
+        let hit_cap = read_line_bounded(&mut reader, &mut line, cap)
+            .await
+            .map_err(|e| format!("Read error: {}", e))?;
+        if !push_lossy_utf8_within(&mut content, &line, max_result_bytes) || hit_cap {
             truncated = true;
             break;
         }
@@ -938,22 +1062,25 @@ async fn handle_file_read(body: &str) -> Result<String, String> {
 async fn handle_file_write(body: &str) -> Result<String, String> {
     let req: FileWriteRequest =
         serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
-    let path = std::path::Path::new(&req.path);
-
-    if req.is_base64 {
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&req.content)
-            .map_err(|e| format!("Base64 decode error: {}", e))?;
-        write_desktop_file(path, req.allowed_root.as_deref(), &bytes, false)?;
-    } else {
-        write_desktop_file(
-            path,
-            req.allowed_root.as_deref(),
-            req.content.as_bytes(),
-            false,
-        )?;
-    }
+    tokio::task::spawn_blocking(move || {
+        let path = PathBuf::from(&req.path);
+        if req.is_base64 {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&req.content)
+                .map_err(|e| format!("Base64 decode error: {}", e))?;
+            write_desktop_file(&path, req.allowed_root.as_deref(), &bytes, false)
+        } else {
+            write_desktop_file(
+                &path,
+                req.allowed_root.as_deref(),
+                req.content.as_bytes(),
+                false,
+            )
+        }
+    })
+    .await
+    .map_err(|e| format!("Write task failed: {}", e))??;
 
     Ok(r#"{"ok":true}"#.to_string())
 }
@@ -961,22 +1088,25 @@ async fn handle_file_write(body: &str) -> Result<String, String> {
 async fn handle_file_append(body: &str) -> Result<String, String> {
     let req: FileAppendRequest =
         serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
-    let path = std::path::Path::new(&req.path);
-
-    if req.is_base64 {
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&req.content)
-            .map_err(|e| format!("Base64 decode error: {}", e))?;
-        write_desktop_file(path, req.allowed_root.as_deref(), &bytes, true)?;
-    } else {
-        write_desktop_file(
-            path,
-            req.allowed_root.as_deref(),
-            req.content.as_bytes(),
-            true,
-        )?;
-    }
+    tokio::task::spawn_blocking(move || {
+        let path = PathBuf::from(&req.path);
+        if req.is_base64 {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&req.content)
+                .map_err(|e| format!("Base64 decode error: {}", e))?;
+            write_desktop_file(&path, req.allowed_root.as_deref(), &bytes, true)
+        } else {
+            write_desktop_file(
+                &path,
+                req.allowed_root.as_deref(),
+                req.content.as_bytes(),
+                true,
+            )
+        }
+    })
+    .await
+    .map_err(|e| format!("Append task failed: {}", e))??;
 
     Ok(r#"{"ok":true}"#.to_string())
 }
@@ -987,15 +1117,33 @@ async fn handle_file_remove(body: &str) -> Result<String, String> {
         serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
     let path = std::path::Path::new(&req.path);
 
-    if path.is_dir() {
-        tokio::fs::remove_dir_all(path)
-            .await
-            .map_err(|e| format!("Remove error: {}", e))?;
+    let metadata = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|e| format!("Remove error: {}", e))?;
+    #[cfg(windows)]
+    let remove_result = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        // On Windows, `symlink_metadata().is_dir()` is false for directory
+        // symlinks, and `remove_file` fails on them. `remove_dir` unlinks both
+        // live and dangling directory symlinks without touching their target.
+        if metadata.file_type().is_symlink()
+            && (metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0)
+        {
+            tokio::fs::remove_dir(path).await
+        } else if metadata.is_dir() {
+            tokio::fs::remove_dir_all(path).await
+        } else {
+            tokio::fs::remove_file(path).await
+        }
+    };
+    #[cfg(not(windows))]
+    let remove_result = if metadata.is_dir() {
+        tokio::fs::remove_dir_all(path).await
     } else {
-        tokio::fs::remove_file(path)
-            .await
-            .map_err(|e| format!("Remove error: {}", e))?;
-    }
+        tokio::fs::remove_file(path).await
+    };
+    remove_result.map_err(|e| format!("Remove error: {}", e))?;
 
     Ok(r#"{"ok":true}"#.to_string())
 }
@@ -1187,7 +1335,6 @@ where
     let endpoint = desktop_authorization_endpoint(&loaded_url)?;
     let origin_class = authorization_origin_class(&loaded_url);
 
-    // Without a connector observer a per-POST client stays unlayered.
     let (client, connector_phase, shared_lease) = authorization_client::client(
         operation,
         &endpoint,
@@ -1196,6 +1343,7 @@ where
         include_connector_pool_checkout,
         include_connector_client_retirement,
     )
+    .await
     .map_err(|_| "Desktop authorization client unavailable".to_string())?;
     let request = client
         .post(endpoint)
@@ -1385,11 +1533,29 @@ struct DesktopOsInfo {
 }
 
 #[tauri::command]
-fn get_desktop_os_info<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> DesktopOsInfo {
+async fn get_desktop_os_info<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> DesktopOsInfo {
+    static OS_RELEASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
         other => other,
+    };
+    // Cache OS version off-thread so Linux never spawns `lsb_release` and
+    // macOS never re-parses `SystemVersion.plist` on every challenge.
+    let release = if let Some(cached) = OS_RELEASE.get() {
+        cached.clone()
+    } else {
+        tauri::async_runtime::spawn_blocking(|| {
+            OS_RELEASE
+                .get_or_init(|| os_info::get().version().to_string())
+                .clone()
+        })
+        .await
+        .unwrap_or_else(|_| {
+            OS_RELEASE
+                .get_or_init(|| os_info::get().version().to_string())
+                .clone()
+        })
     };
     let page_generation = app
         .try_state::<StreamCommandState>()
@@ -1397,11 +1563,24 @@ fn get_desktop_os_info<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> DesktopOs
     DesktopOsInfo {
         platform: std::env::consts::OS.to_string(),
         arch: arch.to_string(),
-        release: os_info::get().version().to_string(),
+        release,
         hostname: gethostname::gethostname().to_string_lossy().into_owned(),
         lifecycle: app
             .try_state::<lifecycle_diagnostics::LifecycleDiagnostics>()
             .map(|diagnostics| diagnostics.snapshot(page_generation)),
+    }
+}
+
+#[tauri::command]
+fn get_desktop_window_visible(window: tauri::WebviewWindow) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        macos_lifecycle::window_visible()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false)
     }
 }
 
@@ -1424,7 +1603,7 @@ async fn execute_stream_command(
     if input.is_some() {
         cmd.stdin(std::process::Stdio::piped());
     }
-    let owned = match state.launch(admission, &command_id, &mut cmd).await? {
+    let owned = match state.launch(admission, &command_id, cmd).await? {
         stream_lifecycle::Launch::Started(owned) => owned,
         stream_lifecycle::Launch::Canceled => {
             let _ = on_event.send(StreamEvent::Exit { exit_code: 130 });
@@ -1630,15 +1809,19 @@ impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
     }
 }
 
-/// Route `execute_authorized_stream_command` to its synchronous dispatcher and
-/// every other command to the generated handler. Tauri has already applied
-/// the ACL in `Webview::on_message` before any invoke handler runs.
+/// Route `execute_authorized_stream_command` and `execute_authorized_pty_create`
+/// to their synchronous dispatchers so page-generation admission is captured on
+/// the IPC thread before any async await or blocking spawn runs. Every other
+/// command goes to the generated handler. Tauri has already applied the ACL in
+/// `Webview::on_message` before any invoke handler runs.
 fn with_authorized_stream_dispatch<R: tauri::Runtime>(
     generated: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
 ) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     move |invoke| {
         if invoke.message.command() == AUTHORIZED_STREAM_COMMAND {
             dispatch_authorized_stream_command(invoke)
+        } else if invoke.message.command() == AUTHORIZED_PTY_CREATE_COMMAND {
+            dispatch_authorized_pty_create(invoke)
         } else {
             generated(invoke)
         }
@@ -1982,14 +2165,19 @@ async fn cancel_stream_command(
     Ok(state.cancel(&command_id).await)
 }
 
-/// The admitting document is gone: stop the streamed commands it owns.
+/// The admitting document is gone: stop the streamed commands and PTY sessions it owns.
 fn invalidate_page_generation<R: tauri::Runtime>(app: &tauri::AppHandle<R>, cause: &str) {
+    let stopped_ptys = app
+        .try_state::<PtyState>()
+        .map_or(0, |pty_state| pty_state.request_stop_all());
     if let Some(streams) = app.try_state::<StreamCommandState>() {
         let (generation, stopping) = streams.invalidate();
         log::info!(
-            "Desktop page generation {generation} after {cause}; stopping {} streamed command(s) from the previous page",
+            "Desktop page generation {generation} after {cause}; stopping {} streamed command(s) and {stopped_ptys} PTY session(s) from the previous page",
             stopping.len()
         );
+    } else if stopped_ptys > 0 {
+        log::info!("Desktop stopping {stopped_ptys} PTY session(s) after {cause}");
     }
 }
 
@@ -2001,9 +2189,7 @@ fn stop_native_work_on_exit<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         .try_state::<StreamCommandState>()
         .map(|streams| streams.invalidate_for_exit().1);
     if let Some(pty_state) = app.try_state::<PtyState>() {
-        if let Ok(mut manager) = pty_state.lock() {
-            manager.stop_all();
-        }
+        pty_state.stop_all();
     }
     if let Some(cleanups) = streams {
         if !stream_lifecycle::resolved_blocking(&cleanups, EXIT_STREAM_CLEANUP_WAIT) {
@@ -2015,6 +2201,46 @@ fn stop_native_work_on_exit<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
     if let Some(diagnostics) = app.try_state::<lifecycle_diagnostics::LifecycleDiagnostics>() {
         diagnostics.record_clean_exit();
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const MAX_WEB_PROCESS_RELOADS_IN_WINDOW: usize = 3;
+#[cfg(any(target_os = "macos", test))]
+const WEB_PROCESS_CRASH_WINDOW: Duration = Duration::from_secs(30);
+
+/// Bounds automatic WebView reloads after repeated web-content process
+/// terminations so a persistent crash cannot spin in an infinite reload loop.
+#[cfg(any(target_os = "macos", test))]
+struct WebProcessCrashBreaker {
+    max_reloads: usize,
+    window: Duration,
+    timestamps: std::collections::VecDeque<std::time::Instant>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl WebProcessCrashBreaker {
+    fn new(max_reloads: usize, window: Duration) -> Self {
+        Self {
+            max_reloads,
+            window,
+            timestamps: std::collections::VecDeque::with_capacity(max_reloads),
+        }
+    }
+
+    fn allow_reload(&mut self, now: std::time::Instant) -> bool {
+        while let Some(&oldest) = self.timestamps.front() {
+            if now.saturating_duration_since(oldest) >= self.window {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.timestamps.len() >= self.max_reloads {
+            return false;
+        }
+        self.timestamps.push_back(now);
+        true
     }
 }
 
@@ -2159,6 +2385,8 @@ async fn start_dev_auth_server(app_handle: tauri::AppHandle) {
                     log::info!("Dev auth: navigating to callback");
 
                     if let Some(window) = handle.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.show();
                         let _ = window.set_focus();
                         if let Ok(parsed_url) = callback_url.parse() {
                             let _ = window.navigate(parsed_url);
@@ -2191,12 +2419,12 @@ fn get_last_update_check_file(app: &tauri::AppHandle) -> Option<PathBuf> {
         .map(|dir| dir.join("last_update_check"))
 }
 
-fn should_check_for_updates(app: &tauri::AppHandle) -> bool {
+async fn should_check_for_updates(app: &tauri::AppHandle) -> bool {
     let Some(file_path) = get_last_update_check_file(app) else {
         return true;
     };
 
-    match fs::read_to_string(&file_path) {
+    tokio::task::spawn_blocking(move || match fs::read_to_string(&file_path) {
         Ok(content) => {
             let last_check: u64 = content.trim().parse().unwrap_or(0);
             let now = SystemTime::now()
@@ -2206,26 +2434,31 @@ fn should_check_for_updates(app: &tauri::AppHandle) -> bool {
             now.saturating_sub(last_check) >= UPDATE_CHECK_INTERVAL.as_secs()
         }
         Err(_) => true,
-    }
+    })
+    .await
+    .unwrap_or(true)
 }
 
-fn save_update_check_timestamp(app: &tauri::AppHandle) {
+async fn save_update_check_timestamp(app: &tauri::AppHandle) {
     let Some(file_path) = get_last_update_check_file(app) else {
         return;
     };
 
-    if let Some(parent) = file_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(parent) = file_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
 
-    if let Err(e) = fs::write(&file_path, now.to_string()) {
-        log::warn!("Failed to save update check timestamp: {}", e);
-    }
+        if let Err(e) = fs::write(&file_path, now.to_string()) {
+            log::warn!("Failed to save update check timestamp: {}", e);
+        }
+    })
+    .await;
 }
 
 fn get_allowed_hosts() -> Vec<String> {
@@ -2319,6 +2552,9 @@ fn handle_auth_deep_link(app: &tauri::AppHandle, url: &url::Url) {
                 };
 
                 if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
                     // Get and validate origin from deep link query params
                     let origin = url
                         .query_pairs()
@@ -2393,15 +2629,26 @@ async fn check_update(
     Ok(update)
 }
 
+/// Shows a native message dialog without blocking a Tokio worker thread.
+async fn show_message_dialog(
+    dialog: tauri_plugin_dialog::MessageDialogBuilder<tauri::Wry>,
+) -> bool {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    dialog.show(move |accepted| {
+        let _ = tx.send(accepted);
+    });
+    rx.await.unwrap_or(false)
+}
+
 /// Native prompts in the update sequence. Tests script the answers.
 trait UpdatePrompts {
     /// "Update Available": true downloads the feed's latest release.
-    fn offer(&mut self, version: &str) -> bool;
+    async fn offer(&mut self, version: &str) -> bool;
     /// "Ready to install": final consent for the verified download of `version`.
-    fn approve(&mut self, version: &str) -> bool;
+    async fn approve(&mut self, version: &str) -> bool;
     /// "Update not started": the refusal never reached the installer.
-    fn retry(&mut self, message: &str) -> bool;
-    fn stop(&mut self, outcome: UpdateStop);
+    async fn retry(&mut self, message: &str) -> bool;
+    async fn stop(&mut self, outcome: UpdateStop);
 }
 
 #[derive(Debug)]
@@ -2411,6 +2658,25 @@ enum UpdateStop {
     DownloadFailed,
     NotPrepared,
     InstallFailed(String),
+}
+
+#[derive(Clone)]
+enum UpdateGateRef {
+    Static(&'static update_safety::UpdateGate),
+    #[cfg(test)]
+    Shared(std::sync::Arc<update_safety::UpdateGate>),
+}
+
+impl std::ops::Deref for UpdateGateRef {
+    type Target = update_safety::UpdateGate;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Static(gate) => gate,
+            #[cfg(test)]
+            Self::Shared(gate) => gate,
+        }
+    }
 }
 
 /// A release is the same only if the feed still offers these exact signed bytes.
@@ -2426,7 +2692,7 @@ struct UpdateFlow<'a, B> {
     updater: B,
     check_timeout: Duration,
     download_timeout: Duration,
-    gate: &'a update_safety::UpdateGate,
+    gate: UpdateGateRef,
     directory: Option<&'a Path>,
     current_version: &'a str,
 }
@@ -2440,9 +2706,11 @@ impl<B: Fn() -> tauri_plugin_updater::UpdaterBuilder> UpdateFlow<'_, B> {
         &self,
         offered: &str,
         prompts: &mut impl UpdatePrompts,
-        mut install: impl FnMut(&tauri_plugin_updater::Update, Vec<u8>) -> Result<(), String>,
+        mut install: impl FnMut(&tauri_plugin_updater::Update, Vec<u8>) -> Result<(), String>
+            + Send
+            + 'static,
     ) {
-        if !prompts.offer(offered) {
+        if !prompts.offer(offered).await {
             return;
         }
         // The approved release and its verified bytes, awaiting a recheck.
@@ -2451,45 +2719,59 @@ impl<B: Fn() -> tauri_plugin_updater::UpdaterBuilder> UpdateFlow<'_, B> {
             // Never fall back to a previously captured release.
             let latest = match self.check().await {
                 Ok(Some(update)) => update,
-                Ok(None) => return prompts.stop(UpdateStop::NoLongerOffered),
+                Ok(None) => return prompts.stop(UpdateStop::NoLongerOffered).await,
                 Err(error) => {
                     log::warn!("Desktop update recheck failed: {error}");
-                    return prompts.stop(UpdateStop::CheckFailed(error.to_string()));
+                    return prompts
+                        .stop(UpdateStop::CheckFailed(error.to_string()))
+                        .await;
                 }
             };
             if let Some((approved, bytes)) = ready.take() {
                 if same_release(&approved, &latest) {
                     drop(latest);
                     let Some(directory) = self.directory else {
-                        return prompts.stop(UpdateStop::NotPrepared);
+                        return prompts.stop(UpdateStop::NotPrepared).await;
                     };
-                    let mut download = Some(bytes);
-                    let result = update_safety::install_after_approval(
-                        self.gate,
-                        directory,
-                        self.current_version,
-                        &approved.version,
-                        true,
-                        || {
-                            let bytes = download
-                                .take()
-                                .expect("verified download available before installation");
-                            install(&approved, bytes)
-                        },
-                    );
+                    let gate = self.gate.clone();
+                    let dir_owned = directory.to_path_buf();
+                    let from_owned = self.current_version.to_string();
+                    let joined = tokio::task::spawn_blocking(move || {
+                        let mut download = Some(bytes);
+                        let result = update_safety::install_after_approval(
+                            &gate,
+                            &dir_owned,
+                            &from_owned,
+                            &approved.version,
+                            true,
+                            || {
+                                let bytes = download
+                                    .take()
+                                    .expect("verified download available before installation");
+                                install(&approved, bytes)
+                            },
+                        );
+                        (result, approved, download, install)
+                    })
+                    .await;
+                    let (result, approved, download, returned_install) = match joined {
+                        Ok(tuple) => tuple,
+                        Err(_) => return prompts.stop(UpdateStop::NotPrepared).await,
+                    };
+                    install = returned_install;
                     match (result, download) {
                         (Ok(()), _) => return,
                         // A busy gate or receipt failure never handed bytes to
                         // the installer. Keep them for a retry that rechecks.
                         (Err(message), Some(bytes)) => {
-                            if !prompts.retry(&message) {
+                            if !prompts.retry(&message).await {
                                 return;
                             }
                             ready = Some((approved, bytes));
                             continue;
                         }
                         (Err(message), None) => {
-                            return prompts.stop(UpdateStop::InstallFailed(message))
+                            return prompts.stop(UpdateStop::InstallFailed(message)).await;
                         }
                     }
                 }
@@ -2504,12 +2786,12 @@ impl<B: Fn() -> tauri_plugin_updater::UpdaterBuilder> UpdateFlow<'_, B> {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     log::warn!("Desktop update download or signature verification failed: {error}");
-                    return prompts.stop(UpdateStop::DownloadFailed);
+                    return prompts.stop(UpdateStop::DownloadFailed).await;
                 }
             };
             // Windows exits inside install(), so this is the final consent
             // on every platform. Never put restart approval after install.
-            if !prompts.approve(&latest.version) {
+            if !prompts.approve(&latest.version).await {
                 return;
             }
             ready = Some((latest, bytes));
@@ -2520,44 +2802,65 @@ impl<B: Fn() -> tauri_plugin_updater::UpdaterBuilder> UpdateFlow<'_, B> {
 struct NativeUpdatePrompts<'a>(&'a tauri::AppHandle);
 
 impl UpdatePrompts for NativeUpdatePrompts<'_> {
-    fn offer(&mut self, version: &str) -> bool {
+    async fn offer(&mut self, version: &str) -> bool {
         use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
-        update_dialog(self.0, format!(
-                "Version {} is available. Download the update? You will be asked before anything is installed.",
-                version
-            ))
+        show_message_dialog(
+            update_dialog(
+                self.0,
+                format!(
+                    "Version {} is available. Download the update? You will be asked before anything is installed.",
+                    version
+                ),
+            )
             .title("Update Available")
             .kind(MessageDialogKind::Info)
-            .buttons(MessageDialogButtons::OkCancelCustom("Download".into(), "Not now".into()))
-            .blocking_show()
-    }
-
-    fn approve(&mut self, version: &str) -> bool {
-        use tauri_plugin_dialog::MessageDialogButtons;
-        update_dialog(self.0, format!("Install version {}? Desktop will close. Save your work and close terminal sessions first. It will not install while local commands or file operations are active. If Desktop does not reopen, open it yourself to confirm the version.", version))
-            .title("Ready to install")
-            .buttons(MessageDialogButtons::OkCancelCustom("Install now".into(), "Later".into()))
-            .blocking_show()
-    }
-
-    fn retry(&mut self, message: &str) -> bool {
-        use tauri_plugin_dialog::MessageDialogButtons;
-        update_dialog(
-            self.0,
-            format!(
-                "{}\n\nChoose Install now to try again. Desktop will close.",
-                message
-            ),
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Download".into(),
+                "Not now".into(),
+            )),
         )
-        .title("Update not started")
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            "Install now".into(),
-            "Later".into(),
-        ))
-        .blocking_show()
+        .await
     }
 
-    fn stop(&mut self, outcome: UpdateStop) {
+    async fn approve(&mut self, version: &str) -> bool {
+        use tauri_plugin_dialog::MessageDialogButtons;
+        show_message_dialog(
+            update_dialog(
+                self.0,
+                format!(
+                    "Install version {}? Desktop will close. Save your work and close terminal sessions first. It will not install while local commands or file operations are active. If Desktop does not reopen, open it yourself to confirm the version.",
+                    version
+                ),
+            )
+            .title("Ready to install")
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Install now".into(),
+                "Later".into(),
+            )),
+        )
+        .await
+    }
+
+    async fn retry(&mut self, message: &str) -> bool {
+        use tauri_plugin_dialog::MessageDialogButtons;
+        show_message_dialog(
+            update_dialog(
+                self.0,
+                format!(
+                    "{}\n\nChoose Install now to try again. Desktop will close.",
+                    message
+                ),
+            )
+            .title("Update not started")
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Install now".into(),
+                "Later".into(),
+            )),
+        )
+        .await
+    }
+
+    async fn stop(&mut self, outcome: UpdateStop) {
         use tauri_plugin_dialog::MessageDialogKind;
         const UNCHANGED: &str =
             "Your current app has not been changed. Choose Help > Check for Updates to try again.";
@@ -2586,10 +2889,7 @@ impl UpdatePrompts for NativeUpdatePrompts<'_> {
                 ("Update did not finish", MessageDialogKind::Error, message)
             }
         };
-        update_dialog(self.0, message)
-            .title(title)
-            .kind(kind)
-            .blocking_show();
+        let _ = show_message_dialog(update_dialog(self.0, message).title(title).kind(kind)).await;
     }
 }
 
@@ -2620,32 +2920,41 @@ async fn check_for_updates(app: tauri::AppHandle, silent: bool) {
         updater: || app.updater_builder(),
         check_timeout: UPDATE_CHECK_TIMEOUT,
         download_timeout: UPDATE_DOWNLOAD_TIMEOUT,
-        gate: &update_safety::UPDATE_GATE,
+        gate: UpdateGateRef::Static(&update_safety::UPDATE_GATE),
         directory: directory.as_deref(),
         current_version: &current_version,
     };
     match flow.check().await {
         Ok(Some(update)) => {
+            save_update_check_timestamp(&app).await;
             log::info!("Update available: {}", update.version);
             let offered = update.version;
-            flow.run(&offered, &mut NativeUpdatePrompts(&app), |update, bytes| {
-                update.install(bytes).map_err(|error| {
-                    log::error!("Desktop update installation failed: {error}");
-                    "The installer reported an error, and Desktop cannot confirm what changed. Close and reopen HackerAI Desktop to check its version before trying again.".to_string()
-                })?;
-                app.restart();
-            })
+            let restart_app = app.clone();
+            flow.run(
+                &offered,
+                &mut NativeUpdatePrompts(&app),
+                move |update, bytes| {
+                    update.install(bytes).map_err(|error| {
+                        log::error!("Desktop update installation failed: {error}");
+                        "The installer reported an error, and Desktop cannot confirm what changed. Close and reopen HackerAI Desktop to check its version before trying again.".to_string()
+                    })?;
+                    restart_app.restart();
+                },
+            )
             .await;
         }
         Ok(None) => {
+            save_update_check_timestamp(&app).await;
             if silent {
                 log::info!("No updates available (auto-check)");
             } else {
                 log::info!("No updates available");
-                let _ = update_dialog(&app, "You're running the latest version.")
-                    .kind(MessageDialogKind::Info)
-                    .title("No Updates")
-                    .blocking_show();
+                let _ = show_message_dialog(
+                    update_dialog(&app, "You're running the latest version.")
+                        .kind(MessageDialogKind::Info)
+                        .title("No Updates"),
+                )
+                .await;
             }
         }
         Err(e) => {
@@ -2653,10 +2962,12 @@ async fn check_for_updates(app: tauri::AppHandle, silent: bool) {
                 log::warn!("Auto-update check failed: {}", e);
             } else {
                 log::error!("Failed to check for updates: {}", e);
-                let _ = update_dialog(&app, format!("Failed to check for updates: {}", e))
-                    .kind(MessageDialogKind::Error)
-                    .title("Update Error")
-                    .blocking_show();
+                let _ = show_message_dialog(
+                    update_dialog(&app, format!("Failed to check for updates: {}", e))
+                        .kind(MessageDialogKind::Error)
+                        .title("Update Error"),
+                )
+                .await;
             }
         }
     }
@@ -2664,11 +2975,78 @@ async fn check_for_updates(app: tauri::AppHandle, silent: bool) {
 
 // ── PTY Commands ─────────────────────────────────────────────────────
 
-type PtyState = std::sync::Arc<std::sync::Mutex<pty::PtyManager>>;
+type PtyState = std::sync::Arc<pty::PtyManager>;
 
-#[tauri::command]
+const AUTHORIZED_PTY_CREATE_COMMAND: &str = "execute_authorized_pty_create";
+
+struct AuthorizedPtyCreateRequest<R: tauri::Runtime> {
+    state: PtyState,
+    generation: u64,
+    window: tauri::WebviewWindow<R>,
+    authorization_id: String,
+    message: serde_json::Value,
+    on_data: tauri::ipc::Channel<String>,
+}
+
+impl<R: tauri::Runtime> AuthorizedPtyCreateRequest<R> {
+    fn from_invoke(
+        message: &tauri::ipc::InvokeMessage<R>,
+        acl: &Option<Vec<tauri::utils::acl::resolved::ResolvedCommand>>,
+    ) -> Result<Self, tauri::ipc::InvokeError> {
+        use tauri::ipc::{CommandArg, CommandItem};
+        let item = |key: &'static str| CommandItem {
+            plugin: None,
+            name: AUTHORIZED_PTY_CREATE_COMMAND,
+            key,
+            message,
+            acl,
+        };
+        let state = tauri::State::<PtyState>::from_command(item("state"))?
+            .inner()
+            .clone();
+        let generation = state.generation();
+        Ok(Self {
+            state,
+            generation,
+            window: CommandArg::from_command(item("window"))?,
+            authorization_id: CommandArg::from_command(item("authorizationId"))?,
+            message: CommandArg::from_command(item("message"))?,
+            on_data: CommandArg::from_command(item("onData"))?,
+        })
+    }
+}
+
+/// Runs synchronously while the IPC is dispatched, so the PTY generation is
+/// the sending page's even if authorization redemption or spawn runs after a
+/// page replacement.
+fn dispatch_authorized_pty_create<R: tauri::Runtime>(invoke: tauri::ipc::Invoke<R>) -> bool {
+    let tauri::ipc::Invoke {
+        message,
+        resolver,
+        acl,
+    } = invoke;
+    match AuthorizedPtyCreateRequest::from_invoke(&message, &acl) {
+        Ok(request) => respond_authorized_pty_create(resolver, request),
+        Err(error) => resolver.invoke_error(error),
+    }
+    true
+}
+
+fn respond_authorized_pty_create<R: tauri::Runtime>(
+    resolver: tauri::ipc::InvokeResolver<R>,
+    request: AuthorizedPtyCreateRequest<R>,
+) {
+    resolver.respond_async(async move {
+        execute_authorized_pty_create(request)
+            .await
+            .map_err(tauri::ipc::InvokeError::from)
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_pty_create(
-    state: tauri::State<'_, PtyState>,
+    manager: PtyState,
+    expected_generation: Option<u64>,
     session_id: String,
     command: String,
     cols: u16,
@@ -2677,8 +3055,23 @@ async fn execute_pty_create(
     env: Option<HashMap<String, String>>,
     on_data: tauri::ipc::Channel<String>,
 ) -> Result<pty::PtyCreateResult, String> {
-    let mut manager = state.lock().map_err(|e| format!("Lock poisoned: {}", e))?;
-    manager.create(session_id, command, cols, rows, cwd, env, on_data)
+    if expected_generation.is_some_and(|expected| expected != manager.generation()) {
+        return Err(stream_lifecycle::PAGE_REPLACED.to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.create_in_generation(
+            expected_generation,
+            session_id,
+            command,
+            cols,
+            rows,
+            cwd,
+            env,
+            on_data,
+        )
+    })
+    .await
+    .map_err(|error| format!("PTY create task failed: {}", error))?
 }
 
 #[tauri::command]
@@ -2687,10 +3080,7 @@ async fn execute_pty_input(
     session_id: String,
     data: String,
 ) -> Result<(), String> {
-    let writer = {
-        let manager = state.lock().map_err(|e| format!("Lock poisoned: {}", e))?;
-        manager.input_writer(&session_id)?
-    };
+    let writer = state.input_writer(&session_id)?;
     // Backpressure must not hold manager locks or block a Tauri async worker.
     tauri::async_runtime::spawn_blocking(move || pty::PtyManager::write_input(writer, &data))
         .await
@@ -2704,8 +3094,7 @@ async fn execute_pty_resize(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    let mut manager = state.lock().map_err(|e| format!("Lock poisoned: {}", e))?;
-    manager.resize(&session_id, cols, rows)
+    state.resize(&session_id, cols, rows)
 }
 
 #[tauri::command]
@@ -2713,8 +3102,7 @@ async fn execute_pty_kill(
     state: tauri::State<'_, PtyState>,
     session_id: String,
 ) -> Result<(), String> {
-    let mut manager = state.lock().map_err(|e| format!("Lock poisoned: {}", e))?;
-    manager.kill(&session_id)
+    state.kill(&session_id)
 }
 
 #[derive(Deserialize)]
@@ -2749,20 +3137,24 @@ struct AuthorizedPtyKill {
     session_id: String,
 }
 
-#[tauri::command]
-async fn execute_authorized_pty_create(
-    state: tauri::State<'_, PtyState>,
-    window: tauri::WebviewWindow,
-    authorization_id: String,
-    message: serde_json::Value,
-    on_data: tauri::ipc::Channel<String>,
+async fn execute_authorized_pty_create<R: tauri::Runtime>(
+    request: AuthorizedPtyCreateRequest<R>,
 ) -> Result<pty::PtyCreateResult, String> {
+    let AuthorizedPtyCreateRequest {
+        state,
+        generation,
+        window,
+        authorization_id,
+        message,
+        on_data,
+    } = request;
     let message = redeem_authorized_message(&authorization_id, message, &window).await?;
     authorized_operation_type(&message, &["pty_create"])?;
     let request: AuthorizedPtyCreate =
         serde_json::from_value(message).map_err(|_| "Invalid authorized PTY".to_string())?;
     execute_pty_create(
         state,
+        Some(generation),
         request.session_id,
         request.command,
         request.cols.unwrap_or(80),
@@ -3816,9 +4208,9 @@ mod tests {
             Box::leak(Box::new(update_safety::UpdateGate::default()));
         let state =
             StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
-        let mut cmd = platform::build_command("exit 0", None, None);
+        let cmd = platform::build_command("exit 0", None, None);
         match state
-            .launch(state.admit(), "released", &mut cmd)
+            .launch(state.admit(), "released", cmd)
             .await
             .unwrap()
         {
@@ -3851,9 +4243,9 @@ mod tests {
             Box::leak(Box::new(update_safety::UpdateGate::default()));
         let state =
             StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
-        let mut cmd = platform::build_command("exit 0", None, None);
+        let cmd = platform::build_command("exit 0", None, None);
         match state
-            .launch(state.admit(), "released", &mut cmd)
+            .launch(state.admit(), "released", cmd)
             .await
             .unwrap()
         {
@@ -3875,8 +4267,8 @@ mod tests {
             Box::leak(Box::new(update_safety::UpdateGate::default()));
         let state =
             StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
-        let mut cmd = platform::build_command("exit 0", None, None);
-        match state.launch(state.admit(), "held", &mut cmd).await.unwrap() {
+        let cmd = platform::build_command("exit 0", None, None);
+        match state.launch(state.admit(), "held", cmd).await.unwrap() {
             stream_lifecycle::Launch::Started(mut owned) => {
                 state.time_out_cancel_wait(&owned);
                 let _ = owned.child.wait().await;
@@ -3896,9 +4288,9 @@ mod tests {
             Box::leak(Box::new(update_safety::UpdateGate::default()));
         let state =
             StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
-        let mut cmd = platform::build_command("exit 0", None, None);
+        let cmd = platform::build_command("exit 0", None, None);
         match state
-            .launch(state.admit(), "timed-out", &mut cmd)
+            .launch(state.admit(), "timed-out", cmd)
             .await
             .unwrap()
         {
@@ -4963,6 +5355,242 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&external);
     }
+
+    #[tokio::test]
+    async fn file_read_bounds_large_single_line_and_skips_long_prefix_lines() {
+        let dir = unique_test_dir("bounded-read");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("minified.txt");
+        // 4 MiB line 1 (no newlines) followed by line 2.
+        let mut payload = vec![b'a'; 4 * 1024 * 1024];
+        payload.extend_from_slice(b"\nsecond-line\n");
+        fs::write(&file, &payload).unwrap();
+
+        // Reading line 1 with a tiny result cap must stay bounded and mark truncated.
+        let req1 = serde_json::json!({
+            "path": file,
+            "range_start": 1,
+            "max_result_bytes": 64,
+        })
+        .to_string();
+        let resp1: serde_json::Value =
+            serde_json::from_str(&handle_file_read(&req1).await.unwrap()).unwrap();
+        assert_eq!(resp1["content"], "a".repeat(64));
+        assert_eq!(resp1["truncated"], true);
+        assert_eq!(resp1["startLine"], 1);
+
+        // Skipping the 4 MiB line 1 in fixed chunks must land cleanly on line 2.
+        let req2 = serde_json::json!({
+            "path": file,
+            "range_start": 2,
+            "range_end": 2,
+            "max_result_bytes": 64,
+        })
+        .to_string();
+        let resp2: serde_json::Value =
+            serde_json::from_str(&handle_file_read(&req2).await.unwrap()).unwrap();
+        assert_eq!(resp2["content"], "second-line\n");
+        assert_eq!(resp2["truncated"], false);
+        assert_eq!(resp2["startLine"], 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_generated_text_attachment_cleans_empty_parent_dir_only() {
+        let dir = unique_test_dir("attachment-cleanup");
+        let attachment_dir = dir.join("att-1");
+        fs::create_dir_all(&attachment_dir).unwrap();
+        let first = attachment_dir.join("first.txt");
+        let second = attachment_dir.join("second.txt");
+        fs::write(&first, b"one").unwrap();
+        fs::write(&second, b"two").unwrap();
+
+        // Removing one file while a sibling remains keeps the parent directory.
+        remove_generated_text_attachment_at(&first).unwrap();
+        assert!(!first.exists());
+        assert!(attachment_dir.exists());
+
+        // Removing the final file removes the now-empty `<attachment_id>` directory.
+        remove_generated_text_attachment_at(&second).unwrap();
+        assert!(!second.exists());
+        assert!(!attachment_dir.exists());
+
+        // Removing an already-missing file stays idempotent.
+        remove_generated_text_attachment_at(&second).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_process_crash_breaker_stops_reload_loops_and_recovers_after_window() {
+        let mut breaker = WebProcessCrashBreaker::new(
+            MAX_WEB_PROCESS_RELOADS_IN_WINDOW,
+            WEB_PROCESS_CRASH_WINDOW,
+        );
+        let t0 = std::time::Instant::now();
+        assert!(breaker.allow_reload(t0));
+        assert!(breaker.allow_reload(t0 + Duration::from_secs(5)));
+        assert!(breaker.allow_reload(t0 + Duration::from_secs(10)));
+        // 4th termination within 30s trips the breaker.
+        assert!(!breaker.allow_reload(t0 + Duration::from_secs(15)));
+        assert!(!breaker.allow_reload(t0 + Duration::from_secs(29)));
+        // Once the oldest crash ages out of the 30s window, reloads resume.
+        assert!(breaker.allow_reload(t0 + Duration::from_secs(30)));
+        assert!(!breaker.allow_reload(t0 + Duration::from_secs(31)));
+        assert!(breaker.allow_reload(t0 + Duration::from_secs(35)));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn handle_file_remove_unlinks_dir_symlink_without_deleting_target() {
+        let dir = unique_test_dir("remove-symlink");
+        let target_dir = dir.join("target");
+        fs::create_dir_all(&target_dir).unwrap();
+        let target_file = target_dir.join("keep.txt");
+        fs::write(&target_file, b"important").unwrap();
+        let link = dir.join("link-to-dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_dir, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_dir(&target_dir, &link) {
+            // Unprivileged Windows hosts without Developer Mode lack
+            // SeCreateSymbolicLinkPrivilege (ERROR_PRIVILEGE_NOT_HELD = 1314).
+            if err.raw_os_error() == Some(1314)
+                || err.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            panic!("failed to create Windows directory symlink: {err}");
+        }
+
+        let body = serde_json::json!({ "path": link }).to_string();
+        handle_file_remove(&body).await.unwrap();
+
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(target_file.exists());
+        assert_eq!(fs::read(&target_file).unwrap(), b"important");
+
+        // Dangling directory symlinks must also unlink cleanly on both Unix and Windows.
+        let missing_target = dir.join("missing-target");
+        let dangling_link = dir.join("dangling-dir-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&missing_target, &dangling_link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&missing_target, &dangling_link).unwrap();
+
+        let dangling_body = serde_json::json!({ "path": dangling_link }).to_string();
+        handle_file_remove(&dangling_body).await.unwrap();
+        assert!(fs::symlink_metadata(&dangling_link).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authorized_pty_create_keeps_dispatching_page_when_first_poll_follows_replacement() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tauri::test::{get_ipc_response, mock_builder, MockRuntime, INVOKE_KEY};
+
+        type Held = Option<(
+            tauri::ipc::InvokeResolver<MockRuntime>,
+            AuthorizedPtyCreateRequest<MockRuntime>,
+        )>;
+        let scratch = unique_test_dir("pty-dispatch-race");
+        fs::create_dir_all(&scratch).unwrap();
+        let marker = scratch.join("runs");
+        let (port, approvals) = approve_authorizations(2);
+        let hold_next = Arc::new(AtomicBool::new(true));
+        let held: Arc<Mutex<Held>> = Arc::default();
+        let pty_manager: PtyState = Arc::new(pty::PtyManager::new());
+        let app = mock_builder()
+            .manage(pty_manager.clone())
+            .manage(StreamCommandState::default())
+            .invoke_handler({
+                let (hold_next, held) = (hold_next.clone(), held.clone());
+                move |invoke: tauri::ipc::Invoke<MockRuntime>| {
+                    if !hold_next.swap(false, Ordering::SeqCst) {
+                        return dispatch_authorized_pty_create(invoke);
+                    }
+                    let tauri::ipc::Invoke {
+                        message,
+                        resolver,
+                        acl,
+                    } = invoke;
+                    let request = AuthorizedPtyCreateRequest::from_invoke(&message, &acl).unwrap();
+                    *held.lock().unwrap() = Some((resolver, request));
+                    true
+                }
+            })
+            .build(app_context())
+            .unwrap();
+        let page =
+            tauri::WebviewUrl::External(format!("http://localhost:{port}/").parse().unwrap());
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", page)
+            .build()
+            .unwrap();
+        let command = format!("printf 'ran\\n' >> '{}'", marker.display());
+        let request = |authorization: &str, session_id: &str| tauri::webview::InvokeRequest {
+            cmd: AUTHORIZED_PTY_CREATE_COMMAND.into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "https://hackerai.co/".parse().unwrap(),
+            body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                "authorizationId": authorization.repeat(64),
+                "message": {
+                    "type": "pty_create",
+                    "sessionId": session_id,
+                    "command": command,
+                },
+                "onData": "__CHANNEL__:1",
+            })),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        };
+
+        let old_generation = pty_manager.generation();
+        let (responded, response) = std::sync::mpsc::channel();
+        window.clone().on_message(
+            request("a", "from-replaced-page"),
+            Box::new(move |_, _, result, _, _| {
+                let _ = responded.send(result);
+            }),
+        );
+        let (resolver, held_request) = held.lock().unwrap().take().expect("dispatched");
+        assert_eq!(held_request.generation, old_generation);
+
+        invalidate_page_generation(app.handle(), "test replacement");
+        respond_authorized_pty_create(resolver, held_request);
+        match response.recv_timeout(Duration::from_secs(30)).unwrap() {
+            tauri::ipc::InvokeResponse::Err(tauri::ipc::InvokeError(error)) => {
+                assert_eq!(error, serde_json::json!(stream_lifecycle::PAGE_REPLACED));
+            }
+            other => panic!("the replaced page's PTY create was not fenced: {other:?}"),
+        }
+        assert_eq!(approvals.load(Ordering::SeqCst), 1);
+        assert!(!marker.exists(), "the replaced page's PTY shell ran");
+
+        let current_response = get_ipc_response(&window, request("b", "from-current-page"))
+            .expect("current page PTY create must succeed");
+        let parsed: serde_json::Value = current_response.deserialize().unwrap();
+        assert_eq!(parsed["session_id"], "from-current-page");
+        assert_eq!(approvals.load(Ordering::SeqCst), 2);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if fs::read_to_string(&marker).ok().as_deref() == Some("ran\n") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "current-page PTY shell did not write marker"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pty_manager.stop_all();
+        let _ = fs::remove_dir_all(&scratch);
+    }
 }
 
 fn app_context<R: tauri::Runtime>() -> tauri::Context<R> {
@@ -4971,57 +5599,9 @@ fn app_context<R: tauri::Runtime>() -> tauri::Context<R> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .menu(|app| {
-            let menu = tauri::menu::Menu::default(app)?;
-            if let Some(tauri::menu::MenuItemKind::Submenu(help)) = menu.get(tauri::menu::HELP_SUBMENU_ID) {
-                help.append(&tauri::menu::MenuItem::with_id(app, "check-for-updates", "Check for Updates…", true, None::<&str>)?)?;
-            }
-            Ok(menu)
-        })
-        .on_menu_event(|app, event| {
-            if event.id().as_ref() == "check-for-updates" {
-                tauri::async_runtime::spawn(check_for_updates(app.clone(), false));
-            }
-        })
-        // `execute_authorized_stream_command` is dispatched synchronously by
-        // `with_authorized_stream_dispatch`, not generated.
-        .invoke_handler(with_authorized_stream_dispatch(tauri::generate_handler![
-            environment_identity::get_environment_id,
-            get_dev_auth_port,
-            prepare_desktop_auth_state,
-            pick_local_files,
-            save_file_with_dialog,
-            save_binary_file_with_dialog,
-            open_downloads_folder,
-            authorized_desktop_file_request,
-            probe_desktop_file_bridge,
-            get_local_file_metadata,
-            write_generated_text_attachment,
-            read_generated_text_attachment,
-            remove_generated_text_attachment,
-            read_local_file,
-            read_local_preview_file,
-            get_desktop_os_info,
-            get_command_stdin_support,
-            cancel_stream_command,
-            execute_authorized_pty_create,
-            execute_authorized_pty_input,
-            execute_authorized_pty_resize,
-            execute_authorized_pty_kill,
-            execute_pty_kill,
-            notifications::agent_notification_permission,
-            notifications::show_agent_input_notification,
-            keep_awake::get_keep_awake_enabled,
-            keep_awake::set_keep_awake_enabled
-        ]))
-        .plugin(tauri_plugin_os::init())
-        .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
+    let builder = tauri::Builder::default()
+        // Register single-instance first so secondary launches exit immediately
+        // before initializing other plugins or heavy runtime state.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // Handle deep links passed as CLI args (Linux/Windows)
             log::info!(
@@ -5039,12 +5619,62 @@ pub fn run() {
                     }
                 }
             }
-            // Focus the main window
+            // Restore and focus the main window
             if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
                 let _ = window.set_focus();
             }
         }))
-        .manage(std::sync::Arc::new(std::sync::Mutex::new(pty::PtyManager::new())) as PtyState)
+        .menu(|app| {
+            let menu = tauri::menu::Menu::default(app)?;
+            if let Some(tauri::menu::MenuItemKind::Submenu(help)) = menu.get(tauri::menu::HELP_SUBMENU_ID) {
+                help.append(&tauri::menu::MenuItem::with_id(app, "check-for-updates", "Check for Updates…", true, None::<&str>)?)?;
+            }
+            Ok(menu)
+        })
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == "check-for-updates" {
+                tauri::async_runtime::spawn(check_for_updates(app.clone(), false));
+            }
+        })
+        // `execute_authorized_stream_command` and `execute_authorized_pty_create`
+        // are dispatched synchronously by `with_authorized_stream_dispatch`, not generated.
+        .invoke_handler(with_authorized_stream_dispatch(tauri::generate_handler![
+            environment_identity::get_environment_id,
+            get_dev_auth_port,
+            prepare_desktop_auth_state,
+            pick_local_files,
+            save_file_with_dialog,
+            save_binary_file_with_dialog,
+            open_downloads_folder,
+            authorized_desktop_file_request,
+            probe_desktop_file_bridge,
+            get_local_file_metadata,
+            write_generated_text_attachment,
+            read_generated_text_attachment,
+            remove_generated_text_attachment,
+            read_local_file,
+            read_local_preview_file,
+            get_desktop_os_info,
+            get_desktop_window_visible,
+            get_command_stdin_support,
+            cancel_stream_command,
+            execute_authorized_pty_input,
+            execute_authorized_pty_resize,
+            execute_authorized_pty_kill,
+            execute_pty_kill,
+            notifications::agent_notification_permission,
+            notifications::show_agent_input_notification,
+            keep_awake::get_keep_awake_enabled,
+            keep_awake::set_keep_awake_enabled
+        ]))
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .manage(std::sync::Arc::new(pty::PtyManager::new()) as PtyState)
         .manage(StreamCommandState::default())
         // Started is emitted when a main-frame document commits, not for
         // same-document route changes, so client navigation keeps its commands.
@@ -5058,7 +5688,48 @@ pub fn run() {
         .manage(PendingDesktopAuthStates(std::sync::Mutex::new(
             HashMap::new(),
         )))
-        .manage(SelectedLocalFiles(std::sync::Mutex::new(HashSet::new())))
+        .manage(SelectedLocalFiles(std::sync::Mutex::new(HashSet::new())));
+
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let crash_breaker = std::sync::Mutex::new(WebProcessCrashBreaker::new(
+            MAX_WEB_PROCESS_RELOADS_IN_WINDOW,
+            WEB_PROCESS_CRASH_WINDOW,
+        ));
+        builder.on_web_content_process_terminate(move |webview| {
+            if webview.label() != "main" {
+                return;
+            }
+            log::warn!("Desktop macOS web content process terminated");
+            if let Some(diagnostics) = webview
+                .app_handle()
+                .try_state::<lifecycle_diagnostics::LifecycleDiagnostics>()
+            {
+                diagnostics.record_web_process_termination(
+                    lifecycle_diagnostics::WebProcessTermination::Unknown,
+                );
+            }
+            invalidate_page_generation(webview.app_handle(), "web content process termination");
+            let allow_reload = crash_breaker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .allow_reload(std::time::Instant::now());
+            if allow_reload {
+                if let Err(error) = webview.reload() {
+                    log::error!(
+                        "Failed to reload webview after web content process termination: {error}"
+                    );
+                }
+            } else {
+                log::error!(
+                    "Web content process terminated repeatedly (>{MAX_WEB_PROCESS_RELOADS_IN_WINDOW} times within {}s); skipping automatic reload",
+                    WEB_PROCESS_CRASH_WINDOW.as_secs()
+                );
+            }
+        })
+    };
+
+    builder
         .setup(|app| {
             // Never fails: unavailable app data degrades evidence to `unknown`.
             app.manage(lifecycle_diagnostics::LifecycleDiagnostics::start(
@@ -5069,20 +5740,25 @@ pub fn run() {
             ));
             #[cfg(target_os = "linux")]
             watch_linux_web_process(app);
+            #[cfg(target_os = "macos")]
+            macos_lifecycle::install(app);
             notifications::init(app.handle());
             #[cfg(desktop)]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
 
-                // Register deep links at runtime for Linux/Windows
-                // This is required for AppImage and non-installed Windows builds
+                // Register deep links at runtime for Linux/Windows off the UI thread.
+                // This is required for AppImage and non-installed Windows builds.
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 {
-                    if let Err(e) = app.deep_link().register_all() {
-                        log::warn!("Failed to register deep links: {}", e);
-                    } else {
-                        log::info!("Deep links registered successfully");
-                    }
+                    let deep_link_handle = app.handle().clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(e) = deep_link_handle.deep_link().register_all() {
+                            log::warn!("Failed to register deep links: {}", e);
+                        } else {
+                            log::info!("Deep links registered successfully");
+                        }
+                    });
                 }
 
                 let handle = app.handle().clone();
@@ -5115,28 +5791,41 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 use tauri_plugin_dialog::MessageDialogKind;
                 if let Ok(directory) = handle.path().app_data_dir() {
-                    match update_safety::Receipt::take(&directory, &handle.package_info().version.to_string()) {
-                        Ok(Some((receipt, update_safety::RestartResult::Applied))) => {
+                    let version = handle.package_info().version.to_string();
+                    let receipt_result = tokio::task::spawn_blocking(move || {
+                        update_safety::Receipt::take(&directory, &version)
+                    })
+                    .await;
+                    match receipt_result {
+                        Ok(Ok(Some((receipt, update_safety::RestartResult::Applied)))) => {
                             log::info!("Desktop update verified after restart: {}", receipt.target);
                         }
-                        Ok(Some((receipt, update_safety::RestartResult::NotApplied))) => {
-                            update_dialog(&handle, format!("The update to {} did not finish. This app is still version {}. You can try the update again.", receipt.target, receipt.from))
-                                .title("Update needs another attempt").kind(MessageDialogKind::Warning).blocking_show();
+                        Ok(Ok(Some((receipt, update_safety::RestartResult::NotApplied)))) => {
+                            let _ = show_message_dialog(
+                                update_dialog(
+                                    &handle,
+                                    format!(
+                                        "The update to {} did not finish. This app is still version {}. You can try the update again.",
+                                        receipt.target, receipt.from
+                                    ),
+                                )
+                                .title("Update needs another attempt")
+                                .kind(MessageDialogKind::Warning),
+                            )
+                            .await;
                         }
-                        Ok(_) => {},
-                        Err(_) => log::warn!("Desktop update verification unavailable; continuing startup"),
+                        Ok(Ok(_)) => {}
+                        _ => log::warn!("Desktop update verification unavailable; continuing startup"),
                     }
                 }
                 log::info!("Running update check on launch");
-                save_update_check_timestamp(&handle);
                 check_for_updates(handle.clone(), true).await;
 
                 // Then check every hour if 24h has passed (for long-running sessions)
                 loop {
                     tokio::time::sleep(Duration::from_secs(60 * 60)).await;
-                    if should_check_for_updates(&handle) {
+                    if should_check_for_updates(&handle).await {
                         log::info!("Running scheduled update check (24h interval)");
-                        save_update_check_timestamp(&handle);
                         check_for_updates(handle.clone(), true).await;
                     }
                 }

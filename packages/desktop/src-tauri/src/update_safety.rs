@@ -78,6 +78,11 @@ impl UpdateGate {
         Ok(Installation(self))
     }
 }
+impl Operation<'_> {
+    pub(crate) fn block_for_unconfirmed_command(&self) {
+        self.0.block_for_unconfirmed_command();
+    }
+}
 impl Drop for Operation<'_> {
     fn drop(&mut self) {
         let mut state = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());

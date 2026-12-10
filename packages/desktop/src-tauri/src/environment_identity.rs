@@ -1,5 +1,7 @@
-use std::{fs, io::Write, path::Path};
+use std::{fs, io::Write, path::Path, sync::OnceLock};
 use tauri::Manager;
+
+static ENVIRONMENT_ID: OnceLock<String> = OnceLock::new();
 
 fn read_id(path: &Path) -> Result<String, String> {
     let raw = fs::read_to_string(path).map_err(|error| error.to_string())?;
@@ -40,9 +42,15 @@ fn load_or_create(directory: &Path) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn get_environment_id(app: tauri::AppHandle) -> Result<String, String> {
+pub async fn get_environment_id(app: tauri::AppHandle) -> Result<String, String> {
+    if let Some(cached) = ENVIRONMENT_ID.get() {
+        return Ok(cached.clone());
+    }
     let directory = app.path().app_data_dir().map_err(|error| error.to_string())?;
-    load_or_create(&directory)
+    let id = tokio::task::spawn_blocking(move || load_or_create(&directory))
+        .await
+        .map_err(|error| error.to_string())??;
+    Ok(ENVIRONMENT_ID.get_or_init(|| id).clone())
 }
 
 #[cfg(test)]
