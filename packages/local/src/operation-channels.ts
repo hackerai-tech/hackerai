@@ -5,8 +5,11 @@ import {
 } from "./centrifugo-transport";
 
 const TEXT_ENCODER = new TextEncoder();
-const FILE_RESPONSE_ABSENT_INITIAL_DELAY_MS = 5_000;
-const FILE_RESPONSE_ABSENT_MAX_DELAY_MS = 30_000;
+// Step up slowly inside the 35s default file_stat/remove/list deadline (polls at
+// ~1s, 6s, 11s, 21s, 31s) before backing off to 20s and 30s for longer reads/writes.
+const FILE_RESPONSE_ABSENT_BACKOFF_MS = [
+  5_000, 5_000, 10_000, 10_000, 20_000, 30_000,
+] as const;
 
 type Message = Record<string, unknown>;
 export type Operation = { kind: "command" | "file" | "pty"; id: string };
@@ -532,11 +535,12 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
         // Even a successful broker publish can miss a disconnected receiver. Retry
         // until its explicit ACK or the original operation deadline releases state.
         const delay = receiverAbsent
-          ? Math.min(
-              FILE_RESPONSE_ABSENT_MAX_DELAY_MS,
-              FILE_RESPONSE_ABSENT_INITIAL_DELAY_MS *
-                2 ** Math.min(route.fileResponse.absentPolls - 1, 3),
-            )
+          ? FILE_RESPONSE_ABSENT_BACKOFF_MS[
+              Math.min(
+                route.fileResponse.absentPolls - 1,
+                FILE_RESPONSE_ABSENT_BACKOFF_MS.length - 1,
+              )
+            ]
           : Math.min(
               5000,
               1000 * 2 ** Math.min(route.fileResponse.attempts - 1, 3),

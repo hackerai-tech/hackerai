@@ -392,9 +392,13 @@ export class AcknowledgedCommandOutput {
             this.publishStartedAt = Date.now();
             await this.publish(entry.frame);
           } catch {
-            hadFailure = true;
             if (!this.closed) this.publishFailures++;
-            break;
+            if (this.pending.has(sequence)) {
+              hadFailure = true;
+              break;
+            }
+            // The frame was acknowledged while its publish was in flight; do not
+            // suppress queued frames behind it or wait until the overall deadline.
           } finally {
             this.publishStartedAt = null;
             const settledAt = Date.now();

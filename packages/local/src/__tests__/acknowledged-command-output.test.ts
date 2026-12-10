@@ -320,6 +320,58 @@ describe("acknowledged command output", () => {
     await expect(sender.delivered).rejects.toThrow("deadline exceeded");
     expect(jest.getTimerCount()).toBe(0);
   });
+
+  it("publishes queued exit promptly when an ACK removes an in-flight replay that later rejects", async () => {
+    let rejectReplay!: (error: Error) => void;
+    let calls = 0;
+    const publish = jest.fn((frame) => {
+      calls += 1;
+      if (calls === 2) {
+        return new Promise<void>((_resolve, reject) => {
+          rejectReplay = reject;
+        });
+      }
+      return Promise.resolve(frame);
+    });
+    const sender = new AcknowledgedCommandOutput(
+      "ack-during-failed-replay",
+      Date.now() + 30_000,
+      publish,
+      () => true,
+    );
+
+    sender.append({ type: "stdout", data: "hello" });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(publish).toHaveBeenCalledTimes(1);
+
+    // Replay of seq 0 begins at +1s and stays in flight.
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(publish.mock.calls[1][0]).toMatchObject({
+      sequence: 0,
+      type: "stdout",
+    });
+
+    // Exit (seq 1) is queued, then seq 0 is acknowledged while its replay is still in flight.
+    sender.append({ type: "exit", exitCode: 0 });
+    sender.acknowledge(0);
+
+    // The in-flight replay of seq 0 now rejects; seq 1 must still publish promptly
+    // rather than stalling until the 30s deadline.
+    rejectReplay(new Error("publish rpc timeout"));
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(publish).toHaveBeenCalledTimes(3);
+    expect(publish.mock.calls[2][0]).toMatchObject({
+      sequence: 1,
+      type: "exit",
+      exitCode: 0,
+    });
+
+    sender.acknowledge(1);
+    await expect(sender.delivered).resolves.toBeUndefined();
+    expect(jest.getTimerCount()).toBe(0);
+  });
 });
 
 it("discards retained output after confirmed cancellation without claiming full delivery", async () => {
