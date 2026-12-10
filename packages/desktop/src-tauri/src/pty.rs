@@ -9,10 +9,51 @@ use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 
 use crate::platform;
-use crate::stream_lifecycle::{
-    split_utf8_prefix, TokenBucket, COALESCE_FLUSH_BYTES, COALESCE_FLUSH_INTERVAL,
-};
+use crate::stream_lifecycle::{TokenBucket, COALESCE_FLUSH_BYTES, COALESCE_FLUSH_INTERVAL};
 use crate::stream_utf8::Utf8Stream;
+
+/// Tauri's `Channel` switches from direct WebView eval to `ChannelDataIpcQueue`
+/// once the serialized JSON payload reaches 8192 bytes (`>= 8192`). Keep every
+/// serialized PTY string chunk strictly below that cutoff.
+const PTY_IPC_JSON_MAX_BYTES: usize = 8191;
+
+fn json_escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// Splits the longest UTF-8 prefix from `text` whose raw byte length is
+/// `<= max_raw_bytes` and whose `serde_json` serialized string length
+/// (including outer quotes and escapes) is `<= max_json_bytes`. Always advances
+/// by at least one scalar when `text` is non-empty.
+fn split_ipc_chunk(text: &mut String, max_raw_bytes: usize, max_json_bytes: usize) -> String {
+    if text.len() <= max_raw_bytes && text.len().saturating_mul(6).saturating_add(2) <= max_json_bytes
+    {
+        return std::mem::take(text);
+    }
+    let mut end = 0usize;
+    let mut json_len = 2usize; // opening and closing JSON string quotes
+    for (idx, ch) in text.char_indices() {
+        let next_raw = idx + ch.len_utf8();
+        let next_json = json_len + json_escaped_char_len(ch);
+        if next_raw > max_raw_bytes || next_json > max_json_bytes {
+            break;
+        }
+        end = next_raw;
+        json_len = next_json;
+    }
+    if end == 0 {
+        end = text.chars().next().map_or(0, char::len_utf8);
+    }
+    if end >= text.len() {
+        return std::mem::take(text);
+    }
+    let remainder = text.split_off(end);
+    std::mem::replace(text, remainder)
+}
 
 pub(crate) type PtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -372,6 +413,24 @@ impl PtyManager {
         self.generation.load(Ordering::Acquire)
     }
 
+    fn check_launch_still_admitted(
+        &self,
+        expected_generation: Option<u64>,
+        cancel: &CancelSignal,
+    ) -> Result<(), String> {
+        let registry = self
+            .registry
+            .lock()
+            .map_err(|e| format!("Lock poisoned: {}", e))?;
+        if expected_generation.is_some_and(|expected| expected != registry.generation) {
+            return Err(crate::stream_lifecycle::PAGE_REPLACED.to_string());
+        }
+        if cancel.is_triggered() {
+            return Err("PTY session canceled before launch".to_string());
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn create(
@@ -545,6 +604,11 @@ impl PtyManager {
             (PtyReader::Blocking(reader), writer)
         };
 
+        // Recheck generation and cancellation right before spawning so a page
+        // reload or kill racing between slot reservation and spawn never starts
+        // the old page's shell.
+        self.check_launch_still_admitted(expected_generation, &cancel)?;
+
         let child = pair
             .slave
             .spawn_command(cmd)
@@ -563,20 +627,26 @@ impl PtyManager {
             session_id: session_id.clone(),
         };
 
-        {
+        let (was_replaced, was_canceled) = {
             let mut registry = self
                 .registry
                 .lock()
                 .map_err(|e| format!("Lock poisoned: {}", e))?;
+            let replaced =
+                expected_generation.is_some_and(|expected| expected != registry.generation);
+            let canceled = cancel.is_triggered();
             registry
                 .sessions
                 .insert(session_id.clone(), SessionEntry::Active(session));
             guard.disarm();
-        }
+            (replaced, canceled)
+        };
 
-        // If `kill()` or `request_stop_all()` raced while spawning, notify the
-        // supervisor immediately so it reaps the child and releases `UPDATE_GATE`.
-        if cancel.is_triggered() {
+        // If `kill()` or `request_stop_all()` raced while spawning, retain
+        // cleanup ownership via the supervisor so it kills/reaps the child and
+        // releases `UPDATE_GATE`, but do not report a successful create.
+        if was_replaced || was_canceled {
+            cancel.trigger();
             let _ = supervisor_tx.send(SupervisorEvent::StopRequested);
         }
 
@@ -596,6 +666,13 @@ impl PtyManager {
                 Some(operation),
             );
         });
+
+        if was_replaced {
+            return Err(crate::stream_lifecycle::PAGE_REPLACED.to_string());
+        }
+        if was_canceled {
+            return Err("PTY session canceled before launch".to_string());
+        }
 
         Ok(result)
     }
@@ -735,7 +812,7 @@ fn run_pty_reader_unix(
                          limiter: &mut TokenBucket|
      -> bool {
         while !pending.is_empty() {
-            let chunk = split_utf8_prefix(pending, COALESCE_FLUSH_BYTES);
+            let chunk = split_ipc_chunk(pending, COALESCE_FLUSH_BYTES, PTY_IPC_JSON_MAX_BYTES);
             let len = chunk.len();
             if !deliver(chunk) {
                 pending.clear();
@@ -856,7 +933,7 @@ fn run_pty_reader_unix(
             pending.push_str(&tail);
         }
         while !pending.is_empty() {
-            let chunk = split_utf8_prefix(&mut pending, COALESCE_FLUSH_BYTES);
+            let chunk = split_ipc_chunk(&mut pending, COALESCE_FLUSH_BYTES, PTY_IPC_JSON_MAX_BYTES);
             if !deliver(chunk) {
                 break;
             }
@@ -921,7 +998,7 @@ fn run_pty_reader_blocking(
                          limiter: &mut TokenBucket|
      -> bool {
         while !pending.is_empty() {
-            let chunk = split_utf8_prefix(pending, COALESCE_FLUSH_BYTES);
+            let chunk = split_ipc_chunk(pending, COALESCE_FLUSH_BYTES, PTY_IPC_JSON_MAX_BYTES);
             let len = chunk.len();
             if !deliver(chunk) {
                 pending.clear();
@@ -996,7 +1073,7 @@ fn run_pty_reader_blocking(
             pending.push_str(&tail);
         }
         while !pending.is_empty() {
-            let chunk = split_utf8_prefix(&mut pending, COALESCE_FLUSH_BYTES);
+            let chunk = split_ipc_chunk(&mut pending, COALESCE_FLUSH_BYTES, PTY_IPC_JSON_MAX_BYTES);
             if !deliver(chunk) {
                 break;
             }
@@ -1056,6 +1133,34 @@ fn recv_child_exit_until(
     }
 }
 
+#[cfg(unix)]
+fn stop_surviving_process_group(pid: Option<u32>, grace: Duration) {
+    let Some(pgid) = pid
+        .and_then(|p| libc::pid_t::try_from(p).ok())
+        .filter(|&p| p > 0)
+    else {
+        return;
+    };
+    if unsafe { libc::kill(-pgid, 0) } != 0 {
+        return;
+    }
+    // Leader exited while a stop was pending: stop any same-group descendants
+    // (including SIGHUP-ignoring ones) before removing the session.
+    unsafe {
+        libc::kill(-pgid, libc::SIGHUP);
+    }
+    let deadline = Instant::now() + grace;
+    while unsafe { libc::kill(-pgid, 0) } == 0 {
+        if Instant::now() >= deadline {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn wait_for_exit_or_stop(
     rx: &mpsc::Receiver<SupervisorEvent>,
     pid: Option<u32>,
@@ -1067,7 +1172,14 @@ fn wait_for_exit_or_stop(
         true
     } else {
         match rx.recv() {
-            Ok(SupervisorEvent::ChildExited(res, op)) => return (Some((res, op)), false),
+            Ok(SupervisorEvent::ChildExited(res, op)) => {
+                if !cancel.is_triggered() {
+                    return (Some((res, op)), false);
+                }
+                #[cfg(unix)]
+                stop_surviving_process_group(pid, timeouts.grace);
+                return (Some((res, op)), true);
+            }
             Ok(SupervisorEvent::StopRequested) | Err(_) => true,
         }
     };
@@ -1076,7 +1188,9 @@ fn wait_for_exit_or_stop(
     }
     while let Ok(ev) = rx.try_recv() {
         if let SupervisorEvent::ChildExited(res, op) = ev {
-            return (Some((res, op)), false);
+            #[cfg(unix)]
+            stop_surviving_process_group(pid, timeouts.grace);
+            return (Some((res, op)), true);
         }
     }
     terminate_pty_tree(pid, killer, false);
@@ -1608,8 +1722,85 @@ mod lifecycle_tests {
         fail_tx.send(()).unwrap();
 
         let (_, exit_code) = wait_for_exit(&rx);
-        assert_ne!(exit_code, 0);
+        assert_eq!(exit_code, 137);
         supervisor.join().unwrap();
+    }
+
+    #[test]
+    fn split_ipc_chunk_bounds_both_raw_and_serialized_json_size() {
+        let cases = [
+            // Plain-text control: stays at the full 6 KiB raw cap.
+            "A".repeat(COALESCE_FLUSH_BYTES * 2),
+            // Backslash-heavy 6 KiB payload (serialized would be 8346 >= 8192 without JSON cap).
+            format!(
+                "{}{}",
+                "\\".repeat(2200),
+                "x".repeat(COALESCE_FLUSH_BYTES - 2200)
+            ),
+            // ANSI ESC (\x1b -> \u001b, 6x expansion) mixed with multi-byte UTF-8 scalars.
+            "\x1b[38;5;196m€\"\\\n\t".repeat(400),
+        ];
+
+        for (case_idx, original) in cases.iter().enumerate() {
+            let mut remaining = original.clone();
+            let mut reassembled = String::new();
+            let mut chunks = Vec::new();
+            while !remaining.is_empty() {
+                let chunk =
+                    split_ipc_chunk(&mut remaining, COALESCE_FLUSH_BYTES, PTY_IPC_JSON_MAX_BYTES);
+                assert!(!chunk.is_empty(), "case {case_idx} produced empty chunk");
+                assert!(
+                    chunk.len() <= COALESCE_FLUSH_BYTES,
+                    "case {case_idx} exceeded raw cap: {}",
+                    chunk.len()
+                );
+                let json_len = serde_json::to_string(&chunk).unwrap().len();
+                assert!(
+                    json_len <= PTY_IPC_JSON_MAX_BYTES,
+                    "case {case_idx} serialized JSON {json_len} reached 8192 IPC queue cutoff"
+                );
+                reassembled.push_str(&chunk);
+                chunks.push(chunk);
+            }
+            assert_eq!(reassembled, *original, "case {case_idx} corrupted data");
+            if case_idx == 0 {
+                // Plain ASCII control still coalesces to full 6 KiB chunks.
+                assert_eq!(chunks.len(), 2);
+                assert_eq!(chunks[0].len(), COALESCE_FLUSH_BYTES);
+            } else {
+                // Escaped payloads must split below the 8192-byte serialized cutoff.
+                assert!(chunks.len() >= 2);
+            }
+        }
+    }
+
+    #[test]
+    fn pre_spawn_check_rejects_canceled_or_replaced_reservation() {
+        let manager = PtyManager::new();
+        let gen0 = manager.generation();
+        let cancel = CancelSignal::new_blocking();
+
+        assert!(manager
+            .check_launch_still_admitted(Some(gen0), &cancel)
+            .is_ok());
+
+        cancel.trigger();
+        let canceled_err = manager
+            .check_launch_still_admitted(Some(gen0), &cancel)
+            .unwrap_err();
+        assert!(canceled_err.contains("canceled"));
+
+        let fresh_cancel = CancelSignal::new_blocking();
+        manager.request_stop_all();
+        assert_eq!(
+            manager
+                .check_launch_still_admitted(Some(gen0), &fresh_cancel)
+                .unwrap_err(),
+            crate::stream_lifecycle::PAGE_REPLACED
+        );
+        assert!(manager
+            .check_launch_still_admitted(Some(manager.generation()), &fresh_cancel)
+            .is_ok());
     }
 
     #[test]
@@ -2305,5 +2496,85 @@ mod tests {
             supervisor_rx.try_recv(),
             Ok(SupervisorEvent::StopRequested)
         ));
+    }
+
+    #[test]
+    fn pending_stop_still_terminates_descendants_when_shell_exits_first() {
+        use std::os::unix::process::CommandExt;
+
+        let pid_file = std::env::temp_dir().join(format!(
+            "hackerai-pty-race-descendant-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut leader = std::process::Command::new("/bin/sh");
+        leader.arg("-c").arg(format!(
+            "trap '' HUP; (trap '' HUP; exec sleep 30) </dev/null >/dev/null 2>&1 & echo $! > '{}'; exit 0",
+            pid_file.display()
+        ));
+        // Put the shell in its own session/process group so signaling `-pgid`
+        // mirrors a PTY child and never affects the test process group.
+        unsafe {
+            leader.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = leader.spawn().unwrap();
+        let leader_pid = child.id();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+
+        let descendant: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(descendant_is_live(descendant));
+
+        #[derive(Debug)]
+        struct NoopKiller;
+        impl portable_pty::ChildKiller for NoopKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(Self)
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let cancel = CancelSignal::new_blocking();
+        // Simulate a stop arriving while `ChildExited` is already queued.
+        tx.send(SupervisorEvent::ChildExited(
+            Ok(portable_pty::ExitStatus::with_exit_code(0)),
+            None,
+        ))
+        .unwrap();
+        cancel.trigger();
+        let mut killer: Box<dyn portable_pty::ChildKiller + Send + Sync> = Box::new(NoopKiller);
+        let (payload, was_killed) = wait_for_exit_or_stop(
+            &rx,
+            Some(leader_pid),
+            &mut killer,
+            &cancel,
+            StopTimeouts {
+                grace: Duration::from_millis(50),
+                force: Duration::from_millis(100),
+            },
+        );
+        assert!(payload.is_some());
+        assert!(was_killed);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while descendant_is_live(descendant) {
+            assert!(
+                Instant::now() < deadline,
+                "descendant PID {descendant} survived pending stop after leader exit"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
