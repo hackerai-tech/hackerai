@@ -68,6 +68,7 @@ import {
 } from "@/lib/ai/tools/utils/sandbox-types";
 import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert";
 import { phLogger } from "@/lib/posthog/server";
+import type { LocalDesktopAttachmentTag } from "./local-desktop-attachment-overlay";
 
 export type SandboxFile = {
   localPath: string;
@@ -880,6 +881,11 @@ const replaceAllPathOccurrences = (
     value,
   );
 
+export const rewriteSandboxFilePathsInText = (
+  text: string,
+  rewrites: SandboxFilePathRewrite[],
+): string => replaceAllPathOccurrences(text, rewrites);
+
 export const rewriteSandboxFilePathsInMessages = <T extends { parts?: any[] }>(
   messages: T[],
   rewrites: SandboxFilePathRewrite[],
@@ -999,7 +1005,12 @@ export const recoverProviderVisibleImagesAfterSandboxUploadFailure = (
 export const prepareLocalDesktopAttachmentsForTrigger = (
   messages: UIMessage[],
   uploadBasePath: string = getUploadBasePath("desktop"),
-): { messages: UIMessage[]; sandboxFiles: SandboxFile[] } => {
+): {
+  messages: UIMessage[];
+  sandboxFiles: SandboxFile[];
+  /** The tag text appended to each user message, for a compact transfer. */
+  attachmentTags: LocalDesktopAttachmentTag[];
+} => {
   const clonedMessages =
     typeof structuredClone === "function"
       ? structuredClone(messages)
@@ -1008,6 +1019,7 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
     clonedMessages,
   ) as UIMessage[];
   const sandboxFiles: SandboxFile[] = [];
+  const attachmentTags: LocalDesktopAttachmentTag[] = [];
   const lastUserIdx = getLastUserMessageIndex(messages);
   const queuedPaths = new Set<string>();
 
@@ -1015,14 +1027,13 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
     if (message.role !== "user" || !message.parts) return;
 
     const tags: string[] = [];
+    const fileIndexes: number[] = [];
+    let desktopFileIndex = 0;
     (message.parts as any[]).forEach((part) => {
-      if (
-        part?.type !== "file" ||
-        part.storage !== "local-desktop" ||
-        !part.localPath
-      ) {
-        return;
-      }
+      if (part?.type !== "file" || part.storage !== "local-desktop") return;
+      const fileIndex = desktopFileIndex++;
+      if (!part.localPath) return;
+      fileIndexes.push(fileIndex);
       const sanitizedName = sanitizeFilenameForTerminal(
         part.name || part.filename || "file",
       );
@@ -1057,9 +1068,16 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
     });
 
     if (tags.length > 0) {
+      const text = tags.join("\n");
       (preparedMessages[messageIndex].parts as any[]).push({
         type: "text",
-        text: tags.join("\n"),
+        text,
+      });
+      attachmentTags.push({
+        messageId: message.id,
+        text,
+        fileIndexes,
+        requestedThisRun: messageIndex === lastUserIdx,
       });
     }
   });
@@ -1070,7 +1088,7 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
       JSON.stringify(preparedMessages).includes("localPath"),
   });
 
-  return { messages: preparedMessages, sandboxFiles };
+  return { messages: preparedMessages, sandboxFiles, attachmentTags };
 };
 
 type ObservedCurlFailure = Parameters<
