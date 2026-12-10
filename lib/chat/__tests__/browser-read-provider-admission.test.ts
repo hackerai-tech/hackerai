@@ -1465,14 +1465,33 @@ describe("Agent final usage settlement with an active goal", () => {
       },
       paidDailyFreeAllowanceReservation: undefined,
       subscription: "free",
-      recordFreeMonthlyCost,
+      settleFinalChatUsage: async (params: {
+        freeUsageSubject: string;
+        freeAllowance: unknown;
+        usageTracker: { createUsageCostRecord: () => { costDollars: number } };
+      }) => {
+        const usageCostRecord = params.usageTracker.createUsageCostRecord();
+        await recordFreeMonthlyCost(
+          params.freeUsageSubject,
+          usageCostRecord.costDollars,
+          params.freeAllowance,
+        );
+        return {
+          usageCostRecord,
+          usageLog: "not_applicable",
+          paidDailyFreeAllowanceFinalized: false,
+        };
+      },
+      assistantMessageId: "assistant",
+      estimatedInputTokens: 0,
+      extraUsageConfig: undefined,
+      usageRefundTracker: undefined,
       freeUsageSubject: "user",
       freeAllowance: undefined,
-      resolveServedModelForCostAccounting: () => "model",
       runReporting: { captureCost: jest.fn() },
       captureUsageCost: noop,
       usageSettlementState: null,
-      usageSettlementSequence: 0,
+      getUsageSettlementMidRunCount: () => 0,
       localConnectionLost: () => false,
       releaseFreeRunLockOnce,
       selectedModel: "model",
