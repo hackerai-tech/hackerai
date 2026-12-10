@@ -142,6 +142,7 @@ const NON_REUSABLE_COMMAND_WRAPPERS = new Set([
   "pwsh",
   "pwsh.exe",
   "script",
+  "script.exe",
   "setsid",
   "sh",
   "sh.exe",

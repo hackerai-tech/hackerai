@@ -336,6 +336,7 @@ describe("agent approval grants", () => {
     ["script with an attached command", "script -qc'npm test' /dev/null"],
     ["BSD script", "script -q /dev/null npm test"],
     ["absolute script", "/usr/bin/script -q /dev/null npm test"],
+    ["Windows script", "script.exe -q -c 'npm test' /dev/null"],
   ])("rejects a reusable %s wrapper", (_description, target) => {
     expect(
       deriveAgentApprovalTargetGrant(request("terminal_execute", target)),
