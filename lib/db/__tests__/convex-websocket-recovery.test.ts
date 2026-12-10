@@ -536,6 +536,71 @@ describe("Convex CommonJS WebSocket recovery", () => {
       },
     );
 
+    it.each(["before the gap", "during backoff", "with a superseding fetch"])(
+      "keeps queued work behind the token fetch %s",
+      async (timing) => {
+        const { client, first, queryId } = connect();
+        const initialToken = Promise.withResolvers<string>();
+        const onAuthChange = jest.fn();
+        const setAuth = (token: Promise<string>) =>
+          client.setAuth(() => token, onAuthChange);
+
+        if (timing !== "during backoff") setAuth(initialToken.promise);
+        deliver(
+          first,
+          "message",
+          versioned(version(2, 5), version(3, 6), queryId),
+        );
+        if (timing === "during backoff") setAuth(initialToken.promise);
+
+        client.subscribe("probe:queued", {});
+        void client.mutation("probe:write", {}).catch(() => {});
+        expect(ofType(sentBy(first), "Mutation")).toEqual([]);
+
+        jest.advanceTimersByTime(100);
+        const second = TestSocket.instances[1];
+        second.open();
+        expect(second.send).not.toHaveBeenCalled();
+
+        if (timing === "with a superseding fetch") {
+          const replacementToken = Promise.withResolvers<string>();
+          setAuth(replacementToken.promise);
+          initialToken.resolve(jwt);
+          await flush();
+          expect(second.send).not.toHaveBeenCalled();
+          replacementToken.resolve(jwt);
+        } else {
+          initialToken.resolve(jwt);
+        }
+        await flush();
+
+        const sent = sentBy(second);
+        expect(sent.map((message) => message.type)).toEqual([
+          "Connect",
+          "Authenticate",
+          "ModifyQuerySet",
+          "Mutation",
+        ]);
+        expect(sent[0]).toMatchObject({
+          connectionCount: 1,
+          lastCloseReason: "QuerySetVersionGap",
+        });
+        expect(sent[1]).toMatchObject({ value: jwt, baseVersion: 0 });
+        expect(sent[2].modifications).toEqual([
+          expect.objectContaining({ queryId, udfPath: "probe:read" }),
+          expect.objectContaining({ udfPath: "probe:queued" }),
+        ]);
+        expect(sent[3]).toMatchObject({ udfPath: "probe:write" });
+        deliver(
+          second,
+          "message",
+          versioned(version(0, 0), version(1, 7, 1), queryId, 7),
+        );
+        expect(onAuthChange.mock.calls).toEqual([[true]]);
+        expect(client.localQueryResult("probe:read", {})).toBe(7);
+      },
+    );
+
     it.each([
       ["an older timestamp", 3, 0],
       ["the same timestamp", 5, 0],
