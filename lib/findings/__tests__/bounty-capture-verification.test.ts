@@ -338,5 +338,313 @@ describe("captureContainsStepExchange", () => {
         },
       }),
     ).toBe(false);
+
+    // Supplying Content-Length with a body placeholder still requires
+    // Content-Length to exist in the capture.
+    const captureWithoutContentLength = authCapture.replace(
+      "Content-Length: 56\n",
+      "",
+    );
+    expect(
+      captureContainsStepExchange(captureWithoutContentLength, {
+        request: basePost,
+      }),
+    ).toBe(false);
+
+    // Semicolon parameter tolerance applies only to Content-Type, not arbitrary headers.
+    const semicolonCapture = authCapture.replace(
+      "Content-Type: application/json; charset=utf-8",
+      "Content-Type: application/json; charset=utf-8\nX-Mode: preview;different",
+    );
+    expect(
+      captureContainsStepExchange(semicolonCapture, {
+        request: {
+          ...basePost,
+          headers: [
+            ["Content-Type", "application/json"],
+            ["X-Mode", "preview"],
+          ],
+        },
+      }),
+    ).toBe(false);
+  });
+
+  it("preserves dot segments in request targets and compares HTTP methods case-sensitively", () => {
+    const traversalCapture = [
+      "GET /files/../../etc/passwd HTTP/1.1",
+      "Host: app.example.test",
+      "",
+      "HTTP/1.1 200 OK",
+      "",
+      "root:x:0:0:root:/root:/bin/bash",
+    ].join("\n");
+
+    expect(
+      captureContainsStepExchange(traversalCapture, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/files/../../etc/passwd",
+          headers: [],
+        },
+      }),
+    ).toBe(true);
+    expect(
+      captureContainsStepExchange(traversalCapture, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/etc/passwd",
+          headers: [],
+        },
+      }),
+    ).toBe(false);
+
+    const normalizedCapture = traversalCapture.replace(
+      "/files/../../etc/passwd",
+      "/etc/passwd",
+    );
+    expect(
+      captureContainsStepExchange(normalizedCapture, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/files/../../etc/passwd",
+          headers: [],
+        },
+      }),
+    ).toBe(false);
+
+    const absoluteTraversal = [
+      "GET https://app.example.test/a/../b HTTP/1.1",
+      "",
+    ].join("\n");
+    expect(
+      captureContainsStepExchange(absoluteTraversal, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/b",
+          headers: [],
+        },
+      }),
+    ).toBe(false);
+
+    // Case-sensitive method matching (lowercase token does not match uppercase).
+    expect(
+      captureContainsStepExchange(traversalCapture, {
+        request: {
+          method: "get",
+          url: "https://app.example.test/files/../../etc/passwd",
+          headers: [],
+        },
+      }),
+    ).toBe(false);
+    const lowercaseCapture = traversalCapture.replace(/^GET /, "get ");
+    expect(
+      captureContainsStepExchange(lowercaseCapture, {
+        request: {
+          method: "get",
+          url: "https://app.example.test/files/../../etc/passwd",
+          headers: [],
+        },
+      }),
+    ).toBe(true);
+    expect(
+      captureContainsStepExchange(lowercaseCapture, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/files/../../etc/passwd",
+          headers: [],
+        },
+      }),
+    ).toBe(false);
+  });
+
+  it("respects Content-Length and chunked framing when bodies contain request-line-shaped text", () => {
+    const reqBody = "GET /smuggled-req HTTP/1.1\nHost: evil.test\n\nafter-req";
+    const resBody = "GET /smuggled-res HTTP/1.1\nHost: evil.test\n\nafter-res";
+    const framedCapture = [
+      "POST /proxy HTTP/1.1",
+      "Host: app.example.test",
+      `Content-Length: ${Buffer.byteLength(reqBody, "utf8")}`,
+      "",
+      reqBody,
+      "HTTP/1.1 200 OK",
+      `Content-Length: ${Buffer.byteLength(resBody, "utf8")}`,
+      "",
+      resBody,
+    ].join("\n");
+
+    expect(
+      captureContainsStepExchange(framedCapture, {
+        request: {
+          method: "POST",
+          url: "https://app.example.test/proxy",
+          headers: [],
+          body: reqBody,
+        },
+        response: {
+          status: 200,
+          headers: [],
+          body: resBody,
+        },
+      }),
+    ).toBe(true);
+
+    // Request-line-shaped text inside framed bodies must not spawn a synthetic exchange.
+    expect(
+      captureContainsStepExchange(framedCapture, {
+        request: {
+          method: "GET",
+          url: "https://evil.test/smuggled-res",
+          headers: [],
+        },
+      }),
+    ).toBe(false);
+
+    // Chunked response body containing request-line-shaped text stays intact.
+    const chunkedCapture = [
+      "GET /stream HTTP/1.1",
+      "Host: app.example.test",
+      "",
+      "HTTP/1.1 200 OK",
+      "Transfer-Encoding: chunked",
+      "",
+      Buffer.byteLength(resBody, "utf8").toString(16),
+      resBody,
+      "0",
+      "",
+      "",
+    ].join("\r\n");
+    expect(
+      captureContainsStepExchange(chunkedCapture, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/stream",
+          headers: [],
+        },
+        response: {
+          status: 200,
+          headers: [],
+          body: resBody,
+        },
+      }),
+    ).toBe(true);
+  });
+
+  it("decodes base64 HAR response bodies and rejects unconfirmed response version or reason", () => {
+    const base64Har = JSON.stringify({
+      log: {
+        entries: [
+          {
+            request: {
+              method: "GET",
+              url: "https://app.example.test/ping",
+              headers: [],
+            },
+            response: {
+              httpVersion: "HTTP/1.1",
+              status: 200,
+              statusText: "OK",
+              headers: [],
+              content: { text: "b2s=", encoding: "base64" },
+            },
+          },
+        ],
+      },
+    });
+    expect(
+      captureContainsStepExchange(base64Har, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/ping",
+          headers: [],
+        },
+        response: { status: 200, reason: "OK", headers: [], body: "ok" },
+      }),
+    ).toBe(true);
+    expect(
+      captureContainsStepExchange(base64Har, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/ping",
+          headers: [],
+        },
+        response: { status: 200, headers: [], body: "b2s=" },
+      }),
+    ).toBe(false);
+
+    // Unknown encoding or binary base64 fails closed when step supplies a body.
+    const binaryHar = JSON.stringify({
+      log: {
+        entries: [
+          {
+            request: {
+              method: "GET",
+              url: "https://app.example.test/bin",
+              headers: [],
+            },
+            response: {
+              httpVersion: "HTTP/1.1",
+              status: 200,
+              headers: [],
+              content: { text: "YQBi", encoding: "base64" },
+            },
+          },
+        ],
+      },
+    });
+    expect(
+      captureContainsStepExchange(binaryHar, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/bin",
+          headers: [],
+        },
+        response: { status: 200, headers: [], body: "a" },
+      }),
+    ).toBe(false);
+
+    // JSON capture omitting version and reason cannot confirm explicitly claimed ones.
+    const minimalJson = JSON.stringify({
+      request: {
+        method: "GET",
+        url: "https://app.example.test/ping",
+        headers: [],
+      },
+      response: { status: 200, headers: [], body: "ok" },
+    });
+    expect(
+      captureContainsStepExchange(minimalJson, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/ping",
+          headers: [],
+        },
+        response: { status: 200, headers: [], body: "ok" },
+      }),
+    ).toBe(true);
+    expect(
+      captureContainsStepExchange(minimalJson, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/ping",
+          headers: [],
+        },
+        response: {
+          http_version: "HTTP/1.0",
+          status: 200,
+          headers: [],
+          body: "ok",
+        },
+      }),
+    ).toBe(false);
+    expect(
+      captureContainsStepExchange(minimalJson, {
+        request: {
+          method: "GET",
+          url: "https://app.example.test/ping",
+          headers: [],
+        },
+        response: { status: 200, reason: "OK", headers: [], body: "ok" },
+      }),
+    ).toBe(false);
   });
 });

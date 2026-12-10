@@ -279,29 +279,60 @@ const readFromSandbox = async (
   const signal = withTimeoutSignal(abortSignal);
   if (isCentrifugoSandbox(sandbox) && sandbox.supportsNativeFileRelay?.()) {
     const nativeFiles = sandbox.files as unknown as {
+      stat?: (
+        target: string,
+        options?: { signal?: AbortSignal; timeoutMs?: number },
+      ) => Promise<{
+        kind?: string;
+        sizeBytes?: number;
+      }>;
       readText?: (
         target: string,
         options?: {
           maxFullBytes?: number;
           maxResultBytes?: number;
+          signal?: AbortSignal;
+          timeoutMs?: number;
         },
       ) => Promise<{
         content?: string;
         tooLarge?: boolean;
+        truncated?: boolean;
         error?: string;
       }>;
     };
     if (nativeFiles.readText) {
+      // Stat first so oversized or non-regular files fail closed without
+      // triggering a full disk line-count scan in the desktop reader.
+      if (nativeFiles.stat) {
+        const info = await raceSignal(
+          nativeFiles.stat(path, {
+            signal,
+            timeoutMs: CAPTURE_READ_TIMEOUT_MS,
+          }),
+          signal,
+        );
+        if (
+          info.kind !== "file" ||
+          typeof info.sizeBytes !== "number" ||
+          info.sizeBytes > MAX_CAPTURE_FILE_BYTES
+        ) {
+          return null;
+        }
+      }
       const payload = await raceSignal(
         nativeFiles.readText(path, {
           maxFullBytes: MAX_CAPTURE_FILE_BYTES,
           maxResultBytes: MAX_CAPTURE_FILE_BYTES,
+          signal,
+          timeoutMs: CAPTURE_READ_TIMEOUT_MS,
         }),
         signal,
       );
       if (
         payload.error ||
         payload.tooLarge ||
+        payload.truncated ||
         typeof payload.content !== "string" ||
         payload.content.includes("\0")
       ) {
@@ -375,7 +406,10 @@ const createSandboxCaptureReader = (
   };
   return async (path, abortSignal) => {
     abortSignal?.throwIfAborted();
-    const sandbox = await getSandbox(abortSignal);
+    const pendingSandbox = getSandbox(abortSignal);
+    const sandbox = abortSignal
+      ? await raceSignal(pendingSandbox, abortSignal)
+      : await pendingSandbox;
     abortSignal?.throwIfAborted();
     if (!sandbox) return null;
     try {

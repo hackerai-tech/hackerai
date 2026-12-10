@@ -3345,6 +3345,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       range?: [number, number];
       maxFullBytes?: number;
       maxResultBytes?: number;
+      signal?: AbortSignal;
+      timeoutMs?: number;
     } = {},
   ): Promise<FileReadResultMessage> {
     return this.runFileRequest<FileReadResultMessage>(
@@ -3360,7 +3362,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           : {}),
       },
       new Set(["file_read_result"]),
-      120000,
+      options.timeoutMs ?? 120000,
+      options.signal,
     );
   }
 
@@ -3522,6 +3525,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         range?: [number, number];
         maxFullBytes?: number;
         maxResultBytes?: number;
+        signal?: AbortSignal;
+        timeoutMs?: number;
       },
     ): Promise<FileReadResultMessage> => {
       return this.readNativeTextFile(rawPath, options);

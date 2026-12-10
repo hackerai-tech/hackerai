@@ -280,6 +280,78 @@ describe("compose_bounty_report", () => {
     ).toBeNull();
   });
 
+  it("stats oversized native files before readText, rejects truncated reads, forwards deadline signal, and aborts pending getSandbox", async () => {
+    const stat = jest.fn<any>();
+    const readText = jest.fn<any>();
+    const nativeSandbox = {
+      sandboxKind: "centrifugo",
+      supportsNativeFileRelay: () => true,
+      files: { stat, readText },
+    };
+    const getSandbox = jest.fn(async () => ({ sandbox: nativeSandbox }));
+    compose.mockResolvedValue({
+      success: false,
+      error: "conflict",
+      message: "x",
+    });
+
+    await run(input(), { ...context, sandboxManager: { getSandbox } });
+    const passed = compose.mock.calls[0][0] as {
+      readCaptureFile: (
+        path: string,
+        abortSignal?: AbortSignal,
+      ) => Promise<string | null>;
+    };
+
+    // Oversized file is rejected at stat without calling readText.
+    stat.mockResolvedValueOnce({ kind: "file", sizeBytes: 5 * 1024 * 1024 });
+    expect(
+      await passed.readCaptureFile("/workspace/evidence/huge.log"),
+    ).toBeNull();
+    expect(readText).not.toHaveBeenCalled();
+
+    // Truncated native read fails closed even when tooLarge is false.
+    stat.mockResolvedValueOnce({ kind: "file", sizeBytes: 1024 });
+    readText.mockResolvedValueOnce({
+      content: "GET /api HTTP/1.1\n",
+      tooLarge: false,
+      truncated: true,
+    });
+    expect(
+      await passed.readCaptureFile("/workspace/evidence/trunc.http"),
+    ).toBeNull();
+    expect(readText).toHaveBeenCalledWith(
+      "/workspace/evidence/trunc.http",
+      expect.objectContaining({
+        signal: expect.any(AbortSignal),
+        timeoutMs: 10_000,
+      }),
+    );
+
+    // Aborting while sandbox acquisition is pending settles promptly.
+    compose.mockClear();
+    const pendingGetSandbox = jest.fn(
+      () => new Promise<{ sandbox: unknown }>(() => {}),
+    );
+    await run(input(), {
+      ...context,
+      sandboxManager: { getSandbox: pendingGetSandbox },
+    });
+    const abortable = compose.mock.calls[0][0] as {
+      readCaptureFile: (
+        path: string,
+        abortSignal?: AbortSignal,
+      ) => Promise<string | null>;
+    };
+    const controller = new AbortController();
+    const readPromise = abortable.readCaptureFile(
+      "/workspace/evidence/idor.http",
+      controller.signal,
+    );
+    controller.abort(new Error("user stopped"));
+    await expect(readPromise).rejects.toThrow("user stopped");
+  });
+
   it("takes the response's HTTP version and refuses HTTP/2 with a reason", async () => {
     const { createComposeBountyReport } = await tools();
     const schema = (createComposeBountyReport(context) as any)

@@ -13,7 +13,7 @@ const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 const TRAVERSAL_SEGMENT = /(?:^|[\\/])\.\.(?:$|[\\/])/;
 const PLACEHOLDER_TOKEN = /<[A-Z][A-Z0-9_]{0,63}>/g;
 const REQUEST_LINE =
-  /^([A-Z][A-Z0-9!#$%&'*+.^_`|~-]{0,19})[ \t]+(\S+)[ \t]+HTTP\/(1\.[01]|2(?:\.0)?)[ \t]*$/;
+  /^([A-Za-z0-9!#$%&'*+.^_`|~-]{1,20})[ \t]+((?:\/|https?:\/\/|\*|[^/\s:]+:\d+)\S*)[ \t]+HTTP\/(1\.[01]|2(?:\.0)?)[ \t]*$/;
 const RESPONSE_STATUS_LINE = /^(HTTP\/1\.[01])[ \t]+(\d{3})(?:[ \t]+(.*))?$/;
 const HEADER_LINE = /^([A-Za-z0-9!#$%&'*+.^_`|~-]+):[ \t]*(.*)$/;
 
@@ -24,7 +24,8 @@ type CapturedResponse = {
   status: number;
   reason?: string;
   headers: readonly CapturedHeader[];
-  body: string;
+  /** Null when an encoding cannot be decoded as text (fails closed for steps claiming a body). */
+  body: string | null;
 };
 
 type CapturedExchange = {
@@ -118,6 +119,18 @@ const hostMatchesUrl = (hostHeader: string, expected: URL): boolean => {
   return false;
 };
 
+/**
+ * Extract the path and query exactly as written (matching bounty-report.ts's
+ * requestTarget), preserving dot segments such as `../` that are payloads in
+ * path-traversal findings.
+ */
+const rawRequestTarget = (url: string): string => {
+  const target =
+    url.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "").replace(/#.*$/, "") ||
+    "/";
+  return target.startsWith("/") ? target : `/${target}`;
+};
+
 const decodePlaceholderEscapes = (value: string) =>
   value.replace(/%3[Cc]([A-Z][A-Z0-9_]{0,63})%3[Ee]/g, "<$1>");
 
@@ -183,12 +196,23 @@ const headersMatch = (
   for (const [rawName, rawValue] of expectedHeaders) {
     const name = rawName.trim().toLowerCase();
     if (!name) continue;
-    // Content-Length changes when a secret in the body is replaced by a placeholder.
-    if (name === "content-length" && bodyHasPlaceholders) continue;
+    // Content-Length value changes when a secret in the body is replaced by a
+    // placeholder, but the header must still exist in the capture.
+    if (name === "content-length" && bodyHasPlaceholders) {
+      if (!capturedHeaders.some(([capturedName]) => capturedName === name)) {
+        return false;
+      }
+      continue;
+    }
+    const allowSemicolonParams = name === "content-type";
     const matched = capturedHeaders.some(
       ([capturedName, capturedValue]) =>
         capturedName === name &&
-        matchesAnchoredWithPlaceholders(capturedValue, rawValue, true),
+        matchesAnchoredWithPlaceholders(
+          capturedValue,
+          rawValue,
+          allowSemicolonParams,
+        ),
     );
     if (!matched) return false;
   }
@@ -199,20 +223,21 @@ const requestMatchesExchange = (
   exchange: CapturedExchange,
   request: BountyRequest,
 ): boolean => {
-  const expectedMethod = request.method.trim().toUpperCase();
-  if (!expectedMethod || exchange.method.toUpperCase() !== expectedMethod) {
+  const expectedMethod = request.method.trim();
+  if (!expectedMethod || exchange.method !== expectedMethod) {
     return false;
   }
+  const trimmedUrl = request.url.trim();
   let expectedUrl: URL;
   try {
-    expectedUrl = new URL(request.url.trim());
+    expectedUrl = new URL(trimmedUrl);
   } catch {
     return false;
   }
   if (expectedUrl.protocol !== "http:" && expectedUrl.protocol !== "https:") {
     return false;
   }
-  const expectedTarget = expectedUrl.pathname + expectedUrl.search;
+  const expectedTarget = rawRequestTarget(trimmedUrl);
 
   if (/^https?:\/\//i.test(exchange.target)) {
     let capturedUrl: URL;
@@ -224,7 +249,7 @@ const requestMatchesExchange = (
     if (
       capturedUrl.protocol !== expectedUrl.protocol ||
       capturedUrl.host.toLowerCase() !== expectedUrl.host.toLowerCase() ||
-      !targetMatches(capturedUrl.pathname + capturedUrl.search, expectedTarget)
+      !targetMatches(rawRequestTarget(exchange.target), expectedTarget)
     ) {
       return false;
     }
@@ -256,20 +281,27 @@ const responseMatchesExchange = (
 ): boolean => {
   if (!captured) return false;
   if (captured.status !== expected.status) return false;
-  const expectedVersion = expected.http_version ?? "HTTP/1.1";
-  if (
+  if (expected.http_version !== undefined) {
+    if (
+      !captured.httpVersion ||
+      captured.httpVersion.toUpperCase() !== expected.http_version
+    ) {
+      return false;
+    }
+  } else if (
     captured.httpVersion &&
-    captured.httpVersion.toUpperCase() !== expectedVersion
+    captured.httpVersion.toUpperCase() !== "HTTP/1.1"
   ) {
     return false;
   }
-  if (
-    expected.reason?.trim() &&
-    captured.reason?.trim() &&
-    captured.reason.trim().toLowerCase() !==
-      expected.reason.trim().toLowerCase()
-  ) {
-    return false;
+  if (expected.reason?.trim()) {
+    if (
+      !captured.reason?.trim() ||
+      captured.reason.trim().toLowerCase() !==
+        expected.reason.trim().toLowerCase()
+    ) {
+      return false;
+    }
   }
 
   if (
@@ -283,7 +315,12 @@ const responseMatchesExchange = (
   }
 
   if (expected.body && expected.body.trim().length > 0) {
-    if (!matchesWithPlaceholders(captured.body, expected.body)) return false;
+    if (
+      captured.body === null ||
+      !matchesWithPlaceholders(captured.body, expected.body)
+    ) {
+      return false;
+    }
   }
   return true;
 };
@@ -316,145 +353,337 @@ const matchResponseStatusLine = (line: string) => {
   };
 };
 
-const parseRawHttpExchanges = (content: string): CapturedExchange[] => {
-  const lines = normalizeNewlines(content).split("\n");
-  const exchanges: CapturedExchange[] = [];
-  let i = 0;
+const readRawLine = (
+  content: string,
+  offset: number,
+): { line: string; nextOffset: number } => {
+  let end = offset;
+  while (end < content.length) {
+    const ch = content.charCodeAt(end);
+    if (ch === 10) {
+      return { line: content.slice(offset, end), nextOffset: end + 1 };
+    }
+    if (ch === 13) {
+      const next =
+        end + 1 < content.length && content.charCodeAt(end + 1) === 10
+          ? end + 2
+          : end + 1;
+      return { line: content.slice(offset, end), nextOffset: next };
+    }
+    end++;
+  }
+  return { line: content.slice(offset, end), nextOffset: end };
+};
 
-  while (i < lines.length) {
-    if (lines[i].startsWith("* ")) {
-      i++;
+const utf8ByteLengthOfCodePoint = (cp: number) =>
+  cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+
+const consumeUtf8Bytes = (
+  content: string,
+  startOffset: number,
+  byteCount: number,
+): { body: string; nextOffset: number } => {
+  let pos = startOffset;
+  let bytes = 0;
+  while (pos < content.length && bytes < byteCount) {
+    const cp = content.codePointAt(pos)!;
+    const cpBytes = utf8ByteLengthOfCodePoint(cp);
+    if (bytes + cpBytes > byteCount) break;
+    bytes += cpBytes;
+    pos += cp > 0xffff ? 2 : 1;
+  }
+  return { body: content.slice(startOffset, pos), nextOffset: pos };
+};
+
+const parseContentLength = (
+  headers: readonly CapturedHeader[],
+): number | null => {
+  const values = headers
+    .filter(([name]) => name === "content-length")
+    .map(([, value]) => value.trim());
+  if (values.length === 0) return null;
+  if (!values.every((value) => /^\d+$/.test(value))) return null;
+  const parsed = Number(values[0]);
+  if (!Number.isSafeInteger(parsed)) return null;
+  if (values.some((value) => Number(value) !== parsed)) return null;
+  return parsed;
+};
+
+const hasChunkedEncoding = (headers: readonly CapturedHeader[]): boolean =>
+  headers.some(
+    ([name, value]) =>
+      name === "transfer-encoding" &&
+      value
+        .toLowerCase()
+        .split(",")
+        .some((token) => token.trim() === "chunked"),
+  );
+
+const consumeChunkedBody = (
+  content: string,
+  startOffset: number,
+): { body: string; nextOffset: number } | null => {
+  let pos = startOffset;
+  const parts: string[] = [];
+  while (pos < content.length) {
+    const { line, nextOffset } = readRawLine(content, pos);
+    const sizeToken = line.split(";", 1)[0].trim();
+    if (!/^[0-9a-fA-F]+$/.test(sizeToken)) return null;
+    const chunkSize = Number.parseInt(sizeToken, 16);
+    if (!Number.isSafeInteger(chunkSize)) return null;
+    pos = nextOffset;
+    if (chunkSize === 0) {
+      // Consume optional trailers through the terminating empty line.
+      while (pos < content.length) {
+        const trailer = readRawLine(content, pos);
+        pos = trailer.nextOffset;
+        if (trailer.line.trim() === "") break;
+      }
+      return { body: parts.join(""), nextOffset: pos };
+    }
+    const consumed = consumeUtf8Bytes(content, pos, chunkSize);
+    parts.push(consumed.body);
+    pos = consumed.nextOffset;
+    if (pos < content.length) {
+      const sep = readRawLine(content, pos);
+      if (sep.line !== "") return null;
+      pos = sep.nextOffset;
+    }
+  }
+  return null;
+};
+
+/**
+ * Checks whether `offset` begins a genuine new raw HTTP request block rather
+ * than ambiguous request-line-shaped prose inside an unframed body.
+ */
+const startsNewRawRequest = (content: string, offset: number): boolean => {
+  const first = readRawLine(content, offset);
+  const req = matchRequestLine(first.line);
+  if (!req) return false;
+  if (req.isCurl || /^https?:\/\//i.test(req.target)) return true;
+  let scan = first.nextOffset;
+  while (scan < content.length) {
+    const next = readRawLine(content, scan);
+    if (next.line.trim() === "") return false;
+    const header = next.line.match(HEADER_LINE);
+    if (!header) return false;
+    if (header[1].toLowerCase() === "host") return true;
+    scan = next.nextOffset;
+  }
+  return false;
+};
+
+const parseRawHttpExchanges = (content: string): CapturedExchange[] => {
+  const exchanges: CapturedExchange[] = [];
+  let offset = 0;
+
+  while (offset < content.length) {
+    const first = readRawLine(content, offset);
+    if (first.line.startsWith("* ")) {
+      offset = first.nextOffset;
       continue;
     }
-    const req = matchRequestLine(lines[i]);
+    const req = matchRequestLine(first.line);
     if (!req) {
-      i++;
+      offset = first.nextOffset;
       continue;
     }
-    i++;
+    offset = first.nextOffset;
 
     const headers: CapturedHeader[] = [];
-    while (i < lines.length) {
-      if (lines[i].startsWith("* ")) {
-        i++;
+    while (offset < content.length) {
+      const current = readRawLine(content, offset);
+      if (current.line.startsWith("* ")) {
+        offset = current.nextOffset;
         continue;
       }
       if (req.isCurl) {
-        const text = stripCurlDirection(lines[i], "> ");
+        const text = stripCurlDirection(current.line, "> ");
         if (text === null) break;
         if (text.trim() === "") {
-          i++;
+          offset = current.nextOffset;
           break;
         }
         const header = text.match(HEADER_LINE);
         if (!header) break;
         headers.push([header[1].toLowerCase(), header[2].trim()]);
-        i++;
+        offset = current.nextOffset;
       } else {
-        if (lines[i].trim() === "") {
-          i++;
+        if (current.line.trim() === "") {
+          offset = current.nextOffset;
           break;
         }
-        if (matchRequestLine(lines[i]) || matchResponseStatusLine(lines[i])) {
+        if (
+          matchRequestLine(current.line) ||
+          matchResponseStatusLine(current.line)
+        ) {
           break;
         }
-        const header = lines[i].match(HEADER_LINE);
+        const header = current.line.match(HEADER_LINE);
         if (!header) break;
         headers.push([header[1].toLowerCase(), header[2].trim()]);
-        i++;
+        offset = current.nextOffset;
       }
     }
 
-    const requestBodyLines: string[] = [];
+    let requestBody = "";
     let resStart: ReturnType<typeof matchResponseStatusLine> = null;
-    while (i < lines.length) {
-      if (req.isCurl && lines[i].startsWith("* ")) {
-        i++;
-        continue;
-      }
-      const nextRes = matchResponseStatusLine(lines[i]);
-      if (nextRes) {
-        resStart = nextRes;
+    const reqContentLength = req.isCurl ? null : parseContentLength(headers);
+
+    if (reqContentLength !== null) {
+      // Bound the request body by Content-Length so request-line-shaped body
+      // content cannot split the body or create a synthetic exchange.
+      const consumed = consumeUtf8Bytes(content, offset, reqContentLength);
+      requestBody = consumed.body;
+      offset = consumed.nextOffset;
+      while (offset < content.length) {
+        const sep = readRawLine(content, offset);
+        if (sep.line.trim() === "") {
+          offset = sep.nextOffset;
+          continue;
+        }
+        const nextRes = matchResponseStatusLine(sep.line);
+        if (nextRes) resStart = nextRes;
         break;
       }
-      if (matchRequestLine(lines[i])) break;
-      requestBodyLines.push(lines[i]);
-      i++;
-    }
-    while (
-      requestBodyLines.length > 0 &&
-      requestBodyLines[requestBodyLines.length - 1].trim() === ""
-    ) {
-      requestBodyLines.pop();
+    } else {
+      const requestBodyLines: string[] = [];
+      let prevBlank = true;
+      while (offset < content.length) {
+        const current = readRawLine(content, offset);
+        if (req.isCurl && current.line.startsWith("* ")) {
+          offset = current.nextOffset;
+          continue;
+        }
+        const nextRes = matchResponseStatusLine(current.line);
+        if (nextRes) {
+          resStart = nextRes;
+          break;
+        }
+        if (
+          (req.isCurl && matchRequestLine(current.line)?.isCurl) ||
+          (!req.isCurl && prevBlank && startsNewRawRequest(content, offset))
+        ) {
+          break;
+        }
+        requestBodyLines.push(current.line);
+        prevBlank = current.line.trim() === "";
+        offset = current.nextOffset;
+      }
+      while (
+        requestBodyLines.length > 0 &&
+        requestBodyLines[requestBodyLines.length - 1].trim() === ""
+      ) {
+        requestBodyLines.pop();
+      }
+      requestBody = requestBodyLines.join("\n");
     }
 
     let response: CapturedResponse | undefined;
     if (resStart) {
       // Skip 1xx interim responses (e.g. 100 Continue) when followed by the final status line.
       let statusLine = resStart;
-      i++;
+      offset = readRawLine(content, offset).nextOffset;
       let responseHeaders: CapturedHeader[] = [];
       while (true) {
         responseHeaders = [];
-        while (i < lines.length) {
-          if (statusLine.isCurl && lines[i].startsWith("* ")) {
-            i++;
+        while (offset < content.length) {
+          const current = readRawLine(content, offset);
+          if (statusLine.isCurl && current.line.startsWith("* ")) {
+            offset = current.nextOffset;
             continue;
           }
           if (statusLine.isCurl) {
-            const text = stripCurlDirection(lines[i], "< ");
+            const text = stripCurlDirection(current.line, "< ");
             if (text === null) break;
             if (text.trim() === "") {
-              i++;
+              offset = current.nextOffset;
               break;
             }
             const header = text.match(HEADER_LINE);
             if (!header) break;
             responseHeaders.push([header[1].toLowerCase(), header[2].trim()]);
-            i++;
+            offset = current.nextOffset;
           } else {
-            if (lines[i].trim() === "") {
-              i++;
+            if (current.line.trim() === "") {
+              offset = current.nextOffset;
               break;
             }
-            if (matchRequestLine(lines[i])) break;
-            const header = lines[i].match(HEADER_LINE);
+            if (startsNewRawRequest(content, offset)) break;
+            const header = current.line.match(HEADER_LINE);
             if (!header) break;
             responseHeaders.push([header[1].toLowerCase(), header[2].trim()]);
-            i++;
+            offset = current.nextOffset;
           }
         }
         if (
           statusLine.status >= 100 &&
           statusLine.status < 200 &&
-          i < lines.length
+          offset < content.length
         ) {
-          const nextStatus = matchResponseStatusLine(lines[i]);
+          const next = readRawLine(content, offset);
+          const nextStatus = matchResponseStatusLine(next.line);
           if (nextStatus) {
             statusLine = nextStatus;
-            i++;
+            offset = next.nextOffset;
             continue;
           }
         }
         break;
       }
 
-      const responseBodyLines: string[] = [];
-      while (i < lines.length) {
-        if (matchRequestLine(lines[i])) break;
-        if (statusLine.isCurl && lines[i].startsWith("* ")) {
-          i++;
-          continue;
+      let responseBody = "";
+      const resContentLength = statusLine.isCurl
+        ? null
+        : parseContentLength(responseHeaders);
+      const resChunked =
+        !statusLine.isCurl &&
+        resContentLength === null &&
+        hasChunkedEncoding(responseHeaders);
+
+      if (resContentLength !== null) {
+        const consumed = consumeUtf8Bytes(content, offset, resContentLength);
+        responseBody = consumed.body;
+        offset = consumed.nextOffset;
+      } else if (resChunked) {
+        const consumed = consumeChunkedBody(content, offset);
+        if (consumed) {
+          responseBody = consumed.body;
+          offset = consumed.nextOffset;
+        } else {
+          // Malformed chunked framing: consume remaining bytes without creating
+          // a synthetic exchange from ambiguous body text.
+          responseBody = content.slice(offset);
+          offset = content.length;
         }
-        responseBodyLines.push(lines[i]);
-        i++;
+      } else {
+        const responseBodyLines: string[] = [];
+        let prevBlank = true;
+        while (offset < content.length) {
+          const current = readRawLine(content, offset);
+          if (statusLine.isCurl) {
+            if (matchRequestLine(current.line)?.isCurl) break;
+            if (current.line.startsWith("* ")) {
+              offset = current.nextOffset;
+              continue;
+            }
+          } else if (prevBlank && startsNewRawRequest(content, offset)) {
+            break;
+          }
+          responseBodyLines.push(current.line);
+          prevBlank = current.line.trim() === "";
+          offset = current.nextOffset;
+        }
+        responseBody = responseBodyLines.join("\n");
       }
+
       response = {
         httpVersion: statusLine.httpVersion,
         status: statusLine.status,
         reason: statusLine.reason,
         headers: responseHeaders,
-        body: responseBodyLines.join("\n"),
+        body: responseBody,
       };
     }
 
@@ -462,7 +691,7 @@ const parseRawHttpExchanges = (content: string): CapturedExchange[] => {
       method: req.method,
       target: req.target,
       headers,
-      body: requestBodyLines.join("\n"),
+      body: requestBody,
       response,
     });
   }
@@ -507,6 +736,24 @@ const parseJsonHeaders = (value: unknown): CapturedHeader[] => {
   return [];
 };
 
+const decodeHarContentText = (
+  content: Record<string, unknown> | undefined,
+): string | null => {
+  if (!content || typeof content.text !== "string") return "";
+  const encoding = content.encoding;
+  if (encoding === undefined || encoding === "") return content.text;
+  if (typeof encoding !== "string" || encoding.toLowerCase() !== "base64") {
+    return null;
+  }
+  const compact = content.text.replace(/\s+/g, "");
+  if (compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(compact)) {
+    return null;
+  }
+  const decoded = Buffer.from(compact, "base64");
+  if (decoded.includes(0)) return null;
+  return decoded.toString("utf8");
+};
+
 const toJsonExchange = (entry: unknown): CapturedExchange | null => {
   if (!entry || typeof entry !== "object") return null;
   const record = entry as Record<string, unknown>;
@@ -532,9 +779,7 @@ const toJsonExchange = (entry: unknown): CapturedExchange | null => {
       const body =
         typeof resRecord.body === "string"
           ? resRecord.body
-          : typeof content?.text === "string"
-            ? content.text
-            : "";
+          : decodeHarContentText(content);
       const rawVersion =
         typeof resRecord.http_version === "string"
           ? resRecord.http_version
@@ -596,8 +841,9 @@ const parseJsonExchanges = (content: string): CapturedExchange[] => {
 
 /**
  * Verifies that a saved capture file actually contains the step's exchange:
- * its request method and URL (plus request body when given) and, whenever the
- * step includes a response, a matching response in the same captured exchange.
+ * its request method, raw URL target/authority, provided request headers,
+ * request body (when given), and, whenever the step includes a response, a
+ * matching response in the same captured exchange.
  */
 export const captureContainsStepExchange = (
   content: string,
