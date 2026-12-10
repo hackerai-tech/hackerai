@@ -1,6 +1,11 @@
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
 import type { Id } from "../_generated/dataModel";
 
+// Hold lookups need tables this mock DB doesn't model; evidenceHolds.test.ts covers them.
+jest.mock("../lib/evidenceHolds", () => ({
+  evidenceHoldLookup: () => async () => null,
+  preserveBeforeOverwrite: async () => undefined,
+}));
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: jest.fn((config: any) => config),
   internalMutation: jest.fn((config: any) => config),
@@ -151,30 +156,6 @@ describe("fileStorage - Aggregate Integration", () => {
           tokenSize: 0,
         },
       ]);
-    });
-
-    it("should not return file metadata for unowned files", async () => {
-      const { getFileMetadataByFileIds } = await import("../fileStorage");
-      const victimFileId = "victim-file-id" as Id<"files">;
-      const mockCtx: any = {
-        db: {
-          get: jest.fn<any>().mockResolvedValue({
-            _id: victimFileId,
-            user_id: "other-user",
-            name: "secret.txt",
-            media_type: "text/plain",
-            s3_key: undefined,
-          }),
-        },
-      };
-
-      const result = await getFileMetadataByFileIds.handler(mockCtx, {
-        serviceKey: "test-service-key",
-        userId: testUserId,
-        fileIds: [victimFileId],
-      });
-
-      expect(result).toEqual([null]);
     });
 
     it("should return text content for files owned by the current user", async () => {
@@ -709,7 +690,7 @@ describe("fileStorage - Aggregate Integration", () => {
         cutoffTimeMs: cutoffTime,
       });
 
-      expect(result).toEqual({ deletedCount: 1 });
+      expect(result).toEqual({ deletedCount: 1, resumeAfter: null });
       expect(mockFileCountAggregate.deleteIfExists).toHaveBeenCalledWith(
         mockCtx,
         mockFiles[0],

@@ -39,7 +39,7 @@ export type ReportChatEntry = {
 };
 
 export function escapeMarkdown(text: string): string {
-  return text.replace(/[\\`*_[\]()<>#|~!]/g, "\\$&").replace(/\s+/g, " ");
+  return text.replace(/[\\`*_[\]()<>#|~!&]/g, "\\$&").replace(/\s+/g, " ");
 }
 
 function line(entry: ReportChatEntry): string {

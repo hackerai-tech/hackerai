@@ -5,9 +5,7 @@ type Props = {
   params: Promise<{ shareId: string }>;
 };
 
-export async function generateMetadata({ params }: Props): Promise<Metadata> {
-  const { shareId } = await params;
-
+export function generateMetadata(): Metadata {
   return {
     title: "Shared Task | HackerAI",
     description: "View a shared conversation from HackerAI",

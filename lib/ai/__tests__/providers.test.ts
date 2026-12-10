@@ -305,6 +305,9 @@ describe("provider registry", () => {
     expect(getModelCutoffDate("model-deepseek-v4-pro-0813")).toBe(
       "August 2026",
     );
+    expect(
+      getModelCutoffDate(resolveAgentTierToProviderKey("hackerai-fast")),
+    ).toBe("August 2026");
     expect(getModelDisplayName("model-glm-5.3")).toBe("Z.ai GLM 5.3");
     expect(getModelCutoffDate("model-glm-5.3")).toBeUndefined();
     expect(getModelDisplayName("model-kimi-k3")).toBe("Moonshot Kimi K3");

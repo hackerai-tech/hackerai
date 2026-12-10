@@ -331,10 +331,27 @@ describe("agent approval grants", () => {
     ["setsid", "setsid npm test"],
     ["stdbuf", "stdbuf -oL npm test"],
     ["builtin", "builtin eval 'npm test'"],
+    ["util-linux script", "script -q /dev/null -c 'npm test'"],
+    ["script with long options", "script --quiet --return -c 'id' /dev/null"],
+    ["script with an attached command", "script -qc'npm test' /dev/null"],
+    ["BSD script", "script -q /dev/null npm test"],
+    ["absolute script", "/usr/bin/script -q /dev/null npm test"],
+    ["Windows script", "script.exe -q -c 'npm test' /dev/null"],
+    ["drive-relative Windows script", "C:script.exe -q -c id"],
+    ["drive-relative Windows shell", "c:cmd.exe /c dir"],
+    ["trailing-dot Windows script", "C:script.exe. -q -c id"],
+    ["trailing-space Windows shell", '"cmd.exe " /c dir'],
   ])("rejects a reusable %s wrapper", (_description, target) => {
     expect(
       deriveAgentApprovalTargetGrant(request("terminal_execute", target)),
     ).toBeNull();
+  });
+
+  it("checks a very long first token in linear time", () => {
+    const target = `${".".repeat(60_000)}x --version`;
+    const started = performance.now();
+    deriveAgentApprovalTargetGrant(request("terminal_execute", target));
+    expect(performance.now() - started).toBeLessThan(500);
   });
 
   it("does not let a stored run-wrapper prefix approve another wrapped command", () => {
@@ -346,6 +363,21 @@ describe("agent approval grants", () => {
           executable: "timeout",
           argv: ["timeout", "30"],
           targetPrefix: '["agent-command-prefix-v2",["timeout","30"]]',
+        },
+      ),
+    ).toBe(false);
+  });
+
+  it("does not let a stored script prefix approve the command it runs", () => {
+    expect(
+      matchesAgentApprovalTargetGrant(
+        request("terminal_execute", "script -q /dev/null npm publish"),
+        {
+          kind: "terminal_command",
+          executable: "script",
+          argv: ["script", "-q", "/dev/null"],
+          targetPrefix:
+            '["agent-command-prefix-v2",["script","-q","/dev/null"]]',
         },
       ),
     ).toBe(false);

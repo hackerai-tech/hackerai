@@ -4,10 +4,6 @@ import {
   type AgentModelContextFlag,
 } from "@/lib/experiments/agent-model-context";
 import {
-  PAID_DEEPSEEK_1017_KEY,
-  PAID_MODEL_OUTCOME_EVENT,
-} from "@/lib/experiments/paid-deepseek-1017";
-import {
   agentRunEventUuid,
   modelRecoveryAnalyticsProperties,
 } from "@/lib/analytics/agent-run-reporting";
@@ -1995,18 +1991,11 @@ export function captureAgentCompletionAnalytics(
     args.hasResponseContent &&
     !args.stepLimitTelemetry?.stepLimitReached &&
     args.finishReason === "stop";
-  const isFreeAskExperiment =
-    args.experiment?.key === FREE_ASK_DEEPSEEK_1017_KEY;
-  if (
-    args.experiment &&
-    (args.experiment.key === PAID_DEEPSEEK_1017_KEY || isFreeAskExperiment)
-  ) {
+  if (args.experiment?.key === FREE_ASK_DEEPSEEK_1017_KEY) {
     try {
       posthog?.capture({
         distinctId: userId,
-        event: isFreeAskExperiment
-          ? FREE_ASK_MODEL_OUTCOME_EVENT
-          : PAID_MODEL_OUTCOME_EVENT,
+        event: FREE_ASK_MODEL_OUTCOME_EVENT,
         properties: {
           ...getExperimentAnalyticsProperties(args.experiment),
           ...args.usageMeasurement,
@@ -2047,7 +2036,7 @@ export function captureAgentCompletionAnalytics(
             args.stepLimitTelemetry?.stepLimitReached ?? false,
           sandbox_type: sandboxInfo?.type,
           sandbox_provider: sandboxInfo?.provider,
-          $insert_id: `${args.experiment.requestId}:${isFreeAskExperiment ? "free-ask-1017" : "paid-model"}-outcome`,
+          $insert_id: `${args.experiment.requestId}:free-ask-1017-outcome`,
           $process_person_profile: false,
         },
       });
@@ -2265,7 +2254,6 @@ export function captureUsageCost({
   sandboxUsage,
   triggerRunUsage,
   analyticsRequestContext,
-  fallbackServed,
   experiment,
   triggerRunId,
   usageSettlementId,

@@ -25,6 +25,7 @@ const suspend = (
   userId: string,
   category: string,
   status: "active" | "resolved" = "active",
+  fields: object = {},
 ) =>
   store.db.insert("user_suspensions", {
     user_id: userId,
@@ -34,19 +35,23 @@ const suspend = (
     source_id: `case-${userId}`,
     created_at: 1,
     updated_at: 1,
+    ...fields,
   });
 
-const contextFor = (store: Store, type = "mutation") => ({
+const contextFor = (
+  store: Store,
+  type = "mutation",
+  name = "fixture:delete",
+) => ({
   db: store.db,
   scheduler: store.scheduler,
   meta: {
-    getFunctionMetadata: async () => ({
-      name: "fixture:delete",
-      type,
-      componentPath: "",
-    }),
+    getFunctionMetadata: async () => ({ name, type, componentPath: "" }),
   },
 });
+const copies = (store: Store) => store.tables.data_hold_archive ?? [];
+const decode = (row: { data: ArrayBuffer }) =>
+  JSON.parse(new TextDecoder().decode(row.data));
 
 /** A registered function that deletes one row, in either Convex form. */
 const deleter = (builder: unknown, id: string, table?: string) =>
@@ -59,7 +64,7 @@ const deleter = (builder: unknown, id: string, table?: string) =>
     },
   });
 
-describe("banned user deletion guard", () => {
+describe("content deletion guard", () => {
   it("refuses a banned user's own deletion of their content in either form", async () => {
     const store = database();
     await suspend(store, "banned", "security_abuse");
@@ -95,6 +100,75 @@ describe("banned user deletion guard", () => {
       await deleter(mutation, note).handler(contextFor(store), {});
 
     expect(store.tables.notes).toEqual([]);
+  });
+
+  it("copies a held account's row before a deletion it allows", async () => {
+    const store = database();
+    // A flagged account deletes its own chat; a cleanup removes a lifted
+    // ban's note. Neither is refused, and both are copied first.
+    await store.db.insert("new_payer_reviews", {
+      user_id: "flagged",
+      verdict: "suspicious",
+      reviewed_at: Date.now(),
+    });
+    await suspend(store, "lifted", "security_abuse", "resolved", {
+      resolved_at: Date.now(),
+    });
+    const chat = await store.db.insert("chats", {
+      user_id: "flagged",
+      title: "recon",
+    });
+    const note = await store.db.insert("notes", {
+      user_id: "lifted",
+      content: "evidence",
+    });
+
+    await deleter(mutation, chat, "chats").handler(
+      contextFor(store, "mutation", "chats:deleteChat"),
+      {},
+    );
+    await deleter(internalMutation, note).handler(
+      contextFor(store, "mutation", "crons:purge"),
+      {},
+    );
+
+    expect(store.tables.chats).toEqual([]);
+    expect(store.tables.notes).toEqual([]);
+    expect(copies(store)).toEqual([
+      expect.objectContaining({
+        user_id: "flagged",
+        table: "chats",
+        document_id: chat,
+        change: "deleted",
+        archived_by: "chats:deleteChat",
+      }),
+      expect.objectContaining({
+        user_id: "lifted",
+        table: "notes",
+        archived_by: "crons:purge",
+      }),
+    ]);
+    expect(decode(copies(store)[0])).toMatchObject({
+      _id: chat,
+      title: "recon",
+    });
+    expect(decode(copies(store)[1])).toMatchObject({ content: "evidence" });
+  });
+
+  it("never copies saved logins or rows of accounts that are not held", async () => {
+    const store = database();
+    await suspend(store, "lifted", "security_abuse", "resolved", {
+      resolved_at: Date.now(),
+    });
+    const login = await store.db.insert("saved_logins", { user_id: "lifted" });
+    const chat = await store.db.insert("chats", { user_id: "clean" });
+
+    await deleter(internalMutation, login).handler(contextFor(store), {});
+    await deleter(mutation, chat).handler(contextFor(store), {});
+
+    expect(store.tables.saved_logins).toEqual([]);
+    expect(store.tables.chats).toEqual([]);
+    expect(copies(store)).toEqual([]);
   });
 
   it("leaves other owners, unprotected tables, internal jobs and queries alone", async () => {

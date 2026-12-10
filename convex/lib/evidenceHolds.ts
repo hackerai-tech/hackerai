@@ -1,0 +1,243 @@
+import { ConvexError, convexToJson, type Value } from "convex/values";
+import type { Doc, TableNames } from "../_generated/dataModel";
+import type { DatabaseReader, DatabaseWriter } from "../_generated/server";
+import { CHAT_ACCESS_BLOCKING_SUSPENSION_CATEGORIES } from "./chatAccessSuspensions";
+
+/**
+ * Evidence holds keep a banned or flagged account's records for a claim,
+ * dispute or investigation about misuse. An account is held by:
+ *
+ * - a ban (chat-blocking suspension), while active and for three years after
+ *   it is lifted. Claims and investigations can arrive years later.
+ * - an early fraud warning, while active and for one year after it is
+ *   resolved. A chargeback that is not for fraud (dispute_billing_hold) is a
+ *   billing matter, not misuse, and holds nothing.
+ * - a new-payer review that flagged it (abuse or suspicious), for one year.
+ *   Most flagged accounts are legitimate, and a later ban starts its own hold.
+ * - an operator hold (data_holds), until it expires.
+ *
+ * A release (data_hold_releases) ends holds that began before it, for example
+ * a ban issued by mistake; a suspension that is still active keeps holding.
+ *
+ * While an account is held, scheduled cleanups skip its rows, every content
+ * row it loses is copied to data_hold_archive first (contentDeletionGuard.ts),
+ * and its stored files are kept (fileDeletion.ts). Deleting the account or its
+ * cloud workspace cannot be copied, so it is refused with a neutral message
+ * that does not say why. Banned accounts also cannot delete content at all.
+ */
+export const BAN_HOLD_YEARS = 3;
+export const FLAG_HOLD_YEARS = 1;
+export const EVIDENCE_HOLD_CODE = "EVIDENCE_HOLD";
+// The newest records of each kind decide; a longer history is unusual.
+const MAX_HOLD_SOURCES = 20;
+// An active suspension has no end date. Copies and kept files taken during
+// one are rechecked this often, so a lifted suspension's data is released.
+const ACTIVE_RECHECK_MS = 30 * 24 * 60 * 60 * 1000;
+// Below Convex's 1 MiB document limit, with room for the copy's other fields.
+const ARCHIVE_PART_BYTES = 512 * 1024;
+const BAN_CATEGORIES = new Set<string>(
+  CHAT_ACCESS_BLOCKING_SUSPENSION_CATEGORIES,
+);
+const NOT_HELD_CATEGORIES = new Set<string>(["dispute_billing_hold"]);
+
+export type EvidenceHold = {
+  /** Copies and files kept now are kept at least until this time. */
+  preserveUntil: number;
+};
+
+/** `years` calendar years after `from`, in UTC. */
+export function yearsAfter(from: number, years: number): number {
+  const end = new Date(from);
+  end.setUTCFullYear(end.getUTCFullYear() + years);
+  return end.getTime();
+}
+
+/** `countReads` receives the number of documents each lookup read. */
+export async function getEvidenceHold(
+  db: DatabaseReader,
+  userId: string,
+  now = Date.now(),
+  countReads: (documents: number) => void = () => {},
+): Promise<EvidenceHold | null> {
+  const release = await db
+    .query("data_hold_releases")
+    .withIndex("by_user_and_released_at", (q) => q.eq("user_id", userId))
+    .order("desc")
+    .first();
+  countReads(release ? 1 : 0);
+  const releasedAt = release?.released_at ?? Number.NEGATIVE_INFINITY;
+  let until = Number.NEGATIVE_INFINITY;
+
+  const suspensions = await db
+    .query("user_suspensions")
+    .withIndex("by_user_id", (q) => q.eq("user_id", userId))
+    .order("desc")
+    .take(MAX_HOLD_SOURCES);
+  countReads(suspensions.length);
+  for (const suspension of suspensions) {
+    if (NOT_HELD_CATEGORIES.has(suspension.category)) continue;
+    const years = BAN_CATEGORIES.has(suspension.category)
+      ? BAN_HOLD_YEARS
+      : FLAG_HOLD_YEARS;
+    const startedAt = suspension.source_created_at ?? suspension.created_at;
+    if (suspension.status === "active")
+      until = Math.max(
+        until,
+        yearsAfter(startedAt, years),
+        now + ACTIVE_RECHECK_MS,
+      );
+    else if (startedAt > releasedAt)
+      until = Math.max(
+        until,
+        yearsAfter(suspension.resolved_at ?? suspension.updated_at, years),
+      );
+  }
+
+  const reviews = await db
+    .query("new_payer_reviews")
+    .withIndex("by_user", (q) => q.eq("user_id", userId))
+    .order("desc")
+    .take(MAX_HOLD_SOURCES);
+  countReads(reviews.length);
+  for (const review of reviews)
+    if (
+      (review.verdict === "abuse" || review.verdict === "suspicious") &&
+      review.reviewed_at > releasedAt
+    )
+      until = Math.max(until, yearsAfter(review.reviewed_at, FLAG_HOLD_YEARS));
+
+  const holds = await db
+    .query("data_holds")
+    .withIndex("by_user_id", (q) => q.eq("user_id", userId))
+    .order("desc")
+    .take(MAX_HOLD_SOURCES);
+  countReads(holds.length);
+  for (const hold of holds)
+    if (hold.started_at > releasedAt) until = Math.max(until, hold.expires_at);
+
+  return until > now ? { preserveUntil: until } : null;
+}
+
+type HoldLookup = (
+  userId: string,
+  countReads?: (documents: number) => void,
+) => Promise<EvidenceHold | null>;
+const sharedLookups = new WeakMap<object, HoldLookup>();
+
+/**
+ * Looks up each account's hold once. A mutation's guarded database shares
+ * one lookup between the guard and the handler (shareEvidenceHoldLookup), so
+ * a batch that deletes many rows reads each owner's hold records once. A hold
+ * created later in the same mutation is not seen.
+ */
+export function evidenceHoldLookup(db: DatabaseReader): HoldLookup {
+  const shared = sharedLookups.get(db);
+  if (shared) return shared;
+  const now = Date.now();
+  const holds = new Map<string, Promise<EvidenceHold | null>>();
+  return (userId, countReads) => {
+    let hold = holds.get(userId);
+    if (!hold) {
+      hold = getEvidenceHold(db, userId, now, countReads);
+      holds.set(userId, hold);
+    }
+    return hold;
+  };
+}
+
+export function shareEvidenceHoldLookup(db: object, lookup: HoldLookup) {
+  sharedLookups.set(db, lookup);
+}
+
+/** The same neutral message for every hold, so it reveals nothing. */
+export function evidenceHoldError() {
+  return new ConvexError({
+    code: EVIDENCE_HOLD_CODE,
+    message:
+      "This can't be deleted right now. Contact support at https://help.hackerai.co/ for help.",
+  });
+}
+
+export function isEvidenceHoldError(error: unknown): boolean {
+  return (
+    error instanceof ConvexError &&
+    typeof error.data === "object" &&
+    error.data !== null &&
+    (error.data as { code?: unknown }).code === EVIDENCE_HOLD_CODE
+  );
+}
+
+/**
+ * Deleting the account or its cloud workspace cannot be copied, so any hold
+ * refuses it. Call before the first write.
+ */
+export async function assertNoEvidenceHold(
+  db: DatabaseReader,
+  userId: string,
+  countReads?: (documents: number) => void,
+): Promise<void> {
+  if (await evidenceHoldLookup(db)(userId, countReads))
+    throw evidenceHoldError();
+}
+
+/**
+ * Copy a document into data_hold_archive, split into parts when it is large.
+ * Later parts point at the first part, which carries the copy's identity.
+ */
+export async function archiveDocument(
+  db: DatabaseWriter,
+  args: {
+    userId: string;
+    table: TableNames;
+    doc: { _id: string };
+    change: "deleted" | "overwritten";
+    archivedBy: string;
+    preserveUntil: number;
+  },
+) {
+  const bytes = new TextEncoder().encode(
+    JSON.stringify(convexToJson(args.doc as unknown as Value)),
+  );
+  const parts = Math.max(1, Math.ceil(bytes.byteLength / ARCHIVE_PART_BYTES));
+  const row = (part: number) => ({
+    user_id: args.userId,
+    table: args.table,
+    document_id: args.doc._id,
+    change: args.change,
+    archived_at: Date.now(),
+    archived_by: args.archivedBy,
+    preserve_until: args.preserveUntil,
+    part,
+    parts,
+    data: bytes.slice(
+      part * ARCHIVE_PART_BYTES,
+      (part + 1) * ARCHIVE_PART_BYTES,
+    ).buffer as ArrayBuffer,
+  });
+  const first = await db.insert("data_hold_archive", row(0));
+  for (let part = 1; part < parts; part++)
+    await db.insert("data_hold_archive", { ...row(part), first_part: first });
+}
+
+/**
+ * Call before a user's edit replaces protected content, such as a note or a
+ * sent message. A held account's previous version is copied first; banned
+ * accounts are refused such edits by their own ban check.
+ */
+export async function preserveBeforeOverwrite<T extends "notes" | "messages">(
+  db: DatabaseWriter,
+  table: T,
+  doc: Doc<T>,
+  archivedBy: string,
+) {
+  const hold = await evidenceHoldLookup(db)(doc.user_id);
+  if (!hold) return;
+  await archiveDocument(db, {
+    userId: doc.user_id,
+    table,
+    doc,
+    change: "overwritten",
+    archivedBy,
+    preserveUntil: hold.preserveUntil,
+  });
+}

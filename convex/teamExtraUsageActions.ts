@@ -10,6 +10,13 @@ import { WorkOS } from "@workos-inc/node";
 import { convexLogger } from "./lib/logger";
 import { extraUsageDollarsToPoints } from "./lib/extraUsagePricing";
 import { BILLING_ERRORS } from "../lib/billing/billing-errors";
+import {
+  createAutoReloadInvoice,
+  extractInvoicePaymentIntentId,
+  getDefaultPaymentMethodId,
+  isMissingStripeResource,
+  retireAutoReloadInvoice,
+} from "../lib/billing/stripe-auto-reload";
 import { getSuspensionMessage } from "../lib/suspensionMessage";
 
 // =============================================================================
@@ -50,244 +57,6 @@ async function getOrgStripeCustomerId(
   const organization =
     await workos.organizations.getOrganization(organizationId);
   return organization.stripeCustomerId || null;
-}
-
-async function getDefaultPaymentMethodId(
-  customerId: string,
-): Promise<string | null> {
-  const stripe = getStripe();
-
-  const subscriptions = await stripe.subscriptions.list({
-    customer: customerId,
-    status: "active",
-    limit: 1,
-  });
-
-  if (subscriptions.data?.[0]?.default_payment_method) {
-    const pm = subscriptions.data[0].default_payment_method;
-    return typeof pm === "string" ? pm : pm?.id || null;
-  }
-
-  const customerResponse = await stripe.customers.retrieve(customerId);
-  if (customerResponse.deleted) return null;
-  const customer = customerResponse as Stripe.Customer;
-
-  const pm = customer.invoice_settings?.default_payment_method;
-  return typeof pm === "string" ? pm : pm?.id || null;
-}
-
-async function createAutoReloadInvoice(
-  customerId: string,
-  paymentMethodId: string,
-  amountCents: number,
-  organizationId: string,
-  operationId: string,
-  existingInvoiceId: string | undefined,
-  recordInvoice: (invoiceId: string) => Promise<void>,
-): Promise<{
-  success: boolean;
-  invoiceId?: string;
-  paymentIntentId?: string;
-  error?: string;
-  failureKind?: "definitive" | "indeterminate" | "released";
-}> {
-  const stripe = getStripe();
-  let invoice: Stripe.Invoice | undefined;
-
-  try {
-    invoice = existingInvoiceId
-      ? await stripe.invoices.retrieve(existingInvoiceId)
-      : await stripe.invoices.create(
-          {
-            customer: customerId,
-            collection_method: "send_invoice",
-            days_until_due: 0,
-            auto_advance: false,
-            pending_invoice_items_behavior: "exclude",
-            metadata: {
-              type: "team_extra_usage_auto_reload",
-              organizationId,
-              amountDollars: String(amountCents / 100),
-              operationId,
-            },
-          },
-          { idempotencyKey: `${operationId}:invoice` },
-        );
-
-    if (!existingInvoiceId) await recordInvoice(invoice.id);
-
-    if (invoice.status === "draft") {
-      await stripe.invoiceItems.create(
-        {
-          customer: customerId,
-          invoice: invoice.id,
-          amount: amountCents,
-          currency: "usd",
-          description: `HackerAI Team Extra Usage Auto-Reload ($${amountCents / 100})`,
-        },
-        { idempotencyKey: `${operationId}:item` },
-      );
-      invoice = await stripe.invoices.finalizeInvoice(
-        invoice.id,
-        {},
-        { idempotencyKey: `${operationId}:finalize` },
-      );
-    }
-
-    if (invoice.status === "paid") {
-      const paymentIntent = (
-        invoice as unknown as {
-          payment_intent?: string | { id: string };
-        }
-      ).payment_intent;
-      return {
-        success: true,
-        invoiceId: invoice.id,
-        paymentIntentId:
-          typeof paymentIntent === "string" ? paymentIntent : paymentIntent?.id,
-      };
-    }
-
-    if (invoice.status !== "open") {
-      return {
-        success: false,
-        invoiceId: invoice.id,
-        error: `Invoice status: ${invoice.status}`,
-        failureKind: "definitive",
-      };
-    }
-
-    const paidInvoice = await stripe.invoices.pay(
-      invoice.id,
-      { payment_method: paymentMethodId },
-      { idempotencyKey: `${operationId}:pay` },
-    );
-
-    if (paidInvoice.status === "paid") {
-      const paymentIntent = (
-        paidInvoice as unknown as { payment_intent?: string | { id: string } }
-      ).payment_intent;
-      return {
-        success: true,
-        invoiceId: paidInvoice.id,
-        paymentIntentId:
-          typeof paymentIntent === "string" ? paymentIntent : paymentIntent?.id,
-      };
-    }
-
-    return {
-      success: false,
-      invoiceId: paidInvoice.id,
-      error: `Invoice status: ${paidInvoice.status}`,
-      failureKind: "definitive",
-    };
-  } catch (error) {
-    const message =
-      error instanceof Stripe.errors.StripeError
-        ? error.message
-        : "Payment failed";
-    const stripeErrorType =
-      error instanceof Stripe.errors.StripeError
-        ? (error as Stripe.errors.StripeError).type
-        : undefined;
-    const definitive = stripeErrorType === "StripeCardError";
-    const released =
-      stripeErrorType === "StripeAuthenticationError" ||
-      stripeErrorType === "StripePermissionError" ||
-      stripeErrorType === "StripeInvalidRequestError";
-    if (definitive && invoice && invoice.status === "open") {
-      try {
-        await stripe.invoices.voidInvoice(
-          invoice.id,
-          {},
-          { idempotencyKey: `${operationId}:void` },
-        );
-      } catch {
-        return {
-          success: false,
-          invoiceId: invoice.id,
-          error: message,
-          failureKind: "indeterminate",
-        };
-      }
-    }
-    return {
-      success: false,
-      invoiceId: invoice?.id,
-      error: message,
-      failureKind: definitive
-        ? "definitive"
-        : released && !invoice?.id
-          ? "released"
-          : "indeterminate",
-    };
-  }
-}
-
-const isMissingStripeResource = (error: unknown): boolean => {
-  const stripeError = error as {
-    type?: string;
-    code?: string;
-    statusCode?: number;
-  };
-  return (
-    stripeError?.type === "StripeInvalidRequestError" &&
-    (stripeError.code === "resource_missing" || stripeError.statusCode === 404)
-  );
-};
-
-type RetireAutoReloadInvoiceResult =
-  | { status: "released" }
-  | { status: "paid"; invoice: Stripe.Invoice }
-  | { status: "indeterminate" };
-
-async function retireAutoReloadInvoice(
-  invoice: Stripe.Invoice,
-  operationId: string,
-): Promise<RetireAutoReloadInvoiceResult> {
-  const stripe = getStripe();
-  if (invoice.status === "paid") return { status: "paid", invoice };
-  if (invoice.status === "void" || invoice.status === "uncollectible") {
-    return { status: "released" };
-  }
-
-  try {
-    if (invoice.status === "draft") {
-      await stripe.invoices.del(invoice.id);
-      return { status: "released" };
-    }
-    if (invoice.status === "open") {
-      const voidedInvoice = await stripe.invoices.voidInvoice(
-        invoice.id,
-        {},
-        { idempotencyKey: `${operationId}:void-stale` },
-      );
-      if (voidedInvoice.status === "void") return { status: "released" };
-      if (voidedInvoice.status === "paid") {
-        return { status: "paid", invoice: voidedInvoice };
-      }
-    }
-  } catch (error) {
-    if (isMissingStripeResource(error)) return { status: "released" };
-    try {
-      const latestInvoice = await stripe.invoices.retrieve(invoice.id);
-      if (latestInvoice.status === "paid") {
-        return { status: "paid", invoice: latestInvoice };
-      }
-      if (
-        latestInvoice.status === "void" ||
-        latestInvoice.status === "uncollectible"
-      ) {
-        return { status: "released" };
-      }
-    } catch (reconcileError) {
-      if (isMissingStripeResource(reconcileError)) {
-        return { status: "released" };
-      }
-    }
-  }
-
-  return { status: "indeterminate" };
 }
 
 // =============================================================================
@@ -757,17 +526,10 @@ export const deductWithAutoReloadForTeam = action({
                   claim.stripeInvoiceId,
                 );
                 if (existingInvoice.status === "paid") {
-                  const paymentIntent = (
-                    existingInvoice as unknown as {
-                      payment_intent?: string | { id: string };
-                    }
-                  ).payment_intent;
                   await creditOperation({
                     invoiceId: existingInvoice.id,
                     paymentIntentId:
-                      typeof paymentIntent === "string"
-                        ? paymentIntent
-                        : paymentIntent?.id,
+                      extractInvoicePaymentIntentId(existingInvoice),
                   });
                   shouldPreparePayment = false;
                 } else if (
@@ -787,21 +549,16 @@ export const deductWithAutoReloadForTeam = action({
                     reason,
                   };
                   const retirement = await retireAutoReloadInvoice(
+                    getStripe(),
                     existingInvoice,
                     operationId,
                   );
                   if (retirement.status === "paid") {
-                    const paymentIntent = (
-                      retirement.invoice as unknown as {
-                        payment_intent?: string | { id: string };
-                      }
-                    ).payment_intent;
                     await creditOperation({
                       invoiceId: retirement.invoice.id,
-                      paymentIntentId:
-                        typeof paymentIntent === "string"
-                          ? paymentIntent
-                          : paymentIntent?.id,
+                      paymentIntentId: extractInvoicePaymentIntentId(
+                        retirement.invoice,
+                      ),
                     });
                   } else if (retirement.status === "released") {
                     const released = await completeOperation("released");
@@ -864,7 +621,10 @@ export const deductWithAutoReloadForTeam = action({
                       "true";
                   const paymentMethodId = isBlocked
                     ? null
-                    : await getDefaultPaymentMethodId(stripeCustomerId);
+                    : await getDefaultPaymentMethodId(
+                        getStripe(),
+                        stripeCustomerId,
+                      );
                   if (isBlocked || !paymentMethodId) {
                     autoReloadResult = {
                       success: false,
@@ -875,28 +635,38 @@ export const deductWithAutoReloadForTeam = action({
                     await releasePreCharge();
                   } else {
                     paymentStarted = true;
+                    const amountCents = Math.round(amountDollars * 100);
                     const paymentResult = await createAutoReloadInvoice(
-                      stripeCustomerId,
-                      paymentMethodId,
-                      Math.round(amountDollars * 100),
-                      args.organizationId,
-                      operationId,
-                      claim.stripeInvoiceId,
-                      async (stripeInvoiceId) => {
-                        const recorded = await ctx.runMutation(
-                          internal.teamExtraUsage.recordTeamAutoReloadInvoice,
-                          {
-                            organizationId: args.organizationId,
-                            operationId,
-                            executorId,
-                            stripeInvoiceId,
-                          },
-                        );
-                        if (!recorded) {
-                          throw new Error(
-                            "Auto-reload operation executor changed",
+                      getStripe(),
+                      {
+                        customerId: stripeCustomerId,
+                        paymentMethodId,
+                        amountCents,
+                        operationId,
+                        existingInvoiceId: claim.stripeInvoiceId,
+                        metadata: {
+                          type: "team_extra_usage_auto_reload",
+                          organizationId: args.organizationId,
+                          amountDollars: String(amountCents / 100),
+                          operationId,
+                        },
+                        description: `HackerAI Team Extra Usage Auto-Reload ($${amountCents / 100})`,
+                        recordInvoice: async (stripeInvoiceId) => {
+                          const recorded = await ctx.runMutation(
+                            internal.teamExtraUsage.recordTeamAutoReloadInvoice,
+                            {
+                              organizationId: args.organizationId,
+                              operationId,
+                              executorId,
+                              stripeInvoiceId,
+                            },
                           );
-                        }
+                          if (!recorded) {
+                            throw new Error(
+                              "Auto-reload operation executor changed",
+                            );
+                          }
+                        },
                       },
                     );
                     if (paymentResult.success && paymentResult.invoiceId) {

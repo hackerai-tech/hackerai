@@ -49,21 +49,6 @@ export const setPredictionPreference = mutation({
   },
 });
 
-export const getPredictionPreferenceForBackend = query({
-  args: { serviceKey: v.string(), userId: v.string() },
-  returns: v.object({ enabled: v.boolean() }),
-  handler: async (ctx, args) => {
-    validateServiceKey(args.serviceKey);
-    if (await isUserDeletionFenced(ctx.db, args.userId))
-      return { enabled: false };
-    const row = await ctx.db
-      .query("user_customization")
-      .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
-      .first();
-    return { enabled: row?.predictions_enabled ?? true };
-  },
-});
-
 const cloudWorkspaceSize = v.union(
   v.literal("standard"),
   v.literal("performance"),

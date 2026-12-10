@@ -1,0 +1,114 @@
+import type { GenericId } from "convex/values";
+import type { TableNames } from "../_generated/dataModel";
+import type { DatabaseWriter } from "../_generated/server";
+import { assertUserCanAccessChatHistory } from "./suspensionGuards";
+import {
+  archiveDocument,
+  evidenceHoldLookup,
+  shareEvidenceHoldLookup,
+} from "./evidenceHolds";
+
+/**
+ * Every mutation's database protects a user's content in these tables:
+ *
+ * - A public mutation (the user's own request) cannot delete a banned
+ *   owner's row, so evidence of the misuse survives the ban. "Banned" is a
+ *   chat-blocking suspension, and the refusal is that ban's own
+ *   CHAT_ACCESS_SUSPENDED error, which clients already show as the ban notice.
+ * - Any mutation that deletes a row of an account under an evidence hold
+ *   copies it to data_hold_archive first (see evidenceHolds.ts), so a flagged
+ *   account can still delete without learning it was flagged.
+ *
+ * Saved logins are refused to banned owners but never copied: they hold
+ * credentials for other people's sites. User-started purges that continue
+ * in internal batches, and deletions that only mark rows first, check the
+ * ban themselves.
+ */
+export const PROTECTED_CONTENT_TABLES = [
+  "chats",
+  "messages",
+  "files",
+  "notes",
+  "projects",
+  "findings",
+  "finding_sources",
+  "finding_agent_retest_runs",
+  "finding_variant_hunts",
+  "finding_bounty_reports",
+  "finding_retest_recipes",
+  "finding_retest_runs",
+  "saved_logins",
+  "subagent_runs",
+  "subagent_messages",
+  "subagent_events",
+  "subagent_work_items",
+] as const satisfies readonly TableNames[];
+
+const PROTECTED = new Set<string>(PROTECTED_CONTENT_TABLES);
+const NOT_COPIED = new Set<string>(["saved_logins"]);
+
+function protectedTableOf(db: DatabaseWriter, id: string) {
+  return PROTECTED_CONTENT_TABLES.find(
+    (table) => db.normalizeId(table, id) !== null,
+  );
+}
+
+export function guardContentDeletes(
+  db: DatabaseWriter,
+  options: {
+    /** Public mutations are the user's own requests. */
+    visibility: "public" | "internal";
+    functionName: () => Promise<string>;
+  },
+): DatabaseWriter {
+  // One ban and hold lookup per owner per mutation, however many rows it
+  // deletes.
+  const checkedOwners = new Map<string, Promise<void>>();
+  const assertOwnerNotBanned = (userId: string) => {
+    let check = checkedOwners.get(userId);
+    if (!check) {
+      check = assertUserCanAccessChatHistory({ db }, userId);
+      checkedOwners.set(userId, check);
+    }
+    return check;
+  };
+  const holdFor = evidenceHoldLookup(db);
+
+  // Convex accepts both delete(id) and delete(table, id).
+  const guardedDelete = async (...args: unknown[]) => {
+    const id = args[args.length - 1] as string;
+    const table = (args.length > 1 ? args[0] : protectedTableOf(db, id)) as
+      TableNames | undefined;
+    if (table && PROTECTED.has(table)) {
+      const doc = (await db.get(id as GenericId<TableNames>)) as {
+        _id: string;
+        user_id?: unknown;
+      } | null;
+      const owner = doc?.user_id;
+      if (doc && typeof owner === "string") {
+        if (options.visibility === "public") await assertOwnerNotBanned(owner);
+        const hold = NOT_COPIED.has(table) ? null : await holdFor(owner);
+        if (hold)
+          await archiveDocument(db, {
+            userId: owner,
+            table,
+            doc,
+            change: "deleted",
+            archivedBy: await options.functionName(),
+            preserveUntil: hold.preserveUntil,
+          });
+      }
+    }
+    return (db.delete as (...rest: unknown[]) => Promise<void>)(...args);
+  };
+
+  const guarded = new Proxy(db, {
+    get(target, property) {
+      if (property === "delete") return guardedDelete;
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  shareEvidenceHoldLookup(guarded, holdFor);
+  return guarded;
+}

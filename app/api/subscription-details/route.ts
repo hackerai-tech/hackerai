@@ -218,7 +218,6 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
     });
 
     let proratedCredit = 0;
-    let currentAmount = 0;
     let totalDue = targetAmount * quantity;
     let additionalCredit = 0; // credit left over to be added to customer balance
     let paymentMethodInfo = "";
@@ -235,10 +234,6 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
       // cycle dates (unchanged when switching plan)
       currentPeriodStart = (subscription as any).current_period_start ?? null;
       currentPeriodEnd = (subscription as any).current_period_end ?? null;
-
-      currentAmount = currentPrice?.unit_amount
-        ? currentPrice.unit_amount / 100
-        : 0;
 
       // Determine plan type and interval (same logic as GET)
       const productId = currentPrice?.product;

@@ -12,6 +12,8 @@ import { terminateCloudSandboxesForUser } from "@/lib/ai/tools/utils/cloud-sandb
 import { logger } from "@/lib/logger";
 import { acquireTeamInvitationLock } from "@/lib/billing/team-invitation-lock";
 import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
+import { getEvidenceHoldRefusal } from "@/lib/evidence-holds";
+import { ConvexError } from "convex/values";
 import { ChatSDKError } from "@/lib/errors";
 
 const mockConvexMutation = jest.fn();
@@ -126,6 +128,12 @@ jest.mock("@/lib/posthog/server", () => ({
 
 jest.mock("@/lib/suspensions", () => ({
   assertUserCanAccessChatHistory: jest.fn(),
+}));
+
+const heldResponse = { status: 403 } as Response;
+jest.mock("@/lib/evidence-holds", () => ({
+  getEvidenceHoldRefusal: jest.fn().mockResolvedValue(null),
+  evidenceHoldResponse: jest.fn(() => heldResponse),
 }));
 
 const mockGetUserIDWithFreshLoginContext =
@@ -263,6 +271,30 @@ describe("POST /api/delete-account", () => {
     expect(mockConvexMutation).not.toHaveBeenCalled();
     expect(mockFenceAndGetActiveAgentResourcesForUser).not.toHaveBeenCalled();
     expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();
+    expect(mockDeleteUser).not.toHaveBeenCalled();
+  });
+
+  it("refuses a held account before any destructive step", async () => {
+    const refusal = { status: 403 } as Response;
+    jest.mocked(getEvidenceHoldRefusal).mockResolvedValueOnce(refusal);
+
+    await expect(POST(request() as any)).resolves.toBe(refusal);
+    expect(getEvidenceHoldRefusal).toHaveBeenCalledWith("user_123");
+    expect(mockListOrganizationMemberships).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalled();
+    expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();
+    expect(mockDeleteUser).not.toHaveBeenCalled();
+  });
+
+  it("returns the same refusal when Convex finds a hold placed after the check", async () => {
+    mockListOrganizationMemberships.mockResolvedValue({ data: [] } as never);
+    mockConvexMutation.mockImplementation(async (functionReference) => {
+      if (functionReference === "userDeletion.beginUserDataDeletionByService")
+        throw new ConvexError({ code: "EVIDENCE_HOLD", message: "held" });
+      return null;
+    });
+
+    await expect(POST(request() as any)).resolves.toBe(heldResponse);
     expect(mockDeleteUser).not.toHaveBeenCalled();
   });
 

@@ -815,7 +815,7 @@ describe("E2B sandbox lease lifecycle", () => {
 
   it.each(["fresh"])(
     "logs the failing E2B create phase after %s selection without connect identity or a response body",
-    async (selection) => {
+    async (_selection) => {
       const errorLog = jest
         .spyOn(console, "error")
         .mockImplementation(() => {});

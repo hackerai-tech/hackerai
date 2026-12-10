@@ -13,6 +13,11 @@ import { closeAndCancelAgentResources } from "@/lib/api/agent-deletion-cleanup";
 import { cancelSubagentsForUserDeletion } from "@/lib/db/subagents";
 import { terminateCloudSandboxesForUser } from "@/lib/ai/tools/utils/cloud-sandbox";
 import { ACCOUNT_CLEANUP_IN_PROGRESS_CODE } from "@/lib/account-deletion";
+import {
+  evidenceHoldResponse,
+  getEvidenceHoldRefusal,
+} from "@/lib/evidence-holds";
+import { isEvidenceHoldError } from "@/convex/lib/evidenceHolds";
 import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
 import {
   acquireTeamInvitationLock,
@@ -392,6 +397,12 @@ export const POST = async (req: NextRequest) => {
     stage = "check_ban";
     await assertUserCanAccessChatHistory(userId);
 
+    // A held account cannot be deleted either; the refusal does not say why.
+    // beginUserDataDeletionByService repeats this in Convex.
+    stage = "check_evidence_hold";
+    const holdRefusal = await getEvidenceHoldRefusal(userId);
+    if (holdRefusal) return holdRefusal;
+
     // List all org memberships for this user
     // NOTE: Pagination not required - users can only have one organization (max 2 if something goes wrong)
     stage = "list_memberships";
@@ -605,6 +616,8 @@ export const POST = async (req: NextRequest) => {
     if (error instanceof ChatSDKError) {
       return error.toResponse();
     }
+    // A hold placed after the early check is caught inside Convex.
+    if (isEvidenceHoldError(error)) return evidenceHoldResponse();
     const message =
       error && typeof error === "object" && "message" in (error as any)
         ? (error as any).message

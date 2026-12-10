@@ -3,7 +3,6 @@ import { describe, expect, it } from "@jest/globals";
 import {
   PAUSE_COOLDOWN_DAYS,
   evaluateDowngradeOfferEligibility,
-  retentionDowngradeFromMetadata,
   retentionDowngradeMetadata,
   type DowngradeOfferEligibilityInput,
   addUtcMonths,
@@ -308,16 +307,16 @@ describe("evaluateDowngradeOfferEligibility", () => {
     ).toEqual({ eligible: false, reason: "missing_period_end" });
   });
 
-  it("round-trips the downgrade acceptance metadata", () => {
-    const metadata = retentionDowngradeMetadata({
-      fromPlan: "pro-plus-monthly-plan",
-      scheduledAtMs: NOW,
+  it("builds the downgrade acceptance metadata", () => {
+    expect(
+      retentionDowngradeMetadata({
+        fromPlan: "pro-plus-monthly-plan",
+        scheduledAtMs: NOW,
+      }),
+    ).toEqual({
+      hackeraiRetentionDowngradeFromPlan: "pro-plus-monthly-plan",
+      hackeraiRetentionDowngradeScheduledAt: String(NOW),
     });
-    expect(retentionDowngradeFromMetadata(metadata as never)).toEqual({
-      fromPlan: "pro-plus-monthly-plan",
-      scheduledAtMs: NOW,
-    });
-    expect(retentionDowngradeFromMetadata({})).toBeNull();
   });
 });
 

@@ -2685,8 +2685,6 @@ describe("GET status wait progress", () => {
       const response = await get(request(), routeContext());
       return { response, run, wait: handle.wait, clockReads, callbackResults };
     }
-    const deliveryOf = (fields: Record<string, unknown>) =>
-      fields.capture_sdk_write_progress_delivery_v1;
 
     it.each<[string, number, string]>([
       ["well before the helper's own 6s deadline", 1_400, "lt1s"],
@@ -3037,7 +3035,7 @@ describe("GET status wait progress", () => {
         }),
       };
       const run = jest.fn(
-        async (command: string, options?: Record<string, unknown>) => {
+        async (command: string, _options?: Record<string, unknown>) => {
           if (!isBridge(command)) return status;
           if (phase === "start") throw error;
           return bridge;

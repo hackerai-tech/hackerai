@@ -121,38 +121,3 @@ export function getAgentFirstDefaultDecision({
 
   return null;
 }
-
-export function shouldDefaultFreeUserToAgent(
-  eligibility: AgentFirstDefaultEligibility,
-): boolean {
-  return (
-    getAgentFirstDefaultDecision(eligibility)?.eligibleSubscriptionTier ===
-    "free"
-  );
-}
-
-export function shouldDefaultUltraUserToAgent(
-  eligibility: AgentFirstDefaultEligibility,
-): boolean {
-  return (
-    getAgentFirstDefaultDecision(eligibility)?.eligibleSubscriptionTier ===
-    "ultra"
-  );
-}
-
-export function shouldDefaultProPlusUserToAgent(
-  eligibility: AgentFirstDefaultEligibility,
-): boolean {
-  return (
-    getAgentFirstDefaultDecision(eligibility)?.eligibleSubscriptionTier ===
-    "pro-plus"
-  );
-}
-
-export function shouldDefaultPaidUserToAgent(
-  eligibility: AgentFirstDefaultEligibility,
-): boolean {
-  const tier =
-    getAgentFirstDefaultDecision(eligibility)?.eligibleSubscriptionTier;
-  return tier !== undefined && tier !== "free";
-}

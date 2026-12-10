@@ -1,5 +1,4 @@
 import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
-import { splitProviderToolCallBatches } from "@/lib/chat/provider-tool-call-batches";
 import {
   getStructuredCompactionPrompt,
   renderStructuredCompaction,

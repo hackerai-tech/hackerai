@@ -3,6 +3,7 @@ import { v, ConvexError } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
 import { validateServiceKey } from "./lib/utils";
 import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
+import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
   buildNoteSearchMetadata,
@@ -14,16 +15,20 @@ import {
   safeCutIndex,
 } from "../lib/notes/policy";
 
-// Note: Keep in sync with VALID_NOTE_CATEGORIES in types/chat.ts
-const VALID_CATEGORIES = [
-  "general",
-  "findings",
-  "methodology",
-  "questions",
-  "plan",
-] as const;
+/** A held account's note is copied only when its title or content changes. */
+function changesNoteText(
+  note: { title: string; content: string },
+  updates: { title?: string; content?: string },
+) {
+  return (
+    (updates.title !== undefined && updates.title !== note.title) ||
+    (updates.content !== undefined && updates.content !== note.content)
+  );
+}
 
-type NoteCategory = (typeof VALID_CATEGORIES)[number];
+// Note: Keep in sync with VALID_NOTE_CATEGORIES in types/chat.ts
+type NoteCategory =
+  "general" | "findings" | "methodology" | "questions" | "plan";
 
 /**
  * Generate a random 5-character string for note IDs
@@ -963,6 +968,13 @@ export const updateNoteForBackend = mutation({
       if (args.recheckAfter !== undefined)
         updates.recheck_after = args.recheckAfter ?? undefined;
 
+      if (changesNoteText(note, updates))
+        await preserveBeforeOverwrite(
+          ctx.db,
+          "notes",
+          note,
+          "notes:updateNoteForBackend",
+        );
       await ctx.db.patch(note._id, updates);
 
       return {
@@ -1428,6 +1440,13 @@ export const updateUserNote = mutation({
         updates.tags = args.tags;
       }
 
+      if (changesNoteText(note, updates))
+        await preserveBeforeOverwrite(
+          ctx.db,
+          "notes",
+          note,
+          "notes:updateUserNote",
+        );
       await ctx.db.patch(note._id, updates);
 
       return {

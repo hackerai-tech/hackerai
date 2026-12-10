@@ -1,0 +1,32 @@
+import "server-only";
+
+import { api } from "@/convex/_generated/api";
+import {
+  EVIDENCE_HOLD_CODE,
+  evidenceHoldError,
+} from "@/convex/lib/evidenceHolds";
+import { getConvexClient } from "@/lib/db/convex-client";
+
+/** The 403 body for a deletion an evidence hold refuses. */
+export function evidenceHoldResponse(): Response {
+  const { message } = evidenceHoldError().data as { message: string };
+  return new Response(
+    JSON.stringify({ code: EVIDENCE_HOLD_CODE, error: message }),
+    { status: 403, headers: { "Content-Type": "application/json" } },
+  );
+}
+
+/**
+ * A 403 when an evidence hold forbids deleting the account or its cloud
+ * workspace, else null. Call before stopping runs or touching external
+ * storage. Account deletion repeats the check inside Convex.
+ */
+export async function getEvidenceHoldRefusal(
+  userId: string,
+): Promise<Response | null> {
+  const held = await getConvexClient().query(
+    api.evidenceHolds.isHeldForBackend,
+    { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, userId },
+  );
+  return held ? evidenceHoldResponse() : null;
+}

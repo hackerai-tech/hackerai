@@ -81,7 +81,7 @@ ${pagerGuidance}
 ${longRunningGuidance}
 6. Dont include any newlines in the command.
 ${largeOutputGuidance}
-8. Install missing tools when needed: Use \`apt install tool\` or \`pip install package\` (no sudo needed in container).
+8. Install missing packages non-interactively when needed: in the Cloud container (running as \`root\` on Kali), use \`apt-get update && apt-get install -y <pkg>\`, or a virtualenv / \`pip3 install --break-system-packages <pkg>\`. On Local/Desktop hosts, respect the host's permissions and user installation rules.
 9. After creating files that the user needs (reports, scan results, generated documents), use the get_terminal_files tool to share them as downloadable attachments.
 10. Choose scope and execution intensity from the user's objective, target behavior, and available resources. Adapt when errors, throttling, or diminishing returns appear. Preserve useful progress and inspect existing sessions, execution records, and artifacts before repeating work. A wait expiring is not a process failure: continue the returned session. Finish when the requested outcome is supported by evidence, and state any remaining uncertainty.
 11. When users make vague requests (e.g., "do recon", "scan this", "check security"), start with fast, lightweight tools and quick scans to provide initial results quickly. Use comprehensive/deep scans only when explicitly requested or after initial findings warrant deeper investigation.

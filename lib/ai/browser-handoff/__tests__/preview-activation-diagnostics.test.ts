@@ -1284,29 +1284,34 @@ const OTHER_STAGE_CAPTURE_KEYS = [
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 // Only a stream_status exit-2 missing-socket failure carries these keys, so they
 // never coexist with the exit-3 deadline or exit-5 response groups.
-const MISSING_SOCKET_CAPTURE_KEYS = [
+const _MISSING_SOCKET_CAPTURE_KEYS = [
   "capture_open_socket_directory_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 // The screenshot write order and status socket comparison are exclusive and
 // only a still-started OPEN can carry either field.
-const STARTED_OPEN_CAPTURE_KEYS = [
+const _STARTED_OPEN_CAPTURE_KEYS = [
   "capture_open_start_write_order_v1",
   "capture_open_preconnect_held_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 // This connected-deadline marker is exclusive to completed OPEN and is
 // appended by the route only after negotiation and client context.
-const COMPLETED_OPEN_OPTIONAL_KEYS = [
+const _COMPLETED_OPEN_OPTIONAL_KEYS = [
   "capture_active_other_command_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 // This connected-deadline marker is exclusive to a failed OPEN (so no queue counts)
 // and is appended by the route last, only into a slot left after every other field.
-const FAILED_OPEN_OPTIONAL_KEYS = [
+const _FAILED_OPEN_OPTIONAL_KEYS = [
   "capture_failed_open_listener_queue_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 // This connected-deadline comparison is exclusive to a completed OPEN beside an older
 // completed exit-1 other wrapper, and the route appends it last into a spare slot.
 const COMPLETED_OPEN_PRECONNECT_KEYS = [
   "capture_completed_open_preconnect_held_v1",
+] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
+// This connected-deadline comparison is exclusive to a completed OPEN beside a recent live
+// STARTED other wrapper (so never beside the code above), and the route appends it last.
+const LIVE_OTHER_PRECONNECT_KEYS = [
+  "capture_live_other_preconnect_held_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 const EXIT_3_OR_5_CAPTURE_KEYS: ReadonlyArray<string> = [
   "capture_deadline_diagnostic_version",
@@ -1332,11 +1337,12 @@ const DEADLINE_CAPTURE_KEYS = COMMAND_EXIT_CAPTURE_KEYS.filter(
 type UnclassifiedCaptureKey = Exclude<
   keyof BrowserCaptureFailureContext,
   | (typeof COMMAND_EXIT_CAPTURE_KEYS)[number]
-  | (typeof MISSING_SOCKET_CAPTURE_KEYS)[number]
-  | (typeof STARTED_OPEN_CAPTURE_KEYS)[number]
-  | (typeof COMPLETED_OPEN_OPTIONAL_KEYS)[number]
-  | (typeof FAILED_OPEN_OPTIONAL_KEYS)[number]
+  | (typeof _MISSING_SOCKET_CAPTURE_KEYS)[number]
+  | (typeof _STARTED_OPEN_CAPTURE_KEYS)[number]
+  | (typeof _COMPLETED_OPEN_OPTIONAL_KEYS)[number]
+  | (typeof _FAILED_OPEN_OPTIONAL_KEYS)[number]
   | (typeof COMPLETED_OPEN_PRECONNECT_KEYS)[number]
+  | (typeof LIVE_OTHER_PRECONNECT_KEYS)[number]
   | (typeof OTHER_STAGE_CAPTURE_KEYS)[number]
   | keyof BrowserBridgeFailureContext
 >;
@@ -1551,25 +1557,39 @@ describe("actual phLogger to OTLP export", () => {
     expectBaselineSurvives(attributes, fields);
   });
 
-  it("exports the completed-OPEN pre-connect state last beside a full daemon deadline context", async () => {
-    const fields = {
-      ...routeFields(captureWith(DEADLINE_CAPTURE_KEYS)),
-      capture_sdk_delivered_exit_progress_v1: "write_deadline",
-      [COMPLETED_OPEN_PRECONNECT_KEYS[0]]: "present",
-    };
-    // With the client tuple, the route's whole 72-field cap.
-    expect(Object.keys(fields)).toHaveLength(71);
-    const attributes = await exported(
-      fields,
-      previewCaptureUrl(ENDPOINT, true, 1, READER),
-    );
-    expect(
-      attributes.find(
-        ({ key }) => key === "capture_completed_open_preconnect_held_v1",
-      )?.value,
-    ).toEqual({ stringValue: "present" });
-    expectBaselineSurvives(attributes, fields);
-  });
+  it.each([
+    {
+      scope: "completed-OPEN",
+      key: COMPLETED_OPEN_PRECONNECT_KEYS[0],
+      value: "present",
+    },
+    {
+      scope: "live-other",
+      key: LIVE_OTHER_PRECONNECT_KEYS[0],
+      value: "absent",
+    },
+  ])(
+    "exports the $scope pre-connect state at the 72-field application cap",
+    async ({ key, value }) => {
+      const url = previewCaptureUrl(ENDPOINT, true, 1, READER);
+      // The route enriches its baseline before appending the deadline fields.
+      const fields = {
+        ...withPreviewClientContext(
+          routeFields(captureWith(DEADLINE_CAPTURE_KEYS)),
+          new URL(url, "https://app.example").searchParams,
+        ),
+        capture_sdk_delivered_exit_progress_v1: "write_deadline",
+        [key]: value,
+      };
+      expect(Object.keys(fields)).toHaveLength(72);
+      const attributes = await exported(fields, url);
+      expect(attributes).toContainEqual({
+        key: PREVIEW_CLIENT_CONTEXT_KEY,
+        value: { stringValue: `[1,1,"${READER}"]` },
+      });
+      expectBaselineSurvives(attributes, fields);
+    },
+  );
 
   it("fits the tuple beside the largest missing-socket context with its directory field", async () => {
     const fields = routeFields({

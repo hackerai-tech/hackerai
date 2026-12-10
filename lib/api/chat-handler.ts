@@ -54,7 +54,6 @@ import { systemPrompt } from "@/lib/system-prompt";
 import { getResumeSection } from "@/lib/system-prompt/resume";
 import {
   AGENT_MAX_STREAM_DURATION_MS,
-  BUDGET_EXHAUSTION_FINISH_REASON,
   getAgentAutoContinueStopSource,
 } from "@/lib/chat/stop-conditions";
 import { createTools } from "@/lib/ai/tools";
@@ -83,20 +82,7 @@ import {
   acquireFreeRunConcurrencyLock,
   checkFreeMonthlyCostLimit,
   checkRateLimit,
-  deductUsage,
-  deductUsageDelta,
-  addUsageDeductionDelta,
   createUsageSettlementState,
-  getUsageSettlementInitialDeduction,
-  getUnsettledUsagePoints,
-  getPaidDailyFreeAllowanceStatus,
-  hasPaidDailyFreeAllowanceConsent,
-  paidDailyFreeAllowanceStatusToMetadata,
-  recordPaidDailyFreeAllowanceCost,
-  recordFreeMonthlyCost,
-  replaceUsageSettlementState,
-  reservePaidDailyFreeAllowanceRequest,
-  shouldSettleUsageMidRun,
   type PaidDailyFreeAllowanceReservation,
   UsageRefundTracker,
 } from "@/lib/rate-limit";
@@ -105,7 +91,6 @@ import {
   captureBudgetSnapshot,
 } from "@/lib/chat/budget-monitor";
 import { UsageTracker } from "@/lib/usage-tracker";
-import type { UsageLogPersistence } from "@/lib/db/actions";
 import {
   getMaxTokensForSubscription,
   safeCountTokens,
@@ -124,18 +109,22 @@ import {
   captureToolCalls,
   captureIncompleteUsageCost,
   captureUsageCost,
-  captureUsageSettlement,
   createChatLogger,
   resolveAgentAbortSource,
   shutdownPostHog,
   type ChatLogger,
 } from "@/lib/api/chat-logger";
 import {
+  createMidRunUsageSettler,
+  settleFinalChatUsage,
+} from "@/lib/api/chat-usage-settlement";
+import {
   KIMI_MAX_REASONING_EFFORT,
   shouldUseMaxKimiReasoning,
 } from "@/lib/ai/kimi-reasoning";
 import {
   countFileAttachments,
+  createStreamMessageMetadata,
   stripImageAttachments,
   sendRateLimitWarnings,
   isProviderApiError,
@@ -152,7 +141,6 @@ import {
   getRetryFallbackModel,
   isAutoModelSelectionForRetry,
   isExplicitDeepSeekProSelectionForRetry,
-  resolveServedModelForCostAccounting,
   shouldRetryAbliterationError,
 } from "@/lib/api/chat-stream-helpers";
 import { geolocation } from "@vercel/functions";
@@ -220,7 +208,6 @@ import {
   includesMaxForProPlus,
 } from "@/lib/experiments/pro-plus-max-included";
 import type { ExperimentAnalyticsContext } from "@/lib/analytics/experiment-context";
-import { PAID_FUNNEL_EVENTS } from "@/lib/analytics/paid-funnel";
 import { readAnalyticsRequestContext } from "@/lib/analytics/request-context";
 import { buildAgentStepLimitTelemetry } from "@/lib/analytics/agent-step-limit-telemetry";
 import {
@@ -230,12 +217,10 @@ import {
 } from "@/lib/experiments/flash-routing";
 import { isEligibleForDirectGlmVision } from "@/lib/chat/auxiliary-vision-eligibility";
 import {
-  capturePaidDailyFreeAllowanceServerEvent,
+  attemptPaidDailyFreeAllowanceRescue,
   createPaidDailyFreeAllowanceBudgetSnapshot,
-  createPaidDailyFreeAllowanceRateLimitInfo,
   createPaidDailyFreeAllowanceUsageLogContext,
-  getPaidDailyFreeAllowanceModel,
-  getRateLimitErrorCapReason,
+  releasePaidDailyFreeAllowanceLease,
 } from "@/lib/api/paid-daily-free-allowance-rescue";
 import {
   createProviderContentBlockedFinishReasonError,
@@ -269,7 +254,7 @@ import {
   createAgentStream,
   initAgentStreamState,
   recordExplicitModelFallback,
-  resetServedModelTelemetryForRetry,
+  resetAgentStreamStateForRetry,
   retryUsesDifferentModel,
   type AgentStreamContext,
 } from "@/lib/api/agent-stream-runner";
@@ -339,20 +324,13 @@ export const createChatHandler = () => {
       ) {
         return;
       }
-      const result = await recordPaidDailyFreeAllowanceCost(
-        paidDailyFreeAllowanceUserId,
-        0,
-        paidDailyFreeAllowanceReservation,
-      );
-      paidDailyFreeAllowanceFinalized = result.recorded;
-      if (!result.recorded) {
-        phLogger.warn("Paid daily free allowance lease release failed", {
+      paidDailyFreeAllowanceFinalized =
+        await releasePaidDailyFreeAllowanceLease({
           userId: paidDailyFreeAllowanceUserId,
           chatId: outerChatId,
           endpoint,
-          cost_record_failure_reason: result.unavailableReason,
+          reservation: paidDailyFreeAllowanceReservation,
         });
-      }
     };
     const releaseFreeRunLockOnce = async () => {
       const release = releaseFreeRunLock;
@@ -506,7 +484,7 @@ export const createChatHandler = () => {
         await enforceFreeAgentActivationAskAdmission(freeAgentActivation);
       }
       const userLocation = geolocation(req);
-      const { triggerRegion: executionRegion, requestRegionClass } =
+      const { triggerRegion: executionRegion } =
         getRegionalExecutionContextForVercelRequest(req, userLocation);
 
       // Add user context to logger (only region, not full location for privacy)
@@ -860,97 +838,21 @@ export const createChatHandler = () => {
             freeQuotaSubject,
           ));
       } catch (error) {
-        if (!(error instanceof ChatSDKError)) {
-          throw error;
-        }
-
-        const capReason = getRateLimitErrorCapReason(error);
-        if (capReason !== "monthly_exhausted") {
-          if (limitRescue) {
-            capturePaidDailyFreeAllowanceServerEvent({
-              event: PAID_FUNNEL_EVENTS.paidDailyFreeAllowanceBlocked,
-              userId,
-              subscription,
-              mode,
-              chatId,
-              endpoint,
-              extra: {
-                blocked_reason: "not_monthly_exhausted",
-                cap_reason: capReason,
-              },
-            });
-          }
-          throw error;
-        }
-
-        const allowanceContext = {
-          userId,
-          subscription,
-          mode,
-          capReason,
-          hasAttachments: fileCounts.totalFiles > 0,
-          selectedModel: selectedModelOverride ?? null,
-        };
-        const allowanceStatus =
-          await getPaidDailyFreeAllowanceStatus(allowanceContext);
-        const allowanceMetadata =
-          paidDailyFreeAllowanceStatusToMetadata(allowanceStatus);
-        error.metadata = {
-          ...error.metadata,
-          paidDailyFreeAllowance: allowanceMetadata,
-        };
-
-        if (!hasPaidDailyFreeAllowanceConsent(allowanceStatus, limitRescue)) {
-          throw error;
-        }
-
-        const allowanceReservation = await reservePaidDailyFreeAllowanceRequest(
-          allowanceContext,
-          { requireExistingConsent: !limitRescue },
-        );
-        error.metadata = {
-          ...error.metadata,
-          paidDailyFreeAllowance: paidDailyFreeAllowanceStatusToMetadata(
-            allowanceReservation.status,
-          ),
-        };
-
-        if (!allowanceReservation.allowed) {
-          capturePaidDailyFreeAllowanceServerEvent({
-            event: PAID_FUNNEL_EVENTS.paidDailyFreeAllowanceBlocked,
-            userId,
-            subscription,
-            mode,
-            chatId,
-            endpoint,
-            reservation: allowanceReservation,
-            extra: {
-              blocked_reason:
-                allowanceReservation.blockReason ??
-                allowanceReservation.status.unavailableReason,
-              cap_reason: capReason,
-            },
-          });
-          throw error;
-        }
-
-        paidDailyFreeAllowanceReservation = allowanceReservation;
-        selectedModel = getPaidDailyFreeAllowanceModel(mode);
-        chatLogger.setChat(chatLogContext, selectedModel);
-        rateLimitInfo =
-          createPaidDailyFreeAllowanceRateLimitInfo(allowanceReservation);
-        capturePaidDailyFreeAllowanceServerEvent({
-          event: PAID_FUNNEL_EVENTS.paidDailyFreeAllowanceStarted,
+        const rescue = await attemptPaidDailyFreeAllowanceRescue({
+          error,
           userId,
           subscription,
           mode,
           chatId,
           endpoint,
-          reservation: allowanceReservation,
-          extra: {
-            selected_model: selectedModel,
-          },
+          limitRescue,
+          hasAttachments: fileCounts.totalFiles > 0,
+          selectedModelOverride,
         });
+        paidDailyFreeAllowanceReservation = rescue.reservation;
+        selectedModel = rescue.selectedModel;
+        chatLogger.setChat(chatLogContext, selectedModel);
+        rateLimitInfo = rescue.rateLimitInfo;
       }
 
       const activeFlashRoutingAssignment = getActiveFlashRoutingAssignment(
@@ -1549,7 +1451,28 @@ export const createChatHandler = () => {
               subscription === "free" || paidDailyFreeAllowanceReservation
                 ? null
                 : createUsageSettlementState(rateLimitInfo);
-            let usageSettlementSequence = 0;
+            const {
+              settleUsageAfterStep,
+              getMidRunCount: getUsageSettlementMidRunCount,
+            } = createMidRunUsageSettler({
+              isUsageRecorded: () => hasRecordedUsage,
+              usageSettlementState,
+              userId,
+              organizationId,
+              chatId,
+              endpoint,
+              mode,
+              subscription,
+              getSelectedModel: () => selectedModel,
+              requestId,
+              extraUsageConfig,
+              usageTracker,
+              usageRefundTracker,
+              posthog,
+              routingExperimentContext,
+              state,
+              onBudgetExhausted: () => userStopSignal.abort(),
+            });
 
             // Observe title cost readiness before settlement, without overlapping timers.
             const deductAccumulatedUsage = async (
@@ -1591,194 +1514,39 @@ export const createChatHandler = () => {
                       return;
                     }
                     hasRecordedUsage = true;
-                    const usageRecordArgs = {
+                    const settled = await settleFinalChatUsage({
+                      userId,
+                      organizationId,
+                      chatId,
+                      assistantMessageId: assistantMessageIdForUsage,
+                      endpoint,
+                      mode,
+                      subscription,
                       selectedModel,
                       selectedModelOverride,
-                      responseModel: state.responseModel,
                       configuredModelId,
-                      accountingModel: resolveServedModelForCostAccounting({
-                        modelName: activeModelName,
-                        responseModel: state.responseModel,
-                        mode,
-                      }),
+                      activeModelName,
+                      estimatedInputTokens,
+                      extraUsageConfig,
                       rateLimitInfo,
-                    };
-                    let usageCostRecord =
-                      usageTracker.createUsageCostRecord(usageRecordArgs);
-
-                    // Use the same resolved provider/hybrid total that powers
-                    // mid-run settlement. This preserves authoritative step costs
-                    // and estimates only the individual steps missing provider cost.
-                    const settledCostDollars = usageCostRecord.costDollars;
-                    let usageLog: UsageLogPersistence | "not_applicable" =
-                      "not_applicable";
-
+                      usageTracker,
+                      usageRefundTracker,
+                      usageSettlementState,
+                      state,
+                      paidDailyFreeAllowanceReservation,
+                      freeUsageSubject,
+                      freeAllowance,
+                    });
                     if (paidDailyFreeAllowanceReservation) {
-                      const allowanceCostRecord =
-                        await recordPaidDailyFreeAllowanceCost(
-                          userId,
-                          usageCostRecord.costDollars,
-                          paidDailyFreeAllowanceReservation,
-                        );
                       paidDailyFreeAllowanceFinalized =
-                        allowanceCostRecord.recorded;
-                      if (!allowanceCostRecord.recorded) {
-                        phLogger.warn(
-                          "Paid daily free allowance cost recording failed",
-                          {
-                            userId,
-                            chatId,
-                            endpoint,
-                            mode,
-                            subscription,
-                            selected_model: selectedModel,
-                            cost_dollars: usageCostRecord.costDollars,
-                            cost_record_failure_reason:
-                              allowanceCostRecord.unavailableReason,
-                          },
-                        );
-                      }
-                      usageLog = await usageTracker.log({
-                        userId,
-                        organizationId,
-                        chatId,
-                        assistantMessageId: assistantMessageIdForUsage,
-                        endpoint,
-                        mode,
-                        subscription,
-                        selectedModel,
-                        selectedModelOverride,
-                        responseModel: state.responseModel,
-                        configuredModelId,
-                        accountingModel: usageRecordArgs.accountingModel,
-                        rateLimitInfo,
-                        modelFallback: state.usageModelFallback,
-                      });
-                      const cutOff = state.stoppedDueToBudgetExhaustion;
-                      capturePaidDailyFreeAllowanceServerEvent({
-                        event: cutOff
-                          ? PAID_FUNNEL_EVENTS.paidDailyFreeAllowanceCutOff
-                          : PAID_FUNNEL_EVENTS.paidDailyFreeAllowanceSucceeded,
-                        userId,
-                        subscription,
-                        mode,
-                        chatId,
-                        endpoint,
-                        reservation: paidDailyFreeAllowanceReservation,
-                        extra: {
-                          cost_dollars: usageCostRecord.costDollars,
-                          model_cost_dollars: usageCostRecord.modelCostDollars,
-                          non_model_cost_dollars:
-                            usageCostRecord.nonModelCostDollars,
-                          selected_model: selectedModel,
-                          response_model: state.responseModel,
-                          cost_source: usageCostRecord.costSource,
-                          paid_daily_free_allowance_cost_recorded:
-                            allowanceCostRecord.recorded,
-                          paid_daily_free_allowance_cost_record_failure_reason:
-                            allowanceCostRecord.recorded
-                              ? undefined
-                              : allowanceCostRecord.unavailableReason,
-                          paid_daily_free_allowance_cost_record_next_dollars:
-                            allowanceCostRecord.recorded
-                              ? allowanceCostRecord.nextCostDollars
-                              : undefined,
-                        },
-                      });
-                    } else if (subscription === "free") {
-                      await recordFreeMonthlyCost(
-                        freeUsageSubject,
-                        usageCostRecord.costDollars,
-                        freeAllowance,
-                      );
-                    } else {
-                      const deductionResult = await deductUsage(
-                        userId,
-                        subscription,
-                        estimatedInputTokens,
-                        usageTracker.inputTokens,
-                        usageTracker.outputTokens,
-                        extraUsageConfig,
-                        settledCostDollars,
-                        selectedModel,
-                        usageTracker.nonModelCost,
-                        organizationId,
-                        usageSettlementState
-                          ? getUsageSettlementInitialDeduction(
-                              usageSettlementState,
-                            )
-                          : rateLimitInfo,
-                        usageRecordArgs.accountingModel,
-                        usageTracker.usageSettlementId,
-                      );
-                      if (usageSettlementState) {
-                        usageRefundTracker.recordDeductions({
-                          ...rateLimitInfo,
-                          pointsDeducted:
-                            deductionResult.includedPointsDeducted,
-                          extraUsagePointsDeducted:
-                            deductionResult.extraUsagePointsDeducted,
-                        });
-                        replaceUsageSettlementState(
-                          usageSettlementState,
-                          deductionResult,
-                        );
-                      }
-                      if (deductionResult.uncoveredPoints > 0) {
-                        state.stoppedDueToBudgetExhaustion = true;
-                        if (state.streamFinishReason !== "error") {
-                          state.streamFinishReason =
-                            BUDGET_EXHAUSTION_FINISH_REASON;
-                        }
-                        phLogger.warn("Usage deduction left uncovered cost", {
-                          chatId,
-                          endpoint,
-                          mode,
-                          userId,
-                          organizationId,
-                          subscription,
-                          selectedModel,
-                          uncoveredPoints: deductionResult.uncoveredPoints,
-                          usageDeductionFailureReason:
-                            deductionResult.usageDeductionFailureReason,
-                        });
-                      }
-                      const billingBreakdown =
-                        deductionResult.includedPointsDeducted > 0 ||
-                        deductionResult.extraUsagePointsDeducted > 0 ||
-                        deductionResult.uncoveredPoints > 0 ||
-                        deductionResult.usageDeductionFailed ||
-                        !!deductionResult.usageDeductionFailureReason
-                          ? deductionResult
-                          : undefined;
-                      usageCostRecord = usageTracker.createUsageCostRecord({
-                        ...usageRecordArgs,
-                        billingBreakdown,
-                      });
-                      usageLog = await usageTracker.log({
-                        userId,
-                        organizationId,
-                        chatId,
-                        assistantMessageId: assistantMessageIdForUsage,
-                        endpoint,
-                        mode,
-                        subscription,
-                        selectedModel,
-                        selectedModelOverride,
-                        responseModel: state.responseModel,
-                        configuredModelId,
-                        accountingModel: usageRecordArgs.accountingModel,
-                        rateLimitInfo,
-                        billingBreakdown,
-                        modelFallback: state.usageModelFallback,
-                      });
+                        settled.paidDailyFreeAllowanceFinalized;
                     }
                     captureUsageCost({
                       cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                       usageMeasurement:
                         usageTracker.measurementProperties(selectedModel),
                       usageSettlementId: usageTracker.usageSettlementId,
-                      usageLog,
+                      usageLog: settled.usageLog,
                       posthog,
                       userId,
                       subscription,
@@ -1786,7 +1554,7 @@ export const createChatHandler = () => {
                       chatId,
                       endpoint,
                       mode,
-                      usage: usageCostRecord,
+                      usage: settled.usageCostRecord,
                       ...(sandboxCost > 0 && { sandboxUsage }),
                       responseModel: state.responseModel,
                       analyticsRequestContext,
@@ -1798,7 +1566,7 @@ export const createChatHandler = () => {
                       ...(usageSettlementState && {
                         usageSettlement: {
                           id: usageTracker.usageSettlementId,
-                          midRunCount: usageSettlementSequence,
+                          midRunCount: getUsageSettlementMidRunCount(),
                         },
                       }),
                       ...(paidDailyFreeAllowanceReservation && {
@@ -1822,127 +1590,6 @@ export const createChatHandler = () => {
               // the final assistant save and activation counting, so another
               // tab cannot pass Ask admission before this response is counted.
             };
-
-            const settleUsageAfterStep: AgentStreamContext["settleUsageAfterStep"] =
-              async ({
-                currentCostDollars,
-                sandboxCostDollars,
-                force,
-                model,
-              }) => {
-                if (hasRecordedUsage) return;
-                if (!usageSettlementState) return;
-                if (
-                  !shouldSettleUsageMidRun({
-                    state: usageSettlementState,
-                    currentCostDollars,
-                    force,
-                  })
-                ) {
-                  return;
-                }
-
-                const additionalCostPoints = getUnsettledUsagePoints(
-                  usageSettlementState,
-                  currentCostDollars,
-                );
-                if (additionalCostPoints <= 0) return;
-                usageSettlementSequence += 1;
-
-                let deductionResult: Awaited<
-                  ReturnType<typeof deductUsageDelta>
-                >;
-                try {
-                  deductionResult = await deductUsageDelta(
-                    userId,
-                    subscription,
-                    additionalCostPoints,
-                    extraUsageConfig,
-                    organizationId,
-                    usageTracker.usageSettlementId,
-                    usageSettlementSequence,
-                  );
-                } catch (error) {
-                  phLogger.warn("Mid-run usage settlement failed", {
-                    event: "mid_run_usage_settlement_failed",
-                    chat_id: chatId,
-                    endpoint,
-                    mode,
-                    user_id: userId,
-                    organization_id: organizationId,
-                    subscription,
-                    selected_model: selectedModel,
-                    additional_cost_points: additionalCostPoints,
-                    usage_settlement_id: usageTracker.usageSettlementId,
-                    current_cost_dollars: currentCostDollars,
-                    sandbox_cost_dollars: sandboxCostDollars,
-                    force,
-                    error_name:
-                      error instanceof Error ? error.name : "UnknownError",
-                  });
-                  deductionResult = {
-                    includedPointsDeducted: 0,
-                    extraUsagePointsDeducted: 0,
-                    uncoveredPoints: additionalCostPoints,
-                    usageDeductionFailed: true,
-                    usageDeductionFailureReason: "deduction_failed",
-                  };
-                }
-
-                captureUsageSettlement({
-                  posthog,
-                  userId,
-                  subscription,
-                  organizationId,
-                  chatId,
-                  endpoint,
-                  mode,
-                  model,
-                  requestId,
-                  usageSettlementId: usageTracker.usageSettlementId,
-                  settlementSequence: usageSettlementSequence,
-                  currentCostDollars,
-                  sandboxCostDollars,
-                  requestedDeltaPoints: additionalCostPoints,
-                  deduction: deductionResult,
-                  forced: force,
-                  experiment: routingExperimentContext,
-                });
-
-                usageRefundTracker.addDeductions(deductionResult);
-                const cumulativeDeduction = addUsageDeductionDelta(
-                  usageSettlementState,
-                  deductionResult,
-                );
-                if (cumulativeDeduction.uncoveredPoints <= 0) return;
-
-                state.stoppedDueToBudgetExhaustion = true;
-                if (state.streamFinishReason !== "error") {
-                  state.streamFinishReason = BUDGET_EXHAUSTION_FINISH_REASON;
-                }
-                phLogger.warn("Mid-run usage settlement left uncovered cost", {
-                  event: "mid_run_usage_settlement_uncovered",
-                  chat_id: chatId,
-                  endpoint,
-                  mode,
-                  user_id: userId,
-                  organization_id: organizationId,
-                  subscription,
-                  selected_model: selectedModel,
-                  additional_cost_points: additionalCostPoints,
-                  current_cost_dollars: currentCostDollars,
-                  sandbox_cost_dollars: sandboxCostDollars,
-                  included_points_deducted:
-                    cumulativeDeduction.includedPointsDeducted,
-                  extra_usage_points_deducted:
-                    cumulativeDeduction.extraUsagePointsDeducted,
-                  uncovered_points: cumulativeDeduction.uncoveredPoints,
-                  usage_deduction_failure_reason:
-                    cumulativeDeduction.usageDeductionFailureReason,
-                  force,
-                });
-                userStopSignal.abort();
-              };
 
             const backgroundStreamWork = new Set<Promise<void>>();
             const registerBackgroundStreamWork = (work: Promise<void>) => {
@@ -2181,21 +1828,7 @@ export const createChatHandler = () => {
                   selectedModel,
                   apiRetryModel,
                 );
-                resetServedModelTelemetryForRetry(state);
-                state.lastStepInputTokens = 0;
-                state.stoppedDueToStepLimit = false;
-                state.stoppedDueToTokenExhaustion = false;
-                state.stoppedDueToElapsedTimeout = false;
-                state.stoppedDueToDoomLoop = false;
-                state.stoppedDueToAssistantContentLoop = false;
-                state.assistantContentLoopDetection = undefined;
-                state.stoppedDueToBudgetExhaustion = false;
-                state.stoppedDueToAgentRunSpendCap = false;
-                state.stoppedDueToPostSummarizationIncomplete = false;
-                state.postSummarizationContinuationActive = false;
-                state.postSummarizationToolCallCount = 0;
-                state.postSummarizationText = "";
-                state.budgetAbortDetails = undefined;
+                resetAgentStreamStateForRetry(state);
                 preFallbackCacheRead = usageTracker.cacheReadTokens;
                 preFallbackCacheWrite = usageTracker.cacheWriteTokens;
                 // Discard the failed primary leg's model usage so the user is
@@ -2262,24 +1895,10 @@ export const createChatHandler = () => {
               result.toUIMessageStream({
                 onError: formatToolStreamError,
                 generateMessageId: () => assistantMessageId,
-                messageMetadata: ({ part }) => {
-                  if (part.type === "start") {
-                    return {
-                      mode,
-                      createdAt: streamStartTime,
-                      generationStartedAt: streamStartTime,
-                    };
-                  }
-
-                  if (part.type === "finish") {
-                    return {
-                      mode,
-                      createdAt: streamStartTime,
-                      generationStartedAt: streamStartTime,
-                      generationTimeMs: Date.now() - streamStartTime,
-                    };
-                  }
-                },
+                messageMetadata: createStreamMessageMetadata({
+                  mode,
+                  startTime: streamStartTime,
+                }),
                 onFinish: async ({ messages, isAborted }) => {
                   let retryScheduled = false;
                   let visionSummaryRecoveryFailure: unknown;
@@ -2671,23 +2290,6 @@ export const createChatHandler = () => {
                               streamCtx.cacheSessionRecoveryKey,
                             ),
                           });
-                        state.lastStepInputTokens = 0;
-                        state.stoppedDueToStepLimit = false;
-                        state.streamFinishReason = undefined;
-                        state.providerError = undefined;
-                        state.providerRejectedMultimodalToolResults = false;
-                        state.stoppedDueToTokenExhaustion = false;
-                        state.stoppedDueToElapsedTimeout = false;
-                        state.stoppedDueToDoomLoop = false;
-                        state.stoppedDueToAssistantContentLoop = false;
-                        state.assistantContentLoopDetection = undefined;
-                        state.stoppedDueToBudgetExhaustion = false;
-                        state.stoppedDueToAgentRunSpendCap = false;
-                        state.stoppedDueToPostSummarizationIncomplete = false;
-                        state.postSummarizationContinuationActive = false;
-                        state.postSummarizationToolCallCount = 0;
-                        state.postSummarizationText = "";
-                        state.budgetAbortDetails = undefined;
                         const fallbackStartTime = Date.now();
                         preFallbackCacheRead = usageTracker.cacheReadTokens;
                         preFallbackCacheWrite = usageTracker.cacheWriteTokens;
@@ -2695,7 +2297,7 @@ export const createChatHandler = () => {
                         retryUsedFallbackModel =
                           retryUsesDifferentModel(selectedModel, retryModel) ||
                           providerContentBlocked;
-                        resetServedModelTelemetryForRetry(state);
+                        resetAgentStreamStateForRetry(state);
                         if (loopContinuation) {
                           state.finalMessages = [
                             ...(shouldRetryWithVisionSummary
@@ -2826,29 +2428,12 @@ export const createChatHandler = () => {
                           retryResult.toUIMessageStream({
                             onError: formatToolStreamError,
                             generateMessageId: () => retryMessageId,
-                            messageMetadata: ({ part }) => {
-                              if (part.type === "start") {
-                                return {
-                                  mode,
-                                  createdAt: fallbackStartTime,
-                                  generationStartedAt: fallbackStartTime,
-                                  ...(loopRecoverySourceMessageId && {
-                                    recoverySourceMessageId:
-                                      loopRecoverySourceMessageId,
-                                  }),
-                                };
-                              }
-
-                              if (part.type === "finish") {
-                                return {
-                                  mode,
-                                  createdAt: fallbackStartTime,
-                                  generationStartedAt: fallbackStartTime,
-                                  generationTimeMs:
-                                    Date.now() - fallbackStartTime,
-                                };
-                              }
-                            },
+                            messageMetadata: createStreamMessageMetadata({
+                              mode,
+                              startTime: fallbackStartTime,
+                              recoverySourceMessageId:
+                                loopRecoverySourceMessageId,
+                            }),
                             onFinish: async ({
                               messages: retryMessages,
                               isAborted: retryAborted,

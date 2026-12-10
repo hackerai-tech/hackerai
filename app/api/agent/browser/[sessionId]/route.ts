@@ -272,6 +272,36 @@ function isCompletedOpenStatusDeadline(context?: BrowserCaptureFailureContext) {
   );
 }
 
+/**
+ * A fresh status lookup's delivered helper deadline awaiting a response with one held
+ * beside at least one pending connection, after the selected session's sticky OPEN that
+ * completed with exit 0 and its latest wrapper, a recent live STARTED other command of
+ * class other with its exact incarnation visible: the only scope of the live-other
+ * pre-connect code. A diagnostic scope, never a route decision.
+ */
+function isLiveOtherStatusDeadline(context?: BrowserCaptureFailureContext) {
+  return (
+    context?.capture_stage === "stream_status" &&
+    context.capture_error_kind === "command_exit" &&
+    context.capture_command_exit_code === 3 &&
+    context.capture_deadline_phase === "awaiting_response" &&
+    context.capture_open_receipt_status === "recorded" &&
+    context.capture_open_phase === "completed" &&
+    context.capture_open_exit_code === 0 &&
+    context.capture_open_session_matches === true &&
+    context.capture_wrapper_action === "other" &&
+    context.capture_wrapper_phase === "started" &&
+    context.capture_wrapper_session_matches === true &&
+    context.capture_wrapper_process_visibility === "same_incarnation_visible" &&
+    context.capture_wrapper_command_class === "other" &&
+    (context.capture_wrapper_age === "lt10s" ||
+      context.capture_wrapper_age === "lt60s") &&
+    context.capture_daemon_socket_queue_version === 1 &&
+    (context.capture_daemon_socket_pending_count ?? 0) >= 1 &&
+    context.capture_daemon_socket_held_count === 1
+  );
+}
+
 const FRESH_STAT_OUTCOMES = new Set([
   "sdk_rejected",
   "size_rejected",
@@ -371,6 +401,8 @@ const unavailableGet = (
       capture_failed_open_listener_queue_v1: failedOpenListenerQueue,
       // Appended after every other field below, in a slot still left.
       capture_completed_open_preconnect_held_v1: completedOpenPreconnectHeld,
+      // Appended after that, last of all, in a slot still left.
+      capture_live_other_preconnect_held_v1: liveOtherPreconnectHeld,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
       capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
       // A route decision input, not part of the unavailable event.
@@ -539,7 +571,7 @@ const unavailableGet = (
             completedOpenPreconnectHeld,
         }),
     };
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const rereadFields = {
       ...heldFields,
       // Lowest priority: only beside the retained proof mismatch that admitted
       // the selected-CLOSE reread, in a slot left after every other field.
@@ -549,6 +581,19 @@ const unavailableGet = (
         "capture_close_proof_failure_v1" in heldFields &&
         Object.keys(heldFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
           capture_selected_close_reread_v1: selectedCloseReread,
+        }),
+    };
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...rereadFields,
+      // Only a fresh GET's live-other status deadline, with or without a negotiated
+      // deferral, in a slot left after every other field.
+      ...(stage === "capture_frame" &&
+        (liveOtherPreconnectHeld === "present" ||
+          liveOtherPreconnectHeld === "absent") &&
+        request.nextUrl.searchParams.get("fresh") === "1" &&
+        isLiveOtherStatusDeadline(captureContext) &&
+        Object.keys(rereadFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_live_other_preconnect_held_v1: liveOtherPreconnectHeld,
         }),
     });
     after(async () => {

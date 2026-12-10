@@ -3950,7 +3950,7 @@ it.each([
   ["agent", "success", true, undefined, false, false],
   ["agent", "success", true, "stop", true, false],
 ] as const)(
-  "records paid experiment terminal outcome (%s %s)",
+  "records experiment terminal outcome (%s %s)",
   (
     mode,
     outcome,
@@ -3968,7 +3968,7 @@ it.each([
       chatId: "chat",
       endpoint: "/api/chat",
       mode,
-      subscription: "pro",
+      subscription: "free",
       outcome,
       hasResponseContent,
       finishReason,
@@ -3981,7 +3981,7 @@ it.each([
       chatLogger: undefined,
       stepLimitTelemetry: { stepLimitReached } as any,
       experiment: {
-        key: "paid_pro_auto_deepseek_1017_v1",
+        key: "free_ask_deepseek_1017_conversion_v2",
         variant: "test",
         requestId: "original-request",
         startedAt,
@@ -3990,7 +3990,7 @@ it.each([
     });
     const events = capture.mock.calls
       .map(([e]) => e as any)
-      .filter((e) => e.event === "paid_model_response_outcome");
+      .filter((e) => e.event === "free_ask_model_response_outcome");
     expect(events).toHaveLength(1);
     expect(events[0].properties).toMatchObject({
       experiment_request_id: "original-request",
@@ -4004,7 +4004,7 @@ it.each([
       fallback_served: true,
       response_model: "z-ai/glm-5.3-flash",
       time_to_first_chunk_ms: 50,
-      $insert_id: "original-request:paid-model-outcome",
+      $insert_id: "original-request:free-ask-1017-outcome",
       $process_person_profile: false,
     });
     expect(events[0].properties.duration_ms).toBeGreaterThanOrEqual(250);

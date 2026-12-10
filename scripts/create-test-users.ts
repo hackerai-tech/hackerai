@@ -197,7 +197,7 @@ async function createTestUsers() {
               tier: testUser.tier,
             });
           }
-        } catch (fetchError) {
+        } catch {
           console.log(chalk.red("  Could not fetch existing user"));
         }
       }

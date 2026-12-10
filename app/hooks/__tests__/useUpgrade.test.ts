@@ -434,15 +434,6 @@ describe("useUpgrade checkout attempts", () => {
         status: 200,
         body: {
           url: `${window.location.origin}/#checkout`,
-          pricingExperiment: {
-            key: "hac46-pro-monthly-29-pricing",
-            variant: "test",
-            priceLookupKey: "pro-monthly-plan-29-experiment",
-            displayedAmountDollars: 29,
-            currency: "usd",
-            billingInterval: "month",
-            stripePriceId: "price_pro_29",
-          },
         },
       }),
     );
@@ -455,17 +446,6 @@ describe("useUpgrade checkout attempts", () => {
         undefined,
         undefined,
         "free",
-        {
-          pricing_experiment: {
-            key: "hac46-pro-monthly-29-pricing",
-            variant: "test",
-            priceLookupKey: "pro-monthly-plan-29-experiment",
-            displayedAmountDollars: 29,
-            currency: "usd",
-            billingInterval: "month",
-            stripePriceId: "price_pro_29",
-          },
-        },
       );
     });
     await act(async () => {
@@ -478,11 +458,17 @@ describe("useUpgrade checkout attempts", () => {
     expect(result.current.upgradeLoading).toBe(true);
     expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
       "checkout_intent_clicked",
-      expect.objectContaining({ stripe_price_id: "price_pro_29" }),
+      expect.objectContaining({
+        checkout_attempt_id: "ca_redirect_123",
+        plan: "pro-monthly-plan",
+      }),
     );
     expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
       "checkout_redirected",
-      expect.objectContaining({ stripe_price_id: "price_pro_29" }),
+      expect.objectContaining({
+        checkout_attempt_id: "ca_redirect_123",
+        plan: "pro-monthly-plan",
+      }),
     );
   });
 

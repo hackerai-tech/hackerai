@@ -6,7 +6,6 @@ jest.mock("../lib/utils", () => ({ validateServiceKey: jest.fn() }));
 import {
   getPredictionPreference,
   setPredictionPreference,
-  getPredictionPreferenceForBackend,
   saveUserCustomization,
 } from "../userCustomization";
 const read = (ctx: unknown) =>
@@ -63,12 +62,6 @@ it("defaults legacy accounts on and persists only the authenticated user's choic
   });
   expect(await read(store.ctx("owner"))).toEqual({ enabled: false });
   expect(await read(store.ctx("other"))).toEqual({ enabled: true });
-  expect(
-    await (getPredictionPreferenceForBackend as any).handler(store.ctx(null), {
-      serviceKey: "test-only",
-      userId: "owner",
-    }),
-  ).toEqual({ enabled: false });
   await save(store.ctx("owner"), { enabled: true });
   expect(await read(store.ctx("owner"))).toEqual({ enabled: true });
 });
