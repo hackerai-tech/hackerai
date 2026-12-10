@@ -16,8 +16,24 @@ jest.mock("@/lib/auth/get-user-id", () => ({
     subscription: "pro",
   })),
 }));
+jest.mock("server-only", () => ({}), { virtual: true });
+// The real history gate's retry backoff follows Jest's clock in this suite.
+jest.mock("node:timers/promises", () => ({
+  setTimeout: (
+    ms: number,
+    value: unknown,
+    options?: { signal?: AbortSignal },
+  ) =>
+    jest
+      .requireActual<typeof import("@/lib/utils/abortable-delay")>(
+        "@/lib/utils/abortable-delay",
+      )
+      .abortableDelay(ms, options?.signal)
+      .then(() => value),
+}));
 jest.mock("@/lib/suspensions", () => ({
-  assertUserCanAccessChatHistory: jest.fn(),
+  assertUserCanAccessChatHistory: (...args: unknown[]) =>
+    mockHistoryGuard(...args),
 }));
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: () => ({
@@ -51,7 +67,8 @@ jest.mock("@/lib/api/trigger-region", () => ({
 import { getFunctionName } from "convex/server";
 import * as route from "../route";
 
-const mockMutation = jest.fn(),
+const mockHistoryGuard = jest.fn(),
+  mockMutation = jest.fn(),
   mockQuery = jest.fn(),
   mockEvent = jest.fn(),
   mockReminders = jest.fn(),
@@ -267,6 +284,169 @@ describe("POST /api/schedules Agent tasks", () => {
     expect(mockMutation.mock.calls[0][1]).toMatchObject({ agentAccess: false });
     expect(mockEnqueue).not.toHaveBeenCalled();
     expect(response.status).toBe(403);
+  });
+});
+
+describe("/api/schedules history access read", () => {
+  const HISTORY = "userSuspensions:getActiveChatAccessBlockByUser";
+  const LIST = "findingReports:list";
+  const schedules = [{ id: "schedule-1" }];
+  const mockHistoryRead = jest.fn();
+  // The production failure: a native fetch failure caused by ETIMEDOUT.
+  const transportTimeout = () =>
+    new TypeError("fetch failed", {
+      cause: Object.assign(new Error("connect ETIMEDOUT"), {
+        code: "ETIMEDOUT",
+      }),
+    });
+  // Request sent, no response headers: the read itself never settles.
+  const silentRead = () => new Promise<never>(() => {});
+  const reads = () =>
+    mockQuery.mock.calls.map(([reference]) =>
+      getFunctionName(reference as never),
+    );
+  type Settled = { status: number; json: () => Promise<unknown> };
+  const settle = (pending: Promise<unknown>) => {
+    const result: { response?: Settled } = {};
+    void pending.then((response) => {
+      result.response = response as Settled;
+    });
+    return result;
+  };
+  const get = (
+    signal = new AbortController().signal,
+    headers = new Headers(),
+  ) =>
+    route.GET({
+      headers,
+      nextUrl: new URL("https://app.test/api/schedules"),
+      signal,
+    } as unknown as NextRequest);
+  let errorSpy: jest.SpyInstance, warnSpy: jest.SpyInstance;
+  let infoSpy: jest.SpyInstance;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.useFakeTimers();
+    errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    infoSpy = jest.spyOn(console, "info").mockImplementation(() => {});
+    mockHistoryGuard.mockImplementation(
+      jest.requireActual<typeof import("@/lib/suspensions")>(
+        "@/lib/suspensions",
+      ).assertUserCanAccessChatHistory as never,
+    );
+    mockAgentRuns.mockResolvedValue(true);
+    mockQuery.mockImplementation((reference) =>
+      getFunctionName(reference as never) === HISTORY
+        ? mockHistoryRead()
+        : Promise.resolve(schedules),
+    );
+  });
+  afterEach(() => {
+    expect(jest.getTimerCount()).toBe(0);
+    jest.useRealTimers();
+    mockHistoryGuard.mockReset();
+    mockHistoryRead.mockReset();
+    mockQuery.mockReset();
+    errorSpy.mockRestore();
+    warnSpy.mockRestore();
+    infoSpy.mockRestore();
+  });
+
+  it("GET retries one transport timeout, then returns the saved schedules", async () => {
+    mockHistoryRead
+      .mockRejectedValueOnce(transportTimeout())
+      .mockResolvedValueOnce(null);
+
+    const result = settle(get());
+    await jest.advanceTimersByTimeAsync(250);
+
+    expect(result.response?.status).toBe(200);
+    expect(await result.response?.json()).toEqual({
+      enabled: true,
+      agentEnabled: true,
+      visible: true,
+      schedules,
+    });
+    expect(reads()).toEqual([HISTORY, HISTORY, LIST]);
+  });
+
+  it("GET fails closed after a second transport timeout without reading schedules", async () => {
+    mockHistoryRead.mockRejectedValue(transportTimeout());
+
+    const result = settle(get());
+    await jest.advanceTimersByTimeAsync(250);
+
+    expect(result.response?.status).toBe(500);
+    expect(reads()).toEqual([HISTORY, HISTORY]);
+  });
+
+  it("GET bounds two silent reads at 4s each and returns 503 without reading schedules", async () => {
+    mockHistoryRead.mockImplementation(silentRead);
+
+    const result = settle(get());
+    await jest.advanceTimersByTimeAsync(3_999);
+    expect(reads()).toEqual([HISTORY]);
+    await jest.advanceTimersByTimeAsync(251);
+    expect(reads()).toEqual([HISTORY, HISTORY]);
+    await jest.advanceTimersByTimeAsync(4_000);
+
+    expect(result.response?.status).toBe(503);
+    expect(reads()).toEqual([HISTORY, HISTORY]);
+  });
+
+  it.each([
+    [
+      "a blocked account",
+      () =>
+        mockHistoryRead.mockResolvedValue({
+          status: "active",
+          category: "dispute_fraudulent",
+          source: "stripe",
+          source_id: "synthetic-source",
+        }),
+      403,
+    ],
+    [
+      "a canceled request",
+      () => mockHistoryRead.mockImplementation(silentRead),
+      500,
+    ],
+  ])(
+    "GET stays closed for %s without a retry even with a wildcard ETag",
+    async (_case, arrange, status) => {
+      arrange();
+      const controller = new AbortController();
+
+      const result = settle(
+        get(controller.signal, new Headers({ "If-None-Match": "*" })),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      controller.abort();
+      await jest.advanceTimersByTimeAsync(4_250);
+
+      expect(result.response?.status).toBe(status);
+      expect(reads()).toEqual([HISTORY]);
+    },
+  );
+
+  it("POST keeps its single history read and writes nothing after a transport timeout", async () => {
+    mockHistoryRead
+      .mockRejectedValueOnce(transportTimeout())
+      .mockResolvedValueOnce(null);
+
+    const result = settle(
+      post({
+        action: "save",
+        definition: { name: "Weekly digest", timing: once },
+      }),
+    );
+    await jest.advanceTimersByTimeAsync(250);
+
+    expect(result.response?.status).toBe(500);
+    expect(reads()).toEqual([HISTORY]);
+    expect(mockMutation).not.toHaveBeenCalled();
   });
 });
 
