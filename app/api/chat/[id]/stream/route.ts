@@ -30,7 +30,7 @@ export async function GET(
   try {
     const { getUserID } = await import("@/lib/auth/get-user-id");
     userId = await getUserID(req);
-  } catch (error) {
+  } catch {
     return new ChatSDKError("unauthorized:chat").toResponse();
   }
   try {

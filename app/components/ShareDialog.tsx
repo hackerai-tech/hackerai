@@ -172,7 +172,7 @@ export const ShareDialog = ({
                         `${window.location.origin}/share/${result.shareId}`,
                       );
                     }
-                  } catch (err) {
+                  } catch {
                     setError(
                       "Failed to generate share link. Please try again.",
                     );

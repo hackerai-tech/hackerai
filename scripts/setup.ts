@@ -376,7 +376,7 @@ async function setupConvex(): Promise<{
         CONVEX_DEPLOYMENT: deploymentMatch?.[1] || "",
         useLocal: false,
       };
-    } catch (error) {
+    } catch {
       console.log(
         chalk.yellow("⚠️  Could not read Convex env from generated file"),
       );

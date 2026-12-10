@@ -84,7 +84,6 @@ export type AgentAutoReviewConversationContext = {
 export const shouldAutoReviewAgentToolAction = ({
   permissionMode,
   rolloutPhase,
-  operation,
 }: {
   permissionMode: AgentPermissionMode;
   rolloutPhase?: "shadow" | "enforce";

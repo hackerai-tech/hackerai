@@ -484,7 +484,7 @@ export const createChatHandler = () => {
         await enforceFreeAgentActivationAskAdmission(freeAgentActivation);
       }
       const userLocation = geolocation(req);
-      const { triggerRegion: executionRegion, requestRegionClass } =
+      const { triggerRegion: executionRegion } =
         getRegionalExecutionContextForVercelRequest(req, userLocation);
 
       // Add user context to logger (only region, not full location for privacy)

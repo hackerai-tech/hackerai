@@ -2509,7 +2509,7 @@ export async function getUserCustomization({ userId }: { userId: string }) {
       },
     );
     return userCustomization;
-  } catch (error) {
+  } catch {
     // If no customization found or error, return null
     return null;
   }
@@ -2693,7 +2693,7 @@ export async function getActiveTriggerRun({ chatId }: { chatId: string }) {
       serviceKey,
       chatId,
     });
-  } catch (error) {
+  } catch {
     return null;
   }
 }
@@ -2712,7 +2712,7 @@ export async function startStream({
       streamId,
     });
     return;
-  } catch (error) {
+  } catch {
     throw new ChatSDKError("bad_request:database", "Failed to start stream");
   }
 }
@@ -2739,7 +2739,7 @@ export async function prepareForNewStream(
       },
     );
     return;
-  } catch (error) {
+  } catch {
     throw new ChatSDKError(
       // The caller's expired deadline is temporary, as for the other writes.
       scope?.signal?.aborted ? "offline:database" : "bad_request:database",
@@ -2758,7 +2758,7 @@ export async function getCancellationStatus({ chatId }: { chatId: string }) {
       },
     );
     return status;
-  } catch (error) {
+  } catch {
     // Silently return null on error for cancellation checks
     return null;
   }

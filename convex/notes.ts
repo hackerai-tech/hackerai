@@ -27,15 +27,8 @@ function changesNoteText(
 }
 
 // Note: Keep in sync with VALID_NOTE_CATEGORIES in types/chat.ts
-const VALID_CATEGORIES = [
-  "general",
-  "findings",
-  "methodology",
-  "questions",
-  "plan",
-] as const;
-
-type NoteCategory = (typeof VALID_CATEGORIES)[number];
+type NoteCategory =
+  "general" | "findings" | "methodology" | "questions" | "plan";
 
 /**
  * Generate a random 5-character string for note IDs

@@ -84,16 +84,16 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tsconfig.tsbuildinfo
-          key: tsbuildinfo-v1-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json') }}-${{ github.sha }}
+          key: tsbuildinfo-v2-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'packages/local/tsconfig.json') }}-${{ github.sha }}
           restore-keys: |
-            tsbuildinfo-v1-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json') }}-
+            tsbuildinfo-v2-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'packages/local/tsconfig.json') }}-
       - run: pnpm typecheck
       - name: Save TypeScript incremental cache on main
         if: github.ref == 'refs/heads/main' && steps.tsbuildinfo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tsconfig.tsbuildinfo
-          key: tsbuildinfo-v1-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json') }}-${{ github.sha }}
+          key: tsbuildinfo-v2-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'packages/local/tsconfig.json') }}-${{ github.sha }}
       - run: pnpm skills:sync:strix:check
 
   jest:

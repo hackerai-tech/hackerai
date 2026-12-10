@@ -5,11 +5,10 @@ import { api, api as goalApi } from "@/convex/_generated/api";
 import {
   createIsolatedConvexClient,
   getConvexClient,
-  isConvexOutcomeUnknownError,
   type ConvexCallScope,
 } from "@/lib/db/convex-client";
 import { withAgentConvexScope } from "@/lib/api/agent-convex";
-import { getGoal, goalServiceKey, reconcileGoal } from "@/lib/goals/server";
+import { goalServiceKey, reconcileGoal } from "@/lib/goals/server";
 import type { GoalReconciliationStep } from "@/lib/goals/reconciliation-diagnostics";
 import type { GoalContract } from "@/lib/goals/contracts";
 import { validGoalRequest } from "@/lib/goals/contracts";
@@ -27,8 +26,7 @@ import {
   subscriptionFirstCountryFromRequest,
 } from "@/lib/experiments/regional-subscription-first.server";
 import { NextRequest, NextResponse } from "next/server";
-import { createHash } from "crypto";
-import { tasks, auth, idempotencyKeys, sessions } from "@trigger.dev/sdk";
+import { tasks, sessions } from "@trigger.dev/sdk";
 import type { agentLongTask } from "@/trigger/agent-long";
 import { geolocation } from "@vercel/functions";
 import type { UIMessage } from "ai";
@@ -42,8 +40,6 @@ import {
   getUserCustomization,
   handleInitialChatAndUserMessage,
   type InitialChatPersistenceStep,
-  setActiveTriggerRun,
-  replaceActiveTriggerRun,
 } from "@/lib/db/actions";
 import {
   assertFreeAgentGates,
@@ -78,7 +74,6 @@ import type {
   LimitRescueRequest,
   SandboxPreference,
   SelectedModel,
-  SubscriptionTier,
   AgentPermissionMode,
 } from "@/types";
 import { isLimitRescueRequest } from "@/types";
@@ -106,12 +101,7 @@ import {
   buildLocalDesktopAttachmentTagOverlay,
   type LocalDesktopAttachmentTag,
 } from "@/lib/utils/local-desktop-attachment-overlay";
-import {
-  AGENT_APPROVAL_PROTOCOL_VERSION,
-  AGENT_APPROVAL_TOKEN_EXPIRATION,
-  cancelAgentTriggerRun,
-  closeAgentApprovalSession,
-} from "@/lib/api/agent-approval-session";
+import { AGENT_APPROVAL_PROTOCOL_VERSION } from "@/lib/api/agent-approval-session";
 import { createAgentRunCorrelationToken } from "@/lib/api/agent-run-correlation";
 import { resolveFreeAllowanceResetAssignment } from "@/lib/experiments/free-allowance-reset";
 import PostHogClient from "@/app/posthog";

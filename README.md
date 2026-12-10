@@ -103,14 +103,7 @@ cd hackerai
 pnpm install
 ```
 
-`pnpm build` generates Next.js route types and checks them with TypeScript 7
-before compilation. TypeScript 6 remains installed as `typescript` for ESLint,
-Convex tooling, and `pnpm typecheck`. The native compiler is pinned
-separately as `typescript-build`; build scripts resolve it explicitly rather
-than relying on the shared `tsc` executable name. Use `pnpm typecheck` for the
-TypeScript 6 check; package aliases can expose the same `tsc` command. Vercel
-Preview retains its existing separate CI typecheck. Running `next build` directly retains Next's
-built-in TypeScript 6 check.
+`pnpm typecheck` and `pnpm build` check the project with TypeScript 7 (`typescript-build`); `pnpm typecheck` checks both the root `tsconfig.json` and `packages/local/tsconfig.json`, and `pnpm build` generates Next.js route types before compilation. TypeScript 6 remains installed as `typescript` for ESLint, Convex tooling, and `pnpm typecheck:ts6`. Build and typecheck scripts resolve `typescript-build` explicitly rather than relying on the shared `tsc` executable name. Vercel Preview retains its existing separate CI typecheck. Running `next build` directly retains Next's built-in TypeScript 6 check.
 
 ### Run the setup script
 

@@ -98,7 +98,7 @@ test("the actual claim, decrypt, send and finish pipeline delivers report detail
 test.each(["missing key", "wrong key", "corrupt ciphertext"])(
   "fails closed before SMTP for %s",
   async (failure) => {
-    const { row, saved, ctx } = fixture();
+    const { row, ctx } = fixture();
     if (failure === "missing key") delete process.env.ABUSE_EVIDENCE_KEYS;
     else if (failure === "wrong key")
       process.env.ABUSE_EVIDENCE_KEYS = JSON.stringify({

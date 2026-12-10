@@ -7,8 +7,8 @@ import {
 } from "./settlementReceiptValidators";
 import { v } from "convex/values";
 
-const identityValidator = v.object(settlementIdentityFields);
-export type SettlementIdentity = Infer<typeof identityValidator>;
+const _identityValidator = v.object(settlementIdentityFields);
+export type SettlementIdentity = Infer<typeof _identityValidator>;
 export type WalletDebitResult = Infer<typeof walletDebitResult>;
 
 export function validateSettlementIdentity(identity: SettlementIdentity) {

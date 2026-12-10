@@ -31,12 +31,17 @@ test("application changes skip isolated tooling but tooling dependencies and unk
   for (const path of [
     "scripts/markdown/sandbox-download.fixture.tsx",
     "app/components/MemoizedMarkdown.tsx",
+    "components/ui/code-action-buttons.tsx",
+    "components/ui/tooltip.tsx",
     "lib/chat/markdown-autolinks.ts",
     "lib/chat/sandbox-attachment-links.ts",
   ]) {
     assert.deepEqual(names([path]), ["markdown", "testing"], path);
   }
   assert.deepEqual(names(["app/components/MessageItem.tsx"]), ["testing"]);
+  assert.deepEqual(names(["components/ui/button.tsx", "hooks/use-mobile.ts"]), [
+    "testing",
+  ]);
   assert.deepEqual(names(["lib/billing/operating-costs.ts"]), [
     "testing",
     "billing",
@@ -45,12 +50,13 @@ test("application changes skip isolated tooling but tooling dependencies and unk
     "testing",
     "billing",
   ]);
-  // The wait-stop fixture loads these application modules.
+  // The trigger-runtime fixtures load these application modules.
   for (const path of [
     "lib/ai/tools/wait-for-user.ts",
     "lib/ai/tools/utils/wait-for-user-stop.ts",
     "lib/chat/user-input-questions.ts",
     "lib/chat/agent-user-wait.ts",
+    "lib/chat/consume-agent-ui-stream.ts",
   ]) {
     assert.deepEqual(names([path]), ["testing", "trigger-runtime"], path);
   }

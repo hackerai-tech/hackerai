@@ -52,7 +52,7 @@ yarn-error.log*
 next-env.d.ts
 # Playwright auth states
 .auth/
-CLAUDE.md
+.convex/
 packages/local/node_modules/
 
 # Desktop (Tauri)

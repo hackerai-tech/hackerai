@@ -24,7 +24,6 @@ import {
 } from "@/lib/chat/tool-abort-utils";
 import { stripOpenRouterReasoningMetadataFromMessages } from "@/lib/chat/provider-metadata-sanitizer";
 import { usesGlmFlashForStandardVision } from "@/lib/chat/auxiliary-vision-eligibility";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { CONTEXT_USAGE_PART_TYPE } from "@/lib/chat/context-pressure";
 import { isAgentSteerPart } from "@/lib/chat/agent-steer";
 import { RETEST_REMINDER_PART_TYPE } from "@/lib/schedules/retest-reminder";

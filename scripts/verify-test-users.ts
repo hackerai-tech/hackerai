@@ -84,7 +84,7 @@ async function verifyTestUsers() {
         console.log(
           `  Current status: ${currentUser.emailVerified ? chalk.green("VERIFIED") : chalk.red("NOT VERIFIED")}`,
         );
-      } catch (fetchError) {
+      } catch {
         console.log(chalk.red("  Could not fetch user status"));
       }
     }
@@ -102,7 +102,7 @@ async function verifyTestUsers() {
         ? chalk.green("✓ VERIFIED")
         : chalk.red("✗ NOT VERIFIED");
       console.log(`  ${user.email}: ${status}`);
-    } catch (error) {
+    } catch {
       console.log(`  ${user.email}: ${chalk.red("✗ ERROR")}`);
     }
   }

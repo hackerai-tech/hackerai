@@ -25,7 +25,6 @@ import {
   QUEUED_LOCAL_ATTACHMENT_UNAVAILABLE,
 } from "@/lib/chat/queued-message";
 import {
-  AGENT_CANCEL_ENDPOINT,
   AGENT_REPLY_ENDPOINT,
   AGENT_RESUME_ENDPOINT,
 } from "@/lib/api/agent-endpoints";
