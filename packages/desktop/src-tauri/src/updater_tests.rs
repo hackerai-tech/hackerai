@@ -1,4 +1,4 @@
-use super::{check_update, UpdateFlow, UpdatePrompts, UpdateStop};
+use super::{check_update, UpdateFlow, UpdateGateRef, UpdatePrompts, UpdateStop};
 use crate::update_safety::{Operation, Receipt, RestartResult, UpdateGate};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -252,21 +252,21 @@ struct Prompts<'g> {
 }
 
 impl UpdatePrompts for Prompts<'_> {
-    fn offer(&mut self, version: &str) -> bool {
+    async fn offer(&mut self, version: &str) -> bool {
         self.log.lock().unwrap().push(format!("offer {version}"));
         true
     }
-    fn approve(&mut self, version: &str) -> bool {
+    async fn approve(&mut self, version: &str) -> bool {
         self.log.lock().unwrap().push(format!("approve {version}"));
         true
     }
-    fn retry(&mut self, message: &str) -> bool {
+    async fn retry(&mut self, message: &str) -> bool {
         self.log.lock().unwrap().push("retry".into());
         self.retries.push(message.into());
         self.busy = None;
         true
     }
-    fn stop(&mut self, outcome: UpdateStop) {
+    async fn stop(&mut self, outcome: UpdateStop) {
         let label = match outcome {
             UpdateStop::CheckFailed(_) => "check failed",
             UpdateStop::NoLongerOffered => "no longer offered",
@@ -287,14 +287,14 @@ async fn run_flow(
 ) -> (Vec<String>, Vec<String>, Option<Receipt>) {
     let server = Server::start(responses).await;
     let app = app(&server);
-    let gate = UpdateGate::default();
+    let gate = Arc::new(UpdateGate::default());
     let directory: PathBuf =
         std::env::temp_dir().join(format!("updater-flow-{}", uuid::Uuid::new_v4()));
     let flow = UpdateFlow {
         updater: || app.updater_builder().no_proxy(),
         check_timeout: SHORT_TIMEOUT,
         download_timeout: GUARD_TIMEOUT,
-        gate: &gate,
+        gate: UpdateGateRef::Shared(gate.clone()),
         directory: Some(&directory),
         current_version: "1.0.0",
     };
@@ -306,7 +306,7 @@ async fn run_flow(
     let installs = server.log.clone();
     tokio::time::timeout(GUARD_TIMEOUT * 4, async {
         let offered = flow.check().await.unwrap().expect("initial offer");
-        flow.run(&offered.version, &mut prompts, |update, bytes| {
+        flow.run(&offered.version, &mut prompts, move |update, bytes| {
             assert_eq!(bytes, PAYLOAD, "only verified bytes reach the installer");
             installs.lock().unwrap().push(format!(
                 "install {} from {}",

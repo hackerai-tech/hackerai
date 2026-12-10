@@ -13,22 +13,25 @@ pub(crate) struct Utf8Stream {
 }
 
 impl Utf8Stream {
-    /// Decodes one read. Returns `None` when there is no text to emit yet.
-    pub(crate) fn decode(&mut self, bytes: &[u8]) -> Option<String> {
-        let mut out = String::new();
+    /// Decodes one read and appends the resulting text into `out`.
+    pub fn decode_into(&mut self, bytes: &[u8], out: &mut String) {
+        if bytes.is_empty() {
+            return;
+        }
         let rest = if self.pending_len == 0 {
             bytes
         } else {
             // Room for the resolved scalar or replacement plus the rest.
             out.reserve(bytes.len() + 3);
-            let consumed = self.complete_pending(bytes, &mut out);
+            let consumed = self.complete_pending(bytes, out);
             &bytes[consumed..]
         };
         let mut chunks = rest.utf8_chunks().peekable();
         if let Some(chunk) = chunks.peek() {
-            if out.is_empty() && chunk.invalid().is_empty() {
+            if chunk.invalid().is_empty() {
                 // The common case: the whole read is valid text.
-                return Some(chunk.valid().to_owned());
+                out.push_str(chunk.valid());
+                return;
             }
         }
         out.reserve(rest.len());
@@ -44,6 +47,13 @@ impl Utf8Stream {
                 out.push(char::REPLACEMENT_CHARACTER);
             }
         }
+    }
+
+    /// Decodes one read. Returns `None` when there is no text to emit yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn decode(&mut self, bytes: &[u8]) -> Option<String> {
+        let mut out = String::new();
+        self.decode_into(bytes, &mut out);
         (!out.is_empty()).then_some(out)
     }
 
@@ -150,5 +160,22 @@ mod tests {
         assert_eq!(stream.decode(b"\xe2\x82").as_deref(), None);
         assert_eq!(stream.finish().as_deref(), Some("\u{FFFD}"));
         assert_eq!(stream.finish(), None);
+    }
+
+    #[test]
+    fn stream_utf8_decode_into_appends_split_reads_into_reused_buffer() {
+        let mut stream = Utf8Stream::default();
+        let mut buf = String::with_capacity(64);
+        buf.push_str("prefix:");
+        stream.decode_into(b"ok:\xf0", &mut buf);
+        assert_eq!(buf, "prefix:ok:");
+        stream.decode_into(b"\x9f\x94", &mut buf);
+        assert_eq!(buf, "prefix:ok:");
+        stream.decode_into(b"\x92!\xff\xe2\x82", &mut buf);
+        assert_eq!(buf, "prefix:ok:🔒!\u{FFFD}");
+        if let Some(tail) = stream.finish() {
+            buf.push_str(&tail);
+        }
+        assert_eq!(buf, "prefix:ok:🔒!\u{FFFD}\u{FFFD}");
     }
 }

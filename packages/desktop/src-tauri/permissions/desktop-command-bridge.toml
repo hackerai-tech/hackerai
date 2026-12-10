@@ -18,6 +18,7 @@ commands.allow = [
   "authorized_desktop_file_request",
   "probe_desktop_file_bridge",
   "get_desktop_os_info",
+  "get_desktop_window_visible",
   "get_command_stdin_support",
   "execute_authorized_stream_command",
   "cancel_stream_command",

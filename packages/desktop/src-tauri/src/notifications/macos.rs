@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Duration;
 
 use block2::RcBlock;
-use objc2_06::rc::Retained;
-use objc2_06::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
-use objc2_06::{define_class, msg_send, AllocAnyThread};
+use objc2::rc::Retained;
+use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{define_class, msg_send, AllocAnyThread};
 use objc2_foundation::{NSBundle, NSError, NSString};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
@@ -27,6 +27,15 @@ const IDENTIFIER_PREFIX: &str = "co.hackerai.agent-input.";
 
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static INSTALL_DELEGATE: Once = Once::new();
+
+struct RetainedDelegate(#[allow(dead_code)] Retained<NotificationDelegate>);
+// SAFETY: Set once during process setup and retained in a static root for the
+// process lifetime so `UNUserNotificationCenter`'s weak delegate stays alive
+// and macOS `leaks` reports 0 leaks. Never read back concurrently.
+unsafe impl Send for RetainedDelegate {}
+unsafe impl Sync for RetainedDelegate {}
+
+static DELEGATE: OnceLock<RetainedDelegate> = OnceLock::new();
 
 /// `<prefix><chat ID>.<32 hex nonce>`, unique per alert.
 fn notification_identifier(chat_id: &str) -> String {
@@ -119,8 +128,9 @@ pub(super) fn init(app: tauri::AppHandle) {
         };
         let delegate = NotificationDelegate::new();
         center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        // The center holds its delegate weakly.
-        std::mem::forget(delegate);
+        // The center holds its delegate weakly; root it in a static so macOS
+        // `leaks` sees a live reference rather than an orphaned allocation.
+        let _ = DELEGATE.set(RetainedDelegate(delegate));
     });
 }
 

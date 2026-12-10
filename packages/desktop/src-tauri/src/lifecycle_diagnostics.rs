@@ -39,7 +39,8 @@ pub(crate) enum PreviousExit {
     Unknown,
 }
 
-/// Only WebKitGTK reports a reason; other platforms always report `none`.
+/// WebKitGTK reports a specific termination reason; macOS WKWebView reports
+/// `unknown` on content process termination; Windows always reports `none`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,7 +111,7 @@ impl LifecycleDiagnostics {
     }
 
     /// Persist immediately: the user may close the app before any later write.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     pub(crate) fn record_web_process_termination(&self, reason: WebProcessTermination) {
         let mut current = self.current();
         *current = reason;
