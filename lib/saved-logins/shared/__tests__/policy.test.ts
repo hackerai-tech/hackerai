@@ -3,7 +3,11 @@ jest.mock("@/lib/posthog/server", () => ({
   getPostHogBooleanFlagDecisionForUser: (...args: unknown[]) =>
     mockDecision(...args),
 }));
+jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
+  hasSavedLoginRuntimeIsolation: jest.fn(() => true),
+}));
 import { SAVED_TEST_LOGINS_FLAG, isSavedTestLoginsEnabled } from "../policy";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 
 const mockDecision = jest.fn();
 
@@ -11,6 +15,19 @@ describe("saved test logins flag", () => {
   afterEach(() => {
     jest.useRealTimers();
     mockDecision.mockReset();
+  });
+
+  it("keeps the current shared runtime off even for a positive rollout assignment", async () => {
+    const actual = jest.requireActual<
+      typeof import("@/lib/security/saved-login-runtime-isolation")
+    >("@/lib/security/saved-login-runtime-isolation");
+    jest
+      .mocked(hasSavedLoginRuntimeIsolation)
+      .mockImplementationOnce(actual.hasSavedLoginRuntimeIsolation);
+    mockDecision.mockResolvedValue(true);
+
+    await expect(isSavedTestLoginsEnabled("user-1")).resolves.toBe(false);
+    expect(mockDecision).not.toHaveBeenCalled();
   });
 
   it("is on only for an explicit true, read without an exposure event", async () => {

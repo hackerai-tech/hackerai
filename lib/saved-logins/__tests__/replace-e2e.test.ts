@@ -56,6 +56,9 @@ jest.mock("@/lib/auth/get-user-id", () => ({
 jest.mock("@/lib/saved-logins/shared/policy", () => ({
   isSavedTestLoginsEnabled: async () => true,
 }));
+jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
+  hasSavedLoginRuntimeIsolation: () => true,
+}));
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: {
     event: jest.fn(),
