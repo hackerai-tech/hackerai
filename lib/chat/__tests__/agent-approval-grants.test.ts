@@ -331,6 +331,11 @@ describe("agent approval grants", () => {
     ["setsid", "setsid npm test"],
     ["stdbuf", "stdbuf -oL npm test"],
     ["builtin", "builtin eval 'npm test'"],
+    ["util-linux script", "script -q /dev/null -c 'npm test'"],
+    ["script with long options", "script --quiet --return -c 'id' /dev/null"],
+    ["script with an attached command", "script -qc'npm test' /dev/null"],
+    ["BSD script", "script -q /dev/null npm test"],
+    ["absolute script", "/usr/bin/script -q /dev/null npm test"],
   ])("rejects a reusable %s wrapper", (_description, target) => {
     expect(
       deriveAgentApprovalTargetGrant(request("terminal_execute", target)),
@@ -346,6 +351,21 @@ describe("agent approval grants", () => {
           executable: "timeout",
           argv: ["timeout", "30"],
           targetPrefix: '["agent-command-prefix-v2",["timeout","30"]]',
+        },
+      ),
+    ).toBe(false);
+  });
+
+  it("does not let a stored script prefix approve the command it runs", () => {
+    expect(
+      matchesAgentApprovalTargetGrant(
+        request("terminal_execute", "script -q /dev/null npm publish"),
+        {
+          kind: "terminal_command",
+          executable: "script",
+          argv: ["script", "-q", "/dev/null"],
+          targetPrefix:
+            '["agent-command-prefix-v2",["script","-q","/dev/null"]]',
         },
       ),
     ).toBe(false);
