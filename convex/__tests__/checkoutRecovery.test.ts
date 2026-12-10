@@ -339,6 +339,25 @@ test("a subscription scan that runs long is retried instead of outlasting the se
   });
 });
 
+test("a send that would start after the lease could expire is retried instead", async () => {
+  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+  const now = jest.spyOn(Date, "now");
+  let clock = 1_800_000_000_000;
+  now.mockImplementation(() => clock);
+  // One final page that stays connected but answers after 100 seconds.
+  listSubscriptions.mockImplementation(async () => {
+    clock += 100_000;
+    return { data: [{ id: "sub_old", status: "canceled" }], has_more: false };
+  });
+  const { enqueue, attempt, rows } = harness();
+
+  await enqueue();
+  await attempt(rows()[0]._id);
+
+  expect(fetch).not.toHaveBeenCalled();
+  expect(rows()[0]).toMatchObject({ status: "pending", error: "lookup_slow" });
+});
+
 test("a billing hold, an unsubscribe during the lookups, or account deletion stops the reminder", async () => {
   const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
   const { ctx, run, enqueue, attempt, rows } = harness();

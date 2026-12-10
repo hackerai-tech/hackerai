@@ -58,9 +58,12 @@ type Outcome = Omit<NoticeOutcome, "status"> & {
   status: NoticeOutcome["status"] | "canceled";
 };
 
-// Stop paging well inside the claim lease, leaving room for one more Stripe
-// page, the WorkOS lookup and the send.
+// Stop paging well inside the claim lease.
 const SUBSCRIPTION_SCAN_BUDGET_MS = 30_000;
+// The lease is 120s and the send is capped at 15s. Provider timeouts only
+// bound inactivity, so the action rechecks the wall clock before sending and
+// retries instead of sending after the lease could have expired.
+const SEND_DEADLINE_MS = 90_000;
 
 async function checkCustomer(customerId: string): Promise<Outcome | null> {
   const deadline = Date.now() + SUBSCRIPTION_SCAN_BUDGET_MS;
@@ -116,6 +119,7 @@ export const deliver = internalAction({
       recoveryId,
     });
     if (!claim) return null;
+    const claimedAt = Date.now();
 
     const analytics = checkoutRecoveryAnalytics();
     let variant: CheckoutRecoveryVariant | undefined = claim.variant;
@@ -148,6 +152,12 @@ export const deliver = internalAction({
         });
       }
     }
+    if (
+      !outcome &&
+      variant === "test" &&
+      Date.now() - claimedAt > SEND_DEADLINE_MS
+    )
+      outcome = { status: "retry", error: "lookup_slow" };
     if (!outcome && variant === "test") {
       const blocker = await ctx.runQuery(
         internal.checkoutRecovery.sendBlocker,
