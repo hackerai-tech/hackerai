@@ -8,6 +8,13 @@ import { internal } from "./_generated/api";
 import { internalAction } from "./lib/serviceFunctions";
 import { buildCheckoutRecoveryEmail } from "../lib/checkout-recovery-mail";
 import { sendNotice, type NoticeOutcome } from "../lib/notify-mail";
+import {
+  CHECKOUT_RECOVERY_EMAIL_EXPOSURE,
+  CHECKOUT_RECOVERY_EMAIL_FLAG,
+  CHECKOUT_RECOVERY_EMAIL_OUTCOME,
+  checkoutRecoveryAnalytics,
+  type CheckoutRecoveryVariant,
+} from "../lib/experiments/checkout-recovery-email";
 
 let stripeInstance: Stripe | null = null;
 let workosInstance: WorkOS | null = null;
@@ -97,36 +104,74 @@ export const deliver = internalAction({
     });
     if (!claim) return null;
 
+    const analytics = checkoutRecoveryAnalytics();
+    let variant: CheckoutRecoveryVariant | undefined = claim.variant;
     let outcome: Outcome | null = await checkCustomer(claim.customerId);
+    let email: string | undefined;
     if (!outcome) {
       const lookup = await lookupEmail(claim.userId);
+      if ("email" in lookup) email = lookup.email;
+      else outcome = lookup;
+    }
+    // Eligible from here on. Assign once; a retry keeps its first arm.
+    if (!outcome && !variant) {
+      const assignment = analytics
+        ? await analytics.assign(claim.userId)
+        : "off";
+      if (assignment === "off")
+        outcome = {
+          status: "canceled",
+          error: analytics ? "experiment_off" : "experiment_not_configured",
+        };
+      else if (assignment === "unavailable")
+        outcome = { status: "retry", error: "experiment_unavailable" };
+      else {
+        variant = assignment;
+        analytics?.capture(claim.userId, CHECKOUT_RECOVERY_EMAIL_EXPOSURE, {
+          [`$feature/${CHECKOUT_RECOVERY_EMAIL_FLAG}`]: variant,
+          variant,
+          requested_plan: claim.requestedPlan,
+        });
+      }
+    }
+    if (!outcome)
       outcome =
-        "email" in lookup
-          ? await sendNotice(
-              lookup.email,
+        variant === "control"
+          ? { status: "canceled", error: "holdout" }
+          : await sendNotice(
+              email!,
               buildCheckoutRecoveryEmail({
                 appUrl: claim.appUrl,
                 requestedPlan: claim.requestedPlan,
                 unsubscribeToken: claim.unsubscribeToken,
               }),
-            )
-          : lookup;
-    }
+            );
 
     await ctx.runMutation(internal.checkoutRecovery.finish, {
       recoveryId,
       attempt: claim.attempt,
       status: outcome.status,
       error: outcome.error,
+      variant,
     });
+    const properties = {
+      recovery_id: recoveryId,
+      attempt: claim.attempt,
+      requested_plan: claim.requestedPlan,
+      outcome: outcome.status,
+      error: outcome.error,
+      variant,
+    };
+    analytics?.capture(
+      claim.userId,
+      CHECKOUT_RECOVERY_EMAIL_OUTCOME,
+      properties,
+    );
+    await analytics?.flush();
     console.log(
       JSON.stringify({
         event: "checkout_recovery_email_attempt",
-        recovery_id: recoveryId,
-        attempt: claim.attempt,
-        requested_plan: claim.requestedPlan,
-        outcome: outcome.status,
-        error: outcome.error,
+        ...properties,
       }),
     );
     return null;

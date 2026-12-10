@@ -1842,6 +1842,8 @@ export default defineSchema({
     promotions_consent: v.optional(
       v.union(v.literal("opt_in"), v.literal("opt_out")),
     ),
+    // Holdout arm, set once when an eligible reminder is assigned.
+    variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
     status: v.union(
       v.literal("pending"),
       v.literal("sending"),

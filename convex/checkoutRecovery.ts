@@ -120,6 +120,7 @@ export const claim = internalMutation({
       appUrl: v.string(),
       unsubscribeToken: v.string(),
       attempt: v.number(),
+      variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
     }),
   ),
   handler: async (ctx, { recoveryId }) => {
@@ -165,6 +166,7 @@ export const claim = internalMutation({
       appUrl: row.app_url,
       unsubscribeToken: row.unsubscribe_token,
       attempt,
+      variant: row.variant,
     };
   },
 });
@@ -181,9 +183,10 @@ export const finish = internalMutation({
       v.literal("canceled"),
     ),
     error: v.optional(v.string()),
+    variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
   },
   returns: v.null(),
-  handler: async (ctx, { recoveryId, attempt, status, error }) => {
+  handler: async (ctx, { recoveryId, attempt, status, error, variant }) => {
     const row = await ctx.db.get(recoveryId);
     if (!row || row.status !== "sending" || row.attempts !== attempt)
       return null;
@@ -193,6 +196,7 @@ export const finish = internalMutation({
       status: retry ? "pending" : status === "retry" ? "failed" : status,
       error,
       updated_at: now,
+      ...(variant ? { variant } : {}),
       ...(status === "sent" ? { sent_at: now } : {}),
     });
     if (retry)

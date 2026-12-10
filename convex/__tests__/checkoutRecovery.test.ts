@@ -22,6 +22,16 @@ jest.mock("stripe", () =>
   })),
 );
 
+const flagResult = jest.fn();
+const capture = jest.fn();
+jest.mock("posthog-node", () => ({
+  PostHog: jest.fn().mockImplementation(() => ({
+    getFeatureFlagResult: flagResult,
+    capture,
+    shutdown: jest.fn().mockResolvedValue(undefined),
+  })),
+}));
+
 import { getFunctionName } from "convex/server";
 import { database } from "../../__mocks__/abuse-database";
 import * as recovery from "../checkoutRecovery";
@@ -39,12 +49,15 @@ beforeEach(() => {
     STRIPE_SECRET_KEY: "sk_test_synthetic",
     WORKOS_API_KEY: "synthetic-key",
     WORKOS_CLIENT_ID: "synthetic-client",
+    POSTHOG_PROJECT_API_KEY: "phc_synthetic",
   });
-  getUser.mockReset().mockResolvedValue({
-    id: "user_1",
+  flagResult.mockReset().mockResolvedValue({ enabled: true, variant: "test" });
+  capture.mockReset();
+  getUser.mockReset().mockImplementation(async (id: string) => ({
+    id,
     email: recipient,
     emailVerified: true,
-  });
+  }));
   retrieveCustomer.mockReset().mockResolvedValue({ id: "cus_1", metadata: {} });
   listSubscriptions.mockReset().mockResolvedValue({ data: [] });
 });
@@ -53,6 +66,11 @@ afterEach(() => {
   process.env = { ...originalEnv };
   jest.restoreAllMocks();
 });
+
+const exposures = () =>
+  capture.mock.calls.filter(
+    ([event]) => event.event === "checkout_recovery_email_exposure",
+  );
 
 const sent = () =>
   Response.json({ success: true, result: { queued: [recipient] } });
@@ -172,6 +190,58 @@ test("a throttled send is retried, and Stripe redelivery never queues twice", as
   );
 
   await attempt(rows()[0]._id);
-  expect(rows()[0]).toMatchObject({ status: "sent", attempts: 2 });
+  expect(rows()[0]).toMatchObject({
+    status: "sent",
+    attempts: 2,
+    variant: "test",
+  });
   expect(fetch).toHaveBeenCalledTimes(2);
+  // The retry keeps its arm: one assignment and one exposure.
+  expect(flagResult).toHaveBeenCalledTimes(1);
+  expect(exposures()).toHaveLength(1);
+});
+
+test("the holdout arm is exposed at the same point but gets no email", async () => {
+  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+  flagResult.mockResolvedValue({ enabled: true, variant: "control" });
+  const { enqueue, attempt, rows } = harness();
+
+  await enqueue();
+  await attempt(rows()[0]._id);
+
+  expect(fetch).not.toHaveBeenCalled();
+  expect(rows()[0]).toMatchObject({
+    status: "canceled",
+    error: "holdout",
+    variant: "control",
+  });
+  expect(exposures()).toEqual([
+    [
+      expect.objectContaining({
+        distinctId: "user_1",
+        properties: expect.objectContaining({
+          "$feature/checkout-recovery-email": "control",
+        }),
+      }),
+    ],
+  ]);
+});
+
+test("nobody is emailed or exposed while the experiment is off or unconfigured", async () => {
+  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+  const { enqueue, attempt, rows } = harness();
+
+  flagResult.mockResolvedValue({ enabled: false });
+  await enqueue({ userId: "user_off" });
+  await attempt(rows()[0]._id);
+  delete process.env.POSTHOG_PROJECT_API_KEY;
+  await enqueue({ userId: "user_unconfigured" });
+  await attempt(rows()[1]._id);
+
+  expect(fetch).not.toHaveBeenCalled();
+  expect(exposures()).toHaveLength(0);
+  expect(rows().map((row) => row.error)).toEqual([
+    "experiment_off",
+    "experiment_not_configured",
+  ]);
 });
