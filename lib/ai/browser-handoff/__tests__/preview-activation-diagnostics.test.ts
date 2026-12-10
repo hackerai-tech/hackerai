@@ -1557,45 +1557,39 @@ describe("actual phLogger to OTLP export", () => {
     expectBaselineSurvives(attributes, fields);
   });
 
-  it("exports the completed-OPEN pre-connect state last beside a full daemon deadline context", async () => {
-    const fields = {
-      ...routeFields(captureWith(DEADLINE_CAPTURE_KEYS)),
-      capture_sdk_delivered_exit_progress_v1: "write_deadline",
-      [COMPLETED_OPEN_PRECONNECT_KEYS[0]]: "present",
-    };
-    // With the client tuple, the route's whole 72-field cap.
-    expect(Object.keys(fields)).toHaveLength(71);
-    const attributes = await exported(
-      fields,
-      previewCaptureUrl(ENDPOINT, true, 1, READER),
-    );
-    expect(
-      attributes.find(
-        ({ key }) => key === "capture_completed_open_preconnect_held_v1",
-      )?.value,
-    ).toEqual({ stringValue: "present" });
-    expectBaselineSurvives(attributes, fields);
-  });
-
-  it("exports the live-other pre-connect state last beside a full daemon deadline context", async () => {
-    const fields = {
-      ...routeFields(captureWith(DEADLINE_CAPTURE_KEYS)),
-      capture_sdk_delivered_exit_progress_v1: "write_deadline",
-      [LIVE_OTHER_PRECONNECT_KEYS[0]]: "absent",
-    };
-    // With the client tuple, the route's whole 72-field cap.
-    expect(Object.keys(fields)).toHaveLength(71);
-    const attributes = await exported(
-      fields,
-      previewCaptureUrl(ENDPOINT, true, 1, READER),
-    );
-    expect(
-      attributes.find(
-        ({ key }) => key === "capture_live_other_preconnect_held_v1",
-      )?.value,
-    ).toEqual({ stringValue: "absent" });
-    expectBaselineSurvives(attributes, fields);
-  });
+  it.each([
+    {
+      scope: "completed-OPEN",
+      key: COMPLETED_OPEN_PRECONNECT_KEYS[0],
+      value: "present",
+    },
+    {
+      scope: "live-other",
+      key: LIVE_OTHER_PRECONNECT_KEYS[0],
+      value: "absent",
+    },
+  ])(
+    "exports the $scope pre-connect state at the 72-field application cap",
+    async ({ key, value }) => {
+      const url = previewCaptureUrl(ENDPOINT, true, 1, READER);
+      // The route enriches its baseline before appending the deadline fields.
+      const fields = {
+        ...withPreviewClientContext(
+          routeFields(captureWith(DEADLINE_CAPTURE_KEYS)),
+          new URL(url, "https://app.example").searchParams,
+        ),
+        capture_sdk_delivered_exit_progress_v1: "write_deadline",
+        [key]: value,
+      };
+      expect(Object.keys(fields)).toHaveLength(72);
+      const attributes = await exported(fields, url);
+      expect(attributes).toContainEqual({
+        key: PREVIEW_CLIENT_CONTEXT_KEY,
+        value: { stringValue: `[1,1,"${READER}"]` },
+      });
+      expectBaselineSurvives(attributes, fields);
+    },
+  );
 
   it("fits the tuple beside the largest missing-socket context with its directory field", async () => {
     const fields = routeFields({
