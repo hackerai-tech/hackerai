@@ -199,8 +199,7 @@ test("a throttled send is retried, and Stripe redelivery never queues twice", as
     variant: "test",
   });
   expect(fetch).toHaveBeenCalledTimes(2);
-  // The retry keeps its arm: one assignment and one exposure.
-  expect(flagResult).toHaveBeenCalledTimes(1);
+  // The retry keeps its arm and is not exposed again.
   expect(exposures()).toHaveLength(1);
 });
 
@@ -336,5 +335,33 @@ test("a billing hold, an unsubscribe during the lookups, or account deletion sto
   expect(rows().map((row) => row.error)).toEqual([
     "account_suspended",
     "unsubscribed",
+  ]);
+});
+
+test("turning the experiment off stops a reminder already waiting to retry", async () => {
+  const fetch = jest
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValue(
+      Response.json({ errors: [{ code: 10001 }] }, { status: 429 }),
+    );
+  const { enqueue, attempt, rows } = harness();
+
+  await enqueue({ userId: "user_flag_off" });
+  await attempt(rows()[0]._id);
+  expect(rows()[0]).toMatchObject({ status: "pending", variant: "test" });
+
+  flagResult.mockResolvedValue({ enabled: false });
+  await attempt(rows()[0]._id);
+  flagResult.mockResolvedValue({ enabled: true, variant: "test" });
+  await enqueue({ userId: "user_unconfigured_retry" });
+  await attempt(rows()[1]._id);
+  expect(rows()[1]).toMatchObject({ status: "pending", variant: "test" });
+  delete process.env.POSTHOG_PROJECT_API_KEY;
+  await attempt(rows()[1]._id);
+
+  expect(fetch).toHaveBeenCalledTimes(2); // only the two throttled first sends
+  expect(rows().map((row) => [row.status, row.error])).toEqual([
+    ["canceled", "experiment_off"],
+    ["canceled", "experiment_not_configured"],
   ]);
 });

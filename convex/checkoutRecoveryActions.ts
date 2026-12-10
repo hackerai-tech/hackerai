@@ -119,8 +119,9 @@ export const deliver = internalAction({
       if ("email" in lookup) email = lookup.email;
       else outcome = lookup;
     }
-    // Eligible from here on. Assign once; a retry keeps its first arm.
-    if (!outcome && !variant) {
+    // Eligible from here on. The flag is the kill switch, so every attempt
+    // checks it; a retry keeps its first arm and is not exposed again.
+    if (!outcome) {
       const assignment = analytics
         ? await analytics.assign(claim.userId)
         : "off";
@@ -131,7 +132,7 @@ export const deliver = internalAction({
         };
       else if (assignment === "unavailable")
         outcome = { status: "retry", error: "experiment_unavailable" };
-      else {
+      else if (!variant) {
         variant = assignment;
         analytics?.capture(claim.userId, CHECKOUT_RECOVERY_EMAIL_EXPOSURE, {
           [`$feature/${CHECKOUT_RECOVERY_EMAIL_FLAG}`]: variant,
