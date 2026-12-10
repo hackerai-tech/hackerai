@@ -11,6 +11,7 @@ import {
   closeAgentApprovalSession,
 } from "@/lib/api/agent-approval-session";
 import { createAgentRunCorrelationToken } from "@/lib/api/agent-run-correlation";
+import { ChatSDKError } from "@/lib/errors";
 
 import { recoverCrashedAgentRun } from "./agent-crash-recovery";
 import { AgentCrashRecoveryReplayLimitError } from "./agent-crash-recovery-error";
@@ -26,6 +27,10 @@ const TERMINAL_STATUSES = new Set([
   "TIMED_OUT",
 ]);
 
+const PUBLIC_TOKEN_WAIT_MS = 8_000;
+// Both resume routes have a 30s function budget. Leave time to return the 503.
+const PUBLIC_TOKEN_CUTOFF_MS = 25_000;
+
 export const createAgentResumeGet =
   ({ endpoint }: { endpoint: AgentApiEndpoint }) =>
   async (req: NextRequest) => {
@@ -39,6 +44,7 @@ export const createAgentResumeGet =
       req.headers.get("x-vercel-id") ??
       undefined;
     const requestStartedAt = Date.now();
+    let tokenDeadline: ReturnType<typeof setTimeout> | undefined;
     const slowRequestInterval = setInterval(() => {
       console.warn(
         JSON.stringify({
@@ -183,20 +189,70 @@ export const createAgentResumeGet =
       }
 
       stage = "create_public_token";
+      const tokenWaitMs = Math.max(
+        0,
+        Math.min(
+          PUBLIC_TOKEN_WAIT_MS,
+          PUBLIC_TOKEN_CUTOFF_MS - (Date.now() - requestStartedAt),
+        ),
+      );
+      const publicTokenDeadlineError = (tokenCallsStarted: boolean) => {
+        try {
+          console.warn(
+            JSON.stringify({
+              timestamp: new Date().toISOString(),
+              level: "warn",
+              event: "agent_resume_public_token_deadline",
+              service: "hackerai-web",
+              agent_resume_public_token_deadline_version: 1,
+              http_status: 503,
+              endpoint,
+              action: "resume",
+              stage: "create_public_token",
+              deadline_reason:
+                tokenWaitMs < PUBLIC_TOKEN_WAIT_MS
+                  ? "handler_cutoff"
+                  : "wait_budget",
+              token_calls_started: tokenCallsStarted,
+              approval_token_required: Boolean(approvalSessionId),
+              token_wait_ms: tokenWaitMs,
+              elapsed_ms: Date.now() - requestStartedAt,
+            }),
+          );
+        } catch {
+          // Optional diagnostics must not change the deadline response.
+        }
+        return new ChatSDKError(
+          "offline:api",
+          "Reconnecting to this Agent run is taking longer than expected. Retry shortly.",
+        );
+      };
+      if (tokenWaitMs === 0) throw publicTokenDeadlineError(false);
+
+      // The SDK cannot cancel a mint. The race bounds delivery and consumes
+      // late results while leaving the run and approval session attached.
       const [publicAccessToken, approvalSessionPublicAccessToken] =
-        await Promise.all([
-          auth.createPublicToken({
-            scopes: { read: { runs: [runId] } },
-            expirationTime: "6h",
+        await Promise.race([
+          Promise.all([
+            auth.createPublicToken({
+              scopes: { read: { runs: [runId] } },
+              expirationTime: "6h",
+            }),
+            approvalSessionId
+              ? auth.createPublicToken({
+                  scopes: {
+                    write: { sessions: approvalSessionId },
+                  } as any,
+                  expirationTime: AGENT_APPROVAL_TOKEN_EXPIRATION,
+                })
+              : Promise.resolve(undefined),
+          ]),
+          new Promise<never>((_, reject) => {
+            tokenDeadline = setTimeout(
+              () => reject(publicTokenDeadlineError(true)),
+              tokenWaitMs,
+            );
           }),
-          approvalSessionId
-            ? auth.createPublicToken({
-                scopes: {
-                  write: { sessions: approvalSessionId },
-                } as any,
-                expirationTime: AGENT_APPROVAL_TOKEN_EXPIRATION,
-              })
-            : Promise.resolve(undefined),
         ]);
 
       const response = NextResponse.json({
@@ -232,6 +288,7 @@ export const createAgentResumeGet =
         },
       });
     } finally {
+      clearTimeout(tokenDeadline);
       clearInterval(slowRequestInterval);
     }
   };
