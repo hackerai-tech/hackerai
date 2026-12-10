@@ -3375,6 +3375,41 @@ async function handleSubscriptionWebhook(
     );
   }
 
+  // Abandoned-checkout reminders are queued by Checkout Session ID, so this
+  // event never touches the shared fulfillment idempotency record. Queue
+  // before the analytics branch below, which also handles expired sessions
+  // and returns; a Stripe retry after either failure is deduplicated by
+  // session ID.
+  if (event.type === "checkout.session.expired") {
+    diagnostic.phase = "checkout_recovery";
+    const request = checkoutRecoveryRequest(
+      event.data.object as Stripe.Checkout.Session,
+    );
+    if (request) {
+      try {
+        const result = await getConvexClient().mutation(
+          api.checkoutRecovery.enqueue,
+          { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, ...request },
+        );
+        phLogger.info("checkout_recovery_email_queued", {
+          stripe_event_id: event.id,
+          requested_plan: request.requestedPlan,
+          queued: result.queued,
+          reason: result.reason,
+        });
+      } catch {
+        phLogger.warn("checkout_recovery_email_queue_failed", {
+          stripe_event_id: event.id,
+        });
+        after(() => phLogger.flush());
+        return NextResponse.json(
+          { error: "Failed to queue checkout recovery" },
+          { status: 500 },
+        );
+      }
+    }
+  }
+
   // Analytics-only events must not consume the shared fulfillment idempotency
   // record: other webhook endpoints may handle the same PaymentIntent event.
   if (isCheckoutPaymentAnalyticsEvent(event.type)) {
@@ -3392,39 +3427,6 @@ async function handleSubscriptionWebhook(
       after(() => phLogger.flush());
       return NextResponse.json(
         { error: "Checkout analytics lookup failed" },
-        { status: 500 },
-      );
-    }
-  }
-
-  // Abandoned-checkout reminders are queued by Checkout Session ID, so this
-  // event never touches the shared fulfillment idempotency record.
-  if (event.type === "checkout.session.expired") {
-    diagnostic.phase = "checkout_recovery";
-    const request = checkoutRecoveryRequest(
-      event.data.object as Stripe.Checkout.Session,
-    );
-    if (!request) return NextResponse.json({ received: true });
-    try {
-      const result = await getConvexClient().mutation(
-        api.checkoutRecovery.enqueue,
-        { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, ...request },
-      );
-      phLogger.info("checkout_recovery_email_queued", {
-        stripe_event_id: event.id,
-        requested_plan: request.requestedPlan,
-        queued: result.queued,
-        reason: result.reason,
-      });
-      after(() => phLogger.flush());
-      return NextResponse.json({ received: true });
-    } catch {
-      phLogger.warn("checkout_recovery_email_queue_failed", {
-        stripe_event_id: event.id,
-      });
-      after(() => phLogger.flush());
-      return NextResponse.json(
-        { error: "Failed to queue checkout recovery" },
         { status: 500 },
       );
     }

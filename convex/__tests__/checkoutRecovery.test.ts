@@ -4,6 +4,7 @@ jest.mock("../lib/serviceFunctions", () => ({
   mutation: (definition: unknown) => definition,
   internalAction: (definition: unknown) => definition,
   internalMutation: (definition: unknown) => definition,
+  internalQuery: (definition: unknown) => definition,
 }));
 
 const getUser = jest.fn();
@@ -93,6 +94,8 @@ function harness() {
     (deliver as any).handler(
       {
         runMutation: (ref: any, args: unknown) =>
+          run(getFunctionName(ref).split(":")[1] as any, args),
+        runQuery: (ref: any, args: unknown) =>
           run(getFunctionName(ref).split(":")[1] as any, args),
       },
       { recoveryId },
@@ -243,5 +246,95 @@ test("nobody is emailed or exposed while the experiment is off or unconfigured",
   expect(rows().map((row) => row.error)).toEqual([
     "experiment_off",
     "experiment_not_configured",
+  ]);
+});
+
+test("the 30-day window runs from delivery, so a retried send still blocks the next session", async () => {
+  jest
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(
+      Response.json({ errors: [{ code: 10001 }] }, { status: 429 }),
+    )
+    .mockResolvedValue(sent());
+  const now = jest.spyOn(Date, "now");
+  const { enqueue, attempt, rows } = harness();
+  const start = 1_800_000_000_000;
+
+  now.mockReturnValue(start);
+  await enqueue();
+  await attempt(rows()[0]._id);
+  now.mockReturnValue(start + 60_000);
+  await attempt(rows()[0]._id);
+  expect(rows()[0]).toMatchObject({ status: "sent", sent_at: start + 60_000 });
+
+  now.mockReturnValue(start + recovery.CHECKOUT_RECOVERY_WINDOW_MS + 30_000);
+  await expect(enqueue()).resolves.toEqual({
+    queued: false,
+    reason: "recently_reminded",
+  });
+  now.mockReturnValue(start + recovery.CHECKOUT_RECOVERY_WINDOW_MS + 61_000);
+  await expect(enqueue()).resolves.toEqual({ queued: true });
+});
+
+test("an older live subscription behind a page of canceled ones still blocks the reminder", async () => {
+  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+  listSubscriptions
+    .mockResolvedValueOnce({
+      data: [{ id: "sub_canceled", status: "canceled" }],
+      has_more: true,
+    })
+    .mockResolvedValueOnce({
+      data: [{ id: "sub_live", status: "active" }],
+      has_more: false,
+    });
+  const { enqueue, attempt, rows } = harness();
+
+  await enqueue();
+  await attempt(rows()[0]._id);
+
+  expect(listSubscriptions).toHaveBeenLastCalledWith(
+    expect.objectContaining({ starting_after: "sub_canceled" }),
+  );
+  expect(fetch).not.toHaveBeenCalled();
+  expect(rows()[0]).toMatchObject({ error: "already_subscribed" });
+});
+
+test("a billing hold, an unsubscribe during the lookups, or account deletion stops the reminder", async () => {
+  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+  const { ctx, run, enqueue, attempt, rows } = harness();
+
+  // A non-fraud dispute holds billing without blocking chat access.
+  await ctx.db.insert("user_suspensions", {
+    user_id: "user_hold",
+    status: "active",
+    category: "dispute_billing_hold",
+  });
+  await enqueue({ userId: "user_hold" });
+  await attempt(rows()[0]._id);
+
+  // The user unsubscribes from an older reminder while WorkOS is answering.
+  await enqueue({ userId: "user_racing" });
+  getUser.mockImplementationOnce(async (id: string) => {
+    await run("unsubscribe", {
+      serviceKey,
+      token: rows()[1].unsubscribe_token,
+    });
+    return { id, email: recipient, emailVerified: true };
+  });
+  await attempt(rows()[1]._id);
+
+  await ctx.db.insert("user_deletion_fences", {
+    user_id: "user_deleted",
+    started_at: 1,
+  });
+  await expect(enqueue({ userId: "user_deleted" })).resolves.toEqual({
+    queued: false,
+    reason: "account_deleted",
+  });
+
+  expect(fetch).not.toHaveBeenCalled();
+  expect(rows().map((row) => row.error)).toEqual([
+    "account_suspended",
+    "unsubscribed",
   ]);
 });

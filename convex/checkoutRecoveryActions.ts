@@ -66,14 +66,20 @@ async function checkCustomer(customerId: string): Promise<Outcome | null> {
       return { status: "canceled", error: "customer_deleted" };
     if (customer.metadata?.blocked === "true")
       return { status: "canceled", error: "customer_blocked" };
-    const subscriptions = await stripe.subscriptions.list({
-      customer: customerId,
-      status: "all",
-      limit: 20,
-    });
-    if (subscriptions.data.some((sub) => SUBSCRIBED_STATUSES.has(sub.status)))
-      return { status: "canceled", error: "already_subscribed" };
-    return null;
+    // Newest first; an older live subscription can sit behind canceled ones.
+    let startingAfter: string | undefined;
+    for (;;) {
+      const page = await stripe.subscriptions.list({
+        customer: customerId,
+        status: "all",
+        limit: 100,
+        ...(startingAfter ? { starting_after: startingAfter } : {}),
+      });
+      if (page.data.some((sub) => SUBSCRIBED_STATUSES.has(sub.status)))
+        return { status: "canceled", error: "already_subscribed" };
+      if (!page.has_more || page.data.length === 0) return null;
+      startingAfter = page.data[page.data.length - 1].id;
+    }
   } catch {
     return { status: "retry", error: "stripe_lookup_failed" };
   }
@@ -133,6 +139,13 @@ export const deliver = internalAction({
           requested_plan: claim.requestedPlan,
         });
       }
+    }
+    if (!outcome && variant === "test") {
+      const blocker = await ctx.runQuery(
+        internal.checkoutRecovery.sendBlocker,
+        { userId: claim.userId },
+      );
+      if (blocker) outcome = { status: "canceled", error: blocker };
     }
     if (!outcome)
       outcome =

@@ -49,6 +49,7 @@ import {
   RESUME_PURCHASE_CONFLICT,
 } from "@/lib/billing/pause-resume-purchase";
 import { hasRecentCanceledRenewalAtRisk } from "@/lib/billing/canceled-renewal-invoice";
+import { PROMOTIONS_CONSENT_UNAVAILABLE_KEY } from "@/lib/billing/checkout-recovery";
 
 function canManageOrganizationBilling(
   membership: Awaited<
@@ -836,7 +837,15 @@ const handleSubscribe = async (req: NextRequest) => {
           route: "/api/subscribe",
           checkout_attempt_id: checkoutAttemptId,
         });
-        session = await stripe.checkout.sessions.create(sessionParams);
+        // Without the checkbox nobody could decline, so the expiry webhook
+        // must not treat this session as consent to a reminder.
+        session = await stripe.checkout.sessions.create({
+          ...sessionParams,
+          metadata: {
+            ...sessionParams.metadata,
+            [PROMOTIONS_CONSENT_UNAVAILABLE_KEY]: "true",
+          },
+        });
       }
     } else {
       const previousCheckoutAttemptId = session.metadata?.checkoutAttemptId;

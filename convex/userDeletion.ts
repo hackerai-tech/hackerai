@@ -54,6 +54,8 @@ export const USER_DELETION_TABLE_POLICY = {
     "new_payer_reviews",
     "saved_logins",
     "browser_handoffs",
+    "checkout_recovery_emails",
+    "email_opt_outs",
   ],
   anonymize: [
     "usage_logs",
@@ -549,6 +551,18 @@ async function cleanupUserDataForUser(
   >(ctx, budget, "browser_handoffs", "by_user_id", (q) =>
     q.eq("user_id", userId),
   );
+  const checkoutRecoveryEmailsBatch = await collectByIndexBatch<
+    Doc<"checkout_recovery_emails">
+  >(ctx, budget, "checkout_recovery_emails", "by_user_and_created", (q) =>
+    q.eq("user_id", userId),
+  );
+  const emailOptOutsBatch = await collectByIndexBatch<Doc<"email_opt_outs">>(
+    ctx,
+    budget,
+    "email_opt_outs",
+    "by_user_and_kind",
+    (q) => q.eq("user_id", userId),
+  );
   const localSandboxTokensBatch = await collectByIndexBatch<
     Doc<"local_sandbox_tokens">
   >(ctx, budget, "local_sandbox_tokens", "by_user_id", (q) =>
@@ -679,6 +693,8 @@ async function cleanupUserDataForUser(
     newPayerReviewBatch,
     savedLoginsBatch,
     browserHandoffsBatch,
+    checkoutRecoveryEmailsBatch,
+    emailOptOutsBatch,
   ];
   stats.hasMore ||= deletionBatches.some((batch) => batch.hasMore);
 
@@ -933,6 +949,14 @@ async function cleanupUserDataForUser(
     browserHandoffsBatch.docs,
     mode,
   );
+  await deleteDocs(
+    ctx,
+    stats,
+    "checkout_recovery_emails",
+    checkoutRecoveryEmailsBatch.docs,
+    mode,
+  );
+  await deleteDocs(ctx, stats, "email_opt_outs", emailOptOutsBatch.docs, mode);
 
   const cancellationReasonsBatch = await collectByIndexBatch<
     Doc<"cancellation_reasons">

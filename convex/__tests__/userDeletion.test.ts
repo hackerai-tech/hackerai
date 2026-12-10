@@ -732,6 +732,14 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
       { _id: "handoff-user", user_id: userId, chat_id: "chat-1" },
       { _id: "handoff-other", user_id: otherUserId, chat_id: "chat-other-id" },
     ],
+    checkout_recovery_emails: [
+      { _id: "recovery-user", user_id: userId, created_at: 1 },
+      { _id: "recovery-other", user_id: otherUserId, created_at: 1 },
+    ],
+    email_opt_outs: [
+      { _id: "opt-out-user", user_id: userId, kind: "lifecycle" },
+      { _id: "opt-out-other", user_id: otherUserId, kind: "lifecycle" },
+    ],
     revenue_events: [
       {
         _id: "revenue-user-entity",
@@ -1031,6 +1039,14 @@ describe("userDeletion", () => {
     expect(row(tables, "saved_logins", "saved-login-other")).toBeTruthy();
     expect(row(tables, "browser_handoffs", "handoff-user")).toBeUndefined();
     expect(row(tables, "browser_handoffs", "handoff-other")).toBeTruthy();
+    expect(
+      row(tables, "checkout_recovery_emails", "recovery-user"),
+    ).toBeUndefined();
+    expect(
+      row(tables, "checkout_recovery_emails", "recovery-other"),
+    ).toBeTruthy();
+    expect(row(tables, "email_opt_outs", "opt-out-user")).toBeUndefined();
+    expect(row(tables, "email_opt_outs", "opt-out-other")).toBeTruthy();
     expect(row(tables, "chats", "chat-other")).toBeTruthy();
     expect(
       row(tables, "finding_variant_hunts", "variant-hunt-user"),

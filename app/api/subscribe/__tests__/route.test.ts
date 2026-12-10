@@ -1215,6 +1215,10 @@ describe("POST /api/subscribe", () => {
     expect(mockCreateCheckoutSession.mock.calls[1][0]).not.toHaveProperty(
       "consent_collection",
     );
+    // Nobody could opt out of this session, so its expiry sends no reminder.
+    expect(mockCreateCheckoutSession.mock.calls[1][0]).toMatchObject({
+      metadata: { promotionsConsentUnavailable: "true" },
+    });
   });
 
   it("fails closed if Pro monthly lookup still resolves to $25", async () => {

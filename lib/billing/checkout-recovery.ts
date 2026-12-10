@@ -1,5 +1,12 @@
 import type Stripe from "stripe";
 
+/**
+ * Checkout Session metadata set when Stripe refused the promotions checkbox.
+ * Such a session never offered an opt-out, so it gets no reminder.
+ */
+export const PROMOTIONS_CONSENT_UNAVAILABLE_KEY =
+  "promotionsConsentUnavailable";
+
 export type CheckoutRecoveryRequest = {
   sessionId: string;
   userId: string;
@@ -28,6 +35,7 @@ export function checkoutRecoveryRequest(
     session.status !== "expired" ||
     session.payment_status === "paid" ||
     metadata.checkoutType !== "new_subscription" ||
+    metadata[PROMOTIONS_CONSENT_UNAVAILABLE_KEY] === "true" ||
     !metadata.userId ||
     !metadata.requestedPlan ||
     !customerId ||

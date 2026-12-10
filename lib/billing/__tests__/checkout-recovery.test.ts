@@ -37,6 +37,18 @@ describe("checkoutRecoveryRequest", () => {
     ["a paid session", { payment_status: "paid" }],
     ["an extra-usage purchase", { mode: "payment" }],
     ["a session not started by /api/subscribe", { metadata: { userId: "u" } }],
+    [
+      "a session created without the promotions checkbox",
+      {
+        consent: null,
+        metadata: {
+          userId: "user_1",
+          requestedPlan: "pro-monthly-plan",
+          checkoutType: "new_subscription",
+          promotionsConsentUnavailable: "true",
+        },
+      },
+    ],
   ] as const)("ignores %s", (_label, overrides) => {
     expect(
       checkoutRecoveryRequest(

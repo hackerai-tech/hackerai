@@ -1,9 +1,13 @@
 import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
-import { internalMutation, mutation } from "./lib/serviceFunctions";
+import type { QueryCtx } from "./_generated/server";
+import {
+  internalMutation,
+  internalQuery,
+  mutation,
+} from "./lib/serviceFunctions";
 import { validateServiceKey } from "./lib/utils";
-import { getActiveChatAccessBlockingSuspension } from "./lib/chatAccessSuspensions";
 import { notifyMailConfigured } from "../lib/notify-mail";
 
 /**
@@ -19,13 +23,57 @@ const MAX_ATTEMPTS = 4;
 // Longer than the Stripe, WorkOS and send timeouts together.
 const SEND_LEASE_MS = 120_000;
 
-type RecoveryStatus = Doc<"checkout_recovery_emails">["status"];
-const COUNTS_TOWARD_WINDOW: ReadonlySet<RecoveryStatus> = new Set([
-  "pending",
-  "sending",
-  "sent",
-  "uncertain",
-]);
+// Retries finish within about 21 minutes of enqueue; a day covers any row
+// whose delivery time could still fall inside the window.
+const WINDOW_LOOKBACK_MS = CHECKOUT_RECOVERY_WINDOW_MS + 24 * 60 * 60 * 1000;
+
+/** True while this row blocks another reminder to the same user. */
+function holdsWindow(row: Doc<"checkout_recovery_emails">, now: number) {
+  const since = now - CHECKOUT_RECOVERY_WINDOW_MS;
+  switch (row.status) {
+    case "pending":
+    case "sending":
+      return true;
+    case "sent":
+      return (row.sent_at ?? row.updated_at) >= since;
+    case "uncertain":
+      return row.updated_at >= since;
+    default:
+      return false;
+  }
+}
+
+async function hasOptedOut(ctx: Pick<QueryCtx, "db">, userId: string) {
+  return (
+    (await ctx.db
+      .query("email_opt_outs")
+      .withIndex("by_user_and_kind", (q) =>
+        q.eq("user_id", userId).eq("kind", "lifecycle"),
+      )
+      .first()) !== null
+  );
+}
+
+// Any active suspension, including a billing hold, blocks upgrade reminders.
+async function isSuspended(ctx: Pick<QueryCtx, "db">, userId: string) {
+  return (
+    (await ctx.db
+      .query("user_suspensions")
+      .withIndex("by_user_and_status", (q) =>
+        q.eq("user_id", userId).eq("status", "active"),
+      )
+      .first()) !== null
+  );
+}
+
+async function isBeingDeleted(ctx: Pick<QueryCtx, "db">, userId: string) {
+  return (
+    (await ctx.db
+      .query("user_deletion_fences")
+      .withIndex("by_user_id", (q) => q.eq("user_id", userId))
+      .first()) !== null
+  );
+}
 
 function randomToken(): string {
   const bytes = new Uint8Array(32);
@@ -52,6 +100,9 @@ export const enqueue = mutation({
     validateServiceKey(args.serviceKey);
     if (!notifyMailConfigured())
       return { queued: false, reason: "not_configured" };
+    // A delayed webhook must not recreate rows for a deleted account.
+    if (await isBeingDeleted(ctx, args.userId))
+      return { queued: false, reason: "account_deleted" };
 
     const existing = await ctx.db
       .query("checkout_recovery_emails")
@@ -64,25 +115,17 @@ export const enqueue = mutation({
     const now = Date.now();
     let skipReason: string | undefined;
     if (args.promotionsConsent === "opt_out") skipReason = "consent_declined";
-    else if (
-      await ctx.db
-        .query("email_opt_outs")
-        .withIndex("by_user_and_kind", (q) =>
-          q.eq("user_id", args.userId).eq("kind", "lifecycle"),
-        )
-        .first()
-    )
-      skipReason = "unsubscribed";
+    else if (await hasOptedOut(ctx, args.userId)) skipReason = "unsubscribed";
     else {
       const recent = await ctx.db
         .query("checkout_recovery_emails")
         .withIndex("by_user_and_created", (q) =>
           q
             .eq("user_id", args.userId)
-            .gte("created_at", now - CHECKOUT_RECOVERY_WINDOW_MS),
+            .gte("created_at", now - WINDOW_LOOKBACK_MS),
         )
         .collect();
-      if (recent.some((row) => COUNTS_TOWARD_WINDOW.has(row.status)))
+      if (recent.some((row) => holdsWindow(row, now)))
         skipReason = "recently_reminded";
     }
 
@@ -134,18 +177,12 @@ export const claim = internalMutation({
       });
       return null;
     };
-    // The user may unsubscribe or be banned while a retry waits.
-    if (
-      await ctx.db
-        .query("email_opt_outs")
-        .withIndex("by_user_and_kind", (q) =>
-          q.eq("user_id", row.user_id).eq("kind", "lifecycle"),
-        )
-        .first()
-    )
-      return cancel("unsubscribed");
-    if (await getActiveChatAccessBlockingSuspension(ctx, row.user_id))
-      return cancel("account_suspended");
+    // The user may unsubscribe, be suspended or start account deletion while
+    // a retry waits.
+    if (await hasOptedOut(ctx, row.user_id)) return cancel("unsubscribed");
+    if (await isSuspended(ctx, row.user_id)) return cancel("account_suspended");
+    if (await isBeingDeleted(ctx, row.user_id))
+      return cancel("account_deleted");
 
     const attempt = row.attempts + 1;
     await ctx.db.patch(recoveryId, {
@@ -168,6 +205,26 @@ export const claim = internalMutation({
       attempt,
       variant: row.variant,
     };
+  },
+});
+
+/**
+ * Rechecked right before the send, after the Stripe and WorkOS lookups, so an
+ * unsubscribe or suspension during those calls still stops this reminder.
+ */
+export const sendBlocker = internalQuery({
+  args: { userId: v.string() },
+  returns: v.union(
+    v.null(),
+    v.literal("unsubscribed"),
+    v.literal("account_suspended"),
+    v.literal("account_deleted"),
+  ),
+  handler: async (ctx, { userId }) => {
+    if (await hasOptedOut(ctx, userId)) return "unsubscribed";
+    if (await isSuspended(ctx, userId)) return "account_suspended";
+    if (await isBeingDeleted(ctx, userId)) return "account_deleted";
+    return null;
   },
 });
 
