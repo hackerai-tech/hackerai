@@ -383,7 +383,7 @@ describe("POST /api/subscribe", () => {
               id: "cs_existing",
               url: "https://stripe.example/existing-checkout",
               success_url: "https://hackerai.example/?refresh=entitlements",
-              cancel_url: "https://hackerai.example/",
+              cancel_url: "https://hackerai.example/#pricing",
               metadata: {
                 workOSOrganizationId: "org_team",
                 requestedPlan: "ultra-monthly-plan",
@@ -568,7 +568,7 @@ describe("POST /api/subscribe", () => {
             id: "cs_old_25",
             url: "https://stripe.example/old-checkout",
             success_url: "https://hackerai.example/?refresh=entitlements",
-            cancel_url: "https://hackerai.example/",
+            cancel_url: "https://hackerai.example/#pricing",
             metadata: {
               workOSOrganizationId: "org_team",
               requestedPlan: plan,
@@ -626,7 +626,7 @@ describe("POST /api/subscribe", () => {
             id: "cs_existing",
             url: "https://stripe.example/existing-checkout",
             success_url: "https://hackerai.example/?refresh=entitlements",
-            cancel_url: "https://hackerai.example/",
+            cancel_url: "https://hackerai.example/#pricing",
             metadata: {
               workOSOrganizationId: "org_team",
               requestedPlan: plan,
@@ -682,7 +682,7 @@ describe("POST /api/subscribe", () => {
           id: "cs_stale_branch",
           url: "https://stripe.example/stale-checkout",
           success_url: "https://hackerai.example/?refresh=entitlements",
-          cancel_url: "https://hackerai.example/",
+          cancel_url: "https://hackerai.example/#pricing",
           metadata: {
             workOSOrganizationId: "org_team",
             requestedPlan: "pro-monthly-plan",
@@ -709,7 +709,7 @@ describe("POST /api/subscribe", () => {
           success_url:
             "https://hackerai-regional-deployment-hackerai.vercel.app/?refresh=entitlements",
           cancel_url:
-            "https://hackerai-regional-deployment-hackerai.vercel.app/",
+            "https://hackerai-regional-deployment-hackerai.vercel.app/#pricing",
         }),
       );
     } finally {
@@ -1401,6 +1401,76 @@ describe("POST /api/subscribe", () => {
     expect(binding).toBeGreaterThanOrEqual(0);
     expect(mockConvexMutation.mock.invocationCallOrder[binding]).toBeLessThan(
       mockCreateCheckoutSession.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("preserves a valid chat returnPath on success and cancel URLs and rejects unsafe paths", async () => {
+    mockListOrganizationMemberships.mockResolvedValue({ data: [] } as never);
+    mockCreateOrganization.mockResolvedValue({ id: "org_new" } as never);
+    mockCreateCustomer.mockResolvedValue({
+      id: "cus_new",
+      metadata: {},
+    } as never);
+    const { POST } = await import("../route");
+
+    const chatResponse = await POST(
+      makeRequest({ plan: "pro-monthly-plan", returnPath: "/c/pentest_123" }),
+    );
+    expect(chatResponse.status).toBe(200);
+    expect(mockCreateCheckoutSession).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        success_url:
+          "https://hackerai.example/c/pentest_123?refresh=entitlements",
+        cancel_url: "https://hackerai.example/c/pentest_123#pricing",
+      }),
+    );
+
+    for (const unsafePath of [
+      "https://evil.example/c/abc",
+      "//evil.example/c/abc",
+      "/\\evil.example",
+      "/pricing",
+      "/c/bad/nested",
+    ]) {
+      const response = await POST(
+        makeRequest({ plan: "pro-monthly-plan", returnPath: unsafePath }),
+      );
+      expect(response.status).toBe(200);
+      expect(mockCreateCheckoutSession).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          success_url: "https://hackerai.example/?refresh=entitlements",
+          cancel_url: "https://hackerai.example/#pricing",
+        }),
+      );
+    }
+  });
+
+  it("enables tax ID collection and team cancel hash for Team checkouts", async () => {
+    mockListOrganizationMemberships.mockResolvedValue({ data: [] } as never);
+    mockCreateOrganization.mockResolvedValue({ id: "org_new" } as never);
+    mockCreateCustomer.mockResolvedValue({
+      id: "cus_new",
+      metadata: {},
+    } as never);
+    const { POST } = await import("../route");
+
+    const response = await POST(
+      makeRequest({
+        plan: "team-yearly-plan",
+        quantity: 2,
+        returnPath: "/c/team_chat",
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockCreateCheckoutSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tax_id_collection: { enabled: true },
+        customer_update: { name: "auto", address: "auto" },
+        success_url:
+          "https://hackerai.example/?refresh=entitlements&team-welcome=true",
+        cancel_url:
+          "https://hackerai.example/c/team_chat#team-pricing-seat-selection",
+      }),
     );
   });
 });

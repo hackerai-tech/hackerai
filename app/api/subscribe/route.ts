@@ -69,6 +69,34 @@ function clearReferralCookies(response: NextResponse) {
   response.cookies.delete(REFERRAL_COOKIE_CREATED_AT_NAME);
 }
 
+function sanitizeReturnPath(raw: unknown, baseUrl: string): string {
+  if (typeof raw !== "string") return "/";
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    !trimmed.startsWith("/") ||
+    trimmed.startsWith("//") ||
+    trimmed.includes("\\") ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return "/";
+  }
+  try {
+    const baseOrigin = new URL(baseUrl).origin;
+    const resolved = new URL(trimmed, baseOrigin);
+    if (resolved.origin !== baseOrigin) return "/";
+    if (
+      resolved.pathname === "/" ||
+      /^\/c\/[A-Za-z0-9_-]{1,128}$/.test(resolved.pathname)
+    ) {
+      return resolved.pathname;
+    }
+    return "/";
+  } catch {
+    return "/";
+  }
+}
+
 function isReusableCheckoutSession(
   session: Stripe.Checkout.Session,
   {
@@ -79,6 +107,7 @@ function isReusableCheckoutSession(
     successUrl,
     cancelUrl,
     renewalMessage,
+    requireTaxIdCollection,
   }: {
     organizationId: string;
     requestedPlan: string;
@@ -87,6 +116,7 @@ function isReusableCheckoutSession(
     successUrl: string;
     cancelUrl: string;
     renewalMessage: string;
+    requireTaxIdCollection: boolean;
   },
 ): boolean {
   if (!session.url) return false;
@@ -98,6 +128,8 @@ function isReusableCheckoutSession(
     return false;
   // Stripe doesn't let us update the submit text on an open session.
   if (session.custom_text?.submit?.message !== renewalMessage) return false;
+  if (requireTaxIdCollection && !session.tax_id_collection?.enabled)
+    return false;
   if (session.success_url !== successUrl || session.cancel_url !== cancelUrl)
     return false;
   if (session.metadata?.workOSOrganizationId !== organizationId) return false;
@@ -230,6 +262,7 @@ async function findReusableCheckoutSession({
   successUrl,
   cancelUrl,
   renewalMessage,
+  requireTaxIdCollection,
 }: {
   customerId: string;
   organizationId: string;
@@ -239,6 +272,7 @@ async function findReusableCheckoutSession({
   successUrl: string;
   cancelUrl: string;
   renewalMessage: string;
+  requireTaxIdCollection: boolean;
 }): Promise<Stripe.Checkout.Session | undefined> {
   let startingAfter: string | undefined;
 
@@ -258,6 +292,7 @@ async function findReusableCheckoutSession({
         successUrl,
         cancelUrl,
         renewalMessage,
+        requireTaxIdCollection,
       }),
     );
 
@@ -288,6 +323,7 @@ const handleSubscribe = async (req: NextRequest) => {
     const body = await req.json().catch(() => ({}));
     const requestedPlan: string | undefined = body?.plan;
     const requestedQuantity: number | undefined = body?.quantity;
+    const requestedReturnPath: unknown = body?.returnPath;
     const checkoutAttemptId =
       normalizeCheckoutAttemptId(body?.checkoutAttemptId) ??
       createCheckoutAttemptId();
@@ -658,19 +694,23 @@ const handleSubscribe = async (req: NextRequest) => {
     }
 
     // Build success and cancel URLs with a refresh hint so the client can refresh
-    // entitlements exactly when returning from checkout/billing portal
-    const successUrl = new URL(baseUrl);
+    // entitlements exactly when returning from checkout/billing portal.
+    const isTeamPlan =
+      subscriptionLevel === "team-monthly-plan" ||
+      subscriptionLevel === "team-yearly-plan";
+    const returnPath = sanitizeReturnPath(requestedReturnPath, baseUrl);
+    // Team welcome dialog is mounted on /, while personal checkouts resume
+    // directly in the active chat when started from /c/[id].
+    const successUrl = new URL(isTeamPlan ? "/" : returnPath, baseUrl);
     successUrl.searchParams.set("refresh", "entitlements");
 
     // Add team welcome param for team plans
-    if (
-      subscriptionLevel === "team-monthly-plan" ||
-      subscriptionLevel === "team-yearly-plan"
-    ) {
+    if (isTeamPlan) {
       successUrl.searchParams.set("team-welcome", "true");
     }
 
-    const cancelUrl = new URL(baseUrl);
+    const cancelUrl = new URL(returnPath, baseUrl);
+    cancelUrl.hash = isTeamPlan ? "team-pricing-seat-selection" : "pricing";
 
     if (freeQuotaSubject && subscription === "free") {
       const attribution = await getConvexClient().query(
@@ -709,6 +749,7 @@ const handleSubscribe = async (req: NextRequest) => {
       successUrl: successUrl.toString(),
       cancelUrl: cancelUrl.toString(),
       renewalMessage,
+      requireTaxIdCollection: isTeamPlan,
     });
     const reusedCheckoutSession = Boolean(session);
 
@@ -716,6 +757,13 @@ const handleSubscribe = async (req: NextRequest) => {
       session = await stripe.checkout.sessions.create({
         customer: customer.id,
         billing_address_collection: "auto",
+        ...(isTeamPlan && {
+          tax_id_collection: { enabled: true },
+          customer_update: {
+            name: "auto",
+            address: "auto",
+          },
+        }),
         line_items: [
           {
             price: selectedPrice.id,

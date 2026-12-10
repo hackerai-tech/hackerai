@@ -85,6 +85,7 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
   // Check if this is a branched chat
   const isBranchedChat = !!chatData?.branched_from_chat_id;
   const showEmptyStateHeader = !hasMessages && !hasActiveChat;
+  const showActiveChatHeader = hasMessages || hasActiveChat;
   const billingEnabled = useBillingEnabled();
   const showUpgradeCta = Boolean(
     billingEnabled &&
@@ -93,26 +94,37 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
     !isCheckingProPlan &&
     subscription === "free",
   );
-  const showVisibleUpgradeCta = showEmptyStateHeader && showUpgradeCta;
+  const showVisibleUpgradeCta =
+    showUpgradeCta && (showEmptyStateHeader || showActiveChatHeader);
+  const upgradeCtaSource = showEmptyStateHeader
+    ? "empty_chat_header"
+    : "active_chat_header";
+  const upgradeCtaText = showEmptyStateHeader ? "Upgrade plan" : "Upgrade";
 
   React.useEffect(() => {
     if (!showVisibleUpgradeCta) return;
 
     captureUpgradeCtaImpression({
       surface: isMobile ? "chat_header_mobile" : "chat_header_desktop",
-      source: "empty_chat_header",
+      source: upgradeCtaSource,
       from_tier: subscription,
-      cta_text: "Upgrade plan",
+      cta_text: upgradeCtaText,
     });
-  }, [isMobile, showVisibleUpgradeCta, subscription]);
+  }, [
+    isMobile,
+    showVisibleUpgradeCta,
+    subscription,
+    upgradeCtaSource,
+    upgradeCtaText,
+  ]);
 
   const handleUpgradeClick = () => {
     // Navigate to pricing page
     redirectToPricing({
       surface: isMobile ? "chat_header_mobile" : "chat_header_desktop",
-      source: "empty_chat_header",
+      source: upgradeCtaSource,
       from_tier: subscription,
-      cta_text: "Upgrade plan",
+      cta_text: upgradeCtaText,
     });
   };
 
@@ -291,45 +303,58 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
                 </span>
               </div>
             </div>
-            <div className="flex items-center gap-2 flex-shrink-0 max-md:gap-0 max-md:rounded-full max-md:border max-md:border-border max-md:bg-muted/60 max-md:[&:not(:has(>:not([data-desktop-only])))]:hidden">
-              {isMobile && isInChat && showSidebarToggle && (
+            <div className="flex items-center gap-2 flex-shrink-0">
+              {showVisibleUpgradeCta && (
                 <Button
-                  variant="ghost"
-                  size="icon"
-                  aria-label="Start new task"
-                  onClick={handleNewChat}
-                  className="size-11 rounded-full"
+                  onClick={handleUpgradeClick}
+                  data-testid="active-chat-upgrade-button"
+                  className="flex items-center gap-1.5 rounded-full h-[34px] px-3 text-xs sm:text-sm font-medium bg-premium-bg text-premium-text hover:bg-premium-hover border-0 transition-all duration-200"
+                  size="sm"
                 >
-                  <SquarePen className="size-5" />
+                  <Sparkle className="h-3.5 w-3.5 fill-current" />
+                  Upgrade
                 </Button>
               )}
-              {isExistingChat && id && user && (
-                <WorkspaceFilesShortcut
-                  chatId={id}
-                  messages={messages}
-                  hasOlderMessages={hasOlderMessages}
-                />
-              )}
-              {/* Share button stays in the desktop layout so title loading does not shift it. */}
-              <button
-                aria-label="Share"
-                data-testid="share-chat-button"
-                data-desktop-only
-                onClick={() => {
-                  setHasOpenedShareDialog(true);
-                  setShowShareDialog(true);
-                }}
-                className={`relative flex-shrink-0 rounded-full h-[34px] px-3 py-0 text-sm font-medium transition-colors hover:bg-[#ffffff1a] max-md:hidden ${
-                  isExistingChat && id && taskTitle
-                    ? ""
-                    : "invisible pointer-events-none"
-                }`}
-              >
-                <div className="flex w-full items-center justify-center gap-1.5">
-                  <Share className="h-4 w-4 -ms-0.5" />
-                  Share
-                </div>
-              </button>
+              <div className="flex items-center gap-2 flex-shrink-0 max-md:gap-0 max-md:rounded-full max-md:border max-md:border-border max-md:bg-muted/60 max-md:[&:not(:has(>:not([data-desktop-only])))]:hidden">
+                {isMobile && isInChat && showSidebarToggle && (
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    aria-label="Start new task"
+                    onClick={handleNewChat}
+                    className="size-11 rounded-full"
+                  >
+                    <SquarePen className="size-5" />
+                  </Button>
+                )}
+                {isExistingChat && id && user && (
+                  <WorkspaceFilesShortcut
+                    chatId={id}
+                    messages={messages}
+                    hasOlderMessages={hasOlderMessages}
+                  />
+                )}
+                {/* Share button stays in the desktop layout so title loading does not shift it. */}
+                <button
+                  aria-label="Share"
+                  data-testid="share-chat-button"
+                  data-desktop-only
+                  onClick={() => {
+                    setHasOpenedShareDialog(true);
+                    setShowShareDialog(true);
+                  }}
+                  className={`relative flex-shrink-0 rounded-full h-[34px] px-3 py-0 text-sm font-medium transition-colors hover:bg-[#ffffff1a] max-md:hidden ${
+                    isExistingChat && id && taskTitle
+                      ? ""
+                      : "invisible pointer-events-none"
+                  }`}
+                >
+                  <div className="flex w-full items-center justify-center gap-1.5">
+                    <Share className="h-4 w-4 -ms-0.5" />
+                    Share
+                  </div>
+                </button>
+              </div>
             </div>
           </div>
         </div>

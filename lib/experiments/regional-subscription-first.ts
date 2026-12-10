@@ -21,6 +21,25 @@ export function isSubscriptionFirstCountry(
   return SUBSCRIPTION_FIRST_COUNTRIES.some((value) => value === country);
 }
 
+/**
+ * Confirmed non-regional countries can skip the client loading gate; regional
+ * countries and unknown locations (missing country headers) keep it so
+ * fail-closed gating is never bypassed when geo headers are absent.
+ */
+export function isRegionalSubscriptionFirstPossible({
+  isVercel,
+  countryCode,
+  analyticsAllowed,
+}: {
+  isVercel: boolean;
+  countryCode: string | null;
+  analyticsAllowed: boolean;
+}): boolean {
+  if (!isVercel) return false;
+  if (countryCode === null) return true;
+  return isSubscriptionFirstCountry(countryCode) && analyticsAllowed;
+}
+
 export function regionalSubscriptionProperties(
   assignment: RegionalSubscriptionAssignment,
 ) {
