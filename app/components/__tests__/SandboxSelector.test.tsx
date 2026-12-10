@@ -44,6 +44,17 @@ jest.mock("@/app/download/DownloadSection", () => ({
 }));
 
 const mockRedirectToPricing = jest.fn();
+const mockToastInfo = jest.fn();
+let mockBillingEnabled = true;
+
+jest.mock("sonner", () => ({
+  toast: { info: (...args: unknown[]) => mockToastInfo(...args) },
+}));
+
+jest.mock("@/app/contexts/BillingAvailability", () => ({
+  useBillingEnabled: () => mockBillingEnabled,
+}));
+
 jest.mock("@/app/hooks/usePricingDialog", () => ({
   redirectToPricing: (...args: unknown[]) => mockRedirectToPricing(...args),
 }));
@@ -107,6 +118,8 @@ describe("SandboxSelector", () => {
     mockGlobalState.desktopEnvironmentId = undefined;
     mockGlobalState.setAgentPermissionMode.mockClear();
     mockRedirectToPricing.mockClear();
+    mockToastInfo.mockClear();
+    mockBillingEnabled = true;
     mockPresenceConnections = [];
     global.fetch = jest.fn().mockImplementation(async () => ({
       ok: true,
@@ -481,6 +494,27 @@ describe("SandboxSelector", () => {
     });
     expect(onChange).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("keeps explanatory feedback instead of opening pricing when billing is disabled", () => {
+    mockGlobalState.subscription = "free";
+    mockBillingEnabled = false;
+    const onChange = jest.fn();
+    render(<SandboxSelector value="desktop" onChange={onChange} />);
+    fireEvent.click(
+      screen.getByRole("button", { name: /This computer reconnecting/i }),
+    );
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: /Cloud/i,
+      }),
+    );
+    expect(mockRedirectToPricing).not.toHaveBeenCalled();
+    expect(mockToastInfo).toHaveBeenCalledWith(
+      "Cloud sandbox requires a Pro plan",
+      expect.any(Object),
+    );
+    expect(screen.getByRole("dialog")).toBeVisible();
   });
 
   it("continues to prefer a connected embedded bridge", async () => {

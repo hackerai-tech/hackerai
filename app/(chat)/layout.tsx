@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import dynamic from "next/dynamic";
 import { useConvexAuth } from "convex/react";
 import Loading from "@/components/ui/loading";
@@ -70,6 +70,26 @@ export default function ChatRouteLayout({
   if (teamPricingDialogOpen && !hasOpenedTeamPricing) {
     setHasOpenedTeamPricing(true);
   }
+
+  // Client-side Next.js <Link> navigation from public pages (e.g. /pricing)
+  // to /?selectedPlan=...#team-pricing-seat-selection updates location without
+  // firing hashchange/popstate, so sync the dialog state when ChatRouteLayout mounts.
+  useEffect(() => {
+    if (
+      billingEnabled &&
+      terms.state.status !== "required" &&
+      terms.state.status !== "checking" &&
+      !teamPricingDialogOpen &&
+      window.location.hash === "#team-pricing-seat-selection"
+    ) {
+      setTeamPricingDialogOpen(true);
+    }
+  }, [
+    billingEnabled,
+    setTeamPricingDialogOpen,
+    teamPricingDialogOpen,
+    terms.state.status,
+  ]);
 
   // New accounts accept the Terms before the app mounts.
   if (terms.state.status === "required") {

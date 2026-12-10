@@ -798,6 +798,20 @@ describe("proxy", () => {
         ),
       ).toBe(false);
     }
+
+    const signupRefResponse = await proxy(
+      createRequest({
+        pathname: "/signup?ref=ABCDEF",
+        accept: "text/html",
+        userAgent: "Mozilla/5.0",
+        headers: { "x-vercel-ip-country": "US" },
+      }),
+    );
+    expect(signupRefResponse.cookies.set).toHaveBeenCalledWith(
+      "hackerai_ref",
+      "ABCDEF",
+      expect.any(Object),
+    );
   });
 
   it("honors an analytics rejection outside the EU and only deletes present cookies", async () => {

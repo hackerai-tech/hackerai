@@ -27,8 +27,10 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useState, useEffect, useMemo, useRef } from "react";
+import { toast } from "sonner";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
 import { redirectToPricing } from "@/app/hooks/usePricingDialog";
+import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { useTauri } from "@/app/hooks/useTauri";
 import { detectPlatform } from "@/app/download/DownloadSection";
 import { useGlobalState } from "@/app/contexts/GlobalState";
@@ -93,6 +95,7 @@ export function SandboxSelector({
     setConnectHovered(false);
   }, [isMobile]);
   const { isTauri } = useTauri();
+  const billingEnabled = useBillingEnabled();
   const {
     subscription,
     localConnections: connections,
@@ -398,6 +401,13 @@ export function SandboxSelector({
               key={cloudOption.id}
               onClick={() => {
                 if (isFreeUser) {
+                  if (!billingEnabled) {
+                    toast.info("Cloud sandbox requires a Pro plan", {
+                      description:
+                        "Use this computer or connect another computer for free, or upgrade to Pro for cloud access.",
+                    });
+                    return;
+                  }
                   setOpen(false);
                   redirectToPricing({
                     surface: "sandbox_selector",
@@ -412,7 +422,9 @@ export function SandboxSelector({
               }}
               className={`w-full flex items-center gap-2.5 p-2 rounded-md text-left transition-colors ${
                 isFreeUser
-                  ? "hover:bg-muted cursor-pointer"
+                  ? billingEnabled
+                    ? "hover:bg-muted cursor-pointer"
+                    : "opacity-60 cursor-not-allowed"
                   : value === cloudOption.id
                     ? "bg-accent text-accent-foreground"
                     : "hover:bg-muted"
