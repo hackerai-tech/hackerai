@@ -9,8 +9,9 @@ import { CHAT_ACCESS_BLOCKING_SUSPENSION_CATEGORIES } from "./chatAccessSuspensi
  *
  * - a ban (chat-blocking suspension), while active and for three years after
  *   it is lifted. Claims and investigations can arrive years later.
- * - any other suspension (early fraud warning, billing chargeback), while
- *   active and for one year after it is resolved.
+ * - an early fraud warning, while active and for one year after it is
+ *   resolved. A chargeback that is not for fraud (dispute_billing_hold) is a
+ *   billing matter, not misuse, and holds nothing.
  * - a new-payer review that flagged it (abuse or suspicious), for one year.
  *   Most flagged accounts are legitimate, and a later ban starts its own hold.
  * - an operator hold (data_holds), until it expires.
@@ -37,6 +38,7 @@ const ARCHIVE_PART_BYTES = 512 * 1024;
 const BAN_CATEGORIES = new Set<string>(
   CHAT_ACCESS_BLOCKING_SUSPENSION_CATEGORIES,
 );
+const NOT_HELD_CATEGORIES = new Set<string>(["dispute_billing_hold"]);
 
 export type EvidenceHold = {
   /** Copies and files kept now are kept at least until this time. */
@@ -73,6 +75,7 @@ export async function getEvidenceHold(
     .take(MAX_HOLD_SOURCES);
   countReads(suspensions.length);
   for (const suspension of suspensions) {
+    if (NOT_HELD_CATEGORIES.has(suspension.category)) continue;
     const years = BAN_CATEGORIES.has(suspension.category)
       ? BAN_HOLD_YEARS
       : FLAG_HOLD_YEARS;

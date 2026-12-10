@@ -15,6 +15,17 @@ import {
   safeCutIndex,
 } from "../lib/notes/policy";
 
+/** A held account's note is copied only when its title or content changes. */
+function changesNoteText(
+  note: { title: string; content: string },
+  updates: { title?: string; content?: string },
+) {
+  return (
+    (updates.title !== undefined && updates.title !== note.title) ||
+    (updates.content !== undefined && updates.content !== note.content)
+  );
+}
+
 // Note: Keep in sync with VALID_NOTE_CATEGORIES in types/chat.ts
 const VALID_CATEGORIES = [
   "general",
@@ -964,12 +975,13 @@ export const updateNoteForBackend = mutation({
       if (args.recheckAfter !== undefined)
         updates.recheck_after = args.recheckAfter ?? undefined;
 
-      await preserveBeforeOverwrite(
-        ctx.db,
-        "notes",
-        note,
-        "notes:updateNoteForBackend",
-      );
+      if (changesNoteText(note, updates))
+        await preserveBeforeOverwrite(
+          ctx.db,
+          "notes",
+          note,
+          "notes:updateNoteForBackend",
+        );
       await ctx.db.patch(note._id, updates);
 
       return {
@@ -1435,12 +1447,13 @@ export const updateUserNote = mutation({
         updates.tags = args.tags;
       }
 
-      await preserveBeforeOverwrite(
-        ctx.db,
-        "notes",
-        note,
-        "notes:updateUserNote",
-      );
+      if (changesNoteText(note, updates))
+        await preserveBeforeOverwrite(
+          ctx.db,
+          "notes",
+          note,
+          "notes:updateUserNote",
+        );
       await ctx.db.patch(note._id, updates);
 
       return {
