@@ -43,6 +43,7 @@ import {
 import { defaultGoalCriterion, type GoalState } from "@/lib/goals/contracts";
 import { toast } from "sonner";
 import { GoalSubmissionUnconfirmedError } from "@/lib/chat/goal-submission";
+import { useVisibleSecondTick } from "@/lib/utils/visual-activity";
 
 const stateLabels: Record<GoalState, string> = {
   queued: "Queued",
@@ -502,7 +503,7 @@ export function AgentGoalPanel({
                 aria-label={
                   expanded ? "Hide goal details" : "Show goal details"
                 }
-                className={`flex min-h-8 min-w-0 items-center gap-1.5 px-2 text-left hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${isMobile ? "max-w-full rounded-full border bg-background/95 shadow-sm backdrop-blur-md" : "flex-1 rounded-lg"}`}
+                className={`flex min-h-8 min-w-0 items-center gap-1.5 px-2 text-left hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${isMobile ? "max-w-full rounded-full border bg-background/95 shadow-sm" : "flex-1 rounded-lg"}`}
               >
                 <CircleCheck className="size-3.5 shrink-0" aria-hidden="true" />
                 <span role="status" aria-live="polite" className="shrink-0">
@@ -562,7 +563,7 @@ export function AgentGoalPanel({
                 aria-label={
                   mobileOpen ? "Hide goal controls" : "Show goal controls"
                 }
-                className="flex min-h-8 max-w-full items-center gap-1.5 rounded-full border bg-background/95 px-3 py-1 text-xs text-muted-foreground shadow-sm backdrop-blur-md transition-colors data-[state=open]:bg-foreground data-[state=open]:text-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex min-h-8 max-w-full items-center gap-1.5 rounded-full border bg-background/95 px-3 py-1 text-xs text-muted-foreground shadow-sm transition-colors data-[state=open]:bg-foreground data-[state=open]:text-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <StatusIcon
                   className={`size-3.5 shrink-0 ${mobileOpen ? "" : statusColor}`}
@@ -590,7 +591,7 @@ export function AgentGoalPanel({
               if (openingEditor.current) event.preventDefault();
               openingEditor.current = false;
             }}
-            className="w-[calc(100vw-2rem)] max-w-sm max-h-[min(60dvh,var(--radix-popover-content-available-height))] space-y-2 overflow-y-auto overscroll-contain rounded-2xl bg-popover/95 p-3 shadow-xl backdrop-blur-xl break-words [overflow-wrap:anywhere]"
+            className="w-[calc(100vw-2rem)] max-w-sm max-h-[min(60dvh,var(--radix-popover-content-available-height))] space-y-2 overflow-y-auto overscroll-contain rounded-2xl bg-popover p-3 shadow-xl break-words [overflow-wrap:anywhere]"
           >
             <p className="max-h-24 overflow-y-auto whitespace-pre-wrap text-sm">
               {goal.objective}
@@ -670,13 +671,8 @@ export function AgentGoalPanel({
 }
 
 function GoalElapsedTime({ goal }: { goal: GoalTiming }) {
-  const [now, setNow] = useState(Date.now);
   const running = isGoalTimerRunning(goal.state);
-  useEffect(() => {
-    if (!running) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [running]);
+  const now = useVisibleSecondTick(running);
   const elapsedSeconds = goalElapsedMs(goal, now) / 1000;
   // Completed durations use the same rounding as the saved message receipt.
   const seconds =

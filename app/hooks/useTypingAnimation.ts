@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { useIsVisuallyActive } from "@/lib/utils/visual-activity";
 
 interface UseTypingAnimationOptions {
   phrases: string[];
@@ -62,9 +63,11 @@ export function useTypingAnimation({
     getReducedMotionSnapshot,
     getReducedMotionServerSnapshot,
   );
+  const visuallyActive = useIsVisuallyActive();
 
   useEffect(() => {
-    if (!enabled || phrases.length === 0 || reducedMotion) return;
+    if (!enabled || phrases.length === 0 || reducedMotion || !visuallyActive)
+      return;
 
     let cancelled = false;
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -124,6 +127,7 @@ export function useTypingAnimation({
     enabled,
     phrases,
     reducedMotion,
+    visuallyActive,
     typingSpeedMs,
     deletingSpeedMs,
     pauseAfterTypeMs,

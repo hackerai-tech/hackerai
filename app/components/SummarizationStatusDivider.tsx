@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { CircleAlert, LoaderCircle, NotebookText } from "lucide-react";
 import { Shimmer } from "@/components/ai-elements/shimmer";
 import { cn } from "@/lib/utils";
+import { useVisibleSecondTick } from "@/lib/utils/visual-activity";
 
 type SummarizationStatus = "started" | "completed" | string | undefined;
 
@@ -47,21 +48,24 @@ export function SummarizationStatusDivider({
     ? message ||
       "Couldn’t summarize earlier messages. Your existing context is unchanged."
     : normalizeSummarizationLabel(status, message);
-  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const now = useVisibleSecondTick(isStarted);
+  const hasValidStartedAt =
+    typeof startedAt === "number" && Number.isFinite(startedAt);
+  const [fallbackStartedAt, setFallbackStartedAt] = useState<number | null>(
+    () => (isStarted && !hasValidStartedAt ? now : null),
+  );
+  if (isStarted && !hasValidStartedAt && fallbackStartedAt === null) {
+    setFallbackStartedAt(now);
+  } else if ((!isStarted || hasValidStartedAt) && fallbackStartedAt !== null) {
+    setFallbackStartedAt(null);
+  }
+  const effectiveStartedAt = hasValidStartedAt
+    ? startedAt
+    : (fallbackStartedAt ?? now);
+  const elapsedSeconds = isStarted
+    ? Math.max(0, Math.floor((now - effectiveStartedAt) / 1000))
+    : 0;
   const isSlow = isStarted && elapsedSeconds >= 30;
-
-  useEffect(() => {
-    if (!isStarted) return;
-    const start =
-      typeof startedAt === "number" && Number.isFinite(startedAt)
-        ? startedAt
-        : Date.now();
-    const tick = () =>
-      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - start) / 1000)));
-    tick();
-    const timer = setInterval(tick, 1000);
-    return () => clearInterval(timer);
-  }, [isStarted, startedAt]);
 
   return (
     <div

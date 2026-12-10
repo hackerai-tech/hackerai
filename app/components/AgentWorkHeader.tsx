@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useState } from "react";
+import { memo, useState } from "react";
 import type {
   KeyboardEventHandler,
   MouseEventHandler,
@@ -9,6 +9,7 @@ import type {
 } from "react";
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import { formatDuration } from "@/components/ai-elements/worked-for";
+import { useVisibleSecondTick } from "@/lib/utils/visual-activity";
 
 type AgentWorkHeaderProps = {
   canToggle: boolean;
@@ -31,25 +32,21 @@ export const AgentWorkHeader = memo(function AgentWorkHeader({
   onToggle,
   startedAt,
 }: AgentWorkHeaderProps) {
-  const [elapsedMs, setElapsedMs] = useState(() =>
-    typeof startedAt === "number" ? Math.max(0, Date.now() - startedAt) : 0,
+  const now = useVisibleSecondTick(isTiming);
+  const hasValidStartedAt =
+    typeof startedAt === "number" && Number.isFinite(startedAt);
+  const [fallbackStartedAt, setFallbackStartedAt] = useState<number | null>(
+    () => (isTiming && !hasValidStartedAt ? now : null),
   );
-
-  useEffect(() => {
-    if (!isTiming) return;
-
-    const effectiveStartedAt =
-      typeof startedAt === "number" && Number.isFinite(startedAt)
-        ? startedAt
-        : Date.now();
-    const updateElapsed = () => {
-      setElapsedMs(Math.max(0, Date.now() - effectiveStartedAt));
-    };
-
-    updateElapsed();
-    const intervalId = window.setInterval(updateElapsed, 1_000);
-    return () => window.clearInterval(intervalId);
-  }, [isTiming, startedAt]);
+  if (isTiming && !hasValidStartedAt && fallbackStartedAt === null) {
+    setFallbackStartedAt(now);
+  } else if ((!isTiming || hasValidStartedAt) && fallbackStartedAt !== null) {
+    setFallbackStartedAt(null);
+  }
+  const effectiveStartedAt = hasValidStartedAt
+    ? startedAt
+    : (fallbackStartedAt ?? now);
+  const elapsedMs = isTiming ? Math.max(0, now - effectiveStartedAt) : 0;
 
   const label = isTiming
     ? `Working for ${formatDuration(elapsedMs)}`

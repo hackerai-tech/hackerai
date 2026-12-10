@@ -37,6 +37,7 @@ import {
 import { INFLUENCER_COOKIE } from "@/lib/influencers/policy";
 import { REFERRAL_COOKIE_NAME } from "@/lib/referrals/config";
 import { IntercomSessionCleanup } from "./components/IntercomSessionCleanup";
+import { VisualActivityController } from "./components/VisualActivityController";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -171,6 +172,7 @@ export default async function RootLayout({
           initialDecisionResolved={countryCode !== null}
         >
           <AgentAutoReviewAvailabilityProvider>
+            <VisualActivityController />
             <ChunkLoadRecovery />
             <DataStreamProvider>
               <TodoBlockProvider>
