@@ -41,11 +41,7 @@ import {
   createTrackedProvider,
   supportsMultimodalToolResults,
 } from "@/lib/ai/providers";
-import { createOpenRouterCacheSessionId } from "@/lib/ai/openrouter-cache-session";
-import {
-  buildPromptCacheOptions,
-  addPromptCacheBreakpoints,
-} from "@/lib/ai/prompt-cache";
+import { addPromptCacheBreakpoints } from "@/lib/ai/prompt-cache";
 import {
   createLoadSkillTool,
   createSearchSkillsTool,
@@ -97,6 +93,10 @@ import {
   resolveSubagentAllowedToolNamesForPermissionMode,
 } from "@/lib/ai/subagents/profiles";
 import { isAgentPermissionMode, type AgentPermissionMode } from "@/types/chat";
+import {
+  buildSubagentProviderOptions,
+  getSubagentDeadlineReminder,
+} from "@/lib/ai/subagents/request-options";
 import {
   resolveSubagentModelForImageToolResults,
   resolveSubagentTextModel,
@@ -1419,18 +1419,14 @@ export const subagentTask = task({
             const tools = authorizedTools;
 
             const provider = createTrackedProvider();
-            const getCacheOptions = (modelName: string) => {
-              const requestedModelSlug =
-                provider.languageModel(modelName).modelId;
-              return buildPromptCacheOptions(
-                requestedModelSlug,
-                createOpenRouterCacheSessionId({
-                  chatId: row.subagent_id,
-                  mode: "subagent",
-                  requestedModelSlug,
-                }),
-              );
-            };
+            const getProviderOptions = (modelName: string) =>
+              buildSubagentProviderOptions({
+                userId: row.user_id,
+                subagentId: row.subagent_id,
+                modelName,
+                requestedModelSlug: provider.languageModel(modelName).modelId,
+                subscription: row.subscription,
+              });
             const getGuardedLanguageModel = (
               modelName: string,
               generationAttempt: number,
@@ -1713,7 +1709,7 @@ export const subagentTask = task({
                   0,
                 ),
                 system: await getSystemPrompt(),
-                providerOptions: getCacheOptions(activeModelName),
+                providerOptions: getProviderOptions(activeModelName),
                 messages: modelContext.beginAttempt(),
                 tools: structuredResultRecovery ? undefined : tools,
                 output: structuredResultRecovery
@@ -1730,18 +1726,19 @@ export const subagentTask = task({
                 abortSignal: activeAbort.signal,
                 prepareStep: async ({ messages, steps }) => {
                   await fenceProviderRequest();
-                  if (
-                    !deadlineReminderSent &&
-                    Date.now() - startedAt >=
-                      SUBAGENT_RESULT_DEADLINE_SECONDS * 1_000
-                  ) {
+                  const activeElapsedMs =
+                    activeRuntimeBudget.getElapsedTimeMs();
+                  const deadlineReminder = getSubagentDeadlineReminder({
+                    profile: row.profile,
+                    activeElapsedMs,
+                    deadlineReminderSent,
+                    deadlineSeconds: SUBAGENT_RESULT_DEADLINE_SECONDS,
+                  });
+                  if (deadlineReminder) {
                     deadlineReminderSent = true;
                     modelContext.inject({
                       role: "user",
-                      content:
-                        row.profile === "security_task"
-                          ? "Runtime deadline approaching. Stop further exploration and submit the best supported structured result now. Use a partial or blocked status when the investigation is incomplete."
-                          : "Runtime deadline approaching. Stop further exploration and submit the best supported structured result now. Use an inconclusive verdict when the validation is incomplete.",
+                      content: deadlineReminder,
                     });
                     metadata
                       .set("deadlineReminderSent", true)
@@ -1753,7 +1750,7 @@ export const subagentTask = task({
                         subagentId: row.subagent_id,
                         parentTriggerRunId: row.parent_trigger_run_id,
                         profile: row.profile,
-                        durationMs: Date.now() - startedAt,
+                        durationMs: activeElapsedMs,
                         stepCount,
                       },
                     );
@@ -1769,7 +1766,7 @@ export const subagentTask = task({
                         subagent_id: row.subagent_id,
                         parent_trigger_run_id: row.parent_trigger_run_id,
                         trigger_run_id: ctx.run.id,
-                        elapsed_ms: Date.now() - startedAt,
+                        elapsed_ms: activeElapsedMs,
                         step_count: stepCount,
                       },
                     );
@@ -1866,7 +1863,7 @@ export const subagentTask = task({
                       preparedMessages,
                       requestedModel.modelId,
                     ),
-                    providerOptions: getCacheOptions(activeModelName),
+                    providerOptions: getProviderOptions(activeModelName),
                   };
                 },
                 onError: ({ error }) => {

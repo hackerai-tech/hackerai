@@ -124,10 +124,6 @@ export const createTodoWrite = (context: ToolContext) => {
             skippedTodoIds.length > 0
               ? ` Skipped new to-do IDs with exact duplicate normalized content matching an earlier item in this write or a preserved manual to-do: ${skippedTodoIds.join(", ")}.`
               : ""
-          } Follow and update this plan as you make progress. Preserve unfinished tasks across follow-ups and summarization. Cancel only when a task is genuinely obsolete.${
-            stats.inProgress === 0
-              ? " No to-dos are marked in-progress, make sure to mark them before starting the next."
-              : ""
           }`,
           counts,
           currentTodos,
