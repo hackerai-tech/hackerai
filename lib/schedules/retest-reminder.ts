@@ -112,9 +112,12 @@ export function retestTiming(
   };
 }
 
-/** A schedule name within the 80-character limit. */
+/** A schedule name within the 80-character limit, never ending on half an emoji. */
 export function retestScheduleName(title: string): string {
-  return `Retest: ${title.trim()}`.slice(0, 80).trim();
+  return `Retest: ${title.trim()}`
+    .slice(0, 80)
+    .replace(/[\uD800-\uDBFF]$/, "")
+    .trim();
 }
 
 /**
