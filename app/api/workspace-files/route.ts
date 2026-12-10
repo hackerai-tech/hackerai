@@ -29,6 +29,7 @@ import {
   workspaceRequest,
   WorkspaceFileError,
   type WorkspaceAccessProgress,
+  type WorkspaceRequest,
 } from "@/lib/sandbox/workspace-files";
 
 export const maxDuration = 60;
@@ -313,6 +314,38 @@ function logRejection(
   }
 }
 
+/** Snapshot a pending POST before the platform deadline. Vercel provides
+ * the request metadata for correlation. A streamed body after the handler
+ * returns or an event loop stalled past the deadline is outside this scope. */
+const PENDING_WARNING_MS = 45_000;
+
+function logPending(
+  stage: Stage,
+  action: WorkspaceRequest["action"] | undefined,
+  access: WorkspaceAccess | undefined,
+) {
+  try {
+    console.warn(
+      JSON.stringify({
+        event: "workspace_files_request_pending",
+        diagnostic_version: 1,
+        stage,
+        action,
+        ...(stage === "workspace" && access
+          ? {
+              reader: access.reader,
+              ...(access.step && ACCESS_STEPS.has(access.step)
+                ? { step: access.step }
+                : {}),
+            }
+          : {}),
+      }),
+    );
+  } catch {
+    // A timer callback must never throw or affect the pending request.
+  }
+}
+
 function knownAction(body: unknown) {
   const action = workspaceRequest.shape.action.safeParse(
     typeof body === "object" && body !== null
@@ -476,13 +509,18 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  let action: string | undefined;
+  let action: WorkspaceRequest["action"] | undefined;
   const progress: { stage: Stage } = { stage: "request" };
   let access: WorkspaceAccess | undefined;
   const reject = (error: string, status: number, fields: Rejection) => {
     logRejection(status, action, fields);
     return json({ error }, status);
   };
+  // One-shot and request-local; reads the progress current when it fires.
+  const pending = setTimeout(
+    () => logPending(progress.stage, action, access),
+    PENDING_WARNING_MS,
+  );
   try {
     // Cookie-authenticated actions are same-origin, including explicit resume.
     const origin = req.headers.get("origin");
@@ -618,5 +656,7 @@ export async function POST(req: NextRequest) {
       describeFailure(error, progress.stage, workspaceDiagnostics, action),
     );
     return response;
+  } finally {
+    clearTimeout(pending);
   }
 }
