@@ -1,4 +1,8 @@
-import { reserveServiceQueryRecovery } from "./service-query-recovery";
+import {
+  reserveEdgeDnsResponseRecovery,
+  reserveServiceQueryRecovery,
+  type ServiceQueryRecoveryAttempt,
+} from "./service-query-recovery";
 import { abortableDelay } from "../utils/abortable-delay";
 import { ConvexHttpClient } from "convex/browser";
 import { getFunctionName } from "convex/server";
@@ -265,6 +269,7 @@ export function createServiceFetch(
         | "exhausted"
         | "canceled_or_deadline",
       remaining: number,
+      reason?: "cloudflare_1001_http_409",
     ) => {
       try {
         console.info(
@@ -272,6 +277,7 @@ export function createServiceFetch(
             event: "convex_service_query_recovery",
             function_name: functionName,
             outcome,
+            ...(reason ? { reason } : {}),
             remaining_scope_retries: remaining,
             max_scope_retries: 2,
             retry_deadline_ms: 1500,
@@ -281,10 +287,54 @@ export function createServiceFetch(
         // Logging cannot change the original read or its recovery decision.
       }
     };
+    /** The RPC's one extra physical attempt, from a reserved scope retry. */
+    const retry = async (
+      recovery: ServiceQueryRecoveryAttempt,
+      reason?: "cloudflare_1001_http_409",
+    ) => {
+      const retrySignal = AbortSignal.any([
+        recovery.signal,
+        ...(clientSignal ? [clientSignal] : []),
+        ...(init?.signal ? [init.signal] : []),
+      ]);
+      reportRecovery("scheduled", recovery.remaining, reason);
+      // A retry signs a new proof; first-attempt timings no longer apply.
+      proofTiming = undefined;
+      try {
+        await abortableDelay(100, retrySignal);
+        retrySignal.throwIfAborted();
+        // Sign the original arguments, never a previously signed credential.
+        // A long first attempt may have used the original proof's lifetime.
+        if ("serviceKey" in args) {
+          body.args = [
+            convexToJson(
+              (await signServiceArgs(
+                { deployment, name: body.path, type: "query" },
+                args,
+              )) as Value,
+            ),
+          ];
+        }
+        const retried = await send(retrySignal);
+        if (reason) retrySignal.throwIfAborted();
+        // Full body received, not proof of application access or user recovery.
+        reportRecovery("response_received", recovery.remaining, reason);
+        return retried;
+      } catch (retryError) {
+        reportRecovery(
+          retrySignal.aborted ? "canceled_or_deadline" : "exhausted",
+          recovery.remaining,
+          reason,
+        );
+        throw retryError;
+      }
+    };
     let received: Awaited<ReturnType<typeof send>>;
     try {
+      let firstResponse = false;
       try {
         received = await send();
+        firstResponse = true;
       } catch (error) {
         reportFailure("transport_error", error);
         if (clientSignal?.aborted || init?.signal?.aborted) throw error;
@@ -296,39 +346,25 @@ export function createServiceFetch(
           "serviceKey" in args,
         );
         if (!recovery) throw error;
-        const retrySignal = AbortSignal.any([
-          recovery.signal,
-          ...(clientSignal ? [clientSignal] : []),
-          ...(init?.signal ? [init.signal] : []),
-        ]);
-        reportRecovery("scheduled", recovery.remaining);
-        // A retry signs a new proof; first-attempt timings no longer apply.
-        proofTiming = undefined;
-        try {
-          await abortableDelay(100, retrySignal);
-          retrySignal.throwIfAborted();
-          // Sign the original arguments, never a previously signed credential.
-          // A long first attempt may have used the original proof's lifetime.
-          if ("serviceKey" in args) {
-            body.args = [
-              convexToJson(
-                (await signServiceArgs(
-                  { deployment, name: body.path, type: "query" },
-                  args,
-                )) as Value,
-              ),
-            ];
-          }
-          received = await send(retrySignal);
-          // Full body received, not proof of application access or user recovery.
-          reportRecovery("response_received", recovery.remaining);
-        } catch (retryError) {
-          reportRecovery(
-            retrySignal.aborted ? "canceled_or_deadline" : "exhausted",
-            recovery.remaining,
-          );
-          throw retryError;
-        }
+        received = await retry(recovery);
+      }
+      if (
+        firstResponse &&
+        init?.method === "POST" &&
+        !clientSignal?.aborted &&
+        !init.signal?.aborted
+      ) {
+        // Only the first response; without a retry it reaches the SDK as is.
+        const recovery = reserveEdgeDnsResponseRecovery(
+          url,
+          deployment,
+          functionName,
+          "serviceKey" in args,
+          received.response,
+          received.text,
+        );
+        if (recovery)
+          received = await retry(recovery, "cloudflare_1001_http_409");
       }
     } finally {
       clearTimeout(pendingWarning);

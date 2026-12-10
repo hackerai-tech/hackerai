@@ -2006,3 +2006,491 @@ describe("the Agent worker's first access check", () => {
     expect(recoveryOutcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
   });
 });
+
+describe("Cloudflare's DNS error on Browser handoff reads in an Agent run", () => {
+  const production = "https://convex.haiusercontent.com";
+  const STATE = "browserHandoffs:getForBackend";
+  const NOTES = "browserHandoffs:getExitNotesForBackend";
+  let restoreClientUrl: string;
+  beforeAll(() => {
+    restoreClientUrl = convexClient.getConvexUrl();
+  });
+  afterAll(() => convexClient.setConvexUrl(restoreClientUrl));
+
+  /** Synthetic page with the measured title, heading and script marker. */
+  const edgePage = ({
+    title = "DNS resolution error | convex.haiusercontent.com | Cloudflare",
+    heading = '<span data-translate="error">Error</span>\n<span>1001</span>',
+    script = "window._cf_translation = {};\nconst error = { errorCode: 1001, zone: 'fixture' };",
+    status = 409,
+    headers = {} as Record<string, string>,
+  } = {}) => {
+    const response = new Response(
+      `<!DOCTYPE html><html lang="en-US"><head><title>${title}</title></head>` +
+        `<body><div id="cf-wrapper"><h1 class="inline-block">${heading}</h1>` +
+        `<p>Cloudflare could not resolve the requested host.</p>` +
+        `<script>${script}</script></div></body></html>`,
+      { status, headers },
+    );
+    // Edge headers were not retained; keep only those a case supplies, not
+    // the constructor's default text/plain.
+    if (!("content-type" in headers)) response.headers.delete("content-type");
+    return response;
+  };
+  /** Production transport; the first send of `failing` reads answers `first`. */
+  const transport = (
+    first: () => Response,
+    failing = [STATE, NOTES],
+    respond: (path: string, attempt: number) => Response = (path) =>
+      rpcValue(
+        path === NOTES
+          ? [{ id: "note", text: "Use the staging login" }]
+          : path === STATE
+            ? { state: "agent", runActive: true }
+            : true,
+      ),
+  ) => {
+    const attempts: Record<string, number> = {};
+    globalThis.fetch = jest.fn(async (_url, init) => {
+      const { path } = JSON.parse(String(init?.body));
+      attempts[path] = (attempts[path] ?? 0) + 1;
+      if (failing.includes(path) && attempts[path] === 1) return first();
+      return respond(path, attempts[path]);
+    });
+    convexClient.setConvexUrl(production);
+    return globalThis.fetch as jest.Mock;
+  };
+  const settle = (promise: Promise<unknown>) =>
+    promise.then(
+      () => ({ status: "fulfilled" as const }),
+      (reason: unknown) => ({ status: "rejected" as const, reason }),
+    );
+  const sends = (fetch: jest.Mock, name: string) =>
+    fetch.mock.calls.filter(
+      ([, init]) => JSON.parse(String(init.body)).path === name,
+    );
+  const recoveries = () =>
+    jsonEvents().filter(
+      (entry) => entry.event === "convex_service_query_recovery",
+    );
+  const agentLong = (next: () => Promise<void>, signal?: AbortSignal) =>
+    registeredMiddleware({
+      task: "agent-long",
+      signal: signal ?? new AbortController().signal,
+      next,
+    });
+  /** A registered Browser owner, as the run's tools create it. */
+  const owner = async () => {
+    const sessions = new BrowserSessions({
+      userId: "owner",
+      chatId: "chat",
+      runId: "run_fixture",
+      agentId: "parent",
+      serviceKey: secret,
+    });
+    await sessions.prepare({
+      sandboxId: "fixture",
+      commands: { run: async () => ({ exitCode: 0, stdout: "/usr/bin" }) },
+    } as any);
+    return sessions;
+  };
+  const guardedTool = (sessions: BrowserSessions) => {
+    const execute = jest.fn(async () => "dispatched");
+    const tools = sessions.guardTools({ browser: { execute } } as any);
+    const run = () =>
+      (tools.browser.execute as any)({}, { toolCallId: "call", messages: [] });
+    return { execute, run };
+  };
+  const stateQuery = (signal?: AbortSignal) =>
+    convexClient
+      .getConvexClient(signal)
+      .query(makeFunctionReference<"query">(STATE), {
+        serviceKey: secret,
+        userId: "owner",
+        sessionId: "session",
+      });
+
+  it("recovers a Browser state read before dispatching the guarded tool once", async () => {
+    const fetch = transport(() => edgePage());
+    let result: unknown;
+    let tool!: ReturnType<typeof guardedTool>;
+    await agentLong(async () => {
+      const sessions = await owner();
+      tool = guardedTool(sessions);
+      result = await tool.run();
+      await sessions.cleanup();
+    });
+    expect(result).toBe("dispatched");
+    expect(tool.execute).toHaveBeenCalledTimes(1);
+    const bodies = sends(fetch, STATE).map(
+      ([, init]) => JSON.parse(String(init.body)).args[0],
+    );
+    expect(bodies).toHaveLength(2);
+    for (const body of bodies) {
+      expect(body).toMatchObject({ userId: "owner" });
+      expect(
+        await verifyServiceArgs(
+          { deployment: production, name: STATE, type: "query" },
+          body,
+          secret,
+        ),
+      ).toBe(true);
+    }
+    // The retry signs a new proof rather than replaying the first one.
+    expect(bodies[0].serviceKey).not.toEqual(bodies[1].serviceKey);
+    expect(recoveries()).toEqual([
+      expect.objectContaining({
+        function_name: STATE,
+        outcome: "scheduled",
+        reason: "cloudflare_1001_http_409",
+        remaining_scope_retries: 1,
+      }),
+      expect.objectContaining({
+        outcome: "response_received",
+        reason: "cloudflare_1001_http_409",
+      }),
+    ]);
+    expect(
+      JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
+    ).not.toContain(secret);
+  });
+
+  it("recovers the exit-notes read and returns the saved notes", async () => {
+    const fetch = transport(() => edgePage());
+    let notes: unknown;
+    await agentLong(async () => {
+      const sessions = await owner();
+      notes = await sessions.getExitNotes();
+      await sessions.cleanup();
+    });
+    expect(notes).toEqual([{ id: "note", text: "Use the staging login" }]);
+    expect(sends(fetch, NOTES)).toHaveLength(2);
+  });
+
+  it("fails closed when the one retry also gets the edge error", async () => {
+    const fetch = transport(
+      () => edgePage(),
+      [],
+      (path) =>
+        path === STATE || path === NOTES ? edgePage() : rpcValue(true),
+    );
+    let tool!: ReturnType<typeof guardedTool>;
+    const outcomes: unknown[] = [];
+    await agentLong(async () => {
+      const sessions = await owner();
+      tool = guardedTool(sessions);
+      outcomes.push(await settle(tool.run()));
+      outcomes.push(await settle(sessions.getExitNotes()));
+      await sessions.cleanup();
+    });
+    expect(outcomes).toEqual([
+      expect.objectContaining({ status: "rejected" }),
+      expect.objectContaining({ status: "rejected" }),
+    ]);
+    expect(tool.execute).not.toHaveBeenCalled();
+    expect(sends(fetch, STATE)).toHaveLength(2);
+    expect(sends(fetch, NOTES)).toHaveLength(2);
+  });
+
+  it.each([
+    ["the heading alone", { script: "window._cf_translation = {};" }],
+    ["the script property alone", { heading: "Something went wrong" }],
+    [
+      "Cloudflare's HTML headers",
+      {
+        headers: {
+          "content-type": "text/html; charset=UTF-8",
+          server: "cloudflare",
+        },
+      },
+    ],
+  ])("accepts the page with %s", async (_label, page) => {
+    const fetch = transport(() => edgePage(page));
+    await agentLong(async () => {
+      await expect(stateQuery()).resolves.toEqual({
+        state: "agent",
+        runActive: true,
+      });
+    });
+    expect(sends(fetch, STATE)).toHaveLength(2);
+  });
+
+  it.each([
+    ["HTTP 530", () => edgePage({ status: 530 })],
+    ["HTTP 401", () => edgePage({ status: 401 })],
+    ["HTTP 403", () => edgePage({ status: 403 })],
+    ["HTTP 429", () => edgePage({ status: 429 })],
+    [
+      "an application 409",
+      () => new Response('{"code":"Conflict"}', { status: 409 }),
+    ],
+    [
+      "the markers outside an HTML document",
+      () => {
+        const response = new Response(
+          "not an HTML document: <title>DNS resolution error | convex.haiusercontent.com | Cloudflare</title><h1>Error 1001</h1>",
+          { status: 409 },
+        );
+        response.headers.delete("content-type");
+        return response;
+      },
+    ],
+    [
+      "another host's title",
+      () =>
+        edgePage({ title: "DNS resolution error | example.com | Cloudflare" }),
+    ],
+    [
+      "extra title text",
+      () =>
+        edgePage({
+          title:
+            "DNS resolution error | convex.haiusercontent.com | Cloudflare (cached)",
+        }),
+    ],
+    [
+      "a second title",
+      () =>
+        edgePage({
+          heading:
+            "Error 1001</h1><title>DNS resolution error | convex.haiusercontent.com | Cloudflare</title><h1>",
+        }),
+    ],
+    [
+      "Error 1016 markers",
+      () =>
+        edgePage({
+          heading: "<span>Error</span> <span>1016</span>",
+          script: "const error = { errorCode: 1016 };",
+        }),
+    ],
+    [
+      "near-miss markers",
+      () =>
+        edgePage({
+          heading: "Error 10010",
+          script: "const error = { myerrorCode: 1001, errorCode: 10010 };",
+        }),
+    ],
+    [
+      "the marker outside a script",
+      () =>
+        edgePage({
+          heading: "<span>Details: errorCode: 1001,</span>",
+          script: "window._cf_translation = {};",
+        }),
+    ],
+    [
+      "a script expression in place of a literal error code",
+      () =>
+        edgePage({
+          heading: "Something went wrong",
+          script: "const error = { errorCode: 1001 - 2 };",
+        }),
+    ],
+    [
+      "a JSON content type",
+      () => edgePage({ headers: { "content-type": "application/json" } }),
+    ],
+    [
+      "another server",
+      () => edgePage({ headers: { server: "convex-backend" } }),
+    ],
+    [
+      "a contradictory Cloudflare error header",
+      () => edgePage({ headers: { "cf-error-type": "1016" } }),
+    ],
+    [
+      "an oversized body",
+      () => edgePage({ script: `errorCode: 1001;/*${"x".repeat(70_000)}*/` }),
+    ],
+  ])("does not retry %s", async (_label, page) => {
+    const fetch = transport(page);
+    await agentLong(async () => {
+      await expect(stateQuery()).rejects.toThrow();
+    });
+    expect(sends(fetch, STATE)).toHaveLength(1);
+    expect(recoveries()).toEqual([]);
+  });
+
+  const outsideAgentLong: Array<
+    [string, (read: () => Promise<unknown>) => Promise<unknown>]
+  > = [
+    [
+      "a subagent run",
+      (read) =>
+        registeredMiddleware({
+          task: "hackerai-subagent",
+          signal: new AbortController().signal,
+          next: read,
+        }),
+    ],
+    ["a web request scope", (read) => runWithServiceQueryRecovery(read)],
+    ["no scope", (read) => read()],
+    [
+      "the run's startup check",
+      (read) =>
+        agentLong(async () => {
+          await runWithStartupSuspensionReadRecovery(
+            read,
+            new AbortController().signal,
+          );
+        }),
+    ],
+  ];
+  it.each(outsideAgentLong)("does not retry in %s", async (_label, scope) => {
+    const fetch = transport(() => edgePage());
+    await expect(scope(() => stateQuery())).rejects.toThrow();
+    expect(sends(fetch, STATE)).toHaveLength(1);
+  });
+
+  it.each([
+    [
+      "an unsigned read",
+      () =>
+        convexClient
+          .getConvexClient()
+          .query(makeFunctionReference<"query">(STATE), { sessionId: "s" }),
+      STATE,
+    ],
+    [
+      "another recoverable read",
+      () =>
+        convexClient
+          .getConvexClient()
+          .query(makeFunctionReference<"query">("chats:getChatById"), {
+            serviceKey: secret,
+            id: "chat",
+          }),
+      "chats:getChatById",
+    ],
+  ])("does not retry %s", async (_label, read, name) => {
+    const fetch = transport(() => edgePage(), [name]);
+    await agentLong(async () => {
+      await expect(read()).rejects.toThrow();
+    });
+    expect(sends(fetch, name)).toHaveLength(1);
+  });
+
+  it("does not retry a non-Production deployment", async () => {
+    const fetch = transport(() => edgePage());
+    convexClient.setConvexUrl(deployment);
+    await agentLong(async () => {
+      await expect(stateQuery()).rejects.toThrow();
+    });
+    expect(sends(fetch, STATE)).toHaveLength(1);
+  });
+
+  it("does not retry a request using a method other than POST", async () => {
+    const http = jest.fn(async () => edgePage());
+    const fetch = createServiceFetch(production, http);
+    await agentLong(async () => {
+      const response = await fetch(`${production}/api/query`, {
+        method: "PUT",
+        body: JSON.stringify({
+          path: STATE,
+          format: "convex_encoded_json",
+          args: [{ serviceKey: secret, userId: "owner", sessionId: "session" }],
+        }),
+      });
+      expect(response.status).toBe(409);
+    });
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares the run's two extra reads with transport recoveries", async () => {
+    const goal = makeFunctionReference<"query">("agentGoals:getForBackend");
+    const fetch = transport(() => edgePage(), [STATE, NOTES]);
+    (fetch as jest.Mock).mockImplementationOnce(async () => {
+      throw reset();
+    });
+    await agentLong(async () => {
+      // A reset spends one; the edge error on the state read spends the other.
+      await convexClient.getConvexClient().query(goal, { serviceKey: secret });
+      await expect(stateQuery()).resolves.toMatchObject({ state: "agent" });
+      // The notes read's edge error now reaches the SDK unchanged.
+      await expect(
+        convexClient
+          .getConvexClient()
+          .query(makeFunctionReference<"query">(NOTES), {
+            serviceKey: secret,
+            userId: "owner",
+            sessionId: "session",
+          }),
+      ).rejects.toThrow("DNS resolution error");
+    });
+    expect(sends(fetch, STATE)).toHaveLength(2);
+    expect(sends(fetch, NOTES)).toHaveLength(1);
+    expect(recoveries().map((entry) => entry.reason)).toEqual([
+      undefined,
+      undefined,
+      "cloudflare_1001_http_409",
+      "cloudflare_1001_http_409",
+    ]);
+  });
+
+  it("starts no retry when the run stops during backoff", async () => {
+    const platform = new AbortController();
+    const fetch = transport(() => {
+      setTimeout(() => platform.abort(new Error("run cancelled")), 20);
+      return edgePage();
+    });
+    await agentLong(async () => {
+      await expect(stateQuery()).rejects.toThrow("run cancelled");
+    }, platform.signal);
+    expect(sends(fetch, STATE)).toHaveLength(1);
+    expect(recoveries().map((entry) => entry.outcome)).toEqual([
+      "scheduled",
+      "canceled_or_deadline",
+    ]);
+  });
+
+  it("honors the reader's own cancellation during backoff", async () => {
+    const reader = new AbortController();
+    const fetch = transport(() => {
+      setTimeout(() => reader.abort(new Error("tool aborted")), 20);
+      return edgePage();
+    });
+    await agentLong(async () => {
+      await expect(stateQuery(reader.signal)).rejects.toThrow("tool aborted");
+    });
+    expect(sends(fetch, STATE)).toHaveLength(1);
+  });
+
+  it("rejects a retry response that finishes after the run stops", async () => {
+    const platform = new AbortController();
+    const fetch = transport(
+      () => edgePage(),
+      [STATE],
+      () => {
+        platform.abort(new Error("run cancelled"));
+        return rpcValue({ state: "agent", runActive: true });
+      },
+    );
+    await agentLong(async () => {
+      await expect(stateQuery()).rejects.toThrow("run cancelled");
+    }, platform.signal);
+    expect(sends(fetch, STATE)).toHaveLength(2);
+    expect(recoveries().map((entry) => entry.outcome)).toEqual([
+      "scheduled",
+      "canceled_or_deadline",
+    ]);
+  });
+
+  it("does not recover a detached read that fails after the run ended", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const fetch = transport(() => edgePage());
+    (fetch as jest.Mock).mockImplementationOnce(async () => {
+      await gate;
+      return edgePage();
+    });
+    let detached!: Promise<unknown>;
+    await agentLong(async () => {
+      detached = settle(stateQuery());
+    });
+    release();
+    await expect(detached).resolves.toMatchObject({ status: "rejected" });
+    expect(sends(fetch, STATE)).toHaveLength(1);
+  });
+});

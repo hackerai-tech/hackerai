@@ -9,8 +9,12 @@ export interface ServiceQueryRecoveryAttempt {
   remaining: number;
 }
 
-/** Accepted only inside the Agent worker's opted-in first access check. */
-export type ServiceQueryRecoveryAdmission = "unmeasured_suspension_read";
+/**
+ * `unmeasured_suspension_read`: only inside the Agent worker's opted-in first
+ * access check. `browser_handoff_edge_dns`: only in an agent-long run scope.
+ */
+export type ServiceQueryRecoveryAdmission =
+  "unmeasured_suspension_read" | "browser_handoff_edge_dns";
 
 export const serviceQueryRecoveryRuntime = globalThis as typeof globalThis & {
   [serviceQueryRecoveryKey]?: (
@@ -85,4 +89,100 @@ export function reserveServiceQueryRecovery(
     return serviceQueryRecoveryRuntime[serviceQueryRecoveryKey]?.(
       "unmeasured_suspension_read",
     );
+}
+
+const PRODUCTION_ORIGIN = "https://convex.haiusercontent.com";
+const EDGE_DNS_TITLE =
+  "DNS resolution error | convex.haiusercontent.com | Cloudflare";
+// Bound scanning of the buffered response body in UTF-16 code units.
+const MAX_EDGE_PAGE_LENGTH = 64 * 1024;
+const MAX_ELEMENTS = 16;
+
+/**
+ * Bodies of up to `limit` lowercase `<tag>` elements, as Cloudflare writes
+ * them, found by index search so a hostile body cannot cause backtracking.
+ */
+const elementBodies = (html: string, tag: string, limit: number) => {
+  const bodies: string[] = [];
+  for (let at = 0; bodies.length < limit;) {
+    const start = html.indexOf(`<${tag}`, at);
+    if (start < 0) break;
+    at = start + tag.length + 1;
+    if (!/[\s>]/.test(html[at] ?? "")) continue;
+    const open = html.indexOf(">", at);
+    const close = open < 0 ? -1 : html.indexOf(`</${tag}>`, open);
+    if (close < 0) break;
+    bodies.push(html.slice(open + 1, close));
+    at = close;
+  }
+  return bodies;
+};
+
+/**
+ * Cloudflare's own Error 1001 page for the Production domain: one exact title
+ * plus its "Error 1001" heading or its `errorCode: 1001` script property.
+ * Cloudflare documents 1001 as HTTP 409. Contrary headers, when present, veto.
+ */
+const isEdgeDnsErrorPage = (
+  status: number,
+  headers: Headers,
+  text: string,
+): boolean => {
+  if (
+    status !== 409 ||
+    text.length > MAX_EDGE_PAGE_LENGTH ||
+    !/^\s*(?:<!doctype html\s*>|<html(?:\s|>))/i.test(text)
+  )
+    return false;
+  const contentType = headers.get("content-type");
+  const server = headers.get("server");
+  const errorType = headers.get("cf-error-type");
+  if (contentType !== null && !/^text\/html(?:;|$)/i.test(contentType))
+    return false;
+  if (server !== null && server.toLowerCase() !== "cloudflare") return false;
+  if (errorType !== null && errorType !== "1001") return false;
+  const titles = elementBodies(text, "title", 2);
+  if (titles.length !== 1 || titles[0].trim() !== EDGE_DNS_TITLE) return false;
+  const heading = elementBodies(text, "h1", MAX_ELEMENTS).some(
+    (body) =>
+      body.length <= 1024 &&
+      body
+        .replace(/<[^>]*>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim() === "Error 1001",
+  );
+  return (
+    heading ||
+    elementBodies(text, "script", MAX_ELEMENTS).some((body) =>
+      /(?:^|[{,])\s*errorCode:\s*1001\s*(?=[,}]|$)/.test(body),
+    )
+  );
+};
+
+/**
+ * A signed Browser handoff read on Production that Cloudflare's edge answered
+ * with its DNS resolution error (1001) instead of reaching Convex. Only an
+ * agent-long run scope accepts this admission; every other response is kept.
+ */
+export function reserveEdgeDnsResponseRecovery(
+  url: URL,
+  deployment: string,
+  functionName: string | undefined,
+  signed: boolean,
+  response: { status: number; headers: Headers },
+  text: string,
+): ServiceQueryRecoveryAttempt | undefined {
+  if (
+    !signed ||
+    url.origin !== PRODUCTION_ORIGIN ||
+    new URL(deployment).origin !== PRODUCTION_ORIGIN ||
+    url.pathname !== "/api/query" ||
+    (functionName !== "browserHandoffs:getForBackend" &&
+      functionName !== "browserHandoffs:getExitNotesForBackend") ||
+    !isEdgeDnsErrorPage(response.status, response.headers, text)
+  )
+    return;
+  return serviceQueryRecoveryRuntime[serviceQueryRecoveryKey]?.(
+    "browser_handoff_edge_dns",
+  );
 }
