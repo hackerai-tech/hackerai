@@ -477,9 +477,9 @@ Commands run directly on the host OS "workstation" without Docker isolation. Be 
     expect(prompt).not.toContain(
       "agent-browser is installed in the cloud sandbox",
     );
-    expect(prompt).not.toContain("Python 3.12.11");
-    expect(prompt).not.toContain("Node.js 20.19.4");
-    expect(prompt).not.toContain("Golang 1.24.2");
+    expect(prompt).not.toContain("Python 3 (commands: python3, pip3)");
+    expect(prompt).not.toContain("Node.js (commands: node, npm)");
+    expect(prompt).not.toContain("Go (commands: go)");
   });
 
   it("keeps all three Agent approval mode contracts distinct", async () => {

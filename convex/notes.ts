@@ -3,6 +3,7 @@ import { v, ConvexError } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
 import { validateServiceKey } from "./lib/utils";
 import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
+import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
   buildNoteSearchMetadata,
@@ -963,6 +964,12 @@ export const updateNoteForBackend = mutation({
       if (args.recheckAfter !== undefined)
         updates.recheck_after = args.recheckAfter ?? undefined;
 
+      await preserveBeforeOverwrite(
+        ctx.db,
+        "notes",
+        note,
+        "notes:updateNoteForBackend",
+      );
       await ctx.db.patch(note._id, updates);
 
       return {
@@ -1428,6 +1435,12 @@ export const updateUserNote = mutation({
         updates.tags = args.tags;
       }
 
+      await preserveBeforeOverwrite(
+        ctx.db,
+        "notes",
+        note,
+        "notes:updateUserNote",
+      );
       await ctx.db.patch(note._id, updates);
 
       return {

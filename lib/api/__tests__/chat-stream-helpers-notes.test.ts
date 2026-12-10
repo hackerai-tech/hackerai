@@ -7,6 +7,7 @@
  */
 
 import {
+  applyPrepareStepReminders,
   injectNotesIntoMessages,
   replaceNotesBlock,
   refreshNotesInModelMessages,
@@ -748,5 +749,44 @@ describe("relevant recall injection and refresh", () => {
     }
     expect(messages).toHaveLength(2);
     expect(messages[1].content).toContain("Current relevant saved notes");
+  });
+
+  it("appends updated notes in applyPrepareStepReminders without mutating prior user turns", async () => {
+    mockGetNotes.mockResolvedValue([
+      {
+        note_id: "note_2",
+        title: "Updated Note",
+        content: "fresh observation",
+        category: "general",
+        tags: [],
+        updated_at: 1705449600000,
+      },
+    ]);
+    const initialUser = {
+      role: "user",
+      content: `Initial request\n\n${buildNotesReminder("Old Note")}`,
+    };
+    const priorAssistant = { role: "assistant", content: "Saved the note." };
+    const messages = [initialUser, priorAssistant];
+
+    const updated = await applyPrepareStepReminders(messages, {
+      toolResults: [{ toolName: "create_note", output: { success: true } }],
+      noteInjectionOpts: {
+        userId: "user_1",
+        subscription: "pro",
+        shouldIncludeNotes: true,
+      },
+    });
+
+    expect(updated).toHaveLength(3);
+    expect(updated[0]).toBe(initialUser);
+    expect(updated[1]).toBe(priorAssistant);
+    expect(updated[2]).toEqual({
+      role: "user",
+      content: expect.stringContaining("Updated Note"),
+    });
+    expect((updated[2] as { content: string }).content).toContain(
+      "<system-reminder>",
+    );
   });
 });

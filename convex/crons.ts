@@ -10,18 +10,26 @@ import {
 
 const FEEDBACK_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 
+/**
+ * Delete unattached files older than a day, up to 10 batches per run. Batches
+ * resume past files kept by an evidence hold, and a follow-up continues from
+ * there so held files cannot stall the purge.
+ */
 export const runPurge = internalAction({
-  args: {},
+  args: { after: v.optional(v.number()) },
   returns: v.null(),
-  handler: async (ctx) => {
+  handler: async (ctx, args) => {
     const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    let after = args.after;
     for (let i = 0; i < 10; i++) {
-      const { deletedCount } = await ctx.runMutation(
+      const { resumeAfter } = await ctx.runMutation(
         internal.fileStorage.purgeExpiredUnattachedFiles,
-        { cutoffTimeMs: cutoff, limit: 100 },
+        { cutoffTimeMs: cutoff, limit: 100, after },
       );
-      if (deletedCount === 0) break;
+      if (resumeAfter === null) return null;
+      after = resumeAfter;
     }
+    await ctx.scheduler.runAfter(0, internal.crons.runPurge, { after });
     return null;
   },
 });
@@ -122,31 +130,26 @@ export const runOldFeedbackPurge = internalAction({
 });
 
 /**
- * Delete new-payer review receipts past their retention. Same batching and
- * follow-up scheduling as the purges above.
+ * Delete new-payer review receipts past their retention. Batches resume past
+ * receipts kept by an evidence hold, as in runPurge.
  */
 export const runNewPayerReviewPurge = internalAction({
-  args: {},
+  args: { after: v.optional(v.number()) },
   returns: v.null(),
-  handler: async (ctx) => {
+  handler: async (ctx, args) => {
     const cutoff = Date.now() - NEW_PAYER_REVIEW_RETENTION_MS;
-    const limit = 100;
-    let lastDeletedCount = 0;
+    let after = args.after;
     for (let i = 0; i < 10; i++) {
-      const { deletedCount } = await ctx.runMutation(
+      const { resumeAfter } = await ctx.runMutation(
         internal.newPayerReviews.purgeExpired,
-        { cutoffTimeMs: cutoff, limit },
+        { cutoffTimeMs: cutoff, limit: 100, after },
       );
-      lastDeletedCount = deletedCount;
-      if (deletedCount < limit) break;
+      if (resumeAfter === null) return null;
+      after = resumeAfter;
     }
-    if (lastDeletedCount === limit) {
-      await ctx.scheduler.runAfter(
-        0,
-        internal.crons.runNewPayerReviewPurge,
-        {},
-      );
-    }
+    await ctx.scheduler.runAfter(0, internal.crons.runNewPayerReviewPurge, {
+      after,
+    });
     return null;
   },
 });
@@ -177,6 +180,40 @@ export const runStaleSavedLoginsPurge = internalAction({
         {},
       );
     }
+    return null;
+  },
+});
+
+/**
+ * End evidence holds: delete kept copies and schedule deletion of kept files
+ * once their account is no longer held. Bounded per run; the next daily run
+ * continues. A failure in one does not stop the other.
+ */
+export const runEvidenceHoldMaintenance = internalAction({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    const purgeCopies = async () => {
+      for (let i = 0; i < 100; i++) {
+        const { deleted, extended } = await ctx.runMutation(
+          internal.evidenceHolds.purgeExpiredArchive,
+          { limit: 16 },
+        );
+        if (deleted + extended < 16) break;
+      }
+    };
+    const releaseFiles = async () => {
+      for (let i = 0; i < 10; i++) {
+        const { released, extended } = await ctx.runMutation(
+          internal.evidenceHolds.releaseHeldFileDeletions,
+          { limit: 100 },
+        );
+        if (released + extended < 100) break;
+      }
+    };
+    const results = await Promise.allSettled([purgeCopies(), releaseFiles()]);
+    for (const result of results)
+      if (result.status === "rejected") throw result.reason;
     return null;
   },
 });
@@ -228,6 +265,13 @@ crons.interval(
   "purge saved logins unused for 90d",
   { hours: 24 },
   internal.crons.runStaleSavedLoginsPurge,
+  {},
+);
+
+crons.interval(
+  "end expired evidence holds",
+  { hours: 24 },
+  internal.crons.runEvidenceHoldMaintenance,
   {},
 );
 

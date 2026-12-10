@@ -2508,24 +2508,28 @@ export async function createAgentStream(
         historyEnabled = false;
         historyReplay.reset();
       }
-      // prepareStep runs after settled tool results, never interrupting a tool.
-      // Its system override applies to this request only, so the one-shot notice
-      // is neither replayed on every step nor stored in compacted chat history.
       const runtime = await runtimePrompt();
-      // The runtime checkpoint asks the model to keep working, so it never
-      // joins an active wrap-up.
-      const checkpointNotice =
-        ctx.mode === "agent" && !abortSignal.aborted && !limitWrapUpNotice
-          ? ctx.runtimeCheckpoint?.takeNotice()
-          : undefined;
-      preparedRuntimeCheckpoint = !!checkpointNotice;
-      const nextRuntimeSection = runtime + (checkpointNotice ?? "");
-      if (nextRuntimeSection !== runtimeSection && historyEnabled) {
+      if (runtime !== runtimeSection && historyEnabled) {
         historyEnabled = false;
         historyReplay.reset();
       }
-      runtimeSection = nextRuntimeSection;
+      runtimeSection = runtime;
       runtimePromptTokens = safeCountTokens(runtimeSection);
+      // The runtime checkpoint asks the model to keep working, so it never
+      // joins an active wrap-up. Append it as a trailing user message rather
+      // than mutating the system prompt so prefix caching stays intact, and
+      // keep it out of historyReplay commits and saved replay snapshots.
+      const checkpointNotice =
+        ctx.mode === "agent" && !abortSignal.aborted && !limitWrapUpNotice
+          ? ctx.runtimeCheckpoint?.takeNotice()?.trim()
+          : undefined;
+      preparedRuntimeCheckpoint = false;
+      const withRuntimeCheckpoint = (
+        messages: ModelMessage[],
+      ): ModelMessage[] =>
+        !checkpointNotice
+          ? messages
+          : [...messages, { role: "user", content: checkpointNotice }];
       preparedToolCycleRecovery = undefined;
       preparedToolFailureRecovery = undefined;
       contextBudgetStepIndex = generationStepIndex;
@@ -2630,6 +2634,34 @@ export async function createAgentStream(
             : historyEnabled
               ? historyReplay.append(messages, "recovery", loopRecovery.nudge)
               : [...messages, { role: "user", content: loopRecovery.nudge }];
+        const prepareMessagesWithRuntimeCheckpoint = async (
+          baseMessages: ModelMessage[],
+          modelName: string,
+          options?: {
+            commitHistory?: boolean;
+            updateResponseCursor?: boolean;
+          },
+        ): Promise<ModelMessage[]> => {
+          if (historyEnabled) {
+            const committedMessages = await prepareProviderMessages(
+              baseMessages,
+              modelName,
+            );
+            if (options?.commitHistory) {
+              historyReplay.commit(committedMessages, rawModelMessages.length);
+              lastHistoryRequest = structuredClone(committedMessages);
+              if (options.updateResponseCursor) {
+                lastHistoryResponseCursor =
+                  rawModelMessages.length - initialModelMessages.length;
+              }
+            }
+            return withRuntimeCheckpoint(committedMessages);
+          }
+          return prepareProviderMessages(
+            withRuntimeCheckpoint(baseMessages),
+            modelName,
+          );
+        };
         const providerPromptPressure = getProviderPromptPressure(
           rollingModelMessages,
           {
@@ -2817,14 +2849,12 @@ export async function createAgentStream(
                 summarizedModelMessages,
                 1,
               );
-              const preparedMessages = await prepareProviderMessages(
-                withRecoveryNudge(summarizedModelMessages),
-                continuationModelInfo.modelName,
-              );
-              if (historyEnabled) {
-                historyReplay.commit(preparedMessages, rawModelMessages.length);
-                lastHistoryRequest = structuredClone(preparedMessages);
-              }
+              const preparedMessages =
+                await prepareMessagesWithRuntimeCheckpoint(
+                  withRecoveryNudge(summarizedModelMessages),
+                  continuationModelInfo.modelName,
+                  { commitHistory: true },
+                );
               recordProviderRequestDiagnostics({
                 modelName: continuationModelInfo.modelName,
                 requestedSlug: continuationModelInfo.requestedSlug,
@@ -2837,6 +2867,7 @@ export async function createAgentStream(
                 activeTools,
               });
               markRecoveryPrepared(loopRecovery);
+              preparedRuntimeCheckpoint = Boolean(checkpointNotice);
               return {
                 model: getNamespacedLanguageModel(
                   continuationModelInfo.languageModel,
@@ -3001,19 +3032,14 @@ export async function createAgentStream(
                 const providerOptions = getStepProviderOptions(
                   continuationModelInfo.modelName,
                 );
-                const preparedMessages = await prepareProviderMessages(
-                  withRecoveryNudge(
-                    withHandoffNotes(nextBaseMessages, compactedMessageCount),
-                  ),
-                  continuationModelInfo.modelName,
-                );
-                if (historyEnabled) {
-                  historyReplay.commit(
-                    preparedMessages,
-                    rawModelMessages.length,
+                const preparedMessages =
+                  await prepareMessagesWithRuntimeCheckpoint(
+                    withRecoveryNudge(
+                      withHandoffNotes(nextBaseMessages, compactedMessageCount),
+                    ),
+                    continuationModelInfo.modelName,
+                    { commitHistory: true },
                   );
-                  lastHistoryRequest = structuredClone(preparedMessages);
-                }
                 recordProviderRequestDiagnostics({
                   modelName: continuationModelInfo.modelName,
                   requestedSlug: continuationModelInfo.requestedSlug,
@@ -3026,6 +3052,7 @@ export async function createAgentStream(
                   activeTools,
                 });
                 markRecoveryPrepared(loopRecovery);
+                preparedRuntimeCheckpoint = Boolean(checkpointNotice);
                 return {
                   model: getNamespacedLanguageModel(
                     continuationModelInfo.languageModel,
@@ -3107,21 +3134,11 @@ export async function createAgentStream(
         const providerOptions = getStepProviderOptions(
           effectiveModelInfo.modelName,
         );
-        const preparedMessages = (await prepareProviderMessages(
+        const preparedMessages = (await prepareMessagesWithRuntimeCheckpoint(
           updatedMessages as ModelMessage[],
           effectiveModelInfo.modelName,
+          { commitHistory: true, updateResponseCursor: true },
         )) as typeof messages;
-        if (historyEnabled) {
-          historyReplay.commit(
-            preparedMessages as ModelMessage[],
-            rawModelMessages.length,
-          );
-          lastHistoryRequest = structuredClone(
-            preparedMessages,
-          ) as ModelMessage[];
-          lastHistoryResponseCursor =
-            rawModelMessages.length - initialModelMessages.length;
-        }
         recordProviderRequestDiagnostics({
           modelName: effectiveModelInfo.modelName,
           requestedSlug: effectiveModelInfo.requestedSlug,
@@ -3134,6 +3151,7 @@ export async function createAgentStream(
           activeTools,
         });
         markRecoveryPrepared(loopRecovery);
+        preparedRuntimeCheckpoint = Boolean(checkpointNotice);
         return {
           model: getNamespacedLanguageModel(
             effectiveModelInfo.languageModel,
@@ -3166,7 +3184,7 @@ export async function createAgentStream(
           fallbackModelInfo.modelName,
         );
         const fallbackMessages = (await prepareProviderMessages(
-          rollingModelMessages,
+          withRuntimeCheckpoint(rollingModelMessages),
           fallbackModelInfo.modelName,
         )) as typeof messages;
         recordProviderRequestDiagnostics({
@@ -3180,6 +3198,7 @@ export async function createAgentStream(
           providerOptions,
           activeTools: undefined,
         });
+        preparedRuntimeCheckpoint = Boolean(checkpointNotice);
         return {
           model: getNamespacedLanguageModel(
             fallbackModelInfo.languageModel,

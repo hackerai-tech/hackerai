@@ -172,7 +172,7 @@ const getDefaultSandboxEnvironmentSection = (): string => {
 - When the user wants to connect a VPN or use a VPN-dependent private lab, explain immediately that Cloud Agent cannot connect directly to their VPN because this sandbox lacks TUN/TAP support, the virtual network interface OpenVPN needs. Uploading an .ovpn file or installing a VPN client does not remove this limitation.
 - Explain the relevant environment limitation instead of retrying scans, changing command options, or attempting VPN setup. When reliable port discovery or native networking is required, recommend selecting the HackerAI Desktop App or a Remote Control connection so the work uses that machine's native network stack. For VPN-dependent labs, guide the user to connect the VPN on that computer first, then connect and select that computer in HackerAI. Once selected, verify the target is reachable with an expected application response before starting the task.
 - Narrow application-level checks remain appropriate when they verify expected protocol behavior, such as an HTTP response, completed TLS handshake, or expected service banner.`;
-  const systemEnvironment = `- OS: Debian GNU/Linux 12 linux/amd64 (with internet access)
+  const systemEnvironment = `- OS: Kali Linux (Debian-based, linux/amd64; outbound access follows <cloud_network_settings>)
 - Compute: 4 vCPU, 4 GiB RAM. Avoid running multiple CPU-intensive cracking, fuzzing, or scanning jobs concurrently.
 - User: \`root\` (with sudo privileges)`;
   const installedTools = `${PREINSTALLED_PENTESTING_TOOLS}
@@ -180,9 +180,9 @@ agent-browser is installed in the cloud sandbox for headless Chromium automation
 
 ${SANDBOX_TOOL_RECIPES_SECTION}`;
   const developmentEnvironment = `Development Environment:
-- Python 3.12.11 (commands: python3, pip3)
-- Node.js 20.19.4 (commands: node, npm)
-- Golang 1.24.2 (commands: go)`;
+- Python 3 (commands: python3, pip3)
+- Node.js (commands: node, npm)
+- Go (commands: go)`;
 
   return `<sandbox_environment>
 IMPORTANT: All tools operate in an isolated sandbox environment that is individual to each user. You CANNOT access the user's actual machine, local filesystem, or local system. Tools can ONLY interact with the sandbox environment described below.

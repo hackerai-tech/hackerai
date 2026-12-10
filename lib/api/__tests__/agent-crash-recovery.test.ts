@@ -181,6 +181,7 @@ it("does not save a partial replay when its request-wide byte budget is exceeded
   const error = await recoverCrashedAgentRun(input).catch((e) => e);
   expect(error).toBeInstanceOf(AgentCrashRecoveryReplayLimitError);
   expect(error.message).toBe("Agent crash recovery replay budget exceeded");
+  expect(error.reason).toBe("replay_byte_limit");
   expect(error.context).toEqual({
     replay_limit_diagnostic_version: 1,
     replay_prefix_bytes: serializedBytes(prefix),
@@ -212,6 +213,35 @@ it("rejects one oversized boundary record before validating it, reporting only i
     replay_discarded_prefix_bytes: 0,
     replay_prefix_record_count: 1,
     replay_crossing_record_bytes: 8 * 1024 * 1024 + 1,
+  });
+  expect(JSON.stringify(error.context)).not.toContain("private");
+  expect(mockSave).not.toHaveBeenCalled();
+});
+
+it("stops at the coalesced chunk cap with a typed, payload-free limit error", async () => {
+  // 4,097 non-coalescing chunks (alternating text part IDs) plus one discarded
+  // control record. The cap must stop the immutable replay before reduction.
+  const records = [
+    { type: "data-agent-heartbeat", data: { timestamp: 1 } },
+    { type: "start", messageId: "private-message-id" },
+    ...Array.from({ length: 4096 }, (_, n) => ({
+      type: "text-delta",
+      id: `private-part-${n % 2}`,
+      delta: "private",
+    })),
+  ];
+  mockRead.mockResolvedValue(stream(records));
+  const error = await recoverCrashedAgentRun(input).catch((e) => e);
+  expect(error).toBeInstanceOf(AgentCrashRecoveryReplayLimitError);
+  expect(error.message).toBe("Agent crash recovery chunk budget exceeded");
+  expect(error.reason).toBe("replay_chunk_limit");
+  expect(error.context).toEqual({
+    replay_limit_diagnostic_version: 1,
+    replay_accepted_chunk_count: 4096,
+    replay_record_count: records.length,
+    replay_bytes: serializedBytes(records),
+    replay_discarded_prefix_bytes: serializedBytes([records[0]]),
+    replay_message_count: 1,
   });
   expect(JSON.stringify(error.context)).not.toContain("private");
   expect(mockSave).not.toHaveBeenCalled();

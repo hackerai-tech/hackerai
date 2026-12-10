@@ -139,7 +139,7 @@ export const createAgentResumeGet =
                 event: "agent_crash_recovery_blocked",
                 service: "hackerai-web",
                 action: "resume",
-                reason: "replay_byte_limit",
+                reason: error.reason,
                 chat_id: chatId.slice(0, 128),
                 user_id: userId.slice(0, 128),
                 trigger_run_id: runId.slice(0, 128),
