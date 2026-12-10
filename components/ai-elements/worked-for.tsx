@@ -7,6 +7,7 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { STICKY_BOTTOM_ESCAPE_EVENT } from "@/lib/utils/scroll-events";
+import { useVisibleSecondTick } from "@/lib/utils/visual-activity";
 import { cn } from "@/lib/utils";
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
 import {
@@ -281,36 +282,21 @@ export function WorkedForTrigger({
   ...props
 }: WorkedForTriggerProps) {
   const { isOpen, hasWork, captureScrollPosition } = useWorkedFor();
-  const timingStartedAtRef = useRef<number | null>(null);
-  const getElapsedMs = useCallback(() => {
-    if (typeof startedAt !== "number" || !Number.isFinite(startedAt)) {
-      return 0;
-    }
-
-    return Math.max(0, Date.now() - startedAt);
-  }, [startedAt]);
-  const [elapsedMs, setElapsedMs] = useState(() => getElapsedMs());
-  useEffect(() => {
-    if (!isTiming) {
-      timingStartedAtRef.current = null;
-      return;
-    }
-
-    timingStartedAtRef.current =
-      typeof startedAt === "number" && Number.isFinite(startedAt)
-        ? startedAt
-        : (timingStartedAtRef.current ?? Date.now());
-
-    const updateElapsed = () => {
-      setElapsedMs(
-        Math.max(0, Date.now() - (timingStartedAtRef.current ?? Date.now())),
-      );
-    };
-
-    updateElapsed();
-    const intervalId = window.setInterval(updateElapsed, 1000);
-    return () => window.clearInterval(intervalId);
-  }, [isTiming, startedAt]);
+  const now = useVisibleSecondTick(isTiming);
+  const hasValidStartedAt =
+    typeof startedAt === "number" && Number.isFinite(startedAt);
+  const [fallbackStartedAt, setFallbackStartedAt] = useState<number | null>(
+    () => (isTiming && !hasValidStartedAt ? Date.now() : null),
+  );
+  if (isTiming && !hasValidStartedAt && fallbackStartedAt === null) {
+    setFallbackStartedAt(() => Date.now());
+  } else if ((!isTiming || hasValidStartedAt) && fallbackStartedAt !== null) {
+    setFallbackStartedAt(null);
+  }
+  const effectiveStartedAt = hasValidStartedAt
+    ? startedAt
+    : (fallbackStartedAt ?? now);
+  const elapsedMs = isTiming ? Math.max(0, now - effectiveStartedAt) : 0;
 
   const text =
     label ??

@@ -181,48 +181,16 @@
 
 .chat-input-glass-surface {
   background: var(--fill-input-chat);
-  background: color-mix(in srgb, var(--fill-input-chat) 86%, transparent);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
-  backdrop-filter: blur(18px) saturate(140%);
 }
 
 .chat-input-glass-context {
   background: var(--fill-input-chat);
-  background: color-mix(in srgb, var(--fill-input-chat) 76%, transparent);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
-  backdrop-filter: blur(18px) saturate(140%);
-}
-
-.dark .chat-input-glass-surface {
-  background: var(--fill-input-chat);
-  background: color-mix(in srgb, var(--fill-input-chat) 90%, transparent);
-}
-
-.dark .chat-input-glass-context {
-  background: var(--fill-input-chat);
-  background: color-mix(in srgb, var(--fill-input-chat) 82%, transparent);
-}
-
-/* The panel backing extends under the input's rounded corners on phones.
-   Keep the foreground opaque so that overlap cannot show through the glass. */
-@media (width < 48rem) {
-  .chat-input-glass-surface[data-panels-joined="true"] {
-    background: var(--fill-input-chat);
-  }
+  background: color-mix(in srgb, var(--fill-input-chat) 96%, var(--background));
 }
 
 .computer-reconnection-warning {
   background: var(--background);
   background: color-mix(in srgb, var(--background) 90%, #f59e0b);
-}
-
-@supports not (
-  (-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))
-) {
-  .chat-input-glass-surface,
-  .chat-input-glass-context {
-    background: var(--fill-input-chat);
-  }
 }
 
 @keyframes shimmer {
@@ -235,11 +203,12 @@
 }
 
 @keyframes text-shimmer {
-  from {
-    background-position: 100% center;
+  0%,
+  100% {
+    opacity: 1;
   }
-  to {
-    background-position: 0% center;
+  50% {
+    opacity: 0.45;
   }
 }
 
@@ -272,13 +241,12 @@
 .animate-text-shimmer {
   animation-name: text-shimmer;
   animation-iteration-count: infinite;
-  animation-timing-function: linear;
+  animation-timing-function: ease-in-out;
 }
 
 .worked-for-content {
   overflow: hidden;
   transform-origin: top;
-  will-change: height, opacity, transform;
 }
 
 .worked-for-content[data-state="open"] {
@@ -324,12 +292,10 @@
 
 .agent-tool-group-content[data-state="open"][data-animate-open="true"] {
   animation: worked-for-content-open 260ms cubic-bezier(0.16, 1, 0.3, 1);
-  will-change: height, opacity, transform;
 }
 
 .agent-tool-group-content[data-state="closed"] {
   animation: worked-for-content-close 360ms cubic-bezier(0.16, 1, 0.3, 1);
-  will-change: height, opacity, transform;
 }
 
 @keyframes source-message-arrival {
@@ -363,6 +329,10 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .animate-text-shimmer {
+    animation: none;
+  }
+
   .worked-for-content[data-state="open"],
   .worked-for-content[data-state="closed"],
   .agent-tool-group-header[data-entering="true"],
@@ -376,6 +346,13 @@
     animation: none;
     opacity: 1;
   }
+}
+
+html[data-app-hidden="true"] *,
+html[data-app-hidden="true"] *::before,
+html[data-app-hidden="true"] *::after {
+  animation-play-state: paused !important;
+  transition-duration: 0s !important;
 }
 
 /* Scrollbar Styles */
