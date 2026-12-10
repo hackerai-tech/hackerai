@@ -30,7 +30,6 @@ import type * as constants from "../constants.js";
 import type * as crons from "../crons.js";
 import type * as deletions from "../deletions.js";
 import type * as engagementScopeValidators from "../engagementScopeValidators.js";
-import type * as engagementScopes from "../engagementScopes.js";
 import type * as evidenceHolds from "../evidenceHolds.js";
 import type * as extraUsage from "../extraUsage.js";
 import type * as extraUsageActions from "../extraUsageActions.js";
@@ -170,7 +169,6 @@ declare const fullApi: ApiFromModules<{
   crons: typeof crons;
   deletions: typeof deletions;
   engagementScopeValidators: typeof engagementScopeValidators;
-  engagementScopes: typeof engagementScopes;
   evidenceHolds: typeof evidenceHolds;
   extraUsage: typeof extraUsage;
   extraUsageActions: typeof extraUsageActions;

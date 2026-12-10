@@ -107,7 +107,6 @@ import {
   ModelHistoryTimeoutError,
 } from "@/lib/db/model-history";
 import {
-  getPostHogFeatureFlagForUser,
   getPostHogBooleanFlagDecisionForUser,
   phLogger,
 } from "@/lib/posthog/server";

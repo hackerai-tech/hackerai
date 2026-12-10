@@ -4,8 +4,6 @@ export const SECURITY_TASK_SUBAGENT_PROFILE = "security_task" as const;
 export const SECURITY_VALIDATION_SUBAGENT_PROFILE =
   "security_validation" as const;
 export const GENERAL_SUBAGENT_PROFILE = "general" as const;
-/** @deprecated Prefer an explicit profile constant. */
-export const SUBAGENT_PROFILE = SECURITY_VALIDATION_SUBAGENT_PROFILE;
 export const subagentProfileSchema = z.enum([
   GENERAL_SUBAGENT_PROFILE,
   SECURITY_TASK_SUBAGENT_PROFILE,
@@ -50,9 +48,6 @@ export type SubagentCapabilityBundle = z.infer<
 >;
 
 export const subagentTaskComplexitySchema = z.enum(["low", "medium", "high"]);
-export type SubagentTaskComplexity = z.infer<
-  typeof subagentTaskComplexitySchema
->;
 
 export const subagentOutputKindSchema = z.enum([
   "answer",
@@ -61,7 +56,6 @@ export const subagentOutputKindSchema = z.enum([
   "qa_report",
   "artifact",
 ]);
-export type SubagentOutputKind = z.infer<typeof subagentOutputKindSchema>;
 
 export const subagentProgressEventTypeSchema = z.enum([
   "progress",
@@ -104,7 +98,6 @@ export const vulnerabilitySeveritySchema = z.enum([
   "high",
   "critical",
 ]);
-export type VulnerabilitySeverity = z.infer<typeof vulnerabilitySeveritySchema>;
 
 export const securityValidationCandidateSchema = z.object({
   title: z.string().trim().min(1).max(200),
@@ -185,8 +178,6 @@ export const createAgentInputSchema = z
   })
   .strict();
 
-export type CreateAgentInput = z.infer<typeof createAgentInputSchema>;
-
 export const delegateTaskInputSchema = z
   .object({
     brief: subagentBriefSchema,
@@ -220,7 +211,6 @@ export const delegateTaskInputSchema = z
     output_kind: subagentOutputKindSchema.default("answer"),
   })
   .strict();
-export type DelegateTaskInput = z.infer<typeof delegateTaskInputSchema>;
 
 export const continueAgentInputSchema = z
   .object({
@@ -264,10 +254,6 @@ export const sendMessageToAgentInputSchema = z
   })
   .strict();
 
-export type SendMessageToAgentInput = z.infer<
-  typeof sendMessageToAgentInputSchema
->;
-
 export const waitForAgentsInputSchema = z
   .object({
     reason: z
@@ -290,17 +276,13 @@ export const waitForAgentsInputSchema = z
   })
   .strict();
 
-export type WaitForAgentsInput = z.infer<typeof waitForAgentsInputSchema>;
-
 export const listAgentsInputSchema = z.object({}).strict();
-export type ListAgentsInput = z.infer<typeof listAgentsInputSchema>;
 
 export const cancelAgentInputSchema = z
   .object({
     target_agent_id: z.string().trim().min(1).max(100),
   })
   .strict();
-export type CancelAgentInput = z.infer<typeof cancelAgentInputSchema>;
 
 export const securityValidationResultSchema = z
   .object({
@@ -336,7 +318,6 @@ export const securityTaskStatusSchema = z.enum([
   "partial",
   "blocked",
 ]);
-export type SecurityTaskStatus = z.infer<typeof securityTaskStatusSchema>;
 
 export const securityTaskArtifactSchema = z.object({
   path: z.string().trim().min(1).max(2_000),
@@ -378,9 +359,6 @@ export const securityTaskCoverageEntrySchema = z.object({
     .min(1)
     .max(MAX_SECURITY_TASK_COVERAGE_EVIDENCE_REFS),
 });
-export type SecurityTaskCoverageEntry = z.infer<
-  typeof securityTaskCoverageEntrySchema
->;
 
 export const securityTaskResultSchema = z.object({
   task_status: securityTaskStatusSchema,
@@ -426,8 +404,6 @@ export const agentValidationResultSchema = z.object({
   recommended_severity: vulnerabilitySeveritySchema.nullable(),
 });
 
-export type AgentValidationResult = z.infer<typeof agentValidationResultSchema>;
-
 const coverageHasEvidenceOrVerificationGap = (value: {
   coverage?: Array<{ evidence_refs: string[] }>;
   evidence_verification?: EvidenceVerification;
@@ -456,9 +432,6 @@ export const agentSecurityTaskResultSchema = z
     coverageHasEvidenceOrVerificationGap,
     "Coverage without attached evidence requires a server-recorded verification gap.",
   );
-export type AgentSecurityTaskResult = z.infer<
-  typeof agentSecurityTaskResultSchema
->;
 
 export const agentGeneralTaskResultSchema = z
   .object({
@@ -485,76 +458,6 @@ export const createAgentResultSchema = z.object({
   message: z.string().optional(),
   error: z.string().optional(),
 });
-
-export const sendMessageToAgentResultSchema = z.object({
-  success: z.boolean(),
-  target_agent_id: z.string().optional(),
-  target_agent_name: z.string().optional(),
-  delivery_status: z.literal("delivered").optional(),
-  error: z.string().optional(),
-});
-
-export const waitForAgentsResultSchema = z.object({
-  success: z.boolean(),
-  wait_outcome: z.enum([
-    "agent_finished",
-    "progress",
-    "timeout",
-    "no_active_agents",
-    "targets_not_found",
-  ]),
-  reason: z.string(),
-  target_agent_ids: z.array(z.string()).optional(),
-  agent_id: z.string().optional(),
-  agent_name: z.string().optional(),
-  result: agentSubagentResultSchema.optional(),
-  active_agents: z
-    .array(
-      z.object({
-        agent_id: z.string(),
-        name: z.string(),
-        status: subagentStatusSchema,
-      }),
-    )
-    .optional(),
-  events: z
-    .array(
-      z.object({
-        agent_id: z.string(),
-        agent_name: z.string(),
-        event_type: subagentProgressEventTypeSchema,
-        message: z.string(),
-        refs: z.array(z.string()),
-        created_at: z.number(),
-      }),
-    )
-    .optional(),
-  error: z.string().optional(),
-});
-
-export const listAgentsResultSchema = z.object({
-  success: z.boolean(),
-  agents: z.array(
-    z.object({
-      agent_id: z.string(),
-      name: z.string(),
-      profile: subagentProfileSchema,
-      status: subagentStatusSchema,
-      result_available: z.boolean(),
-    }),
-  ),
-  error: z.string().optional(),
-});
-
-export const cancelAgentResultSchema = z.object({
-  success: z.boolean(),
-  target_agent_id: z.string(),
-  target_agent_name: z.string().optional(),
-  status: subagentStatusSchema.optional(),
-  error: z.string().optional(),
-});
-
-export const continueAgentResultSchema = createAgentResultSchema;
 
 export const subagentLifecycleDataSchema = z.object({
   subagent_id: z.string(),

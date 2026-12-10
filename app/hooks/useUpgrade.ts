@@ -19,10 +19,6 @@ import {
   getRecentCheckoutNavigation,
   rememberCheckoutNavigation,
 } from "@/lib/billing/checkout-navigation-guard";
-import {
-  proMonthlyPricingExperimentProperties,
-  type ProMonthlyPricingExperimentPresentation,
-} from "@/lib/experiments/pro-monthly-pricing";
 import { openSubscriptionCheckout } from "./useTauri";
 
 // Keep a tab's upgrade ownership across pricing dialog remounts. Server routes
@@ -62,7 +58,6 @@ export const useUpgrade = () => {
       surface?: string;
       reason?: string;
       limit_type?: string;
-      pricing_experiment?: ProMonthlyPricingExperimentPresentation;
     } = {},
   ): Promise<{ openedInBrowser: boolean }> => {
     e?.preventDefault();
@@ -97,9 +92,6 @@ export const useUpgrade = () => {
             limit_type: analyticsContext.limit_type,
             suppression_reason: "recent_navigation",
             guard_window_ms: CHECKOUT_NAVIGATION_GUARD_WINDOW_MS,
-            ...proMonthlyPricingExperimentProperties(
-              analyticsContext.pricing_experiment,
-            ),
           },
         );
         toast.info("Checkout is already opening", {
@@ -168,9 +160,6 @@ export const useUpgrade = () => {
           reason: analyticsContext.reason,
           limit_type: analyticsContext.limit_type,
           checkout_type: "new_subscription",
-          ...proMonthlyPricingExperimentProperties(
-            analyticsContext.pricing_experiment,
-          ),
         });
 
         const res = await fetch("/api/subscribe", {
@@ -216,7 +205,7 @@ export const useUpgrade = () => {
           return { openedInBrowser: false };
         }
 
-        const { error, url, pricingExperiment } = data ?? {};
+        const { error, url } = data ?? {};
 
         if (typeof url === "string" && url) {
           failureStage = "navigation_exception";
@@ -241,9 +230,6 @@ export const useUpgrade = () => {
             reason: analyticsContext.reason,
             limit_type: analyticsContext.limit_type,
             checkout_type: "new_subscription",
-            ...proMonthlyPricingExperimentProperties(
-              pricingExperiment ?? analyticsContext.pricing_experiment,
-            ),
             billing_interval: billingInterval,
             ...(openedInBrowser && { opened_in_browser: true }),
           });

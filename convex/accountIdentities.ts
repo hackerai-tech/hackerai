@@ -1,8 +1,6 @@
-import { mutation, query } from "./lib/serviceFunctions";
+import { mutation } from "./lib/serviceFunctions";
 import { v } from "convex/values";
 import { validateServiceKey } from "./lib/utils";
-
-const DELETION_COOLDOWN_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const upsertSeen = mutation({
   args: {
@@ -79,38 +77,5 @@ export const markDeleted = mutation({
     });
 
     return null;
-  },
-});
-
-export const getReferralCooldown = query({
-  args: {
-    serviceKey: v.string(),
-    identityHash: v.string(),
-    nowMs: v.optional(v.number()),
-  },
-  returns: v.object({
-    inCooldown: v.boolean(),
-    deletedAt: v.optional(v.number()),
-    cooldownEndsAt: v.optional(v.number()),
-  }),
-  handler: async (ctx, args) => {
-    validateServiceKey(args.serviceKey);
-
-    const identity = await ctx.db
-      .query("account_identities")
-      .withIndex("by_identity_hash", (q) =>
-        q.eq("identity_hash", args.identityHash),
-      )
-      .unique();
-
-    const deletedAt = identity?.deleted_at;
-    if (deletedAt == null) return { inCooldown: false };
-
-    const cooldownEndsAt = deletedAt + DELETION_COOLDOWN_MS;
-    return {
-      inCooldown: (args.nowMs ?? Date.now()) < cooldownEndsAt,
-      deletedAt,
-      cooldownEndsAt,
-    };
   },
 });
