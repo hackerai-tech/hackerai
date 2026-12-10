@@ -148,4 +148,40 @@ describe("automatic new payer explanation", () => {
       ).toBe(expected);
     },
   );
+
+  it.each([
+    ["unavailable", true],
+    ["content_filter", true],
+    ["no_messages", false],
+    ["redaction_failed", false],
+  ] as const)("queues for an unanswered %s review: %s", (status, expected) => {
+    expect(wantsNewPayerAutoExplanation("recorded", { status })).toBe(expected);
+    expect(wantsNewPayerAutoExplanation("existing", { status })).toBe(false);
+  });
+
+  it.each([
+    ["manual_review", true],
+    ["would_flag", true],
+    ["no_signal", false],
+    ["none", false],
+    [undefined, false],
+  ] as const)(
+    "queues for a clean review whose stored pair is %s: %s",
+    (pairedCandidate, expected) => {
+      expect(
+        wantsNewPayerAutoExplanation(
+          "recorded",
+          {
+            status: "labeled",
+            route: "ergo",
+            shadowDisposition: "no_signal",
+            verdict: "legitimate",
+            categories: [],
+            confidence: "high",
+          },
+          pairedCandidate,
+        ),
+      ).toBe(expected);
+    },
+  );
 });

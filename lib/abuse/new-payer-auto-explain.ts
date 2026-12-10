@@ -7,6 +7,11 @@ import {
   type NewPayerReviewReceiptSkip,
   type NewPayerReviewReceiptStatus,
 } from "./new-payer-review-receipt";
+import {
+  isUnansweredNewPayerReview,
+  namesNewPayerShadowCategory,
+  type NewPayerShadowComparisonDisposition,
+} from "./new-payer-shadow-comparison-labels";
 import { parseSealedReportPublicKey } from "./sealed-report";
 
 /** Trigger variable holding the operator's base64 SPKI report key. */
@@ -29,17 +34,23 @@ export type NewPayerAutoExplainPayload = z.infer<
 >;
 
 /**
- * Only a review this run just recorded, whose labels name a shadow category
- * (`would_flag` or `manual_review`), gets the automatic explanation; a
- * retried run finds its receipt `existing` and queues nothing.
+ * Only a review this run just recorded gets the automatic explanation, and
+ * only when its labels name a shadow category (`would_flag` or
+ * `manual_review`), the paired comparison this run recorded names one, or
+ * no model answered at all. A retried run finds its receipt `existing` and
+ * queues nothing. Convex's `recordExplanation` accepts the same cases.
  */
 export const wantsNewPayerAutoExplanation = (
   receipt: NewPayerReviewReceiptStatus,
   result: NewPayerReviewResult,
+  /** The candidate's disposition, only when this run recorded the pair. */
+  pairedCandidate?: NewPayerShadowComparisonDisposition,
 ): boolean =>
   receipt === "recorded" &&
-  result.status === "labeled" &&
-  result.shadowDisposition !== "no_signal";
+  (result.status === "labeled"
+    ? namesNewPayerShadowCategory(result.shadowDisposition) ||
+      namesNewPayerShadowCategory(pairedCandidate)
+    : isUnansweredNewPayerReview(result.status));
 
 /** What Convex keeps: the task's clear output, never plaintext. */
 export type NewPayerAutoExplanation = Pick<
@@ -56,8 +67,8 @@ export type NewPayerAutoExplainStatus =
   | NewPayerReviewReceiptSkip;
 
 /**
- * Explain one flagged review, sealed to the operator key, and attach it to
- * that review's receipt. Gated like the receipt itself, and a no-op until
+ * Explain one flagged or unanswered review, sealed to the operator key, and
+ * attach it to that review's receipt. Gated like the receipt itself, and a no-op until
  * the operator key is configured. Reads nothing before every gate passes.
  * Model and write failures become closed statuses; nothing here retries,
  * acts on the account, or changes enforcement.

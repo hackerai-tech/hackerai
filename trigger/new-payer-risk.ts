@@ -37,7 +37,10 @@ import {
   observeNewPayerReviewClassifier,
   runNewPayerShadowComparison,
 } from "@/lib/abuse/new-payer-shadow-comparison";
-import { NEW_PAYER_SHADOW_COMPARISON_FLAG } from "@/lib/abuse/new-payer-shadow-comparison-labels";
+import {
+  NEW_PAYER_SHADOW_COMPARISON_FLAG,
+  type NewPayerShadowComparisonDisposition,
+} from "@/lib/abuse/new-payer-shadow-comparison-labels";
 import { NEW_PAYER_EXPLAIN_VERSION } from "@/lib/abuse/new-payer-explain";
 import {
   NEW_PAYER_EXPLAIN_PUBLIC_KEY_ENV,
@@ -86,8 +89,9 @@ export type NewPayerRiskPayload = z.infer<typeof newPayerRiskPayloadSchema>;
  * report receipt; its outcome never changes, retries or repeats anything.
  * Only once this run records that receipt, a flagged paired shadow
  * comparison may add one candidate review of the same prompt to it; see
- * `lib/abuse/new-payer-shadow-comparison.ts`. A recorded review naming a
- * shadow category also queues one sealed explanation for the operator; see
+ * `lib/abuse/new-payer-shadow-comparison.ts`. A recorded review where either
+ * model names a shadow category, or no model answered, also queues one
+ * sealed explanation for the operator; see
  * `trigger/new-payer-review-auto-explain.ts`.
  */
 export const newPayerRiskScoreTask = schemaTask({
@@ -173,7 +177,9 @@ export const newPayerRiskScoreTask = schemaTask({
       messages_available: excerpt.messages.length,
       messages_reviewed: messagesIncluded,
       messages_truncated:
-        excerpt.truncated || messagesIncluded < excerpt.messages.length,
+        excerpt.truncated ||
+        review.promptBudgetReached ||
+        messagesIncluded < excerpt.messages.length,
     });
     await phLogger.flush();
 
@@ -259,6 +265,7 @@ export const newPayerRiskScoreTask = schemaTask({
     });
     logger.info("New payer review receipt", { status: receipt });
 
+    let pairedCandidate: NewPayerShadowComparisonDisposition | undefined;
     const shadowComparison = await runNewPayerShadowComparison({
       receipt,
       isEnabled: () =>
@@ -277,21 +284,29 @@ export const newPayerRiskScoreTask = schemaTask({
           remainingMs,
           createClassifier: createNewPayerShadowReviewClassifier,
         }),
-      record: (comparison) =>
-        getConvexClient().mutation(api.newPayerReviews.recordShadowComparison, {
-          serviceKey,
-          userId: payload.userId,
-          stripeInvoiceId: payload.stripeInvoiceId,
-          paidAt: payload.payment.paidAt,
-          runId: ctx.run.id,
-          comparison,
-        }),
+      record: async (comparison) => {
+        const recorded = await getConvexClient().mutation(
+          api.newPayerReviews.recordShadowComparison,
+          {
+            serviceKey,
+            userId: payload.userId,
+            stripeInvoiceId: payload.stripeInvoiceId,
+            paidAt: payload.payment.paidAt,
+            runId: ctx.run.id,
+            comparison,
+          },
+        );
+        // Only a stored pair can earn the explanation Convex then accepts.
+        if (recorded.status === "recorded")
+          pairedCandidate = comparison.candidateDisposition;
+        return recorded;
+      },
     });
     // Closed status only; never labels, prompts or model text.
     logger.info("New payer shadow comparison", { status: shadowComparison });
 
     let explanation: "queued" | "not_configured" | "unavailable" | undefined;
-    if (wantsNewPayerAutoExplanation(receipt, result)) {
+    if (wantsNewPayerAutoExplanation(receipt, result, pairedCandidate)) {
       const explainPayload: NewPayerAutoExplainPayload = {
         convexUrl: payload.convexUrl,
         userId: payload.userId,

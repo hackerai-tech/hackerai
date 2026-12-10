@@ -37,6 +37,24 @@ export const NEW_PAYER_SHADOW_COMPARISON_DISPOSITIONS = [
 export type NewPayerShadowComparisonDisposition =
   (typeof NEW_PAYER_SHADOW_COMPARISON_DISPOSITIONS)[number];
 
+/** Whether a review's labels name a shadow category. */
+export const namesNewPayerShadowCategory = (
+  disposition: NewPayerShadowComparisonDisposition | undefined,
+): boolean => disposition === "would_flag" || disposition === "manual_review";
+
+/**
+ * Review statuses where every model attempt failed or refused, so the
+ * account has no labels at all. The automatic explanation retries these
+ * with its longer read and output limit.
+ */
+export const NEW_PAYER_UNANSWERED_REVIEW_STATUSES = [
+  "unavailable",
+  "content_filter",
+] as const;
+
+export const isUnansweredNewPayerReview = (status: string): boolean =>
+  (NEW_PAYER_UNANSWERED_REVIEW_STATUSES as readonly string[]).includes(status);
+
 /** `skipped`: no candidate request was sent; `reason` says why. */
 export const NEW_PAYER_SHADOW_CANDIDATE_STATUSES = [
   "labeled",

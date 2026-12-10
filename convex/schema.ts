@@ -1971,8 +1971,8 @@ export default defineSchema({
     ),
     // Paired shadow comparison, written at most once by the same run.
     shadow_comparison: v.optional(newPayerShadowComparisonValidator),
-    // Automatic explanation of a flagged review, sealed to the operator key
-    // and written at most once.
+    // Automatic explanation of a flagged or unanswered review, sealed to the
+    // operator key and written at most once.
     explanation: v.optional(newPayerReviewExplanationValidator),
   })
     .index("by_invoice", ["stripe_invoice_id"])

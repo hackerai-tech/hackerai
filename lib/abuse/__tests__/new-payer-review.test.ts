@@ -3,6 +3,7 @@ import { zodSchema } from "ai";
 import type { ClassifyNewPayerPrompt as ClassifyNewPayer } from "../new-payer-model";
 import {
   buildNewPayerReviewPrompt,
+  frameReviewMessages,
   newPayerReviewEventLabels,
   newPayerReviewSchema,
   reviewNewPayer,
@@ -66,6 +67,55 @@ describe("buildNewPayerReviewPrompt", () => {
     expect(prompt.length).toBeLessThan(65_000);
   });
 
+  it("shortens assistant messages so later user messages still fit", () => {
+    const long = Array.from({ length: 30 }, (_, index) => ({
+      role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
+      text: `${index}:`.padEnd(
+        index % 2 === 0 ? 800 : 4_000,
+        index % 2 === 0 ? "u" : "a",
+      ),
+    }));
+    long[29] = { role: "assistant", text: "29:".padEnd(4_000, "a") + "END" };
+    const { prompt, messagesIncluded, includedRoles, budgetReached } =
+      buildNewPayerReviewPrompt(long);
+    // Whole, these 30 messages are about 72,000 characters.
+    expect(messagesIncluded).toBe(30);
+    expect(budgetReached).toBe(true);
+    expect(includedRoles.filter((role) => role === "user")).toHaveLength(15);
+    for (const message of long.filter(({ role }) => role === "user"))
+      expect(prompt).toContain(message.text);
+    // Assistant messages keep their start and end around a marker.
+    expect(prompt).not.toContain(long[1].text);
+    expect(prompt).toContain("assistant text shortened");
+    expect(prompt).toContain("END\n</message>");
+    // The messages, not the instructions, stay within the 60,000 budget.
+    expect(
+      prompt.slice(prompt.indexOf('<message number="1"')).length,
+    ).toBeLessThanOrEqual(60_000);
+  });
+
+  it("falls back to dropping later messages when users alone exceed the budget", () => {
+    const long = Array.from({ length: 30 }, (_, index) => ({
+      role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
+      text: `${index}:`.padEnd(4_000, "x"),
+    }));
+    const { messagesIncluded, budgetReached } = buildNewPayerReviewPrompt(long);
+    expect(budgetReached).toBe(true);
+    expect(messagesIncluded).toBeGreaterThan(14);
+    expect(messagesIncluded).toBeLessThan(30);
+  });
+
+  it("leaves the explanation's framing whole and drops later messages", () => {
+    const long = [
+      { role: "user" as const, text: "first" },
+      { role: "assistant" as const, text: "a".repeat(200) },
+      { role: "user" as const, text: "last" },
+    ];
+    const framed = frameReviewMessages(long, 320);
+    expect(framed.messagesIncluded).toBe(2);
+    expect(framed.body).toContain("a".repeat(200));
+  });
+
   it("keeps message text from forging another message", () => {
     const { prompt } = buildNewPayerReviewPrompt([
       {
@@ -104,6 +154,7 @@ describe("reviewNewPayer", () => {
         shadowDisposition: "no_signal",
       },
       messagesIncluded: 3,
+      promptBudgetReached: false,
       flaggedCategories: [],
       // The blank message was available but not reviewed.
       coverage: "partial",
@@ -242,6 +293,7 @@ describe("reviewNewPayer", () => {
       await expect(review(classify)).resolves.toEqual({
         result: { status },
         messagesIncluded: 3,
+        promptBudgetReached: false,
         flaggedCategories: [],
         coverage: "none",
         facts: null,

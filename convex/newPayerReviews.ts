@@ -20,6 +20,10 @@ import {
   newPayerReviewFactsFrom,
 } from "../lib/abuse/new-payer-review-facts";
 import { NEW_PAYER_SCORE_DELAY_MS } from "../lib/abuse/new-payer-risk";
+import {
+  isUnansweredNewPayerReview,
+  namesNewPayerShadowCategory,
+} from "../lib/abuse/new-payer-shadow-comparison-labels";
 
 /**
  * Receipts are kept this long, then removed by the daily purge, unless an
@@ -324,13 +328,14 @@ const wellFormedSealedReport = (report: ExplanationInput["report"]) =>
   BASE64.test(report.ciphertext);
 
 /**
- * Attach the automatic sealed explanation to one flagged review receipt, at
- * most once. Only the explanation task calls this, with the service key,
- * for the receipt its scheduled run recorded: the receipt must exist for
- * this invoice, account, payment time and run, be labeled abuse or
- * suspicious in a shadow category, be recent, and belong to an account not
- * being deleted. The report is ciphertext only the operator key opens; a
- * sealed status always carries one and every other status none. It shares
+ * Attach the automatic sealed explanation to one review receipt, at most
+ * once. Only the explanation task calls this, with the service key, for the
+ * receipt its scheduled run recorded: the receipt must exist for this
+ * invoice, account, payment time and run, be recent, and belong to an
+ * account not being deleted. It must also be labeled abuse or suspicious in
+ * a shadow category, carry a paired comparison whose candidate named one, or
+ * record that no model answered. The report is ciphertext only the operator
+ * key opens; a sealed status always carries one and every other status none. It shares
  * the receipt's deletion and retention and never feeds enforcement.
  */
 export const recordExplanation = mutation({
@@ -385,8 +390,14 @@ export const recordExplanation = mutation({
           category,
         ),
       );
+    // The same cases the worker queues; see wantsNewPayerAutoExplanation.
+    const pairFlagged =
+      receipt.status === "labeled" &&
+      namesNewPayerShadowCategory(
+        receipt.shadow_comparison?.candidateDisposition,
+      );
     if (
-      !flagged ||
+      !(flagged || pairFlagged || isUnansweredNewPayerReview(receipt.status)) ||
       now < receipt.reviewed_at - CLOCK_SKEW_MS ||
       now > receipt.reviewed_at + MAX_EXPLANATION_DELAY_MS ||
       (await isUserDeletionFenced(ctx.db, args.userId))
