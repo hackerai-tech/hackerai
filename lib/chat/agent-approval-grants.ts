@@ -170,6 +170,7 @@ const getRawExecutableBasename = (command: string): string | null => {
     rawExecutable
       .replace(/\\/g, "/")
       .replace(/^[A-Za-z]:/, "")
+      .replace(/[. ]+$/, "")
       .split("/")
       .pop()
       ?.toLowerCase() ?? null
@@ -281,6 +282,7 @@ export const parseStaticCommandArgv = (command: string): string[] | null => {
   const executableBasename = executable
     .replace(/\\/g, "/")
     .replace(/^[A-Za-z]:/, "")
+    .replace(/[. ]+$/, "")
     .split("/")
     .pop()
     ?.toLowerCase();
