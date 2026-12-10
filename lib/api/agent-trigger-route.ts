@@ -8,6 +8,8 @@ import {
   type ConvexCallScope,
 } from "@/lib/db/convex-client";
 import { withAgentConvexScope } from "@/lib/api/agent-convex";
+import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
+import type { Id } from "@/convex/_generated/dataModel";
 import { goalServiceKey, reconcileGoal } from "@/lib/goals/server";
 import type { GoalReconciliationStep } from "@/lib/goals/reconciliation-diagnostics";
 import type { GoalContract } from "@/lib/goals/contracts";
@@ -276,6 +278,8 @@ type AgentTriggerRequestBody = {
   agentRunRequestId?: string;
   retestReminder?: boolean;
   projectId?: string;
+  /** The composer's saved logins, sent while the chat does not exist yet. */
+  savedLoginIds?: string[];
   /** Only the server's automatic continuation of a claimed stop sends this. */
   localAutoContinue?: { stoppedRunId: string };
 };
@@ -412,6 +416,19 @@ const parseAgentTriggerRequestBody = async (
       response: new NextResponse("Invalid goal request", { status: 400 }),
     };
   }
+  if (
+    body.savedLoginIds !== undefined &&
+    (!Array.isArray(body.savedLoginIds) ||
+      body.savedLoginIds.length > 2 ||
+      !body.savedLoginIds.every(
+        (id) => typeof id === "string" && id.length > 0 && id.length <= 64,
+      ))
+  ) {
+    return {
+      ok: false,
+      response: new NextResponse("Invalid saved logins", { status: 400 }),
+    };
+  }
   return {
     ok: true,
     body: {
@@ -443,6 +460,10 @@ const parseAgentTriggerRequestBody = async (
           ? body.agentRunRequestId
           : undefined,
       projectId: requireOptionalIdentifier("projectId", body.projectId),
+      ...(Array.isArray(body.savedLoginIds) &&
+        body.savedLoginIds.length > 0 && {
+          savedLoginIds: body.savedLoginIds as string[],
+        }),
       ...(localAutoContinue && {
         localAutoContinue: {
           stoppedRunId: localAutoContinue.stoppedRunId as string,
@@ -552,6 +573,7 @@ export const createAgentTriggerPost = ({
         projectId: requestedProjectId,
         goal: goalRequest,
         localAutoContinue,
+        savedLoginIds,
       } = parsedBody.body;
 
       diagnosticContext.chatId = chatId.slice(0, 128);
@@ -1042,6 +1064,34 @@ export const createAgentTriggerPost = ({
         ),
       );
       initialPersistenceStep = undefined;
+      // An existing chat's picker writes its own choice; a new chat's choice
+      // rides on this first request and must land before the worker reads it.
+      if (
+        !existingChat &&
+        savedLoginIds &&
+        (await isSavedTestLoginsEnabled(userId))
+      ) {
+        try {
+          await getConvexClient().mutation(
+            api.savedLogins.setForChatForBackend,
+            {
+              serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+              userId,
+              chatId,
+              savedLoginIds: savedLoginIds as Id<"saved_logins">[],
+            },
+          );
+        } catch {
+          // The run starts without them; the composer shows none selected.
+          console.warn(
+            JSON.stringify({
+              level: "warn",
+              event: "saved_login_selection_failed",
+              chat_id: chatId,
+            }),
+          );
+        }
+      }
       // The user acted first: once their message or Resume is saved, it
       // replaces any automatic continuation still waiting for this chat's
       // computer, even if dispatch below fails. The claim also refuses after

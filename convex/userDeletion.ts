@@ -56,6 +56,7 @@ export const USER_DELETION_TABLE_POLICY = {
     "subagent_runs",
     "new_payer_enforcements",
     "new_payer_reviews",
+    "saved_login_envelopes",
     "saved_logins",
     "browser_handoffs",
     // Account deletion is refused while a hold is active, so these rows
@@ -567,11 +568,16 @@ async function cleanupUserDataForUser(
   >(ctx, budget, "new_payer_reviews", "by_user", (q) =>
     q.eq("user_id", userId),
   );
+  const savedLoginEnvelopesBatch = await collectByIndexBatch<
+    Doc<"saved_login_envelopes">
+  >(ctx, budget, "saved_login_envelopes", "by_user_and_saved_login", (q) =>
+    q.eq("user_id", userId),
+  );
   const savedLoginsBatch = await collectByIndexBatch<Doc<"saved_logins">>(
     ctx,
     budget,
     "saved_logins",
-    "by_user",
+    "by_user_and_project",
     (q) => q.eq("user_id", userId),
   );
   const browserHandoffsBatch = await collectByIndexBatch<
@@ -724,6 +730,7 @@ async function cleanupUserDataForUser(
     subagentRunsBatch,
     newPayerEnforcementBatch,
     newPayerReviewBatch,
+    savedLoginEnvelopesBatch,
     savedLoginsBatch,
     browserHandoffsBatch,
     dataHoldsBatch,
@@ -973,6 +980,13 @@ async function cleanupUserDataForUser(
     stats,
     "research_user_profiles",
     researchUserProfiles,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "saved_login_envelopes",
+    savedLoginEnvelopesBatch.docs,
     mode,
   );
   await deleteDocs(ctx, stats, "saved_logins", savedLoginsBatch.docs, mode);

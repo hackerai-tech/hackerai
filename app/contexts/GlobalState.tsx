@@ -34,6 +34,10 @@ import type { UploadedFileState } from "@/types/file";
 import type { FileMessagePart } from "@/types/file";
 import { useIsMobile } from "@/hooks/use-mobile";
 import {
+  clearSavedLoginReauth,
+  getSavedLoginReauth,
+} from "@/app/hooks/useSavedLogins";
+import {
   useSandboxPreference,
   type SetSandboxPreference,
   type DesktopBridgeStatus,
@@ -373,7 +377,7 @@ interface GlobalStateType {
   closeSidebar: () => void;
   toggleChatSidebar: () => void;
   initializeChat: (chatId: string, fromRoute?: boolean) => void;
-  initializeNewChat: () => void;
+  initializeNewChat: () => string | void;
   // Tracks chat navigation before its destination route commits.
   markChatNavigationStarted: () => void;
   getChatNavigationRevision: () => number;
@@ -395,7 +399,7 @@ interface GlobalStateType {
   regionalSubscriptionFirstPossible: boolean;
 
   // Register a chat reset function that will be invoked on initializeNewChat
-  setChatReset: (fn: (() => void) | null) => void;
+  setChatReset: (fn: (() => string | void) | null) => void;
   // Register stream cleanup that runs before navigating to another chat
   setChatNavigationHandler: (fn: ((nextChatId: string) => void) | null) => void;
 }
@@ -794,7 +798,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     },
     [],
   );
-  const chatResetRef = useRef<(() => void) | null>(null);
+  const chatResetRef = useRef<(() => string | void) | null>(null);
   const chatNavigationHandlerRef = useRef<
     ((nextChatId: string) => void) | null
   >(null);
@@ -2321,6 +2325,12 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     (chatId: string, _fromRoute?: boolean) => {
       markChatNavigationStarted();
       chatNavigationHandlerRef.current?.(chatId);
+      // Drop any Sign in again target that does not belong to this chat so an
+      // unrelated takeover cannot auto-check Save this login as an update.
+      const reauth = getSavedLoginReauth();
+      if (reauth && reauth.chatId !== chatId) {
+        clearSavedLoginReauth();
+      }
       // Let ChatInput restore the draft for the destination.
       setTodos([]);
       setIsTodoPanelExpanded(false);
@@ -2331,14 +2341,20 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
 
   const initializeNewChat = useCallback(() => {
     markChatNavigationStarted();
+    clearSavedLoginReauth();
     // Allow chat component to reset its local state immediately
+    let nextChatId: string | undefined;
     if (chatResetRef.current) {
-      chatResetRef.current();
+      const created = chatResetRef.current();
+      if (typeof created === "string" && created) {
+        nextChatId = created;
+      }
     }
     setTodos([]);
     setIsTodoPanelExpanded(false);
     setActiveProjectId(null);
     resetSandboxPreference();
+    return nextChatId;
   }, [markChatNavigationStarted, resetSandboxPreference]);
 
   const getChatNavigationRevision = useCallback(
@@ -2346,7 +2362,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     [],
   );
 
-  const setChatReset = useCallback((fn: (() => void) | null) => {
+  const setChatReset = useCallback((fn: (() => string | void) | null) => {
     chatResetRef.current = fn;
   }, []);
 

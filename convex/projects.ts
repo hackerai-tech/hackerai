@@ -20,7 +20,7 @@ import { deleteProjectSavedLoginsBatch } from "./lib/savedLoginCascade";
 
 const MAX_PROJECT_NAME_LENGTH = 80;
 const MAX_FOLDER_PATH_LENGTH = 4096;
-const MAX_PROJECTS_PER_USER = 100;
+export const MAX_PROJECTS_PER_USER = 100;
 const PROJECT_TASK_DETACH_BATCH_SIZE = 50;
 
 const emptyPage = () => ({
@@ -111,6 +111,7 @@ const detachNextProjectTasksBatch = async (
     await ctx.db.patch(task._id, {
       project_id: undefined,
       agent_approval_grants: undefined,
+      saved_login_ids: undefined,
     });
   }
 

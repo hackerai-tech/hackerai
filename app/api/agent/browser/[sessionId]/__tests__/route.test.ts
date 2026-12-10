@@ -49,6 +49,11 @@ let mockState = "recovery";
 let mockRunActive = true;
 let mockPaused = true;
 let mockFailure = "capture";
+let mockLoginSavePending = false;
+let mockSavedLoginsEnabled = true;
+const mockRequestLoginSave = jest.fn(
+  async (_args: unknown): Promise<string> => "requested",
+);
 const mockMutation = jest.fn(
   async (name: string, args: { paused?: boolean }) => {
     if (name === "saveExitNoteForBackend") {
@@ -59,6 +64,8 @@ const mockMutation = jest.fn(
         runActive: mockRunActive,
       };
     }
+    if (name === "requestLoginSaveForBackend")
+      return mockRequestLoginSave(args);
     if (name === "beginTakeoverForBackend") return true;
     if (name === "finishTakeoverForBackend") return mockFailure !== "claim";
     if (name === "abortTakeoverForBackend")
@@ -135,10 +142,14 @@ jest.mock("@/lib/db/convex-client", () => ({
         state: mockState,
         runActive: mockRunActive,
         controlledSessionName: "default",
+        ...(mockLoginSavePending && { loginSavePending: true }),
       };
     },
     mutation: mockMutation,
   }),
+}));
+jest.mock("@/lib/saved-logins/shared/policy", () => ({
+  isSavedTestLoginsEnabled: async () => mockSavedLoginsEnabled,
 }));
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: jest.fn(), info: jest.fn(), flush: jest.fn() },
@@ -210,6 +221,9 @@ beforeEach(() => {
   mockRunActive = true;
   mockPaused = true;
   mockFailure = "capture";
+  mockLoginSavePending = false;
+  mockSavedLoginsEnabled = true;
+  mockRequestLoginSave.mockResolvedValue("requested");
 });
 
 const jsonBody = (value: unknown) =>
@@ -2084,6 +2098,144 @@ const exitTakeover = (note: unknown = "") =>
     } as NextRequest,
     { params: Promise.resolve({ sessionId: mockSessionId }) },
   );
+
+const saveLogin = {
+  name: "Staging admin",
+  accountRole: "admin",
+  origins: ["https://staging.example.test"],
+  checkPath: "/account",
+  identityMarker: "admin@example.test",
+  scope: "personal",
+};
+const exitAndSave = (save: unknown = saveLogin) =>
+  post(
+    {
+      url: "https://preview.example/api/agent/browser/test",
+      headers: new Headers({
+        origin: "https://preview.example",
+        "content-type": "application/json",
+      }),
+      body: jsonBody({
+        action: "resume",
+        requestId: "11111111-1111-4111-8111-111111111111",
+        browserSessionName: "default",
+        grant: "g".repeat(32),
+        note: "",
+        saveLogin: save,
+      }),
+    } as NextRequest,
+    { params: Promise.resolve({ sessionId: mockSessionId }) },
+  );
+const mutationNames = () => mockMutation.mock.calls.map(([name]) => name);
+
+it("records the save request with the live grant before the Agent resumes", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  const result = await exitAndSave();
+  expect(result.status).toBe(200);
+  expect(await result.json()).toMatchObject({ loginSave: "requested" });
+  expect(mockRequestLoginSave).toHaveBeenCalledWith({
+    serviceKey: "test-only-service-key",
+    userId: "owner",
+    sessionId: mockSessionId,
+    grant: "g".repeat(32),
+    ...saveLogin,
+  });
+  expect(mutationNames().indexOf("requestLoginSaveForBackend")).toBeLessThan(
+    mutationNames().indexOf("beginResumeForBackend"),
+  );
+});
+
+it("creates no save request when saved logins are off for the user", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  mockSavedLoginsEnabled = false;
+  const result = await exitAndSave();
+  expect(result.status).toBe(403);
+  expect(await result.json()).toMatchObject({ saveLoginRejected: true });
+  expect(mockRequestLoginSave).not.toHaveBeenCalled();
+  expect(mutationNames()).not.toContain("beginResumeForBackend");
+  expect(mockPause).not.toHaveBeenCalled();
+});
+
+it("rejects a malformed save before touching the handoff", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  for (const save of [
+    "Staging admin",
+    { ...saveLogin, origins: "https://staging.example.test" },
+    { ...saveLogin, scope: "team" },
+    { ...saveLogin, checkPath: 7 },
+  ]) {
+    expect((await exitAndSave(save)).status).toBe(400);
+  }
+  expect(mockMutation).not.toHaveBeenCalled();
+});
+
+it("returns the backend's validation message without resuming", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  const { ConvexError } = jest.requireActual("convex/values");
+  mockRequestLoginSave.mockRejectedValueOnce(
+    new ConvexError({
+      code: "VALIDATION_ERROR",
+      message: "This chat is not in a project",
+    }),
+  );
+  const result = await exitAndSave({ ...saveLogin, scope: "project" });
+  expect(result.status).toBe(400);
+  expect(await result.json()).toEqual({
+    error: "This chat is not in a project",
+    saveLoginRejected: true,
+  });
+  expect(mutationNames()).not.toContain("beginResumeForBackend");
+});
+
+it("treats a lost grant as a stale exit and keeps control with the user", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  mockRequestLoginSave.mockResolvedValueOnce("unavailable");
+  const result = await exitAndSave();
+  expect(result.status).toBe(409);
+  expect(await result.json()).toEqual({ state: "stale" });
+  expect(mutationNames()).not.toContain("beginResumeForBackend");
+});
+
+it("refuses a save when the run started before saved logins were on", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  mockRequestLoginSave.mockResolvedValueOnce("not_taken");
+  const result = await exitAndSave();
+  expect(result.status).toBe(409);
+  expect(await result.json()).toEqual({
+    error: "This Agent run cannot save logins. Save it during a new run.",
+    saveLoginRejected: true,
+  });
+  expect(mutationNames()).not.toContain("beginResumeForBackend");
+  expect(mockPause).not.toHaveBeenCalled();
+});
+
+it("keeps an earlier attempt's save request when the exit is retried", async () => {
+  mockState = "recovery";
+  mockFailure = "none";
+  mockLoginSavePending = true;
+  const result = await exitAndSave();
+  expect(result.status).toBe(200);
+  expect(await result.json()).toMatchObject({ loginSave: "pending" });
+  expect(mockRequestLoginSave).not.toHaveBeenCalled();
+});
+
+it("saves the note but reports the login as unsaved once the run has ended", async () => {
+  mockRunActive = false;
+  mockFailure = "none";
+  const result = await exitAndSave();
+  expect(result.status).toBe(200);
+  expect(await result.json()).toMatchObject({
+    restart: true,
+    loginSave: "unavailable",
+  });
+  expect(mutationNames()).toEqual(["saveExitNoteForBackend"]);
+});
 
 it("releases a disconnected fallback pointer before the resume snapshot", async () => {
   mockFailure = "none";

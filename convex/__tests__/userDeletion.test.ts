@@ -736,6 +736,18 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
       { _id: "saved-login-user", user_id: userId, scope: "personal" },
       { _id: "saved-login-other", user_id: otherUserId, scope: "personal" },
     ],
+    saved_login_envelopes: [
+      {
+        _id: "saved-login-envelope-user",
+        user_id: userId,
+        saved_login_id: "saved-login-user",
+      },
+      {
+        _id: "saved-login-envelope-other",
+        user_id: otherUserId,
+        saved_login_id: "saved-login-other",
+      },
+    ],
     browser_handoffs: [
       { _id: "handoff-user", user_id: userId, chat_id: "chat-1" },
       { _id: "handoff-other", user_id: otherUserId, chat_id: "chat-other-id" },
@@ -1037,6 +1049,12 @@ describe("userDeletion", () => {
     ).toBeTruthy();
     expect(row(tables, "saved_logins", "saved-login-user")).toBeUndefined();
     expect(row(tables, "saved_logins", "saved-login-other")).toBeTruthy();
+    expect(
+      row(tables, "saved_login_envelopes", "saved-login-envelope-user"),
+    ).toBeUndefined();
+    expect(
+      row(tables, "saved_login_envelopes", "saved-login-envelope-other"),
+    ).toBeTruthy();
     expect(row(tables, "browser_handoffs", "handoff-user")).toBeUndefined();
     expect(row(tables, "browser_handoffs", "handoff-other")).toBeTruthy();
     expect(row(tables, "chats", "chat-other")).toBeTruthy();

@@ -14,11 +14,14 @@ import {
   Server,
   ChartNoAxesCombined,
   Gauge,
+  KeyRound,
 } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { PersonalizationTab } from "@/app/components/PersonalizationTab";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useSavedLogins } from "@/app/hooks/useSavedLogins";
+import { SavedLoginsTab } from "@/app/components/saved-logins/SavedLoginsTab";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 
 function TabLoadingStatus({ label }: { label: string }) {
@@ -150,6 +153,7 @@ const SettingsDialog = ({
     scope: string;
     isAdmin: boolean;
   } | null>(null);
+  const savedLogins = useSavedLogins(open);
 
   // Re-check current membership role via lightweight endpoint when Settings
   // opens for team users so mid-session promotions/demotions take effect
@@ -188,6 +192,11 @@ const SettingsDialog = ({
 
   // Shared tabs for all users with agent mode access
   const agentsTab = { id: "Agents", label: "Agents", icon: Infinity };
+  // Existing logins stay listed (and deletable) with the flag off.
+  const savedLoginsTabs =
+    savedLogins.enabled || savedLogins.logins?.length
+      ? [{ id: "Saved logins", label: "Saved logins", icon: KeyRound }]
+      : [];
   const localSandboxTab = {
     id: "Remote Control",
     label: "Remote Control",
@@ -209,6 +218,7 @@ const SettingsDialog = ({
       ? [
           ...baseTabs,
           agentsTab,
+          ...savedLoginsTabs,
           localSandboxTab,
           usageTab,
           ...(isTeamAdmin && billingEnabled ? [extraUsageTab] : []),
@@ -219,12 +229,19 @@ const SettingsDialog = ({
         ? [
             ...baseTabs,
             agentsTab,
+            ...savedLoginsTabs,
             localSandboxTab,
             usageTab,
             ...(billingEnabled ? [extraUsageTab] : []),
             accountTab,
           ]
-        : [...baseTabs, agentsTab, localSandboxTab, accountTab];
+        : [
+            ...baseTabs,
+            agentsTab,
+            ...savedLoginsTabs,
+            localSandboxTab,
+            accountTab,
+          ];
 
   const normalizedInitialTab = initialTab ?? null;
   const canShowInitialTab = normalizedInitialTab
@@ -363,6 +380,10 @@ const SettingsDialog = ({
                 {activeTab === "Data controls" && <DataControlsTab />}
 
                 {activeTab === "Agents" && <AgentsTab />}
+
+                {activeTab === "Saved logins" && (
+                  <SavedLoginsTab onClose={() => onOpenChange(false)} />
+                )}
 
                 {activeTab === "Remote Control" && <RemoteControlTab />}
 

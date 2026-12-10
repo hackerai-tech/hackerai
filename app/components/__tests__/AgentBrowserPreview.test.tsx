@@ -4,6 +4,12 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { AgentBrowserPreview } from "../AgentBrowserPreview";
 import { normalizeBrowserInputBatch } from "@/lib/ai/browser-handoff/input";
 import {
+  clearSavedLoginReauth,
+  getSavedLoginReauth,
+  startSavedLoginReauth,
+  type SavedLoginSummary,
+} from "@/app/hooks/useSavedLogins";
+import {
   __resetVisualActivityForTests,
   __setDesktopWindowVisibleForTests,
 } from "@/lib/utils/visual-activity";
@@ -11,7 +17,19 @@ import {
 let mockSession: Record<string, unknown> | null;
 jest.mock("convex/react", () => ({ useQuery: () => mockSession }));
 jest.mock("@/convex/_generated/api", () => ({
-  api: { browserHandoffs: { getForUser: "getForUser" } },
+  api: {
+    browserHandoffs: { getForUser: "getForUser" },
+    chats: { getChatByIdFromClient: "getChatByIdFromClient" },
+  },
+}));
+let mockSavedLoginsEnabled = false;
+jest.mock("@/app/hooks/useSavedLogins", () => ({
+  ...jest.requireActual("@/app/hooks/useSavedLogins"),
+  useSavedLoginsEnabled: () => mockSavedLoginsEnabled,
+  useSavedLoginsList: () => undefined,
+}));
+jest.mock("@/lib/analytics/client", () => ({
+  captureAuthenticatedEvent: jest.fn(),
 }));
 
 const frame = {
@@ -54,6 +72,7 @@ async function takeControl() {
 
 beforeEach(() => {
   jest.useFakeTimers();
+  mockSavedLoginsEnabled = false;
   sessionStorage.clear();
   mockSession = { sessionId: "session-a", state: "agent" };
   actions = [];
@@ -3457,6 +3476,356 @@ describe("capture GET activation diagnostics", () => {
       await jest.advanceTimersByTimeAsync(1600);
     });
     expect(urls.map(activation)).toEqual(["1", "64"]);
+  });
+});
+
+describe("saving the login on exit", () => {
+  async function exitWithSave(fields: Record<string, string>) {
+    mockSavedLoginsEnabled = true;
+    render(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />,
+    );
+    await act(async () => {});
+    await takeControl();
+    fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Save this login/ }));
+    for (const [label, value] of Object.entries(fields))
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+  }
+
+  it("sends the login details with the resume", async () => {
+    await exitWithSave({
+      Name: "Staging admin",
+      "Account role": "admin",
+      Sites: "https://staging.example.test/dashboard",
+    });
+    expect(actions.at(-1)).toMatchObject({
+      action: "resume",
+      grant: "grant-a",
+      saveLogin: {
+        name: "Staging admin",
+        accountRole: "admin",
+        origins: ["https://staging.example.test"],
+        scope: "personal",
+      },
+    });
+  });
+
+  it("asks for missing details before leaving the browser", async () => {
+    await exitWithSave({ "Account role": "admin", Sites: "staging.test" });
+    expect(actions.some((body) => body.action === "resume")).toBe(false);
+    expect(screen.getByRole("alert")).toHaveTextContent("Name the login");
+    expect(
+      screen.getByRole("button", { name: "Send and continue" }),
+    ).toBeEnabled();
+  });
+
+  it("keeps control when the server refuses only the save", async () => {
+    handleAction = async (body) =>
+      body.action === "resume"
+        ? response(
+            {
+              error: "Saved logins are not available",
+              saveLoginRejected: true,
+            },
+            false,
+            403,
+          )
+        : response(
+            body.action === "take" ? { grant: "grant-a", frame } : { frame },
+          );
+    await exitWithSave({
+      Name: "Staging admin",
+      "Account role": "admin",
+      Sites: "https://staging.example.test",
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Saved logins are not available",
+    );
+    expect(screen.getByLabelText("Name")).toBeEnabled();
+    handleAction = async () => response({ state: "agent", frame });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Save this login/ }));
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+    expect(actions.at(-1)).toMatchObject({
+      action: "resume",
+      grant: "grant-a",
+    });
+    expect(actions.at(-1)).not.toHaveProperty("saveLogin");
+  });
+
+  it("shows the outcome of the last save", async () => {
+    mockSession = {
+      sessionId: "session-a",
+      state: "agent",
+      loginSave: { status: "failed", code: "duplicate_name" },
+    };
+    await mount();
+    expect(screen.getByText(/already uses that name/)).toBeVisible();
+  });
+
+  it("sends replaceSavedLoginId and clears reauth only on save success, keeping it retryable after failed saves", async () => {
+    mockSavedLoginsEnabled = true;
+    startSavedLoginReauth(
+      {
+        _id: "saved_logins:1" as SavedLoginSummary["_id"],
+        scope: "personal",
+        name: "Staging admin",
+        account_role: "admin",
+        origins: ["https://staging.example.test"],
+        check_path: "/secure",
+        identity_marker: "Welcome",
+        status: "logged_out",
+        cookie_count: 1,
+        storage_origin_count: 0,
+        state_bytes: 100,
+        created_at: 1,
+        updated_at: 1,
+      },
+      "chat",
+    );
+    try {
+      const view = render(
+        <AgentBrowserPreview
+          chatId="chat"
+          agentId="parent"
+          liveSelection
+          browserRequested
+          runActive
+        />,
+      );
+      await act(async () => {});
+      await takeControl();
+      fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+      await act(async () => {});
+      expect(
+        screen.getByRole("checkbox", { name: /Save this login/ }),
+      ).toBeChecked();
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Send and continue" }),
+        );
+      });
+      expect(actions.at(-1)).toMatchObject({
+        action: "resume",
+        grant: "grant-a",
+        saveLogin: {
+          name: "Staging admin",
+          accountRole: "admin",
+          origins: ["https://staging.example.test"],
+          checkPath: "/secure",
+          identityMarker: "Welcome",
+          scope: "personal",
+          replaceSavedLoginId: "saved_logins:1",
+        },
+      });
+      // Resume only enqueued the save; reauth stays set until the worker saves.
+      expect(getSavedLoginReauth()?.savedLoginId).toBe("saved_logins:1");
+
+      // A transient save failure keeps reauth alive so the user can retry.
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        loginSave: { status: "failed", code: "unavailable" },
+      };
+      view.rerender(
+        <AgentBrowserPreview
+          chatId="chat"
+          agentId="parent"
+          liveSelection
+          browserRequested
+          runActive
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()?.savedLoginId).toBe("saved_logins:1");
+
+      // Once the worker reports saved, reauth clears.
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        loginSave: { status: "saved" },
+      };
+      view.rerender(
+        <AgentBrowserPreview
+          chatId="chat"
+          agentId="parent"
+          liveSelection
+          browserRequested
+          runActive
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()).toBeNull();
+    } finally {
+      act(() => {
+        clearSavedLoginReauth();
+      });
+    }
+  });
+
+  it("clears reauth and explains when the target login was deleted before the worker wrote", async () => {
+    startSavedLoginReauth(
+      {
+        _id: "saved_logins:1" as SavedLoginSummary["_id"],
+        scope: "personal",
+        name: "Staging admin",
+        account_role: "admin",
+        origins: ["https://staging.example.test"],
+        status: "logged_out",
+        cookie_count: 1,
+        storage_origin_count: 0,
+        state_bytes: 100,
+        created_at: 1,
+        updated_at: 1,
+      },
+      "chat",
+    );
+    try {
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        loginSave: { status: "failed", code: "not_found" },
+      };
+      await mount();
+      expect(screen.getByText(/that saved login was deleted/)).toBeVisible();
+      expect(screen.queryByText(/Please try again/)).toBeNull();
+      expect(getSavedLoginReauth()).toBeNull();
+    } finally {
+      act(() => {
+        clearSavedLoginReauth();
+      });
+    }
+  });
+
+  it("does not clear a pending or other-chat Sign in again target from an unrelated chat preview", async () => {
+    const target: SavedLoginSummary = {
+      _id: "saved_logins:1" as SavedLoginSummary["_id"],
+      scope: "personal",
+      name: "Staging admin",
+      account_role: "admin",
+      origins: ["https://staging.example.test"],
+      status: "logged_out",
+      cookie_count: 1,
+      storage_origin_count: 0,
+      state_bytes: 100,
+      created_at: 1,
+      updated_at: 1,
+    };
+    try {
+      // Unbound pending target must survive another chat's old saved and not_found previews.
+      startSavedLoginReauth(target);
+      mockSession = {
+        sessionId: "session-other",
+        state: "agent",
+        loginSave: { status: "saved" },
+      };
+      const view = render(
+        <AgentBrowserPreview
+          chatId="chat-other"
+          agentId="parent"
+          liveSelection
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()?.savedLoginId).toBe("saved_logins:1");
+
+      mockSession = {
+        sessionId: "session-other",
+        state: "agent",
+        loginSave: { status: "failed", code: "not_found" },
+      };
+      view.rerender(
+        <AgentBrowserPreview
+          chatId="chat-other"
+          agentId="parent"
+          liveSelection
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()?.savedLoginId).toBe("saved_logins:1");
+      view.unmount();
+
+      // Bound target must also survive another chat's saved preview.
+      startSavedLoginReauth(target, "chat-reauth");
+      mockSession = {
+        sessionId: "session-other",
+        state: "agent",
+        loginSave: { status: "saved" },
+      };
+      render(
+        <AgentBrowserPreview
+          chatId="chat-other"
+          agentId="parent"
+          liveSelection
+        />,
+      );
+      await act(async () => {});
+      expect(getSavedLoginReauth()?.chatId).toBe("chat-reauth");
+    } finally {
+      act(() => {
+        clearSavedLoginReauth();
+      });
+    }
+  });
+
+  it("keeps control on mid-run flag flip 409 not_taken and lets the user continue without saving", async () => {
+    handleAction = async (body) =>
+      body.action === "resume"
+        ? response(
+            {
+              error:
+                "This Agent run cannot save logins. Save it during a new run.",
+              saveLoginRejected: true,
+            },
+            false,
+            409,
+          )
+        : response(
+            body.action === "take" ? { grant: "grant-a", frame } : { frame },
+          );
+    await exitWithSave({
+      Name: "Staging admin",
+      "Account role": "admin",
+      Sites: "https://staging.example.test",
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "This Agent run cannot save logins. Save it during a new run.",
+    );
+    expect(screen.getByLabelText("Name")).toBeEnabled();
+    // Explicit save rejection clears the persisted :request retry key while
+    // keeping the user's note, so reopening the sidebar does not restore retry
+    // and the subsequent resume uses a fresh requestId.
+    const rejectedRequestId = actions.at(-1)?.requestId;
+    expect(rejectedRequestId).toEqual(expect.any(String));
+    expect(
+      sessionStorage.getItem(
+        "hackerai:browser-handoff-note:chat:parent:session-a:request",
+      ),
+    ).toBeNull();
+    handleAction = async () => response({ state: "agent", frame });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Save this login/ }));
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+    expect(actions.at(-1)).not.toHaveProperty("saveLogin");
+    expect(actions.at(-1)?.requestId).not.toBe(rejectedRequestId);
   });
 });
 

@@ -1,10 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import { after, NextRequest, NextResponse } from "next/server";
+import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
+import type { Id } from "@/convex/_generated/dataModel";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { withServiceQueryRecovery } from "@/lib/db/service-query-recovery.node";
 import { getUserID } from "@/lib/auth/get-user-id";
 import { phLogger } from "@/lib/posthog/server";
+import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
 import {
   PREVIEW_DEFER_OPEN_PARAM,
   PREVIEW_DEFER_WAIT_PARAM,
@@ -1073,7 +1076,61 @@ type BrowserAction = {
   height?: unknown;
   requestId?: unknown;
   note?: unknown;
+  saveLogin?: unknown;
 };
+
+type SaveLoginRequest = {
+  name: string;
+  accountRole: string;
+  origins: string[];
+  checkPath?: string;
+  identityMarker?: string;
+  scope: "personal" | "project";
+  replaceSavedLoginId?: Id<"saved_logins">;
+};
+
+/** Shape only: the backend owns the field rules and reports their messages. */
+function parseSaveLogin(value: unknown): SaveLoginRequest | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const save = value as Record<string, unknown>;
+  const optional = (key: string) =>
+    save[key] === undefined || typeof save[key] === "string";
+  if (
+    typeof save.name !== "string" ||
+    typeof save.accountRole !== "string" ||
+    !Array.isArray(save.origins) ||
+    !save.origins.every((origin) => typeof origin === "string") ||
+    (save.scope !== "personal" && save.scope !== "project") ||
+    !optional("checkPath") ||
+    !optional("identityMarker") ||
+    !optional("replaceSavedLoginId")
+  )
+    return null;
+  return {
+    name: save.name,
+    accountRole: save.accountRole,
+    origins: save.origins as string[],
+    scope: save.scope,
+    ...(save.checkPath !== undefined && {
+      checkPath: save.checkPath as string,
+    }),
+    ...(save.identityMarker !== undefined && {
+      identityMarker: save.identityMarker as string,
+    }),
+    ...(save.replaceSavedLoginId !== undefined && {
+      replaceSavedLoginId: save.replaceSavedLoginId as Id<"saved_logins">,
+    }),
+  };
+}
+
+const savedLoginMessage = (error: unknown) =>
+  error instanceof ConvexError &&
+  typeof error.data === "object" &&
+  error.data !== null &&
+  error.data.code === "VALIDATION_ERROR" &&
+  typeof error.data.message === "string"
+    ? error.data.message
+    : null;
 
 /**
  * Apply authenticated browser controls with the existing grant, rollback and
@@ -1321,6 +1378,16 @@ export async function POST(
         requestId: body.requestId as string,
         note: (body.note as string | undefined) ?? "",
       });
+    const saveLogin =
+      body.saveLogin === undefined ? undefined : parseSaveLogin(body.saveLogin);
+    // Refused before resume begins: the user keeps control and can fix it.
+    const saveRefused = (error: string, status: number) =>
+      json({ error, saveLoginRejected: true }, status);
+    if (saveLogin === null) return saveRefused("Invalid saved login", 400);
+    if (saveLogin && !(await isSavedTestLoginsEnabled(userId)))
+      // The worker of a run without the flag never takes a save, so a request
+      // created now would stay pending.
+      return saveRefused("Saved logins are not available", 403);
     if (session.runActive === false || session.state === "agent") {
       try {
         const continuation = await saveNote();
@@ -1328,6 +1395,7 @@ export async function POST(
           state: session.state,
           restart: !continuation.runActive,
           continuation,
+          ...(saveLogin && { loginSave: "unavailable" }),
         });
       } catch {
         return json(
@@ -1341,6 +1409,36 @@ export async function POST(
       body.browserSessionName.length > 80
     )
       return json({ error: "A current browser frame is required" }, 400);
+    let loginSave: "requested" | "pending" | undefined;
+    if (saveLogin && session.loginSavePending) {
+      // An earlier exit attempt recorded it; the worker takes it on resume.
+      loginSave = "pending";
+    } else if (saveLogin) {
+      let requested: "requested" | "pending" | "unavailable" | "not_taken";
+      try {
+        requested = await convex.mutation(
+          api.browserHandoffs.requestLoginSaveForBackend,
+          {
+            ...scope,
+            grant: typeof body.grant === "string" ? body.grant : "",
+            ...saveLogin,
+          },
+        );
+      } catch (error) {
+        const message = savedLoginMessage(error);
+        return message
+          ? saveRefused(message, 400)
+          : saveRefused("Could not save the login. Please try again.", 503);
+      }
+      if (requested === "unavailable") return json({ state: "stale" }, 409);
+      // The run's worker started without saved logins and will never take it.
+      if (requested === "not_taken")
+        return saveRefused(
+          "This Agent run cannot save logins. Save it during a new run.",
+          409,
+        );
+      loginSave = requested;
+    }
     const started = await convex.mutation(
       api.browserHandoffs.beginResumeForBackend,
       {
@@ -1419,7 +1517,13 @@ export async function POST(
         agent_id: session.agentId,
       });
       after(() => phLogger.flush());
-      return json({ state: "agent", frame, continuation, restart: false });
+      return json({
+        state: "agent",
+        frame,
+        continuation,
+        restart: false,
+        ...(loginSave && { loginSave }),
+      });
     } catch (error) {
       if (unpaused) {
         try {
