@@ -9,6 +9,8 @@ import { getActiveTriggerRunsForUser } from "@/lib/db/actions";
 import { cancelSubagentsForUserDeletion } from "@/lib/db/subagents";
 import { closeAndCancelAgentResources } from "@/lib/api/agent-deletion-cleanup";
 import { phLogger } from "@/lib/posthog/server";
+import { ChatSDKError } from "@/lib/errors";
+import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
 
 export const maxDuration = 60;
 const SANDBOX_DELETION_REASON = "terminal-sandbox-deleted";
@@ -63,6 +65,9 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    // A banned account's workspace is kept as evidence of the misuse.
+    await assertUserCanAccessChatHistory(userId);
+
     // Check before stopping runs. The cleanup claim repeats this atomically.
     await assertNoCloudResumeFailureHold(userId);
 
@@ -105,6 +110,7 @@ export async function POST(req: NextRequest) {
     // completed without exposing internal sandbox topology.
     return new Response(null, { status: 204 });
   } catch (error) {
+    if (error instanceof ChatSDKError) return error.toResponse();
     const cleanupFailure =
       CloudWorkspaceUnavailableError.getCleanupClaimFailureReason(error);
     if (

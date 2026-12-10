@@ -11,6 +11,8 @@ import { cancelSubagentsForUserDeletion } from "@/lib/db/subagents";
 import { terminateCloudSandboxesForUser } from "@/lib/ai/tools/utils/cloud-sandbox";
 import { logger } from "@/lib/logger";
 import { acquireTeamInvitationLock } from "@/lib/billing/team-invitation-lock";
+import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
+import { ChatSDKError } from "@/lib/errors";
 
 const mockConvexMutation = jest.fn();
 const mockMembershipLockAssertOwned = jest.fn();
@@ -120,6 +122,10 @@ jest.mock("../../workos", () => ({
 
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { flush: jest.fn().mockResolvedValue(undefined) },
+}));
+
+jest.mock("@/lib/suspensions", () => ({
+  assertUserCanAccessChatHistory: jest.fn(),
 }));
 
 const mockGetUserIDWithFreshLoginContext =
@@ -243,6 +249,21 @@ describe("POST /api/delete-account", () => {
     mockDeleteOrganization.mockResolvedValue(undefined as never);
     mockCancelSubscription.mockResolvedValue({} as never);
     mockDeleteCustomer.mockResolvedValue({} as never);
+  });
+
+  it("refuses a banned account before any destructive step", async () => {
+    const banned = new ChatSDKError("forbidden:chat", "Account suspended");
+    const refusal = { status: 403 } as Response;
+    jest.spyOn(banned, "toResponse").mockReturnValue(refusal);
+    jest.mocked(assertUserCanAccessChatHistory).mockRejectedValueOnce(banned);
+
+    await expect(POST(request() as any)).resolves.toBe(refusal);
+    expect(assertUserCanAccessChatHistory).toHaveBeenCalledWith("user_123");
+    expect(mockListOrganizationMemberships).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalled();
+    expect(mockFenceAndGetActiveAgentResourcesForUser).not.toHaveBeenCalled();
+    expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();
+    expect(mockDeleteUser).not.toHaveBeenCalled();
   });
 
   it.each([false, true])(

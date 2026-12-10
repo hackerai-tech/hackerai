@@ -121,7 +121,12 @@ export function database() {
       }
       Object.assign(row, value);
     },
-    async delete(id: string) {
+    normalizeId(table: string, id: string) {
+      return id.startsWith(`${table}-`) ? id : null;
+    },
+    // Convex accepts delete(id) and delete(table, id).
+    async delete(...args: [string] | [string, string]) {
+      const id = args[args.length - 1];
       for (const rows of Object.values(tables)) {
         const index = rows.findIndex((row) => row._id === id);
         if (index >= 0) rows.splice(index, 1);

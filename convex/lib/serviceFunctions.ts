@@ -13,6 +13,7 @@ import {
   NEW_PAYER_REPORT_FUNCTION,
   newPayerReportKey,
 } from "./newPayerReportAuth";
+import { guardDatabaseAgainstBannedUserDeletes } from "./bannedUserDeletionGuard";
 export type {
   QueryCtx,
   MutationCtx,
@@ -81,7 +82,19 @@ function warnServiceProofRejected(observation: ServiceProofObservation) {
   }
 }
 
-function wrapBuilder<T>(builder: T): T {
+// Public mutations are user requests; a banned owner's content cannot be
+// deleted through them. See bannedUserDeletionGuard.ts.
+function withBannedUserDeleteGuard<T extends Context>(ctx: T): T {
+  if (!("db" in ctx)) return ctx;
+  return {
+    ...ctx,
+    db: guardDatabaseAgainstBannedUserDeletes(
+      ctx.db as generated.DatabaseWriter,
+    ),
+  };
+}
+
+function wrapBuilder<T>(builder: T, guardBannedUserDeletes = false): T {
   return ((definition: Definition) => {
     const handler = async (ctx: Context, args: Record<string, unknown>) => {
       let authorizedArgs = args;
@@ -134,7 +147,11 @@ function wrapBuilder<T>(builder: T): T {
         authorizedArgs = { ...args, serviceKey: secret };
       }
       try {
-        return await definition.handler(serviceContext(ctx), authorizedArgs);
+        const context = serviceContext(ctx);
+        return await definition.handler(
+          guardBannedUserDeletes ? withBannedUserDeleteGuard(context) : context,
+          authorizedArgs,
+        );
       } catch (error) {
         // Handlers use the local credential for existing authorization checks.
         // Never let an application-thrown error copy it back into native logs.
@@ -180,7 +197,7 @@ function wrapBuilder<T>(builder: T): T {
 }
 
 export const query = wrapBuilder(generated.query);
-export const mutation = wrapBuilder(generated.mutation);
+export const mutation = wrapBuilder(generated.mutation, true);
 export const action = wrapBuilder(generated.action);
 export const internalQuery = wrapBuilder(generated.internalQuery);
 export const internalMutation = wrapBuilder(generated.internalMutation);

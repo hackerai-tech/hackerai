@@ -1274,6 +1274,40 @@ describe("userDeletion", () => {
     );
   });
 
+  it("refuses to delete a banned account before writing anything", async () => {
+    const { beginUserDataDeletionByService, deleteAllUserDataByService } =
+      await import("../userDeletion");
+    const tables = seedTables();
+    tables.user_deletion_fences = [];
+    tables.user_suspensions = [
+      {
+        _id: "ban-user",
+        user_id: "user_123",
+        status: "active",
+        category: "security_abuse",
+        source: "support",
+        source_id: "case-1",
+        created_at: 1,
+      },
+    ];
+    const { ctx, db, deletedIds, scheduler } = createMockCtx(tables);
+    const args = { serviceKey: "service_key", userId: "user_123" };
+
+    for (const fn of [
+      beginUserDataDeletionByService,
+      deleteAllUserDataByService,
+    ])
+      await expect(fn.handler(ctx as any, args)).rejects.toMatchObject({
+        data: { code: "CHAT_ACCESS_SUSPENDED" },
+      });
+
+    expect(tables.user_deletion_fences).toHaveLength(0);
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.patch).not.toHaveBeenCalled();
+    expect(deletedIds).toEqual([]);
+    expect(scheduler.runAfter).not.toHaveBeenCalled();
+  });
+
   it("deletes user data through the service-key mutation without auth", async () => {
     const { deleteAllUserDataByService } = await import("../userDeletion");
     const tables = seedTables("service_user");
