@@ -1935,3 +1935,40 @@ export async function estimatePreflightInputTokens(args: {
   const toolSchemaOverhead = isAgentMode(mode) ? 1500 : 500;
   return messageTokens + systemTokens + toolSchemaOverhead;
 }
+
+/**
+ * Builds the `messageMetadata` callback for `result.toUIMessageStream(...)`,
+ * attaching consistent start/finish timing metadata across primary and retry
+ * streams in Ask and Agent-Long.
+ */
+export function createStreamMessageMetadata({
+  mode,
+  startTime,
+  recoverySourceMessageId,
+}: {
+  mode: ChatMode;
+  startTime: number;
+  recoverySourceMessageId?: string;
+}) {
+  return ({ part }: { part: { type: string } }) => {
+    if (part.type === "start") {
+      return {
+        mode,
+        createdAt: startTime,
+        generationStartedAt: startTime,
+        ...(recoverySourceMessageId && {
+          recoverySourceMessageId,
+        }),
+      };
+    }
+
+    if (part.type === "finish") {
+      return {
+        mode,
+        createdAt: startTime,
+        generationStartedAt: startTime,
+        generationTimeMs: Date.now() - startTime,
+      };
+    }
+  };
+}

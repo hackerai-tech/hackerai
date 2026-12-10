@@ -587,6 +587,37 @@ export const resetServedModelTelemetryForRetry = (
 };
 
 /**
+ * Resets per-attempt stream state before starting a retry leg so stop reasons,
+ * provider errors, and served-model telemetry from the failed attempt cannot
+ * leak into the recovery attempt.
+ */
+export const resetAgentStreamStateForRetry = (
+  state: AgentStreamState,
+): void => {
+  state.openRouterMetadata = {};
+  state.lastStepInputTokens = 0;
+  state.stoppedDueToStepLimit = false;
+  state.streamFinishReason = undefined;
+  state.providerTerminalFinishReasonBeforeAbort = undefined;
+  state.providerError = undefined;
+  state.providerErrorMetadata = undefined;
+  state.providerRejectedMultimodalToolResults = false;
+  state.stoppedDueToTokenExhaustion = false;
+  state.stoppedDueToElapsedTimeout = false;
+  state.stoppedDueToDoomLoop = false;
+  state.stoppedDueToAssistantContentLoop = false;
+  state.assistantContentLoopDetection = undefined;
+  state.stoppedDueToBudgetExhaustion = false;
+  state.stoppedDueToAgentRunSpendCap = false;
+  state.stoppedDueToPostSummarizationIncomplete = false;
+  state.postSummarizationContinuationActive = false;
+  state.postSummarizationToolCallCount = 0;
+  state.postSummarizationText = "";
+  state.budgetAbortDetails = undefined;
+  resetServedModelTelemetryForRetry(state);
+};
+
+/**
  * Ask and Agent callers mark an explicit alternate stream route, including a
  * different provider for the same model, before starting it. Reporting only.
  */

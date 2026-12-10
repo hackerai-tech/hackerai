@@ -1,15 +1,28 @@
 import "server-only";
 
 import type { BudgetSnapshot } from "@/lib/chat/budget-monitor";
-import type { ChatSDKError } from "@/lib/errors";
+import { ChatSDKError } from "@/lib/errors";
 import type { LimitCapReason } from "@/lib/limit-pressure";
 import {
   PAID_FUNNEL_EVENTS,
   paidFunnelProperties,
 } from "@/lib/analytics/paid-funnel";
 import { phLogger } from "@/lib/posthog/server";
-import type { PaidDailyFreeAllowanceReservation } from "@/lib/rate-limit";
-import type { ChatMode, RateLimitInfo, SubscriptionTier } from "@/types";
+import {
+  getPaidDailyFreeAllowanceStatus,
+  hasPaidDailyFreeAllowanceConsent,
+  paidDailyFreeAllowanceStatusToMetadata,
+  recordPaidDailyFreeAllowanceCost,
+  reservePaidDailyFreeAllowanceRequest,
+  type PaidDailyFreeAllowanceReservation,
+} from "@/lib/rate-limit";
+import type {
+  ChatMode,
+  LimitRescueRequest,
+  RateLimitInfo,
+  SelectedModel,
+  SubscriptionTier,
+} from "@/types";
 import type { ChatApiEndpoint } from "@/lib/api/agent-endpoints";
 
 export function getPaidDailyFreeAllowanceModel(mode: ChatMode) {
@@ -145,4 +158,158 @@ export function createPaidDailyFreeAllowanceUsageLogContext(
     costLimitDollars: reservation.status.costLimitDollars,
     resetTimestamp: reservation.status.resetTimestamp,
   };
+}
+
+/**
+ * Handles a rate-limit error by attempting to admit the request under the paid
+ * daily free allowance rescue path. Attaches allowance status metadata to the
+ * `ChatSDKError` before rethrowing when rescue is ineligible, unconsented, or
+ * exhausted.
+ */
+export async function attemptPaidDailyFreeAllowanceRescue({
+  error,
+  userId,
+  subscription,
+  mode,
+  chatId,
+  endpoint,
+  limitRescue,
+  hasAttachments,
+  selectedModelOverride,
+}: {
+  error: unknown;
+  userId: string;
+  subscription: SubscriptionTier;
+  mode: ChatMode;
+  chatId: string;
+  endpoint: ChatApiEndpoint;
+  limitRescue: LimitRescueRequest | undefined;
+  hasAttachments: boolean;
+  selectedModelOverride: SelectedModel | undefined;
+}): Promise<{
+  reservation: PaidDailyFreeAllowanceReservation;
+  selectedModel: ReturnType<typeof getPaidDailyFreeAllowanceModel>;
+  rateLimitInfo: RateLimitInfo;
+}> {
+  if (!(error instanceof ChatSDKError)) {
+    throw error;
+  }
+
+  const capReason = getRateLimitErrorCapReason(error);
+  if (capReason !== "monthly_exhausted") {
+    if (limitRescue) {
+      capturePaidDailyFreeAllowanceServerEvent({
+        event: PAID_FUNNEL_EVENTS.paidDailyFreeAllowanceBlocked,
+        userId,
+        subscription,
+        mode,
+        chatId,
+        endpoint,
+        extra: {
+          blocked_reason: "not_monthly_exhausted",
+          cap_reason: capReason,
+        },
+      });
+    }
+    throw error;
+  }
+
+  const allowanceContext = {
+    userId,
+    subscription,
+    mode,
+    capReason,
+    hasAttachments,
+    selectedModel: selectedModelOverride ?? null,
+  };
+  const allowanceStatus =
+    await getPaidDailyFreeAllowanceStatus(allowanceContext);
+  error.metadata = {
+    ...error.metadata,
+    paidDailyFreeAllowance:
+      paidDailyFreeAllowanceStatusToMetadata(allowanceStatus),
+  };
+
+  if (!hasPaidDailyFreeAllowanceConsent(allowanceStatus, limitRescue)) {
+    throw error;
+  }
+
+  const allowanceReservation = await reservePaidDailyFreeAllowanceRequest(
+    allowanceContext,
+    { requireExistingConsent: !limitRescue },
+  );
+  error.metadata = {
+    ...error.metadata,
+    paidDailyFreeAllowance: paidDailyFreeAllowanceStatusToMetadata(
+      allowanceReservation.status,
+    ),
+  };
+
+  if (!allowanceReservation.allowed) {
+    capturePaidDailyFreeAllowanceServerEvent({
+      event: PAID_FUNNEL_EVENTS.paidDailyFreeAllowanceBlocked,
+      userId,
+      subscription,
+      mode,
+      chatId,
+      endpoint,
+      reservation: allowanceReservation,
+      extra: {
+        blocked_reason:
+          allowanceReservation.blockReason ??
+          allowanceReservation.status.unavailableReason,
+        cap_reason: capReason,
+      },
+    });
+    throw error;
+  }
+
+  const selectedModel = getPaidDailyFreeAllowanceModel(mode);
+  const rateLimitInfo =
+    createPaidDailyFreeAllowanceRateLimitInfo(allowanceReservation);
+  capturePaidDailyFreeAllowanceServerEvent({
+    event: PAID_FUNNEL_EVENTS.paidDailyFreeAllowanceStarted,
+    userId,
+    subscription,
+    mode,
+    chatId,
+    endpoint,
+    reservation: allowanceReservation,
+    extra: {
+      selected_model: selectedModel,
+    },
+  });
+
+  return {
+    reservation: allowanceReservation,
+    selectedModel,
+    rateLimitInfo,
+  };
+}
+
+/**
+ * Releases an unused paid daily free allowance lease with zero cost so a
+ * failed/aborted start does not block subsequent rescue requests.
+ */
+export async function releasePaidDailyFreeAllowanceLease({
+  userId,
+  chatId,
+  endpoint,
+  reservation,
+}: {
+  userId: string;
+  chatId: string | undefined;
+  endpoint: ChatApiEndpoint;
+  reservation: PaidDailyFreeAllowanceReservation;
+}): Promise<boolean> {
+  const result = await recordPaidDailyFreeAllowanceCost(userId, 0, reservation);
+  if (!result.recorded) {
+    phLogger.warn("Paid daily free allowance lease release failed", {
+      userId,
+      chatId,
+      endpoint,
+      cost_record_failure_reason: result.unavailableReason,
+    });
+  }
+  return result.recorded;
 }
