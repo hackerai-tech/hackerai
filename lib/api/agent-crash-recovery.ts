@@ -14,7 +14,8 @@ import { AgentCrashRecoveryReplayLimitError } from "./agent-crash-recovery-error
 
 // Failure-only replay budgets, shared by the entire run, not by each message.
 // Exceeding them leaves the run attached for recovery/investigation. The byte
-// limit is deterministic for an immutable crashed stream, not a retryable poll.
+// and chunk limits are deterministic for an immutable crashed stream, not a
+// retryable poll.
 const MAX_REPLAY_BYTES = 8 * 1024 * 1024;
 const MAX_REPLAY_RECORDS = 100_000;
 const MAX_REPLAY_CHUNKS = 4096;
@@ -248,7 +249,14 @@ export async function recoverCrashedAgentRun({
         previous.inputTextDelta += chunk.inputTextDelta;
       else {
         if (++chunkCount > MAX_REPLAY_CHUNKS)
-          throw new Error("Agent crash recovery chunk budget exceeded");
+          throw new AgentCrashRecoveryReplayLimitError({
+            replay_limit_diagnostic_version: 1,
+            replay_accepted_chunk_count: chunkCount - 1,
+            replay_record_count: records,
+            replay_bytes: bytes,
+            replay_discarded_prefix_bytes: discardedBytes,
+            replay_message_count: groups.length,
+          });
         group.push(chunk);
       }
     }
