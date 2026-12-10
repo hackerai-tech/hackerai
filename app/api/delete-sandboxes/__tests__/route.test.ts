@@ -9,6 +9,8 @@ import {
   assertNoCloudResumeFailureHold,
   CloudWorkspaceUnavailableError,
 } from "@/lib/ai/tools/utils/cloud-workspace-guard";
+import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
+import { ChatSDKError } from "@/lib/errors";
 import { POST } from "../route";
 
 jest.mock("next/server", () => ({ after: jest.fn() }));
@@ -30,6 +32,9 @@ jest.mock("@/lib/db/subagents", () => ({
 }));
 jest.mock("@/lib/api/agent-deletion-cleanup", () => ({
   closeAndCancelAgentResources: jest.fn(),
+}));
+jest.mock("@/lib/suspensions", () => ({
+  assertUserCanAccessChatHistory: jest.fn(),
 }));
 
 jest.mock("@/lib/posthog/server", () => ({
@@ -147,6 +152,19 @@ describe("POST /api/delete-sandboxes", () => {
       await flush;
     },
   );
+
+  it("refuses a banned account before stopping any run", async () => {
+    const banned = new ChatSDKError("forbidden:chat", "Account suspended");
+    const refusal = { status: 403 } as Response;
+    jest.spyOn(banned, "toResponse").mockReturnValue(refusal);
+    jest.mocked(assertUserCanAccessChatHistory).mockRejectedValueOnce(banned);
+
+    await expect(POST({} as any)).resolves.toBe(refusal);
+    expect(assertUserCanAccessChatHistory).toHaveBeenCalledWith("user_123");
+    expect(mockGetActiveTriggerRunsForUser).not.toHaveBeenCalled();
+    expect(mockCancelSubagentsForUserDeletion).not.toHaveBeenCalled();
+    expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();
+  });
 
   it("returns no operational details after successful deletion", async () => {
     mockTerminateCloudSandboxesForUser.mockResolvedValue({

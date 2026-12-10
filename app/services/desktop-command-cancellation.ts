@@ -1,3 +1,4 @@
+import { onSignOut } from "@/lib/utils/sign-out-intent";
 import {
   captureAuthenticatedEvent,
   getIdentifiedAnalyticsUserId,
@@ -45,9 +46,17 @@ interface PendingCancelReceipts {
 // Native processes outlive relay connections. Keep their owners and Stop fences
 // outside a bridge instance so replacing a disconnected bridge cannot lose them.
 const commands = new Map<string, DesktopCommandOwner>();
-const stoppedRuns = new Map<string, Set<string>>();
+const MAX_STOPPED_RUN_ENTRIES = 500;
+const stoppedRuns = new Set<string>();
 // Holds an ID only while one of its owned cancels is in flight.
 const pendingReceipts = new Map<string, PendingCancelReceipts>();
+
+const stoppedRunKey = (chatId: string, runId: string) =>
+  JSON.stringify([chatId, runId]);
+
+onSignOut(async () => {
+  stoppedRuns.clear();
+});
 
 /** `cancelReceiptOwner` is the identified analytics owner of a Windows
  * command at registration; any other command passes none. */
@@ -177,7 +186,9 @@ export function prepareDesktopStreamCancel(
 }
 
 export function wasDesktopRunStopped(chatId?: string, runId?: string): boolean {
-  return Boolean(chatId && runId && stoppedRuns.get(chatId)?.has(runId));
+  return Boolean(
+    chatId && runId && stoppedRuns.has(stoppedRunKey(chatId, runId)),
+  );
 }
 
 /** Cancel the captured run through IPC without waiting for HTTP or the relay. */
@@ -185,10 +196,14 @@ export async function cancelDesktopRunLocally(
   chatId: string,
   runId: string,
 ): Promise<void> {
-  // Retain until WebView teardown: a stopped worker may deliver commands late.
-  let stopped = stoppedRuns.get(chatId);
-  if (!stopped) stoppedRuns.set(chatId, (stopped = new Set()));
-  stopped.add(runId);
+  // Retain until sign-out or eviction: a stopped worker may deliver commands late.
+  const key = stoppedRunKey(chatId, runId);
+  stoppedRuns.delete(key);
+  stoppedRuns.add(key);
+  if (stoppedRuns.size > MAX_STOPPED_RUN_ENTRIES) {
+    const oldest = stoppedRuns.values().next().value;
+    if (oldest !== undefined) stoppedRuns.delete(oldest);
+  }
   const cancels = [...commands]
     .filter(([, owner]) => owner.chatId === chatId && owner.runId === runId)
     .map(([id, owner]) => cancelWith(id, owner, "local_run_stop"));

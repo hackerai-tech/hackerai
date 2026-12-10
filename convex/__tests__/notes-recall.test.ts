@@ -5,6 +5,11 @@ jest.mock("../lib/serviceFunctions", () => ({
   mutation: (config: unknown) => config,
 }));
 jest.mock("../lib/utils", () => ({ validateServiceKey: jest.fn() }));
+// These accounts are not banned; ban refusals are covered in
+// bannedUserDeletionGuard.test.ts.
+jest.mock("../lib/suspensionGuards", () => ({
+  assertUserCanAccessChatHistory: jest.fn(async () => {}),
+}));
 
 // Recall's server lookup is routed to the real Convex handler below, so the
 // Alpha/Beta journey exercises the query, project scoping and selection together.
@@ -610,6 +615,38 @@ describe("notes recall backend", () => {
       tags: ["mobile"],
     });
     expect(uiNote().search_metadata).toBe("UI note mobile");
+  });
+
+  it("refuses a banned account's note edits before changing anything", async () => {
+    const { note_id } = await create({ title: "IDOR", content: "evidence" });
+    const before = { ...db.tables.notes[0] };
+    const { assertUserCanAccessChatHistory } = jest.requireMock(
+      "../lib/suspensionGuards",
+    ) as { assertUserCanAccessChatHistory: jest.Mock<any> };
+    const banned = new Error("Account suspended");
+    assertUserCanAccessChatHistory.mockRejectedValue(banned);
+    const authed = {
+      db: db.ctx.db,
+      auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
+    };
+    try {
+      await expect(
+        run(notes.updateNoteForBackend, db.ctx, {
+          userId: "user-1",
+          noteId: note_id,
+          content: "replaced",
+        }),
+      ).rejects.toBe(banned);
+      await expect(
+        (notes.updateUserNote as any).handler(authed, {
+          noteId: note_id,
+          content: "replaced",
+        }),
+      ).rejects.toBe(banned);
+    } finally {
+      assertUserCanAccessChatHistory.mockImplementation(async () => {});
+    }
+    expect(db.tables.notes[0]).toEqual(before);
   });
 
   it("rejects a continuation after the note changes, even at the same length", async () => {

@@ -41,6 +41,7 @@ import { convexLogger } from "./lib/logger";
 import {
   CHAT_ACCESS_SUSPENDED_CODE,
   assertUserCanAccessChatHistory,
+  isUserBlockedFromChatHistory,
 } from "./lib/suspensionGuards";
 import { resolveBranchedFromTitle } from "./lib/branchedChatTitle";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
@@ -1653,6 +1654,8 @@ export const deleteChatForBackend = mutation({
   ),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    // The purge continues in internal batches the delete guard cannot see.
+    await assertUserCanAccessChatHistory(ctx, args.userId);
 
     const chat = await ctx.db
       .query("chats")
@@ -1698,6 +1701,9 @@ export const deleteChatForBackendBatch = internalMutation({
     if (!chat) {
       return null;
     }
+
+    // A ban stops a deletion already in progress; the rest is kept.
+    if (await isUserBlockedFromChatHistory(ctx, args.userId)) return null;
 
     if (chat.user_id !== args.userId) {
       console.warn(
@@ -1925,6 +1931,8 @@ export const deleteAllChatsBatch = internalMutation({
   },
   returns: v.null(),
   handler: async (ctx, args) => {
+    // A ban stops a deletion already in progress; the rest is kept.
+    if (await isUserBlockedFromChatHistory(ctx, args.userId)) return null;
     try {
       await deleteNextUserChatBatch(ctx, args.userId);
       return null;
@@ -1954,6 +1962,8 @@ export const fenceChatsForDeletion = mutation({
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    // Fenced chats are hidden and then purged; a banned account keeps them.
+    await assertUserCanAccessChatHistory(ctx, args.userId);
 
     const page = await ctx.db
       .query("chats")
@@ -2621,6 +2631,7 @@ export const deleteAllChatsForBackend = mutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    await assertUserCanAccessChatHistory(ctx, args.userId);
     await deleteNextUserChatBatch(ctx, args.userId);
     return null;
   },
@@ -2638,6 +2649,7 @@ export const deleteAllChatsForUser = mutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    await assertUserCanAccessChatHistory(ctx, args.userId);
     await deleteNextUserChatBatch(ctx, args.userId);
     return null;
   },

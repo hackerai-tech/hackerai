@@ -136,4 +136,41 @@ describe("Team pricing from an existing chat", () => {
       await screen.findByRole("dialog", { name: "Team Pricing" }),
     ).toBeVisible();
   });
+
+  it("opens Team seat selection after client-side navigation from /pricing even when initial state was closed", async () => {
+    window.history.replaceState(
+      {},
+      "",
+      "/?selectedPlan=yearly#team-pricing-seat-selection",
+    );
+
+    function ClientNavigatedRoute() {
+      // Simulate GlobalState having initialized teamPricingDialogOpen=false on /pricing.
+      const [teamPricingDialogOpen, setTeamPricingDialogOpen] =
+        React.useState(false);
+
+      return (
+        <mockGlobalStateContext.Provider
+          value={{
+            subscription: "free",
+            isCheckingProPlan: false,
+            teamPricingDialogOpen,
+            setTeamPricingDialogOpen,
+          }}
+        >
+          <ChatRouteLayout>
+            <div />
+          </ChatRouteLayout>
+        </mockGlobalStateContext.Provider>
+      );
+    }
+
+    render(<ClientNavigatedRoute />);
+
+    expect(
+      await screen.findByRole("dialog", { name: "Team Pricing" }),
+    ).toBeVisible();
+    const params = new URLSearchParams(window.location.search);
+    expect(params.get("selectedPlan")).toBe("yearly");
+  });
 });

@@ -1,5 +1,5 @@
 import { useEffect, useCallback } from "react";
-import { useGlobalState } from "../contexts/GlobalState";
+import { useSidebarContent } from "../contexts/GlobalState";
 import type { SidebarContent } from "@/types/chat";
 import { useToolSidebarOrigin } from "@/app/contexts/ToolSidebarOriginContext";
 
@@ -45,7 +45,7 @@ export function useToolSidebar({
     sidebarOpen,
     sidebarContent,
     updateSidebarContent,
-  } = useGlobalState();
+  } = useSidebarContent();
 
   const isSidebarActive =
     !disabled &&

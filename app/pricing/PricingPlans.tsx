@@ -3,8 +3,10 @@
 import { useState } from "react";
 import Link from "next/link";
 import { ArrowRight, Check } from "lucide-react";
+import { useAuth } from "@workos-inc/authkit-nextjs/components";
 
 import BillingFrequencySelector from "@/app/components/BillingFrequencySelector";
+import { captureUpgradeCtaClick } from "@/lib/analytics/client";
 import { cn } from "@/lib/utils";
 import {
   PLAN_HEADERS,
@@ -54,8 +56,36 @@ const RECOMMENDED_PLAN = "pro-plus";
 
 function billingDetail(plan: PaidPlanKey, frequency: BillingFrequency) {
   return frequency === "yearly"
-    ? `$${PRICING[plan].yearly * 12} billed yearly · $${PRICING[plan].monthly}/month if billed monthly`
+    ? `$${(PRICING[plan].yearly * 12).toLocaleString("en-US")} billed yearly · $${PRICING[plan].monthly}/month if billed monthly`
     : `Billed monthly · $${PRICING[plan].yearly}/month if billed yearly`;
+}
+
+function getPlanCtaHref(
+  planKey: "free" | PaidPlanKey,
+  frequency: BillingFrequency,
+  isSignedIn: boolean,
+): string {
+  if (planKey === "free") {
+    return isSignedIn ? "/" : "/signup";
+  }
+
+  if (planKey === "team") {
+    return isSignedIn
+      ? `/?selectedPlan=${frequency}#team-pricing-seat-selection`
+      : `/signup?intent=pricing&plan=team&billing=${frequency}`;
+  }
+
+  if (isSignedIn) {
+    const params = new URLSearchParams({
+      pricing_surface: "public_pricing_page",
+      pricing_source: "pricing_page",
+      pricing_plan: planKey,
+      pricing_billing: frequency,
+    });
+    return `/?${params.toString()}#pricing`;
+  }
+
+  return `/signup?intent=pricing&plan=${planKey}&billing=${frequency}`;
 }
 
 const ctaClassName =
@@ -63,6 +93,22 @@ const ctaClassName =
 
 export function PricingPlans() {
   const [frequency, setFrequency] = useState<BillingFrequency>("monthly");
+  const { user, loading: authLoading } = useAuth();
+  const isSignedIn = Boolean(!authLoading && user);
+
+  const trackPlanCtaClick = (
+    planKey: "free" | PaidPlanKey,
+    ctaText: string,
+  ) => {
+    captureUpgradeCtaClick({
+      surface: "public_pricing_page",
+      source: "pricing_page",
+      target_plan: planKey,
+      billing_interval: frequency === "yearly" ? "year" : "month",
+      cta_text: ctaText,
+      signed_in: isSignedIn,
+    });
+  };
 
   return (
     <>
@@ -129,7 +175,17 @@ export function PricingPlans() {
               </div>
 
               <Link
-                href="/signup"
+                href={getPlanCtaHref(plan.key, frequency, isSignedIn)}
+                onClick={() =>
+                  trackPlanCtaClick(
+                    plan.key,
+                    plan.key === "free"
+                      ? isSignedIn
+                        ? "Go to app"
+                        : "Create account"
+                      : `Choose ${plan.name}`,
+                  )
+                }
                 className={cn(
                   ctaClassName,
                   "order-3 mt-5 w-full sm:order-2",
@@ -138,7 +194,11 @@ export function PricingPlans() {
                     : "border-border text-foreground hover:bg-accent",
                 )}
               >
-                {plan.key === "free" ? "Create account" : `Choose ${plan.name}`}
+                {plan.key === "free"
+                  ? isSignedIn
+                    ? "Go to app"
+                    : "Create account"
+                  : `Choose ${plan.name}`}
                 <ArrowRight className="size-4" aria-hidden="true" />
               </Link>
 
@@ -204,7 +264,8 @@ export function PricingPlans() {
               </p>
             </div>
             <Link
-              href="/signup"
+              href={getPlanCtaHref("team", frequency, isSignedIn)}
+              onClick={() => trackPlanCtaClick("team", "Choose Team")}
               className={cn(
                 ctaClassName,
                 "border-border text-foreground hover:bg-accent",

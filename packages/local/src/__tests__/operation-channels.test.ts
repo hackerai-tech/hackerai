@@ -183,6 +183,97 @@ describe("operation channels", () => {
     expect(handle).toHaveBeenCalledTimes(1);
   });
 
+  it("backs off presence polling progressively (5s, 5s, 10s, 10s, 20s, 30s) while waiting for an absent file receiver", async () => {
+    const start = { ...request("absent", "file_read"), fileResponseAck: true };
+    await router.dispatch(start, jest.fn());
+    const t0 = Date.now();
+    const presenceTimes: number[] = [];
+    let receiverPresent = false;
+    subs[0].presence.mockImplementation(async () => {
+      presenceTimes.push(Date.now() - t0);
+      return receiverPresent
+        ? { clients: { receiver: { user: "user-1" } } }
+        : { clients: {} };
+    });
+    const reply = {
+      type: "file_read_result",
+      requestId: "absent",
+      content: "payload",
+    };
+    await router.publish(reply);
+    const initialPublishes = subs[0].publish.mock.calls.length;
+
+    // Polls at 1s (+5s), 6s (+5s), 11s (+10s), 21s (+10s), 31s (+20s),
+    // 51s (+30s cap), 81s (+30s cap), 111s.
+    await jest.advanceTimersByTimeAsync(111_000);
+    expect(presenceTimes).toEqual([
+      1_000, 6_000, 11_000, 21_000, 31_000, 51_000, 81_000, 111_000,
+    ]);
+    expect(subs[0].publish).toHaveBeenCalledTimes(initialPublishes);
+
+    // Receiver returns on the next poll and immediately receives the retained reply.
+    receiverPresent = true;
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect(subs[0].publish).toHaveBeenCalledTimes(initialPublishes + 1);
+    expect(subs[0].publish).toHaveBeenLastCalledWith(reply);
+    subs[0].emit("publication", {
+      data: {
+        type: "file_response_ack",
+        requestId: "absent",
+        targetConnectionId: "conn-1",
+      },
+    });
+    expect(subs[0].unsubscribe).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("delivers a retained file_stat reply before the 35s receiver deadline when the receiver reconnects between 17s and 30s", async () => {
+    const start = {
+      ...request("stat-reconnect", "file_stat"),
+      fileResponseAck: true,
+    };
+    await router.dispatch(start, jest.fn());
+    const t0 = Date.now();
+    let receiverPresent = false;
+    let deliveredAt: number | null = null;
+    subs[0].presence.mockImplementation(async () =>
+      receiverPresent
+        ? { clients: { receiver: { user: "user-1" } } }
+        : { clients: {} },
+    );
+    const reply = {
+      type: "file_stat_result",
+      requestId: "stat-reconnect",
+      exists: true,
+    };
+    await router.publish(reply);
+    const initialPublishes = subs[0].publish.mock.calls.length;
+    subs[0].publish.mockImplementation(async () => {
+      deliveredAt = Date.now() - t0;
+    });
+
+    // Receiver is disconnected past the 21s poll and reconnects at 22s.
+    await jest.advanceTimersByTimeAsync(22_000);
+    expect(subs[0].publish).toHaveBeenCalledTimes(initialPublishes);
+    receiverPresent = true;
+
+    // Must deliver before the default 35s (30s + 5s) file_stat receiver deadline.
+    await jest.advanceTimersByTimeAsync(12_999);
+    expect(subs[0].publish).toHaveBeenCalledTimes(initialPublishes + 1);
+    expect(subs[0].publish).toHaveBeenLastCalledWith(reply);
+    expect(deliveredAt).toBe(31_000);
+
+    subs[0].emit("publication", {
+      data: {
+        type: "file_response_ack",
+        requestId: "stat-reconnect",
+        targetConnectionId: "conn-1",
+      },
+    });
+    expect(subs[0].unsubscribe).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   it("retains an opted-in terminal reply until acknowledgement and never restarts on resume", async () => {
     const handle = jest.fn();
     await router.dispatch(request("ack"), handle);

@@ -40,9 +40,9 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::num::NonZeroI32;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
@@ -58,6 +58,86 @@ const PRIOR_CLEANUP_WAIT: Duration = Duration::from_secs(10);
 pub(crate) const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounds an explicit cancellation's wait for its owner.
 const CANCEL_WAIT: Duration = Duration::from_secs(15);
+
+/// Coalescing flush threshold: kept below Tauri's 8192-byte
+/// `ChannelDataIpcQueue` cutoff so streamed output stays on the direct-eval path.
+pub(crate) const COALESCE_FLUSH_BYTES: usize = 6 * 1024;
+/// Maximum batching delay before flushing buffered stream output (~60 FPS).
+pub(crate) const COALESCE_FLUSH_INTERVAL: Duration = Duration::from_millis(16);
+/// Sustained IPC output rate limit per command/PTY (4 MiB/s) so runaway
+/// producers experience natural OS pipe backpressure instead of flooding IPC.
+pub(crate) const STREAM_RATE_BYTES_PER_SEC: u64 = 4 * 1024 * 1024;
+/// Initial burst allowance per command/PTY before rate pacing engages.
+pub(crate) const STREAM_BURST_BYTES: u64 = 256 * 1024;
+
+/// Token-bucket rate limiter shared by streamed commands and PTY readers.
+pub(crate) struct TokenBucket {
+    tokens: u64,
+    capacity: u64,
+    rate_per_sec: u64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    pub(crate) fn new(rate_per_sec: u64, capacity: u64, now: Instant) -> Self {
+        Self {
+            tokens: capacity,
+            capacity,
+            rate_per_sec: rate_per_sec.max(1),
+            last_refill: now,
+        }
+    }
+
+    pub(crate) fn default_stream(now: Instant) -> Self {
+        Self::new(STREAM_RATE_BYTES_PER_SEC, STREAM_BURST_BYTES, now)
+    }
+
+    /// Consumes `bytes` at `now` and returns how long the caller should wait
+    /// before reading more output so sustained throughput stays <= `rate_per_sec`.
+    pub(crate) fn consume(&mut self, bytes: usize, now: Instant) -> Duration {
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        if !elapsed.is_zero() {
+            let added = ((elapsed.as_nanos() * u128::from(self.rate_per_sec)) / 1_000_000_000u128)
+                .min(u128::from(self.capacity)) as u64;
+            if added > 0 {
+                self.tokens = self.tokens.saturating_add(added).min(self.capacity);
+                self.last_refill = now;
+            }
+        }
+        let cost = bytes as u64;
+        if self.tokens >= cost {
+            self.tokens -= cost;
+            Duration::ZERO
+        } else {
+            let deficit = cost - self.tokens;
+            self.tokens = 0;
+            let wait_nanos = (u128::from(deficit) * 1_000_000_000u128)
+                .div_ceil(u128::from(self.rate_per_sec));
+            let wait = Duration::from_nanos(wait_nanos.min(u128::from(u64::MAX)) as u64);
+            // Advance `last_refill` past the deficit payoff window so sleeping
+            // `wait` does not double-credit those same bytes on the next read.
+            self.last_refill = self.last_refill.max(now) + wait;
+            wait
+        }
+    }
+}
+
+/// Takes a valid UTF-8 prefix of at most `max_bytes` from `text`, leaving any
+/// remainder in `text`. Moves the whole `String` without copying when it fits.
+pub(crate) fn split_utf8_prefix(text: &mut String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return std::mem::take(text);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == 0 {
+        end = text.chars().next().map_or(0, char::len_utf8);
+    }
+    let remainder = text.split_off(end);
+    std::mem::replace(text, remainder)
+}
 
 pub(crate) const PAGE_REPLACED: &str = "Desktop page was replaced before this command started";
 pub(crate) const PRIOR_CLEANUP_UNRESOLVED: &str =
@@ -651,6 +731,9 @@ struct State {
 
 pub(crate) struct StreamLifecycle {
     state: Mutex<State>,
+    /// Lock-free mirror of `state.generation` so `admit()` and `generation()`
+    /// never contend with `state` on the UI thread.
+    generation: AtomicU64,
     update_gate: &'static UpdateGate,
 }
 
@@ -719,6 +802,7 @@ impl StreamLifecycle {
     pub(crate) fn with_update_gate(update_gate: &'static UpdateGate) -> Self {
         Self {
             state: Mutex::default(),
+            generation: AtomicU64::new(0),
             update_gate,
         }
     }
@@ -805,11 +889,11 @@ impl StreamLifecycle {
     /// runs only at its spawned task's first poll, which can follow a page
     /// replacement, so it must receive this value rather than call it.
     pub(crate) fn admit(&self) -> Admission {
-        Admission(self.state().generation)
+        Admission(self.generation.load(Ordering::Acquire))
     }
 
     pub(crate) fn generation(&self) -> u64 {
-        self.state().generation
+        self.generation.load(Ordering::Acquire)
     }
 
     /// The admitting document is gone: fence its pending launches and ask every
@@ -828,6 +912,7 @@ impl StreamLifecycle {
         let mut state = self.state();
         state.generation += 1;
         let current = state.generation;
+        self.generation.store(current, Ordering::Release);
         let cleanups = state
             .running
             .values()
@@ -841,15 +926,29 @@ impl StreamLifecycle {
     }
 
     /// Spawn only for the current generation, after earlier generations' cleanup
-    /// resolves. Spawn and registration are atomic with respect to cancellation.
+    /// resolves. Slot reservation is atomic with respect to cancellation and
+    /// page invalidation while the OS spawn runs off-lock on the blocking pool.
     pub(crate) async fn launch(
         self: &Arc<Self>,
         admission: Admission,
         command_id: &str,
-        cmd: &mut Command,
+        mut cmd: Command,
     ) -> Result<Launch, String> {
+        self.launch_with(admission, command_id, move || spawn_owned(&mut cmd))
+            .await
+    }
+
+    async fn launch_with<F>(
+        self: &Arc<Self>,
+        admission: Admission,
+        command_id: &str,
+        spawner: F,
+    ) -> Result<Launch, String>
+    where
+        F: FnOnce() -> Result<(Child, OwnedTree), SpawnFailure> + Send + 'static,
+    {
         let deadline = tokio::time::Instant::now() + PRIOR_CLEANUP_WAIT;
-        let (unproven, completion, phase) = loop {
+        let (stop, mut completion, phase) = loop {
             let pending: Vec<Cleanup> = {
                 let mut state = self.state();
                 if state.canceled.contains(command_id) {
@@ -872,34 +971,10 @@ impl StreamLifecycle {
                     if state.running.contains_key(command_id) {
                         return Err("Command is already running".to_string());
                     }
-                    let (child, tree) = match spawn_owned(cmd) {
-                        Ok(spawned) => spawned,
-                        Err(SpawnFailure::NotStarted(message)) => return Err(message),
-                        Err(SpawnFailure::Unproven(unproven)) => {
-                            // A shell that may have run untracked fences
-                            // admission under the lock that rejected it, so
-                            // no later launch is admitted while it is cleaned
-                            // up. One that never ran cannot need the fence.
-                            if unproven.may_have_run() {
-                                state
-                                    .fence
-                                    .get_or_insert(FenceOrigin::OwnerProcessError.into());
-                            }
-                            // A created shell is registered like any other
-                            // under this same lock, so cancellation, page
-                            // invalidation and app exit wait for its cleanup.
-                            let (_, completion, phase) = self.register(&mut state, command_id);
-                            break (unproven, completion, phase);
-                        }
-                    };
-                    let (stop, completion, phase) = self.register(&mut state, command_id);
-                    return Ok(Launch::Started(OwnedCommand {
-                        child,
-                        tree,
-                        stop,
-                        completion,
-                        phase,
-                    }));
+                    // Reserve the slot before dropping the state lock so
+                    // concurrent cancel(), invalidate(), or duplicate launches
+                    // observe and wait on this command while it spawns.
+                    break self.register(&mut state, command_id);
                 }
                 pending
             };
@@ -911,7 +986,67 @@ impl StreamLifecycle {
                 Ok(true) => {}
             }
         };
-        self.reject_unproven(unproven, completion, phase).await
+
+        let spawn_result = tokio::task::spawn_blocking(spawner)
+            .await
+            .map_err(|error| SpawnFailure::NotStarted(format!("Failed to spawn: {error}")))
+            .and_then(|result| result);
+
+        match spawn_result {
+            Err(SpawnFailure::NotStarted(message)) => {
+                // No process was created, so releasing the reserved slot is confirmed.
+                completion.unconfirmed = None;
+                drop(completion);
+                Err(message)
+            }
+            Err(SpawnFailure::Unproven(unproven)) => {
+                // A shell that may have run untracked fences admission under
+                // the state lock, so no later launch is admitted while it is
+                // cleaned up.
+                if unproven.may_have_run() {
+                    let mut state = self.state();
+                    state
+                        .fence
+                        .get_or_insert(FenceOrigin::OwnerProcessError.into());
+                }
+                self.reject_unproven(unproven, completion, phase).await
+            }
+            Ok((mut child, tree)) => {
+                let stop_source = {
+                    let state = self.state();
+                    let source = *stop.borrow();
+                    if source.is_some() {
+                        source
+                    } else if state.canceled.contains(command_id) {
+                        Some(StopRequestSource::CancelIpc)
+                    } else if admission.0 != state.generation {
+                        Some(StopRequestSource::DocumentInvalidation)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(source) = stop_source {
+                    let (fence, _status) = terminate_owned(&mut child, &tree, Some(&phase)).await;
+                    completion.unconfirmed = fence.map(|f| f.requested_by(source));
+                    let confirmed = completion.unconfirmed.is_none();
+                    drop(completion);
+                    return if !confirmed {
+                        Err(STOP_UNCONFIRMED.to_string())
+                    } else if matches!(source, StopRequestSource::CancelIpc) {
+                        Ok(Launch::Canceled)
+                    } else {
+                        Err(PAGE_REPLACED.to_string())
+                    };
+                }
+                Ok(Launch::Started(OwnedCommand {
+                    child,
+                    tree,
+                    stop,
+                    completion,
+                    phase,
+                }))
+            }
+        }
     }
 
     /// Register a created shell's owner in the current generation. Called
@@ -1066,8 +1201,9 @@ pub(crate) async fn run(
         phase,
     } = owned;
     phase.publish(OwnerPhase::STREAMING);
+    let mut buffers = StreamBuffers::default();
     let ended = {
-        let streaming = stream_until_exit(&mut child, input, on_event);
+        let streaming = stream_until_exit(&mut child, input, on_event, &mut buffers);
         tokio::select! {
             biased;
             source = stop_requested(&mut stop) => Ended::StopRequested(source),
@@ -1090,6 +1226,7 @@ pub(crate) async fn run(
             phase.publish(OwnerPhase::OWNER_CLEANUP);
             let confirmed = graceful_kill_owned(&mut child, &tree).await.confirmed();
             phase.publish(OwnerPhase::TERMINAL_DELIVERY);
+            buffers.flush_best_effort(on_event);
             let _ = on_event.send(StreamEvent::Error {
                 message: format!("Process error: {}", e),
             });
@@ -1107,6 +1244,7 @@ pub(crate) async fn run(
                 fence
             });
             phase.publish(OwnerPhase::TERMINAL_DELIVERY);
+            buffers.flush_best_effort(on_event);
             let _ = on_event.send(StreamEvent::Error {
                 message: format!("Command timed out after {}ms", timeout.as_millis()),
             });
@@ -1115,6 +1253,7 @@ pub(crate) async fn run(
         Ended::StopRequested(source) => {
             let (fence, status) = terminate_owned(&mut child, &tree, Some(&phase)).await;
             phase.publish(OwnerPhase::TERMINAL_DELIVERY);
+            buffers.flush_best_effort(on_event);
             let _ = on_event.send(match status {
                 Some(status) => StreamEvent::Exit {
                     exit_code: status.code().unwrap_or(-1),
@@ -1157,10 +1296,89 @@ async fn stop_requested(
     }
 }
 
+#[derive(Default)]
+struct StreamBuffers {
+    stdout: String,
+    stderr: String,
+}
+
+impl StreamBuffers {
+    fn is_empty(&self) -> bool {
+        self.stdout.is_empty() && self.stderr.is_empty()
+    }
+
+    async fn flush_stdout(
+        &mut self,
+        on_event: &Channel<StreamEvent>,
+        limiter: &mut TokenBucket,
+    ) -> bool {
+        while !self.stdout.is_empty() {
+            let data = split_utf8_prefix(&mut self.stdout, COALESCE_FLUSH_BYTES);
+            let len = data.len();
+            if on_event.send(StreamEvent::Stdout { data }).is_err() {
+                self.stdout.clear();
+                return false;
+            }
+            let wait = limiter.consume(len, Instant::now());
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+        }
+        true
+    }
+
+    async fn flush_stderr(
+        &mut self,
+        on_event: &Channel<StreamEvent>,
+        limiter: &mut TokenBucket,
+    ) -> bool {
+        while !self.stderr.is_empty() {
+            let data = split_utf8_prefix(&mut self.stderr, COALESCE_FLUSH_BYTES);
+            let len = data.len();
+            if on_event.send(StreamEvent::Stderr { data }).is_err() {
+                self.stderr.clear();
+                return false;
+            }
+            let wait = limiter.consume(len, Instant::now());
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+        }
+        true
+    }
+
+    async fn flush_all(
+        &mut self,
+        on_event: &Channel<StreamEvent>,
+        limiter: &mut TokenBucket,
+    ) -> bool {
+        self.flush_stdout(on_event, limiter).await && self.flush_stderr(on_event, limiter).await
+    }
+
+    fn flush_best_effort(&mut self, on_event: &Channel<StreamEvent>) {
+        while !self.stdout.is_empty() {
+            let data = split_utf8_prefix(&mut self.stdout, COALESCE_FLUSH_BYTES);
+            if on_event.send(StreamEvent::Stdout { data }).is_err() {
+                self.stdout.clear();
+                self.stderr.clear();
+                return;
+            }
+        }
+        while !self.stderr.is_empty() {
+            let data = split_utf8_prefix(&mut self.stderr, COALESCE_FLUSH_BYTES);
+            if on_event.send(StreamEvent::Stderr { data }).is_err() {
+                self.stderr.clear();
+                return;
+            }
+        }
+    }
+}
+
 async fn stream_until_exit(
     child: &mut Child,
     input: Option<Vec<u8>>,
     on_event: &Channel<StreamEvent>,
+    buffers: &mut StreamBuffers,
 ) -> Ended {
     let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Ended::ProcessError(std::io::Error::other("Failed to capture output"));
@@ -1170,6 +1388,8 @@ async fn stream_until_exit(
     let mut stderr_buf = [0u8; 4096];
     let mut stdout_text = Utf8Stream::default();
     let mut stderr_text = Utf8Stream::default();
+    let mut limiter = TokenBucket::default_stream(Instant::now());
+    let mut flush_deadline: Option<tokio::time::Instant> = None;
     let mut stdout_done = false;
     let mut stderr_done = false;
     let mut input_done = false;
@@ -1183,34 +1403,115 @@ async fn stream_until_exit(
                 }
             }
             result = stdout.read(&mut stdout_buf), if !stdout_done => {
-                let data = match result {
+                match result {
                     Ok(0) | Err(_) => {
                         stdout_done = true;
-                        stdout_text.finish()
+                        if let Some(tail) = stdout_text.finish() {
+                            if !buffers.stderr.is_empty()
+                                && !buffers.flush_stderr(on_event, &mut limiter).await
+                            {
+                                return Ended::DeliveryFailed;
+                            }
+                            buffers.stdout.push_str(&tail);
+                        }
+                        if !buffers.stdout.is_empty()
+                            && !buffers.flush_stdout(on_event, &mut limiter).await
+                        {
+                            return Ended::DeliveryFailed;
+                        }
                     }
-                    Ok(n) => stdout_text.decode(&stdout_buf[..n]),
-                };
-                if let Some(data) = data {
-                    if on_event.send(StreamEvent::Stdout { data }).is_err() {
-                        return Ended::DeliveryFailed;
+                    Ok(n) => {
+                        if !buffers.stderr.is_empty()
+                            && !buffers.flush_stderr(on_event, &mut limiter).await
+                        {
+                            return Ended::DeliveryFailed;
+                        }
+                        if !buffers.stdout.is_empty()
+                            && buffers.stdout.len() + n > COALESCE_FLUSH_BYTES
+                            && !buffers.flush_stdout(on_event, &mut limiter).await
+                        {
+                            return Ended::DeliveryFailed;
+                        }
+                        let was_empty = buffers.is_empty();
+                        stdout_text.decode_into(&stdout_buf[..n], &mut buffers.stdout);
+                        if buffers.stdout.len() >= COALESCE_FLUSH_BYTES {
+                            if !buffers.flush_stdout(on_event, &mut limiter).await {
+                                return Ended::DeliveryFailed;
+                            }
+                        } else if was_empty && !buffers.stdout.is_empty() {
+                            flush_deadline =
+                                Some(tokio::time::Instant::now() + COALESCE_FLUSH_INTERVAL);
+                        }
                     }
+                }
+                if buffers.is_empty() {
+                    flush_deadline = None;
+                } else if flush_deadline.is_none() {
+                    flush_deadline = Some(tokio::time::Instant::now() + COALESCE_FLUSH_INTERVAL);
                 }
             }
             result = stderr.read(&mut stderr_buf), if !stderr_done => {
-                let data = match result {
+                match result {
                     Ok(0) | Err(_) => {
                         stderr_done = true;
-                        stderr_text.finish()
+                        if let Some(tail) = stderr_text.finish() {
+                            if !buffers.stdout.is_empty()
+                                && !buffers.flush_stdout(on_event, &mut limiter).await
+                            {
+                                return Ended::DeliveryFailed;
+                            }
+                            buffers.stderr.push_str(&tail);
+                        }
+                        if !buffers.stderr.is_empty()
+                            && !buffers.flush_stderr(on_event, &mut limiter).await
+                        {
+                            return Ended::DeliveryFailed;
+                        }
                     }
-                    Ok(n) => stderr_text.decode(&stderr_buf[..n]),
-                };
-                if let Some(data) = data {
-                    if on_event.send(StreamEvent::Stderr { data }).is_err() {
-                        return Ended::DeliveryFailed;
+                    Ok(n) => {
+                        if !buffers.stdout.is_empty()
+                            && !buffers.flush_stdout(on_event, &mut limiter).await
+                        {
+                            return Ended::DeliveryFailed;
+                        }
+                        if !buffers.stderr.is_empty()
+                            && buffers.stderr.len() + n > COALESCE_FLUSH_BYTES
+                            && !buffers.flush_stderr(on_event, &mut limiter).await
+                        {
+                            return Ended::DeliveryFailed;
+                        }
+                        let was_empty = buffers.is_empty();
+                        stderr_text.decode_into(&stderr_buf[..n], &mut buffers.stderr);
+                        if buffers.stderr.len() >= COALESCE_FLUSH_BYTES {
+                            if !buffers.flush_stderr(on_event, &mut limiter).await {
+                                return Ended::DeliveryFailed;
+                            }
+                        } else if was_empty && !buffers.stderr.is_empty() {
+                            flush_deadline =
+                                Some(tokio::time::Instant::now() + COALESCE_FLUSH_INTERVAL);
+                        }
                     }
                 }
+                if buffers.is_empty() {
+                    flush_deadline = None;
+                } else if flush_deadline.is_none() {
+                    flush_deadline = Some(tokio::time::Instant::now() + COALESCE_FLUSH_INTERVAL);
+                }
+            }
+            _ = async {
+                if let Some(deadline) = flush_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if flush_deadline.is_some() => {
+                if !buffers.flush_all(on_event, &mut limiter).await {
+                    return Ended::DeliveryFailed;
+                }
+                flush_deadline = None;
             }
         }
+    }
+    if !buffers.is_empty() && !buffers.flush_all(on_event, &mut limiter).await {
+        return Ended::DeliveryFailed;
     }
     match child.wait().await {
         Ok(status) => Ended::Exited(status),
@@ -1319,20 +1620,21 @@ mod tests {
     async fn stream_lifecycle_cancel_before_launch_prevents_a_native_process() {
         let lifecycle = Arc::new(StreamLifecycle::default());
         assert!(lifecycle.cancel("stopped").await);
-        let mut cmd = crate::platform::build_command("echo should-not-run", None, None);
+        let cmd = crate::platform::build_command("echo should-not-run", None, None);
         let page = lifecycle.admit();
         assert!(matches!(
-            lifecycle.launch(page, "stopped", &mut cmd).await,
+            lifecycle.launch(page, "stopped", cmd).await,
             Ok(Launch::Canceled)
         ));
         // A duplicate late delivery must remain canceled as well.
+        let duplicate = crate::platform::build_command("echo should-not-run", None, None);
         assert!(matches!(
-            lifecycle.launch(page, "stopped", &mut cmd).await,
+            lifecycle.launch(page, "stopped", duplicate).await,
             Ok(Launch::Canceled)
         ));
-        let mut replacement = crate::platform::build_command("echo replacement", None, None);
+        let replacement = crate::platform::build_command("echo replacement", None, None);
         let Ok(Launch::Started(owned)) = lifecycle
-            .launch(page, "replacement", &mut replacement)
+            .launch(page, "replacement", replacement)
             .await
         else {
             panic!("an uncanceled command must launch");
@@ -1985,6 +2287,55 @@ mod tests {
             assert_eq!(phase.load(), TerminalDelivery);
         }
     }
+
+    #[test]
+    fn stream_lifecycle_token_bucket_allows_burst_and_paces_sustained_rate() {
+        let t0 = Instant::now();
+        let mut bucket = TokenBucket::new(1000, 200, t0);
+        // Full burst up to capacity requires no wait.
+        assert_eq!(bucket.consume(150, t0), Duration::ZERO);
+        assert_eq!(bucket.consume(50, t0), Duration::ZERO);
+        // Exceeding capacity demands exact pacing for the deficit (100 bytes @ 1000 B/s = 100ms).
+        let wait1 = bucket.consume(100, t0);
+        assert_eq!(wait1, Duration::from_millis(100));
+        // Sleeping exactly `wait1` pays off the previous deficit; it must NOT double-credit.
+        let t1 = t0 + wait1;
+        let wait2 = bucket.consume(100, t1);
+        assert_eq!(wait2, Duration::from_millis(100));
+        // Going idle for 500ms refills tokens up to capacity (200).
+        let t2 = t1 + wait2 + Duration::from_millis(500);
+        assert_eq!(bucket.consume(200, t2), Duration::ZERO);
+    }
+
+    #[test]
+    fn stream_lifecycle_split_utf8_prefix_respects_scalar_boundaries() {
+        let mut text = "ab€🔒z".to_string();
+        // "ab" = 2 bytes, "€" = 3 bytes -> cap of 4 must cut cleanly at "ab".
+        assert_eq!(split_utf8_prefix(&mut text, 4), "ab");
+        assert_eq!(text, "€🔒z");
+        // "€" = 3 bytes, "🔒" = 4 bytes -> cap of 5 must cut cleanly at "€".
+        assert_eq!(split_utf8_prefix(&mut text, 5), "€");
+        assert_eq!(text, "🔒z");
+        // Remainder fits whole.
+        assert_eq!(split_utf8_prefix(&mut text, 10), "🔒z");
+        assert!(text.is_empty());
+    }
+
+    #[test]
+    fn stream_lifecycle_admit_and_generation_stay_lock_free_while_state_is_held() {
+        let lifecycle = StreamLifecycle::default();
+        assert_eq!(lifecycle.generation(), 0);
+        let _guard = lifecycle.state();
+        // Must not deadlock while the internal mutex is held.
+        assert_eq!(lifecycle.admit(), Admission(0));
+        assert_eq!(lifecycle.generation(), 0);
+        drop(_guard);
+        let (next, _) = lifecycle.invalidate();
+        assert_eq!(next, 1);
+        let _guard = lifecycle.state();
+        assert_eq!(lifecycle.admit(), Admission(1));
+        assert_eq!(lifecycle.generation(), 1);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2061,8 +2412,8 @@ mod unix_tests {
         // process-wide updater used by other tests.
         let gate: &'static UpdateGate = Box::leak(Box::new(UpdateGate::default()));
         let lifecycle = Arc::new(StreamLifecycle::with_update_gate(gate));
-        let mut cmd = platform::build_command(&long_tree(&scratch, "old"), None, None);
-        let owned = started(lifecycle.launch(lifecycle.admit(), "old", &mut cmd).await);
+        let cmd = platform::build_command(&long_tree(&scratch, "old"), None, None);
+        let owned = started(lifecycle.launch(lifecycle.admit(), "old", cmd).await);
         let leader = owned.child.id().unwrap();
         let descendant: libc::pid_t = wait_for_file(&scratch.path("descendant"))
             .await
@@ -2076,9 +2427,9 @@ mod unix_tests {
             let admission = lifecycle.admit();
             let command = format!("printf 'successor\\n' >> {}", quoted(&scratch.path("runs")));
             async move {
-                let mut cmd = platform::build_command(&command, None, None);
+                let cmd = platform::build_command(&command, None, None);
                 lifecycle
-                    .launch(admission, "successor", &mut cmd)
+                    .launch(admission, "successor", cmd)
                     .await
                     .err()
             }
@@ -2112,14 +2463,14 @@ mod unix_tests {
             Some(FenceOrigin::OwnerOutcomeMissing)
         );
         // The fence is durable: a later page's fresh admission still fails.
-        let mut later = platform::build_command(
+        let later = platform::build_command(
             &format!("printf 'later\\n' >> {}", quoted(&scratch.path("runs"))),
             None,
             None,
         );
         assert_eq!(
             lifecycle
-                .launch(lifecycle.admit(), "later", &mut later)
+                .launch(lifecycle.admit(), "later", later)
                 .await
                 .err()
                 .as_deref(),
@@ -2208,8 +2559,8 @@ mod unix_tests {
         for first in all {
             let scratch = Scratch::new();
             let lifecycle = Arc::new(StreamLifecycle::with_update_gate(private_gate()));
-            let mut cmd = platform::build_command(&long_tree(&scratch, "owner"), None, None);
-            let mut owned = started(lifecycle.launch(lifecycle.admit(), "owner", &mut cmd).await);
+            let cmd = platform::build_command(&long_tree(&scratch, "owner"), None, None);
+            let mut owned = started(lifecycle.launch(lifecycle.admit(), "owner", cmd).await);
             let leader = owned.child.id().unwrap();
             let descendant: libc::pid_t = wait_for_file(&scratch.path("descendant"))
                 .await
@@ -2252,8 +2603,8 @@ mod unix_tests {
     async fn stream_lifecycle_fence_keeps_the_first_stop_leg_with_its_origin_only() {
         let scratch = Scratch::new();
         let launch = |lifecycle: Arc<StreamLifecycle>, id: &'static str| {
-            let mut cmd = platform::build_command(&long_tree(&scratch, id), None, None);
-            async move { started(lifecycle.launch(lifecycle.admit(), id, &mut cmd).await) }
+            let cmd = platform::build_command(&long_tree(&scratch, id), None, None);
+            async move { started(lifecycle.launch(lifecycle.admit(), id, cmd).await) }
         };
 
         // A later stop's tree-only leg with its classified taskkill report,
@@ -2408,8 +2759,8 @@ mod unix_tests {
         use StopRequestSource::*;
         let scratch = Scratch::new();
         let launch = |lifecycle: Arc<StreamLifecycle>, id: &'static str| {
-            let mut cmd = platform::build_command(&long_tree(&scratch, id), None, None);
-            async move { started(lifecycle.launch(lifecycle.admit(), id, &mut cmd).await) }
+            let cmd = platform::build_command(&long_tree(&scratch, id), None, None);
+            async move { started(lifecycle.launch(lifecycle.admit(), id, cmd).await) }
         };
         let probed = |probe, source| {
             Some(
@@ -2472,10 +2823,10 @@ mod unix_tests {
         // terminal message and no fence.
         let scratch = Scratch::new();
         let lifecycle = Arc::new(StreamLifecycle::with_update_gate(private_gate()));
-        let mut cmd = fixed_shell(&long_tree(&scratch, "timed-out"));
+        let cmd = fixed_shell(&long_tree(&scratch, "timed-out"));
         let owned = started(
             lifecycle
-                .launch(lifecycle.admit(), "timed-out", &mut cmd)
+                .launch(lifecycle.admit(), "timed-out", cmd)
                 .await,
         );
         let leader = owned.child.id().unwrap();
@@ -2504,8 +2855,8 @@ mod unix_tests {
             let fenced = Arc::new(StreamLifecycle::with_update_gate(private_gate()));
             let mut owners = Vec::new();
             for id in ["timeout", "later-stop"] {
-                let mut cmd = fixed_shell(&long_tree(&scratch, id));
-                owners.push(started(fenced.launch(fenced.admit(), id, &mut cmd).await));
+                let cmd = fixed_shell(&long_tree(&scratch, id));
+                owners.push(started(fenced.launch(fenced.admit(), id, cmd).await));
             }
             let mut owners = owners.into_iter();
             release_with(
@@ -2561,9 +2912,9 @@ mod unix_tests {
         let lifecycle = Arc::new(StreamLifecycle::with_update_gate(gate));
         let mut owners = Vec::new();
         for id in ["confirmed", "first", "second"] {
-            let mut cmd = platform::build_command(&long_tree(&scratch, id), None, None);
+            let cmd = platform::build_command(&long_tree(&scratch, id), None, None);
             owners.push(started(
-                lifecycle.launch(lifecycle.admit(), id, &mut cmd).await,
+                lifecycle.launch(lifecycle.admit(), id, cmd).await,
             ));
         }
         let mut owners = owners.into_iter();
@@ -2572,12 +2923,12 @@ mod unix_tests {
         release(owners.next().unwrap(), None).await;
         assert_eq!(origin(&lifecycle), None);
         assert!(gate.install().is_ok(), "a confirmed owner fenced updates");
-        let mut cmd = platform::build_command("true", None, None);
+        let cmd = platform::build_command("true", None, None);
         let (channel, _) = collecting_channel();
         run(
             started(
                 lifecycle
-                    .launch(lifecycle.admit(), "admitted", &mut cmd)
+                    .launch(lifecycle.admit(), "admitted", cmd)
                     .await,
             ),
             None,
@@ -2599,10 +2950,10 @@ mod unix_tests {
         assert_eq!(origin(&lifecycle), Some(FenceOrigin::OwnerTimeout));
         assert_eq!(owner_phase(&lifecycle), None);
         assert!(gate.install().is_err(), "updates must stay fenced");
-        let mut cmd = platform::build_command("true", None, None);
+        let cmd = platform::build_command("true", None, None);
         assert_eq!(
             lifecycle
-                .launch(lifecycle.admit(), "later", &mut cmd)
+                .launch(lifecycle.admit(), "later", cmd)
                 .await
                 .err()
                 .as_deref(),
@@ -2617,9 +2968,9 @@ mod unix_tests {
         let scratch = Scratch::new();
         let gate = private_gate();
         let lifecycle = Arc::new(StreamLifecycle::with_update_gate(gate));
-        let mut cmd = platform::build_command(&long_tree(&scratch, "held"), None, None);
+        let cmd = platform::build_command(&long_tree(&scratch, "held"), None, None);
         // Launched but not yet run: its owner cannot answer the stop request.
-        let owned = started(lifecycle.launch(lifecycle.admit(), "held", &mut cmd).await);
+        let owned = started(lifecycle.launch(lifecycle.admit(), "held", cmd).await);
         let leader = owned.child.id().unwrap();
         wait_for_file(&scratch.path("runs")).await;
 
@@ -2643,10 +2994,10 @@ mod unix_tests {
             owner_phase(&lifecycle),
             Some(CancelWaitOwnerPhase::OwnerPending)
         );
-        let mut cmd = platform::build_command("true", None, None);
+        let cmd = platform::build_command("true", None, None);
         assert_eq!(
             lifecycle
-                .launch(lifecycle.admit(), "after", &mut cmd)
+                .launch(lifecycle.admit(), "after", cmd)
                 .await
                 .err()
                 .as_deref(),
@@ -2693,10 +3044,10 @@ mod unix_tests {
 
         // Streaming, before the owner observed any stop request.
         let lifecycle = fresh();
-        let mut cmd = platform::build_command(&long_tree(&scratch, "streaming"), None, None);
+        let cmd = platform::build_command(&long_tree(&scratch, "streaming"), None, None);
         let owned = started(
             lifecycle
-                .launch(lifecycle.admit(), "streaming", &mut cmd)
+                .launch(lifecycle.admit(), "streaming", cmd)
                 .await,
         );
         let (serial, phase, leader) = (
@@ -2727,10 +3078,10 @@ mod unix_tests {
             "(trap '' TERM; printf 'ready\\n' > {}; while :; do sleep 0.05; done) & wait",
             quoted(&scratch.path("ready"))
         );
-        let mut cmd = platform::build_command(&stubborn, None, None);
+        let cmd = platform::build_command(&stubborn, None, None);
         let owned = started(
             lifecycle
-                .launch(lifecycle.admit(), "stubborn", &mut cmd)
+                .launch(lifecycle.admit(), "stubborn", cmd)
                 .await,
         );
         let (serial, phase, leader) = (
@@ -2759,10 +3110,10 @@ mod unix_tests {
 
         // Delivering its terminal event, after its cleanup and before release.
         let lifecycle = fresh();
-        let mut cmd = platform::build_command("exit 0", None, None);
+        let cmd = platform::build_command("exit 0", None, None);
         let owned = started(
             lifecycle
-                .launch(lifecycle.admit(), "delivering", &mut cmd)
+                .launch(lifecycle.admit(), "delivering", cmd)
                 .await,
         );
         let serial = owned.completion.serial;
@@ -2783,19 +3134,19 @@ mod unix_tests {
         // Released: the matched owner's registration is gone, even though a
         // later owner now holds the same command ID under another serial.
         let lifecycle = fresh();
-        let mut cmd = platform::build_command("exit 0", None, None);
+        let cmd = platform::build_command("exit 0", None, None);
         let owned = started(
             lifecycle
-                .launch(lifecycle.admit(), "reused", &mut cmd)
+                .launch(lifecycle.admit(), "reused", cmd)
                 .await,
         );
         let serial = owned.completion.serial;
         let (channel, _) = collecting_channel();
         run(owned, None, Duration::from_secs(30), &channel).await;
-        let mut cmd = platform::build_command("exit 0", None, None);
+        let cmd = platform::build_command("exit 0", None, None);
         let later = started(
             lifecycle
-                .launch(lifecycle.admit(), "reused", &mut cmd)
+                .launch(lifecycle.admit(), "reused", cmd)
                 .await,
         );
         assert_ne!(later.completion.serial, serial);
@@ -2810,8 +3161,8 @@ mod unix_tests {
         let scratch = Scratch::new();
         let lifecycle = Arc::new(StreamLifecycle::with_update_gate(private_gate()));
         let stale = lifecycle.admit();
-        let mut cmd = platform::build_command(&long_tree(&scratch, "old"), None, None);
-        let owned = started(lifecycle.launch(stale, "old", &mut cmd).await);
+        let cmd = platform::build_command(&long_tree(&scratch, "old"), None, None);
+        let owned = started(lifecycle.launch(stale, "old", cmd).await);
         wait_for_file(&scratch.path("runs")).await;
         release(owned, Some(FenceOrigin::OwnerStopRequested)).await;
         assert!(lifecycle.cancel("tombstoned").await);
@@ -2821,8 +3172,8 @@ mod unix_tests {
         let command = format!("printf 'ran\\n' >> {}", quoted(&marker));
         let attempt = |id: &'static str, admission: Admission| {
             let lifecycle = lifecycle.clone();
-            let mut cmd = platform::build_command(&command, None, None);
-            async move { lifecycle.launch(admission, id, &mut cmd).await }
+            let cmd = platform::build_command(&command, None, None);
+            async move { lifecycle.launch(admission, id, cmd).await }
         };
         // Cancellation, then page replacement, then the fence, as before.
         assert!(matches!(
@@ -2847,8 +3198,8 @@ mod unix_tests {
         let scratch = Scratch::new();
         let lifecycle = Arc::new(StreamLifecycle::default());
         let old_page = lifecycle.admit();
-        let mut cmd = platform::build_command(&long_tree(&scratch, "old"), None, None);
-        let owned = started(lifecycle.launch(old_page, "old-command", &mut cmd).await);
+        let cmd = platform::build_command(&long_tree(&scratch, "old"), None, None);
+        let owned = started(lifecycle.launch(old_page, "old-command", cmd).await);
         let leader = owned.child.id().unwrap();
         let (channel, _) = collecting_channel();
         let owner =
@@ -2870,14 +3221,14 @@ mod unix_tests {
         assert!(!process_alive(descendant));
 
         // A request the old document admitted cannot launch after replacement.
-        let mut late = platform::build_command(
+        let late = platform::build_command(
             &format!("printf 'late\\n' >> {}", quoted(&scratch.path("runs"))),
             None,
             None,
         );
         assert_eq!(
             lifecycle
-                .launch(old_page, "late-command", &mut late)
+                .launch(old_page, "late-command", late)
                 .await
                 .err()
                 .as_deref(),
@@ -2886,14 +3237,14 @@ mod unix_tests {
 
         // The replacement document's first command runs exactly once.
         let fresh_page = lifecycle.admit();
-        let mut fresh = platform::build_command(
+        let fresh = platform::build_command(
             &format!("printf 'fresh\\n' >> {}", quoted(&scratch.path("runs"))),
             None,
             None,
         );
         let owned = started(
             lifecycle
-                .launch(fresh_page, "fresh-command", &mut fresh)
+                .launch(fresh_page, "fresh-command", fresh)
                 .await,
         );
         let (channel, events) = collecting_channel();
@@ -2914,10 +3265,10 @@ mod unix_tests {
         // The page commits a replacement while redemption is still pending.
         lifecycle.invalidate();
         let command = format!("printf 'ran\\n' >> {}", quoted(&scratch.path("runs")));
-        let mut cmd = platform::build_command(&command, None, None);
+        let cmd = platform::build_command(&command, None, None);
         assert_eq!(
             lifecycle
-                .launch(admission, "pending", &mut cmd)
+                .launch(admission, "pending", cmd)
                 .await
                 .err()
                 .as_deref(),
@@ -2929,8 +3280,8 @@ mod unix_tests {
         assert!(lifecycle.state().running.is_empty());
 
         // The replacement document can run the same work under its own admission.
-        let mut cmd = platform::build_command(&command, None, None);
-        let owned = started(lifecycle.launch(lifecycle.admit(), "retry", &mut cmd).await);
+        let cmd = platform::build_command(&command, None, None);
+        let owned = started(lifecycle.launch(lifecycle.admit(), "retry", cmd).await);
         let (channel, _) = collecting_channel();
         run(owned, None, Duration::from_secs(30), &channel).await;
         assert_eq!(lines(&scratch.path("runs")), ["ran"]);
@@ -2945,10 +3296,10 @@ mod unix_tests {
             "trap '' TERM; printf 'ready\\n' > {}; while :; do sleep 0.1; done",
             quoted(&scratch.path("ready"))
         );
-        let mut cmd = platform::build_command(&stubborn, None, None);
+        let cmd = platform::build_command(&stubborn, None, None);
         let owned = started(
             lifecycle
-                .launch(lifecycle.admit(), "stubborn", &mut cmd)
+                .launch(lifecycle.admit(), "stubborn", cmd)
                 .await,
         );
         let leader = owned.child.id().unwrap();
@@ -2958,10 +3309,10 @@ mod unix_tests {
         wait_for_file(&scratch.path("ready")).await;
 
         lifecycle.invalidate();
-        let mut fresh = platform::build_command("true", None, None);
+        let fresh = platform::build_command("true", None, None);
         let owned = started(
             lifecycle
-                .launch(lifecycle.admit(), "fresh", &mut fresh)
+                .launch(lifecycle.admit(), "fresh", fresh)
                 .await,
         );
         // The new command could only spawn after the old tree was gone.
@@ -2980,10 +3331,10 @@ mod unix_tests {
             "sleep 60 & echo $! > {}; echo output; wait",
             quoted(&scratch.path("descendant"))
         );
-        let mut cmd = platform::build_command(&command, None, None);
+        let cmd = platform::build_command(&command, None, None);
         let owned = started(
             lifecycle
-                .launch(lifecycle.admit(), "undeliverable", &mut cmd)
+                .launch(lifecycle.admit(), "undeliverable", cmd)
                 .await,
         );
         let leader = owned.child.id().unwrap();
@@ -3013,10 +3364,10 @@ mod unix_tests {
     async fn stream_lifecycle_app_exit_waits_for_owned_trees_to_stop() {
         let scratch = Scratch::new();
         let lifecycle = Arc::new(StreamLifecycle::default());
-        let mut cmd = platform::build_command(&long_tree(&scratch, "exit"), None, None);
+        let cmd = platform::build_command(&long_tree(&scratch, "exit"), None, None);
         let owned = started(
             lifecycle
-                .launch(lifecycle.admit(), "at-exit", &mut cmd)
+                .launch(lifecycle.admit(), "at-exit", cmd)
                 .await,
         );
         let leader = owned.child.id().unwrap();
@@ -3046,9 +3397,9 @@ mod unix_tests {
     async fn stream_lifecycle_cancel_after_launch_stops_the_owned_process_group() {
         let scratch = Scratch::new();
         let lifecycle = Arc::new(StreamLifecycle::default());
-        let mut cmd = platform::build_command(&long_tree(&scratch, "running"), None, None);
+        let cmd = platform::build_command(&long_tree(&scratch, "running"), None, None);
         let page = lifecycle.admit();
-        let owned = started(lifecycle.launch(page, "running", &mut cmd).await);
+        let owned = started(lifecycle.launch(page, "running", cmd).await);
         let leader = owned.child.id().unwrap();
         let (channel, events) = collecting_channel();
         let owner =
@@ -3070,8 +3421,9 @@ mod unix_tests {
         );
         // Cancellation does not invalidate the page, and its tombstone remains.
         assert_eq!(lifecycle.admit(), page);
+        let retry_cmd = platform::build_command(&long_tree(&scratch, "running"), None, None);
         assert!(matches!(
-            lifecycle.launch(page, "running", &mut cmd).await,
+            lifecycle.launch(page, "running", retry_cmd).await,
             Ok(Launch::Canceled)
         ));
         assert_eq!(lines(&scratch.path("runs")), ["running"]);
@@ -3118,8 +3470,8 @@ mod unix_tests {
             stdout_gate = quoted(&stdout_gate),
             stderr_gate = quoted(&stderr_gate),
         );
-        let mut cmd = platform::build_command(&command, None, None);
-        let owned = started(lifecycle.launch(lifecycle.admit(), "utf8", &mut cmd).await);
+        let cmd = platform::build_command(&command, None, None);
+        let owned = started(lifecycle.launch(lifecycle.admit(), "utf8", cmd).await);
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let channel = Channel::new(move |body| {
             if let tauri::ipc::InvokeResponseBody::Json(json) = body {
@@ -3180,10 +3532,10 @@ mod unix_tests {
             "sleep 60 > /dev/null 2>&1 & echo $! > {}",
             quoted(&scratch.path("background"))
         );
-        let mut cmd = platform::build_command(&command, None, None);
+        let cmd = platform::build_command(&command, None, None);
         let owned = started(
             lifecycle
-                .launch(lifecycle.admit(), "detached", &mut cmd)
+                .launch(lifecycle.admit(), "detached", cmd)
                 .await,
         );
         let leader = owned.child.id().unwrap();
@@ -3214,6 +3566,189 @@ mod unix_tests {
 
         // Clean up exactly the job this test started.
         assert_eq!(unsafe { libc::kill(background, libc::SIGKILL) }, 0);
+    }
+
+    #[tokio::test]
+    async fn stream_lifecycle_coalesces_small_writes_bounds_chunks_and_flushes_on_switch() {
+        let lifecycle = Arc::new(StreamLifecycle::default());
+        // Emit 32 KiB of stdout followed by stderr and final stdout.
+        let cmd = platform::build_command(
+            "head -c 32768 /dev/zero | tr '\\0' 'A'; printf 'ERR' >&2; printf 'TAIL'",
+            None,
+            None,
+        );
+        let owned = started(lifecycle.launch(lifecycle.admit(), "coalesce", cmd).await);
+        let (channel, events) = collecting_channel();
+        run(owned, None, Duration::from_secs(30), &channel).await;
+
+        let events = events.lock().unwrap().clone();
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let mut stdout_chunks = 0usize;
+        let mut max_chunk_len = 0usize;
+        for raw in &events {
+            let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            match value["type"].as_str() {
+                Some("stdout") => {
+                    let data = value["data"].as_str().unwrap();
+                    assert!(!data.is_empty());
+                    assert!(
+                        data.len() <= COALESCE_FLUSH_BYTES,
+                        "chunk exceeded direct-eval cap: {}",
+                        data.len()
+                    );
+                    max_chunk_len = max_chunk_len.max(data.len());
+                    stdout_chunks += 1;
+                    stdout.push_str(data);
+                }
+                Some("stderr") => {
+                    let data = value["data"].as_str().unwrap();
+                    assert!(data.len() <= COALESCE_FLUSH_BYTES);
+                    stderr.push_str(data);
+                }
+                Some("exit") => assert_eq!(value["exitCode"], 0),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(stdout.len(), 32768 + 4);
+        assert!(stdout.ends_with("TAIL"));
+        assert_eq!(stderr, "ERR");
+        assert!(
+            (5..=20).contains(&stdout_chunks),
+            "stdout_chunks={stdout_chunks}"
+        );
+        assert!(max_chunk_len <= COALESCE_FLUSH_BYTES);
+        assert_eq!(
+            events.last().map(String::as_str),
+            Some(r#"{"type":"exit","exitCode":0}"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_lifecycle_backpressure_paces_burst_above_bucket_capacity() {
+        let lifecycle = Arc::new(StreamLifecycle::default());
+        // Produce 512 KiB (> 256 KiB burst capacity) to exercise rate pacing.
+        // At 4 MiB/s sustained, 256 KiB excess requires ~62ms of pacing.
+        let cmd = platform::build_command(
+            "head -c 524288 /dev/zero | tr '\\0' 'B'",
+            None,
+            None,
+        );
+        let owned = started(lifecycle.launch(lifecycle.admit(), "pace", cmd).await);
+        let (channel, events) = collecting_channel();
+        let started_at = Instant::now();
+        run(owned, None, Duration::from_secs(30), &channel).await;
+        let elapsed = started_at.elapsed();
+
+        let total_bytes: usize = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|raw| {
+                let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+                (value["type"] == "stdout").then(|| value["data"].as_str().unwrap().len())
+            })
+            .sum();
+        assert_eq!(total_bytes, 524_288);
+        assert!(
+            elapsed >= Duration::from_millis(45),
+            "512 KiB burst was not paced by token bucket: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_lifecycle_cancel_and_invalidate_during_off_lock_spawn_terminate_child() {
+        let scratch = Scratch::new();
+        // 1. Cancel arrives while spawn_blocking is executing spawn_owned.
+        let lifecycle = Arc::new(StreamLifecycle::with_update_gate(private_gate()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let spawned_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pid_sink = spawned_pid.clone();
+        let mut cmd = platform::build_command(&long_tree(&scratch, "cancel-mid-spawn"), None, None);
+        let launch_task = {
+            let lifecycle = lifecycle.clone();
+            let admission = lifecycle.admit();
+            tokio::spawn(async move {
+                lifecycle
+                    .launch_with(admission, "cancel-mid-spawn", move || {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        let res = spawn_owned(&mut cmd);
+                        if let Ok((ref child, _)) = res {
+                            pid_sink.store(child.id().unwrap_or(0), Ordering::SeqCst);
+                        }
+                        res
+                    })
+                    .await
+            })
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // `admit()` and `cancel()` must not block on the in-flight spawn!
+        let _ = lifecycle.admit();
+        let cancel_task = {
+            let lifecycle = lifecycle.clone();
+            tokio::spawn(async move { lifecycle.cancel("cancel-mid-spawn").await })
+        };
+        // Wait until cancel records the tombstone under the state lock.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lifecycle.state().canceled.contains("cancel-mid-spawn") {
+            assert!(Instant::now() < deadline, "cancel did not register while spawning");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release_tx.send(()).unwrap();
+
+        assert!(matches!(
+            launch_task.await.unwrap(),
+            Ok(Launch::Canceled)
+        ));
+        assert!(cancel_task.await.unwrap());
+        let leader = spawned_pid.load(Ordering::SeqCst);
+        assert_ne!(leader, 0);
+        assert!(!group_alive(leader));
+        assert!(lifecycle.state().running.is_empty());
+        assert_eq!(lifecycle.fence_receipts(), None);
+
+        // 2. Page invalidation arrives while spawn_blocking is executing spawn_owned.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let spawned_pid2 = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pid_sink2 = spawned_pid2.clone();
+        let mut cmd2 =
+            platform::build_command(&long_tree(&scratch, "invalidate-mid-spawn"), None, None);
+        let admission2 = lifecycle.admit();
+        let launch_task2 = {
+            let lifecycle = lifecycle.clone();
+            tokio::spawn(async move {
+                lifecycle
+                    .launch_with(admission2, "invalidate-mid-spawn", move || {
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        let res = spawn_owned(&mut cmd2);
+                        if let Ok((ref child, _)) = res {
+                            pid_sink2.store(child.id().unwrap_or(0), Ordering::SeqCst);
+                        }
+                        res
+                    })
+                    .await
+            })
+        };
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (gen, cleanups) = lifecycle.invalidate();
+        assert_eq!(gen, 1);
+        assert_eq!(cleanups.len(), 1);
+        release_tx.send(()).unwrap();
+
+        assert_eq!(
+            launch_task2.await.unwrap().err().as_deref(),
+            Some(PAGE_REPLACED)
+        );
+        assert!(resolved(cleanups).await);
+        let leader2 = spawned_pid2.load(Ordering::SeqCst);
+        assert_ne!(leader2, 0);
+        assert!(!group_alive(leader2));
+        assert!(lifecycle.state().running.is_empty());
+        assert_eq!(lifecycle.fence_receipts(), None);
     }
 }
 
@@ -3405,8 +3940,8 @@ mod windows_tests {
 
     /// Confirmed cleanup leaves admission open: the next command runs.
     async fn next_command_runs(lifecycle: &Arc<StreamLifecycle>) {
-        let mut cmd = exiting();
-        let owned = started(lifecycle.launch(lifecycle.admit(), "next", &mut cmd).await);
+        let cmd = exiting();
+        let owned = started(lifecycle.launch(lifecycle.admit(), "next", cmd).await);
         let (channel, events) = collecting_channel();
         run(owned, None, Duration::from_secs(60), &channel).await;
         assert_eq!(
@@ -3437,10 +3972,10 @@ mod windows_tests {
             let scratch = Scratch::new();
             let lifecycle = Arc::new(StreamLifecycle::with_update_gate(private_gate()));
             let pid_file = scratch.path("descendant");
-            let mut cmd = orphaning_launcher(&pid_file);
+            let cmd = orphaning_launcher(&pid_file);
             let owned = started(
                 lifecycle
-                    .launch(lifecycle.admit(), "orphaning", &mut cmd)
+                    .launch(lifecycle.admit(), "orphaning", cmd)
                     .await,
             );
             let descendant = tracked_descendant(&owned, &pid_file).await;
@@ -3517,10 +4052,10 @@ mod windows_tests {
     async fn stream_lifecycle_windows_stop_after_natural_exit_confirms_the_empty_job() {
         let lifecycle = Arc::new(StreamLifecycle::with_update_gate(private_gate()));
         for stop_request in [true, false] {
-            let mut cmd = exiting();
+            let cmd = exiting();
             let owned = started(
                 lifecycle
-                    .launch(lifecycle.admit(), "exited", &mut cmd)
+                    .launch(lifecycle.admit(), "exited", cmd)
                     .await,
             );
             wait_for_launcher_exit(&owned.child);
@@ -3565,10 +4100,10 @@ mod windows_tests {
         let scratch = Scratch::new();
         let lifecycle = Arc::new(StreamLifecycle::with_update_gate(private_gate()));
         let pid_file = scratch.path("background");
-        let mut cmd = detaching_launcher(&pid_file);
+        let cmd = detaching_launcher(&pid_file);
         let owned = started(
             lifecycle
-                .launch(lifecycle.admit(), "detached", &mut cmd)
+                .launch(lifecycle.admit(), "detached", cmd)
                 .await,
         );
         // A member of the command's Job, like any descendant.

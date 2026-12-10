@@ -349,4 +349,17 @@ describe("ProcessRunner", () => {
     proc.__exit();
     runner.dispose();
   });
+
+  it("reports active PTY sessions accurately across start and exit", () => {
+    const proc = makePtyProcess();
+    mockSpawn.mockReturnValue(proc);
+    const runner = new ProcessRunner();
+
+    expect(runner.hasActiveSessions()).toBe(false);
+    runner.run("session-1", "sleep 10");
+    expect(runner.hasActiveSessions()).toBe(true);
+    proc.__exit(0);
+    expect(runner.hasActiveSessions()).toBe(false);
+    runner.dispose();
+  });
 });

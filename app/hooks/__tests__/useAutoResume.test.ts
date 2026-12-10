@@ -1,5 +1,5 @@
 import React from "react";
-import { renderHook } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import {
   DataStreamProvider,
   useDataStream,
@@ -203,5 +203,43 @@ describe("useAutoResume", () => {
     rerender(params);
 
     expect(resumeStream).toHaveBeenCalledTimes(1);
+  });
+
+  it("merges data-appendMessage once and ignores subsequent stream chunks", () => {
+    const resumeStream = jest.fn();
+    const setMessages = jest.fn();
+    const params = buildParams({ resumeStream, setMessages });
+
+    const { result } = renderHook(() => useTestHarness(params), {
+      wrapper: createWrapper(),
+    });
+    expect(resumeStream).toHaveBeenCalledTimes(1);
+
+    const appendPart = {
+      type: "data-appendMessage",
+      data: JSON.stringify(message("assistant-resumed", "assistant")),
+      __chatId: "chat-1",
+    };
+    const parseSpy = jest.spyOn(JSON, "parse");
+    try {
+      act(() => {
+        result.current.setDataStream([appendPart] as any);
+      });
+      expect(setMessages).toHaveBeenCalledTimes(1);
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+      expect(result.current.isAutoResuming).toBe(false);
+
+      act(() => {
+        result.current.setDataStream([
+          appendPart,
+          { type: "data-chunk", data: "delta-1", __chatId: "chat-1" },
+          { type: "data-chunk", data: "delta-2", __chatId: "chat-1" },
+        ] as any);
+      });
+      expect(setMessages).toHaveBeenCalledTimes(1);
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      parseSpy.mockRestore();
+    }
   });
 });

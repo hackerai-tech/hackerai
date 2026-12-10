@@ -106,6 +106,7 @@ export function useAutoResume({
     );
     if (!dataPart) return;
     if (dataPart.type === "data-appendMessage") {
+      hasAutoResumedRef.current = false;
       const message = JSON.parse(dataPart.data);
       setMessages((currentMessages) =>
         mergeResumedMessage(currentMessages, initialMessages, message),

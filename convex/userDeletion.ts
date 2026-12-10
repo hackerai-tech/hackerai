@@ -4,6 +4,7 @@ import { getDocumentSize, v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
 import { fileCountAggregate } from "./fileAggregate";
 import { validateServiceKey } from "./lib/utils";
+import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
 import { DELETION_COORDINATED_RESUME_CLAIM_VERSION } from "./lib/subscriptionPauseResume";
 
 export const DELETED_USER_ID = "__deleted_user__";
@@ -87,6 +88,9 @@ export const USER_DELETION_TABLE_POLICY = {
     // users. Per-user profiles and their direct user IDs are deleted above.
     "research_runs",
     "research_reports",
+    // Proof of agreement to the Terms (version and time only), kept to
+    // resolve disputes under the Privacy Policy's retention section.
+    "terms_acceptances",
   ],
 } as const;
 
@@ -1380,6 +1384,8 @@ export const beginUserDataDeletionByService = mutation({
   returns: v.boolean(),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    // A banned account cannot be deleted; check before the fence is written.
+    await assertUserCanAccessChatHistory(ctx, args.userId);
     const existing = await ctx.db
       .query("user_deletion_fences")
       .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
@@ -1436,6 +1442,7 @@ export const deleteAllUserDataByService = mutation({
   returns: cleanupStatsValidator,
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    await assertUserCanAccessChatHistory(ctx, args.userId);
     return await cleanupUserDataForUser(ctx, args.userId, "execute", {
       preservedOrganizationIds: args.preservedOrganizationIds,
     });

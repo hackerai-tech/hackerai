@@ -108,6 +108,12 @@ const RELAY_HEARTBEAT_TIMEOUT_MS = 10_000;
 // most of that window idle.
 const RELAY_MAX_RECONNECT_DELAY_MS = 5_000;
 
+// Centrifugo marks a connection stale (3502) without SDK auto-reconnect.
+// Mirror Desktop's bounded same-connection retry before exiting.
+const CENTRIFUGO_STALE_DISCONNECT_CODE = 3502;
+const STALE_RECONNECT_LIMIT = 3;
+const IGNORE_RELAY_ERROR = () => {};
+
 // How long finished output stays replayable after a command's own timeout,
 // matching the receiver's delivery window.
 const COMMAND_OUTPUT_DELIVERY_GRACE_MS = 30_000;
@@ -412,6 +418,8 @@ export class LocalSandboxClient {
   private incomingReassembler = new CentrifugoMessageReassembler();
   private cleanupPromise?: Promise<void>;
   private exitRequested = false;
+  private disconnectingForExit = false;
+  private staleReconnects = 0;
   private relayTransport: string | null = null;
   private privateArtifactStorageReady = false;
   private privateArtifactNamespace?: string;
@@ -439,6 +447,18 @@ export class LocalSandboxClient {
     this.lastActivityTime = Date.now();
     this.processRunner = new ProcessRunner(this.commandIdentity);
     this.setupProcessRunnerListeners();
+  }
+
+  private disconnectForExit(): void {
+    // Disconnect Centrifuge synchronously before requestExit()/cleanup() awaits
+    // slow teardown (up to 5s) so re-throwing from getToken() cannot trigger
+    // Centrifuge retry storms against Convex.
+    this.disconnectingForExit = true;
+    try {
+      this.centrifuge?.disconnect();
+    } finally {
+      this.disconnectingForExit = false;
+    }
   }
 
   private requestExit(code: number, error: Error): void {
@@ -504,18 +524,22 @@ export class LocalSandboxClient {
       console.error(
         chalk.red(`[PTY] Session ${sessionId} error: ${error.message}`),
       );
-      this.publishToChannel({
-        type: "pty_error",
-        sessionId,
-        message: error.message,
-      }).catch((err: unknown) => {
-        if (err instanceof RelayOutputOverflowError) return;
-        console.error(
-          chalk.red(
-            `[PTY] Failed to publish error for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
-          ),
-        );
-      });
+      this.publishPtyError(sessionId, error.message);
+    });
+  }
+
+  private publishPtyError(sessionId: string, message: string): void {
+    this.publishToChannel({
+      type: "pty_error",
+      sessionId,
+      message,
+    }).catch((err: unknown) => {
+      if (err instanceof RelayOutputOverflowError) return;
+      console.error(
+        chalk.red(
+          `[PTY] Failed to publish error for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
     });
   }
 
@@ -651,8 +675,9 @@ export class LocalSandboxClient {
     wsUrl: string,
     initialToken: string,
   ): Promise<void> {
+    this.staleReconnects = 0;
     const transportConfig = buildCentrifugoTransportConfig(wsUrl);
-    this.centrifuge = new Centrifuge(transportConfig.endpoints, {
+    const centrifuge = new Centrifuge(transportConfig.endpoints, {
       websocket: WebSocket as unknown as typeof globalThis.WebSocket,
       emulationEndpoint: transportConfig.emulationEndpoint,
       maxReconnectDelay: RELAY_MAX_RECONNECT_DELAY_MS,
@@ -676,9 +701,7 @@ export class LocalSandboxClient {
             console.error(
               chalk.yellow("Please regenerate your token in Settings."),
             );
-            // cleanup() synchronously calls centrifuge.disconnect() before any
-            // awaits, so by the time we re-throw below Centrifuge is in a
-            // terminal state and won't invoke getToken again.
+            this.disconnectForExit();
             this.requestExit(1, new Error("Centrifugo token was rejected"));
           } else {
             console.error(
@@ -718,10 +741,9 @@ export class LocalSandboxClient {
             }),
           ),
         );
-        // Stop the Centrifuge retry loop and exit. cleanup() synchronously
-        // calls centrifuge.disconnect() before any awaits, so by the time we
-        // throw below Centrifuge is in a terminal state and won't invoke
-        // getToken again.
+        // Disconnect Centrifuge synchronously before cleanup awaits slow
+        // shutdown work so re-throwing below cannot restart token refresh.
+        this.disconnectForExit();
         this.requestExit(
           1,
           new Error(`Centrifugo refresh aborted: ${result.reason}`),
@@ -729,9 +751,14 @@ export class LocalSandboxClient {
         throw new Error(`Centrifugo refresh aborted: ${result.reason}`);
       },
     });
+    this.centrifuge = centrifuge;
 
     const channel = `sandbox:connection:${this.connectionId}#${this.userId}`;
-    this.subscription = this.centrifuge.newSubscription(channel);
+    const subscription = centrifuge.newSubscription(channel);
+    this.subscription = subscription;
+    subscription.on("subscribed", () => {
+      if (this.subscription === subscription) this.staleReconnects = 0;
+    });
     this.publishQueue = new CentrifugoPublishQueue(async (message) => {
       if (!this.subscription) {
         throw new Error("Cannot publish: no active subscription");
@@ -843,26 +870,50 @@ export class LocalSandboxClient {
         });
     });
 
-    this.centrifuge.on("disconnected", (ctx) => {
-      if (!this.isShuttingDown) {
-        const isConnectionLimit =
-          ctx.reason?.includes("connection limit") || ctx.code === 4503;
-        if (isConnectionLimit) {
-          console.error(
-            chalk.red(
-              "❌ Connection limit reached. The server has too many active connections.",
-            ),
-          );
-          console.error(
-            chalk.yellow("Please try again later or contact support."),
-          );
-          this.requestExit(1, new Error("Centrifugo connection limit reached"));
-        } else {
-          console.log(
-            chalk.yellow(`⚠️  Disconnected from Centrifugo: ${ctx.reason}`),
-          );
-        }
+    centrifuge.on("disconnected", (ctx) => {
+      if (
+        this.isShuttingDown ||
+        this.exitRequested ||
+        this.disconnectingForExit ||
+        this.centrifuge !== centrifuge
+      ) {
+        return;
       }
+
+      if (
+        ctx.code === CENTRIFUGO_STALE_DISCONNECT_CODE &&
+        this.staleReconnects < STALE_RECONNECT_LIMIT
+      ) {
+        this.staleReconnects += 1;
+        console.log(
+          chalk.yellow(
+            `⚠️  Relay connection marked stale (${ctx.code}); reconnecting (${this.staleReconnects}/${STALE_RECONNECT_LIMIT})...`,
+          ),
+        );
+        centrifuge.connect();
+        return;
+      }
+
+      const isConnectionLimit =
+        ctx.reason?.includes("connection limit") || ctx.code === 4503;
+      if (isConnectionLimit) {
+        console.error(
+          chalk.red(
+            "❌ Connection limit reached. The server has too many active connections.",
+          ),
+        );
+        console.error(
+          chalk.yellow("Please try again later or contact support."),
+        );
+        this.requestExit(1, new Error("Centrifugo connection limit reached"));
+        return;
+      }
+
+      const detail = ctx.reason
+        ? `${ctx.reason} (code ${ctx.code})`
+        : `code ${ctx.code}`;
+      console.error(chalk.red(`❌ Disconnected from Centrifugo: ${detail}`));
+      this.requestExit(1, new Error(`Disconnected from Centrifugo: ${detail}`));
     });
 
     // The SDK reconnects on its own and keeps this connection's identity, so
@@ -1452,9 +1503,20 @@ export class LocalSandboxClient {
 
   private handlePtyInput(msg: PtyInputMessage): void {
     const { sessionId, data } = msg;
-    const ok = this.processRunner.write(sessionId, data);
-    if (!ok) {
-      console.warn(chalk.yellow(`[PTY] Write to unknown session ${sessionId}`));
+    try {
+      const ok = this.processRunner.write(sessionId, data);
+      if (!ok) {
+        console.warn(
+          chalk.yellow(`[PTY] Write to unknown session ${sessionId}`),
+        );
+        this.publishPtyError(sessionId, `PTY session ${sessionId} not found`);
+      }
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(
+        chalk.red(`[PTY] Failed to write to session ${sessionId}: ${message}`),
+      );
+      this.publishPtyError(sessionId, message);
     }
   }
 
@@ -1475,9 +1537,20 @@ export class LocalSandboxClient {
         `[PTY] Killing session ${sessionId}${signal ? ` (signal: ${signal})` : ""}`,
       ),
     );
-    const ok = this.processRunner.stop(sessionId, signal);
-    if (!ok) {
-      console.warn(chalk.yellow(`[PTY] Kill for unknown session ${sessionId}`));
+    try {
+      const ok = this.processRunner.stop(sessionId, signal);
+      if (!ok) {
+        console.warn(
+          chalk.yellow(`[PTY] Kill for unknown session ${sessionId}`),
+        );
+        this.publishPtyError(sessionId, `PTY session ${sessionId} not found`);
+      }
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(
+        chalk.red(`[PTY] Failed to kill session ${sessionId}: ${message}`),
+      );
+      this.publishPtyError(sessionId, message);
     }
   }
 
@@ -1587,6 +1660,14 @@ export class LocalSandboxClient {
 
   private startIdleCheck(): void {
     this.idleCheckInterval = setInterval(() => {
+      if (
+        this.activeStreamCommands.size > 0 ||
+        this.acknowledgedOutputs.size > 0 ||
+        this.processRunner.hasActiveSessions?.()
+      ) {
+        this.lastActivityTime = Date.now();
+        return;
+      }
       const idleTime = Date.now() - this.lastActivityTime;
       if (idleTime >= IDLE_TIMEOUT_MS) {
         const idleMinutes = Math.floor(idleTime / 60000);
@@ -1662,9 +1743,13 @@ export class LocalSandboxClient {
     await this.terminateActiveStreamCommands();
 
     // Disconnect Centrifugo
-    if (this.subscription) {
-      this.subscription.unsubscribe();
-      this.subscription = undefined;
+    const subscription = this.subscription;
+    this.subscription = undefined;
+    if (subscription) {
+      subscription.unsubscribe();
+      subscription.removeAllListeners();
+      subscription.on("error", IGNORE_RELAY_ERROR);
+      this.centrifuge?.removeSubscription(subscription);
     }
     this.publishQueue?.close();
     this.publishQueue = undefined;
@@ -1672,6 +1757,8 @@ export class LocalSandboxClient {
     this.operationRouter = undefined;
     if (this.centrifuge) {
       this.centrifuge.disconnect();
+      this.centrifuge.removeAllListeners();
+      this.centrifuge.on("error", IGNORE_RELAY_ERROR);
       this.centrifuge = undefined;
     }
 

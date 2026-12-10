@@ -26,7 +26,7 @@ interface TeamPricingDialogProps {
 const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
   isOpen,
   onClose,
-  initialSeats = 5,
+  initialSeats = 2,
   initialPlan = "monthly",
 }) => {
   const { user } = useAuth();
@@ -77,18 +77,27 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
     const planKey =
       billingPeriod === "yearly" ? "team-yearly-plan" : "team-monthly-plan";
 
-    // For Pro users: show confirmation dialog with proration preview
-    if (subscription === "pro") {
+    // For existing paid subscribers: show confirmation dialog with proration preview
+    if (subscription !== "free") {
       setTargetPlanForConfirmation(planKey);
       setShowUpgradeConfirmation(true);
       return;
     }
 
     // For free users: proceed to checkout
-    await handleUpgrade(planKey, undefined, seats, subscription, {
-      source: "team_plan_seat_selection",
-      surface: "team_pricing_dialog",
-    });
+    const result = await handleUpgrade(
+      planKey,
+      undefined,
+      seats,
+      subscription,
+      {
+        source: "team_plan_seat_selection",
+        surface: "team_pricing_dialog",
+      },
+    );
+    if (result?.openedInBrowser) {
+      onClose();
+    }
   };
 
   const handleCloseConfirmation = () => {
@@ -155,6 +164,7 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
       <UpgradeConfirmationDialog
         isOpen={showUpgradeConfirmation}
         onClose={handleCloseConfirmation}
+        onExternalCheckoutOpened={onClose}
         planName="Team"
         price={
           billingPeriod === "yearly"

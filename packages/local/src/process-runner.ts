@@ -247,6 +247,10 @@ export class ProcessRunner {
     return this.activeProcesses.has(sessionId);
   }
 
+  hasActiveSessions(): boolean {
+    return this.activeProcesses.size > 0;
+  }
+
   dispose(): void {
     this.stopAll();
     this.disposeTimers(false);

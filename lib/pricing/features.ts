@@ -24,23 +24,23 @@ export const freeFeatures: Array<PricingFeature> = [
 
 export const proFeatures: Array<PricingFeature> = [
   { icon: Check, text: "Access to the best AI models for pentesting" },
-  { icon: Check, text: "Extended limits" },
-  { icon: Check, text: "File uploads" },
-  { icon: Check, text: "Cloud agents" },
-  { icon: Check, text: "Maximum context window" },
+  { icon: Check, text: "Higher monthly usage limits" },
+  { icon: Check, text: "File & image uploads" },
+  { icon: Check, text: "Cloud agents (isolated Kali sandbox)" },
+  { icon: Check, text: "Pay-as-you-go Extra Usage option" },
 ];
 
 export const proPlusFeatures: Array<PricingFeature> = [
-  { icon: Check, text: "3x more usage than Pro" },
+  { icon: Check, text: "2.4x more monthly usage than Pro" },
 ];
 
 export const ultraFeatures: Array<PricingFeature> = [
-  { icon: Check, text: "10x more usage than Pro" },
+  { icon: Check, text: "8x more monthly usage than Pro" },
   { icon: Check, text: "Priority access to new features" },
 ];
 
 export const teamFeatures: Array<PricingFeature> = [
-  { icon: Check, text: "2x more usage than Pro" },
+  { icon: Check, text: "1.6x more monthly usage than Pro per seat" },
   { icon: Check, text: "Centralized billing and invoicing" },
   { icon: Check, text: "Advanced team + seat management" },
 ];

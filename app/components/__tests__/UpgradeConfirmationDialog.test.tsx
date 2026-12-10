@@ -1,7 +1,21 @@
 import "@testing-library/jest-dom";
-import { describe, it, expect, jest, beforeEach } from "@jest/globals";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import UpgradeConfirmationDialog from "../UpgradeConfirmationDialog";
+import { DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT } from "@/app/hooks/useTauri";
+
+jest.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: jest.fn(),
+}));
+
+jest.mock("sonner", () => ({
+  toast: {
+    success: jest.fn(),
+    error: jest.fn(),
+  },
+}));
+
+const mockOpenUrl = openUrl as jest.Mock;
 
 // Mock fetch
 const mockFetch = jest.fn();
@@ -20,6 +34,12 @@ describe("UpgradeConfirmationDialog", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockFetch.mockReset();
+    mockOpenUrl.mockReset();
+    window.location.hash = "";
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: undefined,
+    });
   });
 
   it("keeps payment disabled when the preview request fails", async () => {
@@ -360,6 +380,128 @@ describe("UpgradeConfirmationDialog", () => {
       fireEvent.click(cancelButton);
 
       expect(mockOnClose).toHaveBeenCalled();
+    });
+  });
+
+  describe("Hosted invoice payment on Desktop", () => {
+    it("opens requiresPayment invoice URLs in the system browser, arms return refresh, and closes pricing dialogs on Desktop", async () => {
+      Object.defineProperty(window, "__TAURI_INTERNALS__", {
+        configurable: true,
+        value: {},
+      });
+      mockOpenUrl.mockResolvedValue(undefined);
+      const mockOnClose = jest.fn();
+      const mockOnExternalCheckoutOpened = jest.fn();
+      const onCheckoutOpened = jest.fn();
+      window.addEventListener(
+        DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+        onCheckoutOpened,
+      );
+
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              proratedAmount: 80,
+              proratedCredit: 10,
+              totalDue: 70,
+              paymentMethod: "VISA *4242",
+              currentPlan: "pro",
+              quantity: 2,
+            }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              requiresPayment: true,
+              invoiceUrl: "https://invoice.stripe.com/i/acct/inv_desktop_123",
+            }),
+        });
+
+      try {
+        render(
+          <UpgradeConfirmationDialog
+            {...defaultProps}
+            onClose={mockOnClose}
+            onExternalCheckoutOpened={mockOnExternalCheckoutOpened}
+          />,
+        );
+
+        await waitFor(() => {
+          expect(screen.getByText("$70.00")).toBeInTheDocument();
+        });
+
+        const confirmButton = screen.getByRole("button", {
+          name: /confirm and pay/i,
+        });
+        fireEvent.click(confirmButton);
+
+        await waitFor(() => {
+          expect(mockOpenUrl).toHaveBeenCalledWith(
+            "https://invoice.stripe.com/i/acct/inv_desktop_123",
+          );
+        });
+        expect(onCheckoutOpened).toHaveBeenCalledTimes(1);
+        expect(mockOnClose).toHaveBeenCalledTimes(1);
+        expect(mockOnExternalCheckoutOpened).toHaveBeenCalledTimes(1);
+        expect(confirmButton).not.toBeDisabled();
+      } finally {
+        window.removeEventListener(
+          DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+          onCheckoutOpened,
+        );
+      }
+    });
+
+    it("falls back to in-window navigation when not on Desktop", async () => {
+      const mockOnClose = jest.fn();
+      const mockOnExternalCheckoutOpened = jest.fn();
+      const invoiceHashUrl = `${window.location.href.split("#")[0]}#stripe-invoice-fallback`;
+
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              proratedAmount: 80,
+              proratedCredit: 10,
+              totalDue: 70,
+              paymentMethod: "VISA *4242",
+              currentPlan: "pro",
+              quantity: 2,
+            }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              requiresPayment: true,
+              invoiceUrl: invoiceHashUrl,
+            }),
+        });
+
+      render(
+        <UpgradeConfirmationDialog
+          {...defaultProps}
+          onClose={mockOnClose}
+          onExternalCheckoutOpened={mockOnExternalCheckoutOpened}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText("$70.00")).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: /confirm and pay/i }));
+
+      await waitFor(() => {
+        expect(window.location.hash).toBe("#stripe-invoice-fallback");
+      });
+      expect(mockOpenUrl).not.toHaveBeenCalled();
+      expect(mockOnClose).not.toHaveBeenCalled();
+      expect(mockOnExternalCheckoutOpened).not.toHaveBeenCalled();
     });
   });
 });

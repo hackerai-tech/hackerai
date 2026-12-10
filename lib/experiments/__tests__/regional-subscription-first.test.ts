@@ -4,6 +4,7 @@ import {
   enforceRegionalSubscriptionFirst,
   subscriptionFirstCountryFromRequest,
 } from "../regional-subscription-first.server";
+import { isRegionalSubscriptionFirstPossible } from "../regional-subscription-first";
 
 const flagResult = (value: boolean | string | undefined) =>
   value === undefined
@@ -238,5 +239,43 @@ describe("regional subscription access", () => {
       statusCode: 403,
       metadata: { subscription_required: true },
     });
+  });
+
+  it("keeps unknown locations eligible while fast-pathing confirmed non-regional countries", () => {
+    expect(
+      isRegionalSubscriptionFirstPossible({
+        isVercel: true,
+        countryCode: null,
+        analyticsAllowed: false,
+      }),
+    ).toBe(true);
+    expect(
+      isRegionalSubscriptionFirstPossible({
+        isVercel: true,
+        countryCode: "IN",
+        analyticsAllowed: true,
+      }),
+    ).toBe(true);
+    expect(
+      isRegionalSubscriptionFirstPossible({
+        isVercel: true,
+        countryCode: "US",
+        analyticsAllowed: true,
+      }),
+    ).toBe(false);
+    expect(
+      isRegionalSubscriptionFirstPossible({
+        isVercel: true,
+        countryCode: "IN",
+        analyticsAllowed: false,
+      }),
+    ).toBe(false);
+    expect(
+      isRegionalSubscriptionFirstPossible({
+        isVercel: false,
+        countryCode: null,
+        analyticsAllowed: true,
+      }),
+    ).toBe(false);
   });
 });

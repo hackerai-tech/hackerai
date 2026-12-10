@@ -7,10 +7,47 @@ import { api } from "@/convex/_generated/api";
 import { effectiveBrowserHandoffState } from "@/convex/lib/browserHandoffState";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import {
-  extractAllSidebarContent,
+  extractSidebarContentFromMessage,
   type Message,
 } from "@/lib/utils/sidebar-utils";
 import { isSidebarTerminal } from "@/types/chat";
+
+const AGENT_BROWSER_COMMAND_REGEX = /\bagent-browser\b/;
+
+function findLatestBrowserTool(
+  messages: Message[],
+  persistedMessages?: Message[],
+) {
+  for (const source of [messages, persistedMessages]) {
+    if (!source) continue;
+    for (let index = source.length - 1; index >= 0; index -= 1) {
+      const message = source[index];
+      if (!message || message.role !== "assistant" || !message.parts?.length) {
+        continue;
+      }
+      const hasTerminalPart = message.parts.some(
+        (part) =>
+          (part.type === "tool-run_terminal_cmd" ||
+            part.type === "tool-interact_terminal_session" ||
+            part.type === "tool-shell" ||
+            part.type === "tool-http_request") &&
+          Boolean(part.input),
+      );
+      if (!hasTerminalPart) continue;
+      const items = extractSidebarContentFromMessage(message);
+      for (let itemIndex = items.length - 1; itemIndex >= 0; itemIndex -= 1) {
+        const content = items[itemIndex];
+        if (
+          isSidebarTerminal(content) &&
+          AGENT_BROWSER_COMMAND_REGEX.test(content.command)
+        ) {
+          return content;
+        }
+      }
+    }
+  }
+  return undefined;
+}
 
 /** Show composer attention only when the browser needs human input. */
 export function BrowserHandoffEntry({
@@ -99,30 +136,26 @@ export function BrowserHandoffEntry({
         now,
       )
     : null;
-  const browserTool = useMemo(() => {
-    // A saved handoff can arrive before its live tool chunk. Keep takeover
-    // reachable without replacing the SDK's in-flight messages.
-    for (const source of [messages, persistedMessages]) {
-      if (!source) continue;
-      const tool = extractAllSidebarContent(source)
-        .reverse()
-        .find(
-          (content) =>
-            isSidebarTerminal(content) &&
-            /\bagent-browser\b/.test(content.command),
-        );
-      if (tool) return tool;
-    }
-  }, [messages, persistedMessages]);
-
   const showingGoalEditor =
     sidebarContent &&
     "kind" in sidebarContent &&
     sidebarContent.kind === "goal";
+  const hasActiveSession = Boolean(
+    session &&
+    !(session.expiresAt <= now) &&
+    !(sidebarOpen && !showingGoalEditor) &&
+    (state === "waiting" || state === "recovery"),
+  );
+  const browserTool = useMemo(() => {
+    if (!hasActiveSession) return undefined;
+    // A saved handoff can arrive before its live tool chunk. Keep takeover
+    // reachable without replacing the SDK's in-flight messages.
+    return findLatestBrowserTool(messages, persistedMessages);
+  }, [hasActiveSession, messages, persistedMessages]);
+
   if (
-    (sidebarOpen && !showingGoalEditor) ||
+    !hasActiveSession ||
     !session ||
-    session.expiresAt <= now ||
     !browserTool ||
     preference?.chatId !== chatId
   )

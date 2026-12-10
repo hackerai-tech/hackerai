@@ -1,4 +1,5 @@
 import { getCancellationResponseReceipt } from "@/lib/agent-cancellation-response";
+import { runSignOutHandlers } from "@/lib/utils/sign-out-intent";
 import { cancelAgentRunWithRetry } from "../agent-run-cancellation";
 
 const REQUEST_ID = "iad1::iad1::abcd1-1763049600000-0123456789abcdef";
@@ -305,4 +306,64 @@ describe("Agent cloud cancellation recovery", () => {
       expect(fetchMock).toHaveBeenCalledTimes(2);
     },
   );
+
+  it("waits for online without polling every 5s while offline", async () => {
+    const online = jest
+      .spyOn(navigator, "onLine", "get")
+      .mockReturnValue(false);
+    const fetchMock = jest.mocked(fetch);
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200 } as Response);
+    const onRetry = jest.fn();
+    try {
+      const pending = cancelAgentRunWithRetry(
+        "offline-chat",
+        "offline-run",
+        onRetry,
+      );
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(onRetry).toHaveBeenCalledTimes(1);
+
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      expect(await pending).toEqual({ outcome: "canceled" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      online.mockRestore();
+    }
+  });
+
+  it("aborts in-flight and retrying cancellations on sign-out without leaking timers", async () => {
+    const fetchMock = jest.mocked(fetch);
+    fetchMock.mockImplementationOnce(() => new Promise(() => {}));
+    const hung = cancelAgentRunWithRetry("signout-chat-1", "signout-run-1");
+    const signal = fetchMock.mock.calls[0][1]!.signal!;
+
+    fetchMock.mockRejectedValueOnce(new TypeError("transient"));
+    const waiting = cancelAgentRunWithRetry("signout-chat-2", "signout-run-2");
+    await jest.advanceTimersByTimeAsync(0);
+
+    await runSignOutHandlers();
+    expect(signal.aborted).toBe(true);
+    await expect(hung).rejects.toThrow("sign-out");
+    await expect(waiting).rejects.toThrow("sign-out");
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("stops retrying after the 15-minute maximum retry window", async () => {
+    const fetchMock = jest.mocked(fetch);
+    fetchMock.mockRejectedValue(new TypeError("still offline"));
+    const pending = cancelAgentRunWithRetry("dead-chat", "dead-run");
+    const caught = pending.catch((error: unknown) => error);
+
+    await jest.advanceTimersByTimeAsync(15 * 60_000 + 1_000);
+    const error = await caught;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("retry window exceeded");
+    const callsAtExpiry = fetchMock.mock.calls.length;
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(fetchMock).toHaveBeenCalledTimes(callsAtExpiry);
+    expect(jest.getTimerCount()).toBe(0);
+  });
 });

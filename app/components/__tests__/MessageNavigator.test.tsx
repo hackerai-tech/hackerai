@@ -1,4 +1,10 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MessageNavigator } from "../MessageNavigator";
 import type { MessageNavigatorItem } from "../message-navigator";
 
@@ -116,7 +122,7 @@ describe("MessageNavigator", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("marks destinations whose user rows are in the viewport", () => {
+  it("marks destinations whose user rows are in the viewport", async () => {
     const scrollElement = document.createElement("div");
     const visibleRow = document.createElement("div");
     visibleRow.dataset.messageId = "user-2";
@@ -157,8 +163,10 @@ describe("MessageNavigator", () => {
     fireEvent.scroll(scrollElement);
 
     const strips = document.querySelectorAll("[data-message-navigator-strip]");
+    await waitFor(() => {
+      expect(strips[1]).toHaveAttribute("data-in-view", "true");
+    });
     expect(strips[0]).toHaveAttribute("data-in-view", "false");
-    expect(strips[1]).toHaveAttribute("data-in-view", "true");
     expect(strips[2]).toHaveAttribute("data-in-view", "false");
   });
 
@@ -248,6 +256,206 @@ describe("MessageNavigator", () => {
       } else {
         Reflect.deleteProperty(globalThis, "ResizeObserver");
       }
+    }
+  });
+
+  it("keeps one ResizeObserver and one scroll listener across streaming item updates", () => {
+    const originalResizeObserverDescriptor = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "ResizeObserver",
+    );
+    let constructedCount = 0;
+    const disconnectSpy = jest.fn();
+
+    class ResizeObserverSpy implements ResizeObserver {
+      constructor() {
+        constructedCount += 1;
+      }
+
+      observe = jest.fn();
+      unobserve = jest.fn();
+      disconnect = disconnectSpy;
+    }
+
+    Object.defineProperty(globalThis, "ResizeObserver", {
+      configurable: true,
+      writable: true,
+      value: ResizeObserverSpy,
+    });
+
+    const scrollElement = document.createElement("div");
+    const addListenerSpy = jest.spyOn(scrollElement, "addEventListener");
+    const removeListenerSpy = jest.spyOn(scrollElement, "removeEventListener");
+
+    try {
+      const { rerender, unmount } = render(
+        <MessageNavigator
+          items={items}
+          scrollElement={scrollElement}
+          onSelect={jest.fn()}
+        />,
+      );
+
+      for (let chunk = 1; chunk <= 5; chunk += 1) {
+        rerender(
+          <MessageNavigator
+            items={[
+              items[0],
+              items[1],
+              { ...items[2], assistantText: `Streaming chunk ${chunk}` },
+            ]}
+            scrollElement={scrollElement}
+            onSelect={jest.fn()}
+          />,
+        );
+      }
+
+      expect(constructedCount).toBe(1);
+      expect(disconnectSpy).not.toHaveBeenCalled();
+      expect(
+        addListenerSpy.mock.calls.filter(([event]) => event === "scroll"),
+      ).toHaveLength(1);
+      expect(
+        removeListenerSpy.mock.calls.filter(([event]) => event === "scroll"),
+      ).toHaveLength(0);
+
+      unmount();
+      expect(disconnectSpy).toHaveBeenCalledTimes(1);
+      expect(
+        removeListenerSpy.mock.calls.filter(([event]) => event === "scroll"),
+      ).toHaveLength(1);
+    } finally {
+      addListenerSpy.mockRestore();
+      removeListenerSpy.mockRestore();
+      if (originalResizeObserverDescriptor) {
+        Object.defineProperty(
+          globalThis,
+          "ResizeObserver",
+          originalResizeObserverDescriptor,
+        );
+      } else {
+        Reflect.deleteProperty(globalThis, "ResizeObserver");
+      }
+    }
+  });
+
+  it("coalesces rapid scroll events into one animation frame and skips layout reads when hidden", () => {
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = jest
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((callback: FrameRequestCallback) => {
+        const id = nextFrameId++;
+        frames.set(id, callback);
+        return id;
+      });
+    const cancelSpy = jest
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id: number) => {
+        frames.delete(id);
+      });
+    const flushFrames = () => {
+      const queued = Array.from(frames.values());
+      frames.clear();
+      act(() => {
+        for (const callback of queued) {
+          callback(performance.now());
+        }
+      });
+    };
+
+    const originalVisibility = Object.getOwnPropertyDescriptor(
+      document,
+      "visibilityState",
+    );
+    const setVisibility = (state: DocumentVisibilityState) => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: state,
+      });
+    };
+
+    try {
+      setVisibility("visible");
+      const scrollElement = document.createElement("div");
+      const row = document.createElement("div");
+      row.dataset.messageId = "user-2";
+      scrollElement.append(row);
+
+      const scrollRectSpy = jest
+        .spyOn(scrollElement, "getBoundingClientRect")
+        .mockReturnValue({
+          top: 0,
+          right: 900,
+          bottom: 600,
+          left: 0,
+          width: 900,
+          height: 600,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        } as DOMRect);
+      const rowRectSpy = jest
+        .spyOn(row, "getBoundingClientRect")
+        .mockReturnValue({
+          top: 100,
+          right: 700,
+          bottom: 180,
+          left: 100,
+          width: 600,
+          height: 80,
+          x: 100,
+          y: 100,
+          toJSON: () => ({}),
+        } as DOMRect);
+
+      render(
+        <MessageNavigator
+          items={items}
+          scrollElement={scrollElement}
+          onSelect={jest.fn()}
+        />,
+      );
+      flushFrames();
+      scrollRectSpy.mockClear();
+      rowRectSpy.mockClear();
+
+      for (let i = 0; i < 5; i += 1) {
+        fireEvent.scroll(scrollElement);
+      }
+      expect(scrollRectSpy).not.toHaveBeenCalled();
+
+      flushFrames();
+      expect(scrollRectSpy).toHaveBeenCalledTimes(1);
+      expect(rowRectSpy).toHaveBeenCalledTimes(1);
+
+      // Hidden tab skips scheduling & measuring until visible again.
+      scrollRectSpy.mockClear();
+      rowRectSpy.mockClear();
+      setVisibility("hidden");
+      fireEvent.scroll(scrollElement);
+      flushFrames();
+      expect(scrollRectSpy).not.toHaveBeenCalled();
+
+      setVisibility("visible");
+      document.documentElement.dataset.appHidden = "true";
+      fireEvent.scroll(scrollElement);
+      flushFrames();
+      expect(scrollRectSpy).not.toHaveBeenCalled();
+
+      delete document.documentElement.dataset.appHidden;
+      fireEvent(document, new Event("visibilitychange"));
+      flushFrames();
+      expect(scrollRectSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      delete document.documentElement.dataset.appHidden;
+      if (originalVisibility) {
+        Object.defineProperty(document, "visibilityState", originalVisibility);
+      } else {
+        Reflect.deleteProperty(document, "visibilityState");
+      }
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
     }
   });
 });

@@ -54,6 +54,7 @@ import {
 import { toSubagentHandle } from "@/lib/ai/subagents/agent-handle";
 import { extractMessageText } from "@/lib/utils/message-utils";
 import { extractAllSidebarContent } from "@/lib/utils/sidebar-utils";
+import { useVisibleSecondTick } from "@/lib/utils/visual-activity";
 import {
   projectAgentWorkParts,
   projectAgentWorkTimelineItems,
@@ -109,19 +110,15 @@ const formatElapsed = (start: number, end: number): string => {
 // Keep clock ticks in the label so they do not rerender the sidebar, rows,
 // or the selected child's transcript and subscriptions.
 const ElapsedTime = ({ child }: { child: ChildSummary }) => {
-  const [now, setNow] = useState(() => Date.now());
+  const [fallbackNow] = useState(Date.now);
   const active = isActive(child.status);
   const completedAt = child.completed_at;
-
-  useEffect(() => {
-    if (!active || completedAt !== undefined) return;
-    const interval = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(interval);
-  }, [active, completedAt]);
+  const shouldTick = active && completedAt === undefined;
+  const now = useVisibleSecondTick(shouldTick);
 
   return formatElapsed(
     child.started_at ?? child.created_at,
-    completedAt ?? now,
+    completedAt ?? (shouldTick ? now : fallbackNow),
   );
 };
 

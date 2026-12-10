@@ -69,7 +69,23 @@ interface SandboxPreferenceState {
 
 // Module-level singleton to survive React strict mode double-mount
 let activeBridge: DesktopSandboxBridge | null = null;
+let pendingBridge: {
+  bridge: DesktopSandboxBridge;
+  generation: number;
+  stopPromise: Promise<void> | null;
+} | null = null;
 let bridgeStartPromise: Promise<DesktopSandboxBridge | null> | null = null;
+
+function stopPendingBridge(options?: {
+  pageUnloading?: boolean;
+  awaitDisconnect?: boolean;
+}): Promise<void> | undefined {
+  const pending = pendingBridge;
+  pendingBridge = null;
+  if (!pending) return undefined;
+  pending.stopPromise ??= pending.bridge.stop(options);
+  return pending.stopPromise;
+}
 let bridgeGeneration = 0;
 let bridgeStateListener:
   | ((
@@ -129,6 +145,17 @@ let bridgeStableResetTimer: ReturnType<typeof setTimeout> | null = null;
 let bridgeRecoveryExhausted = false;
 let bridgeRecoveryPausedOffline = false;
 let bridgeRecoveryResumeAt = 0;
+let activeBridgeOwnerId: string | undefined;
+let bridgeStoppedForConvexAuthRecovery: {
+  ownerId: string | undefined;
+  waitingForLeaveReady: boolean;
+} | null = null;
+let bridgeConvexAuthRecoveryAttempted = false;
+let convexAuthReadyEpoch = 0;
+let lastSnapshotConvexReady = false;
+let lastSnapshotOwnerId: string | undefined;
+let bridgeStartAuthReadyEpoch = -1;
+let bridgeConnectedAuthReadyEpoch = -1;
 const bridgeTelemetry = new DesktopRelayTelemetry(captureAuthenticatedEvent);
 // The bridge outlives the consumer that created it, so its auth-stop
 // diagnostics read the latest committed consumer rather than a render closure.
@@ -142,6 +169,64 @@ let nativeAuthFrontendSnapshot: {
 
 function readNativeAuthFrontendState(): NativeAuthFrontendState {
   return nativeAuthFrontendSnapshot?.state ?? "unavailable";
+}
+
+function isSnapshotConvexReady(
+  snapshot: typeof nativeAuthFrontendSnapshot,
+): boolean {
+  return (
+    snapshot?.state === "owner_present_convex_authenticated" &&
+    !snapshot.isRefreshing
+  );
+}
+
+function readCurrentAuthReadyEpoch(): number {
+  const inProviderRecovery = REGISTRATION_AUTH_WAIT_PROVIDER_STATES.has(
+    readConvexAuthProviderState(),
+  );
+  return !inProviderRecovery &&
+    isSnapshotConvexReady(nativeAuthFrontendSnapshot)
+    ? convexAuthReadyEpoch
+    : -1;
+}
+
+function armConvexAuthRecovery(
+  baselineAuthReadyEpoch: number,
+  generation: number,
+  expectedOwnerId: string | undefined,
+): boolean {
+  if (
+    bridgeConvexAuthRecoveryAttempted ||
+    isSigningOut() ||
+    generation !== bridgeGeneration
+  ) {
+    return false;
+  }
+  const snapshot = nativeAuthFrontendSnapshot;
+  const alreadyConvexReady = isSnapshotConvexReady(snapshot);
+  if (
+    alreadyConvexReady &&
+    snapshot?.ownerId === expectedOwnerId &&
+    convexAuthReadyEpoch !== baselineAuthReadyEpoch
+  ) {
+    // Convex already committed fresh authentication for the same owner after
+    // this attempt began; trigger the single bounded recovery restart
+    // immediately instead of waiting for a non-ready transition that may never occur.
+    if (activeBridge?.getConnectionId()) return false;
+    bridgeConvexAuthRecoveryAttempted = true;
+    bridgeStoppedForConvexAuthRecovery = null;
+    advanceBridgeGeneration();
+    clearBridgeRecovery(true);
+    bridgeStartPromise = null;
+    publishBridgeState(false, "connecting");
+    bridgeRetryListener?.();
+    return true;
+  }
+  bridgeStoppedForConvexAuthRecovery = {
+    ownerId: snapshot?.ownerId,
+    waitingForLeaveReady: alreadyConvexReady,
+  };
+  return false;
 }
 
 // A registration sent while our token recovery holds Convex in loading can
@@ -327,6 +412,12 @@ function createHeartbeatAuthGate(
     signal: AbortSignal,
     previouslyDeferred: boolean,
   ): boolean | Promise<void> => {
+    if (
+      nativeAuthFrontendSnapshot?.ownerId &&
+      nativeAuthFrontendSnapshot.ownerId !== ownerId
+    ) {
+      return false;
+    }
     const snapshot = heartbeatAuthOwnerSnapshot(generation, ownerId);
     if (previouslyDeferred) {
       if (
@@ -440,6 +531,15 @@ export function useSandboxPreference(
       consumer: authConsumer,
     };
     nativeAuthFrontendSnapshot = snapshot;
+    const ready = isSnapshotConvexReady(snapshot);
+    if (
+      ready &&
+      (!lastSnapshotConvexReady || lastSnapshotOwnerId !== committedOwnerId)
+    ) {
+      convexAuthReadyEpoch += 1;
+    }
+    lastSnapshotConvexReady = ready;
+    lastSnapshotOwnerId = committedOwnerId;
     notifyRegistrationAuthWaiters();
     checkHeartbeatAuthSettlement();
     return () => {
@@ -643,6 +743,11 @@ export function useSandboxPreference(
       bridgeRecoveryExhausted = false;
       bridgeRecoveryPausedOffline = false;
       bridgeRecoveryResumeAt = 0;
+      activeBridgeOwnerId = undefined;
+      bridgeStoppedForConvexAuthRecovery = null;
+      bridgeConvexAuthRecoveryAttempted = false;
+      bridgeStartAuthReadyEpoch = -1;
+      bridgeConnectedAuthReadyEpoch = -1;
       // Never carry diagnostics from a signed-out user into another session.
       bridgeTelemetry.reset();
       desktopReturnReporter.reset();
@@ -655,12 +760,42 @@ export function useSandboxPreference(
       bridgeStartPromise = null;
       const bridgeToStop = activeBridge;
       activeBridge = null;
+      const pendingStop = stopPendingBridge();
       clearBridgeRecovery(true);
       void bridgeToStop?.stop();
+      void pendingStop;
       syncBridgeState(false, "idle");
       return () => {
         cancelled = true;
       };
+    }
+
+    const ownerChanged =
+      activeBridgeOwnerId !== undefined &&
+      committedOwnerId !== undefined &&
+      activeBridgeOwnerId !== committedOwnerId;
+    if (ownerChanged) {
+      bridgeRecoveryExhausted = false;
+      bridgeRecoveryPausedOffline = false;
+      bridgeRecoveryResumeAt = 0;
+      bridgeStoppedForConvexAuthRecovery = null;
+      bridgeConvexAuthRecoveryAttempted = false;
+      bridgeStartAuthReadyEpoch = -1;
+      bridgeConnectedAuthReadyEpoch = -1;
+      bridgeTelemetry.reset();
+      desktopReturnReporter.reset();
+      bridgeStatus = "idle";
+      advanceBridgeGeneration();
+      bridgeStartPromise = null;
+      const bridgeToStop = activeBridge;
+      activeBridge = null;
+      const pendingStop = stopPendingBridge();
+      clearBridgeRecovery(true);
+      void bridgeToStop?.stop();
+      void pendingStop;
+    }
+    if (committedOwnerId !== undefined) {
+      activeBridgeOwnerId = committedOwnerId;
     }
 
     bridgeStateListener = updateBridgeState;
@@ -674,6 +809,11 @@ export function useSandboxPreference(
       bridgeTelemetry.flush();
       advanceBridgeGeneration();
       clearBridgeRecovery(true);
+      activeBridgeOwnerId = undefined;
+      bridgeStoppedForConvexAuthRecovery = null;
+      bridgeConvexAuthRecoveryAttempted = false;
+      bridgeStartAuthReadyEpoch = -1;
+      bridgeConnectedAuthReadyEpoch = -1;
       bridgeStartPromise = null;
       bridgeStateListener = null;
       bridgeRetryListener = null;
@@ -681,21 +821,37 @@ export function useSandboxPreference(
       bridgeEnvironmentId = undefined;
       const bridge = activeBridge;
       activeBridge = null;
-      return bridge;
+      const pending = pendingBridge;
+      pendingBridge = null;
+      return {
+        bridge,
+        pending: pending && pending.bridge !== bridge ? pending : null,
+      };
     };
     const handleBeforeUnload = () => {
       // A reload is not a quit: the run it stops may continue on the next
       // page. A sign-out that outran its own stop below still ends on purpose.
-      void releaseBridgeForPageExit()?.stop({
-        pageUnloading: !isSigningOut(),
-      });
+      const { bridge, pending } = releaseBridgeForPageExit();
+      const stopOptions = { pageUnloading: !isSigningOut() };
+      void bridge?.stop(stopOptions);
+      if (pending) {
+        pending.stopPromise ??= pending.bridge.stop(stopOptions);
+        void pending.stopPromise;
+      }
     };
     // An unloading page's notice may never leave it, so a sign-out ends the
     // bridge on purpose and waits for that notice before navigating. It also
     // waits for the disconnect, which Convex would otherwise ask to confirm.
     const handleSignOut = async () => {
       desktopReturnReporter.reset();
-      await releaseBridgeForPageExit()?.stop({ awaitDisconnect: true });
+      const { bridge, pending } = releaseBridgeForPageExit();
+      if (pending) {
+        pending.stopPromise ??= pending.bridge.stop({ awaitDisconnect: true });
+      }
+      await Promise.all([
+        bridge?.stop({ awaitDisconnect: true }),
+        pending?.stopPromise,
+      ]);
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     const removeSignOutHandler = onSignOut(handleSignOut);
@@ -738,6 +894,8 @@ export function useSandboxPreference(
       try {
         if (!bridgeStartPromise) {
           const generation = startGeneration;
+          bridgeStartAuthReadyEpoch = readCurrentAuthReadyEpoch();
+          bridgeConnectedAuthReadyEpoch = bridgeStartAuthReadyEpoch;
           let startPromise: Promise<DesktopSandboxBridge | null>;
           startPromise = import("@/app/services/desktop-sandbox-bridge")
             .then(
@@ -788,6 +946,10 @@ export function useSandboxPreference(
                     );
                     if (state === "connected") {
                       bridgeRecoveryExhausted = false;
+                      bridgeStoppedForConvexAuthRecovery = null;
+                      bridgeConvexAuthRecoveryAttempted = false;
+                      bridgeConnectedAuthReadyEpoch =
+                        readCurrentAuthReadyEpoch();
                       scheduleStableRecoveryReset(generation);
                     } else if (bridgeStableResetTimer) {
                       clearTimeout(bridgeStableResetTimer);
@@ -806,6 +968,20 @@ export function useSandboxPreference(
                     if (!isRecoverableDesktopTermination(reason)) {
                       bridgeRecoveryExhausted = false;
                       bridgeRecoveryPausedOffline = false;
+                      if (
+                        reason === "unauthenticated" &&
+                        isAuthenticated &&
+                        armConvexAuthRecovery(
+                          bridgeConnectedAuthReadyEpoch,
+                          generation,
+                          startOwnerId,
+                        )
+                      ) {
+                        return;
+                      }
+                      if (reason !== "unauthenticated" || !isAuthenticated) {
+                        bridgeStoppedForConvexAuthRecovery = null;
+                      }
                       clearBridgeRecovery(true);
                       publishBridgeState(false, "failed");
                       return;
@@ -814,18 +990,28 @@ export function useSandboxPreference(
                   },
                 });
 
+                const pendingEntry: {
+                  bridge: DesktopSandboxBridge;
+                  generation: number;
+                  stopPromise: Promise<void> | null;
+                } = { bridge, generation, stopPromise: null };
+                pendingBridge = pendingEntry;
                 try {
                   await bridge.start();
                 } catch (error) {
-                  await bridge.stop();
+                  if (pendingBridge === pendingEntry) pendingBridge = null;
+                  pendingEntry.stopPromise ??= bridge.stop();
+                  await pendingEntry.stopPromise;
                   // A start canceled during its registration wait must not
                   // report failure over the generation that replaced it.
                   if (generation !== bridgeGeneration) return null;
                   throw error;
                 }
 
+                if (pendingBridge === pendingEntry) pendingBridge = null;
                 if (generation !== bridgeGeneration) {
-                  await bridge.stop();
+                  pendingEntry.stopPromise ??= bridge.stop();
+                  await pendingEntry.stopPromise;
                   return null;
                 }
                 activeBridge = bridge;
@@ -842,14 +1028,29 @@ export function useSandboxPreference(
         }
 
         const bridge = await bridgeStartPromise;
-        if (cancelled || !bridge) return;
+        if (
+          cancelled ||
+          !bridge ||
+          bridge !== activeBridge ||
+          startGeneration !== bridgeGeneration
+        )
+          return;
 
-        publishBridgeState(true, "connected", bridge.getEnvironmentId?.());
+        if (
+          bridgeStatus !== "failed" &&
+          bridge.isRelayConnected?.() !== false
+        ) {
+          bridgeStoppedForConvexAuthRecovery = null;
+          bridgeConvexAuthRecoveryAttempted = false;
+          bridgeConnectedAuthReadyEpoch = readCurrentAuthReadyEpoch();
+          publishBridgeState(true, "connected", bridge.getEnvironmentId?.());
+        }
       } catch (error) {
         if (cancelled) return;
         if (getDesktopFileFailure(error) === "native_ipc_denied") {
           bridgeRecoveryExhausted = false;
           bridgeRecoveryPausedOffline = false;
+          bridgeStoppedForConvexAuthRecovery = null;
           clearBridgeRecovery(true);
           publishBridgeState(false, "failed");
           toast.error("HackerAI Desktop can't access files", {
@@ -870,10 +1071,21 @@ export function useSandboxPreference(
         }
         if (isUnauthenticatedConvexError(error)) {
           // Registration can reject before the bridge has a connection to
-          // terminate. Match the heartbeat/token path: wait for an explicit
-          // retry or a fresh sign-in instead of retrying the same auth failure.
+          // terminate. Match the heartbeat/token path: wait for Convex auth
+          // recovery, an explicit retry, or a fresh sign-in instead of
+          // retrying the same auth failure blindly.
           bridgeRecoveryExhausted = false;
           bridgeRecoveryPausedOffline = false;
+          if (
+            isAuthenticated &&
+            armConvexAuthRecovery(
+              bridgeStartAuthReadyEpoch,
+              startGeneration,
+              startOwnerId,
+            )
+          ) {
+            return;
+          }
           clearBridgeRecovery(true);
         } else {
           if (bridgeRecoveryTimer) {
@@ -894,7 +1106,7 @@ export function useSandboxPreference(
     startBridge();
 
     return cleanup;
-  }, [desktopBridgeRetryAttempt, isAuthenticated]);
+  }, [desktopBridgeRetryAttempt, isAuthenticated, committedOwnerId]);
 
   useEffect(() => {
     // Auth/account and consent changes invalidate pending aggregates too.
@@ -935,20 +1147,68 @@ export function useSandboxPreference(
     );
   }, []);
 
-  const restartDesktopBridge = useCallback(() => {
-    if (!isAuthenticated || !isTauriEnvironment()) return;
-    // A live bridge owns its bounded transport recovery. Keep its callbacks
-    // valid (and any running commands intact) when Retry is clicked mid-reconnect.
-    if (activeBridge?.getConnectionId()) return;
-    advanceBridgeGeneration();
-    bridgeRecoveryExhausted = false;
-    bridgeRecoveryPausedOffline = false;
-    bridgeRecoveryResumeAt = 0;
-    clearBridgeRecovery(true);
-    bridgeStartPromise = null;
-    publishBridgeState(false, "connecting");
-    setDesktopBridgeRetryAttempt((attempt) => attempt + 1);
-  }, [isAuthenticated]);
+  const restartDesktopBridge = useCallback(
+    ({ fromAuthRecovery = false }: { fromAuthRecovery?: boolean } = {}) => {
+      if (!isAuthenticated || !isTauriEnvironment()) return;
+      // A live bridge owns its bounded transport recovery. Keep its callbacks
+      // valid (and any running commands intact) when Retry is clicked mid-reconnect.
+      if (activeBridge?.getConnectionId()) return;
+      advanceBridgeGeneration();
+      bridgeRecoveryExhausted = false;
+      bridgeRecoveryPausedOffline = false;
+      bridgeRecoveryResumeAt = 0;
+      bridgeStoppedForConvexAuthRecovery = null;
+      if (!fromAuthRecovery) {
+        bridgeConvexAuthRecoveryAttempted = false;
+      }
+      clearBridgeRecovery(true);
+      bridgeStartPromise = null;
+      publishBridgeState(false, "connecting");
+      setDesktopBridgeRetryAttempt((attempt) => attempt + 1);
+    },
+    [isAuthenticated],
+  );
+
+  // Automatically recover once when a bridge stopped as unauthenticated during
+  // Convex auth recovery and Convex later commits authenticated for the same owner.
+  useEffect(() => {
+    if (!isTauriEnvironment()) return;
+    const pending = bridgeStoppedForConvexAuthRecovery;
+    if (!pending) return;
+    if (
+      !isAuthenticated ||
+      isSigningOut() ||
+      pending.ownerId !== committedOwnerId
+    ) {
+      bridgeStoppedForConvexAuthRecovery = null;
+      return;
+    }
+    if (
+      nativeAuthFrontendState !== "owner_present_convex_authenticated" ||
+      isRefreshing
+    ) {
+      pending.waitingForLeaveReady = false;
+      return;
+    }
+    if (pending.waitingForLeaveReady) return;
+    bridgeStoppedForConvexAuthRecovery = null;
+    if (
+      bridgeStatus !== "failed" ||
+      activeBridge?.getConnectionId() ||
+      bridgeStartPromise ||
+      bridgeRecoveryTimer
+    ) {
+      return;
+    }
+    bridgeConvexAuthRecoveryAttempted = true;
+    restartDesktopBridge({ fromAuthRecovery: true });
+  }, [
+    isAuthenticated,
+    committedOwnerId,
+    nativeAuthFrontendState,
+    isRefreshing,
+    restartDesktopBridge,
+  ]);
 
   // The user's Reconnect/Retry. A document whose token calls reference a
   // Server Action the deployment no longer serves reloads once (within the
@@ -985,12 +1245,14 @@ export function useSandboxPreference(
 
   useEffect(() => {
     if (!isAuthenticated || !isTauriEnvironment()) return;
-    const resumeRecovery = (event: Event) => {
+    const resumeRecovery = (event: { type: string }) => {
       if (
         (!bridgeRecoveryExhausted && !bridgeRecoveryPausedOffline) ||
         navigator.onLine === false ||
         (bridgeRecoveryExhausted && Date.now() < bridgeRecoveryResumeAt) ||
-        (event.type !== "online" && document.visibilityState === "hidden") ||
+        (event.type !== "online" &&
+          event.type !== "desktop-system-wake" &&
+          document.visibilityState === "hidden") ||
         activeBridge?.getConnectionId() ||
         bridgeStartPromise ||
         bridgeRecoveryTimer
@@ -1004,10 +1266,35 @@ export function useSandboxPreference(
         restartDesktopBridge();
       }
     };
+    let unlistenWake: (() => void) | null = null;
+    let wakeListenerDisposed = false;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) => {
+        if (wakeListenerDisposed) return null;
+        return listen("desktop-system-wake", () => {
+          if (wakeListenerDisposed) return;
+          resumeRecovery({ type: "desktop-system-wake" });
+          activeBridge?.handleSystemWake?.();
+        });
+      })
+      .then((unlisten) => {
+        if (!unlisten) return;
+        if (wakeListenerDisposed) {
+          unlisten();
+        } else {
+          unlistenWake = unlisten;
+        }
+      })
+      .catch(() => {
+        // Older native binaries or non-Tauri environments may not expose this event.
+      });
     window.addEventListener("online", resumeRecovery);
     window.addEventListener("focus", resumeRecovery);
     document.addEventListener("visibilitychange", resumeRecovery);
     return () => {
+      wakeListenerDisposed = true;
+      unlistenWake?.();
+      unlistenWake = null;
       window.removeEventListener("online", resumeRecovery);
       window.removeEventListener("focus", resumeRecovery);
       document.removeEventListener("visibilitychange", resumeRecovery);

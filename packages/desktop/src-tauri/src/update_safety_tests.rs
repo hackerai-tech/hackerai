@@ -31,7 +31,7 @@ fn native_adapters_preserve_files_and_terminals_during_installation() {
             let body =
                 serde_json::json!({ "path": target, "allowed_root": root, "content": "changed" })
                     .to_string();
-            let mut terminals = pty::PtyManager::new();
+            let terminals = pty::PtyManager::new();
             terminals
                 .create(
                     "update-test".into(),

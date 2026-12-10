@@ -185,4 +185,76 @@ describe("TerminalCodeBlock streaming progress and pure-JS ANSI rendering", () =
     );
     expect(screen.queryByText("Processing output...")).not.toBeInTheDocument();
   });
+
+  it("does not populate ansiCache while streaming and enforces bounded LRU eviction", async () => {
+    const streamUnique = "unique-streaming-only-output-v1";
+    const { rerender, unmount } = render(terminal(streamUnique));
+    await advance(150);
+    expect(renderAnsiToHtml).toHaveBeenCalledTimes(1);
+
+    // Settling the exact same text must re-render because streaming chunks are
+    // not inserted into ansiCache; a subsequent settled render hits the cache.
+    jest.mocked(renderAnsiToHtml).mockClear();
+    rerender(
+      terminal(streamUnique, {
+        isExecuting: false,
+        status: "ready",
+      }),
+    );
+    expect(renderAnsiToHtml).toHaveBeenCalledTimes(1);
+    unmount();
+
+    jest.mocked(renderAnsiToHtml).mockClear();
+    const cachedHit = render(
+      terminal(streamUnique, {
+        isExecuting: false,
+        status: "ready",
+      }),
+    );
+    expect(renderAnsiToHtml).not.toHaveBeenCalled();
+    cachedHit.unmount();
+
+    // Inserting 40 distinct settled entries evicts the oldest entry (MAX_CACHE_ENTRIES = 40).
+    for (let i = 0; i < 40; i += 1) {
+      const filler = render(
+        terminal(`lru-entry-${i}`, {
+          isExecuting: false,
+          status: "ready",
+        }),
+      );
+      filler.unmount();
+    }
+
+    jest.mocked(renderAnsiToHtml).mockClear();
+    const evicted = render(
+      terminal(streamUnique, {
+        isExecuting: false,
+        status: "ready",
+      }),
+    );
+    expect(renderAnsiToHtml).toHaveBeenCalledTimes(1);
+    evicted.unmount();
+
+    // Large settled outputs exceeding the ~2 MiB char cap evict prior entries.
+    const largeChunk = "A".repeat(700 * 1024);
+    for (let i = 0; i < 3; i += 1) {
+      const large = render(
+        terminal(`${i}:${largeChunk}`, {
+          isExecuting: false,
+          status: "ready",
+        }),
+      );
+      large.unmount();
+    }
+
+    jest.mocked(renderAnsiToHtml).mockClear();
+    const evictedBySize = render(
+      terminal(streamUnique, {
+        isExecuting: false,
+        status: "ready",
+      }),
+    );
+    expect(renderAnsiToHtml).toHaveBeenCalledTimes(1);
+    evictedBySize.unmount();
+  });
 });

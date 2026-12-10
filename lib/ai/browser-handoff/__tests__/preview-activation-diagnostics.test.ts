@@ -1303,6 +1303,11 @@ const COMPLETED_OPEN_OPTIONAL_KEYS = [
 const FAILED_OPEN_OPTIONAL_KEYS = [
   "capture_failed_open_listener_queue_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
+// This connected-deadline comparison is exclusive to a completed OPEN beside an older
+// completed exit-1 other wrapper, and the route appends it last into a spare slot.
+const COMPLETED_OPEN_PRECONNECT_KEYS = [
+  "capture_completed_open_preconnect_held_v1",
+] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 const EXIT_3_OR_5_CAPTURE_KEYS: ReadonlyArray<string> = [
   "capture_deadline_diagnostic_version",
   "capture_deadline_phase",
@@ -1331,6 +1336,7 @@ type UnclassifiedCaptureKey = Exclude<
   | (typeof STARTED_OPEN_CAPTURE_KEYS)[number]
   | (typeof COMPLETED_OPEN_OPTIONAL_KEYS)[number]
   | (typeof FAILED_OPEN_OPTIONAL_KEYS)[number]
+  | (typeof COMPLETED_OPEN_PRECONNECT_KEYS)[number]
   | (typeof OTHER_STAGE_CAPTURE_KEYS)[number]
   | keyof BrowserBridgeFailureContext
 >;
@@ -1542,6 +1548,26 @@ describe("actual phLogger to OTLP export", () => {
     expect(
       attributes.some(({ key }) => key === PREVIEW_CLIENT_CONTEXT_KEY),
     ).toBe(true);
+    expectBaselineSurvives(attributes, fields);
+  });
+
+  it("exports the completed-OPEN pre-connect state last beside a full daemon deadline context", async () => {
+    const fields = {
+      ...routeFields(captureWith(DEADLINE_CAPTURE_KEYS)),
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      [COMPLETED_OPEN_PRECONNECT_KEYS[0]]: "present",
+    };
+    // With the client tuple, the route's whole 72-field cap.
+    expect(Object.keys(fields)).toHaveLength(71);
+    const attributes = await exported(
+      fields,
+      previewCaptureUrl(ENDPOINT, true, 1, READER),
+    );
+    expect(
+      attributes.find(
+        ({ key }) => key === "capture_completed_open_preconnect_held_v1",
+      )?.value,
+    ).toEqual({ stringValue: "present" });
     expectBaselineSurvives(attributes, fields);
   });
 

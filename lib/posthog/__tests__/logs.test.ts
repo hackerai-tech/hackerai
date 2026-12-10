@@ -1,3 +1,5 @@
+/** @jest-environment node */
+
 import { gunzipSync } from "node:zlib";
 import {
   emitPostHogLog,
@@ -204,5 +206,17 @@ describe("bounded diagnostic export", () => {
     expect(gunzipSync(largeResult.body as Uint8Array).toString("utf8")).toBe(
       aboveBoundary,
     );
+  });
+
+  it("falls back to uncompressed JSON when CompressionStream is unavailable", async () => {
+    const original = Reflect.get(globalThis, "CompressionStream");
+    Reflect.set(globalThis, "CompressionStream", undefined);
+    try {
+      const payload = JSON.stringify({ msg: "fallback ".repeat(100) });
+      const result = await prepareOtlpRequestBody(payload);
+      expect(result).toEqual({ body: payload, gzipped: false });
+    } finally {
+      Reflect.set(globalThis, "CompressionStream", original);
+    }
   });
 });

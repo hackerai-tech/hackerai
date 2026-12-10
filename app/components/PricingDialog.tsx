@@ -36,6 +36,7 @@ interface PricingDialogProps {
 interface PlanCardProps {
   planName: string;
   price: number | string;
+  billingNote?: string;
   description: string;
   features: Array<{
     icon: React.ComponentType<{ className?: string }>;
@@ -130,6 +131,7 @@ export function getPricingIntentCopy(
 const PlanCard: React.FC<PlanCardProps> = ({
   planName,
   price,
+  billingNote,
   description,
   features,
   buttonText,
@@ -162,19 +164,24 @@ const PlanCard: React.FC<PlanCardProps> = ({
               ) : null}
             </div>
           </div>
-          <div className="flex items-end gap-1.5">
-            <div className="flex text-foreground">
-              <div className="text-2xl text-muted-foreground">$</div>
-              <div className="text-5xl">{price}</div>
-            </div>
-            <div className="flex items-baseline gap-1.5">
-              <div className="mt-auto mb-0.5 flex h-full flex-col items-start">
-                <p className="text-muted-foreground w-full text-xs">
-                  USD / <br />
-                  month
-                </p>
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-end gap-1.5">
+              <div className="flex text-foreground">
+                <div className="text-2xl text-muted-foreground">$</div>
+                <div className="text-5xl">{price}</div>
+              </div>
+              <div className="flex items-baseline gap-1.5">
+                <div className="mt-auto mb-0.5 flex h-full flex-col items-start">
+                  <p className="text-muted-foreground w-full text-xs">
+                    USD / <br />
+                    month
+                  </p>
+                </div>
               </div>
             </div>
+            {billingNote ? (
+              <p className="text-xs text-muted-foreground">{billingNote}</p>
+            ) : null}
           </div>
         </div>
         <p className="text-foreground text-base mt-4 font-medium">
@@ -256,15 +263,16 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
     clearBillingReview,
   } = useUpgrade();
   const billing = useBillingRecoveryStatus(isOpen);
-  const billingBlocked = Boolean(
+  const hasBillingIssue = Boolean(
     user &&
-    (authLoading ||
-      billing.isLoading ||
-      billing.error ||
-      billingReviewRequired ||
+    (billingReviewRequired ||
       billing.data?.checkoutRequiresReview ||
       billing.data?.subscriptionStatus === "past_due" ||
       billing.data?.subscriptionStatus === "unpaid"),
+  );
+  const billingBlocked = Boolean(
+    user &&
+    (authLoading || billing.isLoading || billing.error || hasBillingIssue),
   );
   const checkBilling = async () => {
     const status = await getSubscriptionCancellationStatus({ fresh: true });
@@ -272,7 +280,15 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
     if (status && !status.checkoutRequiresReview) clearBillingReview?.();
     return status;
   };
-  const [isYearly, setIsYearly] = React.useState(false);
+  const [isYearly, setIsYearly] = React.useState(context?.billing === "yearly");
+  React.useEffect(() => {
+    if (!isOpen) return;
+    if (context?.billing === "yearly") {
+      setIsYearly(true);
+    } else if (context?.billing === "monthly") {
+      setIsYearly(false);
+    }
+  }, [isOpen, context?.billing]);
   const capturedPricingCtaImpressionRef = React.useRef(false);
   const [showConfirmDialog, setShowConfirmDialog] = React.useState(false);
   const [pendingUpgrade, setPendingUpgrade] = React.useState<{
@@ -334,13 +350,23 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
     // If user is free, upgrade directly using checkout
     if (subscription === "free") {
       try {
-        await handleUpgrade(plan, undefined, undefined, subscription, {
-          source: context?.source ?? "plan_card",
-          surface: "pricing_dialog",
-          reason: context?.reason,
-          limit_type: context?.limitType,
-        });
-        // Don't close dialog on success - let the redirect happen
+        const result = await handleUpgrade(
+          plan,
+          undefined,
+          undefined,
+          subscription,
+          {
+            source: context?.source ?? "plan_card",
+            surface: "pricing_dialog",
+            reason: context?.reason,
+            limit_type: context?.limitType,
+          },
+        );
+        // Desktop opens checkout in the system browser and stays on the page;
+        // close the dialog so the workspace remains usable while paying.
+        if (result?.openedInBrowser) {
+          onClose();
+        }
       } catch (error) {
         console.error("Upgrade failed:", error);
       }
@@ -615,6 +641,7 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
       <UpgradeConfirmationDialog
         isOpen={showConfirmDialog}
         onClose={handleCloseConfirmDialog}
+        onExternalCheckoutOpened={onClose}
         planName={pendingUpgrade?.planName || ""}
         price={pendingUpgrade?.price || 0}
         targetPlan={pendingUpgrade?.plan || ""}
@@ -705,7 +732,7 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
                     onCheck={checkBilling}
                   />
                 )}
-                {billingBlocked && !billing.isLoading && (
+                {hasBillingIssue && !billing.isLoading && (
                   <p className="mt-3 text-sm text-muted-foreground">
                     Resolve your billing issue before changing plans.
                   </p>
@@ -737,6 +764,13 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
               <PlanCard
                 planName="Pro"
                 price={isYearly ? PRICING.pro.yearly : PRICING.pro.monthly}
+                billingNote={
+                  isYearly
+                    ? `$${(PRICING.pro.yearly * 12).toLocaleString("en-US")} billed yearly · $${PRICING.pro.monthly}/mo if billed monthly`
+                    : !hasSubscription
+                      ? `Billed monthly · $${PRICING.pro.yearly}/mo if billed yearly`
+                      : "Billed monthly"
+                }
                 description={
                   pricingIntentCopy?.proDescription ??
                   "For everyday productivity"
@@ -761,6 +795,13 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
                     ? PRICING["pro-plus"].yearly
                     : PRICING["pro-plus"].monthly
                 }
+                billingNote={
+                  isYearly
+                    ? `$${(PRICING["pro-plus"].yearly * 12).toLocaleString("en-US")} billed yearly · $${PRICING["pro-plus"].monthly}/mo if billed monthly`
+                    : !hasSubscription
+                      ? `Billed monthly · $${PRICING["pro-plus"].yearly}/mo if billed yearly`
+                      : "Billed monthly"
+                }
                 description={
                   pricingIntentCopy?.proPlusDescription ??
                   "For power users who need more"
@@ -780,6 +821,13 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
               <PlanCard
                 planName="Ultra"
                 price={isYearly ? PRICING.ultra.yearly : PRICING.ultra.monthly}
+                billingNote={
+                  isYearly
+                    ? `$${(PRICING.ultra.yearly * 12).toLocaleString("en-US")} billed yearly · $${PRICING.ultra.monthly}/mo if billed monthly`
+                    : !hasSubscription
+                      ? `Billed monthly · $${PRICING.ultra.yearly}/mo if billed yearly`
+                      : "Billed monthly"
+                }
                 description={
                   pricingIntentCopy?.ultraDescription ??
                   "Get the most out of HackerAI"

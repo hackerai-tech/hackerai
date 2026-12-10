@@ -42,7 +42,10 @@ import {
   type SetSandboxPreference,
   type DesktopBridgeStatus,
 } from "@/app/hooks/useSandboxPreference";
-import { isTauriEnvironment } from "@/app/hooks/useTauri";
+import {
+  DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+  isTauriEnvironment,
+} from "@/app/hooks/useTauri";
 import { useFollowUpBehavior } from "@/app/hooks/useFollowUpBehavior";
 import { useServerMessageQueue } from "@/app/hooks/useServerMessageQueue";
 import {
@@ -85,6 +88,9 @@ import {
 
 const ENTITLEMENT_REFRESH_TIMEOUT_MS = 5_000;
 const ENTITLEMENT_REFRESH_RETRY_DELAYS_MS = [1_000, 3_000] as const;
+const EMPTY_MESSAGE_QUEUE: QueuedMessage[] = [];
+const DESKTOP_CHECKOUT_REFRESH_WINDOW_MS = 15 * 60_000;
+const DESKTOP_CHECKOUT_FOCUS_THROTTLE_MS = 5_000;
 
 const entitlementScopeKey = (userId: string, organizationId?: string | null) =>
   JSON.stringify([userId, organizationId ?? null]);
@@ -388,33 +394,68 @@ interface GlobalStateType {
   migrateFromPentestgptDialogOpen: boolean;
   setMigrateFromPentestgptDialogOpen: (open: boolean) => void;
 
+  // Server-derived hint indicating whether the regional subscription-first gate
+  // could apply to this request so non-regional Free users skip the loading flash.
+  regionalSubscriptionFirstPossible: boolean;
+
   // Register a chat reset function that will be invoked on initializeNewChat
   setChatReset: (fn: (() => string | void) | null) => void;
   // Register stream cleanup that runs before navigating to another chat
   setChatNavigationHandler: (fn: ((nextChatId: string) => void) | null) => void;
 }
 
+export interface SidebarContentContextType {
+  sidebarOpen: boolean;
+  sidebarOpenRequest: number;
+  setSidebarOpen: (open: boolean) => void;
+  sidebarContent: SidebarContent | null;
+  setSidebarContent: (content: SidebarContent | null) => void;
+  openSidebar: (content: SidebarContent) => void;
+  updateSidebarContent: (updates: Partial<SidebarContent>) => void;
+  consumeBrowserTakeoverRequest: (requestId: string) => void;
+  closeSidebar: () => void;
+}
+
+type GlobalStateBaseType = Omit<
+  GlobalStateType,
+  keyof SidebarContentContextType | "optimisticChatId"
+>;
+
 type GlobalStateActionsType = Pick<
   GlobalStateType,
   | "closeSidebar"
+  | "consumeBrowserTakeoverRequest"
+  | "getChatNavigationRevision"
   | "initializeChat"
   | "initializeNewChat"
   | "markChatNavigationStarted"
+  | "openSidebar"
   | "setActiveProjectId"
   | "setChatSidebarOpen"
+  | "setOptimisticChatId"
   | "setSandboxPreference"
+  | "setSidebarContent"
+  | "setSidebarOpen"
+  | "updateSidebarContent"
 >;
 
-const GlobalStateContext = createContext<GlobalStateType | undefined>(
+const GlobalStateContext = createContext<GlobalStateBaseType | undefined>(
   undefined,
 );
 const GlobalStateActionsContext = createContext<
   GlobalStateActionsType | undefined
 >(undefined);
+const SidebarContentContext = createContext<
+  SidebarContentContextType | undefined
+>(undefined);
+const OptimisticChatIdContext = createContext<string | null | undefined>(
+  undefined,
+);
 
 interface GlobalStateProviderProps {
   children: ReactNode;
   hasPendingReferralAttribution?: boolean;
+  regionalSubscriptionFirstPossible?: boolean;
 }
 
 interface LocalSandboxConnection {
@@ -439,6 +480,7 @@ interface LocalSandboxConnection {
 const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   children,
   hasPendingReferralAttribution = false,
+  regionalSubscriptionFirstPossible = true,
 }) => {
   const { clearInput, getInput } = useComposerActions();
   const {
@@ -764,11 +806,29 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   // destination route commits, so async work can tell a newer navigation won.
   const chatNavigationRevisionRef = useRef(0);
   const entitlementRefreshScopeRef = useRef<string | null>(null);
+  const entitlementCommitEpochRef = useRef(0);
   // The explicit (?refresh=entitlements) operation in flight and the scopes
   // it owns: its request scope, plus the organization it adopts.
   const explicitEntitlementOperationRef = useRef<{ scopes: string[] } | null>(
     null,
   );
+  const subscriptionRef = useRef(subscription);
+  useEffect(() => {
+    subscriptionRef.current = subscription;
+  }, [subscription]);
+  const pendingDesktopCheckoutRefreshRef = useRef<{
+    userId: string;
+    initialSubscription: SubscriptionTier;
+    expiresAt: number;
+    lastTriggeredAt: number;
+  } | null>(null);
+  const [desktopCheckoutRefreshTick, setDesktopCheckoutRefreshTick] =
+    useState(0);
+  const desktopCheckoutRefreshTickRef = useRef(0);
+  const handledDesktopCheckoutRefreshTickRef = useRef(0);
+  const [desktopCheckoutRefreshWakeup, setDesktopCheckoutRefreshWakeup] =
+    useState(0);
+  const suppressedAutomaticEntitlementScopeRef = useRef<string | null>(null);
   const entitlementRefreshFailureRef = useRef<{
     scope: string;
     count: number;
@@ -790,7 +850,8 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   const queueKey = JSON.stringify([user?.id ?? null, queueChatId]);
   const queuesRef = useRef(new Map<string, QueuedMessage[]>());
   const [, refreshQueues] = useState(0);
-  const localMessageQueue = queuesRef.current.get(queueKey) ?? [];
+  const localMessageQueue =
+    queuesRef.current.get(queueKey) ?? EMPTY_MESSAGE_QUEUE;
   const setMessageQueue = useCallback(
     (
       update: QueuedMessage[] | ((queue: QueuedMessage[]) => QueuedMessage[]),
@@ -1288,6 +1349,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           : requestScope,
         tokenTier: entitlementTokenTierRef.current,
       };
+      entitlementCommitEpochRef.current += 1;
       setSubscriptionWithNormalize(tier);
       setEntitlementApiResolution(resolution);
       entitlementRefreshFailureRef.current = null;
@@ -1392,6 +1454,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
 
     const refreshEntitlements = async () => {
       if (!user || scope === null || typeof window === "undefined") {
+        suppressedAutomaticEntitlementScopeRef.current = null;
         setIsCheckingProPlan(false);
         return;
       }
@@ -1400,6 +1463,9 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         !automaticEntitlementRefreshNeeded ||
         (entitlementApiResolved && !entitlementRecheckDue)
       ) {
+        if (suppressedAutomaticEntitlementScopeRef.current === scope) {
+          suppressedAutomaticEntitlementScopeRef.current = null;
+        }
         setIsCheckingProPlan(false);
         return;
       }
@@ -1410,6 +1476,19 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       // A checkout refresh retry owns this scope until it settles; the two
       // never ask concurrently.
       if (explicitEntitlementRetryOwnsScope) return;
+      // A pending or active desktop-return refresh also owns this scope;
+      // remember the suppressed automatic check so release restarts recovery.
+      if (
+        desktopCheckoutRefreshTickRef.current >
+          handledDesktopCheckoutRefreshTickRef.current ||
+        explicitEntitlementOperationRef.current?.scopes.includes(scope)
+      ) {
+        suppressedAutomaticEntitlementScopeRef.current = scope;
+        return;
+      }
+      if (suppressedAutomaticEntitlementScopeRef.current === scope) {
+        suppressedAutomaticEntitlementScopeRef.current = null;
+      }
 
       // The server asked this scope to wait (Retry-After or recheckAfterMs).
       // A return before a provisional answer's deadline restores that answer;
@@ -1434,12 +1513,15 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         return;
       }
       entitlementRefreshScopeRef.current = scope;
+      const commitEpoch = entitlementCommitEpochRef.current;
+      let committed = false;
 
-      // The response belongs to the user and organization that asked. React
-      // publishes a scope change (currentEntitlementScopeRef) before it cancels
-      // this run, so check both before committing anything.
+      // The response belongs to the user and organization that asked, and
+      // must not overwrite a newer commit (such as a Desktop checkout refresh).
       const owns = () =>
-        !cancelled && currentEntitlementScopeRef.current === scope;
+        !cancelled &&
+        currentEntitlementScopeRef.current === scope &&
+        entitlementCommitEpochRef.current === commitEpoch;
       let retryAfterMs: number | undefined;
 
       // A recheck of an already-resolved scope keeps its access meanwhile.
@@ -1471,6 +1553,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
             { subscription: "free", refreshedTokenTier: "free" },
             "free",
           );
+          committed = true;
           return;
         }
         if (!response.ok) {
@@ -1496,6 +1579,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           entitlementRefreshScopeRef.current = null;
         }
         commitEntitlementAnswer(user.id, scope, answer, tier);
+        committed = true;
         // The API response is authoritative for the UI. When the refreshed
         // session carries different claims, or the server resolved an unscoped
         // session into its organization, sync AuthKit and the shared access
@@ -1564,7 +1648,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       } finally {
         requestSettled = true;
         if (timeoutId !== null) clearTimeout(timeoutId);
-        if (owns()) {
+        if (committed || owns()) {
           setIsCheckingProPlan(false);
         } else if (!cancelled && entitlementRefreshScopeRef.current === scope) {
           // The scope moved on before this run was cleaned up (which now sees
@@ -1629,8 +1713,79 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   }, [explicitEntitlementRetry]);
 
   useEffect(() => {
+    const pending = pendingDesktopCheckoutRefreshRef.current;
+    if (!pending) return;
+    if (
+      !user?.id ||
+      pending.userId !== user.id ||
+      subscription !== pending.initialSubscription
+    ) {
+      pendingDesktopCheckoutRefreshRef.current = null;
+      handledDesktopCheckoutRefreshTickRef.current =
+        desktopCheckoutRefreshTickRef.current;
+    }
+  }, [user?.id, subscription]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const userId = user?.id;
+    if (!userId) return;
+
+    const onDesktopCheckoutOpened = () => {
+      pendingDesktopCheckoutRefreshRef.current = {
+        userId,
+        initialSubscription: subscriptionRef.current,
+        expiresAt: Date.now() + DESKTOP_CHECKOUT_REFRESH_WINDOW_MS,
+        lastTriggeredAt: 0,
+      };
+    };
+
+    const maybeTriggerDesktopRefresh = () => {
+      const pending = pendingDesktopCheckoutRefreshRef.current;
+      if (!pending || pending.userId !== userId) return;
+      const now = Date.now();
+      if (now > pending.expiresAt) {
+        pendingDesktopCheckoutRefreshRef.current = null;
+        return;
+      }
+      if (now - pending.lastTriggeredAt < DESKTOP_CHECKOUT_FOCUS_THROTTLE_MS) {
+        return;
+      }
+      pending.lastTriggeredAt = now;
+      desktopCheckoutRefreshTickRef.current += 1;
+      setDesktopCheckoutRefreshTick(desktopCheckoutRefreshTickRef.current);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        maybeTriggerDesktopRefresh();
+      }
+    };
+
+    window.addEventListener(
+      DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+      onDesktopCheckoutOpened,
+    );
+    window.addEventListener("focus", maybeTriggerDesktopRefresh);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener(
+        DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+        onDesktopCheckoutOpened,
+      );
+      window.removeEventListener("focus", maybeTriggerDesktopRefresh);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [user?.id]);
+
+  useEffect(() => {
+    let desktopReturnTimerId: ReturnType<typeof setTimeout> | null = null;
+
     const refreshFromUrl = async () => {
       if (!user) {
+        pendingDesktopCheckoutRefreshRef.current = null;
+        handledDesktopCheckoutRefreshTickRef.current =
+          desktopCheckoutRefreshTickRef.current;
         setSubscriptionWithNormalize("free");
         setIsCheckingProPlan(false);
         return;
@@ -1642,21 +1797,47 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       const fromUrl =
         new URL(window.location.href).searchParams.get("refresh") ===
         "entitlements";
+      const fromDesktopReturn =
+        desktopCheckoutRefreshTick >
+        handledDesktopCheckoutRefreshTickRef.current;
       // A due retry repeats a failed checkout refresh in the background,
       // keeping the current tier and access meanwhile.
       const retry =
         !fromUrl &&
+        !fromDesktopReturn &&
         paidEntitlementToken &&
         explicitEntitlementRetry?.phase === "due" &&
         explicitEntitlementRetry.scope === scope
           ? explicitEntitlementRetry
           : null;
-      if (!fromUrl && !retry) return;
+      if (!fromUrl && !fromDesktopReturn && !retry) return;
 
       // AuthKit republishes the user, and adoption changes the organization,
-      // while the owning operation is still running.
+      // while the owning operation is still running. Leave a concurrent desktop
+      // return unhandled so the active operation's release wakes it up.
       const active = explicitEntitlementOperationRef.current;
       if (active && active.scopes.includes(scope)) return;
+
+      if (fromDesktopReturn && !fromUrl) {
+        // Respect any recorded Retry-After / recheck deadline for this scope
+        // instead of asking /api/entitlements before the server allows.
+        const deadline = pendingEntitlementDeadline(
+          entitlementDeadlinesRef.current,
+          scope,
+        );
+        if (deadline) {
+          desktopReturnTimerId = setTimeout(
+            () => setDesktopCheckoutRefreshWakeup((n) => n + 1),
+            Math.max(1, Math.ceil(deadline.at - Date.now())),
+          );
+          return;
+        }
+      }
+
+      if (fromDesktopReturn) {
+        handledDesktopCheckoutRefreshTickRef.current =
+          desktopCheckoutRefreshTick;
+      }
       if (retry) {
         // The scope may have been given a later deadline while the retry was
         // paused (for example the automatic check's Retry-After while the
@@ -1759,7 +1940,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       };
 
       // A new checkout refresh supersedes a pending retry.
-      if (fromUrl) setExplicitEntitlementRetry(null);
+      if (fromUrl || fromDesktopReturn) setExplicitEntitlementRetry(null);
       if (fromUrl) setIsCheckingProPlan(true);
       try {
         const controller = new AbortController();
@@ -1796,7 +1977,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
             userId: user.id,
             targetOrganizationId: adoptedOrganizationId ?? organizationId,
             scopes: operation.scopes,
-            background: retry !== null,
+            background: retry !== null || (fromDesktopReturn && !fromUrl),
           });
           if (!isCurrent()) return;
           commitEntitlementAnswer(
@@ -1823,7 +2004,9 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
               return;
             }
           }
-          setSubscriptionWithNormalize("free");
+          if (fromUrl || !fromDesktopReturn) {
+            setSubscriptionWithNormalize("free");
+          }
         }
       } catch {
         if (isCurrent()) deferAfterTransientFailure(undefined);
@@ -1847,14 +2030,33 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         }
         if (explicitEntitlementOperationRef.current === operation) {
           explicitEntitlementOperationRef.current = null;
+          if (
+            desktopCheckoutRefreshTickRef.current >
+            handledDesktopCheckoutRefreshTickRef.current
+          ) {
+            setDesktopCheckoutRefreshWakeup((n) => n + 1);
+          } else if (
+            suppressedAutomaticEntitlementScopeRef.current !== null &&
+            operation.scopes.includes(
+              suppressedAutomaticEntitlementScopeRef.current,
+            )
+          ) {
+            suppressedAutomaticEntitlementScopeRef.current = null;
+            setEntitlementRefreshRetryNonce((nonce) => nonce + 1);
+          }
         }
       }
     };
 
     refreshFromUrl();
+    return () => {
+      if (desktopReturnTimerId !== null) clearTimeout(desktopReturnTimerId);
+    };
   }, [
     user,
     organizationId,
+    desktopCheckoutRefreshTick,
+    desktopCheckoutRefreshWakeup,
     explicitEntitlementRetry,
     paidEntitlementToken,
     commitEntitlementAnswer,
@@ -1925,9 +2127,9 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     };
   }, [migrateFromPentestgptDialogOpen]);
 
-  const clearUploadedFiles = () => {
+  const clearUploadedFiles = useCallback(() => {
     setUploadedFiles([]);
-  };
+  }, [setUploadedFiles]);
 
   // Calculate total tokens from all files that have tokens
   const getTotalTokens = useCallback((): number => {
@@ -2206,9 +2408,9 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     setSidebarContent(null);
   }, []);
 
-  const toggleChatSidebar = () => {
+  const toggleChatSidebar = useCallback(() => {
     setChatSidebarOpen((prev: boolean) => !prev);
-  };
+  }, []);
 
   // Custom setter for team welcome dialog that also updates URL
   const setTeamWelcomeDialogOpenWithUrl = useCallback((open: boolean) => {
@@ -2245,130 +2447,233 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   const actionsValue = useMemo<GlobalStateActionsType>(
     () => ({
       closeSidebar,
+      consumeBrowserTakeoverRequest,
+      getChatNavigationRevision,
       initializeChat,
       initializeNewChat,
       markChatNavigationStarted,
+      openSidebar,
       setActiveProjectId,
       setChatSidebarOpen,
+      setOptimisticChatId,
       setSandboxPreference,
+      setSidebarContent,
+      setSidebarOpen,
+      updateSidebarContent,
     }),
     [
       closeSidebar,
+      consumeBrowserTakeoverRequest,
+      getChatNavigationRevision,
       initializeChat,
       initializeNewChat,
       markChatNavigationStarted,
+      openSidebar,
       setActiveProjectId,
       setChatSidebarOpen,
+      setOptimisticChatId,
       setSandboxPreference,
+      setSidebarContent,
+      setSidebarOpen,
+      updateSidebarContent,
     ],
   );
 
-  const value: GlobalStateType = {
-    uploadedFiles,
-    getUploadedFiles,
-    setUploadedFiles,
-    addUploadedFile,
-    removeUploadedFile,
-    updateUploadedFile,
-    getTotalTokens,
-    isUploadingFiles,
-    chatMode: accessibleChatMode,
-    setChatMode,
-    chatModeAccessResolved,
-    paidAgentOnlyActive,
-    freeDesktopAgentOnlyActive,
-    freeAgentActivationStatus,
-    freeAgentGateActive,
-    freeAskAwaitsAdmission,
-    refreshFreeAgentActivation,
-    sidebarOpen,
-    sidebarOpenRequest,
-    setSidebarOpen,
-    sidebarContent,
-    setSidebarContent,
-    chatSidebarOpen,
-    setChatSidebarOpen,
-    optimisticChatId,
-    setOptimisticChatId,
-    activeProjectId,
-    setActiveProjectId,
-    todos,
-    setTodos,
-    mergeTodos,
-    replaceAssistantTodos,
+  const sidebarContentValue = useMemo<SidebarContentContextType>(
+    () => ({
+      sidebarOpen,
+      sidebarOpenRequest,
+      setSidebarOpen,
+      sidebarContent,
+      setSidebarContent,
+      openSidebar,
+      updateSidebarContent,
+      consumeBrowserTakeoverRequest,
+      closeSidebar,
+    }),
+    [
+      sidebarOpen,
+      sidebarOpenRequest,
+      sidebarContent,
+      openSidebar,
+      updateSidebarContent,
+      consumeBrowserTakeoverRequest,
+      closeSidebar,
+    ],
+  );
 
-    isTodoPanelExpanded,
-    setIsTodoPanelExpanded,
+  const value = useMemo<GlobalStateBaseType>(
+    () => ({
+      uploadedFiles,
+      getUploadedFiles,
+      setUploadedFiles,
+      addUploadedFile,
+      removeUploadedFile,
+      updateUploadedFile,
+      getTotalTokens,
+      isUploadingFiles,
+      chatMode: accessibleChatMode,
+      setChatMode,
+      chatModeAccessResolved,
+      paidAgentOnlyActive,
+      freeDesktopAgentOnlyActive,
+      freeAgentActivationStatus,
+      freeAgentGateActive,
+      freeAskAwaitsAdmission,
+      refreshFreeAgentActivation,
+      chatSidebarOpen,
+      setChatSidebarOpen,
+      setOptimisticChatId,
+      activeProjectId,
+      setActiveProjectId,
+      todos,
+      setTodos,
+      mergeTodos,
+      replaceAssistantTodos,
 
-    subscription,
-    isCheckingProPlan,
+      isTodoPanelExpanded,
+      setIsTodoPanelExpanded,
 
-    getInput,
-    clearInput,
-    clearUploadedFiles,
-    openSidebar,
-    updateSidebarContent,
-    consumeBrowserTakeoverRequest,
-    closeSidebar,
-    toggleChatSidebar,
-    initializeChat,
-    initializeNewChat,
-    markChatNavigationStarted,
-    getChatNavigationRevision,
+      subscription,
+      isCheckingProPlan,
 
-    teamPricingDialogOpen,
-    setTeamPricingDialogOpen,
+      getInput,
+      clearInput,
+      clearUploadedFiles,
+      toggleChatSidebar,
+      initializeChat,
+      initializeNewChat,
+      markChatNavigationStarted,
+      getChatNavigationRevision,
 
-    teamWelcomeDialogOpen,
-    setTeamWelcomeDialogOpen: setTeamWelcomeDialogOpenWithUrl,
+      teamPricingDialogOpen,
+      setTeamPricingDialogOpen,
 
-    migrateFromPentestgptDialogOpen,
-    setMigrateFromPentestgptDialogOpen:
+      teamWelcomeDialogOpen,
+      setTeamWelcomeDialogOpen: setTeamWelcomeDialogOpenWithUrl,
+
+      migrateFromPentestgptDialogOpen,
+      setMigrateFromPentestgptDialogOpen:
+        setMigrateFromPentestgptDialogOpenWithUrl,
+
+      setChatReset,
+      setChatNavigationHandler,
+
+      hasUserDismissedRateLimitWarning,
+      setHasUserDismissedRateLimitWarning,
+
+      messageQueue,
+      queueChatId,
+      selectMessageQueue,
+      queueMessage,
+      updateQueuedMessage,
+      editingQueuedMessageId,
+      setEditingQueuedMessageId,
+      removeQueuedMessage,
+      setQueuedMessageDelivery,
+      clearQueue,
+
+      queueBehavior,
+      setQueueBehavior,
+      agentSteeringEnabled,
+
+      sandboxPreference,
+      setSandboxPreference,
+      resetSandboxPreference,
+      agentPermissionMode,
+      setAgentPermissionMode,
+      desktopBridgeActive,
+      desktopBridgeStatus,
+      desktopEnvironmentId,
+      retryDesktopBridge,
+      hasLocalSandbox,
+      localConnections,
+      defaultLocalSandboxPreference,
+
+      selectedModel,
+      setSelectedModel: setSelectedModelState,
+      regionalSubscriptionFirstPossible,
+    }),
+    [
+      uploadedFiles,
+      getUploadedFiles,
+      setUploadedFiles,
+      addUploadedFile,
+      removeUploadedFile,
+      updateUploadedFile,
+      getTotalTokens,
+      isUploadingFiles,
+      accessibleChatMode,
+      setChatMode,
+      chatModeAccessResolved,
+      paidAgentOnlyActive,
+      freeDesktopAgentOnlyActive,
+      freeAgentActivationStatus,
+      freeAgentGateActive,
+      freeAskAwaitsAdmission,
+      refreshFreeAgentActivation,
+      chatSidebarOpen,
+      activeProjectId,
+      todos,
+      mergeTodos,
+      replaceAssistantTodos,
+      isTodoPanelExpanded,
+      subscription,
+      isCheckingProPlan,
+      getInput,
+      clearInput,
+      clearUploadedFiles,
+      toggleChatSidebar,
+      initializeChat,
+      initializeNewChat,
+      markChatNavigationStarted,
+      getChatNavigationRevision,
+      teamPricingDialogOpen,
+      teamWelcomeDialogOpen,
+      setTeamWelcomeDialogOpenWithUrl,
+      migrateFromPentestgptDialogOpen,
       setMigrateFromPentestgptDialogOpenWithUrl,
-
-    setChatReset,
-    setChatNavigationHandler,
-
-    hasUserDismissedRateLimitWarning,
-    setHasUserDismissedRateLimitWarning,
-
-    messageQueue,
-    queueChatId,
-    selectMessageQueue,
-    queueMessage,
-    updateQueuedMessage,
-    editingQueuedMessageId,
-    setEditingQueuedMessageId,
-    removeQueuedMessage,
-    setQueuedMessageDelivery,
-    clearQueue,
-
-    queueBehavior,
-    setQueueBehavior,
-    agentSteeringEnabled,
-
-    sandboxPreference,
-    setSandboxPreference,
-    resetSandboxPreference,
-    agentPermissionMode,
-    setAgentPermissionMode,
-    desktopBridgeActive,
-    desktopBridgeStatus,
-    desktopEnvironmentId,
-    retryDesktopBridge,
-    hasLocalSandbox,
-    localConnections,
-    defaultLocalSandboxPreference,
-
-    selectedModel,
-    setSelectedModel: setSelectedModelState,
-  };
+      setChatReset,
+      setChatNavigationHandler,
+      hasUserDismissedRateLimitWarning,
+      messageQueue,
+      queueChatId,
+      selectMessageQueue,
+      queueMessage,
+      updateQueuedMessage,
+      editingQueuedMessageId,
+      removeQueuedMessage,
+      setQueuedMessageDelivery,
+      clearQueue,
+      queueBehavior,
+      setQueueBehavior,
+      agentSteeringEnabled,
+      sandboxPreference,
+      setSandboxPreference,
+      resetSandboxPreference,
+      agentPermissionMode,
+      desktopBridgeActive,
+      desktopBridgeStatus,
+      desktopEnvironmentId,
+      retryDesktopBridge,
+      hasLocalSandbox,
+      localConnections,
+      defaultLocalSandboxPreference,
+      selectedModel,
+      setSelectedModelState,
+      regionalSubscriptionFirstPossible,
+    ],
+  );
 
   return (
     <GlobalStateActionsContext.Provider value={actionsValue}>
-      <GlobalStateContext.Provider value={value}>
-        {children}
-      </GlobalStateContext.Provider>
+      <OptimisticChatIdContext.Provider value={optimisticChatId}>
+        <SidebarContentContext.Provider value={sidebarContentValue}>
+          <GlobalStateContext.Provider value={value}>
+            {children}
+          </GlobalStateContext.Provider>
+        </SidebarContentContext.Provider>
+      </OptimisticChatIdContext.Provider>
     </GlobalStateActionsContext.Provider>
   );
 };
@@ -2376,22 +2681,57 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
 export const GlobalStateProvider: React.FC<GlobalStateProviderProps> = ({
   children,
   hasPendingReferralAttribution = false,
+  regionalSubscriptionFirstPossible = true,
 }) => (
   <ComposerStateProvider>
     <GlobalStateProviderInner
       hasPendingReferralAttribution={hasPendingReferralAttribution}
+      regionalSubscriptionFirstPossible={regionalSubscriptionFirstPossible}
     >
       {children}
     </GlobalStateProviderInner>
   </ComposerStateProvider>
 );
 
-export const useGlobalState = (): GlobalStateType => {
-  const context = useContext(GlobalStateContext);
+export const useSidebarContent = (): SidebarContentContextType => {
+  const context = useContext(SidebarContentContext);
   if (context === undefined) {
-    throw new Error("useGlobalState must be used within a GlobalStateProvider");
+    throw new Error(
+      "useSidebarContent must be used within a GlobalStateProvider",
+    );
   }
   return context;
+};
+
+export const useOptimisticChatId = (): string | null => {
+  const context = useContext(OptimisticChatIdContext);
+  if (context === undefined) {
+    throw new Error(
+      "useOptimisticChatId must be used within a GlobalStateProvider",
+    );
+  }
+  return context;
+};
+
+export const useGlobalState = (): GlobalStateType => {
+  const base = useContext(GlobalStateContext);
+  const sidebar = useContext(SidebarContentContext);
+  const optimisticChatId = useContext(OptimisticChatIdContext);
+  if (
+    base === undefined ||
+    sidebar === undefined ||
+    optimisticChatId === undefined
+  ) {
+    throw new Error("useGlobalState must be used within a GlobalStateProvider");
+  }
+  return useMemo(
+    () => ({
+      ...base,
+      ...sidebar,
+      optimisticChatId,
+    }),
+    [base, sidebar, optimisticChatId],
+  );
 };
 
 export const useGlobalStateActions = (): GlobalStateActionsType => {

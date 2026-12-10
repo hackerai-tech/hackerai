@@ -5,6 +5,7 @@ import { api } from "@/convex/_generated/api";
 import { toast } from "sonner";
 import type { ChatMessage } from "@/types";
 import { captureMessageFeedback } from "@/lib/analytics/client";
+import { useLatestRef } from "@/app/hooks/useLatestRef";
 
 interface UseFeedbackProps {
   messages: ChatMessage[];
@@ -19,12 +20,15 @@ export const useFeedback = ({ messages, setMessages }: UseFeedbackProps) => {
 
   // Convex mutation for feedback
   const createFeedback = useMutation(api.feedback.createFeedback);
+  const messagesRef = useLatestRef(messages);
 
   // Handle feedback submission (positive/negative)
   const handleFeedback = useCallback(
     async (messageId: string, type: "positive" | "negative") => {
       // Find the current message to check existing feedback
-      const currentMessage = messages.find((msg) => msg.id === messageId);
+      const currentMessage = messagesRef.current.find(
+        (msg) => msg.id === messageId,
+      );
       const existingFeedback = currentMessage?.metadata?.feedbackType;
 
       if (type === "positive") {
@@ -52,8 +56,8 @@ export const useFeedback = ({ messages, setMessages }: UseFeedbackProps) => {
           });
 
           // Update local message state and merge metadata
-          setMessages(
-            messages.map((msg) =>
+          setMessages((prev) =>
+            prev.map((msg) =>
               msg.id === messageId
                 ? {
                     ...msg,
@@ -103,8 +107,8 @@ export const useFeedback = ({ messages, setMessages }: UseFeedbackProps) => {
           });
 
           // Update local message state and merge metadata
-          setMessages(
-            messages.map((msg) =>
+          setMessages((prev) =>
+            prev.map((msg) =>
               msg.id === messageId
                 ? {
                     ...msg,
@@ -130,7 +134,7 @@ export const useFeedback = ({ messages, setMessages }: UseFeedbackProps) => {
         }
       }
     },
-    [createFeedback, messages, setMessages],
+    [createFeedback, messagesRef, setMessages],
   );
 
   // Handle negative feedback details submission (updates existing feedback)

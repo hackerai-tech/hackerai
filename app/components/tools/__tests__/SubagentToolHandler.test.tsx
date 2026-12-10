@@ -4,14 +4,16 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 
 const openSidebar = jest.fn();
+const mockSidebarState = () => ({
+  openSidebar,
+  closeSidebar: jest.fn(),
+  sidebarOpen: false,
+  sidebarContent: null,
+  updateSidebarContent: jest.fn(),
+});
 jest.mock("@/app/contexts/GlobalState", () => ({
-  useGlobalState: () => ({
-    openSidebar,
-    closeSidebar: jest.fn(),
-    sidebarOpen: false,
-    sidebarContent: null,
-    updateSidebarContent: jest.fn(),
-  }),
+  useGlobalState: mockSidebarState,
+  useSidebarContent: mockSidebarState,
 }));
 
 const { SubagentToolGroup, SubagentToolHandler } =

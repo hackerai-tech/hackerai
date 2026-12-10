@@ -205,10 +205,18 @@ export function RegionalSubscriptionGate({
   fallbackHeader?: ReactNode;
 }) {
   const { user } = useAuth();
-  const { subscription, isCheckingProPlan } = useGlobalState();
+  const {
+    subscription,
+    isCheckingProPlan,
+    regionalSubscriptionFirstPossible = true,
+  } = useGlobalState();
   const userId = user?.id;
   const eligible =
-    !!userId && subscription === "free" && !isCheckingProPlan && !running;
+    regionalSubscriptionFirstPossible &&
+    !!userId &&
+    subscription === "free" &&
+    !isCheckingProPlan &&
+    !running;
   const [result, setResult] = useState<{
     userId: string;
     assignment: RegionalSubscriptionAssignment | null;

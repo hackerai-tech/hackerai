@@ -297,13 +297,29 @@ export const getUserSharedChats = query({
     }
     await assertUserCanAccessChatHistory(ctx, identity.subject);
 
-    const chats = await ctx.db
-      .query("chats")
-      .withIndex("by_user_and_share_date", (q) =>
-        q.eq("user_id", identity.subject).gt("share_date", 0),
-      )
-      .order("desc")
-      .collect();
+    // Query both positive share dates and legacy negative share dates via
+    // by_user_and_share_date so unshared (undefined) and zero-dated rows are
+    // skipped while legacy negative-date shares remain visible and revocable.
+    const [positiveChats, negativeChats] = await Promise.all([
+      ctx.db
+        .query("chats")
+        .withIndex("by_user_and_share_date", (q) =>
+          q.eq("user_id", identity.subject).gt("share_date", 0),
+        )
+        .order("desc")
+        .collect(),
+      ctx.db
+        .query("chats")
+        .withIndex("by_user_and_share_date", (q) =>
+          q
+            .eq("user_id", identity.subject)
+            .gte("share_date", Number.NEGATIVE_INFINITY)
+            .lt("share_date", 0),
+        )
+        .order("desc")
+        .collect(),
+    ]);
+    const chats = [...positiveChats, ...negativeChats];
 
     return chats
       .filter((chat) => chat.share_id && chat.share_date)

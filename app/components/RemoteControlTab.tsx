@@ -173,7 +173,7 @@ const RemoteControlTab = () => {
               >
                 <div className="relative">
                   <Circle className="h-2.5 w-2.5 fill-green-500 text-green-500" />
-                  <Circle className="h-2.5 w-2.5 fill-green-500 text-green-500 absolute inset-0 animate-ping opacity-75" />
+                  <Circle className="h-2.5 w-2.5 fill-green-500 text-green-500 absolute inset-0 animate-ping motion-reduce:animate-none opacity-75" />
                 </div>
                 <Server className="h-4 w-4 text-muted-foreground shrink-0" />
                 <div className="flex-1 min-w-0">

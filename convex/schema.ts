@@ -1776,6 +1776,17 @@ export default defineSchema({
     started_at: v.number(),
   }).index("by_user_id", ["user_id"]),
 
+  // Proof that an account agreed to a Terms version in the app. Kept after
+  // account deletion as a dispute record; holds no user content.
+  terms_acceptances: defineTable({
+    user_id: v.string(),
+    terms_version: v.string(),
+    kind: v.union(v.literal("new_account"), v.literal("updated_terms")),
+    authorized_testing_confirmed: v.boolean(),
+    surface: v.union(v.literal("web"), v.literal("desktop")),
+    accepted_at: v.number(),
+  }).index("by_user_id_and_accepted_at", ["user_id", "accepted_at"]),
+
   user_suspensions: defineTable({
     user_id: v.string(),
     status: v.union(v.literal("active"), v.literal("resolved")),

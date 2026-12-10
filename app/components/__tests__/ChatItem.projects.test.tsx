@@ -53,16 +53,21 @@ jest.mock("next/navigation", () => ({
   useRouter: () => ({ push: mockRouterPush }),
   usePathname: () => mockPathname,
 }));
+const mockGlobalStateActions = () => ({
+  closeSidebar: jest.fn(),
+  setChatSidebarOpen: jest.fn(),
+  initializeNewChat: mockInitializeNewChat,
+  initializeChat: mockInitializeChat,
+  getChatNavigationRevision: () => mockChatNavigationRevision,
+  setOptimisticChatId: jest.fn(),
+});
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({
-    closeSidebar: jest.fn(),
-    setChatSidebarOpen: jest.fn(),
-    initializeNewChat: mockInitializeNewChat,
-    initializeChat: mockInitializeChat,
-    getChatNavigationRevision: () => mockChatNavigationRevision,
+    ...mockGlobalStateActions(),
     optimisticChatId: null,
-    setOptimisticChatId: jest.fn(),
   }),
+  useGlobalStateActions: mockGlobalStateActions,
+  useOptimisticChatId: () => null,
 }));
 const mockUseIsMobile = jest.fn(() => false);
 jest.mock("@/hooks/use-mobile", () => ({
@@ -571,6 +576,7 @@ describe("ChatItem project actions", () => {
     render(<ChatItem id="chat-1" title="Running task" isStreaming />);
 
     const streamingIcon = screen.getByTestId("chat-item-streaming-icon");
+    expect(streamingIcon).toHaveClass("motion-reduce:animate-none");
     expect(streamingIcon.parentElement).toHaveClass(
       "flex",
       "size-8",

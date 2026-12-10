@@ -175,7 +175,7 @@ describe("auth recovery through ConvexProviderWithAuth", () => {
     expect(observations.at(-1)?.isAuthenticated).toBe(true);
   });
 
-  it("does not retry while offline and resumes on the online event", async () => {
+  it("does not retry or poll with timers while offline and resumes on the online event", async () => {
     await act(async () => render(renderApp()));
     await loseConnection();
     const online = jest
@@ -184,6 +184,8 @@ describe("auth recovery through ConvexProviderWithAuth", () => {
     const attempts = getAccessToken.mock.calls.length;
     await act(async () => jest.advanceTimersByTimeAsync(30_000));
     expect(getAccessToken).toHaveBeenCalledTimes(attempts);
+    // No 10s polling timer stays armed while strictly offline.
+    expect(jest.getTimerCount()).toBe(0);
     online.mockReturnValue(true);
     offline = false;
     token = "fresh-token";
@@ -219,7 +221,7 @@ describe("auth recovery through ConvexProviderWithAuth", () => {
     expect(getAccessToken).toHaveBeenCalledTimes(attempts);
   });
 
-  it("waits while hidden and recovers when the tab becomes visible", async () => {
+  it("waits without polling timers while hidden on web and recovers when the tab becomes visible", async () => {
     await act(async () => render(renderApp()));
     await loseConnection();
     const visibility = jest
@@ -228,6 +230,7 @@ describe("auth recovery through ConvexProviderWithAuth", () => {
     const attempts = getAccessToken.mock.calls.length;
     await act(async () => jest.advanceTimersByTimeAsync(30_000));
     expect(getAccessToken).toHaveBeenCalledTimes(attempts);
+    expect(jest.getTimerCount()).toBe(0);
     visibility.mockReturnValue("visible");
     offline = false;
     token = "fresh-token";
@@ -235,6 +238,61 @@ describe("auth recovery through ConvexProviderWithAuth", () => {
       document.dispatchEvent(new Event("visibilitychange")),
     );
     expect(observations.at(-1)?.isAuthenticated).toBe(true);
+  });
+
+  it("recovers while hidden on Desktop with bounded exponential backoff (10s -> 20s -> 40s -> 60s)", async () => {
+    const originalTauri = window.__TAURI_INTERNALS__;
+    window.__TAURI_INTERNALS__ = {};
+    const visibility = jest
+      .spyOn(document, "visibilityState", "get")
+      .mockReturnValue("hidden");
+    const view = await act(async () => render(renderApp()));
+    try {
+      await loseConnection();
+      const baseAttempts = getAccessToken.mock.calls.length;
+
+      // Initial cooldown (10s) fires even while hidden on Desktop.
+      await act(async () => jest.advanceTimersByTimeAsync(9_999));
+      expect(getAccessToken).toHaveBeenCalledTimes(baseAttempts);
+      await act(async () => jest.advanceTimersByTimeAsync(1));
+      expect(getAccessToken).toHaveBeenCalledTimes(baseAttempts + 1);
+
+      // Backoff step 0: 10s
+      await act(async () => jest.advanceTimersByTimeAsync(9_999));
+      expect(getAccessToken).toHaveBeenCalledTimes(baseAttempts + 1);
+      await act(async () => jest.advanceTimersByTimeAsync(1));
+      expect(getAccessToken).toHaveBeenCalledTimes(baseAttempts + 2);
+
+      // Backoff step 1: 20s
+      await act(async () => jest.advanceTimersByTimeAsync(19_999));
+      expect(getAccessToken).toHaveBeenCalledTimes(baseAttempts + 2);
+      await act(async () => jest.advanceTimersByTimeAsync(1));
+      expect(getAccessToken).toHaveBeenCalledTimes(baseAttempts + 3);
+
+      // Backoff step 2: 40s
+      await act(async () => jest.advanceTimersByTimeAsync(39_999));
+      expect(getAccessToken).toHaveBeenCalledTimes(baseAttempts + 3);
+      await act(async () => jest.advanceTimersByTimeAsync(1));
+      expect(getAccessToken).toHaveBeenCalledTimes(baseAttempts + 4);
+
+      // Backoff step 3 (capped): 60s
+      await act(async () => jest.advanceTimersByTimeAsync(59_999));
+      expect(getAccessToken).toHaveBeenCalledTimes(baseAttempts + 4);
+      await act(async () => jest.advanceTimersByTimeAsync(1));
+      expect(getAccessToken).toHaveBeenCalledTimes(baseAttempts + 5);
+
+      // Still capped at 60s on subsequent hidden failure; recovers when online returns.
+      await act(async () => jest.advanceTimersByTimeAsync(59_999));
+      expect(getAccessToken).toHaveBeenCalledTimes(baseAttempts + 5);
+      offline = false;
+      token = "fresh-hidden-desktop-token";
+      await act(async () => jest.advanceTimersByTimeAsync(1));
+      expect(observations.at(-1)?.isAuthenticated).toBe(true);
+    } finally {
+      view.unmount();
+      visibility.mockRestore();
+      window.__TAURI_INTERNALS__ = originalTauri;
+    }
   });
 
   it("deduplicates wake events and ignores recovery completed after sign-out", async () => {

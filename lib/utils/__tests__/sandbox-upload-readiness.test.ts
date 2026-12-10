@@ -13,7 +13,12 @@ import {
 } from "../sandbox-upload-readiness";
 import { phLogger } from "@/lib/posthog/server";
 import { realpathSync } from "node:fs";
-import { InvalidArgumentError, Sandbox } from "@e2b/code-interpreter";
+import {
+  InvalidArgumentError,
+  Sandbox,
+  SandboxUnreachableError,
+  TimeoutError,
+} from "@e2b/code-interpreter";
 
 const files = [1, 2, 3].map((index) => ({
   kind: "url" as const,
@@ -547,6 +552,237 @@ describe("E2B readiness missing-path operand", () => {
       ).not.toMatch(PRIVACY_CANARY);
     },
   );
+});
+
+describe("E2B readiness start timeout origin", () => {
+  const LABEL = "e2b_readiness_start_timeout_origin_v1";
+  const PRIVACY_CANARY =
+    /canary|handshake|likely due|exceeding|\[canceled\]|\[deadline_exceeded\]|private-[0-9]|token=secret/;
+
+  // Drive the pinned SDK's own Commands.start -> handleRpcError mapping,
+  // replacing only the envd RPC stream; no request leaves the test.
+  const sdkSandbox = (code: "Canceled" | "DeadlineExceeded", text: string) => {
+    const { ConnectError, Code } = jest.requireActual(
+      require.resolve("@connectrpc/connect", {
+        paths: [realpathSync(require.resolve("e2b"))],
+      }),
+    );
+    const sandbox = new Sandbox({
+      sandboxId: "workspace-test",
+      envdVersion: "0.4.0",
+      apiKey: "e2b_test_offline",
+    });
+    const start = jest.fn(() => ({
+      [Symbol.asyncIterator]: () => ({
+        next: () => Promise.reject(new ConnectError(text, Code[code])),
+      }),
+    }));
+    (sandbox.commands as unknown as { rpc: unknown }).rpc = { start };
+    sandbox.getMetrics = jest.fn().mockResolvedValue([]);
+    return { sandbox, start };
+  };
+  const genuineTimeout = async (
+    code: "Canceled" | "DeadlineExceeded",
+    text: string,
+  ) =>
+    (await sdkSandbox(code, text)
+      .sandbox.commands.run("true", { background: true })
+      .catch((error: unknown) => error)) as TimeoutError;
+  const genuineDeadline = () =>
+    genuineTimeout("DeadlineExceeded", "the operation timed out canary");
+
+  // A caller signal selects the adapter's background start stage.
+  const stage = async (sandbox: object, foreground = false) => {
+    const ensure = jest.fn(async () => sandbox);
+    const result = await uploadSandboxFiles(files, ensure, {
+      ...(!foreground && { signal: new AbortController().signal }),
+      retryAfterReconnectOnTransientFailure: true,
+      logContext: context,
+    });
+    const events = (name: string) =>
+      jest
+        .mocked(phLogger.event)
+        .mock.calls.filter(([event]) => event === name)
+        .map(([, fields]) => fields);
+    // Diagnostics are JSON; retry notices are existing prose outside scope.
+    const logs = [console.warn, console.error]
+      .flatMap((logger) => jest.mocked(logger).mock.calls)
+      .map(([payload]) => String(payload))
+      .filter((payload) => payload.startsWith("{"))
+      .map((payload) => JSON.parse(payload));
+    const labels = [
+      ...events("sandbox_attachment_failure_diagnostics"),
+      ...logs.filter(
+        ({ event }) => event === "sandbox_attachment_failure_diagnostics",
+      ),
+    ].map((fields) => fields[LABEL]);
+    const unlabeled = [
+      ...events("sandbox_attachment_staging_failed"),
+      ...logs.filter(
+        ({ event }) => event !== "sandbox_attachment_failure_diagnostics",
+      ),
+    ];
+    expect(unlabeled.length).toBeGreaterThan(0);
+    for (const fields of unlabeled) expect(fields).not.toHaveProperty(LABEL);
+    expect(getSandboxUploadFailureMetadata(result)).not.toHaveProperty(LABEL);
+    expect(
+      JSON.stringify([logs, jest.mocked(phLogger.event).mock.calls]),
+    ).not.toMatch(PRIVACY_CANARY);
+    return { ensure, result, events, labels };
+  };
+
+  it.each([
+    ["Canceled", "Request handshake timed out after 5000ms", "rpc_canceled"],
+    ["DeadlineExceeded", "the operation timed out", "rpc_deadline"],
+  ] as const)(
+    "labels both attempts of a genuine SDK %s start timeout",
+    async (code, text, origin) => {
+      const { sandbox, start } = sdkSandbox(code, `${text} canary`);
+      await expect(
+        sandbox.commands.run("true", { background: true }),
+      ).rejects.toBeInstanceOf(TimeoutError);
+      start.mockClear();
+
+      const { ensure, result, events, labels } = await stage(sandbox);
+
+      expect(ensure).toHaveBeenCalledTimes(2);
+      expect(start).toHaveBeenCalledTimes(2);
+      expect(result.failedCount).toBe(files.length);
+      expect(getSandboxUploadFailureMetadata(result)).toMatchObject({
+        upload_failure_phase: "readiness",
+        upload_failure_readiness_probe_reason: "operation_timeout",
+        upload_retried_after_reconnect: true,
+        attachment_command_stage: "start",
+        attachment_command_handle_acquired: false,
+        attachment_command_error_kind: "timeout",
+      });
+      const diagnostics = events("sandbox_attachment_failure_diagnostics");
+      expect(diagnostics.map((fields) => fields?.staging_attempt)).toEqual([
+        "initial",
+        "reconnect_retry",
+      ]);
+      for (const fields of diagnostics) {
+        expect(fields).toMatchObject({
+          readiness_probe_reason: "operation_timeout",
+          [LABEL]: origin,
+        });
+        expect(fields).not.toHaveProperty("e2b_readiness_start_error_kind");
+        expect(fields).not.toHaveProperty("e2b_readiness_missing_path_v1");
+      }
+      expect(labels).toEqual([origin, origin, origin, origin]);
+    },
+  );
+
+  it.each([
+    ["unsupported text", async () => new TimeoutError("canary")],
+    [
+      "an accessor message",
+      async () => {
+        const { message } = await genuineDeadline();
+        const error = new TimeoutError("fixture");
+        Object.defineProperty(error, "message", { get: () => message });
+        return error;
+      },
+    ],
+  ])(
+    "leaves a genuine SDK start timeout with %s unclassified",
+    async (_case, createError) => {
+      const run = jest.fn().mockRejectedValue(await createError());
+      const { labels } = await stage({ commands: { run } });
+      expect(run.mock.calls[0][0]).toBe("true");
+      expect(labels.length).toBeGreaterThan(0);
+      expect(new Set(labels)).toEqual(new Set(["unclassified"]));
+    },
+  );
+
+  it.each([
+    [
+      "a foreign error with the SDK name and text",
+      async () =>
+        Object.assign(new Error((await genuineDeadline()).message), {
+          name: "TimeoutError",
+        }),
+    ],
+    [
+      "a genuine timeout carrying a cause",
+      async () =>
+        Object.assign(await genuineDeadline(), { cause: new Error("canary") }),
+    ],
+    [
+      "an SDK unreachable wrapper",
+      async () =>
+        new SandboxUnreachableError("canary", {
+          cause: await genuineDeadline(),
+        }),
+    ],
+  ])("omits the origin for %s", async (_case, createError) => {
+    const run = jest.fn().mockRejectedValue(await createError());
+    const { events, labels } = await stage({ commands: { run } });
+    const [diagnostics] = events("sandbox_attachment_failure_diagnostics");
+    expect(diagnostics).toMatchObject({
+      readiness_probe_reason: "operation_timeout",
+      attachment_command_stage: "start",
+    });
+    expect(labels.every((label) => label === undefined)).toBe(true);
+  });
+
+  it("omits the origin for a foreground readiness timeout", async () => {
+    const run = jest.fn().mockRejectedValue(await genuineDeadline());
+    const { events, labels } = await stage({ commands: { run } }, true);
+    const [diagnostics] = events("sandbox_attachment_failure_diagnostics");
+    expect(diagnostics).toMatchObject({
+      readiness_probe_reason: "operation_timeout",
+      attachment_command_stage: "foreground",
+    });
+    expect(labels.every((label) => label === undefined)).toBe(true);
+  });
+
+  it("omits the origin once the readiness command has a process", async () => {
+    const timeout = await genuineDeadline();
+    const handle = {
+      pid: 7,
+      exitCode: undefined,
+      stdout: "",
+      stderr: "",
+      wait: jest.fn().mockRejectedValue(timeout),
+      disconnect: jest.fn().mockResolvedValue(undefined),
+    };
+    const kill = jest.fn().mockResolvedValue(true);
+    const run = jest.fn().mockResolvedValue(handle);
+    const { events, labels } = await stage({ commands: { run, kill } });
+    const [diagnostics] = events("sandbox_attachment_failure_diagnostics");
+    expect(diagnostics).toMatchObject({
+      readiness_probe_reason: "operation_timeout",
+      attachment_command_stage: "wait",
+      attachment_command_handle_acquired: true,
+      attachment_command_error_kind: "timeout",
+    });
+    expect(labels.every((label) => label === undefined)).toBe(true);
+  });
+
+  it("omits the origin for a transfer start timeout", async () => {
+    // Not transient, so the transfer is neither retried nor reconnected.
+    const timeout = await genuineTimeout("Canceled", "canary");
+    const run = jest.fn(async (command: string) => {
+      if (command.startsWith("curl ")) throw timeout;
+      return {
+        pid: 7,
+        wait: jest.fn().mockResolvedValue(ok),
+        disconnect: jest.fn().mockResolvedValue(undefined),
+      };
+    });
+    const { events, labels } = await stage({ commands: { run } });
+    expect(run.mock.calls[0][0]).toBe("true");
+    const diagnostics = events("sandbox_attachment_failure_diagnostics");
+    expect(diagnostics.length).toBeGreaterThan(0);
+    for (const fields of diagnostics)
+      expect(fields).toMatchObject({
+        failure_phase: "transfer",
+        attachment_command_stage: "start",
+        attachment_command_error_kind: "timeout",
+      });
+    expect(labels.every((label) => label === undefined)).toBe(true);
+  });
 });
 
 it("does not grant an extra reconnect after acquisition consumed the batch budget", async () => {
