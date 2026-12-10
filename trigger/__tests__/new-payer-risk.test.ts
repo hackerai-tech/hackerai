@@ -159,7 +159,7 @@ describe("new payer risk task review receipt", () => {
       stripeInvoiceId: "in_synthetic1",
       paidAt: PAID_AT,
       runId: "run_scheduled1",
-      version: "new-payer-review-v8",
+      version: "new-payer-review-v9",
       status: "labeled",
       verdict: "abuse",
       categories: ["crypto_theft_or_fraud"],
@@ -484,6 +484,49 @@ describe("new payer risk task automatic explanation", () => {
     delete process.env.NEW_PAYER_EXPLAIN_REPORT_PUBLIC_KEY;
     await expect(task.run(payload, options())).resolves.toMatchObject({
       explanation: "not_configured",
+    });
+    expect(tasks.trigger).not.toHaveBeenCalled();
+  });
+
+  it("queues for a review no model answered", async () => {
+    jest
+      .mocked(classifyNewPayerReview)
+      .mockResolvedValue({ failure: "provider_error", route: "deepseek" });
+    await expect(task.run(payload, options())).resolves.toMatchObject({
+      reviewStatus: "unavailable",
+      explanation: "queued",
+    });
+    expect(tasks.trigger).toHaveBeenCalledTimes(1);
+  });
+
+  it("queues when only a stored paired comparison names a shadow category", async () => {
+    jest.mocked(classifyNewPayerReview).mockResolvedValue({
+      route: "ergo",
+      answer: {
+        ...flag,
+        verdict: "legitimate",
+        categories: [],
+        evidenceMessageIndices: [],
+        shadowEvidence: [],
+      },
+    });
+    jest.mocked(getPostHogBooleanFlagDecisionForUser).mockResolvedValue(true);
+    shadowClassify.mockResolvedValue({ route: "deepseek", answer: flag });
+    await expect(task.run(payload, options())).resolves.toMatchObject({
+      shadowComparison: "recorded",
+      explanation: "queued",
+    });
+    expect(tasks.trigger).toHaveBeenCalledTimes(1);
+
+    // A pair Convex did not store cannot earn the explanation.
+    jest.mocked(tasks.trigger).mockClear();
+    convex.mutation.mockImplementation(async (reference) =>
+      getFunctionName(reference) === "newPayerReviews:recordShadowComparison"
+        ? { status: "ineligible" }
+        : { status: "recorded" },
+    );
+    await expect(task.run(payload, options())).resolves.toMatchObject({
+      shadowComparison: "ineligible",
     });
     expect(tasks.trigger).not.toHaveBeenCalled();
   });

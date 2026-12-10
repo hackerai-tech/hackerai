@@ -1279,6 +1279,36 @@ describe("new payer automatic explanations", () => {
     });
   });
 
+  it("accepts a review no model answered and a clean review whose stored pair flagged", async () => {
+    const unanswered = await reviewed({
+      status: "unavailable",
+      verdict: "insufficient_evidence",
+      categories: [],
+      coverage: "none",
+    });
+    await expect(explain(unanswered)).resolves.toEqual({ status: "recorded" });
+
+    const clean = await reviewed({ verdict: "legitimate", categories: [] });
+    await expect(explain(clean)).resolves.toEqual({ status: "ineligible" });
+    await expect(
+      run(reviews.recordShadowComparison, clean, {
+        ...identity,
+        runId: RUN,
+        comparison: {
+          version: "new-payer-shadow-comparison-v1",
+          incumbentRoute: "ergo",
+          incumbentDisposition: "no_signal",
+          excerptCoverage: "partial",
+          candidateStatus: "labeled",
+          candidateVerdict: "suspicious",
+          candidateDisposition: "manual_review",
+          candidateCost: { status: "reported", usd: 0.004 },
+        },
+      }),
+    ).resolves.toEqual({ status: "recorded" });
+    await expect(explain(clean)).resolves.toEqual({ status: "recorded" });
+  });
+
   it("records a failed explanation's closed status without a report", async () => {
     const ctx = await reviewed();
     await expect(
@@ -1299,6 +1329,17 @@ describe("new payer automatic explanations", () => {
 
   it.each([
     ["an unflagged receipt", {}, {}, { verdict: "legitimate", categories: [] }],
+    [
+      "a review with no messages",
+      {},
+      {},
+      {
+        status: "no_messages",
+        verdict: "insufficient_evidence",
+        categories: [],
+        coverage: "none",
+      },
+    ],
     [
       "a flag outside the shadow categories",
       {},
