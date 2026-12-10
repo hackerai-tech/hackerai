@@ -70,5 +70,9 @@ export function createCheckoutNavigationDiagnostics(context: {
       window.addEventListener("pagehide", onPageHide, { once: true });
       capture("checkout_navigation_requested");
     },
+    openedInExternalBrowser() {
+      cleanup();
+      capture("checkout_opened_in_browser");
+    },
   };
 }

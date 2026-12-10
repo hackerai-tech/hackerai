@@ -2,6 +2,8 @@ import { act, renderHook } from "@testing-library/react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { toast } from "sonner";
 import { useUpgrade } from "../useUpgrade";
+import { DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT } from "../useTauri";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   captureAuthenticatedEvent,
   getPostHogRequestHeaders,
@@ -16,7 +18,12 @@ jest.mock("sonner", () => ({
   toast: {
     error: jest.fn(),
     info: jest.fn(),
+    success: jest.fn(),
   },
+}));
+
+jest.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: jest.fn(),
 }));
 
 jest.mock("@/lib/analytics/client", () => ({
@@ -39,6 +46,7 @@ const mockGetPostHogRequestHeaders =
   >;
 const mockToastError = toast.error as jest.MockedFunction<typeof toast.error>;
 const mockToastInfo = toast.info as jest.MockedFunction<typeof toast.info>;
+const mockOpenUrl = openUrl as jest.Mock;
 
 function response({
   ok,
@@ -76,6 +84,11 @@ describe("useUpgrade checkout attempts", () => {
     window.dispatchEvent(new PageTransitionEvent("pagehide"));
     window.history.replaceState(null, "", "/");
     window.sessionStorage.clear();
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: undefined,
+    });
+    jest.useRealTimers();
   });
 
   it("turns a canceled-renewal 409 into a persistent actionable billing error", async () => {
@@ -527,5 +540,147 @@ describe("useUpgrade checkout attempts", () => {
       );
     });
     expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens Desktop subscription checkout in the system browser without firing unconfirmed-navigation errors", async () => {
+    jest.useFakeTimers();
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    mockOpenUrl.mockResolvedValue(undefined);
+    const onDesktopCheckoutOpened = jest.fn();
+    window.addEventListener(
+      DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+      onDesktopCheckoutOpened,
+    );
+    global.fetch = jest.fn().mockResolvedValue(
+      response({
+        ok: true,
+        status: 200,
+        body: { url: "https://checkout.stripe.com/c/pay/cs_desktop_123" },
+      }),
+    );
+    mockNewCheckoutAttemptId.mockReturnValue("ca_desktop_123");
+    const { result } = renderHook(() => useUpgrade());
+    // Clear any module-level submit lock left by an earlier navigation test.
+    act(() => {
+      window.dispatchEvent(
+        new PageTransitionEvent("pageshow", { persisted: true }),
+      );
+    });
+
+    let outcome: { openedInBrowser: boolean } | undefined;
+    try {
+      await act(async () => {
+        outcome = await result.current.handleUpgrade(
+          "pro-monthly-plan",
+          undefined,
+          undefined,
+          "free",
+        );
+      });
+
+      expect(outcome).toEqual({ openedInBrowser: true });
+      expect(mockOpenUrl).toHaveBeenCalledWith(
+        "https://checkout.stripe.com/c/pay/cs_desktop_123",
+      );
+      expect(result.current.upgradeLoading).toBe(false);
+      expect(onDesktopCheckoutOpened).toHaveBeenCalledTimes(1);
+      expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+        "checkout_opened_in_browser",
+        expect.objectContaining({ checkout_attempt_id: "ca_desktop_123" }),
+        expect.any(Object),
+      );
+      expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
+        "checkout_redirected",
+        expect.objectContaining({
+          checkout_attempt_id: "ca_desktop_123",
+          opened_in_browser: true,
+        }),
+      );
+
+      // Advance past the 10s web navigation observation timeout: Desktop must not
+      // emit a false checkout_navigation_unconfirmed error.
+      act(() => {
+        jest.advanceTimersByTime(15_000);
+      });
+      expect(mockCaptureAuthenticatedEvent).not.toHaveBeenCalledWith(
+        "checkout_navigation_unconfirmed",
+        expect.anything(),
+        expect.anything(),
+      );
+
+      // Same-plan duplicate click inside the 30s window is still suppressed.
+      await act(async () => {
+        await result.current.handleUpgrade(
+          "pro-monthly-plan",
+          undefined,
+          undefined,
+          "free",
+        );
+      });
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(mockToastInfo).toHaveBeenCalledWith(
+        "Checkout is already opening",
+        expect.any(Object),
+      );
+    } finally {
+      window.removeEventListener(
+        DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+        onDesktopCheckoutOpened,
+      );
+    }
+  });
+
+  it("opens hosted invoice recovery URLs in the system browser on Desktop", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    mockOpenUrl.mockResolvedValue(undefined);
+    const onDesktopCheckoutOpened = jest.fn();
+    window.addEventListener(
+      DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+      onDesktopCheckoutOpened,
+    );
+    global.fetch = jest.fn().mockResolvedValue(
+      response({
+        ok: true,
+        status: 200,
+        body: { invoiceUrl: "https://invoice.stripe.com/i/acct/inv_123" },
+      }),
+    );
+    mockNewCheckoutAttemptId.mockReturnValue("ca_desktop_invoice_123");
+    const { result } = renderHook(() => useUpgrade());
+    act(() => {
+      window.dispatchEvent(
+        new PageTransitionEvent("pageshow", { persisted: true }),
+      );
+    });
+
+    try {
+      let outcome: { openedInBrowser: boolean } | undefined;
+      await act(async () => {
+        outcome = await result.current.handleUpgrade(
+          "pro-plus-monthly-plan",
+          undefined,
+          undefined,
+          "pro",
+        );
+      });
+
+      expect(outcome).toEqual({ openedInBrowser: true });
+      expect(mockOpenUrl).toHaveBeenCalledWith(
+        "https://invoice.stripe.com/i/acct/inv_123",
+      );
+      expect(result.current.upgradeLoading).toBe(false);
+      expect(onDesktopCheckoutOpened).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener(
+        DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+        onDesktopCheckoutOpened,
+      );
+    }
   });
 });

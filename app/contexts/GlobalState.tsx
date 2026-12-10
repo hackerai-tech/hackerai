@@ -38,7 +38,10 @@ import {
   type SetSandboxPreference,
   type DesktopBridgeStatus,
 } from "@/app/hooks/useSandboxPreference";
-import { isTauriEnvironment } from "@/app/hooks/useTauri";
+import {
+  DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+  isTauriEnvironment,
+} from "@/app/hooks/useTauri";
 import { useFollowUpBehavior } from "@/app/hooks/useFollowUpBehavior";
 import { useServerMessageQueue } from "@/app/hooks/useServerMessageQueue";
 import {
@@ -82,6 +85,8 @@ import {
 const ENTITLEMENT_REFRESH_TIMEOUT_MS = 5_000;
 const ENTITLEMENT_REFRESH_RETRY_DELAYS_MS = [1_000, 3_000] as const;
 const EMPTY_MESSAGE_QUEUE: QueuedMessage[] = [];
+const DESKTOP_CHECKOUT_REFRESH_WINDOW_MS = 15 * 60_000;
+const DESKTOP_CHECKOUT_FOCUS_THROTTLE_MS = 5_000;
 
 const entitlementScopeKey = (userId: string, organizationId?: string | null) =>
   JSON.stringify([userId, organizationId ?? null]);
@@ -797,11 +802,29 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   // destination route commits, so async work can tell a newer navigation won.
   const chatNavigationRevisionRef = useRef(0);
   const entitlementRefreshScopeRef = useRef<string | null>(null);
+  const entitlementCommitEpochRef = useRef(0);
   // The explicit (?refresh=entitlements) operation in flight and the scopes
   // it owns: its request scope, plus the organization it adopts.
   const explicitEntitlementOperationRef = useRef<{ scopes: string[] } | null>(
     null,
   );
+  const subscriptionRef = useRef(subscription);
+  useEffect(() => {
+    subscriptionRef.current = subscription;
+  }, [subscription]);
+  const pendingDesktopCheckoutRefreshRef = useRef<{
+    userId: string;
+    initialSubscription: SubscriptionTier;
+    expiresAt: number;
+    lastTriggeredAt: number;
+  } | null>(null);
+  const [desktopCheckoutRefreshTick, setDesktopCheckoutRefreshTick] =
+    useState(0);
+  const desktopCheckoutRefreshTickRef = useRef(0);
+  const handledDesktopCheckoutRefreshTickRef = useRef(0);
+  const [desktopCheckoutRefreshWakeup, setDesktopCheckoutRefreshWakeup] =
+    useState(0);
+  const suppressedAutomaticEntitlementScopeRef = useRef<string | null>(null);
   const entitlementRefreshFailureRef = useRef<{
     scope: string;
     count: number;
@@ -1322,6 +1345,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           : requestScope,
         tokenTier: entitlementTokenTierRef.current,
       };
+      entitlementCommitEpochRef.current += 1;
       setSubscriptionWithNormalize(tier);
       setEntitlementApiResolution(resolution);
       entitlementRefreshFailureRef.current = null;
@@ -1426,6 +1450,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
 
     const refreshEntitlements = async () => {
       if (!user || scope === null || typeof window === "undefined") {
+        suppressedAutomaticEntitlementScopeRef.current = null;
         setIsCheckingProPlan(false);
         return;
       }
@@ -1434,6 +1459,9 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         !automaticEntitlementRefreshNeeded ||
         (entitlementApiResolved && !entitlementRecheckDue)
       ) {
+        if (suppressedAutomaticEntitlementScopeRef.current === scope) {
+          suppressedAutomaticEntitlementScopeRef.current = null;
+        }
         setIsCheckingProPlan(false);
         return;
       }
@@ -1444,6 +1472,19 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       // A checkout refresh retry owns this scope until it settles; the two
       // never ask concurrently.
       if (explicitEntitlementRetryOwnsScope) return;
+      // A pending or active desktop-return refresh also owns this scope;
+      // remember the suppressed automatic check so release restarts recovery.
+      if (
+        desktopCheckoutRefreshTickRef.current >
+          handledDesktopCheckoutRefreshTickRef.current ||
+        explicitEntitlementOperationRef.current?.scopes.includes(scope)
+      ) {
+        suppressedAutomaticEntitlementScopeRef.current = scope;
+        return;
+      }
+      if (suppressedAutomaticEntitlementScopeRef.current === scope) {
+        suppressedAutomaticEntitlementScopeRef.current = null;
+      }
 
       // The server asked this scope to wait (Retry-After or recheckAfterMs).
       // A return before a provisional answer's deadline restores that answer;
@@ -1468,12 +1509,15 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         return;
       }
       entitlementRefreshScopeRef.current = scope;
+      const commitEpoch = entitlementCommitEpochRef.current;
+      let committed = false;
 
-      // The response belongs to the user and organization that asked. React
-      // publishes a scope change (currentEntitlementScopeRef) before it cancels
-      // this run, so check both before committing anything.
+      // The response belongs to the user and organization that asked, and
+      // must not overwrite a newer commit (such as a Desktop checkout refresh).
       const owns = () =>
-        !cancelled && currentEntitlementScopeRef.current === scope;
+        !cancelled &&
+        currentEntitlementScopeRef.current === scope &&
+        entitlementCommitEpochRef.current === commitEpoch;
       let retryAfterMs: number | undefined;
 
       // A recheck of an already-resolved scope keeps its access meanwhile.
@@ -1505,6 +1549,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
             { subscription: "free", refreshedTokenTier: "free" },
             "free",
           );
+          committed = true;
           return;
         }
         if (!response.ok) {
@@ -1530,6 +1575,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           entitlementRefreshScopeRef.current = null;
         }
         commitEntitlementAnswer(user.id, scope, answer, tier);
+        committed = true;
         // The API response is authoritative for the UI. When the refreshed
         // session carries different claims, or the server resolved an unscoped
         // session into its organization, sync AuthKit and the shared access
@@ -1598,7 +1644,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       } finally {
         requestSettled = true;
         if (timeoutId !== null) clearTimeout(timeoutId);
-        if (owns()) {
+        if (committed || owns()) {
           setIsCheckingProPlan(false);
         } else if (!cancelled && entitlementRefreshScopeRef.current === scope) {
           // The scope moved on before this run was cleaned up (which now sees
@@ -1663,8 +1709,79 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   }, [explicitEntitlementRetry]);
 
   useEffect(() => {
+    const pending = pendingDesktopCheckoutRefreshRef.current;
+    if (!pending) return;
+    if (
+      !user?.id ||
+      pending.userId !== user.id ||
+      subscription !== pending.initialSubscription
+    ) {
+      pendingDesktopCheckoutRefreshRef.current = null;
+      handledDesktopCheckoutRefreshTickRef.current =
+        desktopCheckoutRefreshTickRef.current;
+    }
+  }, [user?.id, subscription]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const userId = user?.id;
+    if (!userId) return;
+
+    const onDesktopCheckoutOpened = () => {
+      pendingDesktopCheckoutRefreshRef.current = {
+        userId,
+        initialSubscription: subscriptionRef.current,
+        expiresAt: Date.now() + DESKTOP_CHECKOUT_REFRESH_WINDOW_MS,
+        lastTriggeredAt: 0,
+      };
+    };
+
+    const maybeTriggerDesktopRefresh = () => {
+      const pending = pendingDesktopCheckoutRefreshRef.current;
+      if (!pending || pending.userId !== userId) return;
+      const now = Date.now();
+      if (now > pending.expiresAt) {
+        pendingDesktopCheckoutRefreshRef.current = null;
+        return;
+      }
+      if (now - pending.lastTriggeredAt < DESKTOP_CHECKOUT_FOCUS_THROTTLE_MS) {
+        return;
+      }
+      pending.lastTriggeredAt = now;
+      desktopCheckoutRefreshTickRef.current += 1;
+      setDesktopCheckoutRefreshTick(desktopCheckoutRefreshTickRef.current);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        maybeTriggerDesktopRefresh();
+      }
+    };
+
+    window.addEventListener(
+      DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+      onDesktopCheckoutOpened,
+    );
+    window.addEventListener("focus", maybeTriggerDesktopRefresh);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener(
+        DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+        onDesktopCheckoutOpened,
+      );
+      window.removeEventListener("focus", maybeTriggerDesktopRefresh);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [user?.id]);
+
+  useEffect(() => {
+    let desktopReturnTimerId: ReturnType<typeof setTimeout> | null = null;
+
     const refreshFromUrl = async () => {
       if (!user) {
+        pendingDesktopCheckoutRefreshRef.current = null;
+        handledDesktopCheckoutRefreshTickRef.current =
+          desktopCheckoutRefreshTickRef.current;
         setSubscriptionWithNormalize("free");
         setIsCheckingProPlan(false);
         return;
@@ -1676,21 +1793,47 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       const fromUrl =
         new URL(window.location.href).searchParams.get("refresh") ===
         "entitlements";
+      const fromDesktopReturn =
+        desktopCheckoutRefreshTick >
+        handledDesktopCheckoutRefreshTickRef.current;
       // A due retry repeats a failed checkout refresh in the background,
       // keeping the current tier and access meanwhile.
       const retry =
         !fromUrl &&
+        !fromDesktopReturn &&
         paidEntitlementToken &&
         explicitEntitlementRetry?.phase === "due" &&
         explicitEntitlementRetry.scope === scope
           ? explicitEntitlementRetry
           : null;
-      if (!fromUrl && !retry) return;
+      if (!fromUrl && !fromDesktopReturn && !retry) return;
 
       // AuthKit republishes the user, and adoption changes the organization,
-      // while the owning operation is still running.
+      // while the owning operation is still running. Leave a concurrent desktop
+      // return unhandled so the active operation's release wakes it up.
       const active = explicitEntitlementOperationRef.current;
       if (active && active.scopes.includes(scope)) return;
+
+      if (fromDesktopReturn && !fromUrl) {
+        // Respect any recorded Retry-After / recheck deadline for this scope
+        // instead of asking /api/entitlements before the server allows.
+        const deadline = pendingEntitlementDeadline(
+          entitlementDeadlinesRef.current,
+          scope,
+        );
+        if (deadline) {
+          desktopReturnTimerId = setTimeout(
+            () => setDesktopCheckoutRefreshWakeup((n) => n + 1),
+            Math.max(1, Math.ceil(deadline.at - Date.now())),
+          );
+          return;
+        }
+      }
+
+      if (fromDesktopReturn) {
+        handledDesktopCheckoutRefreshTickRef.current =
+          desktopCheckoutRefreshTick;
+      }
       if (retry) {
         // The scope may have been given a later deadline while the retry was
         // paused (for example the automatic check's Retry-After while the
@@ -1793,7 +1936,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       };
 
       // A new checkout refresh supersedes a pending retry.
-      if (fromUrl) setExplicitEntitlementRetry(null);
+      if (fromUrl || fromDesktopReturn) setExplicitEntitlementRetry(null);
       if (fromUrl) setIsCheckingProPlan(true);
       try {
         const controller = new AbortController();
@@ -1830,7 +1973,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
             userId: user.id,
             targetOrganizationId: adoptedOrganizationId ?? organizationId,
             scopes: operation.scopes,
-            background: retry !== null,
+            background: retry !== null || (fromDesktopReturn && !fromUrl),
           });
           if (!isCurrent()) return;
           commitEntitlementAnswer(
@@ -1857,7 +2000,9 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
               return;
             }
           }
-          setSubscriptionWithNormalize("free");
+          if (fromUrl || !fromDesktopReturn) {
+            setSubscriptionWithNormalize("free");
+          }
         }
       } catch {
         if (isCurrent()) deferAfterTransientFailure(undefined);
@@ -1881,14 +2026,33 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         }
         if (explicitEntitlementOperationRef.current === operation) {
           explicitEntitlementOperationRef.current = null;
+          if (
+            desktopCheckoutRefreshTickRef.current >
+            handledDesktopCheckoutRefreshTickRef.current
+          ) {
+            setDesktopCheckoutRefreshWakeup((n) => n + 1);
+          } else if (
+            suppressedAutomaticEntitlementScopeRef.current !== null &&
+            operation.scopes.includes(
+              suppressedAutomaticEntitlementScopeRef.current,
+            )
+          ) {
+            suppressedAutomaticEntitlementScopeRef.current = null;
+            setEntitlementRefreshRetryNonce((nonce) => nonce + 1);
+          }
         }
       }
     };
 
     refreshFromUrl();
+    return () => {
+      if (desktopReturnTimerId !== null) clearTimeout(desktopReturnTimerId);
+    };
   }, [
     user,
     organizationId,
+    desktopCheckoutRefreshTick,
+    desktopCheckoutRefreshWakeup,
     explicitEntitlementRetry,
     paidEntitlementToken,
     commitEntitlementAnswer,
