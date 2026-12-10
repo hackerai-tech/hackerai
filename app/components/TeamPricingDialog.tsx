@@ -85,10 +85,19 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
     }
 
     // For free users: proceed to checkout
-    await handleUpgrade(planKey, undefined, seats, subscription, {
-      source: "team_plan_seat_selection",
-      surface: "team_pricing_dialog",
-    });
+    const result = await handleUpgrade(
+      planKey,
+      undefined,
+      seats,
+      subscription,
+      {
+        source: "team_plan_seat_selection",
+        surface: "team_pricing_dialog",
+      },
+    );
+    if (result?.openedInBrowser) {
+      onClose();
+    }
   };
 
   const handleCloseConfirmation = () => {

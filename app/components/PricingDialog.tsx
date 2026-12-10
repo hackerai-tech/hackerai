@@ -350,13 +350,23 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
     // If user is free, upgrade directly using checkout
     if (subscription === "free") {
       try {
-        await handleUpgrade(plan, undefined, undefined, subscription, {
-          source: context?.source ?? "plan_card",
-          surface: "pricing_dialog",
-          reason: context?.reason,
-          limit_type: context?.limitType,
-        });
-        // Don't close dialog on success - let the redirect happen
+        const result = await handleUpgrade(
+          plan,
+          undefined,
+          undefined,
+          subscription,
+          {
+            source: context?.source ?? "plan_card",
+            surface: "pricing_dialog",
+            reason: context?.reason,
+            limit_type: context?.limitType,
+          },
+        );
+        // Desktop opens checkout in the system browser and stays on the page;
+        // close the dialog so the workspace remains usable while paying.
+        if (result?.openedInBrowser) {
+          onClose();
+        }
       } catch (error) {
         console.error("Upgrade failed:", error);
       }

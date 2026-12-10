@@ -23,6 +23,10 @@ import {
   proMonthlyPricingExperimentProperties,
   type ProMonthlyPricingExperimentPresentation,
 } from "@/lib/experiments/pro-monthly-pricing";
+import {
+  DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
+  openSubscriptionCheckout,
+} from "./useTauri";
 
 // Keep a tab's upgrade ownership across pricing dialog remounts. Server routes
 // remain authoritative across page loads and tabs, including open-session reuse.
@@ -63,17 +67,17 @@ export const useUpgrade = () => {
       limit_type?: string;
       pricing_experiment?: ProMonthlyPricingExperimentPresentation;
     } = {},
-  ) => {
+  ): Promise<{ openedInBrowser: boolean }> => {
     e?.preventDefault();
 
     // Prevent duplicate submits
     if (upgradeInFlight) {
-      return;
+      return { openedInBrowser: false };
     }
 
     if (!user) {
       toast.error("Please sign in to upgrade");
-      return;
+      return { openedInBrowser: false };
     }
 
     const selectedPlan = planKey || "pro-monthly-plan";
@@ -104,7 +108,7 @@ export const useUpgrade = () => {
         toast.info("Checkout is already opening", {
           description: "Wait a moment before trying again.",
         });
-        return;
+        return { openedInBrowser: false };
       }
     }
 
@@ -201,18 +205,18 @@ export const useUpgrade = () => {
                 onClick: () => openSettingsDialog("Account"),
               },
             });
-            return;
+            return { openedInBrowser: false };
           }
           toast.error(
             data?.error || `Something went wrong (HTTP ${res.status})`,
           );
-          return;
+          return { openedInBrowser: false };
         }
 
         if (invalidJson) {
           diagnostics.failed("invalid_json", res.status);
           toast.error("Unknown error creating checkout session");
-          return;
+          return { openedInBrowser: false };
         }
 
         const { error, url, pricingExperiment } = data ?? {};
@@ -220,12 +224,15 @@ export const useUpgrade = () => {
         if (typeof url === "string" && url) {
           failureStage = "navigation_exception";
           diagnostics.navigationRequested();
-          window.location.href = url;
+          const openedInBrowser = await openSubscriptionCheckout(url);
           rememberCheckoutNavigation({
             attemptId: checkoutAttemptId,
             plan: selectedPlan,
             startedAt: Date.now(),
           });
+          if (openedInBrowser) {
+            diagnostics.openedInExternalBrowser();
+          }
           captureAuthenticatedEvent("checkout_redirected", {
             checkout_attempt_id: checkoutAttemptId,
             plan: selectedPlan,
@@ -241,9 +248,16 @@ export const useUpgrade = () => {
               pricingExperiment ?? analyticsContext.pricing_experiment,
             ),
             billing_interval: billingInterval,
+            ...(openedInBrowser && { opened_in_browser: true }),
           });
+          if (openedInBrowser) {
+            window.dispatchEvent(
+              new Event(DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT),
+            );
+            return { openedInBrowser: true };
+          }
           navigationStarted = true;
-          return;
+          return { openedInBrowser: false };
         }
 
         diagnostics.failed("missing_checkout_url", res.status);
@@ -294,7 +308,7 @@ export const useUpgrade = () => {
           toast.error(
             result.error || `Something went wrong (HTTP ${res.status})`,
           );
-          return;
+          return { openedInBrowser: false };
         }
 
         if (result.success) {
@@ -305,8 +319,20 @@ export const useUpgrade = () => {
           window.location.href = url.toString();
           navigationStarted = true;
         } else if (result.invoiceUrl) {
-          // Payment failed, redirect to invoice payment page
-          window.location.href = result.invoiceUrl;
+          // Payment failed, open hosted invoice payment page (system browser on Desktop)
+          const openedInBrowser = await openSubscriptionCheckout(
+            result.invoiceUrl,
+            {
+              nextStep:
+                "Finish paying the invoice in your browser, then return here.",
+            },
+          );
+          if (openedInBrowser) {
+            window.dispatchEvent(
+              new Event(DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT),
+            );
+            return { openedInBrowser: true };
+          }
           navigationStarted = true;
         } else if (result.error) {
           toast.error(`Error: ${result.error}`);
@@ -314,6 +340,7 @@ export const useUpgrade = () => {
           toast.error("Unknown error updating subscription");
         }
       }
+      return { openedInBrowser: false };
     } catch (err) {
       diagnostics?.failed(failureStage);
       // Surface real error messages when err is an Error
@@ -322,6 +349,7 @@ export const useUpgrade = () => {
       } else {
         toast.error("An unexpected error occurred");
       }
+      return { openedInBrowser: false };
     } finally {
       if (!navigationStarted) {
         upgradeInFlight = false;
