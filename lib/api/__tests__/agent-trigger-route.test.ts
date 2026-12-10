@@ -1235,7 +1235,15 @@ describe("web request correlation at Agent dispatch", () => {
           reason: "payload_limit_exceeded",
           trigger_api_method: "sessions.start",
           trigger_payload_limit_bytes: AGENT_SESSION_START_MAX_BODY_BYTES,
+          trigger_payload_message_count: 0,
         });
+        const rejected = lastWarn(warn);
+        expect(rejected.trigger_request_body_bytes).toBeGreaterThan(
+          AGENT_SESSION_START_MAX_BODY_BYTES,
+        );
+        expect(rejected.trigger_payload_bytes).toBeLessThan(
+          rejected.trigger_request_body_bytes,
+        );
       });
 
       describe("an envelope just under the limit", () => {

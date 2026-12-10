@@ -1260,6 +1260,15 @@ export const createAgentTriggerPost = ({
       let triggerRequestBodyBytes: number | undefined;
       const triggerPayloadTooLargeResponse = async (
         reason: "payload_limit_exceeded" | "trigger_api_413",
+        rejected: {
+          payloadBytes?: number;
+          requestBodyBytes: number | undefined;
+          messageCount?: number;
+        } = {
+          payloadBytes: triggerPayloadBytes,
+          requestBodyBytes: triggerRequestBodyBytes,
+          messageCount: messagesForPayload.length,
+        },
       ) => {
         console.warn(
           JSON.stringify({
@@ -1273,13 +1282,13 @@ export const createAgentTriggerPost = ({
             reason,
             http_status: 413,
             trigger_api_method: triggerApiMethod,
-            trigger_payload_bytes: triggerPayloadBytes,
-            trigger_request_body_bytes: triggerRequestBodyBytes,
+            trigger_payload_bytes: rejected.payloadBytes,
+            trigger_request_body_bytes: rejected.requestBodyBytes,
             trigger_payload_limit_bytes:
               triggerApiMethod === "sessions.start"
                 ? AGENT_SESSION_START_MAX_BODY_BYTES
                 : AGENT_TRIGGER_PAYLOAD_MAX_BYTES,
-            trigger_payload_message_count: messagesForPayload.length,
+            trigger_payload_message_count: rejected.messageCount,
             base_todos_count: Array.isArray(todos) ? todos.length : 0,
             local_desktop_attachments_prepared: localDesktopAttachmentsPrepared,
             agent_permission_mode: permissionSnapshot.mode,
@@ -1361,26 +1370,48 @@ export const createAgentTriggerPost = ({
               },
             }
           : undefined;
+      let compactMeasurements:
+        | {
+            payloadBytes?: number;
+            requestBodyBytes: number;
+            messageCount?: number;
+          }
+        | undefined;
       if (compactSessionBody) {
         // The SDK keeps an explicit, trimmed id as is, so these serialized
         // bytes are the bytes on the wire. Check the pin survived
         // serialization rather than trusting the object.
         const serialized = JSON.stringify(compactSessionBody);
-        triggerRequestBodyBytes = Buffer.byteLength(serialized, "utf8");
         const wire = JSON.parse(serialized);
+        const wirePayload = wire.triggerConfig?.basePayload;
+        compactMeasurements = {
+          requestBodyBytes: Buffer.byteLength(serialized, "utf8"),
+          payloadBytes:
+            wirePayload === undefined
+              ? undefined
+              : getAgentTriggerPayloadSizeBytes(wirePayload),
+          messageCount: Array.isArray(wirePayload?.messages)
+            ? wirePayload.messages.length
+            : undefined,
+        };
         if (
-          triggerRequestBodyBytes > AGENT_SESSION_START_MAX_BODY_BYTES ||
+          compactMeasurements.requestBodyBytes >
+            AGENT_SESSION_START_MAX_BODY_BYTES ||
           wire.triggerConfig?.externalDeploymentId !== compactDeploymentId ||
           "lockToVersion" in wire.triggerConfig ||
-          wire.triggerConfig.basePayload?.messages?.length !== 0
+          compactMeasurements.messageCount !== 0
         )
-          return triggerPayloadTooLargeResponse("payload_limit_exceeded");
+          return triggerPayloadTooLargeResponse(
+            "payload_limit_exceeded",
+            compactMeasurements,
+          );
       }
       const sessionStartBody = compactSessionBody ?? approvalSessionBody;
       if (
         isAgentTriggerRequestSizeTooLarge({
           payloadBytes: triggerPayloadBytes,
-          requestBodyBytes: triggerRequestBodyBytes,
+          requestBodyBytes:
+            compactMeasurements?.requestBodyBytes ?? triggerRequestBodyBytes,
         })
       ) {
         return triggerPayloadTooLargeResponse("payload_limit_exceeded");
@@ -1427,7 +1458,10 @@ export const createAgentTriggerPost = ({
         }
       } catch (error) {
         if (isTriggerRequestBodyTooLargeError(error)) {
-          return triggerPayloadTooLargeResponse("trigger_api_413");
+          return triggerPayloadTooLargeResponse(
+            "trigger_api_413",
+            compactMeasurements,
+          );
         }
         throw error;
       }

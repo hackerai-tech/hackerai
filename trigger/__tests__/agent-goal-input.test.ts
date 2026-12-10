@@ -44,6 +44,7 @@ const selectBlock = new Function(
   "localDesktopAttachmentsPrepared",
   "messages",
   "truncatedMessages",
+  "fetched",
   "goalContinuationMessage",
   "localDesktopAttachmentTagOverlay",
   "applyLocalDesktopAttachmentTagOverlay",
@@ -62,6 +63,7 @@ const selectBlock = new Function(
   prepared: boolean,
   payload: UIMessage[],
   persisted: UIMessage[],
+  fetched: { unprojectedSavedMessages: UIMessage[] },
   continuation: UIMessage | undefined,
   overlay: unknown,
   apply: typeof applyLocalDesktopAttachmentTagOverlay,
@@ -94,6 +96,7 @@ const select = (
     prepared,
     payload,
     persisted,
+    { unprojectedSavedMessages: persisted },
     continuation,
     overlay,
     applyLocalDesktopAttachmentTagOverlay,
@@ -229,7 +232,12 @@ describe("compact prepared Desktop payload (sessions.start over 32 KiB)", () => 
     '<attachment filename="fixture.txt" local_path="/home/synthetic/uploads/abc/fixture.txt" staging="requested_this_run" />';
   const overlay = buildLocalDesktopAttachmentTagOverlay({
     attachmentTags: [
-      { messageId: "user-2", text: requestedTag, requestedThisRun: true },
+      {
+        messageId: "user-2",
+        text: requestedTag,
+        fileIndexes: [0],
+        requestedThisRun: true,
+      },
     ],
     persistedMessages: [storedUser, assistant, savedRequest],
     rawLocalPaths: [],

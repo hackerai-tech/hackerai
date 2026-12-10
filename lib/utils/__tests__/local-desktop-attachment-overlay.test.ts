@@ -15,6 +15,10 @@ import {
 } from "../local-desktop-attachment-overlay";
 import { sanitizeForConvexValue } from "@/lib/db/convex-value-sanitizer";
 import { stripBackendUiOnlyParts } from "@/lib/chat/backend-message-part-sanitizer";
+import {
+  projectRetainedTailFromMessages,
+  RETAINED_TAIL_STRATEGY,
+} from "@/lib/chat/summarization/retained-tail";
 
 // Synthetic host paths: the overlay must never carry them off the route.
 const HISTORICAL_SOURCE = "/Users/synthetic/Desktop/old-scan.txt";
@@ -99,11 +103,13 @@ const apply = (
   overlay: unknown,
   fetchedMessages: UIMessage[] = saved,
   payloadMessages: UIMessage[] = [],
+  savedMessages: UIMessage[] = fetchedMessages,
 ) =>
   applyLocalDesktopAttachmentTagOverlay({
     overlay,
     payloadMessages,
     fetchedMessages,
+    savedMessages,
     freshUserStart: true,
   });
 const expectMismatch = (run: () => unknown) =>
@@ -170,6 +176,47 @@ describe("local Desktop attachment tag overlay", () => {
     ]);
     expect(textOf(result)).toContain('staging="requested_this_run"');
     expect(textOf(result)).not.toContain("not_requested_this_run");
+  });
+
+  it("validates the saved row and emits only the tag for the file retained by a summary", () => {
+    const [historical, , current] = requestMessages;
+    const request = [
+      withParts(historical, [
+        historical.parts[1],
+        localFile("att-no-path", "not-restaged.txt", ""),
+        localFile("att-kept", "kept.txt", "/Users/synthetic/Desktop/kept.txt"),
+        historical.parts[0],
+      ]),
+      current,
+    ];
+    const savedRows = toSavedRows(request);
+    const overlay = build(prepareFor(request).attachmentTags, savedRows)!;
+    const projected = projectRetainedTailFromMessages(savedRows, {
+      strategy: RETAINED_TAIL_STRATEGY,
+      start_message_id: historical.id,
+      start_part_index: 1,
+      budget_tokens: 2_000,
+      retained_tokens: 0,
+      retained_message_count: 2,
+      retained_part_count: 0,
+      projected_part_count: 0,
+    });
+
+    const result = apply(overlay, projected, [], savedRows);
+
+    expect(textOf(result[0])).toContain('filename="kept.txt"');
+    expect(textOf(result[0])).not.toContain('filename="old-scan.txt"');
+    expect(textOf(result[0])).not.toContain('filename="not-restaged.txt"');
+    expect(textOf(result[1])).toContain('filename="new-scan.txt"');
+
+    // Even a removed file is part of the binding of a retained history row.
+    const changedSavedRow = withParts(savedRows[0], [
+      { ...savedRows[0].parts[0], localAttachmentId: "different" },
+      ...savedRows[0].parts.slice(1),
+    ]);
+    expectMismatch(() =>
+      apply(overlay, projected, [], [changedSavedRow, savedRows[1]]),
+    );
   });
 
   describe("binding to the saved Desktop file parts", () => {
@@ -521,6 +568,7 @@ describe("local Desktop attachment tag overlay", () => {
             overlay: overlay(),
             payloadMessages: [],
             fetchedMessages: saved,
+            savedMessages: saved,
             freshUserStart: false,
           }),
       ],

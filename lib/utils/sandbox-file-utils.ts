@@ -999,14 +999,13 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
     if (message.role !== "user" || !message.parts) return;
 
     const tags: string[] = [];
+    const fileIndexes: number[] = [];
+    let desktopFileIndex = 0;
     (message.parts as any[]).forEach((part) => {
-      if (
-        part?.type !== "file" ||
-        part.storage !== "local-desktop" ||
-        !part.localPath
-      ) {
-        return;
-      }
+      if (part?.type !== "file" || part.storage !== "local-desktop") return;
+      const fileIndex = desktopFileIndex++;
+      if (!part.localPath) return;
+      fileIndexes.push(fileIndex);
       const sanitizedName = sanitizeFilenameForTerminal(
         part.name || part.filename || "file",
       );
@@ -1049,6 +1048,7 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
       attachmentTags.push({
         messageId: message.id,
         text,
+        fileIndexes,
         requestedThisRun: messageIndex === lastUserIdx,
       });
     }

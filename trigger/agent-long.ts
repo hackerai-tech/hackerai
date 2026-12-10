@@ -2348,6 +2348,8 @@ export const agentLongTask = task({
           regenerate,
           mode,
           agentContextPolicy,
+          includeUnprojectedSavedMessages:
+            localDesktopAttachmentTagOverlay !== undefined,
         }),
       ]);
       const { chat, fileTokens } = fetched;
@@ -2368,6 +2370,10 @@ export const agentLongTask = task({
           overlay: localDesktopAttachmentTagOverlay,
           payloadMessages: messages,
           fetchedMessages: truncatedMessages,
+          savedMessages:
+            "unprojectedSavedMessages" in fetched
+              ? fetched.unprojectedSavedMessages
+              : undefined,
           freshUserStart:
             localDesktopAttachmentsPrepared === true &&
             !!approvalSessionId &&
