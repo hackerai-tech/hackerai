@@ -114,6 +114,7 @@ const fetchPerplexitySearch = async (
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${process.env.PERPLEXITY_API_KEY || ""}`,
+          "X-Pplx-Integration": "hackerai",
         },
         body: JSON.stringify(searchBody),
         signal: abortSignal,
