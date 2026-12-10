@@ -62,6 +62,7 @@ import { ptySessionManager } from "@/lib/ai/tools/utils/pty-session-manager";
 import { generateTitleFromUserMessageWithWriter } from "@/lib/actions";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
+import { assertTermsAccepted } from "@/lib/legal/terms-acceptance.server";
 import type {
   LimitRescueRequest,
   Todo,
@@ -463,6 +464,11 @@ export const createChatHandler = () => {
         );
       await assertUserCanMakeCostIncurringRequest(userId, {
         retryNetworkFailure: true,
+        signal: req.signal,
+      });
+      await assertTermsAccepted({
+        userId,
+        accountCreatedAt,
         signal: req.signal,
       });
       await enforceRegionalSubscriptionFirst({

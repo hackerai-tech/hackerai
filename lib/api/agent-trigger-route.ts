@@ -36,6 +36,7 @@ import type { UIMessage } from "ai";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { canUseRetestReminders } from "@/lib/schedules/access";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
+import { assertTermsAccepted } from "@/lib/legal/terms-acceptance.server";
 import {
   getChatById,
   getUserCustomization,
@@ -636,6 +637,12 @@ export const createAgentTriggerPost = ({
       guardBoundary = "account_access_gate";
       await assertUserCanMakeCostIncurringRequest(userId, {
         retryNetworkFailure: true,
+        signal: req.signal,
+      });
+      guardBoundary = "terms_acceptance_gate";
+      await assertTermsAccepted({
+        userId,
+        accountCreatedAt,
         signal: req.signal,
       });
       guardBoundary = undefined;

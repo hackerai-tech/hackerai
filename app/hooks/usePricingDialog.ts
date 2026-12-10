@@ -21,6 +21,8 @@ export type PricingDialogContext = {
   fromTier?: SubscriptionTier;
   reason?: string;
   limitType?: string;
+  billing?: "monthly" | "yearly";
+  plan?: "pro" | "pro-plus" | "ultra";
 };
 
 const PRICING_CONTEXT_PARAMS = {
@@ -29,11 +31,15 @@ const PRICING_CONTEXT_PARAMS = {
   fromTier: "pricing_from_tier",
   reason: "pricing_reason",
   limitType: "pricing_limit_type",
+  billing: "pricing_billing",
+  plan: "pricing_plan",
 } as const;
 
 const readPricingContext = (): PricingDialogContext => {
   const params = new URLSearchParams(window.location.search);
   const fromTier = params.get(PRICING_CONTEXT_PARAMS.fromTier);
+  const billing = params.get(PRICING_CONTEXT_PARAMS.billing);
+  const plan = params.get(PRICING_CONTEXT_PARAMS.plan);
 
   return {
     surface: params.get(PRICING_CONTEXT_PARAMS.surface) ?? undefined,
@@ -48,6 +54,12 @@ const readPricingContext = (): PricingDialogContext => {
         : undefined,
     reason: params.get(PRICING_CONTEXT_PARAMS.reason) ?? undefined,
     limitType: params.get(PRICING_CONTEXT_PARAMS.limitType) ?? undefined,
+    billing:
+      billing === "monthly" || billing === "yearly" ? billing : undefined,
+    plan:
+      plan === "pro" || plan === "pro-plus" || plan === "ultra"
+        ? plan
+        : undefined,
   };
 };
 
@@ -115,6 +127,8 @@ export const usePricingDialog = (subscription?: SubscriptionTier) => {
             from_tier: context.fromTier,
             reason: context.reason,
             limit_type: context.limitType,
+            ...(context.billing && { billing_frequency: context.billing }),
+            ...(context.plan && { selected_plan: context.plan }),
           })
         ) {
           capturedPricingViewRef.current = true;

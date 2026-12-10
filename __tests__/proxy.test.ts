@@ -774,6 +774,46 @@ describe("proxy", () => {
     ).toBe(true);
   });
 
+  it("does not write user referral cookies for partner or external ?ref= query parameters", async () => {
+    mockAuthkit.mockResolvedValue({
+      session: { user: null },
+      headers: new Headers(),
+      authorizationUrl: "https://signin.hackerai.co/login",
+    });
+    const { default: proxy } = await import("../proxy");
+
+    for (const pathname of ["/?ref=medusa", "/product?ref=assistant"]) {
+      const response = await proxy(
+        createRequest({
+          pathname,
+          accept: "text/html",
+          userAgent: "Mozilla/5.0",
+          headers: { "x-vercel-ip-country": "US" },
+        }),
+      );
+      expect(
+        response.cookies.set.mock.calls.some(
+          ([name]: [string]) =>
+            name === "hackerai_ref" || name === "hackerai_ref_at",
+        ),
+      ).toBe(false);
+    }
+
+    const signupRefResponse = await proxy(
+      createRequest({
+        pathname: "/signup?ref=ABCDEF",
+        accept: "text/html",
+        userAgent: "Mozilla/5.0",
+        headers: { "x-vercel-ip-country": "US" },
+      }),
+    );
+    expect(signupRefResponse.cookies.set).toHaveBeenCalledWith(
+      "hackerai_ref",
+      "ABCDEF",
+      expect.any(Object),
+    );
+  });
+
   it("honors an analytics rejection outside the EU and only deletes present cookies", async () => {
     mockAuthkit.mockResolvedValue({
       session: { user: null },

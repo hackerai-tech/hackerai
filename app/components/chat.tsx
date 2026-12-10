@@ -56,6 +56,10 @@ import { userInputQuestionsSchema } from "@/lib/chat/user-input-questions";
 import { useGlobalState } from "../contexts/GlobalState";
 import { resolveFreeDesktopSandboxPreference } from "@/lib/activation/free-desktop-sandbox";
 import { isFreeAgentActivationRequiredMetadata } from "@/lib/activation/free-agent-activation";
+import {
+  TERMS_ACCEPTANCE_REQUIRED_EVENT,
+  isTermsAcceptanceRequiredMetadata,
+} from "@/lib/legal/terms-acceptance";
 import { FREE_AGENT_GATE_SEND_DISABLED_REASON } from "@/app/hooks/useFreeAgentActivation";
 import { useComposerInput } from "../contexts/ComposerState";
 import { RetestReminderSendContext } from "./RetestReminderCard";
@@ -1228,7 +1232,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     /** Regenerations add no user message; match their agentRunRequestId. */
     requestId?: string;
     resolve: () => void;
-    freeAgentGateRefused?: boolean;
+    accountGateRefused?: boolean;
     error?: Error;
     aborted?: boolean;
     rejected?: boolean;
@@ -1738,7 +1742,15 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         // persistent setup notice.
         freeAgentActivationRef.current.refresh?.();
       }
+      const termsGateRefused =
+        displayError instanceof ChatSDKError &&
+        isTermsAcceptanceRequiredMetadata(displayError.metadata);
+      if (termsGateRefused) {
+        // The account owes Terms acceptance; recheck so the gate opens.
+        window.dispatchEvent(new Event(TERMS_ACCEPTANCE_REQUIRED_EVENT));
+      }
       const pendingAdmission = messageAdmissionRef.current;
+      const accountGateRefused = freeAgentGateRefused || termsGateRefused;
       const admissionPending =
         pendingAdmission?.chatId === chatId && !pendingAdmission.accepted;
       // A definite HTTP refusal proves the request was not admitted.
@@ -1747,9 +1759,9 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       if (
         admissionPending &&
         // Other Ask failures keep their existing in-thread error handling.
-        (pendingAdmission.kind === "goal" || freeAgentGateRefused)
+        (pendingAdmission.kind === "goal" || accountGateRefused)
       ) {
-        pendingAdmission.freeAgentGateRefused = freeAgentGateRefused;
+        pendingAdmission.accountGateRefused = accountGateRefused;
         // Keep the structured refusal so the composer can offer the selector.
         pendingAdmission.error = isGoalWorkspaceSelectionRefusal(displayError)
           ? displayError
@@ -1882,7 +1894,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         if (!accepted) {
           // Only a gate refusal keeps an Ask draft; other Ask outcomes (stop,
           // limits, provider errors) keep their existing handling.
-          if (kind === "ask" && !pending.freeAgentGateRefused) return;
+          if (kind === "ask" && !pending.accountGateRefused) return;
           if (pending.aborted)
             throw new DOMException("Goal submission stopped", "AbortError");
           throw pending.error ?? new Error(wording.failed);
@@ -1892,7 +1904,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         // exact message was admitted, a consumer error cannot undo that send.
         if (accepted) return;
         // Pre-send Ask failures (such as a disabled computer) report directly.
-        if (kind === "ask" && !pending.freeAgentGateRefused) throw error;
+        if (kind === "ask" && !pending.accountGateRefused) throw error;
         const stopped =
           pending.stopped ||
           (hasManuallyStoppedRef.current && activeChatIdRef.current === chatId);
@@ -2012,7 +2024,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         // Only the serializable body reaches the SDK and the request.
         await Promise.race([regenerate({ body }), admitted]);
         if (pending.accepted) return "admitted";
-        if (!pending.freeAgentGateRefused)
+        if (!pending.accountGateRefused)
           return pending.rejected ? "refused" : "settled";
         if (isChatMountedRef.current && activeChatIdRef.current === chatId)
           clearError?.();

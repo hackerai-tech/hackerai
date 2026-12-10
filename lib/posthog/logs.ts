@@ -36,47 +36,55 @@ const OTLP_GZIP_MIN_BYTES = 512;
 const DEFAULT_SERVICE_NAME = "hackerai-web";
 const POSTHOG_CORRELATION_KEYS = new Set(["posthogDistinctId", "sessionId"]);
 
-type GzipSyncFn = (input: Uint8Array) => Uint8Array;
-let cachedGzipSync: GzipSyncFn | null | undefined;
+type CompressionStreamCtor = new (
+  format: "gzip",
+) => TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>;
+
+function getGzipStreamCtor(): CompressionStreamCtor | null {
+  // Look up via Reflect.get so Next.js Turbopack's Edge Instrumentation check
+  // does not misclassify the Web Streams CompressionStream global as Node-only.
+  const ctor = Reflect.get(globalThis, "CompressionStream");
+  return typeof ctor === "function" ? (ctor as CompressionStreamCtor) : null;
+}
 
 async function gzipOtlpBytes(
   raw: Uint8Array,
 ): Promise<Uint8Array<ArrayBuffer> | null> {
-  if (process.env.NEXT_RUNTIME !== "edge") {
-    if (cachedGzipSync === undefined) {
-      try {
-        const { gzipSync } = await import("node:zlib");
-        cachedGzipSync = (input) => gzipSync(input);
-      } catch {
-        cachedGzipSync = null;
-      }
-    }
-    if (cachedGzipSync) {
-      try {
-        const compressed = cachedGzipSync(raw);
-        const copy = new Uint8Array(compressed.byteLength);
-        copy.set(compressed);
-        return copy;
-      } catch {
-        return null;
-      }
-    }
+  const GzipStream = getGzipStreamCtor();
+  if (!GzipStream || typeof ReadableStream !== "function") {
+    return null;
   }
 
-  if (typeof CompressionStream === "function") {
-    try {
-      const input = new Uint8Array(raw.byteLength);
-      input.set(raw);
-      const stream = new Blob([input])
-        .stream()
-        .pipeThrough(new CompressionStream("gzip"));
-      return new Uint8Array(await new Response(stream).arrayBuffer());
-    } catch {
-      return null;
-    }
-  }
+  try {
+    const input = new Uint8Array(raw.byteLength);
+    input.set(raw);
+    const compressedStream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        controller.enqueue(input);
+        controller.close();
+      },
+    }).pipeThrough(new GzipStream("gzip"));
 
-  return null;
+    const reader = compressedStream.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      totalBytes += value.byteLength;
+    }
+
+    const compressed = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      compressed.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return compressed;
+  } catch {
+    return null;
+  }
 }
 
 export async function prepareOtlpRequestBody(payloadJson: string): Promise<{

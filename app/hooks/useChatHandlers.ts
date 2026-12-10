@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import { flushSync } from "react-dom";
+import { useAuth } from "@workos-inc/authkit-nextjs/components";
 
 import { useMutation } from "convex/react";
 import { getConvexSize, type Value } from "convex/values";
@@ -18,6 +19,7 @@ import { cancelDesktopRunLocally } from "@/app/services/desktop-command-cancella
 import { cancelAgentRunWithRetry } from "@/app/services/agent-run-cancellation";
 import { isTauriEnvironment } from "@/app/hooks/useTauri";
 import { shouldUseAgentLongForAgent } from "@/lib/chat/agent-routing";
+import { accountMayRequireTerms } from "@/lib/legal/terms-acceptance";
 import {
   isUnavailableLocalAttachment,
   QUEUED_LOCAL_ATTACHMENT_UNAVAILABLE,
@@ -257,6 +259,8 @@ export const useChatHandlers = ({
   persistedTriggerRunId,
   computerTabsEnabled = false,
 }: UseChatHandlersProps) => {
+  const { user } = useAuth();
+  const mayRequireTerms = accountMayRequireTerms(user?.createdAt);
   const isSubmittingReplyRef = useRef(false);
   const { setIsAutoResuming } = useDataStreamDispatch();
   const sendDisabledReasonRef = useCommittedRef(sendDisabledReason);
@@ -1499,14 +1503,12 @@ export const useChatHandlers = ({
         ...goalSettings,
       },
     };
-    // The activation gate can refuse any free Ask before the message is saved,
-    // and this tab's status snapshot is not authoritative (the flag can change
-    // mid-session). Keep that draft until /api/chat admits it, without
-    // awaiting the stream.
+    // Either account gate can refuse Ask before the server saves the message.
+    // Keep the draft until admission without waiting for the stream.
     const awaitAskAdmission =
       !goalCommand &&
       currentChatMode === "ask" &&
-      subscription === "free" &&
+      (subscription === "free" || mayRequireTerms) &&
       !!sendAdmittedMessage;
     if (awaitAskAdmission) {
       try {

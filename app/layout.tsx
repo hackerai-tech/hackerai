@@ -36,6 +36,7 @@ import {
 } from "@/lib/privacy/analytics-consent";
 import { INFLUENCER_COOKIE } from "@/lib/influencers/policy";
 import { REFERRAL_COOKIE_NAME } from "@/lib/referrals/config";
+import { isRegionalSubscriptionFirstPossible } from "@/lib/experiments/regional-subscription-first";
 import { IntercomSessionCleanup } from "./components/IntercomSessionCleanup";
 
 const geistSans = Geist({
@@ -159,10 +160,19 @@ export default async function RootLayout({
     failClosed: process.env.NODE_ENV === "production",
   });
 
+  const regionalSubscriptionFirstPossible = isRegionalSubscriptionFirstPossible(
+    {
+      isVercel: process.env.VERCEL === "1",
+      countryCode,
+      analyticsAllowed: analyticsConsent.analyticsAllowed,
+    },
+  );
+
   const content = (
     <BillingAvailabilityProvider billingEnabled={isBillingConfigured()}>
       <GlobalStateProvider
         hasPendingReferralAttribution={hasPendingReferralAttribution}
+        regionalSubscriptionFirstPossible={regionalSubscriptionFirstPossible}
       >
         <AnalyticsConsentManager
           consentRequired={analyticsConsent.consentRequired}
