@@ -137,11 +137,14 @@ export function ComputerWorkspace({
   const [previousSelection, setPreviousSelection] = useState(selection);
   const ownedUrls = useRef(new Map<string, string>());
   const activeFile = tabs.find((tab) => tab.id === active);
+  const hasOpenCapturedTab = tabs.some((tab) => tab.kind === "captured");
   // Saved files from pages outside the loaded history; Activity keeps using `messages`.
+  // Keep enabled while any captured tab stays open so switching to Activity does not
+  // drop saved-file metadata and unmount mounted previews.
   const saved = useSavedChatFiles({
     chatId,
     messages,
-    enabled: open && (active === "files" || activeFile?.kind === "captured"),
+    enabled: open && (active === "files" || hasOpenCapturedTab),
   });
   const fileMessages = saved.messages;
   const captures = useMemo(

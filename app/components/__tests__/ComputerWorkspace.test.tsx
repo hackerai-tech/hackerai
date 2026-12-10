@@ -957,4 +957,50 @@ it("skips chat-file scanning while closed and disables saved-file queries outsid
   expect(mockSavedQuery).toHaveBeenLastCalledWith(expect.anything(), "skip", {
     initialNumItems: 14,
   });
+
+  // Opening an older saved captured preview and switching back to Activity
+  // must keep saved-file loading enabled so the mounted preview isn't dropped.
+  mockSavedPage = {
+    results: [
+      {
+        id: "older-saved",
+        role: "assistant",
+        fileDetails: [
+          {
+            fileId: "file-saved",
+            name: "evidence.pdf",
+            mediaType: "application/pdf",
+            sizeBytes: 128,
+          },
+        ],
+      },
+    ],
+    status: "Exhausted",
+    loadMore: () => {},
+  };
+  fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+  fireEvent.click(
+    within(
+      screen.getByRole("navigation", { name: "Files in this chat" }),
+    ).getByRole("button", { name: /evidence\.pdf/ }),
+  );
+  expect(screen.getByRole("tab", { name: "evidence.pdf" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+
+  fireEvent.click(screen.getByRole("tab", { name: "Activity" }));
+  expect(mockSavedQuery).toHaveBeenLastCalledWith(
+    expect.anything(),
+    { chatId: "chat" },
+    { initialNumItems: 14 },
+  );
+
+  // Closing the captured preview while on Activity disables saved loading again.
+  fireEvent.click(
+    screen.getByRole("button", { name: "Close evidence.pdf tab" }),
+  );
+  expect(mockSavedQuery).toHaveBeenLastCalledWith(expect.anything(), "skip", {
+    initialNumItems: 14,
+  });
 });

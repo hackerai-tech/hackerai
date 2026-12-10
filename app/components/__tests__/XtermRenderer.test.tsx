@@ -133,4 +133,33 @@ describe("XtermRenderer lifecycle and streaming transitions", () => {
     expect(mockTerminalWrite).toHaveBeenCalledTimes(3);
     expect(mockTerminalWrite).toHaveBeenLastCalledWith("fresh output\n");
   });
+
+  it("resets and rewrites when streaming switches to non-prefix bytes of equal or greater length", () => {
+    const { rerender } = render(
+      <XtermRenderer bytes={"\r\x1b[0mA"} isStreaming />,
+    );
+    expect(mockTerminalReset).not.toHaveBeenCalled();
+    expect(mockTerminalWrite).toHaveBeenCalledTimes(1);
+    expect(mockTerminalWrite).toHaveBeenLastCalledWith("\r\x1b[0mA");
+
+    // Switching to another executing terminal with identical byte length must
+    // reset and write B rather than keeping stale A.
+    rerender(<XtermRenderer bytes={"\r\x1b[0mB"} isStreaming />);
+    expect(mockTerminalReset).toHaveBeenCalledTimes(1);
+    expect(mockTerminalWrite).toHaveBeenCalledTimes(2);
+    expect(mockTerminalWrite).toHaveBeenLastCalledWith("\r\x1b[0mB");
+
+    // Switching to a longer non-prefix terminal also resets and writes full bytes.
+    rerender(<XtermRenderer bytes={"\r\x1b[0mC extended"} isStreaming />);
+    expect(mockTerminalReset).toHaveBeenCalledTimes(2);
+    expect(mockTerminalWrite).toHaveBeenCalledTimes(3);
+    expect(mockTerminalWrite).toHaveBeenLastCalledWith("\r\x1b[0mC extended");
+
+    // Settling with the already-rendered snapshot skips redundant rewrite.
+    rerender(
+      <XtermRenderer bytes={"\r\x1b[0mC extended"} isStreaming={false} />,
+    );
+    expect(mockTerminalReset).toHaveBeenCalledTimes(2);
+    expect(mockTerminalWrite).toHaveBeenCalledTimes(3);
+  });
 });

@@ -240,4 +240,91 @@ describe("rendered response measurement", () => {
     expect(viewportRectSpy).toHaveBeenCalledTimes(1);
     hook.unmount();
   });
+
+  it("resumes pending measurements when visibility returns after hidden arrival or hidden throttle callback", async () => {
+    const node = document.querySelector<HTMLElement>(
+      "[data-performance-message-id]",
+    )!;
+    jest.spyOn(node, "getBoundingClientRect").mockReturnValue({
+      width: 100,
+      height: 30,
+      top: 10,
+      bottom: 40,
+      left: 0,
+      right: 100,
+    } as DOMRect);
+
+    const setVisibility = (state: DocumentVisibilityState) => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: state,
+      });
+    };
+
+    // Case 1: first assistant text arrives while hidden, then tab becomes visible
+    // without another message/status update.
+    setVisibility("hidden");
+    const tracker = new ChatPerformanceTracker();
+    const textPaintedSpy = jest.spyOn(tracker, "textPainted");
+    const makeMessages = (text: string) =>
+      [
+        {
+          id: "assistant",
+          role: "assistant",
+          parts: [{ type: "text", text }],
+        },
+      ] as ChatMessage[];
+
+    const hook = renderHook(
+      ({ messages, status }) =>
+        useChatPerformance({ tracker, chatId: "chat", messages, status }),
+      {
+        initialProps: {
+          messages: makeMessages("chunk 1"),
+          status: "streaming",
+        },
+      },
+    );
+    act(() => {
+      tracker.start("chat", "ask", []);
+    });
+    hook.rerender({ messages: makeMessages("chunk 1"), status: "streaming" });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(50);
+    });
+    expect(textPaintedSpy).not.toHaveBeenCalled();
+
+    // Restoring visibility schedules a catch-up measurement immediately.
+    setVisibility("visible");
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(50);
+    });
+    expect(textPaintedSpy).toHaveBeenCalledTimes(1);
+
+    // Case 2: subsequent chunk starts a throttle timer, document hides before
+    // the timer fires, and restoring visibility catches up the dropped throttle.
+    node.dataset.performanceTextLength = "12";
+    hook.rerender({
+      messages: makeMessages("chunk 1 + 2"),
+      status: "streaming",
+    });
+    setVisibility("hidden");
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(250);
+    });
+    expect(textPaintedSpy).toHaveBeenCalledTimes(1);
+
+    setVisibility("visible");
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(50);
+    });
+    expect(textPaintedSpy).toHaveBeenCalledTimes(2);
+    hook.unmount();
+  });
 });

@@ -126,13 +126,18 @@ export function XtermRenderer({
     }
 
     if (isStreaming) {
-      if (bytes.length >= previousLengthRef.current) {
+      if (
+        previousLengthRef.current > 0 &&
+        bytes.startsWith(previousBytesRef.current)
+      ) {
         const newContent = bytes.slice(previousLengthRef.current);
         if (newContent) {
           terminal.write(newContent);
         }
       } else {
-        terminal.reset();
+        if (previousLengthRef.current > 0) {
+          terminal.reset();
+        }
         terminal.write(bytes);
       }
       previousLengthRef.current = bytes.length;
