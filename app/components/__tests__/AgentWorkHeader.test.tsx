@@ -3,6 +3,7 @@ import { AgentWorkHeader } from "../AgentWorkHeader";
 import {
   __resetVisualActivityForTests,
   __setDesktopWindowVisibleForTests,
+  useVisibleSecondTick,
 } from "@/lib/utils/visual-activity";
 
 describe("AgentWorkHeader", () => {
@@ -105,6 +106,91 @@ describe("AgentWorkHeader", () => {
       expect(jest.getTimerCount()).toBe(0);
 
       unmount();
+    } finally {
+      __resetVisualActivityForTests();
+      jest.useRealTimers();
+    }
+  });
+
+  it("captures mount wall-clock time when mounting without startedAt while hidden with a stale shared clock", () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(110_000);
+
+    function ActiveSubscriber() {
+      useVisibleSecondTick(true);
+      return null;
+    }
+
+    try {
+      const keepAlive = render(<ActiveSubscriber />);
+
+      // Hide app so shared clock freezes at 110_000 while another subscriber keeps it alive.
+      act(() => {
+        __setDesktopWindowVisibleForTests(false);
+      });
+      act(() => {
+        jest.advanceTimersByTime(90_000); // Date.now() is now 200_000
+      });
+
+      const { rerender, unmount } = render(
+        <AgentWorkHeader
+          canToggle={false}
+          expanded
+          isTiming
+          messageId="assistant-2"
+          onCaptureScroll={jest.fn()}
+          onToggle={jest.fn()}
+        />,
+      );
+
+      // Also verify transitioning isTiming false -> true while still hidden.
+      const transition = render(
+        <AgentWorkHeader
+          canToggle={false}
+          expanded
+          isTiming={false}
+          messageId="assistant-3"
+          onCaptureScroll={jest.fn()}
+          onToggle={jest.fn()}
+        />,
+      );
+      transition.rerender(
+        <AgentWorkHeader
+          canToggle={false}
+          expanded
+          isTiming
+          messageId="assistant-3"
+          onCaptureScroll={jest.fn()}
+          onToggle={jest.fn()}
+        />,
+      );
+
+      act(() => {
+        jest.advanceTimersByTime(10_000); // Date.now() is now 210_000
+      });
+      act(() => {
+        __setDesktopWindowVisibleForTests(true);
+      });
+
+      const buttons = screen.getAllByRole("button", {
+        name: /working for 10s/i,
+      });
+      expect(buttons).toHaveLength(2);
+
+      rerender(
+        <AgentWorkHeader
+          canToggle
+          durationMs={10_000}
+          expanded={false}
+          isTiming={false}
+          messageId="assistant-2"
+          onCaptureScroll={jest.fn()}
+          onToggle={jest.fn()}
+        />,
+      );
+      unmount();
+      transition.unmount();
+      keepAlive.unmount();
     } finally {
       __resetVisualActivityForTests();
       jest.useRealTimers();

@@ -36,10 +36,10 @@ export const AgentWorkHeader = memo(function AgentWorkHeader({
   const hasValidStartedAt =
     typeof startedAt === "number" && Number.isFinite(startedAt);
   const [fallbackStartedAt, setFallbackStartedAt] = useState<number | null>(
-    () => (isTiming && !hasValidStartedAt ? now : null),
+    () => (isTiming && !hasValidStartedAt ? Date.now() : null),
   );
   if (isTiming && !hasValidStartedAt && fallbackStartedAt === null) {
-    setFallbackStartedAt(now);
+    setFallbackStartedAt(() => Date.now());
   } else if ((!isTiming || hasValidStartedAt) && fallbackStartedAt !== null) {
     setFallbackStartedAt(null);
   }

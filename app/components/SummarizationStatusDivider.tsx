@@ -52,10 +52,10 @@ export function SummarizationStatusDivider({
   const hasValidStartedAt =
     typeof startedAt === "number" && Number.isFinite(startedAt);
   const [fallbackStartedAt, setFallbackStartedAt] = useState<number | null>(
-    () => (isStarted && !hasValidStartedAt ? now : null),
+    () => (isStarted && !hasValidStartedAt ? Date.now() : null),
   );
   if (isStarted && !hasValidStartedAt && fallbackStartedAt === null) {
-    setFallbackStartedAt(now);
+    setFallbackStartedAt(() => Date.now());
   } else if ((!isStarted || hasValidStartedAt) && fallbackStartedAt !== null) {
     setFallbackStartedAt(null);
   }

@@ -9,6 +9,7 @@ import { STICKY_BOTTOM_ESCAPE_EVENT } from "@/lib/utils/scroll-events";
 import {
   __resetVisualActivityForTests,
   __setDesktopWindowVisibleForTests,
+  useVisibleSecondTick,
 } from "@/lib/utils/visual-activity";
 
 function renderScrollableWorkedFor({
@@ -375,6 +376,51 @@ describe("WorkedFor", () => {
 
       unmount();
       expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      __resetVisualActivityForTests();
+      jest.useRealTimers();
+    }
+  });
+
+  it("uses actual wall-clock start when mounting without startedAt while hidden with a stale shared clock", () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(110_000);
+
+    function ActiveSubscriber() {
+      useVisibleSecondTick(true);
+      return null;
+    }
+
+    try {
+      const keepAlive = render(<ActiveSubscriber />);
+
+      act(() => {
+        __setDesktopWindowVisibleForTests(false);
+      });
+      act(() => {
+        jest.advanceTimersByTime(90_000); // Date.now() is now 200_000
+      });
+
+      const { unmount } = render(
+        <WorkedFor hasWork defaultOpen>
+          <WorkedForTrigger isTiming />
+          <WorkedForContent>Hidden work</WorkedForContent>
+        </WorkedFor>,
+      );
+
+      act(() => {
+        jest.advanceTimersByTime(10_000); // Date.now() is now 210_000
+      });
+      act(() => {
+        __setDesktopWindowVisibleForTests(true);
+      });
+
+      expect(
+        screen.getByRole("button", { name: /working for 10s/i }),
+      ).toBeInTheDocument();
+
+      unmount();
+      keepAlive.unmount();
     } finally {
       __resetVisualActivityForTests();
       jest.useRealTimers();
