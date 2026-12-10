@@ -2,7 +2,7 @@ use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,8 +16,22 @@ use crate::stream_utf8::Utf8Stream;
 
 pub(crate) type PtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 
+#[derive(Clone, Copy)]
+struct StopTimeouts {
+    grace: Duration,
+    force: Duration,
+}
+
+const DEFAULT_STOP_TIMEOUTS: StopTimeouts = StopTimeouts {
+    grace: Duration::from_millis(250),
+    force: Duration::from_secs(2),
+};
+
 enum SupervisorEvent {
-    ChildExited(std::io::Result<portable_pty::ExitStatus>),
+    ChildExited(
+        std::io::Result<portable_pty::ExitStatus>,
+        Option<crate::update_safety::Operation<'static>>,
+    ),
     StopRequested,
 }
 
@@ -98,16 +112,13 @@ impl CancelSignal {
             if remaining.is_zero() {
                 return true;
             }
-            let (next_guard, result) = self
+            let (next_guard, _) = self
                 .wait_cv
                 .wait_timeout(guard, remaining)
                 .unwrap_or_else(|e| e.into_inner());
             guard = next_guard;
             if self.is_triggered() {
                 return false;
-            }
-            if result.timed_out() {
-                return true;
             }
         }
     }
@@ -167,7 +178,8 @@ fn sleep_interruptible_unix(
         if remaining.is_zero() {
             return true;
         }
-        let timeout_ms = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+        let timeout_ms =
+            i32::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
         let mut pfd = libc::pollfd {
             fd: cancel_rd.as_raw_fd(),
             events: libc::POLLIN,
@@ -178,9 +190,9 @@ fn sleep_interruptible_unix(
             if cancel.is_triggered() {
                 return false;
             }
-        } else if rc == 0
-            || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-        {
+        } else if rc == 0 {
+            continue;
+        } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             return !cancel.is_triggered();
         }
     }
@@ -262,7 +274,6 @@ enum PtyReader {
 }
 
 struct PtySession {
-    _operation: crate::update_safety::Operation<'static>,
     master: Box<dyn MasterPty + Send>,
     writer: PtyWriter,
     cancel: Arc<CancelSignal>,
@@ -270,23 +281,38 @@ struct PtySession {
 }
 
 enum SessionEntry {
-    Starting { cancel: Arc<CancelSignal> },
+    Starting {
+        cancel: Arc<CancelSignal>,
+        supervisor_tx: mpsc::Sender<SupervisorEvent>,
+    },
     Active(PtySession),
 }
 
 impl SessionEntry {
     fn cancel(&self) -> &Arc<CancelSignal> {
         match self {
-            Self::Starting { cancel } => cancel,
+            Self::Starting { cancel, .. } => cancel,
             Self::Active(session) => &session.cancel,
         }
     }
+
+    fn supervisor_tx(&self) -> &mpsc::Sender<SupervisorEvent> {
+        match self {
+            Self::Starting { supervisor_tx, .. } => supervisor_tx,
+            Self::Active(session) => &session.supervisor_tx,
+        }
+    }
+}
+
+struct PtyRegistry {
+    generation: u64,
+    sessions: HashMap<String, SessionEntry>,
 }
 
 /// Removes a reserved `Starting` slot if PTY setup returns an error before the
 /// supervisor takes ownership.
 struct StartingGuard {
-    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+    registry: Arc<Mutex<PtyRegistry>>,
     sessions_changed: Arc<Condvar>,
     session_id: Option<String>,
     cancel: Arc<CancelSignal>,
@@ -303,12 +329,13 @@ impl Drop for StartingGuard {
         let Some(session_id) = self.session_id.take() else {
             return;
         };
-        if let Ok(mut sessions) = self.sessions.lock() {
-            if sessions
+        if let Ok(mut registry) = self.registry.lock() {
+            if registry
+                .sessions
                 .get(&session_id)
                 .is_some_and(|entry| Arc::ptr_eq(entry.cancel(), &self.cancel))
             {
-                sessions.remove(&session_id);
+                registry.sessions.remove(&session_id);
                 self.sessions_changed.notify_all();
             }
         }
@@ -316,7 +343,8 @@ impl Drop for StartingGuard {
 }
 
 pub struct PtyManager {
-    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+    registry: Arc<Mutex<PtyRegistry>>,
+    generation: AtomicU64,
     sessions_changed: Arc<Condvar>,
 }
 
@@ -329,14 +357,40 @@ pub struct PtyCreateResult {
 impl PtyManager {
     pub fn new() -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            registry: Arc::new(Mutex::new(PtyRegistry {
+                generation: 0,
+                sessions: HashMap::new(),
+            })),
+            generation: AtomicU64::new(0),
             sessions_changed: Arc::new(Condvar::new()),
         }
     }
 
+    /// Current page generation for PTY admission. Lock-free so IPC dispatch
+    /// can snapshot it before awaiting authorization or queuing blocking spawns.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
+        session_id: String,
+        command: String,
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+        env: Option<HashMap<String, String>>,
+        on_data: Channel<String>,
+    ) -> Result<PtyCreateResult, String> {
+        self.create_in_generation(None, session_id, command, cols, rows, cwd, env, on_data)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_in_generation(
+        &self,
+        expected_generation: Option<u64>,
         session_id: String,
         command: String,
         cols: u16,
@@ -350,25 +404,32 @@ impl PtyManager {
         let (cancel, cancel_rd) = CancelSignal::new_unix()?;
         #[cfg(not(unix))]
         let cancel = CancelSignal::new_blocking();
+        // Create the supervisor channel before reserving `Starting` so a stop
+        // arriving during spawn or promotion always reaches the supervisor.
+        let (supervisor_tx, supervisor_rx) = mpsc::channel();
 
         {
-            let mut sessions = self
-                .sessions
+            let mut registry = self
+                .registry
                 .lock()
                 .map_err(|e| format!("Lock poisoned: {}", e))?;
-            if sessions.contains_key(&session_id) {
+            if expected_generation.is_some_and(|expected| expected != registry.generation) {
+                return Err(crate::stream_lifecycle::PAGE_REPLACED.to_string());
+            }
+            if registry.sessions.contains_key(&session_id) {
                 return Err(format!("Session '{}' already exists", session_id));
             }
-            sessions.insert(
+            registry.sessions.insert(
                 session_id.clone(),
                 SessionEntry::Starting {
                     cancel: cancel.clone(),
+                    supervisor_tx: supervisor_tx.clone(),
                 },
             );
         }
 
         let mut guard = StartingGuard {
-            sessions: self.sessions.clone(),
+            registry: self.registry.clone(),
             sessions_changed: self.sessions_changed.clone(),
             session_id: Some(session_id.clone()),
             cancel: cancel.clone(),
@@ -491,9 +552,7 @@ impl PtyManager {
         let pid = child.process_id();
         drop(pair.slave);
 
-        let (supervisor_tx, supervisor_rx) = mpsc::channel();
         let session = PtySession {
-            _operation: operation,
             master: pair.master,
             writer: Arc::new(Mutex::new(writer)),
             cancel: cancel.clone(),
@@ -505,11 +564,13 @@ impl PtyManager {
         };
 
         {
-            let mut sessions = self
-                .sessions
+            let mut registry = self
+                .registry
                 .lock()
                 .map_err(|e| format!("Lock poisoned: {}", e))?;
-            sessions.insert(session_id.clone(), SessionEntry::Active(session));
+            registry
+                .sessions
+                .insert(session_id.clone(), SessionEntry::Active(session));
             guard.disarm();
         }
 
@@ -519,7 +580,7 @@ impl PtyManager {
             let _ = supervisor_tx.send(SupervisorEvent::StopRequested);
         }
 
-        let sessions = self.sessions.clone();
+        let registry = self.registry.clone();
         let sessions_changed = self.sessions_changed.clone();
         thread::spawn(move || {
             supervise_pty(
@@ -530,8 +591,9 @@ impl PtyManager {
                 supervisor_tx,
                 supervisor_rx,
                 session_id,
-                sessions,
+                registry,
                 sessions_changed,
+                Some(operation),
             );
         });
 
@@ -539,11 +601,11 @@ impl PtyManager {
     }
 
     pub(crate) fn input_writer(&self, session_id: &str) -> Result<PtyWriter, String> {
-        let sessions = self
-            .sessions
+        let registry = self
+            .registry
             .lock()
             .map_err(|e| format!("Lock poisoned: {}", e))?;
-        let Some(SessionEntry::Active(session)) = sessions.get(session_id) else {
+        let Some(SessionEntry::Active(session)) = registry.sessions.get(session_id) else {
             return Err(session_not_found_err(session_id));
         };
         Ok(session.writer.clone())
@@ -562,11 +624,11 @@ impl PtyManager {
     }
 
     pub fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), String> {
-        let sessions = self
-            .sessions
+        let registry = self
+            .registry
             .lock()
             .map_err(|e| format!("Lock poisoned: {}", e))?;
-        let Some(SessionEntry::Active(session)) = sessions.get(session_id) else {
+        let Some(SessionEntry::Active(session)) = registry.sessions.get(session_id) else {
             return Err(session_not_found_err(session_id));
         };
 
@@ -585,53 +647,45 @@ impl PtyManager {
 
     pub fn kill(&self, session_id: &str) -> Result<(), String> {
         let target = {
-            let sessions = self
-                .sessions
+            let registry = self
+                .registry
                 .lock()
                 .map_err(|e| format!("Lock poisoned: {}", e))?;
             // Natural completion may already have removed the session.
-            match sessions.get(session_id) {
-                Some(SessionEntry::Starting { cancel }) => Some((cancel.clone(), None)),
-                Some(SessionEntry::Active(session)) => {
-                    Some((session.cancel.clone(), Some(session.supervisor_tx.clone())))
-                }
-                None => None,
-            }
+            registry
+                .sessions
+                .get(session_id)
+                .map(|entry| (entry.cancel().clone(), entry.supervisor_tx().clone()))
         };
         if let Some((cancel, supervisor_tx)) = target {
             cancel.trigger();
-            if let Some(tx) = supervisor_tx {
-                let _ = tx.send(SupervisorEvent::StopRequested);
-            }
+            let _ = supervisor_tx.send(SupervisorEvent::StopRequested);
         }
         // The supervisor owns the child, including kill escalation and reaping.
         Ok(())
     }
 
-    /// Non-blocking stop request for every active or starting PTY session.
-    /// Safe on the main UI thread (e.g. during page reload or renderer loss);
-    /// each session's supervisor kills and reaps its tree asynchronously and
-    /// releases its `UPDATE_GATE` operation guard.
+    /// Non-blocking stop request for every active or starting PTY session,
+    /// advancing the PTY admission generation under the same lock so queued
+    /// creates from a replaced page are rejected before reserving a slot.
     pub fn request_stop_all(&self) -> usize {
-        let targets: Vec<(Arc<CancelSignal>, Option<mpsc::Sender<SupervisorEvent>>)> =
-            match self.sessions.lock() {
-                Ok(sessions) => sessions
-                    .values()
-                    .map(|entry| match entry {
-                        SessionEntry::Starting { cancel } => (cancel.clone(), None),
-                        SessionEntry::Active(session) => {
-                            (session.cancel.clone(), Some(session.supervisor_tx.clone()))
-                        }
-                    })
-                    .collect(),
+        let targets: Vec<(Arc<CancelSignal>, mpsc::Sender<SupervisorEvent>)> =
+            match self.registry.lock() {
+                Ok(mut registry) => {
+                    registry.generation = registry.generation.wrapping_add(1);
+                    self.generation.store(registry.generation, Ordering::Release);
+                    registry
+                        .sessions
+                        .values()
+                        .map(|entry| (entry.cancel().clone(), entry.supervisor_tx().clone()))
+                        .collect()
+                }
                 Err(_) => return 0,
             };
         let count = targets.len();
         for (cancel, supervisor_tx) in targets {
             cancel.trigger();
-            if let Some(tx) = supervisor_tx {
-                let _ = tx.send(SupervisorEvent::StopRequested);
-            }
+            let _ = supervisor_tx.send(SupervisorEvent::StopRequested);
         }
         count
     }
@@ -641,18 +695,18 @@ impl PtyManager {
         // App exit must give supervisors time to deliver cancellation before
         // the runtime terminates. Never wait indefinitely on inherited PTY handles.
         let deadline = Instant::now() + Duration::from_secs(2);
-        let Ok(mut sessions) = self.sessions.lock() else {
+        let Ok(mut registry) = self.registry.lock() else {
             return;
         };
-        while !sessions.is_empty() {
+        while !registry.sessions.is_empty() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            let Ok((next, timeout)) = self.sessions_changed.wait_timeout(sessions, remaining) else {
+            let Ok((next, timeout)) = self.sessions_changed.wait_timeout(registry, remaining) else {
                 break;
             };
-            sessions = next;
+            registry = next;
             if timeout.timed_out() {
                 break;
             }
@@ -665,6 +719,7 @@ fn run_pty_reader_unix(
     mut file: std::fs::File,
     cancel_rd: Arc<std::os::fd::OwnedFd>,
     cancel: &Arc<CancelSignal>,
+    supervisor_tx: &mpsc::Sender<SupervisorEvent>,
     deliver: &impl Fn(String) -> bool,
 ) {
     use std::os::fd::AsRawFd;
@@ -712,7 +767,11 @@ fn run_pty_reader_unix(
         let timeout_ms = match flush_deadline {
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX)
+                if remaining.is_zero() {
+                    0
+                } else {
+                    i32::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
+                }
             }
             // 0 Hz idle wait when no coalesced bytes are pending.
             None => -1,
@@ -737,6 +796,7 @@ fn run_pty_reader_unix(
             }
             log::warn!("PTY poll failed: {}", err.kind());
             cancel.trigger();
+            let _ = supervisor_tx.send(SupervisorEvent::StopRequested);
             break false;
         }
         if rc == 0 {
@@ -783,6 +843,7 @@ fn run_pty_reader_unix(
                 Err(e) => {
                     log::warn!("PTY reader failed: {}", e.kind());
                     cancel.trigger();
+                    let _ = supervisor_tx.send(SupervisorEvent::StopRequested);
                     break false;
                 }
             }
@@ -807,6 +868,7 @@ fn run_pty_reader_unix(
 fn run_pty_reader_blocking(
     mut reader: Box<dyn Read + Send>,
     cancel: &Arc<CancelSignal>,
+    supervisor_tx: &mpsc::Sender<SupervisorEvent>,
     deliver: &impl Fn(String) -> bool,
 ) {
     enum ReadChunk {
@@ -905,6 +967,7 @@ fn run_pty_reader_blocking(
             Some(ReadChunk::Error(kind)) => {
                 log::warn!("PTY reader failed: {}", kind);
                 cancel.trigger();
+                let _ = supervisor_tx.send(SupervisorEvent::StopRequested);
                 break false;
             }
             Some(ReadChunk::Data(bytes)) => {
@@ -971,17 +1034,22 @@ fn terminate_pty_tree(
     }
 }
 
+type ChildExitPayload = (
+    std::io::Result<portable_pty::ExitStatus>,
+    Option<crate::update_safety::Operation<'static>>,
+);
+
 fn recv_child_exit_until(
     rx: &mpsc::Receiver<SupervisorEvent>,
     deadline: Instant,
-) -> Option<std::io::Result<portable_pty::ExitStatus>> {
+) -> Option<ChildExitPayload> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return None;
         }
         match rx.recv_timeout(remaining) {
-            Ok(SupervisorEvent::ChildExited(res)) => return Some(res),
+            Ok(SupervisorEvent::ChildExited(res, op)) => return Some((res, op)),
             Ok(SupervisorEvent::StopRequested) => continue,
             Err(_) => return None,
         }
@@ -993,12 +1061,13 @@ fn wait_for_exit_or_stop(
     pid: Option<u32>,
     killer: &mut Box<dyn portable_pty::ChildKiller + Send + Sync>,
     cancel: &CancelSignal,
-) -> (Option<std::io::Result<portable_pty::ExitStatus>>, bool) {
+    timeouts: StopTimeouts,
+) -> (Option<ChildExitPayload>, bool) {
     let stop_requested = if cancel.is_triggered() {
         true
     } else {
         match rx.recv() {
-            Ok(SupervisorEvent::ChildExited(res)) => return (Some(res), false),
+            Ok(SupervisorEvent::ChildExited(res, op)) => return (Some((res, op)), false),
             Ok(SupervisorEvent::StopRequested) | Err(_) => true,
         }
     };
@@ -1006,12 +1075,12 @@ fn wait_for_exit_or_stop(
         return (None, false);
     }
     while let Ok(ev) = rx.try_recv() {
-        if let SupervisorEvent::ChildExited(res) = ev {
-            return (Some(res), false);
+        if let SupervisorEvent::ChildExited(res, op) = ev {
+            return (Some((res, op)), false);
         }
     }
     terminate_pty_tree(pid, killer, false);
-    if let Some(res) = recv_child_exit_until(rx, Instant::now() + Duration::from_millis(250)) {
+    if let Some(payload) = recv_child_exit_until(rx, Instant::now() + timeouts.grace) {
         // Even if the shell exited quickly on SIGHUP, ensure no SIGHUP-ignoring
         // descendant still keeps the process group alive.
         #[cfg(unix)]
@@ -1023,11 +1092,11 @@ fn wait_for_exit_or_stop(
                 unsafe { libc::kill(-pgid, libc::SIGKILL) };
             }
         }
-        return (Some(res), true);
+        return (Some(payload), true);
     }
     terminate_pty_tree(pid, killer, true);
     (
-        recv_child_exit_until(rx, Instant::now() + Duration::from_secs(2)),
+        recv_child_exit_until(rx, Instant::now() + timeouts.force),
         true,
     )
 }
@@ -1035,14 +1104,44 @@ fn wait_for_exit_or_stop(
 #[allow(clippy::too_many_arguments)]
 fn supervise_pty(
     reader: PtyReader,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    on_data: Channel<String>,
+    cancel: Arc<CancelSignal>,
+    supervisor_tx: mpsc::Sender<SupervisorEvent>,
+    supervisor_rx: mpsc::Receiver<SupervisorEvent>,
+    session_id: String,
+    registry: Arc<Mutex<PtyRegistry>>,
+    sessions_changed: Arc<Condvar>,
+    operation: Option<crate::update_safety::Operation<'static>>,
+) {
+    supervise_pty_with_timeouts(
+        reader,
+        child,
+        on_data,
+        cancel,
+        supervisor_tx,
+        supervisor_rx,
+        session_id,
+        registry,
+        sessions_changed,
+        operation,
+        DEFAULT_STOP_TIMEOUTS,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn supervise_pty_with_timeouts(
+    reader: PtyReader,
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
     on_data: Channel<String>,
     cancel: Arc<CancelSignal>,
     supervisor_tx: mpsc::Sender<SupervisorEvent>,
     supervisor_rx: mpsc::Receiver<SupervisorEvent>,
     session_id: String,
-    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+    registry: Arc<Mutex<PtyRegistry>>,
     sessions_changed: Arc<Condvar>,
+    operation: Option<crate::update_safety::Operation<'static>>,
+    stop_timeouts: StopTimeouts,
 ) {
     let pid = child.process_id();
     let mut killer = child.clone_killer();
@@ -1073,45 +1172,63 @@ fn supervise_pty(
         match reader {
             #[cfg(unix)]
             PtyReader::Unix { file, cancel_rd } => {
-                run_pty_reader_unix(file, cancel_rd, &reader_cancel, &deliver);
+                run_pty_reader_unix(
+                    file,
+                    cancel_rd,
+                    &reader_cancel,
+                    &reader_supervisor_tx,
+                    &deliver,
+                );
             }
             PtyReader::Blocking(boxed) => {
-                run_pty_reader_blocking(boxed, &reader_cancel, &deliver);
+                run_pty_reader_blocking(boxed, &reader_cancel, &reader_supervisor_tx, &deliver);
             }
         }
         let _ = reader_done_tx.send(());
     });
 
     // Dedicated blocking waiter: 0 Hz wakeups while the PTY shell is idle.
+    // Retains `operation` until `child.wait()` confirms exit so updates stay
+    // blocked whenever forced termination times out on a stuck child.
     let waiter_tx = supervisor_tx;
     let waiter_thread = thread::spawn(move || {
         let result = child.wait();
-        let _ = waiter_tx.send(SupervisorEvent::ChildExited(result));
+        if result.is_err() {
+            if let Some(op) = operation.as_ref() {
+                op.block_for_unconfirmed_command();
+            }
+        }
+        let _ = waiter_tx.send(SupervisorEvent::ChildExited(result, operation));
     });
 
-    let exit_code = match wait_for_exit_or_stop(&supervisor_rx, pid, &mut killer, &cancel) {
-        (Some(Ok(status)), was_killed) => {
+    let (exit_code, confirmed_operation) = match wait_for_exit_or_stop(
+        &supervisor_rx,
+        pid,
+        &mut killer,
+        &cancel,
+        stop_timeouts,
+    ) {
+        (Some((Ok(status), operation)), was_killed) => {
             let code = status.exit_code() as i32;
             // Never report exit code 0 when explicit cancellation actively
             // signaled a running process tree (e.g. a trapping shell's `wait`
             // returning 0 after `-pgid` killed its background child).
-            if was_killed && code == 0 {
-                -1
-            } else {
-                code
-            }
+            let exit_code = if was_killed && code == 0 { -1 } else { code };
+            (exit_code, operation)
         }
-        _ => -1,
+        (Some((Err(_), operation)), _) => (-1, operation),
+        (None, _) => (-1, None),
     };
 
     // Release the master/writer before draining: ConPTY keeps its output
     // pipe open until the pseudoconsole closes. Drop outside the map lock.
-    let completed = if let Ok(mut map) = sessions.lock() {
-        let matches_current = map
+    let completed = if let Ok(mut reg) = registry.lock() {
+        let matches_current = reg
+            .sessions
             .get(&session_id)
             .is_some_and(|entry| Arc::ptr_eq(entry.cancel(), &cancel));
         let removed = if matches_current {
-            map.remove(&session_id)
+            reg.sessions.remove(&session_id)
         } else {
             None
         };
@@ -1136,6 +1253,7 @@ fn supervise_pty(
     }
     let mut closed = output_closed.lock().unwrap_or_else(|e| e.into_inner());
     *closed = true;
+    drop(confirmed_operation);
     send_exit(&on_data, exit_code, &session_id);
 }
 
@@ -1168,12 +1286,12 @@ fn get_shell_exec_flag(shell: &str) -> &'static str {
     }
 }
 
-#[cfg(all(test, unix))]
-mod tests {
+#[cfg(test)]
+mod lifecycle_tests {
     use super::*;
     use std::sync::mpsc::Receiver;
 
-    fn channel() -> (Channel<String>, Receiver<String>) {
+    pub(super) fn channel() -> (Channel<String>, Receiver<String>) {
         let (tx, rx) = mpsc::channel();
         let channel = Channel::new(move |body| {
             if let tauri::ipc::InvokeResponseBody::Json(json) = body {
@@ -1185,7 +1303,7 @@ mod tests {
         (channel, rx)
     }
 
-    fn wait_for_exit(rx: &Receiver<String>) -> (String, i64) {
+    pub(super) fn wait_for_exit(rx: &Receiver<String>) -> (String, i64) {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut output = String::new();
         loop {
@@ -1198,6 +1316,352 @@ mod tests {
                 }
             }
             output.push_str(&data);
+        }
+    }
+
+    #[test]
+    fn unconfirmed_termination_keeps_update_guard_until_child_exits() {
+        static TEST_GATE: std::sync::OnceLock<crate::update_safety::UpdateGate> =
+            std::sync::OnceLock::new();
+        let gate = TEST_GATE.get_or_init(crate::update_safety::UpdateGate::default);
+
+        #[derive(Debug)]
+        struct NoopKiller;
+        impl portable_pty::ChildKiller for NoopKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(Self)
+            }
+        }
+        #[derive(Debug)]
+        struct StuckChild {
+            release: Mutex<Option<Receiver<()>>>,
+        }
+        impl portable_pty::ChildKiller for StuckChild {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(NoopKiller)
+            }
+        }
+        impl portable_pty::Child for StuckChild {
+            fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+                Ok(None)
+            }
+            fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                Ok(portable_pty::ExitStatus::with_exit_code(137))
+            }
+            fn process_id(&self) -> Option<u32> {
+                None
+            }
+        }
+
+        let (release_tx, release_rx) = mpsc::channel();
+        let (channel, rx) = channel();
+        let cancel = CancelSignal::new_blocking();
+        let (supervisor_tx, supervisor_rx) = mpsc::channel();
+        let stop_tx = supervisor_tx.clone();
+        let stop_cancel = cancel.clone();
+        let operation = gate.operation().unwrap();
+        assert!(gate.install().is_err());
+
+        let supervisor = thread::spawn(move || {
+            supervise_pty_with_timeouts(
+                PtyReader::Blocking(Box::new(std::io::Cursor::new(Vec::<u8>::new()))),
+                Box::new(StuckChild {
+                    release: Mutex::new(Some(release_rx)),
+                }),
+                channel,
+                cancel,
+                supervisor_tx,
+                supervisor_rx,
+                "stuck".into(),
+                Arc::new(Mutex::new(PtyRegistry {
+                    generation: 0,
+                    sessions: HashMap::new(),
+                })),
+                Arc::new(Condvar::new()),
+                Some(operation),
+                StopTimeouts {
+                    grace: Duration::from_millis(20),
+                    force: Duration::from_millis(40),
+                },
+            );
+        });
+
+        stop_cancel.trigger();
+        let _ = stop_tx.send(SupervisorEvent::StopRequested);
+
+        let (_, exit_code) = wait_for_exit(&rx);
+        assert_eq!(exit_code, -1);
+        supervisor.join().unwrap();
+        // Forced-stop deadline expired without confirmed exit: updates stay blocked.
+        assert!(
+            gate.install().is_err(),
+            "unconfirmed PTY termination must keep the update guard held"
+        );
+
+        // Once the child eventually exits, the waiter releases the update guard.
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(install_guard) = gate.install() {
+                drop(install_guard);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "confirmed child exit must release the update guard"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Confirmed normal exit releases the update guard immediately before exit event.
+        #[derive(Debug)]
+        struct FastChild;
+        impl portable_pty::ChildKiller for FastChild {
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(NoopKiller)
+            }
+        }
+        impl portable_pty::Child for FastChild {
+            fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+                Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
+            }
+            fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+                Ok(portable_pty::ExitStatus::with_exit_code(0))
+            }
+            fn process_id(&self) -> Option<u32> {
+                None
+            }
+        }
+        let (channel2, rx2) = self::channel();
+        let (tx2, rx_sup2) = mpsc::channel();
+        let op2 = gate.operation().unwrap();
+        assert!(gate.install().is_err());
+        let sup2 = thread::spawn(move || {
+            supervise_pty(
+                PtyReader::Blocking(Box::new(std::io::Cursor::new(Vec::<u8>::new()))),
+                Box::new(FastChild),
+                channel2,
+                CancelSignal::new_blocking(),
+                tx2,
+                rx_sup2,
+                "fast".into(),
+                Arc::new(Mutex::new(PtyRegistry {
+                    generation: 0,
+                    sessions: HashMap::new(),
+                })),
+                Arc::new(Condvar::new()),
+                Some(op2),
+            );
+        });
+        let (_, code2) = wait_for_exit(&rx2);
+        assert_eq!(code2, 0);
+        assert!(
+            gate.install().is_ok(),
+            "confirmed exit must release the update guard before exit notification"
+        );
+        sup2.join().unwrap();
+    }
+
+    #[test]
+    fn stop_on_starting_session_queues_supervisor_event_before_promotion() {
+        let manager = PtyManager::new();
+        let cancel_kill = CancelSignal::new_blocking();
+        let (tx_kill, rx_kill) = mpsc::channel();
+        let cancel_all = CancelSignal::new_blocking();
+        let (tx_all, rx_all) = mpsc::channel();
+        {
+            let mut registry = manager.registry.lock().unwrap();
+            registry.sessions.insert(
+                "starting-kill".into(),
+                SessionEntry::Starting {
+                    cancel: cancel_kill.clone(),
+                    supervisor_tx: tx_kill,
+                },
+            );
+            registry.sessions.insert(
+                "starting-all".into(),
+                SessionEntry::Starting {
+                    cancel: cancel_all.clone(),
+                    supervisor_tx: tx_all,
+                },
+            );
+        }
+
+        manager.kill("starting-kill").unwrap();
+        assert!(cancel_kill.is_triggered());
+        assert!(matches!(
+            rx_kill.try_recv(),
+            Ok(SupervisorEvent::StopRequested)
+        ));
+
+        let stopped = manager.request_stop_all();
+        assert_eq!(stopped, 2);
+        assert!(cancel_all.is_triggered());
+        assert!(matches!(
+            rx_all.try_recv(),
+            Ok(SupervisorEvent::StopRequested)
+        ));
+    }
+
+    #[test]
+    fn fatal_reader_error_notifies_supervisor_and_terminates_child() {
+        struct TriggeredFailingReader(Receiver<()>);
+        impl Read for TriggeredFailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated fatal PTY read error",
+                ))
+            }
+        }
+        #[derive(Debug, Clone)]
+        struct SignalingKiller(mpsc::Sender<()>);
+        impl portable_pty::ChildKiller for SignalingKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                let _ = self.0.send(());
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(self.clone())
+            }
+        }
+        #[derive(Debug)]
+        struct KillableIdleChild {
+            killer: SignalingKiller,
+            killed_rx: Mutex<Option<Receiver<()>>>,
+        }
+        impl portable_pty::ChildKiller for KillableIdleChild {
+            fn kill(&mut self) -> std::io::Result<()> {
+                self.killer.kill()
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                self.killer.clone_killer()
+            }
+        }
+        impl portable_pty::Child for KillableIdleChild {
+            fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+                Ok(None)
+            }
+            fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+                if let Some(rx) = self.killed_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                Ok(portable_pty::ExitStatus::with_exit_code(137))
+            }
+            fn process_id(&self) -> Option<u32> {
+                None
+            }
+        }
+
+        let (fail_tx, fail_rx) = mpsc::channel();
+        let (killed_tx, killed_rx) = mpsc::channel();
+        let (channel, rx) = channel();
+        let (supervisor_tx, supervisor_rx) = mpsc::channel();
+        let supervisor = thread::spawn(move || {
+            supervise_pty(
+                PtyReader::Blocking(Box::new(TriggeredFailingReader(fail_rx))),
+                Box::new(KillableIdleChild {
+                    killer: SignalingKiller(killed_tx),
+                    killed_rx: Mutex::new(Some(killed_rx)),
+                }),
+                channel,
+                CancelSignal::new_blocking(),
+                supervisor_tx,
+                supervisor_rx,
+                "fatal-reader".into(),
+                Arc::new(Mutex::new(PtyRegistry {
+                    generation: 0,
+                    sessions: HashMap::new(),
+                })),
+                Arc::new(Condvar::new()),
+                None,
+            );
+        });
+
+        // Allow supervisor to block inside `supervisor_rx.recv()` before failing.
+        thread::sleep(Duration::from_millis(20));
+        fail_tx.send(()).unwrap();
+
+        let (_, exit_code) = wait_for_exit(&rx);
+        assert_ne!(exit_code, 0);
+        supervisor.join().unwrap();
+    }
+
+    #[test]
+    fn stale_generation_create_is_rejected_before_reserving_session() {
+        let manager = PtyManager::new();
+        let stale_generation = manager.generation();
+        assert_eq!(manager.request_stop_all(), 0);
+        assert_ne!(manager.generation(), stale_generation);
+
+        let (channel, _rx) = channel();
+        let err = manager
+            .create_in_generation(
+                Some(stale_generation),
+                "stale-session".into(),
+                String::new(),
+                80,
+                24,
+                None,
+                None,
+                channel,
+            )
+            .err()
+            .expect("stale generation must be rejected");
+        assert_eq!(err, crate::stream_lifecycle::PAGE_REPLACED);
+        assert!(manager.registry.lock().unwrap().sessions.is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::lifecycle_tests::{channel, wait_for_exit};
+    use super::*;
+    use std::sync::mpsc::Receiver;
+
+    fn descendant_is_live(pid: libc::pid_t) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // `/proc/<pid>/stat` encodes the state character immediately after
+            // the last `)` (the comm field may contain spaces or parentheses).
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            let state = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.trim_start().chars().next());
+            !matches!(state, Some('Z' | 'X' | 'x'))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let Ok(output) = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+            else {
+                return true;
+            };
+            if !output.status.success() {
+                return false;
+            }
+            let stat = String::from_utf8_lossy(&output.stdout);
+            let stat = stat.trim();
+            !stat.is_empty() && !stat.starts_with('Z')
         }
     }
 
@@ -1220,7 +1684,7 @@ mod tests {
             let (output, exit_code) = wait_for_exit(&rx);
             assert_eq!(output, "audit-output");
             assert_eq!(exit_code, code);
-            assert!(manager.sessions.lock().unwrap().is_empty());
+            assert!(manager.registry.lock().unwrap().sessions.is_empty());
             // Cleanup after natural completion is idempotent.
             manager.kill("completion").unwrap();
         }
@@ -1272,7 +1736,7 @@ mod tests {
         assert_eq!(exit_code, 0);
         // The truncated scalar at natural EOF is reported once, before exit.
         assert_eq!(output, "pty:€|tail:\u{FFFD}");
-        assert!(manager.sessions.lock().unwrap().is_empty());
+        assert!(manager.registry.lock().unwrap().sessions.is_empty());
     }
 
     #[test]
@@ -1293,7 +1757,7 @@ mod tests {
         manager.kill("cancel").unwrap();
         let (_, exit_code) = wait_for_exit(&rx);
         assert_ne!(exit_code, 0);
-        assert!(manager.sessions.lock().unwrap().is_empty());
+        assert!(manager.registry.lock().unwrap().sessions.is_empty());
     }
 
     #[test]
@@ -1315,7 +1779,7 @@ mod tests {
         manager.kill("ignore-hup").unwrap();
         let (_, exit_code) = wait_for_exit(&rx);
         assert_ne!(exit_code, 0);
-        assert!(manager.sessions.lock().unwrap().is_empty());
+        assert!(manager.registry.lock().unwrap().sessions.is_empty());
     }
 
     #[test]
@@ -1350,7 +1814,7 @@ mod tests {
         let (entered, writing) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
         if let Some(SessionEntry::Active(session)) =
-            manager.sessions.lock().unwrap().get_mut("blocked-input")
+            manager.registry.lock().unwrap().sessions.get_mut("blocked-input")
         {
             session.writer = Arc::new(Mutex::new(Box::new(BlockedWriter {
                 entered,
@@ -1365,7 +1829,7 @@ mod tests {
         manager.kill("blocked-input").unwrap();
         let (_, exit_code) = wait_for_exit(&rx);
         assert_ne!(exit_code, 0);
-        assert!(manager.sessions.lock().unwrap().is_empty());
+        assert!(manager.registry.lock().unwrap().sessions.is_empty());
         release.send(()).unwrap();
         write.join().unwrap().unwrap();
     }
@@ -1408,7 +1872,7 @@ mod tests {
         write.join().unwrap();
         let (_, exit_code) = wait_for_exit(&rx);
         assert_ne!(exit_code, 0);
-        assert!(manager.sessions.lock().unwrap().is_empty());
+        assert!(manager.registry.lock().unwrap().sessions.is_empty());
     }
 
     #[test]
@@ -1432,7 +1896,7 @@ mod tests {
         let (output, exit_code) = wait_for_exit(&rx);
         assert_eq!(exit_code, 0);
         assert_eq!(output.trim(), "262144");
-        assert!(manager.sessions.lock().unwrap().is_empty());
+        assert!(manager.registry.lock().unwrap().sessions.is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -1477,7 +1941,7 @@ mod tests {
         assert_ne!(exit_code, 0);
         assert!(PtyManager::write_input(queued.clone(), "late input").is_err());
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
-        assert!(manager.sessions.lock().unwrap().is_empty());
+        assert!(manager.registry.lock().unwrap().sessions.is_empty());
 
         // A retained writer cannot deliver input to a replacement session,
         // even when the caller reuses the same logical session ID.
@@ -1501,7 +1965,7 @@ mod tests {
         let (output, exit_code) = wait_for_exit(&rx);
         assert_eq!(exit_code, 0);
         assert_eq!(output, "received:fresh input");
-        assert!(manager.sessions.lock().unwrap().is_empty());
+        assert!(manager.registry.lock().unwrap().sessions.is_empty());
     }
 
     #[test]
@@ -1547,8 +2011,12 @@ mod tests {
                 supervisor_tx,
                 supervisor_rx,
                 "blocked".into(),
-                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(Mutex::new(PtyRegistry {
+                    generation: 0,
+                    sessions: HashMap::new(),
+                })),
                 Arc::new(Condvar::new()),
+                None,
             )
         });
         let started = Instant::now();
@@ -1585,7 +2053,7 @@ mod tests {
             .unwrap();
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !manager.sessions.lock().unwrap().is_empty() {
+        while !manager.registry.lock().unwrap().sessions.is_empty() {
             assert!(Instant::now() < deadline, "child was not cleaned up");
             thread::sleep(Duration::from_millis(10));
         }
@@ -1617,15 +2085,15 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        assert_eq!(unsafe { libc::kill(descendant, 0) }, 0);
+        assert!(descendant_is_live(descendant));
 
         manager.kill("pgid-kill").unwrap();
         let (_, exit_code) = wait_for_exit(&rx);
         assert_ne!(exit_code, 0);
-        assert!(manager.sessions.lock().unwrap().is_empty());
+        assert!(manager.registry.lock().unwrap().sessions.is_empty());
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while unsafe { libc::kill(descendant, 0) } == 0 {
+        while descendant_is_live(descendant) {
             assert!(
                 Instant::now() < deadline,
                 "descendant PID {descendant} survived PTY process-group kill"
@@ -1678,7 +2146,7 @@ mod tests {
         let (_, code2) = wait_for_exit(&rx2);
         assert_ne!(code1, 0);
         assert_ne!(code2, 0);
-        assert!(manager.sessions.lock().unwrap().is_empty());
+        assert!(manager.registry.lock().unwrap().sessions.is_empty());
     }
 
     #[test]
@@ -1721,5 +2189,105 @@ mod tests {
         assert_eq!(total.len(), 24_576);
         assert!(total.bytes().all(|b| b == b'P'));
         assert!(max_chunk <= COALESCE_FLUSH_BYTES);
+    }
+
+    #[test]
+    fn current_generation_create_succeeds_after_invalidation() {
+        let manager = PtyManager::new();
+        let old_gen = manager.generation();
+        manager.request_stop_all();
+        let current_gen = manager.generation();
+        assert_ne!(old_gen, current_gen);
+
+        let (stale_ch, _stale_rx) = channel();
+        let err = manager
+            .create_in_generation(
+                Some(old_gen),
+                "stale-gen".into(),
+                "printf stale".into(),
+                80,
+                24,
+                None,
+                None,
+                stale_ch,
+            )
+            .err()
+            .expect("stale generation create must fail");
+        assert_eq!(err, crate::stream_lifecycle::PAGE_REPLACED);
+
+        let (fresh_ch, fresh_rx) = channel();
+        manager
+            .create_in_generation(
+                Some(current_gen),
+                "fresh-gen".into(),
+                "printf current-ok".into(),
+                80,
+                24,
+                None,
+                None,
+                fresh_ch,
+            )
+            .unwrap();
+        let (output, exit_code) = wait_for_exit(&fresh_rx);
+        assert_eq!(exit_code, 0);
+        assert_eq!(output, "current-ok");
+        assert!(manager.registry.lock().unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn unix_pacing_sleep_waits_full_fractional_deadline_and_interrupts_on_cancel() {
+        let (cancel, cancel_rd) = CancelSignal::new_unix().unwrap();
+        let wait = Duration::from_micros(2_500);
+        let started = Instant::now();
+        assert!(sleep_interruptible_unix(&cancel, &cancel_rd, wait));
+        assert!(
+            started.elapsed() >= wait,
+            "sleep returned before deadline: elapsed {:?} < {:?}",
+            started.elapsed(),
+            wait
+        );
+
+        let cancel_bg = cancel.clone();
+        let waker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            cancel_bg.trigger();
+        });
+        let started = Instant::now();
+        assert!(!sleep_interruptible_unix(
+            &cancel,
+            &cancel_rd,
+            Duration::from_secs(5)
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancellation should wake poll immediately: {:?}",
+            started.elapsed()
+        );
+        waker.join().unwrap();
+    }
+
+    #[test]
+    fn unix_reader_fatal_error_notifies_supervisor() {
+        let (cancel, cancel_rd) = CancelSignal::new_unix().unwrap();
+        let (supervisor_tx, supervisor_rx) = mpsc::channel();
+        // Per POSIX, regular files always poll ready for POLLIN, while `read()`
+        // on a write-only descriptor fails with EBADF on both macOS and Linux.
+        let path = std::env::temp_dir().join(format!(
+            "hackerai-pty-wronly-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let write_only = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        run_pty_reader_unix(write_only, cancel_rd, &cancel, &supervisor_tx, &|_| true);
+        let _ = std::fs::remove_file(&path);
+        assert!(cancel.is_triggered());
+        assert!(matches!(
+            supervisor_rx.try_recv(),
+            Ok(SupervisorEvent::StopRequested)
+        ));
     }
 }

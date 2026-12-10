@@ -1120,15 +1120,30 @@ async fn handle_file_remove(body: &str) -> Result<String, String> {
     let metadata = tokio::fs::symlink_metadata(path)
         .await
         .map_err(|e| format!("Remove error: {}", e))?;
-    if metadata.is_dir() {
-        tokio::fs::remove_dir_all(path)
-            .await
-            .map_err(|e| format!("Remove error: {}", e))?;
+    #[cfg(windows)]
+    let remove_result = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        // On Windows, `symlink_metadata().is_dir()` is false for directory
+        // symlinks, and `remove_file` fails on them. `remove_dir` unlinks both
+        // live and dangling directory symlinks without touching their target.
+        if metadata.file_type().is_symlink()
+            && (metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0)
+        {
+            tokio::fs::remove_dir(path).await
+        } else if metadata.is_dir() {
+            tokio::fs::remove_dir_all(path).await
+        } else {
+            tokio::fs::remove_file(path).await
+        }
+    };
+    #[cfg(not(windows))]
+    let remove_result = if metadata.is_dir() {
+        tokio::fs::remove_dir_all(path).await
     } else {
-        tokio::fs::remove_file(path)
-            .await
-            .map_err(|e| format!("Remove error: {}", e))?;
-    }
+        tokio::fs::remove_file(path).await
+    };
+    remove_result.map_err(|e| format!("Remove error: {}", e))?;
 
     Ok(r#"{"ok":true}"#.to_string())
 }
@@ -1794,15 +1809,19 @@ impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
     }
 }
 
-/// Route `execute_authorized_stream_command` to its synchronous dispatcher and
-/// every other command to the generated handler. Tauri has already applied
-/// the ACL in `Webview::on_message` before any invoke handler runs.
+/// Route `execute_authorized_stream_command` and `execute_authorized_pty_create`
+/// to their synchronous dispatchers so page-generation admission is captured on
+/// the IPC thread before any async await or blocking spawn runs. Every other
+/// command goes to the generated handler. Tauri has already applied the ACL in
+/// `Webview::on_message` before any invoke handler runs.
 fn with_authorized_stream_dispatch<R: tauri::Runtime>(
     generated: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
 ) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     move |invoke| {
         if invoke.message.command() == AUTHORIZED_STREAM_COMMAND {
             dispatch_authorized_stream_command(invoke)
+        } else if invoke.message.command() == AUTHORIZED_PTY_CREATE_COMMAND {
+            dispatch_authorized_pty_create(invoke)
         } else {
             generated(invoke)
         }
@@ -2958,10 +2977,76 @@ async fn check_for_updates(app: tauri::AppHandle, silent: bool) {
 
 type PtyState = std::sync::Arc<pty::PtyManager>;
 
+const AUTHORIZED_PTY_CREATE_COMMAND: &str = "execute_authorized_pty_create";
+
+struct AuthorizedPtyCreateRequest<R: tauri::Runtime> {
+    state: PtyState,
+    generation: u64,
+    window: tauri::WebviewWindow<R>,
+    authorization_id: String,
+    message: serde_json::Value,
+    on_data: tauri::ipc::Channel<String>,
+}
+
+impl<R: tauri::Runtime> AuthorizedPtyCreateRequest<R> {
+    fn from_invoke(
+        message: &tauri::ipc::InvokeMessage<R>,
+        acl: &Option<Vec<tauri::utils::acl::resolved::ResolvedCommand>>,
+    ) -> Result<Self, tauri::ipc::InvokeError> {
+        use tauri::ipc::{CommandArg, CommandItem};
+        let item = |key: &'static str| CommandItem {
+            plugin: None,
+            name: AUTHORIZED_PTY_CREATE_COMMAND,
+            key,
+            message,
+            acl,
+        };
+        let state = tauri::State::<PtyState>::from_command(item("state"))?
+            .inner()
+            .clone();
+        let generation = state.generation();
+        Ok(Self {
+            state,
+            generation,
+            window: CommandArg::from_command(item("window"))?,
+            authorization_id: CommandArg::from_command(item("authorizationId"))?,
+            message: CommandArg::from_command(item("message"))?,
+            on_data: CommandArg::from_command(item("onData"))?,
+        })
+    }
+}
+
+/// Runs synchronously while the IPC is dispatched, so the PTY generation is
+/// the sending page's even if authorization redemption or spawn runs after a
+/// page replacement.
+fn dispatch_authorized_pty_create<R: tauri::Runtime>(invoke: tauri::ipc::Invoke<R>) -> bool {
+    let tauri::ipc::Invoke {
+        message,
+        resolver,
+        acl,
+    } = invoke;
+    match AuthorizedPtyCreateRequest::from_invoke(&message, &acl) {
+        Ok(request) => respond_authorized_pty_create(resolver, request),
+        Err(error) => resolver.invoke_error(error),
+    }
+    true
+}
+
+fn respond_authorized_pty_create<R: tauri::Runtime>(
+    resolver: tauri::ipc::InvokeResolver<R>,
+    request: AuthorizedPtyCreateRequest<R>,
+) {
+    resolver.respond_async(async move {
+        execute_authorized_pty_create(request)
+            .await
+            .map_err(tauri::ipc::InvokeError::from)
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
-#[tauri::command]
 async fn execute_pty_create(
-    state: tauri::State<'_, PtyState>,
+    manager: PtyState,
+    expected_generation: Option<u64>,
     session_id: String,
     command: String,
     cols: u16,
@@ -2970,9 +3055,20 @@ async fn execute_pty_create(
     env: Option<HashMap<String, String>>,
     on_data: tauri::ipc::Channel<String>,
 ) -> Result<pty::PtyCreateResult, String> {
-    let manager = state.inner().clone();
+    if expected_generation.is_some_and(|expected| expected != manager.generation()) {
+        return Err(stream_lifecycle::PAGE_REPLACED.to_string());
+    }
     tauri::async_runtime::spawn_blocking(move || {
-        manager.create(session_id, command, cols, rows, cwd, env, on_data)
+        manager.create_in_generation(
+            expected_generation,
+            session_id,
+            command,
+            cols,
+            rows,
+            cwd,
+            env,
+            on_data,
+        )
     })
     .await
     .map_err(|error| format!("PTY create task failed: {}", error))?
@@ -3041,20 +3137,24 @@ struct AuthorizedPtyKill {
     session_id: String,
 }
 
-#[tauri::command]
-async fn execute_authorized_pty_create(
-    state: tauri::State<'_, PtyState>,
-    window: tauri::WebviewWindow,
-    authorization_id: String,
-    message: serde_json::Value,
-    on_data: tauri::ipc::Channel<String>,
+async fn execute_authorized_pty_create<R: tauri::Runtime>(
+    request: AuthorizedPtyCreateRequest<R>,
 ) -> Result<pty::PtyCreateResult, String> {
+    let AuthorizedPtyCreateRequest {
+        state,
+        generation,
+        window,
+        authorization_id,
+        message,
+        on_data,
+    } = request;
     let message = redeem_authorized_message(&authorization_id, message, &window).await?;
     authorized_operation_type(&message, &["pty_create"])?;
     let request: AuthorizedPtyCreate =
         serde_json::from_value(message).map_err(|_| "Invalid authorized PTY".to_string())?;
     execute_pty_create(
         state,
+        Some(generation),
         request.session_id,
         request.command,
         request.cols.unwrap_or(80),
@@ -5340,18 +5440,19 @@ mod tests {
         assert!(breaker.allow_reload(t0 + Duration::from_secs(35)));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn handle_file_remove_unlinks_dir_symlink_without_deleting_target() {
-        use std::os::unix::fs::symlink;
-
         let dir = unique_test_dir("remove-symlink");
         let target_dir = dir.join("target");
         fs::create_dir_all(&target_dir).unwrap();
         let target_file = target_dir.join("keep.txt");
         fs::write(&target_file, b"important").unwrap();
         let link = dir.join("link-to-dir");
-        symlink(&target_dir, &link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_dir, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&target_dir, &link).unwrap();
 
         let body = serde_json::json!({ "path": link }).to_string();
         handle_file_remove(&body).await.unwrap();
@@ -5359,7 +5460,126 @@ mod tests {
         assert!(fs::symlink_metadata(&link).is_err());
         assert!(target_file.exists());
         assert_eq!(fs::read(&target_file).unwrap(), b"important");
+
+        // Dangling directory symlinks must also unlink cleanly on both Unix and Windows.
+        let missing_target = dir.join("missing-target");
+        let dangling_link = dir.join("dangling-dir-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&missing_target, &dangling_link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&missing_target, &dangling_link).unwrap();
+
+        let dangling_body = serde_json::json!({ "path": dangling_link }).to_string();
+        handle_file_remove(&dangling_body).await.unwrap();
+        assert!(fs::symlink_metadata(&dangling_link).is_err());
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authorized_pty_create_keeps_dispatching_page_when_first_poll_follows_replacement() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tauri::test::{get_ipc_response, mock_builder, MockRuntime, INVOKE_KEY};
+
+        type Held = Option<(
+            tauri::ipc::InvokeResolver<MockRuntime>,
+            AuthorizedPtyCreateRequest<MockRuntime>,
+        )>;
+        let scratch = unique_test_dir("pty-dispatch-race");
+        fs::create_dir_all(&scratch).unwrap();
+        let marker = scratch.join("runs");
+        let (port, approvals) = approve_authorizations(2);
+        let hold_next = Arc::new(AtomicBool::new(true));
+        let held: Arc<Mutex<Held>> = Arc::default();
+        let pty_manager: PtyState = Arc::new(pty::PtyManager::new());
+        let app = mock_builder()
+            .manage(pty_manager.clone())
+            .manage(StreamCommandState::default())
+            .invoke_handler({
+                let (hold_next, held) = (hold_next.clone(), held.clone());
+                move |invoke: tauri::ipc::Invoke<MockRuntime>| {
+                    if !hold_next.swap(false, Ordering::SeqCst) {
+                        return dispatch_authorized_pty_create(invoke);
+                    }
+                    let tauri::ipc::Invoke {
+                        message,
+                        resolver,
+                        acl,
+                    } = invoke;
+                    let request = AuthorizedPtyCreateRequest::from_invoke(&message, &acl).unwrap();
+                    *held.lock().unwrap() = Some((resolver, request));
+                    true
+                }
+            })
+            .build(app_context())
+            .unwrap();
+        let page =
+            tauri::WebviewUrl::External(format!("http://localhost:{port}/").parse().unwrap());
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", page)
+            .build()
+            .unwrap();
+        let command = format!("printf 'ran\\n' >> '{}'", marker.display());
+        let request = |authorization: &str, session_id: &str| tauri::webview::InvokeRequest {
+            cmd: AUTHORIZED_PTY_CREATE_COMMAND.into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "https://hackerai.co/".parse().unwrap(),
+            body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                "authorizationId": authorization.repeat(64),
+                "message": {
+                    "type": "pty_create",
+                    "sessionId": session_id,
+                    "command": command,
+                },
+                "onData": "__CHANNEL__:1",
+            })),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        };
+
+        let old_generation = pty_manager.generation();
+        let (responded, response) = std::sync::mpsc::channel();
+        window.clone().on_message(
+            request("a", "from-replaced-page"),
+            Box::new(move |_, _, result, _, _| {
+                let _ = responded.send(result);
+            }),
+        );
+        let (resolver, held_request) = held.lock().unwrap().take().expect("dispatched");
+        assert_eq!(held_request.generation, old_generation);
+
+        invalidate_page_generation(app.handle(), "test replacement");
+        respond_authorized_pty_create(resolver, held_request);
+        match response.recv_timeout(Duration::from_secs(30)).unwrap() {
+            tauri::ipc::InvokeResponse::Err(tauri::ipc::InvokeError(error)) => {
+                assert_eq!(error, serde_json::json!(stream_lifecycle::PAGE_REPLACED));
+            }
+            other => panic!("the replaced page's PTY create was not fenced: {other:?}"),
+        }
+        assert_eq!(approvals.load(Ordering::SeqCst), 1);
+        assert!(!marker.exists(), "the replaced page's PTY shell ran");
+
+        let current_response = get_ipc_response(&window, request("b", "from-current-page"))
+            .expect("current page PTY create must succeed");
+        let parsed: serde_json::Value = current_response.deserialize().unwrap();
+        assert_eq!(parsed["session_id"], "from-current-page");
+        assert_eq!(approvals.load(Ordering::SeqCst), 2);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if fs::read_to_string(&marker).ok().as_deref() == Some("ran\n") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "current-page PTY shell did not write marker"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pty_manager.stop_all();
+        let _ = fs::remove_dir_all(&scratch);
     }
 }
 
@@ -5408,8 +5628,8 @@ pub fn run() {
                 tauri::async_runtime::spawn(check_for_updates(app.clone(), false));
             }
         })
-        // `execute_authorized_stream_command` is dispatched synchronously by
-        // `with_authorized_stream_dispatch`, not generated.
+        // `execute_authorized_stream_command` and `execute_authorized_pty_create`
+        // are dispatched synchronously by `with_authorized_stream_dispatch`, not generated.
         .invoke_handler(with_authorized_stream_dispatch(tauri::generate_handler![
             environment_identity::get_environment_id,
             get_dev_auth_port,
@@ -5430,7 +5650,6 @@ pub fn run() {
             get_desktop_window_visible,
             get_command_stdin_support,
             cancel_stream_command,
-            execute_authorized_pty_create,
             execute_authorized_pty_input,
             execute_authorized_pty_resize,
             execute_authorized_pty_kill,
