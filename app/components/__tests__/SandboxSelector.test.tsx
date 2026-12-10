@@ -43,8 +43,9 @@ jest.mock("@/app/download/DownloadSection", () => ({
   detectPlatform: () => ({ platform: "linux", downloadUrl: "/download" }),
 }));
 
-jest.mock("sonner", () => ({
-  toast: { info: jest.fn() },
+const mockRedirectToPricing = jest.fn();
+jest.mock("@/app/hooks/usePricingDialog", () => ({
+  redirectToPricing: (...args: unknown[]) => mockRedirectToPricing(...args),
 }));
 
 const { SandboxSelector } =
@@ -105,6 +106,7 @@ describe("SandboxSelector", () => {
     mockGlobalState.desktopBridgeStatus = "connecting";
     mockGlobalState.desktopEnvironmentId = undefined;
     mockGlobalState.setAgentPermissionMode.mockClear();
+    mockRedirectToPricing.mockClear();
     mockPresenceConnections = [];
     global.fetch = jest.fn().mockImplementation(async () => ({
       ok: true,
@@ -456,6 +458,29 @@ describe("SandboxSelector", () => {
     render(<SandboxSelector value="e2b" onChange={onChange} />);
 
     await waitFor(() => expect(onChange).not.toHaveBeenCalled());
+  });
+
+  it("opens pricing directly when a free user clicks Cloud in the sandbox selector", () => {
+    mockGlobalState.subscription = "free";
+    const onChange = jest.fn();
+    render(<SandboxSelector value="desktop" onChange={onChange} />);
+    fireEvent.click(
+      screen.getByRole("button", { name: /This computer reconnecting/i }),
+    );
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", {
+        name: /Cloud/i,
+      }),
+    );
+    expect(mockRedirectToPricing).toHaveBeenCalledWith({
+      surface: "sandbox_selector",
+      source: "sandbox_selector_cloud",
+      from_tier: "free",
+      reason: "cloud_sandbox_requires_pro",
+      cta_text: "Cloud",
+    });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("continues to prefer a connected embedded bridge", async () => {

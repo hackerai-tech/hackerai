@@ -265,9 +265,10 @@ function withAttributionCookies(
     }
   }
 
-  const referralCode =
-    request.nextUrl.searchParams.get("referral_code") ??
-    request.nextUrl.searchParams.get("ref");
+  // Only explicit user-referral links (?referral_code= from /invite/[code])
+  // write hackerai_ref; generic ?ref= is used by partner links (/r/[code])
+  // and external referrers and must not pollute user-referral cookies.
+  const referralCode = request.nextUrl.searchParams.get("referral_code");
   if (!referralCode || !isValidReferralCode(referralCode)) return response;
 
   const config = getReferralRewardConfig();

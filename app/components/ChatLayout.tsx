@@ -76,6 +76,19 @@ function ChatLayoutContent({ children }: { children: React.ReactNode }) {
     [handleOpenSettings],
   );
 
+  useEffect(() => {
+    const handleHashChange = () => {
+      if (
+        window.location.hash === "#pricing" ||
+        window.location.hash === "#team-pricing-seat-selection"
+      ) {
+        setSettingsDialogOpen(false);
+      }
+    };
+    window.addEventListener("hashchange", handleHashChange);
+    return () => window.removeEventListener("hashchange", handleHashChange);
+  }, []);
+
   const forceTaskSidebarRail = Boolean(
     isMobile === false && sidebarOpen && compactTaskSidebar,
   );

@@ -27,8 +27,8 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useState, useEffect, useMemo, useRef } from "react";
-import { toast } from "sonner";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
+import { redirectToPricing } from "@/app/hooks/usePricingDialog";
 import { useTauri } from "@/app/hooks/useTauri";
 import { detectPlatform } from "@/app/download/DownloadSection";
 import { useGlobalState } from "@/app/contexts/GlobalState";
@@ -398,9 +398,13 @@ export function SandboxSelector({
               key={cloudOption.id}
               onClick={() => {
                 if (isFreeUser) {
-                  toast.info("Cloud sandbox requires a Pro plan", {
-                    description:
-                      "Use this computer or connect another computer for free, or upgrade to Pro for cloud access.",
+                  setOpen(false);
+                  redirectToPricing({
+                    surface: "sandbox_selector",
+                    source: "sandbox_selector_cloud",
+                    from_tier: "free",
+                    reason: "cloud_sandbox_requires_pro",
+                    cta_text: "Cloud",
                   });
                   return;
                 }
@@ -408,7 +412,7 @@ export function SandboxSelector({
               }}
               className={`w-full flex items-center gap-2.5 p-2 rounded-md text-left transition-colors ${
                 isFreeUser
-                  ? "opacity-60 cursor-not-allowed"
+                  ? "hover:bg-muted cursor-pointer"
                   : value === cloudOption.id
                     ? "bg-accent text-accent-foreground"
                     : "hover:bg-muted"

@@ -89,7 +89,7 @@ describe("Free plan Team navigation", () => {
     expect(window.location.hash).toBe("#team-pricing-seat-selection");
     const params = new URLSearchParams(window.location.search);
     expect(params.get("selectedPlan")).toBe("monthly");
-    expect(params.get("numSeats")).toBe("5");
+    expect(params.get("numSeats")).toBe("2");
     expect(params.has("pricing_surface")).toBe(false);
     expect(params.has("pricing_source")).toBe(false);
     expect(params.has("pricing_from_tier")).toBe(false);

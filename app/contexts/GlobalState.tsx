@@ -384,6 +384,10 @@ interface GlobalStateType {
   migrateFromPentestgptDialogOpen: boolean;
   setMigrateFromPentestgptDialogOpen: (open: boolean) => void;
 
+  // Server-derived hint indicating whether the regional subscription-first gate
+  // could apply to this request so non-regional Free users skip the loading flash.
+  regionalSubscriptionFirstPossible: boolean;
+
   // Register a chat reset function that will be invoked on initializeNewChat
   setChatReset: (fn: (() => void) | null) => void;
   // Register stream cleanup that runs before navigating to another chat
@@ -411,6 +415,7 @@ const GlobalStateActionsContext = createContext<
 interface GlobalStateProviderProps {
   children: ReactNode;
   hasPendingReferralAttribution?: boolean;
+  regionalSubscriptionFirstPossible?: boolean;
 }
 
 interface LocalSandboxConnection {
@@ -435,6 +440,7 @@ interface LocalSandboxConnection {
 const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   children,
   hasPendingReferralAttribution = false,
+  regionalSubscriptionFirstPossible = true,
 }) => {
   const { clearInput, getInput } = useComposerActions();
   const {
@@ -2346,6 +2352,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
 
     selectedModel,
     setSelectedModel: setSelectedModelState,
+    regionalSubscriptionFirstPossible,
   };
 
   return (
@@ -2360,10 +2367,12 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
 export const GlobalStateProvider: React.FC<GlobalStateProviderProps> = ({
   children,
   hasPendingReferralAttribution = false,
+  regionalSubscriptionFirstPossible = true,
 }) => (
   <ComposerStateProvider>
     <GlobalStateProviderInner
       hasPendingReferralAttribution={hasPendingReferralAttribution}
+      regionalSubscriptionFirstPossible={regionalSubscriptionFirstPossible}
     >
       {children}
     </GlobalStateProviderInner>

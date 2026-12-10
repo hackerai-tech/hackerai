@@ -216,12 +216,15 @@ describe("PricingDialog prices and billing status", () => {
     });
   });
 
-  it("keeps plan purchases disabled while billing status is unknown", async () => {
+  it("keeps plan purchases disabled while billing status is unknown without showing a false billing-issue banner", async () => {
     mockBilling.data = undefined;
     mockBilling.error = new Error("Billing unavailable");
     render(<PricingDialog isOpen onClose={jest.fn()} />);
     expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Get Pro+" })).toBeDisabled();
+    expect(
+      screen.queryByText("Resolve your billing issue before changing plans."),
+    ).not.toBeInTheDocument();
     await act(async () => {
       await Promise.resolve();
     });
@@ -246,10 +249,13 @@ describe("PricingDialog prices and billing status", () => {
     );
   });
 
-  it("shows the yearly price immediately and selects annual checkout", async () => {
+  it("shows the yearly price and explicit annual totals and selects annual checkout", async () => {
     render(<PricingDialog isOpen onClose={jest.fn()} />);
     await userEvent.click(screen.getByRole("button", { name: "Yearly" }));
     expect(screen.getByText("24")).toBeVisible();
+    expect(screen.getByText(/\$288 billed yearly/)).toBeVisible();
+    expect(screen.getByText(/\$600 billed yearly/)).toBeVisible();
+    expect(screen.getByText(/\$1,992 billed yearly/)).toBeVisible();
     expect(mockFetch).not.toHaveBeenCalled();
     await userEvent.click(screen.getByRole("button", { name: "Get Pro" }));
     expect(mockHandleUpgrade).toHaveBeenCalledWith(
@@ -259,6 +265,18 @@ describe("PricingDialog prices and billing status", () => {
       "free",
       expect.objectContaining({ surface: "pricing_dialog" }),
     );
+  });
+
+  it("opens directly on yearly billing when requested by deep-link context", () => {
+    render(
+      <PricingDialog
+        isOpen
+        onClose={jest.fn()}
+        context={{ billing: "yearly", plan: "pro", source: "pricing_page" }}
+      />,
+    );
+    expect(screen.getByText("24")).toBeVisible();
+    expect(screen.getByText(/\$288 billed yearly/)).toBeVisible();
   });
 
   it("blocks checkout during an auth refresh before the billing check is enabled", async () => {

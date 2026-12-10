@@ -918,7 +918,6 @@ async function createBundleCheckoutSession(
       {
         customer: reservation.stripeCustomerId,
         mode: "payment",
-        payment_method_types: ["card"],
         line_items: [
           {
             price_data: {
@@ -1327,7 +1326,6 @@ export const createPurchaseSession = action({
       const session = await stripe.checkout.sessions.create({
         customer: stripeCustomerId,
         mode: "payment",
-        payment_method_types: ["card"],
         line_items: [
           {
             price_data: {

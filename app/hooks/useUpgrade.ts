@@ -124,6 +124,7 @@ export const useUpgrade = () => {
       const requestBody: {
         plan: string;
         quantity?: number;
+        returnPath?: string;
         checkoutAttemptId: string;
         source?: string;
         surface?: string;
@@ -132,6 +133,7 @@ export const useUpgrade = () => {
         fromTier?: string;
       } = {
         plan: selectedPlan,
+        returnPath: window.location.pathname,
         checkoutAttemptId,
         source: analyticsContext.source,
         surface: analyticsContext.surface,
