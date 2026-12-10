@@ -139,15 +139,23 @@ describe("which accounts are held", () => {
     await expect(holdOf(fake, "nobody")).resolves.toBeNull();
   });
 
-  it("holds other suspensions and flagged reviews for one year", async () => {
+  it("holds fraud warnings and flagged reviews for one year, and billing disputes not at all", async () => {
     const fake = database();
     await suspend(fake, "warned", "early_fraud_warning", {
       status: "resolved",
       resolved_at: ELEVEN_MONTHS_AGO,
     });
-    await suspend(fake, "warned_long_ago", "dispute_billing_hold", {
+    await suspend(fake, "warned_long_ago", "early_fraud_warning", {
       status: "resolved",
       resolved_at: THIRTEEN_MONTHS_AGO,
+    });
+    await suspend(fake, "disputed", "dispute_billing_hold", {
+      status: "active",
+      created_at: NOW - DAY,
+    });
+    await suspend(fake, "disputed", "dispute_billing_hold", {
+      status: "resolved",
+      resolved_at: NOW - DAY,
     });
     await review(fake, "flagged", "in_1", "suspicious", ELEVEN_MONTHS_AGO);
     await review(
@@ -166,6 +174,7 @@ describe("which accounts are held", () => {
       preserveUntil: yearsAfter(ELEVEN_MONTHS_AGO, 1),
     });
     await expect(holdOf(fake, "warned_long_ago")).resolves.toBeNull();
+    await expect(holdOf(fake, "disputed")).resolves.toBeNull();
     await expect(holdOf(fake, "flagged_long_ago")).resolves.toBeNull();
     await expect(holdOf(fake, "legitimate")).resolves.toBeNull();
   });

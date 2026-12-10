@@ -632,20 +632,35 @@ describe("notes recall backend", () => {
     expect(uiNote().search_metadata).toBe("UI note mobile");
   });
 
-  it("hands the pre-edit note to be kept on both edit paths", async () => {
+  it("hands the pre-edit note to be kept on both edit paths, only for text edits", async () => {
     const { note_id } = await create({ title: "IDOR", content: "v1" });
+    const authed = {
+      db: db.ctx.db,
+      auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
+    };
     await run(notes.updateNoteForBackend, db.ctx, {
       userId: "user-1",
       noteId: note_id,
       content: "v2",
     });
-    await (notes.updateUserNote as any).handler(
-      {
-        db: db.ctx.db,
-        auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
-      },
-      { noteId: note_id, content: "v3" },
-    );
+    // Metadata and unchanged text are not copied.
+    await run(notes.updateNoteForBackend, db.ctx, {
+      userId: "user-1",
+      noteId: note_id,
+      title: "IDOR",
+      content: "v2",
+      tags: ["auth"],
+      observedAt: 1,
+      recheckAfter: 2,
+    });
+    await (notes.updateUserNote as any).handler(authed, {
+      noteId: note_id,
+      tags: ["web"],
+    });
+    await (notes.updateUserNote as any).handler(authed, {
+      noteId: note_id,
+      content: "v3",
+    });
 
     expect(mockPreserved).toEqual([
       expect.objectContaining({
