@@ -13,13 +13,17 @@ jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: (...args: unknown[]) => mockCapture(...args),
 }));
 const mockSetForChat = jest.fn(async (_args: unknown) => true);
+const mockList = jest.fn((shouldFetch?: boolean) =>
+  shouldFetch ? mockState.logins : undefined,
+);
 let mockState: {
   enabled: boolean | undefined;
   logins: SavedLoginSummary[] | undefined;
 };
 jest.mock("@/app/hooks/useSavedLogins", () => ({
   ...jest.requireActual("@/app/hooks/useSavedLogins"),
-  useSavedLogins: () => mockState,
+  useSavedLoginsEnabled: () => mockState.enabled,
+  useSavedLoginsList: (shouldFetch?: boolean) => mockList(shouldFetch),
   useSetChatSavedLogins: () => mockSetForChat,
 }));
 let mockGlobal: { sandboxPreference: string; activeProjectId?: string };
@@ -57,6 +61,7 @@ const otherProject = login("p", "Other project", {
 beforeEach(() => {
   mockCapture.mockClear();
   mockSetForChat.mockClear();
+  mockList.mockClear();
   setPendingSavedLoginIds("chat-new", []);
   mockState = { enabled: true, logins: [admin, viewer, support, otherProject] };
   mockGlobal = { sandboxPreference: "e2b" };
@@ -179,15 +184,23 @@ it("explains that saved logins need a Cloud run", () => {
   );
 });
 
-it("stays hidden when saved logins are off or none apply", () => {
-  mockState = { enabled: false, logins: [admin] };
+it("waits for the flag before subscribing to saved logins and stays hidden when off or none apply", () => {
+  mockState = { enabled: undefined, logins: [admin] };
   const { container, rerender } = render(
     <SavedLoginPicker chatId="chat-new" />,
   );
   expect(container.innerHTML).toBe("");
+  expect(mockList).toHaveBeenLastCalledWith(false);
+
+  mockState = { enabled: false, logins: [admin] };
+  rerender(<SavedLoginPicker chatId="chat-new" />);
+  expect(container.innerHTML).toBe("");
+  expect(mockList).toHaveBeenLastCalledWith(false);
+
   mockState = { enabled: true, logins: [otherProject] };
   rerender(<SavedLoginPicker chatId="chat-new" />);
   expect(container.innerHTML).toBe("");
+  expect(mockList).toHaveBeenLastCalledWith(true);
   expect(mockCapture).not.toHaveBeenCalled();
 });
 

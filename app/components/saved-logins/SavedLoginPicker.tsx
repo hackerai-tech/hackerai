@@ -16,8 +16,9 @@ import { useGlobalState } from "@/app/contexts/GlobalState";
 import {
   setPendingSavedLoginIds,
   usePendingSavedLoginIds,
-  useSavedLogins,
+  useSavedLoginsEnabled,
   useSavedLoginsExposure,
+  useSavedLoginsList,
   useSetChatSavedLogins,
 } from "@/app/hooks/useSavedLogins";
 import { SavedLoginStatus } from "./SavedLoginStatus";
@@ -27,9 +28,13 @@ const CLOUD_ONLY = "Saved logins work in Cloud runs only";
 
 /** Composer control: the saved logins this chat's Agent runs start with. */
 export function SavedLoginPicker({ chatId }: { chatId: string }) {
-  const { enabled, logins } = useSavedLogins();
+  const enabled = useSavedLoginsEnabled();
+  const logins = useSavedLoginsList(enabled === true);
   const { sandboxPreference, activeProjectId } = useGlobalState();
-  const chat = useQuery(api.chats.getChatByIdFromClient, { id: chatId });
+  const chat = useQuery(
+    api.chats.getChatByIdFromClient,
+    enabled === true ? { id: chatId } : "skip",
+  );
   const pending = usePendingSavedLoginIds(chatId);
   const setForChat = useSetChatSavedLogins();
   const [optimistic, setOptimistic] = useState<{

@@ -217,10 +217,12 @@ describe("saved logins in the browser owner", () => {
           getFunctionName(reference as never) ===
           "browserHandoffs:registerForBackend",
       );
-      return (call?.[1] as { acceptsLoginSaves?: boolean }).acceptsLoginSaves;
+      return call?.[1] as Record<string, unknown>;
     };
-    expect(await registered(true)).toBe(true);
-    expect(await registered(false)).toBe(false);
+    expect((await registered(true)).acceptsLoginSaves).toBe(true);
+    const withoutHandler = await registered(false);
+    expect(withoutHandler.acceptsLoginSaves).toBeUndefined();
+    expect(Object.hasOwn(withoutHandler, "acceptsLoginSaves")).toBe(false);
   });
 
   it("loads a state through the environment, never the command line", async () => {
