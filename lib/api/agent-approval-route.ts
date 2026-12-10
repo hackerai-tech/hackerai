@@ -61,6 +61,25 @@ const APPROVAL_TARGET_KINDS = new Set<AgentToolApprovalGrantKind>([
   "file_change",
 ]);
 
+const inactiveApprovalResponse = () =>
+  new NextResponse("Agent approval no longer active", { status: 409 });
+
+/** Trigger's definitive closed-session rejection from appending this decision. */
+function isClosedSessionAppend(error: unknown): boolean {
+  try {
+    if (!(error instanceof Error)) return false;
+    const own = (key: string) =>
+      Object.getOwnPropertyDescriptor(error, key)?.value;
+    return (
+      own("name") === "TriggerApiError" &&
+      own("status") === 409 &&
+      own("message") === "Cannot append to a closed session"
+    );
+  } catch {
+    return false;
+  }
+}
+
 const parseApprovalDecision = (
   value: unknown,
 ): ApprovalDecisionValue | null => {
@@ -181,9 +200,7 @@ export const createAgentApprovalPost =
         pending?.approvalId !== decision.approvalId ||
         pending?.toolCallId !== decision.toolCallId
       ) {
-        return new NextResponse("Agent approval no longer active", {
-          status: 409,
-        });
+        return inactiveApprovalResponse();
       }
       runId = chat.active_trigger_run_id;
 
@@ -202,9 +219,7 @@ export const createAgentApprovalPost =
         metadata.approvalSessionId !== approvalSessionId ||
         metadata.approvalProtocolVersion !== AGENT_APPROVAL_PROTOCOL_VERSION
       ) {
-        return new NextResponse("Agent approval no longer active", {
-          status: 409,
-        });
+        return inactiveApprovalResponse();
       }
 
       stage = "sign_and_append";
@@ -225,9 +240,15 @@ export const createAgentApprovalPost =
         },
       };
       const signedInput = signAgentToolApprovalInput(unsignedInput);
-      await sessions.open(approvalSessionId).in.send(signedInput, {
-        additionalHeaders: { "X-Part-Id": partId },
-      });
+      const approvalInput = sessions.open(approvalSessionId).in;
+      try {
+        await approvalInput.send(signedInput, {
+          additionalHeaders: { "X-Part-Id": partId },
+        });
+      } catch (error) {
+        if (isClosedSessionAppend(error)) return inactiveApprovalResponse();
+        throw error;
+      }
 
       return NextResponse.json({ accepted: true });
     } catch (error) {

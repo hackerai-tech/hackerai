@@ -71,11 +71,8 @@ jest.mock("@/lib/api/agent-approval-session", () => ({
   AGENT_APPROVAL_PROTOCOL_VERSION: 2,
 }));
 
-jest.mock("@/lib/api/agent-route-errors", () => ({
-  handleAgentRouteError: jest.fn(() => {
-    throw new Error("unexpected route error");
-  }),
-}));
+const triggerError = (message: string, status: number) =>
+  Object.assign(new Error(message), { name: "TriggerApiError", status });
 
 const decision = {
   type: "agent-tool-approval",
@@ -166,6 +163,66 @@ describe("agent approval route", () => {
       { additionalHeaders: { "X-Part-Id": "approval-part-1" } },
     );
     now.mockRestore();
+  });
+
+  it.each(["/api/agent", "/api/agent-long"] as const)(
+    "returns inactive when Trigger closes the session before appending through %s",
+    async (endpoint) => {
+      const { createAgentApprovalPost } =
+        await import("../agent-approval-route");
+      mockSessionSend.mockRejectedValueOnce(
+        triggerError("Cannot append to a closed session", 409) as never,
+      );
+
+      const response = await createAgentApprovalPost({ endpoint })(request());
+
+      expect(response.status).toBe(409);
+      expect(await response.text()).toBe("Agent approval no longer active");
+      expect(mockSessionSend).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ["an unrelated Trigger conflict", triggerError("Different conflict", 409)],
+    [
+      "an untyped error with matching text and status",
+      Object.assign(new Error("Cannot append to a closed session"), {
+        status: 409,
+      }),
+    ],
+  ])("keeps the server error for %s", async (_, error) => {
+    const { createAgentApprovalPost } = await import("../agent-approval-route");
+    mockSessionSend.mockRejectedValueOnce(error as never);
+    const log = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await createAgentApprovalPost({
+        endpoint: "/api/agent",
+      })(request());
+
+      expect(response.status).toBe(500);
+      expect(log).toHaveBeenCalled();
+      expect(mockSessionSend).toHaveBeenCalledTimes(1);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("keeps identical error details outside the append on the existing failure path", async () => {
+    const { createAgentApprovalPost } = await import("../agent-approval-route");
+    mockSessionsRetrieve.mockRejectedValueOnce(
+      triggerError("Cannot append to a closed session", 409) as never,
+    );
+    const log = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await createAgentApprovalPost({
+        endpoint: "/api/agent",
+      })(request());
+
+      expect(response.status).toBe(500);
+      expect(mockSessionSend).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it("rejects a persisted pending approval mismatch before signing", async () => {
