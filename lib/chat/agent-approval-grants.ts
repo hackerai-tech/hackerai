@@ -167,7 +167,12 @@ const getRawExecutableBasename = (command: string): string | null => {
   const rawExecutable = match?.[1] ?? match?.[2] ?? match?.[3];
   if (!rawExecutable) return null;
   return (
-    rawExecutable.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? null
+    rawExecutable
+      .replace(/\\/g, "/")
+      .replace(/^[A-Za-z]:/, "")
+      .split("/")
+      .pop()
+      ?.toLowerCase() ?? null
   );
 };
 
@@ -275,6 +280,7 @@ export const parseStaticCommandArgv = (command: string): string[] | null => {
   if (NON_EXECUTABLE_SHELL_TOKENS.has(executable.toLowerCase())) return null;
   const executableBasename = executable
     .replace(/\\/g, "/")
+    .replace(/^[A-Za-z]:/, "")
     .split("/")
     .pop()
     ?.toLowerCase();

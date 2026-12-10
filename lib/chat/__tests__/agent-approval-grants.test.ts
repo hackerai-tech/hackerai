@@ -337,6 +337,8 @@ describe("agent approval grants", () => {
     ["BSD script", "script -q /dev/null npm test"],
     ["absolute script", "/usr/bin/script -q /dev/null npm test"],
     ["Windows script", "script.exe -q -c 'npm test' /dev/null"],
+    ["drive-relative Windows script", "C:script.exe -q -c id"],
+    ["drive-relative Windows shell", "c:cmd.exe /c dir"],
   ])("rejects a reusable %s wrapper", (_description, target) => {
     expect(
       deriveAgentApprovalTargetGrant(request("terminal_execute", target)),
