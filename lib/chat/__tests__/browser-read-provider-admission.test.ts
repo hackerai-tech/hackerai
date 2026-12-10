@@ -25,6 +25,8 @@ import {
   rethrowBrowserHandoffReadError,
 } from "@/lib/ai/browser-handoff/read-error";
 import { isProviderApiError } from "@/lib/api/chat-stream-helpers";
+import { settleFinalChatUsage } from "@/lib/api/chat-usage-settlement";
+import { recordFreeMonthlyCost as mockedRecordFreeMonthlyCost } from "@/lib/rate-limit";
 import {
   createProviderContentBlockedFinishReasonError,
   isInvalidImageInputError,
@@ -45,7 +47,12 @@ import {
 import { stripAgentLongHeartbeatParts } from "../agent-long-heartbeat";
 import { createProviderErrorDeferral } from "../provider-error-stream";
 
+jest.mock("next/server", () => ({ after: jest.fn() }));
 jest.mock("@/lib/db/actions", () => ({ getNotes: jest.fn() }));
+jest.mock("@/lib/rate-limit", () => ({
+  ...jest.requireActual("@/lib/rate-limit"),
+  recordFreeMonthlyCost: jest.fn(async () => undefined),
+}));
 
 const descriptors = ["WritableStream", "structuredClone"].map(
   (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
@@ -1431,7 +1438,8 @@ describe("Agent final usage settlement with an active goal", () => {
       verdict: "done",
       reason: "Criteria met.",
     }));
-    const recordFreeMonthlyCost = jest.fn(async () => undefined);
+    const recordFreeMonthlyCost = mockedRecordFreeMonthlyCost as jest.Mock;
+    recordFreeMonthlyCost.mockClear();
     const releaseFreeRunLockOnce = jest.fn(async () => undefined);
     const noop = () => undefined;
     const run = deductAccumulatedUsage({
@@ -1465,23 +1473,7 @@ describe("Agent final usage settlement with an active goal", () => {
       },
       paidDailyFreeAllowanceReservation: undefined,
       subscription: "free",
-      settleFinalChatUsage: async (params: {
-        freeUsageSubject: string;
-        freeAllowance: unknown;
-        usageTracker: { createUsageCostRecord: () => { costDollars: number } };
-      }) => {
-        const usageCostRecord = params.usageTracker.createUsageCostRecord();
-        await recordFreeMonthlyCost(
-          params.freeUsageSubject,
-          usageCostRecord.costDollars,
-          params.freeAllowance,
-        );
-        return {
-          usageCostRecord,
-          usageLog: "not_applicable",
-          paidDailyFreeAllowanceFinalized: false,
-        };
-      },
+      settleFinalChatUsage,
       assistantMessageId: "assistant",
       estimatedInputTokens: 0,
       extraUsageConfig: undefined,

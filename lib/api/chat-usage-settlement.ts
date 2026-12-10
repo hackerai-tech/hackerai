@@ -284,6 +284,7 @@ export interface CreateMidRunUsageSettlerParams {
   organizationId: string | undefined;
   chatId: string;
   endpoint: ChatApiEndpoint;
+  warningEndpoint?: ChatApiEndpoint;
   mode: ChatMode;
   subscription: SubscriptionTier;
   getSelectedModel: () => ModelName;
@@ -311,6 +312,7 @@ export function createMidRunUsageSettler({
   organizationId,
   chatId,
   endpoint,
+  warningEndpoint,
   mode,
   subscription,
   getSelectedModel,
@@ -327,6 +329,7 @@ export function createMidRunUsageSettler({
   getMidRunCount: () => number;
 } {
   let settlementSequence = 0;
+  const logEndpoint = warningEndpoint ?? endpoint;
 
   const settleUsageAfterStep: NonNullable<
     AgentStreamContext["settleUsageAfterStep"]
@@ -372,7 +375,7 @@ export function createMidRunUsageSettler({
       phLogger.warn("Mid-run usage settlement failed", {
         event: "mid_run_usage_settlement_failed",
         chat_id: chatId,
-        endpoint,
+        endpoint: logEndpoint,
         mode,
         user_id: userId,
         organization_id: organizationId,
@@ -432,7 +435,7 @@ export function createMidRunUsageSettler({
     phLogger.warn("Mid-run usage settlement left uncovered cost", {
       event: "mid_run_usage_settlement_uncovered",
       chat_id: chatId,
-      endpoint,
+      endpoint: logEndpoint,
       mode,
       user_id: userId,
       organization_id: organizationId,

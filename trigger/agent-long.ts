@@ -4005,6 +4005,7 @@ export const agentLongTask = task({
               organizationId,
               chatId,
               endpoint,
+              warningEndpoint: LEGACY_AGENT_API_ENDPOINT,
               mode,
               subscription,
               getSelectedModel: () => selectedModel,
