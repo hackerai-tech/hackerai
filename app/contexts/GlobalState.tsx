@@ -802,6 +802,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   // destination route commits, so async work can tell a newer navigation won.
   const chatNavigationRevisionRef = useRef(0);
   const entitlementRefreshScopeRef = useRef<string | null>(null);
+  const entitlementCommitEpochRef = useRef(0);
   // The explicit (?refresh=entitlements) operation in flight and the scopes
   // it owns: its request scope, plus the organization it adopts.
   const explicitEntitlementOperationRef = useRef<{ scopes: string[] } | null>(
@@ -1344,6 +1345,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           : requestScope,
         tokenTier: entitlementTokenTierRef.current,
       };
+      entitlementCommitEpochRef.current += 1;
       setSubscriptionWithNormalize(tier);
       setEntitlementApiResolution(resolution);
       entitlementRefreshFailureRef.current = null;
@@ -1507,12 +1509,15 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
         return;
       }
       entitlementRefreshScopeRef.current = scope;
+      const commitEpoch = entitlementCommitEpochRef.current;
+      let committed = false;
 
-      // The response belongs to the user and organization that asked. React
-      // publishes a scope change (currentEntitlementScopeRef) before it cancels
-      // this run, so check both before committing anything.
+      // The response belongs to the user and organization that asked, and
+      // must not overwrite a newer commit (such as a Desktop checkout refresh).
       const owns = () =>
-        !cancelled && currentEntitlementScopeRef.current === scope;
+        !cancelled &&
+        currentEntitlementScopeRef.current === scope &&
+        entitlementCommitEpochRef.current === commitEpoch;
       let retryAfterMs: number | undefined;
 
       // A recheck of an already-resolved scope keeps its access meanwhile.
@@ -1544,6 +1549,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
             { subscription: "free", refreshedTokenTier: "free" },
             "free",
           );
+          committed = true;
           return;
         }
         if (!response.ok) {
@@ -1569,6 +1575,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
           entitlementRefreshScopeRef.current = null;
         }
         commitEntitlementAnswer(user.id, scope, answer, tier);
+        committed = true;
         // The API response is authoritative for the UI. When the refreshed
         // session carries different claims, or the server resolved an unscoped
         // session into its organization, sync AuthKit and the shared access
@@ -1637,7 +1644,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       } finally {
         requestSettled = true;
         if (timeoutId !== null) clearTimeout(timeoutId);
-        if (owns()) {
+        if (committed || owns()) {
           setIsCheckingProPlan(false);
         } else if (!cancelled && entitlementRefreshScopeRef.current === scope) {
           // The scope moved on before this run was cleaned up (which now sees

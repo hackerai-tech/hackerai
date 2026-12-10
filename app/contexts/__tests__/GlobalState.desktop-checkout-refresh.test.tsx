@@ -369,4 +369,83 @@ describe("GlobalStateProvider Desktop checkout focus entitlement refresh", () =>
     expect(screen.getByTestId("subscription-tier").textContent).toBe("pro");
     expect(screen.getByTestId("access-resolved").textContent).toBe("true");
   });
+
+  it("ignores a stale automatic check response that arrives after a Desktop checkout commits Pro", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date(1_700_000_000_000));
+
+    let resolveAutomaticRecheck: ((value: unknown) => void) | null = null;
+    let resolveDesktopRefresh: ((value: unknown) => void) | null = null;
+    // Call 1 (mount): provisional Free answer with a 5s recheck.
+    entitlementHandlers.push(() => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: async () => ({
+        subscription: "free",
+        entitlements: [],
+        recheckAfterMs: 5_000,
+      }),
+    }));
+    // Call 2 (automatic provisional recheck at t=5s): stays in flight while Desktop returns.
+    entitlementHandlers.push(
+      () =>
+        new Promise((resolve) => {
+          resolveAutomaticRecheck = resolve;
+        }),
+    );
+    // Call 3 (Desktop-return checkout refresh): resolves Pro before Call 2 settles.
+    entitlementHandlers.push(
+      () =>
+        new Promise((resolve) => {
+          resolveDesktopRefresh = resolve;
+        }),
+    );
+
+    render(
+      <GlobalStateProvider>
+        <TierReadout />
+      </GlobalStateProvider>,
+    );
+
+    await advance(0);
+    expect(entitlementCalls()).toBe(1);
+    expect(screen.getByTestId("subscription-tier").textContent).toBe("free");
+
+    // Trigger the automatic provisional recheck at t=5s (stays in flight).
+    await advance(5_000);
+    expect(entitlementCalls()).toBe(2);
+
+    // Desktop checkout returns while the earlier automatic recheck is still in flight.
+    act(() => {
+      window.dispatchEvent(
+        new Event(DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT),
+      );
+      window.dispatchEvent(new Event("focus"));
+    });
+    await advance(0);
+    expect(entitlementCalls()).toBe(3);
+
+    // Desktop commits Pro first, and the earlier automatic Free response resolves
+    // in the same turn before React can run effect cleanup.
+    await act(async () => {
+      resolveDesktopRefresh?.({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({
+          subscription: "pro",
+          entitlements: ["pro-monthly-plan"],
+          organizationId: "org_desktopwins",
+        }),
+      });
+      // Let Desktop's fetch, json(), handOffEntitlementSession(), and commitEntitlementAnswer() complete.
+      for (let i = 0; i < 6; i += 1) {
+        await Promise.resolve();
+      }
+      resolveAutomaticRecheck?.(defaultEntitlementResponse());
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("subscription-tier").textContent).toBe("pro");
+  });
 });
