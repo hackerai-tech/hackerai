@@ -40,6 +40,7 @@ describe("todo_write", () => {
     });
 
     expect(result).toMatchObject({
+      result: "Successfully created to-dos.",
       counts: { completed: 0, total: 2 },
       currentTodos: [
         {

@@ -22,6 +22,11 @@ describe("security validation subagent runtime contracts", () => {
     expect(source).toContain("agentUiStream.pipe");
     expect(source).toContain("SUBAGENT_MAX_ACTIVE_SECONDS");
     expect(source).toContain("SUBAGENT_RESULT_DEADLINE_SECONDS");
+    expect(source).toContain("activeRuntimeBudget.getElapsedTimeMs()");
+    expect(source).toMatch(
+      /const activeElapsedMs =\s+activeRuntimeBudget\.getElapsedTimeMs\(\);[\s\S]*?activeElapsedMs >= SUBAGENT_RESULT_DEADLINE_SECONDS \* 1_000/,
+    );
+    expect(source).toContain("buildProviderOptions(");
     expect(source).toContain('event: "subagent_deadline_reminder_sent"');
     expect(source).toMatch(
       /deadlineReminderSent = true;\s+modelContext\.inject\(\{[\s\S]*?Runtime deadline approaching/,

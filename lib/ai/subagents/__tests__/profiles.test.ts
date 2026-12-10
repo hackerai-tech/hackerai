@@ -63,7 +63,6 @@ describe("subagent profiles", () => {
       "file",
       "file_edit",
       "file_write",
-      "todo_write",
       "web_search",
       "open_url",
       "search_skills",

@@ -1200,9 +1200,8 @@ describe("createAgentStream repeated compaction", () => {
       state,
     )) as any;
     const step = { steps: [], stepNumber: 0, messages: stream.messages };
-    expect((await stream.prepareStep(step)).system).not.toContain(
-      "<agent_runtime_checkpoint>",
-    );
+    const beforeSystem = (await stream.prepareStep(step)).system;
+    expect(beforeSystem).not.toContain("<agent_runtime_checkpoint>");
     // A tool can cross the threshold while it runs. Only the following model
     // preparation inspects the clock; the tool call/result pair remains intact.
     elapsed = 910;
@@ -1232,25 +1231,40 @@ describe("createAgentStream repeated compaction", () => {
       },
     ];
     const prepared = await stream.prepareStep({ ...step, messages: settled });
-    expect(prepared.system).toContain("<agent_runtime_checkpoint>");
-    expect(prepared.messages.slice(-2)).toEqual(settled.slice(-2));
+    // Delivered as a trailing user message so the system prompt prefix cache stays intact.
+    expect(prepared.system).toBe(beforeSystem);
+    expect(prepared.system).not.toContain("<agent_runtime_checkpoint>");
+    expect(prepared.messages.slice(-3, -1)).toEqual(settled.slice(-2));
+    expect(prepared.messages.at(-1)).toEqual({
+      role: "user",
+      content: expect.stringContaining("<agent_runtime_checkpoint>"),
+    });
     expect(state.finalMessages).toEqual([uiMessage("initial", "Inspect")]);
     expect(onExposed).not.toHaveBeenCalled();
     stream.experimental_onStepStart({ model: { modelId: "test-model" } });
     expect(onExposed).toHaveBeenCalledTimes(1);
-    expect(
-      (await stream.prepareStep({ ...step, messages: settled, stepNumber: 1 }))
-        .system,
-    ).not.toContain("<agent_runtime_checkpoint>");
+    const nextPrepared = await stream.prepareStep({
+      ...step,
+      messages: settled,
+      stepNumber: 1,
+    });
+    expect(nextPrepared.system).toBe(beforeSystem);
+    expect(JSON.stringify(nextPrepared.messages)).not.toContain(
+      "<agent_runtime_checkpoint>",
+    );
     const retried = (await createAgentStream(
       "test-model",
       context as any,
       state,
     )) as any;
-    expect(
-      (await retried.prepareStep({ ...step, messages: retried.messages }))
-        .system,
-    ).not.toContain("<agent_runtime_checkpoint>");
+    const retriedPrepared = await retried.prepareStep({
+      ...step,
+      messages: retried.messages,
+    });
+    expect(retriedPrepared.system).not.toContain("<agent_runtime_checkpoint>");
+    expect(JSON.stringify(retriedPrepared.messages)).not.toContain(
+      "<agent_runtime_checkpoint>",
+    );
     expect(onExposed).toHaveBeenCalledTimes(1);
   });
 
@@ -1481,13 +1495,18 @@ describe("createAgentStream repeated compaction", () => {
       state,
     )) as any;
     const step = { steps: [], stepNumber: 0, messages: stream.messages };
-    expect((await stream.prepareStep(step)).system).toContain(
+    const firstStep = await stream.prepareStep(step);
+    expect(firstStep.system).not.toContain("<agent_runtime_checkpoint>");
+    expect(JSON.stringify(firstStep.messages)).toContain(
       "<agent_runtime_checkpoint>",
     );
     stream.experimental_onStepStart({ model: { modelId: "test-model" } });
     const wrapUp = await stream.prepareStep({ ...step, stepNumber: 10 });
     expect(JSON.stringify(wrapUp.messages)).toContain("<agent_limit_wrapup>");
     expect(wrapUp.system).not.toContain("<agent_runtime_checkpoint>");
+    expect(JSON.stringify(wrapUp.messages)).not.toContain(
+      "<agent_runtime_checkpoint>",
+    );
     stream.experimental_onStepStart({ model: { modelId: "test-model" } });
     expect(onRuntimeExposed).toHaveBeenCalledTimes(1);
     expect(onWrapUpExposed).toHaveBeenCalledTimes(1);

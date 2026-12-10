@@ -2508,24 +2508,21 @@ export async function createAgentStream(
         historyEnabled = false;
         historyReplay.reset();
       }
-      // prepareStep runs after settled tool results, never interrupting a tool.
-      // Its system override applies to this request only, so the one-shot notice
-      // is neither replayed on every step nor stored in compacted chat history.
       const runtime = await runtimePrompt();
-      // The runtime checkpoint asks the model to keep working, so it never
-      // joins an active wrap-up.
-      const checkpointNotice =
-        ctx.mode === "agent" && !abortSignal.aborted && !limitWrapUpNotice
-          ? ctx.runtimeCheckpoint?.takeNotice()
-          : undefined;
-      preparedRuntimeCheckpoint = !!checkpointNotice;
-      const nextRuntimeSection = runtime + (checkpointNotice ?? "");
-      if (nextRuntimeSection !== runtimeSection && historyEnabled) {
+      if (runtime !== runtimeSection && historyEnabled) {
         historyEnabled = false;
         historyReplay.reset();
       }
-      runtimeSection = nextRuntimeSection;
+      runtimeSection = runtime;
       runtimePromptTokens = safeCountTokens(runtimeSection);
+      // The runtime checkpoint asks the model to keep working, so it never
+      // joins an active wrap-up. Append it as a trailing user message rather
+      // than mutating the system prompt so prefix caching stays intact.
+      const checkpointNotice =
+        ctx.mode === "agent" && !abortSignal.aborted && !limitWrapUpNotice
+          ? ctx.runtimeCheckpoint?.takeNotice()?.trim()
+          : undefined;
+      preparedRuntimeCheckpoint = !!checkpointNotice;
       preparedToolCycleRecovery = undefined;
       preparedToolFailureRecovery = undefined;
       contextBudgetStepIndex = generationStepIndex;
@@ -2630,6 +2627,18 @@ export async function createAgentStream(
             : historyEnabled
               ? historyReplay.append(messages, "recovery", loopRecovery.nudge)
               : [...messages, { role: "user", content: loopRecovery.nudge }];
+        const withRuntimeCheckpoint = (
+          messages: ModelMessage[],
+        ): ModelMessage[] =>
+          !checkpointNotice
+            ? messages
+            : historyEnabled
+              ? historyReplay.append(
+                  messages,
+                  "runtime_checkpoint",
+                  checkpointNotice,
+                )
+              : [...messages, { role: "user", content: checkpointNotice }];
         const providerPromptPressure = getProviderPromptPressure(
           rollingModelMessages,
           {
@@ -2818,7 +2827,9 @@ export async function createAgentStream(
                 1,
               );
               const preparedMessages = await prepareProviderMessages(
-                withRecoveryNudge(summarizedModelMessages),
+                withRuntimeCheckpoint(
+                  withRecoveryNudge(summarizedModelMessages),
+                ),
                 continuationModelInfo.modelName,
               );
               if (historyEnabled) {
@@ -3002,8 +3013,10 @@ export async function createAgentStream(
                   continuationModelInfo.modelName,
                 );
                 const preparedMessages = await prepareProviderMessages(
-                  withRecoveryNudge(
-                    withHandoffNotes(nextBaseMessages, compactedMessageCount),
+                  withRuntimeCheckpoint(
+                    withRecoveryNudge(
+                      withHandoffNotes(nextBaseMessages, compactedMessageCount),
+                    ),
                   ),
                   continuationModelInfo.modelName,
                 );
@@ -3099,6 +3112,12 @@ export async function createAgentStream(
             "parent",
             "The earlier delegated-result waiting requirement is now satisfied. Continue the current task under the current tool permissions.",
           );
+        }
+
+        if (checkpointNotice) {
+          updatedMessages = withRuntimeCheckpoint(
+            updatedMessages as ModelMessage[],
+          ) as typeof updatedMessages;
         }
 
         const activeTools = enforceParentGateTool(

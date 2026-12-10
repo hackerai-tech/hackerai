@@ -42,10 +42,7 @@ import {
   supportsMultimodalToolResults,
 } from "@/lib/ai/providers";
 import { createOpenRouterCacheSessionId } from "@/lib/ai/openrouter-cache-session";
-import {
-  buildPromptCacheOptions,
-  addPromptCacheBreakpoints,
-} from "@/lib/ai/prompt-cache";
+import { addPromptCacheBreakpoints } from "@/lib/ai/prompt-cache";
 import {
   createLoadSkillTool,
   createSearchSkillsTool,
@@ -156,6 +153,7 @@ import {
 } from "@/lib/ai/subagents/rate-limit-finalization";
 import {
   buildExtraUsageConfig,
+  buildProviderOptions,
   getContentFilterRetryModel,
 } from "@/lib/api/chat-stream-helpers";
 import { getPaidRecoveryBillingRateCap } from "@/lib/chat/paid-deepseek-recovery";
@@ -1419,16 +1417,23 @@ export const subagentTask = task({
             const tools = authorizedTools;
 
             const provider = createTrackedProvider();
-            const getCacheOptions = (modelName: string) => {
+            const getProviderOptions = (modelName: string) => {
               const requestedModelSlug =
                 provider.languageModel(modelName).modelId;
-              return buildPromptCacheOptions(
-                requestedModelSlug,
-                createOpenRouterCacheSessionId({
-                  chatId: row.subagent_id,
-                  mode: "subagent",
+              return buildProviderOptions(
+                true,
+                row.user_id,
+                modelName,
+                "agent",
+                {
                   requestedModelSlug,
-                }),
+                  subscription: row.subscription,
+                  cacheSessionId: createOpenRouterCacheSessionId({
+                    chatId: row.subagent_id,
+                    mode: "subagent",
+                    requestedModelSlug,
+                  }),
+                },
               );
             };
             const getGuardedLanguageModel = (
@@ -1713,7 +1718,7 @@ export const subagentTask = task({
                   0,
                 ),
                 system: await getSystemPrompt(),
-                providerOptions: getCacheOptions(activeModelName),
+                providerOptions: getProviderOptions(activeModelName),
                 messages: modelContext.beginAttempt(),
                 tools: structuredResultRecovery ? undefined : tools,
                 output: structuredResultRecovery
@@ -1730,10 +1735,11 @@ export const subagentTask = task({
                 abortSignal: activeAbort.signal,
                 prepareStep: async ({ messages, steps }) => {
                   await fenceProviderRequest();
+                  const activeElapsedMs =
+                    activeRuntimeBudget.getElapsedTimeMs();
                   if (
                     !deadlineReminderSent &&
-                    Date.now() - startedAt >=
-                      SUBAGENT_RESULT_DEADLINE_SECONDS * 1_000
+                    activeElapsedMs >= SUBAGENT_RESULT_DEADLINE_SECONDS * 1_000
                   ) {
                     deadlineReminderSent = true;
                     modelContext.inject({
@@ -1753,7 +1759,7 @@ export const subagentTask = task({
                         subagentId: row.subagent_id,
                         parentTriggerRunId: row.parent_trigger_run_id,
                         profile: row.profile,
-                        durationMs: Date.now() - startedAt,
+                        durationMs: activeElapsedMs,
                         stepCount,
                       },
                     );
@@ -1769,7 +1775,7 @@ export const subagentTask = task({
                         subagent_id: row.subagent_id,
                         parent_trigger_run_id: row.parent_trigger_run_id,
                         trigger_run_id: ctx.run.id,
-                        elapsed_ms: Date.now() - startedAt,
+                        elapsed_ms: activeElapsedMs,
                         step_count: stepCount,
                       },
                     );
@@ -1866,7 +1872,7 @@ export const subagentTask = task({
                       preparedMessages,
                       requestedModel.modelId,
                     ),
-                    providerOptions: getCacheOptions(activeModelName),
+                    providerOptions: getProviderOptions(activeModelName),
                   };
                 },
                 onError: ({ error }) => {
