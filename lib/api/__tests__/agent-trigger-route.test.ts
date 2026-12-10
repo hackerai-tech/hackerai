@@ -186,12 +186,16 @@ jest.mock("@/lib/utils/sandbox-file-utils", () => ({
   hasLocalDesktopSourcePaths: jest.fn(),
   prepareLocalDesktopAttachmentsForTrigger: jest.fn(),
   rewriteSandboxFilePathsInMessages: jest.fn(),
+  rewriteSandboxFilePathsInText: jest.fn(),
   stripLocalDesktopSourcePaths: jest.fn((messages: unknown[]) => messages),
   uploadSandboxFiles: jest.fn(),
 }));
+// Lets the Desktop payload tests generate tags with the actual helpers.
+jest.mock("server-only", () => ({}), { virtual: true });
 
 const {
   AGENT_APPROVAL_TRIGGER_TAG_LIMIT,
+  AGENT_SESSION_START_MAX_BODY_BYTES,
   AGENT_TRIGGER_PAYLOAD_MAX_BYTES,
   buildAgentApprovalSessionId,
   buildAgentPermissionRunSnapshot,
@@ -753,13 +757,537 @@ describe("web request correlation at Agent dispatch", () => {
       });
 
       expect(response.status).toBe(200);
-      expect(sessions.start.mock.calls[0][0].triggerConfig.basePayload).toEqual(
+      const basePayload =
+        sessions.start.mock.calls[0][0].triggerConfig.basePayload;
+      expect(basePayload).toEqual(
         expect.objectContaining({
           messages: preparedMessages,
           localDesktopAttachmentsPrepared: true,
           baseTodos: [],
         }),
       );
+      // An envelope that fits keeps today's exact full-payload contract.
+      expect(basePayload).not.toHaveProperty(
+        "localDesktopAttachmentTagOverlay",
+      );
+    });
+
+    describe("prepared Desktop history over the sessions.start limit", () => {
+      const files = require("@/lib/utils/sandbox-file-utils");
+      const fallback = require("@/lib/ai/tools/utils/sandbox-fallback");
+      const actualFiles = jest.requireActual<
+        typeof import("@/lib/utils/sandbox-file-utils")
+      >("@/lib/utils/sandbox-file-utils");
+      const overlayHelpers =
+        require("@/lib/utils/local-desktop-attachment-overlay") as typeof import("@/lib/utils/local-desktop-attachment-overlay");
+      const UPLOAD_BASE = "/home/synthetic/.hackerai/uploads";
+      // Synthetic 40-hex commit of this app build.
+      const BUILD = "0123456789abcdef0123456789abcdef01234567";
+      const sourcePath = (n: number) =>
+        `/Users/synthetic/Desktop/scan-${n}.txt`;
+      const localFile = (n: number, name = `scan-${n}.txt`) => ({
+        type: "file",
+        mediaType: "text/plain",
+        name,
+        size: 12,
+        storage: "local-desktop",
+        localAttachmentId: `att-${n}`,
+        localPath: sourcePath(n),
+      });
+      // Synthetic stand-in for the observed request: 11 messages, about
+      // 980 KB of harmless repeated assistant output, one earlier local file
+      // and one attached to the current turn.
+      const duplicatedHistory = () =>
+        Array.from({ length: 11 }, (_, index) =>
+          index % 2 === 1
+            ? {
+                id: `assistant-${index}`,
+                role: "assistant",
+                parts: [{ type: "text", text: "scan output ".repeat(16_300) }],
+              }
+            : {
+                id: `user-${index}`,
+                role: "user",
+                parts: [
+                  { type: "text", text: `Turn ${index}` },
+                  ...(index === 0 || index === 10 ? [localFile(index)] : []),
+                ],
+              },
+        );
+      const ENV_KEYS = [
+        "VERCEL_ENV",
+        "VERCEL_GIT_COMMIT_SHA",
+        "TRIGGER_AUTOMATIC_SKEW_VERSION_PROTECTION",
+        "TRIGGER_EXTERNAL_DEPLOYMENT_ID",
+        "TRIGGER_VERSION",
+      ] as const;
+      type DeploymentEnv = Partial<Record<(typeof ENV_KEYS)[number], string>>;
+      const previousEnv = Object.fromEntries(
+        ENV_KEYS.map((key) => [key, process.env[key]]),
+      );
+      const setDeployment = (env: DeploymentEnv) => {
+        for (const key of ENV_KEYS) {
+          if (env[key] === undefined) delete process.env[key];
+          else process.env[key] = env[key];
+        }
+      };
+      // Today's Production shape: automatic skew protection, no explicit or
+      // legacy pin, web and worker built from the same commit.
+      const sameBuild = (target: "production" | "preview"): DeploymentEnv => ({
+        VERCEL_ENV: target,
+        VERCEL_GIT_COMMIT_SHA: BUILD,
+        TRIGGER_AUTOMATIC_SKEW_VERSION_PROTECTION: "1",
+      });
+
+      beforeEach(() => {
+        files.hasLocalDesktopSourcePaths.mockImplementation(
+          actualFiles.hasLocalDesktopSourcePaths,
+        );
+        files.stripLocalDesktopSourcePaths.mockImplementation(
+          actualFiles.stripLocalDesktopSourcePaths,
+        );
+        files.prepareLocalDesktopAttachmentsForTrigger.mockImplementation(
+          (messages: any) =>
+            actualFiles.prepareLocalDesktopAttachmentsForTrigger(
+              messages,
+              UPLOAD_BASE,
+            ),
+        );
+        files.rewriteSandboxFilePathsInMessages.mockImplementation(
+          actualFiles.rewriteSandboxFilePathsInMessages,
+        );
+        files.rewriteSandboxFilePathsInText.mockImplementation(
+          actualFiles.rewriteSandboxFilePathsInText,
+        );
+        files.uploadSandboxFiles.mockResolvedValue({
+          failedCount: 0,
+          pathRewrites: [],
+        });
+        mockSandboxContext.mockResolvedValue(undefined);
+        fallback.getSandboxWithFallbackGuard.mockResolvedValue({
+          sandbox: { close: jest.fn<any>().mockResolvedValue(undefined) },
+        });
+        setDeployment(sameBuild("production"));
+      });
+
+      afterEach(() => {
+        files.hasLocalDesktopSourcePaths.mockReset();
+        files.prepareLocalDesktopAttachmentsForTrigger.mockReset();
+        files.uploadSandboxFiles.mockReset();
+        setDeployment(previousEnv);
+      });
+
+      const startDesktop = (
+        messages: unknown[],
+        extra: Record<string, unknown> = {},
+      ) =>
+        start("/api/agent", "full_access", requestId, {
+          sandboxPreference: "desktop",
+          messages,
+          ...extra,
+        });
+      const tagTexts = (overlay: any): string =>
+        overlay.entries.map((entry: any) => entry.text).join("\n");
+      const lastWarn = (warn: jest.SpiedFunction<typeof console.warn>) =>
+        JSON.parse(warn.mock.calls.at(-1)![0] as string);
+
+      it.each([
+        ["/api/agent", "production"],
+        ["/api/agent-long", "production"],
+        ["/api/agent", "preview"],
+        ["/api/agent-long", "preview"],
+      ] as const)(
+        "starts %s on %s once with only the generated tags of the saved turns",
+        async (endpoint, target) => {
+          setDeployment(sameBuild(target));
+          const messages = duplicatedHistory();
+          expect(serializedBytes(messages)).toBeGreaterThan(975_000);
+
+          const response = await start(endpoint, "full_access", requestId, {
+            sandboxPreference: "desktop",
+            messages,
+          });
+
+          expect(response.status).toBe(200);
+          expect(sessions.start).toHaveBeenCalledTimes(1);
+          expect(mockTriggerTask).not.toHaveBeenCalled();
+          const envelope = sessions.start.mock.calls[0][0];
+          const basePayload = envelope.triggerConfig.basePayload;
+          // Positively pinned to this build, so the serialized bytes are the
+          // wire bytes: the SDK keeps an explicit id and adds nothing.
+          const wire = JSON.parse(JSON.stringify(envelope));
+          expect(wire.triggerConfig.externalDeploymentId).toBe(BUILD);
+          expect(wire.triggerConfig).not.toHaveProperty("lockToVersion");
+          expect(serializedBytes(envelope)).toBeLessThanOrEqual(
+            AGENT_SESSION_START_MAX_BODY_BYTES,
+          );
+          expect(basePayload.messages).toEqual([]);
+          expect(basePayload.localDesktopAttachmentsPrepared).toBe(true);
+          const overlay = basePayload.localDesktopAttachmentTagOverlay;
+          const savedParts = (id: string) =>
+            actualFiles
+              .stripLocalDesktopSourcePaths(messages as any[])
+              .find((message: any) => message.id === id)!.parts;
+          expect(overlay).toMatchObject({
+            version: 1,
+            latestUserMessageId: "user-10",
+            latestUserFileBinding: overlayHelpers.getLocalDesktopFileBinding(
+              savedParts("user-10"),
+            ),
+            entries: [
+              {
+                messageId: "user-0",
+                fileBinding: overlayHelpers.getLocalDesktopFileBinding(
+                  savedParts("user-0"),
+                ),
+              },
+              {
+                messageId: "user-10",
+                fileBinding: overlayHelpers.getLocalDesktopFileBinding(
+                  savedParts("user-10"),
+                ),
+              },
+            ],
+          });
+          expect(overlay.entries[0].text).toMatch(
+            /filename="scan-0.txt".*staging="not_requested_this_run"/,
+          );
+          expect(overlay.entries[1].text).toMatch(
+            /filename="scan-10.txt".*staging="requested_this_run"/,
+          );
+          // The same staged file is uploaded exactly once for this turn.
+          expect(files.uploadSandboxFiles).toHaveBeenCalledTimes(1);
+          expect(files.uploadSandboxFiles.mock.calls[0][0]).toEqual([
+            expect.objectContaining({ path: sourcePath(10) }),
+          ]);
+          const serialized = JSON.stringify(envelope);
+          expect(serialized).not.toContain(sourcePath(0));
+          expect(serialized).not.toContain(sourcePath(10));
+          expect(serialized).not.toContain("scan output");
+          // Approval identity, pin and metadata are those of the full envelope.
+          expect(envelope).toMatchObject({
+            type: "agent-long-approval.v2",
+            externalId: basePayload.approvalSessionId,
+            taskIdentifier: "agent-long",
+            metadata: {
+              approvalSessionId: basePayload.approvalSessionId,
+              approvalExternalDeploymentId: BUILD,
+              requestMessageCount: 11,
+              triggerPayloadMessageCount: 0,
+            },
+          });
+          expect(await response.json()).toMatchObject({
+            runId: "run-approval",
+            approvalSessionId: basePayload.approvalSessionId,
+          });
+          expect(mockHandleInitialChatAndUserMessage).toHaveBeenCalledTimes(1);
+          expect(mockReplaceActiveTriggerRun).toHaveBeenCalledWith(
+            expect.objectContaining({
+              triggerRunId: "run-approval",
+              approvalSessionId: basePayload.approvalSessionId,
+            }),
+            expect.anything(),
+          );
+        },
+      );
+
+      it("accepts an explicit deployment id that names this build", async () => {
+        setDeployment({
+          VERCEL_ENV: "preview",
+          VERCEL_GIT_COMMIT_SHA: BUILD,
+          TRIGGER_EXTERNAL_DEPLOYMENT_ID: BUILD,
+        });
+
+        const response = await startDesktop(duplicatedHistory());
+
+        expect(response.status).toBe(200);
+        expect(sessions.start.mock.calls[0][0].triggerConfig).toMatchObject({
+          externalDeploymentId: BUILD,
+          basePayload: { messages: [] },
+        });
+      });
+
+      it("sends the fallback staging path chosen during upload", async () => {
+        const messages = duplicatedHistory();
+        const planned = actualFiles.prepareLocalDesktopAttachmentsForTrigger(
+          messages as any,
+          UPLOAD_BASE,
+        ).sandboxFiles[0].localPath;
+        files.uploadSandboxFiles.mockResolvedValue({
+          failedCount: 0,
+          pathRewrites: [{ from: planned, to: "/tmp/hackerai-fallback/s.txt" }],
+        });
+
+        const response = await startDesktop(messages);
+
+        expect(response.status).toBe(200);
+        const overlay =
+          sessions.start.mock.calls[0][0].triggerConfig.basePayload
+            .localDesktopAttachmentTagOverlay;
+        expect(tagTexts(overlay)).toContain(
+          'local_path="/tmp/hackerai-fallback/s.txt" staging="requested_this_run"',
+        );
+        expect(tagTexts(overlay)).not.toContain(planned);
+      });
+
+      // Without positive proof the route sends the unchanged envelope, and
+      // Trigger's own 413 keeps today's handled response.
+      const expectOriginalHandled413 = async (
+        response: any,
+        warn: jest.SpiedFunction<typeof console.warn>,
+      ) => {
+        expect(response.status).toBe(413);
+        expect(response.headers.get("x-hackerai-agent-start-rejection")).toBe(
+          "trigger_payload_too_large",
+        );
+        expect(sessions.start).toHaveBeenCalledTimes(1);
+        const basePayload =
+          sessions.start.mock.calls[0][0].triggerConfig.basePayload;
+        expect(basePayload.messages.length).toBeGreaterThan(0);
+        expect(basePayload).not.toHaveProperty(
+          "localDesktopAttachmentTagOverlay",
+        );
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+        expect(lastWarn(warn)).toMatchObject({
+          event: "agent_trigger_payload_rejected",
+          reason: "trigger_api_413",
+          trigger_api_method: "sessions.start",
+        });
+      };
+
+      it.each<[string, DeploymentEnv]>(
+        (["production", "preview"] as const).flatMap((target) => [
+          [
+            `${target} with an explicit pin to another release`,
+            {
+              ...sameBuild(target),
+              TRIGGER_EXTERNAL_DEPLOYMENT_ID: "release-a",
+            },
+          ],
+          [
+            `${target} with a malformed commit`,
+            { ...sameBuild(target), VERCEL_GIT_COMMIT_SHA: "commit-a" },
+          ],
+          [
+            `${target} with an abbreviated commit`,
+            {
+              ...sameBuild(target),
+              VERCEL_GIT_COMMIT_SHA: BUILD.slice(0, 12),
+              TRIGGER_EXTERNAL_DEPLOYMENT_ID: BUILD.slice(0, 12),
+            },
+          ],
+          [
+            `${target} with a legacy worker-version pin`,
+            { ...sameBuild(target), TRIGGER_VERSION: "20261013.1" },
+          ],
+        ]),
+      )("keeps the handled 413 on %s", async (_case, env) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        setDeployment(env);
+
+        await expectOriginalHandled413(
+          await startDesktop(duplicatedHistory()),
+          warn,
+        );
+      });
+
+      it("keeps the handled 413 on an unpinned preview", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        setDeployment({ VERCEL_ENV: "preview", VERCEL_GIT_COMMIT_SHA: BUILD });
+
+        await expectOriginalHandled413(
+          await startDesktop(duplicatedHistory()),
+          warn,
+        );
+        expect(
+          sessions.start.mock.calls[0][0].triggerConfig,
+        ).not.toHaveProperty("externalDeploymentId");
+      });
+
+      it("keeps the pin-required refusal on an unpinned production", async () => {
+        jest.spyOn(console, "warn").mockImplementation(() => {});
+        setDeployment({
+          VERCEL_ENV: "production",
+          VERCEL_GIT_COMMIT_SHA: BUILD,
+        });
+
+        const response = await startDesktop(duplicatedHistory());
+
+        expect(response.status).toBe(400);
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+      });
+
+      it.each<[string, Record<string, unknown>]>([
+        ["regenerate", { regenerate: true }],
+        ["a manual resume", { isAutoContinue: true }],
+      ])(
+        "keeps the full envelope for %s, whose latest turn this request did not save",
+        async (_kind, extra) => {
+          const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+          getChatById.mockResolvedValue({
+            id: "chat-1",
+            user_id: "user-1",
+            update_time: 1,
+          });
+
+          await expectOriginalHandled413(
+            await startDesktop(duplicatedHistory(), extra),
+            warn,
+          );
+        },
+      );
+
+      it("keeps the full envelope for a goal start", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        mockGoalMutation.mockReset().mockResolvedValue({ generation: 1 });
+
+        await expectOriginalHandled413(
+          await startDesktop(duplicatedHistory(), {
+            goal: {
+              action: "start",
+              objective: "Synthetic objective",
+              criteria: ["Synthetic criterion"],
+            },
+          }),
+          warn,
+        );
+        expect(
+          sessions.start.mock.calls[0][0].triggerConfig.basePayload,
+        ).toMatchObject({ goalGeneration: 1 });
+      });
+
+      it("keeps the full envelope when preparation did not report its tags", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        files.prepareLocalDesktopAttachmentsForTrigger.mockImplementation(
+          (messages: any) => {
+            const { attachmentTags: _omitted, ...rest } =
+              actualFiles.prepareLocalDesktopAttachmentsForTrigger(
+                messages,
+                UPLOAD_BASE,
+              );
+            return rest;
+          },
+        );
+
+        await expectOriginalHandled413(
+          await startDesktop(duplicatedHistory()),
+          warn,
+        );
+      });
+
+      it("keeps the full envelope when a Desktop file has no stable local identity", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const messages = duplicatedHistory().map((message: any) =>
+          message.id === "user-0"
+            ? {
+                ...message,
+                parts: message.parts.map((part: any) =>
+                  part.type === "file"
+                    ? { ...part, localAttachmentId: undefined }
+                    : part,
+                ),
+              }
+            : message,
+        );
+
+        await expectOriginalHandled413(await startDesktop(messages), warn);
+      });
+
+      it("rejects tags that cannot fit sessions.start before dispatch", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        // Every saved user turn attached a local file with a long name.
+        const messages = Array.from({ length: 100 }, (_, index) => ({
+          id: `user-${index}`,
+          role: "user",
+          parts: [
+            localFile(index, `${"long-report-name-".repeat(5)}${index}.txt`),
+          ],
+        }));
+        // The fixture is valid overlay input; only its size refuses it.
+        const overlay = overlayHelpers.buildLocalDesktopAttachmentTagOverlay({
+          attachmentTags: actualFiles.prepareLocalDesktopAttachmentsForTrigger(
+            messages as any,
+            UPLOAD_BASE,
+          ).attachmentTags,
+          persistedMessages: actualFiles.stripLocalDesktopSourcePaths(
+            messages as any,
+          ),
+          rawLocalPaths: [],
+        });
+        expect(serializedBytes(overlay)).toBeGreaterThan(
+          AGENT_SESSION_START_MAX_BODY_BYTES,
+        );
+
+        const response = await startDesktop(messages);
+
+        expect(response.status).toBe(413);
+        expect(response.headers.get("x-hackerai-agent-start-rejection")).toBe(
+          "trigger_payload_too_large",
+        );
+        // No network attempt, no tasks.trigger downgrade, no run to own.
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+        expect(lastWarn(warn)).toMatchObject({
+          event: "agent_trigger_payload_rejected",
+          reason: "payload_limit_exceeded",
+          trigger_api_method: "sessions.start",
+          trigger_payload_limit_bytes: AGENT_SESSION_START_MAX_BODY_BYTES,
+        });
+      });
+
+      describe("an envelope just under the limit", () => {
+        // One user turn with a local file, padded so the prepared envelope
+        // lands a little under 32 KiB. Probed once, then sent for real.
+        const nearLimit = async (env: DeploymentEnv) => {
+          setDeployment(env);
+          const turn = (chatId: string, pad: string) =>
+            startDesktop(
+              [
+                {
+                  id: "user-near",
+                  role: "user",
+                  parts: [{ type: "text", text: pad }, localFile(1)],
+                },
+              ],
+              { chatId },
+            );
+          expect((await turn("chat-probe-1", "")).status).toBe(200);
+          const probeBytes = serializedBytes(sessions.start.mock.calls[0][0]);
+          const target = AGENT_SESSION_START_MAX_BODY_BYTES - 200;
+          const response = await turn(
+            "chat-probe-2",
+            "p".repeat(target - probeBytes),
+          );
+          const envelope = sessions.start.mock.calls[1][0];
+          expect(serializedBytes(envelope)).toBe(target);
+          return { response, envelope };
+        };
+
+        it.each<[string, DeploymentEnv]>([
+          [
+            "under a legacy worker-version pin",
+            { VERCEL_ENV: "preview", TRIGGER_VERSION: "20261013.1" },
+          ],
+          ["on an unpinned preview", { VERCEL_ENV: "preview" }],
+          ["pinned to this build", sameBuild("production")],
+        ])(
+          "is sent unchanged %s, without a reserve for an absent id",
+          async (_case, env) => {
+            const { response, envelope } = await nearLimit(env);
+
+            expect(response.status).toBe(200);
+            expect(sessions.start).toHaveBeenCalledTimes(2);
+            expect(envelope.triggerConfig.basePayload.messages).toHaveLength(1);
+            expect(envelope.triggerConfig.basePayload).not.toHaveProperty(
+              "localDesktopAttachmentTagOverlay",
+            );
+            expect(mockTriggerTask).not.toHaveBeenCalled();
+          },
+        );
+      });
     });
   });
 

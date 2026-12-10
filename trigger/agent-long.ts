@@ -236,6 +236,10 @@ import {
   rewriteSandboxFilePathsInMessages,
 } from "@/lib/utils/sandbox-file-utils";
 import {
+  applyLocalDesktopAttachmentTagOverlay,
+  type LocalDesktopAttachmentTagOverlay,
+} from "@/lib/utils/local-desktop-attachment-overlay";
+import {
   getEmptyProcessedMessagesCause,
   getEmptyProcessedMessagesMetadata,
 } from "@/lib/utils/local-attachment-messages";
@@ -1666,6 +1670,11 @@ export type AgentLongPayload = {
   regionalSubscriptionCountry?: string;
   messages: UIMessage[];
   localDesktopAttachmentsPrepared?: boolean;
+  /**
+   * Sent with empty `messages` when prepared Desktop history cannot fit
+   * sessions.start; validated before use. Absent in every other payload.
+   */
+  localDesktopAttachmentTagOverlay?: LocalDesktopAttachmentTagOverlay;
   baseTodos: Todo[];
   sandboxPreference?: SandboxPreference;
   agentPermissionMode?: AgentPermissionMode;
@@ -1866,6 +1875,7 @@ export const agentLongTask = task({
       freeQuotaSubject,
       messages,
       localDesktopAttachmentsPrepared,
+      localDesktopAttachmentTagOverlay,
       sandboxPreference,
       agentPermissionMode = "full_access",
       approvalSessionId,
@@ -2349,7 +2359,27 @@ export const agentLongTask = task({
       });
       const truncatedMessages = fetched.truncatedMessages;
       let messagesForProcessing: UIMessage[];
-      if (localDesktopAttachmentsPrepared && messages.length > 0) {
+      if (localDesktopAttachmentTagOverlay !== undefined) {
+        // Compact prepared payload: the saved history is authoritative, and
+        // only the route-generated attachment tags are appended, by message ID
+        // and saved Desktop file parts. The route sends it only for a fresh
+        // user start; anything else fails closed before model or tool work.
+        messagesForProcessing = applyLocalDesktopAttachmentTagOverlay({
+          overlay: localDesktopAttachmentTagOverlay,
+          payloadMessages: messages,
+          fetchedMessages: truncatedMessages,
+          freshUserStart:
+            localDesktopAttachmentsPrepared === true &&
+            !!approvalSessionId &&
+            isDesktopPreference(sandboxPreference ?? "e2b") &&
+            !regenerate &&
+            !isAutoContinue &&
+            !isAutomaticContinuation &&
+            payload.goalGeneration === undefined &&
+            payload.localAutoContinueOfRunId === undefined &&
+            goalContinuationMessage === undefined,
+        });
+      } else if (localDesktopAttachmentsPrepared && messages.length > 0) {
         if (truncatedMessages.length > 0) {
           // Prepared payloads may contain only the user message(s) carrying
           // restageable local-desktop paths. Merge prepared user messages into

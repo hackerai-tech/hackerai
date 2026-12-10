@@ -98,9 +98,14 @@ import {
   hasLocalDesktopSourcePaths,
   prepareLocalDesktopAttachmentsForTrigger,
   rewriteSandboxFilePathsInMessages,
+  rewriteSandboxFilePathsInText,
   stripLocalDesktopSourcePaths,
   uploadSandboxFiles,
 } from "@/lib/utils/sandbox-file-utils";
+import {
+  buildLocalDesktopAttachmentTagOverlay,
+  type LocalDesktopAttachmentTag,
+} from "@/lib/utils/local-desktop-attachment-overlay";
 import {
   AGENT_APPROVAL_PROTOCOL_VERSION,
   AGENT_APPROVAL_TOKEN_EXPIRATION,
@@ -152,6 +157,10 @@ export const getAgentTriggerPayloadSizeBytes = (payload: unknown): number =>
 
 export const isAgentTriggerPayloadSizeTooLarge = (sizeBytes: number): boolean =>
   sizeBytes > AGENT_TRIGGER_PAYLOAD_MAX_BYTES;
+
+// Trigger's sessions.start route (api.v1.sessions.ts in the pinned v4.7.7)
+// caps its JSON body at 32 KiB, and the SDK posts the whole envelope inline.
+export const AGENT_SESSION_START_MAX_BODY_BYTES = 32 * 1024;
 
 export const isAgentTriggerRequestSizeTooLarge = ({
   payloadBytes,
@@ -226,6 +235,25 @@ export const getAgentApprovalDeploymentPin = (
       ? normalizeId(environment.VERCEL_GIT_COMMIT_SHA)
       : undefined);
   return externalDeploymentId ? { externalDeploymentId } : {};
+};
+
+/**
+ * The compact Desktop attachment transfer needs a worker that applies its tag
+ * overlay; an older worker would ignore it and answer from saved history
+ * without the tags. Only a positive same-build pin proves that: no legacy
+ * TRIGGER_VERSION lock, and the selected externalDeploymentId is exactly this
+ * app build's validated commit. An explicit TRIGGER_EXTERNAL_DEPLOYMENT_ID for
+ * another release, a missing pin, or a missing or malformed commit returns
+ * undefined, in every environment.
+ */
+export const getAgentCompactSessionDeploymentId = (
+  pin: { lockToVersion?: string; externalDeploymentId?: string },
+  environment: AgentDeploymentEnvironment = process.env,
+): string | undefined => {
+  if (pin.lockToVersion) return undefined;
+  const commit = environment.VERCEL_GIT_COMMIT_SHA?.trim();
+  if (!commit || !/^[0-9a-f]{40}$/.test(commit)) return undefined;
+  return pin.externalDeploymentId === commit ? commit : undefined;
 };
 
 export const shouldRequireAgentApprovalDeploymentPin = (
@@ -849,6 +877,7 @@ export const createAgentTriggerPost = ({
         stripLocalDesktopSourcePaths(requestMessages);
       let messagesForTrigger = messagesForPersistence;
       let localDesktopAttachmentsPrepared = false;
+      let localDesktopAttachmentTags: LocalDesktopAttachmentTag[] | undefined;
 
       if (hasLocalDesktopSourcePaths(requestMessages)) {
         stage = "prepare_desktop_attachments";
@@ -859,11 +888,14 @@ export const createAgentTriggerPost = ({
           );
         }
 
-        let { messages: preparedMessages, sandboxFiles } =
-          prepareLocalDesktopAttachmentsForTrigger(
-            requestMessages,
-            getUploadBasePath("desktop"),
-          );
+        let {
+          messages: preparedMessages,
+          sandboxFiles,
+          attachmentTags,
+        } = prepareLocalDesktopAttachmentsForTrigger(
+          requestMessages,
+          getUploadBasePath("desktop"),
+        );
         if (sandboxFiles.length > 0) {
           const sandboxManager = new HybridSandboxManager(
             userId,
@@ -940,9 +972,17 @@ export const createAgentTriggerPost = ({
             preparedMessages,
             uploadResult.pathRewrites,
           );
+          attachmentTags = attachmentTags?.map((tag) => ({
+            ...tag,
+            text: rewriteSandboxFilePathsInText(
+              tag.text,
+              uploadResult.pathRewrites,
+            ),
+          }));
         }
         messagesForTrigger = preparedMessages;
         localDesktopAttachmentsPrepared = true;
+        localDesktopAttachmentTags = attachmentTags;
       }
 
       const reserveGoal = async () => {
@@ -1235,7 +1275,10 @@ export const createAgentTriggerPost = ({
             trigger_api_method: triggerApiMethod,
             trigger_payload_bytes: triggerPayloadBytes,
             trigger_request_body_bytes: triggerRequestBodyBytes,
-            trigger_payload_limit_bytes: AGENT_TRIGGER_PAYLOAD_MAX_BYTES,
+            trigger_payload_limit_bytes:
+              triggerApiMethod === "sessions.start"
+                ? AGENT_SESSION_START_MAX_BODY_BYTES
+                : AGENT_TRIGGER_PAYLOAD_MAX_BYTES,
             trigger_payload_message_count: messagesForPayload.length,
             base_todos_count: Array.isArray(todos) ? todos.length : 0,
             local_desktop_attachments_prepared: localDesktopAttachmentsPrepared,
@@ -1272,6 +1315,68 @@ export const createAgentTriggerPost = ({
       if (approvalSessionBody)
         triggerRequestBodyBytes =
           getAgentTriggerPayloadSizeBytes(approvalSessionBody);
+      // Prepared Desktop history that cannot fit sessions.start sends only its
+      // generated attachment tags, which the worker applies to the saved
+      // history after matching each row's saved Desktop file parts. Only a
+      // fresh user start saved the latest user message for this request, and
+      // only a worker pinned to this exact app build is known to apply the
+      // overlay. Every other envelope is sent unchanged, so Trigger's own 413
+      // keeps its existing handled response.
+      const compactDeploymentId =
+        approvalSessionBody &&
+        triggerRequestBodyBytes! > AGENT_SESSION_START_MAX_BODY_BYTES &&
+        localDesktopAttachmentsPrepared &&
+        !regenerate &&
+        !isAutoContinue &&
+        !isAutomaticContinuation &&
+        !localAutoContinue &&
+        !goalRequest &&
+        !reservedGoal
+          ? getAgentCompactSessionDeploymentId(approvalDeploymentPin)
+          : undefined;
+      const attachmentTagOverlay = compactDeploymentId
+        ? buildLocalDesktopAttachmentTagOverlay({
+            attachmentTags: localDesktopAttachmentTags,
+            persistedMessages: messagesForPersistence,
+            rawLocalPaths: requestMessages.flatMap((message) =>
+              (message.parts ?? []).flatMap((part: any) =>
+                typeof part?.localPath === "string" ? [part.localPath] : [],
+              ),
+            ),
+          })
+        : undefined;
+      const compactSessionBody =
+        approvalSessionBody && attachmentTagOverlay
+          ? {
+              ...approvalSessionBody,
+              metadata: { ...triggerMetadata, triggerPayloadMessageCount: 0 },
+              triggerConfig: {
+                ...approvalTriggerConfig,
+                basePayload: {
+                  ...agentPayload,
+                  messages: [],
+                  localDesktopAttachmentTagOverlay: attachmentTagOverlay,
+                },
+                externalDeploymentId: compactDeploymentId,
+              },
+            }
+          : undefined;
+      if (compactSessionBody) {
+        // The SDK keeps an explicit, trimmed id as is, so these serialized
+        // bytes are the bytes on the wire. Check the pin survived
+        // serialization rather than trusting the object.
+        const serialized = JSON.stringify(compactSessionBody);
+        triggerRequestBodyBytes = Buffer.byteLength(serialized, "utf8");
+        const wire = JSON.parse(serialized);
+        if (
+          triggerRequestBodyBytes > AGENT_SESSION_START_MAX_BODY_BYTES ||
+          wire.triggerConfig?.externalDeploymentId !== compactDeploymentId ||
+          "lockToVersion" in wire.triggerConfig ||
+          wire.triggerConfig.basePayload?.messages?.length !== 0
+        )
+          return triggerPayloadTooLargeResponse("payload_limit_exceeded");
+      }
+      const sessionStartBody = compactSessionBody ?? approvalSessionBody;
       if (
         isAgentTriggerRequestSizeTooLarge({
           payloadBytes: triggerPayloadBytes,
@@ -1309,8 +1414,8 @@ export const createAgentTriggerPost = ({
       let runId: string;
       try {
         stage = triggerApiMethod;
-        if (approvalSessionBody) {
-          const session = await sessions.start(approvalSessionBody);
+        if (sessionStartBody) {
+          const session = await sessions.start(sessionStartBody);
           runId = session.runId;
         } else {
           const handle = await tasks.trigger<typeof agentLongTask>(
@@ -1357,7 +1462,9 @@ export const createAgentTriggerPost = ({
         runId,
         routeDurationMs: Date.now() - routeStartedAt,
         triggerDurationMs: triggerCompletedAt - triggerRequestedAt,
-        triggerPayloadMessageCount: messagesForPayload.length,
+        triggerPayloadMessageCount: compactSessionBody
+          ? 0
+          : messagesForPayload.length,
         persistedMessageCount: messagesForPersistence.length,
         localDesktopAttachmentsPrepared,
         agentPermissionMode,
