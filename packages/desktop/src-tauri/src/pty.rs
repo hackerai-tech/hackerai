@@ -1360,6 +1360,10 @@ mod lifecycle_tests {
             fn process_id(&self) -> Option<u32> {
                 None
             }
+            #[cfg(windows)]
+            fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+                None
+            }
         }
 
         let (release_tx, release_rx) = mpsc::channel();
@@ -1441,6 +1445,10 @@ mod lifecycle_tests {
                 Ok(portable_pty::ExitStatus::with_exit_code(0))
             }
             fn process_id(&self) -> Option<u32> {
+                None
+            }
+            #[cfg(windows)]
+            fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
                 None
             }
         }
@@ -1562,6 +1570,10 @@ mod lifecycle_tests {
                 Ok(portable_pty::ExitStatus::with_exit_code(137))
             }
             fn process_id(&self) -> Option<u32> {
+                None
+            }
+            #[cfg(windows)]
+            fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
                 None
             }
         }
@@ -1996,6 +2008,10 @@ mod tests {
                 Ok(portable_pty::ExitStatus::with_exit_code(7))
             }
             fn process_id(&self) -> Option<u32> {
+                None
+            }
+            #[cfg(windows)]
+            fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
                 None
             }
         }

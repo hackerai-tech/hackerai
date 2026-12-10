@@ -5452,7 +5452,17 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target_dir, &link).unwrap();
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(&target_dir, &link).unwrap();
+        if let Err(err) = std::os::windows::fs::symlink_dir(&target_dir, &link) {
+            // Unprivileged Windows hosts without Developer Mode lack
+            // SeCreateSymbolicLinkPrivilege (ERROR_PRIVILEGE_NOT_HELD = 1314).
+            if err.raw_os_error() == Some(1314)
+                || err.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            panic!("failed to create Windows directory symlink: {err}");
+        }
 
         let body = serde_json::json!({ "path": link }).to_string();
         handle_file_remove(&body).await.unwrap();
