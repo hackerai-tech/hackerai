@@ -23,9 +23,13 @@ const MAX_ATTEMPTS = 4;
 // Longer than the Stripe, WorkOS and send timeouts together.
 const SEND_LEASE_MS = 120_000;
 
-// Retries finish within about 21 minutes of enqueue; a day covers any row
-// whose delivery time could still fall inside the window.
-const WINDOW_LOOKBACK_MS = CHECKOUT_RECOVERY_WINDOW_MS + 24 * 60 * 60 * 1000;
+// Retries normally finish within about 21 minutes. A reminder still unsent
+// after a day is stale and is canceled at claim, so every delivery (and any
+// lease expiry) lands within a day and a few minutes of enqueue, and the
+// lookback below sees every row that can still hold the window.
+const MAX_DELIVERY_DELAY_MS = 24 * 60 * 60 * 1000;
+const WINDOW_LOOKBACK_MS =
+  CHECKOUT_RECOVERY_WINDOW_MS + 2 * MAX_DELIVERY_DELAY_MS;
 
 /** True while this row blocks another reminder to the same user. */
 function holdsWindow(row: Doc<"checkout_recovery_emails">, now: number) {
@@ -177,6 +181,8 @@ export const claim = internalMutation({
       });
       return null;
     };
+    if (Date.now() - row.created_at > MAX_DELIVERY_DELAY_MS)
+      return cancel("stale");
     // The user may unsubscribe, be suspended or start account deletion while
     // a retry waits.
     if (await hasOptedOut(ctx, row.user_id)) return cancel("unsubscribed");

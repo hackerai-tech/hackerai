@@ -275,6 +275,21 @@ test("the 30-day window runs from delivery, so a retried send still blocks the n
   await expect(enqueue()).resolves.toEqual({ queued: true });
 });
 
+test("a reminder delayed past a day is canceled instead of sent late", async () => {
+  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+  const now = jest.spyOn(Date, "now");
+  const { enqueue, attempt, rows } = harness();
+  const start = 1_800_000_000_000;
+
+  now.mockReturnValue(start);
+  await enqueue();
+  now.mockReturnValue(start + 2 * 24 * 60 * 60 * 1000);
+  await attempt(rows()[0]._id);
+
+  expect(fetch).not.toHaveBeenCalled();
+  expect(rows()[0]).toMatchObject({ status: "canceled", error: "stale" });
+});
+
 test("an older live subscription behind a page of canceled ones still blocks the reminder", async () => {
   const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
   listSubscriptions
