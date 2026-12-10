@@ -131,6 +131,18 @@ describe("systemPrompt security instructions", () => {
         HOSTILE_TARGET_CONTENT_RULE,
       );
     }
+
+    // Ask has no terminal or sandbox, so the rule would only add tokens there.
+    const askPrompt = await systemPrompt(
+      "user_123",
+      "ask",
+      "pro",
+      "ask-model",
+      null,
+      null,
+    );
+    expect(askPrompt).toContain("<authorized_security_posture>");
+    expect(askPrompt).not.toContain(HOSTILE_TARGET_CONTENT_RULE);
   });
 
   it("lets a parent update confirm or narrow scope but never add a target", async () => {
