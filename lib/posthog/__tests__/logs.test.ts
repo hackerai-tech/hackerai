@@ -207,4 +207,16 @@ describe("bounded diagnostic export", () => {
       aboveBoundary,
     );
   });
+
+  it("falls back to uncompressed JSON when CompressionStream is unavailable", async () => {
+    const original = Reflect.get(globalThis, "CompressionStream");
+    Reflect.set(globalThis, "CompressionStream", undefined);
+    try {
+      const payload = JSON.stringify({ msg: "fallback ".repeat(100) });
+      const result = await prepareOtlpRequestBody(payload);
+      expect(result).toEqual({ body: payload, gzipped: false });
+    } finally {
+      Reflect.set(globalThis, "CompressionStream", original);
+    }
+  });
 });

@@ -36,13 +36,22 @@ const OTLP_GZIP_MIN_BYTES = 512;
 const DEFAULT_SERVICE_NAME = "hackerai-web";
 const POSTHOG_CORRELATION_KEYS = new Set(["posthogDistinctId", "sessionId"]);
 
+type CompressionStreamCtor = new (
+  format: "gzip",
+) => TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>;
+
+function getGzipStreamCtor(): CompressionStreamCtor | null {
+  // Look up via Reflect.get so Next.js Turbopack's Edge Instrumentation check
+  // does not misclassify the Web Streams CompressionStream global as Node-only.
+  const ctor = Reflect.get(globalThis, "CompressionStream");
+  return typeof ctor === "function" ? (ctor as CompressionStreamCtor) : null;
+}
+
 async function gzipOtlpBytes(
   raw: Uint8Array,
 ): Promise<Uint8Array<ArrayBuffer> | null> {
-  if (
-    typeof CompressionStream !== "function" ||
-    typeof ReadableStream !== "function"
-  ) {
+  const GzipStream = getGzipStreamCtor();
+  if (!GzipStream || typeof ReadableStream !== "function") {
     return null;
   }
 
@@ -54,7 +63,7 @@ async function gzipOtlpBytes(
         controller.enqueue(input);
         controller.close();
       },
-    }).pipeThrough(new CompressionStream("gzip"));
+    }).pipeThrough(new GzipStream("gzip"));
 
     const reader = compressedStream.getReader();
     const chunks: Uint8Array[] = [];
