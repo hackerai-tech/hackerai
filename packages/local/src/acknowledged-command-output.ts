@@ -43,6 +43,11 @@ export interface AcknowledgedCommandSettlement {
   publishInFlightAgeMs: number | null;
 }
 
+const TEXT_ENCODER = new TextEncoder();
+const INITIAL_REPLAY_DELAY_MS = 1_000;
+const MAX_REPLAY_DELAY_MS = 10_000;
+const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
+
 export class AcknowledgedCommandOutput {
   private pending = new Map<
     number,
@@ -51,7 +56,9 @@ export class AcknowledgedCommandOutput {
       bytes: number;
       queuedAt: number;
       sentAt: number;
+      nextRetryAt: number;
       attempts: number;
+      backoffAttempts: number;
     }
   >();
   private readonly startedAt = Date.now();
@@ -70,8 +77,11 @@ export class AcknowledgedCommandOutput {
   private publishStartedAt: number | null = null;
   private terminalSequence: number | undefined;
   private pumping = false;
+  private pumpNeeded = false;
+  private resumePending = false;
   private closed = false;
-  private timer: ReturnType<typeof setInterval>;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private timerWakeAt: number | null = null;
   private resolve!: () => void;
   private reject!: (error: Error) => void;
   readonly delivered: Promise<void>;
@@ -92,9 +102,7 @@ export class AcknowledgedCommandOutput {
     });
     // Native callbacks may fill/expire the window before invocation returns.
     void this.delivered.catch(() => {});
-    this.timer = setInterval(() => {
-      void this.pump();
-    }, 250);
+    this.scheduleTimer(false);
   }
 
   /**
@@ -119,7 +127,7 @@ export class AcknowledgedCommandOutput {
     this.observedFrames++;
     if (chunk.type === "exit" || chunk.type === "error")
       this.terminalType = chunk.type;
-    const bytes = new TextEncoder().encode(
+    const bytes = TEXT_ENCODER.encode(
       chunk.data ?? chunk.message ?? "",
     ).byteLength;
     // Native pipe reads can arrive as thousands of tiny callbacks before the
@@ -149,7 +157,7 @@ export class AcknowledgedCommandOutput {
       tail.bytes += bytes;
       this.bytes += bytes;
       this.peakPendingBytes = Math.max(this.peakPendingBytes, this.bytes);
-      void this.pump();
+      this.triggerPump();
       return;
     }
     const sequence = this.nextSequence++;
@@ -165,39 +173,19 @@ export class AcknowledgedCommandOutput {
       bytes,
       queuedAt: Date.now(),
       sentAt: -Infinity,
+      nextRetryAt: -Infinity,
       attempts: 0,
+      backoffAttempts: 0,
     });
     this.bytes += bytes;
     this.peakPendingBytes = Math.max(this.peakPendingBytes, this.bytes);
-    void this.pump();
+    this.triggerPump();
   }
 
   /** Cumulative receipt; never allow a future/unpublished cursor to discard data. */
   acknowledge(sequence: number): void {
-    if (
-      this.closed ||
-      !Number.isSafeInteger(sequence) ||
-      sequence < -1 ||
-      sequence > this.highestSent ||
-      sequence < this.acknowledged
-    )
-      return;
-    // Duplicate, stale and future controls must not make receipt look recent.
-    if (sequence > this.acknowledged) this.lastAcknowledgementAt = Date.now();
-    this.acknowledged = sequence;
-    for (const [id, entry] of this.pending) {
-      if (id > sequence) break;
-      this.bytes -= entry.bytes;
-      this.pending.delete(id);
-    }
-    if (
-      this.terminalSequence !== undefined &&
-      sequence === this.terminalSequence
-    ) {
-      this.close("terminal_ack");
-      this.resolve();
-    } else {
-      void this.pump();
+    if (this.applyAcknowledgement(sequence)) {
+      this.triggerPump();
     }
   }
 
@@ -215,9 +203,41 @@ export class AcknowledgedCommandOutput {
     // persisted execution record, not a fresh execution request.
     if (sequence < this.acknowledged) return;
     this.resumeRequests++;
-    this.acknowledge(sequence);
-    for (const entry of this.pending.values()) entry.sentAt = -Infinity;
-    void this.pump();
+    if (!this.applyAcknowledgement(sequence)) return;
+    for (const entry of this.pending.values()) {
+      entry.sentAt = -Infinity;
+      entry.nextRetryAt = -Infinity;
+      entry.backoffAttempts = 0;
+    }
+    this.triggerPump(true);
+  }
+
+  private applyAcknowledgement(sequence: number): boolean {
+    if (
+      this.closed ||
+      !Number.isSafeInteger(sequence) ||
+      sequence < -1 ||
+      sequence > this.highestSent ||
+      sequence < this.acknowledged
+    )
+      return false;
+    // Duplicate, stale and future controls must not make receipt look recent.
+    if (sequence > this.acknowledged) this.lastAcknowledgementAt = Date.now();
+    this.acknowledged = sequence;
+    for (const [id, entry] of this.pending) {
+      if (id > sequence) break;
+      this.bytes -= entry.bytes;
+      this.pending.delete(id);
+    }
+    if (
+      this.terminalSequence !== undefined &&
+      sequence === this.terminalSequence
+    ) {
+      this.close("terminal_ack");
+      this.resolve();
+      return false;
+    }
+    return true;
   }
 
   cancel(): void {
@@ -271,7 +291,7 @@ export class AcknowledgedCommandOutput {
       publishInFlightAgeMs: age(this.publishStartedAt),
     });
     this.closed = true;
-    clearInterval(this.timer);
+    this.clearTimer();
     this.pending.clear();
     this.bytes = 0;
     // Telemetry must neither retain output nor affect delivery or rejection.
@@ -280,6 +300,54 @@ export class AcknowledgedCommandOutput {
     } catch {
       /* Best effort observer. */
     }
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      this.timerWakeAt = null;
+    }
+  }
+
+  private scheduleTimer(afterFailure: boolean): void {
+    if (this.closed) {
+      this.clearTimer();
+      return;
+    }
+    const now = Date.now();
+    let wakeAt = this.deadline;
+    if (!this.pumping) {
+      let count = 0;
+      for (const entry of this.pending.values()) {
+        if (count++ >= 32) break;
+        if (entry.nextRetryAt > now) {
+          if (entry.nextRetryAt < wakeAt) wakeAt = entry.nextRetryAt;
+        } else if (!afterFailure) {
+          wakeAt = now;
+          break;
+        }
+      }
+    }
+    if (this.timer !== undefined && this.timerWakeAt === wakeAt) return;
+    this.clearTimer();
+    const delay = Math.min(MAX_TIMEOUT_DELAY_MS, Math.max(0, wakeAt - now));
+    this.timerWakeAt = wakeAt;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.timerWakeAt = null;
+      void this.pump();
+    }, delay);
+  }
+
+  private triggerPump(fromResume = false): void {
+    if (this.closed) return;
+    if (this.pumping) {
+      if (fromResume) this.resumePending = true;
+      else this.pumpNeeded = true;
+      return;
+    }
+    void this.pump();
   }
 
   private async pump(): Promise<void> {
@@ -296,35 +364,76 @@ export class AcknowledgedCommandOutput {
     }
     if (this.pumping) return;
     this.pumping = true;
+    // Keep the deadline watchdog armed even if a publish hangs indefinitely.
+    this.scheduleTimer(false);
+    let hadFailure = false;
     try {
       // A sliding window bounds unacknowledged traffic. Lost ACKs and messages
       // both cause idempotent output replay; neither causes command replay.
-      let count = 0;
-      for (const [sequence, entry] of this.pending) {
-        if (
-          this.closed ||
-          !this.isActive() ||
-          Date.now() >= this.deadline ||
-          count++ >= 32
-        )
-          break;
-        if (Date.now() - entry.sentAt < 1000) continue;
-        entry.sentAt = Date.now();
-        this.highestSent = Math.max(this.highestSent, sequence);
-        this.publishAttempts++;
-        if (entry.attempts++ > 0) this.replayAttempts++;
-        try {
-          this.publishStartedAt = Date.now();
-          await this.publish(entry.frame);
-        } catch {
-          if (!this.closed) this.publishFailures++;
-          break;
-        } finally {
-          this.publishStartedAt = null;
-        } // Retain on uncertain transport outcomes until receipt/deadline.
-      }
+      do {
+        this.pumpNeeded = false;
+        this.resumePending = false;
+        hadFailure = false;
+        let count = 0;
+        for (const [sequence, entry] of this.pending) {
+          if (
+            this.closed ||
+            !this.isActive() ||
+            Date.now() >= this.deadline ||
+            count++ >= 32
+          )
+            break;
+          if (Date.now() < entry.nextRetryAt) continue;
+          this.highestSent = Math.max(this.highestSent, sequence);
+          this.publishAttempts++;
+          if (entry.attempts++ > 0) this.replayAttempts++;
+          entry.backoffAttempts++;
+          try {
+            this.publishStartedAt = Date.now();
+            await this.publish(entry.frame);
+          } catch {
+            if (!this.closed) this.publishFailures++;
+            if (this.pending.has(sequence)) {
+              hadFailure = true;
+              break;
+            }
+            // The frame was acknowledged while its publish was in flight; do not
+            // suppress queued frames behind it or wait until the overall deadline.
+          } finally {
+            this.publishStartedAt = null;
+            const settledAt = Date.now();
+            entry.sentAt = settledAt;
+            if (entry.backoffAttempts > 0) {
+              const delay = Math.min(
+                MAX_REPLAY_DELAY_MS,
+                INITIAL_REPLAY_DELAY_MS *
+                  2 ** Math.min(entry.backoffAttempts - 1, 4),
+              );
+              entry.nextRetryAt = settledAt + delay;
+            }
+          } // Retain on uncertain transport outcomes until receipt/deadline.
+        }
+      } while (
+        !this.closed &&
+        this.isActive() &&
+        Date.now() < this.deadline &&
+        (this.resumePending || (this.pumpNeeded && !hadFailure))
+      );
     } finally {
       this.pumping = false;
+      if (!this.closed) {
+        const stillActive = this.isActive();
+        if (!stillActive || Date.now() >= this.deadline) {
+          this.stop(
+            new Error(
+              "Command output acknowledgement deadline exceeded; completion is unknown.",
+            ),
+            stillActive ? "deadline_exceeded" : "ownership_lost",
+          );
+        } else {
+          this.scheduleTimer(hadFailure);
+        }
+      }
     }
   }
 }

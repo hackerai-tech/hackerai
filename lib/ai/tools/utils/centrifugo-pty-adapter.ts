@@ -120,6 +120,7 @@ type PtyIncomingMsg = PtyReadyMsg | PtyDataMsg | PtyExitMsg | PtyErrorMsg;
 // ── Helpers ────────────────────────────────────────────────────────────
 
 const LOG_PREFIX = "[centrifugo-pty]";
+const IGNORE_CLIENT_ERROR = () => {};
 
 function parsePtyMessage(data: unknown): PtyIncomingMsg | null {
   if (typeof data !== "object" || data === null) return null;
@@ -240,6 +241,8 @@ export async function createCentrifugoPtyHandle(
       return sandbox.issueToken(tokenExpSeconds);
     },
   });
+  const unregisterClient = sandbox.registerActiveClient(client);
+  let onSandboxClose: (() => void) | undefined;
 
   const { exited, resolveOnce: resolveExitedOnce } = createResolvableExited();
 
@@ -282,6 +285,9 @@ export async function createCentrifugoPtyHandle(
   const cleanup = (uncertain: LocalUnreconciledCause) => {
     if (cleanedUp) return;
     cleanedUp = true;
+    if (onSandboxClose) sandbox.off("close", onSandboxClose);
+    unregisterClient();
+    listeners.clear();
     dispatchAbort.abort();
     // The shell may still run, or (with an exit seen while the host is
     // unverified) unsequenced output may be missing: keep it recorded as
@@ -302,6 +308,12 @@ export async function createCentrifugoPtyHandle(
     }
     try {
       client.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      client.removeAllListeners();
+      client.on("error", IGNORE_CLIENT_ERROR);
     } catch {
       // ignore
     }
@@ -454,6 +466,11 @@ export async function createCentrifugoPtyHandle(
         else cleanup("transport_failed");
       }
     };
+
+    onSandboxClose = () => {
+      if (!cleanedUp) failTransport("sandbox closed");
+    };
+    sandbox.once("close", onSandboxClose);
 
     subscription = client.newSubscription(channel);
 

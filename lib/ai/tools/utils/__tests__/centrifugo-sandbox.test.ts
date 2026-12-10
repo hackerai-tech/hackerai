@@ -1491,6 +1491,83 @@ describe("CentrifugoSandbox", () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
+  it.each(["rejected", "hung"] as const)(
+    "resolves Ack-v1 cancellation cleanly when exit precedes canceled=true and best-effort ACK is %s",
+    async (ackMode) => {
+      const sandbox = new CentrifugoSandbox(
+        "user-1",
+        {
+          ...defaultConnection,
+          isDesktop: true,
+          capabilities: { commands: true, pty: true, operationChannels: true },
+        },
+        defaultConfig,
+      );
+      let cancel!: () => Promise<boolean>;
+      const pending = sandbox.commands.run("one execution", {
+        onCancelReady: (value) => {
+          cancel = value;
+        },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions[0];
+      const client = mockClients[0];
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      reply.emit("publication", {
+        data: { type: "operation_ready", commandId: FIXED_UUID },
+      });
+      const sender = new AcknowledgedCommandOutput(
+        FIXED_UUID,
+        Date.now() + 10_000,
+        async (frame) => {
+          reply.emit("publication", { data: frame });
+        },
+        () => true,
+      );
+      let ackAttempts = 0;
+      reply.publish.mockImplementation(async (message) => {
+        if (message.type === "command_output_ack") {
+          ackAttempts++;
+          if (ackMode === "hung" && ackAttempts >= 3) {
+            return new Promise(() => {});
+          }
+          throw new Error("ACK unavailable");
+        }
+      });
+
+      const canceled = cancel();
+      await jest.advanceTimersByTimeAsync(0);
+      // Sequenced exit arrives during cancellation; its immediate and 25ms ACKs fail.
+      sender.append({ type: "exit", exitCode: 130 });
+      await jest.advanceTimersByTimeAsync(50);
+      expect(ackAttempts).toBe(2);
+
+      // Host confirms cancellation and cancels its AcknowledgedCommandOutput stream
+      // (matching Desktop & Local CLI), so no further exit replays will arrive.
+      reply.emit("publication", {
+        data: {
+          type: "command_cancel_result",
+          commandId: FIXED_UUID,
+          canceled: true,
+        },
+      });
+      sender.cancel();
+
+      // Must resolve canceled within the bounded 1s best-effort ACK window,
+      // never deadlocking for 5s into cancel_failed / outcomeUnknown.
+      await jest.advanceTimersByTimeAsync(ackMode === "hung" ? 1_000 : 0);
+      await expect(canceled).resolves.toBe(true);
+      await expect(pending).resolves.toMatchObject({ exitCode: 130 });
+      await expect(sender.delivered).rejects.toThrow("canceled");
+      expect(sandbox.getUnknownOperations()).toEqual([]);
+      expect(reply.unsubscribe).toHaveBeenCalledTimes(1);
+      expect(client.listenerCount("disconnected")).toBe(0);
+      expect(client.listenerCount("connected")).toBe(0);
+      expect(jest.getTimerCount()).toBe(0);
+    },
+  );
+
   it.each(["late-prefix", "resume", "cancel", "deadline"] as const)(
     "keeps terminal ACK recovery bounded across %s",
     async (mode) => {
