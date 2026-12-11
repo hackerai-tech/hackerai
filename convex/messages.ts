@@ -55,6 +55,7 @@ import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { invalidateModelHistory } from "./lib/modelHistoryHelpers";
 import { scheduleUntrackedFileObjectDeletion } from "./lib/fileDeletion";
 import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
+import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import {
   buildMessageSearchSnippet,
   MAX_MESSAGE_SEARCH_QUERY_LENGTH,
@@ -1741,7 +1742,7 @@ async function deleteTrailingResponseChain(
         console.error(`Failed to delete feedback ${msg.feedback_id}:`, error);
       }
     }
-    await ctx.db.delete(msg._id);
+    await deleteLoadedDocument(ctx.db, "messages", msg);
   }
 }
 
@@ -3331,7 +3332,7 @@ export const regenerateWithNewContent = mutation({
           }
         }
 
-        await ctx.db.delete(msg._id);
+        await deleteLoadedDocument(ctx.db, "messages", msg);
       }
 
       // Keep the persisted todo snapshot consistent with the messages removed
