@@ -46,10 +46,14 @@ const saveFile = jest.fn();
 const generateS3UploadUrlAction = jest.fn();
 
 let globalState: any;
+let mockConvexAuthLoading = false;
 
 jest.mock("convex/react", () => ({
   useConvex: () => ({ query: jest.fn().mockResolvedValue("complete") }),
-  useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
+  useConvexAuth: () => ({
+    isLoading: mockConvexAuthLoading,
+    isAuthenticated: !mockConvexAuthLoading,
+  }),
   useMutation: () => deleteFile,
   useAction: (action: unknown) =>
     String(action).includes("generateS3UploadUrlAction")
@@ -109,6 +113,7 @@ describe("useFileUpload desktop-local agent attachments", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockConvexAuthLoading = false;
     jest
       .mocked(useAuth)
       .mockReturnValue({ user: null } as ReturnType<typeof useAuth>);
@@ -712,6 +717,55 @@ describe("useFileUpload desktop-local agent attachments", () => {
         }),
       );
     });
+    expect(saveFile).not.toHaveBeenCalled();
+  });
+
+  it("keeps the local image fallback when an auth-loading retry is rate limited", async () => {
+    mockConvexAuthLoading = true;
+    const path = "/Users/alice/logo.svg";
+    const image = {
+      path,
+      name: "logo.svg",
+      mediaType: "image/svg+xml",
+      size: 36,
+      lastModified: 123,
+    };
+    (pickLocalFiles as jest.Mock).mockResolvedValue([path]);
+    (getLocalFileMetadata as jest.Mock).mockResolvedValue(image);
+    (readLocalFile as jest.Mock).mockResolvedValue({
+      ...image,
+      base64: btoa("<svg xmlns='http://www.w3.org/2000/svg'></svg>"),
+    });
+    generateS3UploadUrlAction.mockRejectedValueOnce(
+      new ConvexError({
+        code: "FILE_UPLOAD_RATE_LIMIT",
+        message: "Rate limited",
+      }),
+    );
+
+    const { result, rerender } = renderHook(() => useFileUpload("agent"));
+    act(() => result.current.handleAttachClick());
+    await waitFor(() =>
+      expect(storedFiles[0]).toMatchObject({
+        retryable: true,
+        uploading: false,
+      }),
+    );
+    expect(generateS3UploadUrlAction).not.toHaveBeenCalled();
+
+    mockConvexAuthLoading = false;
+    rerender();
+    act(() => result.current.handleRetryFile(0));
+    await waitFor(() =>
+      expect(storedFiles[0]).toMatchObject({
+        uploaded: true,
+        uploading: false,
+        retryable: false,
+        storage: "local-desktop",
+        localPath: path,
+      }),
+    );
+    expect(generateS3UploadUrlAction).toHaveBeenCalledTimes(1);
     expect(saveFile).not.toHaveBeenCalled();
   });
 

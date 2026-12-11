@@ -970,6 +970,29 @@ describe("browser attachment recovery", () => {
     expect(toast.error).toHaveBeenCalledTimes(1);
   });
 
+  it("does not reserve a deferred attachment after its account switches", async () => {
+    deferReservations();
+    setConvexAuthLoading(true);
+    const { result, rerender } = renderHook(() => useHarness(), {
+      wrapper: HarnessProvider,
+    });
+    await act(async () => {
+      await result.current.picker.handleFileUploadEvent(
+        select([file("report.txt")]),
+      );
+    });
+    await tick();
+    expect(result.current.uploadedFiles[0]).toMatchObject(AUTH_LOADING);
+
+    authState = { user: { id: "user-b" }, organizationId: "org-a" };
+    setConvexAuthLoading(false);
+    rerender();
+    await act(async () => result.current.preview.handleRetryFile(0));
+    expect(sentReservations()).toEqual([]);
+    expect(putUrls()).toEqual([]);
+    expect(result.current.uploadedFiles[0]).toMatchObject(INTERRUPTED);
+  });
+
   it("drops cancelled or cleared waiters without an auth-loading error", async () => {
     deferReservations();
     const { result, rerender } = renderHook(() => useHarness(), {

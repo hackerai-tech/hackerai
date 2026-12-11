@@ -528,6 +528,7 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
             stopSignals,
           );
           transfer.reservation = reservation;
+          transfer.authLoadingRetry = undefined;
           transfer.reservationScope = scope
             ? { userId: scope.userId, organizationId: scope.organizationId }
             : undefined;
@@ -707,8 +708,15 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
           (error instanceof UploadTransportError && error.retryable) ||
           // Only attachments the Retry action accepts keep their transfer.
           (authLoading &&
+            scope !== null &&
             !currentItem.generatedSource &&
             !currentItem.generatedTextAttachment);
+        if (authLoading && transfer.retryable && scope) {
+          transfer.authLoadingRetry ??= {
+            scope,
+            fallbackLocalFile: options.fallbackLocalFile,
+          };
+        }
         // Update the upload state to error
         applyUploadedFileUpdate(currentUploadIndex, {
           uploading: false,
@@ -1225,13 +1233,27 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
       return;
     const transfer = browserUploadTransfers.get(item.file);
     if (!transfer?.retryable || transfer.running) return;
+    const deferred = transfer.authLoadingRetry;
+    const scope = uploadScopeRef.current;
+    if (
+      deferred &&
+      (deferred.scope.signal.aborted ||
+        deferred.scope.userId !== scope?.userId ||
+        deferred.scope.organizationId !== scope?.organizationId)
+    ) {
+      browserUploadTransfers.delete(item.file);
+      applyUploadedFileUpdate(index, UPLOAD_INTERRUPTED_STATE);
+      return;
+    }
     applyUploadedFileUpdate(index, {
       error: undefined,
       retryable: false,
       uploading: true,
       uploaded: false,
     });
-    void uploadFileToS3(item.file);
+    void uploadFileToS3(item.file, {
+      fallbackLocalFile: deferred?.fallbackLocalFile,
+    });
   };
 
   const handleUpdateGeneratedTextFile = useCallback(
