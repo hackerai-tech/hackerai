@@ -686,26 +686,14 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     transport.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).path);
   const arrange = (path: string, ...queue: Reply[]) => replies.set(path, queue);
   const originalFetch = globalThis.fetch;
-  // Signing uses real WebCrypto; let it finish between fake timer steps.
-  const until = async (done: () => boolean) => {
-    for (let turn = 0; turn < 200 && !done(); turn++)
-      await new Promise((resolve) => setImmediate(resolve));
-    expect(done()).toBe(true);
-  };
-  type Settled = Response & { json: () => Promise<unknown> };
-  const settle = (pending: Promise<unknown>) => {
-    const result: { response?: Settled } = {};
-    void pending.then((response) => {
-      result.response = response as Settled;
-    });
-    return result;
-  };
-  const get = (signal = new AbortController().signal, search = "") =>
-    route.GET({
+  let requestController: AbortController;
+  let pendingGet: Promise<Response> | undefined;
+  const get = (search = "") =>
+    (pendingGet = route.GET({
       headers: new Headers(),
       nextUrl: new URL(`https://app.test/api/schedules${search}`),
-      signal,
-    } as unknown as NextRequest);
+      signal: requestController.signal,
+    } as unknown as NextRequest));
   const logs = (spy: jest.SpyInstance, event: string) =>
     spy.mock.calls
       .map(([line]) => {
@@ -719,6 +707,28 @@ describe("GET /api/schedules list read over the signed service transport", () =>
   let errorSpy: jest.SpyInstance, warnSpy: jest.SpyInstance;
   let infoSpy: jest.SpyInstance;
 
+  const retryStarted = (event = "schedules_list_read_retry") => {
+    const started = Promise.withResolvers<void>();
+    warnSpy.mockImplementation((line: unknown) => {
+      if (typeof line === "string" && line.startsWith(`{"event":"${event}",`))
+        started.resolve();
+    });
+    return started.promise;
+  };
+  // WebCrypto runs outside Jest's fake timers. Await the event, and fail
+  // immediately if the request completes without reaching that stage.
+  const beforeResponse = (
+    stage: string,
+    reached: Promise<void>,
+    response: Promise<Response>,
+  ) =>
+    Promise.race([
+      reached,
+      response.then(() => {
+        throw new Error(`Schedules responded before ${stage}`);
+      }),
+    ]);
+
   beforeAll(() => {
     globalThis.fetch = (...args) => transport(...args);
   });
@@ -727,7 +737,9 @@ describe("GET /api/schedules list read over the signed service transport", () =>
   });
   beforeEach(() => {
     jest.clearAllMocks();
-    jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate"] });
+    jest.useFakeTimers();
+    requestController = new AbortController();
+    pendingGet = undefined;
     mockRealConvexClient.enabled = true;
     replies.clear();
     errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
@@ -742,31 +754,38 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     mockReminders.mockResolvedValue(true);
   });
   afterEach(async () => {
-    for (const release of releases.splice(0)) release();
-    await until(() => jest.getTimerCount() === 0);
-    jest.useRealTimers();
-    mockRealConvexClient.enabled = false;
-    mockHistoryGuard.mockReset();
-    mockAgentRuns.mockReset();
-    errorSpy.mockRestore();
-    warnSpy.mockRestore();
-    infoSpy.mockRestore();
+    try {
+      requestController.abort();
+      for (const release of releases.splice(0)) release();
+      await pendingGet;
+      await jest.advanceTimersByTimeAsync(0);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+      mockRealConvexClient.enabled = false;
+      mockHistoryGuard.mockReset();
+      mockAgentRuns.mockReset();
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+      infoSpy.mockRestore();
+    }
   });
 
   it("retries one plain 502 from the list query and returns the current list", async () => {
     arrange(HISTORY, clear);
     arrange(LIST, status(502), success(current));
 
-    const result = settle(get());
-    await until(() => logs(warnSpy, "schedules_list_read_retry").length > 0);
+    const started = retryStarted();
+    const pending = get();
+    await beforeResponse("the list retry", started, pending);
     await jest.advanceTimersByTimeAsync(249);
     expect(reads()).toEqual([HISTORY, LIST]);
     await jest.advanceTimersByTimeAsync(1);
-    await until(() => result.response !== undefined);
+    const response = await pending;
 
-    expect(result.response?.status).toBe(200);
-    expect(result.response?.headers.get("ETag")).toMatch(/^W\//);
-    expect(await result.response?.json()).toEqual({
+    expect(response.status).toBe(200);
+    expect(response.headers.get("ETag")).toMatch(/^W\//);
+    expect(await response.json()).toEqual({
       enabled: true,
       agentEnabled: true,
       visible: true,
@@ -798,14 +817,13 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     arrange(HISTORY, status(502), clear);
     arrange(LIST, status(502), success(current));
 
-    const result = settle(get());
-    await until(
-      () => logs(warnSpy, "history_access_gate_read_retry").length > 0,
-    );
+    const started = retryStarted("history_access_gate_read_retry");
+    const pending = get();
+    await beforeResponse("the history retry", started, pending);
     await jest.advanceTimersByTimeAsync(250);
-    await until(() => result.response !== undefined);
+    const response = await pending;
 
-    expect(result.response?.status).toBe(500);
+    expect(response.status).toBe(500);
     expect(reads()).toEqual([HISTORY, HISTORY, LIST]);
     expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([]);
     expect(errorSpy.mock.calls).toEqual([
@@ -848,10 +866,9 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     arrange(HISTORY, clear);
     arrange(LIST, reply);
 
-    const result = settle(get());
-    await until(() => result.response !== undefined);
+    const response = await get();
 
-    expect(result.response?.status).toBe(500);
+    expect(response.status).toBe(500);
     expect(reads()).toEqual([HISTORY, LIST]);
     expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([]);
   });
@@ -861,10 +878,9 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     arrange(HISTORY, clear);
     arrange(READ_RUN, status(502), success([]));
 
-    const result = settle(get(undefined, "?id=synthetic-report&at=123"));
-    await until(() => result.response !== undefined);
+    const response = await get("?id=synthetic-report&at=123");
 
-    expect(result.response?.status).toBe(500);
+    expect(response.status).toBe(500);
     expect(reads()).toEqual([HISTORY, READ_RUN]);
     expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([]);
   });
@@ -873,10 +889,9 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     arrange(HISTORY, clear);
     arrange(LIST, status(502), success([{ id: "schedule-1" }]));
 
-    const result = settle(post({ action: "run", id: "schedule-1" }));
-    await until(() => result.response !== undefined);
+    const response = await post({ action: "run", id: "schedule-1" });
 
-    expect(result.response?.status).toBe(500);
+    expect(response.status).toBe(500);
     expect(reads()).toEqual([HISTORY, LIST]);
     expect(mockMutation).not.toHaveBeenCalled();
   });
@@ -885,13 +900,14 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     arrange(HISTORY, clear);
     arrange(LIST, status(502), status(502));
 
-    const result = settle(get());
-    await until(() => logs(warnSpy, "schedules_list_read_retry").length > 0);
+    const started = retryStarted();
+    const pending = get();
+    await beforeResponse("the list retry", started, pending);
     await jest.advanceTimersByTimeAsync(250);
-    await until(() => result.response !== undefined);
+    const response = await pending;
 
-    expect(result.response?.status).toBe(500);
-    expect(await result.response?.json()).toEqual({
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({
       message: "Could not update schedules. Try again.",
     });
     expect(reads()).toEqual([HISTORY, LIST, LIST]);
@@ -902,18 +918,27 @@ describe("GET /api/schedules list read over the signed service transport", () =>
 
   it("ends a stalled retry 4s after the first 502, backoff included", async () => {
     arrange(HISTORY, clear);
-    arrange(LIST, status(502), stalled);
+    const dispatched = Promise.withResolvers<void>();
+    arrange(LIST, status(502), () => {
+      dispatched.resolve();
+      return stalled();
+    });
 
-    const result = settle(get());
-    await until(() => logs(warnSpy, "schedules_list_read_retry").length > 0);
+    const started = retryStarted();
+    const pending = get();
+    await beforeResponse("the list retry", started, pending);
     await jest.advanceTimersByTimeAsync(250);
-    await until(() => reads().length === 3);
+    await beforeResponse("the stalled list read", dispatched.promise, pending);
+    let responded = false;
+    void pending.then(() => {
+      responded = true;
+    });
     await jest.advanceTimersByTimeAsync(3_749);
-    expect(result.response).toBeUndefined();
+    expect(responded).toBe(false);
     await jest.advanceTimersByTimeAsync(1);
-    await until(() => result.response !== undefined);
+    const response = await pending;
 
-    expect(result.response?.status).toBe(500);
+    expect(response.status).toBe(500);
     expect(reads()).toEqual([HISTORY, LIST, LIST]);
     expect(logs(warnSpy, "schedules_list_read_retry_result")).toEqual([
       expect.objectContaining({ outcome: "deadline_exceeded" }),
@@ -927,15 +952,14 @@ describe("GET /api/schedules list read over the signed service transport", () =>
   it("does not start the retry once the request is canceled during backoff", async () => {
     arrange(HISTORY, clear);
     arrange(LIST, status(502), success(current));
-    const controller = new AbortController();
-
-    const result = settle(get(controller.signal));
-    await until(() => logs(warnSpy, "schedules_list_read_retry").length > 0);
-    controller.abort();
-    await until(() => result.response !== undefined);
+    const started = retryStarted();
+    const pending = get();
+    await beforeResponse("the list retry", started, pending);
+    requestController.abort();
+    const response = await pending;
     await jest.advanceTimersByTimeAsync(4_000);
 
-    expect(result.response?.status).toBe(500);
+    expect(response.status).toBe(500);
     expect(reads()).toEqual([HISTORY, LIST]);
     expect(logs(warnSpy, "schedules_list_read_retry_result")).toEqual([
       expect.objectContaining({ outcome: "canceled" }),
@@ -945,20 +969,18 @@ describe("GET /api/schedules list read over the signed service transport", () =>
   it("keeps a sibling flag failure and abandons the pending list retry", async () => {
     arrange(HISTORY, clear);
     arrange(LIST, status(502), success(current));
-    let failFlag!: (error: Error) => void;
-    mockAgentRuns.mockReturnValueOnce(
-      new Promise((_resolve, reject) => {
-        failFlag = reject;
-      }),
-    );
+    const flag = Promise.withResolvers<boolean>();
+    releases.push(() => flag.resolve(false));
+    mockAgentRuns.mockReturnValueOnce(flag.promise);
 
-    const result = settle(get());
-    await until(() => logs(warnSpy, "schedules_list_read_retry").length > 0);
-    failFlag(new RangeError("synthetic flag failure"));
-    await until(() => result.response !== undefined);
+    const started = retryStarted();
+    const pending = get();
+    await beforeResponse("the list retry", started, pending);
+    flag.reject(new RangeError("synthetic flag failure"));
+    const response = await pending;
     await jest.advanceTimersByTimeAsync(4_000);
 
-    expect(result.response?.status).toBe(500);
+    expect(response.status).toBe(500);
     expect(reads()).toEqual([HISTORY, LIST]);
     expect(errorSpy.mock.calls).toEqual([
       [
