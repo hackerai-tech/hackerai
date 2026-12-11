@@ -138,7 +138,7 @@ export function SavedLoginsTab({ onClose }: { onClose?: () => void } = {}) {
       // Composer input is set directly below even when localStorage is blocked.
     }
     setInput(prompt);
-    closeSidebar();
+    closeSidebar({ preserveForChat: true });
     onClose?.();
     toast.info(
       `Ready to sign in again for "${login.name}". Send the prompt, sign in during takeover, then save.`,

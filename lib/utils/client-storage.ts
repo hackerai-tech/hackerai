@@ -40,6 +40,10 @@ export const SIDEBAR_OPEN_PROJECT_IDS_STORAGE_KEY =
   "hackerai:sidebar:open-projects:v1";
 export const SIDEBAR_TASK_LAST_VISITED_AT_STORAGE_PREFIX =
   "hackerai:sidebar:task-last-visited-at:v1:";
+export const CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY =
+  "hackerai:chat:computer-sidebar:v1";
+const MAX_CHAT_COMPUTER_SIDEBAR_ENTRIES = 50;
+const MAX_PERSISTED_COMPUTER_TABS = 20;
 const DRAFT_ATTACHMENT_RESTORE_TTL_MS = 24 * 60 * 60 * 1000;
 const HAS_AUTHENTICATED_BEFORE_STORAGE_KEY = "hackerai_has_authed_before";
 const SELECTED_MODEL_STORAGE_KEY = "selected_model";
@@ -54,6 +58,8 @@ let sidebarTaskLastVisitedAtMemory: Record<string, number> = {};
 let sidebarTaskLastVisitedAtSubscriberCount = 0;
 let draftStoreMemory:
   { raw: string | null; store: ConversationDraftStore } | undefined;
+let chatComputerSidebarStoreMemory:
+  { raw: string | null; store: ChatComputerSidebarStore } | undefined;
 
 const isBrowser = (): boolean => typeof window !== "undefined";
 
@@ -765,5 +771,354 @@ export const cleanupExpiredDrafts = (): void => {
   } catch (error) {
     // Silently fail - cleanup is not critical
     console.warn("[Draft Cleanup] Failed to cleanup expired drafts:", error);
+  }
+};
+
+export type PersistedComputerCapturedTab = {
+  capturedId: string;
+  name: string;
+};
+
+export type PersistedComputerSubagentTab = {
+  key: string;
+  subagentId: string;
+  parentMessageId: string;
+  toolCallId: string;
+  resolvedParentMessageId?: string;
+};
+
+export type PersistedChatComputerSidebarState = {
+  open: true;
+  updatedAt: number;
+  activeTab: string;
+  activityToolCallId?: string;
+  activityIndex?: number;
+  filesSource?: "chat" | "workspace";
+  workspacePath?: string;
+  workspaceTree?: boolean;
+  workspaceGrid?: boolean;
+  capturedTabs?: PersistedComputerCapturedTab[];
+  subagentList?: {
+    parentMessageId: string;
+    toolCallId: string;
+  };
+  subagentListOwner?: string | null;
+  subagentTabs?: PersistedComputerSubagentTab[];
+  nestedView?: { kind: "goal" };
+};
+
+type ChatComputerSidebarStore = {
+  userId?: string;
+  entries: Record<string, PersistedChatComputerSidebarState>;
+};
+
+const parsePersistedChatComputerSidebarState = (
+  value: unknown,
+): PersistedChatComputerSidebarState | undefined => {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  if (record.open !== true) return undefined;
+  if (typeof record.activeTab !== "string" || record.activeTab.length === 0) {
+    return undefined;
+  }
+  const updatedAt =
+    typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt)
+      ? record.updatedAt
+      : 0;
+
+  const entry: PersistedChatComputerSidebarState = {
+    open: true,
+    updatedAt,
+    activeTab: record.activeTab,
+  };
+
+  if (
+    typeof record.activityToolCallId === "string" &&
+    record.activityToolCallId.length > 0
+  ) {
+    entry.activityToolCallId = record.activityToolCallId;
+  }
+  if (
+    typeof record.activityIndex === "number" &&
+    Number.isInteger(record.activityIndex) &&
+    record.activityIndex >= 0
+  ) {
+    entry.activityIndex = record.activityIndex;
+  }
+  if (record.filesSource === "chat" || record.filesSource === "workspace") {
+    entry.filesSource = record.filesSource;
+  }
+  if (typeof record.workspacePath === "string") {
+    entry.workspacePath = record.workspacePath;
+  }
+  if (typeof record.workspaceTree === "boolean") {
+    entry.workspaceTree = record.workspaceTree;
+  }
+  if (typeof record.workspaceGrid === "boolean") {
+    entry.workspaceGrid = record.workspaceGrid;
+  }
+  if (Array.isArray(record.capturedTabs)) {
+    const capturedTabs: PersistedComputerCapturedTab[] = [];
+    for (const item of record.capturedTabs) {
+      if (capturedTabs.length >= MAX_PERSISTED_COMPUTER_TABS) break;
+      if (
+        item &&
+        typeof item === "object" &&
+        typeof (item as Record<string, unknown>).capturedId === "string" &&
+        typeof (item as Record<string, unknown>).name === "string"
+      ) {
+        const { capturedId, name } = item as PersistedComputerCapturedTab;
+        if (capturedId.length > 0) {
+          capturedTabs.push({ capturedId, name });
+        }
+      }
+    }
+    if (capturedTabs.length > 0) entry.capturedTabs = capturedTabs;
+  }
+  if (record.subagentList && typeof record.subagentList === "object") {
+    const list = record.subagentList as Record<string, unknown>;
+    if (
+      typeof list.parentMessageId === "string" &&
+      list.parentMessageId.length > 0 &&
+      typeof list.toolCallId === "string"
+    ) {
+      entry.subagentList = {
+        parentMessageId: list.parentMessageId,
+        toolCallId: list.toolCallId,
+      };
+    }
+  }
+  if (
+    record.subagentListOwner === null ||
+    typeof record.subagentListOwner === "string"
+  ) {
+    entry.subagentListOwner = record.subagentListOwner;
+  }
+  if (Array.isArray(record.subagentTabs)) {
+    const subagentTabs: PersistedComputerSubagentTab[] = [];
+    for (const item of record.subagentTabs) {
+      if (subagentTabs.length >= MAX_PERSISTED_COMPUTER_TABS) break;
+      if (!item || typeof item !== "object") continue;
+      const tab = item as Record<string, unknown>;
+      if (
+        typeof tab.key === "string" &&
+        tab.key.length > 0 &&
+        typeof tab.subagentId === "string" &&
+        tab.subagentId.length > 0 &&
+        typeof tab.parentMessageId === "string" &&
+        tab.parentMessageId.length > 0 &&
+        typeof tab.toolCallId === "string"
+      ) {
+        subagentTabs.push({
+          key: tab.key,
+          subagentId: tab.subagentId,
+          parentMessageId: tab.parentMessageId,
+          toolCallId: tab.toolCallId,
+          ...(typeof tab.resolvedParentMessageId === "string" &&
+          tab.resolvedParentMessageId.length > 0
+            ? { resolvedParentMessageId: tab.resolvedParentMessageId }
+            : {}),
+        });
+      }
+    }
+    if (subagentTabs.length > 0) entry.subagentTabs = subagentTabs;
+  }
+  if (
+    record.nestedView &&
+    typeof record.nestedView === "object" &&
+    (record.nestedView as Record<string, unknown>).kind === "goal"
+  ) {
+    entry.nestedView = { kind: "goal" };
+  }
+
+  return entry;
+};
+
+const parseChatComputerSidebarStore = (
+  raw: string | null,
+): ChatComputerSidebarStore => {
+  const empty: ChatComputerSidebarStore = {
+    entries: Object.create(null) as Record<
+      string,
+      PersistedChatComputerSidebarState
+    >,
+  };
+  if (!raw) return empty;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return empty;
+    const record = parsed as Record<string, unknown>;
+    const userId =
+      typeof record.userId === "string" && record.userId.length > 0
+        ? record.userId
+        : undefined;
+    const rawEntries = record.entries;
+    const entries: Record<string, PersistedChatComputerSidebarState> =
+      Object.create(null);
+    if (rawEntries && typeof rawEntries === "object") {
+      for (const [chatId, rawValue] of Object.entries(
+        rawEntries as Record<string, unknown>,
+      )) {
+        if (!chatId) continue;
+        const parsedEntry = parsePersistedChatComputerSidebarState(rawValue);
+        if (parsedEntry) {
+          entries[chatId] = parsedEntry;
+        }
+      }
+    }
+    return { ...(userId ? { userId } : {}), entries };
+  } catch {
+    return empty;
+  }
+};
+
+const readChatComputerSidebarStore = (): ChatComputerSidebarStore => {
+  if (!isBrowser()) {
+    return {
+      entries: Object.create(null) as Record<
+        string,
+        PersistedChatComputerSidebarState
+      >,
+    };
+  }
+  try {
+    const raw = window.localStorage.getItem(
+      CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY,
+    );
+    if (chatComputerSidebarStoreMemory?.raw === raw) {
+      return chatComputerSidebarStoreMemory.store;
+    }
+    const store = parseChatComputerSidebarStore(raw);
+    chatComputerSidebarStoreMemory = { raw, store };
+    return store;
+  } catch {
+    return (
+      chatComputerSidebarStoreMemory?.store ?? {
+        entries: Object.create(null) as Record<
+          string,
+          PersistedChatComputerSidebarState
+        >,
+      }
+    );
+  }
+};
+
+const writeChatComputerSidebarStore = (
+  store: ChatComputerSidebarStore,
+): void => {
+  if (!isBrowser()) return;
+  const entryPairs = Object.entries(store.entries);
+  if (entryPairs.length > MAX_CHAT_COMPUTER_SIDEBAR_ENTRIES) {
+    entryPairs.sort(([, a], [, b]) => b.updatedAt - a.updatedAt);
+    const pruned: Record<string, PersistedChatComputerSidebarState> =
+      Object.create(null);
+    for (const [key, value] of entryPairs.slice(
+      0,
+      MAX_CHAT_COMPUTER_SIDEBAR_ENTRIES,
+    )) {
+      pruned[key] = value;
+    }
+    store = {
+      ...(store.userId ? { userId: store.userId } : {}),
+      entries: pruned,
+    };
+  }
+
+  try {
+    if (Object.keys(store.entries).length === 0) {
+      chatComputerSidebarStoreMemory = { raw: null, store };
+      window.localStorage.removeItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY);
+      return;
+    }
+    const raw = JSON.stringify({
+      ...(store.userId ? { userId: store.userId } : {}),
+      entries: store.entries,
+    });
+    chatComputerSidebarStoreMemory = { raw, store };
+    window.localStorage.setItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY, raw);
+  } catch {
+    chatComputerSidebarStoreMemory = { raw: null, store };
+  }
+};
+
+export const readChatComputerSidebarState = (
+  chatId: string,
+  userId?: string,
+): PersistedChatComputerSidebarState | undefined => {
+  if (!isBrowser() || !chatId) return undefined;
+  const store = readChatComputerSidebarStore();
+  if (userId && store.userId && store.userId !== userId) {
+    clearAllChatComputerSidebarStates();
+    return undefined;
+  }
+  return Object.hasOwn(store.entries, chatId)
+    ? store.entries[chatId]
+    : undefined;
+};
+
+export const hasOpenChatComputerSidebarState = (
+  chatId: string,
+  userId?: string,
+): boolean => Boolean(readChatComputerSidebarState(chatId, userId)?.open);
+
+export const writeChatComputerSidebarState = (
+  chatId: string,
+  state: Omit<PersistedChatComputerSidebarState, "open" | "updatedAt">,
+  userId?: string,
+): void => {
+  if (!isBrowser() || !chatId) return;
+  const current = readChatComputerSidebarStore();
+  const baseEntries: Record<string, PersistedChatComputerSidebarState> =
+    userId && current.userId && current.userId !== userId
+      ? Object.create(null)
+      : Object.assign(Object.create(null), current.entries);
+
+  baseEntries[chatId] = {
+    ...state,
+    open: true,
+    updatedAt: Date.now(),
+  };
+
+  writeChatComputerSidebarStore({
+    ...((userId ?? current.userId) ? { userId: userId ?? current.userId } : {}),
+    entries: baseEntries,
+  });
+};
+
+export const removeChatComputerSidebarState = (
+  chatId: string,
+  userId?: string,
+): void => {
+  if (!isBrowser() || !chatId) return;
+  const current = readChatComputerSidebarStore();
+  if (userId && current.userId && current.userId !== userId) {
+    clearAllChatComputerSidebarStates();
+    return;
+  }
+  if (!Object.hasOwn(current.entries, chatId)) return;
+  const nextEntries: Record<string, PersistedChatComputerSidebarState> =
+    Object.assign(Object.create(null), current.entries);
+  delete nextEntries[chatId];
+  writeChatComputerSidebarStore({
+    ...(current.userId ? { userId: current.userId } : {}),
+    entries: nextEntries,
+  });
+};
+
+export const clearAllChatComputerSidebarStates = (): void => {
+  if (!isBrowser()) return;
+  chatComputerSidebarStoreMemory = {
+    raw: null,
+    store: {
+      entries: Object.create(null) as Record<
+        string,
+        PersistedChatComputerSidebarState
+      >,
+    },
+  };
+  try {
+    window.localStorage.removeItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY);
+  } catch {
+    // ignore
   }
 };

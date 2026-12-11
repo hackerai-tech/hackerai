@@ -2,10 +2,12 @@
 
 import { clearSharedToken } from "@/lib/auth/shared-token";
 import {
+  clearAllChatComputerSidebarStates,
   clearAllDrafts,
   clearSelectedModelFromStorage,
   clearSidebarTaskLastVisitedAt,
 } from "@/lib/utils/client-storage";
+import { clearAllCachedComputerWorkspaceFileTabs } from "@/lib/utils/computer-sidebar-tab-cache";
 import { shutdownIntercomSession } from "@/lib/intercom/client";
 import {
   markSigningOut,
@@ -27,6 +29,8 @@ export const clientLogout = (redirectPath: string = "/logout"): void => {
     try {
       shutdownIntercomSession();
       clearAllDrafts();
+      clearAllChatComputerSidebarStates();
+      clearAllCachedComputerWorkspaceFileTabs();
       clearSelectedModelFromStorage();
       clearSidebarTaskLastVisitedAt();
       clearSharedToken();

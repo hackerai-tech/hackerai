@@ -58,6 +58,15 @@ import { ImageViewer } from "./ImageViewer";
 import { TodoPanel } from "./TodoPanel";
 import { useFileUrlCacheContext } from "../contexts/FileUrlCacheContext";
 import {
+  getCachedComputerWorkspaceFileTabs,
+  setCachedComputerWorkspaceFileTabs,
+  type CachedWorkspaceFileTab,
+} from "@/lib/utils/computer-sidebar-tab-cache";
+import {
+  writeChatComputerSidebarState,
+  type PersistedChatComputerSidebarState,
+} from "@/lib/utils/client-storage";
+import {
   getCategoryColor,
   getLanguageFromPath,
   getActionText,
@@ -1658,11 +1667,15 @@ export const ComputerSidebar: React.FC<{
   stopGoalRunBeforeControl?: (runId: string) => Promise<boolean>;
   continueGoal?: React.ComponentProps<typeof AgentGoalEditor>["continueGoal"];
   chatId?: string;
+  userId?: string;
+  initialWorkspaceState?: PersistedChatComputerSidebarState;
   messages?: any[];
   status?: ChatStatus;
   onBrowserContinue?: (message: { id: string; text: string }) => Promise<void>;
 }> = ({
   chatId,
+  userId,
+  initialWorkspaceState,
   messages,
   status,
   onBrowserContinue,
@@ -1678,6 +1691,25 @@ export const ComputerSidebar: React.FC<{
     openSidebar,
     consumeBrowserTakeoverRequest,
   } = useGlobalState();
+  const [initialWorkspaceFileTabs] = useState<
+    readonly CachedWorkspaceFileTab[] | undefined
+  >(() =>
+    chatId ? getCachedComputerWorkspaceFileTabs(chatId, userId) : undefined,
+  );
+  const handleWorkspaceStateChange = useCallback(
+    (state: Omit<PersistedChatComputerSidebarState, "open" | "updatedAt">) => {
+      if (!chatId) return;
+      writeChatComputerSidebarState(chatId, state, userId);
+    },
+    [chatId, userId],
+  );
+  const handleWorkspaceFileTabsChange = useCallback(
+    (tabs: readonly CachedWorkspaceFileTab[]) => {
+      if (!chatId) return;
+      setCachedComputerWorkspaceFileTabs(chatId, tabs, userId);
+    },
+    [chatId, userId],
+  );
 
   const tabsEnabled = useWorkspaceFilesEnabled(chatId);
   // The same decision that renders ComputerWorkspace gates captured-file views.
@@ -1760,6 +1792,15 @@ export const ComputerSidebar: React.FC<{
       closeSidebar();
   }, [editorChatId, editorGoal, goalDraft, closeSidebar]);
 
+  useEffect(() => {
+    if (!chatId || editorChatId !== chatId) return;
+    writeChatComputerSidebarState(
+      chatId,
+      { activeTab: "activity", nestedView: { kind: "goal" } },
+      userId,
+    );
+  }, [chatId, editorChatId, userId]);
+
   const subagents =
     sidebarOpen && sidebarContent && isSidebarSubagents(sidebarContent)
       ? sidebarContent
@@ -1800,6 +1841,10 @@ export const ComputerSidebar: React.FC<{
           open={sidebarOpen && !hasNestedView}
           selection={hasNestedView ? null : sidebarContent}
           openRequest={openRequests.workspace}
+          initialWorkspaceState={initialWorkspaceState}
+          initialWorkspaceFileTabs={initialWorkspaceFileTabs}
+          onWorkspaceStateChange={handleWorkspaceStateChange}
+          onWorkspaceFileTabsChange={handleWorkspaceFileTabsChange}
           onClose={closeSidebar}
           renderActivity={(content, visible) => (
             <ComputerSidebarBase

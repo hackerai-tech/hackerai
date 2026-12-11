@@ -688,7 +688,7 @@ function FindingsPageContent() {
       getHref({ findingId }),
       selectedFindingId ? "replace" : "push",
     );
-    closeSidebar();
+    closeSidebar({ preserveForChat: true });
   };
 
   // Previous and Next step through the rows loaded, filtered and sorted as
@@ -748,7 +748,7 @@ function FindingsPageContent() {
   };
 
   const startNewScan = () => {
-    closeSidebar();
+    closeSidebar({ preserveForChat: true });
     initializeNewChat();
     setChatMode("agent");
     router.push("/");

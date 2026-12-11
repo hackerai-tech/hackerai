@@ -23,7 +23,7 @@ export function useStartNewChat() {
 
   return useCallback(
     ({ projectId, useDesktop = false }: StartNewChatOptions = {}) => {
-      closeSidebar();
+      closeSidebar({ preserveForChat: true });
       if (isMobile) setChatSidebarOpen(false);
 
       initializeNewChat();

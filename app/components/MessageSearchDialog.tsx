@@ -36,6 +36,7 @@ import {
   splitTextBySearchTerm,
 } from "@/lib/utils/message-search";
 import { formatTaskTitle } from "@/app/utils/task-ui-copy";
+import { hasOpenChatComputerSidebarState } from "@/lib/utils/client-storage";
 
 interface MessageSearchResult {
   id: string;
@@ -309,8 +310,10 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
   ]);
 
   const handleChatClick = (chatId: string) => {
-    // Close computer sidebar when navigating to a chat
-    closeSidebar();
+    // Keep the split panel open when the destination chat also remembers it open.
+    if (!hasOpenChatComputerSidebarState(chatId, user?.id)) {
+      closeSidebar({ preserveForChat: true });
+    }
 
     // Close chat sidebar only on mobile for better UX
     if (isMobile) {
