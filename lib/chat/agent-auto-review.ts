@@ -94,6 +94,7 @@ type AutoReviewModelRunner = (args: {
   system: string;
   prompt: string;
   abortSignal: AbortSignal;
+  cacheSessionId?: string;
 }) => Promise<{ output: unknown; costDollars?: number }>;
 
 const REVIEWER_SYSTEM_PROMPT = `You are HackerAI's separate action reviewer. Review exactly one action that has already reached an approval gate. You are not the acting Agent and cannot execute actions.
@@ -119,13 +120,23 @@ const defaultModelRunner: AutoReviewModelRunner = async ({
   system,
   prompt,
   abortSignal,
+  cacheSessionId,
 }) => {
+  const providerOptions = cacheSessionId
+    ? {
+        ...AGENT_AUTO_REVIEW_PROVIDER_OPTIONS,
+        openrouter: {
+          ...AGENT_AUTO_REVIEW_PROVIDER_OPTIONS.openrouter,
+          session_id: cacheSessionId,
+        },
+      }
+    : AGENT_AUTO_REVIEW_PROVIDER_OPTIONS;
   const result = await generateText({
     model: myProvider.languageModel(AGENT_AUTO_REVIEW_MODEL),
     system,
     messages: [{ role: "user", content: prompt }],
     output: Output.object({ schema: agentAutoReviewOutputSchema }),
-    providerOptions: AGENT_AUTO_REVIEW_PROVIDER_OPTIONS,
+    providerOptions,
     temperature: 0,
     maxOutputTokens: 1_000,
     maxRetries: 0,
@@ -463,15 +474,21 @@ const buildReviewPrompt = ({
   request,
   authorizationContext,
   conversationContext,
+  prefixBoundaryNonce,
 }: {
   request: AgentToolApprovalRequest;
   authorizationContext: AgentAutoReviewAuthorizationContext;
   conversationContext?: AgentAutoReviewConversationContext;
+  prefixBoundaryNonce?: string;
 }): string => {
-  const boundaryNonce = randomUUID();
-  const trustedBoundary = `trusted_user_authorization_${boundaryNonce}`;
-  const evidenceBoundary = `untrusted_action_evidence_${boundaryNonce}`;
-  const conversationBoundary = `untrusted_conversation_context_${boundaryNonce}`;
+  // Reuse an opaque per-run nonce on the static prefix boundaries so consecutive
+  // approvals in the same Agent run share KV prompt-cache hits, while giving
+  // each untrusted action evidence block its own fresh per-call nonce at the tail.
+  const prefixNonce = prefixBoundaryNonce?.trim() || randomUUID();
+  const evidenceNonce = randomUUID();
+  const trustedBoundary = `trusted_user_authorization_${prefixNonce}`;
+  const conversationBoundary = `untrusted_conversation_context_${prefixNonce}`;
+  const evidenceBoundary = `untrusted_action_evidence_${evidenceNonce}`;
   const boundedConversationText = truncateContextText(
     escapeUntrustedPromptText(conversationContext?.text ?? ""),
     MAX_UNTRUSTED_CONTEXT_CHARS,
@@ -543,6 +560,8 @@ export async function reviewAgentToolAction({
   signal,
   timeoutMs = AGENT_AUTO_REVIEW_TIMEOUT_MS,
   runModel = defaultModelRunner,
+  prefixBoundaryNonce,
+  cacheSessionId,
 }: {
   request: AgentToolApprovalRequest;
   authorizationContext: AgentAutoReviewAuthorizationContext;
@@ -550,6 +569,10 @@ export async function reviewAgentToolAction({
   signal?: AbortSignal;
   timeoutMs?: number;
   runModel?: AutoReviewModelRunner;
+  /** Opaque per-run nonce reused across approvals in one run for KV cache hits. */
+  prefixBoundaryNonce?: string;
+  /** Stable OpenRouter sticky-routing key for consecutive reviews in one run. */
+  cacheSessionId?: string;
 }): Promise<AgentAutoReviewDecision> {
   const startedAt = Date.now();
   if (!authorizationContext.text.trim()) {
@@ -641,8 +664,10 @@ export async function reviewAgentToolAction({
         request,
         authorizationContext,
         conversationContext,
+        prefixBoundaryNonce,
       }),
       abortSignal: controller.signal,
+      ...(cacheSessionId ? { cacheSessionId } : {}),
     });
     const parsed = agentAutoReviewOutputSchema.safeParse(result.output);
     if (!parsed.success) {

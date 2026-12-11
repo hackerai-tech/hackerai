@@ -379,6 +379,26 @@ export const resolveAgentModelAfterSummarization = (
   return modelName;
 };
 
+const isCacheStableHistoryRoute = (modelId: string): boolean =>
+  modelId.startsWith("deepseek/deepseek-v4") ||
+  modelId.startsWith("amazon/ergo-1.0") ||
+  modelId.startsWith("x-ai/grok-4.6");
+
+const isSameHistoryRouteModel = (
+  responseModelId: string,
+  historyRoute: string,
+): boolean => {
+  if (responseModelId === historyRoute) return true;
+  if (responseModelId.startsWith(`${historyRoute}-`)) return true;
+  if (
+    historyRoute === "deepseek/deepseek-v4.1-flash-1017" &&
+    responseModelId === "deepseek/deepseek-v4.1-flash-20261017"
+  ) {
+    return true;
+  }
+  return false;
+};
+
 export const resolveAgentModelForImageToolResults = (
   modelName: string,
   mode: ChatMode,
@@ -2170,7 +2190,7 @@ export async function createAgentStream(
   let runtimePromptTokens = safeCountTokens(cloudNetworkSection);
   const historyEligible =
     !recoveredContext &&
-    historyRoute.startsWith("deepseek/deepseek-v4") &&
+    isCacheStableHistoryRoute(historyRoute) &&
     isReplayableTextHistory(initialSerializedMessages);
   const historyDecision = historyEligible
     ? await getPostHogBooleanFlagDecisionForUser(MODEL_HISTORY_FLAG, ctx.userId)
@@ -2236,6 +2256,9 @@ export async function createAgentStream(
       historyIdentity = historyDigest({
         version: 1,
         model: historyRoute,
+        ...(initialModelInfo.modelName === GROK_4_6_BEDROCK_MODEL_KEY && {
+          explicitCache: true,
+        }),
         mode: ctx.mode,
         subscription: ctx.subscription,
         authorization: hasPlatformAnnotationContext(),
@@ -3553,7 +3576,7 @@ export async function createAgentStream(
       if (
         historyEnabled &&
         response.modelId &&
-        response.modelId !== historyRoute
+        !isSameHistoryRouteModel(response.modelId, historyRoute)
       ) {
         historyTelemetry.fallback = "response_model";
         historyEnabled = false;

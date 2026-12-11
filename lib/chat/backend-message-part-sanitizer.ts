@@ -92,8 +92,9 @@ export function stripBulkyUiToolOutputFieldsFromPart<T>(part: T): {
     };
   }
 
-  // PTY terminal tools: drop rawSnapshot (sidebar xterm buffer) and callTiming
-  // (diagnostics only; already excluded by terminal tools' toModelOutput).
+  // PTY terminal tools: drop rawSnapshot and sessionSnapshot (sidebar xterm
+  // buffers) and callTiming (diagnostics only; already excluded by terminal
+  // tools' toModelOutput).
   if (
     (candidate.type === "tool-run_terminal_cmd" ||
       candidate.type === "tool-interact_terminal_session") &&
@@ -102,10 +103,12 @@ export function stripBulkyUiToolOutputFieldsFromPart<T>(part: T): {
     typeof candidate.output.result === "object" &&
     candidate.output.result !== null &&
     ("rawSnapshot" in candidate.output.result ||
+      "sessionSnapshot" in candidate.output.result ||
       "callTiming" in candidate.output.result)
   ) {
     const {
       rawSnapshot: _rawSnapshot,
+      sessionSnapshot: _sessionSnapshot,
       callTiming: _callTiming,
       ...restResult
     } = candidate.output.result;

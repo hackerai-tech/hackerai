@@ -4993,6 +4993,85 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
+  it.each([
+    {
+      modelName: "model-ergo-1.0",
+      requestedModelId: "amazon/ergo-1.0",
+      responseModelId: "amazon/ergo-1.0-20261201",
+    },
+    {
+      modelName: "model-grok-4.6",
+      requestedModelId: "x-ai/grok-4.6",
+      responseModelId: "x-ai/grok-4.6-20260810",
+    },
+    {
+      modelName: GROK_4_6_BEDROCK_MODEL_KEY,
+      requestedModelId: "x-ai/grok-4.6",
+      responseModelId: "x-ai/grok-4.6-20260810",
+    },
+  ])(
+    "enables cache_stable_history_v1 for $modelName and accepts canonical dated response modelId $responseModelId",
+    async ({ modelName, requestedModelId, responseModelId }) => {
+      mockHistoryFlag.mockResolvedValue(true);
+      mockSaveHistory.mockClear();
+      const state = initAgentStreamState(
+        [uiMessage("initial", "Audit endpoint")],
+        { usedTokens: 100, maxTokens: 128_000 },
+      );
+      const stream = (await createAgentStream(
+        modelName,
+        createTestStreamContext({
+          trackedProvider: {
+            languageModel: () => ({ modelId: requestedModelId }),
+          },
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+          usageTracker: {
+            setAuthoritativeModelCostForStep: jest.fn(),
+            computeCostDollars: () => 0,
+          },
+        }) as any,
+        state,
+      )) as any;
+
+      expect(state.cacheHistoryTelemetry).toMatchObject({
+        eligible: true,
+        assignment: "treatment",
+      });
+
+      await stream.prepareStep({
+        stepNumber: 0,
+        steps: [],
+        messages: stream.messages,
+      });
+      const response = {
+        modelId: responseModelId,
+        messages: [{ role: "assistant", content: "Done" }],
+      };
+      await stream.onStepFinish({ response });
+      expect(state.cacheHistoryTelemetry?.fallback).toBeUndefined();
+
+      await stream.onFinish({ finishReason: "stop", usage: {}, response });
+      expect(state.cacheHistoryTelemetry?.save).toBe("saved");
+      expect(mockSaveHistory).toHaveBeenCalledTimes(1);
+
+      const savedSnapshot = mockSaveHistory.mock.calls[0][4];
+      const expectedIdentity = historyDigest({
+        version: 1,
+        model: requestedModelId,
+        ...(modelName === GROK_4_6_BEDROCK_MODEL_KEY && {
+          explicitCache: true,
+        }),
+        mode: "agent",
+        subscription: "pro",
+        authorization: false,
+        notesEnabled: false,
+        system: "system",
+        tools: [],
+      });
+      expect(savedSnapshot.identity).toBe(expectedIdentity);
+    },
+  );
+
   it("repairs legacy oversized Inference batches in initial and later requests and records counts", async () => {
     const calls = Array.from({ length: 148 }, (_, i) => ({
       type: "tool-call" as const,

@@ -30,6 +30,7 @@ describe("security validation subagent runtime contracts", () => {
     expect(
       source.match(/providerOptions: getProviderOptions\(activeModelName\)/g),
     ).toHaveLength(2);
+    expect(source.match(/system: buildSystemPrompt\(/g)).toHaveLength(2);
     expect(source).toContain('event: "subagent_deadline_reminder_sent"');
     expect(source).toMatch(
       /if \(deadlineReminder\) \{\s+deadlineReminderSent = true;\s+modelContext\.inject\(\{[\s\S]*?content: deadlineReminder/,
@@ -451,7 +452,7 @@ describe("security validation subagent runtime contracts", () => {
       result_recovery:
         /generationWaitPhase = "result_recovery";\s*if \(!\(await beginStructuredResultRecovery\("missing_result"\)\)\)/,
       preparing_stream:
-        /generationWaitPhase = "preparing_stream";\s*const generation = streamText\(\{[\s\S]{0,400}?system: await getSystemPrompt\(\),/,
+        /generationWaitPhase = "preparing_stream";\s*const generation = streamText\(\{[\s\S]{0,400}?system: buildSystemPrompt\(\s*await getSystemPrompt\(\),/,
       structured_stream:
         /generationWaitPhase = "structured_stream";\s*await generation\.consumeStream\(\);/,
       structured_output:
