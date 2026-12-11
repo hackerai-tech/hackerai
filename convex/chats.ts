@@ -10,6 +10,7 @@ import { deleteQueuedMessagesForChat } from "./lib/queuedMessages";
 import { goalTimingForState } from "../lib/goals/timing";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
 import { deleteModelHistory } from "./lib/modelHistoryHelpers";
+import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import { deleteFindingRetestsForChatBatch } from "./findingRetests";
 import { deleteFindingAgentRetestsForChatBatch } from "./findingAgentRetests";
 import { deleteFindingHuntsForChatBatch } from "./findingHunts";
@@ -303,7 +304,7 @@ async function deleteMessageForChatDeletion(
     await ctx.db.delete(message.feedback_id);
   }
 
-  await ctx.db.delete(message._id);
+  await deleteLoadedDocument(ctx.db, "messages", message);
 }
 
 async function deleteFindingsForChatBatch(
