@@ -6,6 +6,7 @@ import {
   it,
   jest,
 } from "@jest/globals";
+import Stripe from "stripe";
 
 const mockConstructEvent = jest.fn();
 const mockListCheckoutSessions = jest.fn();
@@ -95,6 +96,13 @@ const transientStripeError = {
   code: "api_error",
   message: "Stripe is temporarily unavailable",
 };
+
+const subscriptionLock = new Stripe.errors.StripeRateLimitError({
+  type: "rate_limit_error",
+  code: "lock_timeout",
+  statusCode: 429,
+  message: "The subscription is locked",
+});
 
 type CustomerBoundary =
   "subscriptions.list" | "paymentMethods.list" | "customers.update";
@@ -804,6 +812,86 @@ describe("POST /api/fraud/webhook", () => {
     expect(mockDetachPaymentMethod).toHaveBeenCalledWith("pm_second_page");
     expect(mockListPaymentMethods.mock.invocationCallOrder[1]).toBeLessThan(
       mockDetachPaymentMethod.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("skips an already-canceled subscription during early warning cleanup", async () => {
+    mockConstructEvent.mockReturnValue({
+      id: "evt_efw_cleanup",
+      type: "radar.early_fraud_warning.created",
+      data: {
+        object: {
+          id: "issfr_cleanup",
+          charge: "ch_efw",
+          fraud_type: "fraudulent",
+          created: 1_788_000_000,
+        },
+      },
+    });
+    mockRetrieveCharge.mockResolvedValue({
+      id: "ch_efw",
+      customer: "cus_deleted",
+      amount: 4200,
+      amount_refunded: 0,
+    } as never);
+    mockCreateRefund.mockResolvedValueOnce({ id: "re_efw_cleanup" } as never);
+    mockListSubscriptions
+      .mockResolvedValueOnce({
+        data: [{ id: "sub_canceled", status: "canceled" }],
+        has_more: true,
+      } as never)
+      .mockResolvedValueOnce({
+        data: [
+          { id: "sub_active", status: "active", cancel_at_period_end: true },
+        ],
+        has_more: false,
+      } as never);
+    mockCancelSubscription.mockImplementationOnce(async (id) => {
+      if (id === "sub_canceled") {
+        throw subscriptionLock;
+      }
+    });
+
+    const { POST } = await import("../route");
+    const response = await POST(makeRequest());
+
+    expect(response.status).toBe(200);
+    expect(mockListSubscriptions).toHaveBeenNthCalledWith(2, {
+      customer: "cus_deleted",
+      status: "all",
+      limit: 100,
+      starting_after: "sub_canceled",
+    });
+    expect(mockCancelSubscription.mock.calls).toEqual([["sub_active"]]);
+    expect(mockUpdateCharge).toHaveBeenCalledWith("ch_efw", {
+      fraud_details: { user_report: "fraudulent" },
+    });
+    expect(mockConvexMutation).toHaveBeenCalledWith(
+      "extraUsage.finalizeWebhookProcessing",
+      expect.objectContaining({
+        eventId: "evt_efw_cleanup",
+        requireHandled: true,
+      }),
+    );
+  });
+
+  it("keeps the event unfinalized when cancellation fails", async () => {
+    mockListSubscriptions.mockResolvedValueOnce({
+      data: [{ id: "sub_active", status: "active" }],
+      has_more: false,
+    } as never);
+    mockCancelSubscription.mockRejectedValueOnce(subscriptionLock as never);
+
+    const { POST } = await import("../route");
+    const response = await POST(makeRequest());
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: "Handler failed" });
+    expect(mockCancelSubscription.mock.calls).toEqual([["sub_active"]]);
+    expect(mockUpdateCharge).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalledWith(
+      "extraUsage.finalizeWebhookProcessing",
+      expect.any(Object),
     );
   });
 

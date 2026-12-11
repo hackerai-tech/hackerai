@@ -89,6 +89,8 @@ async function cancelAllSubscriptions(customerId: string): Promise<void> {
   } while (startingAfter);
 
   for (const sub of subscriptions) {
+    if (sub.status === "canceled") continue;
+
     try {
       await stripe.subscriptions.cancel(sub.id as string);
     } catch (err) {
