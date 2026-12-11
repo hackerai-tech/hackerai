@@ -2692,6 +2692,408 @@ describe("attachment write fallback observability", () => {
   });
 });
 
+describe("reserved fallback write diagnostic", () => {
+  const context = {
+    service: "agent-long" as const,
+    requestId: "run-fallback-probe",
+    userId: "user-test",
+    chatId: "chat-test",
+  };
+  const PROBE = "timeout --kill-after=1s 3s python3";
+  const initialProbe = JSON.stringify({
+    probe_status: "ok",
+    command_uid: 1000,
+    command_gid: 1000,
+    probe_directory_is_parent: true,
+    write_probe_result: "permission_denied",
+  });
+  // Distinct raw values that must never leave the reserved-path probe.
+  const reservedProbe = (fields: Record<string, unknown> = {}) => ({
+    exitCode: 0,
+    stdout: JSON.stringify({
+      probe_status: "ok",
+      command_uid: 31337,
+      command_gid: 31338,
+      directory_uid: 31339,
+      directory_mode: 0o700,
+      probe_directory_is_parent: true,
+      write_probe_errno: 13,
+      write_probe_result: "permission_denied",
+      ...fields,
+    }),
+  });
+  // E2B rejects a nonzero exit as CommandExitError; another name is not an
+  // observed process exit.
+  const curlExit = (exitCode: number, name = "CommandExitError") =>
+    Object.assign(new Error(`exit status ${exitCode}`), {
+      name,
+      exitCode,
+      stdout: "",
+      stderr: `curl: (${exitCode}) Failure writing output to destination`,
+    });
+  type Outcome =
+    { exitCode: number; stdout?: string; stderr?: string } | Error | "hang";
+
+  // Mocked E2B SDK boundary. Foreground runs return or reject; signalled runs
+  // start in the background and settle through a handle that kill() stops.
+  const makeSandbox = (
+    reservedTransfer: () => Outcome,
+    reservedPathProbe: () => Outcome,
+  ) => {
+    const reserved: string[] = [];
+    const started: { command: string; pid: number }[] = [];
+    const respond = (command: string): Outcome => {
+      const original = command.includes("/home/user/upload/");
+      if (command.startsWith(PROBE))
+        return original
+          ? { exitCode: 0, stdout: initialProbe }
+          : reservedPathProbe();
+      if (command.includes("for base in")) {
+        const path = reservedCloudPath(command);
+        reserved.push(path.trim());
+        return { exitCode: 0, stdout: path };
+      }
+      if (command.startsWith("curl"))
+        return original ? curlExit(23) : reservedTransfer();
+      return { exitCode: 0 };
+    };
+    const run = jest.fn(
+      async (command: string, options?: { background?: boolean }) => {
+        const outcome = respond(command);
+        if (!options?.background) {
+          if (outcome === "hang") throw new Error("unexpected foreground run");
+          if (outcome instanceof Error) throw outcome;
+          return { stdout: "", stderr: "", ...outcome };
+        }
+        const pid = started.length + 1;
+        started.push({ command, pid });
+        return {
+          pid,
+          exitCode:
+            outcome instanceof Error
+              ? (outcome as { exitCode?: number }).exitCode
+              : undefined,
+          stdout: "",
+          stderr: "",
+          wait: () =>
+            outcome === "hang"
+              ? new Promise(() => {})
+              : outcome instanceof Error
+                ? Promise.reject(outcome)
+                : Promise.resolve({ stdout: "", stderr: "", ...outcome }),
+          disconnect: jest.fn(async () => {}),
+        };
+      },
+    );
+    const kill = jest.fn(async (_pid: number, _options?: unknown) => true);
+    return {
+      sandboxId: "e2b-fallback-probe",
+      commands: { run, kill },
+      reserved,
+      started,
+    };
+  };
+  const file = {
+    kind: "url" as const,
+    url: "https://private.example/private.pdf?X-Amz-Signature=DO_NOT_LOG",
+    localPath: "/home/user/upload/private.pdf",
+  };
+  const probeCommands = (sandbox: ReturnType<typeof makeSandbox>) =>
+    sandbox.commands.run.mock.calls.filter(([command]) =>
+      command.startsWith(PROBE),
+    );
+  const fallbackEvents = (outcome: string) =>
+    eventSpy.mock.calls
+      .filter(
+        ([event, fields]) =>
+          event === "sandbox_attachment_staging_fallback" &&
+          fields.fallback_outcome === outcome,
+      )
+      .map(([, fields]) => fields);
+  const probeFields = (fields: Record<string, unknown>) =>
+    Object.fromEntries(
+      Object.entries(fields).filter(([key]) =>
+        key.startsWith("fallback_write_probe_"),
+      ),
+    );
+
+  let eventSpy: jest.SpyInstance;
+  let warnSpy: jest.SpyInstance;
+  let infoSpy: jest.SpyInstance;
+  let errorSpy: jest.SpyInstance;
+  beforeEach(() => {
+    eventSpy = jest.spyOn(phLogger, "event").mockImplementation(() => {});
+    warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    infoSpy = jest.spyOn(console, "info").mockImplementation(() => {});
+    errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    eventSpy.mockRestore();
+    warnSpy.mockRestore();
+    infoSpy.mockRestore();
+    errorSpy.mockRestore();
+  });
+
+  it("probes the exact reserved path once after an observed fallback exit 23", async () => {
+    const sandbox = makeSandbox(
+      () => curlExit(23),
+      () => reservedProbe(),
+    );
+    const ensureSandbox = jest.fn(async () => sandbox);
+    const result = await uploadSandboxFiles([file], ensureSandbox, {
+      logContext: context,
+      retryAfterReconnectOnTransientFailure: true,
+    });
+
+    const [reservedPath] = sandbox.reserved;
+    const probes = probeCommands(sandbox);
+    expect(probes).toHaveLength(2);
+    expect(probes[0][0].endsWith(` '${file.localPath}'`)).toBe(true);
+    expect(probes[1][0].endsWith(` '${reservedPath}'`)).toBe(true);
+    expect(probes[1][1]).toMatchObject({ background: true, timeoutMs: 4_000 });
+    // The diagnostic neither transfers again nor changes the reported failure.
+    expect(ensureSandbox).toHaveBeenCalledTimes(1);
+    expect(
+      sandbox.commands.run.mock.calls.filter(
+        ([command]) =>
+          command.startsWith("curl") && command.includes(reservedPath),
+      ),
+    ).toHaveLength(1);
+    expect(result).toMatchObject({ failedCount: 1, pathRewrites: [] });
+    expect(result.failureDetails?.[0]).toMatchObject({
+      reason: "attachment_write_failed",
+      exitCode: 23,
+    });
+
+    const [failed] = fallbackEvents("failed");
+    expect(failed).toMatchObject({
+      initial_failure_exit_code: 23,
+      final_failure_exit_code: 23,
+      diagnostics_command_uid: 1000,
+      diagnostics_write_probe_result: "permission_denied",
+    });
+    expect(probeFields(failed)).toEqual({
+      fallback_write_probe_version: 1,
+      fallback_write_probe_state: "returned",
+      fallback_write_probe_result: "permission_denied",
+    });
+    expect(probeFields(fallbackEvents("retrying")[0])).toEqual({});
+    const [consoleEvent] = warnSpy.mock.calls
+      .map(([line]) => JSON.parse(String(line)))
+      .filter((event) => event.fallback_outcome === "failed");
+    expect(probeFields(consoleEvent)).toEqual(probeFields(failed));
+    expect(
+      JSON.stringify([
+        eventSpy.mock.calls,
+        warnSpy.mock.calls,
+        infoSpy.mock.calls,
+        errorSpy.mock.calls,
+      ]),
+    ).not.toMatch(/3133[789]|hackerai-upload-|DO_NOT_LOG|private\.pdf/);
+  });
+
+  it("keeps the combined failure whatever the reserved-path probe returns", async () => {
+    const cases: [() => Outcome, Record<string, unknown>][] = [
+      [
+        () => reservedProbe({ write_probe_result: "writable" }),
+        {
+          fallback_write_probe_state: "returned",
+          fallback_write_probe_result: "writable",
+        },
+      ],
+      [
+        () => reservedProbe({ probe_directory_is_parent: false }),
+        { fallback_write_probe_state: "parent_unconfirmed" },
+      ],
+      [() => ({ exitCode: 1 }), { fallback_write_probe_state: "unavailable" }],
+      [
+        () => new Error("probe transport failed"),
+        { fallback_write_probe_state: "unavailable" },
+      ],
+    ];
+    const views: string[] = [];
+    for (const [probe, expected] of cases) {
+      eventSpy.mockClear();
+      const sandbox = makeSandbox(() => curlExit(23), probe);
+      const result = await uploadSandboxFiles([file], async () => sandbox, {
+        logContext: context,
+      });
+      expect(probeFields(fallbackEvents("failed")[0])).toEqual({
+        fallback_write_probe_version: 1,
+        ...expected,
+      });
+      // Each run reserves its own directory; everything else must match.
+      views.push(
+        JSON.stringify({
+          failedCount: result.failedCount,
+          pathRewrites: result.pathRewrites,
+          failureDetails: result.failureDetails,
+          message: getSandboxUploadUserMessage(result),
+          metadata: getSandboxUploadFailureMetadata(result),
+        }).replace(/hackerai-upload-[0-9a-f-]{36}/g, "<reserved>"),
+      );
+    }
+    expect(JSON.parse(views[0])).toMatchObject({
+      failedCount: 1,
+      failureDetails: [{ reason: "attachment_write_failed", exitCode: 23 }],
+    });
+    for (const view of views) expect(view).toBe(views[0]);
+  });
+
+  it("stops the reserved-path probe it started when the SDK wait times out", async () => {
+    const sandbox = makeSandbox(
+      () => curlExit(23),
+      () => Object.assign(new Error("deadline"), { name: "TimeoutError" }),
+    );
+    const result = await uploadSandboxFiles([file], async () => sandbox, {
+      logContext: context,
+    });
+    // Only the diagnostic runs under a signal here, so it owns the one handle.
+    expect(sandbox.started).toEqual([
+      { command: expect.stringMatching(/^timeout --kill-after/), pid: 1 },
+    ]);
+    expect(sandbox.commands.kill).toHaveBeenCalledTimes(1);
+    expect(sandbox.commands.kill).toHaveBeenCalledWith(1, {
+      requestTimeoutMs: 5_000,
+    });
+    expect(result.failureDetails?.[0]).toMatchObject({
+      reason: "attachment_write_failed",
+      exitCode: 23,
+    });
+    expect(fallbackEvents("failed")[0]).toMatchObject({
+      fallback_write_probe_state: "unavailable",
+    });
+  });
+
+  it("returns the transfer failure at the probe deadline and cleans up a late process receipt", async () => {
+    jest.useFakeTimers();
+    try {
+      const sandbox = makeSandbox(
+        () => curlExit(23),
+        () => reservedProbe(),
+      );
+      const start =
+        Promise.withResolvers<
+          Awaited<ReturnType<typeof sandbox.commands.run>>
+        >();
+      const run = sandbox.commands.run.getMockImplementation()!;
+      sandbox.commands.run.mockImplementation((command, options) =>
+        options?.background && command.startsWith(PROBE)
+          ? start.promise
+          : run(command, options),
+      );
+      const result = uploadSandboxFiles([file], async () => sandbox, {
+        logContext: context,
+      });
+      await jest.advanceTimersByTimeAsync(4_999);
+      expect(probeCommands(sandbox)).toHaveLength(2);
+      expect(fallbackEvents("failed")).toHaveLength(0);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(fallbackEvents("failed")).toHaveLength(1);
+      await expect(result).resolves.toMatchObject({
+        failureDetails: [{ reason: "attachment_write_failed", exitCode: 23 }],
+      });
+      expect(fallbackEvents("failed")[0]).toMatchObject({
+        fallback_write_probe_state: "unavailable",
+      });
+
+      const disconnect = jest.fn(async () => {});
+      start.resolve({
+        pid: 41,
+        exitCode: undefined,
+        stdout: "",
+        stderr: "",
+        wait: async () => reservedProbe(),
+        disconnect,
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(sandbox.commands.kill).toHaveBeenCalledTimes(1);
+      expect(sandbox.commands.kill).toHaveBeenCalledWith(41, {
+        requestTimeoutMs: 5_000,
+      });
+      expect(disconnect).toHaveBeenCalledTimes(1);
+      expect(fallbackEvents("failed")).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["an unobserved fallback rejection", () => curlExit(23, "Error")],
+    ["an observed fallback exit other than 23", () => curlExit(22)],
+    ["a recovered fallback", () => ({ exitCode: 0 })],
+  ] as const)(
+    "does not probe the reserved path after %s",
+    async (_, transfer) => {
+      const reservedPathProbe = jest.fn(() => reservedProbe());
+      const sandbox = makeSandbox(transfer, reservedPathProbe);
+      await uploadSandboxFiles([file], async () => sandbox, {
+        logContext: context,
+      });
+      expect(reservedPathProbe).not.toHaveBeenCalled();
+      expect(probeCommands(sandbox)).toHaveLength(1);
+      const events = eventSpy.mock.calls.filter(
+        ([event]) => event === "sandbox_attachment_staging_fallback",
+      );
+      expect(events.length).toBeGreaterThan(0);
+      for (const [, fields] of events) expect(probeFields(fields)).toEqual({});
+    },
+  );
+
+  it("draws reserved-path probes from the shared per-attempt cap", async () => {
+    const sandbox = makeSandbox(
+      () => curlExit(23),
+      () => reservedProbe(),
+    );
+    const files = ["a.pdf", "b.pdf"].map((name) => ({
+      ...file,
+      localPath: `/home/user/upload/${name}`,
+    }));
+    const result = await uploadSandboxFiles(files, async () => sandbox, {
+      logContext: context,
+    });
+    expect(result.failedCount).toBe(2);
+    // Two original-destination probes leave one for a reserved path.
+    expect(probeCommands(sandbox)).toHaveLength(3);
+    expect(
+      fallbackEvents("failed")
+        .map((fields) => fields.fallback_write_probe_state)
+        .sort(),
+    ).toEqual(["budget_exhausted", "returned"]);
+  });
+
+  it("keeps Stop and the combined failure when Stop arrives during the reserved-path probe", async () => {
+    const controller = new AbortController();
+    const stop = new Error("user stopped");
+    const sandbox = makeSandbox(
+      () => curlExit(23),
+      () => {
+        controller.abort(stop);
+        return "hang";
+      },
+    );
+    await expect(
+      uploadSandboxFiles([file], async () => sandbox, {
+        signal: controller.signal,
+        logContext: context,
+      }),
+    ).rejects.toBe(stop);
+    const probe = sandbox.started.find(({ command }) =>
+      command.endsWith(` '${sandbox.reserved[0]}'`),
+    );
+    expect(probe).toBeDefined();
+    expect(sandbox.commands.kill).toHaveBeenCalledWith(probe!.pid, {
+      requestTimeoutMs: 5_000,
+    });
+    // The stage settled with its combined failure; the caller surfaced Stop.
+    expect(fallbackEvents("failed")[0]).toMatchObject({
+      final_failure_exit_code: 23,
+      fallback_write_probe_state: "unavailable",
+    });
+  });
+});
+
 it.each([
   [new CloudAcquisitionTimeoutError("connect"), "connect"],
   [
