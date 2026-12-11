@@ -309,9 +309,8 @@ export const createFileToolSchema = ({
     "Text content returned by this tool may prefix each line using the right-aligned, six-character LINE_NUMBER|LINE_CONTENT format. Treat LINE_NUMBER| as metadata, not as part of the file content.",
     "If the range parameter is not specified, the entire file will be read by default.",
     "Oversized files are not loaded in full; read will return file metadata and range guidance instead.",
-    "DO NOT use the range parameter when reading a file for the first time; if the content is too long and gets truncated, the result will include range hints.",
+    "Omit range when reading a small file in full; pass a specific line range when inspecting a known region of a large file or following truncation range hints.",
     "DO NOT read files that were just written, as their content remains in context.",
-    "Choose appropriate file extensions based on file content and syntax, e.g. Markdown syntax MUST use .md extension.",
   ];
   const instructionsDescription = instructions
     .filter((instruction): instruction is string => Boolean(instruction))
@@ -586,7 +585,6 @@ export const createWebSearchToolSchema = ({
 - MUST use this tool to access up-to-date or external information when needed; DO NOT rely solely on internal knowledge
 - Each search MUST contain exactly 1 to 3 \`queries\` (NEVER more than 3). Queries MUST be variants of the same intent (i.e., query expansions), NOT different goals
 - For non-English queries, MUST include at least one English query as the final variant to expand coverage
-- For complex searches, MUST break down into step-by-step searches instead of using a single complex query
 - Access multiple URLs from search results for comprehensive information or cross-validation
 - CAN use Google dork syntax (site:, filetype:, inurl:, intitle:, etc.) for targeted reconnaissance and pentest enumeration
 - Only use \`time\` parameter when explicitly required by task, otherwise leave time range unrestricted
