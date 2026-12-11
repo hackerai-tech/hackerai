@@ -754,6 +754,7 @@ describe("POST /api/subscription/webhook", () => {
           created: 1_789_900_000,
           expires_at: 1_790_000_000,
           consent: null,
+          consent_collection: { promotions: "auto" },
           livemode: false,
           metadata: {
             checkoutType: "new_subscription",

@@ -13,6 +13,11 @@ const expired = (overrides: Partial<Stripe.Checkout.Session> = {}) =>
     customer: "cus_1",
     success_url: "https://preview.example.test/c/chat_1?refresh=entitlements",
     consent: { promotions: "opt_in", terms_of_service: null },
+    consent_collection: {
+      promotions: "auto",
+      terms_of_service: "none",
+      payment_method_reuse_agreement: null,
+    },
     metadata: {
       userId: "user_1",
       requestedPlan: "team-monthly-plan",
@@ -37,6 +42,10 @@ describe("checkoutRecoveryRequest", () => {
     ["a paid session", { payment_status: "paid" }],
     ["an extra-usage purchase", { mode: "payment" }],
     ["a session not started by /api/subscribe", { metadata: { userId: "u" } }],
+    [
+      "a session created before the promotions checkbox shipped",
+      { consent: null, consent_collection: null },
+    ],
     [
       "a session created without the promotions checkbox",
       {

@@ -35,6 +35,9 @@ export function checkoutRecoveryRequest(
     session.status !== "expired" ||
     session.payment_status === "paid" ||
     metadata.checkoutType !== "new_subscription" ||
+    // Only sessions that offered the promotions checkbox. Sessions created
+    // before consent collection shipped never gave buyers that choice.
+    session.consent_collection?.promotions !== "auto" ||
     metadata[PROMOTIONS_CONSENT_UNAVAILABLE_KEY] === "true" ||
     !metadata.userId ||
     !metadata.requestedPlan ||
