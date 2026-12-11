@@ -32,6 +32,8 @@ const AUTHKIT_BYPASS_PATHS = new Set([
   "/abuse",
   "/api/abuse",
   "/api/analytics-consent",
+  // Tokenized lifecycle email unsubscribe; no session needed.
+  "/api/email/unsubscribe",
   "/api/desktop/authorized-operation",
   "/api/extra-usage/webhook",
   "/api/fraud/webhook",

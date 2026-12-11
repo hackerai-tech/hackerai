@@ -89,11 +89,18 @@ const UnauthenticatedContent = () => {
 
   React.useEffect(() => {
     const checkHash = () => {
-      if (
-        window.location.hash === "#pricing" ||
-        window.location.hash === "#team-pricing-seat-selection"
-      ) {
+      if (window.location.hash === "#pricing") {
         navigateToAuth("/signup?intent=pricing", {
+          preferSignInForReturningUser: true,
+        });
+      } else if (window.location.hash === "#team-pricing-seat-selection") {
+        // Keep Team buyers on seat selection after sign-in.
+        const billing =
+          new URLSearchParams(window.location.search).get("selectedPlan") ===
+          "yearly"
+            ? "yearly"
+            : "monthly";
+        navigateToAuth(`/signup?intent=pricing&plan=team&billing=${billing}`, {
           preferSignInForReturningUser: true,
         });
       }

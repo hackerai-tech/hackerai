@@ -59,6 +59,8 @@ export const USER_DELETION_TABLE_POLICY = {
     "saved_login_envelopes",
     "saved_logins",
     "browser_handoffs",
+    "checkout_recovery_emails",
+    "email_opt_outs",
     // Account deletion is refused while a hold is active, so these rows
     // describe holds that have already ended.
     "data_holds",
@@ -585,6 +587,18 @@ async function cleanupUserDataForUser(
   >(ctx, budget, "browser_handoffs", "by_user_id", (q) =>
     q.eq("user_id", userId),
   );
+  const checkoutRecoveryEmailsBatch = await collectByIndexBatch<
+    Doc<"checkout_recovery_emails">
+  >(ctx, budget, "checkout_recovery_emails", "by_user_and_created", (q) =>
+    q.eq("user_id", userId),
+  );
+  const emailOptOutsBatch = await collectByIndexBatch<Doc<"email_opt_outs">>(
+    ctx,
+    budget,
+    "email_opt_outs",
+    "by_user_and_kind",
+    (q) => q.eq("user_id", userId),
+  );
   const dataHoldsBatch = await collectByIndexBatch<Doc<"data_holds">>(
     ctx,
     budget,
@@ -733,6 +747,8 @@ async function cleanupUserDataForUser(
     savedLoginEnvelopesBatch,
     savedLoginsBatch,
     browserHandoffsBatch,
+    checkoutRecoveryEmailsBatch,
+    emailOptOutsBatch,
     dataHoldsBatch,
     dataHoldReleasesBatch,
     dataHoldArchiveBatch,
@@ -997,6 +1013,14 @@ async function cleanupUserDataForUser(
     browserHandoffsBatch.docs,
     mode,
   );
+  await deleteDocs(
+    ctx,
+    stats,
+    "checkout_recovery_emails",
+    checkoutRecoveryEmailsBatch.docs,
+    mode,
+  );
+  await deleteDocs(ctx, stats, "email_opt_outs", emailOptOutsBatch.docs, mode);
   await deleteDocs(ctx, stats, "data_holds", dataHoldsBatch.docs, mode);
   await deleteDocs(
     ctx,

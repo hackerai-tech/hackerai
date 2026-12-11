@@ -24,6 +24,8 @@ import type * as cancellationReasons from "../cancellationReasons.js";
 import type * as chatHistoryAccess from "../chatHistoryAccess.js";
 import type * as chatStreams from "../chatStreams.js";
 import type * as chats from "../chats.js";
+import type * as checkoutRecovery from "../checkoutRecovery.js";
+import type * as checkoutRecoveryActions from "../checkoutRecoveryActions.js";
 import type * as cloudNetwork from "../cloudNetwork.js";
 import type * as cloudNetworkValidators from "../cloudNetworkValidators.js";
 import type * as constants from "../constants.js";
@@ -165,6 +167,8 @@ declare const fullApi: ApiFromModules<{
   chatHistoryAccess: typeof chatHistoryAccess;
   chatStreams: typeof chatStreams;
   chats: typeof chats;
+  checkoutRecovery: typeof checkoutRecovery;
+  checkoutRecoveryActions: typeof checkoutRecoveryActions;
   cloudNetwork: typeof cloudNetwork;
   cloudNetworkValidators: typeof cloudNetworkValidators;
   constants: typeof constants;

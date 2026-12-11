@@ -1906,6 +1906,47 @@ export default defineSchema({
     .index("by_user_and_source", ["user_id", "source_id"])
     .index("by_customer_and_status", ["stripe_customer_id", "status"]),
 
+  // One reminder per expired, unpaid subscription Checkout Session; skipped
+  // sessions keep a canceled row with the reason. See checkoutRecovery.ts.
+  checkout_recovery_emails: defineTable({
+    user_id: v.string(),
+    stripe_checkout_session_id: v.string(),
+    stripe_customer_id: v.string(),
+    requested_plan: v.string(),
+    // Origin of the session's success_url, so the email links back to the
+    // deployment that created it.
+    app_url: v.string(),
+    unsubscribe_token: v.string(),
+    promotions_consent: v.optional(
+      v.union(v.literal("opt_in"), v.literal("opt_out")),
+    ),
+    // Holdout arm, set once when an eligible reminder is assigned.
+    variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("sending"),
+      v.literal("sent"),
+      v.literal("failed"),
+      v.literal("uncertain"),
+      v.literal("canceled"),
+    ),
+    attempts: v.number(),
+    error: v.optional(v.string()),
+    created_at: v.number(),
+    updated_at: v.number(),
+    sent_at: v.optional(v.number()),
+  })
+    .index("by_session", ["stripe_checkout_session_id"])
+    .index("by_user_and_created", ["user_id", "created_at"])
+    .index("by_unsubscribe_token", ["unsubscribe_token"]),
+
+  // Users who unsubscribed from lifecycle email such as checkout reminders.
+  email_opt_outs: defineTable({
+    user_id: v.string(),
+    kind: v.literal("lifecycle"),
+    created_at: v.number(),
+  }).index("by_user_and_kind", ["user_id", "kind"]),
+
   // One row per verified first paid start registered by the Stripe webhook
   // while automatic new-payer enforcement is configured; also its receipt.
   // Closed values and identifiers only. See convex/newPayerEnforcement.ts.

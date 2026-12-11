@@ -136,6 +136,9 @@ jest.mock("@/convex/_generated/api", () => ({
     involuntaryChurn: {
       recordEvent: "involuntaryChurn.recordEvent",
     },
+    checkoutRecovery: {
+      enqueue: "checkoutRecovery.enqueue",
+    },
     subscriptionPauses: {
       markPauseEffective: "subscriptionPauses.markPauseEffective",
       getActivePauseForUser: "subscriptionPauses.getActivePauseForUser",
@@ -732,6 +735,59 @@ describe("POST /api/subscription/webhook", () => {
     expect(serializedLogFields).not.toContain(
       "24cdc6311e7ea9669746b0e1cd1e8ac53b51ad96070e7919be7172b1dc1e9f30",
     );
+  });
+
+  it("queues a checkout reminder and records analytics for an expired subscription checkout", async () => {
+    const expiredEvent = {
+      id: "evt_checkout_expired",
+      type: "checkout.session.expired",
+      created: 1_790_000_000,
+      livemode: false,
+      data: {
+        object: {
+          id: "cs_expired",
+          mode: "subscription",
+          status: "expired",
+          payment_status: "unpaid",
+          customer: "cus_expired",
+          success_url: "https://app.example.test/?checkout=success",
+          created: 1_789_900_000,
+          expires_at: 1_790_000_000,
+          consent: null,
+          livemode: false,
+          metadata: {
+            checkoutType: "new_subscription",
+            userId: "user_expired",
+            requestedPlan: "pro-monthly-plan",
+          },
+        },
+      },
+    };
+    mockConstructEvent.mockReturnValue(expiredEvent);
+    mockConvexMutation.mockResolvedValueOnce({ queued: true });
+
+    const { POST } = await import("../route");
+    expect((await POST(makeWebhookRequest())).status).toBe(200);
+    expect(mockConvexMutation).toHaveBeenCalledTimes(1);
+    expect(mockConvexMutation).toHaveBeenCalledWith(
+      "checkoutRecovery.enqueue",
+      expect.objectContaining({
+        sessionId: "cs_expired",
+        userId: "user_expired",
+        customerId: "cus_expired",
+        requestedPlan: "pro-monthly-plan",
+        appUrl: "https://app.example.test",
+      }),
+    );
+    expect(mockPostHogEvent).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ userId: "user_expired" }),
+    );
+
+    // A failed enqueue asks Stripe to retry instead of dropping the reminder.
+    mockConvexMutation.mockReset();
+    mockConvexMutation.mockRejectedValueOnce(new Error("convex down"));
+    expect((await POST(makeWebhookRequest())).status).toBe(500);
   });
 
   it("ignores non-subscription Checkout sessions before shared webhook idempotency", async () => {
