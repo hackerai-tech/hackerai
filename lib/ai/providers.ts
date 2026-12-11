@@ -51,167 +51,16 @@ const isXaiModelSlug = (value: unknown): boolean =>
 const isGrok46ModelSlug = (value: unknown): boolean =>
   typeof value === "string" && value.toLowerCase().startsWith("x-ai/grok-4.6");
 
-const isKimiModelSlug = (value: unknown): boolean =>
-  typeof value === "string" &&
-  value.toLowerCase().startsWith("moonshotai/kimi-");
-
 const requestCanRouteToXai = (body: unknown): boolean => {
   if (!isRecord(body)) return false;
   if (isXaiModelSlug(body.model)) return true;
   return Array.isArray(body.models) && body.models.some(isXaiModelSlug);
 };
 
-const requestCanRouteToKimi = (body: unknown): boolean => {
-  if (!isRecord(body)) return false;
-  if (isKimiModelSlug(body.model)) return true;
-  return Array.isArray(body.models) && body.models.some(isKimiModelSlug);
-};
-
 const nonEmptyString = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim().length > 0
     ? value.trim()
     : undefined;
-
-const takePendingToolCallId = (
-  pendingToolCallIds: string[],
-  requestedId: unknown,
-): string | undefined => {
-  const toolCallId = nonEmptyString(requestedId);
-  if (toolCallId) {
-    const matchingIndex = pendingToolCallIds.indexOf(toolCallId);
-    if (matchingIndex >= 0) {
-      pendingToolCallIds.splice(matchingIndex, 1);
-      return toolCallId;
-    }
-    return undefined;
-  }
-  return pendingToolCallIds.shift();
-};
-
-const normalizeKimiChatToolResults = (
-  messages: unknown[],
-): { messages: unknown[]; changed: boolean } => {
-  const pendingToolCallIds: string[] = [];
-  let changed = false;
-  const normalized: unknown[] = [];
-
-  messages.forEach((message, messageIndex) => {
-    if (!isRecord(message)) {
-      normalized.push(message);
-      return;
-    }
-
-    if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
-      let messageChanged = false;
-      const toolCalls = message.tool_calls.map((toolCall, toolCallIndex) => {
-        if (!isRecord(toolCall)) return toolCall;
-        const existingId = nonEmptyString(toolCall.id);
-        const id =
-          existingId ?? `hackerai_recovered_${messageIndex}_${toolCallIndex}`;
-        const idChanged = id !== toolCall.id;
-        if (idChanged) {
-          changed = true;
-          messageChanged = true;
-        }
-        pendingToolCallIds.push(id);
-        return idChanged ? { ...toolCall, id } : toolCall;
-      });
-      normalized.push(
-        messageChanged ? { ...message, tool_calls: toolCalls } : message,
-      );
-      return;
-    }
-
-    if (message.role === "tool") {
-      const toolCallId = takePendingToolCallId(
-        pendingToolCallIds,
-        message.tool_call_id,
-      );
-      if (!toolCallId) {
-        changed = true;
-        return;
-      }
-      if (toolCallId !== message.tool_call_id) {
-        changed = true;
-        normalized.push({ ...message, tool_call_id: toolCallId });
-        return;
-      }
-    }
-
-    normalized.push(message);
-  });
-
-  return { messages: changed ? normalized : messages, changed };
-};
-
-const normalizeKimiResponsesToolResults = (
-  input: unknown[],
-): { input: unknown[]; changed: boolean } => {
-  const pendingToolCallIds: string[] = [];
-  let changed = false;
-  const normalized: unknown[] = [];
-
-  input.forEach((item, itemIndex) => {
-    if (!isRecord(item)) {
-      normalized.push(item);
-      return;
-    }
-
-    if (item.type === "function_call") {
-      const existingId = nonEmptyString(item.call_id);
-      const callId = existingId ?? `hackerai_recovered_${itemIndex}`;
-      const idChanged = callId !== item.call_id;
-      if (idChanged) changed = true;
-      pendingToolCallIds.push(callId);
-      normalized.push(idChanged ? { ...item, call_id: callId } : item);
-      return;
-    }
-
-    if (item.type === "function_call_output") {
-      const callId = takePendingToolCallId(pendingToolCallIds, item.call_id);
-      if (!callId) {
-        changed = true;
-        return;
-      }
-      if (callId !== item.call_id) {
-        changed = true;
-        normalized.push({ ...item, call_id: callId });
-        return;
-      }
-    }
-
-    normalized.push(item);
-  });
-
-  return { input: changed ? normalized : input, changed };
-};
-
-export const normalizeOpenRouterRequestForKimi = (
-  body: unknown,
-): { body: unknown; changed: boolean } => {
-  if (!isRecord(body) || !requestCanRouteToKimi(body)) {
-    return { body, changed: false };
-  }
-
-  const chatResult = Array.isArray(body.messages)
-    ? normalizeKimiChatToolResults(body.messages)
-    : undefined;
-  const responsesResult = Array.isArray(body.input)
-    ? normalizeKimiResponsesToolResults(body.input)
-    : undefined;
-  if (!chatResult?.changed && !responsesResult?.changed) {
-    return { body, changed: false };
-  }
-
-  return {
-    body: {
-      ...body,
-      ...(chatResult?.changed ? { messages: chatResult.messages } : {}),
-      ...(responsesResult?.changed ? { input: responsesResult.input } : {}),
-    },
-    changed: true,
-  };
-};
 
 const hasOwnEncryptedContent = (value: unknown): boolean =>
   isRecord(value) && Object.hasOwn(value, "encrypted_content");
@@ -379,38 +228,6 @@ export const makeOpenRouterToolChoiceCompatibleWithXaiReasoning = (
     },
     changed: true,
   };
-};
-
-const patchKimiReasoningToolCalls = (
-  body: unknown,
-): { body: unknown; changed: boolean } => {
-  if (!isRecord(body)) return { body, changed: false };
-  if (
-    !Array.isArray(body.messages) ||
-    !isRecord(body.reasoning) ||
-    body.reasoning.enabled !== true
-  ) {
-    return { body, changed: false };
-  }
-
-  let changed = false;
-  const messages = body.messages.map((message) => {
-    if (
-      isRecord(message) &&
-      message.role === "assistant" &&
-      Array.isArray(message.tool_calls) &&
-      message.tool_calls.length > 0 &&
-      !message.reasoning
-    ) {
-      changed = true;
-      return { ...message, reasoning: "." };
-    }
-    return message;
-  });
-
-  return changed
-    ? { body: { ...body, messages }, changed: true }
-    : { body, changed: false };
 };
 
 const OPENROUTER_METADATA_HEADER = "X-OpenRouter-Metadata";
@@ -1235,10 +1052,6 @@ export const attachOpenRouterStreamErrorMetadata = (
 
 // Custom fetch for OpenRouter provider-specific request-body repairs.
 //
-// - Kimi rejects missing or orphaned tool-result IDs. Repair IDs when the
-//   transcript order makes the match deterministic and omit unmatchable output.
-// - Kimi requires a `reasoning` field on assistant tool-call messages when
-//   reasoning mode is enabled, but the AI SDK does not always include one.
 // - OpenRouter pins encrypted reasoning blobs to the endpoint that created
 //   them. HackerAI routes across providers between steps, so the visible
 //   assistant text remains in the prompt while provider-private blobs are
@@ -1262,11 +1075,8 @@ export const createOpenRouterPatchFetch =
     if (nextInit.body && typeof nextInit.body === "string") {
       try {
         const parsedBody = JSON.parse(nextInit.body) as unknown;
-        const kimiNormalized = normalizeOpenRouterRequestForKimi(parsedBody);
-        const kimiPatched = patchKimiReasoningToolCalls(kimiNormalized.body);
-        const reasoningPatched = sanitizeOpenRouterEncryptedReasoning(
-          kimiPatched.body,
-        );
+        const reasoningPatched =
+          sanitizeOpenRouterEncryptedReasoning(parsedBody);
         const xaiCompatible =
           makeOpenRouterToolChoiceCompatibleWithXaiReasoning(
             reasoningPatched.body,
@@ -1277,8 +1087,6 @@ export const createOpenRouterPatchFetch =
         );
         parsedRequestBody = zdrRequired.body;
         if (
-          kimiNormalized.changed ||
-          kimiPatched.changed ||
           reasoningPatched.changed ||
           xaiCompatible.changed ||
           zdrRequired.changed
@@ -1490,7 +1298,6 @@ const openrouterUs = createOpenRouter({
 
 type OpenRouterInstance = typeof openrouter;
 
-export const KIMI_K3_SLUG = "moonshotai/kimi-k3";
 export const GLM_5_3_SLUG = "z-ai/glm-5.3";
 export const GLM_5_3_FLASH_SLUG = "z-ai/glm-5.3-flash";
 export const GROK_4_5_SLUG = "x-ai/grok-4.5";
@@ -1552,7 +1359,6 @@ const buildProviderMap = (
     "model-glm-5.3-flash-agent": or(GLM_5_3_FLASH_SLUG),
     "model-deepseek-v4-flash-vision": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
     "model-deepseek-v4-flash-vision-pro": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
-    "model-kimi-k3": or(KIMI_K3_SLUG),
     // Text-only Max model and paid recovery; any ZDR provider serves it.
     [MAX_ERGO_MODEL_KEY]: or(ERGO_1_SLUG),
     "fallback-agent-model": or(GROK_4_6_SLUG),
@@ -1619,7 +1425,6 @@ export const modelDisplayNames: Record<ModelName, string> &
   "model-deepseek-v4-flash-vision-pro": "DeepSeek V4.1 Flash",
   [DEEPSEEK_1017_MODEL_KEY]: "DeepSeek V4.1 Flash 1017",
   [MAX_ERGO_MODEL_KEY]: "Amazon Ergo",
-  "model-kimi-k3": "Moonshot Kimi K3",
   "fallback-agent-model": "Auto, an intelligent model router built by HackerAI",
   "fallback-ask-model": "Auto, an intelligent model router built by HackerAI",
   "title-generator-model": "GLM 5.3 Flash",
@@ -1652,13 +1457,6 @@ export function isDeepSeekModel(modelName: string): boolean {
     modelName === "model-deepseek-v4-flash-vision" ||
     modelName === "model-deepseek-v4-flash-vision-pro" ||
     modelName === "model-deepseek-v4-pro-0813"
-  );
-}
-
-export function isKimiModel(modelName: string): boolean {
-  const normalized = modelName.toLowerCase();
-  return (
-    normalized === "model-kimi-k3" || normalized.includes("moonshotai/kimi")
   );
 }
 
@@ -1699,7 +1497,6 @@ export function supportsMultimodalToolResults(modelName?: string): boolean {
     normalized.includes("deepseek-v4-flash-vision") ||
     normalized === "deepseek/deepseek-v4.1-flash" ||
     normalized === "deepseek/deepseek-v4.1-flash-20260910" ||
-    isKimiModel(normalized) ||
     isGrokModel(normalized) ||
     isAnthropicModel(normalized) ||
     normalized.includes("anthropic/") ||

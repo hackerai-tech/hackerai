@@ -4,7 +4,6 @@ import {
 } from "@/lib/ai/inference";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
-import { PAID_KIMI_RECOVERY_MODEL } from "@/lib/chat/paid-deepseek-recovery";
 import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
 import { getSandboxBrowserGuidance } from "@/lib/ai/browser-guidance";
 import { createBrowserHandoffNoteProjector } from "@/lib/ai/browser-handoff/context";
@@ -402,11 +401,7 @@ export const resolveAgentModelForImageToolResults = (
   // Paid recovery legs stay off the failed DeepSeek route; text-only Ergo
   // continues on Grok 4.6 on Bedrock.
   if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
-  if (
-    modelName === GROK_4_6_BEDROCK_MODEL_KEY ||
-    modelName === PAID_KIMI_RECOVERY_MODEL
-  )
-    return modelName;
+  if (modelName === GROK_4_6_BEDROCK_MODEL_KEY) return modelName;
   // Native Fast, Pro and free Agent DeepSeek need no promotion. The dedicated
   // Standard vision alias also stays on GLM after compaction removes images
   // from the context.

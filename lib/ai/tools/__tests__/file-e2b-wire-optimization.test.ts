@@ -250,7 +250,7 @@ function makeContext(sandbox: unknown): ToolContext {
     backgroundProcessTracker: {} as never,
     ptySessionManager: {} as never,
     mode: "agent",
-    modelName: "model-kimi-k3",
+    modelName: "model-grok-4.6",
     subscription: "pro",
     isE2BSandbox: (() => true) as never,
   };

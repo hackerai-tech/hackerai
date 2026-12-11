@@ -68,7 +68,6 @@ const MODEL_CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
   "deepseek/deepseek-v4-pro-0813": 1_024_000,
   "z-ai/glm-5.3": 1_048_576,
   "z-ai/glm-5.3-flash": 1_048_576,
-  "moonshotai/kimi-k3": 1_048_576,
   "x-ai/grok-4.5": 500_000,
   "x-ai/grok-4.6": 500_000,
   "amazon/ergo-1.0": 1_048_568,

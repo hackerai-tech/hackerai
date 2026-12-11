@@ -36,7 +36,8 @@ import {
 } from "@/lib/ai/tools/utils/sandbox-types";
 import type { CentrifugoSandbox } from "@/lib/ai/tools/utils/centrifugo-sandbox";
 import type { Id } from "@/convex/_generated/dataModel";
-import { KIMI_K3_SLUG, myProvider } from "@/lib/ai/providers";
+import { myProvider } from "@/lib/ai/providers";
+import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
 import {
   isRecoverableStartupCompactionError,
   isCompactionTimeout,
@@ -101,7 +102,7 @@ const SUMMARIZATION_RETRY_MODEL_BY_MODE: Record<ChatMode, string> = {
   ask: "fallback-ask-model",
   agent: "fallback-agent-model",
 };
-const SUMMARIZATION_RETRY_FALLBACK_MODEL_SLUGS = [KIMI_K3_SLUG] as const;
+const SUMMARIZATION_RETRY_FALLBACK_MODEL_SLUGS = [DEEPSEEK_1017_SLUG] as const;
 const SUMMARIZATION_ATTEMPT_ERROR_KEY = "__hackeraiSummarizationAttempt";
 // Final summary-only recovery for a rolling Grok Bedrock checkpoint whose
 // policy chain ends in a GLM Flash timeout. Registered with a 1M context.

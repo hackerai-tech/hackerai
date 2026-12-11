@@ -384,7 +384,7 @@ describe("captureAgentRun", () => {
       providerErrorCategory: "timeout",
       providerErrorStatusCode: 504,
       providerRecoveryAttempts: 2,
-      providerRecoveryModels: ["model-grok-4.6", "model-kimi-k3"],
+      providerRecoveryModels: ["model-grok-4.6", "model-ergo-1.0-bedrock"],
       providerRecoverySucceeded: true,
     });
 
@@ -447,7 +447,7 @@ describe("captureAgentRun", () => {
         provider_error_category: "timeout",
         provider_error_status_code: 504,
         provider_recovery_attempts: 2,
-        provider_recovery_models: ["model-grok-4.6", "model-kimi-k3"],
+        provider_recovery_models: ["model-grok-4.6", "model-ergo-1.0-bedrock"],
         provider_recovery_succeeded: true,
         response_model: "deepseek/deepseek-v4-pro",
         fallback_served: false,

@@ -111,17 +111,6 @@ describe("token-bucket", () => {
       ).toBeCloseTo(1.4);
     });
 
-    it("prices Kimi K3 cached input at OpenRouter's $0.30/M rate", () => {
-      expect(
-        calculateRawModelUsageCostDollars({
-          inputTokens: 1_000_000,
-          outputTokens: 100_000,
-          cacheReadTokens: 800_000,
-          modelName: "moonshotai/kimi-k3-20260715",
-        }),
-      ).toBeCloseTo(2.34);
-    });
-
     it("prices DeepSeek V4 Flash 0731 cached input at OpenRouter's $0.0028/M rate", () => {
       expect(
         calculateRawModelUsageCostDollars({
@@ -681,15 +670,6 @@ describe("token-bucket", () => {
       expect(calculateTokenCost(1_000_000, "output", modelName)).toBe(15840);
     });
 
-    it("should use Kimi K3 pricing ($3.00/$15.00)", () => {
-      expect(calculateTokenCost(1_000_000, "input", "model-kimi-k3")).toBe(
-        36000,
-      );
-      expect(calculateTokenCost(1_000_000, "output", "model-kimi-k3")).toBe(
-        180000,
-      );
-    });
-
     it.each([
       "deepseek/deepseek-v4-flash",
       "deepseek/deepseek-v4-flash-20260423",
@@ -764,14 +744,14 @@ describe("token-bucket", () => {
       // Typical conversation: 2000 input + 500 output tokens
       const defaultCost =
         calculateTokenCost(2000, "input") + calculateTokenCost(500, "output");
-      const kimiK3Cost =
-        calculateTokenCost(2000, "input", "model-kimi-k3") +
-        calculateTokenCost(500, "output", "model-kimi-k3");
+      const grokCost =
+        calculateTokenCost(2000, "input", "model-grok-4.6") +
+        calculateTokenCost(500, "output", "model-grok-4.6");
 
       const defaultConversations = Math.floor(monthlyBudget / defaultCost);
-      const kimiK3Conversations = Math.floor(monthlyBudget / kimiK3Cost);
+      const grokConversations = Math.floor(monthlyBudget / grokCost);
 
-      expect(defaultConversations).toBeGreaterThan(kimiK3Conversations);
+      expect(defaultConversations).toBeGreaterThan(grokConversations);
     });
   });
 

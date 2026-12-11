@@ -15,11 +15,11 @@ import type { SelectedModel, SubscriptionTier } from "@/types";
  *    OpenRouter session when the upstream is unknown);
  * 2. Ergo (any ZDR OpenRouter provider) for text, or Grok 4.6 on Bedrock
  *    when the request has images or PDFs (the Max text/vision split);
- * 3. Kimi K3.
+ * 3. Grok 4.6 on Bedrock when a text Ergo leg fails.
  *
  * Paid recovery never uses GLM 5.3 or GLM 5.3 Flash; free recovery keeps its
- * chains. A paid, non-Max run pays at most DeepSeek 1017's rates for a
- * Bedrock or Kimi recovery step it did not pick.
+ * chains. A paid, non-Max run pays at most DeepSeek 1017's rates for an
+ * Ergo or Bedrock recovery step it did not pick.
  */
 
 /** Keys that only paid routes select. */
@@ -41,8 +41,6 @@ export const GLM_RECOVERY_MODEL_KEYS: ReadonlySet<string> = new Set([
   "model-glm-5.3-flash-agent",
 ]);
 
-export const PAID_KIMI_RECOVERY_MODEL = "model-kimi-k3";
-
 /**
  * Recovery models priced above DeepSeek 1017, by registry key and by the
  * OpenRouter id a subagent step records.
@@ -54,9 +52,6 @@ const PAID_RATE_CAPPED_RECOVERY_MODEL_IDS: ReadonlySet<string> = new Set([
   GROK_4_6_BEDROCK_MODEL_KEY,
   "model-grok-4.6",
   "x-ai/grok-4.6",
-  PAID_KIMI_RECOVERY_MODEL,
-  "moonshotai/kimi-k3",
-  "moonshotai/kimi-k3-20260715",
 ]);
 
 /**
@@ -88,8 +83,9 @@ export const getPaidModelSwitchRecoveryModel = (
 
 /**
  * The next leg after a failed leg of a paid DeepSeek route. A failed DeepSeek
- * leg retries the same model while its provider skip is unused. A model that
- * cannot hold the continuation is skipped; the chain ends after Kimi K3.
+ * leg retries the same model while its provider skip is unused, then falls back
+ * to Ergo (for text) and Grok 4.6 on Bedrock. A model that cannot hold the
+ * continuation is skipped; the chain ends after Grok 4.6 on Bedrock.
  */
 export const getNextPaidDeepSeekRecoveryModel = ({
   failedModel,
@@ -111,13 +107,17 @@ export const getNextPaidDeepSeekRecoveryModel = ({
     if (providerSkipAvailable) return failedModel;
     const switched = getPaidModelSwitchRecoveryModel(needsVision);
     if (fits(switched)) return switched;
-  } else if (
-    failedModel !== MAX_ERGO_MODEL_KEY &&
-    failedModel !== GROK_4_6_BEDROCK_MODEL_KEY
-  ) {
+    if (switched === MAX_ERGO_MODEL_KEY && fits(GROK_4_6_BEDROCK_MODEL_KEY)) {
+      return GROK_4_6_BEDROCK_MODEL_KEY;
+    }
     return undefined;
   }
-  return fits(PAID_KIMI_RECOVERY_MODEL) ? PAID_KIMI_RECOVERY_MODEL : undefined;
+  if (failedModel === MAX_ERGO_MODEL_KEY) {
+    return fits(GROK_4_6_BEDROCK_MODEL_KEY)
+      ? GROK_4_6_BEDROCK_MODEL_KEY
+      : undefined;
+  }
+  return undefined;
 };
 
 export type ModelBillingRateCap = {
@@ -129,8 +129,7 @@ export type ModelBillingRateCap = {
 
 /**
  * A paid, non-Max run pays at most DeepSeek 1017's rates for a recovery step
- * served by Bedrock, Grok 4.6 or Kimi K3, unless that model is the route the
- * run selected.
+ * served by Ergo or Grok 4.6, unless that model is the route the run selected.
  */
 export const getPaidRecoveryBillingRateCap = ({
   routeModel,
