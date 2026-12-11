@@ -2179,6 +2179,235 @@ describe("web request correlation at Agent dispatch", () => {
       jest.useRealTimers();
     }
   });
+
+  describe("a slow run finalization", () => {
+    const pending = <T>() => {
+      let resolve!: (value: T) => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const slowWarnings = (warn: { mock: { calls: unknown[][] } }) =>
+      warn.mock.calls
+        .map(([line]) => {
+          try {
+            return JSON.parse(line as string);
+          } catch {
+            return undefined;
+          }
+        })
+        .filter((entry) => entry?.event === "agent_start_slow_request");
+
+    it.each(["/api/agent", "/api/agent-long"] as const)(
+      "names the blocked token and association awaits on %s, and not earlier stages",
+      async (endpoint) => {
+        jest.useFakeTimers();
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const dispatch = pending<{ id: string }>();
+        const token = pending<string>();
+        const association = pending<unknown>();
+        mockTriggerTask.mockReturnValueOnce(dispatch.promise);
+        mockCreatePublicToken.mockReturnValueOnce(token.promise);
+        mockReplaceActiveTriggerRun.mockReturnValueOnce(association.promise);
+        try {
+          const response = start(endpoint, "full_access", requestId);
+          await jest.advanceTimersByTimeAsync(10_000);
+          let warnings = slowWarnings(warn);
+          expect(warnings).toHaveLength(1);
+          expect(warnings[0].stage).toBe("tasks.trigger");
+          expect(warnings[0]).not.toHaveProperty("run_finalization_step");
+
+          dispatch.resolve({ id: "run-existing" });
+          await jest.advanceTimersByTimeAsync(10_000);
+          warnings = slowWarnings(warn);
+          expect(warnings).toHaveLength(2);
+          // The existing event, unchanged except for the one new field.
+          expect(warnings[1]).toEqual({
+            timestamp: expect.any(String),
+            level: "warn",
+            event: "agent_start_slow_request",
+            service: "hackerai-web",
+            environment: expect.any(String),
+            endpoint,
+            request_id: requestId,
+            user_id: "user-1",
+            chat_id: "chat-1",
+            trigger_run_id: "run-existing",
+            stage: "create_tokens_and_associate_run",
+            run_finalization_step: "create_tokens",
+            elapsed_ms: 20_000,
+          });
+          expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+
+          token.resolve("test-token");
+          await jest.advanceTimersByTimeAsync(10_000);
+          warnings = slowWarnings(warn);
+          expect(warnings).toHaveLength(3);
+          expect(warnings[2]).toMatchObject({
+            stage: "create_tokens_and_associate_run",
+            run_finalization_step: "associate_run",
+            elapsed_ms: 30_000,
+          });
+
+          association.resolve({
+            previousRunId: null,
+            previousApprovalSessionId: null,
+          });
+          expect((await response).status).toBe(200);
+          expect(jest.getTimerCount()).toBe(0);
+          expect(mockCreatePublicToken).toHaveBeenCalledTimes(1);
+          expect(mockCreatePublicToken).toHaveBeenCalledWith({
+            scopes: { read: { runs: ["run-existing"] } },
+            expirationTime: "6h",
+          });
+          expect(mockReplaceActiveTriggerRun).toHaveBeenCalledTimes(1);
+          expect(mockReplaceActiveTriggerRun).toHaveBeenCalledWith(
+            {
+              expectedRunId: null,
+              expectedApprovalSessionId: null,
+              chatId: "chat-1",
+              triggerRunId: "run-existing",
+              approvalSessionId: null,
+            },
+            expect.anything(),
+          );
+          expect(
+            mockCreatePublicToken.mock.invocationCallOrder[0],
+          ).toBeLessThan(
+            mockReplaceActiveTriggerRun.mock.invocationCallOrder[0],
+          );
+          expect(mockCancelAgentTriggerRun).not.toHaveBeenCalled();
+          expect(mockCloseAgentApprovalSession).not.toHaveBeenCalled();
+          expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+        } finally {
+          dispatch.resolve({ id: "run-existing" });
+          token.resolve("test-token");
+          association.resolve(null);
+          warn.mockRestore();
+          jest.useRealTimers();
+        }
+      },
+    );
+
+    it("names a blocked read-back after a lost association response, not the association", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const readBack = pending<unknown>();
+      mockReplaceActiveTriggerRun.mockRejectedValueOnce(
+        new ChatSDKError(
+          "offline:database",
+          "Database temporarily unavailable",
+          {
+            db_operation: "chats.replaceActiveTriggerRun",
+            db_outcome_unknown: true,
+          },
+        ),
+      );
+      getChatById.mockImplementation((args: { id: string }) =>
+        mockReplaceActiveTriggerRun.mock.calls.length > 0
+          ? readBack.promise
+          : readPersistedChat(args),
+      );
+      try {
+        const response = start("/api/agent", "full_access", requestId);
+        await jest.advanceTimersByTimeAsync(10_000);
+        const warnings = slowWarnings(warn);
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toMatchObject({
+          stage: "create_tokens_and_associate_run",
+          run_finalization_step: "association_read_back",
+        });
+
+        readBack.resolve({
+          id: "chat-1",
+          user_id: "user-1",
+          active_trigger_run_id: "run-existing",
+        });
+        expect((await response).status).toBe(200);
+        expect(jest.getTimerCount()).toBe(0);
+        expect(mockReplaceActiveTriggerRun).toHaveBeenCalledTimes(1);
+        expect(mockCancelAgentTriggerRun).not.toHaveBeenCalled();
+        expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+      } finally {
+        readBack.resolve(null);
+        warn.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it("names the blocked holder read and cleanup after a token failure", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const error = jest.spyOn(console, "error").mockImplementation(() => {});
+      const holderRead = pending<unknown>();
+      const cancel = pending<boolean>();
+      mockCreatePublicToken.mockRejectedValueOnce(
+        new Error("claims request failed"),
+      );
+      getChatById.mockImplementation((args: { id: string }) =>
+        mockCreatePublicToken.mock.calls.length > 0
+          ? holderRead.promise
+          : readPersistedChat(args),
+      );
+      mockCancelAgentTriggerRun.mockReturnValueOnce(cancel.promise);
+      try {
+        const response = start("/api/agent", "full_access", requestId);
+        await jest.advanceTimersByTimeAsync(10_000);
+        let warnings = slowWarnings(warn);
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toMatchObject({
+          stage: "create_tokens_and_associate_run",
+          run_finalization_step: "failed_start_holder_read",
+        });
+
+        holderRead.resolve({ id: "chat-1", user_id: "user-1" });
+        await jest.advanceTimersByTimeAsync(10_000);
+        warnings = slowWarnings(warn);
+        expect(warnings).toHaveLength(2);
+        expect(warnings[1]).toMatchObject({
+          stage: "create_tokens_and_associate_run",
+          run_finalization_step: "failed_start_cleanup",
+        });
+
+        cancel.resolve(true);
+        expect((await response).status).toBe(500);
+        expect(jest.getTimerCount()).toBe(0);
+        expect(mockCancelAgentTriggerRun).toHaveBeenCalledWith("run-existing");
+        expect(mockSetActiveTriggerRun).toHaveBeenCalledWith(
+          {
+            chatId: "chat-1",
+            triggerRunId: null,
+            approvalSessionId: null,
+            expectedRunId: "run-existing",
+            clearApprovalPending: true,
+          },
+          expect.anything(),
+        );
+        expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+        // The route failure payload is unchanged.
+        const failures = error.mock.calls
+          .map(([line]) => {
+            try {
+              return JSON.parse(line as string);
+            } catch {
+              return undefined;
+            }
+          })
+          .filter((entry) => entry?.event === "agent_route_failed");
+        expect(failures).toHaveLength(1);
+        expect(failures[0]).not.toHaveProperty("run_finalization_step");
+      } finally {
+        holderRead.resolve(null);
+        cancel.resolve(true);
+        warn.mockRestore();
+        error.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+  });
 });
 
 describe("Agent trigger route lifecycle", () => {

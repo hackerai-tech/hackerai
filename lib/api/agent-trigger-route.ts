@@ -115,6 +115,7 @@ import {
   getAgentTriggerMachine,
   getAgentTriggerPriority,
   isAgentRunAssociationUnconfirmed,
+  type AgentRunFinalizationStep,
   type AgentRunPreviousOwner,
 } from "@/lib/api/agent-run-start";
 
@@ -492,6 +493,7 @@ export const createAgentTriggerPost = ({
     // Observational only: names the existing guard callsite still in progress.
     let guardBoundary: AgentStartGuardBoundary | undefined;
     let goalReconciliationStep: GoalReconciliationStep | undefined;
+    let runFinalizationStep: AgentRunFinalizationStep | undefined;
     const diagnosticContext: {
       requestId?: string;
       userId?: string;
@@ -522,6 +524,9 @@ export const createAgentTriggerPost = ({
             : {}),
           ...(stage === "prepare_desktop_attachments" && desktopAttachmentStep
             ? { desktop_attachment_step: desktopAttachmentStep }
+            : {}),
+          ...(stage === "create_tokens_and_associate_run" && runFinalizationStep
+            ? { run_finalization_step: runFinalizationStep }
             : {}),
           elapsed_ms: Date.now() - routeStartedAt,
         }),
@@ -1521,6 +1526,13 @@ export const createAgentTriggerPost = ({
           approvalSessionId,
           goal: reservedGoal,
           previousOwner,
+          onFinalizationStep: (step) => {
+            runFinalizationStep = step;
+          },
+        }).finally(() => {
+          // Only an in-flight finalizer await is named; goal release and error
+          // handling after it are not finalization steps.
+          runFinalizationStep = undefined;
         });
       // The associated worker owns this generation, even if response creation fails.
       reservedGoal = undefined;
