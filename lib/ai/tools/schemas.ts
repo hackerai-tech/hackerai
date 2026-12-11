@@ -310,6 +310,7 @@ export const createFileToolSchema = ({
     "If the range parameter is not specified, the entire file will be read by default.",
     "Oversized files are not loaded in full; read will return file metadata and range guidance instead.",
     "Omit range when reading a small file in full; pass a specific line range when inspecting a known region of a large file or following truncation range hints.",
+    "DO NOT read files that were just written, as their content remains in context.",
   ];
   const instructionsDescription = instructions
     .filter((instruction): instruction is string => Boolean(instruction))
