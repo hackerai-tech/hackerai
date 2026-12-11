@@ -10,6 +10,7 @@ import { getConvexClient } from "@/lib/db/convex-client";
 import {
   captureContainsStepExchange,
   resolveAllowedCapturePath,
+  resolveAllowedCapturePaths,
 } from "./bounty-capture-verification";
 import {
   BountyReportError,
@@ -212,28 +213,47 @@ const resolveStepProvenances = async (
     return pending;
   };
 
+  const allowedPaths = resolveAllowedCapturePaths(finding.evidence_refs);
   const provenances: Array<BountyStep["provenance"]> = [];
   for (const step of steps) {
     abortSignal?.throwIfAborted();
-    if (!step.request || !step.capture_ref) {
+    if (!step.request) {
       provenances.push("reconstructed");
       continue;
     }
-    const allowedPath = resolveAllowedCapturePath(
-      step.capture_ref,
-      finding.evidence_refs,
-    );
-    if (!allowedPath) {
-      provenances.push("reconstructed");
+    if (step.capture_ref?.trim()) {
+      const allowedPath = resolveAllowedCapturePath(
+        step.capture_ref,
+        finding.evidence_refs,
+      );
+      if (!allowedPath) {
+        provenances.push("reconstructed");
+        continue;
+      }
+      const content = await loadFile(allowedPath);
+      abortSignal?.throwIfAborted();
+      provenances.push(
+        content !== null && captureContainsStepExchange(content, step)
+          ? "captured"
+          : "reconstructed",
+      );
       continue;
     }
-    const content = await loadFile(allowedPath);
-    abortSignal?.throwIfAborted();
-    provenances.push(
-      content !== null && captureContainsStepExchange(content, step)
-        ? "captured"
-        : "reconstructed",
-    );
+
+    // No capture_ref: search the finding's saved evidence files. Only a unique
+    // match counts as captured; zero or multiple matches stay reconstructed so
+    // an explicit capture_ref is required to disambiguate.
+    let matches = 0;
+    for (const candidatePath of allowedPaths) {
+      abortSignal?.throwIfAborted();
+      const content = await loadFile(candidatePath);
+      abortSignal?.throwIfAborted();
+      if (content !== null && captureContainsStepExchange(content, step)) {
+        matches += 1;
+        if (matches > 1) break;
+      }
+    }
+    provenances.push(matches === 1 ? "captured" : "reconstructed");
   }
   return provenances;
 };

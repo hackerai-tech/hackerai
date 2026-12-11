@@ -69,6 +69,26 @@ export const resolveAllowedCapturePath = (
 };
 
 /**
+ * Resolves all safe file paths recorded in `finding.evidence_refs`, preserving
+ * order and deduplicating aliases (such as `file:/path` and `/path:line`).
+ */
+export const resolveAllowedCapturePaths = (
+  evidenceRefs: readonly string[] | undefined,
+): string[] => {
+  if (!evidenceRefs?.length) return [];
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  for (const ref of evidenceRefs) {
+    const allowedPath = safeEvidencePath(ref);
+    if (allowedPath && !seen.has(allowedPath)) {
+      seen.add(allowedPath);
+      paths.push(allowedPath);
+    }
+  }
+  return paths;
+};
+
+/**
  * Matches `needle` inside `haystack`, allowing Agent placeholders such as
  * `<USER_A_SESSION>` to stand in for non-empty captured text while requiring
  * every literal segment to appear in order.

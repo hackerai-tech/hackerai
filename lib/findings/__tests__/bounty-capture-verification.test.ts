@@ -3,6 +3,7 @@ import { describe, expect, it } from "@jest/globals";
 import {
   captureContainsStepExchange,
   resolveAllowedCapturePath,
+  resolveAllowedCapturePaths,
 } from "../bounty-capture-verification";
 import type { BountyRequest, BountyResponse } from "../bounty-report";
 
@@ -75,6 +76,23 @@ describe("resolveAllowedCapturePath", () => {
     expect(resolveAllowedCapturePath("/workspace/evidence/idor.http", [])).toBe(
       null,
     );
+  });
+
+  it("collects unique safe capture paths from finding evidence_refs in order", () => {
+    expect(
+      resolveAllowedCapturePaths([
+        "https://app.example.test/api/v2/drafts/10482",
+        "/workspace/evidence/../etc/passwd",
+        "/workspace/evidence/idor.http\0.txt",
+        "file:/workspace/evidence/setup.http#L1-L20",
+        "/workspace/evidence/setup.http",
+        "/workspace/evidence/exploit.http",
+      ]),
+    ).toEqual([
+      "/workspace/evidence/setup.http",
+      "/workspace/evidence/exploit.http",
+    ]);
+    expect(resolveAllowedCapturePaths(undefined)).toEqual([]);
   });
 });
 

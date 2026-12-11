@@ -847,7 +847,7 @@ describe("per-step capture provenance", () => {
       "reconstructed",
       "reconstructed",
     ]);
-    expect(reader).not.toHaveBeenCalled();
+    expect(reader).not.toHaveBeenCalledWith("/etc/passwd", expect.anything());
   });
 
   it("fails closed to reconstructed when the capture file is missing, unreadable, or mismatched", async () => {
@@ -966,5 +966,140 @@ describe("per-step capture provenance", () => {
       }),
     ).rejects.toThrow("stopped");
     expect(tables.finding_bounty_reports).toHaveLength(1);
+  });
+
+  it("auto-finds a unique matching capture in evidence_refs when capture_ref is omitted", async () => {
+    finding.evidence_refs = [
+      "https://app.example.test/api/v2/drafts",
+      `file:${SETUP_REF}#L1-L15`,
+      SETUP_REF,
+      EXPLOIT_REF,
+    ];
+    const reader = filesReader({
+      [SETUP_REF]: setupCapture,
+      [EXPLOIT_REF]: exploitCapture,
+    });
+    const base = input();
+    const result = await compose({
+      readCaptureFile: reader,
+      steps: [base.steps[0], base.steps[1]],
+    });
+    expect(result).toMatchObject({ success: true });
+    const stored = JSON.parse(
+      tables.finding_bounty_reports[0].report,
+    ) as BountyReport;
+    expect(stored.steps.map((step) => step.provenance)).toEqual([
+      "captured",
+      "captured",
+    ]);
+    // Each unique evidence file is read at most once across both steps.
+    expect(reader).toHaveBeenCalledTimes(2);
+    expect((result as any).checks).toContainEqual({
+      id: "steps",
+      status: "pass",
+      message: "A capture file backs every request.",
+    });
+  });
+
+  it("stays reconstructed when multiple evidence files match without capture_ref, and accepts capture_ref to disambiguate without scanning", async () => {
+    const EXPLOIT_COPY_REF = "/workspace/evidence/exploit-copy.http";
+    finding.evidence_refs = [SETUP_REF, EXPLOIT_REF, EXPLOIT_COPY_REF];
+    const reader = filesReader({
+      [SETUP_REF]: setupCapture,
+      [EXPLOIT_REF]: exploitCapture,
+      [EXPLOIT_COPY_REF]: exploitCapture,
+    });
+    const base = input();
+
+    // Without capture_ref: step 1 has one match -> captured; step 2 matches two files -> reconstructed.
+    await compose({
+      readCaptureFile: reader,
+      steps: [base.steps[0], base.steps[1]],
+    });
+    const ambiguous = JSON.parse(
+      tables.finding_bounty_reports[0].report,
+    ) as BountyReport;
+    expect(ambiguous.steps.map((step) => step.provenance)).toEqual([
+      "captured",
+      "reconstructed",
+    ]);
+
+    // With explicit capture_ref on both steps: disambiguates step 2 and never reads the third file.
+    const targetedReader = filesReader({
+      [SETUP_REF]: setupCapture,
+      [EXPLOIT_REF]: exploitCapture,
+      [EXPLOIT_COPY_REF]: exploitCapture,
+    });
+    await compose({
+      readCaptureFile: targetedReader,
+      steps: [
+        { ...base.steps[0], capture_ref: SETUP_REF },
+        { ...base.steps[1], capture_ref: EXPLOIT_REF },
+      ],
+    });
+    const disambiguated = JSON.parse(
+      tables.finding_bounty_reports[1].report,
+    ) as BountyReport;
+    expect(disambiguated.steps.map((step) => step.provenance)).toEqual([
+      "captured",
+      "captured",
+    ]);
+    expect(targetedReader).toHaveBeenCalledTimes(2);
+    expect(targetedReader).not.toHaveBeenCalledWith(
+      EXPLOIT_COPY_REF,
+      expect.anything(),
+    );
+
+    // When an explicit allowed capture_ref mismatches, do not fall back to scanning other evidence files.
+    const mismatchReader = filesReader({
+      [SETUP_REF]: setupCapture,
+      [EXPLOIT_REF]: exploitCapture,
+    });
+    await compose({
+      readCaptureFile: mismatchReader,
+      steps: [
+        { ...base.steps[0], capture_ref: EXPLOIT_REF },
+        { ...base.steps[1], capture_ref: EXPLOIT_REF },
+      ],
+    });
+    const noFallback = JSON.parse(
+      tables.finding_bounty_reports[2].report,
+    ) as BountyReport;
+    expect(noFallback.steps.map((step) => step.provenance)).toEqual([
+      "reconstructed",
+      "captured",
+    ]);
+    expect(mismatchReader).toHaveBeenCalledTimes(1);
+    expect(mismatchReader).not.toHaveBeenCalledWith(
+      SETUP_REF,
+      expect.anything(),
+    );
+  });
+
+  it("stays reconstructed without capture_ref when no evidence file matches the step", async () => {
+    const OTHER_REF = "/workspace/evidence/other.http";
+    finding.evidence_refs = [OTHER_REF];
+    const reader = filesReader({
+      [OTHER_REF]: [
+        "GET /api/v2/health HTTP/1.1",
+        "Host: app.example.test",
+        "",
+        "HTTP/1.1 200 OK",
+        "",
+        "ok",
+      ].join("\n"),
+    });
+    const base = input();
+    await compose({
+      readCaptureFile: reader,
+      steps: [base.steps[0], base.steps[1]],
+    });
+    const stored = JSON.parse(
+      tables.finding_bounty_reports[0].report,
+    ) as BountyReport;
+    expect(stored.steps.map((step) => step.provenance)).toEqual([
+      "reconstructed",
+      "reconstructed",
+    ]);
   });
 });
