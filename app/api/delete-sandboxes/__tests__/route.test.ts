@@ -10,6 +10,7 @@ import {
   CloudWorkspaceUnavailableError,
 } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
+import { getEvidenceHoldRefusal } from "@/lib/evidence-holds";
 import { ChatSDKError } from "@/lib/errors";
 import { POST } from "../route";
 
@@ -35,6 +36,9 @@ jest.mock("@/lib/api/agent-deletion-cleanup", () => ({
 }));
 jest.mock("@/lib/suspensions", () => ({
   assertUserCanAccessChatHistory: jest.fn(),
+}));
+jest.mock("@/lib/evidence-holds", () => ({
+  getEvidenceHoldRefusal: jest.fn().mockResolvedValue(null),
 }));
 
 jest.mock("@/lib/posthog/server", () => ({
@@ -161,6 +165,17 @@ describe("POST /api/delete-sandboxes", () => {
 
     await expect(POST({} as any)).resolves.toBe(refusal);
     expect(assertUserCanAccessChatHistory).toHaveBeenCalledWith("user_123");
+    expect(mockGetActiveTriggerRunsForUser).not.toHaveBeenCalled();
+    expect(mockCancelSubagentsForUserDeletion).not.toHaveBeenCalled();
+    expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();
+  });
+
+  it("refuses a held account before stopping any run", async () => {
+    const refusal = { status: 403 } as Response;
+    jest.mocked(getEvidenceHoldRefusal).mockResolvedValueOnce(refusal);
+
+    await expect(POST({} as any)).resolves.toBe(refusal);
+    expect(getEvidenceHoldRefusal).toHaveBeenCalledWith("user_123");
     expect(mockGetActiveTriggerRunsForUser).not.toHaveBeenCalled();
     expect(mockCancelSubagentsForUserDeletion).not.toHaveBeenCalled();
     expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();

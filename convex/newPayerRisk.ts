@@ -1,8 +1,8 @@
 import { paginationOptsValidator } from "convex/server";
-import { getDocumentSize, v } from "convex/values";
+import { v } from "convex/values";
 import { query } from "./lib/serviceFunctions";
 import { validateServiceKey } from "./lib/utils";
-import { extractMessageTextWithCoverage } from "./lib/messageText";
+import { readReviewMessageExcerpt } from "./lib/reviewMessageExcerpt";
 import {
   NEW_PAYER_FREE_USE_WINDOW_MS,
   NEW_PAYER_SCORE_DELAY_MS,
@@ -91,8 +91,6 @@ export const usageSummary = query({
   },
 });
 
-/** Text messages returned for one review. */
-const MAX_REVIEW_MESSAGES = 120;
 /**
  * Per-message text limits. The scheduled review's prompt budget is small, so
  * it clips each message. The explanation of a flagged account reads each
@@ -104,23 +102,13 @@ const REVIEW_READS = {
   review: { messageChars: 4_000, totalChars: Number.POSITIVE_INFINITY },
   explanation: { messageChars: 16_000, totalChars: 500_000 },
 } as const;
-/**
- * Stops the scan well inside Convex's per-query read limit. Agent messages can
- * carry large tool output, so the budget counts whole stored documents.
- */
-const REVIEW_READ_BYTES = 6 * 1024 * 1024;
-/**
- * Distinct chats checked for deletion. Each check is one index read, so this
- * keeps the query far below Convex's per-query index range limit.
- */
-const MAX_REVIEW_CHAT_LOOKUPS = 500;
 
 /**
  * Visible text of a new payer's messages from the week before their first
  * payment through the day after, oldest first, for the AI review of
- * accounts the risk score selects. Copied and hidden messages, tool, reasoning
- * and file parts, and chats being deleted are left out. The caller redacts
- * the text before any model sees it and stores only the review's labels.
+ * accounts the risk score selects. See readReviewMessageExcerpt for what is
+ * left out. The caller redacts the text before any model sees it and stores
+ * only the review's labels.
  */
 export const reviewMessages = query({
   args: {
@@ -141,66 +129,13 @@ export const reviewMessages = query({
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-    const limits = REVIEW_READS[args.read ?? "review"];
-
-    const messages: { role: "user" | "assistant"; text: string }[] = [];
-    const chatDeleting = new Map<string, boolean>();
-    let bytesRead = 0;
-    let charsReturned = 0;
-    let truncated = false;
-    for await (const message of ctx.db
-      .query("messages")
-      .withIndex("by_user_id", (q) =>
-        q
-          .eq("user_id", args.userId)
-          .gte("_creationTime", args.paidAt - NEW_PAYER_FREE_USE_WINDOW_MS)
-          .lt("_creationTime", args.paidAt + NEW_PAYER_SCORE_DELAY_MS),
-      )
-      .order("asc")) {
-      if (
-        messages.length >= MAX_REVIEW_MESSAGES ||
-        bytesRead >= REVIEW_READ_BYTES
-      ) {
-        truncated = true;
-        break;
-      }
-      bytesRead += getDocumentSize(message);
-      // Forks and branches assign copies to the new chat owner while keeping
-      // the original text and role. Exclude those copies from review evidence.
-      if (
-        message.source_message_id !== undefined ||
-        message.is_hidden === true ||
-        (message.role !== "user" && message.role !== "assistant")
-      ) {
-        continue;
-      }
-      let deleting = chatDeleting.get(message.chat_id);
-      if (deleting === undefined) {
-        if (chatDeleting.size >= MAX_REVIEW_CHAT_LOOKUPS) {
-          truncated = true;
-          break;
-        }
-        const chat = await ctx.db
-          .query("chats")
-          .withIndex("by_chat_id", (q) => q.eq("id", message.chat_id))
-          .unique();
-        deleting =
-          !chat || chat.user_id !== args.userId || !!chat.deletion_started_at;
-        chatDeleting.set(message.chat_id, deleting);
-      }
-      if (deleting) continue;
-      const { text, truncated: messageTruncated } =
-        extractMessageTextWithCoverage(message.parts, limits.messageChars);
-      truncated ||= messageTruncated;
-      if (!text) continue;
-      if (charsReturned + text.length > limits.totalChars) {
-        truncated = true;
-        break;
-      }
-      charsReturned += text.length;
-      messages.push({ role: message.role, text });
-    }
-    return { messages, truncated };
+    return await readReviewMessageExcerpt(ctx, {
+      userId: args.userId,
+      from: args.paidAt - NEW_PAYER_FREE_USE_WINDOW_MS,
+      to: args.paidAt + NEW_PAYER_SCORE_DELAY_MS,
+      keep: "oldest",
+      ...REVIEW_READS[args.read ?? "review"],
+    });
   },
 });
 

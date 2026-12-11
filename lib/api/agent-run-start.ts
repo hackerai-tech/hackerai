@@ -282,6 +282,19 @@ const logReplacementCancelResponse = (
   }
 };
 
+/**
+ * The finalization await in progress, for slow-start diagnostics only. Unlike
+ * the failure stage, read-back and cleanup awaits keep their own names.
+ */
+export type AgentRunFinalizationStep =
+  | "create_tokens"
+  | "cancel_previous_run"
+  | "close_previous_session"
+  | "associate_run"
+  | "association_read_back"
+  | "failed_start_holder_read"
+  | "failed_start_cleanup";
+
 /** The chat's run owner, read before dispatch for an ordinary start. */
 export type AgentRunPreviousOwner = {
   runId: string | null;
@@ -296,6 +309,7 @@ export const finalizeStartedAgentRun = async ({
   approvalSessionId,
   goal,
   previousOwner,
+  onFinalizationStep,
 }: {
   chatId: string;
   userId: string;
@@ -305,7 +319,15 @@ export const finalizeStartedAgentRun = async ({
   expectedRunId?: string | null;
   // Required without a goal: the owner snapshot read before dispatch.
   previousOwner?: AgentRunPreviousOwner;
+  onFinalizationStep?: (step: AgentRunFinalizationStep) => void;
 }): Promise<StartedAgentRunAccess> => {
+  const reportStep = (step: AgentRunFinalizationStep) => {
+    try {
+      onFinalizationStep?.(step);
+    } catch {
+      // Optional diagnostics must not change finalization.
+    }
+  };
   let failureStage:
     | "create_tokens"
     | "associate_run"
@@ -313,6 +335,7 @@ export const finalizeStartedAgentRun = async ({
     | "close_previous_session" = "create_tokens";
   let access: StartedAgentRunAccess | undefined;
   try {
+    reportStep("create_tokens");
     const [publicAccessToken, approvalSessionPublicAccessToken] =
       await Promise.all([
         auth.createPublicToken({
@@ -358,6 +381,7 @@ export const finalizeStartedAgentRun = async ({
         // A failed close must remain discoverable by Stop or a later send.
         if (previousRunId && previousRunId !== runId) {
           failureStage = "cancel_previous_run";
+          reportStep("cancel_previous_run");
           await cancelAgentTriggerRun(previousRunId, () =>
             logReplacementCancelResponse(previousRunId, runId),
           );
@@ -367,6 +391,7 @@ export const finalizeStartedAgentRun = async ({
           expectedApprovalSessionId !== approvalSessionId
         ) {
           failureStage = "close_previous_session";
+          reportStep("close_previous_session");
           await closeAgentApprovalSession(
             expectedApprovalSessionId,
             "agent-run-replaced",
@@ -376,6 +401,7 @@ export const finalizeStartedAgentRun = async ({
     }
 
     failureStage = "associate_run";
+    reportStep("associate_run");
     // An isolated client: an unrelated chat's pending write on the process
     // singleton cannot hold this admission's association in the SDK queue.
     const association = await withAgentConvexScope(
@@ -433,6 +459,7 @@ export const finalizeStartedAgentRun = async ({
       failureStage === "associate_run" &&
       isConvexOutcomeUnknownError(error)
     ) {
+      reportStep("association_read_back");
       const readBack = await confirmStartedRunAssociation({
         chatId,
         userId,
@@ -485,6 +512,7 @@ export const finalizeStartedAgentRun = async ({
     // run's only user. Clean up only once the chat is read and does not hold
     // the run. An association rejection never leaves this run attached.
     if (failureStage !== "associate_run") {
+      reportStep("failed_start_holder_read");
       const holder = await readFailedStartRunHolder(chatId, runId);
       if (holder !== "unattached") {
         try {
@@ -521,6 +549,7 @@ export const finalizeStartedAgentRun = async ({
     // A started run must never be returned when its chat association fails.
     // Close both resources because Session close and run cancellation are
     // independently idempotent and either one may already be terminal.
+    reportStep("failed_start_cleanup");
     const cleanupResults = await Promise.allSettled([
       closeAgentApprovalSession(
         approvalSessionId,

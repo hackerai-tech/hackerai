@@ -170,10 +170,6 @@ jest.mock("next/navigation", () => ({
   })),
 }));
 
-jest.mock("react-hotkeys-hook", () => ({
-  useHotkeys: jest.fn(),
-}));
-
 jest.mock("@/hooks/use-mobile", () => ({
   useIsMobile: jest.fn(() => false),
 }));

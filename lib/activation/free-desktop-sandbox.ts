@@ -15,16 +15,12 @@ interface FreeDesktopSandboxState {
 
 export function resolveFreeDesktopSandboxPreference({
   sandboxPreference,
-  desktopBridgeActive,
-  localConnections,
 }: FreeDesktopSandboxState): SandboxPreference {
   // A disconnected computer is still the selected computer. Only choose a
   // default when the current environment is Cloud, which free Agent cannot use.
   if (sandboxPreference !== "e2b") {
     return sandboxPreference;
   }
-
-  if (desktopBridgeActive) return "desktop";
 
   return "desktop";
 }

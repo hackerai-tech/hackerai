@@ -46,6 +46,13 @@ describe("retest reminder timing", () => {
     expect(retestScheduleName("  IDOR  ")).toBe("Retest: IDOR");
     expect(retestScheduleName("x".repeat(200))).toHaveLength(80);
   });
+
+  it("drops an emoji the 80-character cut would split in half", () => {
+    // "Retest: " plus 71 characters leaves one code unit for the emoji's two.
+    expect(retestScheduleName(`${"x".repeat(71)}🔓 bypass`)).toBe(
+      `Retest: ${"x".repeat(71)}`,
+    );
+  });
 });
 
 describe("retest reminder message", () => {

@@ -1466,6 +1466,25 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // owner, request acceptance or a cause. Absent is unmeasured (older helper, any
   // unverified sample or record, budget, cap or any other stage or exit).
   capture_completed_open_preconnect_held_v1?: "present" | "absent";
+  // Browser Preview GET's own fresh observed status only (no OPEN deferral needed), a
+  // delivered exit3 awaiting_response beside the queue counts above with exactly one
+  // held and at least one pending, after the selected session's sticky OPEN that
+  // completed with exit 0 and its latest wrapper, a recent live STARTED other command of
+  // class other whose exact incarnation is visible: whether that held connection's inode
+  // was already held in one sample taken before the helper connected (same socket, daemon
+  // PID and start ticks, listener and records). A timing observation, not which client
+  // it is, the wrapper's command, the lock owner, request acceptance or a cause. Absent
+  // is unmeasured (older helper, any unverified sample or record, budget, cap or any
+  // other stage or exit).
+  capture_live_other_preconnect_held_v1?: "present" | "absent";
+  // Likewise beside that same recent live STARTED other wrapper and successful sticky OPEN
+  // with its daemon PID recorded and visible to this UID, but with none pending and two to
+  // four held: how many of those held connections' inodes the one pre-connect sample also
+  // held (same socket, daemon PID and start ticks, listener and records). Sampled private
+  // set overlap only, not ownership, which client, the wrapper's command, the lock owner,
+  // request acceptance or a cause. Absent is unmeasured (older helper, any unverified
+  // sample or record, contradictory code, budget, cap or any other stage, count or exit).
+  capture_multiheld_preconnect_overlap_v1?: "none" | "some" | "all";
   capture_close_receipt_version?: 1;
   capture_close_receipt_status?:
     "unavailable" | "not_observed" | "unreadable" | "recorded";
@@ -2088,6 +2107,8 @@ export async function captureBrowserFrame(
         | "capture_active_other_command_v1"
         | "capture_failed_open_listener_queue_v1"
         | "capture_completed_open_preconnect_held_v1"
+        | "capture_live_other_preconnect_held_v1"
+        | "capture_multiheld_preconnect_overlap_v1"
         | "capture_close_receipt_version"
         | "capture_close_receipt_status"
         | "capture_close_phase"
@@ -2549,6 +2570,61 @@ export async function captureBrowserFrame(
                 )
                   precondition.capture_completed_open_preconnect_held_v1 =
                     completedPreconnectHeld === 1 ? "present" : "absent";
+                // Likewise, beside the completed OPEN branch above and the latest
+                // wrapper's recent live STARTED other command of class other.
+                const liveOtherStatusDeadline =
+                  stage === "stream_status" &&
+                  statusObservesFresh &&
+                  statusRejection?.error === error &&
+                  statusRejection.phase === "wait" &&
+                  statusRejection.timeoutOrigin === undefined &&
+                  precondition.capture_open_phase === "completed" &&
+                  precondition.capture_open_exit_code === 0 &&
+                  precondition.capture_open_age !== undefined &&
+                  precondition.capture_open_age !== "unknown" &&
+                  precondition.capture_wrapper_action === "other" &&
+                  precondition.capture_wrapper_phase === "started" &&
+                  precondition.capture_wrapper_session_matches === true &&
+                  precondition.capture_wrapper_process_visibility ===
+                    "same_incarnation_visible" &&
+                  precondition.capture_wrapper_command_class === "other" &&
+                  (precondition.capture_wrapper_age === "lt10s" ||
+                    precondition.capture_wrapper_age === "lt60s") &&
+                  Buffer.byteLength(stdout, "utf8") <= 544;
+                const liveOtherPreconnectHeld = parsed?.g;
+                if (
+                  liveOtherStatusDeadline &&
+                  queue[1] >= 1 &&
+                  queue[2] === 1 &&
+                  // The helper never sends both codes; either beside the other is malformed.
+                  parsed?.h === undefined &&
+                  (liveOtherPreconnectHeld === 1 ||
+                    liveOtherPreconnectHeld === 2)
+                )
+                  precondition.capture_live_other_preconnect_held_v1 =
+                    liveOtherPreconnectHeld === 1 ? "present" : "absent";
+                // This also requires a recorded daemon PID visible to the same UID,
+                // no pending connections, and two to four held. The packet cannot
+                // include a one-held or other OPEN diagnostic alongside m.
+                const multiHeldOverlap = parsed?.m;
+                if (
+                  liveOtherStatusDeadline &&
+                  precondition.capture_daemon_pid_status === "recorded" &&
+                  precondition.capture_daemon_process_visibility ===
+                    "same_uid" &&
+                  queue[1] === 0 &&
+                  queue[2] >= 2 &&
+                  queue[2] <= 4 &&
+                  ["h", "g", "ph1", "fq1"].every(
+                    (key) => parsed?.[key] === undefined,
+                  ) &&
+                  (multiHeldOverlap === 1 ||
+                    multiHeldOverlap === 2 ||
+                    multiHeldOverlap === 3)
+                )
+                  precondition.capture_multiheld_preconnect_overlap_v1 = (
+                    ["none", "some", "all"] as const
+                  )[multiHeldOverlap - 1];
               }
               // Only this request's own OPEN opt-in, at its status lookup's delivered
               // exit3 (never an SDK wait origin), beside the same published records the

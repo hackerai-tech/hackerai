@@ -35,6 +35,10 @@ type SuspensionCategory =
 
 type FraudHandlerOutcome = { customerId: string; reason: string } | null;
 
+const LINK_RADAR_REPORT_UNSUPPORTED = "link_radar_report_unsupported";
+const CARD_ONLY_FRAUD_REPORT_MESSAGE =
+  "fraud_details is only applicable to charges with 'card' as the source";
+
 async function beginCustomerCleanup(
   eventId: string,
   claimToken: string,
@@ -89,6 +93,8 @@ async function cancelAllSubscriptions(customerId: string): Promise<void> {
   } while (startingAfter);
 
   for (const sub of subscriptions) {
+    if (sub.status === "canceled") continue;
+
     try {
       await stripe.subscriptions.cancel(sub.id as string);
     } catch (err) {
@@ -231,8 +237,16 @@ async function markCustomerBlocked(
  * stops the same card from paying again on another account. Report before
  * detaching cards. A failure stops cleanup with the cards still attached, and
  * the claim ledger sends the event to manual review like other cleanup steps.
+ *
+ * Stripe accepts this report only for card charges. For a Link early fraud
+ * warning or fraudulent dispute, its exact card-only rejection returns false
+ * so the caller can queue durable review without detaching or blocking the
+ * customer.
  */
-async function reportChargeFraudulent(chargeId: string): Promise<void> {
+async function reportChargeFraudulent(
+  chargeId: string,
+  isLinkCharge: boolean,
+): Promise<boolean> {
   try {
     await stripe.charges.update(chargeId, {
       fraud_details: { user_report: "fraudulent" },
@@ -242,10 +256,20 @@ async function reportChargeFraudulent(chargeId: string): Promise<void> {
       console.log(
         `[Fraud Webhook] Fraud report skipped for charge ${chargeId}: resource_missing`,
       );
-      return;
+      return true;
+    }
+    if (
+      isLinkCharge &&
+      err instanceof Stripe.errors.StripeInvalidRequestError &&
+      err.statusCode === 400 &&
+      err.param === "fraud_details" &&
+      err.message === CARD_ONLY_FRAUD_REPORT_MESSAGE
+    ) {
+      return false;
     }
     throw err;
   }
+  return true;
 }
 
 /** Resolve Stripe customer ID from a charge. */
@@ -340,6 +364,7 @@ async function blockFraudulentUser(
   sourceCreatedUnix: number,
   eventId: string,
   claimToken: string,
+  isLinkCharge = false,
 ): Promise<FraudHandlerOutcome> {
   // Suspend first so a customer deleted during Stripe cleanup cannot prevent
   // the local safety control from being applied. The upsert is replay-safe.
@@ -368,8 +393,10 @@ async function blockFraudulentUser(
   }
   await expireOpenCheckoutSessions(customerId);
   await cancelAllSubscriptions(customerId);
-  if (chargeId) {
-    await reportChargeFraudulent(chargeId);
+  if (chargeId && !(await reportChargeFraudulent(chargeId, isLinkCharge))) {
+    // Cleanup has started, so keep the claim in review rather than completing
+    // or replaying it. Support decides the Link account disposition.
+    return { customerId, reason: LINK_RADAR_REPORT_UNSUPPORTED };
   }
   await detachAllPaymentMethods(customerId);
   await markCustomerBlocked(customerId, metadataReason);
@@ -431,6 +458,7 @@ async function handleEarlyFraudWarning(
       warning.created,
       eventId,
       claimToken,
+      charge.payment_method_details?.type === "link",
     );
   }
   return null;
@@ -489,6 +517,7 @@ async function handleDisputeCreated(
       dispute.created,
       eventId,
       claimToken,
+      charge.payment_method_details?.type === "link",
     );
   } else {
     // Non-fraudulent dispute (unrecognized, duplicate, product issue, etc.).

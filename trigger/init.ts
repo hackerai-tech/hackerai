@@ -10,7 +10,9 @@ registerServiceTransportObserver();
 tasks.middleware(
   "bounded-service-query-recovery",
   async ({ task, signal, next }) => {
-    if (task === "agent-long" || task === "hackerai-subagent") {
+    if (task === "agent-long") {
+      await runWithServiceQueryRecovery(next, signal, { agentLongRun: true });
+    } else if (task === "hackerai-subagent") {
       await runWithServiceQueryRecovery(next, signal);
     } else {
       await next();

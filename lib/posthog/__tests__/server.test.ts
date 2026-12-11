@@ -24,10 +24,7 @@ jest.mock("@/lib/posthog/logs", () => ({
 }));
 
 const {
-  arePostHogSurveyFlagsEnabled,
-  getPostHogFeatureFlagForUser,
   getPostHogBooleanFlagDecisionForUser,
-  getPostHogFeatureFlagValueForUser,
   getPostHogFeatureFlagRawValueForUser,
   getPostHogFeatureFlagVariantForUser,
   phLogger,
@@ -104,43 +101,6 @@ describe("phLogger", () => {
     mockEmitPostHogLog.mockClear();
   });
 
-  it("requires all headless survey targeting flags and fails closed on missing flags", async () => {
-    const keys = ["survey-rollout", "survey-targeting"];
-    mockGetFlag.mockReturnValue(true);
-    mockEvaluateFlags.mockResolvedValue({ getFlag: mockGetFlag });
-    await expect(arePostHogSurveyFlagsEnabled(keys, "user")).resolves.toBe(
-      true,
-    );
-    expect(mockEvaluateFlags).toHaveBeenCalledWith("user", { flagKeys: keys });
-    mockGetFlag.mockImplementation((key: string) =>
-      key === "survey-rollout" ? true : undefined,
-    );
-    await expect(arePostHogSurveyFlagsEnabled(keys, "user")).resolves.toBe(
-      false,
-    );
-    mockEvaluateFlags.mockRejectedValueOnce(new Error("timeout"));
-    await expect(arePostHogSurveyFlagsEnabled(keys, "user")).resolves.toBe(
-      false,
-    );
-  });
-
-  it("evaluates boolean flags for the authenticated distinct id and fails closed", async () => {
-    mockGetFlag.mockReturnValueOnce(true);
-    mockEvaluateFlags.mockResolvedValueOnce({ getFlag: mockGetFlag });
-    await expect(
-      getPostHogFeatureFlagForUser("agent-subagents", "user_123"),
-    ).resolves.toBe(true);
-    expect(mockEvaluateFlags).toHaveBeenCalledWith("user_123", {
-      flagKeys: ["agent-subagents"],
-    });
-    expect(mockGetFlag).toHaveBeenCalledWith("agent-subagents");
-
-    mockEvaluateFlags.mockRejectedValueOnce(new Error("unavailable"));
-    await expect(
-      getPostHogFeatureFlagForUser("agent-subagents", "user_123"),
-    ).resolves.toBe(false);
-  });
-
   it("distinguishes a disabled boolean flag from an unavailable evaluation", async () => {
     mockGetFlag.mockReturnValueOnce(false);
     mockEvaluateFlags.mockResolvedValueOnce({ getFlag: mockGetFlag });
@@ -150,16 +110,6 @@ describe("phLogger", () => {
     mockEvaluateFlags.mockRejectedValueOnce(new Error("private service error"));
     await expect(
       getPostHogBooleanFlagDecisionForUser("history", "user"),
-    ).resolves.toBeNull();
-    mockGetFlag.mockReturnValueOnce(false);
-    mockEvaluateFlags.mockResolvedValueOnce({ getFlag: mockGetFlag });
-    await expect(
-      getPostHogFeatureFlagValueForUser("example-feature-flag", "user_123"),
-    ).resolves.toBe(false);
-
-    mockEvaluateFlags.mockRejectedValueOnce(new Error("unavailable"));
-    await expect(
-      getPostHogFeatureFlagValueForUser("example-feature-flag", "user_123"),
     ).resolves.toBeNull();
   });
 

@@ -639,4 +639,84 @@ describe("sandbox acquisition serialization", () => {
       e2bCostDollars: E2B_COST_PER_MS * 4_000,
     });
   });
+
+  it("omits the login-save handler when allowSavedLoginSaves is false while keeping loadSavedLogins", async () => {
+    const { BrowserSessions } =
+      require("../utils/browser-sessions") as typeof import("../utils/browser-sessions");
+    const { SavedLoginRedactor } =
+      require("@/lib/saved-logins/shared/redactor") as typeof import("@/lib/saved-logins/shared/redactor");
+    const setHandlerSpy = jest.spyOn(
+      BrowserSessions.prototype,
+      "setLoginSaveHandler",
+    );
+    const load = jest.fn(async () => "loaded-context");
+    const savedLogins = {
+      redactor: new SavedLoginRedactor(),
+      saveFromHandoff: jest.fn(async () => "settled" as const),
+      load,
+    };
+    const e2bSandbox = { provider: "e2b", sandboxId: "e2b-sched" };
+    mockIsE2BSandbox.mockImplementation((s: unknown) => s === e2bSandbox);
+    mockGetSandboxWithFallbackGuard.mockResolvedValue({ sandbox: e2bSandbox });
+
+    try {
+      const scheduled = createTools(
+        "user-1",
+        "chat-1",
+        {} as never,
+        "agent",
+        {} as never,
+        undefined,
+        true,
+        undefined,
+        "e2b",
+        "service-key",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        "run-scheduled",
+        undefined,
+        { savedLogins, allowSavedLoginSaves: false },
+      );
+      expect(setHandlerSpy).not.toHaveBeenCalled();
+      await expect(scheduled.loadSavedLogins()).resolves.toBe("loaded-context");
+      expect(load).toHaveBeenCalledTimes(1);
+
+      createTools(
+        "user-1",
+        "chat-1",
+        {} as never,
+        "agent",
+        {} as never,
+        undefined,
+        true,
+        undefined,
+        "e2b",
+        "service-key",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        "run-interactive",
+        undefined,
+        { savedLogins, allowSavedLoginSaves: true },
+      );
+      expect(setHandlerSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      setHandlerSpy.mockRestore();
+    }
+  });
 });

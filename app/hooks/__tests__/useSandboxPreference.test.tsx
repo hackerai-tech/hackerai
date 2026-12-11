@@ -3152,3 +3152,118 @@ describe("useSandboxPreference", () => {
     });
   });
 });
+
+describe("useSandboxPreference with Sign in again", () => {
+  const {
+    clearSavedLoginReauth,
+    getSavedLoginReauth,
+    savedLoginRequestFields,
+    startSavedLoginReauth,
+  } =
+    require("@/app/hooks/useSavedLogins") as typeof import("@/app/hooks/useSavedLogins");
+
+  beforeEach(() => {
+    clearSavedLoginReauth();
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    clearSavedLoginReauth();
+    localStorage.clear();
+  });
+
+  it.each(["desktop", "local_conn_1"] as const)(
+    "keeps Cloud across new-chat mount and reset for Sign in again while preserving remembered %s default",
+    (savedDefault) => {
+      localStorage.setItem("sandbox-preference", savedDefault);
+      const { result, unmount } = renderHook(() => useSandboxPreference(false));
+      expect(result.current.sandboxPreference).toBe(savedDefault);
+
+      // Start Sign in again: reset old chat, record target, set non-remembered Cloud.
+      act(() => {
+        clearSavedLoginReauth();
+        result.current.resetSandboxPreference();
+        startSavedLoginReauth({
+          _id: "saved_logins:1" as never,
+          scope: "personal",
+          name: "Staging admin",
+          account_role: "admin",
+          origins: ["https://staging.example.test"],
+          status: "logged_out",
+          cookie_count: 1,
+          storage_origin_count: 0,
+          state_bytes: 100,
+          created_at: 1,
+          updated_at: 1,
+        });
+        result.current.setSandboxPreference("e2b", { remember: false });
+      });
+      expect(result.current.sandboxPreference).toBe("e2b");
+      expect(localStorage.getItem("sandbox-preference")).toBe(savedDefault);
+
+      // Simulate the new chat page mount calling resetSandboxPreference() (chat.tsx:2199).
+      act(() => {
+        result.current.resetSandboxPreference();
+      });
+      expect(result.current.sandboxPreference).toBe("e2b");
+      expect(localStorage.getItem("sandbox-preference")).toBe(savedDefault);
+      unmount();
+
+      // Simulate a fresh page/provider mount while the unbound Sign in again target is pending.
+      const fresh = renderHook(() => useSandboxPreference(false));
+      expect(fresh.result.current.sandboxPreference).toBe("e2b");
+      act(() => {
+        fresh.result.current.resetSandboxPreference();
+      });
+      expect(fresh.result.current.sandboxPreference).toBe("e2b");
+      expect(localStorage.getItem("sandbox-preference")).toBe(savedDefault);
+
+      // First Agent send binds the target to its chat; a later new chat restores the saved default.
+      act(() => {
+        savedLoginRequestFields("chat-reauth", "agent");
+      });
+      expect(getSavedLoginReauth()?.chatId).toBe("chat-reauth");
+      act(() => {
+        fresh.result.current.resetSandboxPreference();
+      });
+      expect(fresh.result.current.sandboxPreference).toBe(savedDefault);
+      expect(localStorage.getItem("sandbox-preference")).toBe(savedDefault);
+
+      // Explicit new chat after clearing also stays on the user's saved default.
+      act(() => {
+        clearSavedLoginReauth();
+        fresh.result.current.resetSandboxPreference();
+      });
+      expect(fresh.result.current.sandboxPreference).toBe(savedDefault);
+
+      // When Sign in again already received a created chatId from initializeNewChat,
+      // Cloud still survives mount/reset until first send or back/forward away.
+      act(() => {
+        startSavedLoginReauth(
+          {
+            _id: "saved_logins:2" as never,
+            scope: "personal",
+            name: "Staging admin",
+            account_role: "admin",
+            origins: ["https://staging.example.test"],
+            status: "logged_out",
+            cookie_count: 1,
+            storage_origin_count: 0,
+            state_bytes: 100,
+            created_at: 1,
+            updated_at: 1,
+          },
+          "chat-created",
+        );
+        fresh.result.current.resetSandboxPreference();
+      });
+      expect(fresh.result.current.sandboxPreference).toBe("e2b");
+      act(() => {
+        savedLoginRequestFields("chat-created", "agent");
+        fresh.result.current.resetSandboxPreference();
+      });
+      expect(fresh.result.current.sandboxPreference).toBe(savedDefault);
+      fresh.unmount();
+    },
+  );
+});

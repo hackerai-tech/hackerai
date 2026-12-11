@@ -230,21 +230,6 @@ export function parseRetentionOfferImpressionId(
   return OFFER_IMPRESSION_ID_PATTERN.test(normalized) ? normalized : undefined;
 }
 
-export function retentionDowngradeFromMetadata(
-  metadata: Stripe.Metadata | null | undefined,
-): { fromPlan: string; scheduledAtMs?: number } | null {
-  const fromPlan = metadata?.[RETENTION_DOWNGRADE_METADATA.fromPlan];
-  if (!fromPlan) return null;
-  const scheduledAt = Number(
-    metadata?.[RETENTION_DOWNGRADE_METADATA.scheduledAt],
-  );
-  return {
-    fromPlan,
-    ...(Number.isFinite(scheduledAt) &&
-      scheduledAt > 0 && { scheduledAtMs: scheduledAt }),
-  };
-}
-
 /** Applied to the subscription by the schedule when the cheaper phase starts. */
 export function retentionDowngradeMetadata(args: {
   fromPlan: string;

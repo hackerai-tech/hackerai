@@ -47,7 +47,7 @@ export class BackgroundProcessTracker {
       }
 
       return isRunning;
-    } catch (error) {
+    } catch {
       this.removeProcess(pid);
       return false;
     }

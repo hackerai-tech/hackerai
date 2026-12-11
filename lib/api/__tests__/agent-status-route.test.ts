@@ -324,27 +324,31 @@ describe("agent status route", () => {
     expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
   });
 
-  it("does not convert an untyped recovery failure with the same message into a terminal result", async () => {
-    const { createAgentStatusPost } = await import("../agent-status-route");
-    mockGetChatById.mockResolvedValue({
-      id: "chat-1",
-      user_id: "user-1",
-      active_trigger_run_id: "run-1",
-    } as never);
-    mockRunsRetrieve.mockResolvedValue({
-      status: "CRASHED",
-      metadata: { chatId: "chat-1", userId: "user-1" },
-    } as never);
-    mockRecover.mockRejectedValueOnce(
-      new Error("Agent crash recovery replay budget exceeded") as never,
-    );
-    await expect(
-      createAgentStatusPost({ endpoint: "/api/agent" })(
-        requestFor("chat-1", "run-1"),
-      ),
-    ).rejects.toThrow("unexpected route error");
-    expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
-  });
+  it.each([
+    "Agent crash recovery replay budget exceeded",
+    "Agent crash recovery chunk budget exceeded",
+  ])(
+    "does not convert an untyped recovery failure with the same message into a terminal result: %s",
+    async (message) => {
+      const { createAgentStatusPost } = await import("../agent-status-route");
+      mockGetChatById.mockResolvedValue({
+        id: "chat-1",
+        user_id: "user-1",
+        active_trigger_run_id: "run-1",
+      } as never);
+      mockRunsRetrieve.mockResolvedValue({
+        status: "CRASHED",
+        metadata: { chatId: "chat-1", userId: "user-1" },
+      } as never);
+      mockRecover.mockRejectedValueOnce(new Error(message) as never);
+      await expect(
+        createAgentStatusPost({ endpoint: "/api/agent" })(
+          requestFor("chat-1", "run-1"),
+        ),
+      ).rejects.toThrow("unexpected route error");
+      expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+    },
+  );
 
   it("awaits crash recovery before detaching and leaves mapping intact on failure", async () => {
     const { createAgentStatusPost } = await import("../agent-status-route");

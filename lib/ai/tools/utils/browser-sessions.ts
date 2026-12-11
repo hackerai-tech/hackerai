@@ -11,8 +11,20 @@ import { buildSandboxCommandOptions } from "./sandbox-command-options";
 import {
   BROWSER_SESSION_ROOT_REMOVED,
   browserSessionCommand,
+  savedLoginCommand,
 } from "./browser-session-program";
+import { AGENT_BROWSER_IDLE_TIMEOUT_MS } from "./agent-browser-runtime";
 import { phLogger } from "@/lib/posthog/server";
+import {
+  SavedLoginStateError,
+  openAgentBrowserState,
+  sealAgentBrowserState,
+  type BrowserState,
+} from "@/lib/saved-logins/browser-state";
+import type {
+  SavedLoginBrowser,
+  SavedLoginCheckResult,
+} from "@/lib/saved-logins/shared/run-hooks";
 
 import { BROWSER_SESSION_MAX_LIFETIME_MS } from "@/lib/ai/browser-handoff/constants";
 export { BROWSER_SESSION_MAX_LIFETIME_MS } from "@/lib/ai/browser-handoff/constants";
@@ -43,6 +55,29 @@ const ABANDON_ATTEMPT_TIMEOUT_MS = 10_000;
 const ABANDON_RECHECK_MS = 5_000;
 
 type AbandonResult = "abandoned" | "not_due" | null | "unknown";
+
+type LoginSaveHandler = (
+  sessionId: string,
+  exportState: (sessionName: string) => Promise<unknown>,
+) => Promise<"settled" | "retryable" | void>;
+
+/** The nonzero exit code of a failed sandbox command, read without getters. */
+function commandExitCode(error: unknown): number | undefined {
+  try {
+    const own = Object.getOwnPropertyDescriptor(error, "exitCode")?.value;
+    if (typeof own === "number") return own;
+    // E2B's CommandExitError stores CommandResult as own data and exposes
+    // exitCode via a prototype getter.
+    const result = Object.getOwnPropertyDescriptor(error, "result")?.value;
+    const nested =
+      result && typeof result === "object"
+        ? Object.getOwnPropertyDescriptor(result, "exitCode")?.value
+        : undefined;
+    return typeof nested === "number" ? nested : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 type BrowserPreparationReason =
   "gate_only" | "recognized_browser_command" | "interactive_shell" | "internal";
@@ -122,7 +157,7 @@ function withCancellation<T>(
 }
 
 /** One owner per tool factory, never shared between a parent and its children. */
-export class BrowserSessions {
+export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   private readonly encryptionKey = randomBytes(32).toString("hex");
   private readonly expiresAt = Date.now() + BROWSER_SESSION_MAX_LIFETIME_MS;
   private readonly sessions = new Map<string, BrowserSession>();
@@ -140,6 +175,8 @@ export class BrowserSessions {
   private abandonCandidate?: BrowserSession;
   private abandonment?: Promise<AbandonResult>;
   private abandonNotBefore = 0;
+  private loginSaveHandler?: LoginSaveHandler;
+  private loginSave?: { sessionId: string; promise: Promise<boolean> };
 
   /**
    * `onHandoffAbandoned` opts a parent run into the backend abandonment
@@ -377,6 +414,7 @@ export class BrowserSessions {
           triggerRegion: this.handoffScope.triggerRegion,
           directory: current.directory,
           expiresAt: this.expiresAt,
+          ...(this.loginSaveHandler && { acceptsLoginSaves: true }),
         })
         .then((registered) => {
           current.registered = registered;
@@ -687,9 +725,161 @@ export class BrowserSessions {
     await this.waitForAgentControl(signal);
   }
 
+  /** Set by the Trigger worker when saved logins are enabled for the run. */
+  setLoginSaveHandler(handler: LoginSaveHandler) {
+    this.loginSaveHandler = handler;
+  }
+
+  /**
+   * Run a pending "Save this login" before admitting the next action. One at
+   * a time; each requested session runs its own save before returning.
+   */
+  private async runPendingLoginSaves(
+    sessions: BrowserSession[],
+  ): Promise<{ ran: boolean; retryable: boolean }> {
+    const handler = this.loginSaveHandler;
+    if (!handler || !sessions.length) return { ran: false, retryable: false };
+    let ran = false;
+    let retryable = false;
+    for (const session of sessions) {
+      while (this.loginSave && this.loginSave.sessionId !== session.sessionId) {
+        await this.loginSave.promise;
+      }
+      if (!this.loginSave) {
+        const entry = {
+          sessionId: session.sessionId,
+          promise: handler(session.sessionId, (name) =>
+            this.exportSessionState(session, name),
+          )
+            .then((outcome) => outcome !== "retryable")
+            .finally(() => {
+              if (this.loginSave === entry) this.loginSave = undefined;
+            }),
+        };
+        this.loginSave = entry;
+      }
+      const settled = await this.loginSave.promise;
+      ran = true;
+      if (!settled) retryable = true;
+    }
+    return { ran, retryable };
+  }
+
+  /** The live session's state, decrypted in worker memory only. */
+  private async exportSessionState(
+    session: BrowserSession,
+    sessionName: string,
+  ): Promise<unknown> {
+    let stdout: string;
+    try {
+      const result = await session.sandbox.commands.run(
+        savedLoginCommand("save-login", session.directory, sessionName),
+        { ...buildSandboxCommandOptions(session.sandbox), timeoutMs: 30_000 },
+      );
+      if (result.exitCode !== 0) throw result;
+      stdout = result.stdout;
+    } catch (error) {
+      // Exit 3: no live browser for that session. Never read command output.
+      const exitCode = commandExitCode(error);
+      throw new SavedLoginStateError(
+        exitCode === 3 ? "unavailable" : "failed",
+        exitCode,
+      );
+    }
+    return openAgentBrowserState(
+      Buffer.from(stdout.trim(), "base64"),
+      this.encryptionKey,
+    );
+  }
+
+  /** The environment the Agent's own browser commands get, without the gate PATH. */
+  private async savedLoginEnv(sandbox: AnySandbox) {
+    const { PATH: _gatePath, ...env } = await this.prepare(sandbox, "internal");
+    const session = isE2BSandbox(sandbox)
+      ? this.sessions.get(sandbox.sandboxId)
+      : undefined;
+    if (!session || !env.AGENT_BROWSER_SOCKET_DIR)
+      throw new SavedLoginStateError("unavailable");
+    return {
+      session,
+      env: {
+        AGENT_BROWSER_IDLE_TIMEOUT_MS: String(AGENT_BROWSER_IDLE_TIMEOUT_MS),
+        ...env,
+      },
+    };
+  }
+
+  /** Load a saved state into its own session; the file lives only for the call. */
+  async loadSessionState(
+    sandbox: AnySandbox,
+    sessionName: string,
+    state: object,
+  ): Promise<void> {
+    const { session, env } = await this.savedLoginEnv(sandbox);
+    try {
+      const result = await sandbox.commands.run(
+        savedLoginCommand("load-login", session.directory, sessionName),
+        {
+          ...buildSandboxCommandOptions(sandbox, undefined, {
+            ...env,
+            HACKERAI_SAVED_LOGIN_STATE: sealAgentBrowserState(
+              state as BrowserState,
+              this.encryptionKey,
+            ).toString("base64"),
+          }),
+          timeoutMs: 60_000,
+        },
+      );
+      if (result.exitCode !== 0) throw result;
+    } catch (error) {
+      throw new SavedLoginStateError("failed", commandExitCode(error));
+    }
+  }
+
+  async checkSession(
+    sandbox: AnySandbox,
+    sessionName: string,
+    url: string,
+    marker?: string,
+  ): Promise<SavedLoginCheckResult> {
+    try {
+      const { session, env } = await this.savedLoginEnv(sandbox);
+      const result = await sandbox.commands.run(
+        savedLoginCommand("check-login", session.directory, sessionName, {
+          url,
+          marker,
+        }),
+        {
+          ...buildSandboxCommandOptions(sandbox, undefined, env),
+          timeoutMs: 60_000,
+        },
+      );
+      const parsed = JSON.parse(result.stdout);
+      return {
+        url: typeof parsed?.url === "string" ? parsed.url : null,
+        marker: typeof parsed?.marker === "boolean" ? parsed.marker : null,
+      };
+    } catch {
+      return { url: null, marker: null };
+    }
+  }
+
+  async closeSession(sandbox: AnySandbox, sessionName: string): Promise<void> {
+    const { session, env } = await this.savedLoginEnv(sandbox);
+    await sandbox.commands.run(
+      savedLoginCommand("close-login", session.directory, sessionName),
+      {
+        ...buildSandboxCommandOptions(sandbox, undefined, env),
+        timeoutMs: 20_000,
+      },
+    );
+  }
+
   /** Hold the owning Agent at model, tool and normal-completion boundaries. */
   async waitForAgentControl(signal?: AbortSignal): Promise<boolean> {
     let waited = false;
+    let retryableSaveAttempts = 0;
+    const settledSaves = new Set<string>();
     while (true) {
       signal?.throwIfAborted();
       if (this.closed) throw new Error("Browser session ownership has ended.");
@@ -743,7 +933,36 @@ export class BrowserSessions {
         signal?.throwIfAborted();
         throw new Error("Browser session ownership has ended.");
       }
+      const pendingSaves = current.flatMap(({ session, state }) => {
+        if (state.state !== "agent" || !state.loginSavePending) return [];
+        const key = `${session.sessionId}:${state.loginSaveRequestedAt ?? "legacy"}`;
+        return settledSaves.has(key) ? [] : [{ session, key }];
+      });
+      if (pendingSaves.length) {
+        const { ran, retryable } = await withCancellation(
+          this.runPendingLoginSaves(pendingSaves.map(({ session }) => session)),
+          signal,
+        );
+        if (ran) {
+          if (retryable && retryableSaveAttempts + 1 < 3) {
+            retryableSaveAttempts += 1;
+            await abortableDelay(1000, signal);
+            continue;
+          }
+          retryableSaveAttempts = 0;
+          for (const { key } of pendingSaves) {
+            settledSaves.add(key);
+          }
+          // Re-read ownership after the save settles or exhausts retries so a
+          // takeover that started during the save or a newly pending
+          // replacement browser is never bypassed by the pre-save snapshot.
+          continue;
+        }
+      }
       if (current.every(({ state }) => state.state === "agent")) return waited;
+      // A non-agent state means a new handoff is underway; allow future saves
+      // on these sessions once handoff finishes.
+      settledSaves.clear();
       // Expired grants become recovery, which still requires an explicit resume.
       waited = true;
       // Older backends omit the deadline and keep holding the run. Each poll

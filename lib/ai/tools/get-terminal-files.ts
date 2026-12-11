@@ -405,7 +405,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
                 fileProcessed = true;
                 break;
               }
-            } catch (bgCheckError) {
+            } catch {
               // Continue anyway - don't block on this check
             }
 

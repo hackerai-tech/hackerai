@@ -1,10 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import { after, NextRequest, NextResponse } from "next/server";
+import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
+import type { Id } from "@/convex/_generated/dataModel";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { withServiceQueryRecovery } from "@/lib/db/service-query-recovery.node";
 import { getUserID } from "@/lib/auth/get-user-id";
 import { phLogger } from "@/lib/posthog/server";
+import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
 import {
   PREVIEW_DEFER_OPEN_PARAM,
   PREVIEW_DEFER_WAIT_PARAM,
@@ -269,6 +272,65 @@ function isCompletedOpenStatusDeadline(context?: BrowserCaptureFailureContext) {
   );
 }
 
+/**
+ * A fresh status lookup's delivered helper deadline awaiting a response with one held
+ * beside at least one pending connection, after the selected session's sticky OPEN that
+ * completed with exit 0 and its latest wrapper, a recent live STARTED other command of
+ * class other with its exact incarnation visible: the only scope of the live-other
+ * pre-connect code. A diagnostic scope, never a route decision.
+ */
+function isLiveOtherStatusDeadline(context?: BrowserCaptureFailureContext) {
+  return (
+    isLiveOtherStatusDeadlineScope(context) &&
+    (context?.capture_daemon_socket_pending_count ?? 0) >= 1 &&
+    context?.capture_daemon_socket_held_count === 1
+  );
+}
+
+/**
+ * That same live-other status deadline with none pending and two to four held, beside
+ * the selected daemon's recorded PID visible to this UID: the only scope of the
+ * multi-held pre-connect overlap code. A diagnostic scope, never a route decision.
+ */
+function isLiveOtherMultiHeldStatusDeadline(
+  context?: BrowserCaptureFailureContext,
+) {
+  const held = context?.capture_daemon_socket_held_count;
+  return (
+    isLiveOtherStatusDeadlineScope(context) &&
+    context?.capture_daemon_pid_status === "recorded" &&
+    context.capture_daemon_process_visibility === "same_uid" &&
+    context.capture_daemon_socket_pending_count === 0 &&
+    held !== undefined &&
+    held >= 2 &&
+    held <= 4
+  );
+}
+
+/** The live-other records and queue version both pre-connect codes share. */
+function isLiveOtherStatusDeadlineScope(
+  context?: BrowserCaptureFailureContext,
+) {
+  return (
+    context?.capture_stage === "stream_status" &&
+    context.capture_error_kind === "command_exit" &&
+    context.capture_command_exit_code === 3 &&
+    context.capture_deadline_phase === "awaiting_response" &&
+    context.capture_open_receipt_status === "recorded" &&
+    context.capture_open_phase === "completed" &&
+    context.capture_open_exit_code === 0 &&
+    context.capture_open_session_matches === true &&
+    context.capture_wrapper_action === "other" &&
+    context.capture_wrapper_phase === "started" &&
+    context.capture_wrapper_session_matches === true &&
+    context.capture_wrapper_process_visibility === "same_incarnation_visible" &&
+    context.capture_wrapper_command_class === "other" &&
+    (context.capture_wrapper_age === "lt10s" ||
+      context.capture_wrapper_age === "lt60s") &&
+    context.capture_daemon_socket_queue_version === 1
+  );
+}
+
 const FRESH_STAT_OUTCOMES = new Set([
   "sdk_rejected",
   "size_rejected",
@@ -368,6 +430,10 @@ const unavailableGet = (
       capture_failed_open_listener_queue_v1: failedOpenListenerQueue,
       // Appended after every other field below, in a slot still left.
       capture_completed_open_preconnect_held_v1: completedOpenPreconnectHeld,
+      // Appended after that, in a slot still left.
+      capture_live_other_preconnect_held_v1: liveOtherPreconnectHeld,
+      // Appended after that, last of all, in a slot still left.
+      capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
       capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
       // A route decision input, not part of the unavailable event.
@@ -536,7 +602,7 @@ const unavailableGet = (
             completedOpenPreconnectHeld,
         }),
     };
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const rereadFields = {
       ...heldFields,
       // Lowest priority: only beside the retained proof mismatch that admitted
       // the selected-CLOSE reread, in a slot left after every other field.
@@ -546,6 +612,34 @@ const unavailableGet = (
         "capture_close_proof_failure_v1" in heldFields &&
         Object.keys(heldFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
           capture_selected_close_reread_v1: selectedCloseReread,
+        }),
+    };
+    const liveOtherFields = {
+      ...rereadFields,
+      // Only a fresh GET's live-other status deadline, with or without a negotiated
+      // deferral, in a slot left after every other field.
+      ...(stage === "capture_frame" &&
+        (liveOtherPreconnectHeld === "present" ||
+          liveOtherPreconnectHeld === "absent") &&
+        request.nextUrl.searchParams.get("fresh") === "1" &&
+        isLiveOtherStatusDeadline(captureContext) &&
+        Object.keys(rereadFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_live_other_preconnect_held_v1: liveOtherPreconnectHeld,
+        }),
+    };
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...liveOtherFields,
+      // Only a fresh GET's multi-held live-other status deadline, with or without a
+      // negotiated deferral, in a slot left after every other field.
+      ...(stage === "capture_frame" &&
+        (multiHeldOverlap === "none" ||
+          multiHeldOverlap === "some" ||
+          multiHeldOverlap === "all") &&
+        request.nextUrl.searchParams.get("fresh") === "1" &&
+        isLiveOtherMultiHeldStatusDeadline(captureContext) &&
+        Object.keys(liveOtherFields).length <
+          MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
         }),
     });
     after(async () => {
@@ -1028,7 +1122,61 @@ type BrowserAction = {
   height?: unknown;
   requestId?: unknown;
   note?: unknown;
+  saveLogin?: unknown;
 };
+
+type SaveLoginRequest = {
+  name: string;
+  accountRole: string;
+  origins: string[];
+  checkPath?: string;
+  identityMarker?: string;
+  scope: "personal" | "project";
+  replaceSavedLoginId?: Id<"saved_logins">;
+};
+
+/** Shape only: the backend owns the field rules and reports their messages. */
+function parseSaveLogin(value: unknown): SaveLoginRequest | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const save = value as Record<string, unknown>;
+  const optional = (key: string) =>
+    save[key] === undefined || typeof save[key] === "string";
+  if (
+    typeof save.name !== "string" ||
+    typeof save.accountRole !== "string" ||
+    !Array.isArray(save.origins) ||
+    !save.origins.every((origin) => typeof origin === "string") ||
+    (save.scope !== "personal" && save.scope !== "project") ||
+    !optional("checkPath") ||
+    !optional("identityMarker") ||
+    !optional("replaceSavedLoginId")
+  )
+    return null;
+  return {
+    name: save.name,
+    accountRole: save.accountRole,
+    origins: save.origins as string[],
+    scope: save.scope,
+    ...(save.checkPath !== undefined && {
+      checkPath: save.checkPath as string,
+    }),
+    ...(save.identityMarker !== undefined && {
+      identityMarker: save.identityMarker as string,
+    }),
+    ...(save.replaceSavedLoginId !== undefined && {
+      replaceSavedLoginId: save.replaceSavedLoginId as Id<"saved_logins">,
+    }),
+  };
+}
+
+const savedLoginMessage = (error: unknown) =>
+  error instanceof ConvexError &&
+  typeof error.data === "object" &&
+  error.data !== null &&
+  error.data.code === "VALIDATION_ERROR" &&
+  typeof error.data.message === "string"
+    ? error.data.message
+    : null;
 
 /**
  * Apply authenticated browser controls with the existing grant, rollback and
@@ -1276,6 +1424,16 @@ export async function POST(
         requestId: body.requestId as string,
         note: (body.note as string | undefined) ?? "",
       });
+    const saveLogin =
+      body.saveLogin === undefined ? undefined : parseSaveLogin(body.saveLogin);
+    // Refused before resume begins: the user keeps control and can fix it.
+    const saveRefused = (error: string, status: number) =>
+      json({ error, saveLoginRejected: true }, status);
+    if (saveLogin === null) return saveRefused("Invalid saved login", 400);
+    if (saveLogin && !(await isSavedTestLoginsEnabled(userId)))
+      // The worker of a run without the flag never takes a save, so a request
+      // created now would stay pending.
+      return saveRefused("Saved logins are not available", 403);
     if (session.runActive === false || session.state === "agent") {
       try {
         const continuation = await saveNote();
@@ -1283,6 +1441,7 @@ export async function POST(
           state: session.state,
           restart: !continuation.runActive,
           continuation,
+          ...(saveLogin && { loginSave: "unavailable" }),
         });
       } catch {
         return json(
@@ -1296,6 +1455,36 @@ export async function POST(
       body.browserSessionName.length > 80
     )
       return json({ error: "A current browser frame is required" }, 400);
+    let loginSave: "requested" | "pending" | undefined;
+    if (saveLogin && session.loginSavePending) {
+      // An earlier exit attempt recorded it; the worker takes it on resume.
+      loginSave = "pending";
+    } else if (saveLogin) {
+      let requested: "requested" | "pending" | "unavailable" | "not_taken";
+      try {
+        requested = await convex.mutation(
+          api.browserHandoffs.requestLoginSaveForBackend,
+          {
+            ...scope,
+            grant: typeof body.grant === "string" ? body.grant : "",
+            ...saveLogin,
+          },
+        );
+      } catch (error) {
+        const message = savedLoginMessage(error);
+        return message
+          ? saveRefused(message, 400)
+          : saveRefused("Could not save the login. Please try again.", 503);
+      }
+      if (requested === "unavailable") return json({ state: "stale" }, 409);
+      // The run's worker started without saved logins and will never take it.
+      if (requested === "not_taken")
+        return saveRefused(
+          "This Agent run cannot save logins. Save it during a new run.",
+          409,
+        );
+      loginSave = requested;
+    }
     const started = await convex.mutation(
       api.browserHandoffs.beginResumeForBackend,
       {
@@ -1374,7 +1563,13 @@ export async function POST(
         agent_id: session.agentId,
       });
       after(() => phLogger.flush());
-      return json({ state: "agent", frame, continuation, restart: false });
+      return json({
+        state: "agent",
+        frame,
+        continuation,
+        restart: false,
+        ...(loginSave && { loginSave }),
+      });
     } catch (error) {
       if (unpaused) {
         try {

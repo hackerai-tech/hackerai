@@ -4463,7 +4463,10 @@ describe("targetConnectionId filtering", () => {
     (invoke as jest.Mock).mockClear();
 
     // Set up streaming mock that sends exit event via channel
-    mockInvokeHandler = async (cmd: string, args?: Record<string, unknown>) => {
+    mockInvokeHandler = async (
+      cmd: string,
+      _args?: Record<string, unknown>,
+    ) => {
       if (cmd === "execute_stream_command") {
         // Simulate the Rust side sending an exit event via channel
         if (capturedChannel?.onmessage) {

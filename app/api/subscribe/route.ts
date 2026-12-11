@@ -49,6 +49,7 @@ import {
   RESUME_PURCHASE_CONFLICT,
 } from "@/lib/billing/pause-resume-purchase";
 import { hasRecentCanceledRenewalAtRisk } from "@/lib/billing/canceled-renewal-invoice";
+import { PROMOTIONS_CONSENT_UNAVAILABLE_KEY } from "@/lib/billing/checkout-recovery";
 
 function canManageOrganizationBilling(
   membership: Awaited<
@@ -153,6 +154,15 @@ function getErrorString(error: unknown, key: string): string | undefined {
   if (!error || typeof error !== "object") return undefined;
   const value = (error as Record<string, unknown>)[key];
   return typeof value === "string" ? value : undefined;
+}
+
+function isPromotionsConsentUnavailable(error: unknown): boolean {
+  return (
+    getErrorString(error, "type") === "StripeInvalidRequestError" &&
+    (getErrorString(error, "param")?.startsWith("consent_collection") ||
+      getErrorString(error, "message")?.includes("consent_collection") ||
+      false)
+  );
 }
 
 function getEnvironment(): string {
@@ -754,7 +764,7 @@ const handleSubscribe = async (req: NextRequest) => {
     const reusedCheckoutSession = Boolean(session);
 
     if (!session) {
-      session = await stripe.checkout.sessions.create({
+      const sessionParams: Stripe.Checkout.SessionCreateParams = {
         customer: customer.id,
         billing_address_collection: "auto",
         ...(isTeamPlan && {
@@ -807,7 +817,36 @@ const handleSubscribe = async (req: NextRequest) => {
           },
         },
         integration_identifier: "hackerai_pricing_kqtmxvra",
-      });
+      };
+      try {
+        // Stripe shows a promotions checkbox only where opt-in is required.
+        // Declining it suppresses the abandoned-checkout reminder.
+        session = await stripe.checkout.sessions.create({
+          ...sessionParams,
+          consent_collection: { promotions: "auto" },
+        });
+      } catch (error) {
+        // Stripe refuses the checkbox until the account accepts its
+        // promotional email terms. Never let that block a purchase.
+        if (!isPromotionsConsentUnavailable(error)) throw error;
+        logger.warn("Checkout promotions consent unavailable", {
+          event: "billing.checkout_promotions_consent_unavailable",
+          request_id: requestId,
+          service: "hackerai-web",
+          environment: getEnvironment(),
+          route: "/api/subscribe",
+          checkout_attempt_id: checkoutAttemptId,
+        });
+        // Without the checkbox nobody could decline, so the expiry webhook
+        // must not treat this session as consent to a reminder.
+        session = await stripe.checkout.sessions.create({
+          ...sessionParams,
+          metadata: {
+            ...sessionParams.metadata,
+            [PROMOTIONS_CONSENT_UNAVAILABLE_KEY]: "true",
+          },
+        });
+      }
     } else {
       const previousCheckoutAttemptId = session.metadata?.checkoutAttemptId;
       session = await stripe.checkout.sessions.update(session.id, {

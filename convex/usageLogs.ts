@@ -11,6 +11,7 @@ import {
   getUsageModelLabel,
   usageModelSelectionValidator,
 } from "./lib/usageModelSelection";
+import { NORMAL_USAGE_MULTIPLIER } from "../lib/rate-limit/usage-pricing";
 
 const typeValidator = v.union(
   v.literal("included"),
@@ -272,9 +273,13 @@ export const getDailyUsageSummary = query({
       .collect();
 
     for (const row of rollups) {
+      // Scale included raw spend by NORMAL_USAGE_MULTIPLIER to match the
+      // included credit balance unit (1.2x), and exclude Extra Usage spend so
+      // Max/on-demand runs do not make included credits look like they are
+      // draining faster.
       dailyMap.set(
         row.day,
-        row.included_usage_cost_dollars + row.extra_usage_cost_dollars,
+        row.included_usage_cost_dollars * NORMAL_USAGE_MULTIPLIER,
       );
     }
 

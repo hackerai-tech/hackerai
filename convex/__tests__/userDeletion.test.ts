@@ -25,7 +25,6 @@ jest.mock("../_generated/api", () => ({
   internal: {
     s3Cleanup: {
       deleteTrackedS3Object: "deleteTrackedS3Object",
-      deleteS3ObjectsBatchAction: "deleteS3ObjectsBatchAction",
     },
   },
 }));
@@ -84,21 +83,30 @@ function createQueryBuilder(
 ) {
   const tableRows = () => tables[table] ?? [];
 
-  const filterRows = (filters: Array<{ field: string; value: any }>) =>
-    tableRows().filter((row) =>
-      filters.every(({ field, value }) => row[field] === value),
-    );
+  const filterRows = (filters: Array<(row: Row) => boolean>) =>
+    tableRows().filter((row) => filters.every((matches) => matches(row)));
 
   return {
     withIndex: jest.fn((_indexName: string, build: (q: any) => any) => {
-      const filters: Array<{ field: string; value: any }> = [];
+      const filters: Array<(row: Row) => boolean> = [];
       const q = {
         eq: (field: string, value: any) => {
-          filters.push({ field, value });
+          filters.push((row) => row[field] === value);
           return q;
         },
-        gte: () => q,
-        lte: () => q,
+        // Like Convex, a missing field sorts before every number.
+        gte: (field: string, value: any) => {
+          filters.push(
+            (row) => row[field] !== undefined && row[field] >= value,
+          );
+          return q;
+        },
+        lte: (field: string, value: any) => {
+          filters.push(
+            (row) => row[field] === undefined || row[field] <= value,
+          );
+          return q;
+        },
       };
       build(q);
       return createQueryResult(filterRows(filters), readCounter);
@@ -724,13 +732,41 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
       { _id: "review-receipt-user", user_id: userId },
       { _id: "review-receipt-other", user_id: otherUserId },
     ],
+    payment_risk_shadow_payments: [
+      { _id: "shadow-payment-user", user_id: userId },
+      { _id: "shadow-payment-other", user_id: otherUserId },
+    ],
+    payment_risk_shadow_reviews: [
+      { _id: "shadow-review-user", user_id: userId },
+      { _id: "shadow-review-other", user_id: otherUserId },
+    ],
     saved_logins: [
       { _id: "saved-login-user", user_id: userId, scope: "personal" },
       { _id: "saved-login-other", user_id: otherUserId, scope: "personal" },
     ],
+    saved_login_envelopes: [
+      {
+        _id: "saved-login-envelope-user",
+        user_id: userId,
+        saved_login_id: "saved-login-user",
+      },
+      {
+        _id: "saved-login-envelope-other",
+        user_id: otherUserId,
+        saved_login_id: "saved-login-other",
+      },
+    ],
     browser_handoffs: [
       { _id: "handoff-user", user_id: userId, chat_id: "chat-1" },
       { _id: "handoff-other", user_id: otherUserId, chat_id: "chat-other-id" },
+    ],
+    checkout_recovery_emails: [
+      { _id: "recovery-user", user_id: userId, created_at: 1 },
+      { _id: "recovery-other", user_id: otherUserId, created_at: 1 },
+    ],
+    email_opt_outs: [
+      { _id: "opt-out-user", user_id: userId, kind: "lifecycle" },
+      { _id: "opt-out-other", user_id: otherUserId, kind: "lifecycle" },
     ],
     revenue_events: [
       {
@@ -1029,8 +1065,22 @@ describe("userDeletion", () => {
     ).toBeTruthy();
     expect(row(tables, "saved_logins", "saved-login-user")).toBeUndefined();
     expect(row(tables, "saved_logins", "saved-login-other")).toBeTruthy();
+    expect(
+      row(tables, "saved_login_envelopes", "saved-login-envelope-user"),
+    ).toBeUndefined();
+    expect(
+      row(tables, "saved_login_envelopes", "saved-login-envelope-other"),
+    ).toBeTruthy();
     expect(row(tables, "browser_handoffs", "handoff-user")).toBeUndefined();
     expect(row(tables, "browser_handoffs", "handoff-other")).toBeTruthy();
+    expect(
+      row(tables, "checkout_recovery_emails", "recovery-user"),
+    ).toBeUndefined();
+    expect(
+      row(tables, "checkout_recovery_emails", "recovery-other"),
+    ).toBeTruthy();
+    expect(row(tables, "email_opt_outs", "opt-out-user")).toBeUndefined();
+    expect(row(tables, "email_opt_outs", "opt-out-other")).toBeTruthy();
     expect(row(tables, "chats", "chat-other")).toBeTruthy();
     expect(
       row(tables, "finding_variant_hunts", "variant-hunt-user"),
@@ -1186,6 +1236,12 @@ describe("userDeletion", () => {
     expect(
       row(tables, "new_payer_reviews", "review-receipt-other"),
     ).toBeDefined();
+    expect(
+      row(tables, "payment_risk_shadow_reviews", "shadow-review-other"),
+    ).toBeDefined();
+    expect(
+      row(tables, "payment_risk_shadow_payments", "shadow-payment-other"),
+    ).toBeDefined();
     expect(row(tables, "revenue_events", "revenue-user-entity")).toMatchObject({
       entity_id: DELETED_USER_ID,
     });
@@ -1306,6 +1362,110 @@ describe("userDeletion", () => {
     expect(db.patch).not.toHaveBeenCalled();
     expect(deletedIds).toEqual([]);
     expect(scheduler.runAfter).not.toHaveBeenCalled();
+  });
+
+  it("refuses to delete a flagged account with a neutral message", async () => {
+    const { beginUserDataDeletionByService, deleteAllUserDataByService } =
+      await import("../userDeletion");
+    const tables = seedTables();
+    tables.user_deletion_fences = [];
+    tables.user_suspensions = [];
+    tables.new_payer_reviews = [
+      {
+        _id: "review-user",
+        user_id: "user_123",
+        verdict: "suspicious",
+        reviewed_at: Date.now(),
+      },
+    ];
+    const { ctx, db, deletedIds, scheduler } = createMockCtx(tables);
+    const args = { serviceKey: "service_key", userId: "user_123" };
+
+    for (const fn of [
+      beginUserDataDeletionByService,
+      deleteAllUserDataByService,
+    ])
+      await expect(fn.handler(ctx as any, args)).rejects.toMatchObject({
+        data: { code: "EVIDENCE_HOLD" },
+      });
+
+    expect(tables.user_deletion_fences).toHaveLength(0);
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.patch).not.toHaveBeenCalled();
+    expect(deletedIds).toEqual([]);
+    expect(scheduler.runAfter).not.toHaveBeenCalled();
+  });
+
+  it("finishes deleting an account whose ban was released, across passes", async () => {
+    const { deleteAllUserDataByService, DELETED_USER_ID } =
+      await import("../userDeletion");
+    const tables = seedTables();
+    const now = Date.now();
+    tables.user_suspensions = [
+      {
+        _id: "lifted-ban",
+        user_id: "user_123",
+        status: "resolved",
+        category: "security_abuse",
+        created_at: now - 2 * 86_400_000,
+        resolved_at: now - 86_400_000,
+        updated_at: now - 86_400_000,
+      },
+    ];
+    tables.data_hold_releases = [
+      { _id: "release-user", user_id: "user_123", released_at: now - 1000 },
+    ];
+    // Enough usage to leave the suspension for a later pass.
+    tables.usage_logs = Array.from({ length: 150 }, (_, i) => ({
+      _id: `usage-${i}`,
+      user_id: "user_123",
+    }));
+    const { ctx } = createMockCtx(tables);
+    const args = { serviceKey: "service_key", userId: "user_123" };
+
+    let passes = 0;
+    let stats: { hasMore: boolean };
+    do {
+      stats = await deleteAllUserDataByService.handler(ctx as any, args);
+      passes++;
+    } while (stats.hasMore && passes < 10);
+
+    expect(passes).toBeGreaterThan(1);
+    expect(stats.hasMore).toBe(false);
+    expect(row(tables, "user_suspensions", "lifted-ban")).toMatchObject({
+      user_id: DELETED_USER_ID,
+    });
+    expect(tables.data_hold_releases).toEqual([]);
+  });
+
+  it("deletes kept files once a hold has ended, ten per batch", async () => {
+    const { deleteAllUserDataByService } = await import("../userDeletion");
+    const tables = seedTables();
+    // The hold was released before the daily job freed these files.
+    tables.pendingFileDeletions = Array.from({ length: 11 }, (_, i) => ({
+      _id: `kept-${i}`,
+      user_id: "user_123",
+      s3_key: `users/user_123/kept-${i}`,
+      held_until: Date.now() + 86_400_000,
+    }));
+    const { ctx, scheduler } = createMockCtx(tables);
+    const args = { serviceKey: "service_key", userId: "user_123" };
+    const stillKept = () =>
+      tables.pendingFileDeletions.filter((receipt) => receipt.held_until);
+
+    expect(await deleteAllUserDataByService.handler(ctx as any, args)).toEqual(
+      expect.objectContaining({ hasMore: true }),
+    );
+    expect(stillKept()).toHaveLength(1);
+
+    await deleteAllUserDataByService.handler(ctx as any, args);
+    expect(stillKept()).toHaveLength(0);
+    for (let i = 0; i < 11; i++)
+      expect(scheduler.runAfter).toHaveBeenCalledWith(
+        0,
+        "deleteTrackedS3Object",
+        { deletionId: `kept-${i}` },
+      );
   });
 
   it("deletes user data through the service-key mutation without auth", async () => {
@@ -1679,12 +1839,14 @@ describe("userDeletion", () => {
       userId: "user_123",
     });
     const firstBatchReads = readCounter.value;
+    // Each batch also reads the account's hold records (one suspension and
+    // one review here), so it deletes one message fewer.
 
     expect(firstBatch.hasMore).toBe(true);
     expect(
       tables.messages.filter((candidate) => candidate.user_id === "user_123"),
-    ).toHaveLength(52);
-    expect(tables.feedback).toHaveLength(52);
+    ).toHaveLength(53);
+    expect(tables.feedback).toHaveLength(53);
     expect(firstBatchReads).toBeLessThanOrEqual(100);
     expect(row(tables, "chats", "chat-doc")).toBeTruthy();
 
@@ -1697,8 +1859,8 @@ describe("userDeletion", () => {
     expect(secondBatch.hasMore).toBe(true);
     expect(
       tables.messages.filter((candidate) => candidate.user_id === "user_123"),
-    ).toHaveLength(3);
-    expect(tables.feedback).toHaveLength(3);
+    ).toHaveLength(5);
+    expect(tables.feedback).toHaveLength(5);
     expect(secondBatchReads).toBeLessThanOrEqual(100);
     expect(row(tables, "chats", "chat-doc")).toBeTruthy();
 

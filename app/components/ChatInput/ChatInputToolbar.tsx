@@ -28,6 +28,7 @@ export interface ChatInputToolbarProps extends SubmitStopButtonProps {
   attachmentsDisabled?: boolean;
   replyBack?: { onClick: () => void; disabled: boolean };
   goalControl?: React.ReactNode;
+  savedLoginControl?: React.ReactNode;
   goalMenu?: AttachmentButtonProps["goalMenu"];
   onAttachClick: AttachmentButtonProps["onAttachClick"];
   /** The environment is chosen only before a chat's first message. */
@@ -37,6 +38,7 @@ export interface ChatInputToolbarProps extends SubmitStopButtonProps {
 export function ChatInputToolbar({
   contextMeter,
   goalControl,
+  savedLoginControl,
   replyBack,
   goalMenu,
   onAttachClick,
@@ -159,6 +161,7 @@ export function ChatInputToolbar({
                 ) : null}
               </>
             ) : null}
+            {savedLoginControl}
             {goalControl}
             {showLastAskReplyHint ? (
               <span

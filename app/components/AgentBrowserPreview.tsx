@@ -36,6 +36,16 @@ import {
   sendBrowserRelayInput,
 } from "@/lib/ai/browser-handoff/relay-client";
 import {
+  EMPTY_SAVE_LOGIN_DRAFT,
+  SaveLoginFields,
+  SavedLoginSaveResult,
+  buildSaveLoginRequest,
+} from "@/app/components/saved-logins/SaveLoginFields";
+import {
+  clearSavedLoginReauth,
+  getSavedLoginReauth,
+} from "@/app/hooks/useSavedLogins";
+import {
   isVisuallyActive,
   subscribeVisualActivity,
   useIsVisuallyActive,
@@ -89,6 +99,8 @@ class BrowserRequestError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** The server refused only the saved login, before resuming. */
+    readonly saveLoginRejected = false,
   ) {
     super(message);
   }
@@ -287,6 +299,7 @@ export function AgentBrowserPreview({
   const [renewalPending, setRenewalPending] = useState(false);
   const [exitOpen, setExitOpen] = useState(false);
   const [note, setNote] = useState("");
+  const [saveLoginDraft, setSaveLoginDraft] = useState(EMPTY_SAVE_LOGIN_DRAFT);
   const [hasTakenControl, setHasTakenControl] = useState(false);
   const exitRequestId = useRef<string | null>(null);
   const continuing = useRef<{
@@ -488,6 +501,7 @@ export function AgentBrowserPreview({
           throw new BrowserRequestError(
             data.state ?? data.error ?? "Browser unavailable",
             response.status,
+            data.saveLoginRejected === true,
           );
         return data;
       }, signal);
@@ -1062,6 +1076,22 @@ export function AgentBrowserPreview({
     (!!session && !frameStale && (human || effectiveState === "recovery")) ||
     (!session && hasTakenControl) ||
     (effectiveState === "agent" && exitRetryAvailable);
+  // Saving needs this tab's live grant and a run whose worker takes the save.
+  const offerSaveLogin = !!session && runActive && human;
+
+  // Clear Sign in again only once the worker finishes saving (or reports the
+  // target was deleted), so a transient export/filter failure can be retried.
+  const loginSave = session?.loginSave;
+  const loginSaveStatus = loginSave?.status;
+  const loginSaveCode =
+    loginSave && "code" in loginSave ? loginSave.code : undefined;
+  useEffect(() => {
+    if (loginSaveStatus !== "saved" && loginSaveCode !== "not_found") return;
+    const reauth = getSavedLoginReauth();
+    if (reauth && reauth.chatId === chatId) {
+      clearSavedLoginReauth();
+    }
+  }, [chatId, loginSaveStatus, loginSaveCode]);
 
   useLayoutEffect(() => {
     if (grant && fullScreen) inputRef.current?.focus({ preventScroll: true });
@@ -1161,6 +1191,14 @@ export function AgentBrowserPreview({
 
   const resumeAgent = async () => {
     if (!canResume || resumingRef.current) return;
+    // A save needs the live run that takes it; otherwise nothing is sent.
+    const saveLogin = offerSaveLogin
+      ? buildSaveLoginRequest(saveLoginDraft)
+      : { request: undefined };
+    if ("error" in saveLogin) {
+      setError(saveLogin.error);
+      return;
+    }
     releaseMouseRef.current?.();
     resumingRef.current = true;
     const activeGrant = grantRef.current;
@@ -1195,6 +1233,7 @@ export function AgentBrowserPreview({
         browserSessionName: frame?.browserSessionName,
         requestId,
         note,
+        ...(saveLogin.request && { saveLogin: saveLogin.request }),
       });
       if (!mountedRef.current || sessionIdRef.current !== sessionId) return;
       grantRef.current = null;
@@ -1223,6 +1262,7 @@ export function AgentBrowserPreview({
       setFullScreen(false);
       setExitOpen(false);
       setNote("");
+      setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
       try {
         if (noteStorageKey) {
           sessionStorage.removeItem(noteStorageKey);
@@ -1241,6 +1281,23 @@ export function AgentBrowserPreview({
       }
     } catch (cause) {
       if (!mountedRef.current || sessionIdRef.current !== sessionId) return;
+      if (cause instanceof BrowserRequestError && cause.saveLoginRejected) {
+        // Nothing was resumed or saved: keep control and note, but remove this
+        // attempt's persisted retry key so reopening the sidebar does not
+        // restore a stale resume retry state.
+        try {
+          if (noteStorageKey) {
+            sessionStorage.removeItem(`${noteStorageKey}:request`);
+          }
+        } catch {
+          // Storage may be unavailable; in-memory retry state is cleared below.
+        }
+        exitRequestId.current = null;
+        continuing.current = null;
+        setExitRetryAvailable(false);
+        setError(cause.message);
+        return;
+      }
       grantRef.current = null;
       setGrant(null);
       setError(
@@ -2033,6 +2090,9 @@ export function AgentBrowserPreview({
             </button>
           </div>
         )}
+        {session?.loginSave && (
+          <SavedLoginSaveResult result={session.loginSave} />
+        )}
         {(error || pasteError) && (
           <span
             role="alert"
@@ -2192,6 +2252,14 @@ export function AgentBrowserPreview({
               disabled={busy || exitRetryAvailable}
               className="h-24 min-h-20 w-full resize-y rounded-xl border border-input bg-muted/40 p-3 text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             />
+            {offerSaveLogin && (
+              <SaveLoginFields
+                chatId={chatId}
+                value={saveLoginDraft}
+                onChange={setSaveLoginDraft}
+                disabled={busy || exitRetryAvailable}
+              />
+            )}
             {!session && (
               <p className="text-sm text-muted-foreground">
                 This run has ended. Continue will start a new Agent turn with

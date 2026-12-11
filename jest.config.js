@@ -14,7 +14,7 @@ const customJestConfig = {
   workerIdleMemoryLimit: "1GB",
   testEnvironment: "jest-environment-jsdom",
   moduleNameMapper: {
-    // Exercise the real Markdown parser with Jest's CommonJS runtime on Node 20.
+    // Exercise the real Markdown parser with Jest's CommonJS runtime.
     "^marked$": "<rootDir>/node_modules/marked/lib/marked.umd.js",
     "^jose$": "<rootDir>/__mocks__/jose.ts",
     "^@workos-inc/node$": "<rootDir>/__mocks__/workos-node.ts",
@@ -24,10 +24,7 @@ const customJestConfig = {
     "^@/(.*)$": "<rootDir>/$1",
     "^convex/react$": "<rootDir>/__mocks__/convex-react.ts",
     "^uuid$": "<rootDir>/__mocks__/uuid.ts",
-    "^react-hotkeys-hook$": "<rootDir>/__mocks__/react-hotkeys-hook.ts",
-    "^react-markdown$": "<rootDir>/__mocks__/react-markdown.tsx",
     "^streamdown$": "<rootDir>/__mocks__/streamdown.tsx",
-    "^react-shiki$": "<rootDir>/__mocks__/react-shiki.tsx",
     "^shiki/core$": "<rootDir>/__mocks__/shiki.ts",
     "^shiki/engine/javascript$": "<rootDir>/__mocks__/shiki.ts",
     "^shiki/themes/.*$": "<rootDir>/__mocks__/shiki.ts",
@@ -42,11 +39,9 @@ const customJestConfig = {
     "^@upstash/redis$": "<rootDir>/__mocks__/@upstash/redis.ts",
     "^@upstash/ratelimit$": "<rootDir>/__mocks__/@upstash/ratelimit.ts",
     "^convex/browser$": "<rootDir>/__mocks__/convex/browser.ts",
-    // Real parser, CommonJS build: marked's default entry is ESM-only.
-    "^marked$": "<rootDir>/node_modules/marked/lib/marked.umd.js",
   },
   transformIgnorePatterns: [
-    "node_modules/(?!(uuid|@ai-sdk|ai|convex|react-hotkeys-hook|react-markdown|streamdown|remark-.*|unified|bail|is-plain-obj|trough|vfile|unist-.*|mdast-.*|micromark.*|decode-named-character-reference|character-entities|escape-string-regexp|markdown-table|property-information|hast-.*|space-separated-tokens|comma-separated-tokens|zwitch|html-void-elements|ccount|devlop|superjson)/)",
+    "node_modules/(?!(uuid|@ai-sdk|ai|convex|streamdown|remark-.*|unified|bail|is-plain-obj|trough|vfile|unist-.*|mdast-.*|micromark.*|decode-named-character-reference|character-entities|escape-string-regexp|markdown-table|property-information|hast-.*|space-separated-tokens|comma-separated-tokens|zwitch|html-void-elements|ccount|devlop|superjson)/)",
   ],
   testMatch: ["**/__tests__/**/*.[jt]s?(x)", "**/?(*.)+(spec|test).[jt]s?(x)"],
   testPathIgnorePatterns: ["/node_modules/", "/.next/", "/e2e/", "/dist/"],

@@ -1,0 +1,185 @@
+import { describe, expect, it } from "@jest/globals";
+import { SAVED_LOGIN_REDACTION, SavedLoginRedactor } from "../redactor";
+
+const SIX = "q7Zp2x";
+const FOUR = "k9W1";
+const LONG = "synthetic-session-token-0b6e";
+
+const withValues = (...values: string[]) => {
+  const redactor = new SavedLoginRedactor();
+  redactor.add(values);
+  return redactor;
+};
+
+describe("saved login redaction", () => {
+  it("masks a 6-character and a 4-character value, not shorter ones", () => {
+    const redactor = withValues(SIX, FOUR, "abc");
+    expect(redactor.redact(`a=${SIX}; b=${FOUR}; c=abc`)).toBe(
+      `a=${SAVED_LOGIN_REDACTION}; b=${SAVED_LOGIN_REDACTION}; c=abc`,
+    );
+  });
+
+  it("masks URL-encoded and JSON-escaped forms", () => {
+    const value = 'tok/en+"value"=';
+    const redactor = withValues(value);
+    const text = [encodeURIComponent(value), JSON.stringify({ v: value })].join(
+      " ",
+    );
+    expect(redactor.redact(text)).not.toContain("en+");
+    expect(redactor.redact(text)).not.toContain("en%2B");
+  });
+
+  it("prefers the longest value when one contains another", () => {
+    const redactor = withValues("abcd", "abcdefgh");
+    expect(redactor.redact("xabcdefghx")).toBe(`x${SAVED_LOGIN_REDACTION}x`);
+  });
+
+  it("is a no-op until a value is added", () => {
+    const redactor = new SavedLoginRedactor();
+    expect(redactor.active).toBe(false);
+    expect(redactor.redact("anything")).toBe("anything");
+  });
+
+  it("masks strings deep inside tool inputs and results", () => {
+    const redactor = withValues(LONG);
+    expect(
+      redactor.redactValue({
+        output: `Cookie: sid=${LONG}`,
+        nested: [{ text: LONG, n: 3, ok: true }],
+      }),
+    ).toEqual({
+      output: `Cookie: sid=${SAVED_LOGIN_REDACTION}`,
+      nested: [{ text: SAVED_LOGIN_REDACTION, n: 3, ok: true }],
+    });
+  });
+
+  it("catches a value split across stream chunks", () => {
+    const redactor = withValues(LONG, FOUR);
+    const stream = redactor.stream();
+    const text = `before ${LONG} middle ${FOUR} after`;
+    for (const size of [1, 2, 3, 5, 7, 11]) {
+      let out = "";
+      for (let i = 0; i < text.length; i += size)
+        out += stream.push(text.slice(i, i + size));
+      out += stream.flush();
+      expect(out).toBe(
+        `before ${SAVED_LOGIN_REDACTION} middle ${SAVED_LOGIN_REDACTION} after`,
+      );
+    }
+  });
+
+  it("does not leak the tail of a long value whose prefix is another value", () => {
+    const redactor = withValues("abcd", "abcdefgh");
+    const stream = redactor.stream();
+    const out = stream.push("x abcdef") + stream.push("gh y") + stream.flush();
+    expect(out).toBe(`x ${SAVED_LOGIN_REDACTION} y`);
+  });
+
+  it("never leaks any fragment of a longer value containing an inner saved value across every split", () => {
+    const inner = "inner42";
+    const outer = `lead-${inner}-tail99`;
+    const redactor = withValues(inner, outer);
+    const full = `before ${outer} and ${inner} after`;
+    const expected = `before ${SAVED_LOGIN_REDACTION} and ${SAVED_LOGIN_REDACTION} after`;
+    expect(redactor.redact(full)).toBe(expected);
+
+    // Split directly after the inner token inside the outer value.
+    const afterInner = full.indexOf(inner) + inner.length;
+    const direct = redactor.stream();
+    expect(
+      direct.push(full.slice(0, afterInner)) +
+        direct.push(full.slice(afterInner)) +
+        direct.flush(),
+    ).toBe(expected);
+
+    // Every single two-chunk split point must produce identical redaction with zero leaks.
+    for (let split = 0; split <= full.length; split++) {
+      const stream = redactor.stream();
+      const out =
+        stream.push(full.slice(0, split)) +
+        stream.push(full.slice(split)) +
+        stream.flush();
+      expect(out).toBe(expected);
+      expect(out).not.toContain("lead-");
+      expect(out).not.toContain("-tail99");
+      expect(out).not.toContain(inner);
+    }
+  });
+
+  it("applies values added after a stream started", () => {
+    const redactor = new SavedLoginRedactor();
+    const stream = redactor.stream();
+    expect(stream.push("one ")).toBe("one ");
+    redactor.add([LONG]);
+    expect(stream.push(`${LONG} two`) + stream.flush()).toBe(
+      `${SAVED_LOGIN_REDACTION} two`,
+    );
+  });
+
+  it("never throws on a lone surrogate and masks the forms output can carry", () => {
+    const redactor = new SavedLoginRedactor();
+    const value = "abc\ud800def-value";
+    expect(() => redactor.add([value, "\udc00lone-low-value"])).not.toThrow();
+    expect(redactor.redact(`x ${value} y`)).toBe(
+      `x ${SAVED_LOGIN_REDACTION} y`,
+    );
+    // Written out as UTF-8, a lone surrogate becomes U+FFFD.
+    expect(redactor.redact("abc\ufffddef-value")).toBe(SAVED_LOGIN_REDACTION);
+    expect(redactor.redact(encodeURIComponent("abc\ufffddef-value"))).toBe(
+      SAVED_LOGIN_REDACTION,
+    );
+  });
+
+  it("keeps a value under the length floor out of every form", () => {
+    const redactor = new SavedLoginRedactor();
+    redactor.add(["a b", "a/b", 'a"b']);
+    expect(redactor.active).toBe(false);
+    for (const text of ["a%20b", "a%2Fb", 'a\\"b'])
+      expect(redactor.redact(text)).toBe(text);
+  });
+
+  it("masks object keys and null-prototype objects", () => {
+    const redactor = new SavedLoginRedactor();
+    redactor.add(["synthetic-key-value-8e1f"]);
+    const bare = Object.assign(Object.create(null), {
+      note: "synthetic-key-value-8e1f",
+      nested: Object.assign(Object.create(null), {
+        "synthetic-key-value-8e1f": 1,
+      }),
+    });
+    const out = redactor.redactValue({
+      "synthetic-key-value-8e1f": "v",
+      bare,
+    });
+    expect(JSON.stringify(out)).not.toContain("synthetic-key-value-8e1f");
+    expect(out).toEqual({
+      [SAVED_LOGIN_REDACTION]: "v",
+      bare: {
+        note: SAVED_LOGIN_REDACTION,
+        nested: { [SAVED_LOGIN_REDACTION]: 1 },
+      },
+    });
+  });
+
+  it("escapes regular expression characters in values", () => {
+    const redactor = withValues("a.b*c(d)");
+    expect(redactor.redact("aXbbbc(d) a.b*c(d)")).toBe(
+      `aXbbbc(d) ${SAVED_LOGIN_REDACTION}`,
+    );
+  });
+
+  it("streams short unrelated progress lines immediately even when a large value is tracked", () => {
+    const huge = `eyJ_${"Z".repeat(4000)}`;
+    const redactor = withValues(huge);
+    const stream = redactor.stream();
+    expect(stream.push("Scanning port 443...\n")).toBe(
+      "Scanning port 443...\n",
+    );
+    // A genuine prefix of the large value is still held and masked across chunks.
+    expect(stream.push(`tok=${huge.slice(0, 50)}`)).toBe("tok=");
+    expect(stream.push(`${huge.slice(50)} done\n`)).toBe(
+      `${SAVED_LOGIN_REDACTION} done\n`,
+    );
+    expect(stream.flush()).toBe("");
+  });
+});

@@ -68,6 +68,7 @@ import {
 } from "@/lib/ai/tools/utils/sandbox-types";
 import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert";
 import { phLogger } from "@/lib/posthog/server";
+import type { LocalDesktopAttachmentTag } from "./local-desktop-attachment-overlay";
 
 export type SandboxFile = {
   localPath: string;
@@ -880,6 +881,11 @@ const replaceAllPathOccurrences = (
     value,
   );
 
+export const rewriteSandboxFilePathsInText = (
+  text: string,
+  rewrites: SandboxFilePathRewrite[],
+): string => replaceAllPathOccurrences(text, rewrites);
+
 export const rewriteSandboxFilePathsInMessages = <T extends { parts?: any[] }>(
   messages: T[],
   rewrites: SandboxFilePathRewrite[],
@@ -999,7 +1005,12 @@ export const recoverProviderVisibleImagesAfterSandboxUploadFailure = (
 export const prepareLocalDesktopAttachmentsForTrigger = (
   messages: UIMessage[],
   uploadBasePath: string = getUploadBasePath("desktop"),
-): { messages: UIMessage[]; sandboxFiles: SandboxFile[] } => {
+): {
+  messages: UIMessage[];
+  sandboxFiles: SandboxFile[];
+  /** The tag text appended to each user message, for a compact transfer. */
+  attachmentTags: LocalDesktopAttachmentTag[];
+} => {
   const clonedMessages =
     typeof structuredClone === "function"
       ? structuredClone(messages)
@@ -1008,6 +1019,7 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
     clonedMessages,
   ) as UIMessage[];
   const sandboxFiles: SandboxFile[] = [];
+  const attachmentTags: LocalDesktopAttachmentTag[] = [];
   const lastUserIdx = getLastUserMessageIndex(messages);
   const queuedPaths = new Set<string>();
 
@@ -1015,14 +1027,13 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
     if (message.role !== "user" || !message.parts) return;
 
     const tags: string[] = [];
+    const fileIndexes: number[] = [];
+    let desktopFileIndex = 0;
     (message.parts as any[]).forEach((part) => {
-      if (
-        part?.type !== "file" ||
-        part.storage !== "local-desktop" ||
-        !part.localPath
-      ) {
-        return;
-      }
+      if (part?.type !== "file" || part.storage !== "local-desktop") return;
+      const fileIndex = desktopFileIndex++;
+      if (!part.localPath) return;
+      fileIndexes.push(fileIndex);
       const sanitizedName = sanitizeFilenameForTerminal(
         part.name || part.filename || "file",
       );
@@ -1057,9 +1068,16 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
     });
 
     if (tags.length > 0) {
+      const text = tags.join("\n");
       (preparedMessages[messageIndex].parts as any[]).push({
         type: "text",
-        text: tags.join("\n"),
+        text,
+      });
+      attachmentTags.push({
+        messageId: message.id,
+        text,
+        fileIndexes,
+        requestedThisRun: messageIndex === lastUserIdx,
       });
     }
   });
@@ -1070,7 +1088,7 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
       JSON.stringify(preparedMessages).includes("localPath"),
   });
 
-  return { messages: preparedMessages, sandboxFiles };
+  return { messages: preparedMessages, sandboxFiles, attachmentTags };
 };
 
 type ObservedCurlFailure = Parameters<
@@ -1394,6 +1412,110 @@ const resolveWritableUploadFallbackPath = async (
   return fallbackPath ? fallbackPath : null;
 };
 
+type FallbackWriteProbeResult =
+  | "writable"
+  | "permission_denied"
+  | "disk_full"
+  | "quota_exceeded"
+  | "read_only"
+  | "other_error";
+// Closed values only; never the probe's errno, ids, modes or sizes.
+const FALLBACK_WRITE_PROBE_RESULTS: ReadonlySet<unknown> = new Set([
+  "writable",
+  "permission_denied",
+  "disk_full",
+  "quota_exceeded",
+  "read_only",
+  "other_error",
+] satisfies FallbackWriteProbeResult[]);
+type FallbackWriteProbeFields = {
+  fallback_write_probe_version: 1;
+  fallback_write_probe_state:
+    "returned" | "parent_unconfirmed" | "unavailable" | "budget_exhausted";
+  fallback_write_probe_result?: FallbackWriteProbeResult;
+};
+const FALLBACK_WRITE_PROBE_WAIT_MS = 5_000;
+
+/**
+ * On the generic E2B route, downloadFileToSandbox records a result context only
+ * for its own observed curl exit, so this proves curl reported its local write
+ * failure and exited rather than relying on message text.
+ */
+const isObservedCloudCurlWriteFailure = (error: unknown): boolean => {
+  try {
+    const context = getAttachmentDownloadFailureContext(error);
+    return (
+      context?.attachment_download_route === "generic_command" &&
+      context.attachment_download_diagnostic_version === 1 &&
+      context.attachment_download_platform === "unknown" &&
+      context.attachment_download_shell === "bash" &&
+      context.attachment_download_http_client === "curl" &&
+      context.attachment_download_exit_code === 23 &&
+      !hasUnknownExecutionOutcome(error)
+    );
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Probe the exact reserved fallback path once, as the transfer's own user,
+ * from the shared per-attempt cap. Stop and the deadline also signal the
+ * adapter to clean up an owned probe, including when its PID arrives late.
+ */
+const probeCloudFallbackWrite = async (
+  sandbox: any,
+  fallbackPath: string,
+  signal: AbortSignal | undefined,
+  probeBudget: { remaining: number },
+): Promise<FallbackWriteProbeFields> => {
+  const state = (
+    fallback_write_probe_state: FallbackWriteProbeFields["fallback_write_probe_state"],
+  ): FallbackWriteProbeFields => ({
+    fallback_write_probe_version: 1,
+    fallback_write_probe_state,
+  });
+  if (probeBudget.remaining <= 0) return state("budget_exhausted");
+  probeBudget.remaining--;
+  const deadline = new AbortController();
+  const probeSignal = signal
+    ? AbortSignal.any([signal, deadline.signal])
+    : deadline.signal;
+  const stopped = Promise.withResolvers<undefined>();
+  const onAbort = () => stopped.resolve(undefined);
+  const timer = setTimeout(
+    () => deadline.abort(),
+    FALLBACK_WRITE_PROBE_WAIT_MS,
+  );
+  probeSignal.addEventListener("abort", onAbort, { once: true });
+  try {
+    probeSignal.throwIfAborted();
+    // The attachment can settle while the adapter waits for a late process
+    // receipt or cleanup. An expired measurement cannot emit a late result.
+    const diagnostics = await Promise.race([
+      probeSandboxUploadWrite(sandbox, fallbackPath, probeSignal),
+      stopped.promise,
+    ]);
+    if (probeSignal.aborted || diagnostics?.probe_status !== "ok")
+      return state("unavailable");
+    const result = diagnostics.write_probe_result;
+    if (!FALLBACK_WRITE_PROBE_RESULTS.has(result)) return state("unavailable");
+    // A missing reserved directory makes the probe write in an ancestor.
+    if (diagnostics.probe_directory_is_parent !== true)
+      return state("parent_unconfirmed");
+    return {
+      ...state("returned"),
+      fallback_write_probe_result: result as FallbackWriteProbeResult,
+    };
+  } catch {
+    // A diagnostic rejection cannot replace the transfer failure.
+    return state("unavailable");
+  } finally {
+    clearTimeout(timer);
+    probeSignal.removeEventListener("abort", onAbort);
+  }
+};
+
 const stageSandboxFile = async (
   sandbox: any,
   file: SandboxFile,
@@ -1440,6 +1562,7 @@ const stageSandboxFile = async (
     const recordOutcome = (
       outcome: "retrying" | "recovered" | "failed" | "unavailable",
       finalError?: unknown,
+      fallbackWriteProbe?: FallbackWriteProbeFields,
     ) => {
       const fields = {
         ...sandboxFields,
@@ -1462,6 +1585,7 @@ const stageSandboxFile = async (
             value,
           ]),
         ),
+        ...fallbackWriteProbe,
       };
       logSandboxUploadEvent(
         "sandbox_attachment_staging_fallback",
@@ -1549,7 +1673,18 @@ const stageSandboxFile = async (
       }
     } catch (fallbackError) {
       throwIfAttachmentAborted(signal, fallbackError);
-      recordOutcome("failed", fallbackError);
+      const fallbackWriteProbe =
+        reserveFallbackPath === reserveCloudUploadFallbackPath &&
+        isObservedCloudCurlWriteFailure(fallbackError) &&
+        !hasUnknownExecutionOutcome(transferError)
+          ? await probeCloudFallbackWrite(
+              sandbox,
+              fallbackPath,
+              signal,
+              probeBudget,
+            )
+          : undefined;
+      recordOutcome("failed", fallbackError, fallbackWriteProbe);
       const originalMessage =
         transferError instanceof Error
           ? transferError.message

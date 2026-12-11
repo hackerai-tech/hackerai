@@ -1499,7 +1499,7 @@ describe("SubagentsSidebar", () => {
       ...activeChild,
       parent_message_id: "parent-message-a",
     };
-    mockUseQuery.mockImplementation((query, args) => {
+    mockUseQuery.mockImplementation((query, _args) => {
       if (query === "getOwned") return selectedChild;
       if (query === "listForParentMessage") return [selectedChild];
       return [];

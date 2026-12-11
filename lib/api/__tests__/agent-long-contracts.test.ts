@@ -192,6 +192,16 @@ const agentStreamRunnerSrc = fs.readFileSync(
   "utf8",
 );
 
+const chatUsageSettlementSrc = fs.readFileSync(
+  path.resolve(__dirname, "../chat-usage-settlement.ts"),
+  "utf8",
+);
+
+const paidAllowanceRescueSrc = fs.readFileSync(
+  path.resolve(__dirname, "../paid-daily-free-allowance-rescue.ts"),
+  "utf8",
+);
+
 const toolSchemasSrc = fs.readFileSync(
   path.resolve(__dirname, "../../ai/tools/schemas.ts"),
   "utf8",
@@ -1058,18 +1068,24 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
 
   test("awaits ledger writes and reports each settlement's cost once", () => {
     // A detached ledger write can be lost when the request or worker ends.
-    for (const source of [chatHandlerSrc, taskSrc, subagentSrc]) {
+    for (const source of [
+      chatHandlerSrc,
+      taskSrc,
+      subagentSrc,
+      chatUsageSettlementSrc,
+    ]) {
       expect(source).not.toMatch(/(?<!await )usageTracker\.log\(/);
+    }
+    for (const source of [chatHandlerSrc, taskSrc, subagentSrc]) {
       expect(source).toMatch(
         /usageSettlementId: usageTracker\.usageSettlementId/,
       );
     }
+    expect(chatHandlerSrc).toMatch(/await settleFinalChatUsage\(/);
+    expect(taskSrc).toMatch(/await settleFinalChatUsage\(/);
     expect(
-      chatHandlerSrc.match(/usageLog = await usageTracker\.log\(/g),
+      chatUsageSettlementSrc.match(/usageLog = await usageTracker\.log\(/g),
     ).toHaveLength(2);
-    expect(taskSrc.match(/usageLog = await usageTracker\.log\(/g)).toHaveLength(
-      2,
-    );
     // Ask has no run-level finalizer; setup and settlement failures report
     // known costs through the same identity as the normal capture.
     expect(chatHandlerSrc).toMatch(
@@ -1136,15 +1152,21 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(routeSrc).toMatch(/isLimitRescueRequest\(body\.limitRescue\)/);
     expect(routeSrc).toMatch(/limitRescue,\s*isNewChat/);
     expect(taskSrc).toMatch(/limitRescue\?:\s*LimitRescueRequest/);
-    expect(taskSrc).toMatch(/reservePaidDailyFreeAllowanceRequest/);
-    expect(taskSrc).toMatch(/getPaidDailyFreeAllowanceModel\(mode\)/);
-    expect(taskSrc).toMatch(/createPaidDailyFreeAllowanceBudgetSnapshot/);
-    expect(taskSrc).toMatch(/recordPaidDailyFreeAllowanceCost/);
-    expect(taskSrc).toMatch(/serializeChatSDKErrorForStream/);
-    expect(taskSrc).toMatch(
-      /selected_model:\s*selectedModel,\s*response_model:\s*state\.responseModel,/,
+    expect(taskSrc).toMatch(/attemptPaidDailyFreeAllowanceRescue/);
+    expect(chatHandlerSrc).toMatch(/attemptPaidDailyFreeAllowanceRescue/);
+    expect(taskSrc).toMatch(/settleFinalChatUsage/);
+    expect(chatHandlerSrc).toMatch(/settleFinalChatUsage/);
+    expect(paidAllowanceRescueSrc).toMatch(
+      /reservePaidDailyFreeAllowanceRequest/,
     );
-    expect(chatHandlerSrc).toMatch(
+    expect(paidAllowanceRescueSrc).toMatch(
+      /getPaidDailyFreeAllowanceModel\(mode\)/,
+    );
+    expect(taskSrc).toMatch(/createPaidDailyFreeAllowanceBudgetSnapshot/);
+    expect(chatUsageSettlementSrc).toMatch(/recordPaidDailyFreeAllowanceCost/);
+    expect(paidAllowanceRescueSrc).toMatch(/recordPaidDailyFreeAllowanceCost/);
+    expect(taskSrc).toMatch(/serializeChatSDKErrorForStream/);
+    expect(chatUsageSettlementSrc).toMatch(
       /selected_model:\s*selectedModel,\s*response_model:\s*state\.responseModel,/,
     );
 
@@ -2132,6 +2154,11 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     );
     expect(
       chatHandlerSrc.match(/assistantMessageId: assistantMessageIdForUsage/g),
+    ).toHaveLength(1);
+    expect(
+      chatUsageSettlementSrc.match(
+        /usageTracker\.log\(\{[\s\S]*?\bassistantMessageId,/g,
+      ),
     ).toHaveLength(2);
 
     const retryMessageIdIdx = chatHandlerSrc.indexOf(
@@ -2149,9 +2176,12 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
   });
 
   test("retry streams reset served-model telemetry and distinguish same-model recovery", () => {
+    expect(agentStreamRunnerSrc).toContain(
+      "resetServedModelTelemetryForRetry(state);",
+    );
     for (const [source, resetCall, expectedResetCount] of [
       [taskSrc, "resetAgentStreamStateForRetry(state)", 3],
-      [chatHandlerSrc, "resetServedModelTelemetryForRetry(state)", 2],
+      [chatHandlerSrc, "resetAgentStreamStateForRetry(state)", 2],
     ] as const) {
       expect(source.split(resetCall)).toHaveLength(expectedResetCount + 1);
 
@@ -2362,6 +2392,28 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(cancelRefundGuardIdx).toBeGreaterThan(onCancelIdx);
     expect(cancelRefundIdx).toBeGreaterThan(cancelRefundGuardIdx);
     expect(taskSrc).not.toMatch(/hasObservedUsage\s*=\s*hasObservedUsage/);
+  });
+
+  test("parallel title generation and trigger compute do not block zero-usage refunds or rescue release", () => {
+    expect(taskSrc).toContain(
+      "usageTracker.addTitleGenerationCost(costDollars)",
+    );
+    expect(chatHandlerSrc).toContain(
+      "usageTracker.addTitleGenerationCost(costDollars)",
+    );
+
+    const noUsageGuardIdx = taskSrc.indexOf("if (!usageTracker.hasUsage)");
+    const triggerCostAddIdx = taskSrc.indexOf(
+      "usageTracker.addTriggerRunCost(triggerRunCost)",
+    );
+    expect(noUsageGuardIdx).toBeGreaterThan(-1);
+    expect(triggerCostAddIdx).toBeGreaterThan(noUsageGuardIdx);
+
+    const zeroUsageSlice = taskSrc.slice(noUsageGuardIdx, triggerCostAddIdx);
+    expect(zeroUsageSlice).toContain(
+      "releasePaidDailyFreeAllowanceReservation()",
+    );
+    expect(zeroUsageSlice).toContain("usageRefundTracker.refund()");
   });
 
   test("task catch records structured metadata for dashboard filtering", () => {
@@ -2735,7 +2787,12 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(taskSrc).not.toMatch(
       /checkFreeMonthlyCostLimit\(freeUsageSubject,\s*userId/,
     );
-    expect(taskSrc).toMatch(/recordFreeMonthlyCost\(\s*freeUsageSubject/);
+    expect(taskSrc).toMatch(
+      /settleFinalChatUsage\(\{[\s\S]*?freeUsageSubject,/,
+    );
+    expect(chatUsageSettlementSrc).toMatch(
+      /recordFreeMonthlyCost\(\s*freeUsageSubject/,
+    );
   });
 
   test("agent-long uses the selected cloud provider for tools and prompt", () => {

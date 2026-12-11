@@ -10,6 +10,7 @@ import { deleteQueuedMessagesForChat } from "./lib/queuedMessages";
 import { goalTimingForState } from "../lib/goals/timing";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
 import { deleteModelHistory } from "./lib/modelHistoryHelpers";
+import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import { deleteFindingRetestsForChatBatch } from "./findingRetests";
 import { deleteFindingAgentRetestsForChatBatch } from "./findingAgentRetests";
 import { deleteFindingHuntsForChatBatch } from "./findingHunts";
@@ -17,7 +18,13 @@ import { deleteFindingBountyReportsForChatBatch } from "./findingBountyReports";
 import { query, mutation, internalMutation } from "./lib/serviceFunctions";
 import type { MutationCtx } from "./lib/serviceFunctions";
 import type { Doc, Id } from "./_generated/dataModel";
-import { v, ConvexError, type Value } from "convex/values";
+import { v, ConvexError } from "convex/values";
+import {
+  getConvexErrorCode,
+  getConvexErrorData,
+  getErrorMessage,
+  getErrorName,
+} from "../lib/utils/convex-error-helpers";
 import { paginationOptsValidator } from "convex/server";
 import { internal } from "./_generated/api";
 import { fileCountAggregate } from "./fileAggregate";
@@ -170,27 +177,6 @@ const activeAgentResourceValidator = v.object({
 
 const MAX_AGENT_APPROVAL_GRANTS_PER_CHAT = 100;
 
-const getErrorName = (error: unknown): string =>
-  error instanceof Error ? error.name : typeof error;
-
-const getErrorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
-
-const getConvexErrorData = (error: unknown): Value | undefined => {
-  if (!error || typeof error !== "object") return undefined;
-  const data = (error as { data?: unknown }).data;
-  return data === undefined ? undefined : (data as Value);
-};
-
-const getConvexErrorCode = (data: Value | undefined): string | undefined => {
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
-    return undefined;
-  }
-
-  const code = (data as Record<string, unknown>).code;
-  return typeof code === "string" ? code : undefined;
-};
-
 function normalizeTelemetryCleanupBatchSize(batchSize?: number): number {
   if (!Number.isFinite(batchSize) || !batchSize) {
     return CHAT_SUMMARY_TELEMETRY_CLEANUP_DEFAULT_BATCH_SIZE;
@@ -318,7 +304,7 @@ async function deleteMessageForChatDeletion(
     await ctx.db.delete(message.feedback_id);
   }
 
-  await ctx.db.delete(message._id);
+  await deleteLoadedDocument(ctx.db, "messages", message);
 }
 
 async function deleteFindingsForChatBatch(
@@ -670,6 +656,7 @@ export const getChatByIdFromClient = query({
       sandbox_type: v.optional(v.string()),
       selected_model: v.optional(v.string()),
       project_id: v.optional(v.id("projects")),
+      saved_login_ids: v.optional(v.array(v.id("saved_logins"))),
     }),
     v.null(),
   ),
@@ -811,6 +798,7 @@ export const getChatById = query({
       sandbox_type: v.optional(v.string()),
       selected_model: v.optional(v.string()),
       project_id: v.optional(v.id("projects")),
+      saved_login_ids: v.optional(v.array(v.id("saved_logins"))),
     }),
     v.null(),
   ),
@@ -1771,6 +1759,8 @@ export const moveChatToProject = mutation({
       await ctx.db.patch(chat._id, {
         project_id: undefined,
         agent_approval_grants: undefined,
+        // Project logins in the selection belong to the old project.
+        saved_login_ids: undefined,
         update_time: Date.now(),
       });
       return true;
@@ -1799,6 +1789,8 @@ export const moveChatToProject = mutation({
       ctx.db.patch(chat._id, {
         project_id: args.projectId,
         agent_approval_grants: undefined,
+        // Project logins in the selection belong to the old project.
+        saved_login_ids: undefined,
         update_time: now,
       }),
       ctx.db.patch(args.projectId, { updated_at: now }),

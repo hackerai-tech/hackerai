@@ -8,9 +8,9 @@ import { internalAction } from "./lib/serviceFunctions";
 import { deliverSuspensionNotice } from "../lib/suspension-notice-delivery";
 import {
   buildRestorationNotice,
-  sendNotice,
   type SuspensionNoticeOutcome,
 } from "../lib/suspension-notice-mail";
+import { sendNotice } from "../lib/notify-mail";
 
 let workosInstance: WorkOS | null = null;
 

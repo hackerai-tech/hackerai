@@ -1,6 +1,6 @@
 const mockSend = jest.fn();
 
-export const S3Client = jest.fn().mockImplementation((config: any) => ({
+export const S3Client = jest.fn().mockImplementation((_config: any) => ({
   send: mockSend,
 }));
 
@@ -13,13 +13,13 @@ export const CopyObjectCommand = jest
   .mockImplementation((params: any) => ({ params }));
 
 export class GetObjectCommand {
-  constructor(params: any) {}
+  constructor(_params: any) {}
 }
 
 export class DeleteObjectCommand {
-  constructor(params: any) {}
+  constructor(_params: any) {}
 }
 
 export class HeadObjectCommand {
-  constructor(params: any) {}
+  constructor(_params: any) {}
 }

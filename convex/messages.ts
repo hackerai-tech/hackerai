@@ -29,6 +29,12 @@ import {
   type PaginationOptions,
 } from "convex/server";
 import { validateServiceKey, copyChatSummary } from "./lib/utils";
+import {
+  getConvexErrorCode,
+  getConvexErrorData,
+  getErrorMessage,
+  getErrorName,
+} from "../lib/utils/convex-error-helpers";
 import { fileCountAggregate } from "./fileAggregate";
 import { convexLogger } from "./lib/logger";
 import type { RetainedTailDoc } from "./lib/retainedTail";
@@ -47,6 +53,9 @@ import {
 import { stripProviderMetadataFromParts } from "../lib/chat/provider-metadata-sanitizer";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { invalidateModelHistory } from "./lib/modelHistoryHelpers";
+import { scheduleUntrackedFileObjectDeletion } from "./lib/fileDeletion";
+import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
+import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import {
   buildMessageSearchSnippet,
   MAX_MESSAGE_SEARCH_QUERY_LENGTH,
@@ -395,27 +404,6 @@ class MessageFileValidationError extends Error {
     );
   }
 }
-
-const getErrorName = (error: unknown): string =>
-  error instanceof Error ? error.name : typeof error;
-
-const getErrorMessage = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error);
-
-const getConvexErrorData = (error: unknown): Value | undefined => {
-  if (!error || typeof error !== "object") return undefined;
-  const data = (error as { data?: unknown }).data;
-  return data === undefined ? undefined : (data as Value);
-};
-
-const getConvexErrorCode = (data: Value | undefined): string | undefined => {
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
-    return undefined;
-  }
-
-  const code = (data as Record<string, unknown>).code;
-  return typeof code === "string" ? code : undefined;
-};
 
 /**
  * Helper function to check if deleted messages invalidate the chat summary
@@ -1738,17 +1726,7 @@ async function deleteTrailingResponseChain(
         try {
           const file = await ctx.db.get(fileId);
           if (file) {
-            if (file.s3_key) {
-              await ctx.scheduler.runAfter(
-                0,
-                internal.s3Cleanup.deleteS3ObjectAction,
-                {
-                  s3Key: file.s3_key,
-                  ...(file.s3_region ? { s3Region: file.s3_region } : {}),
-                  ...(file.s3_bucket ? { s3Bucket: file.s3_bucket } : {}),
-                },
-              );
-            }
+            await scheduleUntrackedFileObjectDeletion(ctx, file);
             await fileCountAggregate.deleteIfExists(ctx, file);
             await ctx.db.delete(file._id);
           }
@@ -1764,7 +1742,7 @@ async function deleteTrailingResponseChain(
         console.error(`Failed to delete feedback ${msg.feedback_id}:`, error);
       }
     }
-    await ctx.db.delete(msg._id);
+    await deleteLoadedDocument(ctx.db, "messages", msg);
   }
 }
 
@@ -3275,17 +3253,7 @@ export const regenerateWithNewContent = mutation({
         try {
           const file = await ctx.db.get(fileId);
           if (file) {
-            if (file.s3_key) {
-              await ctx.scheduler.runAfter(
-                0,
-                internal.s3Cleanup.deleteS3ObjectAction,
-                {
-                  s3Key: file.s3_key,
-                  ...(file.s3_region ? { s3Region: file.s3_region } : {}),
-                  ...(file.s3_bucket ? { s3Bucket: file.s3_bucket } : {}),
-                },
-              );
-            }
+            await scheduleUntrackedFileObjectDeletion(ctx, file);
             // Delete from aggregate
             await fileCountAggregate.deleteIfExists(ctx, file);
             await ctx.db.delete(file._id);
@@ -3313,6 +3281,12 @@ export const regenerateWithNewContent = mutation({
       }
 
       await invalidateModelHistory(ctx, message.chat_id);
+      await preserveBeforeOverwrite(
+        ctx.db,
+        "messages",
+        message,
+        "messages:regenerateWithNewContent",
+      );
       await ctx.db.patch(message._id, {
         parts:
           newParts.length > 0
@@ -3336,17 +3310,7 @@ export const regenerateWithNewContent = mutation({
             try {
               const file = await ctx.db.get(fileId);
               if (file) {
-                if (file.s3_key) {
-                  await ctx.scheduler.runAfter(
-                    0,
-                    internal.s3Cleanup.deleteS3ObjectAction,
-                    {
-                      s3Key: file.s3_key,
-                      ...(file.s3_region ? { s3Region: file.s3_region } : {}),
-                      ...(file.s3_bucket ? { s3Bucket: file.s3_bucket } : {}),
-                    },
-                  );
-                }
+                await scheduleUntrackedFileObjectDeletion(ctx, file);
                 // Delete from aggregate
                 await fileCountAggregate.deleteIfExists(ctx, file);
                 await ctx.db.delete(file._id);
@@ -3368,7 +3332,7 @@ export const regenerateWithNewContent = mutation({
           }
         }
 
-        await ctx.db.delete(msg._id);
+        await deleteLoadedDocument(ctx.db, "messages", msg);
       }
 
       // Keep the persisted todo snapshot consistent with the messages removed

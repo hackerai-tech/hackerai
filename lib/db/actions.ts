@@ -1906,6 +1906,7 @@ export async function getMessagesByChatId({
   subscription,
   mode,
   useClientMessagesForRegenerate,
+  includeUnprojectedSavedMessages = false,
   agentModelContextEnabled = false,
   agentContextPolicy = agentModelContextEnabled ? "expanded" : "baseline",
 }: {
@@ -1916,6 +1917,8 @@ export async function getMessagesByChatId({
   regenerate?: boolean;
   mode?: import("@/types").ChatMode;
   useClientMessagesForRegenerate?: boolean;
+  /** Opt in to the bounded saved rows before client merge and projection. */
+  includeUnprojectedSavedMessages?: boolean;
   /** Shorthand for the `expanded` policy, retained for existing callers. */
   agentModelContextEnabled?: boolean;
   /** The run's resolved context policy; takes precedence over the shorthand. */
@@ -2217,6 +2220,9 @@ export async function getMessagesByChatId({
             [...fetchedDesc].reverse(),
           );
         } else {
+          const savedHistory = includeUnprojectedSavedMessages
+            ? { unprojectedSavedMessages: [...fetchedDesc].reverse() }
+            : {};
           // Apply summary if it exists, except during regeneration where the
           // deleted assistant response must not leak back into the new run.
           if (latestSummary && !regenerate) {
@@ -2303,6 +2309,7 @@ export async function getMessagesByChatId({
 
             return {
               truncatedMessages: truncatedWithSummary,
+              ...savedHistory,
               chat,
               isNewChat,
               fileTokens: fileTokensFromLoop,
@@ -2353,6 +2360,7 @@ export async function getMessagesByChatId({
           // No summary injection (ask mode or no summary), return as normal
           return {
             truncatedMessages: truncatedFromLoop,
+            ...savedHistory,
             chat,
             isNewChat,
             fileTokens: fileTokensFromLoop,
@@ -2501,7 +2509,7 @@ export async function getUserCustomization({ userId }: { userId: string }) {
       },
     );
     return userCustomization;
-  } catch (error) {
+  } catch {
     // If no customization found or error, return null
     return null;
   }
@@ -2685,7 +2693,7 @@ export async function getActiveTriggerRun({ chatId }: { chatId: string }) {
       serviceKey,
       chatId,
     });
-  } catch (error) {
+  } catch {
     return null;
   }
 }
@@ -2704,7 +2712,7 @@ export async function startStream({
       streamId,
     });
     return;
-  } catch (error) {
+  } catch {
     throw new ChatSDKError("bad_request:database", "Failed to start stream");
   }
 }
@@ -2731,7 +2739,7 @@ export async function prepareForNewStream(
       },
     );
     return;
-  } catch (error) {
+  } catch {
     throw new ChatSDKError(
       // The caller's expired deadline is temporary, as for the other writes.
       scope?.signal?.aborted ? "offline:database" : "bad_request:database",
@@ -2750,7 +2758,7 @@ export async function getCancellationStatus({ chatId }: { chatId: string }) {
       },
     );
     return status;
-  } catch (error) {
+  } catch {
     // Silently return null on error for cancellation checks
     return null;
   }

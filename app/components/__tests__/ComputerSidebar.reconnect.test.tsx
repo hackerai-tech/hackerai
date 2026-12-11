@@ -9,9 +9,10 @@ import {
   it,
   jest,
 } from "@jest/globals";
-import type { SidebarContent } from "@/types/chat";
+import type { SidebarContent, SidebarFile } from "@/types/chat";
 import { createToolInputErrorContent } from "@/lib/chat/tool-error-display";
 import { extractAllSidebarContent } from "@/lib/utils/sidebar-utils";
+import { FileUrlCacheProvider } from "@/app/contexts/FileUrlCacheContext";
 
 const mockUseQuery = jest.fn<any>();
 const mockOpenSidebar = jest.fn();
@@ -42,20 +43,29 @@ jest.mock("next/dynamic", () => ({
 
 jest.mock("next/image", () => ({
   __esModule: true,
-  default: (props: React.ImgHTMLAttributes<HTMLImageElement>) => (
+  default: ({
+    unoptimized: _unoptimized,
+    ...props
+  }: React.ImgHTMLAttributes<HTMLImageElement> & { unoptimized?: boolean }) => (
     // eslint-disable-next-line @next/next/no-img-element
     <img {...props} alt={props.alt || ""} />
   ),
 }));
 
+const mockGetFileUrlAction =
+  jest.fn<(args: { fileId: string }) => Promise<string | null>>();
+let mockConvexAuth = { isLoading: false, isAuthenticated: true };
+
 jest.mock("convex/react", () => ({
-  useAction: () => jest.fn(),
-  useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
+  useAction: (ref: unknown) =>
+    ref === "getFileUrlAction" ? mockGetFileUrlAction : jest.fn(),
+  useConvexAuth: () => mockConvexAuth,
   useQuery: (...args: unknown[]) => mockUseQuery(...args),
 }));
 
 jest.mock("@/convex/_generated/api", () => ({
   api: {
+    s3Actions: { getFileUrlAction: "getFileUrlAction" },
     agentGoals: { get: "getGoal" },
     browserHandoffs: { getForUser: "getForUser" },
     subagents: {
@@ -1767,6 +1777,214 @@ describe("ComputerSidebar reconnect behavior", () => {
     // Neither a background replacement nor an explicit open moves the pinned view.
     expect(mockSetSidebarContent).toHaveBeenCalledTimes(setContentCalls);
     expect(mockOpenSidebar).toHaveBeenCalledTimes(openCalls);
+  });
+
+  describe("viewed-file preview signing", () => {
+    const signedUrl = "https://files.test/shot.png?X-Amz-Expires=3600";
+    type PreviewFile = NonNullable<SidebarFile["previewFiles"]>[number];
+    const storedPreview: PreviewFile = {
+      fileId: "file-1" as PreviewFile["fileId"],
+    };
+    const viewing = (preview: PreviewFile): SidebarContent => ({
+      path: "/work/shot.png",
+      content: "",
+      action: "viewing",
+      kind: "image",
+      filename: "shot.png",
+      toolCallId: "view-1",
+      previewFiles: [preview],
+    });
+    const sidebar = (preview: PreviewFile = storedPreview) => (
+      <ComputerSidebarBase
+        sidebarOpen
+        closeSidebar={mockCloseSidebar}
+        sidebarContent={viewing(preview)}
+        messages={[]}
+        status="ready"
+      />
+    );
+    const setAuth = (isLoading: boolean, isAuthenticated = !isLoading) => {
+      mockConvexAuth = { isLoading, isAuthenticated };
+    };
+    const deferred = () => {
+      let resolve!: (url: string | null) => void;
+      const promise = new Promise<string | null>((res) => {
+        resolve = res;
+      });
+      return { promise, resolve };
+    };
+    const shownImage = () => screen.queryByRole("img", { name: "shot.png" });
+
+    beforeEach(() => {
+      mockGetFileUrlAction.mockReset();
+      setAuth(false);
+    });
+
+    afterEach(() => {
+      setAuth(false);
+    });
+
+    it("signs a stored preview once authentication finishes loading and keeps it through a reload", async () => {
+      // The backend rejects a signing request that arrives without identity.
+      mockGetFileUrlAction.mockImplementation(async () => {
+        if (mockConvexAuth.isLoading) throw new Error("Unauthenticated");
+        return signedUrl;
+      });
+      setAuth(true);
+      const view = render(sidebar());
+      await act(async () => {});
+      expect(screen.getByText("Loading preview...")).toBeVisible();
+      expect(mockGetFileUrlAction).not.toHaveBeenCalled();
+
+      setAuth(false);
+      view.rerender(sidebar());
+      await act(async () => {});
+      expect(mockGetFileUrlAction).toHaveBeenCalledTimes(1);
+      expect(mockGetFileUrlAction).toHaveBeenCalledWith({ fileId: "file-1" });
+      expect(shownImage()).toHaveAttribute("src", signedUrl);
+
+      // A later token recovery keeps the shown preview without signing again.
+      setAuth(true);
+      view.rerender(sidebar());
+      await act(async () => {});
+      setAuth(false);
+      view.rerender(sidebar());
+      await act(async () => {});
+      expect(shownImage()).toHaveAttribute("src", signedUrl);
+      expect(mockGetFileUrlAction).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<[string, PreviewFile, string | null]>([
+      ["a direct URL", { url: signedUrl }, null],
+      ["a cached URL", storedPreview, signedUrl],
+    ])(
+      "shows %s while authentication loads without signing",
+      async (_case, preview, cachedUrl) => {
+        setAuth(true);
+        render(
+          <FileUrlCacheProvider
+            getCachedUrl={() => cachedUrl}
+            setCachedUrl={jest.fn()}
+          >
+            {sidebar(preview)}
+          </FileUrlCacheProvider>,
+        );
+        await act(async () => {});
+        expect(shownImage()).toHaveAttribute("src", signedUrl);
+        expect(mockGetFileUrlAction).not.toHaveBeenCalled();
+      },
+    );
+
+    it("signs the stored preview when its direct URL is removed", async () => {
+      const directUrl = "https://files.test/direct.png";
+      mockGetFileUrlAction.mockResolvedValue(signedUrl);
+      setAuth(true);
+      const view = render(sidebar({ ...storedPreview, url: directUrl }));
+      await act(async () => {});
+      expect(shownImage()).toHaveAttribute("src", directUrl);
+
+      view.rerender(sidebar());
+      await act(async () => {});
+      expect(mockGetFileUrlAction).not.toHaveBeenCalled();
+
+      setAuth(false);
+      view.rerender(sidebar());
+      await act(async () => {});
+      expect(mockGetFileUrlAction).toHaveBeenCalledTimes(1);
+      expect(mockGetFileUrlAction).toHaveBeenCalledWith({ fileId: "file-1" });
+      expect(shownImage()).toHaveAttribute("src", signedUrl);
+    });
+
+    it("drops a signed response from before an auth reload and signs once more when ready", async () => {
+      const first = deferred();
+      const second = deferred();
+      mockGetFileUrlAction
+        .mockReturnValueOnce(first.promise)
+        .mockReturnValueOnce(second.promise);
+      const cached = new Map<string, string>();
+      const getCachedUrl = (fileId: string) => cached.get(fileId) ?? null;
+      const setCachedUrl = (fileId: string, url: string) => {
+        cached.set(fileId, url);
+      };
+      const view = () => (
+        <FileUrlCacheProvider
+          getCachedUrl={getCachedUrl}
+          setCachedUrl={setCachedUrl}
+        >
+          {sidebar()}
+        </FileUrlCacheProvider>
+      );
+      const { rerender } = render(view());
+      expect(mockGetFileUrlAction).toHaveBeenCalledTimes(1);
+
+      setAuth(true);
+      rerender(view());
+      await act(async () => first.resolve(`${signedUrl}&stale=1`));
+      expect(screen.getByText("Loading preview...")).toBeVisible();
+      expect(cached.size).toBe(0);
+      expect(mockGetFileUrlAction).toHaveBeenCalledTimes(1);
+
+      setAuth(false);
+      rerender(view());
+      expect(mockGetFileUrlAction).toHaveBeenCalledTimes(2);
+      await act(async () => second.resolve(signedUrl));
+      expect(shownImage()).toHaveAttribute("src", signedUrl);
+      expect(cached.get("file-1")).toBe(signedUrl);
+    });
+
+    it("does not cache a signed response that arrives after the preview closes", async () => {
+      const pending = deferred();
+      mockGetFileUrlAction.mockReturnValueOnce(pending.promise);
+      const setCachedUrl = jest.fn();
+      const { unmount } = render(
+        <FileUrlCacheProvider
+          getCachedUrl={() => null}
+          setCachedUrl={setCachedUrl}
+        >
+          {sidebar()}
+        </FileUrlCacheProvider>,
+      );
+      unmount();
+      await act(async () => pending.resolve(signedUrl));
+      expect(setCachedUrl).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        "a rejected request",
+        () => Promise.reject(new Error("Unauthenticated")),
+        "Unauthenticated",
+      ],
+      [
+        "a missing file",
+        () => Promise.resolve(null),
+        "Preview URL unavailable",
+      ],
+    ])(
+      "shows %s after auth settles without retrying it, until a direct URL arrives",
+      async (_case, outcome, message) => {
+        // Signed out with authentication complete is still a real answer.
+        setAuth(false, false);
+        mockGetFileUrlAction.mockImplementation(outcome);
+        const view = render(sidebar());
+        await act(async () => {});
+        expect(screen.getByText(message)).toBeVisible();
+
+        setAuth(true);
+        view.rerender(sidebar());
+        await act(async () => {});
+        setAuth(false, false);
+        view.rerender(sidebar());
+        await act(async () => {});
+        expect(screen.getByText(message)).toBeVisible();
+        expect(mockGetFileUrlAction).toHaveBeenCalledTimes(1);
+
+        view.rerender(sidebar({ ...storedPreview, url: signedUrl }));
+        await act(async () => {});
+        expect(shownImage()).toHaveAttribute("src", signedUrl);
+        expect(screen.queryByText(message)).not.toBeInTheDocument();
+      },
+    );
   });
 
   describe("captured-file previews", () => {

@@ -2,6 +2,11 @@ import { describe, it, expect, jest, beforeEach } from "@jest/globals";
 import type { Id } from "../_generated/dataModel";
 
 // Mock dependencies
+// Hold lookups need tables this mock DB doesn't model; evidenceHolds.test.ts covers them.
+jest.mock("../lib/evidenceHolds", () => ({
+  evidenceHoldLookup: () => async () => null,
+  preserveBeforeOverwrite: async () => undefined,
+}));
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: jest.fn((config: any) => config),
   internalMutation: jest.fn((config: any) => config),
@@ -47,8 +52,6 @@ jest.mock("../_generated/api", () => ({
     s3Cleanup: {
       deleteTrackedS3Object: "internal.s3Cleanup.deleteTrackedS3Object",
       deleteS3ObjectAction: "internal.s3Cleanup.deleteS3ObjectAction",
-      deleteS3ObjectsBatchAction:
-        "internal.s3Cleanup.deleteS3ObjectsBatchAction",
     },
   },
 }));

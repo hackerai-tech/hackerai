@@ -150,7 +150,7 @@ export const POST = async (req: NextRequest) => {
           );
         }
       }
-    } catch (error) {
+    } catch {
       console.log("User lookup failed, will send invitation anyway");
     }
 

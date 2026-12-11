@@ -12,6 +12,7 @@ import { isSupportedImageMediaType } from "../lib/utils/file-utils";
 import { fileCountAggregate } from "./fileAggregate";
 import { convexLogger } from "./lib/logger";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
+import { evidenceHoldLookup } from "./lib/evidenceHolds";
 
 // Maximum storage per user: 10 GB
 const MAX_STORAGE_BYTES = 10 * 1024 * 1024 * 1024; // 10737418240 bytes
@@ -179,51 +180,6 @@ export const getFileTokensByFileIds = query({
 });
 
 /**
- * Get file metadata by file IDs using service key (for backend processing)
- */
-export const getFileMetadataByFileIds = query({
-  args: {
-    serviceKey: v.string(),
-    userId: v.string(),
-    fileIds: v.array(v.id("files")),
-  },
-  returns: v.array(
-    v.union(
-      v.object({
-        fileId: v.id("files"),
-        name: v.string(),
-        mediaType: v.string(),
-        s3Key: v.optional(v.string()),
-      }),
-      v.null(),
-    ),
-  ),
-  handler: async (ctx, args) => {
-    // Verify service role key
-    validateServiceKey(args.serviceKey);
-
-    // Get file records from database
-    const files = await Promise.all(
-      args.fileIds.map((fileId) => ctx.db.get(fileId)),
-    );
-
-    // Return file metadata
-    return files.map((file, index) => {
-      if (!file || file.user_id !== args.userId) {
-        return null;
-      }
-
-      return {
-        fileId: args.fileIds[index],
-        name: file.name,
-        mediaType: file.media_type,
-        s3Key: file.s3_key,
-      };
-    });
-  },
-});
-
-/**
  * Get file content and metadata by file IDs using service key (for backend processing)
  * Only returns content for non-image, non-PDF files
  */
@@ -331,27 +287,41 @@ export const getTextFileContentForCurrentUser = query({
 });
 
 /**
- * Internal mutation: purge unattached files older than cutoff
+ * Purge unattached files older than the cutoff, except those of accounts under
+ * an evidence hold. Held files stay in the index range, so a full batch returns
+ * `resumeAfter` for the next batch to start past them.
  */
 export const purgeExpiredUnattachedFiles = internalMutation({
   args: {
     cutoffTimeMs: v.number(),
     limit: v.optional(v.number()),
+    after: v.optional(v.number()),
   },
-  returns: v.object({ deletedCount: v.number() }),
+  returns: v.object({
+    deletedCount: v.number(),
+    resumeAfter: v.union(v.number(), v.null()),
+  }),
   handler: async (ctx, args) => {
     const limit = args.limit ?? 100;
+    const after = args.after;
 
     const candidates = await ctx.db
       .query("files")
       .withIndex("by_is_attached", (q) =>
-        q.eq("is_attached", false).lt("_creationTime", args.cutoffTimeMs),
+        after === undefined
+          ? q.eq("is_attached", false).lt("_creationTime", args.cutoffTimeMs)
+          : q
+              .eq("is_attached", false)
+              .gt("_creationTime", after)
+              .lt("_creationTime", args.cutoffTimeMs),
       )
       .order("asc")
       .take(limit);
 
+    const held = evidenceHoldLookup(ctx.db);
     let deletedCount = 0;
     for (const file of candidates) {
+      if (await held(file.user_id)) continue;
       try {
         if (file.s3_key) {
           await ctx.scheduler.runAfter(
@@ -379,7 +349,13 @@ export const purgeExpiredUnattachedFiles = internalMutation({
       deletedCount++;
     }
 
-    return { deletedCount };
+    return {
+      deletedCount,
+      resumeAfter:
+        candidates.length === limit
+          ? candidates[candidates.length - 1]._creationTime
+          : null,
+    };
   },
 });
 

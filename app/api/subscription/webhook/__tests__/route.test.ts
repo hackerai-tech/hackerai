@@ -136,6 +136,9 @@ jest.mock("@/convex/_generated/api", () => ({
     involuntaryChurn: {
       recordEvent: "involuntaryChurn.recordEvent",
     },
+    checkoutRecovery: {
+      enqueue: "checkoutRecovery.enqueue",
+    },
     subscriptionPauses: {
       markPauseEffective: "subscriptionPauses.markPauseEffective",
       getActivePauseForUser: "subscriptionPauses.getActivePauseForUser",
@@ -186,6 +189,12 @@ jest.mock("@/lib/billing/late-renewal-period-restart", () => ({
 jest.mock("@/lib/billing/new-payer-risk-intake", () => ({
   newPayerRiskScoringEnabled: mockNewPayerRiskScoringEnabled,
   queueNewPayerRiskScore: mockQueueNewPayerRiskScore,
+}));
+const mockPaymentRiskShadowEnabled = jest.fn(() => false);
+const mockObserveAutoReloadPayment = jest.fn<() => Promise<string>>();
+jest.mock("@/lib/billing/payment-risk-shadow-intake", () => ({
+  paymentRiskShadowEnabled: mockPaymentRiskShadowEnabled,
+  observeAutoReloadPayment: mockObserveAutoReloadPayment,
 }));
 
 /** Build the request-body and header boundary used by isolated webhook tests. */
@@ -732,6 +741,60 @@ describe("POST /api/subscription/webhook", () => {
     expect(serializedLogFields).not.toContain(
       "24cdc6311e7ea9669746b0e1cd1e8ac53b51ad96070e7919be7172b1dc1e9f30",
     );
+  });
+
+  it("queues a checkout reminder and records analytics for an expired subscription checkout", async () => {
+    const expiredEvent = {
+      id: "evt_checkout_expired",
+      type: "checkout.session.expired",
+      created: 1_790_000_000,
+      livemode: false,
+      data: {
+        object: {
+          id: "cs_expired",
+          mode: "subscription",
+          status: "expired",
+          payment_status: "unpaid",
+          customer: "cus_expired",
+          success_url: "https://app.example.test/?checkout=success",
+          created: 1_789_900_000,
+          expires_at: 1_790_000_000,
+          consent: null,
+          consent_collection: { promotions: "auto" },
+          livemode: false,
+          metadata: {
+            checkoutType: "new_subscription",
+            userId: "user_expired",
+            requestedPlan: "pro-monthly-plan",
+          },
+        },
+      },
+    };
+    mockConstructEvent.mockReturnValue(expiredEvent);
+    mockConvexMutation.mockResolvedValueOnce({ queued: true });
+
+    const { POST } = await import("../route");
+    expect((await POST(makeWebhookRequest())).status).toBe(200);
+    expect(mockConvexMutation).toHaveBeenCalledTimes(1);
+    expect(mockConvexMutation).toHaveBeenCalledWith(
+      "checkoutRecovery.enqueue",
+      expect.objectContaining({
+        sessionId: "cs_expired",
+        userId: "user_expired",
+        customerId: "cus_expired",
+        requestedPlan: "pro-monthly-plan",
+        appUrl: "https://app.example.test",
+      }),
+    );
+    expect(mockPostHogEvent).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ userId: "user_expired" }),
+    );
+
+    // A failed enqueue asks Stripe to retry instead of dropping the reminder.
+    mockConvexMutation.mockReset();
+    mockConvexMutation.mockRejectedValueOnce(new Error("convex down"));
+    expect((await POST(makeWebhookRequest())).status).toBe(500);
   });
 
   it("ignores non-subscription Checkout sessions before shared webhook idempotency", async () => {
@@ -1973,6 +2036,71 @@ describe("POST /api/subscription/webhook", () => {
       "unitEconomics.recordRevenueEvent",
       expect.anything(),
     );
+  });
+
+  describe("payment risk shadow intake", () => {
+    // A synthetic personal auto-reload invoice: one-off, no subscription.
+    const autoReloadEvent = {
+      id: "evt_auto_reload",
+      type: "invoice.paid",
+      data: {
+        object: {
+          id: "in_reload1",
+          customer: "cus_reload",
+          amount_paid: 1_000,
+          currency: "usd",
+          parent: null,
+          metadata: { type: "extra_usage_auto_reload", userId: "user_reload" },
+          status_transitions: { paid_at: 1_719_504_000 },
+        },
+      },
+    };
+
+    beforeEach(() => {
+      mockPaymentRiskShadowEnabled.mockReturnValue(false);
+    });
+
+    it("observes after responding, and a failure leaves the webhook's outcome unchanged", async () => {
+      mockConstructEvent.mockReturnValue(autoReloadEvent);
+      mockPaymentRiskShadowEnabled.mockReturnValue(true);
+      mockObserveAutoReloadPayment.mockRejectedValue(new Error("down"));
+      const deferred: Array<() => unknown> = [];
+      const { after } = await import("next/server");
+      jest.mocked(after).mockImplementation((task) => {
+        if (typeof task === "function") deferred.push(task);
+      });
+      const { POST } = await import("../route");
+
+      const response = await POST(makeWebhookRequest());
+
+      // Responded and marked processed before any observation ran, so a
+      // failure cannot cause a Stripe retry.
+      expect(response.status).toBe(200);
+      expect(mockObserveAutoReloadPayment).not.toHaveBeenCalled();
+      expect(mockConvexMutation).toHaveBeenLastCalledWith(
+        "extraUsage.checkAndMarkWebhook",
+        { serviceKey: "service_key", eventId: "evt_auto_reload" },
+      );
+
+      await Promise.all(deferred.map((task) => task()));
+      expect(mockObserveAutoReloadPayment).toHaveBeenCalledWith({
+        invoiceId: "in_reload1",
+        source: "live",
+      });
+      expect(console.warn).toHaveBeenCalledWith(
+        "[Payment risk shadow] Intake failed",
+      );
+    });
+
+    it("observes nothing while the switch is off", async () => {
+      mockConstructEvent.mockReturnValue(autoReloadEvent);
+      const { POST } = await import("../route");
+
+      const response = await POST(makeWebhookRequest());
+
+      expect(response.status).toBe(200);
+      expect(mockObserveAutoReloadPayment).not.toHaveBeenCalled();
+    });
   });
 
   describe("late renewal period restart", () => {

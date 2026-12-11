@@ -8,7 +8,7 @@ import {
 } from "react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { toast } from "sonner";
-import { useMutation, useAction } from "convex/react";
+import { useMutation, useAction, useConvexAuth } from "convex/react";
 import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
 import {
@@ -70,6 +70,15 @@ class UploadScopeChangedError extends Error {
   constructor() {
     super("Upload scope changed");
     this.name = "UploadScopeChangedError";
+  }
+}
+
+// Convex had not finished authenticating when the reservation would be sent.
+// Nothing reached the server, so an ordinary attachment can be retried.
+class ConvexAuthLoadingError extends Error {
+  constructor() {
+    super("Still connecting. Try the upload again in a moment.");
+    this.name = "ConvexAuthLoadingError";
   }
 }
 
@@ -228,6 +237,12 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
     };
     return () => controller.abort(new UploadScopeChangedError());
   }, [scopeUserId, scopeOrganizationId]);
+  // Committed Convex auth loading state, read when a reservation is sent.
+  const { isLoading: convexAuthLoading } = useConvexAuth();
+  const convexAuthLoadingRef = useRef(convexAuthLoading);
+  useLayoutEffect(() => {
+    convexAuthLoadingRef.current = convexAuthLoading;
+  }, [convexAuthLoading]);
   const activeTransfersRef = useRef(new Set<File>());
   const preferredStorageRegionPromiseRef = useRef<ReturnType<
     typeof getPreferredFileStorageRegion
@@ -496,6 +511,11 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
                 controller.abort();
                 return Promise.reject(signal.reason);
               }
+              // A fresh reservation can be retried after Convex finishes
+              // authenticating. Do not send it while the client is loading.
+              if (convexAuthLoadingRef.current) {
+                return Promise.reject(new ConvexAuthLoadingError());
+              }
               return generateS3UploadUrlAction({
                 fileName: file.name,
                 contentType: file.type || "application/octet-stream",
@@ -508,6 +528,7 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
             stopSignals,
           );
           transfer.reservation = reservation;
+          transfer.authLoadingRetry = undefined;
           transfer.reservationScope = scope
             ? { userId: scope.userId, organizationId: scope.organizationId }
             : undefined;
@@ -654,7 +675,8 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
           return;
         }
 
-        if (!isExpectedFileUploadError(error)) {
+        const authLoading = error instanceof ConvexAuthLoadingError;
+        if (!authLoading && !isExpectedFileUploadError(error)) {
           console.error("Failed to upload file:", error);
         }
 
@@ -681,8 +703,20 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
           return;
         }
 
+        const currentItem = uploadedFilesRef.current[currentUploadIndex];
         transfer.retryable =
-          error instanceof UploadTransportError && error.retryable;
+          (error instanceof UploadTransportError && error.retryable) ||
+          // Only attachments the Retry action accepts keep their transfer.
+          (authLoading &&
+            scope !== null &&
+            !currentItem.generatedSource &&
+            !currentItem.generatedTextAttachment);
+        if (authLoading && transfer.retryable && scope) {
+          transfer.authLoadingRetry ??= {
+            scope,
+            fallbackLocalFile: options.fallbackLocalFile,
+          };
+        }
         // Update the upload state to error
         applyUploadedFileUpdate(currentUploadIndex, {
           uploading: false,
@@ -1199,13 +1233,27 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
       return;
     const transfer = browserUploadTransfers.get(item.file);
     if (!transfer?.retryable || transfer.running) return;
+    const deferred = transfer.authLoadingRetry;
+    const scope = uploadScopeRef.current;
+    if (
+      deferred &&
+      (deferred.scope.signal.aborted ||
+        deferred.scope.userId !== scope?.userId ||
+        deferred.scope.organizationId !== scope?.organizationId)
+    ) {
+      browserUploadTransfers.delete(item.file);
+      applyUploadedFileUpdate(index, UPLOAD_INTERRUPTED_STATE);
+      return;
+    }
     applyUploadedFileUpdate(index, {
       error: undefined,
       retryable: false,
       uploading: true,
       uploaded: false,
     });
-    void uploadFileToS3(item.file);
+    void uploadFileToS3(item.file, {
+      fallbackLocalFile: deferred?.fallbackLocalFile,
+    });
   };
 
   const handleUpdateGeneratedTextFile = useCallback(

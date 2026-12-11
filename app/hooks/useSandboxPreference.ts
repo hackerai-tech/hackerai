@@ -28,6 +28,7 @@ import {
   subscribeAuthenticatedAnalytics,
 } from "@/lib/analytics/client";
 import { isEnvironmentPreference } from "@/lib/sandbox/environment";
+import { hasPendingSavedLoginReauthCloud } from "@/app/hooks/useSavedLogins";
 import { isUnauthenticatedConvexError } from "@/lib/auth/expected-auth-errors";
 import { isSigningOut, onSignOut } from "@/lib/utils/sign-out-intent";
 import { DesktopRelayTelemetry } from "@/lib/analytics/desktop-relay";
@@ -556,13 +557,24 @@ export function useSandboxPreference(
     [authConsumer],
   );
 
+  const initialStoredPreference = (): SandboxPreference => {
+    if (typeof window === "undefined") return "e2b";
+    const stored = localStorage.getItem("sandbox-preference");
+    if (stored)
+      return stored === "tauri" ? "desktop" : (stored as SandboxPreference);
+    return isTauriEnvironment() ? "desktop" : "e2b";
+  };
+
+  const newChatPreferenceRef = useRef<SandboxPreference>(
+    initialStoredPreference(),
+  );
   const [sandboxPreference, setSandboxPreferenceState] =
     useState<SandboxPreference>(() => {
-      if (typeof window === "undefined") return "e2b";
-      const stored = localStorage.getItem("sandbox-preference");
-      if (stored)
-        return stored === "tauri" ? "desktop" : (stored as SandboxPreference);
-      return isTauriEnvironment() ? "desktop" : "e2b";
+      // A pending Sign in again flow starts its created chat in Cloud
+      // without changing the user's remembered default for later new chats.
+      return hasPendingSavedLoginReauthCloud()
+        ? "e2b"
+        : newChatPreferenceRef.current;
     });
 
   const [hasExplicitSandboxPreference, setHasExplicitSandboxPreference] =
@@ -571,7 +583,6 @@ export function useSandboxPreference(
         typeof window !== "undefined" &&
         Boolean(localStorage.getItem("sandbox-preference")),
     );
-  const newChatPreferenceRef = useRef(sandboxPreference);
   const resolvedPreference = useQuery(
     api.localSandbox.resolveEnvironmentPreference,
     isAuthenticated &&
@@ -1131,7 +1142,9 @@ export function useSandboxPreference(
   );
 
   const resetSandboxPreference = useCallback(() => {
-    setSandboxPreferenceState(newChatPreferenceRef.current);
+    setSandboxPreferenceState(
+      hasPendingSavedLoginReauthCloud() ? "e2b" : newChatPreferenceRef.current,
+    );
   }, []);
 
   const restartDesktopBridge = useCallback(

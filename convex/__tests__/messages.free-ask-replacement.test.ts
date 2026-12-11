@@ -5,6 +5,11 @@ import { describe, it, expect, jest, beforeEach } from "@jest/globals";
  * store. Only Convex framework wrappers, auth guards and side services are
  * mocked at their boundary.
  */
+// Hold lookups need tables this mock DB doesn't model; evidenceHolds.test.ts covers them.
+jest.mock("../lib/evidenceHolds", () => ({
+  evidenceHoldLookup: () => async () => null,
+  preserveBeforeOverwrite: async () => undefined,
+}));
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: jest.fn((config: any) => config),
   internalMutation: jest.fn((config: any) => config),

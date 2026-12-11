@@ -35,7 +35,6 @@ import {
 } from "../lib/findings/validation";
 import {
   deriveFindingCategory,
-  FINDING_CATEGORIES,
   FINDING_CATEGORY_LABELS,
   type FindingCategory,
 } from "../lib/findings/category";

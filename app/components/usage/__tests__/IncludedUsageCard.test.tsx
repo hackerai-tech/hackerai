@@ -75,6 +75,9 @@ describe("IncludedUsageCard", () => {
     mockGetStatus.mockResolvedValueOnce(status(400_000));
     const { rerender } = renderCard("pro");
     expect(await screen.findByText("$40.00")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "About included usage allowance" }),
+    ).toBeInTheDocument();
 
     // A re-render with an unchanged aggregate must not trigger another fetch.
     mockDailyUsage = [{ date: "2026-11-30", costDollars: 1 }];

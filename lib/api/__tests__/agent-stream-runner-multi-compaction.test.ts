@@ -57,8 +57,6 @@ jest.mock("@/lib/db/model-history", () => ({
 jest.mock("@/lib/posthog/server", () => ({
   getPostHogBooleanFlagDecisionForUser: (...args: unknown[]) =>
     mockHistoryFlag(...args),
-  getPostHogFeatureFlagForUser: (...args: unknown[]) =>
-    mockHistoryFlag(...args),
   phLogger: { event: jest.fn(), warn: jest.fn(), info: jest.fn() },
 }));
 const mockDescribeImage = jest.fn(async () => ({
@@ -1200,9 +1198,8 @@ describe("createAgentStream repeated compaction", () => {
       state,
     )) as any;
     const step = { steps: [], stepNumber: 0, messages: stream.messages };
-    expect((await stream.prepareStep(step)).system).not.toContain(
-      "<agent_runtime_checkpoint>",
-    );
+    const beforeSystem = (await stream.prepareStep(step)).system;
+    expect(beforeSystem).not.toContain("<agent_runtime_checkpoint>");
     // A tool can cross the threshold while it runs. Only the following model
     // preparation inspects the clock; the tool call/result pair remains intact.
     elapsed = 910;
@@ -1232,26 +1229,231 @@ describe("createAgentStream repeated compaction", () => {
       },
     ];
     const prepared = await stream.prepareStep({ ...step, messages: settled });
-    expect(prepared.system).toContain("<agent_runtime_checkpoint>");
-    expect(prepared.messages.slice(-2)).toEqual(settled.slice(-2));
+    // Delivered as a trailing user message so the system prompt prefix cache stays intact.
+    expect(prepared.system).toBe(beforeSystem);
+    expect(prepared.system).not.toContain("<agent_runtime_checkpoint>");
+    expect(prepared.messages.slice(-3, -1)).toEqual(settled.slice(-2));
+    expect(prepared.messages.at(-1)).toEqual({
+      role: "user",
+      content: expect.stringContaining("<agent_runtime_checkpoint>"),
+    });
     expect(state.finalMessages).toEqual([uiMessage("initial", "Inspect")]);
     expect(onExposed).not.toHaveBeenCalled();
     stream.experimental_onStepStart({ model: { modelId: "test-model" } });
     expect(onExposed).toHaveBeenCalledTimes(1);
-    expect(
-      (await stream.prepareStep({ ...step, messages: settled, stepNumber: 1 }))
-        .system,
-    ).not.toContain("<agent_runtime_checkpoint>");
+    const nextPrepared = await stream.prepareStep({
+      ...step,
+      messages: settled,
+      stepNumber: 1,
+    });
+    expect(nextPrepared.system).toBe(beforeSystem);
+    expect(JSON.stringify(nextPrepared.messages)).not.toContain(
+      "<agent_runtime_checkpoint>",
+    );
     const retried = (await createAgentStream(
       "test-model",
       context as any,
       state,
     )) as any;
-    expect(
-      (await retried.prepareStep({ ...step, messages: retried.messages }))
-        .system,
-    ).not.toContain("<agent_runtime_checkpoint>");
+    const retriedPrepared = await retried.prepareStep({
+      ...step,
+      messages: retried.messages,
+    });
+    expect(retriedPrepared.system).not.toContain("<agent_runtime_checkpoint>");
+    expect(JSON.stringify(retriedPrepared.messages)).not.toContain(
+      "<agent_runtime_checkpoint>",
+    );
     expect(onExposed).toHaveBeenCalledTimes(1);
+  });
+
+  it("delivers the runtime checkpoint on prepareStep fallback and skips exposure when preparation aborts", async () => {
+    const onExposed = jest.fn();
+    const checkpoint = createAgentRuntimeCheckpoint({
+      enabled: true,
+      maxDurationMs: 1000,
+      getElapsedTimeMs: () => 910,
+      onExposed,
+    });
+    const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+      usedTokens: 1000,
+      maxTokens: 128000,
+    });
+    const context = createTestStreamContext({
+      runtimeCheckpoint: checkpoint,
+      usageTracker: {},
+      summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      context as any,
+      state,
+    )) as any;
+    const errorSpy = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => undefined);
+    try {
+      // Force the non-fatal catch fallback in prepareStep while a checkpoint is ready.
+      mockPruneToolOutputs.mockImplementationOnce(() => {
+        throw new Error("transient prepare failure");
+      });
+      const fallback = await stream.prepareStep({
+        steps: [],
+        stepNumber: 0,
+        messages: stream.messages,
+      });
+      expect(fallback.system).not.toContain("<agent_runtime_checkpoint>");
+      expect(fallback.messages.at(-1)).toEqual({
+        role: "user",
+        content: expect.stringContaining("<agent_runtime_checkpoint>"),
+      });
+      expect(onExposed).not.toHaveBeenCalled();
+      stream.experimental_onStepStart({ model: { modelId: "test-model" } });
+      expect(onExposed).toHaveBeenCalledTimes(1);
+    } finally {
+      errorSpy.mockRestore();
+    }
+
+    // If prepareStep rejects before returning a request containing the checkpoint,
+    // exposure must not be recorded so a later step can still deliver it.
+    const retryOnExposed = jest.fn();
+    const retryCheckpoint = createAgentRuntimeCheckpoint({
+      enabled: true,
+      maxDurationMs: 1000,
+      getElapsedTimeMs: () => 910,
+      onExposed: retryOnExposed,
+    });
+    const abortController = new AbortController();
+    const retryState = initAgentStreamState([uiMessage("initial", "Inspect")], {
+      usedTokens: 1000,
+      maxTokens: 128000,
+    });
+    const retryStream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        abortController,
+        runtimeCheckpoint: retryCheckpoint,
+        usageTracker: {},
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+      }) as any,
+      retryState,
+    )) as any;
+    mockPruneToolOutputs.mockImplementationOnce(() => {
+      abortController.abort();
+      throw new Error("aborted during prepare");
+    });
+    await expect(
+      retryStream.prepareStep({
+        steps: [],
+        stepNumber: 0,
+        messages: retryStream.messages,
+      }),
+    ).rejects.toThrow("aborted during prepare");
+    retryStream.experimental_onStepStart({ model: { modelId: "test-model" } });
+    expect(retryOnExposed).not.toHaveBeenCalled();
+    expect(retryCheckpoint.takeNotice()).toContain(
+      "<agent_runtime_checkpoint>",
+    );
+  });
+
+  it("keeps the one-shot runtime checkpoint out of historyReplay projections and saved replay snapshots", async () => {
+    mockHistoryFlag.mockResolvedValue(true);
+    let elapsed = 910;
+    const onExposed = jest.fn();
+    const model = "deepseek/deepseek-v4.1-flash-1017";
+    const checkpoint = createAgentRuntimeCheckpoint({
+      enabled: true,
+      maxDurationMs: 1000,
+      getElapsedTimeMs: () => elapsed,
+      onExposed,
+    });
+    const state = initAgentStreamState(
+      [uiMessage("initial", "Original request")],
+      { usedTokens: 100, maxTokens: 128_000 },
+    );
+    const stream = (await createAgentStream(
+      "model-deepseek-v4-flash-0731",
+      createTestStreamContext({
+        trackedProvider: { languageModel: () => ({ modelId: model }) },
+        runtimeCheckpoint: checkpoint,
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: () => 0,
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    const firstPrepared = await stream.prepareStep({
+      stepNumber: 0,
+      steps: [],
+      messages: stream.messages,
+    });
+    expect(firstPrepared.system).not.toContain("<agent_runtime_checkpoint>");
+    expect(firstPrepared.messages.at(-1)).toEqual({
+      role: "user",
+      content: expect.stringContaining("<agent_runtime_checkpoint>"),
+    });
+    stream.experimental_onStepStart({ model: { modelId: model } });
+    expect(onExposed).toHaveBeenCalledTimes(1);
+
+    const step1Messages: ModelMessage[] = [
+      ...stream.messages,
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "call-1",
+            toolName: "terminal",
+            input: {},
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call-1",
+            toolName: "terminal",
+            output: { type: "text", value: "ok" },
+          },
+        ],
+      },
+    ];
+    await stream.onStepFinish({
+      response: { modelId: model, messages: step1Messages.slice(1) },
+    });
+
+    // Next step in the same run must not retain the one-shot checkpoint via historyReplay.project().
+    const secondPrepared = await stream.prepareStep({
+      stepNumber: 1,
+      steps: [{ toolResults: [] }],
+      messages: step1Messages,
+    });
+    expect(JSON.stringify(secondPrepared.messages)).not.toContain(
+      "<agent_runtime_checkpoint>",
+    );
+
+    const finalResponse = {
+      modelId: model,
+      messages: [
+        ...step1Messages.slice(1),
+        { role: "assistant", content: "Done" },
+      ],
+    };
+    await stream.onStepFinish({ response: finalResponse });
+    await stream.onFinish({
+      finishReason: "stop",
+      usage: {},
+      response: finalResponse,
+    });
+    expect(mockSaveHistory).toHaveBeenCalledTimes(1);
+    const savedSnapshot = mockSaveHistory.mock.calls[0][4];
+    expect(JSON.stringify(savedSnapshot)).not.toContain(
+      "<agent_runtime_checkpoint>",
+    );
   });
 
   it.each(["ask", "aborted"])(
@@ -1481,13 +1683,18 @@ describe("createAgentStream repeated compaction", () => {
       state,
     )) as any;
     const step = { steps: [], stepNumber: 0, messages: stream.messages };
-    expect((await stream.prepareStep(step)).system).toContain(
+    const firstStep = await stream.prepareStep(step);
+    expect(firstStep.system).not.toContain("<agent_runtime_checkpoint>");
+    expect(JSON.stringify(firstStep.messages)).toContain(
       "<agent_runtime_checkpoint>",
     );
     stream.experimental_onStepStart({ model: { modelId: "test-model" } });
     const wrapUp = await stream.prepareStep({ ...step, stepNumber: 10 });
     expect(JSON.stringify(wrapUp.messages)).toContain("<agent_limit_wrapup>");
     expect(wrapUp.system).not.toContain("<agent_runtime_checkpoint>");
+    expect(JSON.stringify(wrapUp.messages)).not.toContain(
+      "<agent_runtime_checkpoint>",
+    );
     stream.experimental_onStepStart({ model: { modelId: "test-model" } });
     expect(onRuntimeExposed).toHaveBeenCalledTimes(1);
     expect(onWrapUpExposed).toHaveBeenCalledTimes(1);

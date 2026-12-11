@@ -19,7 +19,6 @@ import {
   LanguageModel,
   ToolSet,
   ModelMessage,
-  asSchema,
 } from "ai";
 import { v4 as uuidv4 } from "uuid";
 import { SubscriptionTier, ChatMode, Todo, AnySandbox } from "@/types";

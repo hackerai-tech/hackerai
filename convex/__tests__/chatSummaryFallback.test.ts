@@ -1,6 +1,11 @@
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
 import type { Id } from "../_generated/dataModel";
 
+// Hold lookups need tables this mock DB doesn't model; evidenceHolds.test.ts covers them.
+jest.mock("../lib/evidenceHolds", () => ({
+  evidenceHoldLookup: () => async () => null,
+  preserveBeforeOverwrite: jest.fn(async () => undefined),
+}));
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: jest.fn((config: any) => config),
   internalMutation: jest.fn((config: any) => config),
@@ -1676,6 +1681,21 @@ describe("regenerateWithNewContent feedback cleanup", () => {
       CHAT_DOC_ID,
       expect.objectContaining({ todos: [], update_time: expect.any(Number) }),
     );
+
+    // The previous prompt is handed over to be kept before it is replaced.
+    const { preserveBeforeOverwrite } = await import("../lib/evidenceHolds");
+    expect(preserveBeforeOverwrite).toHaveBeenCalledWith(
+      mockCtx.db,
+      "messages",
+      editedUserMessage,
+      "messages:regenerateWithNewContent",
+    );
+    const patchOrder = mockCtx.db.patch.mock.calls.findIndex(
+      (call: any[]) => call[0] === editedUserMessage._id,
+    );
+    expect(
+      jest.mocked(preserveBeforeOverwrite).mock.invocationCallOrder[0],
+    ).toBeLessThan(mockCtx.db.patch.mock.invocationCallOrder[patchOrder]);
   });
 
   it.each([

@@ -1,8 +1,5 @@
 import { recordWalletDebit } from "./lib/settlementReceipts";
-import {
-  extraUsageBundlesEnabled,
-  getExtraUsageBundle,
-} from "../lib/billing/extra-usage-bundles";
+import { getExtraUsageBundle } from "../lib/billing/extra-usage-bundles";
 import {
   internalMutation,
   mutation,
@@ -1392,9 +1389,10 @@ export const completeAutoReloadOperation = internalMutation({
 });
 
 /**
- * Refund points to user balance (for failed requests).
- * This is the reverse of deductPoints - adds points back to the balance.
- * Does NOT affect monthly spending tracking (refunds don't reduce spent amount).
+ * Refund points to user balance (for failed requests or preflight over-reservations).
+ * This is the reverse of deductPoints - adds points back to the balance and
+ * decrements current-month spending so refunded reservations do not consume
+ * the user's monthly spending cap.
  */
 export const refundPoints = mutation({
   args: {
@@ -1452,9 +1450,18 @@ export const refundPoints = mutation({
 
     const currentBalancePoints = settings.balance_points ?? 0;
     const newBalancePoints = currentBalancePoints + args.amountPoints;
+    const now = new Date();
+    const currentMonth = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+    const newMonthlySpentPoints =
+      settings.monthly_reset_date === currentMonth
+        ? Math.max(0, (settings.monthly_spent_points ?? 0) - args.amountPoints)
+        : undefined;
 
     await ctx.db.patch(settings._id, {
       balance_points: newBalancePoints,
+      ...(newMonthlySpentPoints !== undefined && {
+        monthly_spent_points: newMonthlySpentPoints,
+      }),
       updated_at: Date.now(),
     });
 
@@ -1463,6 +1470,9 @@ export const refundPoints = mutation({
       amount_points: args.amountPoints,
       previous_balance_points: currentBalancePoints,
       new_balance_points: newBalancePoints,
+      ...(newMonthlySpentPoints !== undefined && {
+        monthly_spent_points: newMonthlySpentPoints,
+      }),
     });
 
     return {
@@ -1847,15 +1857,5 @@ export const recordAutoReloadOutcome = internalMutation({
     });
 
     return { autoReloadDisabled: shouldDisable, consecutiveFailures: next };
-  },
-});
-
-/** Same server gate used for displaying offers and creating checkout sessions. */
-export const areBundlesAvailable = query({
-  args: {},
-  returns: v.boolean(),
-  handler: async (ctx) => {
-    const identity = await ctx.auth.getUserIdentity();
-    return !!identity && extraUsageBundlesEnabled(identity.subject);
   },
 });

@@ -1657,16 +1657,23 @@ describe("refundTeamPoints", () => {
     expect(team).toHaveLength(0); // no row created
   });
 
-  it("refunds team balance and decrements member's monthly spent", async () => {
+  it("refunds team balance and decrements team and member monthly spent for the current month", async () => {
+    const currentMonth = new Date().toISOString().slice(0, 7);
     const { ctx, team, members } = makeMockCtx({
-      team: [enabledTeamRow({ balance_points: 20_000 })],
+      team: [
+        enabledTeamRow({
+          balance_points: 20_000,
+          monthly_spent_points: 45_000,
+          monthly_reset_date: currentMonth,
+        }),
+      ],
       members: [
         {
           _id: "m-1",
           organization_id: ORG_ID,
           user_id: USER_ID,
           monthly_spent_points: 30_000,
-          monthly_reset_date: new Date().toISOString().slice(0, 7),
+          monthly_reset_date: currentMonth,
           updated_at: 0,
         },
       ],
@@ -1680,7 +1687,61 @@ describe("refundTeamPoints", () => {
 
     expect(result.success).toBe(true);
     expect(team[0].balance_points).toBe(30_000);
+    expect(team[0].monthly_spent_points).toBe(35_000);
     expect(members[0].monthly_spent_points).toBe(20_000);
+  });
+
+  it("clamps team monthly spent at zero and preserves prior-month counters on month rollover", async () => {
+    const currentMonth = new Date().toISOString().slice(0, 7);
+    const { ctx: currentCtx, team: currentTeam } = makeMockCtx({
+      team: [
+        enabledTeamRow({
+          balance_points: 0,
+          monthly_spent_points: 500,
+          monthly_reset_date: currentMonth,
+        }),
+      ],
+    });
+
+    await callRefund(currentCtx, {
+      organizationId: ORG_ID,
+      userId: USER_ID,
+      amountPoints: 5_000,
+    });
+    expect(currentTeam[0].monthly_spent_points).toBe(0);
+
+    const {
+      ctx: staleCtx,
+      team: staleTeam,
+      members: staleMembers,
+    } = makeMockCtx({
+      team: [
+        enabledTeamRow({
+          balance_points: 1_000,
+          monthly_spent_points: 20_000,
+          monthly_reset_date: "2020-01",
+        }),
+      ],
+      members: [
+        {
+          _id: "m-1",
+          organization_id: ORG_ID,
+          user_id: USER_ID,
+          monthly_spent_points: 15_000,
+          monthly_reset_date: "2020-01",
+          updated_at: 0,
+        },
+      ],
+    });
+
+    await callRefund(staleCtx, {
+      organizationId: ORG_ID,
+      userId: USER_ID,
+      amountPoints: 5_000,
+    });
+    expect(staleTeam[0].balance_points).toBe(6_000);
+    expect(staleTeam[0].monthly_spent_points).toBe(20_000);
+    expect(staleMembers[0].monthly_spent_points).toBe(15_000);
   });
 
   it("refund won't take member's spent below zero", async () => {

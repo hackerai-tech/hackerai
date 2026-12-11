@@ -15,6 +15,11 @@ jest.mock("../lib/serviceFunctions", () => ({
 }));
 jest.mock("convex/values", () => ({
   v: new Proxy({}, { get: () => () => ({}) }),
+  ConvexError: class ConvexError extends Error {
+    constructor(readonly data: { message: string }) {
+      super(data.message);
+    }
+  },
 }));
 jest.mock("../lib/utils", () => ({ validateServiceKey: () => undefined }));
 
@@ -101,6 +106,7 @@ function fixture() {
     runId = "run-parent",
     sessionId = scope.sessionId,
     lifetimeMs = 60_000,
+    acceptsLoginSaves?: boolean,
   ) =>
     browser.registerForBackend.handler(ctx as never, {
       serviceKey: "key",
@@ -112,6 +118,7 @@ function fixture() {
       sandboxId: "sandbox",
       directory: "/dev/shm/hackerai-browser-0123456789abcdef01234567",
       expiresAt: Date.now() + lifetimeMs,
+      ...(acceptsLoginSaves !== undefined && { acceptsLoginSaves }),
     });
   return { rows, ctx, scope, register };
 }
@@ -927,5 +934,220 @@ describe("Goal time during human browser input", () => {
     } finally {
       now.mockRestore();
     }
+  });
+});
+
+describe("saving a login after takeover", () => {
+  const grant = "g".repeat(43);
+  const fields = {
+    name: "alice",
+    accountRole: "attacker",
+    origins: ["https://app.example.test"],
+    checkPath: "/account",
+    scope: "personal" as const,
+  };
+  async function takeOver(
+    { acceptsLoginSaves }: { acceptsLoginSaves?: boolean } = {
+      acceptsLoginSaves: true,
+    },
+  ) {
+    const setup = fixture();
+    // A one-hour session, so a stale save claim can expire inside it.
+    await setup.register(
+      "parent",
+      "run-parent",
+      setup.scope.sessionId,
+      3_600_000,
+      acceptsLoginSaves,
+    );
+    await browser.beginTakeoverForBackend.handler(setup.ctx as never, {
+      ...setup.scope,
+      grant,
+    });
+    await browser.finishTakeoverForBackend.handler(setup.ctx as never, {
+      ...setup.scope,
+      grant,
+      browserSessionName: "shop",
+    });
+    const request = (overrides: Record<string, unknown> = {}) =>
+      browser.requestLoginSaveForBackend.handler(
+        setup.ctx as never,
+        {
+          ...setup.scope,
+          grant,
+          ...fields,
+          ...overrides,
+        } as never,
+      );
+    const take = () =>
+      browser.takeLoginSaveForWorker.handler(setup.ctx as never, setup.scope);
+    const finish = (result: Record<string, unknown>) =>
+      browser.finishLoginSaveForWorker.handler(
+        setup.ctx as never,
+        {
+          ...setup.scope,
+          result,
+        } as never,
+      );
+    const publicState = () =>
+      browser.getForUser.handler(setup.ctx as never, {
+        chatId: "chat",
+        agentId: "parent",
+      });
+    return {
+      ...setup,
+      row: setup.rows.browser_handoffs[0],
+      request,
+      take,
+      finish,
+      publicState,
+    };
+  }
+
+  afterEach(() => jest.useRealTimers());
+
+  it("records a request with the controlled session, which survives resume", async () => {
+    const { row, request, scope, ctx, publicState } = await takeOver();
+    expect(await request()).toBe("requested");
+    expect(row.login_save_request).toMatchObject({
+      session_name: "shop",
+      name: "alice",
+      account_role: "attacker",
+      origins: ["https://app.example.test"],
+      check_path: "/account",
+      scope: "personal",
+    });
+    expect(
+      await browser.beginResumeForBackend.handler(ctx as never, {
+        ...scope,
+        grant,
+      }),
+    ).toBe(true);
+    expect(row.controlled_session_name).toBeUndefined();
+    expect(row.login_save_request).toMatchObject({ session_name: "shop" });
+    expect((await publicState())?.loginSave).toEqual({ status: "pending" });
+  });
+
+  it("tells the worker a save is pending until it finishes, and refuses to claim before handoff ends", async () => {
+    const { request, take, finish, scope, ctx, row } = await takeOver();
+    const state = async () =>
+      await browser.getForBackend.handler(ctx as never, scope);
+    expect((await state())?.loginSavePending).toBeUndefined();
+    expect((await state())?.loginSaveRequestedAt).toBeUndefined();
+    expect(await request()).toBe("requested");
+    const first = await state();
+    expect(first?.loginSavePending).toBe(true);
+    expect(first?.loginSaveRequestedAt).toEqual(expect.any(Number));
+    // While takeover is still active or resuming/in recovery, the worker must
+    // never claim or export the browser state.
+    expect(await take()).toBeNull();
+    row.state = "resuming";
+    expect(await take()).toBeNull();
+    row.state = "recovery";
+    expect(await take()).toBeNull();
+    row.state = "agent";
+    expect(await take()).toMatchObject({ session_name: "shop" });
+    expect(await finish({ status: "failed", code: "nothing_to_save" })).toBe(
+      true,
+    );
+    expect((await state())?.loginSavePending).toBeUndefined();
+    expect((await state())?.loginSaveRequestedAt).toBeUndefined();
+    // A second save request on the same session gets a strictly newer identity.
+    row.state = "human";
+    row.controlled_session_name = "shop";
+    row.grant = grant;
+    row.grant_expires_at = Date.now() + 30_000;
+    expect(await request()).toBe("requested");
+    const second = await state();
+    expect(second?.loginSavePending).toBe(true);
+    expect(second?.loginSaveRequestedAt).toBeGreaterThan(
+      first!.loginSaveRequestedAt!,
+    );
+  });
+
+  it("takes the chat's project for project scope and refuses it in a personal chat", async () => {
+    const personalChat = await takeOver();
+    await expect(personalChat.request({ scope: "project" })).rejects.toThrow(
+      "This chat is not in a project",
+    );
+    const projectChat = await takeOver();
+    projectChat.rows.chats[0].project_id = "projects:a";
+    expect(await projectChat.request({ scope: "project" })).toBe("requested");
+    expect(projectChat.row.login_save_request).toMatchObject({
+      scope: "project",
+      project_id: "projects:a",
+    });
+  });
+
+  it("refuses without the live grant, outside human control, or for another user", async () => {
+    const { request, row } = await takeOver();
+    expect(await request({ grant: "x".repeat(43) })).toBe("unavailable");
+    expect(await request({ userId: "intruder" })).toBe("unavailable");
+    jest.useFakeTimers({ now: Date.now() + 60_000 });
+    expect(await request()).toBe("unavailable");
+    jest.useRealTimers();
+    expect(row.login_save_request).toBeUndefined();
+    const released = await takeOver();
+    await browser.releaseForBackend.handler(released.ctx as never, {
+      ...released.scope,
+      grant,
+    });
+    expect(await released.request()).toBe("unavailable");
+  });
+
+  it("refuses a save the run's worker will never take, and records nothing", async () => {
+    // The worker read the flag at run start; a flag turned on later must not
+    // leave a request that looks saved but that no worker takes.
+    for (const options of [{ acceptsLoginSaves: false }, {}]) {
+      const { request, row, publicState } = await takeOver(options);
+      expect(await request()).toBe("not_taken");
+      expect(row.login_save_request).toBeUndefined();
+      expect(row.state).toBe("human");
+      expect((await publicState())?.loginSave).toBeUndefined();
+    }
+  });
+
+  it("validates the fields with the saved login rules", async () => {
+    const { request, row } = await takeOver();
+    await expect(
+      request({ origins: ["https://app.example.test/login"] }),
+    ).rejects.toThrow("Origins must be 1 to 5 distinct http(s) origins");
+    await expect(request({ name: " alice" })).rejects.toThrow(
+      "Saved login name is invalid",
+    );
+    expect(row.login_save_request).toBeUndefined();
+  });
+
+  it("hands the request to the worker once and records the result", async () => {
+    const { request, take, finish, publicState, row } = await takeOver();
+    expect(await take()).toBeNull();
+    await request();
+    expect(await request()).toBe("pending");
+    row.state = "agent";
+    expect(await take()).toMatchObject({ session_name: "shop", name: "alice" });
+    // A second worker pass while the first save runs gets nothing.
+    expect(await take()).toBeNull();
+    expect(
+      await finish({ status: "saved", savedLoginId: "saved_logins:1" }),
+    ).toBe(true);
+    expect(row.login_save_request).toBeUndefined();
+    expect((await publicState())?.loginSave).toEqual({ status: "saved" });
+    expect(await finish({ status: "failed", code: "too_large" })).toBe(false);
+  });
+
+  it("lets a later pass retake a request whose claim went stale", async () => {
+    const { request, take, finish, publicState, row } = await takeOver();
+    await request();
+    row.state = "agent";
+    await take();
+    jest.useFakeTimers({ now: Date.now() + 3 * 60_000 });
+    expect(await take()).toMatchObject({ name: "alice" });
+    expect(await finish({ status: "failed", code: "nothing_to_save" })).toBe(
+      true,
+    );
+    expect((await publicState())?.loginSave).toEqual({
+      status: "failed",
+      code: "nothing_to_save",
+    });
   });
 });

@@ -31,10 +31,7 @@ import { createInteractTerminalSession } from "../interact-terminal-session";
 import { createRunTerminalCmd } from "../run-terminal-cmd";
 import { createCommandSessionHandle } from "../utils/command-session-handle";
 import type { PtyHandle } from "../utils/e2b-pty-adapter";
-import {
-  PtySessionManager,
-  MAX_CONCURRENT_PTYS_PER_CHAT,
-} from "../utils/pty-session-manager";
+import { PtySessionManager } from "../utils/pty-session-manager";
 import type { PtyExitResult } from "../utils/pty-exited-promise";
 import { hasUncertainProviderToolOutcome } from "@/lib/chat/agent-long-provider-retry";
 
@@ -1290,7 +1287,7 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     const e2b = makeFakeE2BSandbox();
     const handle = makeFakeHandle();
 
-    const { context, ptySessionManager } = makeContext({ sandbox: e2b });
+    const { context } = makeContext({ sandbox: e2b });
     const sessionId = await createSession(context, handle);
 
     // Resolve the exit — the handle.exited promise settles.

@@ -5,7 +5,7 @@ import React from "react";
 import Image from "next/image";
 import dynamic from "next/dynamic";
 import { createPortal } from "react-dom";
-import { useAction, useQuery } from "convex/react";
+import { useAction, useConvexAuth, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import {
   ArrowLeft,
@@ -150,57 +150,65 @@ const SidebarPreviewImage = ({
   file: FilePart & { page?: number };
   label: string;
 }) => {
+  const { fileId, url: directUrl } = file;
   const getFileUrlAction = useS3ActionDiagnostics(
     "computer_sidebar",
     useAction(api.s3Actions.getFileUrlAction),
   );
+  const { isLoading: isAuthLoading } = useConvexAuth();
   const fileUrlCache = useFileUrlCacheContext();
   const [fileUrl, setFileUrl] = useState<string | null>(() => {
-    if (file.fileId && fileUrlCache) {
-      return fileUrlCache.getCachedUrl(file.fileId) || null;
+    if (fileId && fileUrlCache) {
+      return fileUrlCache.getCachedUrl(fileId) || null;
     }
-    return file.url || null;
+    return directUrl || null;
   });
   const [error, setError] = useState<string | null>(null);
   const [viewerOpen, setViewerOpen] = useState(false);
+  const settledFileId = useRef<FilePart["fileId"]>(undefined);
 
   useEffect(() => {
     let cancelled = false;
 
     async function fetchUrl() {
-      if (file.url) {
-        setFileUrl(file.url);
+      if (directUrl) {
+        settledFileId.current = undefined;
+        setError(null);
+        setFileUrl(directUrl);
         return;
       }
 
-      if (file.fileId && fileUrlCache) {
-        const cachedUrl = fileUrlCache.getCachedUrl(file.fileId);
+      if (fileId && fileUrlCache) {
+        const cachedUrl = fileUrlCache.getCachedUrl(fileId);
         if (cachedUrl) {
+          setError(null);
           setFileUrl(cachedUrl);
           return;
         }
       }
 
+      if (!fileId) {
+        setError("Preview URL unavailable");
+        return;
+      }
+      // Wait for the identity before signing. Auth reloads do not retry
+      // a request that has already supplied a result for this preview.
+      if (isAuthLoading || settledFileId.current === fileId) return;
+
       try {
         setError(null);
-        let url: string | null = null;
-
-        if (file.fileId) {
-          url = await getFileUrlAction({ fileId: file.fileId });
-          if (url && fileUrlCache) {
-            fileUrlCache.setCachedUrl(file.fileId, url);
-          }
-        }
-
-        if (!cancelled) {
-          if (url) {
-            setFileUrl(url);
-          } else {
-            setError("Preview URL unavailable");
-          }
+        const url = await getFileUrlAction({ fileId });
+        if (cancelled) return;
+        settledFileId.current = fileId;
+        if (url) {
+          fileUrlCache?.setCachedUrl(fileId, url);
+          setFileUrl(url);
+        } else {
+          setError("Preview URL unavailable");
         }
       } catch (fetchError) {
         if (!cancelled) {
+          settledFileId.current = fileId;
           setError(
             fetchError instanceof Error
               ? fetchError.message
@@ -215,7 +223,7 @@ const SidebarPreviewImage = ({
     return () => {
       cancelled = true;
     };
-  }, [file.fileId, file.url, fileUrlCache, getFileUrlAction]);
+  }, [directUrl, fileId, fileUrlCache, getFileUrlAction, isAuthLoading]);
 
   if (error) {
     return (

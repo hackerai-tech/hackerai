@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import { AgentLongMemoryTelemetry } from "@/lib/chat/agent-long-memory-telemetry";
+import { isInputlessProviderContinuation } from "../agent-long-provider-continuation";
 
 /** Run the actual app hook without importing its worker/network registration. */
 function successHook(dependencies: Record<string, unknown>) {
@@ -40,6 +41,7 @@ function successHook(dependencies: Record<string, unknown>) {
   }).outputText;
   // The queued follow-up dispatch is covered in agent-queue-dispatch.test.ts.
   const withDefaults = {
+    isInputlessProviderContinuation,
     scheduleQueuedMessageDispatch: async () => undefined,
     ...dependencies,
   };

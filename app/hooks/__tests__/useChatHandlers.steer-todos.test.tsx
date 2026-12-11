@@ -992,7 +992,7 @@ describe("useChatHandlers steer todo handoff", () => {
   };
 
   it("finishes summarizing before Send now cancels and sends exactly once", async () => {
-    const { result, rerender, isSendingNowRef } = renderSummarySteer();
+    const { result, rerender } = renderSummarySteer();
     await act(async () => result.current.handleSendNow("queued-1"));
     expect(result.current.hasPendingSummarySteer).toBe(true);
     expect(mockStop).not.toHaveBeenCalled();

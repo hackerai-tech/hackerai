@@ -1,4 +1,5 @@
 import type { ChatMode } from "@/types/chat";
+import type { LocalDesktopFile } from "@/types/file";
 
 /** The committed account and organization an upload was started under. */
 export interface UploadScope {
@@ -15,6 +16,11 @@ export interface BrowserUploadTransfer {
   reservation?: { uploadUrl: string; s3Key: string };
   // The scope the reservation was signed for; a retry never crosses it.
   reservationScope?: UploadScope;
+  // An auth-loading retry has no signed reservation to carry its scope yet.
+  authLoadingRetry?: {
+    scope: UploadScope & { signal: AbortSignal };
+    fallbackLocalFile?: LocalDesktopFile & { path: string };
+  };
 }
 
 export const browserUploadTransfers = new WeakMap<

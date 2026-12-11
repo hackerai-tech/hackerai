@@ -72,6 +72,7 @@ import {
   subscriptionPauseFromMetadata,
 } from "@/lib/billing/retention-offers";
 import { reconcilePaidPauseResume } from "@/lib/billing/pause-resume";
+import { checkoutRecoveryRequest } from "@/lib/billing/checkout-recovery";
 import {
   proMonthlyPricingAssignmentFromMetadata,
   proMonthlyPricingExperimentProperties,
@@ -81,6 +82,11 @@ import {
   newPayerRiskScoringEnabled,
   queueNewPayerRiskScore,
 } from "@/lib/billing/new-payer-risk-intake";
+import {
+  observeAutoReloadPayment,
+  paymentRiskShadowEnabled,
+} from "@/lib/billing/payment-risk-shadow-intake";
+import { isAutoReloadShadowCandidate } from "@/lib/billing/payment-risk-shadow-rule";
 
 const WEBHOOK_LOG_PREFIX = "[Subscription Webhook]";
 const WEBHOOK_LOG_CONTEXT = {
@@ -1324,6 +1330,27 @@ async function restartLateRenewalPeriod(args: {
   );
 }
 
+/**
+ * Shadow payment-risk rule for personal auto-reload invoices. It runs after
+ * the response, so it never changes this webhook's outcome, a credit or a
+ * Stripe retry; a failure only loses this observation.
+ */
+function observePaymentRiskShadow(invoice: Stripe.Invoice): void {
+  const invoiceId = invoice.id;
+  if (
+    !invoiceId ||
+    !paymentRiskShadowEnabled() ||
+    !isAutoReloadShadowCandidate(invoice)
+  )
+    return;
+  after(() =>
+    observeAutoReloadPayment({ invoiceId, source: "live" }).then(
+      (status) => console.info("[Payment risk shadow] Intake:", status),
+      () => console.warn("[Payment risk shadow] Intake failed"),
+    ),
+  );
+}
+
 async function handleInvoicePaid(
   invoice: Stripe.Invoice,
   stripeEventId: string,
@@ -1338,7 +1365,10 @@ async function handleInvoicePaid(
     : null;
 
   // Only process subscription invoices (not one-time payments)
-  if (!subscriptionId) return;
+  if (!subscriptionId) {
+    observePaymentRiskShadow(invoice);
+    return;
+  }
 
   const customerId =
     typeof invoice.customer === "string"
@@ -2783,7 +2813,6 @@ async function handleSubscriptionUpdated(
 
     if (customerId) {
       const currentPrice = subscription.items?.data[0]?.price;
-      const lookupKey = currentPrice?.lookup_key ?? null;
       const tier = subscriptionTierFromPrice(currentPrice) ?? null;
       const { userIds, orgId } = await resolveUserIdsFromCustomer(customerId);
 
@@ -3374,6 +3403,41 @@ async function handleSubscriptionWebhook(
     );
   }
 
+  // Abandoned-checkout reminders are queued by Checkout Session ID, so this
+  // event never touches the shared fulfillment idempotency record. Queue
+  // before the analytics branch below, which also handles expired sessions
+  // and returns; a Stripe retry after either failure is deduplicated by
+  // session ID.
+  if (event.type === "checkout.session.expired") {
+    diagnostic.phase = "checkout_recovery";
+    const request = checkoutRecoveryRequest(
+      event.data.object as Stripe.Checkout.Session,
+    );
+    if (request) {
+      try {
+        const result = await getConvexClient().mutation(
+          api.checkoutRecovery.enqueue,
+          { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, ...request },
+        );
+        phLogger.info("checkout_recovery_email_queued", {
+          stripe_event_id: event.id,
+          requested_plan: request.requestedPlan,
+          queued: result.queued,
+          reason: result.reason,
+        });
+      } catch {
+        phLogger.warn("checkout_recovery_email_queue_failed", {
+          stripe_event_id: event.id,
+        });
+        after(() => phLogger.flush());
+        return NextResponse.json(
+          { error: "Failed to queue checkout recovery" },
+          { status: 500 },
+        );
+      }
+    }
+  }
+
   // Analytics-only events must not consume the shared fulfillment idempotency
   // record: other webhook endpoints may handle the same PaymentIntent event.
   if (isCheckoutPaymentAnalyticsEvent(event.type)) {
@@ -3582,6 +3646,7 @@ type SubscriptionWebhookPhase =
   | "read_body"
   | "verify_signature"
   | "checkout_payment_analytics"
+  | "checkout_recovery"
   | "idempotency_check"
   | "ignored_event"
   | "checkout_session"

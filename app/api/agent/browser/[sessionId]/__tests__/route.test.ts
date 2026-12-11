@@ -49,6 +49,11 @@ let mockState = "recovery";
 let mockRunActive = true;
 let mockPaused = true;
 let mockFailure = "capture";
+let mockLoginSavePending = false;
+let mockSavedLoginsEnabled = true;
+const mockRequestLoginSave = jest.fn(
+  async (_args: unknown): Promise<string> => "requested",
+);
 const mockMutation = jest.fn(
   async (name: string, args: { paused?: boolean }) => {
     if (name === "saveExitNoteForBackend") {
@@ -59,6 +64,8 @@ const mockMutation = jest.fn(
         runActive: mockRunActive,
       };
     }
+    if (name === "requestLoginSaveForBackend")
+      return mockRequestLoginSave(args);
     if (name === "beginTakeoverForBackend") return true;
     if (name === "finishTakeoverForBackend") return mockFailure !== "claim";
     if (name === "abortTakeoverForBackend")
@@ -135,10 +142,14 @@ jest.mock("@/lib/db/convex-client", () => ({
         state: mockState,
         runActive: mockRunActive,
         controlledSessionName: "default",
+        ...(mockLoginSavePending && { loginSavePending: true }),
       };
     },
     mutation: mockMutation,
   }),
+}));
+jest.mock("@/lib/saved-logins/shared/policy", () => ({
+  isSavedTestLoginsEnabled: async () => mockSavedLoginsEnabled,
 }));
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: jest.fn(), info: jest.fn(), flush: jest.fn() },
@@ -210,6 +221,9 @@ beforeEach(() => {
   mockRunActive = true;
   mockPaused = true;
   mockFailure = "capture";
+  mockLoginSavePending = false;
+  mockSavedLoginsEnabled = true;
+  mockRequestLoginSave.mockResolvedValue("requested");
 });
 
 const jsonBody = (value: unknown) =>
@@ -973,6 +987,239 @@ it.each<[string, Record<string, unknown>, boolean]>([
     );
     expect(fields).not.toHaveProperty(
       "capture_completed_open_preconnect_held_v1",
+    );
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+    });
+  },
+);
+
+/** The helper's typed live-other status deadline, with its delivered progress. */
+const liveOtherContext: Partial<BrowserCaptureFailureContext> = {
+  ...completedOpenContext,
+  capture_wrapper_phase: "started",
+  capture_wrapper_exit_code: "none",
+  capture_wrapper_age: "lt60s",
+  capture_wrapper_process_version: 1,
+  capture_wrapper_process_visibility: "same_incarnation_visible",
+  capture_wrapper_command_version: 1,
+  capture_wrapper_command_class: "other",
+  capture_completed_open_preconnect_held_v1: undefined,
+  capture_live_other_preconnect_held_v1: "present",
+};
+
+it.each([
+  ["no negotiation", ""],
+  ["an OPEN negotiation", "deferOpen=1&deferWait=1"],
+])(
+  "logs the live-other pre-connect state in the final spare slot only after %s, displacing nothing",
+  async (_case, query) => {
+    const filler = (count: number) =>
+      Object.fromEntries(
+        Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+      );
+    const base = await failedOpenGet(liveOtherContext, query);
+    expect(Object.entries(base).at(-1)).toEqual([
+      "capture_live_other_preconnect_held_v1",
+      "present",
+    ]);
+    expect(base).toMatchObject({
+      fresh_requested: true,
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      capture_wrapper_command_class: "other",
+      capture_daemon_socket_held_count: 1,
+    });
+    expect(base).not.toHaveProperty(
+      "capture_completed_open_preconnect_held_v1",
+    );
+    // Every other field, without the code, as the route logged it before.
+    const others = Object.keys(base).length - 1;
+    for (const [count, keeps] of [
+      [71 - others, true],
+      [72 - others, false],
+    ] as const) {
+      jest.mocked(phLogger.info).mockClear();
+      const fields = await failedOpenGet(
+        { ...filler(count), ...liveOtherContext },
+        query,
+      );
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(fields).toMatchObject({
+        ...filler(count),
+        capture_sdk_delivered_exit_progress_v1: "write_deadline",
+        request_id: previewRequestId,
+      });
+      if (keeps)
+        expect(Object.entries(fields).at(-1)).toEqual([
+          "capture_live_other_preconnect_held_v1",
+          "present",
+        ]);
+      else
+        expect(fields).not.toHaveProperty(
+          "capture_live_other_preconnect_held_v1",
+        );
+    }
+  },
+);
+
+it.each<[string, Record<string, unknown>, boolean]>([
+  ["a nonfresh GET", {}, false],
+  [
+    "an unsupported value",
+    { capture_live_other_preconnect_held_v1: "PRIVATE" },
+    true,
+  ],
+  ["a failed OPEN", { capture_open_exit_code: 1 }, true],
+  ["a still-started OPEN", { capture_open_phase: "started" }, true],
+  ["another session's OPEN", { capture_open_session_matches: false }, true],
+  [
+    "a completed latest wrapper",
+    { capture_wrapper_phase: "completed", capture_wrapper_exit_code: 1 },
+    true,
+  ],
+  ["a lt5m latest wrapper", { capture_wrapper_age: "lt5m" }, true],
+  ["a latest OPEN wrapper", { capture_wrapper_action: "open" }, true],
+  [
+    "another session's wrapper",
+    { capture_wrapper_session_matches: false },
+    true,
+  ],
+  [
+    "a wrapper no longer visible",
+    { capture_wrapper_process_visibility: "not_found" },
+    true,
+  ],
+  ["a declared WAIT", { capture_wrapper_command_class: "wait" }, true],
+  ["no declared class", { capture_wrapper_command_class: undefined }, true],
+  ["two held connections", { capture_daemon_socket_held_count: 2 }, true],
+  ["none pending", { capture_daemon_socket_pending_count: 0 }, true],
+  ["no queue counts", { capture_daemon_socket_queue_version: undefined }, true],
+  ["a connecting deadline", { capture_deadline_phase: "connecting" }, true],
+  ["another exit", { capture_command_exit_code: 6 }, true],
+  ["the fresh screenshot", { capture_stage: "fresh_screenshot" }, true],
+])(
+  "omits the live-other pre-connect state for %s, keeping the event otherwise unchanged",
+  async (_case, override, fresh) => {
+    const fields = await failedOpenGet(
+      { ...liveOtherContext, ...override },
+      "",
+      fresh,
+    );
+    expect(fields).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+    });
+  },
+);
+
+it("keeps the completed-OPEN pre-connect state exactly as before beside a stray live-other code", async () => {
+  const before = await failedOpenGet(completedOpenContext, "");
+  jest.mocked(phLogger.info).mockClear();
+  const fields = await failedOpenGet(
+    {
+      ...completedOpenContext,
+      capture_live_other_preconnect_held_v1: "present",
+    },
+    "",
+  );
+  expect(fields).toEqual(before);
+});
+
+/** The helper's typed multi-held live-other status deadline: none pending, three held. */
+const multiHeldContext: Partial<BrowserCaptureFailureContext> = {
+  ...liveOtherContext,
+  capture_daemon_process_version: 1,
+  capture_daemon_pid_status: "recorded",
+  capture_daemon_process_visibility: "same_uid",
+  capture_daemon_socket_pending_count: 0,
+  capture_daemon_socket_held_count: 3,
+  capture_live_other_preconnect_held_v1: undefined,
+  capture_multiheld_preconnect_overlap_v1: "some",
+};
+
+it.each([
+  ["no negotiation", ""],
+  ["an OPEN negotiation", "deferOpen=1&deferWait=1"],
+])(
+  "logs the multi-held overlap state in the final spare slot only after %s, displacing nothing",
+  async (_case, query) => {
+    const filler = (count: number) =>
+      Object.fromEntries(
+        Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+      );
+    const base = await failedOpenGet(multiHeldContext, query);
+    expect(Object.entries(base).at(-1)).toEqual([
+      "capture_multiheld_preconnect_overlap_v1",
+      "some",
+    ]);
+    expect(base).toMatchObject({
+      fresh_requested: true,
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      capture_daemon_socket_pending_count: 0,
+      capture_daemon_socket_held_count: 3,
+    });
+    expect(base).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+    const others = Object.keys(base).length - 1;
+    for (const [count, keeps] of [
+      [71 - others, true],
+      [72 - others, false],
+    ] as const) {
+      jest.mocked(phLogger.info).mockClear();
+      const fields = await failedOpenGet(
+        { ...filler(count), ...multiHeldContext },
+        query,
+      );
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(fields).toMatchObject({
+        ...filler(count),
+        request_id: previewRequestId,
+      });
+      if (keeps)
+        expect(Object.entries(fields).at(-1)).toEqual([
+          "capture_multiheld_preconnect_overlap_v1",
+          "some",
+        ]);
+      else
+        expect(fields).not.toHaveProperty(
+          "capture_multiheld_preconnect_overlap_v1",
+        );
+    }
+  },
+);
+
+it.each<[string, Record<string, unknown>, boolean]>([
+  ["a nonfresh GET", {}, false],
+  [
+    "an unsupported value",
+    { capture_multiheld_preconnect_overlap_v1: "PRIVATE" },
+    true,
+  ],
+  ["one pending", { capture_daemon_socket_pending_count: 1 }, true],
+  ["one held", { capture_daemon_socket_held_count: 1 }, true],
+  ["five held", { capture_daemon_socket_held_count: 5 }, true],
+  [
+    "a daemon PID not visible",
+    { capture_daemon_process_visibility: "not_found" },
+    true,
+  ],
+  ["no daemon PID record", { capture_daemon_pid_status: "missing" }, true],
+  ["a failed OPEN", { capture_open_exit_code: 1 }, true],
+  ["a lt5m latest wrapper", { capture_wrapper_age: "lt5m" }, true],
+  ["a declared WAIT", { capture_wrapper_command_class: "wait" }, true],
+  ["another exit", { capture_command_exit_code: 6 }, true],
+  ["the fresh screenshot", { capture_stage: "fresh_screenshot" }, true],
+])(
+  "omits the multi-held overlap state for %s, keeping the event otherwise unchanged",
+  async (_case, override, fresh) => {
+    const fields = await failedOpenGet(
+      { ...multiHeldContext, ...override },
+      "",
+      fresh,
+    );
+    expect(fields).not.toHaveProperty(
+      "capture_multiheld_preconnect_overlap_v1",
     );
     expect(fields).toMatchObject({
       failure_stage: "capture_frame",
@@ -1952,6 +2199,144 @@ const exitTakeover = (note: unknown = "") =>
     } as NextRequest,
     { params: Promise.resolve({ sessionId: mockSessionId }) },
   );
+
+const saveLogin = {
+  name: "Staging admin",
+  accountRole: "admin",
+  origins: ["https://staging.example.test"],
+  checkPath: "/account",
+  identityMarker: "admin@example.test",
+  scope: "personal",
+};
+const exitAndSave = (save: unknown = saveLogin) =>
+  post(
+    {
+      url: "https://preview.example/api/agent/browser/test",
+      headers: new Headers({
+        origin: "https://preview.example",
+        "content-type": "application/json",
+      }),
+      body: jsonBody({
+        action: "resume",
+        requestId: "11111111-1111-4111-8111-111111111111",
+        browserSessionName: "default",
+        grant: "g".repeat(32),
+        note: "",
+        saveLogin: save,
+      }),
+    } as NextRequest,
+    { params: Promise.resolve({ sessionId: mockSessionId }) },
+  );
+const mutationNames = () => mockMutation.mock.calls.map(([name]) => name);
+
+it("records the save request with the live grant before the Agent resumes", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  const result = await exitAndSave();
+  expect(result.status).toBe(200);
+  expect(await result.json()).toMatchObject({ loginSave: "requested" });
+  expect(mockRequestLoginSave).toHaveBeenCalledWith({
+    serviceKey: "test-only-service-key",
+    userId: "owner",
+    sessionId: mockSessionId,
+    grant: "g".repeat(32),
+    ...saveLogin,
+  });
+  expect(mutationNames().indexOf("requestLoginSaveForBackend")).toBeLessThan(
+    mutationNames().indexOf("beginResumeForBackend"),
+  );
+});
+
+it("creates no save request when saved logins are off for the user", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  mockSavedLoginsEnabled = false;
+  const result = await exitAndSave();
+  expect(result.status).toBe(403);
+  expect(await result.json()).toMatchObject({ saveLoginRejected: true });
+  expect(mockRequestLoginSave).not.toHaveBeenCalled();
+  expect(mutationNames()).not.toContain("beginResumeForBackend");
+  expect(mockPause).not.toHaveBeenCalled();
+});
+
+it("rejects a malformed save before touching the handoff", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  for (const save of [
+    "Staging admin",
+    { ...saveLogin, origins: "https://staging.example.test" },
+    { ...saveLogin, scope: "team" },
+    { ...saveLogin, checkPath: 7 },
+  ]) {
+    expect((await exitAndSave(save)).status).toBe(400);
+  }
+  expect(mockMutation).not.toHaveBeenCalled();
+});
+
+it("returns the backend's validation message without resuming", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  const { ConvexError } = jest.requireActual("convex/values");
+  mockRequestLoginSave.mockRejectedValueOnce(
+    new ConvexError({
+      code: "VALIDATION_ERROR",
+      message: "This chat is not in a project",
+    }),
+  );
+  const result = await exitAndSave({ ...saveLogin, scope: "project" });
+  expect(result.status).toBe(400);
+  expect(await result.json()).toEqual({
+    error: "This chat is not in a project",
+    saveLoginRejected: true,
+  });
+  expect(mutationNames()).not.toContain("beginResumeForBackend");
+});
+
+it("treats a lost grant as a stale exit and keeps control with the user", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  mockRequestLoginSave.mockResolvedValueOnce("unavailable");
+  const result = await exitAndSave();
+  expect(result.status).toBe(409);
+  expect(await result.json()).toEqual({ state: "stale" });
+  expect(mutationNames()).not.toContain("beginResumeForBackend");
+});
+
+it("refuses a save when the run started before saved logins were on", async () => {
+  mockState = "human";
+  mockFailure = "none";
+  mockRequestLoginSave.mockResolvedValueOnce("not_taken");
+  const result = await exitAndSave();
+  expect(result.status).toBe(409);
+  expect(await result.json()).toEqual({
+    error: "This Agent run cannot save logins. Save it during a new run.",
+    saveLoginRejected: true,
+  });
+  expect(mutationNames()).not.toContain("beginResumeForBackend");
+  expect(mockPause).not.toHaveBeenCalled();
+});
+
+it("keeps an earlier attempt's save request when the exit is retried", async () => {
+  mockState = "recovery";
+  mockFailure = "none";
+  mockLoginSavePending = true;
+  const result = await exitAndSave();
+  expect(result.status).toBe(200);
+  expect(await result.json()).toMatchObject({ loginSave: "pending" });
+  expect(mockRequestLoginSave).not.toHaveBeenCalled();
+});
+
+it("saves the note but reports the login as unsaved once the run has ended", async () => {
+  mockRunActive = false;
+  mockFailure = "none";
+  const result = await exitAndSave();
+  expect(result.status).toBe(200);
+  expect(await result.json()).toMatchObject({
+    restart: true,
+    loginSave: "unavailable",
+  });
+  expect(mutationNames()).toEqual(["saveExitNoteForBackend"]);
+});
 
 it("releases a disconnected fallback pointer before the resume snapshot", async () => {
   mockFailure = "none";

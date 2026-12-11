@@ -1,7 +1,10 @@
 import { AGENT_BROWSER_GUIDANCE } from "../browser-guidance";
 import type { z } from "zod";
 import { TARGET_REQUEST_GUIDANCE } from "../target-request-guidance";
-import { TARGET_SCOPE_RULE } from "../target-scope-guidance";
+import {
+  HOSTILE_TARGET_CONTENT_RULE,
+  TARGET_SCOPE_RULE,
+} from "../target-scope-guidance";
 
 import {
   GENERAL_SUBAGENT_PROFILE,
@@ -51,7 +54,6 @@ const SHARED_SUBAGENT_TOOLS = [
   "file",
   "file_edit",
   "file_write",
-  "todo_write",
   "web_search",
   "open_url",
   "search_skills",
@@ -80,6 +82,8 @@ const generalProfile: SubagentProfileDefinition = {
 ${HTTP_FINDING_EVIDENCE_GUIDANCE}
 
 ${TARGET_SCOPE_RULE}
+
+${HOSTILE_TARGET_CONTENT_RULE}
 
 ${TARGET_REQUEST_GUIDANCE}
 
@@ -110,6 +114,8 @@ const securityValidationProfile: SubagentProfileDefinition = {
 ${HTTP_FINDING_EVIDENCE_GUIDANCE}
 
 ${TARGET_SCOPE_RULE}
+
+${HOSTILE_TARGET_CONTENT_RULE}
 
 ${TARGET_REQUEST_GUIDANCE}
 
@@ -144,6 +150,8 @@ const securityTaskProfile: SubagentProfileDefinition = {
 ${HTTP_FINDING_EVIDENCE_GUIDANCE}
 
 ${TARGET_SCOPE_RULE}
+
+${HOSTILE_TARGET_CONTENT_RULE}
 
 ${TARGET_REQUEST_GUIDANCE}
 

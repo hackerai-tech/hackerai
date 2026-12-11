@@ -1757,12 +1757,20 @@ export async function applyPrepareStepReminders(
     noteInjectionOpts: NoteInjectionOpts;
   },
 ): Promise<Array<Record<string, unknown>>> {
-  // Refresh notes only after a note actually changed, never on every step.
-  if (hasSuccessfulNoteMutation(opts.toolResults)) {
-    return (await refreshNotesInModelMessages(
-      messages,
-      opts.noteInjectionOpts,
-    )) as Array<Record<string, unknown>>;
+  // Append refreshed notes as a new user turn instead of rewriting an earlier
+  // user message in place, preserving provider prompt-cache prefixes.
+  const notesUpdate = await getAppendedNotesUpdate(
+    opts.toolResults,
+    opts.noteInjectionOpts,
+  );
+  if (notesUpdate) {
+    return [
+      ...messages,
+      {
+        role: "user",
+        content: `<system-reminder>\n${notesUpdate}\n</system-reminder>`,
+      },
+    ];
   }
 
   return messages;
@@ -1926,4 +1934,41 @@ export async function estimatePreflightInputTokens(args: {
   const systemTokens = safeCountTokens(estimatedSystemPrompt);
   const toolSchemaOverhead = isAgentMode(mode) ? 1500 : 500;
   return messageTokens + systemTokens + toolSchemaOverhead;
+}
+
+/**
+ * Builds the `messageMetadata` callback for `result.toUIMessageStream(...)`,
+ * attaching consistent start/finish timing metadata across primary and retry
+ * streams in Ask and Agent-Long.
+ */
+export function createStreamMessageMetadata({
+  mode,
+  startTime,
+  recoverySourceMessageId,
+}: {
+  mode: ChatMode;
+  startTime: number;
+  recoverySourceMessageId?: string;
+}) {
+  return ({ part }: { part: { type: string } }) => {
+    if (part.type === "start") {
+      return {
+        mode,
+        createdAt: startTime,
+        generationStartedAt: startTime,
+        ...(recoverySourceMessageId && {
+          recoverySourceMessageId,
+        }),
+      };
+    }
+
+    if (part.type === "finish") {
+      return {
+        mode,
+        createdAt: startTime,
+        generationStartedAt: startTime,
+        generationTimeMs: Date.now() - startTime,
+      };
+    }
+  };
 }

@@ -2,8 +2,6 @@ import type Stripe from "stripe";
 
 export const PRO_MONTHLY_PRICING_EXPERIMENT_KEY =
   "hac46-pro-monthly-29-pricing";
-export const PRO_MONTHLY_PRICING_EXPOSURE_EVENT =
-  "hac46_pro_monthly_pricing_experiment_exposed";
 export const PRO_MONTHLY_PRICING_FEATURE_PROPERTY = `$feature/${PRO_MONTHLY_PRICING_EXPERIMENT_KEY}`;
 
 export const PRO_MONTHLY_CONTROL_LOOKUP_KEY = "pro-monthly-plan";
@@ -20,11 +18,6 @@ export type ProMonthlyPricingExperimentAssignment = {
   currency: "usd";
   billingInterval: "month";
 };
-
-export type ProMonthlyPricingExperimentPresentation =
-  ProMonthlyPricingExperimentAssignment & {
-    stripePriceId: string;
-  };
 
 const ASSIGNMENTS: Record<
   ProMonthlyPricingExperimentVariant,
@@ -53,32 +46,6 @@ export const PRO_MONTHLY_PRICING_METADATA = {
   experimentVariant: "pricingExperimentVariant",
   priceLookupKey: "pricingExperimentPriceLookupKey",
 } as const;
-
-export function isEligibleForProMonthlyPricingExperiment(args: {
-  subscription: string;
-  requestedPlan: string;
-}): boolean {
-  return (
-    args.subscription === "free" &&
-    args.requestedPlan === PRO_MONTHLY_CONTROL_LOOKUP_KEY
-  );
-}
-
-export function proMonthlyPricingAssignmentForVariant(
-  variant: ProMonthlyPricingExperimentVariant,
-): ProMonthlyPricingExperimentAssignment {
-  return ASSIGNMENTS[variant];
-}
-
-export function proMonthlyPricingExperimentMetadata(
-  assignment: ProMonthlyPricingExperimentAssignment,
-): Stripe.MetadataParam {
-  return {
-    [PRO_MONTHLY_PRICING_METADATA.experimentKey]: assignment.key,
-    [PRO_MONTHLY_PRICING_METADATA.experimentVariant]: assignment.variant,
-    [PRO_MONTHLY_PRICING_METADATA.priceLookupKey]: assignment.priceLookupKey,
-  };
-}
 
 export function proMonthlyPricingExperimentProperties(
   assignment: ProMonthlyPricingExperimentAssignment | undefined,

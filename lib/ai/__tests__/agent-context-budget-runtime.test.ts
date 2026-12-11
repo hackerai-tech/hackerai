@@ -33,7 +33,6 @@ jest.mock("@/lib/db/model-history", () => ({
 }));
 jest.mock("@/lib/posthog/server", () => ({
   getPostHogBooleanFlagDecisionForUser: () => mockFlag(),
-  getPostHogFeatureFlagForUser: () => mockFlag(),
   phLogger: { event: jest.fn(), warn: jest.fn(), info: jest.fn() },
 }));
 jest.mock("ai", () => ({

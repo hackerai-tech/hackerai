@@ -324,6 +324,31 @@ describe("UsageTracker", () => {
       tracker.accumulateStep({ raw: { cost: 0.001 } });
       expect(tracker.hasUsage).toBe(true);
     });
+
+    it("ignores parallel title-generation cost until real model or tool work occurs", () => {
+      tracker.addTitleGenerationCost(0.0001);
+      expect(tracker.hasUsage).toBe(false);
+      expect(tracker.hasIncurredMeasurement).toBe(true);
+      expect(tracker.titleGenerationCostDollars).toBe(0.0001);
+      expect(tracker.nonModelCost).toBe(0.0001);
+
+      // Even after a failed model leg is discarded, title-only cost keeps hasUsage false.
+      tracker.accumulateStep(
+        { inputTokens: 100, outputTokens: 10, raw: { cost: 0.3 } },
+        "primary",
+      );
+      expect(tracker.hasUsage).toBe(true);
+      tracker.prepareModelRetry();
+      expect(tracker.hasUsage).toBe(false);
+
+      // Once a real model step survives, title cost remains included in total billable cost.
+      tracker.accumulateStep(
+        { inputTokens: 50, outputTokens: 5, raw: { cost: 0.05 } },
+        "fallback",
+      );
+      expect(tracker.hasUsage).toBe(true);
+      expect(tracker.computeCostDollars("fallback")).toBeCloseTo(0.0501, 6);
+    });
   });
 
   describe("cacheHitRate", () => {

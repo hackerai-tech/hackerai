@@ -30,7 +30,6 @@ import { commandProcessEnv } from "./command-environment";
 import { getEnvironmentId } from "./environment-identity";
 import {
   truncateOutput,
-  MAX_OUTPUT_SIZE,
   getDefaultShell,
   buildShellSpawn,
   windowsSystemExecutable,

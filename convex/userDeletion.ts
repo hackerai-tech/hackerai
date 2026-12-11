@@ -1,4 +1,8 @@
-import { scheduleFileDeletion } from "./lib/fileDeletion";
+import {
+  releaseHeldFileDeletionsForUser,
+  scheduleFileDeletion,
+} from "./lib/fileDeletion";
+import { assertNoEvidenceHold } from "./lib/evidenceHolds";
 import { mutation, type MutationCtx } from "./lib/serviceFunctions";
 import { getDocumentSize, v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -52,8 +56,18 @@ export const USER_DELETION_TABLE_POLICY = {
     "subagent_runs",
     "new_payer_enforcements",
     "new_payer_reviews",
+    "payment_risk_shadow_payments",
+    "payment_risk_shadow_reviews",
+    "saved_login_envelopes",
     "saved_logins",
     "browser_handoffs",
+    "checkout_recovery_emails",
+    "email_opt_outs",
+    // Account deletion is refused while a hold is active, so these rows
+    // describe holds that have already ended.
+    "data_holds",
+    "data_hold_releases",
+    "data_hold_archive",
   ],
   anonymize: [
     "usage_logs",
@@ -108,6 +122,7 @@ const MAX_DOCUMENT_BYTES = 1024 * 1024;
 const MAX_ORPHAN_DOCS_PER_MUTATION = 4;
 const MAX_RESIDUE_USER_IDS_PER_MUTATION = 1;
 const MAX_RESUME_CLAIMS_PER_DELETION_START = 20;
+const MAX_RELEASED_HELD_FILES_PER_MUTATION = 10;
 
 type ReadBudget = {
   remaining: number;
@@ -386,7 +401,8 @@ async function deleteFiles(
   if (mode === "dryRun") return;
 
   for (const file of unique) {
-    await scheduleFileDeletion(ctx, file);
+    // The pass already refused a held account.
+    await scheduleFileDeletion(ctx, file, undefined, { notHeld: true });
     await fileCountAggregate.deleteIfExists(ctx, file);
     await ctx.db.delete(file._id);
   }
@@ -400,8 +416,27 @@ async function cleanupUserDataForUser(
 ) {
   const stats = createStats();
   const now = Date.now();
+  let preflightReads = 0;
+  const countReads = (documents: number) => {
+    preflightReads += documents;
+  };
+  if (mode === "execute") {
+    // Deleting or anonymizing a held account would destroy its evidence.
+    await assertNoEvidenceHold(ctx.db, userId, countReads);
+    if (
+      await releaseHeldFileDeletionsForUser(
+        ctx,
+        userId,
+        MAX_RELEASED_HELD_FILES_PER_MUTATION,
+        countReads,
+      )
+    )
+      stats.hasMore = true;
+  }
   const budget: ReadBudget = {
-    remaining: MAX_CLEANUP_DOCS_PER_MUTATION,
+    // The hold check reads at most a few dozen small records, leaving most
+    // of the budget for cleanup.
+    remaining: MAX_CLEANUP_DOCS_PER_MUTATION - preflightReads,
     remainingBytes: MAX_CLEANUP_READ_BYTES,
   };
 
@@ -537,16 +572,60 @@ async function cleanupUserDataForUser(
   >(ctx, budget, "new_payer_reviews", "by_user", (q) =>
     q.eq("user_id", userId),
   );
+  const paymentRiskShadowPaymentsBatch = await collectByIndexBatch<
+    Doc<"payment_risk_shadow_payments">
+  >(ctx, budget, "payment_risk_shadow_payments", "by_user", (q) =>
+    q.eq("user_id", userId),
+  );
+  const paymentRiskShadowReviewsBatch = await collectByIndexBatch<
+    Doc<"payment_risk_shadow_reviews">
+  >(ctx, budget, "payment_risk_shadow_reviews", "by_user", (q) =>
+    q.eq("user_id", userId),
+  );
+  const savedLoginEnvelopesBatch = await collectByIndexBatch<
+    Doc<"saved_login_envelopes">
+  >(ctx, budget, "saved_login_envelopes", "by_user_and_saved_login", (q) =>
+    q.eq("user_id", userId),
+  );
   const savedLoginsBatch = await collectByIndexBatch<Doc<"saved_logins">>(
     ctx,
     budget,
     "saved_logins",
-    "by_user",
+    "by_user_and_project",
     (q) => q.eq("user_id", userId),
   );
   const browserHandoffsBatch = await collectByIndexBatch<
     Doc<"browser_handoffs">
   >(ctx, budget, "browser_handoffs", "by_user_id", (q) =>
+    q.eq("user_id", userId),
+  );
+  const checkoutRecoveryEmailsBatch = await collectByIndexBatch<
+    Doc<"checkout_recovery_emails">
+  >(ctx, budget, "checkout_recovery_emails", "by_user_and_created", (q) =>
+    q.eq("user_id", userId),
+  );
+  const emailOptOutsBatch = await collectByIndexBatch<Doc<"email_opt_outs">>(
+    ctx,
+    budget,
+    "email_opt_outs",
+    "by_user_and_kind",
+    (q) => q.eq("user_id", userId),
+  );
+  const dataHoldsBatch = await collectByIndexBatch<Doc<"data_holds">>(
+    ctx,
+    budget,
+    "data_holds",
+    "by_user_id",
+    (q) => q.eq("user_id", userId),
+  );
+  const dataHoldReleasesBatch = await collectByIndexBatch<
+    Doc<"data_hold_releases">
+  >(ctx, budget, "data_hold_releases", "by_user_and_released_at", (q) =>
+    q.eq("user_id", userId),
+  );
+  const dataHoldArchiveBatch = await collectByIndexBatch<
+    Doc<"data_hold_archive">
+  >(ctx, budget, "data_hold_archive", "by_user_and_archived_at", (q) =>
     q.eq("user_id", userId),
   );
   const localSandboxTokensBatch = await collectByIndexBatch<
@@ -677,8 +756,16 @@ async function cleanupUserDataForUser(
     subagentRunsBatch,
     newPayerEnforcementBatch,
     newPayerReviewBatch,
+    paymentRiskShadowPaymentsBatch,
+    paymentRiskShadowReviewsBatch,
+    savedLoginEnvelopesBatch,
     savedLoginsBatch,
     browserHandoffsBatch,
+    checkoutRecoveryEmailsBatch,
+    emailOptOutsBatch,
+    dataHoldsBatch,
+    dataHoldReleasesBatch,
+    dataHoldArchiveBatch,
   ];
   stats.hasMore ||= deletionBatches.some((batch) => batch.hasMore);
 
@@ -779,6 +866,20 @@ async function cleanupUserDataForUser(
     stats,
     "new_payer_reviews",
     newPayerReviewBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "payment_risk_shadow_payments",
+    paymentRiskShadowPaymentsBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "payment_risk_shadow_reviews",
+    paymentRiskShadowReviewsBatch.docs,
     mode,
   );
   await deleteDocs(
@@ -925,12 +1026,35 @@ async function cleanupUserDataForUser(
     researchUserProfiles,
     mode,
   );
+  await deleteDocs(
+    ctx,
+    stats,
+    "saved_login_envelopes",
+    savedLoginEnvelopesBatch.docs,
+    mode,
+  );
   await deleteDocs(ctx, stats, "saved_logins", savedLoginsBatch.docs, mode);
   await deleteDocs(
     ctx,
     stats,
     "browser_handoffs",
     browserHandoffsBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "checkout_recovery_emails",
+    checkoutRecoveryEmailsBatch.docs,
+    mode,
+  );
+  await deleteDocs(ctx, stats, "email_opt_outs", emailOptOutsBatch.docs, mode);
+  await deleteDocs(ctx, stats, "data_holds", dataHoldsBatch.docs, mode);
+  await deleteDocs(
+    ctx,
+    stats,
+    "data_hold_archive",
+    dataHoldArchiveBatch.docs,
     mode,
   );
 
@@ -1202,6 +1326,20 @@ async function cleanupUserDataForUser(
     () => ({ user_id: DELETED_USER_ID, updated_at: now }),
     mode,
   );
+  // A release must outlive what it released, or the next pass would see a
+  // released ban or flag again and refuse a half-deleted account.
+  if (
+    !userSuspensionsBatch.hasMore &&
+    !newPayerReviewBatch.hasMore &&
+    !dataHoldsBatch.hasMore
+  )
+    await deleteDocs(
+      ctx,
+      stats,
+      "data_hold_releases",
+      dataHoldReleasesBatch.docs,
+      mode,
+    );
 
   const anonymizeEntityLedger = (row: AnyDoc) => ({
     ...(row.entity_type === "user" && row.entity_id === userId
@@ -1370,8 +1508,10 @@ export const beginUserDataDeletionByService = mutation({
   returns: v.boolean(),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-    // A banned account cannot be deleted; check before the fence is written.
+    // A banned or held account cannot be deleted; check before the fence is
+    // written, and again on a retry after a later ban or hold.
     await assertUserCanAccessChatHistory(ctx, args.userId);
+    await assertNoEvidenceHold(ctx.db, args.userId);
     const existing = await ctx.db
       .query("user_deletion_fences")
       .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))

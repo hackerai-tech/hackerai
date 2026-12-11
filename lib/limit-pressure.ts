@@ -61,12 +61,6 @@ const DIRECT_EXTRA_USAGE_REASONS = new Set<string>([
   "monthly_near_limit",
 ]);
 
-const MONTHLY_CAP_HIT_REASONS = new Set<string>([
-  "monthly_exhausted",
-  "extra_usage_cap",
-  "team_member_cap",
-]);
-
 const COST_GUARDRAIL_REASONS = new Set<string>([
   "extra_usage_cap",
   "team_member_cap",
@@ -108,12 +102,6 @@ export function isCostGuardrailCapReason(
   capReason: LimitCapReason | undefined,
 ): boolean {
   return !!capReason && COST_GUARDRAIL_REASONS.has(capReason);
-}
-
-export function isPaidMonthlyCapHitReason(
-  capReason: LimitCapReason | undefined,
-): boolean {
-  return !!capReason && MONTHLY_CAP_HIT_REASONS.has(capReason);
 }
 
 export function isPaidMonthlyExhaustionReason(
