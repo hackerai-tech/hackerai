@@ -13,7 +13,10 @@ import { toast } from "sonner";
 import * as fileUtils from "@/lib/utils/file-utils";
 import { useFileUpload } from "../useFileUpload";
 import { UploadedFileState } from "@/types/file";
-import { waitUnlessAborted } from "@/lib/utils/browser-file-upload";
+import {
+  browserUploadTransfers,
+  waitUnlessAborted,
+} from "@/lib/utils/browser-file-upload";
 
 let authState: { user: { id: string } | null; organizationId?: string };
 type Reservation = {
@@ -27,9 +30,10 @@ const deleteFile = jest.fn().mockResolvedValue(undefined);
 const saveFile = jest.fn();
 const generateS3UploadUrlAction = jest.fn();
 const StateContext = createContext<any>(null);
+const mockConvexAuth = { isLoading: false, isAuthenticated: true };
 jest.mock("convex/react", () => ({
   useConvex: () => ({ query: jest.fn().mockResolvedValue("complete") }),
-  useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
+  useConvexAuth: () => ({ ...mockConvexAuth }),
   useMutation: () => deleteFile,
   useAction: (action: unknown) =>
     String(action).includes("generateS3UploadUrlAction")
@@ -182,6 +186,18 @@ const INTERRUPTED = {
   retryable: false,
   error: "Upload interrupted. Remove and attach the file again.",
 };
+const AUTH_LOADING_ERROR =
+  "Still connecting. Try the upload again in a moment.";
+const AUTH_LOADING = {
+  uploading: false,
+  uploaded: false,
+  retryable: true,
+  error: AUTH_LOADING_ERROR,
+};
+const setConvexAuthLoading = (isLoading: boolean) => {
+  mockConvexAuth.isLoading = isLoading;
+  mockConvexAuth.isAuthenticated = !isLoading;
+};
 const putUrls = () =>
   (global.fetch as jest.Mock).mock.calls.map(([url]) => url as string);
 
@@ -191,6 +207,7 @@ describe("browser attachment recovery", () => {
     jest.useFakeTimers();
     jest.clearAllMocks();
     authState = { user: { id: "user-a" }, organizationId: "org-a" };
+    setConvexAuthLoading(false);
     // A fresh object per render, as AuthKit may return for the same session.
     jest
       .mocked(useAuth)
@@ -853,6 +870,214 @@ describe("browser attachment recovery", () => {
     await tick(10_000);
     expect(sentReservations()).toEqual(["first.txt"]);
     expect(result.current.uploadedFiles).toHaveLength(0);
+  });
+
+  it("fails locally while Convex auth loads and sends once on an explicit retry when ready", async () => {
+    deferReservations();
+    setConvexAuthLoading(true);
+    const { result, rerender } = renderHook(() => useHarness(), {
+      wrapper: HarnessProvider,
+    });
+    await act(async () => {
+      await result.current.picker.handleFileUploadEvent(
+        select([file("report.txt")]),
+      );
+    });
+    await tick(10_000);
+    expect(sentReservations()).toEqual([]);
+    expect(putUrls()).toEqual([]);
+    expect(result.current.uploadedFiles[0]).toMatchObject(AUTH_LOADING);
+    expect(toast.error).toHaveBeenCalledWith(AUTH_LOADING_ERROR);
+    expect(console.error).not.toHaveBeenCalled();
+
+    await act(async () => result.current.preview.handleRetryFile(0));
+    expect(sentReservations()).toEqual([]);
+    expect(result.current.uploadedFiles[0]).toMatchObject(AUTH_LOADING);
+
+    setConvexAuthLoading(false);
+    rerender();
+    act(() => {
+      result.current.preview.handleRetryFile(0);
+      result.current.preview.handleRetryFile(0);
+    });
+    await tick();
+    expect(sentReservations()).toEqual(["report.txt"]);
+    expect(reservations[0].scope).toEqual({
+      userId: "user-a",
+      organizationId: "org-a",
+    });
+    await act(async () => reservations[0].resolve());
+    expect(putUrls()).toEqual(["https://s3.example/report.txt"]);
+    expect(saveFile).toHaveBeenCalledTimes(1);
+    expect(result.current.uploadedFiles[0]).toMatchObject({
+      uploaded: true,
+      error: undefined,
+      retryable: false,
+    });
+  });
+
+  it("checks Convex auth loading when a queued reservation is sent", async () => {
+    deferReservations();
+    const { result, rerender } = renderHook(() => useHarness(), {
+      wrapper: HarnessProvider,
+    });
+    await act(async () => {
+      await result.current.picker.handleFileUploadEvent(
+        select([file("first.txt"), file("second.txt")]),
+      );
+    });
+    expect(sentReservations()).toEqual(["first.txt"]);
+
+    // Ready -> loading while queued: the waiter fails locally and releases
+    // the queue; the reservation already held still transfers and saves.
+    setConvexAuthLoading(true);
+    rerender();
+    await act(async () => reservations[0].resolve());
+    expect(sentReservations()).toEqual(["first.txt"]);
+    expect(result.current.uploadedFiles[1]).toMatchObject(AUTH_LOADING);
+    expect(putUrls()).toEqual(["https://s3.example/first.txt"]);
+    expect(result.current.uploadedFiles[0]).toMatchObject({ uploaded: true });
+
+    // Loading -> ready while queued: the waiter is sent normally.
+    setConvexAuthLoading(false);
+    rerender();
+    await act(async () => {
+      await result.current.preview.handleFileUploadEvent(
+        select([file("third.txt"), file("fourth.txt")]),
+      );
+    });
+    setConvexAuthLoading(true);
+    rerender();
+    setConvexAuthLoading(false);
+    rerender();
+    await act(async () => reservations[1].resolve());
+    expect(sentReservations()).toEqual([
+      "first.txt",
+      "third.txt",
+      "fourth.txt",
+    ]);
+    expect(reservations[2].scope).toEqual({
+      userId: "user-a",
+      organizationId: "org-a",
+    });
+    await act(async () => reservations[2].resolve());
+    expect(result.current.uploadedFiles.map((item) => item.uploaded)).toEqual([
+      true,
+      false,
+      true,
+      true,
+    ]);
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reserve a deferred attachment after its account switches", async () => {
+    deferReservations();
+    setConvexAuthLoading(true);
+    const { result, rerender } = renderHook(() => useHarness(), {
+      wrapper: HarnessProvider,
+    });
+    await act(async () => {
+      await result.current.picker.handleFileUploadEvent(
+        select([file("report.txt")]),
+      );
+    });
+    await tick();
+    expect(result.current.uploadedFiles[0]).toMatchObject(AUTH_LOADING);
+
+    authState = { user: { id: "user-b" }, organizationId: "org-a" };
+    setConvexAuthLoading(false);
+    rerender();
+    await act(async () => result.current.preview.handleRetryFile(0));
+    expect(sentReservations()).toEqual([]);
+    expect(putUrls()).toEqual([]);
+    expect(result.current.uploadedFiles[0]).toMatchObject(INTERRUPTED);
+  });
+
+  it("drops cancelled or cleared waiters without an auth-loading error", async () => {
+    deferReservations();
+    const { result, rerender } = renderHook(() => useHarness(), {
+      wrapper: HarnessProvider,
+    });
+    await act(async () => {
+      await result.current.picker.handleFileUploadEvent(
+        select([file("first.txt"), file("second.txt"), file("third.txt")]),
+      );
+    });
+    setConvexAuthLoading(true);
+    rerender();
+    await act(async () => {
+      await result.current.preview.handleRemoveFile(1);
+    });
+    const { clear } = result.current;
+    await act(async () => {
+      // Membership is checked before auth state, as the store clears before
+      // this hook's passive effects run.
+      clear();
+      reservations[0].resolve();
+      for (let flush = 0; flush < 10; flush += 1) await Promise.resolve();
+    });
+    await tick(10_000);
+    expect(sentReservations()).toEqual(["first.txt"]);
+    expect(result.current.uploadedFiles).toHaveLength(0);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("does not keep a retryable transfer for generated pasted text while auth loads", async () => {
+    const original = "x".repeat(5000);
+    const { result, rerender } = renderHook(() => useHarness(), {
+      wrapper: HarnessProvider,
+    });
+    await act(async () => {
+      await result.current.picker.handlePastedTextAttachment(original);
+    });
+    expect(result.current.uploadedFiles[0].uploaded).toBe(true);
+
+    setConvexAuthLoading(true);
+    rerender();
+    // A replacement rolls back to the previous paste.
+    await act(async () => {
+      result.current.preview.handleUpdateGeneratedTextFile(0, "edited text");
+    });
+    await tick();
+    expect(result.current.uploadedFiles[0]).toMatchObject({
+      uploading: false,
+      uploaded: true,
+      error: AUTH_LOADING_ERROR,
+      generatedTextAttachment: { content: original },
+    });
+
+    // A new paste shows the error but keeps no transfer Retry cannot use.
+    await act(async () => {
+      await result.current.picker.handlePastedTextAttachment("y".repeat(5000));
+    });
+    await tick();
+    const pasted = result.current.uploadedFiles[1];
+    expect(pasted).toMatchObject({
+      uploading: false,
+      uploaded: false,
+      retryable: false,
+      error: AUTH_LOADING_ERROR,
+    });
+    expect(browserUploadTransfers.has(pasted.file as File)).toBe(false);
+    expect(generateS3UploadUrlAction).toHaveBeenCalledTimes(1);
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it("still sends a signed-out reservation for the server to reject", async () => {
+    authState = { user: null };
+    setConvexAuthLoading(false);
+    mockConvexAuth.isAuthenticated = false;
+    deferReservations();
+    const { result } = renderHook(() => useHarness(), {
+      wrapper: HarnessProvider,
+    });
+    await act(async () => {
+      await result.current.picker.handleFileUploadEvent(
+        select([file("report.txt")]),
+      );
+    });
+    expect(sentReservations()).toEqual(["report.txt"]);
+    expect(reservations[0].scope).toBeUndefined();
   });
 
   it.each([
