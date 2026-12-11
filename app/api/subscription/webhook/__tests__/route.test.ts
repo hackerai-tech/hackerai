@@ -408,7 +408,9 @@ function mockInvoicePaymentFailedAnalytics({
   invoiceStatus = "open",
   subscriptionStatus,
   eventCreated = 1_782_000_100,
+  eventAttempt = 2,
 }: {
+  eventAttempt?: number;
   invoicePaymentIntent?:
     | ReturnType<typeof expandedInvoicePaymentIntent>
     | ReturnType<typeof hydratedPaymentIntent>
@@ -434,7 +436,7 @@ function mockInvoicePaymentFailedAnalytics({
         status: invoiceStatus,
         collection_method: "charge_automatically",
         billing_reason: billingReason,
-        attempt_count: 2,
+        attempt_count: eventAttempt,
         next_payment_attempt: 1_782_000_000,
         parent: {
           subscription_details: {
@@ -4100,6 +4102,55 @@ describe("POST /api/subscription/webhook", () => {
     expect(mockFreezeRateLimitBucketForDelinquency).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["delayed first attempt", 1, 1_782_000_100, 1_782_000_100_000],
+    ["automatic retry", 2, 1_782_000_200, 1_782_000_100_000],
+    ["retry without a recorded first attempt", 2, 1_782_000_200, undefined],
+    ["invalid Stripe event time", 1, 0, undefined],
+  ] as const)(
+    "uses Stripe time and invoice history for %s",
+    async (_label, eventAttempt, eventCreated, firstFailureAt) => {
+      mockInvoicePaymentFailedAnalytics({
+        billingReason: "subscription_cycle",
+        eventAttempt,
+        eventCreated,
+      });
+      mockConvexMutation.mockImplementation((mutation) =>
+        Promise.resolve(
+          mutation === "involuntaryChurn.recordEvent"
+            ? { inserted: true, priorFailureSeen: false, firstFailureAt }
+            : { alreadyProcessed: false },
+        ),
+      );
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      const fields = mockPostHogEvent.mock.calls.find(
+        ([name]) => name === "billing_payment_failed",
+      )?.[1] as Record<string, unknown>;
+      expect(fields.stripe_invoice_id).toBe("in_payment_failed");
+      if (eventCreated) {
+        expect(fields.attempt_count).toBe(eventAttempt);
+        expect(fields.occurred_at).toBe(
+          new Date(eventCreated * 1000).toISOString(),
+        );
+        expect(mockConvexMutation).toHaveBeenCalledWith(
+          "involuntaryChurn.recordEvent",
+          expect.objectContaining({
+            attemptCount: eventAttempt,
+            occurredAt: eventCreated * 1000,
+          }),
+        );
+      } else {
+        expect(fields).not.toHaveProperty("occurred_at");
+      }
+      if (firstFailureAt)
+        expect(fields.first_failure_at).toBe(
+          new Date(firstFailureAt).toISOString(),
+        );
+      else expect(fields).not.toHaveProperty("first_failure_at");
+    },
+  );
+
   it("freezes remaining credits when a renewal enters past_due", async () => {
     const eventCreated = 1_782_000_100;
     mockInvoicePaymentFailedAnalytics({
@@ -4919,6 +4970,11 @@ describe("POST /api/subscription/webhook", () => {
           "billing_payment_failed:evt_subscription_deleted_payment_failed:user_deleted_payment_failed",
       }),
     );
+    expect(
+      mockPostHogEvent.mock.calls.find(
+        ([name]) => name === "billing_payment_failed",
+      )?.[1],
+    ).not.toHaveProperty("first_failure_at");
     expect(mockConvexMutation).toHaveBeenCalledWith(
       "involuntaryChurn.recordEvent",
       expect.objectContaining({

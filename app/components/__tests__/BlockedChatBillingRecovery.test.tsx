@@ -115,6 +115,7 @@ it("opens the existing portal at the current chat and never resumes on selection
   fireEvent.click(await screen.findByRole("button", { name: "Update card" }));
   await waitFor(() =>
     expect(portalMock).toHaveBeenCalledWith("payment_method", {
+      renewalInvoiceId: "in_sandbox",
       surface: "blocked_chat",
       returnPath: "/",
     }),

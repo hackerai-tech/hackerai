@@ -129,6 +129,7 @@ it("shows a compact Update payment notice while the subscriber can keep chatting
   await userEvent.click(screen.getByRole("button", { name: "Update payment" }));
   await waitFor(() =>
     expect(portalMock).toHaveBeenCalledWith("payment_method", {
+      renewalInvoiceId: "in_synthetic",
       surface: "chat_notice",
       returnPath: "/c/chat-1",
     }),

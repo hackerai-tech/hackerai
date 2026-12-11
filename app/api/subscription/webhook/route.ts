@@ -1092,21 +1092,16 @@ async function emitBillingPaymentFailed(args: {
   stripeEventId: string;
   stripeEventType: "invoice.payment_failed" | "customer.subscription.deleted";
   invoice: Stripe.Invoice;
-  paymentIntent?: Stripe.PaymentIntent;
+  failureProperties: BillingFailureProperties;
+  occurredAt?: number;
+  firstFailureAt?: number;
   customerId: string;
   userIds: string[];
   orgId?: string;
   tier?: SubscriptionTier | null;
   price?: Stripe.Price;
-  lifecycle: BillingFailureProperties["billing_failure_lifecycle"];
 }) {
   if (args.userIds.length === 0) return;
-
-  const failureProperties = subscriptionPaymentFailureProperties({
-    invoice: args.invoice,
-    lifecycle: args.lifecycle,
-    paymentIntent: args.paymentIntent,
-  });
 
   for (const uid of args.userIds) {
     phLogger.event(
@@ -1131,7 +1126,13 @@ async function emitBillingPaymentFailed(args: {
         stripe_price_id: args.price?.id,
         stripe_event_id: args.stripeEventId,
         stripe_event_type: args.stripeEventType,
-        ...failureProperties,
+        ...args.failureProperties,
+        ...(args.occurredAt && {
+          occurred_at: new Date(args.occurredAt).toISOString(),
+        }),
+        ...(args.firstFailureAt && {
+          first_failure_at: new Date(args.firstFailureAt).toISOString(),
+        }),
         $insert_id: `${PAID_FUNNEL_EVENTS.billingPaymentFailed}:${args.stripeEventId}:${uid}`,
       }),
     );
@@ -1185,7 +1186,9 @@ async function recordInvoluntaryChurnEvent(args: {
           failure?.billing_reason ?? args.invoice.billing_reason ?? undefined,
         invoiceStatus:
           failure?.invoice_status ?? args.invoice.status ?? undefined,
-        attemptCount: failure?.attempt_count ?? args.invoice.attempt_count,
+        attemptCount: failure
+          ? failure.attempt_count
+          : args.invoice.attempt_count,
         outcomeType: failure?.outcome_type ?? undefined,
         outcomeReason: failure?.outcome_reason ?? undefined,
         riskLevel: failure?.risk_level ?? undefined,
@@ -1203,7 +1206,14 @@ async function recordInvoluntaryChurnEvent(args: {
     ),
   );
 
+  // Team members can observe different ledger snapshots during concurrent delivery.
+  const firstFailures = results.flatMap(
+    (result) => result.firstFailureAt ?? [],
+  );
   return {
+    firstFailureAt: firstFailures.length
+      ? Math.min(...firstFailures)
+      : undefined,
     priorFailureSeen: results.some((result) => result.priorFailureSeen),
     recovered: results.some((result) => result.recoveryResult === "recovered"),
     recoveredUserIds: args.userIds.filter(
@@ -2014,10 +2024,21 @@ async function handleInvoicePaid(
 }
 
 async function handleInvoicePaymentFailed(
-  invoice: Stripe.Invoice,
-  stripeEventId: string,
-  eventOccurredAtMs: number,
+  event: Stripe.InvoicePaymentFailedEvent,
 ): Promise<void> {
+  const {
+    id: stripeEventId,
+    data: { object: invoice },
+  } = event;
+  const eventOccurredAtMs = stripeEventOccurredAtMs(event);
+  // The operational clock can fall back to receipt time. Never start an
+  // analytics window from that fallback or from a later, hydrated invoice.
+  const occurredAt =
+    Number.isSafeInteger(event.created) &&
+    event.created > 0 &&
+    Number.isFinite(new Date(eventOccurredAtMs).getTime())
+      ? eventOccurredAtMs
+      : undefined;
   const subscriptionId = invoiceSubscriptionId(invoice);
   if (!subscriptionId) return;
 
@@ -2064,11 +2085,14 @@ async function handleInvoicePaymentFailed(
   const subscription =
     resolved?.kind === "resolved" ? resolved.subscription : undefined;
   const price = subscription?.items?.data[0]?.price;
-  const failureProperties = subscriptionPaymentFailureProperties({
-    invoice: failureInvoice,
-    lifecycle: "invoice_payment_failed",
-    paymentIntent: failureContext?.paymentIntent,
-  });
+  const failureProperties = {
+    ...subscriptionPaymentFailureProperties({
+      invoice: failureInvoice,
+      lifecycle: "invoice_payment_failed",
+      paymentIntent: failureContext?.paymentIntent,
+    }),
+    attempt_count: occurredAt ? invoice.attempt_count : undefined,
+  };
 
   if (
     resolved?.kind === "resolved" &&
@@ -2125,7 +2149,7 @@ async function handleInvoicePaymentFailed(
     }
   }
 
-  await recordInvoluntaryChurnEvent({
+  const { firstFailureAt } = await recordInvoluntaryChurnEvent({
     stripeEventId,
     stripeEventType: "invoice.payment_failed",
     occurredAt: eventOccurredAtMs,
@@ -2143,13 +2167,14 @@ async function handleInvoicePaymentFailed(
     stripeEventId,
     stripeEventType: "invoice.payment_failed",
     invoice: failureInvoice,
-    paymentIntent: failureContext?.paymentIntent,
+    failureProperties,
+    occurredAt,
+    firstFailureAt,
     customerId,
     userIds,
     orgId: orgId ?? undefined,
     tier: resolved?.kind === "resolved" ? resolved.tier : undefined,
     price,
-    lifecycle: "invoice_payment_failed",
   });
 }
 
@@ -3324,13 +3349,12 @@ async function handleSubscriptionDeleted(
     stripeEventId,
     stripeEventType: "customer.subscription.deleted",
     invoice: failureContext.invoice,
-    paymentIntent: failureContext.paymentIntent,
+    failureProperties,
     customerId,
     userIds,
     orgId: orgId ?? undefined,
     tier,
     price,
-    lifecycle: "subscription_deleted",
   });
 }
 
@@ -3523,11 +3547,7 @@ async function handleSubscriptionWebhook(
     }
     case "invoice.payment_failed": {
       diagnostic.phase = "invoice_payment_failed";
-      await handleInvoicePaymentFailed(
-        event.data.object as Stripe.Invoice,
-        event.id,
-        stripeEventOccurredAtMs(event),
-      );
+      await handleInvoicePaymentFailed(event);
       break;
     }
     case "customer.subscription.updated": {

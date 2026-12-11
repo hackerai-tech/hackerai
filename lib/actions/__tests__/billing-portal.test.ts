@@ -12,6 +12,9 @@ const mockGetBillingActionContext = jest.fn();
 const mockPostHogError = jest.fn();
 const mockPostHogEvent = jest.fn();
 const mockAssertUserCanStartBillingTransaction = jest.fn();
+const mockAfter = jest.fn<(callback: () => Promise<void>) => void>();
+const mockFlush = jest.fn();
+const mockSubscriptions = jest.fn();
 const mockHeaders = jest.fn();
 const originalEnv = process.env;
 
@@ -26,10 +29,12 @@ afterEach(() => {
   process.env = originalEnv;
 });
 
+jest.mock("next/server", () => ({ after: mockAfter }));
 jest.mock("next/headers", () => ({ headers: mockHeaders }));
 
 jest.mock("@/app/api/stripe", () => ({
   stripe: {
+    subscriptions: { list: mockSubscriptions },
     billingPortal: {
       sessions: {
         create: mockCreateBillingPortalSession,
@@ -51,6 +56,7 @@ jest.mock("@/lib/posthog/server", () => ({
   phLogger: {
     error: mockPostHogError,
     event: mockPostHogEvent,
+    flush: mockFlush,
   },
 }));
 
@@ -64,6 +70,127 @@ describe("redirectToBillingPortal", () => {
       stripeCustomerId: "cus_123",
     } as never);
     mockAssertUserCanStartBillingTransaction.mockResolvedValue(undefined);
+  });
+
+  describe("renewal attribution", () => {
+    const invoice = {
+      id: "in_renewal",
+      customer: "cus_123",
+      status: "open",
+      amount_remaining: 2500,
+      collection_method: "charge_automatically",
+      billing_reason: "subscription_cycle",
+      parent: { subscription_details: { subscription: "sub_renewal" } },
+    };
+    const subscription = {
+      id: "sub_renewal",
+      customer: "cus_123",
+      status: "past_due",
+      collection_method: "charge_automatically",
+      latest_invoice: invoice,
+    };
+    beforeEach(() => {
+      mockCreateBillingPortalSession.mockResolvedValue({
+        id: "bps_recovery",
+        url: "https://billing.stripe.com/session",
+      } as never);
+    });
+
+    async function open() {
+      const { default: redirect } = await import("../billing-portal");
+      await expect(
+        redirect("payment_method", {
+          surface: "chat_notice",
+          renewalInvoiceId: "in_renewal",
+        }),
+      ).resolves.toBe("https://billing.stripe.com/session");
+      expect(mockSubscriptions).not.toHaveBeenCalled();
+      await mockAfter.mock.calls[0][0]();
+      expect(mockFlush).toHaveBeenCalled();
+      expect(mockPostHogEvent).toHaveBeenCalledTimes(1);
+      expect(mockPostHogEvent).toHaveBeenCalledWith(
+        "payment_update_opened",
+        expect.objectContaining({
+          surface: "chat_notice",
+          stripe_customer_id: "cus_123",
+          $insert_id: "payment_update_opened:bps_recovery:user_123",
+        }),
+      );
+      return mockPostHogEvent.mock.calls[0][1];
+    }
+
+    it("verifies the displayed renewal after returning the portal URL", async () => {
+      mockSubscriptions.mockResolvedValue({
+        data: [subscription],
+        has_more: false,
+      } as never);
+      expect(await open()).toMatchObject({
+        stripe_invoice_id: "in_renewal",
+        stripe_subscription_id: "sub_renewal",
+      });
+      expect(mockSubscriptions.mock.calls[0][0]).toMatchObject({
+        customer: "cus_123",
+        expand: ["data.latest_invoice"],
+      });
+      expect(mockCreateBillingPortalSession.mock.calls[0][0]).toEqual({
+        customer: "cus_123",
+        return_url:
+          "https://hackerai.co/?billing-recovery-return=1&refresh=entitlements",
+        flow_data: { type: "payment_method_update" },
+      });
+    });
+
+    it.each([
+      [
+        "a different invoice",
+        {
+          data: [
+            { ...subscription, latest_invoice: { ...invoice, id: "in_new" } },
+          ],
+        },
+      ],
+      [
+        "another customer",
+        {
+          data: [
+            {
+              ...subscription,
+              latest_invoice: { ...invoice, customer: "cus_other" },
+            },
+          ],
+        },
+      ],
+      [
+        "a paid invoice",
+        {
+          data: [
+            { ...subscription, latest_invoice: { ...invoice, status: "paid" } },
+          ],
+        },
+      ],
+      [
+        "overlapping subscriptions",
+        { data: [subscription, { ...subscription, status: "active" }] },
+      ],
+      ["partial history", { data: [subscription], has_more: true }],
+      ["a failed lookup", null],
+    ] as const)(
+      "keeps the open unattributed for %s",
+      async (_reason, result) => {
+        if (result)
+          mockSubscriptions.mockResolvedValue({
+            has_more: false,
+            ...result,
+          } as never);
+        else
+          mockSubscriptions.mockRejectedValue(
+            new Error("unavailable") as never,
+          );
+        const event = await open();
+        expect(event).not.toHaveProperty("stripe_invoice_id");
+        expect(event).not.toHaveProperty("stripe_subscription_id");
+      },
+    );
   });
 
   it("returns the Stripe billing portal URL", async () => {

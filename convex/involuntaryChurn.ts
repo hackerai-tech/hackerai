@@ -74,6 +74,7 @@ export const recordEvent = mutation({
     inserted: v.boolean(),
     priorFailureSeen: v.boolean(),
     recoveryResult: v.optional(recoveryResultValidator),
+    firstFailureAt: v.optional(v.number()),
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
@@ -92,6 +93,31 @@ export const recordEvent = mutation({
       )
       .unique();
 
+    // A manual retry can still be attempt 1. Use Stripe occurrence order
+    // across all seats, including when a delayed first event follows a retry.
+    let firstFailureAt: number | undefined;
+    const invoiceId = args.stripeInvoiceId;
+    if (invoiceId && args.stripeEventType === "invoice.payment_failed") {
+      const earliest = await ctx.db
+        .query("involuntary_churn_events")
+        .withIndex("by_invoice_and_occurred", (q) =>
+          q.eq("stripe_invoice_id", invoiceId),
+        )
+        .filter((q) =>
+          q.eq(q.field("stripe_event_type"), "invoice.payment_failed"),
+        )
+        .first();
+      // A retry alone is insufficient evidence of the start of the window.
+      if (earliest?.attempt_count === 1) firstFailureAt = earliest.occurred_at;
+      if (
+        !existing &&
+        args.attemptCount === 1 &&
+        (!earliest || args.occurredAt <= earliest.occurred_at)
+      ) {
+        firstFailureAt = args.occurredAt;
+      }
+    }
+
     if (existing) {
       return {
         inserted: false,
@@ -99,6 +125,7 @@ export const recordEvent = mutation({
         // known failure, so replaying an existing event proves prior failure.
         priorFailureSeen: true,
         recoveryResult: existing.recovery_result,
+        firstFailureAt,
       };
     }
 
@@ -171,6 +198,7 @@ export const recordEvent = mutation({
 
     return {
       inserted: true,
+      firstFailureAt,
       priorFailureSeen: priorFailureSeen || args.priorFailureKnown === true,
       recoveryResult,
     };
