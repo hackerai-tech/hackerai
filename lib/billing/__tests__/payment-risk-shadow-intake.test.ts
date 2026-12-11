@@ -1,3 +1,4 @@
+import { matchesPaymentRiskPreview } from "../payment-risk-shadow-preview";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 
 const mockRetrieveInvoice = jest.fn<(...args: unknown[]) => Promise<unknown>>();
@@ -110,6 +111,36 @@ describe("observeAutoReloadPayment", () => {
           "payment-risk-shadow:auto-reload-burst-v1:cus_synthetic:2026-07-10",
       }),
     );
+  });
+
+  it("queues a proof for the Preview deployment that verified the test invoice", async () => {
+    process.env.VERCEL_ENV = "preview";
+    const branch = "test/shadow";
+    const previousBranch = process.env.VERCEL_GIT_COMMIT_REF;
+    process.env.VERCEL_GIT_COMMIT_REF = branch;
+    try {
+      mockRetrieveInvoice.mockResolvedValue({
+        ...canonicalInvoice,
+        livemode: false,
+      });
+      await expect(
+        observe({ invoiceId: canonicalInvoice.id, source: "live" }),
+      ).resolves.toBe("review_queued");
+      const day = mockTrigger.mock.calls[0][1] as Parameters<
+        typeof matchesPaymentRiskPreview
+      >[0];
+      expect(
+        matchesPaymentRiskPreview(
+          day,
+          branch,
+          process.env.CONVEX_SERVICE_ROLE_KEY!,
+        ),
+      ).toBe(true);
+    } finally {
+      if (previousBranch === undefined)
+        delete process.env.VERCEL_GIT_COMMIT_REF;
+      else process.env.VERCEL_GIT_COMMIT_REF = previousBranch;
+    }
   });
 
   it.each([

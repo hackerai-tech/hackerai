@@ -1,3 +1,4 @@
+import { signPaymentRiskPreview } from "./payment-risk-shadow-preview";
 import { tasks } from "@trigger.dev/sdk";
 import { stripe } from "@/app/api/stripe";
 import { api } from "@/convex/_generated/api";
@@ -119,6 +120,13 @@ export async function observeAutoReloadPayment(
     stripeCustomerId: qualified.customerId,
     chicagoDay: day,
   };
+  if (target === "preview" && process.env.VERCEL_GIT_COMMIT_REF) {
+    payload.previewProof = signPaymentRiskPreview(
+      payload,
+      process.env.VERCEL_GIT_COMMIT_REF,
+      process.env.CONVEX_SERVICE_ROLE_KEY!,
+    );
+  }
   await tasks.trigger<typeof paymentRiskShadowReviewTask>(
     "payment-risk-shadow-review",
     payload,

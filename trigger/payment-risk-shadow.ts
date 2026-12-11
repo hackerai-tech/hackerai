@@ -1,3 +1,4 @@
+import { matchesPaymentRiskPreview } from "@/lib/billing/payment-risk-shadow-preview";
 import { logger, schemaTask } from "@trigger.dev/sdk";
 import { v5 as uuidv5 } from "uuid";
 import { z } from "zod";
@@ -21,6 +22,10 @@ import {
 
 export const paymentRiskShadowReviewPayloadSchema = z.object({
   convexUrl: z.string().min(1),
+  previewProof: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
   stripeCustomerId: z.string().regex(/^cus_[A-Za-z0-9]{1,64}$/),
   chicagoDay: z.string().refine(isChicagoDayKey),
 });
@@ -70,9 +75,20 @@ export const paymentRiskShadowReviewTask = schemaTask({
     const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
     if (!serviceKey) throw new Error("CONVEX_SERVICE_ROLE_KEY is not set");
     const configuredUrl = process.env.NEXT_PUBLIC_CONVEX_URL?.trim();
-    if (!configuredUrl || payload.convexUrl !== configuredUrl)
+    if (
+      !configuredUrl ||
+      (payload.convexUrl !== configuredUrl &&
+        !(
+          ctx.environment.type === "PREVIEW" &&
+          matchesPaymentRiskPreview(
+            payload,
+            ctx.environment.branchName,
+            serviceKey,
+          )
+        ))
+    )
       return { status: "environment_mismatch" };
-    setConvexUrl(configuredUrl);
+    setConvexUrl(payload.convexUrl);
     const identity = {
       serviceKey,
       stripeCustomerId: payload.stripeCustomerId,

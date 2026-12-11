@@ -14,6 +14,7 @@ jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: () => convex,
   setConvexUrl: jest.fn(),
 }));
+import { signPaymentRiskPreview } from "@/lib/billing/payment-risk-shadow-preview";
 import { getFunctionName } from "convex/server";
 import { phLogger } from "@/lib/posthog/server";
 import { classifyNewPayerReview } from "@/lib/abuse/new-payer-model";
@@ -27,7 +28,9 @@ const payload = {
   stripeCustomerId: "cus_synthetic1",
   chicagoDay: "2026-07-10",
 };
-const options = { ctx: { run: { id: "run_shadow1" } } };
+const options = {
+  ctx: { environment: { type: "PRODUCTION" }, run: { id: "run_shadow1" } },
+};
 const task = paymentRiskShadowReviewTask as unknown as {
   run: (payload: object, options: object) => Promise<Record<string, unknown>>;
 };
@@ -63,6 +66,39 @@ it("refuses another deployment before presenting any service credentials", async
   ).resolves.toEqual({ status: "environment_mismatch" });
   expect(convex.mutation).not.toHaveBeenCalled();
   expect(convex.query).not.toHaveBeenCalled();
+});
+
+it("accepts a branch destination only for that signed Preview day and branch", async () => {
+  const branch = "test/payment-shadow";
+  const day = { ...payload, convexUrl: "https://branch.convex.cloud" };
+  const signed = {
+    ...day,
+    previewProof: signPaymentRiskPreview(
+      day,
+      branch,
+      process.env.CONVEX_SERVICE_ROLE_KEY!,
+    ),
+  };
+  const preview = (branchName: string) => ({
+    ctx: { ...options.ctx, environment: { type: "PREVIEW", branchName } },
+  });
+  for (const [input, context] of [
+    [signed, options],
+    [signed, preview("other-branch")],
+    [{ ...signed, chicagoDay: "2026-07-11" }, preview(branch)],
+    [{ ...signed, convexUrl: "https://other.convex.cloud" }, preview(branch)],
+    [day, preview(branch)],
+  ]) {
+    await expect(task.run(input, context)).resolves.toEqual({
+      status: "environment_mismatch",
+    });
+  }
+  expect(convex.mutation).not.toHaveBeenCalled();
+  convex.mutation.mockResolvedValueOnce({ status: "not_pending" });
+  await expect(task.run(signed, preview(branch))).resolves.toEqual({
+    status: "not_pending",
+  });
+  expect(convex.mutation).toHaveBeenCalledTimes(1);
 });
 
 it("skips a withdrawn excerpt without publishing a review", async () => {
