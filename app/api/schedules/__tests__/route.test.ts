@@ -1,5 +1,6 @@
 /** @jest-environment node */
 import type { NextRequest } from "next/server";
+import type { ServiceQueryResponseObserver } from "@/lib/db/service-client";
 
 jest.mock("next/server", () => ({
   after: (flush: () => unknown) => flush(),
@@ -36,9 +37,13 @@ jest.mock("@/lib/suspensions", () => ({
     mockHistoryGuard(...args),
 }));
 jest.mock("@/lib/db/convex-client", () => ({
-  getConvexClient: () => ({
+  getConvexClient: (
+    _signal?: AbortSignal,
+    observe?: ServiceQueryResponseObserver,
+  ) => ({
     mutation: (...args: unknown[]) => mockMutation(...args),
-    query: (...args: unknown[]) => mockQuery(...args),
+    query: (reference: unknown, args: unknown) =>
+      mockQuery(reference, args, observe),
   }),
 }));
 jest.mock("@/lib/posthog/server", () => ({
@@ -338,9 +343,9 @@ describe("/api/schedules history access read", () => {
       ).assertUserCanAccessChatHistory as never,
     );
     mockAgentRuns.mockResolvedValue(true);
-    mockQuery.mockImplementation((reference) =>
+    mockQuery.mockImplementation((reference, _args, observe) =>
       getFunctionName(reference as never) === HISTORY
-        ? mockHistoryRead()
+        ? mockHistoryRead(observe)
         : Promise.resolve(schedules),
     );
   });
@@ -371,6 +376,97 @@ describe("/api/schedules history access read", () => {
       schedules,
     });
     expect(reads()).toEqual([HISTORY, HISTORY, LIST]);
+  });
+
+  const failedHttpRead =
+    (status: number, hasRetryAfter = false) =>
+    (observe?: ServiceQueryResponseObserver) => {
+      observe?.({ status, hasRetryAfter });
+      return Promise.reject(new Error("Convex HTTP response failed"));
+    };
+
+  it("GET retries a 502 from the history access query and returns the saved schedules", async () => {
+    mockHistoryRead
+      .mockImplementationOnce(failedHttpRead(502))
+      .mockResolvedValueOnce(null);
+
+    const result = settle(get());
+    await jest.advanceTimersByTimeAsync(249);
+    expect(reads()).toEqual([HISTORY]);
+    await jest.advanceTimersByTimeAsync(1);
+
+    expect(result.response?.status).toBe(200);
+    expect(await result.response?.json()).toEqual({
+      enabled: true,
+      agentEnabled: true,
+      visible: true,
+      schedules,
+    });
+    expect(reads()).toEqual([HISTORY, HISTORY, LIST]);
+    expect(JSON.parse(warnSpy.mock.calls[0]![0])).toMatchObject({
+      event: "history_access_gate_read_retry",
+      reason: "bad_gateway",
+      retry_limit: 1,
+      attempt_timeout_ms: 4_000,
+    });
+  });
+
+  it("GET applies a history access block returned after a 502", async () => {
+    mockHistoryRead
+      .mockImplementationOnce(failedHttpRead(502))
+      .mockResolvedValueOnce({
+        status: "active",
+        category: "dispute_fraudulent",
+        source: "stripe",
+        source_id: "synthetic-source",
+      });
+
+    const result = settle(
+      get(undefined, new Headers({ "If-None-Match": "*" })),
+    );
+    await jest.advanceTimersByTimeAsync(250);
+
+    expect(result.response?.status).toBe(403);
+    expect(reads()).toEqual([HISTORY, HISTORY]);
+  });
+
+  it("GET fails closed after a second 502 from the history access query", async () => {
+    mockHistoryRead.mockImplementation(failedHttpRead(502));
+
+    const result = settle(get());
+    await jest.advanceTimersByTimeAsync(250);
+
+    expect(result.response?.status).toBe(500);
+    expect(reads()).toEqual([HISTORY, HISTORY]);
+    expect(JSON.parse(warnSpy.mock.calls[1]![0])).toMatchObject({
+      event: "history_access_gate_read_retry_result",
+      outcome: "exhausted",
+      retry_failure: "bad_gateway",
+    });
+  });
+
+  it.each([
+    [503, false],
+    [502, true],
+  ])(
+    "GET leaves HTTP %d with Retry-After=%s on the existing failure path",
+    async (status, hasRetryAfter) => {
+      mockHistoryRead.mockImplementationOnce(
+        failedHttpRead(status, hasRetryAfter),
+      );
+
+      expect((await get()).status).toBe(500);
+      expect(reads()).toEqual([HISTORY]);
+      expect(warnSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it("POST leaves a history access 502 on the existing single-read path", async () => {
+    mockHistoryRead.mockImplementationOnce(failedHttpRead(502));
+
+    expect((await post(saveReminder)).status).toBe(500);
+    expect(reads()).toEqual([HISTORY]);
+    expect(mockMutation).not.toHaveBeenCalled();
   });
 
   it("GET fails closed after a second transport timeout without reading schedules", async () => {

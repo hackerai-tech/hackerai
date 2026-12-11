@@ -97,6 +97,7 @@ export async function GET(req: NextRequest) {
       req,
       {
         retryNetworkFailure: true,
+        retryBadGateway: true,
         signal: req.signal,
         attemptTimeoutMs: SCHEDULES_GET_HISTORY_READ_ATTEMPT_TIMEOUT_MS,
       },

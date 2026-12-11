@@ -37,24 +37,27 @@ export async function getActiveChatAccessBlockForUser(
   return await readChatAccessBlock(userId, signal);
 }
 
-/**
- * Set only by one opt-in history read's own transport. The SDK reports HTTP
- * 503 as a generic Error, so the status is taken from the raw response.
- */
-type ServiceUnavailableMark = { state?: "plain" | "retry_after" };
+/** The SDK reports gateway failures as plain Errors. Observe the raw status. */
+type HistoryReadHttpMark = {
+  retryBadGateway?: boolean;
+  retryServiceUnavailable?: boolean;
+  failure?: "bad_gateway" | "service_unavailable" | "retry_after";
+};
 
 async function readChatAccessBlock(
   userId: string,
   signal?: AbortSignal,
-  mark?: ServiceUnavailableMark,
+  mark?: HistoryReadHttpMark,
 ) {
   signal?.throwIfAborted();
   // With a mark, a caller-scoped client observes this one signed query.
   const client = mark
     ? getConvexClient(signal, ({ status, hasRetryAfter }) => {
-        // A server-paced 503 (Retry-After) keeps its existing outcome.
-        if (status === 503)
-          mark.state = hasRetryAfter ? "retry_after" : "plain";
+        if (status === 502 && mark.retryBadGateway) {
+          mark.failure = hasRetryAfter ? "retry_after" : "bad_gateway";
+        } else if (status === 503 && mark.retryServiceUnavailable) {
+          mark.failure = hasRetryAfter ? "retry_after" : "service_unavailable";
+        }
       })
     : getConvexClient(signal);
   return await client.query(
@@ -83,7 +86,7 @@ async function readChatAccessBlockWithinDeadline(
   userId: string,
   timeoutMs: number,
   callerSignal?: AbortSignal,
-  mark?: ServiceUnavailableMark,
+  mark?: HistoryReadHttpMark,
 ) {
   const deadline = new AbortController();
   const signal = callerSignal
@@ -190,28 +193,32 @@ export async function assertUserCanStartBillingTransaction(userId: string) {
  * Partial-save preflight may retry one failed transport read before any writes.
  * With `attemptTimeoutMs`, each read is bounded and one expired first read uses
  * that same retry; two expired reads fail closed as temporarily unavailable.
- * With `retryServiceUnavailable`, a plain HTTP 503 from this read's own
- * transport also uses that one retry. Callers without either option keep the
- * shared client and their existing timing.
+ * Opted-in callers can spend the same retry on a plain HTTP 502 or 503
+ * observed by this read's own transport. Retry-After takes precedence.
  */
 export async function assertUserCanAccessChatHistory(
   userId: string,
   options?: {
     retryNetworkFailure?: boolean;
-    /** Read-only preflights only; requires `retryNetworkFailure`. */
+    /** Read-only preflights only. Both HTTP options require retryNetworkFailure. */
     retryServiceUnavailable?: boolean;
+    retryBadGateway?: boolean;
     signal?: AbortSignal;
     attemptTimeoutMs?: number;
   },
 ) {
   options?.signal?.throwIfAborted();
   const timeoutMs = options?.attemptTimeoutMs;
-  let mark: ServiceUnavailableMark | undefined;
+  let mark: HistoryReadHttpMark | undefined;
   const read = () => {
     // A fresh mark per attempt: a late first response cannot mark the retry.
     mark =
-      options?.retryNetworkFailure && options.retryServiceUnavailable
-        ? {}
+      options?.retryNetworkFailure &&
+      (options.retryServiceUnavailable || options.retryBadGateway)
+        ? {
+            retryServiceUnavailable: options.retryServiceUnavailable,
+            retryBadGateway: options.retryBadGateway,
+          }
         : undefined;
     return timeoutMs === undefined
       ? readChatAccessBlock(userId, undefined, mark)
@@ -226,13 +233,14 @@ export async function assertUserCanAccessChatHistory(
   const isOwnDeadline = (error: unknown) =>
     error instanceof HistoryAccessReadDeadlineError &&
     !options?.signal?.aborted;
-  // The SDK's plain Error for the marked 503, not a transport, abort,
-  // deadline or typed application error.
-  const isServiceUnavailable = (error: unknown) =>
-    mark?.state === "plain" &&
-    error instanceof Error &&
-    error.constructor === Error;
-  const serverRequestedBackoff = () => mark?.state === "retry_after";
+  const markedHttpFailure = (error: unknown) => {
+    const failure = mark?.failure;
+    return failure !== "retry_after" &&
+      error instanceof Error &&
+      error.constructor === Error
+      ? failure
+      : undefined;
+  };
   const unavailable = () =>
     new ChatSDKError(
       "offline:database",
@@ -244,13 +252,13 @@ export async function assertUserCanAccessChatHistory(
     options?.signal?.throwIfAborted();
   } catch (error) {
     const deadlineExceeded = isOwnDeadline(error);
-    const serviceUnavailable = !deadlineExceeded && isServiceUnavailable(error);
+    const httpFailure = deadlineExceeded ? undefined : markedHttpFailure(error);
     if (
       !options?.retryNetworkFailure ||
-      serverRequestedBackoff() ||
+      mark?.failure === "retry_after" ||
       !(
         deadlineExceeded ||
-        serviceUnavailable ||
+        httpFailure ||
         (error instanceof TypeError && error.message === "fetch failed")
       )
     ) {
@@ -261,9 +269,7 @@ export async function assertUserCanAccessChatHistory(
       user_id: userId,
       reason: deadlineExceeded
         ? "deadline_exceeded"
-        : serviceUnavailable
-          ? "service_unavailable"
-          : "network_fetch_failed",
+        : (httpFailure ?? "network_fetch_failed"),
       retry_limit: 1,
       ...(timeoutMs !== undefined ? { attempt_timeout_ms: timeoutMs } : {}),
     };
@@ -287,9 +293,7 @@ export async function assertUserCanAccessChatHistory(
       const retryDeadlineExceeded = isOwnDeadline(retryError);
       const retryFailure = retryDeadlineExceeded
         ? "deadline_exceeded"
-        : isServiceUnavailable(retryError)
-          ? "service_unavailable"
-          : undefined;
+        : markedHttpFailure(retryError);
       console.warn(
         JSON.stringify({
           event: "history_access_gate_read_retry_result",
