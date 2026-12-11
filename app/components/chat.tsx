@@ -681,8 +681,12 @@ function ForkAutoSendEffect({
 const SERVER_QUEUE_DISPATCH_GRACE_MS = 10_000;
 
 export const Chat = ({ autoResume }: { autoResume: boolean }) => {
+  const pathname = usePathname();
   return (
-    <ConvexErrorBoundary diagnosticScope="chat_content">
+    <ConvexErrorBoundary
+      diagnosticScope="chat_content"
+      resetKey={pathname ?? undefined}
+    >
       <ChatContent autoResume={autoResume} />
     </ConvexErrorBoundary>
   );
@@ -3690,7 +3694,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       isRouteTransitioning ||
       isChatNotFound ||
       status !== "ready" ||
-      messages.length === 0 ||
+      streamedMessages.length === 0 ||
       messagesChatIdRef.current !== chatId ||
       activeTriggerRunId ||
       agentLongRunId
@@ -3698,7 +3702,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       return;
     }
     setChatMessagesSnapshot(chatId, {
-      messages,
+      messages: streamedMessages,
       hasOlderMessages:
         paginatedMessages.status === "CanLoadMore" ||
         paginatedMessages.status === "LoadingMore",
@@ -3710,10 +3714,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     isChatNotFound,
     isExistingChat,
     isRouteTransitioning,
-    messages,
     paginatedMessages.status,
     setChatMessagesSnapshot,
     status,
+    streamedMessages,
   ]);
   const currentAgentRunUiId =
     agentLongRunId ??

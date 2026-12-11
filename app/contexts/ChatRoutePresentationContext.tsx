@@ -222,6 +222,21 @@ export function ChatRoutePresentationProvider({
     chatPreviewsRef.current.delete(chatId);
     sidebarChatPreviewsRef.current.delete(chatId);
     messageSnapshotsRef.current.delete(chatId);
+    for (const [
+      projectId,
+      threads,
+    ] of projectThreadsSnapshotsRef.current.entries()) {
+      const shouldInvalidate = threads.some(
+        (thread) =>
+          typeof thread !== "object" ||
+          thread === null ||
+          typeof (thread as { id?: unknown }).id !== "string" ||
+          (thread as { id: string }).id === chatId,
+      );
+      if (shouldInvalidate) {
+        projectThreadsSnapshotsRef.current.delete(projectId);
+      }
+    }
   }, []);
 
   const getRegionalSubscriptionCache = useCallback((userId: string) => {

@@ -76,8 +76,11 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
   } = useGlobalState();
   const router = useRouter();
   const isMobile = useIsMobile();
-  const [showShareDialog, setShowShareDialog] = useState(false);
+  const [shareDialogChatId, setShareDialogChatId] = useState<string | null>(
+    null,
+  );
   const [hasOpenedShareDialog, setHasOpenedShareDialog] = useState(false);
+  const showShareDialog = Boolean(id && shareDialogChatId === id);
   const taskTitle = chatTitle ? formatTaskTitle(chatTitle) : chatTitle;
 
   // Show sidebar toggle for logged-in users
@@ -159,11 +162,12 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
 
   return (
     <>
-      {hasOpenedShareDialog && (
+      {hasOpenedShareDialog && id && (
         <ShareDialog
+          key={id}
           open={showShareDialog}
-          onOpenChange={setShowShareDialog}
-          chatId={id || ""}
+          onOpenChange={(open) => setShareDialogChatId(open ? id : null)}
+          chatId={id}
           chatTitle={taskTitle || ""}
           existingShareId={chatData?.share_id}
         />
@@ -283,8 +287,9 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
                   data-testid="share-chat-button"
                   data-desktop-only
                   onClick={() => {
+                    if (!id) return;
                     setHasOpenedShareDialog(true);
-                    setShowShareDialog(true);
+                    setShareDialogChatId(id);
                   }}
                   className={`relative flex-shrink-0 rounded-full h-[34px] px-3 py-0 text-sm font-medium transition-[opacity,background-color] duration-150 motion-reduce:transition-none hover:bg-[#ffffff1a] max-md:hidden ${
                     canShare ? "opacity-100" : "opacity-0 pointer-events-none"

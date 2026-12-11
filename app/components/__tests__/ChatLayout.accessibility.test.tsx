@@ -10,10 +10,14 @@ let mockComputerSidebarOpen = false;
 let mockPathname = "/c/task-1";
 let mockHistoryError = false;
 const mockSetChatSidebarOpen = jest.fn();
+const mockDynamicProps: Array<Record<string, unknown>> = [];
 
 jest.mock("next/dynamic", () => ({
   __esModule: true,
-  default: () => () => null,
+  default: () => (props: Record<string, unknown>) => {
+    mockDynamicProps.push(props);
+    return null;
+  },
 }));
 jest.mock("../KeyboardShortcuts", () => ({ KeyboardShortcuts: () => null }));
 jest.mock("next/navigation", () => ({
@@ -238,6 +242,32 @@ describe("ChatLayout responsive accessibility", () => {
     expect(screen.getByTestId("sidebar-provider")).toHaveAttribute(
       "data-open",
       "true",
+    );
+  });
+
+  it("enables autoResume on existing chat routes and disables it on the home route", () => {
+    mockIsMobile = false;
+    mockDynamicProps.length = 0;
+    mockPathname = "/c/task-1";
+
+    const view = render(
+      <ChatLayout persistChatRoute>
+        <main>Task content</main>
+      </ChatLayout>,
+    );
+    expect(mockDynamicProps.some((props) => props.autoResume === true)).toBe(
+      true,
+    );
+
+    mockDynamicProps.length = 0;
+    mockPathname = "/";
+    view.rerender(
+      <ChatLayout persistChatRoute>
+        <main>Home content</main>
+      </ChatLayout>,
+    );
+    expect(mockDynamicProps.some((props) => props.autoResume === false)).toBe(
+      true,
     );
   });
 });

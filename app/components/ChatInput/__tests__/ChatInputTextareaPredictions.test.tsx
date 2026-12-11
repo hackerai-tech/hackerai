@@ -111,7 +111,7 @@ async function setup(blocked = false, reply = false) {
     </ComposerStateProvider>,
   );
   await act(async () => {
-    await jest.advanceTimersByTimeAsync(500);
+    await jest.advanceTimersByTimeAsync(950);
   });
   return screen.getByTestId("chat-input");
 }
@@ -231,12 +231,18 @@ test("Escape dismisses permanently without sending", async () => {
   expect(send).not.toHaveBeenCalled();
 });
 
-test("typing hides the suggestion and clearing the draft restores it", async () => {
+test("typing hides the suggestion and clearing the draft restores it after a calm settle delay", async () => {
   const textarea = await setup();
   fireEvent.change(textarea, { target: { value: "My own request" } });
   expect(textarea).toHaveValue("My own request");
   expect(textarea).toHaveAttribute("placeholder", "Ask, learn, brainstorm");
   fireEvent.change(textarea, { target: { value: "" } });
+  // Immediately after clearing, keep the default placeholder so retyping does not flash the suggestion.
+  expect(textarea).toHaveAttribute("placeholder", "Ask, learn, brainstorm");
+  expect(screen.queryByText("⇥ Tab")).toBeNull();
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(450);
+  });
   expect(textarea).toHaveAttribute("placeholder", suggestions[0]);
   expect(screen.getByText("⇥ Tab")).toBeInTheDocument();
   expect(
@@ -248,6 +254,65 @@ test("typing hides the suggestion and clearing the draft restores it", async () 
       .mock.calls.filter(([, init]) => init?.method === "DELETE"),
   ).toHaveLength(0);
   expect(send).not.toHaveBeenCalled();
+});
+
+test("paces fast-resolving suggestions until the settle window without delaying slower generations", async () => {
+  render(
+    <ComposerStateProvider>
+      <Harness />
+    </ComposerStateProvider>,
+  );
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(500);
+  });
+  const textarea = screen.getByTestId("chat-input");
+  // Request settled at 500ms, but visual reveal waits calmly until 950ms.
+  expect(textarea).toHaveAttribute("placeholder", "Ask, learn, brainstorm");
+  expect(screen.queryByText("⇥ Tab")).toBeNull();
+  expect(observedPrediction).toBeUndefined();
+  expect(fireEvent.keyDown(textarea, { key: "Tab" })).toBe(true);
+  expect(textarea).toHaveValue("");
+
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(450);
+  });
+  expect(textarea).toHaveAttribute("placeholder", suggestions[0]);
+  expect(screen.getByText("⇥ Tab")).toBeInTheDocument();
+  expect(observedPrediction).toHaveTextContent(suggestions[0]);
+});
+
+test("reveals slower generations immediately once settled without adding extra wait", async () => {
+  let resolve!: (value: Response) => void;
+  jest.mocked(fetch).mockReturnValue(
+    new Promise((r) => {
+      resolve = r;
+    }),
+  );
+  render(
+    <ComposerStateProvider>
+      <Harness />
+    </ComposerStateProvider>,
+  );
+  await act(async () => {
+    await jest.advanceTimersByTimeAsync(1_200);
+  });
+  const textarea = screen.getByTestId("chat-input");
+  expect(textarea).toHaveAttribute("placeholder", "Ask, learn, brainstorm");
+
+  await act(async () =>
+    resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        batchId: "slow-batch",
+        messageId: "answer",
+        mode: "ask",
+        suggestions,
+      }),
+    } as Response),
+  );
+  expect(textarea).toHaveAttribute("placeholder", suggestions[0]);
+  expect(screen.getByText("⇥ Tab")).toBeInTheDocument();
 });
 
 test("exposure waits for the full suggestion and key hint to be visible and is deduplicated", async () => {

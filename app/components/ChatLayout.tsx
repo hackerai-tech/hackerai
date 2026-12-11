@@ -293,6 +293,7 @@ function ChatLayoutContent({
   );
 
   const desktopSidebarExpanded = chatSidebarOpen && !forceTaskSidebarRail;
+  const routeChatId = getRouteChatIdFromPathname(pathname);
   const showPersistentChat = persistChatRoute && isChatRoutePathname(pathname);
 
   return (
@@ -332,7 +333,9 @@ function ChatLayoutContent({
           <div className="flex min-h-0 flex-1 min-w-0 flex-col relative">
             {/* Billing status is checked on demand in Account settings. Keep the
             global layout free of billing/Stripe status requests. */}
-            {showPersistentChat && <PersistentChat autoResume={false} />}
+            {showPersistentChat && (
+              <PersistentChat autoResume={Boolean(routeChatId)} />
+            )}
             {children}
           </div>
 

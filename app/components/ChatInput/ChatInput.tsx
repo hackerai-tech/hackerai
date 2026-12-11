@@ -1807,6 +1807,11 @@ const ChatInputContent = ({
                   submissionPending)
               }
               prediction={nextActions.batch?.suggestions[0]}
+              predictionSettleKey={
+                isGenerating
+                  ? `${draftId}:busy`
+                  : `${draftId}:${completedPredictionTurn?.messageId ?? latestMessageId ?? "idle"}`
+              }
               onAcceptPrediction={() => nextActions.accept(0, "keyboard")}
               onPredictionExposed={nextActions.exposed}
               onPredictionTyping={nextActions.recordTyping}
