@@ -17,6 +17,11 @@ import {
   resolveServedModelForCostAccounting,
   shouldRetryAbliterationError,
 } from "@/lib/api/chat-stream-helpers";
+import {
+  DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
+  ERGO_1_PROVIDER_ROUTING,
+  getOpenRouterProviderRoutingForModel,
+} from "@/lib/ai/providers";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 
 import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
@@ -73,7 +78,7 @@ describe("transport recovery provider exclusions", () => {
     expect(result.openrouter.models?.length).toBeGreaterThan(0);
   });
 
-  it("deduplicates ignored upstreams", () => {
+  it("deduplicates ignored upstreams and removes matching entries from provider order", () => {
     const result = buildProviderOptions(
       true,
       "user",
@@ -82,8 +87,44 @@ describe("transport recovery provider exclusions", () => {
       { ignoredProviderSlugs: ["together", "novita", "together"] },
     );
     expect(result.openrouter.provider).toEqual({
+      order: DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING.order.filter(
+        (slug) => slug !== "together" && !slug.startsWith("together/"),
+      ),
+      allow_fallbacks: true,
       ignore: ["together", "novita"],
     });
+  });
+
+  it("removes tagged order entries when their base provider slug is ignored on Ergo", () => {
+    const result = buildProviderOptions(
+      true,
+      "user",
+      "model-ergo-1.0-bedrock",
+      "agent",
+      { ignoredProviderSlugs: ["inference-net", "amazon-bedrock"] },
+    );
+    expect(result.openrouter.provider).toEqual({
+      order: ["morph/fp4", "reka"],
+      allow_fallbacks: true,
+      ignore: ["inference-net", "amazon-bedrock"],
+    });
+  });
+
+  it("applies default provider ordering to DeepSeek V4.1 Flash and Ergo 1.0 slugs", () => {
+    expect(
+      getOpenRouterProviderRoutingForModel("deepseek/deepseek-v4.1-flash-1017"),
+    ).toEqual(DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING);
+    expect(
+      getOpenRouterProviderRoutingForModel(
+        "deepseek/deepseek-v4.1-flash-20261017",
+      ),
+    ).toEqual(DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING);
+    expect(getOpenRouterProviderRoutingForModel("amazon/ergo-1.0")).toEqual(
+      ERGO_1_PROVIDER_ROUTING,
+    );
+    expect(
+      getOpenRouterProviderRoutingForModel("amazon/ergo-1.0-20261201"),
+    ).toEqual(ERGO_1_PROVIDER_ROUTING);
   });
 
   it("does not change normal routing", () => {
@@ -217,7 +258,10 @@ describe("buildProviderOptions fallback chain", () => {
     }
     const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
     expect(body.reasoning).toEqual({ enabled: true, effort: "max" });
-    expect(body.provider).toEqual({ require_parameters: true });
+    expect(body.provider).toEqual({
+      ...DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
+      require_parameters: true,
+    });
   });
 
   it.each([
@@ -232,7 +276,17 @@ describe("buildProviderOptions fallback chain", () => {
       ignoredProviderSlugs: ["together"],
     });
     expect(opts.openrouter.reasoning).toEqual({ enabled: true, effort: "max" });
+    const expectedBase =
+      modelName === "model-deepseek-v4-pro-0813"
+        ? {}
+        : {
+            order: DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING.order.filter(
+              (slug) => slug !== "together" && !slug.startsWith("together/"),
+            ),
+            allow_fallbacks: true,
+          };
     expect(opts.openrouter.provider).toEqual({
+      ...expectedBase,
       require_parameters: true,
       ignore: ["together"],
     });
@@ -541,8 +595,8 @@ describe("buildProviderOptions fallback chain", () => {
       reasoning: { enabled: true, effort: "low" },
       models: [GLM_FLASH_SLUG, DEEPSEEK_V4_PRO_0813_SLUG, GLM_SLUG],
       user: "user-1",
+      provider: DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
     });
-    expect(opts.openrouter).not.toHaveProperty("provider");
     expect(opts.openrouter.models).toHaveLength(3);
   });
 
@@ -1621,6 +1675,10 @@ describe("explicit paid Flash tier reasoning", () => {
         }).openrouter;
         expect(options.reasoning).toEqual({ enabled: true, effort });
         expect(options.provider).toEqual({
+          order: DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING.order.filter(
+            (slug) => slug !== "together" && !slug.startsWith("together/"),
+          ),
+          allow_fallbacks: true,
           require_parameters: true,
           ignore: ["together"],
         });
@@ -1665,7 +1723,7 @@ describe("explicit paid Flash tier reasoning", () => {
         },
       ).openrouter;
       expect(options.reasoning).toEqual({ enabled: true, effort: "high" });
-      expect(options.provider).toBeUndefined();
+      expect(options.provider).toEqual(DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING);
     },
   );
 
@@ -1680,7 +1738,7 @@ describe("explicit paid Flash tier reasoning", () => {
       },
     ).openrouter;
     expect(options.reasoning).toEqual({ enabled: true, effort: "high" });
-    expect(options.provider).toBeUndefined();
+    expect(options.provider).toEqual(DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING);
   });
 
   it("keeps Free Ask low and preserves recovery models' own policies", () => {

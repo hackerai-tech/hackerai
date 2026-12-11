@@ -1335,10 +1335,27 @@ export function buildProviderOptions(
     ? getOpenRouterProviderRoutingForModel(modelId, modelName)
     : undefined;
   const providerRouting = options.ignoredProviderSlugs?.length
-    ? {
-        ...baseProviderRouting,
-        ignore: [...new Set(options.ignoredProviderSlugs)],
-      }
+    ? (() => {
+        const ignore = [...new Set(options.ignoredProviderSlugs)];
+        if (baseProviderRouting && "order" in baseProviderRouting) {
+          const { order, ...restBase } = baseProviderRouting;
+          const filteredOrder = order.filter(
+            (entry) =>
+              !ignore.some(
+                (slug) => entry === slug || entry.startsWith(`${slug}/`),
+              ),
+          );
+          return {
+            ...restBase,
+            ...(filteredOrder.length > 0 ? { order: filteredOrder } : {}),
+            ignore,
+          };
+        }
+        return {
+          ...baseProviderRouting,
+          ignore,
+        };
+      })()
     : baseProviderRouting;
   // Max uses the same high effort for native Grok text and vision, including
   // continuation steps whose caller still carries an older reasoning override.

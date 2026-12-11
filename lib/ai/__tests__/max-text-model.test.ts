@@ -1,5 +1,5 @@
 import type { UIMessage } from "ai";
-import { myProvider } from "@/lib/ai/providers";
+import { ERGO_1_PROVIDER_ROUTING, myProvider } from "@/lib/ai/providers";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
 import {
@@ -67,7 +67,7 @@ describe("Max Agent text model", () => {
 });
 
 describe("Max Ergo routing", () => {
-  it("serves Ergo on every OpenRouter provider with fixed high reasoning", () => {
+  it("orders Ergo providers with fallbacks enabled and fixed high reasoning", () => {
     expect(myProvider.languageModel(MAX_ERGO_MODEL_KEY).modelId).toBe(
       ERGO_1_SLUG,
     );
@@ -82,8 +82,9 @@ describe("Max Ergo routing", () => {
       },
     ) as { openrouter: Record<string, unknown> };
     expect(openrouter.reasoning).toEqual({ enabled: true, effort: "high" });
-    // Never pinned to one provider; the transport adds zero data retention.
-    expect(openrouter.provider).toBeUndefined();
+    // Orders cheaper/faster ZDR providers first while keeping fallbacks open.
+    expect(openrouter.provider).toEqual(ERGO_1_PROVIDER_ROUTING);
+    expect(openrouter.provider).not.toHaveProperty("only");
     expect(openrouter.models).toBeUndefined();
   });
 
