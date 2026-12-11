@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { E2BTimeoutOrigin } from "@/lib/ai/tools/utils/e2b-timeout-origin";
+import type { DeliveredExitCategory } from "@/lib/ai/tools/utils/centrifugo-sandbox";
 import {
   WORKSPACE_DOWNLOAD_LIMIT,
   WORKSPACE_PREVIEW_LIMIT,
@@ -143,11 +144,17 @@ export type WorkspaceAccessProgress = {
   ) => { phase: "start" | "wait"; timeoutOrigin: E2BTimeoutOrigin } | undefined;
 };
 
+/** Local list only: the failed reader result's own delivered exit label. */
+type LocalReaderExitDiagnostics = {
+  readonly local_reader_delivered_exit_v1: DeliveredExitCategory;
+};
+
 export class WorkspaceFileError extends Error {
   constructor(
     public readonly code: string,
     public readonly status = 400,
-    public readonly diagnostics?: WorkspaceListDiagnostics,
+    public readonly diagnostics?:
+      WorkspaceListDiagnostics | LocalReaderExitDiagnostics,
   ) {
     super(code);
   }
