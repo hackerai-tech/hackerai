@@ -97,6 +97,49 @@ export function projectSidebarChat(
   };
 }
 
+// Nested subagents share the chat, so allow more than one parent run's cap.
+const SIDEBAR_SUBAGENT_HANDOFF_LIMIT = 8;
+
+function waitsForUser(
+  chat: Doc<"chats">,
+  browser: Doc<"browser_handoffs"> | null,
+  runId: string | undefined,
+) {
+  const browserState = browser ? effectiveBrowserHandoffState(browser) : null;
+  return (
+    browser?.user_id === chat.user_id &&
+    browser.run_id === runId &&
+    browser.expires_at > Date.now() &&
+    (browserState === "waiting" || browserState === "recovery")
+  );
+}
+
+/** A running subagent's takeover waits for the user just like the parent's. */
+async function subagentBrowserNeedsInput(ctx: QueryCtx, chat: Doc<"chats">) {
+  const running = await ctx.db
+    .query("subagent_runs")
+    .withIndex("by_chat_and_status", (q) =>
+      q.eq("chat_id", chat.id).eq("status", "running"),
+    )
+    .take(SIDEBAR_SUBAGENT_HANDOFF_LIMIT);
+  const waiting = await Promise.all(
+    running.map(async (child) => {
+      const browser = await ctx.db
+        .query("browser_handoffs")
+        .withIndex("by_chat_and_agent", (q) =>
+          q.eq("chat_id", chat.id).eq("agent_id", child.subagent_id),
+        )
+        .order("desc")
+        .first();
+      return (
+        child.user_id === chat.user_id &&
+        waitsForUser(chat, browser, child.trigger_run_id)
+      );
+    }),
+  );
+  return waiting.includes(true);
+}
+
 /** Only public attention bits belong in a sidebar row. */
 export async function getSidebarChatAttention(
   ctx: QueryCtx,
@@ -117,9 +160,6 @@ export async function getSidebarChatAttention(
             .order("desc")
             .first()
         : null;
-      const browserState = browser
-        ? effectiveBrowserHandoffState(browser)
-        : null;
 
       return {
         goal_needs_input:
@@ -129,10 +169,9 @@ export async function getSidebarChatAttention(
           goal.state === "needs_input",
         browser_needs_input:
           !chat.deletion_started_at &&
-          browser?.user_id === chat.user_id &&
-          browser.run_id === chat.active_trigger_run_id &&
-          browser.expires_at > Date.now() &&
-          (browserState === "waiting" || browserState === "recovery"),
+          (waitsForUser(chat, browser, chat.active_trigger_run_id) ||
+            (!!chat.active_trigger_run_id &&
+              (await subagentBrowserNeedsInput(ctx, chat)))),
       };
     }),
   );
