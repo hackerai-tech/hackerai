@@ -323,7 +323,7 @@ export const MessageNavigator = memo(function MessageNavigator({
 
           {activeItem ? (
             <span
-              className="pointer-events-none absolute left-8 w-80"
+              className="pointer-events-none absolute left-8 w-80 transition-[top,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none animate-in fade-in-0 motion-reduce:animate-none"
               data-message-navigator-preview
               data-testid="message-navigator-preview"
               style={{

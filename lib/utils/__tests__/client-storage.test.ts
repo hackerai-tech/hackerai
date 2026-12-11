@@ -703,6 +703,51 @@ describe("per-chat Computer sidebar state storage", () => {
     });
   });
 
+  it("retains unsaved navigation in memory when an older snapshot is still on disk", () => {
+    writeChatComputerSidebarState("a", { activeTab: "activity" }, "user");
+    const write = jest
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementationOnce(() => {
+        throw new DOMException("Storage full", "QuotaExceededError");
+      });
+    try {
+      writeChatComputerSidebarState("b", { activeTab: "files" }, "user");
+      expect(readChatComputerSidebarState("b", "user")?.activeTab).toBe(
+        "files",
+      );
+      expect(readChatComputerSidebarState("a", "user")?.activeTab).toBe(
+        "activity",
+      );
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it("bounds both tab lists on disk without dropping an older selected tab", () => {
+    const capturedTabs = Array.from({ length: 21 }, (_, index) => ({
+      capturedId: String(index),
+      name: `file-${index}`,
+    }));
+    const subagentTabs = capturedTabs.map(({ capturedId }) => ({
+      key: capturedId,
+      subagentId: capturedId,
+      parentMessageId: "parent",
+      toolCallId: "tool",
+    }));
+    writeChatComputerSidebarState("a", {
+      activeTab: "captured:0",
+      capturedTabs,
+      subagentTabs,
+    });
+    const saved = JSON.parse(
+      window.localStorage.getItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY)!,
+    ).entries.a;
+    expect(saved.capturedTabs).toHaveLength(20);
+    expect(saved.capturedTabs).toContainEqual(capturedTabs[0]);
+    expect(saved.subagentTabs).toHaveLength(20);
+    expect(readChatComputerSidebarState("a")).toEqual(saved);
+  });
+
   it("clears stored sidebar states when another user signs in and ignores prototype keys", () => {
     writeChatComputerSidebarState(
       "chat-1",

@@ -604,6 +604,10 @@ function parseFileResponseMessage(data: unknown): FileResponseMessage | null {
   }
 }
 
+/** Fixed labels only; never the arbitrary status itself. */
+export type DeliveredExitCategory =
+  "exit_1" | "exit_2" | "exit_126" | "exit_127" | "other_nonzero";
+
 interface CommandResult {
   stdout: string;
   stderr: string;
@@ -2938,6 +2942,24 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
    * stop-unconfirmed `error` frame. Copies, output and other hosts are false. */
   isDesktopStopUnconfirmedResult(result: CommandResult): boolean {
     return this.commandReceipts.get(result)?.desktopStopUnconfirmed === true;
+  }
+
+  /** Closed exit label for this relay's own `result` only when it was settled
+   * by a delivered `exit` frame with a positive status. Copies, canceled
+   * results, `error` frames, success and invalid statuses are undefined. */
+  deliveredExitCategory(
+    result: CommandResult,
+  ): DeliveredExitCategory | undefined {
+    if (this.commandReceipts.get(result)?.terminal.type !== "exit")
+      return undefined;
+    const { exitCode } = result;
+    if (!Number.isSafeInteger(exitCode) || exitCode <= 0) return undefined;
+    return exitCode === 1 ||
+      exitCode === 2 ||
+      exitCode === 126 ||
+      exitCode === 127
+      ? `exit_${exitCode}`
+      : "other_nonzero";
   }
 
   private persistenceErrorForCommand(message: string, result: CommandResult) {

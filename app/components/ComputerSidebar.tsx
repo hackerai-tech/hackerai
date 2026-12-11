@@ -63,6 +63,7 @@ import {
   type CachedWorkspaceFileTab,
 } from "@/lib/utils/computer-sidebar-tab-cache";
 import {
+  readChatComputerSidebarState,
   writeChatComputerSidebarState,
   type PersistedChatComputerSidebarState,
 } from "@/lib/utils/client-storage";
@@ -1742,6 +1743,19 @@ export const ComputerSidebar: React.FC<{
     api.agentGoals.get,
     editorChatId ? { chatId: editorChatId } : "skip",
   );
+  const dismissFinishedGoal = useCallback(() => {
+    if (chatId && editorChatId === chatId) {
+      const saved = readChatComputerSidebarState(chatId, userId);
+      if (saved?.nestedView?.kind === "goal") {
+        writeChatComputerSidebarState(
+          chatId,
+          { ...saved, nestedView: undefined },
+          userId,
+        );
+      }
+    }
+    closeSidebar({ preserveForChat: true });
+  }, [chatId, editorChatId, userId, closeSidebar]);
   const lastEditorGoal = useRef<
     | {
         chatId: string;
@@ -1769,7 +1783,7 @@ export const ComputerSidebar: React.FC<{
             goalDraft.original._id === previous.id &&
             goalDraft.original.startedAt === previous.startedAt))
       )
-        closeSidebar();
+        dismissFinishedGoal();
       return;
     }
     lastEditorGoal.current = {
@@ -1789,14 +1803,18 @@ export const ComputerSidebar: React.FC<{
           goalDraft.original._id === editorGoal._id &&
           goalDraft.original.startedAt === editorGoal.startedAt))
     )
-      closeSidebar();
-  }, [editorChatId, editorGoal, goalDraft, closeSidebar]);
+      dismissFinishedGoal();
+  }, [editorChatId, editorGoal, goalDraft, dismissFinishedGoal]);
 
   useEffect(() => {
     if (!chatId || editorChatId !== chatId) return;
     writeChatComputerSidebarState(
       chatId,
-      { activeTab: "activity", nestedView: { kind: "goal" } },
+      {
+        activeTab: "activity",
+        ...readChatComputerSidebarState(chatId, userId),
+        nestedView: { kind: "goal" },
+      },
       userId,
     );
   }, [chatId, editorChatId, userId]);

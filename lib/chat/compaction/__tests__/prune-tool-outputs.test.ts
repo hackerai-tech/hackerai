@@ -9,6 +9,7 @@ import {
   estimateSerializedSizeBytes,
   ELIDED_IMAGE_TOOL_RESULT_MESSAGE,
   limitModelImageToolResults,
+  createModelPruneCheckpointState,
   MODEL_IMAGE_TOOL_RESULT_LIMIT,
 } from "../prune-tool-outputs";
 import { resolveSandboxAttachments } from "@/lib/chat/sandbox-attachment-links";
@@ -1416,9 +1417,120 @@ describe("limitModelImageToolResults", () => {
     expect(result.totalImageCount).toBe(1);
     expect(result.elidedImageCount).toBe(0);
   });
+
+  it("freezes the elided image prefix across steps until a new batch buffer fills", () => {
+    const makeImageMsg = (id: number) => ({
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: `img-${id}`,
+          toolName: "file",
+          output: {
+            type: "content",
+            value: [
+              {
+                type: "image-data",
+                data: `img-${id}`,
+                mediaType: "image/png",
+              },
+            ],
+          },
+        },
+      ],
+    });
+    const checkpoint = createModelPruneCheckpointState();
+    const base = [0, 1, 2, 3].map(makeImageMsg);
+    // Initial elision at 4 images elides img-0 and keeps img-1..3 active.
+    const step1 = limitModelImageToolResults(base, 3, checkpoint, 3);
+    expect(step1.elidedImageCount).toBe(1);
+    expect(checkpoint.elidedImageKeys.has("img-0:0")).toBe(true);
+
+    // Adding img-4 and img-5 keeps the prefix byte-identical (still only img-0 elided).
+    const step2 = limitModelImageToolResults(
+      [...base, makeImageMsg(4)],
+      3,
+      checkpoint,
+      3,
+    );
+    expect(step2.elidedImageCount).toBe(1);
+    expect(step2.messages.slice(0, base.length)).toEqual(step1.messages);
+
+    const step3 = limitModelImageToolResults(
+      [...base, makeImageMsg(4), makeImageMsg(5)],
+      3,
+      checkpoint,
+      3,
+    );
+    expect(step3.elidedImageCount).toBe(1);
+    expect(step3.messages.slice(0, base.length)).toEqual(step1.messages);
+
+    // Adding img-6 reaches 6 active images (3 + 3 buffer) -> one batch elides img-1..3.
+    const step4 = limitModelImageToolResults(
+      [...base, makeImageMsg(4), makeImageMsg(5), makeImageMsg(6)],
+      3,
+      checkpoint,
+      3,
+    );
+    expect(step4.elidedImageCount).toBe(4);
+    expect(checkpoint.elidedImageKeys.has("img-3:0")).toBe(true);
+    expect(checkpoint.elidedImageKeys.has("img-4:0")).toBe(false);
+  });
 });
 
 describe("pruneModelMessages", () => {
+  it("freezes the pruned tool-output prefix across steps until the next batch threshold is met", () => {
+    const makeToolPair = (id: string, words: number) => [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: id,
+            toolName: "run_terminal_cmd",
+            input: { command: `cmd-${id}` },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: id,
+            toolName: "run_terminal_cmd",
+            output: {
+              type: "text",
+              value: `output-${id} ` + "token ".repeat(words),
+            },
+          },
+        ],
+      },
+    ];
+
+    const checkpoint = createModelPruneCheckpointState();
+    // Budget 200 tokens, batch minimum savings 300 tokens.
+    const step1Input = [...makeToolPair("c1", 400), ...makeToolPair("c2", 250)];
+    const step1 = pruneModelMessages(step1Input, 200, 300, checkpoint);
+    expect(step1.prunedCount).toBe(1);
+    expect(checkpoint.prunedToolCallIds.has("c1")).toBe(true);
+
+    // Step 2 adds c3 (150 tokens): c2 now falls outside the 200-token window,
+    // but its savings (< 300) stay below the batch threshold -> c1 stays pruned
+    // identically and c2 is NOT mutated mid-prefix!
+    const step2Input = [...step1Input, ...makeToolPair("c3", 150)];
+    const step2 = pruneModelMessages(step2Input, 200, 300, checkpoint);
+    expect(step2.prunedCount).toBe(1);
+    expect(step2.messages.slice(0, step1Input.length)).toEqual(step1.messages);
+
+    // Step 3 adds c4 (300 tokens): c2 + c3 now exceed the 300-token batch savings,
+    // advancing the checkpoint in one batch.
+    const step3Input = [...step2Input, ...makeToolPair("c4", 300)];
+    const step3 = pruneModelMessages(step3Input, 200, 300, checkpoint);
+    expect(step3.prunedCount).toBe(3);
+    expect(checkpoint.prunedToolCallIds.has("c2")).toBe(true);
+    expect(checkpoint.prunedToolCallIds.has("c3")).toBe(true);
+  });
   it.each(["run_terminal_cmd", "interact_terminal_session"])(
     "preserves recovery references from serialized %s model output",
     (toolName) => {

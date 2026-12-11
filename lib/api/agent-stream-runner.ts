@@ -4,7 +4,6 @@ import {
 } from "@/lib/ai/inference";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
-import { PAID_KIMI_RECOVERY_MODEL } from "@/lib/chat/paid-deepseek-recovery";
 import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
 import { getSandboxBrowserGuidance } from "@/lib/ai/browser-guidance";
 import { createBrowserHandoffNoteProjector } from "@/lib/ai/browser-handoff/context";
@@ -20,6 +19,7 @@ import { recoverBrowserHandoffCompletion } from "@/lib/ai/browser-handoff/comple
 import {
   getAgentContextBudget,
   getAgentContextPolicy,
+  getRoutePriceCliffBudgetCap,
   type AgentContextPolicy,
 } from "@/lib/ai/agent-context-budget";
 import {
@@ -170,6 +170,7 @@ import {
   pruneToolOutputs,
   pruneModelMessages,
   limitModelImageToolResults,
+  type ModelPruneCheckpointState,
 } from "@/lib/chat/compaction/prune-tool-outputs";
 import {
   isProviderMultimodalToolResultRejectionError,
@@ -400,11 +401,7 @@ export const resolveAgentModelForImageToolResults = (
   // Paid recovery legs stay off the failed DeepSeek route; text-only Ergo
   // continues on Grok 4.6 on Bedrock.
   if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
-  if (
-    modelName === GROK_4_6_BEDROCK_MODEL_KEY ||
-    modelName === PAID_KIMI_RECOVERY_MODEL
-  )
-    return modelName;
+  if (modelName === GROK_4_6_BEDROCK_MODEL_KEY) return modelName;
   // Native Fast, Pro and free Agent DeepSeek need no promotion. The dedicated
   // Standard vision alias also stays on GLM after compaction removes images
   // from the context.
@@ -1279,6 +1276,11 @@ export async function createAgentStream(
     getMaxTokensForSubscription(ctx.subscription, { mode: ctx.mode }),
   );
   let rollingContextCheckpoint: RollingModelContextCheckpoint | undefined;
+  const modelPruneCheckpoint: ModelPruneCheckpointState = {
+    prunedToolCallIds: new Set<string>(),
+    elidedImageKeys: new Set<string>(),
+  };
+  let browserGuidanceAnchor: { messageCount: number; text: string } | undefined;
   const compactionAttempts = new RollingCompactionAttempts();
   const canSummarizeAgain = () => compactionAttempts.canCompact();
   let toolHistoryRepairReported = false;
@@ -1617,6 +1619,17 @@ export async function createAgentStream(
       summarizationThreshold =
         getSummarizationThresholdTokens(activeContextBudget);
       state.ctxUsage = { ...state.ctxUsage, maxTokens: activeContextBudget };
+    } else {
+      const priceCliffCap = getRoutePriceCliffBudgetCap(
+        languageModel.modelId,
+        activeStepRouting.fallbackModels,
+      );
+      if (priceCliffCap !== undefined && activeContextBudget > priceCliffCap) {
+        activeContextBudget = priceCliffCap;
+        summarizationThreshold =
+          getSummarizationThresholdTokens(activeContextBudget);
+        state.ctxUsage = { ...state.ctxUsage, maxTokens: activeContextBudget };
+      }
     }
 
     return {
@@ -1755,6 +1768,7 @@ export async function createAgentStream(
         attachedFileAnnotations,
       ),
       requestModelId,
+      effectiveModelName,
     );
     let preparedMessageTokens: number | undefined;
     let preparedSystemTokens: number | undefined;
@@ -2146,16 +2160,16 @@ export async function createAgentStream(
   else state.providerRecoveryContext = undefined;
   const initialModelInfo = getEffectiveModelInfo();
   const historyRoute = initialModelInfo.languageModel.modelId ?? "";
-  const runtimePrompt = async () =>
-    ((await ctx.cloudNetworkPrompt?.()) ?? "") +
-    (ctx.mode === "agent"
-      ? getSandboxBrowserGuidance(ctx.sandboxManager.getSandboxInfo?.())
-      : "");
-  let runtimeSection = await runtimePrompt();
-  let runtimePromptTokens = safeCountTokens(runtimeSection);
+  const cloudNetworkPrompt = async () =>
+    (await ctx.cloudNetworkPrompt?.()) ?? "";
+  const sandboxBrowserPrompt = () =>
+    ctx.mode === "agent"
+      ? getSandboxBrowserGuidance(ctx.sandboxManager.getSandboxInfo?.()).trim()
+      : "";
+  let cloudNetworkSection = await cloudNetworkPrompt();
+  let runtimePromptTokens = safeCountTokens(cloudNetworkSection);
   const historyEligible =
     !recoveredContext &&
-    !runtimeSection &&
     historyRoute.startsWith("deepseek/deepseek-v4") &&
     isReplayableTextHistory(initialSerializedMessages);
   const historyDecision = historyEligible
@@ -2200,7 +2214,7 @@ export async function createAgentStream(
   const historyReplay = new ModelHistoryReplay();
   let historyRevision: number | undefined;
   let sourceModelMessages: ModelMessage[] = [];
-  let frozenSystemPrompt = ctx.currentSystemPrompt;
+  let frozenSystemPrompt = ctx.currentSystemPrompt + cloudNetworkSection;
   // All non-date prompt changes (including authorization/customization) invalidate replay.
   let historyIdentity = "";
   let sourceResponseCursor = 0;
@@ -2226,7 +2240,7 @@ export async function createAgentStream(
         subscription: ctx.subscription,
         authorization: hasPlatformAnnotationContext(),
         notesEnabled: ctx.noteInjectionOpts.shouldIncludeNotes,
-        system: ctx.currentSystemPrompt.replace(
+        system: (ctx.currentSystemPrompt + cloudNetworkSection).replace(
           /^The current date is .+$/m,
           "The current date is <session-date>.",
         ),
@@ -2260,7 +2274,7 @@ export async function createAgentStream(
         initialSerializedMessages = restored;
         frozenSystemPrompt = snapshot.system;
         trustedHistoryPrefix = structuredClone(snapshot.messages);
-        if (snapshot.system !== ctx.currentSystemPrompt) {
+        if (snapshot.system !== ctx.currentSystemPrompt + cloudNetworkSection) {
           const date = ctx.currentSystemPrompt.match(
             /^The current date is .+$/m,
           )?.[0];
@@ -2327,8 +2341,10 @@ export async function createAgentStream(
   };
   const requestSystemPrompt = (name: string) =>
     buildSystemPrompt(
-      (historyEnabled ? frozenSystemPrompt : ctx.currentSystemPrompt) +
-        runtimeSection,
+      historyEnabled
+        ? frozenSystemPrompt
+        : ctx.currentSystemPrompt + cloudNetworkSection,
+      name,
       ctx.trackedProvider.languageModel(name).modelId,
     );
   const initialProviderOptions = getStepProviderOptions(
@@ -2538,13 +2554,43 @@ export async function createAgentStream(
         historyEnabled = false;
         historyReplay.reset();
       }
-      const runtime = await runtimePrompt();
-      if (runtime !== runtimeSection && historyEnabled) {
+      const nextCloudNetwork = await cloudNetworkPrompt();
+      if (nextCloudNetwork !== cloudNetworkSection && historyEnabled) {
         historyEnabled = false;
         historyReplay.reset();
       }
-      runtimeSection = runtime;
-      runtimePromptTokens = safeCountTokens(runtimeSection);
+      cloudNetworkSection = nextCloudNetwork;
+      runtimePromptTokens = safeCountTokens(cloudNetworkSection);
+      // Deliver dynamic sandbox browser guidance (e.g. v12/v13 once E2B boots)
+      // as an anchored user message instead of mutating the system prompt, so
+      // Step 0 -> Step 1 keeps its KV prompt cache prefix intact.
+      const browserGuidance = sandboxBrowserPrompt();
+      const withBrowserGuidance = (
+        messages: ModelMessage[],
+      ): ModelMessage[] => {
+        if (!browserGuidance) {
+          browserGuidanceAnchor = undefined;
+          return messages;
+        }
+        if (
+          !browserGuidanceAnchor ||
+          browserGuidanceAnchor.text !== browserGuidance
+        ) {
+          browserGuidanceAnchor = {
+            messageCount: messages.length,
+            text: browserGuidance,
+          };
+        }
+        const index = Math.min(
+          browserGuidanceAnchor.messageCount,
+          messages.length,
+        );
+        return [
+          ...messages.slice(0, index),
+          { role: "user", content: browserGuidanceAnchor.text },
+          ...messages.slice(index),
+        ];
+      };
       // The runtime checkpoint asks the model to keep working, so it never
       // joins an active wrap-up. Append it as a trailing user message rather
       // than mutating the system prompt so prefix caching stays intact, and
@@ -2582,6 +2628,8 @@ export async function createAgentStream(
       if (!historyEnabled)
         rollingModelMessages = limitModelImageToolResults(
           rollingModelMessages as Array<Record<string, unknown>>,
+          undefined,
+          modelPruneCheckpoint,
         ).messages as ModelMessage[];
       const lastStep = Array.isArray(steps) ? steps.at(-1) : undefined;
       const toolResults =
@@ -3031,6 +3079,9 @@ export async function createAgentStream(
                   baseMessages: nextBaseMessages,
                   rawMessageCursor: rawModelMessages.length,
                 };
+                modelPruneCheckpoint.prunedToolCallIds.clear();
+                modelPruneCheckpoint.elidedImageKeys.clear();
+                browserGuidanceAnchor = undefined;
                 saveProviderRecoveryContext(nextBaseMessages, rawModelMessages);
                 if (historyEnabled) {
                   lastHistoryResponseCursor =
@@ -3062,11 +3113,28 @@ export async function createAgentStream(
                 const providerOptions = getStepProviderOptions(
                   continuationModelInfo.modelName,
                 );
+                const continuationMessages = historyEnabled
+                  ? historyReplay.append(
+                      withRecoveryNudge(
+                        withHandoffNotes(
+                          nextBaseMessages,
+                          compactedMessageCount,
+                        ),
+                      ),
+                      "sandbox_browser_runtime",
+                      browserGuidance || undefined,
+                    )
+                  : withRecoveryNudge(
+                      withBrowserGuidance(
+                        withHandoffNotes(
+                          nextBaseMessages,
+                          compactedMessageCount,
+                        ),
+                      ),
+                    );
                 const preparedMessages =
                   await prepareMessagesWithRuntimeCheckpoint(
-                    withRecoveryNudge(
-                      withHandoffNotes(nextBaseMessages, compactedMessageCount),
-                    ),
+                    continuationMessages,
                     continuationModelInfo.modelName,
                     { commitHistory: true },
                   );
@@ -3105,21 +3173,38 @@ export async function createAgentStream(
         const modelPrune =
           historyEnabled && !shouldCompactInRun
             ? { prunedCount: 0, messages: currentMessages }
-            : pruneModelMessages(currentMessages);
+            : pruneModelMessages(
+                currentMessages,
+                undefined,
+                undefined,
+                modelPruneCheckpoint,
+              );
         if (modelPrune.prunedCount > 0) {
           currentMessages = modelPrune.messages;
         }
 
         let updatedMessages = historyEnabled
           ? historyReplay.append(
-              currentMessages as ModelMessage[],
-              "notes",
-              await getAppendedNotesUpdate(toolResults, ctx.noteInjectionOpts),
+              historyReplay.append(
+                currentMessages as ModelMessage[],
+                "notes",
+                await getAppendedNotesUpdate(
+                  toolResults,
+                  ctx.noteInjectionOpts,
+                ),
+              ),
+              "sandbox_browser_runtime",
+              browserGuidance || undefined,
             )
-          : await applyPrepareStepReminders(currentMessages, {
-              toolResults,
-              noteInjectionOpts: ctx.noteInjectionOpts,
-            });
+          : await applyPrepareStepReminders(
+              withBrowserGuidance(
+                currentMessages as ModelMessage[],
+              ) as typeof currentMessages,
+              {
+                toolResults,
+                noteInjectionOpts: ctx.noteInjectionOpts,
+              },
+            );
 
         if (loopRecovery.nudge) {
           updatedMessages = historyEnabled
@@ -3238,7 +3323,8 @@ export async function createAgentStream(
           messages: fallbackMessages,
           ...(toolChoice ? { toolChoice } : {}),
           system: buildSystemPrompt(
-            ctx.currentSystemPrompt + runtimeSection,
+            ctx.currentSystemPrompt + cloudNetworkSection,
+            fallbackModelInfo.modelName,
             fallbackModelInfo.requestedSlug,
           ),
         };

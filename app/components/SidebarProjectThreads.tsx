@@ -1,9 +1,11 @@
 "use client";
 
+import { useEffect } from "react";
 import type { Doc } from "@/convex/_generated/dataModel";
 import { Button } from "@/components/ui/button";
 import Loading from "@/components/ui/loading";
 import { useProjectThreads } from "@/app/hooks/useProjects";
+import { useOptionalChatRoutePresentation } from "@/app/contexts/ChatRoutePresentationContext";
 import ChatItem from "./ChatItem";
 import { getSidebarChatStatus } from "./sidebar-chat-status";
 
@@ -13,8 +15,23 @@ interface SidebarProjectThreadsProps {
 
 export function SidebarProjectThreads({ project }: SidebarProjectThreadsProps) {
   const { results, status, loadMore } = useProjectThreads(project._id);
+  const routePresentation = useOptionalChatRoutePresentation();
+  const cachedResults =
+    status === "LoadingFirstPage"
+      ? routePresentation?.getProjectThreadsSnapshot<(typeof results)[number]>(
+          project._id,
+        )
+      : undefined;
 
-  if (status === "LoadingFirstPage") {
+  useEffect(() => {
+    if (!routePresentation || status === "LoadingFirstPage") return;
+    routePresentation.setProjectThreadsSnapshot(project._id, results);
+  }, [project._id, results, routePresentation, status]);
+
+  const displayResults =
+    status === "LoadingFirstPage" && cachedResults ? cachedResults : results;
+
+  if (status === "LoadingFirstPage" && !cachedResults) {
     return (
       <div
         className="flex h-9 items-center justify-center ps-9 pe-2"
@@ -25,7 +42,7 @@ export function SidebarProjectThreads({ project }: SidebarProjectThreadsProps) {
     );
   }
 
-  if (results.length === 0) {
+  if (displayResults.length === 0) {
     return (
       <p
         className="flex h-9 items-center ps-9 pe-2 text-sm text-sidebar-foreground/35"
@@ -39,7 +56,7 @@ export function SidebarProjectThreads({ project }: SidebarProjectThreadsProps) {
   return (
     <div data-testid={`project-${project._id}-threads`}>
       <div className="flex w-full flex-col gap-px">
-        {results.map((chat) => (
+        {displayResults.map((chat) => (
           <ChatItem
             key={chat._id}
             id={chat.id}

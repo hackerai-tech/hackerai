@@ -1426,7 +1426,7 @@ describe("file tool image view", () => {
     mockPhEvent.mockReset();
   });
 
-  test("allows Kimi to view sandbox images as multimodal tool output", async () => {
+  test("allows Grok to view sandbox images as multimodal tool output", async () => {
     mockUploadSandboxFileToConvex.mockResolvedValue({
       url: "https://s3.example/screenshot.png?signature=fresh",
       fileId: "file-1" as never,
@@ -1455,7 +1455,7 @@ describe("file tool image view", () => {
     const fileRead = cloudFileRead(VALID_PNG_BYTES);
     const sandbox = makeSandbox(commandRun, { fileRead });
     const tool = createFile(
-      makeContext(sandbox, { modelName: "model-kimi-k3" }),
+      makeContext(sandbox, { modelName: "model-grok-4.6" }),
     );
 
     const result = await runTool(tool, {
@@ -1596,7 +1596,7 @@ describe("file tool image view", () => {
   });
 
   test.each([
-    ["direct multimodal", "model-kimi-k3"],
+    ["direct multimodal", "model-grok-4.6"],
     ["Agent handoff", "model-deepseek-v4-pro"],
   ])(
     "rejects a malformed %s view before uploading a preview",
@@ -1641,7 +1641,7 @@ describe("file tool image view", () => {
     const commandRun = jest.fn<Promise<FakeCommandResult>, [string, any?]>();
     const sandbox = makeSandbox(commandRun);
     const tool = createFile(
-      makeContext(sandbox, { modelName: "model-kimi-k3" }),
+      makeContext(sandbox, { modelName: "model-grok-4.6" }),
     );
 
     await expect(
@@ -1704,7 +1704,7 @@ describe("file tool image view", () => {
     const tool = createFile(
       makeContext(
         makeSandbox(commandRun, { fileRead: cloudFileRead(VALID_PNG_BYTES) }),
-        { modelName: "model-kimi-k3" },
+        { modelName: "model-grok-4.6" },
       ),
     );
 
@@ -1784,7 +1784,7 @@ describe("file tool image view", () => {
       const context = makeContext(
         makeSandbox(commandRun, { fileRead: cloudFileRead(VALID_PNG_BYTES) }),
         {
-          modelName: "model-kimi-k3",
+          modelName: "model-grok-4.6",
         },
       );
       const tool = createFile(context, "file", resolver);
@@ -2192,7 +2192,7 @@ describe("file tool image view", () => {
       fileRead: cloudFileRead(VALID_PNG_BYTES),
     });
     const tool = createFile(
-      makeContext(sandbox, { modelName: "model-kimi-k3" }),
+      makeContext(sandbox, { modelName: "model-grok-4.6" }),
     );
 
     await expect(
@@ -2240,7 +2240,7 @@ describe("file tool image view", () => {
       fileRead: cloudFileRead(Buffer.from("iVBORw0KGgo=", "base64")),
     });
     const tool = createFile(
-      makeContext(sandbox, { modelName: "model-kimi-k3" }),
+      makeContext(sandbox, { modelName: "model-grok-4.6" }),
     );
 
     await expect(
@@ -2307,7 +2307,7 @@ describe("file tool image view", () => {
     });
     const sandbox = makeSandbox(commandRun, { localLinux: true });
     const tool = createFile(
-      makeContext(sandbox, { modelName: "model-kimi-k3" }),
+      makeContext(sandbox, { modelName: "model-grok-4.6" }),
     );
 
     const result = await runTool(tool, {

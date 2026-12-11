@@ -6,7 +6,7 @@ import {
   it,
   jest,
 } from "@jest/globals";
-import { StrictMode, type ErrorInfo } from "react";
+import { StrictMode, useEffect, type ErrorInfo } from "react";
 import { render, screen, cleanup, fireEvent } from "@testing-library/react";
 import { ConvexError } from "convex/values";
 
@@ -568,6 +568,53 @@ describe("ConvexErrorBoundary", () => {
       });
       expect(capture.mock.calls).toEqual([failureContext("chat_content")]);
       expect(recentCatch()).toEqual(["none", undefined]);
+    });
+
+    it("resets an active error fallback when resetKey changes without remounting healthy children", () => {
+      let mountCount = 0;
+      const Child = ({ shouldThrow }: { shouldThrow: boolean }) => {
+        useEffect(() => {
+          mountCount += 1;
+        }, []);
+        if (shouldThrow) {
+          throw new Error("boom");
+        }
+        return <p>Healthy chat</p>;
+      };
+
+      const view = render(
+        <ConvexErrorBoundary resetKey="/c/chat-a">
+          <Child shouldThrow={false} />
+        </ConvexErrorBoundary>,
+      );
+      expect(screen.getByText("Healthy chat")).toBeInTheDocument();
+      expect(mountCount).toBe(1);
+
+      // Changing resetKey while healthy must not remount the persistent child.
+      view.rerender(
+        <ConvexErrorBoundary resetKey="/c/chat-b">
+          <Child shouldThrow={false} />
+        </ConvexErrorBoundary>,
+      );
+      expect(mountCount).toBe(1);
+
+      // Throwing enters the error fallback for chat-b.
+      view.rerender(
+        <ConvexErrorBoundary resetKey="/c/chat-b">
+          <Child shouldThrow={true} />
+        </ConvexErrorBoundary>,
+      );
+      expect(
+        screen.getByRole("heading", { name: "Something went wrong" }),
+      ).toBeInTheDocument();
+
+      // Navigating to another chat resets the failed boundary automatically.
+      view.rerender(
+        <ConvexErrorBoundary resetKey="/c/chat-c">
+          <Child shouldThrow={false} />
+        </ConvexErrorBoundary>,
+      );
+      expect(screen.getByText("Healthy chat")).toBeInTheDocument();
     });
   });
 });

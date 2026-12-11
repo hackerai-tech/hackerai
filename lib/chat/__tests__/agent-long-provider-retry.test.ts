@@ -349,21 +349,20 @@ describe("getNextProviderDisconnectRetryModel", () => {
       },
     });
 
-  it("retries a paid DeepSeek leg once without its upstream, then Bedrock, then Kimi", () => {
+  it("retries a paid DeepSeek leg once without its upstream, then Ergo, then Grok Bedrock", () => {
     expect(paid(deepSeek, { providerSkipAvailable: true })).toBe(deepSeek);
     expect(paid(deepSeek)).toBe("model-ergo-1.0-bedrock");
     expect(paid(deepSeek, { needsVision: true })).toBe(
       "model-grok-4.6-bedrock",
     );
-    expect(paid("model-ergo-1.0-bedrock")).toBe("model-kimi-k3");
-    expect(paid("model-grok-4.6-bedrock")).toBe("model-kimi-k3");
-    expect(paid("model-kimi-k3")).toBeUndefined();
+    expect(paid("model-ergo-1.0-bedrock")).toBe("model-grok-4.6-bedrock");
+    expect(paid("model-grok-4.6-bedrock")).toBeUndefined();
   });
 
   it("skips a paid recovery model that cannot hold the continuation", () => {
-    expect(paid(deepSeek, { fits: (model) => model === "model-kimi-k3" })).toBe(
-      "model-kimi-k3",
-    );
+    expect(
+      paid(deepSeek, { fits: (model) => model === "model-grok-4.6-bedrock" }),
+    ).toBe("model-grok-4.6-bedrock");
     expect(paid(deepSeek, { fits: () => false })).toBeUndefined();
     expect(paid("model-ergo-1.0-bedrock", { fits: () => false })).toBe(
       undefined,
@@ -415,18 +414,19 @@ describe("fitsAgentRecoveryContext", () => {
     for (const [modelId, fallbacks] of [
       ["x-ai/grok-4.6", undefined],
       ["amazon/ergo-1.0", undefined],
-      // Paid Kimi keeps its transparent Grok fallback, so Grok bounds it.
-      ["moonshotai/kimi-k3", ["x-ai/grok-4.6"]],
+      ["deepseek/deepseek-v4.1-flash-1017", ["x-ai/grok-4.6"]],
     ] as const) {
-      expect(fits(modelId, 448_000, fallbacks && [...fallbacks])).toBe(true);
-      expect(fits(modelId, 448_001, fallbacks && [...fallbacks])).toBe(false);
+      expect(fits(modelId, 175_500, fallbacks && [...fallbacks])).toBe(true);
+      expect(fits(modelId, 175_501, fallbacks && [...fallbacks])).toBe(false);
     }
-    expect(fits("moonshotai/kimi-k3", 480_000)).toBe(true);
+    expect(fits("x-ai/grok-4.5", 448_000)).toBe(true);
+    expect(fits("x-ai/grok-4.5", 448_001)).toBe(false);
+    expect(fits("deepseek/deepseek-v4.1-flash-1017", 480_000)).toBe(true);
   });
 
   it("rejects an unknown continuation size", () => {
-    expect(fits("moonshotai/kimi-k3", undefined)).toBe(false);
-    expect(fits("moonshotai/kimi-k3", Number.NaN)).toBe(false);
+    expect(fits("deepseek/deepseek-v4.1-flash-1017", undefined)).toBe(false);
+    expect(fits("deepseek/deepseek-v4.1-flash-1017", Number.NaN)).toBe(false);
   });
 });
 
@@ -1285,7 +1285,7 @@ describe("Agent Max final recovery admission", () => {
     ["a legacy GLM leg", "model-glm-5.3", 1],
     ["a recovery after a non-disconnect first leg", deepSeek, 0],
   ] as const)(
-    "never returns to Grok or Kimi after %s",
+    "never returns to Grok after %s",
     (_name, failedModel, completedRetryCount) => {
       expect(
         getNextProviderDisconnectRetryModel({

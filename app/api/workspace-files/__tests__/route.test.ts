@@ -917,6 +917,27 @@ describe("POST rejection diagnostics", () => {
       );
     });
 
+    it("logs a failed list reader's closed delivered-exit label without returning it", async () => {
+      failLocalAt(
+        "run_reader",
+        new WorkspaceFileError("local_reader_unavailable", 503, {
+          local_reader_delivered_exit_v1: "exit_127",
+        }),
+      );
+      await expectRejection(
+        POST(sensitive({ environment, path: `${MARKER}/reports` })),
+        503,
+        "local_reader_unavailable",
+        {
+          reason: "workspace_file_error",
+          stage: "workspace",
+          action: "list",
+          error_code: "local_reader_unavailable",
+          local_reader_delivered_exit_v1: "exit_127",
+        },
+      );
+    });
+
     it("reports a pre-dispatch relay rejection of a file read as disconnected", async () => {
       failLocalAt(
         "run_reader",

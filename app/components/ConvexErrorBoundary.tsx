@@ -23,11 +23,14 @@ interface Props {
   fallback?: ReactNode;
   /** Static label for failure context; never derived from the error. */
   diagnosticScope?: DiagnosticScope;
+  /** Changing this key clears an active error fallback without remounting healthy children. */
+  resetKey?: string;
 }
 
 interface State {
   hasError: boolean;
   error: Error | null;
+  errorResetKey?: string;
 }
 
 export class ConvexErrorBoundary extends Component<Props, State> {
@@ -37,11 +40,32 @@ export class ConvexErrorBoundary extends Component<Props, State> {
 
   constructor(props: Props) {
     super(props);
-    this.state = { hasError: false, error: null };
+    this.state = {
+      hasError: false,
+      error: null,
+      errorResetKey: props.resetKey,
+    };
   }
 
-  static getDerivedStateFromError(error: Error): State {
+  static getDerivedStateFromError(error: Error): Partial<State> {
     return { hasError: true, error };
+  }
+
+  static getDerivedStateFromProps(
+    props: Props,
+    state: State,
+  ): Partial<State> | null {
+    if (props.resetKey === state.errorResetKey) {
+      return null;
+    }
+    if (state.hasError) {
+      return {
+        hasError: false,
+        error: null,
+        errorResetKey: props.resetKey,
+      };
+    }
+    return { errorResetKey: props.resetKey };
   }
 
   componentDidMount() {

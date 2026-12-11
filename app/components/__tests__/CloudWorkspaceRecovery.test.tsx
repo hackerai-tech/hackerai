@@ -125,6 +125,38 @@ it("shows live completion but does not repeat it after reload or a chat change",
   }
 });
 
+it("dismisses Workspace ready across a chatId switch without remounting or refetching", async () => {
+  jest.useFakeTimers();
+  try {
+    fetchMock
+      .mockResolvedValueOnce(
+        respond({ status: "recovering", step: "backup_created" }),
+      )
+      .mockResolvedValue(respond({ status: "recovered" }));
+    const { rerender, container } = render(
+      <CloudWorkspaceRecovery chatId="chat-a" surface="workspace_status" />,
+    );
+    expect(
+      await screen.findByText(/Saving the recovered environment/),
+    ).toBeVisible();
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(5000);
+    });
+    expect(screen.getByText(/Workspace ready/)).toBeVisible();
+
+    const readsBeforeSwitch = fetchMock.mock.calls.length;
+    await act(async () => {
+      rerender(
+        <CloudWorkspaceRecovery chatId="chat-b" surface="workspace_status" />,
+      );
+    });
+    expect(container).toBeEmptyDOMElement();
+    expect(fetchMock).toHaveBeenCalledTimes(readsBeforeSwitch);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
 it("keeps a failed status check visible until historical success is reconciled", async () => {
   fetchMock
     .mockRejectedValueOnce(new Error("offline"))

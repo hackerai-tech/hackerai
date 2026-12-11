@@ -107,7 +107,7 @@ export default function ChatRouteLayout({
     return (
       <div className="h-dvh min-h-0 flex flex-col bg-background overflow-hidden">
         <ChatRoutePresentationProvider>
-          <ChatLayout>{children}</ChatLayout>
+          <ChatLayout persistChatRoute>{children}</ChatLayout>
           {billingEnabled && hasOpenedTeamPricing && (
             <TeamPricingDialog
               isOpen={teamPricingDialogOpen}

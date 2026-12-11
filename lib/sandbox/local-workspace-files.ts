@@ -132,14 +132,23 @@ export async function accessLocalWorkspaceFiles(
       ),
       { timeoutMs: 15_000, displayName: "Browse workspace files" },
     );
-    if (result.exitCode !== 0)
+    if (result.exitCode !== 0) {
+      // Only this reader result's own validated Desktop receipt; never output.
+      if (sandbox.isDesktopStopUnconfirmedResult(result))
+        throw new WorkspaceFileError("desktop_stop_unconfirmed", 503);
+      // Original list only: a closed label from this exact result's receipt.
+      const deliveredExit =
+        input.action === "list"
+          ? sandbox.deliveredExitCategory(result)
+          : undefined;
       throw new WorkspaceFileError(
-        // Only this reader result's own validated Desktop receipt; never output.
-        sandbox.isDesktopStopUnconfirmedResult(result)
-          ? "desktop_stop_unconfirmed"
-          : "local_reader_unavailable",
+        "local_reader_unavailable",
         503,
+        deliveredExit
+          ? { local_reader_delivered_exit_v1: deliveredExit }
+          : undefined,
       );
+    }
     progress.step = "decode";
     const parsed = JSON.parse(result.stdout);
     if (parsed.error) {

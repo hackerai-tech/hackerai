@@ -4,7 +4,7 @@
  * reliably convertible, so only verified pairs are mapped. Source: the
  * public https://openrouter.ai/api/v1/providers list, for the providers
  * serving the paid recovery models (DeepSeek V4.1 Flash 1017 zero-data-retention
- * endpoints, Ergo, Kimi K3 and Grok 4.6; checked 2026-12-08). An unlisted name
+ * endpoints, Ergo, and Grok 4.6; checked 2026-12-08). An unlisted name
  * stays unknown rather than guessed.
  */
 const OPENROUTER_PROVIDER_SLUGS: Readonly<Record<string, string>> = {

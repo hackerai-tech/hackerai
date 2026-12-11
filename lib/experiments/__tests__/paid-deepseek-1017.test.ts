@@ -96,7 +96,7 @@ describe("paid 1017 routing", () => {
       for (const modelKey of [
         DEEPSEEK_1017_MODEL_KEY,
         "model-grok-4.6",
-        "model-kimi-k3",
+        "model-grok-4.6-bedrock",
         "model-inference-cyber",
       ]) {
         expect(

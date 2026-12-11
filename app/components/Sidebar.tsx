@@ -31,7 +31,13 @@ const ChatListContent: FC<{
   chatListData: ChatListData;
   projectListData: ProjectListData;
   isVisible?: boolean;
-}> = ({ chatListData, projectListData, isVisible = true }) => {
+  fixedDesktopWidth?: boolean;
+}> = ({
+  chatListData,
+  projectListData,
+  isVisible = true,
+  fixedDesktopWidth = false,
+}) => {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -58,7 +64,9 @@ const ChatListContent: FC<{
 
   return (
     <div
-      className="sidebar-chat-scroll h-full min-w-0 overflow-y-auto overflow-x-hidden"
+      className={`sidebar-chat-scroll h-full min-w-0 overflow-y-auto overflow-x-hidden ${
+        fixedDesktopWidth ? "w-[284px]" : ""
+      }`}
       ref={scrollContainerRef}
       data-testid="sidebar-chat-list-scroll-container"
     >
@@ -123,6 +131,7 @@ const DesktopSidebarContent: FC<{
                 chatListData={chatListData}
                 projectListData={projectListData}
                 isVisible={!isCollapsed}
+                fixedDesktopWidth={!isMobile}
               />
             </div>
           </SidebarGroupContent>

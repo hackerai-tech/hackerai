@@ -136,6 +136,36 @@ describe("In-app conversion surfaces", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("keeps New Task visible while a newly created chat waits for its generated title", () => {
+    const { rerender } = render(
+      <ChatHeader
+        hasMessages
+        hasActiveChat
+        isExistingChat
+        isNewlyCreatedChat
+        id="chat_new"
+        chatTitle={null}
+      />,
+    );
+
+    expect(screen.getByText("New Task")).toBeVisible();
+    expect(screen.getByTestId("share-chat-button")).toHaveClass("opacity-0");
+
+    rerender(
+      <ChatHeader
+        hasMessages
+        hasActiveChat
+        isExistingChat
+        isNewlyCreatedChat
+        id="chat_new"
+        chatTitle="Enumerate subdomains"
+      />,
+    );
+
+    expect(screen.getByText("Enumerate subdomains")).toBeVisible();
+    expect(screen.getByTestId("share-chat-button")).toHaveClass("opacity-100");
+  });
+
   it("shows a clear Free summary and Upgrade CTA in UsageTab", async () => {
     const user = userEvent.setup();
     render(<UsageTab />);

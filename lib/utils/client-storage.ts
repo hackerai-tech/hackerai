@@ -1024,20 +1024,21 @@ const writeChatComputerSidebarStore = (
     };
   }
 
+  const previousRaw = chatComputerSidebarStoreMemory?.raw ?? null;
   try {
     if (Object.keys(store.entries).length === 0) {
-      chatComputerSidebarStoreMemory = { raw: null, store };
       window.localStorage.removeItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY);
+      chatComputerSidebarStoreMemory = { raw: null, store };
       return;
     }
     const raw = JSON.stringify({
       ...(store.userId ? { userId: store.userId } : {}),
       entries: store.entries,
     });
-    chatComputerSidebarStoreMemory = { raw, store };
     window.localStorage.setItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY, raw);
+    chatComputerSidebarStoreMemory = { raw, store };
   } catch {
-    chatComputerSidebarStoreMemory = { raw: null, store };
+    chatComputerSidebarStoreMemory = { raw: previousRaw, store };
   }
 };
 
@@ -1061,6 +1062,14 @@ export const hasOpenChatComputerSidebarState = (
   userId?: string,
 ): boolean => Boolean(readChatComputerSidebarState(chatId, userId)?.open);
 
+function limitComputerTabs<T>(tabs: T[], isActive: (tab: T) => boolean): T[] {
+  if (tabs.length <= MAX_PERSISTED_COMPUTER_TABS) return tabs;
+  const recent = tabs.slice(-MAX_PERSISTED_COMPUTER_TABS);
+  const active = tabs.find(isActive);
+  if (active && !recent.includes(active)) recent[0] = active;
+  return recent;
+}
+
 export const writeChatComputerSidebarState = (
   chatId: string,
   state: Omit<PersistedChatComputerSidebarState, "open" | "updatedAt">,
@@ -1075,6 +1084,18 @@ export const writeChatComputerSidebarState = (
 
   baseEntries[chatId] = {
     ...state,
+    ...(state.capturedTabs && {
+      capturedTabs: limitComputerTabs(
+        state.capturedTabs,
+        (tab) => state.activeTab === `captured:${tab.capturedId}`,
+      ),
+    }),
+    ...(state.subagentTabs && {
+      subagentTabs: limitComputerTabs(
+        state.subagentTabs,
+        (tab) => state.activeTab === `subagent:${tab.key}`,
+      ),
+    }),
     open: true,
     updatedAt: Date.now(),
   };

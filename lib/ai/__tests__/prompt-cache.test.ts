@@ -15,7 +15,9 @@ import {
 import {
   buildPromptCacheOptions,
   addPromptCacheBreakpoints,
+  supportsExplicitPromptCaching,
 } from "../prompt-cache";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "../grok-bedrock";
 import { createOpenRouterCacheSessionId } from "../openrouter-cache-session";
 import {
   buildProviderOptions,
@@ -63,7 +65,7 @@ afterAll(() => {
 const slugs = [
   "deepseek/deepseek-v4.1-flash-1017",
   "z-ai/glm-5.3-flash",
-  "moonshotai/kimi-k3",
+  "amazon/ergo-1.0",
   "x-ai/grok-4.6",
   "anthropic/claude-sonnet-4.6",
   "openai/gpt-5",
@@ -150,6 +152,27 @@ describe("provider cache policy", () => {
       ),
     ).toBe(true);
     expect(addPromptCacheBreakpoints(messages, slugs[0])).toBe(messages);
+    // Grok 4.6 on Amazon Bedrock disables implicit caching (0 write surcharge),
+    // so it receives explicit cacheControl breakpoints when identified by key.
+    expect(
+      supportsExplicitPromptCaching(
+        "x-ai/grok-4.6",
+        GROK_4_6_BEDROCK_MODEL_KEY,
+      ),
+    ).toBe(true);
+    expect(supportsExplicitPromptCaching("x-ai/grok-4.6")).toBe(false);
+    const bedrockDecorated = addPromptCacheBreakpoints(
+      messages,
+      "x-ai/grok-4.6",
+      GROK_4_6_BEDROCK_MODEL_KEY,
+    );
+    expect(count(bedrockDecorated)).toBe(2);
+    const bedrockSystem = buildSystemPrompt(
+      `Static instructions.${SYSTEM_PROMPT_RUNTIME_BOUNDARY}Dynamic context.`,
+      GROK_4_6_BEDROCK_MODEL_KEY,
+      "x-ai/grok-4.6",
+    );
+    expect(Array.isArray(bedrockSystem)).toBe(true);
   });
 
   it("does not mark assistant reasoning, approval-only results, or invent messages", () => {
@@ -187,7 +210,7 @@ describe("provider cache policy", () => {
   it("preserves actual model routing, reasoning and privacy options", () => {
     for (const route of [
       "model-glm-5.3-flash",
-      "model-kimi-k3",
+      "model-ergo-1.0-bedrock",
       "model-opus-4.6",
       "model-grok-4.6",
     ]) {
@@ -235,7 +258,7 @@ describe("provider cache policy", () => {
   it("uses actual registry model IDs for OpenRouter routes", () => {
     expect(
       buildPromptCacheOptions(
-        myProvider.languageModel("model-kimi-k3").modelId,
+        myProvider.languageModel("model-ergo-1.0-bedrock").modelId,
         "opaque-session",
       ),
     ).toEqual({

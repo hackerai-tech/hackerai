@@ -30,19 +30,33 @@ it("allows a long Agent prompt while reserving output and compaction headroom", 
   expect(getSummarizationThresholdTokens(budget)).toBeGreaterThan(300_000);
 });
 
-it("bounds the whole transparent fallback route by its smallest member", () => {
+it("bounds the whole transparent fallback route by its smallest member and price cliff", () => {
   const budget = getAgentContextBudget({
     ...route,
-    fallbackModelIds: ["moonshotai/kimi-k3", "x-ai/grok-4.6"],
+    fallbackModelIds: ["deepseek/deepseek-v4.1-flash-1017", "x-ai/grok-4.6"],
   });
-  expect(budget).toBe(234_000);
-  expect(getSummarizationThresholdTokens(budget)).toBe(214_000);
+  // Grok 4.6 doubles pricing above 200K tokens; cap at 195K -> 175.5K compaction.
+  expect(budget).toBe(195_000);
+  expect(getSummarizationThresholdTokens(budget)).toBe(175_500);
   expect(
     getAgentContextBudget({
       ...route,
       fallbackModelIds: ["deepseek/deepseek-v4-pro-0813"],
     }),
   ).toBe(496_000);
+});
+
+it("caps Grok 4.6 below its 200K price cliff in Ask and baseline Agent modes", () => {
+  for (const mode of ["ask", "agent"] as const) {
+    const budget = getAgentContextBudget({
+      policy: "baseline",
+      mode,
+      subscription: "pro",
+      modelId: "x-ai/grok-4.6",
+    });
+    expect(budget).toBe(195_000);
+    expect(getSummarizationThresholdTokens(budget)).toBe(175_500);
+  }
 });
 
 it.each([
@@ -122,7 +136,7 @@ describe("paid 480K treatment budget", () => {
     const budget = getAgentContextBudget({
       ...treatment,
       modelId: "x-ai/grok-4.5",
-      fallbackModelIds: ["moonshotai/kimi-k3"],
+      fallbackModelIds: ["deepseek/deepseek-v4.1-flash-1017"],
     });
     expect(budget).toBe(500_000 - MAX_OUTPUT_TOKENS);
     expect(getSummarizationThresholdTokens(budget)).toBe(448_000);
@@ -234,13 +248,21 @@ describe("paid 480K treatment on real Auto and Fast routes", () => {
         if (!next) break;
         chain.push(next);
       }
-      expect(chain.slice(1)).toEqual([
-        needsVision ? "model-grok-4.6-bedrock" : "model-ergo-1.0-bedrock",
-        "model-kimi-k3",
-      ]);
+      expect(chain.slice(1)).toEqual(
+        needsVision
+          ? ["model-grok-4.6-bedrock"]
+          : ["model-ergo-1.0-bedrock", "model-grok-4.6-bedrock"],
+      );
       for (const modelName of chain) {
         const { budget, members } = routeBudget(modelName, "auto");
-        expect(budget).toBeGreaterThan(276_000);
+        if (
+          members.includes("x-ai/grok-4.6") ||
+          modelName === "model-ergo-1.0-bedrock"
+        ) {
+          expect(budget).toBe(195_000);
+        } else {
+          expect(budget).toBeGreaterThan(276_000);
+        }
         expectEveryMemberFits(members, budget);
       }
     },

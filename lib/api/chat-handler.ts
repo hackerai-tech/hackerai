@@ -119,10 +119,6 @@ import {
   settleFinalChatUsage,
 } from "@/lib/api/chat-usage-settlement";
 import {
-  KIMI_MAX_REASONING_EFFORT,
-  shouldUseMaxKimiReasoning,
-} from "@/lib/ai/kimi-reasoning";
-import {
   countFileAttachments,
   createStreamMessageMetadata,
   stripImageAttachments,
@@ -1382,12 +1378,6 @@ export const createChatHandler = () => {
 
             const configuredModelId =
               trackedProvider.languageModel(selectedModel).modelId;
-            const useMaxKimiReasoning = shouldUseMaxKimiReasoning({
-              subscription,
-              mode,
-              selectedModel,
-              configuredModelId,
-            });
             const streamStartTime = Date.now();
             const budgetMonitor = effectiveBudgetSnapshot
               ? new BudgetMonitor(
@@ -1720,15 +1710,6 @@ export const createChatHandler = () => {
               registerBackgroundWork: registerBackgroundStreamWork,
               getSandboxCostDollars: getSandboxSessionCost,
               settleUsageAfterStep,
-              ...(useMaxKimiReasoning && {
-                providerReasoningOverride: {
-                  modelName: selectedModel,
-                  reasoning: {
-                    enabled: true,
-                    effort: KIMI_MAX_REASONING_EFFORT,
-                  },
-                },
-              }),
               onBudgetAbort: (details) =>
                 captureAgentBudgetAbort({
                   posthog,
@@ -2264,7 +2245,7 @@ export const createChatHandler = () => {
                       ) {
                         isRetryWithFallback = true;
                         // A paid retry avoids the failed upstream, which
-                        // Ergo and Kimi can share with DeepSeek. A skip with
+                        // Ergo can share with DeepSeek. A skip with
                         // an unknown upstream uses a fresh OpenRouter session.
                         const failedProviderSlug = paidDeepSeekRoute
                           ? getFailedOpenRouterProviderSlug(

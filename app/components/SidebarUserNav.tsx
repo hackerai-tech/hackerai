@@ -11,7 +11,6 @@ import {
   LifeBuoy,
   Keyboard,
   ChevronRight,
-  ChevronDown,
   Settings,
   CircleUserRound,
   Gauge,
@@ -365,7 +364,7 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
                   {getUserInitials(user)}
                 </AvatarFallback>
               </Avatar>
-              <div className="flex-1 min-w-0">
+              <div className="flex-1 min-w-0 overflow-hidden whitespace-nowrap">
                 <div className="text-sm font-medium text-sidebar-foreground truncate">
                   {getDisplayName()}
                 </div>
@@ -449,14 +448,14 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
               >
                 <Gauge className="mr-2 h-4 w-4 text-foreground" />
                 <span className="flex-1">Usage</span>
-                {rateLimitsExpanded ? (
-                  <ChevronDown className="ml-auto h-4 w-4 text-muted-foreground" />
-                ) : (
-                  <ChevronRight className="ml-auto h-4 w-4 text-muted-foreground" />
-                )}
+                <ChevronRight
+                  className={`ml-auto h-4 w-4 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none ${
+                    rateLimitsExpanded ? "rotate-90" : ""
+                  }`}
+                />
               </DropdownMenuItem>
               {rateLimitsExpanded && (
-                <div className="px-3 pb-2 space-y-0.5">
+                <div className="px-3 pb-2 space-y-0.5 animate-in fade-in-0 slide-in-from-top-1 duration-150 motion-reduce:animate-none">
                   {isLoadingUsage ? (
                     <div className="flex items-center gap-2 py-1.5 text-sm text-muted-foreground">
                       <RefreshCw className="h-3.5 w-3.5 animate-spin" />

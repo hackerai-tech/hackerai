@@ -167,7 +167,7 @@ describe("sandbox acquisition serialization", () => {
     const run = createTools(...args);
     const resolver = lastResolver();
     expect(resolver).toBeDefined();
-    run.getToolsForModel("model-kimi-k3");
+    run.getToolsForModel("model-grok-4.6-bedrock");
     expect(lastResolver()).toBe(resolver);
     expect(run.renewFileViewPreviewImageUrls).toBe(
       resolver!.renewProviderMessages,

@@ -393,8 +393,8 @@ export function AgentGoalPanel({
         goal.state === "achieved"
           ? "space-y-3 text-sm"
           : isMobile
-            ? "space-y-3 border-t pt-3 text-sm"
-            : "mb-2 max-h-[35dvh] space-y-3 overflow-y-auto overscroll-contain rounded-xl border bg-background p-3 break-words [overflow-wrap:anywhere]"
+            ? "space-y-3 border-t pt-3 text-sm animate-in fade-in-0 slide-in-from-top-1 duration-150 motion-reduce:animate-none"
+            : "mb-2 max-h-[35dvh] space-y-3 overflow-y-auto overscroll-contain rounded-xl border bg-background p-3 break-words [overflow-wrap:anywhere] animate-in fade-in-0 slide-in-from-bottom-1 duration-150 motion-reduce:animate-none"
       }
     >
       {resumable && !needsInput && (
@@ -519,7 +519,7 @@ export function AgentGoalPanel({
                   </>
                 )}
                 <ChevronDown
-                  className={`size-3 shrink-0 transition-transform ${expanded ? "rotate-180" : ""}`}
+                  className={`size-3 shrink-0 transition-transform duration-200 motion-reduce:transition-none ${expanded ? "rotate-180" : ""}`}
                   aria-hidden="true"
                 />
               </button>
@@ -606,7 +606,7 @@ export function AgentGoalPanel({
               >
                 Details{" "}
                 <ChevronDown
-                  className={`size-3 transition-transform ${expanded ? "rotate-180" : ""}`}
+                  className={`size-3 transition-transform duration-200 motion-reduce:transition-none ${expanded ? "rotate-180" : ""}`}
                   aria-hidden="true"
                 />
               </button>
@@ -656,7 +656,7 @@ export function AgentGoalPanel({
             )}
             {needsInput && (
               <ChevronDown
-                className={`mr-2 size-3.5 shrink-0 text-muted-foreground ${expanded ? "rotate-180" : ""}`}
+                className={`mr-2 size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 motion-reduce:transition-none ${expanded ? "rotate-180" : ""}`}
                 aria-hidden="true"
               />
             )}

@@ -149,12 +149,6 @@ const DEEPSEEK_V4_1_FLASH_PRICING: ModelPricing = {
   cacheRead: 0.006,
   cacheWrite: 0.3,
 };
-const KIMI_K3_PRICING: ModelPricing = {
-  input: 3.0,
-  output: 15.0,
-  cacheRead: 0.3,
-  cacheWrite: 3.0,
-};
 
 /** Model pricing: $/1M tokens per model, including provider cache rates. */
 const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
@@ -191,8 +185,6 @@ const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
   "model-glm-5.3-flash": GLM_5_3_FLASH_PRICING,
   "model-glm-5.3-flash-pro": GLM_5_3_FLASH_PRICING,
   "model-glm-5.3-flash-agent": GLM_5_3_FLASH_PRICING,
-  // OpenRouter rates: $3.00 in / $15.00 out / $0.30 cached input per 1M tokens.
-  "model-kimi-k3": KIMI_K3_PRICING,
   // Provider response ids can reach accounting before local-key normalization.
   // Historical Grok 4.5 responses retain their original flat pricing.
   "x-ai/grok-4.5": GROK_4_6_BASE_PRICING,
@@ -213,8 +205,6 @@ const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
   "z-ai/glm-5.3": GLM_5_3_PRICING,
   "z-ai/glm-5.3-20260816": GLM_5_3_PRICING,
   "z-ai/glm-5.3-flash": GLM_5_3_FLASH_PRICING,
-  "moonshotai/kimi-k3": KIMI_K3_PRICING,
-  "moonshotai/kimi-k3-20260715": KIMI_K3_PRICING,
 };
 
 const GROK_4_6_MODEL_IDS = new Set([

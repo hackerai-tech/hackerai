@@ -1122,7 +1122,7 @@ describe("token-bucket async functions", () => {
       const actualInputTokens = 300_000;
       const actualOutputTokens = 300_000;
       const selectedModel = "agent-model-free";
-      const servedModel = "model-kimi-k3";
+      const servedModel = "model-grok-4.5";
       const initialDeduction = calculateTokenCost(
         estimatedInputTokens,
         "input",
@@ -1162,7 +1162,7 @@ describe("token-bucket async functions", () => {
         servedModel,
       );
 
-      expect(expectedAdditional).toBe(61_200);
+      expect(expectedAdditional).toBe(25_200);
       expect(mockLimitFn).toHaveBeenCalledWith(
         expect.any(String),
         expect.objectContaining({ rate: expectedAdditional }),
@@ -1181,7 +1181,7 @@ describe("token-bucket async functions", () => {
 
       const estimatedInputTokens = 1_000_000;
       const selectedModel = "agent-model-free";
-      const servedModel = "model-kimi-k3";
+      const servedModel = "model-grok-4.5";
       const providerCostDollars = 0.42;
       const initialDeduction = calculateTokenCost(
         estimatedInputTokens,

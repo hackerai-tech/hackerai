@@ -715,6 +715,7 @@ exit 7
         pid: 4321,
         output: "server starting\n",
         rawSnapshot: "raw terminal bytes",
+        sessionSnapshot: "full xterm screen replay",
         callTiming: {
           startedAt: "fixture-start",
           finishedAt: "fixture-end",

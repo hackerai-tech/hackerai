@@ -235,7 +235,7 @@ export function SidebarProjectItem({
         </Button>
       </div>
 
-      <CollapsibleContent>
+      <CollapsibleContent className="animate-in fade-in-0 slide-in-from-top-1 duration-150 motion-reduce:animate-none">
         {open ? <SidebarProjectThreads project={project} /> : null}
       </CollapsibleContent>
 

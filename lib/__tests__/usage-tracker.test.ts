@@ -100,10 +100,10 @@ describe("UsageTracker", () => {
     tracker.prepareModelRetry({ isLoopRecovery: true });
     tracker.accumulateStep(
       { inputTokens: 50, outputTokens: 10, raw: { cost: 0.4 } },
-      "model-kimi-k3",
+      "model-grok-4.6",
     );
 
-    expect(tracker.computeModelCostDollars("model-kimi-k3")).toBeCloseTo(
+    expect(tracker.computeModelCostDollars("model-grok-4.6")).toBeCloseTo(
       primaryCost + 0.4,
       8,
     );
@@ -1207,7 +1207,7 @@ describe("UsageTracker", () => {
 
       const usage = tracker.createUsageCostRecord({
         selectedModel: "agent-model-free",
-        accountingModel: "model-kimi-k3",
+        accountingModel: "model-grok-4.5",
         configuredModelId: "x-ai/grok-4.6",
         rateLimitInfo: {
           remaining: 1000,
@@ -1218,8 +1218,8 @@ describe("UsageTracker", () => {
       });
 
       expect(usage.model).toBe("auto");
-      expect(usage.modelCostDollars).toBe(18);
-      expect(usage.costDollars).toBe(18);
+      expect(usage.modelCostDollars).toBe(8);
+      expect(usage.costDollars).toBe(8);
       expect(usage.costSource).toBe("raw_token_estimate");
     });
 
@@ -1232,7 +1232,7 @@ describe("UsageTracker", () => {
 
       const usage = tracker.createUsageCostRecord({
         selectedModel: "agent-model-free",
-        accountingModel: "model-kimi-k3",
+        accountingModel: "model-grok-4.5",
         configuredModelId: "x-ai/grok-4.6",
         rateLimitInfo: {
           remaining: 1000,
@@ -1343,7 +1343,7 @@ describe("UsageTracker", () => {
 
       const usage = tracker.createUsageCostRecord({
         selectedModel: "agent-model-free",
-        accountingModel: "model-kimi-k3",
+        accountingModel: "model-grok-4.6",
         configuredModelId: "x-ai/grok-4.6",
         rateLimitInfo: {
           remaining: 1000,
@@ -1424,15 +1424,15 @@ describe("paid recovery billing rate cap", () => {
   });
   // 1M input and 100K output tokens: $0.42 at DeepSeek 1017's rates.
   const tokens = { inputTokens: 1_000_000, outputTokens: 100_000 };
-  const kimiCost = 4.5;
+  const grokCost = 4.5;
 
-  it("bills an unpicked Kimi or Bedrock leg at most at DeepSeek 1017 rates", () => {
+  it("bills an unpicked Ergo or Bedrock Grok leg at most at DeepSeek 1017 rates", () => {
     const tracker = new UsageTracker();
     tracker.setModelBillingRateCap(paidCap);
     tracker.accumulateStep({ ...tokens, raw: { cost: 0.5 } }, DEEPSEEK_1017);
     tracker.accumulateStep(
-      { ...tokens, raw: { cost: kimiCost } },
-      "model-kimi-k3",
+      { ...tokens, raw: { cost: grokCost } },
+      "model-grok-4.6-bedrock",
     );
     tracker.accumulateStep(
       { ...tokens, raw: { cost: 1.5 } },
@@ -1442,7 +1442,7 @@ describe("paid recovery billing rate cap", () => {
       inputTokens: 1000,
       outputTokens: 100,
       cost: 0.2,
-      model: "model-kimi-k3",
+      model: "model-grok-4.6-bedrock",
     });
 
     // DeepSeek's own reported cost and summarization stay as charged.
@@ -1453,22 +1453,25 @@ describe("paid recovery billing rate cap", () => {
     expect(
       tracker.measurementProperties(DEEPSEEK_1017)
         .usage_observed_model_cost_dollars,
-    ).toBeCloseTo(0.5 + kimiCost + 1.5 + 0.2, 6);
+    ).toBeCloseTo(0.5 + grokCost + 1.5 + 0.2, 6);
   });
 
   it("keeps a cheaper actual cost and leaves uncapped runs unchanged", () => {
     const capped = new UsageTracker();
     capped.setModelBillingRateCap(paidCap);
-    capped.accumulateStep({ ...tokens, raw: { cost: 0.1 } }, "model-kimi-k3");
+    capped.accumulateStep(
+      { ...tokens, raw: { cost: 0.1 } },
+      "model-grok-4.6-bedrock",
+    );
     expect(capped.computeModelCostDollars(DEEPSEEK_1017)).toBeCloseTo(0.1, 6);
 
     const uncapped = new UsageTracker();
     uncapped.accumulateStep(
-      { ...tokens, raw: { cost: kimiCost } },
-      "model-kimi-k3",
+      { ...tokens, raw: { cost: grokCost } },
+      "model-grok-4.6-bedrock",
     );
     expect(uncapped.computeModelCostDollars(DEEPSEEK_1017)).toBeCloseTo(
-      kimiCost,
+      grokCost,
       6,
     );
   });
@@ -1476,7 +1479,7 @@ describe("paid recovery billing rate cap", () => {
   it.each([
     ["free", undefined, DEEPSEEK_1017],
     ["ultra", "hackerai-max", DEEPSEEK_1017],
-    ["pro", undefined, "model-kimi-k3"],
+    ["pro", undefined, "model-grok-4.6-bedrock"],
     [undefined, undefined, DEEPSEEK_1017],
   ] as const)(
     "applies no cap for %s / %s / %s",

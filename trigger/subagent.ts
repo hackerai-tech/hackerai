@@ -1550,9 +1550,8 @@ export const subagentTask = task({
               usageTracker,
             });
             const getSystemPrompt = async () =>
-              systemPrompt +
-              (await cloudNetworkPrompt()) +
-              getSandboxBrowserGuidance(sandboxManager.getSandboxInfo());
+              systemPrompt + (await cloudNetworkPrompt());
+            let lastSandboxBrowserGuidance = "";
             // Runs before every provider request, including after a summary.
             const fenceProviderRequest = async () => {
               if (
@@ -1831,6 +1830,19 @@ export const subagentTask = task({
                       },
                     );
                   }
+                  const sandboxBrowserGuidance = getSandboxBrowserGuidance(
+                    sandboxManager.getSandboxInfo(),
+                  ).trim();
+                  if (
+                    sandboxBrowserGuidance &&
+                    sandboxBrowserGuidance !== lastSandboxBrowserGuidance
+                  ) {
+                    lastSandboxBrowserGuidance = sandboxBrowserGuidance;
+                    modelContext.inject({
+                      role: "user",
+                      content: sandboxBrowserGuidance,
+                    });
+                  }
                   const system = await getSystemPrompt();
                   const requestedModel =
                     provider.languageModel(activeModelName);
@@ -1862,6 +1874,7 @@ export const subagentTask = task({
                     messages: addPromptCacheBreakpoints(
                       preparedMessages,
                       requestedModel.modelId,
+                      activeModelName,
                     ),
                     providerOptions: getProviderOptions(activeModelName),
                   };

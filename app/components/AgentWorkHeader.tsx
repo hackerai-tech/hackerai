@@ -7,7 +7,7 @@ import type {
   PointerEventHandler,
   TouchEventHandler,
 } from "react";
-import { ChevronDownIcon, ChevronRightIcon } from "lucide-react";
+import { ChevronRightIcon } from "lucide-react";
 import { formatDuration } from "@/components/ai-elements/worked-for";
 import { useVisibleSecondTick } from "@/lib/utils/visual-activity";
 
@@ -93,12 +93,14 @@ export const AgentWorkHeader = memo(function AgentWorkHeader({
       }`}
     >
       <span>{label}</span>
-      {canToggle &&
-        (expanded ? (
-          <ChevronDownIcon className="size-4" />
-        ) : (
-          <ChevronRightIcon className="size-4" />
-        ))}
+      {canToggle && (
+        <ChevronRightIcon
+          className={`size-4 transition-transform duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
+            expanded ? "rotate-90" : ""
+          }`}
+          aria-hidden="true"
+        />
+      )}
     </button>
   );
 });

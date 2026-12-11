@@ -34,23 +34,31 @@ export type SavedLoginSurface = "settings" | "composer" | "takeover_exit";
 
 // One assignment read per page load; a failure hides saved logins (fail closed).
 let enabledRequest: Promise<boolean> | null = null;
+let enabledValue: boolean | undefined;
 
 const readEnabled = () =>
   (enabledRequest ??= fetch("/api/saved-logins", { cache: "no-store" })
     .then((response) => (response.ok ? response.json() : null))
     .then((body) => body?.enabled === true)
-    .catch(() => false));
+    .catch(() => false)
+    .then((value) => {
+      enabledValue = value;
+      return value;
+    }));
 
 /** For tests: forget the cached assignment. */
 export const resetSavedLoginsEnabled = () => {
   enabledRequest = null;
+  enabledValue = undefined;
 };
 
 /** `undefined` while the assignment loads (or before it is needed). */
 export function useSavedLoginsEnabled(shouldFetch = true): boolean | undefined {
-  const [enabled, setEnabled] = useState<boolean>();
+  const [enabled, setEnabled] = useState<boolean | undefined>(() =>
+    shouldFetch ? enabledValue : undefined,
+  );
   useEffect(() => {
-    if (!shouldFetch) return;
+    if (!shouldFetch || enabledValue !== undefined) return;
     let active = true;
     void readEnabled().then((value) => {
       if (active) setEnabled(value);
@@ -59,7 +67,7 @@ export function useSavedLoginsEnabled(shouldFetch = true): boolean | undefined {
       active = false;
     };
   }, [shouldFetch]);
-  return enabled;
+  return shouldFetch ? (enabled ?? enabledValue) : enabled;
 }
 
 export function useSavedLoginsList(

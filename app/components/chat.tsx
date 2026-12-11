@@ -689,8 +689,12 @@ function ForkAutoSendEffect({
 const SERVER_QUEUE_DISPATCH_GRACE_MS = 10_000;
 
 export const Chat = ({ autoResume }: { autoResume: boolean }) => {
+  const pathname = usePathname();
   return (
-    <ConvexErrorBoundary diagnosticScope="chat_content">
+    <ConvexErrorBoundary
+      diagnosticScope="chat_content"
+      resetKey={pathname ?? undefined}
+    >
       <ChatContent autoResume={autoResume} />
     </ConvexErrorBoundary>
   );
@@ -785,8 +789,20 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   const { setAgentApprovalSession, clearAgentApprovalSession } =
     useAgentApproval();
   const { user } = useAuth();
-  const { hasResolvedInitialPresentation, markInitialPresentationResolved } =
-    useChatRoutePresentation();
+  const {
+    hasResolvedInitialPresentation,
+    markInitialPresentationResolved,
+    getChatPreview,
+    setChatPreview,
+    getChatMessagesSnapshot,
+    setChatMessagesSnapshot,
+    evictChatCache,
+    resetForUser,
+  } = useChatRoutePresentation();
+
+  useEffect(() => {
+    resetForUser(user?.id);
+  }, [resetForUser, user?.id]);
 
   useEffect(() => {
     syncCachedComputerWorkspaceFileTabsUser(user?.id);
@@ -956,6 +972,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
 
   // Track whether this is an existing chat (prop-driven initially, flips after first completion)
   const [isExistingChat, setIsExistingChat] = useState<boolean>(!!routeChatId);
+  const [isNewlyCreatedChat, setIsNewlyCreatedChat] =
+    useState<boolean>(!routeChatId);
   const wasNewChatRef = useRef(!routeChatId);
   const shouldFetchMessages =
     isExistingChat && !isConvexAuthLoading && isConvexAuthenticated;
@@ -1008,14 +1026,14 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     chatId: string;
     sequence: number;
   } | null>(null);
-  // A remounted Cloud panel must verify fresh state before any send effect runs.
+  // Cloud workspace recovery belongs to the workspace, not an individual chat.
+  // Keep healthy switches instant and re-check on sandbox mode toggles or new failures.
   const cloudRecoveryScope = useMemo(
     () => ({
-      chatId,
       usesCloudRecovery,
       sequence: cloudConnectionFailure?.sequence,
     }),
-    [chatId, usesCloudRecovery, cloudConnectionFailure?.sequence],
+    [usesCloudRecovery, cloudConnectionFailure?.sequence],
   );
   const cloudRecoveryAdmission = useCloudRecoveryAdmission(cloudRecoveryScope);
   const computerSendDisabledReason =
@@ -1139,6 +1157,17 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   const isSendingNowRef = useRef(false);
   // Ref to track if user manually stopped - prevents auto-processing until new message submitted
   const hasManuallyStoppedRef = useRef(false);
+  const browserStreamFinishedRef = useRef(false);
+  const previousResetChatIdRef = useRef(chatId);
+  useLayoutEffect(() => {
+    if (previousResetChatIdRef.current === chatId) return;
+    previousResetChatIdRef.current = chatId;
+    hasManuallyStoppedRef.current = false;
+    isSendingNowRef.current = false;
+    browserStreamFinishedRef.current = false;
+    setIsProcessingQueue(false);
+    setAwaitingServerChat(false);
+  }, [chatId]);
   const recoveryDuringComputerLoad = useRef({ chatId, observed: false });
   useLayoutEffect(() => {
     if (recoveryDuringComputerLoad.current.chatId !== chatId)
@@ -1173,7 +1202,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   ]);
   const messagesRef = useRef<ChatMessage[]>([]);
   const isChatMountedRef = useRef(false);
-  const browserStreamFinishedRef = useRef(false);
   const activeChatIdRef = useRef(chatId);
   const streamChatIdRef = useRef(chatId);
   const agentLongPartialSavesRef = useRef(createAgentPartialSaveQueue());
@@ -1513,6 +1541,20 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     chatId: string;
   } | null>(null);
 
+  const initialCachedSnapshot =
+    serverMessages.length === 0 && isExistingChat
+      ? getChatMessagesSnapshot(chatId)
+      : undefined;
+  const initialChatMessages =
+    initialCachedSnapshot && initialCachedSnapshot.messages.length > 0
+      ? initialCachedSnapshot.messages
+      : serverMessages;
+  const seededFromSnapshotChatIdRef = useRef<string | null>(
+    initialCachedSnapshot && initialCachedSnapshot.messages.length > 0
+      ? chatId
+      : null,
+  );
+
   const {
     messages: streamedMessages,
     sendMessage: sendMessageUnchecked,
@@ -1525,7 +1567,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     clearError,
   } = useChat({
     id: chatId,
-    messages: serverMessages,
+    messages: initialChatMessages,
     experimental_throttle: 150,
     generateId: () => uuidv4(),
 
@@ -2192,10 +2234,32 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   useLayoutEffect(() => {
     if (messagesChatIdRef.current === chatId) return;
     messagesChatIdRef.current = chatId;
-    messagesRef.current = serverMessages;
-    setMessages(serverMessages);
+    if (serverMessages.length > 0) {
+      seededFromSnapshotChatIdRef.current = null;
+      messagesRef.current = serverMessages;
+      setMessages(serverMessages);
+    } else {
+      const cachedSnapshot = isExistingChat
+        ? getChatMessagesSnapshot(chatId)
+        : undefined;
+      if (cachedSnapshot && cachedSnapshot.messages.length > 0) {
+        seededFromSnapshotChatIdRef.current = chatId;
+        messagesRef.current = cachedSnapshot.messages;
+        setMessages(cachedSnapshot.messages);
+      } else {
+        seededFromSnapshotChatIdRef.current = null;
+        messagesRef.current = serverMessages;
+        setMessages(serverMessages);
+      }
+    }
     setTempChatFileDetails(new Map());
-  }, [chatId, serverMessages, setMessages]);
+  }, [
+    chatId,
+    getChatMessagesSnapshot,
+    isExistingChat,
+    serverMessages,
+    setMessages,
+  ]);
 
   useEffect(() => {
     const shouldApplyOutput =
@@ -2286,8 +2350,40 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     }
     setStreamedTitle(null);
     lastAppliedTodoOutputRef.current = null;
-    if (!routeChatId) resetSandboxPreference();
+    if (!routeChatId) {
+      resetSandboxPreference();
+    } else {
+      const preview = getChatPreview(nextChatId);
+      if (preview?.chatMode) {
+        setChatMode(preview.chatMode);
+      }
+      if (preview?.selectedModel) {
+        setSelectedModel(preview.selectedModel);
+      }
+      if (preview?.sandboxType) {
+        const restoredPreference =
+          preview.sandboxType === "tauri" ? "desktop" : preview.sandboxType;
+        if (
+          !freeDesktopAgentOnlyActive ||
+          restoredPreference !== "e2b" ||
+          desktopBridgeActive ||
+          localConnections !== undefined
+        ) {
+          setSandboxPreference(
+            freeDesktopAgentOnlyActive
+              ? resolveFreeDesktopSandboxPreference({
+                  sandboxPreference: restoredPreference,
+                  desktopBridgeActive,
+                  localConnections,
+                })
+              : restoredPreference,
+            { remember: false },
+          );
+        }
+      }
+    }
     wasNewChatRef.current = !routeChatId;
+    setIsNewlyCreatedChat(!routeChatId);
     setChatId(nextChatId);
     setIsExistingChat(!!routeChatId);
     setRouteAdoptedChatId(routeChatId);
@@ -2295,7 +2391,14 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     routeChatId,
     activeProjectIdRef,
     committedChatIdRef,
+    desktopBridgeActive,
+    freeDesktopAgentOnlyActive,
+    getChatPreview,
+    localConnections,
     resetSandboxPreference,
+    setChatMode,
+    setSandboxPreference,
+    setSelectedModel,
     setStreamedTitle,
     stopActiveBrowserStream,
   ]);
@@ -2668,9 +2771,16 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       const nextChatId = uuidv4();
       freshChatIdAwaitingHomeRef.current = nextChatId;
       stopActiveBrowserStream(nextChatId);
+      hasManuallyStoppedRef.current = false;
+      isSendingNowRef.current = false;
+      browserStreamFinishedRef.current = false;
+      seededFromSnapshotChatIdRef.current = null;
+      setIsProcessingQueue(false);
       setMessages([]);
       setChatId(nextChatId);
       setIsExistingChat(false);
+      setIsNewlyCreatedChat(true);
+      setRouteAdoptedChatId(undefined);
       wasNewChatRef.current = true;
       setTodos([]);
       setStreamedTitle(null);
@@ -2893,7 +3003,21 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       return;
     }
     if (!paginatedMessageResults || paginatedMessageResults.length === 0) {
+      if (
+        seededFromSnapshotChatIdRef.current === chatId &&
+        paginatedMessages.status === "Exhausted"
+      ) {
+        seededFromSnapshotChatIdRef.current = null;
+        evictChatCache(chatId);
+        setMessages([]);
+      }
       return;
+    }
+
+    const wasSeededFromSnapshot =
+      seededFromSnapshotChatIdRef.current === chatId;
+    if (wasSeededFromSnapshot) {
+      seededFromSnapshotChatIdRef.current = null;
     }
 
     const uiMessages = convertToUIMessages(
@@ -2915,7 +3039,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     // Don't overwrite with fewer messages — the backend (e.g. agent-long Trigger.dev
     // task) hasn't finished persisting the generated messages yet. Once it catches
     // up, Convex will push the full set and the normal sync below will apply.
-    if (uiMessages.length < current.length && !persistedGoal) {
+    if (
+      !wasSeededFromSnapshot &&
+      uiMessages.length < current.length &&
+      !persistedGoal
+    ) {
       return;
     }
 
@@ -2927,31 +3055,33 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     // task's onFinish saves the assistant message after the stream finishes, so
     // the next user message may land in Convex first (_creationTime ordering).
     // Local ordering is authoritative; only accept additive/content updates.
-    const currentIdSet = new Set(current.map((m) => m.id));
-    const uiIdSet = new Set(uiMessages.map((m) => m.id));
-    const uiSharedOrder = uiMessages
-      .map((m) => m.id)
-      .filter((id) => currentIdSet.has(id));
-    const currentSharedOrder = current
-      .map((m) => m.id)
-      .filter((id) => uiIdSet.has(id));
-    if (
-      uiSharedOrder.length > 0 &&
-      uiSharedOrder.join("\0") !== currentSharedOrder.join("\0")
-    ) {
-      return;
-    }
-
-    // A status transition can rerun this effect before Convex has published the
-    // final save. Never replace more complete local text or tool progress with a
-    // stale persisted snapshot; the later Convex update will rerun the effect.
-    if (!arePersistedMessagesAtLeastAsComplete(current, uiMessages)) {
-      if (persistedGoal && isExistingChat) {
-        const merged = mergePersistedGoalMessages(current, uiMessages);
-        if (!areMessagesEquivalentForConvexSync(current, merged))
-          setMessages(merged);
+    if (!wasSeededFromSnapshot) {
+      const currentIdSet = new Set(current.map((m) => m.id));
+      const uiIdSet = new Set(uiMessages.map((m) => m.id));
+      const uiSharedOrder = uiMessages
+        .map((m) => m.id)
+        .filter((id) => currentIdSet.has(id));
+      const currentSharedOrder = current
+        .map((m) => m.id)
+        .filter((id) => uiIdSet.has(id));
+      if (
+        uiSharedOrder.length > 0 &&
+        uiSharedOrder.join("\0") !== currentSharedOrder.join("\0")
+      ) {
+        return;
       }
-      return;
+
+      // A status transition can rerun this effect before Convex has published the
+      // final save. Never replace more complete local text or tool progress with a
+      // stale persisted snapshot; the later Convex update will rerun the effect.
+      if (!arePersistedMessagesAtLeastAsComplete(current, uiMessages)) {
+        if (persistedGoal && isExistingChat) {
+          const merged = mergePersistedGoalMessages(current, uiMessages);
+          if (!areMessagesEquivalentForConvexSync(current, merged))
+            setMessages(merged);
+        }
+        return;
+      }
     }
 
     if (isExistingChat) {
@@ -2959,6 +3089,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     }
   }, [
     paginatedMessageResults,
+    paginatedMessages.status,
+    evictChatCache,
     setMessages,
     isExistingChat,
     chatId,
@@ -3002,7 +3134,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       hasScrolledToBottomRef.current = true;
       scrollToBottom({ instant: true, force: true });
     }
-  }, [messages.length, scrollToBottom, isExistingChat]);
+  }, [chatId, messages.length, scrollToBottom, isExistingChat]);
 
   useLayoutEffect(() => {
     selectMessageQueue(chatId);
@@ -3234,6 +3366,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   // reply streams in this tab too.
   const serverDispatchRef = useRef<QueuedMessage | null>(null);
   const attachedServerRunRef = useRef<string | null>(null);
+  useEffect(() => {
+    serverDispatchRef.current = null;
+    attachedServerRunRef.current = null;
+  }, [chatId]);
   const serverDispatch = messageQueue.find((message) => message.dispatching);
   useEffect(() => {
     if (serverDispatch) serverDispatchRef.current = serverDispatch;
@@ -3514,17 +3650,13 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     rateLimitWarning?.warningType === "token-bucket" &&
     rateLimitWarning.remainingPercent === 0;
 
-  // Get branched chat info directly from chatData (no additional query needed)
-  const branchedFromChatId = chatDataForCurrentChat?.branched_from_chat_id;
-  const branchedFromChatTitle = (chatDataForCurrentChat as any)
-    ?.branched_from_title;
-
   useEffect(() => {
     if (isChatNotFound) {
+      evictChatCache(chatId);
       removeChatComputerSidebarState(chatId, user?.id);
       evictCachedComputerWorkspaceFileTabs(chatId);
     }
-  }, [chatId, isChatNotFound, user?.id]);
+  }, [chatId, evictChatCache, isChatNotFound, user?.id]);
 
   // Remove a chat's remembered Computer sidebar state only on explicit user close.
   const lastExplicitCloseCountRef = useRef(sidebarExplicitCloseCount ?? 0);
@@ -3595,6 +3727,84 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     restoreSidebar,
     sidebarOpenRef,
     user?.id,
+  ]);
+
+  // Seed header metadata immediately from the sidebar or visited-chat preview cache
+  // while the full Convex chat document resolves.
+  const cachedChatPreview =
+    isExistingChat && !isChatNotFound ? getChatPreview(chatId) : undefined;
+  const resolvedChatTitle = chatTitle ?? cachedChatPreview?.title ?? null;
+  const branchedFromChatId =
+    chatDataForCurrentChat?.branched_from_chat_id ??
+    cachedChatPreview?.branchedFromChatId;
+  const branchedFromChatTitle =
+    (chatDataForCurrentChat as any)?.branched_from_title ??
+    cachedChatPreview?.branchedFromTitle;
+  const headerChatData =
+    chatDataForCurrentChat ??
+    (cachedChatPreview
+      ? {
+          title: cachedChatPreview.title,
+          branched_from_chat_id: cachedChatPreview.branchedFromChatId,
+          share_id: cachedChatPreview.shareId,
+        }
+      : undefined);
+
+  useEffect(() => {
+    if (!chatDataForCurrentChat) return;
+    const slug = (chatDataForCurrentChat as any).default_model_slug;
+    const resolvedMode =
+      slug === "ask" || slug === "agent"
+        ? slug
+        : slug === "agent-long"
+          ? "agent"
+          : undefined;
+    const coercedModel = coerceSelectedModel(
+      ((chatDataForCurrentChat as any).selected_model as string | undefined) ??
+        null,
+    );
+    setChatPreview({
+      id: chatId,
+      title: chatDataForCurrentChat.title,
+      branchedFromChatId: chatDataForCurrentChat.branched_from_chat_id,
+      branchedFromTitle: (chatDataForCurrentChat as any).branched_from_title,
+      shareId: chatDataForCurrentChat.share_id,
+      ...(resolvedMode ? { chatMode: resolvedMode } : {}),
+      ...(coercedModel ? { selectedModel: coercedModel } : {}),
+      ...(storedSandboxType ? { sandboxType: storedSandboxType } : {}),
+    });
+  }, [chatDataForCurrentChat, chatId, setChatPreview, storedSandboxType]);
+
+  useEffect(() => {
+    if (
+      !isExistingChat ||
+      isRouteTransitioning ||
+      isChatNotFound ||
+      status !== "ready" ||
+      streamedMessages.length === 0 ||
+      messagesChatIdRef.current !== chatId ||
+      activeTriggerRunId ||
+      agentLongRunId
+    ) {
+      return;
+    }
+    setChatMessagesSnapshot(chatId, {
+      messages: streamedMessages,
+      hasOlderMessages:
+        paginatedMessages.status === "CanLoadMore" ||
+        paginatedMessages.status === "LoadingMore",
+    });
+  }, [
+    activeTriggerRunId,
+    agentLongRunId,
+    chatId,
+    isChatNotFound,
+    isExistingChat,
+    isRouteTransitioning,
+    paginatedMessages.status,
+    setChatMessagesSnapshot,
+    status,
+    streamedMessages,
   ]);
   const currentAgentRunUiId =
     agentLongRunId ??
@@ -3766,11 +3976,12 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
             <ChatHeader
               hasMessages={hasMessages}
               hasActiveChat={isExistingChat}
-              chatTitle={chatTitle}
+              chatTitle={resolvedChatTitle}
               id={chatId}
-              chatData={chatDataForCurrentChat}
+              chatData={headerChatData}
               chatSidebarOpen={chatSidebarOpen}
               isExistingChat={isExistingChat}
+              isNewlyCreatedChat={isNewlyCreatedChat}
               isChatNotFound={isChatNotFound}
               branchedFromChatTitle={branchedFromChatTitle}
               messages={messages}
@@ -3783,7 +3994,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
             {usesCloudRecovery && (
               <div className="mx-auto w-full max-w-[768px] px-4">
                 <CloudWorkspaceRecovery
-                  key={`${chatId}:${cloudConnectionFailure?.sequence ?? 0}`}
+                  key={cloudConnectionFailure?.sequence ?? 0}
+                  chatId={chatId}
                   surface={
                     cloudConnectionFailure?.chatId === chatId
                       ? "cloud_connection_error"
@@ -3828,7 +4040,12 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                       role="status"
                       data-testid="chat-timeline-loading"
                     >
-                      <SlowLoadingNotice key={chatId} label="Loading task…" />
+                      <SlowLoadingNotice
+                        key={chatId}
+                        label="Loading task…"
+                        delayMs={150}
+                        showSkeleton
+                      />
                     </div>
                   ) : (
                     <RetestReminderSendContext.Provider
@@ -3878,7 +4095,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                           chatMode ??
                           (chatDataForCurrentChat as any)?.default_model_slug
                         }
-                        chatTitle={chatTitle}
+                        chatTitle={resolvedChatTitle}
                         branchedFromChatId={branchedFromChatId}
                         branchedFromChatTitle={branchedFromChatTitle}
                         anchorMessageId={timelineAnchorMessageId}
@@ -3893,7 +4110,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                 >
                   <div className="flex-1 flex flex-col items-center justify-center px-4 py-4 min-h-0">
                     <div className="w-full max-w-[768px] flex flex-col items-center">
-                      <HackingSuggestions />
+                      <HackingSuggestions chatId={chatId} />
                     </div>
                   </div>
                 </div>
@@ -4003,9 +4220,9 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
             className={
               computerSidebarOverlay
                 ? sidebarOpen
-                  ? "fixed inset-0 z-50 flex items-center justify-center bg-background p-0 max-sm:pt-[env(safe-area-inset-top)] max-sm:pb-[env(safe-area-inset-bottom)] max-sm:pl-[env(safe-area-inset-left)] max-sm:pr-[env(safe-area-inset-right)] sm:p-4"
+                  ? "fixed inset-0 z-50 flex items-center justify-center bg-background p-0 max-sm:pt-[env(safe-area-inset-top)] max-sm:pb-[env(safe-area-inset-bottom)] max-sm:pl-[env(safe-area-inset-left)] max-sm:pr-[env(safe-area-inset-right)] sm:p-4 animate-in fade-in-0 zoom-in-[0.99] duration-150 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:animate-none"
                   : "hidden"
-                : `min-w-0 transition-[width] duration-300 ${sidebarOpen ? "w-1/2 flex-shrink-0" : "w-0 overflow-hidden"}`
+                : `min-w-0 transition-[width,opacity] duration-200 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${sidebarOpen ? "w-1/2 flex-shrink-0 opacity-100" : "w-0 overflow-hidden opacity-0"}`
             }
             role={computerSidebarOverlay && sidebarOpen ? "dialog" : undefined}
             aria-modal={
