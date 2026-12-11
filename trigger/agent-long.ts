@@ -245,10 +245,6 @@ import {
   settleFinalChatUsage,
 } from "@/lib/api/chat-usage-settlement";
 import {
-  KIMI_MAX_REASONING_EFFORT,
-  shouldUseMaxKimiReasoning,
-} from "@/lib/ai/kimi-reasoning";
-import {
   LEGACY_AGENT_API_ENDPOINT,
   type AgentApiEndpoint,
 } from "@/lib/api/agent-endpoints";
@@ -3938,12 +3934,6 @@ export const agentLongTask = task({
             const streamStartTime = taskStartTime;
             const configuredModelId =
               trackedProvider.languageModel(selectedModel).modelId;
-            const useMaxKimiReasoning = shouldUseMaxKimiReasoning({
-              subscription,
-              mode,
-              selectedModel,
-              configuredModelId,
-            });
             const budgetMonitor = effectiveBudgetSnapshot
               ? new BudgetMonitor(
                   effectiveBudgetSnapshot,
@@ -3968,7 +3958,7 @@ export const agentLongTask = task({
             const providerRecoveryModels: string[] = [];
             let lastProviderRecoveryError: ProviderTerminalError | undefined;
             // Paid DeepSeek recovery: one same-model leg without the failed
-            // upstream, then Bedrock, then Kimi K3.
+            // upstream, then Ergo (for text) and Grok 4.6 on Bedrock.
             const providerRecoveryIgnoredProviders = new Set<string>();
             let providerRecoverySessionReset = false;
             const retrySelectionModel =
@@ -4542,15 +4532,6 @@ export const agentLongTask = task({
                 }
               },
               ...(subagentCompletionGate ? { subagentCompletionGate } : {}),
-              ...(useMaxKimiReasoning && {
-                providerReasoningOverride: {
-                  modelName: selectedModel,
-                  reasoning: {
-                    enabled: true,
-                    effort: KIMI_MAX_REASONING_EFFORT,
-                  },
-                },
-              }),
               onBudgetAbort: (details) =>
                 captureAgentBudgetAbort({
                   posthog,
@@ -4637,7 +4618,7 @@ export const agentLongTask = task({
             // Upstream routing for the next recovery leg. Transport
             // recoveries keep avoiding Together. On a paid DeepSeek route,
             // each identified failed upstream stays ignored for the rest of
-            // the run's recovery: Ergo and Kimi share OpenRouter upstreams
+            // the run's recovery: Ergo shares OpenRouter upstreams
             // with DeepSeek. A paid provider skip with an unknown upstream
             // starts a fresh OpenRouter session instead. Call before
             // resetAgentStreamStateForRetry.
@@ -6104,9 +6085,9 @@ export const agentLongTask = task({
                               isProviderContentFilterFinishReason(
                                 state.streamFinishReason,
                               );
-                            // A Bedrock leg hands any failure to the next
+                            // A Bedrock/Ergo leg hands any failure to the next
                             // model, not only retriable disconnects: Max Grok
-                            // to DeepSeek, paid Ergo or Grok to Kimi K3.
+                            // to DeepSeek, paid Ergo to Grok 4.6 on Bedrock.
                             const bedrockRecoveryFailed =
                               (retryModel === GROK_4_6_BEDROCK_MODEL_KEY ||
                                 retryModel === MAX_ERGO_MODEL_KEY) &&

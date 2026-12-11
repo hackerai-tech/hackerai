@@ -95,7 +95,6 @@ import {
 import { AGENT_LONG_HEARTBEAT_PART_TYPE } from "@/lib/chat/agent-long-heartbeat";
 import {
   GLM_RECOVERY_MODEL_KEYS,
-  PAID_KIMI_RECOVERY_MODEL,
   getPaidModelSwitchRecoveryModel,
   isPaidDeepSeekRecoveryModel,
   usesPaidRecoveryPolicy,
@@ -797,13 +796,13 @@ export function createAgentCompactionReporter({
  * with the registry.
  */
 const GROK_4_6_FALLBACK_CHAIN = [
+  DEEPSEEK_1017_MODEL_KEY,
   "model-glm-5.3",
-  "model-kimi-k3",
 ] as const satisfies readonly ModelName[];
 
 const PRO_TEXT_FALLBACK_CHAIN = [
+  DEEPSEEK_1017_MODEL_KEY,
   "model-glm-5.3",
-  "model-kimi-k3",
 ] as const satisfies readonly ModelName[];
 
 // OpenRouter rejects requests whose `models` fallback array has more than
@@ -831,7 +830,7 @@ const FREE_AGENT_FALLBACK_CHAIN = [
 const GLM_FLASH_RECOVERY_FALLBACK_CHAIN = [
   "model-deepseek-v4-pro-0813",
   "model-glm-5.3",
-  "model-kimi-k3",
+  DEEPSEEK_1017_MODEL_KEY,
 ] as const satisfies readonly ModelName[];
 
 const DEEPSEEK_V4_PRO_0813_FALLBACK_CHAIN = [
@@ -846,9 +845,9 @@ const MODEL_FALLBACK_CHAIN: Partial<Record<ModelName, readonly ModelName[]>> = {
   "model-glm-5.3-flash-agent": GLM_FLASH_AGENT_FALLBACK_CHAIN,
   "model-deepseek-v4-pro-0813": DEEPSEEK_V4_PRO_0813_FALLBACK_CHAIN,
   "model-grok-4.6": GROK_4_6_FALLBACK_CHAIN,
-  "model-grok-4.5": ["model-kimi-k3"],
-  "model-grok-4.5-pro": ["model-kimi-k3"],
-  "model-glm-5.3": ["model-kimi-k3"],
+  "model-grok-4.5": [DEEPSEEK_1017_MODEL_KEY],
+  "model-grok-4.5-pro": [DEEPSEEK_1017_MODEL_KEY],
+  "model-glm-5.3": [DEEPSEEK_1017_MODEL_KEY],
   "model-glm-5.3-flash": GLM_FLASH_RECOVERY_FALLBACK_CHAIN,
   "model-glm-5.3-flash-pro": GLM_FLASH_RECOVERY_FALLBACK_CHAIN,
   "model-deepseek-v4-flash-vision": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
@@ -856,7 +855,6 @@ const MODEL_FALLBACK_CHAIN: Partial<Record<ModelName, readonly ModelName[]>> = {
   [DEEPSEEK_1017_MODEL_KEY]: DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
   "fallback-agent-model": GROK_4_6_FALLBACK_CHAIN,
   "fallback-ask-model": GROK_4_6_FALLBACK_CHAIN,
-  "model-kimi-k3": ["model-grok-4.6"],
 };
 
 const AUTO_MODEL_KEYS = new Set<string>([
@@ -1003,7 +1001,7 @@ export function getRetryFallbackModel(
     return getPaidModelSwitchRecoveryModel(options.hasImageInputs === true);
   }
   return GLM_RECOVERY_MODEL_KEYS.has(fallback)
-    ? PAID_KIMI_RECOVERY_MODEL
+    ? DEEPSEEK_1017_MODEL_KEY
     : fallback;
 }
 
@@ -1040,19 +1038,15 @@ function getRouteRetryFallbackModel(
   if (modelName === "model-deepseek-v4-pro-0813") {
     return "model-glm-5.3";
   }
-  if (modelName === "model-grok-4.5" || modelName === "model-grok-4.5-pro") {
-    return "model-kimi-k3";
-  }
   if (
     modelName === "model-grok-4.6" ||
     modelName === "model-grok-4.5" ||
+    modelName === "model-grok-4.5-pro" ||
     modelName === "fallback-agent-model" ||
-    modelName === "fallback-ask-model"
+    modelName === "fallback-ask-model" ||
+    modelName === "model-glm-5.3"
   ) {
-    return "model-glm-5.3";
-  }
-  if (modelName === "model-glm-5.3") {
-    return "model-kimi-k3";
+    return DEEPSEEK_1017_MODEL_KEY;
   }
   if (
     modelName === "model-glm-5.3-flash" ||
@@ -1078,7 +1072,7 @@ export function shouldRetryAbliterationError(
 
 const CONTENT_FILTER_RETRY_CANDIDATES = [
   "model-glm-5.3",
-  "model-kimi-k3",
+  DEEPSEEK_1017_MODEL_KEY,
   "model-grok-4.6",
 ] as const satisfies readonly ModelName[];
 
@@ -1208,8 +1202,6 @@ const OPENROUTER_RESPONSE_MODEL_COST_KEYS: Record<string, string> = {
   // Keep historical responses separate from the active 1017 snapshot above.
   "deepseek/deepseek-v4.1-flash": "model-deepseek-v4-flash-vision",
   "deepseek/deepseek-v4.1-flash-20260910": "model-deepseek-v4-flash-vision",
-  "moonshotai/kimi-k3": "model-kimi-k3",
-  "moonshotai/kimi-k3-20260715": "model-kimi-k3",
 };
 
 function resolveOpenRouterResponseModelCostKey(

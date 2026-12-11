@@ -240,7 +240,7 @@ describe("resolveAgentModelForImageToolResults", () => {
       for (const modelName of [
         "model-grok-4.6",
         "model-deepseek-v4.1-flash-1017-pro",
-        "model-kimi-k3",
+        "model-grok-4.6-bedrock",
         "model-inference-cyber",
       ]) {
         expect(
@@ -510,8 +510,12 @@ describe("resolveAgentModelForImageToolResults", () => {
       ),
     ).toBe("model-deepseek-v4-pro");
     expect(
-      resolveAgentModelForImageToolResults("model-kimi-k3", "agent", true),
-    ).toBe("model-kimi-k3");
+      resolveAgentModelForImageToolResults(
+        "model-grok-4.6-bedrock",
+        "agent",
+        true,
+      ),
+    ).toBe("model-grok-4.6-bedrock");
     expect(
       resolveAgentModelForImageToolResults("model-grok-4.6-pro", "agent", true),
     ).toBe("model-grok-4.6-pro");

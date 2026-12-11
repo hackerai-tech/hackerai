@@ -40,7 +40,6 @@ jest.mock("@/lib/ai/inference", () => ({
 }));
 const mockSummaryModels = new Map<string, LanguageModel>();
 jest.mock("@/lib/ai/providers", () => ({
-  KIMI_K3_SLUG: "moonshotai/kimi-k3",
   myProvider: {
     languageModel: (name: string) => {
       const model = mockSummaryModels.get(name);

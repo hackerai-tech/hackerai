@@ -16,12 +16,10 @@ import {
   getModelDisplayName,
   isAnthropicModel,
   isDeepSeekModel,
-  isKimiModel,
   createTrackedProvider,
   myProvider,
   MALFORMED_PDF_USER_RESPONSE,
   makeOpenRouterToolChoiceCompatibleWithXaiReasoning,
-  normalizeOpenRouterRequestForKimi,
   OPENROUTER_REQUEST_MAX_BYTES,
   PDF_PARSER_ENGINE_HEADER,
   PDF_PARSER_RECOVERY_HEADER,
@@ -277,10 +275,6 @@ describe("provider registry", () => {
         .modelId,
     ).toBe("z-ai/glm-5.3");
     expect(
-      (myProvider.languageModel("model-kimi-k3") as { modelId: string })
-        .modelId,
-    ).toBe("moonshotai/kimi-k3");
-    expect(
       (myProvider.languageModel("fallback-agent-model") as { modelId: string })
         .modelId,
     ).toBe("x-ai/grok-4.6");
@@ -310,13 +304,11 @@ describe("provider registry", () => {
     ).toBe("August 2026");
     expect(getModelDisplayName("model-glm-5.3")).toBe("Z.ai GLM 5.3");
     expect(getModelCutoffDate("model-glm-5.3")).toBeUndefined();
-    expect(getModelDisplayName("model-kimi-k3")).toBe("Moonshot Kimi K3");
     expect(getModelDisplayName("title-generator-model")).toBe("GLM 5.3 Flash");
   });
 
-  it("applies Kimi rather than Anthropic provider behavior to Kimi K3", () => {
-    expect(isKimiModel("model-kimi-k3")).toBe(true);
-    expect(isAnthropicModel("model-kimi-k3")).toBe(false);
+  it("identifies Anthropic routes without matching other models", () => {
+    expect(isAnthropicModel("model-grok-4.6")).toBe(false);
     expect(isAnthropicModel("anthropic/claude-opus-4.6")).toBe(true);
   });
 
@@ -370,6 +362,7 @@ describe("provider registry", () => {
     "model-minimax-m3",
     "model-kimi-k2.6",
     "model-kimi-k2.7-code",
+    "model-kimi-k3",
     "model-deepseek-v4-flash",
     "fallback-grok-4.5",
   ])("does not register retired route %s", (modelName) => {
@@ -380,7 +373,7 @@ describe("provider registry", () => {
 describe("sanitizeOpenRouterEncryptedReasoning", () => {
   it("strips encrypted reasoning details when an OpenRouter fallback can route to xAI", () => {
     const body = {
-      model: "moonshotai/kimi-k3",
+      model: "deepseek/deepseek-v4.1-flash-1017",
       models: ["x-ai/grok-4.6"],
       messages: [
         {
@@ -450,7 +443,7 @@ describe("sanitizeOpenRouterEncryptedReasoning", () => {
   it("strips encrypted reasoning from non-xAI routes", () => {
     const body = {
       model: "deepseek/deepseek-v4-flash-0731",
-      models: ["z-ai/glm-5.3", "moonshotai/kimi-k3"],
+      models: ["z-ai/glm-5.3", "deepseek/deepseek-v4.1-flash-1017"],
       messages: [
         {
           role: "assistant",
@@ -571,97 +564,11 @@ describe("sanitizeOpenRouterEncryptedReasoning", () => {
   });
 });
 
-describe("normalizeOpenRouterRequestForKimi", () => {
-  it("repairs missing chat tool-call IDs and removes unmatchable results", () => {
-    const body = {
-      model: "moonshotai/kimi-k3",
-      messages: [
-        {
-          role: "assistant",
-          tool_calls: [
-            { id: "call_1", function: { name: "first", arguments: "{}" } },
-            { id: "", function: { name: "second", arguments: "{}" } },
-          ],
-        },
-        { role: "tool", tool_call_id: "call_1", content: "first result" },
-        { role: "tool", content: "second result" },
-        { role: "tool", tool_call_id: "orphan", content: "orphan result" },
-      ],
-    };
-
-    const result = normalizeOpenRouterRequestForKimi(body);
-
-    expect(result.changed).toBe(true);
-    expect(result.body).toEqual({
-      ...body,
-      messages: [
-        {
-          role: "assistant",
-          tool_calls: [
-            { id: "call_1", function: { name: "first", arguments: "{}" } },
-            {
-              id: "hackerai_recovered_0_1",
-              function: { name: "second", arguments: "{}" },
-            },
-          ],
-        },
-        { role: "tool", tool_call_id: "call_1", content: "first result" },
-        {
-          role: "tool",
-          tool_call_id: "hackerai_recovered_0_1",
-          content: "second result",
-        },
-      ],
-    });
-  });
-
-  it("repairs Responses API function-call output IDs", () => {
-    const body = {
-      model: "moonshotai/kimi-k3",
-      input: [
-        { type: "function_call", call_id: "", name: "lookup" },
-        { type: "function_call_output", output: "done" },
-      ],
-    };
-
-    expect(normalizeOpenRouterRequestForKimi(body)).toEqual({
-      changed: true,
-      body: {
-        ...body,
-        input: [
-          {
-            type: "function_call",
-            call_id: "hackerai_recovered_0",
-            name: "lookup",
-          },
-          {
-            type: "function_call_output",
-            call_id: "hackerai_recovered_0",
-            output: "done",
-          },
-        ],
-      },
-    });
-  });
-
-  it("leaves non-Kimi requests untouched", () => {
-    const body = {
-      model: "deepseek/deepseek-v4-flash-0731",
-      messages: [{ role: "tool", content: "missing id" }],
-    };
-
-    expect(normalizeOpenRouterRequestForKimi(body)).toEqual({
-      body,
-      changed: false,
-    });
-  });
-});
-
 describe("makeOpenRouterToolChoiceCompatibleWithXaiReasoning", () => {
   it("preserves forced tool choice and reasoning on a non-xAI fallback", () => {
     const body = {
       model: "x-ai/grok-4.6",
-      models: ["x-ai/grok-4.6-20260810", "moonshotai/kimi-k3"],
+      models: ["x-ai/grok-4.6-20260810", "deepseek/deepseek-v4.1-flash-1017"],
       reasoning: { enabled: true, effort: "high" },
       tool_choice: { type: "function", function: { name: "wait_for_agents" } },
     };
@@ -669,7 +576,7 @@ describe("makeOpenRouterToolChoiceCompatibleWithXaiReasoning", () => {
     expect(makeOpenRouterToolChoiceCompatibleWithXaiReasoning(body)).toEqual({
       changed: true,
       body: {
-        model: "moonshotai/kimi-k3",
+        model: "deepseek/deepseek-v4.1-flash-1017",
         reasoning: { enabled: true, effort: "high" },
         tool_choice: body.tool_choice,
       },
@@ -679,7 +586,7 @@ describe("makeOpenRouterToolChoiceCompatibleWithXaiReasoning", () => {
   it("preserves the remaining non-xAI fallback order after promotion", () => {
     const body = {
       model: "x-ai/grok-4.6",
-      models: ["z-ai/glm-5.3", "moonshotai/kimi-k3"],
+      models: ["deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.3"],
       reasoning: { enabled: true, effort: "high" },
       tool_choice: "required",
     };
@@ -687,8 +594,8 @@ describe("makeOpenRouterToolChoiceCompatibleWithXaiReasoning", () => {
     expect(makeOpenRouterToolChoiceCompatibleWithXaiReasoning(body)).toEqual({
       changed: true,
       body: {
-        model: "z-ai/glm-5.3",
-        models: ["moonshotai/kimi-k3"],
+        model: "deepseek/deepseek-v4.1-flash-1017",
+        models: ["z-ai/glm-5.3"],
         reasoning: { enabled: true, effort: "high" },
         tool_choice: "required",
       },
@@ -737,7 +644,7 @@ describe("makeOpenRouterToolChoiceCompatibleWithXaiReasoning", () => {
   it("keeps the existing disabled-reasoning compatibility for older xAI routes", () => {
     const body = {
       model: "x-ai/grok-4.5",
-      models: ["moonshotai/kimi-k3"],
+      models: ["deepseek/deepseek-v4.1-flash-1017"],
       reasoning: { enabled: true, effort: "high" },
       tool_choice: "required",
     };
@@ -1105,7 +1012,7 @@ describe("OpenRouter request normalization", () => {
       method: "POST",
       body: JSON.stringify({
         model: "deepseek/deepseek-v4-flash-0731",
-        models: ["z-ai/glm-5.3", "moonshotai/kimi-k3"],
+        models: ["z-ai/glm-5.3", "deepseek/deepseek-v4.1-flash-1017"],
         messages: [
           {
             role: "assistant",
@@ -1125,7 +1032,10 @@ describe("OpenRouter request normalization", () => {
 
     const requestBody = JSON.parse(fetchMock.mock.calls[0][1].body);
     expect(requestBody.model).toBe("deepseek/deepseek-v4-flash-0731");
-    expect(requestBody.models).toEqual(["z-ai/glm-5.3", "moonshotai/kimi-k3"]);
+    expect(requestBody.models).toEqual([
+      "z-ai/glm-5.3",
+      "deepseek/deepseek-v4.1-flash-1017",
+    ]);
     expect(requestBody.messages).toEqual([
       { role: "assistant", content: "A prior Agent step completed." },
       { role: "user", content: "Summarize the next step." },
@@ -1135,7 +1045,7 @@ describe("OpenRouter request normalization", () => {
     );
   });
 
-  it("routes a forced Grok tool step through Kimi without disabling reasoning", async () => {
+  it("routes a forced Grok tool step through DeepSeek without disabling reasoning", async () => {
     const fetchMock = jest
       .fn()
       .mockResolvedValueOnce(new Response("ok", { status: 200 }));
@@ -1151,7 +1061,7 @@ describe("OpenRouter request normalization", () => {
       method: "POST",
       body: JSON.stringify({
         model: "x-ai/grok-4.6",
-        models: ["moonshotai/kimi-k3"],
+        models: ["deepseek/deepseek-v4.1-flash-1017"],
         reasoning: { enabled: true, effort: "high" },
         tool_choice: toolChoice,
         messages: [{ role: "user", content: "Wait for delegated results." }],
@@ -1160,61 +1070,11 @@ describe("OpenRouter request normalization", () => {
 
     const requestBody = JSON.parse(fetchMock.mock.calls[0][1].body);
     expect(requestBody).toMatchObject({
-      model: "moonshotai/kimi-k3",
+      model: "deepseek/deepseek-v4.1-flash-1017",
       reasoning: { enabled: true, effort: "high" },
       tool_choice: toolChoice,
     });
     expect(requestBody.models).toBeUndefined();
-  });
-
-  it("applies Kimi transcript repair and xAI tool-choice compatibility together", async () => {
-    const fetchMock = jest
-      .fn()
-      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
-    const patchedFetch = createOpenRouterPatchFetch(
-      fetchMock as unknown as typeof fetch,
-    );
-
-    await patchedFetch("https://openrouter.test/chat", {
-      method: "POST",
-      body: JSON.stringify({
-        model: "moonshotai/kimi-k3",
-        models: ["x-ai/grok-4.6"],
-        reasoning: { enabled: true, effort: "high" },
-        tool_choice: {
-          type: "function",
-          function: { name: "wait_for_agents" },
-        },
-        messages: [
-          {
-            role: "assistant",
-            tool_calls: [{ id: "", function: { name: "wait_for_agents" } }],
-          },
-          { role: "tool", content: "agents complete" },
-        ],
-      }),
-    });
-
-    const requestBody = JSON.parse(fetchMock.mock.calls[0][1].body);
-    expect(requestBody.reasoning).toEqual({ enabled: false, effort: "high" });
-    expect(requestBody.models).toEqual(["x-ai/grok-4.6"]);
-    expect(requestBody.messages).toEqual([
-      {
-        role: "assistant",
-        reasoning: ".",
-        tool_calls: [
-          {
-            id: "hackerai_recovered_0_0",
-            function: { name: "wait_for_agents" },
-          },
-        ],
-      },
-      {
-        role: "tool",
-        tool_call_id: "hackerai_recovered_0_0",
-        content: "agents complete",
-      },
-    ]);
   });
 });
 
@@ -1813,11 +1673,9 @@ describe("OpenRouter PDF parser recovery", () => {
 });
 
 describe("supportsMultimodalToolResults", () => {
-  it("allows active Grok and Kimi routes for image tool results", () => {
+  it("allows active Grok fallback routes for image tool results", () => {
     expect(supportsMultimodalToolResults("fallback-agent-model")).toBe(true);
     expect(supportsMultimodalToolResults("fallback-ask-model")).toBe(true);
-    expect(supportsMultimodalToolResults("model-kimi-k3")).toBe(true);
-    expect(supportsMultimodalToolResults("moonshotai/kimi-k3")).toBe(true);
   });
 
   it("allows active multimodal keys and slugs used after image tool results", () => {
@@ -1861,6 +1719,7 @@ describe("supportsMultimodalToolResults", () => {
     "model-minimax-m3",
     "model-kimi-k2.6",
     "model-kimi-k2.7-code",
+    "model-kimi-k3",
     "model-deepseek-v4-flash",
     "fallback-grok-4.5",
   ])("does not classify retired route %s as multimodal", (modelName) => {

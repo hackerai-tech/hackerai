@@ -198,7 +198,7 @@ describe("Agent recovery leg routing", () => {
     return { state, streamCtx, ignored, route };
   };
 
-  // Ergo and Kimi share OpenRouter upstreams with DeepSeek.
+  // Ergo shares OpenRouter upstreams with DeepSeek.
   it("keeps every failed upstream ignored for the rest of a paid recovery", () => {
     const { state, streamCtx, ignored, route } = setup();
     state.providerError = inferenceNet502;

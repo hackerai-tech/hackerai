@@ -16,7 +16,7 @@ describe("subagent model routing", () => {
   it("runs children on the parent's selected model", () => {
     for (const parentModel of [
       "model-grok-4.6",
-      "model-kimi-k3",
+      "model-ergo-1.0-bedrock",
       "agent-model-free",
     ]) {
       expect(

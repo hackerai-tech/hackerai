@@ -98,7 +98,6 @@ describe("transport recovery provider exclusions", () => {
 // If the registry slug for a model changes, update both places intentionally.
 const GROK_4_5_SLUG = "x-ai/grok-4.5";
 const GROK_SLUG = "x-ai/grok-4.6";
-const KIMI_K3_SLUG = "moonshotai/kimi-k3";
 const GLM_SLUG = "z-ai/glm-5.3";
 const GLM_FLASH_SLUG = "z-ai/glm-5.3-flash";
 const DEEPSEEK_VISION_SLUG = "deepseek/deepseek-v4.1-flash-1017";
@@ -113,7 +112,6 @@ const HIGH_REASONING_ROUTES = [
   "model-grok-4.6",
   "model-deepseek-v4-pro-0813",
   "model-glm-5.3",
-  "model-kimi-k3",
   "fallback-agent-model",
   "fallback-ask-model",
 ] as const;
@@ -393,7 +391,7 @@ describe("buildProviderOptions fallback chain", () => {
     },
   );
 
-  it("resolves GLM 5.3 to Kimi K3", () => {
+  it("resolves GLM 5.3 to DeepSeek V4.1 Flash 1017", () => {
     const opts = buildProviderOptions(
       false,
       "user-1",
@@ -401,7 +399,7 @@ describe("buildProviderOptions fallback chain", () => {
       "agent",
     );
     expect(opts.openrouter).toMatchObject({
-      models: [KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG],
       user: "user-1",
     });
   });
@@ -452,23 +450,10 @@ describe("buildProviderOptions fallback chain", () => {
     ).toEqual([DEEPSEEK_V4_PRO_0813_SLUG]);
     expect(
       getFallbackSlugs("model-glm-5.3-flash", "ask", { subscription: "pro" }),
-    ).toEqual([DEEPSEEK_V4_PRO_0813_SLUG, KIMI_K3_SLUG]);
+    ).toEqual([DEEPSEEK_V4_PRO_0813_SLUG, DEEPSEEK_1017_SLUG]);
     expect(
       getFallbackSlugs("model-glm-5.3-flash", "ask", { subscription: "free" }),
-    ).toEqual([DEEPSEEK_V4_PRO_0813_SLUG, GLM_SLUG, KIMI_K3_SLUG]);
-  });
-
-  it("resolves Kimi K3 fallback through the active Grok route", () => {
-    const opts = buildProviderOptions(
-      false,
-      "user-1",
-      "model-kimi-k3",
-      "agent",
-    );
-    expect(opts.openrouter).toMatchObject({
-      models: [GROK_SLUG],
-      user: "user-1",
-    });
+    ).toEqual([DEEPSEEK_V4_PRO_0813_SLUG, GLM_SLUG, DEEPSEEK_1017_SLUG]);
   });
 
   it("excludes the model that actually returned content-filter from retry fallbacks", () => {
@@ -481,7 +466,7 @@ describe("buildProviderOptions fallback chain", () => {
     );
 
     expect(opts.openrouter).toMatchObject({
-      models: [KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG],
       user: "user-1",
     });
   });
@@ -494,7 +479,7 @@ describe("buildProviderOptions fallback chain", () => {
     ).toEqual([DEEPSEEK_V4_PRO_0813_SLUG, GLM_SLUG]);
   });
 
-  it("falls back from the Grok 4.6 agent route through GLM 5.3 then Kimi K3", () => {
+  it("falls back from the Grok 4.6 agent route through DeepSeek 1017 then GLM 5.3", () => {
     const opts = buildProviderOptions(
       false,
       "user-1",
@@ -502,12 +487,12 @@ describe("buildProviderOptions fallback chain", () => {
       "agent",
     );
     expect(opts.openrouter).toMatchObject({
-      models: [GLM_SLUG, KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG, GLM_SLUG],
       user: "user-1",
     });
   });
 
-  it("routes Pro vision through Grok 4.5 high with Kimi K3 fallback", () => {
+  it("routes Pro vision through Grok 4.5 high with DeepSeek 1017 fallback", () => {
     const opts = buildProviderOptions(
       true,
       "user-1",
@@ -516,12 +501,12 @@ describe("buildProviderOptions fallback chain", () => {
     );
     expect(opts.openrouter).toMatchObject({
       reasoning: { enabled: true, effort: "high" },
-      models: [KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG],
       user: "user-1",
     });
   });
 
-  it("routes Standard vision through Grok 4.5 medium with Kimi K3 fallback", () => {
+  it("routes Standard vision through Grok 4.5 medium with DeepSeek 1017 fallback", () => {
     const opts = buildProviderOptions(
       true,
       "user-1",
@@ -530,7 +515,7 @@ describe("buildProviderOptions fallback chain", () => {
     );
     expect(opts.openrouter).toMatchObject({
       reasoning: { enabled: true, effort: "medium" },
-      models: [KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG],
       user: "user-1",
     });
   });
@@ -656,7 +641,7 @@ describe("buildProviderOptions fallback chain", () => {
     ]);
   });
 
-  it("falls back from DeepSeek V4 Pro 0813 through GLM 5.3 then Kimi K3", () => {
+  it("falls back from DeepSeek V4 Pro 0813 through DeepSeek 1017 then GLM 5.3", () => {
     const opts = buildProviderOptions(
       false,
       "user-1",
@@ -665,7 +650,7 @@ describe("buildProviderOptions fallback chain", () => {
     );
     expect(opts.openrouter).toMatchObject({
       reasoning: { enabled: true, effort: "high" },
-      models: [GLM_SLUG, KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG, GLM_SLUG],
       user: "user-1",
     });
   });
@@ -674,7 +659,7 @@ describe("buildProviderOptions fallback chain", () => {
     const opts = buildProviderOptions(false, "user-1", "model-grok-4.6", "ask");
     expect(opts.openrouter).toMatchObject({
       reasoning: { enabled: true, effort: "high" },
-      models: [GLM_SLUG, KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG, GLM_SLUG],
       user: "user-1",
     });
     expect(opts.openrouter).not.toHaveProperty("plugins");
@@ -745,7 +730,7 @@ describe("buildProviderOptions fallback chain", () => {
     });
   });
 
-  it("keeps GLM fallback reasoning high over a lower scoped override", () => {
+  it("keeps high reasoning over a lower scoped override on DeepSeek Pro", () => {
     const opts = buildProviderOptions(
       false,
       "user-1",
@@ -760,7 +745,7 @@ describe("buildProviderOptions fallback chain", () => {
       enabled: true,
       effort: "high",
     });
-    expect(opts.openrouter.models).toEqual([GLM_SLUG, KIMI_K3_SLUG]);
+    expect(opts.openrouter.models).toEqual([DEEPSEEK_1017_SLUG, GLM_SLUG]);
   });
 
   it("allows a scoped reasoning override when Grok is not in the route", () => {
@@ -781,11 +766,11 @@ describe("buildProviderOptions fallback chain", () => {
     expect(opts.openrouter).not.toHaveProperty("models");
   });
 
-  it("allows the Kimi Max experiment to raise a Grok-backed route to max", () => {
+  it("allows a high-or-greater scoped override to raise a non-Max Grok route to max", () => {
     const opts = buildProviderOptions(
       true,
       "user-1",
-      "model-kimi-k3",
+      "model-grok-4.6",
       "agent",
       {
         reasoningOverride: { enabled: true, effort: "max" },
@@ -796,7 +781,7 @@ describe("buildProviderOptions fallback chain", () => {
       enabled: true,
       effort: "max",
     });
-    expect(opts.openrouter.models).toEqual([GROK_SLUG]);
+    expect(opts.openrouter.models).toEqual([DEEPSEEK_1017_SLUG, GLM_SLUG]);
   });
 
   it.each([
@@ -810,7 +795,7 @@ describe("buildProviderOptions fallback chain", () => {
       const opts = buildProviderOptions(
         true,
         "user-1",
-        "model-kimi-k3",
+        "model-grok-4.6",
         "agent",
         { reasoningOverride },
       );
@@ -908,17 +893,6 @@ describe("buildProviderOptions fallback chain", () => {
   );
 
   it("includes reasoning settings independent of fallback chain", () => {
-    const reasoning = buildProviderOptions(
-      true,
-      "user-1",
-      "model-kimi-k3",
-      "agent",
-    );
-    expect(reasoning.openrouter).toMatchObject({
-      reasoning: { enabled: true, effort: "high" },
-      models: [GROK_SLUG],
-    });
-
     const grokReasoning = buildProviderOptions(
       false,
       "user-1",
@@ -927,19 +901,19 @@ describe("buildProviderOptions fallback chain", () => {
     );
     expect(grokReasoning.openrouter).toMatchObject({
       reasoning: { enabled: true, effort: "high" },
-      models: [GLM_SLUG, KIMI_K3_SLUG],
+      models: [DEEPSEEK_1017_SLUG, GLM_SLUG],
     });
 
     const multimodal = buildProviderOptions(
       true,
       "user-1",
-      "model-kimi-k3",
+      "model-grok-4.6",
       "agent",
       { hasMultimodalToolResults: true },
     );
     expect(multimodal.openrouter).toMatchObject({
       reasoning: { enabled: true, effort: "high" },
-      models: [GROK_SLUG],
+      models: [DEEPSEEK_1017_SLUG, GLM_SLUG],
     });
   });
 });
@@ -1118,15 +1092,15 @@ describe("getRetryFallbackModel", () => {
     );
   });
 
-  it("retries the Grok 4.5 Standard vision route with Kimi K3", () => {
+  it("retries the Grok 4.5 Standard vision route with DeepSeek 1017", () => {
     expect(getRetryFallbackModel("model-grok-4.5", "ask")).toBe(
-      "model-kimi-k3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
   });
 
-  it("retries the Grok 4.5 Pro vision route with Kimi K3", () => {
+  it("retries the Grok 4.5 Pro vision route with DeepSeek 1017", () => {
     expect(getRetryFallbackModel("model-grok-4.5-pro", "agent")).toBe(
-      "model-kimi-k3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
   });
 
@@ -1166,7 +1140,7 @@ describe("getRetryFallbackModel", () => {
       getRetryFallbackModel("model-grok-4.6", "ask", undefined, {
         subscription: "pro",
       }),
-    ).toBe("model-kimi-k3");
+    ).toBe(DEEPSEEK_1017_MODEL_KEY);
     expect(
       getRetryFallbackModel("model-glm-5.3-flash", "ask", undefined, {
         subscription: "pro",
@@ -1188,15 +1162,9 @@ describe("getRetryFallbackModel", () => {
     );
   });
 
-  it("retries Kimi K3 with the active Grok route", () => {
-    expect(getRetryFallbackModel("model-kimi-k3", "agent")).toBe(
-      "model-grok-4.6",
-    );
-  });
-
-  it("retries the Grok-backed paid Ask route with GLM 5.3", () => {
+  it("retries the Grok-backed Ask route with DeepSeek 1017", () => {
     expect(getRetryFallbackModel("model-grok-4.6", "ask")).toBe(
-      "model-glm-5.3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
   });
 });
@@ -1296,7 +1264,7 @@ describe("getContentFilterRetryModel", () => {
       getContentFilterRetryModel(
         "model-grok-4.6",
         "agent",
-        "moonshotai/kimi-k3-20260715",
+        "deepseek/deepseek-v4.1-flash-20261017",
         undefined,
         { subscription: "pro" },
       ),
@@ -1308,7 +1276,7 @@ describe("getContentFilterRetryModel", () => {
       getContentFilterRetryModel(
         "model-grok-4.6",
         "agent",
-        "moonshotai/kimi-k3-20260715",
+        "deepseek/deepseek-v4.1-flash-20261017",
       ),
     ).toBe("model-glm-5.3");
   });
@@ -1381,16 +1349,6 @@ describe("resolveServedModelForCostAccounting", () => {
     ).toBe("model-grok-4.6");
   });
 
-  it("maps a Kimi K3 slug served from free Agent fallback back to the local cost key", () => {
-    expect(
-      resolveServedModelForCostAccounting({
-        modelName: "agent-model-free",
-        responseModel: KIMI_K3_SLUG,
-        mode: "agent",
-      }),
-    ).toBe("model-kimi-k3");
-  });
-
   it("maps a direct Grok provider slug back to the Grok 4.6 cost key", () => {
     expect(
       resolveServedModelForCostAccounting({
@@ -1399,26 +1357,6 @@ describe("resolveServedModelForCostAccounting", () => {
         mode: "ask",
       }),
     ).toBe("model-grok-4.6");
-  });
-
-  it("maps a Grok slug served from Kimi K3 fallback to the active cost key", () => {
-    expect(
-      resolveServedModelForCostAccounting({
-        modelName: "model-kimi-k3",
-        responseModel: GROK_SLUG,
-        mode: "agent",
-      }),
-    ).toBe("model-grok-4.6");
-  });
-
-  it("maps the dated Kimi K3 provider slug back to the Kimi K3 cost key", () => {
-    expect(
-      resolveServedModelForCostAccounting({
-        modelName: "model-does-not-exist",
-        responseModel: "moonshotai/kimi-k3-20260715",
-        mode: "agent",
-      }),
-    ).toBe("model-kimi-k3");
   });
 
   it("maps HackerAI Pro primary and fallback usage to their exact cost keys", () => {
@@ -1439,10 +1377,10 @@ describe("resolveServedModelForCostAccounting", () => {
     expect(
       resolveServedModelForCostAccounting({
         modelName: "model-grok-4.5-pro",
-        responseModel: KIMI_K3_SLUG,
+        responseModel: DEEPSEEK_1017_SLUG,
         mode: "agent",
       }),
-    ).toBe("model-kimi-k3");
+    ).toBe(DEEPSEEK_1017_MODEL_KEY);
   });
 
   it("maps Standard Agent Grok 4.5 primary and fallback usage to exact cost keys", () => {
@@ -1463,10 +1401,10 @@ describe("resolveServedModelForCostAccounting", () => {
     expect(
       resolveServedModelForCostAccounting({
         modelName: "model-grok-4.5",
-        responseModel: KIMI_K3_SLUG,
+        responseModel: DEEPSEEK_1017_SLUG,
         mode: "agent",
       }),
-    ).toBe("model-kimi-k3");
+    ).toBe(DEEPSEEK_1017_MODEL_KEY);
   });
 
   it("maps GLM 5.3 provider response slugs back to the active cost key", () => {
@@ -1514,18 +1452,18 @@ describe("Agent Max explicit provider recovery", () => {
       ).toBe(snapshot);
     },
   );
-  it("keeps Ask Max and non-Max Agent recovery unchanged", () => {
+  it("keeps Ask Max and non-Max Agent recovery aligned with DeepSeek 1017", () => {
     expect(getRetryFallbackModel("model-grok-4.6", "ask", "hackerai-max")).toBe(
-      "model-glm-5.3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
     expect(getRetryFallbackModel("model-glm-5.3", "ask", "hackerai-max")).toBe(
-      "model-kimi-k3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
     expect(getRetryFallbackModel("model-grok-4.6", "agent")).toBe(
-      "model-glm-5.3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
     expect(getRetryFallbackModel("model-glm-5.3", "agent")).toBe(
-      "model-kimi-k3",
+      DEEPSEEK_1017_MODEL_KEY,
     );
     expect(getRetryFallbackModel(snapshot, "agent", "hackerai-pro")).not.toBe(
       snapshot,
@@ -1546,7 +1484,7 @@ describe("Agent Max explicit provider recovery", () => {
       "agent",
       "hackerai-max",
     );
-    // A lower override from the original route (e.g. Kimi experiment) or an
+    // A lower override from the original route or an
     // excluded refusing model cannot weaken reasoning or add a fallback.
     const options = buildProviderOptions(true, "user-1", retryModel, "agent", {
       selectedModelOverride: "hackerai-max",
