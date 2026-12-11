@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect } from "react";
-import { ChevronDown, ChevronUp } from "lucide-react";
+import { ChevronUp } from "lucide-react";
 import type { ChatStatus } from "@/types";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import {
@@ -108,17 +108,18 @@ export const TodoPanel = ({ status, placement = "chat" }: TodoPanelProps) => {
             {headerCounter}
           </span>
         )}
-        {isExpanded ? (
-          <ChevronDown className="w-4 h-4 text-muted-foreground flex-shrink-0" />
-        ) : (
-          <ChevronUp className="w-4 h-4 text-muted-foreground flex-shrink-0" />
-        )}
+        <ChevronUp
+          className={`w-4 h-4 text-muted-foreground flex-shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
+            isExpanded ? "rotate-180" : ""
+          }`}
+          aria-hidden="true"
+        />
       </button>
 
       {/* Todo List - Collapsible */}
       {isExpanded && (
         <div
-          className={`border-t border-border px-4 py-3 space-y-2 overflow-y-auto ${listMaxHeightClass}`}
+          className={`border-t border-border px-4 py-3 space-y-2 overflow-y-auto animate-in fade-in-0 slide-in-from-bottom-1 duration-150 motion-reduce:animate-none ${listMaxHeightClass}`}
         >
           {uniqueTodos.map((todo) => (
             <SharedTodoItem key={todo.id} todo={todo} isPaused={isPaused} />

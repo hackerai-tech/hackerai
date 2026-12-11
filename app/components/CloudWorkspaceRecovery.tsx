@@ -17,9 +17,11 @@ const steps: Record<string, string> = {
 };
 export function CloudWorkspaceRecovery({
   surface = "cloud_connection_error",
+  chatId,
   onSettled,
 }: {
   surface?: "cloud_connection_error" | "workspace_status" | "workspace_dialog";
+  chatId?: string;
   onSettled?: () => void;
 }) {
   const admission = useContext(CloudRecoveryAdmissionContext);
@@ -45,6 +47,14 @@ export function CloudWorkspaceRecovery({
   const checks = useRef(0);
   const exposed = useRef<string | null>(null);
   const statusReadGeneration = useRef(0);
+  const lastChatIdRef = useRef(chatId);
+  useEffect(() => {
+    if (lastChatIdRef.current === chatId) return;
+    lastChatIdRef.current = chatId;
+    if (view.status === "recovered") {
+      setObservedRecovery(false);
+    }
+  }, [chatId, view.status]);
   const updateView = useCallback(
     (next: RecoveryView) => {
       if (

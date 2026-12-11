@@ -81,9 +81,13 @@ import { useMoveChatToProjectAction } from "../hooks/useMoveChatToProjectAction"
 import type { SidebarChatDragData } from "./sidebar-chat-drag";
 import { formatTaskTitle, formatTaskUiCopy } from "@/app/utils/task-ui-copy";
 import { useSidebarProjectList } from "@/app/contexts/SidebarProjectList";
+import { useOptionalChatRoutePresentation } from "@/app/contexts/ChatRoutePresentationContext";
 import { useSidebarTaskUnreadCompletion } from "@/app/hooks/useSidebarTaskUnreadCompletion";
 import type { SidebarInputReason } from "./sidebar-chat-status";
-import { getRouteChatIdFromPathname } from "./chat-route";
+import {
+  getRouteChatIdFromPathname,
+  NEW_CHAT_OPTIMISTIC_ID,
+} from "./chat-route";
 
 const ShareDialog = dynamic(
   () => import("./ShareDialog").then((module) => module.ShareDialog),
@@ -156,7 +160,9 @@ const ChatItem: React.FC<ChatItemProps> = ({
     setOptimisticChatId,
   } = useGlobalStateActions();
   const optimisticChatId = useOptimisticChatId();
+  const routePresentation = useOptionalChatRoutePresentation();
   const isMobile = useIsMobile();
+  const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const renameChat = useMutation(api.chats.renameChat);
   const pinChat = usePinChat();
   const unpinChat = useUnpinChat();
@@ -240,10 +246,54 @@ const ChatItem: React.FC<ChatItemProps> = ({
   });
 
   useEffect(() => {
-    if (optimisticChatId && optimisticChatId === routeChatId) {
+    if (
+      optimisticChatId &&
+      (optimisticChatId === routeChatId ||
+        (optimisticChatId === NEW_CHAT_OPTIMISTIC_ID && routeChatId === null))
+    ) {
       setOptimisticChatId(null);
     }
   }, [optimisticChatId, routeChatId, setOptimisticChatId]);
+
+  useEffect(() => {
+    return () => {
+      if (prefetchTimerRef.current) {
+        clearTimeout(prefetchTimerRef.current);
+      }
+    };
+  }, []);
+
+  const schedulePrefetch = () => {
+    if (
+      isCurrentlyActive ||
+      isMobile ||
+      typeof router.prefetch !== "function"
+    ) {
+      return;
+    }
+    if (prefetchTimerRef.current) {
+      clearTimeout(prefetchTimerRef.current);
+    }
+    prefetchTimerRef.current = setTimeout(() => {
+      prefetchTimerRef.current = null;
+      router.prefetch(`/c/${id}`);
+    }, 100);
+  };
+
+  const cancelPrefetch = () => {
+    if (prefetchTimerRef.current) {
+      clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = null;
+    }
+  };
+
+  const scheduleAfterDropdownClose = (openDialog: () => void) => {
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => requestAnimationFrame(openDialog));
+      return;
+    }
+    setTimeout(openDialog, 16);
+  };
 
   const handleClick = () => {
     // Don't navigate if dialog is open or dropdown is open
@@ -265,6 +315,12 @@ const ChatItem: React.FC<ChatItemProps> = ({
     }
 
     markSidebarTaskVisited(id, Math.max(Date.now(), lastRunFinishedAt ?? 0));
+    routePresentation?.setChatPreview({
+      id,
+      title,
+      ...(branchedFromTitle ? { branchedFromTitle } : {}),
+      ...(shareId ? { shareId } : {}),
+    });
 
     // Clear input and transient state only when switching to a different chat
     if (!isCurrentlyActive) {
@@ -284,9 +340,9 @@ const ChatItem: React.FC<ChatItemProps> = ({
     e.stopPropagation();
     setIsDropdownOpen(false);
 
-    setTimeout(() => {
+    scheduleAfterDropdownClose(() => {
       setShowDeleteDialog(true);
-    }, 50);
+    });
   };
 
   const handleDeleteConfirm = async () => {
@@ -310,8 +366,9 @@ const ChatItem: React.FC<ChatItemProps> = ({
       );
       setShowDeleteDialog(false);
 
-      // Remove draft from localStorage immediately after successful deletion
+      // Remove draft and cached previews immediately after successful deletion
       removeDraft(id);
+      routePresentation?.evictChatCache(id);
 
       // Return home only if the deleted chat still owns navigation: it was
       // active, the live route still shows it, and no newer navigation began.
@@ -344,27 +401,24 @@ const ChatItem: React.FC<ChatItemProps> = ({
   const handleRename = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    // Close dropdown first, then open dialog with a small delay to avoid focus conflicts
+    // Close dropdown first, then open dialog on the next paint to avoid focus conflicts
     setIsDropdownOpen(false);
     setEditTitle(taskTitle); // Set the current title when opening dialog
     renameBaselineRef.current = taskTitle;
 
-    // Small delay to ensure dropdown is fully closed before opening dialog
-    setTimeout(() => {
+    scheduleAfterDropdownClose(() => {
       setShowRenameDialog(true);
-    }, 50);
+    });
   };
 
   const handleShare = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    // Close dropdown first, then open share dialog
     setIsDropdownOpen(false);
 
-    // Small delay to ensure dropdown is fully closed before opening dialog
-    setTimeout(() => {
+    scheduleAfterDropdownClose(() => {
       setShowShareDialog(true);
-    }, 50);
+    });
   };
 
   const handleMoveToProject = (e: React.MouseEvent) => {
@@ -372,14 +426,14 @@ const ChatItem: React.FC<ChatItemProps> = ({
     e.stopPropagation();
     setIsDropdownOpen(false);
 
-    setTimeout(() => {
+    scheduleAfterDropdownClose(() => {
       setShowMoveProjectDialog(true);
-    }, 50);
+    });
   };
 
   const handleCreateProject = () => {
     setIsDropdownOpen(false);
-    window.setTimeout(() => setShowCreateProjectDialog(true), 50);
+    scheduleAfterDropdownClose(() => setShowCreateProjectDialog(true));
   };
 
   const handlePin = async (e: React.MouseEvent) => {
@@ -495,21 +549,31 @@ const ChatItem: React.FC<ChatItemProps> = ({
         showDeleteDialog ||
         isDragging
           ? undefined
-          : { contentVisibility: "auto", containIntrinsicSize: "auto 20px" }
+          : { contentVisibility: "auto", containIntrinsicSize: "auto 36px" }
       }
-      className={`group relative flex w-full cursor-pointer select-none items-center rounded-lg py-2 pe-0.5 ${rowStartPaddingClass} hover:bg-sidebar-accent/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${
+      className={`group relative flex w-full cursor-pointer select-none items-center rounded-lg py-2 pe-0.5 ${rowStartPaddingClass} transition-colors duration-150 motion-reduce:transition-none hover:bg-sidebar-accent/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${
         isCurrentlyActive
           ? "bg-sidebar-accent text-sidebar-accent-foreground"
           : ""
       } ${isDragging ? "opacity-50" : ""}`}
       {...(!isMobile ? dragAttributes : {})}
       {...(!isMobile ? dragListeners : {})}
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => setIsHovered(false)}
-      onFocus={() => setIsFocusedWithin(true)}
+      onMouseEnter={() => {
+        setIsHovered(true);
+        schedulePrefetch();
+      }}
+      onMouseLeave={() => {
+        setIsHovered(false);
+        cancelPrefetch();
+      }}
+      onFocus={() => {
+        setIsFocusedWithin(true);
+        schedulePrefetch();
+      }}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) {
           setIsFocusedWithin(false);
+          cancelPrefetch();
         }
       }}
       onClick={handleClick}

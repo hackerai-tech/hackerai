@@ -7,9 +7,10 @@ import Loading from "@/components/ui/loading";
 import { usePricingDialog } from "../../../hooks/usePricingDialog";
 import { useGlobalState } from "../../../contexts/GlobalState";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
-import { use, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useHasAuthenticatedBefore } from "@/app/hooks/useHasAuthenticatedBefore";
+import { useHasPersistentChatHost } from "@/app/components/ChatLayout";
 
 const PricingDialog = dynamic(
   () => import("../../../components/PricingDialog"),
@@ -18,9 +19,7 @@ const PricingDialog = dynamic(
   },
 );
 
-export default function Page(props: { params: Promise<{ id: string }> }) {
-  const params = use(props.params);
-  const chatId = params.id;
+export default function Page() {
   const router = useRouter();
   const { subscription } = useGlobalState();
   const billingEnabled = useBillingEnabled();
@@ -28,6 +27,7 @@ export default function Page(props: { params: Promise<{ id: string }> }) {
     usePricingDialog(subscription);
   const { isLoading, isAuthenticated } = useConvexAuth();
   const hasAuthHint = useHasAuthenticatedBefore();
+  const hasPersistentChatHost = useHasPersistentChatHost();
 
   const shouldRenderChat = isAuthenticated || (isLoading && hasAuthHint);
   const [hasOpenedPricing, setHasOpenedPricing] = useState(showPricing);
@@ -43,8 +43,8 @@ export default function Page(props: { params: Promise<{ id: string }> }) {
 
   return (
     <>
-      {shouldRenderChat ? (
-        <Chat key={chatId} autoResume={true} />
+      {hasPersistentChatHost ? null : shouldRenderChat ? (
+        <Chat autoResume={true} />
       ) : (
         <div className="h-full bg-background flex flex-col overflow-hidden">
           <div className="flex-1 flex items-center justify-center">

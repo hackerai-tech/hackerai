@@ -141,7 +141,7 @@ function CollapsibleChatSection({
             {title}
           </span>
           <ChevronRight
-            className={`size-3.5 shrink-0 text-sidebar-foreground/45 transition-[transform,opacity] ${
+            className={`size-3.5 shrink-0 text-sidebar-foreground/45 transition-[transform,opacity] duration-150 ease-out motion-reduce:transition-none ${
               open
                 ? "rotate-90 opacity-0 group-hover/chat-section:opacity-100"
                 : "opacity-100"
@@ -153,7 +153,14 @@ function CollapsibleChatSection({
         {action}
       </div>
 
-      {open ? <div id={contentId}>{children}</div> : null}
+      {open ? (
+        <div
+          id={contentId}
+          className="animate-in fade-in-0 slide-in-from-top-1 duration-150 motion-reduce:animate-none"
+        >
+          {children}
+        </div>
+      ) : null}
     </section>
   );
 }

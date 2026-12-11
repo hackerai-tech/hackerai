@@ -25,16 +25,26 @@ const HACKING_QUESTIONS = [
     name ? `What's on your mind, ${name}?` : "What's on your mind?",
 ];
 
-export const HackingSuggestions = () => {
+function pickGreetingIndex(chatId: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < chatId.length; i += 1) {
+    hash ^= chatId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return Math.abs(hash) % HACKING_QUESTIONS.length;
+}
+
+export const HackingSuggestions = ({ chatId }: { chatId?: string }) => {
   const { user } = useAuth();
   const name = user?.firstName || undefined;
-  const [questionFn] = useState(
-    () =>
-      HACKING_QUESTIONS[Math.floor(Math.random() * HACKING_QUESTIONS.length)],
+  const [fallbackIndex] = useState(() =>
+    Math.floor(Math.random() * HACKING_QUESTIONS.length),
   );
+  const questionFn =
+    HACKING_QUESTIONS[chatId ? pickGreetingIndex(chatId) : fallbackIndex];
 
   return (
-    <div className="relative mb-4 flex flex-col items-center px-4 text-center md:mb-6">
+    <div className="relative mb-4 flex flex-col items-center px-4 text-center md:mb-6 chat-view-enter">
       <h1 className="flex items-center gap-1 text-xl font-medium leading-none text-foreground sm:text-2xl md:gap-0 md:text-3xl">
         <span className="min-h-6 pt-0.5 tracking-tight sm:min-h-7 md:min-h-8 md:pt-0">
           {questionFn(name)}

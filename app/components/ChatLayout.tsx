@@ -1,12 +1,21 @@
 "use client";
 
-import { useEffect, useRef, useState, useCallback } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  useCallback,
+} from "react";
 import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
+import Loading from "@/components/ui/loading";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useCompactTaskSidebar } from "@/hooks/use-workspace-layout";
 import { useGlobalState } from "../contexts/GlobalState";
 import { ChatLayoutListsProvider } from "../contexts/ChatLayoutLists";
+import { useOptionalChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
 import { useChats } from "../hooks/useChats";
 import { useProjects } from "../hooks/useProjects";
 import { SidebarProvider } from "@/components/ui/sidebar";
@@ -15,10 +24,32 @@ import { KeyboardShortcuts } from "./KeyboardShortcuts";
 import { hasOpenShortcutOverlay } from "@/lib/keyboard-shortcuts";
 import { ConvexErrorBoundary } from "./ConvexErrorBoundary";
 import { AgentInputNotifications } from "./AgentInputNotifications";
+import { getRouteChatIdFromPathname } from "./chat-route";
 import {
   loadSettingsDialog,
   onOpenSettingsDialog,
 } from "@/lib/utils/settings-dialog";
+
+const PersistentChatHostContext = createContext(false);
+
+export const useHasPersistentChatHost = () =>
+  useContext(PersistentChatHostContext);
+
+const PersistentChat = dynamic(
+  () => import("./chat").then((module) => module.Chat),
+  {
+    loading: () => (
+      <div className="h-full bg-background flex flex-col overflow-hidden">
+        <div className="flex-1 flex items-center justify-center">
+          <Loading />
+        </div>
+      </div>
+    ),
+  },
+);
+
+const isChatRoutePathname = (pathname: string | null | undefined) =>
+  pathname === "/" || Boolean(getRouteChatIdFromPathname(pathname));
 
 const SettingsDialog = dynamic(
   () => loadSettingsDialog().then((module) => module.SettingsDialog),
@@ -33,15 +64,30 @@ const SettingsDialog = dynamic(
  * Stays mounted across / and /c/[id] navigation so the sidebar does not re-render.
  * Does NOT include the Computer Sidebar (right); that remains in ChatContent.
  */
-export function ChatLayout({ children }: { children: React.ReactNode }) {
+export function ChatLayout({
+  children,
+  persistChatRoute = false,
+}: {
+  children: React.ReactNode;
+  /** Keep one Chat mounted across `/` and `/c/[id]` navigations to avoid chrome remounts. */
+  persistChatRoute?: boolean;
+}) {
   return (
     <ConvexErrorBoundary diagnosticScope="chat_layout">
-      <ChatLayoutContent>{children}</ChatLayoutContent>
+      <ChatLayoutContent persistChatRoute={persistChatRoute}>
+        {children}
+      </ChatLayoutContent>
     </ConvexErrorBoundary>
   );
 }
 
-function ChatLayoutContent({ children }: { children: React.ReactNode }) {
+function ChatLayoutContent({
+  children,
+  persistChatRoute = false,
+}: {
+  children: React.ReactNode;
+  persistChatRoute?: boolean;
+}) {
   const isMobile = useIsMobile();
   const pathname = usePathname();
   const compactTaskSidebar = useCompactTaskSidebar();
@@ -52,7 +98,22 @@ function ChatLayoutContent({ children }: { children: React.ReactNode }) {
   // Keep list subscriptions in the layout so mobile overlay remounts do not refetch.
   const chatListData = useChats();
   const projectListData = useProjects();
+  const routePresentation = useOptionalChatRoutePresentation();
   const previousActiveElementRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    const chats = chatListData.results;
+    if (!routePresentation || !chats) return;
+    routePresentation.syncSidebarChatPreviews(
+      chats.map((chat) => ({
+        id: chat.id,
+        title: chat.title,
+        branchedFromChatId: chat.branched_from_chat_id,
+        branchedFromTitle: chat.branched_from_title,
+        shareId: chat.share_id,
+      })),
+    );
+  }, [chatListData.results, routePresentation]);
 
   // Settings dialog — local state, opened via custom event from anywhere
   const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
@@ -96,6 +157,30 @@ function ChatLayoutContent({ children }: { children: React.ReactNode }) {
     isMobile === true
       ? chatSidebarOpen
       : forceTaskSidebarRail && compactSidebarOverlayOpen;
+  const [prevOverlayOpen, setPrevOverlayOpen] = useState(
+    taskSidebarOverlayOpen,
+  );
+  const [overlayClosing, setOverlayClosing] = useState(false);
+  if (prevOverlayOpen !== taskSidebarOverlayOpen) {
+    setPrevOverlayOpen(taskSidebarOverlayOpen);
+    if (taskSidebarOverlayOpen) {
+      setOverlayClosing(false);
+    } else {
+      const reducedMotion =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (!reducedMotion) {
+        setOverlayClosing(true);
+      }
+    }
+  }
+  useEffect(() => {
+    if (!overlayClosing || taskSidebarOverlayOpen) return;
+    const timer = window.setTimeout(() => setOverlayClosing(false), 180);
+    return () => window.clearTimeout(timer);
+  }, [overlayClosing, taskSidebarOverlayOpen]);
+  const renderTaskSidebarOverlay = taskSidebarOverlayOpen || overlayClosing;
   const closeTaskSidebarOverlay = useCallback(() => {
     if (isMobile) {
       setChatSidebarOpen(false);
@@ -208,85 +293,107 @@ function ChatLayoutContent({ children }: { children: React.ReactNode }) {
   );
 
   const desktopSidebarExpanded = chatSidebarOpen && !forceTaskSidebarRail;
+  const routeChatId = getRouteChatIdFromPathname(pathname);
+  const showPersistentChat = persistChatRoute && isChatRoutePathname(pathname);
 
   return (
-    <ChatLayoutListsProvider
-      chatListData={chatListData}
-      projectListData={projectListData}
-    >
-      <div className="flex min-h-0 flex-1 w-full overflow-hidden">
-        <KeyboardShortcuts
-          onToggleMobileSidebar={() => setChatSidebarOpen(!chatSidebarOpen)}
-        />
-        <AgentInputNotifications />
-        {/* Chat Sidebar - Desktop: only mount once isMobile is resolved to avoid flash on mobile */}
-        {isMobile === false && (
-          <div
-            data-testid="sidebar"
-            data-layout={forceTaskSidebarRail ? "compact-rail" : "standard"}
-            // Sidebar's gap owns the width so the chat tracks its panel throughout toggles.
-            className="relative z-10 min-w-0 shrink-0 overflow-hidden bg-sidebar"
-          >
-            <SidebarProvider
-              open={desktopSidebarExpanded}
-              onOpenChange={handleDesktopSidebarOpenChange}
-              persistOpenState={!forceTaskSidebarRail}
-              defaultOpen={true}
-            >
-              <MainSidebar
-                chatListData={chatListData}
-                projectListData={projectListData}
-              />
-            </SidebarProvider>
-          </div>
-        )}
-
-        {/* Main content slot - pages render here */}
-        <div className="flex min-h-0 flex-1 min-w-0 flex-col relative">
-          {/* Billing status is checked on demand in Account settings. Keep the
-            global layout free of billing/Stripe status requests. */}
-          {children}
-        </div>
-
-        {/* Overlay task sidebar for mobile and constrained desktop workspaces. */}
-        {taskSidebarOverlayOpen && (
-          <div
-            className="fixed inset-0 z-[55] flex bg-black/50"
-            onClick={closeTaskSidebarOverlay}
-            data-testid="task-sidebar-overlay"
-          >
-            <div
-              ref={panelRef}
-              role="dialog"
-              aria-modal="true"
-              aria-label="Task sidebar"
-              data-shortcuts-scope="navigation"
-              tabIndex={-1}
-              className={`h-full bg-background shadow-lg transform transition-transform duration-300 ease-in-out ${
-                isMobile
-                  ? "w-full max-w-80"
-                  : "w-[300px] max-w-[calc(100vw-2rem)]"
-              }`}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <MainSidebar
-                isMobileOverlay={true}
-                onClose={closeTaskSidebarOverlay}
-                chatListData={chatListData}
-                projectListData={projectListData}
-              />
-            </div>
-          </div>
-        )}
-        {/* Load settings on first use, then keep it mounted for close animations. */}
-        {hasOpenedSettingsDialog && (
-          <SettingsDialog
-            open={settingsDialogOpen}
-            onOpenChange={setSettingsDialogOpen}
-            initialTab={settingsDialogTab}
+    <PersistentChatHostContext.Provider value={persistChatRoute}>
+      <ChatLayoutListsProvider
+        chatListData={chatListData}
+        projectListData={projectListData}
+      >
+        <div className="flex min-h-0 flex-1 w-full overflow-hidden">
+          <KeyboardShortcuts
+            onToggleMobileSidebar={() => setChatSidebarOpen(!chatSidebarOpen)}
           />
-        )}
-      </div>
-    </ChatLayoutListsProvider>
+          <AgentInputNotifications />
+          {/* Chat Sidebar - Desktop: only mount once isMobile is resolved to avoid flash on mobile */}
+          {isMobile === false && (
+            <div
+              data-testid="sidebar"
+              data-layout={forceTaskSidebarRail ? "compact-rail" : "standard"}
+              // Sidebar's gap owns the width so the chat tracks its panel throughout toggles.
+              className="relative z-10 min-w-0 shrink-0 overflow-hidden bg-sidebar"
+            >
+              <SidebarProvider
+                open={desktopSidebarExpanded}
+                onOpenChange={handleDesktopSidebarOpenChange}
+                persistOpenState={!forceTaskSidebarRail}
+                defaultOpen={true}
+              >
+                <MainSidebar
+                  chatListData={chatListData}
+                  projectListData={projectListData}
+                />
+              </SidebarProvider>
+            </div>
+          )}
+
+          {/* Main content slot - pages render here */}
+          <div className="flex min-h-0 flex-1 min-w-0 flex-col relative">
+            {/* Billing status is checked on demand in Account settings. Keep the
+            global layout free of billing/Stripe status requests. */}
+            {showPersistentChat && (
+              <PersistentChat autoResume={Boolean(routeChatId)} />
+            )}
+            {children}
+          </div>
+
+          {/* Overlay task sidebar for mobile and constrained desktop workspaces. */}
+          {renderTaskSidebarOverlay && (
+            <div
+              className={`fixed inset-0 z-[55] flex bg-black/50 transition-opacity duration-200 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
+                taskSidebarOverlayOpen
+                  ? "opacity-100 drawer-backdrop-enter"
+                  : "opacity-0 pointer-events-none"
+              }`}
+              onClick={
+                taskSidebarOverlayOpen ? closeTaskSidebarOverlay : undefined
+              }
+              aria-hidden={!taskSidebarOverlayOpen || undefined}
+              data-testid={
+                taskSidebarOverlayOpen ? "task-sidebar-overlay" : undefined
+              }
+            >
+              <div
+                ref={taskSidebarOverlayOpen ? panelRef : undefined}
+                role={taskSidebarOverlayOpen ? "dialog" : undefined}
+                aria-modal={taskSidebarOverlayOpen ? "true" : undefined}
+                aria-label={taskSidebarOverlayOpen ? "Task sidebar" : undefined}
+                data-shortcuts-scope={
+                  taskSidebarOverlayOpen ? "navigation" : undefined
+                }
+                tabIndex={taskSidebarOverlayOpen ? -1 : undefined}
+                className={`h-full bg-background shadow-lg transform transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none ${
+                  taskSidebarOverlayOpen
+                    ? "translate-x-0 drawer-panel-enter"
+                    : "-translate-x-full"
+                } ${
+                  isMobile
+                    ? "w-full max-w-80"
+                    : "w-[300px] max-w-[calc(100vw-2rem)]"
+                }`}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <MainSidebar
+                  isMobileOverlay={true}
+                  onClose={closeTaskSidebarOverlay}
+                  chatListData={chatListData}
+                  projectListData={projectListData}
+                />
+              </div>
+            </div>
+          )}
+          {/* Load settings on first use, then keep it mounted for close animations. */}
+          {hasOpenedSettingsDialog && (
+            <SettingsDialog
+              open={settingsDialogOpen}
+              onOpenChange={setSettingsDialogOpen}
+              initialTab={settingsDialogTab}
+            />
+          )}
+        </div>
+      </ChatLayoutListsProvider>
+    </PersistentChatHostContext.Provider>
   );
 }

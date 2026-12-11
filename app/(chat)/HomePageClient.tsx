@@ -16,6 +16,7 @@ import { useTypingAnimation } from "../hooks/useTypingAnimation";
 import { upsertDraft } from "@/lib/utils/client-storage";
 import Loading from "@/components/ui/loading";
 import { useHasAuthenticatedBefore } from "../hooks/useHasAuthenticatedBefore";
+import { useHasPersistentChatHost } from "../components/ChatLayout";
 
 const Chat = dynamic(
   () => import("../components/chat").then((module) => module.Chat),
@@ -176,6 +177,7 @@ export default function HomePageClient() {
   const billingEnabled = useBillingEnabled();
   const { isLoading, isAuthenticated } = useConvexAuth();
   const hasAuthHint = useHasAuthenticatedBefore();
+  const hasPersistentChatHost = useHasPersistentChatHost();
 
   const { isMigrating, migrate } = usePentestgptMigration();
   const [hasOpenedPricing, setHasOpenedPricing] = useState(showPricing);
@@ -198,7 +200,7 @@ export default function HomePageClient() {
   if (isAuthenticated || (isLoading && hasAuthHint)) {
     return (
       <>
-        <AuthenticatedContent />
+        {!hasPersistentChatHost && <AuthenticatedContent />}
         <ExtraUsagePurchaseToast />
         {billingEnabled && hasOpenedPricing && (
           <PricingDialog
