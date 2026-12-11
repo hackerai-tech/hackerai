@@ -300,6 +300,11 @@ export function AgentBrowserPreview({
   const [exitOpen, setExitOpen] = useState(false);
   const [note, setNote] = useState("");
   const [saveLoginDraft, setSaveLoginDraft] = useState(EMPTY_SAVE_LOGIN_DRAFT);
+  const [signInToSaveNotice, setSignInToSaveNotice] = useState(false);
+  const pendingSignInDraft = useRef<{
+    fromSessionId: string | undefined;
+    draft: typeof EMPTY_SAVE_LOGIN_DRAFT;
+  } | null>(null);
   const [hasTakenControl, setHasTakenControl] = useState(false);
   const exitRequestId = useRef<string | null>(null);
   const continuing = useRef<{
@@ -438,6 +443,16 @@ export function AgentBrowserPreview({
     setPreviewState("loading");
     setRefreshDeferred(null);
     setExitOpen(false);
+    if (
+      pendingSignInDraft.current &&
+      pendingSignInDraft.current.fromSessionId !== sessionId
+    ) {
+      setSaveLoginDraft(pendingSignInDraft.current.draft);
+      pendingSignInDraft.current = null;
+    } else {
+      setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
+      setSignInToSaveNotice(false);
+    }
     let savedRequestId: string | null = null;
     try {
       savedRequestId = noteStorageKey
@@ -1262,7 +1277,18 @@ export function AgentBrowserPreview({
       setFullScreen(false);
       setExitOpen(false);
       setNote("");
-      setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
+      if (data.protectedSignInTransition === true) {
+        pendingSignInDraft.current = {
+          fromSessionId: sessionId,
+          draft: saveLoginDraft,
+        };
+        setSignInToSaveNotice(true);
+        setPreviewState("loading");
+      } else {
+        pendingSignInDraft.current = null;
+        setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
+        setSignInToSaveNotice(false);
+      }
       try {
         if (noteStorageKey) {
           sessionStorage.removeItem(noteStorageKey);
@@ -1276,7 +1302,7 @@ export function AgentBrowserPreview({
       setExitRetryAvailable(false);
       setError(null);
       setHasTakenControl(false);
-      if (data.frame) {
+      if (data.frame && data.protectedSignInTransition !== true) {
         acceptFrame(data.frame, true);
       }
     } catch (cause) {
@@ -2092,6 +2118,11 @@ export function AgentBrowserPreview({
         )}
         {session?.loginSave && (
           <SavedLoginSaveResult result={session.loginSave} />
+        )}
+        {signInToSaveNotice && !session?.loginSave && (
+          <p role="status" className="text-sm text-muted-foreground">
+            Sign in once on this page to save this login.
+          </p>
         )}
         {(error || pasteError) && (
           <span

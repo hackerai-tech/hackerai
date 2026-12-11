@@ -336,6 +336,7 @@ describe("Sign in again end-to-end: route -> handoff -> worker -> createForWorke
         controlled_session_name: "default",
         run_active: true,
         accepts_login_saves: true,
+        isolated_browser: true,
         expires_at: Date.now() + 300_000,
         updated_at: Date.now(),
       },

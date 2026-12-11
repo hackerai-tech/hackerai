@@ -3827,6 +3827,102 @@ describe("saving the login on exit", () => {
     expect(actions.at(-1)).not.toHaveProperty("saveLogin");
     expect(actions.at(-1)?.requestId).not.toBe(rejectedRequestId);
   });
+
+  it("seamlessly preserves save fields across a protected sign-in transition without sandbox wording", async () => {
+    handleAction = async (body) =>
+      body.action === "resume"
+        ? response({
+            state: "agent",
+            frame,
+            protectedSignInTransition: true,
+          })
+        : response(
+            body.action === "take" ? { grant: "grant-a", frame } : { frame },
+          );
+    mockSavedLoginsEnabled = true;
+    const view = render(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />,
+    );
+    await act(async () => {});
+    await takeControl();
+    fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Save this login/ }));
+    fireEvent.change(screen.getByLabelText("Name"), {
+      target: { value: "Staging admin" },
+    });
+    fireEvent.change(screen.getByLabelText("Account role"), {
+      target: { value: "admin" },
+    });
+    fireEvent.change(screen.getByLabelText("Sites"), {
+      target: { value: "https://staging.example.test" },
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+
+    // Normal sign-in message with zero sandbox/VM jargon.
+    expect(
+      screen.getByText("Sign in once on this page to save this login."),
+    ).toBeVisible();
+    expect(document.body.textContent ?? "").not.toMatch(
+      /\b(sandbox|virtual machine|container|isolated)\b/i,
+    );
+
+    // Worker switches the preview to the new isolated session waiting for sign-in.
+    handleAction = async (body) =>
+      response(
+        body.action === "take"
+          ? { grant: "grant-b", frame }
+          : { state: "agent", frame },
+      );
+    mockSession = { sessionId: "session-isolated", state: "waiting" };
+    view.rerender(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />,
+    );
+    await act(async () => {});
+
+    // Take control, sign in once, open Exit takeover: save fields continue normally.
+    await takeControl();
+    fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+    expect(
+      screen.getByRole("checkbox", { name: /Save this login/ }),
+    ).toBeChecked();
+    expect(screen.getByLabelText("Name")).toHaveValue("Staging admin");
+    expect(screen.getByLabelText("Account role")).toHaveValue("admin");
+    expect(screen.getByLabelText("Sites")).toHaveValue(
+      "https://staging.example.test",
+    );
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+    expect(actions.at(-1)).toMatchObject({
+      action: "resume",
+      grant: "grant-b",
+      saveLogin: {
+        name: "Staging admin",
+        accountRole: "admin",
+        origins: ["https://staging.example.test"],
+        scope: "personal",
+      },
+    });
+  });
 });
 
 describe("wire-byte polling optimizations", () => {

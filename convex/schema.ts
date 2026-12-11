@@ -553,6 +553,17 @@ export default defineSchema({
     exit_note_ids: v.optional(v.array(v.string())),
     // Set when the registering worker installed a save handler at run start.
     accepts_login_saves: v.optional(v.boolean()),
+    // Set only for sessions hosted in a dedicated ephemeral browser sandbox.
+    isolated_browser: v.optional(v.boolean()),
+    // Pending seamless transition from an ordinary session into a protected sign-in.
+    protected_signin_request: v.optional(
+      v.object({
+        target_url: v.string(),
+        origins: v.array(v.string()),
+        requested_at: v.number(),
+      }),
+    ),
+    protected_signin_claimed_at: v.optional(v.number()),
     // A "Save this login" request from the takeover exit, taken by the worker.
     login_save_request: v.optional(browserLoginSaveRequestValidator),
     login_save_claimed_at: v.optional(v.number()),

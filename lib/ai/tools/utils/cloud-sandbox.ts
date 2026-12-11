@@ -31,6 +31,7 @@ import {
   getConfiguredE2BClustersForCleanup,
   getE2BClusterRouting,
 } from "./e2b-cluster";
+import { ISOLATED_BROWSER_SANDBOX_PURPOSE } from "./isolated-browser-sandbox";
 import {
   readCloudWorkspaceState,
   assertCloudWorkspaceAvailable,
@@ -433,15 +434,39 @@ export async function terminateCloudSandboxesForUser(
     const failures: unknown[] = [];
     for (const cluster of getConfiguredE2BClustersForCleanup()) {
       try {
-        const paginator = Sandbox.list({
-          ...cluster.connectionOptions,
-          // Never rely on a cluster's default list filter during data deletion.
-          query: { metadata: { userID: userId }, state: ["running", "paused"] },
-        });
         const sandboxes = [];
-        do {
-          sandboxes.push(...(await paginator.nextItems()));
-        } while (paginator.hasNext);
+        const seenSandboxIds = new Set<string>();
+        const queries: Array<{
+          metadata: Record<string, string>;
+          state: ("running" | "paused")[];
+        }> = [
+          { metadata: { userID: userId }, state: ["running", "paused"] },
+          {
+            metadata: {
+              browserUserID: userId,
+              purpose: ISOLATED_BROWSER_SANDBOX_PURPOSE,
+            },
+            state: ["running", "paused"],
+          },
+        ];
+        for (const query of queries) {
+          const paginator = Sandbox.list({
+            ...cluster.connectionOptions,
+            // Never rely on a cluster's default list filter during data deletion.
+            query: {
+              metadata: query.metadata,
+              state: [...query.state],
+            },
+          });
+          do {
+            for (const item of await paginator.nextItems()) {
+              if (!seenSandboxIds.has(item.sandboxId)) {
+                seenSandboxIds.add(item.sandboxId);
+                sandboxes.push(item);
+              }
+            }
+          } while (paginator.hasNext);
+        }
         let killed = 0;
         let alreadyGone = 0;
         const { isExpectedMissingResourceCleanupError } =

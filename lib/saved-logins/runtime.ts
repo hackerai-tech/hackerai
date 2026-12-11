@@ -17,6 +17,7 @@ import {
   type SavedLoginCheckStatus,
 } from "./identity-check";
 import { SavedLoginKeysError } from "./keyring";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import { SavedLoginRedactor } from "./shared/redactor";
 import type { SavedLoginBrowser, SavedLoginRunHooks } from "./shared/run-hooks";
 
@@ -159,6 +160,7 @@ export function savedLoginRunContext(
   unavailable: number,
 ): string | undefined {
   if (!loaded.length && !loggedOut.length && !unavailable) return undefined;
+  const isolated = hasSavedLoginRuntimeIsolation();
   const lines = ["Saved test logins for this run (selected by the user):"];
   for (const login of loaded) {
     lines.push(
@@ -166,12 +168,16 @@ export function savedLoginRunContext(
         (login.status === "verified"
           ? "checked on its page."
           : "not confirmed: check which account is signed in before comparing access.") +
-        ` Use agent-browser --session ${login.sessionName} ...`,
+        (isolated
+          ? ` Use the protected_browser tool with session "${login.sessionName}".`
+          : ` Use agent-browser --session ${login.sessionName} ...`),
     );
   }
   if (loaded.length) {
     lines.push(
-      "These sessions refuse commands that read or export cookies, storage, saved state or request headers. Do not try to extract their values; use the pages as that user.",
+      isolated
+        ? "These sessions only accept typed page actions through protected_browser and only navigate within their allowed sites. Do not try to extract cookies, storage or saved state; use the pages as that user."
+        : "These sessions refuse commands that read or export cookies, storage, saved state or request headers. Do not try to extract their values; use the pages as that user.",
     );
   }
   for (const name of loggedOut) {
@@ -352,7 +358,12 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         this.redactor.add(savedLoginValues(state));
         const sessionName = sessionNameFor(row.name, taken);
         stage = "load";
-        await browser.loadSessionState(sandbox, sessionName, state);
+        await browser.loadSessionState(
+          sandbox,
+          sessionName,
+          state,
+          row.origins,
+        );
         stage = "check";
         const target = savedLoginCheckUrl(row.origins, row.check_path);
         const check = await browser.checkSession(

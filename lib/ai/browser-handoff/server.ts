@@ -10,7 +10,12 @@ import {
 } from "@e2b/code-interpreter";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import { getE2BClusterRouting } from "@/lib/ai/tools/utils/e2b-cluster";
-import { browserSessionCommand } from "@/lib/ai/tools/utils/browser-session-program";
+import {
+  browserSessionCommand,
+  savedLoginCommand,
+} from "@/lib/ai/tools/utils/browser-session-program";
+import { ISOLATED_BROWSER_SANDBOX_PURPOSE } from "@/lib/ai/tools/utils/isolated-browser-sandbox";
+import { stripUrlQueryAndFragment } from "@/lib/saved-logins/shared/navigation-lock";
 import { buildSandboxCommandOptions } from "@/lib/ai/tools/utils/sandbox-command-options";
 import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
 import {
@@ -71,6 +76,7 @@ export type BrowserSessionLocation = {
   triggerRegion: string | null;
   directory: string;
   expiresAt: number;
+  isolatedBrowser?: boolean;
 };
 
 export class BrowserPreviewUnavailable extends Error {
@@ -716,11 +722,16 @@ export async function connectBrowserSandbox(
     }
     throw unavailable;
   }
+  const isIsolatedSandbox =
+    info.metadata?.purpose === ISOLATED_BROWSER_SANDBOX_PURPOSE;
+  const ownerMatches = session.isolatedBrowser
+    ? isIsolatedSandbox && info.metadata?.browserUserID === session.userId
+    : !isIsolatedSandbox && info.metadata?.userID === session.userId;
   // The first failing guard in the original short-circuit order, with the same reads.
   const mismatch: SandboxIdentityGuardReason | undefined =
     info.state !== "running"
       ? "not_running"
-      : info.metadata?.userID !== session.userId
+      : !ownerMatches
         ? "user_mismatch"
         : // Older reusable sandboxes predate cluster metadata. The selected E2B
           // account and endpoint still bind discovery to the intended region.
@@ -764,6 +775,32 @@ export async function getActiveBrowserSessionName(
   if (!SESSION_NAME_RE.test(name))
     throw new BrowserPreviewUnavailable("closed");
   return name;
+}
+
+/** Reads origin + path of the live page without relaunching the daemon. */
+export async function getActiveBrowserUrl(
+  sandbox: Sandbox,
+  session: BrowserSessionLocation,
+  sessionName: string,
+): Promise<string | null> {
+  if (!SESSION_NAME_RE.test(sessionName)) return null;
+  try {
+    const result = await sandbox.commands.run(
+      savedLoginCommand("get-url", session.directory, sessionName),
+      {
+        ...buildSandboxCommandOptions(sandbox),
+        timeoutMs: 6_000,
+        requestTimeoutMs: 8_000,
+      },
+    );
+    if (result.exitCode !== 0 || !result.stdout) return null;
+    const parsed = JSON.parse(result.stdout) as { url?: unknown };
+    return typeof parsed?.url === "string"
+      ? stripUrlQueryAndFragment(parsed.url)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

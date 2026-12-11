@@ -21,6 +21,10 @@ jest.mock("convex/values", () => ({
     }
   },
 }));
+let mockRuntimeIsolation = false;
+jest.mock("../../lib/security/saved-login-runtime-isolation", () => ({
+  hasSavedLoginRuntimeIsolation: () => mockRuntimeIsolation,
+}));
 jest.mock("../lib/utils", () => ({ validateServiceKey: () => undefined }));
 
 const browser =
@@ -1149,5 +1153,80 @@ describe("saving a login after takeover", () => {
       status: "failed",
       code: "nothing_to_save",
     });
+  });
+
+  it("enforces isolated_browser for direct saves and records seamless protected sign-in transitions when isolation is active", async () => {
+    const actualIsolation = jest.requireActual(
+      "../../lib/security/saved-login-runtime-isolation",
+    ) as typeof import("../../lib/security/saved-login-runtime-isolation");
+    expect(actualIsolation.hasSavedLoginRuntimeIsolation()).toBe(false);
+
+    // Pause gate off -> requestProtectedSignInForBackend returns not_taken.
+    mockRuntimeIsolation = false;
+    const paused = await takeOver();
+    expect(
+      await browser.requestProtectedSignInForBackend.handler(
+        paused.ctx as never,
+        {
+          ...paused.scope,
+          grant,
+          targetUrl: "https://app.example.test/login",
+          origins: ["https://app.example.test"],
+        },
+      ),
+    ).toBe("not_taken");
+
+    // With isolation enabled: non-isolated Agent-VM row refuses direct save
+    // and accepts a seamless protected sign-in transition instead.
+    mockRuntimeIsolation = true;
+    try {
+      const nonIsolated = await takeOver();
+      expect(await nonIsolated.request()).toBe("requires_protected_signin");
+      expect(nonIsolated.row.login_save_request).toBeUndefined();
+
+      expect(
+        await browser.requestProtectedSignInForBackend.handler(
+          nonIsolated.ctx as never,
+          {
+            ...nonIsolated.scope,
+            grant,
+            targetUrl: "https://app.example.test/login?secret=dropme",
+            origins: ["https://app.example.test"],
+          },
+        ),
+      ).toBe("requested");
+      expect(nonIsolated.row.protected_signin_request).toMatchObject({
+        target_url: "https://app.example.test/login",
+        origins: ["https://app.example.test"],
+      });
+
+      // Worker cannot claim while human holds control; claims once resumed.
+      expect(
+        await browser.takeProtectedSignInForWorker.handler(
+          nonIsolated.ctx as never,
+          nonIsolated.scope,
+        ),
+      ).toBeNull();
+      nonIsolated.row.state = "agent";
+      expect(
+        await browser.takeProtectedSignInForWorker.handler(
+          nonIsolated.ctx as never,
+          nonIsolated.scope,
+        ),
+      ).toMatchObject({
+        target_url: "https://app.example.test/login",
+        origins: ["https://app.example.test"],
+      });
+
+      // An isolated browser row accepts direct saves normally.
+      const isolated = await takeOver();
+      isolated.row.isolated_browser = true;
+      expect(await isolated.request()).toBe("requested");
+      expect(isolated.row.login_save_request).toMatchObject({
+        name: "alice",
+      });
+    } finally {
+      mockRuntimeIsolation = false;
+    }
   });
 });

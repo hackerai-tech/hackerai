@@ -109,7 +109,7 @@ def cli(name, *args, timeout=30, capture=False):
     for key in ('AGENT_BROWSER_SESSION', 'AGENT_BROWSER_SESSION_NAME', 'AGENT_BROWSER_PROFILE',
                 'AGENT_BROWSER_STATE', 'AGENT_BROWSER_RESTORE', 'AGENT_BROWSER_NAMESPACE',
                 'AGENT_BROWSER_CDP', 'AGENT_BROWSER_AUTO_CONNECT', 'AGENT_BROWSER_PROVIDER',
-                'HACKERAI_SAVED_LOGIN_STATE'):
+                'HACKERAI_SAVED_LOGIN_STATE', 'HACKERAI_BROWSER_BROKER_ACTION'):
         env.pop(key, None)
     return subprocess.run([real_cli(), '--session', name, *args], env=env,
                           stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -127,6 +127,35 @@ def protect(name):
     with os.fdopen(fd, 'w') as output:
         output.write('\n'.join(sorted(names)) + '\n')
     os.replace(str(temporary), str(path))
+
+def set_active_session(name):
+    temporary = root / ('.active-session-' + os.urandom(12).hex())
+    fd = os.open(str(temporary), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'w') as output:
+            output.write(name)
+        os.replace(str(temporary), str(root / 'active-session'))
+    except BaseException:
+        try: os.unlink(str(temporary))
+        except OSError: pass
+        raise
+
+def origin_of(raw_url):
+    if not isinstance(raw_url, str) or not raw_url or any(ord(c) < 33 or ord(c) == 127 or c.isspace() for c in raw_url):
+        return None
+    parts = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit(raw_url)
+    scheme = parts.scheme.lower()
+    if scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    host = parts.hostname.lower()
+    if ':' in host and not host.startswith('['):
+        host = '[' + host + ']'
+    default_port = 80 if scheme == 'http' else 443
+    return f'{scheme}://{host}' if port is None or port == default_port else f'{scheme}://{host}:{port}'
 
 def transfer_directory():
     """A fresh private directory for one state file; the caller removes it in finally.
@@ -881,6 +910,7 @@ elif action == 'load-login':
         with os.fdopen(fd, 'wb') as output:
             output.write(sealed)
         cli(name, 'state', 'load', str(path))
+        set_active_session(name)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
 elif action == 'check-login':
@@ -924,6 +954,138 @@ elif action == 'check-login':
 elif action == 'close-login':
     validate()
     cli(session_name(sys.argv[3]), 'close', timeout=15)
+elif action == 'get-url':
+    validate()
+    name = session_name(sys.argv[3])
+    socket_path = root / 'sockets' / (name + '.sock')
+    try:
+        info = socket_path.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+            sys.exit(3)
+    except FileNotFoundError:
+        sys.exit(3)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(5)
+        try:
+            connection.connect(str(socket_path))
+            connection.sendall(b'{"id":"handoff-url","action":"url"}\n')
+            with connection.makefile('rb') as response:
+                line = response.readline(65537)
+        except OSError:
+            sys.exit(3)
+    parsed = json.loads(line) if line else {}
+    data = parsed.get('data') if isinstance(parsed, dict) else None
+    raw_url = data.get('url') if isinstance(data, dict) else (parsed.get('url') if isinstance(parsed, dict) else None)
+    origin = origin_of(raw_url) if isinstance(raw_url, str) else None
+    if not origin:
+        print(json.dumps({'url': None}))
+    else:
+        parts = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit(raw_url)
+        print(json.dumps({'url': origin + (parts.path or '/')}))
+elif action == 'broker-action':
+    validate()
+    name = session_name(sys.argv[3])
+    spec = json.loads(os.environ['HACKERAI_BROWSER_BROKER_ACTION'])
+    op = spec.get('action')
+    allowed_origins = {o for o in (origin_of(x) for x in spec.get('allowedOrigins', [])) if o}
+    if not allowed_origins:
+        raise RuntimeError('Protected session requires allowed origins')
+    protect(name)
+    set_active_session(name)
+    def current_url_if_running():
+        try:
+            return cli(name, 'get', 'url', capture=True, timeout=8).stdout.decode('utf-8', 'replace').strip()
+        except Exception:
+            return ''
+    before_url = current_url_if_running()
+    safe_before = before_url if origin_of(before_url) in allowed_origins else ''
+    if op == 'open':
+        target = spec.get('url', '')
+        target_origin = origin_of(target)
+        if not target_origin or target_origin not in allowed_origins:
+            print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': target_origin, 'url': safe_before or 'about:blank'}))
+            sys.exit(0)
+        cli(name, 'open', target, timeout=45)
+        output = ''
+    elif op == 'close':
+        cli(name, 'close', timeout=15)
+        print(json.dumps({'ok': True, 'closed': True}))
+        sys.exit(0)
+    elif op == 'snapshot':
+        argv = ['snapshot']
+        if spec.get('interactive', True): argv.append('-i')
+        if spec.get('compact'): argv.append('-c')
+        if spec.get('full'): argv.append('--full')
+        if isinstance(spec.get('depth'), int): argv.extend(['-d', str(spec['depth'])])
+        if isinstance(spec.get('selector'), str) and spec['selector']: argv.extend(['-s', spec['selector']])
+        output = cli(name, *argv, capture=True, timeout=30).stdout.decode('utf-8', 'replace')
+    elif op in ('click', 'dblclick', 'hover', 'focus', 'check', 'uncheck'):
+        output = cli(name, op, str(spec['target']), capture=True, timeout=20).stdout.decode('utf-8', 'replace')
+    elif op == 'fill':
+        output = cli(name, 'fill', str(spec['target']), str(spec['value']), capture=True, timeout=20).stdout.decode('utf-8', 'replace')
+    elif op == 'type':
+        argv = ['type']
+        if spec.get('clear'): argv.append('--clear')
+        argv.extend([str(spec['target']), str(spec['value'])])
+        output = cli(name, *argv, capture=True, timeout=20).stdout.decode('utf-8', 'replace')
+    elif op == 'select':
+        output = cli(name, 'select', str(spec['target']), str(spec['value']), capture=True, timeout=20).stdout.decode('utf-8', 'replace')
+    elif op == 'press':
+        output = cli(name, 'press', str(spec['key']), capture=True, timeout=15).stdout.decode('utf-8', 'replace')
+    elif op == 'scroll':
+        argv = ['scroll', str(spec.get('direction', 'down'))]
+        if isinstance(spec.get('amount'), int): argv.append(str(spec['amount']))
+        if isinstance(spec.get('selector'), str) and spec['selector']: argv.extend(['-s', spec['selector']])
+        output = cli(name, *argv, capture=True, timeout=15).stdout.decode('utf-8', 'replace')
+    elif op == 'wait':
+        argv = ['wait']
+        if isinstance(spec.get('timeoutMs'), int): argv.extend(['--timeout', str(spec['timeoutMs'])])
+        if isinstance(spec.get('text'), str) and spec['text']: argv.extend(['--text', spec['text']])
+        elif isinstance(spec.get('url'), str) and spec['url']: argv.extend(['--url', spec['url']])
+        elif isinstance(spec.get('load'), str) and spec['load']: argv.extend(['--load', spec['load']])
+        elif isinstance(spec.get('selector'), str) and spec['selector']: argv.append(spec['selector'])
+        output = cli(name, *argv, capture=True, timeout=35).stdout.decode('utf-8', 'replace')
+    elif op in ('back', 'forward', 'reload'):
+        output = cli(name, op, capture=True, timeout=30).stdout.decode('utf-8', 'replace')
+    elif op == 'get_text':
+        target = str(spec.get('target') or 'body')
+        output = cli(name, 'get', 'text', target, capture=True, timeout=15).stdout.decode('utf-8', 'replace')
+    elif op == 'get_url':
+        output = cli(name, 'get', 'url', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
+    elif op == 'get_title':
+        output = cli(name, 'get', 'title', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
+    elif op == 'get_value':
+        output = cli(name, 'get', 'value', str(spec['target']), capture=True, timeout=10).stdout.decode('utf-8', 'replace')
+    elif op == 'screenshot':
+        directory = transfer_directory()
+        try:
+            shot = directory / 'shot.png'
+            argv = ['screenshot']
+            if spec.get('full'): argv.append('--full')
+            argv.append(str(shot))
+            cli(name, *argv, timeout=30)
+            image_b64 = __import__('base64').b64encode(shot.read_bytes()).decode()
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+        after_url = current_url_if_running()
+        after_origin = origin_of(after_url)
+        if after_url.lower() != 'about:blank' and (not after_origin or after_origin not in allowed_origins):
+            try: cli(name, 'open', safe_before or 'about:blank', timeout=15)
+            except Exception: pass
+            print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': after_origin, 'url': safe_before or 'about:blank'}))
+            sys.exit(0)
+        print(json.dumps({'ok': True, 'url': after_url, 'imageBase64': image_b64}))
+        sys.exit(0)
+    else:
+        raise RuntimeError('Unsupported protected browser action')
+    after_url = current_url_if_running()
+    after_origin = origin_of(after_url)
+    if after_url.lower() != 'about:blank' and (not after_origin or after_origin not in allowed_origins):
+        try: cli(name, 'open', safe_before or 'about:blank', timeout=15)
+        except Exception: pass
+        print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': after_origin, 'url': safe_before or 'about:blank'}))
+        sys.exit(0)
+    print(json.dumps({'ok': True, 'url': after_url, 'output': output}))
 else:
     raise RuntimeError('Unknown browser session action')
 `;
@@ -951,7 +1113,8 @@ export function browserSessionCommand(
  * HACKERAI_SAVED_LOGIN_STATE environment variable.
  */
 export function savedLoginCommand(
-  action: "save-login" | "load-login" | "check-login" | "close-login",
+  action:
+    "save-login" | "load-login" | "check-login" | "close-login" | "get-url",
   directory: string,
   sessionName: string,
   check?: { url: string; marker?: string },
@@ -959,5 +1122,19 @@ export function savedLoginCommand(
   const args = [BROWSER_SESSION_PROGRAM, action, directory, sessionName];
   if (action === "check-login" && check)
     args.push(check.url, ...(check.marker ? [check.marker] : []));
+  return `python3 -c ${args.map(quote).join(" ")}`;
+}
+
+/** Worker-only broker command executed exclusively inside the isolated browser VM. */
+export function brokerBrowserCommand(
+  directory: string,
+  sessionName: string,
+): string {
+  const args = [
+    BROWSER_SESSION_PROGRAM,
+    "broker-action",
+    directory,
+    sessionName,
+  ];
   return `python3 -c ${args.map(quote).join(" ")}`;
 }

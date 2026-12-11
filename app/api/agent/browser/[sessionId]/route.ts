@@ -8,6 +8,11 @@ import { withServiceQueryRecovery } from "@/lib/db/service-query-recovery.node";
 import { getUserID } from "@/lib/auth/get-user-id";
 import { phLogger } from "@/lib/posthog/server";
 import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
+import {
+  isProtectedUrlAllowed,
+  normalizeAllowedOrigin,
+} from "@/lib/saved-logins/shared/navigation-lock";
 import {
   PREVIEW_DEFER_OPEN_PARAM,
   PREVIEW_DEFER_WAIT_PARAM,
@@ -27,6 +32,7 @@ import {
   captureBrowserFrame,
   connectBrowserSandbox,
   getActiveBrowserSessionName,
+  getActiveBrowserUrl,
   browserPauseFailureContext,
   browserRelayRenewFailureContext,
   browserRelayStopFailureContext,
@@ -1456,11 +1462,75 @@ export async function POST(
     )
       return json({ error: "A current browser frame is required" }, 400);
     let loginSave: "requested" | "pending" | undefined;
-    if (saveLogin && session.loginSavePending) {
+    let protectedSignInTransition = false;
+    if (
+      saveLogin &&
+      hasSavedLoginRuntimeIsolation() &&
+      !session.isolatedBrowser
+    ) {
+      // A login can be saved only from a session that lived exclusively in the
+      // dedicated browser sandbox. Start one at the same target and ask the
+      // user to sign in once there while preserving their save fields.
+      if (!session.acceptsLoginSaves) {
+        return saveRefused(
+          "This Agent run cannot save logins. Save it during a new run.",
+          409,
+        );
+      }
+      const fallbackOrigin = normalizeAllowedOrigin(saveLogin.origins[0] ?? "");
+      if (!fallbackOrigin) {
+        return saveRefused("Use http or https sites", 400);
+      }
+      let targetUrl = `${fallbackOrigin}${saveLogin.checkPath ?? "/"}`;
+      try {
+        const currentSandbox = await connectBrowserSandbox(session);
+        const liveUrl = await getActiveBrowserUrl(
+          currentSandbox,
+          session,
+          body.browserSessionName,
+        );
+        if (liveUrl && isProtectedUrlAllowed(liveUrl, saveLogin.origins)) {
+          targetUrl = liveUrl;
+        }
+      } catch {
+        // Fall back to the first declared origin + optional check path.
+      }
+      let transitionResult:
+        "requested" | "pending" | "unavailable" | "not_taken";
+      try {
+        transitionResult = await convex.mutation(
+          api.browserHandoffs.requestProtectedSignInForBackend,
+          {
+            ...scope,
+            grant: typeof body.grant === "string" ? body.grant : "",
+            targetUrl,
+            origins: saveLogin.origins,
+          },
+        );
+      } catch (error) {
+        const message = savedLoginMessage(error);
+        return message
+          ? saveRefused(message, 400)
+          : saveRefused("Could not save the login. Please try again.", 503);
+      }
+      if (transitionResult === "unavailable")
+        return json({ state: "stale" }, 409);
+      if (transitionResult === "not_taken")
+        return saveRefused(
+          "This Agent run cannot save logins. Save it during a new run.",
+          409,
+        );
+      protectedSignInTransition = true;
+    } else if (saveLogin && session.loginSavePending) {
       // An earlier exit attempt recorded it; the worker takes it on resume.
       loginSave = "pending";
     } else if (saveLogin) {
-      let requested: "requested" | "pending" | "unavailable" | "not_taken";
+      let requested:
+        | "requested"
+        | "pending"
+        | "unavailable"
+        | "not_taken"
+        | "requires_protected_signin";
       try {
         requested = await convex.mutation(
           api.browserHandoffs.requestLoginSaveForBackend,
@@ -1478,7 +1548,10 @@ export async function POST(
       }
       if (requested === "unavailable") return json({ state: "stale" }, 409);
       // The run's worker started without saved logins and will never take it.
-      if (requested === "not_taken")
+      if (
+        requested === "not_taken" ||
+        requested === "requires_protected_signin"
+      )
         return saveRefused(
           "This Agent run cannot save logins. Save it during a new run.",
           409,
@@ -1569,6 +1642,7 @@ export async function POST(
         continuation,
         restart: false,
         ...(loginSave && { loginSave }),
+        ...(protectedSignInTransition && { protectedSignInTransition: true }),
       });
     } catch (error) {
       if (unpaused) {

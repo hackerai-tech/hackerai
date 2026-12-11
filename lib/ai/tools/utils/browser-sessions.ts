@@ -10,10 +10,19 @@ import { isE2BSandbox } from "./sandbox-types";
 import { buildSandboxCommandOptions } from "./sandbox-command-options";
 import {
   BROWSER_SESSION_ROOT_REMOVED,
+  brokerBrowserCommand,
   browserSessionCommand,
   savedLoginCommand,
 } from "./browser-session-program";
 import { AGENT_BROWSER_IDLE_TIMEOUT_MS } from "./agent-browser-runtime";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
+import {
+  assertProtectedNavigationAllowed,
+  buildProtectedOriginSet,
+  normalizeAllowedOrigin,
+  ProtectedNavigationBlockedError,
+} from "@/lib/saved-logins/shared/navigation-lock";
+import type { IsolatedBrowserSandboxManager } from "./isolated-browser-sandbox";
 import { phLogger } from "@/lib/posthog/server";
 import {
   SavedLoginStateError,
@@ -33,6 +42,7 @@ type BrowserSession = {
   sessionId: string;
   sandbox: AnySandbox;
   directory: string;
+  isolated: boolean;
   ready: Promise<string | undefined>;
   registered: boolean;
   registration?: Promise<void>;
@@ -41,6 +51,57 @@ type BrowserSession = {
   /** Start of the latest held-browser keepalive, including failed attempts. */
   keepaliveAt?: number;
   keepalive?: Promise<void>;
+};
+
+export type ProtectedBrowserAction =
+  | { action: "open"; url: string }
+  | {
+      action: "snapshot";
+      interactive?: boolean;
+      compact?: boolean;
+      full?: boolean;
+      depth?: number;
+      selector?: string;
+    }
+  | {
+      action: "click" | "dblclick" | "hover" | "focus" | "check" | "uncheck";
+      target: string;
+    }
+  | { action: "fill"; target: string; value: string }
+  | { action: "type"; target: string; value: string; clear?: boolean }
+  | { action: "select"; target: string; value: string }
+  | { action: "press"; key: string }
+  | {
+      action: "scroll";
+      direction?: "up" | "down" | "left" | "right";
+      amount?: number;
+      selector?: string;
+    }
+  | {
+      action: "wait";
+      selector?: string;
+      text?: string;
+      url?: string;
+      load?: "load" | "domcontentloaded" | "networkidle";
+      timeoutMs?: number;
+    }
+  | {
+      action: "back" | "forward" | "reload" | "get_url" | "get_title" | "close";
+    }
+  | { action: "get_text"; target?: string }
+  | { action: "get_value"; target: string }
+  | { action: "screenshot"; full?: boolean };
+
+export type ProtectedBrowserActionResult = {
+  ok: boolean;
+  session: string;
+  url?: string;
+  output?: string;
+  imageBase64?: string;
+  closed?: boolean;
+  blocked?: boolean;
+  blockedOrigin?: string | null;
+  error?: string;
 };
 
 // The native daemon closes a browser after 15 idle minutes, well inside the
@@ -159,9 +220,15 @@ function withCancellation<T>(
 /** One owner per tool factory, never shared between a parent and its children. */
 export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   private readonly encryptionKey = randomBytes(32).toString("hex");
+  /** Dedicated key for the isolated browser VM; never passed to the Agent VM. */
+  private readonly protectedEncryptionKey = randomBytes(32).toString("hex");
   private readonly expiresAt = Date.now() + BROWSER_SESSION_MAX_LIFETIME_MS;
   private readonly sessions = new Map<string, BrowserSession>();
   private readonly failedSessions = new Set<BrowserSession>();
+  private readonly protectedSessionOrigins = new Map<string, string[]>();
+  private readonly userDeclaredOrigins: string[];
+  private isolatedSession?: BrowserSession;
+  private protectedSignInCounter = 0;
   private closed = false;
   private cleanupPromise?: Promise<void>;
   private admissionProbeCount = 0;
@@ -186,7 +253,13 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     private readonly handoffScope?: BrowserHandoffScope,
     private readonly onOwnershipLost?: () => void,
     private readonly onHandoffAbandoned?: () => void,
-  ) {}
+    private readonly isolatedBrowser?: IsolatedBrowserSandboxManager,
+    userDeclaredOrigins?: readonly string[],
+  ) {
+    this.userDeclaredOrigins = buildProtectedOriginSet(
+      userDeclaredOrigins ?? [],
+    );
+  }
 
   /**
    * Compare-and-close the owned handoff after its backend deadline. Waiters
@@ -378,6 +451,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
         sessionId: randomBytes(16).toString("hex"),
         sandbox,
         directory,
+        isolated: false,
         ready,
         registered: false,
         preparationReason: [
@@ -464,6 +538,234 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
           }
         : {}),
     };
+  }
+
+  /** Lazily acquires and prepares the dedicated ephemeral browser VM. */
+  async prepareIsolated(signal?: AbortSignal): Promise<{
+    session: BrowserSession;
+    env: Record<string, string>;
+  }> {
+    if (!hasSavedLoginRuntimeIsolation() || !this.isolatedBrowser) {
+      throw new SavedLoginStateError("unavailable");
+    }
+    if (this.closed || this.abandoned || Date.now() >= this.expiresAt) {
+      throw new Error(
+        "Browser session ownership has ended. Start a new Agent run.",
+      );
+    }
+    const sandbox = await this.isolatedBrowser.acquire(signal);
+    const sandboxId = sandbox.sandboxId;
+    if (!sandboxId) {
+      throw new SavedLoginStateError("unavailable");
+    }
+    const gate = this.hasHandoffScope();
+    let session = this.sessions.get(sandboxId);
+    if (!session) {
+      const directory = `/dev/shm/hackerai-browser-${randomBytes(12).toString("hex")}`;
+      const ready = (async () => {
+        const result = await sandbox.commands.run(
+          browserSessionCommand("prepare", directory, this.expiresAt, gate),
+          { ...buildSandboxCommandOptions(sandbox), timeoutMs: 20_000 },
+        );
+        if (result.exitCode !== 0)
+          throw new Error("Could not prepare isolated browser sessions.");
+        if (gate && !result.stdout?.trim())
+          throw new Error("Browser command gate is unavailable.");
+        return gate ? result.stdout.trim() : undefined;
+      })();
+      session = {
+        sessionId: randomBytes(16).toString("hex"),
+        sandbox,
+        directory,
+        isolated: true,
+        ready,
+        registered: false,
+        preparationReason: "internal",
+      };
+      this.sessions.set(sandboxId, session);
+      this.isolatedSession = session;
+      const created = session;
+      ready.catch(() => {
+        if (!this.closed && this.sessions.get(sandboxId) === created) {
+          this.sessions.delete(sandboxId);
+          if (this.isolatedSession === created)
+            this.isolatedSession = undefined;
+          this.failedSessions.add(created);
+        }
+      });
+    }
+    session.sandbox = sandbox;
+    await session.ready;
+    if (this.closed) throw new Error("Browser session ownership has ended.");
+    if (gate && this.handoffScope && !session.registered) {
+      const current = session;
+      current.registration ??= getConvexClient()
+        .mutation(api.browserHandoffs.registerForBackend, {
+          serviceKey: this.handoffScope.serviceKey,
+          sessionId: current.sessionId,
+          userId: this.handoffScope.userId,
+          chatId: this.handoffScope.chatId,
+          runId: this.handoffScope.runId,
+          agentId: this.handoffScope.agentId,
+          sandboxId,
+          triggerRegion: this.handoffScope.triggerRegion,
+          directory: current.directory,
+          expiresAt: this.expiresAt,
+          isolatedBrowser: true,
+          ...(this.loginSaveHandler && { acceptsLoginSaves: true }),
+        })
+        .then((registered) => {
+          current.registered = registered;
+        })
+        .catch(() => {
+          console.warn(
+            "[browser-sessions] isolated viewer registration unavailable",
+          );
+        })
+        .finally(() => {
+          current.registration = undefined;
+        });
+      await current.registration;
+    }
+    return {
+      session,
+      env: {
+        AGENT_BROWSER_IDLE_TIMEOUT_MS: String(AGENT_BROWSER_IDLE_TIMEOUT_MS),
+        AGENT_BROWSER_SOCKET_DIR: `${session.directory}/sockets`,
+        AGENT_BROWSER_SESSION: "default",
+        AGENT_BROWSER_CONFIG: `${session.directory}/config.json`,
+        AGENT_BROWSER_ENCRYPTION_KEY: this.protectedEncryptionKey,
+        HACKERAI_BROWSER_STATE_DIR: `${session.directory}/state`,
+      },
+    };
+  }
+
+  hasIsolatedSession(): boolean {
+    return !!this.isolatedSession && !this.closed;
+  }
+
+  listProtectedSessions(): Array<{
+    sessionName: string;
+    allowedOrigins: string[];
+  }> {
+    return [...this.protectedSessionOrigins.entries()].map(
+      ([sessionName, allowedOrigins]) => ({
+        sessionName,
+        allowedOrigins: [...allowedOrigins],
+      }),
+    );
+  }
+
+  /**
+   * Starts a protected sign-in / sign-in-and-save session in the isolated
+   * browser sandbox and opens `url`, locking navigation to its origin plus
+   * any declared scope origins.
+   */
+  async startProtectedSignIn(
+    url: string,
+    declaredOrigins: readonly string[] = [],
+    signal?: AbortSignal,
+  ): Promise<{
+    sessionName: string;
+    url: string;
+    allowedOrigins: string[];
+  }> {
+    const targetOrigin = normalizeAllowedOrigin(url);
+    if (!targetOrigin) {
+      throw new ProtectedNavigationBlockedError(null);
+    }
+    const allowedOrigins = buildProtectedOriginSet(
+      [targetOrigin, ...declaredOrigins],
+      this.userDeclaredOrigins,
+    );
+    const validatedUrl = assertProtectedNavigationAllowed(url, allowedOrigins);
+    await this.prepareIsolated(signal);
+    this.protectedSignInCounter += 1;
+    const sessionName =
+      this.protectedSignInCounter === 1
+        ? "sign-in"
+        : `sign-in-${this.protectedSignInCounter}`;
+    this.protectedSessionOrigins.set(sessionName, allowedOrigins);
+    const result = await this.executeProtectedAction(
+      sessionName,
+      { action: "open", url: validatedUrl },
+      signal,
+    );
+    if (result.blocked) {
+      throw new ProtectedNavigationBlockedError(result.blockedOrigin ?? null);
+    }
+    if (!result.ok) {
+      throw new Error(result.error ?? "Could not open sign-in page.");
+    }
+    return {
+      sessionName,
+      url: result.url ?? validatedUrl,
+      allowedOrigins,
+    };
+  }
+
+  /**
+   * Executes a single typed browser action inside the isolated browser VM,
+   * enforcing the origin navigation lock before and after execution.
+   */
+  async executeProtectedAction(
+    sessionName: string,
+    action: ProtectedBrowserAction,
+    signal?: AbortSignal,
+  ): Promise<ProtectedBrowserActionResult> {
+    if (!hasSavedLoginRuntimeIsolation() || !this.isolatedBrowser) {
+      throw new Error("Protected browser runtime is not enabled.");
+    }
+    const allowedOrigins = this.protectedSessionOrigins.get(sessionName);
+    if (!allowedOrigins?.length) {
+      throw new Error(`Unknown protected browser session "${sessionName}".`);
+    }
+    let normalizedAction: ProtectedBrowserAction = action;
+    if (action.action === "open") {
+      const validatedUrl = assertProtectedNavigationAllowed(
+        action.url,
+        allowedOrigins,
+      );
+      normalizedAction = { action: "open", url: validatedUrl };
+    }
+    const { session, env } = await this.prepareIsolated(signal);
+    await this.isolatedBrowser.renewLease().catch(() => undefined);
+    const payload = JSON.stringify({
+      ...normalizedAction,
+      allowedOrigins,
+    });
+    const result = await session.sandbox.commands.run(
+      brokerBrowserCommand(session.directory, sessionName),
+      {
+        ...buildSandboxCommandOptions(session.sandbox, undefined, {
+          ...env,
+          HACKERAI_BROWSER_BROKER_ACTION: payload,
+        }),
+        timeoutMs: 60_000,
+      },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error("Protected browser action failed.");
+    }
+    const parsed = JSON.parse(result.stdout) as Omit<
+      ProtectedBrowserActionResult,
+      "session"
+    >;
+    if (parsed.closed) {
+      this.protectedSessionOrigins.delete(sessionName);
+    }
+    if (parsed.blocked) {
+      return {
+        ok: false,
+        session: sessionName,
+        blocked: true,
+        blockedOrigin: parsed.blockedOrigin ?? null,
+        url: parsed.url,
+        error: new ProtectedNavigationBlockedError(parsed.blockedOrigin ?? null)
+          .message,
+      };
+    }
+    return { ...parsed, session: sessionName };
   }
 
   /** Query the owned daemon without launching it; each check has its own deadline. */
@@ -770,6 +1072,11 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     session: BrowserSession,
     sessionName: string,
   ): Promise<unknown> {
+    // When runtime isolation is active, a login can be saved only from a
+    // session that lived exclusively inside the dedicated browser sandbox.
+    if (hasSavedLoginRuntimeIsolation() && !session.isolated) {
+      throw new SavedLoginStateError("unavailable");
+    }
     let stdout: string;
     try {
       const result = await session.sandbox.commands.run(
@@ -788,12 +1095,16 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     }
     return openAgentBrowserState(
       Buffer.from(stdout.trim(), "base64"),
-      this.encryptionKey,
+      session.isolated ? this.protectedEncryptionKey : this.encryptionKey,
     );
   }
 
-  /** The environment the Agent's own browser commands get, without the gate PATH. */
+  /** The environment for saved-login operations: isolated VM when isolation is active. */
   private async savedLoginEnv(sandbox: AnySandbox) {
+    if (hasSavedLoginRuntimeIsolation()) {
+      if (!this.isolatedBrowser) throw new SavedLoginStateError("unavailable");
+      return this.prepareIsolated();
+    }
     const { PATH: _gatePath, ...env } = await this.prepare(sandbox, "internal");
     const session = isE2BSandbox(sandbox)
       ? this.sessions.get(sandbox.sandboxId)
@@ -814,23 +1125,36 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     sandbox: AnySandbox,
     sessionName: string,
     state: object,
+    origins?: readonly string[],
   ): Promise<void> {
     const { session, env } = await this.savedLoginEnv(sandbox);
+    const key = session.isolated
+      ? this.protectedEncryptionKey
+      : this.encryptionKey;
     try {
-      const result = await sandbox.commands.run(
+      const result = await session.sandbox.commands.run(
         savedLoginCommand("load-login", session.directory, sessionName),
         {
-          ...buildSandboxCommandOptions(sandbox, undefined, {
+          ...buildSandboxCommandOptions(session.sandbox, undefined, {
             ...env,
             HACKERAI_SAVED_LOGIN_STATE: sealAgentBrowserState(
               state as BrowserState,
-              this.encryptionKey,
+              key,
             ).toString("base64"),
           }),
           timeoutMs: 60_000,
         },
       );
       if (result.exitCode !== 0) throw result;
+      if (session.isolated) {
+        const allowed = buildProtectedOriginSet(
+          origins ?? [],
+          this.userDeclaredOrigins,
+        );
+        if (allowed.length) {
+          this.protectedSessionOrigins.set(sessionName, allowed);
+        }
+      }
     } catch (error) {
       throw new SavedLoginStateError("failed", commandExitCode(error));
     }
@@ -844,13 +1168,13 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   ): Promise<SavedLoginCheckResult> {
     try {
       const { session, env } = await this.savedLoginEnv(sandbox);
-      const result = await sandbox.commands.run(
+      const result = await session.sandbox.commands.run(
         savedLoginCommand("check-login", session.directory, sessionName, {
           url,
           marker,
         }),
         {
-          ...buildSandboxCommandOptions(sandbox, undefined, env),
+          ...buildSandboxCommandOptions(session.sandbox, undefined, env),
           timeoutMs: 60_000,
         },
       );
@@ -866,10 +1190,11 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
 
   async closeSession(sandbox: AnySandbox, sessionName: string): Promise<void> {
     const { session, env } = await this.savedLoginEnv(sandbox);
-    await sandbox.commands.run(
+    this.protectedSessionOrigins.delete(sessionName);
+    await session.sandbox.commands.run(
       savedLoginCommand("close-login", session.directory, sessionName),
       {
-        ...buildSandboxCommandOptions(sandbox, undefined, env),
+        ...buildSandboxCommandOptions(session.sandbox, undefined, env),
         timeoutMs: 20_000,
       },
     );
@@ -933,6 +1258,70 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
         signal?.throwIfAborted();
         throw new Error("Browser session ownership has ended.");
       }
+      const pendingTransitions = current.flatMap(({ session, state }) => {
+        if (
+          !hasSavedLoginRuntimeIsolation() ||
+          state.state !== "agent" ||
+          !state.protectedSignInPending
+        )
+          return [];
+        return [{ session }];
+      });
+      if (pendingTransitions.length) {
+        let transitioned = false;
+        for (const { session } of pendingTransitions) {
+          const request = await withCancellation(
+            getConvexClient(signal).mutation(
+              api.browserHandoffs.takeProtectedSignInForWorker,
+              {
+                serviceKey: scope.serviceKey,
+                userId: scope.userId,
+                sessionId: session.sessionId,
+              },
+            ),
+            signal,
+          ).catch(() => null);
+          if (!request) continue;
+          await this.startProtectedSignIn(
+            request.target_url,
+            request.origins,
+            signal,
+          );
+          const isolated = this.isolatedSession;
+          if (isolated?.registered) {
+            const isolatedState = await withCancellation(
+              this.observeRead("state", () =>
+                getConvexClient(signal).query(
+                  api.browserHandoffs.getForBackend,
+                  {
+                    serviceKey: scope.serviceKey,
+                    userId: scope.userId,
+                    sessionId: isolated.sessionId,
+                  },
+                ),
+              ),
+              signal,
+            );
+            if (isolatedState?.runActive) {
+              await withCancellation(
+                getConvexClient(signal).mutation(
+                  api.browserHandoffs.requestWaitForBackend,
+                  {
+                    serviceKey: scope.serviceKey,
+                    userId: scope.userId,
+                    sessionId: isolated.sessionId,
+                    expectedUpdatedAt: isolatedState.updatedAt,
+                  },
+                ),
+                signal,
+              );
+            }
+          }
+          waited = true;
+          transitioned = true;
+        }
+        if (transitioned) continue;
+      }
       const pendingSaves = current.flatMap(({ session, state }) => {
         if (state.state !== "agent" || !state.loginSavePending) return [];
         const key = `${session.sessionId}:${state.loginSaveRequestedAt ?? "legacy"}`;
@@ -994,6 +1383,9 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
         ),
         signal,
       );
+      if (current.some(({ session }) => session.isolated)) {
+        await this.isolatedBrowser?.renewLease().catch(() => undefined);
+      }
       await abortableDelay(1000, signal);
     }
   }
@@ -1128,5 +1520,8 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     }
     this.sessions.clear();
     this.failedSessions.clear();
+    this.protectedSessionOrigins.clear();
+    this.isolatedSession = undefined;
+    await this.isolatedBrowser?.kill();
   }
 }

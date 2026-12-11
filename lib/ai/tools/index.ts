@@ -1,8 +1,11 @@
 import { createCloudNetworkPrompt } from "@/lib/cloud-network/prompt";
 import { BrowserSessions } from "./utils/browser-sessions";
+import { IsolatedBrowserSandboxManager } from "./utils/isolated-browser-sandbox";
 import { guardSavedLoginOutput } from "@/lib/saved-logins/shared/output-guard";
 import type { SavedLoginRunHooks } from "@/lib/saved-logins/shared/run-hooks";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import { createBrowserHandoff } from "./browser-handoff";
+import { createProtectedBrowser } from "./protected-browser";
 import { DefaultSandboxManager } from "./utils/sandbox-manager";
 import {
   HybridSandboxManager,
@@ -154,6 +157,10 @@ export type CreateToolsRuntimePolicy = {
   savedLogins?: SavedLoginRunHooks<AnySandbox>;
   /** Scheduled runs load selected logins unattended and never accept saves. */
   allowSavedLoginSaves?: boolean;
+  /** Additional user-declared scope origins allowed for protected browser sessions. */
+  savedLoginScopeOrigins?: readonly string[];
+  /** Test hook: inject a custom isolated browser sandbox manager. */
+  isolatedBrowserSandbox?: IsolatedBrowserSandboxManager;
 };
 
 export type SandboxSessionUsage = {
@@ -347,6 +354,16 @@ export const createTools = (
     triggerRunId,
   });
 
+  const isolatedRuntime = hasSavedLoginRuntimeIsolation();
+  const isolatedBrowserSandbox =
+    triggerRunId && runtimePolicy.savedLogins && isolatedRuntime
+      ? (runtimePolicy.isolatedBrowserSandbox ??
+        new IsolatedBrowserSandboxManager({
+          userId: userID,
+          runId: triggerRunId,
+          triggerRegion: runtimePolicy.triggerRegion,
+        }))
+      : undefined;
   const browserSessions = triggerRunId
     ? new BrowserSessions(
         serviceKey
@@ -361,6 +378,8 @@ export const createTools = (
           : undefined,
         runtimePolicy.onBrowserOwnershipLost,
         runtimePolicy.onBrowserHandoffAbandoned,
+        isolatedBrowserSandbox,
+        runtimePolicy.savedLoginScopeOrigins,
       )
     : undefined;
   const savedLogins = browserSessions ? runtimePolicy.savedLogins : undefined;
@@ -449,6 +468,14 @@ export const createTools = (
           runtimePolicy.signal,
         ),
       }),
+      ...(browserSessions &&
+        savedLogins &&
+        isolatedRuntime && {
+          protected_browser: createProtectedBrowser(
+            browserSessions,
+            runtimePolicy.signal,
+          ),
+        }),
       run_terminal_cmd: createRunTerminalCmd(context),
       interact_terminal_session: createInteractTerminalSession(context),
       get_terminal_files: createGetTerminalFiles(context),
@@ -619,6 +646,11 @@ export const createTools = (
       if (sandboxCostProvider === "e2b")
         e2bCostDollars += e2bCostOf(elapsedMs, lastE2BSandbox);
     }
+    const browserUsage = isolatedBrowserSandbox?.getUsage();
+    if (browserUsage && browserUsage.runtimeMs > 0) {
+      runtimeMs.e2b += browserUsage.runtimeMs;
+      e2bCostDollars += browserUsage.costDollars;
+    }
     return {
       totalCostDollars: e2bCostDollars,
       e2bRuntimeMs: runtimeMs.e2b,
@@ -668,6 +700,14 @@ export const createTools = (
     /** Loads the chat's selected logins in a Cloud sandbox; returns run context. */
     loadSavedLogins: async (): Promise<string | undefined> => {
       if (!savedLogins || !browserSessions) return undefined;
+      if (hasSavedLoginRuntimeIsolation()) {
+        if (sandboxManager.getEffectivePreference() !== "e2b")
+          return "The saved logins selected for this chat were not loaded: they work in Cloud runs only.";
+        return savedLogins.load(
+          browserSessions,
+          undefined as unknown as AnySandbox,
+        );
+      }
       const current = await ensureSandbox();
       if (!isE2BSandbox(current))
         return "The saved logins selected for this chat were not loaded: they work in Cloud runs only.";

@@ -12,6 +12,7 @@ export interface SavedLoginBrowser<Sandbox> {
     sandbox: Sandbox,
     sessionName: string,
     state: object,
+    origins?: readonly string[],
   ): Promise<void>;
   checkSession(
     sandbox: Sandbox,
