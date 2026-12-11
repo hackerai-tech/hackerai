@@ -281,6 +281,37 @@ function isCompletedOpenStatusDeadline(context?: BrowserCaptureFailureContext) {
  */
 function isLiveOtherStatusDeadline(context?: BrowserCaptureFailureContext) {
   return (
+    isLiveOtherStatusDeadlineScope(context) &&
+    (context?.capture_daemon_socket_pending_count ?? 0) >= 1 &&
+    context?.capture_daemon_socket_held_count === 1
+  );
+}
+
+/**
+ * That same live-other status deadline with none pending and two to four held, beside
+ * the selected daemon's recorded PID visible to this UID: the only scope of the
+ * multi-held pre-connect overlap code. A diagnostic scope, never a route decision.
+ */
+function isLiveOtherMultiHeldStatusDeadline(
+  context?: BrowserCaptureFailureContext,
+) {
+  const held = context?.capture_daemon_socket_held_count;
+  return (
+    isLiveOtherStatusDeadlineScope(context) &&
+    context?.capture_daemon_pid_status === "recorded" &&
+    context.capture_daemon_process_visibility === "same_uid" &&
+    context.capture_daemon_socket_pending_count === 0 &&
+    held !== undefined &&
+    held >= 2 &&
+    held <= 4
+  );
+}
+
+/** The live-other records and queue version both pre-connect codes share. */
+function isLiveOtherStatusDeadlineScope(
+  context?: BrowserCaptureFailureContext,
+) {
+  return (
     context?.capture_stage === "stream_status" &&
     context.capture_error_kind === "command_exit" &&
     context.capture_command_exit_code === 3 &&
@@ -296,9 +327,7 @@ function isLiveOtherStatusDeadline(context?: BrowserCaptureFailureContext) {
     context.capture_wrapper_command_class === "other" &&
     (context.capture_wrapper_age === "lt10s" ||
       context.capture_wrapper_age === "lt60s") &&
-    context.capture_daemon_socket_queue_version === 1 &&
-    (context.capture_daemon_socket_pending_count ?? 0) >= 1 &&
-    context.capture_daemon_socket_held_count === 1
+    context.capture_daemon_socket_queue_version === 1
   );
 }
 
@@ -401,8 +430,10 @@ const unavailableGet = (
       capture_failed_open_listener_queue_v1: failedOpenListenerQueue,
       // Appended after every other field below, in a slot still left.
       capture_completed_open_preconnect_held_v1: completedOpenPreconnectHeld,
-      // Appended after that, last of all, in a slot still left.
+      // Appended after that, in a slot still left.
       capture_live_other_preconnect_held_v1: liveOtherPreconnectHeld,
+      // Appended after that, last of all, in a slot still left.
+      capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
       capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
       // A route decision input, not part of the unavailable event.
@@ -583,7 +614,7 @@ const unavailableGet = (
           capture_selected_close_reread_v1: selectedCloseReread,
         }),
     };
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const liveOtherFields = {
       ...rereadFields,
       // Only a fresh GET's live-other status deadline, with or without a negotiated
       // deferral, in a slot left after every other field.
@@ -594,6 +625,21 @@ const unavailableGet = (
         isLiveOtherStatusDeadline(captureContext) &&
         Object.keys(rereadFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
           capture_live_other_preconnect_held_v1: liveOtherPreconnectHeld,
+        }),
+    };
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...liveOtherFields,
+      // Only a fresh GET's multi-held live-other status deadline, with or without a
+      // negotiated deferral, in a slot left after every other field.
+      ...(stage === "capture_frame" &&
+        (multiHeldOverlap === "none" ||
+          multiHeldOverlap === "some" ||
+          multiHeldOverlap === "all") &&
+        request.nextUrl.searchParams.get("fresh") === "1" &&
+        isLiveOtherMultiHeldStatusDeadline(captureContext) &&
+        Object.keys(liveOtherFields).length <
+          MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
         }),
     });
     after(async () => {

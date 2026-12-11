@@ -1313,6 +1313,11 @@ const COMPLETED_OPEN_PRECONNECT_KEYS = [
 const LIVE_OTHER_PRECONNECT_KEYS = [
   "capture_live_other_preconnect_held_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
+// Exclusive to that same live-other scope with none pending (so never beside the code
+// above); the route appends it after that code, last.
+const MULTIHELD_PRECONNECT_KEYS = [
+  "capture_multiheld_preconnect_overlap_v1",
+] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 const EXIT_3_OR_5_CAPTURE_KEYS: ReadonlyArray<string> = [
   "capture_deadline_diagnostic_version",
   "capture_deadline_phase",
@@ -1343,6 +1348,7 @@ type UnclassifiedCaptureKey = Exclude<
   | (typeof _FAILED_OPEN_OPTIONAL_KEYS)[number]
   | (typeof COMPLETED_OPEN_PRECONNECT_KEYS)[number]
   | (typeof LIVE_OTHER_PRECONNECT_KEYS)[number]
+  | (typeof MULTIHELD_PRECONNECT_KEYS)[number]
   | (typeof OTHER_STAGE_CAPTURE_KEYS)[number]
   | keyof BrowserBridgeFailureContext
 >;
@@ -1567,6 +1573,11 @@ describe("actual phLogger to OTLP export", () => {
       scope: "live-other",
       key: LIVE_OTHER_PRECONNECT_KEYS[0],
       value: "absent",
+    },
+    {
+      scope: "multi-held",
+      key: MULTIHELD_PRECONNECT_KEYS[0],
+      value: "some",
     },
   ])(
     "exports the $scope pre-connect state at the 72-field application cap",

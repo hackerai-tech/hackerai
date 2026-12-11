@@ -7336,3 +7336,184 @@ it("keeps the completed-OPEN label exactly as before beside a stray live-other c
   expect(context.capture_completed_open_preconnect_held_v1).toBe("present");
   expect(context).not.toHaveProperty("capture_live_other_preconnect_held_v1");
 });
+
+/** The multi-held live-other regime: that same delivered status deadline and records, the
+ * selected daemon's PID recorded and visible, with none pending and two held. */
+const multiHeldPacket = (override: Record<string, unknown> = {}) =>
+  liveOtherPacket({
+    p1: [1, 3, 2],
+    q1: [1, 0, 2],
+    g: undefined,
+    m: 2,
+    ...override,
+  });
+
+it.each<[number, string, number, Record<string, boolean>]>([
+  [1, "none", 2, observedGetOptions],
+  [2, "some", 3, observedGetOptions],
+  [3, "all", 4, observedGetOptions],
+  [2, "some", 4, openGetOptions],
+])(
+  "projects the multi-held overlap code %i as %s beside %i held",
+  async (m, label, held, options) => {
+    const packet = (override: Record<string, unknown>) =>
+      multiHeldPacket({ q1: [1, 0, held], ...override });
+    const { context, requests } = await observeCompletedOpen(packet({ m }), {
+      options,
+    });
+    const { capture_multiheld_preconnect_overlap_v1: projected, ...rest } =
+      context;
+    expect(projected).toBe(label);
+    // The same strict rejection and context as an older helper's packet.
+    expect(rest).toEqual(
+      (await observeCompletedOpen(packet({ m: undefined }), { options }))
+        .context,
+    );
+    expect(rest).toMatchObject({
+      capture_command_exit_code: 3,
+      capture_deadline_phase: "awaiting_response",
+      capture_wrapper_phase: "started",
+      capture_wrapper_command_class: "other",
+      capture_open_exit_code: 0,
+      capture_daemon_pid_status: "recorded",
+      capture_daemon_process_visibility: "same_uid",
+      capture_daemon_socket_pending_count: 0,
+      capture_daemon_socket_held_count: held,
+    });
+    expect(rest).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+    expect(requests).toHaveLength(1);
+    expect(JSON.stringify(context)).not.toContain("PRIVATE");
+  },
+);
+
+it("keeps the eval declaration beside the multi-held overlap label", async () => {
+  const { context } = await observeCompletedOpen(multiHeldPacket({ e1: 1 }), {
+    options: openGetOptions,
+  });
+  expect(context).toMatchObject({
+    capture_active_other_command_v1: "eval",
+    capture_multiheld_preconnect_overlap_v1: "some",
+  });
+});
+
+it.each([0, 4, -1, 1.5, "2", true, [2], null, {}])(
+  "keeps every prior field and omits the multi-held label for the malformed code %j",
+  async (m) => {
+    const { context } = await observeCompletedOpen(multiHeldPacket({ m }));
+    expect(context).toEqual(
+      (await observeCompletedOpen(multiHeldPacket({ m: undefined }))).context,
+    );
+    expect(context).not.toHaveProperty(
+      "capture_multiheld_preconnect_overlap_v1",
+    );
+  },
+);
+
+it.each<[string, ObservedOpenGet]>([
+  ...(
+    [
+      ["an older helper", { m: undefined }],
+      ["a packet that also carries the live-other code", { g: 1 }],
+      ["a packet that also carries the completed-OPEN code", { h: 2 }],
+      ["a packet that also carries the started-OPEN code", { ph1: 1 }],
+      ["a packet that also carries the failed-OPEN code", { fq1: 2 }],
+      ["one pending", { q1: [1, 1, 2] }],
+      ["one held", { q1: [1, 0, 1] }],
+      ["five held", { q1: [1, 0, 5] }],
+      ["no queue counts", { q1: undefined }],
+      ["no daemon PID observation", { p1: undefined }],
+      ["a daemon PID not visible", { p1: [1, 3, 1] }],
+      ["another UID's daemon PID", { p1: [1, 3, 3] }],
+      ["a missing PID file", { p1: [1, 0, 0] }],
+      ["a failed OPEN", { open_exit: 1, q1: undefined }],
+      ["an unknown OPEN age", { open_age: "unknown" }],
+      [
+        "a completed latest wrapper",
+        { wrapper_phase: "completed", wrapper_exit: 1 },
+      ],
+      ["a lt5m latest wrapper", { wrapper_age: "lt5m" }],
+      ["another session's wrapper", { wrapper_session_matches: false }],
+      ["a declared WAIT", { k1: 0 }],
+      ["a replaced wrapper incarnation", { w1: 2 }],
+      ["a partial-response deadline", { deadline: [1, "partial_response"] }],
+    ] as Array<[string, Record<string, unknown>]>
+  ).map(
+    ([name, override]) =>
+      [name, () => observeCompletedOpen(multiHeldPacket(override))] as [
+        string,
+        ObservedOpenGet,
+      ],
+  ),
+  ...[2, 5, 6].map(
+    (exitCode) =>
+      [
+        `a delivered exit ${exitCode}`,
+        () => observeCompletedOpen(multiHeldPacket(), { exitCode }),
+      ] as [string, ObservedOpenGet],
+  ),
+  [
+    "a status without the progress opt-in",
+    () =>
+      observeCompletedOpen(multiHeldPacket(), {
+        options: { recognizeClosed: true },
+      }),
+  ],
+  [
+    "the owned-port lookup",
+    () => observeCompletedOpen(multiHeldPacket(), { fresh: false }),
+  ],
+  [
+    "the fresh screenshot",
+    () => observeCompletedOpen(multiHeldPacket(), { action: "screenshot" }),
+  ],
+])("omits the multi-held label for %s", async (_case, observe) => {
+  const { context } = await observe();
+  expect(context).not.toHaveProperty("capture_multiheld_preconnect_overlap_v1");
+  expect(JSON.stringify(context)).not.toContain("PRIVATE");
+});
+
+it("omits the multi-held label when the start request itself rejects with the packet", async () => {
+  const sandbox = fixture();
+  const error = new CommandExitError({
+    exitCode: 3,
+    stderr: "PRIVATE",
+    stdout: multiHeldPacket(),
+  });
+  sandbox.commands.run.mockRejectedValue(error);
+  const observe = jest.fn();
+  await expect(
+    captureBrowserFrame(
+      sandbox as unknown as Sandbox,
+      location,
+      "default",
+      true,
+      undefined,
+      observe,
+      observedGetOptions,
+    ),
+  ).rejects.toBe(error);
+  const context = observe.mock.calls[0][0];
+  expect(context).toMatchObject({ capture_daemon_socket_held_count: 2 });
+  expect(context).not.toHaveProperty("capture_multiheld_preconnect_overlap_v1");
+});
+
+it.each<[number, string | undefined]>([
+  [544, "some"],
+  [545, undefined],
+])(
+  "applies the UTF-8 byte cap only to the multi-held code in a %i-byte packet",
+  async (bytes, label) => {
+    const padding = bytes - Buffer.byteLength(multiHeldPacket({ pad: "é" }));
+    const packet = multiHeldPacket({ pad: "é" + " ".repeat(padding) });
+    expect(Buffer.byteLength(packet)).toBe(bytes);
+    const { context } = await observeCompletedOpen(packet);
+    const {
+      capture_multiheld_preconnect_overlap_v1: projected,
+      ...priorFields
+    } = context;
+    expect(projected).toBe(label);
+    expect(priorFields).toEqual(
+      (await observeCompletedOpen(multiHeldPacket({ m: undefined }))).context,
+    );
+  },
+);
