@@ -5,7 +5,9 @@ import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { getConvexClient } from "@/lib/db/convex-client";
+import type { ServiceQueryResponseObserver } from "@/lib/db/service-client";
 import { ChatSDKError } from "@/lib/errors";
+import { abortableDelay } from "@/lib/utils/abortable-delay";
 import { phLogger } from "@/lib/posthog/server";
 import { getRegionalExecutionContextForVercelRequest } from "@/lib/api/trigger-region";
 import { privateConditionalJsonResponse } from "@/lib/api/http-cache";
@@ -39,6 +41,9 @@ const privateHeaders = { "Cache-Control": "private, no-store" };
 // GET reads only. Two bounded history reads plus the gate's 250ms backoff
 // settle within ~8.25s; POST keeps its single read before any writes.
 const SCHEDULES_GET_HISTORY_READ_ATTEMPT_TIMEOUT_MS = 4_000;
+// The list's one retry, backoff included, ends within this window.
+const SCHEDULES_LIST_RETRY_WINDOW_MS = 4_000;
+const SCHEDULES_LIST_RETRY_BACKOFF_MS = 250;
 
 type HistoryReadOptions = Parameters<typeof assertUserCanAccessChatHistory>[1];
 
@@ -68,6 +73,100 @@ async function context(
   };
 }
 
+/** Raised only when the list retry's own window expires. */
+class SchedulesListRetryDeadlineError extends Error {
+  override name = "TimeoutError";
+  constructor() {
+    super("Schedules list retry deadline exceeded");
+  }
+}
+
+type ScheduleOwner = { serviceKey: string; userId: string };
+
+/**
+ * GET's schedule list. The first read keeps its original timing. Only a raw
+ * HTTP 502 without Retry-After, observed by this read's own signed transport
+ * and surfaced by the SDK as a plain Error, may spend the request's single
+ * retry. The retry, backoff included, is bounded and ends with `signal`.
+ */
+async function listSchedules(
+  owner: ScheduleOwner,
+  signal: AbortSignal,
+  reserveRetry: () => boolean,
+) {
+  let badGateway = false;
+  const observe: ServiceQueryResponseObserver = ({ status, hasRetryAfter }) => {
+    badGateway = status === 502 && !hasRetryAfter;
+  };
+  try {
+    return await getConvexClient(undefined, observe).query(
+      api.findingReports.list,
+      owner,
+    );
+  } catch (error) {
+    if (
+      !badGateway ||
+      !(error instanceof Error) ||
+      error.constructor !== Error ||
+      signal.aborted ||
+      !reserveRetry()
+    )
+      throw error;
+  }
+  const deadline = new AbortController();
+  const retrySignal = AbortSignal.any([signal, deadline.signal]);
+  const timer = setTimeout(
+    () => deadline.abort(new SchedulesListRetryDeadlineError()),
+    SCHEDULES_LIST_RETRY_WINDOW_MS,
+  );
+  let onAbort: (() => void) | undefined;
+  const fields = {
+    reason: "bad_gateway",
+    retry_limit: 1,
+    retry_window_ms: SCHEDULES_LIST_RETRY_WINDOW_MS,
+  };
+  try {
+    console.warn(
+      JSON.stringify({ event: "schedules_list_read_retry", ...fields }),
+    );
+    await abortableDelay(SCHEDULES_LIST_RETRY_BACKOFF_MS, retrySignal);
+    retrySignal.throwIfAborted();
+    // Bound the read even when the transport ignores cancellation.
+    const aborted = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(retrySignal.reason);
+      retrySignal.addEventListener("abort", onAbort, { once: true });
+    });
+    const schedules = await Promise.race([
+      getConvexClient(retrySignal).query(api.findingReports.list, owner),
+      aborted,
+    ]);
+    console.info(
+      JSON.stringify({
+        event: "schedules_list_read_retry_result",
+        ...fields,
+        outcome: "read_succeeded",
+      }),
+    );
+    return schedules;
+  } catch (retryError) {
+    console.warn(
+      JSON.stringify({
+        event: "schedules_list_read_retry_result",
+        ...fields,
+        outcome: signal.aborted
+          ? "canceled"
+          : deadline.signal.aborted
+            ? "deadline_exceeded"
+            : "exhausted",
+      }),
+    );
+    throw retryError;
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) retrySignal.removeEventListener("abort", onAbort);
+  }
+}
+
 function failure(message: string, status: number) {
   return NextResponse.json({ message }, { status, headers: privateHeaders });
 }
@@ -92,6 +191,15 @@ function handleError(error: unknown, getStage?: SchedulesGetStage) {
 
 export async function GET(req: NextRequest) {
   let stage: SchedulesGetStage = "authenticate";
+  // One extra read per request, shared by the history gate and the list.
+  let retryAvailable = true;
+  const reserveRetry = () => {
+    const reserved = retryAvailable;
+    retryAvailable = false;
+    return reserved;
+  };
+  // Ends a pending list retry once the response is decided.
+  const settled = new AbortController();
   try {
     const { enabled, owner, subscription, userId } = await context(
       req,
@@ -100,13 +208,13 @@ export async function GET(req: NextRequest) {
         retryBadGateway: true,
         signal: req.signal,
         attemptTimeoutMs: SCHEDULES_GET_HISTORY_READ_ATTEMPT_TIMEOUT_MS,
+        reserveRetry,
       },
       () => {
         stage = "history_access";
       },
     );
     stage = "read_request";
-    const db = getConvexClient();
     const { searchParams } = req.nextUrl;
     const id = searchParams.get("id") as Id<"finding_report_schedules"> | null;
     if (id) {
@@ -115,11 +223,14 @@ export async function GET(req: NextRequest) {
         return failure("Choose a report.", 400);
       }
       stage = "read_report";
-      const entries = await db.query(api.findingReports.readRun, {
-        ...owner,
-        id,
-        at: Number(date),
-      });
+      const entries = await getConvexClient().query(
+        api.findingReports.readRun,
+        {
+          ...owner,
+          id,
+          at: Number(date),
+        },
+      );
       stage = "response";
       return entries === null
         ? failure("Report not found.", 404)
@@ -127,7 +238,13 @@ export async function GET(req: NextRequest) {
     }
     stage = "load_schedules";
     const [schedules, agentEnabled] = await Promise.all([
-      db.query(api.findingReports.list, owner),
+      listSchedules(
+        owner,
+        req.signal
+          ? AbortSignal.any([req.signal, settled.signal])
+          : settled.signal,
+        reserveRetry,
+      ),
       enabled
         ? canUseScheduledAgentRuns(userId, subscription)
         : Promise.resolve(false),
@@ -141,6 +258,8 @@ export async function GET(req: NextRequest) {
     });
   } catch (error) {
     return handleError(error, stage);
+  } finally {
+    settled.abort();
   }
 }
 

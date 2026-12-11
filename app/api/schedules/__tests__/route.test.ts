@@ -36,15 +36,28 @@ jest.mock("@/lib/suspensions", () => ({
   assertUserCanAccessChatHistory: (...args: unknown[]) =>
     mockHistoryGuard(...args),
 }));
+// A suite can opt into the real signed service client, mocked at fetch.
+jest.mock("convex/browser", () =>
+  jest.requireActual(
+    "../../../../node_modules/convex/dist/cjs/browser/index.js",
+  ),
+);
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: (
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
     observe?: ServiceQueryResponseObserver,
-  ) => ({
-    mutation: (...args: unknown[]) => mockMutation(...args),
-    query: (reference: unknown, args: unknown) =>
-      mockQuery(reference, args, observe),
-  }),
+  ) =>
+    mockRealConvexClient.enabled
+      ? jest
+          .requireActual<typeof import("@/lib/db/convex-client")>(
+            "@/lib/db/convex-client",
+          )
+          .getConvexClient(signal, observe)
+      : {
+          mutation: (...args: unknown[]) => mockMutation(...args),
+          query: (reference: unknown, args: unknown) =>
+            mockQuery(reference, args, observe),
+        },
 }));
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: {
@@ -72,6 +85,10 @@ jest.mock("@/lib/api/trigger-region", () => ({
 import { getFunctionName } from "convex/server";
 import * as route from "../route";
 
+// Read when the real history gate loads; each Jest file has its own env.
+process.env.CONVEX_SERVICE_ROLE_KEY = "synthetic-schedules-route-key";
+
+const mockRealConvexClient = { enabled: false };
 const mockHistoryGuard = jest.fn(),
   mockMutation = jest.fn(),
   mockQuery = jest.fn(),
@@ -631,5 +648,348 @@ describe("GET /api/schedules conditional ETag caching", () => {
 
     expect(response.status).toBe(401);
     expect(mockQuery).not.toHaveBeenCalled();
+  });
+});
+
+describe("GET /api/schedules list read over the signed service transport", () => {
+  const HISTORY = "userSuspensions:getActiveChatAccessBlockByUser";
+  const LIST = "findingReports:list";
+  type Reply = () => Response | Promise<Response>;
+  const success =
+    (value: unknown): Reply =>
+    () =>
+      new Response(JSON.stringify({ status: "success", value, logLines: [] }));
+  const status =
+    (code: number, headers?: Record<string, string>): Reply =>
+    () =>
+      new Response("synthetic upstream failure", { status: code, headers });
+  const clear = success(null);
+  const current = [{ id: "schedule-current", name: "Current" }];
+  // Request sent, no headers, and the transport ignores its abort signal.
+  const releases: (() => void)[] = [];
+  const stalled: Reply = () =>
+    new Promise<Response>((resolve) =>
+      releases.push(() => resolve(success(null)())),
+    );
+  const replies = new Map<string, Reply[]>();
+  const transport = jest.fn<Promise<Response>, Parameters<typeof fetch>>(
+    async (_input, init) => {
+      const wire = JSON.parse(String(init?.body));
+      // Every read reaches the transport signed, never with the raw key.
+      expect(wire.args[0].serviceKey).toMatch(/^hmac1\./);
+      const reply = replies.get(wire.path)?.shift();
+      if (!reply) throw new Error(`unexpected read ${wire.path}`);
+      return reply();
+    },
+  );
+  const reads = () =>
+    transport.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).path);
+  const arrange = (path: string, ...queue: Reply[]) => replies.set(path, queue);
+  const originalFetch = globalThis.fetch;
+  let requestController: AbortController;
+  let pendingGet: Promise<Response> | undefined;
+  const get = (search = "") =>
+    (pendingGet = route.GET({
+      headers: new Headers(),
+      nextUrl: new URL(`https://app.test/api/schedules${search}`),
+      signal: requestController.signal,
+    } as unknown as NextRequest));
+  const logs = (spy: jest.SpyInstance, event: string) =>
+    spy.mock.calls
+      .map(([line]) => {
+        try {
+          return JSON.parse(String(line));
+        } catch {
+          return undefined;
+        }
+      })
+      .filter((entry) => entry?.event === event);
+  let errorSpy: jest.SpyInstance, warnSpy: jest.SpyInstance;
+  let infoSpy: jest.SpyInstance;
+
+  const retryStarted = (event = "schedules_list_read_retry") => {
+    const started = Promise.withResolvers<void>();
+    warnSpy.mockImplementation((line: unknown) => {
+      if (typeof line === "string" && line.startsWith(`{"event":"${event}",`))
+        started.resolve();
+    });
+    return started.promise;
+  };
+  // WebCrypto runs outside Jest's fake timers. Await the event, and fail
+  // immediately if the request completes without reaching that stage.
+  const beforeResponse = (
+    stage: string,
+    reached: Promise<void>,
+    response: Promise<Response>,
+  ) =>
+    Promise.race([
+      reached,
+      response.then(() => {
+        throw new Error(`Schedules responded before ${stage}`);
+      }),
+    ]);
+
+  beforeAll(() => {
+    globalThis.fetch = (...args) => transport(...args);
+  });
+  afterAll(() => {
+    globalThis.fetch = originalFetch;
+  });
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.useFakeTimers();
+    requestController = new AbortController();
+    pendingGet = undefined;
+    mockRealConvexClient.enabled = true;
+    replies.clear();
+    errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    infoSpy = jest.spyOn(console, "info").mockImplementation(() => {});
+    mockHistoryGuard.mockImplementation(
+      jest.requireActual<typeof import("@/lib/suspensions")>(
+        "@/lib/suspensions",
+      ).assertUserCanAccessChatHistory as never,
+    );
+    mockAgentRuns.mockResolvedValue(true);
+    mockReminders.mockResolvedValue(true);
+  });
+  afterEach(async () => {
+    try {
+      requestController.abort();
+      for (const release of releases.splice(0)) release();
+      await pendingGet;
+      await jest.advanceTimersByTimeAsync(0);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+      mockRealConvexClient.enabled = false;
+      mockHistoryGuard.mockReset();
+      mockAgentRuns.mockReset();
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+      infoSpy.mockRestore();
+    }
+  });
+
+  it("retries one plain 502 from the list query and returns the current list", async () => {
+    arrange(HISTORY, clear);
+    arrange(LIST, status(502), success(current));
+
+    const started = retryStarted();
+    const pending = get();
+    await beforeResponse("the list retry", started, pending);
+    await jest.advanceTimersByTimeAsync(249);
+    expect(reads()).toEqual([HISTORY, LIST]);
+    await jest.advanceTimersByTimeAsync(1);
+    const response = await pending;
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("ETag")).toMatch(/^W\//);
+    expect(await response.json()).toEqual({
+      enabled: true,
+      agentEnabled: true,
+      visible: true,
+      schedules: current,
+    });
+    expect(reads()).toEqual([HISTORY, LIST, LIST]);
+    // Closed fields only: no user, request or upstream details.
+    expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([
+      {
+        event: "schedules_list_read_retry",
+        reason: "bad_gateway",
+        retry_limit: 1,
+        retry_window_ms: 4_000,
+      },
+    ]);
+    expect(logs(infoSpy, "schedules_list_read_retry_result")).toEqual([
+      {
+        event: "schedules_list_read_retry_result",
+        reason: "bad_gateway",
+        retry_limit: 1,
+        retry_window_ms: 4_000,
+        outcome: "read_succeeded",
+      },
+    ]);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("shares one retry per request: a recovered history read leaves the list 502 failing", async () => {
+    arrange(HISTORY, status(502), clear);
+    arrange(LIST, status(502), success(current));
+
+    const started = retryStarted("history_access_gate_read_retry");
+    const pending = get();
+    await beforeResponse("the history retry", started, pending);
+    await jest.advanceTimersByTimeAsync(250);
+    const response = await pending;
+
+    expect(response.status).toBe(500);
+    expect(reads()).toEqual([HISTORY, HISTORY, LIST]);
+    expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([]);
+    expect(errorSpy.mock.calls).toEqual([
+      [
+        "Finding report schedules request failed",
+        { errorType: "Error", schedules_get_stage_v1: "load_schedules" },
+      ],
+    ]);
+  });
+
+  it.each([
+    ["502 with Retry-After", status(502, { "Retry-After": "1" })],
+    [
+      "502 with an interrupted response body",
+      () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new TypeError("terminated"));
+            },
+          }),
+          { status: 502 },
+        ),
+    ],
+    ["503", status(503)],
+    ["500", status(500)],
+    ["403", status(403)],
+    [
+      "an application rejection",
+      () =>
+        new Response(
+          JSON.stringify({
+            status: "error",
+            errorMessage: "synthetic authorization decline",
+            logLines: [],
+          }),
+        ),
+    ],
+  ])("does not retry a list read that fails with %s", async (_name, reply) => {
+    arrange(HISTORY, clear);
+    arrange(LIST, reply);
+
+    const response = await get();
+
+    expect(response.status).toBe(500);
+    expect(reads()).toEqual([HISTORY, LIST]);
+    expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([]);
+  });
+
+  it("does not retry a 502 from the report read", async () => {
+    const READ_RUN = "findingReports:readRun";
+    arrange(HISTORY, clear);
+    arrange(READ_RUN, status(502), success([]));
+
+    const response = await get("?id=synthetic-report&at=123");
+
+    expect(response.status).toBe(500);
+    expect(reads()).toEqual([HISTORY, READ_RUN]);
+    expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([]);
+  });
+
+  it("POST keeps its single list read on a 502 and writes nothing", async () => {
+    arrange(HISTORY, clear);
+    arrange(LIST, status(502), success([{ id: "schedule-1" }]));
+
+    const response = await post({ action: "run", id: "schedule-1" });
+
+    expect(response.status).toBe(500);
+    expect(reads()).toEqual([HISTORY, LIST]);
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
+  it("fails with the generic 500 after a second 502", async () => {
+    arrange(HISTORY, clear);
+    arrange(LIST, status(502), status(502));
+
+    const started = retryStarted();
+    const pending = get();
+    await beforeResponse("the list retry", started, pending);
+    await jest.advanceTimersByTimeAsync(250);
+    const response = await pending;
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({
+      message: "Could not update schedules. Try again.",
+    });
+    expect(reads()).toEqual([HISTORY, LIST, LIST]);
+    expect(logs(warnSpy, "schedules_list_read_retry_result")).toEqual([
+      expect.objectContaining({ outcome: "exhausted" }),
+    ]);
+  });
+
+  it("ends a stalled retry 4s after the first 502, backoff included", async () => {
+    arrange(HISTORY, clear);
+    const dispatched = Promise.withResolvers<void>();
+    arrange(LIST, status(502), () => {
+      dispatched.resolve();
+      return stalled();
+    });
+
+    const started = retryStarted();
+    const pending = get();
+    await beforeResponse("the list retry", started, pending);
+    await jest.advanceTimersByTimeAsync(250);
+    await beforeResponse("the stalled list read", dispatched.promise, pending);
+    let responded = false;
+    void pending.then(() => {
+      responded = true;
+    });
+    await jest.advanceTimersByTimeAsync(3_749);
+    expect(responded).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    const response = await pending;
+
+    expect(response.status).toBe(500);
+    expect(reads()).toEqual([HISTORY, LIST, LIST]);
+    expect(logs(warnSpy, "schedules_list_read_retry_result")).toEqual([
+      expect.objectContaining({ outcome: "deadline_exceeded" }),
+    ]);
+    expect(errorSpy).toHaveBeenCalledWith(
+      "Finding report schedules request failed",
+      { errorType: "TimeoutError", schedules_get_stage_v1: "load_schedules" },
+    );
+  });
+
+  it("does not start the retry once the request is canceled during backoff", async () => {
+    arrange(HISTORY, clear);
+    arrange(LIST, status(502), success(current));
+    const started = retryStarted();
+    const pending = get();
+    await beforeResponse("the list retry", started, pending);
+    requestController.abort();
+    const response = await pending;
+    await jest.advanceTimersByTimeAsync(4_000);
+
+    expect(response.status).toBe(500);
+    expect(reads()).toEqual([HISTORY, LIST]);
+    expect(logs(warnSpy, "schedules_list_read_retry_result")).toEqual([
+      expect.objectContaining({ outcome: "canceled" }),
+    ]);
+  });
+
+  it("keeps a sibling flag failure and abandons the pending list retry", async () => {
+    arrange(HISTORY, clear);
+    arrange(LIST, status(502), success(current));
+    const flag = Promise.withResolvers<boolean>();
+    releases.push(() => flag.resolve(false));
+    mockAgentRuns.mockReturnValueOnce(flag.promise);
+
+    const started = retryStarted();
+    const pending = get();
+    await beforeResponse("the list retry", started, pending);
+    flag.reject(new RangeError("synthetic flag failure"));
+    const response = await pending;
+    await jest.advanceTimersByTimeAsync(4_000);
+
+    expect(response.status).toBe(500);
+    expect(reads()).toEqual([HISTORY, LIST]);
+    expect(errorSpy.mock.calls).toEqual([
+      [
+        "Finding report schedules request failed",
+        { errorType: "RangeError", schedules_get_stage_v1: "load_schedules" },
+      ],
+    ]);
+    expect(logs(warnSpy, "schedules_list_read_retry_result")).toEqual([
+      expect.objectContaining({ outcome: "canceled" }),
+    ]);
   });
 });
