@@ -35,6 +35,7 @@ function expectPacketBudgets(text: string) {
     fq1: _failedOpenQueue,
     h: _completedPreconnectHeld,
     g: _liveOtherPreconnectHeld,
+    m: _multiHeldOverlap,
     ...previousContext
   } = JSON.parse(text);
   expect(
@@ -6763,6 +6764,249 @@ it("yields the live-other code beside a recorded CLOSE that already costs the qu
     if (versionFile) expect(JSON.parse(text)).not.toHaveProperty("q1");
   }
 });
+
+// The P842 regime behind m: that same live-other scope and fresh observed status, but at
+// the deadline none is pending and two to four connections are held.
+const heldOnly = (...inodes: number[]): OwnedState => ({
+  unix: queueTable(...inodes.map(heldRow)),
+  fds: queueFds(...inodes),
+});
+/** The deadline holds 4243 and 4244 (none pending); before connecting, these were held. */
+const heldBefore = (...inodes: number[]): OwnedState => ({
+  ...heldOnly(4243, 4244),
+  beforeConnect: heldOnly(...inodes),
+});
+
+it.each<[string, OwnedState, number, number]>([
+  ["none of the two", heldBefore(4250), 2, 1],
+  ["none of the two, with nothing held", heldBefore(), 2, 1],
+  ["some of the two", heldBefore(4243, 4250), 2, 2],
+  ["all of the two", heldBefore(4243, 4244), 2, 3],
+  [
+    "some of three",
+    { ...heldOnly(4243, 4244, 4245), beforeConnect: heldOnly(4244) },
+    3,
+    2,
+  ],
+  [
+    "all of four",
+    {
+      ...heldOnly(4243, 4244, 4245, 4246),
+      beforeConnect: heldOnly(4243, 4244, 4245, 4246, 4250),
+    },
+    4,
+    3,
+  ],
+])(
+  "adds only the multi-held overlap code when the pre-connect sample held %s",
+  (_case, owned, held, code) => {
+    const { d, text } = liveOtherDeadline(observedStatus, {}, owned);
+    const packet = JSON.parse(text);
+    const { m, ...existing } = packet;
+    expect(m).toBe(code);
+    expect(Object.keys(packet).at(-1)).toBe("m");
+    const legacy = liveOtherDeadline(unobservedStatus, {}, owned);
+    expect(existing).toEqual(JSON.parse(legacy.text));
+    expect(existing).toMatchObject({
+      deadline: [1, "awaiting_response"],
+      wrapper_phase: "started",
+      w1: 3,
+      k1: 6,
+      open_exit: 0,
+      p1: [1, 3, 2],
+      q1: [1, 0, held],
+    });
+    for (const key of ["g", "h", "ph1", "fq1", "e1"])
+      expect(packet).not.toHaveProperty(key);
+    expect(text).not.toMatch(
+      /PRIVATE|314159|8675309|271828|123456|424[0-9]|4250|\/proc|\/dev\/shm|default|socket:/,
+    );
+    expectPacketBudgets(text);
+    expect(d.stderr()).toBe("hp1:e\nhp1:c\nhp1:w\nhp1:d\n");
+    expectPreconnectAndDeadlineWalks(d, d.socket.write.mock.calls);
+    // Exactly g's identity reads: no extra stat, record or descriptor read for m.
+    expect(daemonStatOpens(d)).toHaveLength(2);
+    expect(receiptOpens(d)).toBe(receiptOpens(legacy.d) + 3);
+    expect(openReceiptOpens(d)).toBe(openReceiptOpens(legacy.d) + 3);
+    expect(wrapperStatOpens(d)).toBe(wrapperStatOpens(legacy.d) + 4);
+  },
+);
+
+it("keeps the opted-in eval declaration beside the multi-held overlap code", () => {
+  const request: Record<string, unknown> = {
+    ...observedStatus,
+    defer_wait: true,
+    defer_open: true,
+  };
+  const options = { receipt: { ...liveOther, e1: 1 } };
+  const owned = heldBefore(4243);
+  const packet = JSON.parse(liveOtherDeadline(request, options, owned).text);
+  const { m, ...existing } = packet;
+  expect(m).toBe(2);
+  expect(existing.e1).toBe(1);
+  expect(Object.keys(packet).at(-1)).toBe("m");
+  const { observe_progress: _flag, ...unobserved } = request;
+  expect(existing).toEqual(
+    JSON.parse(liveOtherDeadline(unobserved, options, owned).text),
+  );
+});
+
+it.each<[string, DaemonOptions, OwnedState]>([
+  // Counts outside none pending beside two to four held.
+  ["one is held", {}, heldOnly(4243)],
+  ["five are held", {}, heldOnly(4243, 4244, 4245, 4246, 4247)],
+  [
+    "one is pending beside two held",
+    {},
+    {
+      unix: queueTable(pendingRow, heldRow(4243), heldRow(4244)),
+      fds: queueFds(4243, 4244),
+    },
+  ],
+  // Record scope: no pre-connect sample matches.
+  [
+    "the latest wrapper completed",
+    { receipt: { ...liveOther, phase: "completed", exit: 0 } },
+    {},
+  ],
+  [
+    "the latest wrapper declared a WAIT",
+    { receipt: { ...liveOther, k1: 0 } },
+    {},
+  ],
+  ["the sticky OPEN failed", { openReceipt: { ...currentOpen, exit: 1 } }, {}],
+  // Identity and races between or after the samples.
+  [
+    "the daemon restarted under the same PID",
+    {},
+    { beforeConnect: { ...heldOnly(4243, 4244), daemonTicks: "8675308" } },
+  ],
+  [
+    "the daemon PID changed",
+    {},
+    { beforeConnect: { ...heldOnly(4243, 4244), pidFile: "314158" } },
+  ],
+  [
+    "the listener changed",
+    {},
+    {
+      beforeConnect: {
+        unix: unixTable(unixRow(4241, selectedSocket), heldRow(4243)),
+        fds: { "3": "socket:[4241]", "4": "socket:[4243]" },
+      },
+    },
+  ],
+  [
+    "the wrapper record changes during the pre-connect sample",
+    {},
+    {
+      beforeConnect: {
+        afterWalk: { receipt: { ...liveOther, at: liveOther.at + 1 } },
+      },
+    },
+  ],
+  [
+    "another live wrapper records the same timestamp during the deadline sample",
+    replacement,
+    { afterWalk: { receipt: { ...liveOther, process: replacedIdentity } } },
+  ],
+  [
+    "the sticky OPEN is replaced during the deadline sample",
+    {},
+    { afterWalk: { openReceipt: { ...currentOpen, at: liveOtherAt(1_000) } } },
+  ],
+  [
+    "the wrapper exits during the deadline sample",
+    {},
+    { walkDrift: "wrapper" },
+  ],
+  [
+    "the selected socket is replaced after connecting",
+    {},
+    { walkDrift: "socket" },
+  ],
+])(
+  "keeps the strict exit3 packet without the multi-held code when %s",
+  (_case, options, owned) => {
+    const state = { ...heldOnly(4243, 4244), ...owned };
+    const opted = liveOtherDeadline(observedStatus, options, state);
+    const strict = liveOtherDeadline(unobservedStatus, options, state);
+    expect(opted.text).toBe(strict.text);
+    expect(opted.text).not.toMatch(/"m"|"g"/);
+  },
+);
+
+it("appends the multi-held overlap code only into spare cap beside q1, displacing nothing", () => {
+  const owned = heldBefore(4243);
+  const complete = liveOtherDeadline(observedStatus, {}, owned).text;
+  const { m, ...existing } = JSON.parse(complete);
+  expect(m).toBe(2);
+  const charged = (chargedBytes: number, request = observedStatus) =>
+    JSON.parse(liveOtherDeadline(request, { chargedBytes }, owned).text);
+  const fits = 544 - Buffer.byteLength(complete);
+  expect(charged(fits)).toEqual({ ...existing, m });
+  expect(charged(fits + 1)).toEqual(existing);
+  // Where the existing order drops q1 or older fields, exactly the unobserved packet.
+  const legacyText = liveOtherDeadline(unobservedStatus, {}, owned).text;
+  for (const over of [1, 12, 40]) {
+    const chargedBytes = 544 - Buffer.byteLength(legacyText) + over;
+    expect(charged(chargedBytes)).toEqual(
+      charged(chargedBytes, unobservedStatus),
+    );
+    expect(charged(chargedBytes)).not.toHaveProperty("m");
+  }
+});
+
+// The P842 shape: no CLOSE recorded, wrapper history and previous result, the OPEN's idle
+// declaration, a measured CLI, four held and none pending, with or without the OPEN
+// negotiation's eval declaration and a measured or missing .version sidecar.
+it.each<[string, string | undefined, boolean, number]>([
+  ["a measured daemon version", "0.39.3", false, 500],
+  ["a missing daemon version file", undefined, false, 494],
+  ["a measured daemon version and the eval declaration", "0.39.3", true, 507],
+])(
+  "appends the multi-held code to a production-shaped packet with %s",
+  (_case, versionFile, negotiated, expectedLegacyBytes) => {
+    const options: DaemonOptions = {
+      receipt: {
+        ...liveOther,
+        history: [1, true, true],
+        lr: [1, 1, 1],
+        close_receipt_support: 1,
+        ...(negotiated && { e1: 1 }),
+      },
+      openReceipt: { ...currentOpen, idle_env_version: 1, idle_env: "15m" },
+      cliReceipt: [1, 1, 39003],
+      versionFile,
+    };
+    const owned = {
+      ...heldOnly(4243, 4244, 4245, 4246),
+      beforeConnect: heldOnly(4243, 4244, 4245),
+    };
+    const request: Record<string, unknown> = {
+      ...observedStatus,
+      defer_wait: true,
+      ...(negotiated && { defer_open: true }),
+    };
+    const { observe_progress: _flag, ...unobserved } = request;
+    const legacy = liveOtherDeadline(unobserved, options, owned);
+    expect(Buffer.byteLength(legacy.text)).toBe(expectedLegacyBytes);
+    const { text } = liveOtherDeadline(request, options, owned);
+    const packet = JSON.parse(text);
+    expect(Object.keys(packet)).toEqual([
+      ...Object.keys(JSON.parse(legacy.text)),
+      "m",
+    ]);
+    expect(packet.m).toBe(2);
+    expect(Buffer.byteLength(text)).toBe(expectedLegacyBytes + 6);
+    expect(packet).toMatchObject({
+      close_receipt: [1, "not_observed"],
+      q1: [1, 0, 4],
+      cv: [1, 1, 39003],
+    });
+    expectPacketBudgets(text);
+  },
+);
 
 /** One filesystem entry; hard links share the same object and so its identity. */
 type FsNode = {

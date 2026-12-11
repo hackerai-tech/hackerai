@@ -1127,6 +1127,107 @@ it("keeps the completed-OPEN pre-connect state exactly as before beside a stray 
   expect(fields).toEqual(before);
 });
 
+/** The helper's typed multi-held live-other status deadline: none pending, three held. */
+const multiHeldContext: Partial<BrowserCaptureFailureContext> = {
+  ...liveOtherContext,
+  capture_daemon_process_version: 1,
+  capture_daemon_pid_status: "recorded",
+  capture_daemon_process_visibility: "same_uid",
+  capture_daemon_socket_pending_count: 0,
+  capture_daemon_socket_held_count: 3,
+  capture_live_other_preconnect_held_v1: undefined,
+  capture_multiheld_preconnect_overlap_v1: "some",
+};
+
+it.each([
+  ["no negotiation", ""],
+  ["an OPEN negotiation", "deferOpen=1&deferWait=1"],
+])(
+  "logs the multi-held overlap state in the final spare slot only after %s, displacing nothing",
+  async (_case, query) => {
+    const filler = (count: number) =>
+      Object.fromEntries(
+        Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+      );
+    const base = await failedOpenGet(multiHeldContext, query);
+    expect(Object.entries(base).at(-1)).toEqual([
+      "capture_multiheld_preconnect_overlap_v1",
+      "some",
+    ]);
+    expect(base).toMatchObject({
+      fresh_requested: true,
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      capture_daemon_socket_pending_count: 0,
+      capture_daemon_socket_held_count: 3,
+    });
+    expect(base).not.toHaveProperty("capture_live_other_preconnect_held_v1");
+    const others = Object.keys(base).length - 1;
+    for (const [count, keeps] of [
+      [71 - others, true],
+      [72 - others, false],
+    ] as const) {
+      jest.mocked(phLogger.info).mockClear();
+      const fields = await failedOpenGet(
+        { ...filler(count), ...multiHeldContext },
+        query,
+      );
+      expect(Object.keys(fields)).toHaveLength(72);
+      expect(fields).toMatchObject({
+        ...filler(count),
+        request_id: previewRequestId,
+      });
+      if (keeps)
+        expect(Object.entries(fields).at(-1)).toEqual([
+          "capture_multiheld_preconnect_overlap_v1",
+          "some",
+        ]);
+      else
+        expect(fields).not.toHaveProperty(
+          "capture_multiheld_preconnect_overlap_v1",
+        );
+    }
+  },
+);
+
+it.each<[string, Record<string, unknown>, boolean]>([
+  ["a nonfresh GET", {}, false],
+  [
+    "an unsupported value",
+    { capture_multiheld_preconnect_overlap_v1: "PRIVATE" },
+    true,
+  ],
+  ["one pending", { capture_daemon_socket_pending_count: 1 }, true],
+  ["one held", { capture_daemon_socket_held_count: 1 }, true],
+  ["five held", { capture_daemon_socket_held_count: 5 }, true],
+  [
+    "a daemon PID not visible",
+    { capture_daemon_process_visibility: "not_found" },
+    true,
+  ],
+  ["no daemon PID record", { capture_daemon_pid_status: "missing" }, true],
+  ["a failed OPEN", { capture_open_exit_code: 1 }, true],
+  ["a lt5m latest wrapper", { capture_wrapper_age: "lt5m" }, true],
+  ["a declared WAIT", { capture_wrapper_command_class: "wait" }, true],
+  ["another exit", { capture_command_exit_code: 6 }, true],
+  ["the fresh screenshot", { capture_stage: "fresh_screenshot" }, true],
+])(
+  "omits the multi-held overlap state for %s, keeping the event otherwise unchanged",
+  async (_case, override, fresh) => {
+    const fields = await failedOpenGet(
+      { ...multiHeldContext, ...override },
+      "",
+      fresh,
+    );
+    expect(fields).not.toHaveProperty(
+      "capture_multiheld_preconnect_overlap_v1",
+    );
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_sdk_delivered_exit_progress_v1: "write_deadline",
+    });
+  },
+);
+
 /**
  * The status exit2 missing-socket packet whose close proof mismatched beside a
  * just-completed selected CLOSE. These requests carry no signal, so the owner

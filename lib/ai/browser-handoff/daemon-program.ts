@@ -684,14 +684,22 @@ function wrapperReceipt() {
           // after this sample still shows live. A timing observation, not which client it is,
           // the lock owner, the wrapper's command, request acceptance or a cause; never the
           // inodes. Any doubt omits it.
+          // m: with those same checks, none pending and two to four held, how many of the held
+          // inodes here that one sample also held: none (1), some (2) or all (3). Sampled
+          // private set overlap only, not ownership, which client, the lock owner or a cause.
           const live = otherPreconnect?.scope === 'started' ? otherPreconnect : undefined;
-          if (live && queue.held.size === 1 && queue.pending >= 1 &&
+          const oneHeld = queue.held.size === 1 && queue.pending >= 1;
+          const multiHeld = queue.pending === 0 && queue.held.size >= 2 && queue.held.size <= 4;
+          if (live && (oneHeld || multiHeld) &&
               live.queue.pid === queue.pid && live.queue.listener === queue.listener &&
               liveOtherPair(receipt, open, sessionKey) && receipt.at === live.latestAt &&
               sameIdentity(receipt.process, live.process) && open.at === live.stickyAt) {
             const start = daemonStart(queue.pid);
-            if (start !== undefined && start === live.start && liveOtherPairStill(live, sessionKey))
-              result.g = live.queue.held.has([...queue.held][0]) ? 1 : 2;
+            if (start !== undefined && start === live.start && liveOtherPairStill(live, sessionKey)) {
+              const kept = [...queue.held].filter(inode => live.queue.held.has(inode)).length;
+              if (oneHeld) result.g = kept === 1 ? 1 : 2;
+              else result.m = kept === 0 ? 1 : kept < queue.held.size ? 2 : 3;
+            }
           }
         }
       }
@@ -1043,6 +1051,9 @@ function finish(code, value) {
     // g likewise, after it: a started other wrapper, so the two never share a packet.
     const liveOtherPreconnectHeld = value?.g;
     if (liveOtherPreconnectHeld !== undefined) delete value.g;
+    // m likewise, after g: none pending, so the two never share a packet.
+    const multiHeldOverlap = value?.m;
+    if (multiHeldOverlap !== undefined) delete value.m;
     // Drop optional codes newest first at the parser cap. The unchecked CLI
     // fallback [1, 0] yields to cp1 (exit2) or e1 (exit3) when that swap alone fits.
     if (value?.op1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.op1;
@@ -1078,6 +1089,9 @@ function finish(code, value) {
     if (liveOtherPreconnectHeld !== undefined && value?.q1 !== undefined &&
         Buffer.byteLength(JSON.stringify({ ...value, g: liveOtherPreconnectHeld })) <= 544)
       value = { ...value, g: liveOtherPreconnectHeld };
+    if (multiHeldOverlap !== undefined && value?.q1 !== undefined &&
+        Buffer.byteLength(JSON.stringify({ ...value, m: multiHeldOverlap })) <= 544)
+      value = { ...value, m: multiHeldOverlap };
   }
   // Helper-selected disposition, not actual exit delivery; exit3 is only this
   // helper's own deadline.
