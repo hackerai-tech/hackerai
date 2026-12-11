@@ -389,7 +389,6 @@ describe("getMessagesPageForBackend — stopAtMessageId cutoff & UI stripping", 
     expect(parts[3].output).toEqual({
       result: {
         output: "uid=0(root)",
-        sessionSnapshot: "uid=0(root)",
         exitCode: 0,
       },
     });
@@ -400,6 +399,7 @@ describe("getMessagesPageForBackend — stopAtMessageId cutoff & UI stripping", 
       toModelOutput: ({ output }: { output: any }) => {
         const {
           rawSnapshot: _raw,
+          sessionSnapshot: _sessionSnapshot,
           callTiming: _timing,
           ...rest
         } = output.result;

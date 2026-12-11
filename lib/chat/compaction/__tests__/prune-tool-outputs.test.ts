@@ -3,6 +3,7 @@ import type { UIMessage } from "ai";
 import {
   pruneToolOutputs,
   pruneModelMessages,
+  pruneBulkyToolCallInput,
   filterEmptyAssistantMessages,
   repairAnthropicModelMessages,
   compactMessageForStorage,
@@ -1530,6 +1531,212 @@ describe("pruneModelMessages", () => {
     expect(step3.prunedCount).toBe(3);
     expect(checkpoint.prunedToolCallIds.has("c2")).toBe(true);
     expect(checkpoint.prunedToolCallIds.has("c3")).toBe(true);
+  });
+
+  it("compacts bulky historical tool-call inputs in the same checkpointed batch while preserving metadata and schema types", () => {
+    const bigFileBody = "const line = 1;\n".repeat(400);
+    const bigReportBody = "Evidence detail and reproduction steps. ".repeat(
+      150,
+    );
+    const bigHeredoc = `python3 - <<'PY'\n${"x".repeat(2_400)}\nPY`;
+    const makePair = (
+      id: string,
+      toolName: string,
+      input: Record<string, unknown>,
+      outputValue: string,
+    ) => [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: id,
+            toolName,
+            input,
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: id,
+            toolName,
+            output: { type: "text", value: outputValue },
+          },
+        ],
+      },
+    ];
+
+    const checkpoint = createModelPruneCheckpointState();
+    const step1Input = [
+      ...makePair(
+        "write-1",
+        "file",
+        {
+          action: "write",
+          path: "/workspace/exploit.py",
+          content: bigFileBody,
+        },
+        "Successfully wrote /workspace/exploit.py",
+      ),
+      ...makePair(
+        "report-1",
+        "create_vulnerability_report",
+        {
+          title: "Auth bypass on /api/admin",
+          severity: "high",
+          description: bigReportBody,
+          impact: bigReportBody,
+        },
+        JSON.stringify({ saved: true }),
+      ),
+      ...makePair("cmd-1", "run_terminal_cmd", { command: bigHeredoc }, "ok"),
+      ...makePair(
+        "recent-1",
+        "file",
+        {
+          action: "write",
+          path: "/workspace/current.py",
+          content: bigFileBody,
+        },
+        "Successfully wrote /workspace/current.py",
+      ),
+    ];
+
+    // Budget keeps recent-1 protected while older pairs exceed the 300-token batch.
+    const step1 = pruneModelMessages(step1Input, 500, 300, checkpoint);
+    expect(step1.prunedCount).toBe(3);
+    expect(checkpoint.prunedToolCallIds.has("write-1")).toBe(true);
+    expect(checkpoint.prunedToolCallIds.has("report-1")).toBe(true);
+    expect(checkpoint.prunedToolCallIds.has("cmd-1")).toBe(true);
+    expect(checkpoint.prunedToolCallIds.has("recent-1")).toBe(false);
+
+    const prunedWrite = (step1.messages[0].content as any[])[0].input;
+    expect(prunedWrite.action).toBe("write");
+    expect(prunedWrite.path).toBe("/workspace/exploit.py");
+    expect(prunedWrite.content).toContain("[Pruned");
+    expect(prunedWrite.content).toContain("/workspace/exploit.py");
+
+    const prunedReport = (step1.messages[2].content as any[])[0].input;
+    expect(prunedReport.title).toBe("Auth bypass on /api/admin");
+    expect(prunedReport.severity).toBe("high");
+    expect(prunedReport.description).toContain("[Pruned");
+    expect(prunedReport.impact).toContain("[Pruned");
+    // Protected report tool output stays verbatim even when bulky input is pruned.
+    expect((step1.messages[3].content as any[])[0].output).toEqual({
+      type: "text",
+      value: JSON.stringify({ saved: true }),
+    });
+
+    const prunedCmd = (step1.messages[4].content as any[])[0].input;
+    expect(prunedCmd.command).toContain("python3 - <<'PY'");
+    expect(prunedCmd.command).toContain("[Pruned");
+
+    // Recent protected tool call stays completely intact.
+    expect((step1.messages[6].content as any[])[0].input.content).toBe(
+      bigFileBody,
+    );
+
+    // Step 2 adds a small tool call: frozen pruned inputs + outputs stay
+    // byte-for-byte identical, and re-pruning already-pruned messages is a no-op.
+    const step2Input = [
+      ...step1Input,
+      ...makePair("small-2", "run_terminal_cmd", { command: "ls" }, "a.txt"),
+    ];
+    const step2 = pruneModelMessages(step2Input, 500, 5_000, checkpoint);
+    expect(step2.messages.slice(0, step1Input.length)).toEqual(step1.messages);
+
+    const idempotent = pruneModelMessages(step1.messages, 500, 0);
+    expect(idempotent.prunedCount).toBe(0);
+    expect(idempotent.messages).toEqual(step1.messages);
+  });
+
+  it("prunes bulky inputs even when their tool output is already a compact placeholder and never splits surrogates", () => {
+    const bigContent = "a".repeat(2_000);
+    const messages = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "edit-1",
+            toolName: "file_edit",
+            input: {
+              path: "/workspace/app.ts",
+              edits: [{ old_text: bigContent, new_text: bigContent }],
+            },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "edit-1",
+            toolName: "file_edit",
+            output: {
+              type: "text",
+              value: "[File: edited /workspace/app.ts, outcome success]",
+            },
+          },
+        ],
+      },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "recent-2",
+            toolName: "run_terminal_cmd",
+            input: { command: "echo ok" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "recent-2",
+            toolName: "run_terminal_cmd",
+            output: { type: "text", value: "token ".repeat(100) },
+          },
+        ],
+      },
+    ];
+
+    const result = pruneModelMessages(messages, 50, 0);
+    expect(result.prunedCount).toBe(1);
+    const edits = (result.messages[0].content as any[])[0].input.edits;
+    expect(edits[0].old_text).toContain(
+      "[Pruned 2000 chars for /workspace/app.ts",
+    );
+    expect(edits[0].new_text).toContain(
+      "[Pruned 2000 chars for /workspace/app.ts",
+    );
+    // Already-compact output stays untouched.
+    expect((result.messages[1].content as any[])[0].output).toEqual(
+      (messages[1].content as any[])[0].output,
+    );
+
+    // Surrogate boundary test at index 200 in run_terminal_cmd command.
+    const emojiCmd = `${"a".repeat(199)}😀${"b".repeat(2_100)}`;
+    const compacted = pruneBulkyToolCallInput("run_terminal_cmd", {
+      command: emojiCmd,
+    });
+    expect(compacted.changed).toBe(true);
+    const cmd = (compacted.input as { command: string }).command;
+    expect(cmd).not.toMatch(/[\uD800-\uDFFF]/u);
+    expect(cmd).toContain("[Pruned");
+
+    // Protected tools (e.g. update_note) are never pruned.
+    const note = pruneBulkyToolCallInput("update_note", {
+      content: "n".repeat(4_000),
+    });
+    expect(note.changed).toBe(false);
   });
   it.each(["run_terminal_cmd", "interact_terminal_session"])(
     "preserves recovery references from serialized %s model output",

@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { generateId, type UIMessageStreamWriter } from "ai";
+import { createOpenRouterCacheSessionId } from "@/lib/ai/openrouter-cache-session";
 import {
   logger as triggerLogger,
   metadata,
@@ -313,6 +315,12 @@ export const buildAgentToolApprovalRequester = ({
   const { waitForApprovalInput } = approvalSessionWaits;
   let approvalQueue: Promise<void> = Promise.resolve();
   const denialTracker = new AgentAutoReviewDenialTracker();
+  const autoReviewPrefixBoundaryNonce = randomUUID();
+  const autoReviewCacheSessionId = createOpenRouterCacheSessionId({
+    chatId: `${chatId}:${runId}`,
+    mode: "auto_review",
+    requestedModelSlug: "model-glm-5.3-flash-agent",
+  });
   const approvedTargetGrants: SandboxScopedAgentApprovalTargetGrant[] = [];
   const claimApprovalSlot = async (
     request: AgentToolApprovalPendingRequest,
@@ -586,6 +594,8 @@ export const buildAgentToolApprovalRequester = ({
             authorizationContext: autoReviewAuthorizationContext,
             conversationContext: autoReviewConversationContext,
             signal,
+            prefixBoundaryNonce: autoReviewPrefixBoundaryNonce,
+            cacheSessionId: autoReviewCacheSessionId,
           });
         } finally {
           activeRuntimeBudget.resume();

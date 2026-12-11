@@ -477,8 +477,8 @@ function removeDuplicateToolParts(messages: UIMessage[]): UIMessage[] {
  * - `tool-file` (read/edit/append): drops originalContent / modifiedContent
  * - `tool-update_note`: drops original / modified diff data
  * - `tool-run_terminal_cmd` / `tool-interact_terminal_session`: drops
- *   rawSnapshot (raw ANSI byte buffer used only by the sidebar's xterm
- *   renderer; the model already has `output` and `sessionSnapshot`).
+ *   rawSnapshot and sessionSnapshot (sidebar xterm buffers) and callTiming
+ *   (the model already has bounded `output`).
  */
 function stripOriginalContentFromMessages(messages: UIMessage[]): UIMessage[] {
   return messages.map((message) => {

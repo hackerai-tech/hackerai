@@ -59,6 +59,187 @@ const PRUNE_MINIMUM_SAVINGS = 20_000;
 export const PRUNE_BATCH_SAVINGS = 40_000;
 
 /**
+ * Minimum character length for a single string argument inside a historical
+ * tool call (e.g. file write content, vulnerability report prose, or a large
+ * inline terminal heredoc) to be compacted alongside its tool result.
+ */
+const PRUNABLE_TOOL_INPUT_FIELD_MIN_CHARS = 1_000;
+const PRUNABLE_TERMINAL_COMMAND_MIN_CHARS = 2_000;
+const PRUNED_TERMINAL_COMMAND_PREVIEW_CHARS = 200;
+
+const FILE_INPUT_BULKY_FIELDS = [
+  "content",
+  "text",
+  "old_text",
+  "new_text",
+  "old_string",
+  "new_string",
+] as const;
+
+const REPORT_INPUT_PRESERVED_FIELDS = new Set([
+  "title",
+  "severity",
+  "finding_id",
+  "reason",
+  "target",
+  "endpoint",
+  "method",
+  "cwe",
+  "cve",
+  "category",
+  "confidence",
+  "evidence_status",
+]);
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const sliceSafePrefix = (value: string, maxLength: number): string => {
+  if (value.length <= maxLength) return value;
+  const lastCodeUnit = value.charCodeAt(maxLength - 1);
+  const end =
+    lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff
+      ? maxLength - 1
+      : maxLength;
+  return value.slice(0, end);
+};
+
+/**
+ * Compacts oversized historical tool-call arguments for an explicit allowlist
+ * of bulky tools while preserving schema types and identifying metadata
+ * (paths, titles, flags). Never called on recent tool calls inside the
+ * protection window.
+ */
+export function pruneBulkyToolCallInput(
+  toolName: string,
+  input: unknown,
+): { input: unknown; changed: boolean } {
+  if (!isPlainRecord(input)) {
+    return { input, changed: false };
+  }
+
+  if (
+    toolName === "file" ||
+    toolName === "file_write" ||
+    toolName === "file_edit"
+  ) {
+    const pathLabel =
+      typeof input.path === "string" && input.path.length > 0
+        ? input.path
+        : toolName;
+    let changed = false;
+    const next: Record<string, unknown> = { ...input };
+
+    for (const field of FILE_INPUT_BULKY_FIELDS) {
+      const value = next[field];
+      if (
+        typeof value === "string" &&
+        value.length >= PRUNABLE_TOOL_INPUT_FIELD_MIN_CHARS
+      ) {
+        next[field] =
+          `[Pruned ${value.length} chars for ${pathLabel}; re-read file if needed]`;
+        changed = true;
+      }
+    }
+
+    if (Array.isArray(next.edits)) {
+      let editsChanged = false;
+      const nextEdits = next.edits.map((entry) => {
+        if (!isPlainRecord(entry)) return entry;
+        let entryChanged = false;
+        const nextEntry: Record<string, unknown> = { ...entry };
+        for (const field of FILE_INPUT_BULKY_FIELDS) {
+          const value = nextEntry[field];
+          if (
+            typeof value === "string" &&
+            value.length >= PRUNABLE_TOOL_INPUT_FIELD_MIN_CHARS
+          ) {
+            nextEntry[field] =
+              `[Pruned ${value.length} chars for ${pathLabel}; re-read file if needed]`;
+            entryChanged = true;
+          }
+        }
+        if (entryChanged) {
+          editsChanged = true;
+          return nextEntry;
+        }
+        return entry;
+      });
+      if (editsChanged) {
+        next.edits = nextEdits;
+        changed = true;
+      }
+    }
+
+    return changed ? { input: next, changed: true } : { input, changed: false };
+  }
+
+  if (
+    toolName === "create_vulnerability_report" ||
+    toolName === "update_vulnerability_report"
+  ) {
+    const compactReportFields = (
+      record: Record<string, unknown>,
+    ): { record: Record<string, unknown>; changed: boolean } => {
+      let changed = false;
+      const next: Record<string, unknown> = { ...record };
+      for (const [key, value] of Object.entries(next)) {
+        if (REPORT_INPUT_PRESERVED_FIELDS.has(key)) continue;
+        if (
+          typeof value === "string" &&
+          value.length >= PRUNABLE_TOOL_INPUT_FIELD_MIN_CHARS
+        ) {
+          next[key] = `[Pruned ${value.length} chars from ${toolName} input]`;
+          changed = true;
+        }
+      }
+      return changed
+        ? { record: next, changed: true }
+        : { record, changed: false };
+    };
+
+    if (
+      toolName === "update_vulnerability_report" &&
+      isPlainRecord(input.changes)
+    ) {
+      const compactedChanges = compactReportFields(input.changes);
+      return compactedChanges.changed
+        ? {
+            input: { ...input, changes: compactedChanges.record },
+            changed: true,
+          }
+        : { input, changed: false };
+    }
+
+    const compacted = compactReportFields(input);
+    return compacted.changed
+      ? { input: compacted.record, changed: true }
+      : { input, changed: false };
+  }
+
+  if (
+    toolName === "run_terminal_cmd" &&
+    typeof input.command === "string" &&
+    input.command.length >= PRUNABLE_TERMINAL_COMMAND_MIN_CHARS
+  ) {
+    const preview = sliceSafePrefix(
+      input.command,
+      PRUNED_TERMINAL_COMMAND_PREVIEW_CHARS,
+    );
+    const omitted = input.command.length - preview.length;
+    return {
+      input: {
+        ...input,
+        command: `${preview}... [Pruned ${omitted} chars]`,
+      },
+      changed: true,
+    };
+  }
+
+  return { input, changed: false };
+}
+
+/**
  * Extra active images tolerated after an initial image-elision checkpoint
  * before advancing the elision boundary in a single cache-friendly batch.
  */
@@ -316,8 +497,13 @@ export function pruneModelMessages(
   const resolvedMinimumSavings =
     minimumSavings ??
     (checkpoint ? PRUNE_BATCH_SAVINGS : PRUNE_MINIMUM_SAVINGS);
-  // Step 1: Index tool-call args by toolCallId for placeholder building
+  // Step 1: Index tool-call args by toolCallId for placeholder building and
+  // detect bulky tool-call inputs eligible for batched pruning.
   const argsById = new Map<string, unknown>();
+  const prunableInputById = new Map<
+    string,
+    { prunedInput: unknown; savedTokens: number }
+  >();
   for (const msg of messages) {
     if (msg.role !== "assistant") continue;
     const content = msg.content;
@@ -325,30 +511,43 @@ export function pruneModelMessages(
     for (const part of content) {
       const p = part as Record<string, unknown>;
       if (p.type === "tool-call" && typeof p.toolCallId === "string") {
-        argsById.set(p.toolCallId, p.input ?? p.args);
+        const rawInput = p.input ?? p.args;
+        argsById.set(p.toolCallId, rawInput);
+        if (typeof p.toolName === "string") {
+          const compacted = pruneBulkyToolCallInput(p.toolName, rawInput);
+          if (compacted.changed) {
+            const savedTokens = Math.max(
+              0,
+              countOutputTokens(rawInput) - countOutputTokens(compacted.input),
+            );
+            if (savedTokens > 0) {
+              prunableInputById.set(p.toolCallId, {
+                prunedInput: compacted.input,
+                savedTokens,
+              });
+            }
+          }
+        }
       }
     }
   }
 
   // Step 2: Collect tool-result entries newest→oldest, separating any
-  // previously checkpointed tool outputs so the pruned prefix stays frozen.
+  // previously checkpointed tool calls so the pruned prefix stays frozen.
   let remainingBudget = budget;
-  const frozenPrunedEntries: Array<{
+  type PruneEntry = {
     msgIdx: number;
     partIdx: number;
     toolName: string;
     toolCallId: string;
     output: unknown;
+    outputAlreadyCompact: boolean;
+    outputTokens: number;
+    inputSavedTokens: number;
     tokens: number;
-  }> = [];
-  const toolEntries: Array<{
-    msgIdx: number;
-    partIdx: number;
-    toolName: string;
-    toolCallId: string;
-    output: unknown;
-    tokens: number;
-  }> = [];
+  };
+  const frozenPrunedEntries: PruneEntry[] = [];
+  const toolEntries: PruneEntry[] = [];
 
   for (let mi = messages.length - 1; mi >= 0; mi--) {
     const msg = messages[mi];
@@ -358,27 +557,37 @@ export function pruneModelMessages(
 
     for (let pi = (content as unknown[]).length - 1; pi >= 0; pi--) {
       const part = (content as unknown[])[pi] as ToolResultPart;
-      if (
-        part.type !== "tool-result" ||
-        !part.toolName ||
-        PROTECTED_TOOLS.has(part.toolName)
-      )
-        continue;
+      if (part.type !== "tool-result" || !part.toolName) continue;
 
+      const isProtectedOutput = PROTECTED_TOOLS.has(part.toolName);
       const modelOutputValue = unwrapModelToolOutput(part.output);
+      const outputAlreadyCompact =
+        isProtectedOutput || isCompactPlaceholderOutput(modelOutputValue);
+      const inputSavedTokens =
+        typeof part.toolCallId === "string"
+          ? (prunableInputById.get(part.toolCallId)?.savedTokens ?? 0)
+          : 0;
 
-      // Skip compact placeholders, but allow natural string outputs to prune.
-      if (isCompactPlaceholderOutput(modelOutputValue)) continue;
-      if (part.output == null) continue;
+      // Protected tools keep their outputs verbatim; only allowlisted tools
+      // with bulky inputs (e.g. vulnerability reports) can compact their
+      // historical tool-call input once outside the protection window.
+      if (outputAlreadyCompact && inputSavedTokens === 0) continue;
+      if (part.output == null && inputSavedTokens === 0) continue;
 
-      const tokens = countOutputTokens(modelOutputValue);
-      const entry = {
+      const outputTokens =
+        outputAlreadyCompact || part.output == null
+          ? 0
+          : countOutputTokens(modelOutputValue);
+      const entry: PruneEntry = {
         msgIdx: mi,
         partIdx: pi,
         toolName: part.toolName,
         toolCallId: part.toolCallId,
         output: part.output,
-        tokens,
+        outputAlreadyCompact,
+        outputTokens,
+        inputSavedTokens,
+        tokens: outputTokens + inputSavedTokens,
       };
       if (
         checkpoint &&
@@ -408,52 +617,67 @@ export function pruneModelMessages(
     toolEntries.reduce((s, e) => s + e.tokens, 0) +
     frozenPrunedEntries.reduce((s, e) => s + e.tokens, 0);
 
-  // Step 3: Determine newly prunable entries past the protection window.
-  const newlyPrunable: typeof toolEntries = [];
-  let newTokensSaved = 0;
-
-  for (const entry of toolEntries) {
-    if (remainingBudget <= 0) {
-      newlyPrunable.push(entry);
+  const computeEntrySavings = (entry: PruneEntry): number => {
+    let saved = entry.inputSavedTokens;
+    if (!entry.outputAlreadyCompact && entry.output != null) {
       const args = argsById.get(entry.toolCallId);
       const placeholder = buildPlaceholderFromParts(
         entry.toolName,
         args,
         entry.output,
       );
-      newTokensSaved += entry.tokens - safeCountTokens(placeholder);
+      saved += entry.outputTokens - safeCountTokens(placeholder);
+    }
+    return saved;
+  };
+
+  // Step 3: Determine newly prunable entries past the protection window.
+  const newlyPrunable: PruneEntry[] = [];
+  let newTokensSaved = 0;
+
+  for (const entry of toolEntries) {
+    if (remainingBudget <= 0) {
+      newlyPrunable.push(entry);
+      newTokensSaved += computeEntrySavings(entry);
       continue;
     }
     remainingBudget -= entry.tokens;
   }
 
-  const toPrune = new Set<string>();
+  const toPruneOutput = new Set<string>();
+  const toPruneInputIds = new Set<string>();
   let prunedCount = 0;
   let tokensSaved = 0;
 
-  // Replay previously checkpointed tool results identically so the prompt
-  // prefix stays byte-for-byte stable until the next batch threshold is met.
-  for (const entry of frozenPrunedEntries) {
-    toPrune.add(`${entry.msgIdx}:${entry.partIdx}`);
+  const markEntryPruned = (entry: PruneEntry) => {
+    if (!entry.outputAlreadyCompact && entry.output != null) {
+      toPruneOutput.add(`${entry.msgIdx}:${entry.partIdx}`);
+    }
+    if (
+      entry.inputSavedTokens > 0 &&
+      typeof entry.toolCallId === "string" &&
+      prunableInputById.has(entry.toolCallId)
+    ) {
+      toPruneInputIds.add(entry.toolCallId);
+    }
     prunedCount++;
-    const args = argsById.get(entry.toolCallId);
-    const placeholder = buildPlaceholderFromParts(
-      entry.toolName,
-      args,
-      entry.output,
-    );
-    tokensSaved += entry.tokens - safeCountTokens(placeholder);
+  };
+
+  // Replay previously checkpointed tool results and inputs identically so the
+  // prompt prefix stays byte-for-byte stable until the next batch threshold.
+  for (const entry of frozenPrunedEntries) {
+    markEntryPruned(entry);
+    tokensSaved += computeEntrySavings(entry);
   }
 
   const shouldAdvanceBatch =
     newlyPrunable.length > 0 && newTokensSaved >= resolvedMinimumSavings;
   if (shouldAdvanceBatch) {
     for (const entry of newlyPrunable) {
-      toPrune.add(`${entry.msgIdx}:${entry.partIdx}`);
+      markEntryPruned(entry);
       if (checkpoint && typeof entry.toolCallId === "string") {
         checkpoint.prunedToolCallIds.add(entry.toolCallId);
       }
-      prunedCount++;
     }
     tokensSaved += newTokensSaved;
   }
@@ -470,17 +694,45 @@ export function pruneModelMessages(
     };
   }
 
-  // Step 4: Build new messages with pruned tool-result outputs
+  // Step 4: Build new messages with pruned tool-result outputs and bulky
+  // historical tool-call inputs.
   const newMessages = messages.map((msg, mi) => {
+    if (msg.role === "assistant" && toPruneInputIds.size > 0) {
+      const content = msg.content as unknown[];
+      if (!Array.isArray(content)) return msg;
+
+      let assistantChanged = false;
+      const newContent = content.map((part) => {
+        const p = part as Record<string, unknown>;
+        if (
+          p.type !== "tool-call" ||
+          typeof p.toolCallId !== "string" ||
+          !toPruneInputIds.has(p.toolCallId)
+        ) {
+          return part;
+        }
+        const compacted = prunableInputById.get(p.toolCallId);
+        if (!compacted) return part;
+        assistantChanged = true;
+        return "input" in p
+          ? { ...p, input: compacted.prunedInput }
+          : { ...p, args: compacted.prunedInput };
+      });
+
+      return assistantChanged ? { ...msg, content: newContent } : msg;
+    }
+
     if (msg.role !== "tool") return msg;
     const content = msg.content as unknown[];
     if (!Array.isArray(content)) return msg;
 
-    const hasPartsToPrune = content.some((_, pi) => toPrune.has(`${mi}:${pi}`));
+    const hasPartsToPrune = content.some((_, pi) =>
+      toPruneOutput.has(`${mi}:${pi}`),
+    );
     if (!hasPartsToPrune) return msg;
 
     const newContent = content.map((part, pi) => {
-      if (!toPrune.has(`${mi}:${pi}`)) return part;
+      if (!toPruneOutput.has(`${mi}:${pi}`)) return part;
 
       const resultPart = part as ToolResultPart;
       const args = argsById.get(resultPart.toolCallId);

@@ -2035,6 +2035,20 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     );
   });
 
+  test("persistent goals keep the system prompt immutable and pass saved goal state once at the latest user turn", () => {
+    expect(taskSrc).toContain("const currentSystemPrompt = baseSystemPrompt;");
+    const goalDeliveryIdx = taskSrc.indexOf(
+      "const currentSystemPrompt = baseSystemPrompt;",
+    );
+    const slice = taskSrc.slice(goalDeliveryIdx, goalDeliveryIdx + 1800);
+    expect(slice).toContain("appendSystemReminderToLastUserMessage(");
+    expect(slice).toContain("goalExecutionInstructions(activeGoal)");
+    expect(slice).toContain(
+      "verificationCommand: activeGoal.verificationCommand",
+    );
+    expect(slice).toContain("verifiedCriteria: activeGoal.evidence");
+  });
+
   test("direct context-limit finish reasons trigger auto-continue in both agent paths", () => {
     for (const source of [taskSrc, chatHandlerSrc]) {
       expect(source).toMatch(/getAgentAutoContinueStopSource\(\{/);

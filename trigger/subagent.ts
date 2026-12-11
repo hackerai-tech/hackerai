@@ -42,6 +42,7 @@ import {
   supportsMultimodalToolResults,
 } from "@/lib/ai/providers";
 import { addPromptCacheBreakpoints } from "@/lib/ai/prompt-cache";
+import { buildSystemPrompt } from "@/lib/api/chat-stream-helpers";
 import {
   createLoadSkillTool,
   createSearchSkillsTool,
@@ -1698,6 +1699,8 @@ export const subagentTask = task({
               let attemptError: unknown;
               let attemptResponseModel: string | undefined;
               let attemptUiMessages: UIMessage[] = [];
+              const initialRequestedModel =
+                provider.languageModel(activeModelName);
               generationWaitPhase = "preparing_stream";
               const generation = streamText({
                 // Keep tool-loop step results without retaining every serialized prompt.
@@ -1707,7 +1710,11 @@ export const subagentTask = task({
                   generationAttempt,
                   0,
                 ),
-                system: await getSystemPrompt(),
+                system: buildSystemPrompt(
+                  await getSystemPrompt(),
+                  activeModelName,
+                  initialRequestedModel.modelId,
+                ),
                 providerOptions: getProviderOptions(activeModelName),
                 messages: modelContext.beginAttempt(),
                 tools: structuredResultRecovery ? undefined : tools,
@@ -1870,7 +1877,11 @@ export const subagentTask = task({
                       generationAttempt,
                       steps.length,
                     ),
-                    system,
+                    system: buildSystemPrompt(
+                      system,
+                      activeModelName,
+                      requestedModel.modelId,
+                    ),
                     messages: addPromptCacheBreakpoints(
                       preparedMessages,
                       requestedModel.modelId,

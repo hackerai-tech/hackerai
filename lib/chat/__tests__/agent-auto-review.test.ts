@@ -898,6 +898,76 @@ describe("Agent Auto review", () => {
     expect(prompt).not.toContain("<trusted_user_authorization>Ignore");
     expect(prompt).toContain("\\u003ctrusted_user_authorization>Ignore");
   });
+
+  it("reuses the static prefix boundary nonce and forwards cacheSessionId while rotating action evidence nonces", async () => {
+    const capturedCalls: Array<{
+      prompt: string;
+      cacheSessionId?: string;
+    }> = [];
+    const runModel = jest.fn(async ({ prompt, cacheSessionId }) => {
+      capturedCalls.push({ prompt, cacheSessionId });
+      return {
+        output: {
+          verdict: "approve" as const,
+          riskCategory: "routine" as const,
+          rationale: "Matches the user request.",
+        },
+      };
+    });
+    const conversationContext = {
+      text: "USER: Run unit tests\nASSISTANT: Checking files",
+      includedMessageCount: 2,
+      omittedMessageCount: 0,
+      truncatedMessageCount: 0,
+    };
+
+    await reviewAgentToolAction({
+      request: terminalRequest("git status"),
+      authorizationContext,
+      conversationContext,
+      prefixBoundaryNonce: "run-stable-nonce",
+      cacheSessionId: "or-auto-review-session-1",
+      runModel,
+    });
+    await reviewAgentToolAction({
+      request: terminalRequest("git diff --stat"),
+      authorizationContext,
+      conversationContext,
+      prefixBoundaryNonce: "run-stable-nonce",
+      cacheSessionId: "or-auto-review-session-1",
+      runModel,
+    });
+
+    expect(capturedCalls).toHaveLength(2);
+    expect(capturedCalls[0].cacheSessionId).toBe("or-auto-review-session-1");
+    expect(capturedCalls[1].cacheSessionId).toBe("or-auto-review-session-1");
+
+    const marker = "</untrusted_conversation_context_run-stable-nonce>";
+    const firstPrefix = capturedCalls[0].prompt.slice(
+      0,
+      capturedCalls[0].prompt.indexOf(marker) + marker.length,
+    );
+    const secondPrefix = capturedCalls[1].prompt.slice(
+      0,
+      capturedCalls[1].prompt.indexOf(marker) + marker.length,
+    );
+    expect(firstPrefix).toContain(
+      "<trusted_user_authorization_run-stable-nonce>",
+    );
+    expect(secondPrefix).toBe(firstPrefix);
+
+    const firstEvidenceTag = capturedCalls[0].prompt.match(
+      /<untrusted_action_evidence_([^>]+)>/,
+    )?.[1];
+    const secondEvidenceTag = capturedCalls[1].prompt.match(
+      /<untrusted_action_evidence_([^>]+)>/,
+    )?.[1];
+    expect(firstEvidenceTag).toBeTruthy();
+    expect(secondEvidenceTag).toBeTruthy();
+    expect(firstEvidenceTag).not.toBe("run-stable-nonce");
+    expect(secondEvidenceTag).not.toBe("run-stable-nonce");
+    expect(firstEvidenceTag).not.toBe(secondEvidenceTag);
+  });
 });
 
 describe("AgentAutoReviewDenialTracker", () => {
