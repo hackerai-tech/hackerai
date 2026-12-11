@@ -862,14 +862,176 @@ describe("POST /api/fraud/webhook", () => {
       },
     );
 
-    it("keeps a Link dispute retryable when Radar rejects the report", async () => {
-      mockConstructEvent.mockReturnValue({
-        id: "evt_dispute",
+    describe("fraudulent Link dispute", () => {
+      const linkDisputeEvent = {
+        id: "evt_dispute_link",
         type: "charge.dispute.created",
         data: {
           object: {
-            id: "dp_fraudulent",
+            id: "dp_link",
             reason: "fraudulent",
+            amount: 4200,
+            charge: "ch_link",
+            created: 1_788_000_000,
+          },
+        },
+      };
+
+      beforeEach(() => {
+        mockConstructEvent.mockReturnValue(linkDisputeEvent);
+      });
+
+      it("queues durable review when Radar rejects the Link report", async () => {
+        mockUpdateCharge.mockRejectedValue(
+          new Stripe.errors.StripeInvalidRequestError(cardOnlyReport) as never,
+        );
+        let status = "none";
+        mockConvexMutation.mockImplementation(async (operation: unknown) => {
+          if (operation === "extraUsage.claimWebhookProcessing") {
+            if (status === "none") {
+              status = "pending";
+              return { state: "acquired" };
+            }
+            return { state: status };
+          }
+          if (operation === "userSuspensions.upsertActive") return "suspension";
+          if (operation === "extraUsage.markFraudCleanupStarted") {
+            status = "cleanup_started";
+            return { allowed: true };
+          }
+          if (
+            operation === "extraUsage.markFraudWebhookReviewRequired" &&
+            status === "cleanup_started"
+          ) {
+            status = "review_required";
+            return null;
+          }
+          throw new Error("Unexpected fraud mutation");
+        });
+
+        const { POST } = await import("../route");
+        for (let delivery = 0; delivery < 2; delivery++) {
+          const response = await POST(makeRequest());
+          expect(response.status).toBe(503);
+          expect(response.headers).toEqual({ "Retry-After": "600" });
+          expect(await response.json()).toEqual({
+            error: "Manual review required",
+            reviewRequired: true,
+          });
+        }
+
+        expect(mockCreateRefund).not.toHaveBeenCalled();
+        expect(mockRetrieveCharge).toHaveBeenCalledTimes(1);
+        expect(mockUpdateCharge).toHaveBeenCalledTimes(1);
+        expect(mockUpdateCharge).toHaveBeenCalledWith("ch_link", {
+          fraud_details: { user_report: "fraudulent" },
+        });
+        expect(
+          mockConvexMutation.mock.calls.map(([operation]) => operation),
+        ).toEqual([
+          "extraUsage.claimWebhookProcessing",
+          "userSuspensions.upsertActive",
+          "extraUsage.markFraudCleanupStarted",
+          "extraUsage.markFraudWebhookReviewRequired",
+          "extraUsage.claimWebhookProcessing",
+        ]);
+        const { claimToken } = mockConvexMutation.mock.calls[0]![1] as {
+          claimToken: string;
+        };
+        expect(mockConvexMutation).toHaveBeenNthCalledWith(
+          2,
+          "userSuspensions.upsertActive",
+          expect.objectContaining({
+            category: "dispute_fraudulent",
+            sourceId: "dp_link",
+            stripeCustomerId: "cus_link",
+            stripeChargeId: "ch_link",
+          }),
+        );
+        expect(mockConvexMutation).toHaveBeenNthCalledWith(
+          4,
+          "extraUsage.markFraudWebhookReviewRequired",
+          {
+            serviceKey: "service_role_test",
+            eventId: "evt_dispute_link",
+            claimToken,
+            customerId: "cus_link",
+            reason: "link_radar_report_unsupported",
+          },
+        );
+        const order = mockConvexMutation.mock.invocationCallOrder;
+        expect(mockListSubscriptions.mock.invocationCallOrder[0]).toBeLessThan(
+          mockUpdateCharge.mock.invocationCallOrder[0]!,
+        );
+        expect(mockUpdateCharge.mock.invocationCallOrder[0]).toBeLessThan(
+          order[3]!,
+        );
+        expect(mockListPaymentMethods).not.toHaveBeenCalled();
+        expectNoAccountBlock();
+      });
+
+      it.each([
+        ["a card charge", { type: "card" }, cardOnlyReport],
+        ["a charge without a method type", undefined, cardOnlyReport],
+        [
+          "another fraud_details rejection",
+          { type: "link" },
+          { ...cardOnlyReport, message: "Invalid fraud_details" },
+        ],
+      ] as const)(
+        "keeps %s retryable without review when the report fails",
+        async (_label, paymentMethodDetails, raw) => {
+          mockWarningCharge(paymentMethodDetails);
+          mockUpdateCharge.mockRejectedValue(
+            new Stripe.errors.StripeInvalidRequestError(raw) as never,
+          );
+
+          const { POST } = await import("../route");
+          const response = await POST(makeRequest());
+
+          expect(response.status).toBe(500);
+          expect(await response.json()).toEqual({ error: "Handler failed" });
+          expect(mockCreateRefund).not.toHaveBeenCalled();
+          expect(mockUpdateCharge).toHaveBeenCalledTimes(1);
+          expect(mockConvexMutation).not.toHaveBeenCalledWith(
+            "extraUsage.markFraudWebhookReviewRequired",
+            expect.any(Object),
+          );
+          expectNoAccountBlock();
+        },
+      );
+
+      it("completes the Link block unchanged when Radar accepts the report", async () => {
+        const { POST } = await import("../route");
+        expect((await POST(makeRequest())).status).toBe(200);
+        expect(mockCreateRefund).not.toHaveBeenCalled();
+        expect(mockUpdateCharge).toHaveBeenCalledTimes(1);
+        expect(mockDetachPaymentMethod).toHaveBeenCalledWith("pm_link");
+        expect(mockUpdateCustomer).toHaveBeenCalledWith("cus_link", {
+          metadata: expect.objectContaining({
+            blocked: "true",
+            blocked_reason: "dispute_fraudulent:dp_link",
+          }),
+        });
+        expect(mockConvexMutation).not.toHaveBeenCalledWith(
+          "extraUsage.markFraudWebhookReviewRequired",
+          expect.any(Object),
+        );
+        expect(mockConvexMutation).toHaveBeenCalledWith(
+          "extraUsage.finalizeWebhookProcessing",
+          expect.objectContaining({ eventId: "evt_dispute_link" }),
+        );
+      });
+    });
+
+    it("applies the standard billing hold to a non-fraudulent Link dispute", async () => {
+      mockConstructEvent.mockReturnValue({
+        id: "evt_dispute_link_hold",
+        type: "charge.dispute.created",
+        data: {
+          object: {
+            id: "dp_link_hold",
+            reason: "product_not_received",
             amount: 4200,
             charge: "ch_link",
             created: 1_788_000_000,
@@ -881,13 +1043,18 @@ describe("POST /api/fraud/webhook", () => {
       );
 
       const { POST } = await import("../route");
-      expect((await POST(makeRequest())).status).toBe(500);
-      expect(mockCreateRefund).not.toHaveBeenCalled();
+      expect((await POST(makeRequest())).status).toBe(200);
+      expect(mockUpdateCharge).not.toHaveBeenCalled();
+      expect(mockDetachPaymentMethod).toHaveBeenCalledWith("pm_link");
+      expect(mockUpdateCustomer).not.toHaveBeenCalled();
       expect(mockConvexMutation).not.toHaveBeenCalledWith(
         "extraUsage.markFraudWebhookReviewRequired",
         expect.any(Object),
       );
-      expectNoAccountBlock();
+      expect(mockConvexMutation).toHaveBeenCalledWith(
+        "extraUsage.finalizeWebhookProcessing",
+        expect.objectContaining({ eventId: "evt_dispute_link_hold" }),
+      );
     });
 
     it("completes the Link block unchanged when Radar accepts the report", async () => {
