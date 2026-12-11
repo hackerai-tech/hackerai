@@ -9,6 +9,7 @@ const query = jest.fn();
 const run = jest.fn();
 const close = jest.fn();
 const isDesktopStopUnconfirmedResult = jest.fn();
+const deliveredExitCategory = jest.fn();
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: () => ({ query }),
 }));
@@ -17,6 +18,7 @@ jest.mock("@/lib/ai/tools/utils/centrifugo-sandbox", () => ({
     commands: { run },
     close,
     isDesktopStopUnconfirmedResult,
+    deliveredExitCategory,
   })),
 }));
 const input = (extra = {}) =>
@@ -26,6 +28,7 @@ beforeEach(() => {
   query.mockReset();
   run.mockReset();
   isDesktopStopUnconfirmedResult.mockReset().mockReturnValue(false);
+  deliveredExitCategory.mockReset().mockReturnValue(undefined);
   process.env.CONVEX_SERVICE_ROLE_KEY = "test";
   process.env.CENTRIFUGO_WS_URL = "wss://test.invalid";
   process.env.CENTRIFUGO_TOKEN_SECRET = "test";
@@ -121,6 +124,88 @@ it.each([
     expect(close).toHaveBeenCalled();
   },
 );
+
+describe("delivered exit attribution", () => {
+  const failed = { exitCode: 127, stdout: "", stderr: "secret stderr" };
+  const reject = (extra = {}) =>
+    accessLocalWorkspaceFiles(
+      "owner",
+      "desktop-environment:machine",
+      input(extra),
+    ).then(
+      () => {
+        throw new Error("expected a rejection");
+      },
+      (error: unknown) => error,
+    );
+  beforeEach(() => {
+    run.mockResolvedValue(failed);
+    // Only the exact registered result object yields a label.
+    deliveredExitCategory.mockImplementation((result) =>
+      result === failed ? "exit_127" : undefined,
+    );
+  });
+
+  it("attaches the exact result's closed exit label to a failed list", async () => {
+    const error = await reject();
+    expect(error).toMatchObject({
+      code: "local_reader_unavailable",
+      status: 503,
+    });
+    expect((error as { diagnostics?: unknown }).diagnostics).toEqual({
+      local_reader_delivered_exit_v1: "exit_127",
+    });
+    expect(JSON.stringify(error)).not.toContain("secret");
+    expect(close).toHaveBeenCalled();
+  });
+
+  it("omits the label when the returned result is not the registered object", async () => {
+    run.mockResolvedValue({ ...failed });
+    const error = await reject();
+    expect(error).toMatchObject({ code: "local_reader_unavailable" });
+    expect(error).toHaveProperty("diagnostics", undefined);
+  });
+
+  it.each([
+    ["status", { action: "status" }],
+    ["resume", { action: "resume" }],
+    ["preview", { action: "preview", path: "a.txt" }],
+    ["download", { action: "download", path: "a.txt" }],
+  ])("omits the label for the original %s action", async (_action, extra) => {
+    const error = await reject(extra);
+    expect(error).toMatchObject({ code: "local_reader_unavailable" });
+    expect(error).toHaveProperty("diagnostics", undefined);
+  });
+
+  it("keeps a stop-unconfirmed result unlabeled", async () => {
+    isDesktopStopUnconfirmedResult.mockImplementation(
+      (result) => result === failed,
+    );
+    const error = await reject();
+    expect(error).toMatchObject({ code: "desktop_stop_unconfirmed" });
+    expect(error).toHaveProperty("diagnostics", undefined);
+  });
+
+  it("does not consult the exit label for a successful reader", async () => {
+    run.mockResolvedValue({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        root: "/home/test",
+        entries: [],
+        total: 0,
+        nextOffset: null,
+      }),
+    });
+    await expect(
+      accessLocalWorkspaceFiles(
+        "owner",
+        "desktop-environment:machine",
+        input(),
+      ),
+    ).resolves.toMatchObject({ state: "running" });
+    expect(deliveredExitCategory).not.toHaveBeenCalled();
+  });
+});
 
 it.each([
   ["lookup", () => query.mockReset().mockRejectedValue(new Error("relay"))],

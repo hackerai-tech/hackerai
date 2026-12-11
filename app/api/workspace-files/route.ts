@@ -399,8 +399,9 @@ function describeFailure(
   }
   if (error instanceof WorkspaceFileError)
     return {
-      // Allow-listed by filesystemListDiagnostics; present only for reader list
-      // not_found/unreadable_path, never auth or sandbox lookup failures.
+      // Allow-listed by filesystemListDiagnostics (reader list not_found/
+      // unreadable_path) or a local list reader's closed delivered-exit label;
+      // never auth or sandbox lookup failures, and never in the response.
       ...error.diagnostics,
       reason: "workspace_file_error",
       stage,

@@ -5805,6 +5805,70 @@ describe("CentrifugoSandbox", () => {
         );
       },
     );
+
+    const exitOf = (exitCode: number) => ({ type: "exit", exitCode });
+    it.each([
+      ["a delivered exit 1", [exitOf(1)], "exit_1"],
+      ["a delivered exit 2", [exitOf(2)], "exit_2"],
+      ["a delivered exit 126", [exitOf(126)], "exit_126"],
+      ["a delivered exit 127", [exitOf(127)], "exit_127"],
+      ["another delivered positive status", [exitOf(3)], "other_nonzero"],
+      ["a delivered status above 255", [exitOf(256)], "other_nonzero"],
+      ["a delivered success", [exitOf(0)], undefined],
+      ["a delivered negative status", [exitOf(-1)], undefined],
+      ["a delivered fractional status", [exitOf(1.5)], undefined],
+      ["a runner error frame", [errorOf("spawn failed")], undefined],
+      [
+        "an error frame after exit-like stderr",
+        [{ type: "stderr", data: "exit 127" }, errorOf("x")],
+        undefined,
+      ],
+    ] as const)(
+      "labels the delivered exit only for %s",
+      async (_case, frames, expected) => {
+        const sandbox = createSandbox({ isDesktop: true } as object);
+        const { promise } = startCommand(sandbox, "reader", {
+          timeoutMs: 5000,
+        });
+        await jest.advanceTimersByTimeAsync(0);
+        const sub = mockSubscriptions[0];
+        sub.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        for (const frame of frames)
+          sub.emit("publication", {
+            data: { commandId: FIXED_UUID, ...frame },
+          });
+        const result = await promise;
+
+        expect(sandbox.deliveredExitCategory(result)).toBe(expected);
+        // Only this relay's own result object carries the receipt.
+        expect(sandbox.deliveredExitCategory({ ...result })).toBeUndefined();
+        // Another sandbox never vouches for this relay's result.
+        expect(createSandbox().deliveredExitCategory(result)).toBeUndefined();
+      },
+    );
+
+    it("does not label an exit frame that raced cancellation", async () => {
+      const sandbox = createSandbox({ isDesktop: true } as object);
+      const abortController = new AbortController();
+      const { promise } = startCommand(sandbox, "reader", {
+        timeoutMs: 5000,
+        signal: abortController.signal,
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      const sub = mockSubscriptions[0];
+      sub.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      abortController.abort();
+      await jest.advanceTimersByTimeAsync(0);
+      sub.emit("publication", {
+        data: { commandId: FIXED_UUID, ...exitOf(127) },
+      });
+      const result = await promise;
+
+      expect(result.exitCode).toBe(130);
+      expect(sandbox.deliveredExitCategory(result)).toBeUndefined();
+    });
   });
 
   describe("commands.run command filtering", () => {
