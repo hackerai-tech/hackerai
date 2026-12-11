@@ -237,10 +237,27 @@ export class UsageTracker {
   /** Costs from sandbox sessions and tool usage (always accurate, even on non-clean streams) */
   nonModelCost = 0;
   /**
+   * Parallel chat-title generation cost already included in nonModelCost.
+   * Excluded from `hasUsage` so a new chat canceled or failed before any
+   * model/tool work still refunds preflight and releases its rescue lease.
+   */
+  titleGenerationCostDollars = 0;
+  /**
    * Trigger.dev compute already included in nonModelCost. Measurement replaces
    * this settlement snapshot with a later one instead of adding both.
    */
   triggerRunCostDollars = 0;
+
+  /**
+   * Adds parallel title-generation cost to billable non-model cost without
+   * marking an otherwise empty run as having observed billable work.
+   */
+  addTitleGenerationCost(costDollars: number): void {
+    if (!isPositiveFiniteNumber(costDollars)) return;
+    this.providerCost += costDollars;
+    this.nonModelCost += costDollars;
+    this.titleGenerationCostDollars += costDollars;
+  }
 
   /** Adds Trigger compute to billable non-model cost; billing is unchanged. */
   addTriggerRunCost(costDollars: number): void {
@@ -502,7 +519,9 @@ export class UsageTracker {
 
   get hasUsage(): boolean {
     return (
-      this.inputTokens > 0 || this.outputTokens > 0 || this.providerCost > 0
+      this.inputTokens > 0 ||
+      this.outputTokens > 0 ||
+      this.providerCost - this.titleGenerationCostDollars > 1e-12
     );
   }
 

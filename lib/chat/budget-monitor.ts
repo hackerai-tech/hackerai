@@ -7,7 +7,15 @@ import type {
   RateLimitInfo,
   SubscriptionTier,
 } from "@/types";
-import { POINTS_PER_DOLLAR } from "@/lib/rate-limit";
+import {
+  billableCostDollarsToPoints,
+  POINTS_PER_DOLLAR,
+} from "@/lib/rate-limit";
+import { includedPointsToExtraUsagePoints } from "@/lib/rate-limit/usage-pricing";
+import {
+  extraUsageDollarsToPoints,
+  extraUsagePointsToDollars,
+} from "@/convex/lib/extraUsagePricing";
 import {
   emitTokenBucketThresholdWarning,
   type TokenBucketEmitContext,
@@ -46,6 +54,14 @@ export interface BudgetSnapshot {
    * of a generic usage banner that does not say which limit it is.
    */
   paidDailyFreeAllowance?: { mode: ChatMode };
+  /** True when the selected model bills 100% of run usage to Extra Usage. */
+  chargeAllUsage?: boolean;
+  /**
+   * Whether to apply the paid request multiplier (1.2x) and Extra Usage
+   * stored-point conversion (1.5x, i.e. 1.8x total on overflow). Defaults to
+   * true for paid monthly buckets and false for raw-cost Free / Daily Rescue.
+   */
+  applyUsageMultiplier?: boolean;
 }
 
 export type BudgetBillingStopReason =
@@ -112,9 +128,18 @@ export function captureBudgetSnapshot(args: {
   ) {
     return null;
   }
+  // checkTokenBucketLimit deducts the upfront preflight estimate from
+  // rateLimitInfo.monthly.remaining before the stream starts. Restore it here
+  // so checkAfterStep (which tracks cumulative run cost from zero) does not
+  // double-count the preflight reservation.
+  const preflightDeducted = Math.max(0, rateLimitInfo.pointsDeducted ?? 0);
+  const monthlyRemainingAtStart = Math.min(
+    monthlyLimitPoints,
+    rateLimitInfo.monthly!.remaining + preflightDeducted,
+  );
   return {
     monthlyLimitPoints,
-    monthlyRemainingAtStart: rateLimitInfo.monthly!.remaining,
+    monthlyRemainingAtStart,
     monthlyResetTime: monthlyResetTime!,
     extraUsageEnabledAtStart: extraUsageConfig?.enabled ?? false,
     extraUsageHasBalanceAtStart: extraUsageConfig?.hasBalance ?? false,
@@ -122,6 +147,8 @@ export function captureBudgetSnapshot(args: {
     extraUsageAutoReload: extraUsageConfig?.autoReloadEnabled ?? false,
     extraUsageMonthlyRemainingAtStart:
       extraUsageConfig?.monthlyRemainingDollars,
+    chargeAllUsage: extraUsageConfig?.chargeAllUsage ?? false,
+    applyUsageMultiplier: true,
   };
 }
 
@@ -150,19 +177,19 @@ export class BudgetMonitor {
       onAgentRunSpendCapHit?: (hit: AgentRunSpendCapHit) => void;
     } = {},
   ) {
-    const startUsedPercent =
-      ((snapshot.monthlyLimitPoints - snapshot.monthlyRemainingAtStart) /
-        snapshot.monthlyLimitPoints) *
-      100;
+    const startUsedPercent = snapshot.chargeAllUsage
+      ? 100
+      : ((snapshot.monthlyLimitPoints - snapshot.monthlyRemainingAtStart) /
+          snapshot.monthlyLimitPoints) *
+        100;
     this.highestThresholdEmitted =
       BUDGET_THRESHOLDS.filter((t) => startUsedPercent >= t).pop() ?? 0;
   }
 
   checkAfterStep(currentCostDollars: number): BudgetCheckDecision {
     const { snapshot } = this;
-    const usedSinceStartPoints = Math.ceil(
-      currentCostDollars * POINTS_PER_DOLLAR,
-    );
+    const usedSinceStartPoints =
+      this.costDollarsToBudgetPoints(currentCostDollars);
     const agentRunSpendCap = this.options.agentRunSpendCap;
     if (
       agentRunSpendCap &&
@@ -198,6 +225,49 @@ export class BudgetMonitor {
       return { type: "abort-agent-run-spend-cap", hit };
     }
 
+    this.recentStepCostsPoints = [
+      ...this.recentStepCostsPoints,
+      Math.max(0, usedSinceStartPoints - this.lastUsedSinceStartPoints),
+    ].slice(-RECENT_STEP_COST_WINDOW);
+    this.lastUsedSinceStartPoints = usedSinceStartPoints;
+
+    if (snapshot.chargeAllUsage) {
+      this.lastProjectedUsedPoints = usedSinceStartPoints;
+      const overflowPoints = usedSinceStartPoints;
+      const overflowDollars =
+        this.overflowPointsToExtraUsageDollars(overflowPoints);
+      const guardrailRemaining = snapshot.extraUsageMonthlyRemainingAtStart;
+      const guardrailAllowsOverflow =
+        guardrailRemaining === undefined ||
+        overflowPoints <=
+          this.extraUsageDollarsToBudgetPoints(guardrailRemaining);
+      const overflowCapPoints = this.extraUsageOverflowCapPoints();
+      const hasExtraCushion =
+        overflowCapPoints !== undefined &&
+        overflowCapPoints > 0 &&
+        overflowPoints <= overflowCapPoints;
+
+      if (hasExtraCushion) {
+        return { type: "continue" };
+      }
+
+      const capReason: LimitCapReason =
+        snapshot.capReasonOnExhaustion ??
+        (!guardrailAllowsOverflow ? "extra_usage_cap" : "monthly_exhausted");
+      const abortDetails = this.buildAbortDetails({
+        capReason,
+        overflowDollars,
+        projectedUsedPoints: snapshot.monthlyLimitPoints + overflowPoints,
+      });
+      this.emit({
+        usedPercent: 100,
+        projectedUsedPoints: snapshot.monthlyLimitPoints,
+        cutOff: true,
+        capReason,
+      });
+      return { type: "abort", details: abortDetails };
+    }
+
     const projectedUsedPoints =
       snapshot.monthlyLimitPoints -
       snapshot.monthlyRemainingAtStart +
@@ -205,11 +275,6 @@ export class BudgetMonitor {
     const usedPercent =
       (projectedUsedPoints / snapshot.monthlyLimitPoints) * 100;
     this.lastProjectedUsedPoints = projectedUsedPoints;
-    this.recentStepCostsPoints = [
-      ...this.recentStepCostsPoints,
-      Math.max(0, usedSinceStartPoints - this.lastUsedSinceStartPoints),
-    ].slice(-RECENT_STEP_COST_WINDOW);
-    this.lastUsedSinceStartPoints = usedSinceStartPoints;
 
     let abortDetails: BudgetAbortDetails | null = null;
 
@@ -219,17 +284,22 @@ export class BudgetMonitor {
       }
 
       if (threshold === 100) {
+        const overflowPoints = Math.max(
+          0,
+          projectedUsedPoints - snapshot.monthlyLimitPoints,
+        );
         const overflowDollars =
-          Math.max(0, projectedUsedPoints - snapshot.monthlyLimitPoints) /
-          POINTS_PER_DOLLAR;
+          this.overflowPointsToExtraUsageDollars(overflowPoints);
         const guardrailRemaining = snapshot.extraUsageMonthlyRemainingAtStart;
         const guardrailAllowsOverflow =
           guardrailRemaining === undefined ||
-          overflowDollars <= guardrailRemaining;
-        const overflowCapDollars = this.extraUsageOverflowCapDollars();
+          overflowPoints <=
+            this.extraUsageDollarsToBudgetPoints(guardrailRemaining);
+        const overflowCapPoints = this.extraUsageOverflowCapPoints();
         const hasExtraCushion =
-          overflowCapDollars !== undefined &&
-          overflowDollars <= overflowCapDollars;
+          overflowCapPoints !== undefined &&
+          overflowCapPoints > 0 &&
+          overflowPoints <= overflowCapPoints;
 
         if (hasExtraCushion) {
           if (threshold <= this.highestThresholdEmitted) {
@@ -285,15 +355,71 @@ export class BudgetMonitor {
   getStopHeadroom(): BudgetStopHeadroom | undefined {
     const used = this.lastProjectedUsedPoints;
     if (used === undefined) return undefined;
-    const overflowCapPoints =
-      (this.extraUsageOverflowCapDollars() ?? 0) * POINTS_PER_DOLLAR;
+    const overflowCapPoints = this.extraUsageOverflowCapPoints() ?? 0;
     if (!Number.isFinite(overflowCapPoints)) return undefined;
+    if (this.snapshot.chargeAllUsage) {
+      return {
+        remainingPoints: overflowCapPoints - used,
+        recentStepCostPoints: Math.max(0, ...this.recentStepCostsPoints),
+        usedPercent:
+          overflowCapPoints > 0 ? (used / overflowCapPoints) * 100 : 100,
+      };
+    }
     return {
       remainingPoints:
         this.snapshot.monthlyLimitPoints + overflowCapPoints - used,
       recentStepCostPoints: Math.max(0, ...this.recentStepCostsPoints),
       usedPercent: (used / this.snapshot.monthlyLimitPoints) * 100,
     };
+  }
+
+  private usesBillableMultiplier(): boolean {
+    return (
+      this.snapshot.applyUsageMultiplier ??
+      (this.subscription !== "free" && !this.snapshot.paidDailyFreeAllowance)
+    );
+  }
+
+  private costDollarsToBudgetPoints(costDollars: number): number {
+    if (this.usesBillableMultiplier()) {
+      return billableCostDollarsToPoints(costDollars);
+    }
+    if (!Number.isFinite(costDollars) || costDollars <= 0) return 0;
+    return Math.ceil(costDollars * POINTS_PER_DOLLAR);
+  }
+
+  private overflowPointsToExtraUsageDollars(overflowPoints: number): number {
+    if (!Number.isFinite(overflowPoints) || overflowPoints <= 0) return 0;
+    if (this.usesBillableMultiplier()) {
+      return extraUsagePointsToDollars(
+        includedPointsToExtraUsagePoints(overflowPoints),
+      );
+    }
+    return overflowPoints / POINTS_PER_DOLLAR;
+  }
+
+  private extraUsageDollarsToBudgetPoints(dollars: number): number {
+    if (!Number.isFinite(dollars)) return Infinity;
+    if (dollars <= 0) return 0;
+    if (!this.usesBillableMultiplier()) {
+      return Math.floor(dollars * POINTS_PER_DOLLAR + 1e-9);
+    }
+    // Match extraUsagePointsToDollars() without IEEE-754 floor drift so
+    // checkAfterStep() and getStopHeadroom() agree on the exact cutoff point.
+    let points = extraUsageDollarsToPoints(dollars);
+    while (
+      extraUsagePointsToDollars(includedPointsToExtraUsagePoints(points + 1)) <=
+      dollars + 1e-12
+    ) {
+      points += 1;
+    }
+    return points;
+  }
+
+  private extraUsageOverflowCapPoints(): number | undefined {
+    const capDollars = this.extraUsageOverflowCapDollars();
+    if (capDollars === undefined) return undefined;
+    return this.extraUsageDollarsToBudgetPoints(capDollars);
   }
 
   /**

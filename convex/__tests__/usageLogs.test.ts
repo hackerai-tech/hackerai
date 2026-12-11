@@ -226,6 +226,39 @@ describe("usageLogs", () => {
     expect((logUsage as any).args).not.toHaveProperty("usage_deduction_failed");
   });
 
+  it("returns included-only credit-scaled daily burn in getDailyUsageSummary", async () => {
+    const { getDailyUsageSummary } = await import("../usageLogs");
+    const today = new Date().toISOString().slice(0, 10);
+    const ctx: any = {
+      auth: {
+        getUserIdentity: jest.fn(async () => ({ subject: "user_1" })),
+      },
+      db: {
+        query: jest.fn(() => ({
+          withIndex: jest.fn(() => ({
+            collect: jest.fn(async () => [
+              {
+                day: today,
+                included_usage_cost_dollars: 5,
+                extra_usage_cost_dollars: 20,
+              },
+            ]),
+          })),
+        })),
+      },
+    };
+
+    const summary = await (getDailyUsageSummary as any).handler(ctx, {
+      days: 3,
+    });
+    const todayRow = summary.find(
+      (entry: { date: string; costDollars: number }) => entry.date === today,
+    );
+
+    // 5 raw included USD * 1.2 included multiplier = 6.0 credit USD; Extra Usage ($20) excluded.
+    expect(todayRow?.costDollars).toBeCloseTo(6, 6);
+  });
+
   it("derives redundant display fields when reading usage logs", async () => {
     const { getUserUsageLogs } = await import("../usageLogs");
     const paginate = jest.fn(async () => ({

@@ -150,7 +150,26 @@ const IncludedUsageCard = ({ subscription }: IncludedUsageCardProps) => {
 
   return (
     <div className="rounded-lg border bg-card p-4 space-y-3">
-      <p className="text-xs text-muted-foreground">Included usage remaining</p>
+      <div className="flex items-center gap-1 text-xs text-muted-foreground">
+        <span>Included usage remaining</span>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              className="inline-flex items-center p-0.5 rounded hover:bg-muted"
+              aria-label="About included usage allowance"
+              tabIndex={0}
+            >
+              <Info className="h-3 w-3" />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" className="max-w-64">
+            Monthly usage allowance included with your plan for AI models and
+            cloud sandboxes, separate from your subscription fee. Resets each
+            billing cycle.
+          </TooltipContent>
+        </Tooltip>
+      </div>
       {tokenUsage ? (
         <>
           <div className="flex items-baseline gap-1.5">

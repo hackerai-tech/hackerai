@@ -1,12 +1,14 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import { createAgentLimitWrapUp } from "../agent-limit-wrapup";
 import { BudgetMonitor, type BudgetSnapshot } from "../budget-monitor";
+import type { SubscriptionTier } from "@/types";
 
 const POINTS_PER_DOLLAR = 10_000;
 
 const noExtraUsage = (
   limitPoints: number,
   remainingPoints = limitPoints,
+  overrides: Partial<BudgetSnapshot> = {},
 ): BudgetSnapshot => ({
   monthlyLimitPoints: limitPoints,
   monthlyRemainingAtStart: remainingPoints,
@@ -15,21 +17,26 @@ const noExtraUsage = (
   extraUsageHasBalanceAtStart: false,
   extraUsageBalanceAtStart: 0,
   extraUsageAutoReload: false,
+  ...overrides,
 });
 
 /** Run equal-cost steps until the wrap-up is first prepared. */
-function runUntilWrapUp(snapshot: BudgetSnapshot, stepCostPoints: number) {
+function runUntilWrapUp(
+  snapshot: BudgetSnapshot,
+  stepRawCostPoints: number,
+  subscription: SubscriptionTier = "pro",
+) {
   const monitor = new BudgetMonitor(
     snapshot,
     { write: jest.fn() } as any,
-    "pro",
+    subscription,
   );
   const onExposed = jest.fn();
   const wrapUp = createAgentLimitWrapUp({ onExposed });
   let completedSteps = 0;
   const step = () =>
     monitor.checkAfterStep(
-      (++completedSteps * stepCostPoints) / POINTS_PER_DOLLAR,
+      (++completedSteps * stepRawCostPoints) / POINTS_PER_DOLLAR,
     );
   for (;;) {
     const notice = wrapUp.prepare({
@@ -121,9 +128,9 @@ describe("Agent limit wrap-up", () => {
   });
 
   it("waits for a nearly spent large budget's last steps, not its last 10%", () => {
-    // 95% of a $25 included budget is used; $0.01 steps leave about 125 steps.
+    // 95% of a $25 included budget is used; $0.01 raw steps bill 120 pts (1.2x), leaving ~104 steps.
     const run = runUntilWrapUp(noExtraUsage(250_000, 12_500), 100);
-    expect(run.completedSteps).toBe(122);
+    expect(run.completedSteps).toBe(102);
     expect(run.notice).toContain("close to its usage limit");
     expect(run.onExposed).toHaveBeenCalledWith({
       trigger_kind: "usage",
@@ -133,15 +140,36 @@ describe("Agent limit wrap-up", () => {
   });
 
   it.each([
-    // A $0.25 free budget where each step costs $0.04.
-    ["free monthly", 2_500, 400, 4],
-    // One step consumes a third of a small daily allowance.
-    ["short daily", 10_000, 3_300, 1],
-    ["steady paid", 10_000, 700, 12],
+    // A $0.25 free budget (1.0x raw) where each step costs $0.04.
+    ["free monthly", 2_500, 400, 4, "free" as const, {}, 400],
+    // Paid daily free allowance rescue (1.0x raw): one step consumes a third.
+    [
+      "short daily",
+      10_000,
+      3_300,
+      1,
+      "pro" as const,
+      { paidDailyFreeAllowance: { mode: "agent" as const } },
+      3_300,
+    ],
+    // Paid monthly bucket (1.2x billed): $0.07 raw/step bills 840 pts/step (11 steps fit; wrap-up at 9).
+    ["steady paid", 10_000, 700, 9, "pro" as const, {}, 840],
   ])(
     "leaves the %s budget two steps to finish and bounds overshoot to one step",
-    (_, limitPoints, stepCostPoints, firstWrapUpStep) => {
-      const run = runUntilWrapUp(noExtraUsage(limitPoints), stepCostPoints);
+    (
+      _,
+      limitPoints,
+      stepRawCostPoints,
+      firstWrapUpStep,
+      subscription,
+      overrides,
+      billedStepCostPoints,
+    ) => {
+      const run = runUntilWrapUp(
+        noExtraUsage(limitPoints, limitPoints, overrides),
+        stepRawCostPoints,
+        subscription,
+      );
       expect(run.completedSteps).toBe(firstWrapUpStep);
       // Delivering files and the final report both fit before the stop.
       expect(run.step().type).toBe("continue");
@@ -153,7 +181,7 @@ describe("Agent limit wrap-up", () => {
       expect(stop.type).toBe("abort");
       const overflowPoints = -run.monitor.getStopHeadroom()!.remainingPoints;
       expect(overflowPoints).toBeGreaterThanOrEqual(0);
-      expect(overflowPoints).toBeLessThan(stepCostPoints);
+      expect(overflowPoints).toBeLessThan(billedStepCostPoints);
     },
   );
 });
