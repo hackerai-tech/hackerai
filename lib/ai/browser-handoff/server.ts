@@ -722,16 +722,16 @@ export async function connectBrowserSandbox(
     }
     throw unavailable;
   }
-  const isIsolatedSandbox =
-    info.metadata?.purpose === ISOLATED_BROWSER_SANDBOX_PURPOSE;
-  const ownerMatches = session.isolatedBrowser
-    ? isIsolatedSandbox && info.metadata?.browserUserID === session.userId
-    : !isIsolatedSandbox && info.metadata?.userID === session.userId;
   // The first failing guard in the original short-circuit order, with the same reads.
   const mismatch: SandboxIdentityGuardReason | undefined =
     info.state !== "running"
       ? "not_running"
-      : !ownerMatches
+      : (
+            session.isolatedBrowser
+              ? info.metadata?.purpose !== ISOLATED_BROWSER_SANDBOX_PURPOSE ||
+                info.metadata?.browserUserID !== session.userId
+              : info.metadata?.userID !== session.userId
+          )
         ? "user_mismatch"
         : // Older reusable sandboxes predate cluster metadata. The selected E2B
           // account and endpoint still bind discovery to the intended region.

@@ -1,6 +1,11 @@
 import { Sandbox } from "@e2b/code-interpreter";
 import { terminateCloudSandboxesForUser } from "../cloud-sandbox";
+import { ISOLATED_BROWSER_SANDBOX_PURPOSE } from "../isolated-browser-sandbox";
 
+let mockIsolationEnabled = false;
+jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
+  hasSavedLoginRuntimeIsolation: () => mockIsolationEnabled,
+}));
 jest.mock("@/lib/rate-limit/redis", () => ({ createRedisClient: () => null }));
 
 jest.mock("@e2b/code-interpreter", () => ({
@@ -22,6 +27,7 @@ describe("cloud sandbox cleanup", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockIsolationEnabled = false;
     process.env = { ...originalEnv };
     delete process.env.E2B_API_KEY;
     delete process.env.E2B_EU_API_KEY;
@@ -113,5 +119,43 @@ describe("cloud sandbox cleanup", () => {
       apiKey: "e2b-eu-test-key",
       domain: "e2b-juliett.dev",
     });
+  });
+
+  it("also terminates ephemeral isolated browser sandboxes when runtime isolation is enabled", async () => {
+    process.env.E2B_API_KEY = "e2b-us-test-key";
+    mockIsolationEnabled = true;
+    mockListE2BSandboxes
+      .mockReturnValueOnce({
+        nextItems: jest.fn(async () => [{ sandboxId: "sandbox-workspace" }]),
+        hasNext: false,
+      } as ReturnType<typeof Sandbox.list>)
+      .mockReturnValueOnce({
+        nextItems: jest.fn(async () => [{ sandboxId: "sandbox-browser-iso" }]),
+        hasNext: false,
+      } as ReturnType<typeof Sandbox.list>);
+    mockKillE2BSandbox.mockResolvedValue(undefined);
+
+    await expect(terminateCloudSandboxesForUser("user_123")).resolves.toEqual({
+      total: 2,
+      killed: 2,
+      alreadyGone: 0,
+    });
+    expect(mockListE2BSandboxes).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        query: {
+          metadata: {
+            browserUserID: "user_123",
+            purpose: ISOLATED_BROWSER_SANDBOX_PURPOSE,
+          },
+          state: ["running", "paused"],
+        },
+      }),
+    );
+    expect(mockKillE2BSandbox).toHaveBeenNthCalledWith(1, "sandbox-workspace");
+    expect(mockKillE2BSandbox).toHaveBeenNthCalledWith(
+      2,
+      "sandbox-browser-iso",
+    );
   });
 });

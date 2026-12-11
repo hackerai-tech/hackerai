@@ -32,6 +32,7 @@ import {
   getE2BClusterRouting,
 } from "./e2b-cluster";
 import { ISOLATED_BROWSER_SANDBOX_PURPOSE } from "./isolated-browser-sandbox";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import {
   readCloudWorkspaceState,
   assertCloudWorkspaceAvailable,
@@ -441,13 +442,17 @@ export async function terminateCloudSandboxesForUser(
           state: ("running" | "paused")[];
         }> = [
           { metadata: { userID: userId }, state: ["running", "paused"] },
-          {
-            metadata: {
-              browserUserID: userId,
-              purpose: ISOLATED_BROWSER_SANDBOX_PURPOSE,
-            },
-            state: ["running", "paused"],
-          },
+          ...(hasSavedLoginRuntimeIsolation()
+            ? [
+                {
+                  metadata: {
+                    browserUserID: userId,
+                    purpose: ISOLATED_BROWSER_SANDBOX_PURPOSE,
+                  },
+                  state: ["running", "paused"] as ("running" | "paused")[],
+                },
+              ]
+            : []),
         ];
         for (const query of queries) {
           const paginator = Sandbox.list({
