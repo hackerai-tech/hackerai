@@ -82,6 +82,11 @@ import {
   newPayerRiskScoringEnabled,
   queueNewPayerRiskScore,
 } from "@/lib/billing/new-payer-risk-intake";
+import {
+  observeAutoReloadPayment,
+  paymentRiskShadowEnabled,
+} from "@/lib/billing/payment-risk-shadow-intake";
+import { isAutoReloadShadowCandidate } from "@/lib/billing/payment-risk-shadow-rule";
 
 const WEBHOOK_LOG_PREFIX = "[Subscription Webhook]";
 const WEBHOOK_LOG_CONTEXT = {
@@ -1325,6 +1330,27 @@ async function restartLateRenewalPeriod(args: {
   );
 }
 
+/**
+ * Shadow payment-risk rule for personal auto-reload invoices. It runs after
+ * the response, so it never changes this webhook's outcome, a credit or a
+ * Stripe retry; a failure only loses this observation.
+ */
+function observePaymentRiskShadow(invoice: Stripe.Invoice): void {
+  const invoiceId = invoice.id;
+  if (
+    !invoiceId ||
+    !paymentRiskShadowEnabled() ||
+    !isAutoReloadShadowCandidate(invoice)
+  )
+    return;
+  after(() =>
+    observeAutoReloadPayment({ invoiceId, source: "live" }).then(
+      (status) => console.info("[Payment risk shadow] Intake:", status),
+      () => console.warn("[Payment risk shadow] Intake failed"),
+    ),
+  );
+}
+
 async function handleInvoicePaid(
   invoice: Stripe.Invoice,
   stripeEventId: string,
@@ -1339,7 +1365,10 @@ async function handleInvoicePaid(
     : null;
 
   // Only process subscription invoices (not one-time payments)
-  if (!subscriptionId) return;
+  if (!subscriptionId) {
+    observePaymentRiskShadow(invoice);
+    return;
+  }
 
   const customerId =
     typeof invoice.customer === "string"

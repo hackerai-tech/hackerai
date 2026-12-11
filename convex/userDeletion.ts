@@ -56,6 +56,8 @@ export const USER_DELETION_TABLE_POLICY = {
     "subagent_runs",
     "new_payer_enforcements",
     "new_payer_reviews",
+    "payment_risk_shadow_payments",
+    "payment_risk_shadow_reviews",
     "saved_login_envelopes",
     "saved_logins",
     "browser_handoffs",
@@ -570,6 +572,16 @@ async function cleanupUserDataForUser(
   >(ctx, budget, "new_payer_reviews", "by_user", (q) =>
     q.eq("user_id", userId),
   );
+  const paymentRiskShadowPaymentsBatch = await collectByIndexBatch<
+    Doc<"payment_risk_shadow_payments">
+  >(ctx, budget, "payment_risk_shadow_payments", "by_user", (q) =>
+    q.eq("user_id", userId),
+  );
+  const paymentRiskShadowReviewsBatch = await collectByIndexBatch<
+    Doc<"payment_risk_shadow_reviews">
+  >(ctx, budget, "payment_risk_shadow_reviews", "by_user", (q) =>
+    q.eq("user_id", userId),
+  );
   const savedLoginEnvelopesBatch = await collectByIndexBatch<
     Doc<"saved_login_envelopes">
   >(ctx, budget, "saved_login_envelopes", "by_user_and_saved_login", (q) =>
@@ -744,6 +756,8 @@ async function cleanupUserDataForUser(
     subagentRunsBatch,
     newPayerEnforcementBatch,
     newPayerReviewBatch,
+    paymentRiskShadowPaymentsBatch,
+    paymentRiskShadowReviewsBatch,
     savedLoginEnvelopesBatch,
     savedLoginsBatch,
     browserHandoffsBatch,
@@ -852,6 +866,20 @@ async function cleanupUserDataForUser(
     stats,
     "new_payer_reviews",
     newPayerReviewBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "payment_risk_shadow_payments",
+    paymentRiskShadowPaymentsBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "payment_risk_shadow_reviews",
+    paymentRiskShadowReviewsBatch.docs,
     mode,
   );
   await deleteDocs(

@@ -53,6 +53,10 @@ import {
   newPayerShadowComparisonValidator,
 } from "./lib/newPayerEnforcementValidators";
 import {
+  paymentRiskShadowOutcomeValidator,
+  paymentRiskShadowSourceValidator,
+} from "./lib/paymentRiskShadowValidators";
+import {
   abuseCaseFields,
   abuseEventFields,
   abuseResponseFields,
@@ -2019,6 +2023,54 @@ export default defineSchema({
     .index("by_invoice", ["stripe_invoice_id"])
     .index("by_user", ["user_id"])
     .index("by_reviewed_at", ["reviewed_at"]),
+
+  // Shadow payment-risk rule (convex/paymentRiskShadow.ts): one row per
+  // distinct qualifying personal auto-reload invoice, verified against
+  // Stripe. Identifiers, amount and paid time only. Expired by `crons.ts`.
+  payment_risk_shadow_payments: defineTable({
+    stripe_invoice_id: v.string(),
+    stripe_customer_id: v.string(),
+    user_id: v.string(),
+    paid_at: v.number(),
+    // America/Chicago calendar day of paid_at, YYYY-MM-DD.
+    chicago_day: v.string(),
+    amount_cents: v.number(),
+    source: paymentRiskShadowSourceValidator,
+    recorded_at: v.number(),
+  })
+    .index("by_invoice", ["stripe_invoice_id"])
+    .index("by_customer_day", ["stripe_customer_id", "chicago_day", "paid_at"])
+    .index("by_user", ["user_id"])
+    .index("by_recorded_at", ["recorded_at"]),
+
+  // At most one row per Stripe customer and Chicago day that reached the
+  // shadow rule's threshold: the review's state, and its closed labels,
+  // grounded closed request facts, coverage counts and reported model cost.
+  // Never message text, citations or model prose. Expired by `crons.ts`.
+  payment_risk_shadow_reviews: defineTable({
+    stripe_customer_id: v.string(),
+    chicago_day: v.string(),
+    user_id: v.string(),
+    rule_version: v.string(),
+    source: paymentRiskShadowSourceValidator,
+    // Reads stop at the paid time of the day's fifth invoice.
+    trigger_at: v.number(),
+    created_at: v.number(),
+    state: v.union(
+      v.literal("pending"),
+      v.literal("running"),
+      v.literal("recorded"),
+      // An adjacent day already has a paid review; no model was called.
+      v.literal("suppressed_adjacent"),
+    ),
+    trigger_run_id: v.optional(v.string()),
+    claimed_at: v.optional(v.number()),
+    model_reserved_at: v.optional(v.number()),
+    outcome: v.optional(paymentRiskShadowOutcomeValidator),
+  })
+    .index("by_customer_day", ["stripe_customer_id", "chicago_day"])
+    .index("by_user", ["user_id"])
+    .index("by_created_at", ["created_at"]),
 
   notes: defineTable({
     user_id: v.string(),

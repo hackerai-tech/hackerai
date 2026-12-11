@@ -732,6 +732,14 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
       { _id: "review-receipt-user", user_id: userId },
       { _id: "review-receipt-other", user_id: otherUserId },
     ],
+    payment_risk_shadow_payments: [
+      { _id: "shadow-payment-user", user_id: userId },
+      { _id: "shadow-payment-other", user_id: otherUserId },
+    ],
+    payment_risk_shadow_reviews: [
+      { _id: "shadow-review-user", user_id: userId },
+      { _id: "shadow-review-other", user_id: otherUserId },
+    ],
     saved_logins: [
       { _id: "saved-login-user", user_id: userId, scope: "personal" },
       { _id: "saved-login-other", user_id: otherUserId, scope: "personal" },
@@ -1227,6 +1235,12 @@ describe("userDeletion", () => {
     ).toBeUndefined();
     expect(
       row(tables, "new_payer_reviews", "review-receipt-other"),
+    ).toBeDefined();
+    expect(
+      row(tables, "payment_risk_shadow_reviews", "shadow-review-other"),
+    ).toBeDefined();
+    expect(
+      row(tables, "payment_risk_shadow_payments", "shadow-payment-other"),
     ).toBeDefined();
     expect(row(tables, "revenue_events", "revenue-user-entity")).toMatchObject({
       entity_id: DELETED_USER_ID,

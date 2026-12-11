@@ -4,6 +4,10 @@ import { internalAction } from "./lib/serviceFunctions";
 import { v } from "convex/values";
 import { NEW_PAYER_REVIEW_RETENTION_MS } from "./newPayerReviews";
 import {
+  PAYMENT_RISK_SHADOW_PAYMENT_RETENTION_MS,
+  PAYMENT_RISK_SHADOW_REVIEW_RETENTION_MS,
+} from "./paymentRiskShadow";
+import {
   SAVED_LOGIN_PURGE_BATCH_SIZE,
   SAVED_LOGIN_STALE_TTL_MS,
 } from "./savedLogins";
@@ -12,16 +16,16 @@ const FEEDBACK_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 const MAX_PURGE_BATCHES_PER_RUN = 10;
 const DEFAULT_PURGE_BATCH_LIMIT = 100;
 
-async function runResumablePurgeBatches(
+async function runResumablePurgeBatches<Cursor extends string | number>(
   retentionMs: number,
-  initialAfter: number | undefined,
+  initialAfter: Cursor | undefined,
   runBatch: (
     cutoffTimeMs: number,
     limit: number,
-    after: number | undefined,
-  ) => Promise<{ resumeAfter: number | null }>,
+    after: Cursor | undefined,
+  ) => Promise<{ resumeAfter: Cursor | null }>,
   limit = DEFAULT_PURGE_BATCH_LIMIT,
-): Promise<number | null> {
+): Promise<Cursor | null> {
   const cutoffTimeMs = Date.now() - retentionMs;
   let after = initialAfter;
   for (let i = 0; i < MAX_PURGE_BATCHES_PER_RUN; i++) {
@@ -191,6 +195,44 @@ export const runNewPayerReviewPurge = internalAction({
 });
 
 /**
+ * Delete shadow payment-risk rows past their retention: payment rows after
+ * 30 days, and review rows after 90 days unless an evidence hold keeps them
+ * (batches resume past held rows, as in runPurge).
+ */
+export const runPaymentRiskShadowPurge = internalAction({
+  args: { after: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const paymentsRemain = await runCountedPurgeBatches(
+      PAYMENT_RISK_SHADOW_PAYMENT_RETENTION_MS,
+      (cutoffTimeMs, limit) =>
+        ctx.runMutation(internal.paymentRiskShadow.purgeExpiredPayments, {
+          cutoffTimeMs,
+          limit,
+        }),
+    );
+    const after = await runResumablePurgeBatches(
+      PAYMENT_RISK_SHADOW_REVIEW_RETENTION_MS,
+      args.after,
+      (cutoffTimeMs, limit, cursor) =>
+        ctx.runMutation(internal.paymentRiskShadow.purgeExpiredReviews, {
+          cutoffTimeMs,
+          limit,
+          after: cursor,
+        }),
+    );
+    if (paymentsRemain || after !== null) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.crons.runPaymentRiskShadowPurge,
+        after !== null ? { after } : {},
+      );
+    }
+    return null;
+  },
+});
+
+/**
  * Delete saved logins unused for SAVED_LOGIN_STALE_TTL_MS, with the same
  * follow-up scheduling as the purges above.
  */
@@ -293,6 +335,13 @@ crons.interval(
   "purge new payer review receipts older than 90d",
   { hours: 24 },
   internal.crons.runNewPayerReviewPurge,
+  {},
+);
+
+crons.interval(
+  "purge shadow payment-risk rows past retention",
+  { hours: 24 },
+  internal.crons.runPaymentRiskShadowPurge,
   {},
 );
 
