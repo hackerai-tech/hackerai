@@ -80,6 +80,35 @@ const APP_RECOVERY_MODEL_IDS: Readonly<Record<string, readonly string[]>> = {
   "amazon/ergo-1.0": ["x-ai/grok-4.6"],
 };
 
+// Grok 4.6 doubles prompt, output, and cache-read pricing at 200K input tokens.
+// Capping the context budget at 195K triggers compaction at 175.5K (10%
+// reserve), leaving headroom for tool schemas and single-step growth below 200K.
+export const GROK_4_6_PRICE_CLIFF_BUDGET_TOKENS = 195_000;
+const MODEL_PRICE_CLIFF_BUDGET_CAPS: Readonly<Record<string, number>> = {
+  "x-ai/grok-4.6": GROK_4_6_PRICE_CLIFF_BUDGET_TOKENS,
+};
+
+/** Smallest pricing-tier cap across a route, or undefined if none applies. */
+export function getRoutePriceCliffBudgetCap(
+  modelId: string,
+  fallbackModelIds: readonly string[] = [],
+): number | undefined {
+  const members = [
+    modelId,
+    ...fallbackModelIds,
+    ...(Object.hasOwn(APP_RECOVERY_MODEL_IDS, modelId)
+      ? APP_RECOVERY_MODEL_IDS[modelId]
+      : []),
+  ];
+  let cap: number | undefined;
+  for (const id of members) {
+    if (!Object.hasOwn(MODEL_PRICE_CLIFF_BUDGET_CAPS, id)) continue;
+    const memberCap = MODEL_PRICE_CLIFF_BUDGET_CAPS[id];
+    cap = cap === undefined ? memberCap : Math.min(cap, memberCap);
+  }
+  return cap;
+}
+
 /** Smallest verified capacity across a route, or undefined if any is unknown. */
 function getVerifiedRouteCapacity(
   modelId: string,
@@ -136,16 +165,23 @@ export function getAgentContextBudget({
   fallbackModelIds?: readonly string[];
 }): number {
   const baseline = getMaxTokensForSubscription(subscription, { mode });
+  const priceCliffCap = getRoutePriceCliffBudgetCap(modelId, fallbackModelIds);
+  const applyPriceCliffCap = (budget: number) =>
+    priceCliffCap !== undefined ? Math.min(budget, priceCliffCap) : budget;
   const resolved = policy ?? (enabled ? "expanded" : "baseline");
-  if (!appliesToRun(resolved, mode, subscription)) return baseline;
+  if (!appliesToRun(resolved, mode, subscription)) {
+    return applyPriceCliffCap(baseline);
+  }
   // OpenRouter may transparently serve any route member. Budget for the
   // smallest member before sending, rather than learning about it on overflow.
   const capacity = getVerifiedRouteCapacity(modelId, fallbackModelIds);
-  if (capacity === undefined) return baseline;
+  if (capacity === undefined) return applyPriceCliffCap(baseline);
   const usable = capacity - MAX_OUTPUT_TOKENS;
-  return resolved === "paid_480k"
-    ? Math.min(PAID_AGENT_CONTEXT_MAX_TOKENS, usable)
-    : Math.min(MAX_AGENT_CONTEXT_TOKENS, Math.floor(usable * 0.5));
+  const computed =
+    resolved === "paid_480k"
+      ? Math.min(PAID_AGENT_CONTEXT_MAX_TOKENS, usable)
+      : Math.min(MAX_AGENT_CONTEXT_TOKENS, Math.floor(usable * 0.5));
+  return applyPriceCliffCap(computed);
 }
 
 /** Load enough history before routing; prepareStep enforces the actual model. */

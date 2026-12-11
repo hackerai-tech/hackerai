@@ -1764,24 +1764,100 @@ describe("createAgentStream repeated compaction", () => {
       state,
     )) as any;
     expect(stream.system).not.toContain("<agent_browser_runtime>");
-    const prepare = () =>
+    expect(stream.system).toContain("Network policy stays present");
+    const prepare = (messages = stream.messages) =>
       stream.prepareStep({
         steps: [],
         stepNumber: 0,
-        messages: stream.messages,
+        messages,
       });
     version = "v12";
     const legacy = await prepare();
-    expect(legacy.system).toContain("workspace is v12");
-    expect(legacy.system).not.toContain("agent-browser 0.39.3");
+    // System prompt stays byte-identical across lazy sandbox attachment to
+    // preserve Step-0 -> Step-1 KV prompt caching; browser guidance is
+    // injected as an anchored user message instead.
+    expect(legacy.system).toBe(stream.system);
+    expect(JSON.stringify(legacy.messages)).toContain("workspace is v12");
+    expect(JSON.stringify(legacy.messages)).not.toContain(
+      "agent-browser 0.39.3",
+    );
     version = "v13";
     const upgraded = await prepare();
-    expect(upgraded.system).toContain("agent-browser 0.39.3");
-    expect(upgraded.system).toContain("socket and PID files disappear");
-    expect(upgraded.system).not.toContain("workspace is v12");
-    expect(upgraded.system).toContain("Network policy stays present");
+    expect(upgraded.system).toBe(stream.system);
+    expect(JSON.stringify(upgraded.messages)).toContain("agent-browser 0.39.3");
+    expect(JSON.stringify(upgraded.messages)).toContain(
+      "socket and PID files disappear",
+    );
+    expect(JSON.stringify(upgraded.messages)).not.toContain("workspace is v12");
+    // On subsequent steps with unchanged v13, the injected guidance stays
+    // anchored at the same prefix position so later messages append cleanly.
+    const nextStep = await prepare([
+      ...stream.messages,
+      { role: "assistant", content: [{ type: "text", text: "step 1" }] },
+    ]);
+    expect(nextStep.system).toBe(stream.system);
+    expect(nextStep.messages.slice(0, upgraded.messages.length)).toEqual(
+      upgraded.messages,
+    );
     version = undefined;
-    expect((await prepare()).system).not.toContain("<agent_browser_runtime>");
+    const detached = await prepare();
+    expect(detached.system).toBe(stream.system);
+    expect(JSON.stringify(detached.messages)).not.toContain(
+      "<agent_browser_runtime>",
+    );
+  });
+
+  it("keeps cache_stable_history_v1 eligible on Cloud Agent when cloudNetworkPrompt is present and E2B attaches at step 1", async () => {
+    mockHistoryFlag.mockResolvedValue(true);
+    let sandboxVersion: string | undefined;
+    const modelId = "deepseek/deepseek-v4.1-flash-1017";
+    const state = initAgentStreamState([uiMessage("initial", "Scan target")], {
+      usedTokens: 100,
+      maxTokens: 128_000,
+    });
+    const stream = (await createAgentStream(
+      "model",
+      createTestStreamContext({
+        trackedProvider: { languageModel: () => ({ modelId }) },
+        cloudNetworkPrompt: async () =>
+          "\n\n<cloud_network_settings>\nSaved access: Internet access.\n</cloud_network_settings>",
+        sandboxManager: {
+          getSandboxType: () => "cloud",
+          getSandboxInfo: () => ({
+            type: "cloud",
+            provider: "e2b",
+            sandboxVersion,
+          }),
+          supportsInteractivePty: async () => true,
+        },
+        usageTracker: {},
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+      }) as any,
+      state,
+    )) as any;
+
+    expect(state.cacheHistoryTelemetry).toMatchObject({
+      eligible: true,
+      assignment: "treatment",
+    });
+    const step0System = stream.system;
+    expect(step0System).toContain("Saved access: Internet access.");
+    expect(step0System).not.toContain("<agent_browser_runtime>");
+
+    // Simulate E2B booting v13 after step 0: system stays identical and
+    // history replay appends browser guidance without falling back.
+    sandboxVersion = "v13";
+    const step1 = await stream.prepareStep({
+      steps: [],
+      stepNumber: 1,
+      messages: [
+        ...stream.messages,
+        { role: "assistant", content: [{ type: "text", text: "booted" }] },
+      ],
+    });
+    expect(step1.system).toBe(step0System);
+    expect(JSON.stringify(step1.messages)).toContain("agent-browser 0.39.3");
+    expect(state.cacheHistoryTelemetry?.fallback).toBeUndefined();
   });
 
   it.each([
@@ -3454,7 +3530,7 @@ describe("createAgentStream repeated compaction", () => {
     expect(mockCompactModelMessagesInRun).toHaveBeenCalledWith(
       expect.objectContaining({
         nextStepModelName: GROK_4_6_BEDROCK_MODEL_KEY,
-        maxTokens: 234_000,
+        maxTokens: 195_000,
       }),
     );
     // The compacted request passes the unchanged route-aware send guard.
@@ -3466,7 +3542,7 @@ describe("createAgentStream repeated compaction", () => {
   });
 
   it.each([
-    ["x-ai/grok-4.6", 234_000],
+    ["x-ai/grok-4.6", 195_000],
     ["custom/unverified-model", MAX_TOKENS_PAID],
   ])(
     "compacts long history before switching to %s with a %i budget",

@@ -836,6 +836,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
       }
       const {
         rawSnapshot: _rawSnapshot,
+        sessionSnapshot: _sessionSnapshot,
         callTiming: _callTiming,
         ...rest
       } = result as Record<string, unknown>;

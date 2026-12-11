@@ -1447,8 +1447,14 @@ const ANTHROPIC_CACHE_BREAKPOINT = {
 export function buildSystemPrompt(
   systemPrompt: string,
   modelName: string,
+  requestedModelSlug?: string,
 ): string | SystemModelMessage | SystemModelMessage[] {
-  if (!isAnthropicModel(modelName)) return systemPrompt;
+  const needsExplicitCache =
+    isAnthropicModel(modelName) ||
+    modelName === GROK_4_6_BEDROCK_MODEL_KEY ||
+    (requestedModelSlug !== undefined &&
+      requestedModelSlug.startsWith("anthropic/"));
+  if (!needsExplicitCache) return systemPrompt;
   const boundary = systemPrompt.indexOf(SYSTEM_PROMPT_RUNTIME_BOUNDARY);
   const contents =
     boundary > 0
