@@ -195,6 +195,9 @@ export async function assertUserCanStartBillingTransaction(userId: string) {
  * that same retry; two expired reads fail closed as temporarily unavailable.
  * Opted-in callers can spend the same retry on a plain HTTP 502 or 503
  * observed by this read's own transport. Retry-After takes precedence.
+ * `reserveRetry` lets a caller share one retry across several reads: it runs
+ * only once an eligible retry is about to start, and `false` keeps the
+ * original failure.
  */
 export async function assertUserCanAccessChatHistory(
   userId: string,
@@ -205,6 +208,7 @@ export async function assertUserCanAccessChatHistory(
     retryBadGateway?: boolean;
     signal?: AbortSignal;
     attemptTimeoutMs?: number;
+    reserveRetry?: () => boolean;
   },
 ) {
   options?.signal?.throwIfAborted();
@@ -265,6 +269,8 @@ export async function assertUserCanAccessChatHistory(
       throw deadlineExceeded ? unavailable() : error;
     }
     options.signal?.throwIfAborted();
+    if (options.reserveRetry && !options.reserveRetry())
+      throw deadlineExceeded ? unavailable() : error;
     const fields = {
       user_id: userId,
       reason: deadlineExceeded
