@@ -35,7 +35,12 @@ type Tables = Record<string, Row[]>;
 
 /** Index range reads and writes over in-memory rows. */
 function createCtx(tables: Tables) {
-  let nextId = 0;
+  let nextId = Math.max(
+    0,
+    ...Object.values(tables)
+      .flat()
+      .map((row) => row._creationTime),
+  );
   const db = {
     query: (table: string) => ({
       withIndex: (_index: string, build?: (q: unknown) => unknown) => {
@@ -65,6 +70,23 @@ function createCtx(tables: Tables) {
           first: async () => rows(direction)[0] ?? null,
           unique: async () => rows(direction)[0] ?? null,
           take: async (count: number) => rows(direction).slice(0, count),
+          paginate: async ({
+            cursor,
+            numItems,
+          }: {
+            cursor: string | null;
+            numItems: number;
+          }) => {
+            const remaining = rows(direction).filter(
+              (row) => !cursor || row._creationTime > Number(cursor),
+            );
+            const page = remaining.slice(0, numItems);
+            return {
+              page,
+              isDone: remaining.length <= numItems,
+              continueCursor: String(page.at(-1)?._creationTime ?? 0),
+            };
+          },
           async *[Symbol.asyncIterator]() {
             yield* rows(direction);
           },
@@ -237,6 +259,14 @@ describe("recordPayment", () => {
       tables,
       [1, 2, 3, 4, 5].map((n) => payment(n)),
     );
+    const { claimReview, reserveModel } = await shadow();
+    await claimReview.handler(createCtx(tables), claimArgs);
+    expect(
+      await reserveModel.handler(createCtx(tables), {
+        ...claimArgs,
+        triggerAt: DAY_START + 5 * MINUTE,
+      }),
+    ).toBe("reserved");
     const nextDay = [1, 2, 3, 4, 5].map((n) =>
       payment(10 + n, { paidAt: DAY_START + 24 * HOUR + n * MINUTE }),
     );
@@ -244,10 +274,9 @@ describe("recordPayment", () => {
       "suppressed_adjacent",
     );
     expect(reviews(tables).map((review) => review.state)).toEqual([
-      "pending",
+      "running",
       "suppressed_adjacent",
     ]);
-    const { claimReview } = await shadow();
     expect(
       await claimReview.handler(createCtx(tables), {
         ...claimArgs,
@@ -266,6 +295,10 @@ describe("recordPayment", () => {
     ["a team organization", { organizationId: "org_team" }],
     ["a stale live delivery", { paidAt: NOW - 8 * 24 * HOUR }],
     ["a live delivery with a cohort cutoff", { cutoff: NOW }],
+    [
+      "a cohort day past the retention horizon",
+      { source: "cohort", cutoff: NOW, paidAt: NOW - 91 * 24 * HOUR },
+    ],
     ["a cohort without a cutoff", { source: "cohort" }],
     ["an amount above $15", { amountCents: 1_501 }],
     ["a malformed invoice", { stripeInvoiceId: "invoice-1" }],
@@ -371,6 +404,7 @@ describe("claimed review", () => {
     ];
     const { reviewMessages } = await shadow();
     expect(await reviewMessages.handler(createCtx(tables), claimArgs)).toEqual({
+      triggerAt,
       messages: [{ role: "user", text: "before trigger" }],
       truncated: true,
     });
@@ -380,6 +414,67 @@ describe("claimed review", () => {
         runId: "run_other",
       }),
     ).toBeNull();
+  });
+
+  it("recovers the owner's claim, moves its read cutoff, then freezes it only at dispatch", async () => {
+    const tables: Tables = {};
+    await recordAll(
+      tables,
+      [2, 3, 4, 5, 6].map((n) => payment(n)),
+    );
+    const { claimReview, reserveModel, reviewMessages } = await shadow();
+    const ctx = createCtx(tables);
+    await claimReview.handler(ctx, claimArgs);
+    const old = await reviewMessages.handler(ctx, claimArgs);
+    await record(tables, payment(1));
+    expect((await claimReview.handler(ctx, claimArgs)).status).toBe("claimed");
+    expect(
+      await reserveModel.handler(ctx, {
+        ...claimArgs,
+        triggerAt: old.triggerAt,
+      }),
+    ).toBe("cutoff_changed");
+    const fresh = await reviewMessages.handler(ctx, claimArgs);
+    expect(fresh.triggerAt).toBe(DAY_START + 5 * MINUTE);
+    expect(
+      await reserveModel.handler(ctx, {
+        ...claimArgs,
+        triggerAt: fresh.triggerAt,
+      }),
+    ).toBe("reserved");
+    expect(
+      await reserveModel.handler(ctx, {
+        ...claimArgs,
+        triggerAt: fresh.triggerAt,
+      }),
+    ).toBe("dispatch_unconfirmed");
+    expect((await claimReview.handler(ctx, claimArgs)).status).toBe(
+      "dispatch_unconfirmed",
+    );
+  });
+
+  it("does not suppress a neighboring day for an abandoned pre-dispatch claim", async () => {
+    const tables: Tables = {};
+    await claimedDay(tables);
+    const next = [1, 2, 3, 4, 5].map((n) =>
+      payment(10 + n, { paidAt: DAY_START + 24 * HOUR + n * MINUTE }),
+    );
+    expect((await recordAll(tables, next)).at(-1)?.review).toBe("due");
+    const { claimReview, reserveModel } = await shadow();
+    const other = { ...claimArgs, chicagoDay: "2026-07-11", runId: "run_next" };
+    await claimReview.handler(createCtx(tables), other);
+    expect(
+      await reserveModel.handler(createCtx(tables), {
+        ...other,
+        triggerAt: next[4].paidAt,
+      }),
+    ).toBe("reserved");
+    expect(
+      await reserveModel.handler(createCtx(tables), {
+        ...claimArgs,
+        triggerAt: DAY_START + 5 * MINUTE,
+      }),
+    ).toBe("suppressed_adjacent");
   });
 
   const outcome = {
@@ -400,8 +495,9 @@ describe("claimed review", () => {
 
   it("records closed labels once, for the claiming run only", async () => {
     const tables: Tables = {};
-    await claimedDay(tables);
-    const { recordOutcome } = await shadow();
+    const triggerAt = await claimedDay(tables);
+    const { recordOutcome, reserveModel } = await shadow();
+    await reserveModel.handler(createCtx(tables), { ...claimArgs, triggerAt });
     expect(
       await recordOutcome.handler(createCtx(tables), {
         ...claimArgs,
@@ -410,7 +506,11 @@ describe("claimed review", () => {
       }),
     ).toEqual({ status: "ineligible" });
     expect(
-      await recordOutcome.handler(createCtx(tables), { ...claimArgs, outcome }),
+      await recordOutcome.handler(createCtx(tables), {
+        ...claimArgs,
+        triggerAt,
+        outcome,
+      }),
     ).toEqual({ status: "recorded" });
     expect(reviews(tables)[0]).toMatchObject({
       state: "recorded",
@@ -422,16 +522,22 @@ describe("claimed review", () => {
       },
     });
     expect(
-      await recordOutcome.handler(createCtx(tables), { ...claimArgs, outcome }),
-    ).toEqual({ status: "ineligible" });
+      await recordOutcome.handler(createCtx(tables), {
+        ...claimArgs,
+        triggerAt,
+        outcome,
+      }),
+    ).toEqual({ status: "recorded" });
   });
 
   it("does not trust an implausible reported charge", async () => {
     const tables: Tables = {};
-    await claimedDay(tables);
-    const { recordOutcome } = await shadow();
+    const triggerAt = await claimedDay(tables);
+    const { recordOutcome, reserveModel } = await shadow();
+    await reserveModel.handler(createCtx(tables), { ...claimArgs, triggerAt });
     await recordOutcome.handler(createCtx(tables), {
       ...claimArgs,
+      triggerAt,
       outcome: { ...outcome, cost: { status: "reported", usd: 50 } },
     });
     expect(reviews(tables)[0].outcome).toMatchObject({
@@ -456,4 +562,30 @@ describe("purgeExpiredReviews", () => {
     });
     expect(reviews(tables).map((row) => row._id)).toEqual(["b"]);
   });
+});
+
+it("continues past held rows tied on the retention timestamp", async () => {
+  const tables: Tables = {
+    payment_risk_shadow_reviews: ["a", "b", "c"].map((id, i) => ({
+      _id: id,
+      _creationTime: i + 1,
+      created_at: 2,
+      user_id: "user_" + id,
+    })),
+  };
+  held.add("user_a");
+  held.add("user_b");
+  const { purgeExpiredReviews } = await shadow();
+  const page = await purgeExpiredReviews.handler(createCtx(tables), {
+    cutoffTimeMs: 10,
+    limit: 2,
+  });
+  expect(page.deletedCount).toBe(0);
+  expect(
+    await purgeExpiredReviews.handler(createCtx(tables), {
+      cutoffTimeMs: 10,
+      limit: 2,
+      after: page.resumeAfter,
+    }),
+  ).toEqual({ deletedCount: 1, resumeAfter: null });
 });

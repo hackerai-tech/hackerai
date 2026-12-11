@@ -1,5 +1,5 @@
 import { matchesPaymentRiskPreview } from "@/lib/billing/payment-risk-shadow-preview";
-import { logger, schemaTask } from "@trigger.dev/sdk";
+import { logger, retry, schemaTask } from "@trigger.dev/sdk";
 import { v5 as uuidv5 } from "uuid";
 import { z } from "zod";
 import { api } from "@/convex/_generated/api";
@@ -69,7 +69,7 @@ export const paymentRiskShadowReviewTask = schemaTask({
   id: "payment-risk-shadow-review",
   schema: paymentRiskShadowReviewPayloadSchema,
   maxDuration: 5 * 60,
-  // Retries help only before the claim; after it they find nothing pending.
+  // A retry can resume a claim up to the durable model dispatch reservation.
   retry: { maxAttempts: 3 },
   run: async (payload, { ctx }) => {
     const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
@@ -114,47 +114,68 @@ export const paymentRiskShadowReviewTask = schemaTask({
     if (!excerpt) return { status: "ineligible" };
     const { messages, truncated: readTruncated } = excerpt;
     const metered = meterClassifier(classifyNewPayerReview);
+    const snapshot = { ...identity, triggerAt: excerpt.triggerAt };
+    const reserve = () =>
+      getConvexClient().mutation(api.paymentRiskShadow.reserveModel, snapshot);
+    const dispatch: {
+      status?: Awaited<ReturnType<typeof reserve>> | "reserving";
+    } = {};
     const review = await reviewNewPayer({
       messages,
       readLimitReached: readTruncated,
-      classify: metered.classify,
+      classify: async (prompt) => {
+        dispatch.status = "reserving";
+        dispatch.status = await reserve();
+        if (dispatch.status !== "reserved")
+          throw new Error("Model dispatch withheld");
+        return metered.classify(prompt);
+      },
     });
+    // The classifier maps thrown errors to an unavailable label. A failed
+    // reservation instead needs a fresh claim/read, without storing that label.
+    if (dispatch.status === "reserving" || dispatch.status === "cutoff_changed")
+      throw new Error("Retry the payment-risk evidence read");
+    if (dispatch.status && dispatch.status !== "reserved")
+      return { status: dispatch.status };
     const { result, messagesIncluded } = review;
     const cost = metered.cost();
 
-    const recorded = await getConvexClient().mutation(
-      api.paymentRiskShadow.recordOutcome,
-      {
-        ...identity,
-        outcome: {
-          version: NEW_PAYER_REVIEW_VERSION,
-          status: result.status,
-          verdict:
-            result.status === "labeled"
-              ? result.verdict
-              : "insufficient_evidence",
-          categories: result.status === "labeled" ? result.categories : [],
-          coverage: review.coverage,
-          ...(review.facts
-            ? {
-                requests: review.facts.requests,
-                authorization: review.facts.authorization,
-              }
-            : {}),
-          ...(result.status === "labeled"
-            ? {
-                route: result.route,
-                shadowDisposition: result.shadowDisposition,
-              }
-            : {}),
-          messagesAvailable: messages.length,
-          messagesReviewed: messagesIncluded,
-          readTruncated,
-          cost,
-        },
-      },
+    const recorded = await retry.onThrow(
+      () =>
+        getConvexClient().mutation(api.paymentRiskShadow.recordOutcome, {
+          ...snapshot,
+          outcome: {
+            version: NEW_PAYER_REVIEW_VERSION,
+            status: result.status,
+            verdict:
+              result.status === "labeled"
+                ? result.verdict
+                : "insufficient_evidence",
+            categories: result.status === "labeled" ? result.categories : [],
+            coverage: review.coverage,
+            ...(review.facts
+              ? {
+                  requests: review.facts.requests,
+                  authorization: review.facts.authorization,
+                }
+              : {}),
+            ...(result.status === "labeled"
+              ? {
+                  route: result.route,
+                  shadowDisposition: result.shadowDisposition,
+                }
+              : {}),
+            messagesAvailable: messages.length,
+            messagesReviewed: messagesIncluded,
+            readTruncated,
+            cost,
+          },
+        }),
+      { maxAttempts: 3, minTimeoutInMs: 250, maxTimeoutInMs: 1000, factor: 2 },
     );
 
+    if (recorded.status === "cutoff_changed")
+      throw new Error("Retry the payment-risk evidence read");
     if (recorded.status !== "recorded") return { status: recorded.status };
 
     // Closed labels and counts only: never identifiers beyond the account,

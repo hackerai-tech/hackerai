@@ -29,11 +29,8 @@ Environment: VERCEL_ENV (production for live Stripe, preview or development for 
 NEXT_PUBLIC_CONVEX_URL, CONVEX_SERVICE_ROLE_KEY, STRIPE_SECRET_KEY,
 WORKOS_API_KEY, and TRIGGER_SECRET_KEY with --execute.`;
 
-/** A day never legitimately holds more auto-reload invoices than this. */
-const MAX_DAY_INVOICES = 200;
-const DAY_MS = 24 * 60 * 60 * 1000;
-/** Reconciliation can pay an auto-reload invoice after the day it was created. */
-const CREATED_LOOKBACK_MS = 2 * DAY_MS;
+// Bound operator reads, failing closed if a customer's history exceeds the cap.
+const MAX_CUSTOMER_INVOICES = 2000;
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const ISO_WITH_OFFSET =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -56,12 +53,8 @@ type DayInvoice = Pick<
 >;
 
 export type CohortDependencies = {
-  /** Paid invoices of one customer created in [fromMs, toMs). */
-  listInvoices: (
-    customerId: string,
-    fromMs: number,
-    toMs: number,
-  ) => Promise<DayInvoice[]>;
+  /** Paid invoices of one customer created before toMs. */
+  listInvoices: (customerId: string, toMs: number) => Promise<DayInvoice[]>;
   observe: typeof observeAutoReloadPayment;
 };
 
@@ -71,18 +64,17 @@ async function defaultDependencies(): Promise<CohortDependencies> {
     import("../lib/billing/payment-risk-shadow-intake"),
   ]);
   return {
-    listInvoices: (customerId, fromMs, toMs) =>
+    listInvoices: (customerId, toMs) =>
       stripe.invoices
         .list({
           customer: customerId,
           status: "paid",
           created: {
-            gte: Math.floor(fromMs / 1000),
             lt: Math.ceil(toMs / 1000),
           },
           limit: 100,
         })
-        .autoPagingToArray({ limit: MAX_DAY_INVOICES }),
+        .autoPagingToArray({ limit: MAX_CUSTOMER_INVOICES + 1 }),
     observe: intake.observeAutoReloadPayment,
   };
 }
@@ -175,19 +167,14 @@ export async function main(
     const deps = await loadDependencies();
     const results = [];
     for (const [index, entry] of entries.entries()) {
-      const start = chicagoDayStartMs(entry.chicagoDay);
       const end = Math.min(chicagoDayEndMs(entry.chicagoDay), cutoff);
       let invoices: DayInvoice[];
       try {
-        invoices = await deps.listInvoices(
-          entry.stripeCustomerId,
-          start - CREATED_LOOKBACK_MS,
-          end,
-        );
+        invoices = await deps.listInvoices(entry.stripeCustomerId, end);
       } catch {
         throw new CliError("cohort_unavailable");
       }
-      if (invoices.length >= MAX_DAY_INVOICES)
+      if (invoices.length > MAX_CUSTOMER_INVOICES)
         throw new CliError("cohort_unavailable");
       // Payment order, so a review is due exactly at the fifth payment.
       const candidates = invoices
@@ -206,8 +193,9 @@ export async function main(
             (a.status_transitions?.paid_at ?? 0) -
             (b.status_transitions?.paid_at ?? 0),
         );
-      const statuses: Partial<Record<PaymentRiskShadowIntakeStatus, number>> =
-        {};
+      const statuses: Partial<
+        Record<PaymentRiskShadowIntakeStatus | "failed", number>
+      > = {};
       for (const invoice of candidates) {
         let status: PaymentRiskShadowIntakeStatus | "failed";
         try {
@@ -220,8 +208,9 @@ export async function main(
         } catch {
           status = "failed";
         }
-        statuses[status as PaymentRiskShadowIntakeStatus] =
-          (statuses[status as PaymentRiskShadowIntakeStatus] ?? 0) + 1;
+        statuses[status] = (statuses[status] ?? 0) + 1;
+        // A later invoice cannot stand in for one we could not verify.
+        if (status === "failed") break;
       }
       // Entry positions and closed statuses only; never identifiers.
       results.push({

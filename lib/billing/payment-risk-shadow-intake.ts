@@ -83,6 +83,8 @@ export async function observeAutoReloadPayment(
     qualified.customerId,
     "Payment risk shadow",
   );
+  if (owner.reason === "lookup_failed")
+    throw new Error("Payment risk ownership lookup unavailable");
   if (
     !owner.orgId ||
     owner.userIds.length !== 1 ||

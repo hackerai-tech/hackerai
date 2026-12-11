@@ -86,7 +86,6 @@ describe("payment risk shadow cohort CLI", () => {
     expect(code).toBe(0);
     expect(deps.listInvoices).toHaveBeenCalledWith(
       "cus_cohort1",
-      DAY_START - 2 * 24 * 60 * 60 * 1000,
       Math.min(DAY_END, Date.parse(CUTOFF)),
     );
     expect(deps.observe.mock.calls.map(([call]) => call)).toEqual([

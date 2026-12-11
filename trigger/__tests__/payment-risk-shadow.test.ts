@@ -2,6 +2,15 @@
 jest.mock("@trigger.dev/sdk", () => ({
   schemaTask: (config: unknown) => config,
   logger: { info: jest.fn() },
+  retry: {
+    onThrow: async (write: () => Promise<unknown>) => {
+      try {
+        return await write();
+      } catch {
+        return write();
+      }
+    },
+  },
 }));
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: jest.fn(), flush: jest.fn(async () => undefined) },
@@ -52,11 +61,14 @@ beforeEach(() => {
       { role: "assistant", text: "Synthetic assistant reply." },
     ],
     truncated: false,
+    triggerAt: 123456789,
   });
   convex.mutation.mockImplementation(async (reference) =>
     getFunctionName(reference) === "paymentRiskShadow:claimReview"
       ? { status: "claimed", userId: "user_subject", source: "live" }
-      : { status: "recorded" },
+      : getFunctionName(reference) === "paymentRiskShadow:reserveModel"
+        ? "reserved"
+        : { status: "recorded" },
   );
 });
 
@@ -185,4 +197,38 @@ it("rejects a payload that is not a customer and Chicago day", () => {
   expect(
     schema.safeParse({ ...payload, stripeCustomerId: "org_x" }).success,
   ).toBe(false);
+});
+
+it("retries the outcome write with the same result without another classifier call", async () => {
+  let writes = 0;
+  convex.mutation.mockImplementation(async (reference) => {
+    switch (getFunctionName(reference)) {
+      case "paymentRiskShadow:claimReview":
+        return { status: "claimed", userId: "user_subject", source: "live" };
+      case "paymentRiskShadow:reserveModel":
+        return "reserved";
+      case "paymentRiskShadow:recordOutcome":
+        if (++writes === 1) throw new Error("response lost");
+        return { status: "recorded" };
+    }
+  });
+  jest.mocked(classifyNewPayerReview).mockRejectedValue(new Error("down"));
+  await expect(task.run(payload, options)).resolves.toMatchObject({
+    recorded: "recorded",
+  });
+  expect(writes).toBe(2);
+  expect(classifyNewPayerReview).toHaveBeenCalledTimes(1);
+});
+
+it("discards an excerpt whose cutoff moved before dispatch", async () => {
+  convex.mutation
+    .mockResolvedValueOnce({
+      status: "claimed",
+      userId: "user_subject",
+      source: "live",
+    })
+    .mockResolvedValueOnce("cutoff_changed");
+  await expect(task.run(payload, options)).rejects.toThrow("evidence read");
+  expect(classifyNewPayerReview).not.toHaveBeenCalled();
+  expect(recordedOutcome()).toBeUndefined();
 });

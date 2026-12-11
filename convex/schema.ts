@@ -2039,7 +2039,7 @@ export default defineSchema({
     recorded_at: v.number(),
   })
     .index("by_invoice", ["stripe_invoice_id"])
-    .index("by_customer_day", ["stripe_customer_id", "chicago_day"])
+    .index("by_customer_day", ["stripe_customer_id", "chicago_day", "paid_at"])
     .index("by_user", ["user_id"])
     .index("by_recorded_at", ["recorded_at"]),
 
@@ -2065,6 +2065,7 @@ export default defineSchema({
     ),
     trigger_run_id: v.optional(v.string()),
     claimed_at: v.optional(v.number()),
+    model_reserved_at: v.optional(v.number()),
     outcome: v.optional(paymentRiskShadowOutcomeValidator),
   })
     .index("by_customer_day", ["stripe_customer_id", "chicago_day"])

@@ -1,5 +1,4 @@
 import { v } from "convex/values";
-import type { Doc } from "./_generated/dataModel";
 import {
   internalMutation,
   mutation,
@@ -25,6 +24,7 @@ import {
   AUTO_RELOAD_SHADOW_MIN_CENTS,
   autoReloadShadowTriggerAt,
   chicagoDay,
+  chicagoDayStartMs,
   isChicagoDayKey,
   PAYMENT_RISK_SHADOW_READ_WINDOW_MS,
   PAYMENT_RISK_SHADOW_RULE_VERSION,
@@ -70,9 +70,19 @@ const reviewForDay = (ctx: MutationCtx, customerId: string, day: string) =>
     )
     .first();
 
-/** Pending, running and recorded reviews call (or called) the model. */
-const isPaidReview = (review: Doc<"payment_risk_shadow_reviews"> | null) =>
-  !!review && review.state !== "suppressed_adjacent";
+// A dispatch reservation is the last durable fact before a potentially billed
+// call. Even if its acknowledgement is lost, never pay again on either day.
+async function adjacentModelReserved(
+  ctx: MutationCtx,
+  customer: string,
+  day: string,
+) {
+  for (const adjacent of adjacentChicagoDays(day)) {
+    const review = await reviewForDay(ctx, customer, adjacent);
+    if (review?.model_reserved_at !== undefined) return true;
+  }
+  return false;
+}
 
 const reviewResult = v.union(
   v.literal("none"),
@@ -89,7 +99,7 @@ const reviewResult = v.union(
  * verified the invoice, its PaymentIntent and its single-member personal
  * owner against Stripe and WorkOS. Convex serializes concurrent deliveries,
  * so the review opens once per customer and day. A day next to one that
- * already has a paid review is recorded as suppressed without a model call.
+ * already reserved model dispatch is recorded as suppressed without a model call.
  * `review: "due"` while the review still waits for its worker, so a
  * redelivery can queue it again under the same idempotency key.
  */
@@ -130,7 +140,12 @@ export const recordPayment = mutation({
         : cutoff !== undefined &&
           Number.isSafeInteger(cutoff) &&
           cutoff <= now + CLOCK_SKEW_MS &&
-          args.paidAt < cutoff;
+          args.paidAt < cutoff &&
+          Number.isSafeInteger(args.paidAt) &&
+          args.paidAt > 0 &&
+          args.paidAt <= now + CLOCK_SKEW_MS &&
+          chicagoDayStartMs(chicagoDay(args.paidAt)) >
+            now - PAYMENT_RISK_SHADOW_REVIEW_RETENTION_MS + CLOCK_SKEW_MS;
     if (
       !isNewPayerIdentifier("user", args.userId) ||
       !isNewPayerIdentifier("customer", args.stripeCustomerId) ||
@@ -179,6 +194,7 @@ export const recordPayment = mutation({
       });
     const payment = existing ? ("existing" as const) : ("recorded" as const);
 
+    // The paid-at index keeps the earliest invoices even on very busy days.
     const dayPayments = await ctx.db
       .query("payment_risk_shadow_payments")
       .withIndex("by_customer_day", (q) =>
@@ -201,19 +217,24 @@ export const recordPayment = mutation({
 
     const review = await reviewForDay(ctx, args.stripeCustomerId, day);
     if (review) {
-      if (review.state !== "pending")
-        return { payment, review: "existing" as const };
-      // An earlier invoice delivered late moves the trigger, and the read
-      // cutoff, back to the true fifth payment.
-      if (triggerAt < review.trigger_at)
+      if (
+        (review.state === "running" || review.state === "pending") &&
+        review.model_reserved_at === undefined &&
+        triggerAt < review.trigger_at
+      )
         await ctx.db.patch(review._id, { trigger_at: triggerAt });
-      return { payment, review: "due" as const };
+      return {
+        payment,
+        review:
+          review.state === "pending" ? ("due" as const) : ("existing" as const),
+      };
     }
 
-    const [previous, next] = adjacentChicagoDays(day);
-    const adjacentPaid =
-      isPaidReview(await reviewForDay(ctx, args.stripeCustomerId, previous)) ||
-      isPaidReview(await reviewForDay(ctx, args.stripeCustomerId, next));
+    const adjacentPaid = await adjacentModelReserved(
+      ctx,
+      args.stripeCustomerId,
+      day,
+    );
     await ctx.db.insert("payment_risk_shadow_reviews", {
       stripe_customer_id: args.stripeCustomerId,
       chicago_day: day,
@@ -234,9 +255,8 @@ export const recordPayment = mutation({
 });
 
 /**
- * Bind a pending review to one worker run, once. A retried or duplicate run
- * finds it already claimed and calls no model, so a paid classification
- * never repeats. Reviews of accounts being deleted are not claimed.
+ * Bind a review to one run. Its retries may recover a lost claim or excerpt
+ * until model dispatch is reserved. No other run can take over the claim.
  */
 export const claimReview = mutation({
   args: {
@@ -252,7 +272,11 @@ export const claimReview = mutation({
       source: paymentRiskShadowSourceValidator,
     }),
     v.object({
-      status: v.union(v.literal("not_pending"), v.literal("ineligible")),
+      status: v.union(
+        v.literal("not_pending"),
+        v.literal("dispatch_unconfirmed"),
+        v.literal("ineligible"),
+      ),
     }),
   ),
   handler: async (ctx, args) => {
@@ -268,15 +292,22 @@ export const claimReview = mutation({
       args.stripeCustomerId,
       args.chicagoDay,
     );
-    if (!review || review.state !== "pending")
+    if (
+      !review ||
+      (review.state !== "pending" &&
+        !(review.state === "running" && review.trigger_run_id === args.runId))
+    )
       return { status: "not_pending" as const };
     if (await isUserDeletionFenced(ctx.db, review.user_id))
       return { status: "ineligible" as const };
-    await ctx.db.patch(review._id, {
-      state: "running",
-      trigger_run_id: args.runId,
-      claimed_at: Date.now(),
-    });
+    if (review.model_reserved_at !== undefined)
+      return { status: "dispatch_unconfirmed" as const };
+    if (review.state === "pending")
+      await ctx.db.patch(review._id, {
+        state: "running",
+        trigger_run_id: args.runId,
+        claimed_at: Date.now(),
+      });
     return {
       status: "claimed" as const,
       userId: review.user_id,
@@ -300,6 +331,7 @@ export const reviewMessages = query({
   returns: v.union(
     v.null(),
     v.object({
+      triggerAt: v.number(),
       messages: v.array(
         v.object({
           role: v.union(v.literal("user"), v.literal("assistant")),
@@ -326,7 +358,7 @@ export const reviewMessages = query({
       (await isUserDeletionFenced(ctx.db, review.user_id))
     )
       return null;
-    return await readReviewMessageExcerpt(ctx, {
+    const excerpt = await readReviewMessageExcerpt(ctx, {
       userId: review.user_id,
       from: review.trigger_at - PAYMENT_RISK_SHADOW_READ_WINDOW_MS,
       to: review.trigger_at,
@@ -335,6 +367,51 @@ export const reviewMessages = query({
       messageChars: REVIEW_MESSAGE_CHARS,
       totalChars: Number.POSITIVE_INFINITY,
     });
+    return { ...excerpt, triggerAt: review.trigger_at };
+  },
+});
+
+/** Commit the exact excerpt cutoff just before the classifier is invoked. */
+export const reserveModel = mutation({
+  args: {
+    serviceKey: v.string(),
+    stripeCustomerId: v.string(),
+    chicagoDay: v.string(),
+    runId: v.string(),
+    triggerAt: v.number(),
+  },
+  returns: v.union(
+    v.literal("reserved"),
+    v.literal("cutoff_changed"),
+    v.literal("ineligible"),
+    v.literal("suppressed_adjacent"),
+    v.literal("dispatch_unconfirmed"),
+  ),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const review = await reviewForDay(
+      ctx,
+      args.stripeCustomerId,
+      args.chicagoDay,
+    );
+    if (
+      !review ||
+      review.state !== "running" ||
+      review.trigger_run_id !== args.runId ||
+      (await isUserDeletionFenced(ctx.db, review.user_id))
+    )
+      return "ineligible" as const;
+    if (review.model_reserved_at !== undefined)
+      return "dispatch_unconfirmed" as const;
+    if (review.trigger_at !== args.triggerAt) return "cutoff_changed" as const;
+    if (
+      await adjacentModelReserved(ctx, args.stripeCustomerId, args.chicagoDay)
+    ) {
+      await ctx.db.patch(review._id, { state: "suppressed_adjacent" });
+      return "suppressed_adjacent" as const;
+    }
+    await ctx.db.patch(review._id, { model_reserved_at: Date.now() });
+    return "reserved" as const;
   },
 });
 
@@ -349,10 +426,15 @@ export const recordOutcome = mutation({
     stripeCustomerId: v.string(),
     chicagoDay: v.string(),
     runId: v.string(),
+    triggerAt: v.number(),
     outcome: paymentRiskShadowOutcomeInputValidator,
   },
   returns: v.object({
-    status: v.union(v.literal("recorded"), v.literal("ineligible")),
+    status: v.union(
+      v.literal("recorded"),
+      v.literal("ineligible"),
+      v.literal("cutoff_changed"),
+    ),
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
@@ -374,11 +456,19 @@ export const recordOutcome = mutation({
       .first();
     if (
       !review ||
-      review.state !== "running" ||
       review.trigger_run_id !== args.runId ||
       (await isUserDeletionFenced(ctx.db, review.user_id))
     )
       return ineligible;
+    if (review.state === "recorded") return { status: "recorded" as const };
+    if (
+      review.state !== "running" ||
+      (input.cost.status !== "not_called") !==
+        (review.model_reserved_at !== undefined)
+    )
+      return ineligible;
+    if (review.trigger_at !== args.triggerAt)
+      return { status: "cutoff_changed" as const };
 
     const labeled = input.status === "labeled";
     const flagged =
@@ -499,7 +589,12 @@ export const summary = query({
         payments.length > MAX_SUMMARY_ROWS || reviews.length > MAX_SUMMARY_ROWS,
     };
     for (const review of counted) {
-      tally(result.byState, review.state);
+      tally(
+        result.byState,
+        review.state === "running" && review.model_reserved_at !== undefined
+          ? "dispatch_unconfirmed"
+          : review.state,
+      );
       tally(result.bySource, review.source);
       const outcome = review.outcome;
       if (!outcome) continue;
@@ -540,23 +635,22 @@ export const purgeExpiredReviews = internalMutation({
   args: {
     cutoffTimeMs: v.number(),
     limit: v.number(),
-    after: v.optional(v.number()),
+    after: v.optional(v.string()),
   },
   returns: v.object({
     deletedCount: v.number(),
-    resumeAfter: v.union(v.number(), v.null()),
+    resumeAfter: v.union(v.string(), v.null()),
   }),
   handler: async (ctx, args) => {
     const limit = Math.max(1, Math.min(args.limit, 500));
-    const after = args.after;
-    const expired = await ctx.db
+    const {
+      page: expired,
+      isDone,
+      continueCursor,
+    } = await ctx.db
       .query("payment_risk_shadow_reviews")
-      .withIndex("by_created_at", (q) =>
-        after === undefined
-          ? q.lt("created_at", args.cutoffTimeMs)
-          : q.gt("created_at", after).lt("created_at", args.cutoffTimeMs),
-      )
-      .take(limit);
+      .withIndex("by_created_at", (q) => q.lt("created_at", args.cutoffTimeMs))
+      .paginate({ cursor: args.after ?? null, numItems: limit });
     const held = evidenceHoldLookup(ctx.db);
     let deletedCount = 0;
     for (const row of expired) {
@@ -566,10 +660,7 @@ export const purgeExpiredReviews = internalMutation({
     }
     return {
       deletedCount,
-      resumeAfter:
-        expired.length === limit
-          ? expired[expired.length - 1].created_at
-          : null,
+      resumeAfter: isDone ? null : continueCursor,
     };
   },
 });

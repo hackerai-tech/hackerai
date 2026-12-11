@@ -16,16 +16,16 @@ const FEEDBACK_RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 const MAX_PURGE_BATCHES_PER_RUN = 10;
 const DEFAULT_PURGE_BATCH_LIMIT = 100;
 
-async function runResumablePurgeBatches(
+async function runResumablePurgeBatches<Cursor extends string | number>(
   retentionMs: number,
-  initialAfter: number | undefined,
+  initialAfter: Cursor | undefined,
   runBatch: (
     cutoffTimeMs: number,
     limit: number,
-    after: number | undefined,
-  ) => Promise<{ resumeAfter: number | null }>,
+    after: Cursor | undefined,
+  ) => Promise<{ resumeAfter: Cursor | null }>,
   limit = DEFAULT_PURGE_BATCH_LIMIT,
-): Promise<number | null> {
+): Promise<Cursor | null> {
   const cutoffTimeMs = Date.now() - retentionMs;
   let after = initialAfter;
   for (let i = 0; i < MAX_PURGE_BATCHES_PER_RUN; i++) {
@@ -200,7 +200,7 @@ export const runNewPayerReviewPurge = internalAction({
  * (batches resume past held rows, as in runPurge).
  */
 export const runPaymentRiskShadowPurge = internalAction({
-  args: { after: v.optional(v.number()) },
+  args: { after: v.optional(v.string()) },
   returns: v.null(),
   handler: async (ctx, args) => {
     const paymentsRemain = await runCountedPurgeBatches(
