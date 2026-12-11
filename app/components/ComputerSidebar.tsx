@@ -58,6 +58,16 @@ import { ImageViewer } from "./ImageViewer";
 import { TodoPanel } from "./TodoPanel";
 import { useFileUrlCacheContext } from "../contexts/FileUrlCacheContext";
 import {
+  getCachedComputerWorkspaceFileTabs,
+  setCachedComputerWorkspaceFileTabs,
+  type CachedWorkspaceFileTab,
+} from "@/lib/utils/computer-sidebar-tab-cache";
+import {
+  readChatComputerSidebarState,
+  writeChatComputerSidebarState,
+  type PersistedChatComputerSidebarState,
+} from "@/lib/utils/client-storage";
+import {
   getCategoryColor,
   getLanguageFromPath,
   getActionText,
@@ -1658,11 +1668,15 @@ export const ComputerSidebar: React.FC<{
   stopGoalRunBeforeControl?: (runId: string) => Promise<boolean>;
   continueGoal?: React.ComponentProps<typeof AgentGoalEditor>["continueGoal"];
   chatId?: string;
+  userId?: string;
+  initialWorkspaceState?: PersistedChatComputerSidebarState;
   messages?: any[];
   status?: ChatStatus;
   onBrowserContinue?: (message: { id: string; text: string }) => Promise<void>;
 }> = ({
   chatId,
+  userId,
+  initialWorkspaceState,
   messages,
   status,
   onBrowserContinue,
@@ -1678,6 +1692,25 @@ export const ComputerSidebar: React.FC<{
     openSidebar,
     consumeBrowserTakeoverRequest,
   } = useGlobalState();
+  const [initialWorkspaceFileTabs] = useState<
+    readonly CachedWorkspaceFileTab[] | undefined
+  >(() =>
+    chatId ? getCachedComputerWorkspaceFileTabs(chatId, userId) : undefined,
+  );
+  const handleWorkspaceStateChange = useCallback(
+    (state: Omit<PersistedChatComputerSidebarState, "open" | "updatedAt">) => {
+      if (!chatId) return;
+      writeChatComputerSidebarState(chatId, state, userId);
+    },
+    [chatId, userId],
+  );
+  const handleWorkspaceFileTabsChange = useCallback(
+    (tabs: readonly CachedWorkspaceFileTab[]) => {
+      if (!chatId) return;
+      setCachedComputerWorkspaceFileTabs(chatId, tabs, userId);
+    },
+    [chatId, userId],
+  );
 
   const tabsEnabled = useWorkspaceFilesEnabled(chatId);
   // The same decision that renders ComputerWorkspace gates captured-file views.
@@ -1710,6 +1743,19 @@ export const ComputerSidebar: React.FC<{
     api.agentGoals.get,
     editorChatId ? { chatId: editorChatId } : "skip",
   );
+  const dismissFinishedGoal = useCallback(() => {
+    if (chatId && editorChatId === chatId) {
+      const saved = readChatComputerSidebarState(chatId, userId);
+      if (saved?.nestedView?.kind === "goal") {
+        writeChatComputerSidebarState(
+          chatId,
+          { ...saved, nestedView: undefined },
+          userId,
+        );
+      }
+    }
+    closeSidebar({ preserveForChat: true });
+  }, [chatId, editorChatId, userId, closeSidebar]);
   const lastEditorGoal = useRef<
     | {
         chatId: string;
@@ -1737,7 +1783,7 @@ export const ComputerSidebar: React.FC<{
             goalDraft.original._id === previous.id &&
             goalDraft.original.startedAt === previous.startedAt))
       )
-        closeSidebar();
+        dismissFinishedGoal();
       return;
     }
     lastEditorGoal.current = {
@@ -1757,8 +1803,21 @@ export const ComputerSidebar: React.FC<{
           goalDraft.original._id === editorGoal._id &&
           goalDraft.original.startedAt === editorGoal.startedAt))
     )
-      closeSidebar();
-  }, [editorChatId, editorGoal, goalDraft, closeSidebar]);
+      dismissFinishedGoal();
+  }, [editorChatId, editorGoal, goalDraft, dismissFinishedGoal]);
+
+  useEffect(() => {
+    if (!chatId || editorChatId !== chatId) return;
+    writeChatComputerSidebarState(
+      chatId,
+      {
+        activeTab: "activity",
+        ...readChatComputerSidebarState(chatId, userId),
+        nestedView: { kind: "goal" },
+      },
+      userId,
+    );
+  }, [chatId, editorChatId, userId]);
 
   const subagents =
     sidebarOpen && sidebarContent && isSidebarSubagents(sidebarContent)
@@ -1800,6 +1859,10 @@ export const ComputerSidebar: React.FC<{
           open={sidebarOpen && !hasNestedView}
           selection={hasNestedView ? null : sidebarContent}
           openRequest={openRequests.workspace}
+          initialWorkspaceState={initialWorkspaceState}
+          initialWorkspaceFileTabs={initialWorkspaceFileTabs}
+          onWorkspaceStateChange={handleWorkspaceStateChange}
+          onWorkspaceFileTabsChange={handleWorkspaceFileTabsChange}
           onClose={closeSidebar}
           renderActivity={(content, visible) => (
             <ComputerSidebarBase

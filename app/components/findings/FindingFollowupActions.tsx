@@ -104,7 +104,7 @@ export function useFindingFollowupDraft(finding: FindingDetailRecord) {
         throw new Error("Draft not saved");
       if (pathname === sourcePath) setInput(content);
       setChatMode("agent");
-      closeSidebar();
+      closeSidebar({ preserveForChat: true });
       setPending(null);
       router.push(sourcePath);
       toast.info("Draft prepared. Review it and send when ready.");

@@ -315,9 +315,11 @@ jest.mock("../ComputerSidebar", () => ({
   ComputerSidebar: ({
     onBrowserContinue,
     continueGoal,
+    initialWorkspaceState,
   }: {
     onBrowserContinue: typeof mockBrowserContinue;
     continueGoal: typeof mockContinueGoal;
+    initialWorkspaceState?: { activeTab?: string; workspacePath?: string };
   }) => {
     mockBrowserContinue = onBrowserContinue;
     mockContinueGoal = continueGoal;
@@ -326,7 +328,11 @@ jest.mock("../ComputerSidebar", () => ({
       require("@/app/contexts/GlobalState").useGlobalState();
     if (!sidebarOpen) return null;
     return (
-      <div data-testid="computer-sidebar">
+      <div
+        data-testid="computer-sidebar"
+        data-initial-tab={initialWorkspaceState?.activeTab ?? ""}
+        data-initial-path={initialWorkspaceState?.workspacePath ?? ""}
+      >
         Sidebar
         <div hidden>
           <button role="tab" aria-selected="true">
@@ -4327,6 +4333,96 @@ describe("Chat Component Integration", () => {
       expect(
         await screen.findByRole("textbox", { name: "Computer draft" }),
       ).toHaveValue("");
+    });
+    it("restores a chat's Computer sidebar location across switches until explicitly closed", async () => {
+      const {
+        writeChatComputerSidebarState,
+        readChatComputerSidebarState,
+        clearAllChatComputerSidebarStates,
+      } =
+        require("@/lib/utils/client-storage") as typeof import("@/lib/utils/client-storage");
+      const userId = "user-1";
+      global.fetch = jest.fn<typeof fetch>().mockResolvedValue({
+        ok: true,
+        json: async () => ({}),
+      } as Response);
+      mockUseAuth.mockReturnValue({
+        ...defaultAuth,
+        user: { id: userId },
+        isAuthenticated: true,
+      });
+      clearAllChatComputerSidebarStates();
+      writeChatComputerSidebarState(
+        "chat-saved-a",
+        {
+          activeTab: "files",
+          filesSource: "workspace",
+          workspacePath: "recon/nmap",
+        },
+        userId,
+      );
+
+      const CloseComputer = () => {
+        const { closeSidebar } = useGlobalState();
+        return (
+          <button type="button" onClick={() => closeSidebar()}>
+            Close computer panel
+          </button>
+        );
+      };
+
+      const renderAt = (id: string) => {
+        mockRouteParams = { id };
+        mockRestoredChat = { id, default_model_slug: "agent" };
+        window.history.replaceState({}, "", `/c/${id}`);
+        return (
+          <TestWrapper>
+            <CloseComputer />
+            <Chat autoResume={false} />
+          </TestWrapper>
+        );
+      };
+
+      try {
+        const { rerender } = render(renderAt("chat-saved-a"));
+        const sidebar = await screen.findByTestId("computer-sidebar");
+        expect(sidebar).toHaveAttribute("data-initial-tab", "files");
+        expect(sidebar).toHaveAttribute("data-initial-path", "recon/nmap");
+
+        // Switching to a chat with no saved sidebar closes the live view without erasing chat-saved-a.
+        rerender(renderAt("chat-closed-b"));
+        expect(
+          screen.queryByTestId("computer-sidebar"),
+        ).not.toBeInTheDocument();
+        expect(
+          readChatComputerSidebarState("chat-saved-a", userId),
+        ).toBeDefined();
+
+        // Returning to chat-saved-a reopens at the exact saved location.
+        rerender(renderAt("chat-saved-a"));
+        const restored = await screen.findByTestId("computer-sidebar");
+        expect(restored).toHaveAttribute("data-initial-tab", "files");
+        expect(restored).toHaveAttribute("data-initial-path", "recon/nmap");
+
+        // Explicitly closing removes chat-saved-a from storage so returning keeps it closed.
+        fireEvent.click(
+          screen.getByRole("button", { name: "Close computer panel" }),
+        );
+        expect(
+          screen.queryByTestId("computer-sidebar"),
+        ).not.toBeInTheDocument();
+        expect(
+          readChatComputerSidebarState("chat-saved-a", userId),
+        ).toBeUndefined();
+
+        rerender(renderAt("chat-closed-b"));
+        rerender(renderAt("chat-saved-a"));
+        expect(
+          screen.queryByTestId("computer-sidebar"),
+        ).not.toBeInTheDocument();
+      } finally {
+        clearAllChatComputerSidebarStates();
+      }
     });
     it.each(["handled", "composing"])(
       "keeps the overlay open when Escape is %s",

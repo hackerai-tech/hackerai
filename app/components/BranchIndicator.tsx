@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useGlobalStateActions } from "../contexts/GlobalState";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { formatTaskTitle } from "@/app/utils/task-ui-copy";
+import { hasOpenChatComputerSidebarState } from "@/lib/utils/client-storage";
 
 interface BranchIndicatorProps {
   branchedFromChatId: string;
@@ -28,7 +29,9 @@ export const BranchIndicator = memo(function BranchIndicator({
       onNavigate(branchedFromChatId);
       return;
     }
-    closeSidebar();
+    if (!hasOpenChatComputerSidebarState(branchedFromChatId)) {
+      closeSidebar({ preserveForChat: true });
+    }
 
     if (isMobile) {
       setChatSidebarOpen(false);

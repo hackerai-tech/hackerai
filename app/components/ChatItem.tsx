@@ -70,9 +70,12 @@ import { useDraggable } from "@dnd-kit/core";
 import { useMutation } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import {
+  hasOpenChatComputerSidebarState,
   markSidebarTaskVisited,
+  removeChatComputerSidebarState,
   removeDraft,
 } from "@/lib/utils/client-storage";
+import { evictCachedComputerWorkspaceFileTabs } from "@/lib/utils/computer-sidebar-tab-cache";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
 import { MoveChatToProjectDialog } from "./MoveChatToProjectDialog";
 import { ProjectCreateDialog } from "./ProjectCreateDialog";
@@ -308,7 +311,9 @@ const ChatItem: React.FC<ChatItemProps> = ({
       return;
     }
 
-    closeSidebar();
+    if (!hasOpenChatComputerSidebarState(id)) {
+      closeSidebar({ preserveForChat: true });
+    }
 
     if (isMobile) {
       setChatSidebarOpen(false);
@@ -366,8 +371,9 @@ const ChatItem: React.FC<ChatItemProps> = ({
       );
       setShowDeleteDialog(false);
 
-      // Remove draft and cached previews immediately after successful deletion
       removeDraft(id);
+      removeChatComputerSidebarState(id);
+      evictCachedComputerWorkspaceFileTabs(id);
       routePresentation?.evictChatCache(id);
 
       // Return home only if the deleted chat still owns navigation: it was

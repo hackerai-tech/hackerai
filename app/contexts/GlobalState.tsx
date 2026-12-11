@@ -286,6 +286,7 @@ interface GlobalStateType {
   // Computer sidebar state (right side)
   sidebarOpen: boolean;
   sidebarOpenRequest: number;
+  sidebarExplicitCloseCount: number;
   setSidebarOpen: (open: boolean) => void;
   sidebarContent: SidebarContent | null;
   setSidebarContent: (content: SidebarContent | null) => void;
@@ -372,9 +373,11 @@ interface GlobalStateType {
   clearUploadedFiles: () => void;
   /** Explicit user open; Computer selects the matching tab. Background replacement uses setSidebarContent. */
   openSidebar: (content: SidebarContent) => void;
+  /** Restore a chat's remembered Computer sidebar without counting as a fresh open request. */
+  restoreSidebar: (content: SidebarContent | null) => void;
   updateSidebarContent: (updates: Partial<SidebarContent>) => void;
   consumeBrowserTakeoverRequest: (requestId: string) => void;
-  closeSidebar: () => void;
+  closeSidebar: (options?: { preserveForChat?: boolean }) => void;
   toggleChatSidebar: () => void;
   initializeChat: (chatId: string, fromRoute?: boolean) => void;
   initializeNewChat: () => string | void;
@@ -407,13 +410,15 @@ interface GlobalStateType {
 export interface SidebarContentContextType {
   sidebarOpen: boolean;
   sidebarOpenRequest: number;
+  sidebarExplicitCloseCount: number;
   setSidebarOpen: (open: boolean) => void;
   sidebarContent: SidebarContent | null;
   setSidebarContent: (content: SidebarContent | null) => void;
   openSidebar: (content: SidebarContent) => void;
+  restoreSidebar: (content: SidebarContent | null) => void;
   updateSidebarContent: (updates: Partial<SidebarContent>) => void;
   consumeBrowserTakeoverRequest: (requestId: string) => void;
-  closeSidebar: () => void;
+  closeSidebar: (options?: { preserveForChat?: boolean }) => void;
 }
 
 type GlobalStateBaseType = Omit<
@@ -430,6 +435,7 @@ type GlobalStateActionsType = Pick<
   | "initializeNewChat"
   | "markChatNavigationStarted"
   | "openSidebar"
+  | "restoreSidebar"
   | "setActiveProjectId"
   | "setChatSidebarOpen"
   | "setOptimisticChatId"
@@ -527,6 +533,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   });
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarOpenRequest, setSidebarOpenRequest] = useState(0);
+  const [sidebarExplicitCloseCount, setSidebarExplicitCloseCount] = useState(0);
   const [sidebarContent, setSidebarContent] = useState<SidebarContent | null>(
     null,
   );
@@ -2379,6 +2386,11 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     setSidebarOpen(true);
   }, []);
 
+  const restoreSidebar = useCallback((content: SidebarContent | null) => {
+    setSidebarContent(content);
+    setSidebarOpen(true);
+  }, []);
+
   const updateSidebarContent = useCallback(
     (updates: Partial<SidebarContent>) => {
       setSidebarContent((current) => {
@@ -2403,10 +2415,16 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     });
   }, []);
 
-  const closeSidebar = useCallback(() => {
-    setSidebarOpen(false);
-    setSidebarContent(null);
-  }, []);
+  const closeSidebar = useCallback(
+    (options?: { preserveForChat?: boolean }) => {
+      if (!options?.preserveForChat) {
+        setSidebarExplicitCloseCount((count) => count + 1);
+      }
+      setSidebarOpen(false);
+      setSidebarContent(null);
+    },
+    [],
+  );
 
   const toggleChatSidebar = useCallback(() => {
     setChatSidebarOpen((prev: boolean) => !prev);
@@ -2453,6 +2471,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       initializeNewChat,
       markChatNavigationStarted,
       openSidebar,
+      restoreSidebar,
       setActiveProjectId,
       setChatSidebarOpen,
       setOptimisticChatId,
@@ -2469,6 +2488,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       initializeNewChat,
       markChatNavigationStarted,
       openSidebar,
+      restoreSidebar,
       setActiveProjectId,
       setChatSidebarOpen,
       setOptimisticChatId,
@@ -2483,10 +2503,12 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     () => ({
       sidebarOpen,
       sidebarOpenRequest,
+      sidebarExplicitCloseCount,
       setSidebarOpen,
       sidebarContent,
       setSidebarContent,
       openSidebar,
+      restoreSidebar,
       updateSidebarContent,
       consumeBrowserTakeoverRequest,
       closeSidebar,
@@ -2494,8 +2516,10 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     [
       sidebarOpen,
       sidebarOpenRequest,
+      sidebarExplicitCloseCount,
       sidebarContent,
       openSidebar,
+      restoreSidebar,
       updateSidebarContent,
       consumeBrowserTakeoverRequest,
       closeSidebar,

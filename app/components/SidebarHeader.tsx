@@ -146,7 +146,7 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
   };
 
   const handleFindingsOpen = () => {
-    closeSidebar();
+    closeSidebar({ preserveForChat: true });
     if (isMobile) setChatSidebarOpen(false);
     router.push("/findings");
   };

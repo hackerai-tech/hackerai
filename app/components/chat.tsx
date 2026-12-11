@@ -166,7 +166,15 @@ import { findActiveTimelineAnchorMessageId } from "./message-timeline-rows";
 import { useCommittedRef, useLatestRef } from "../hooks/useLatestRef";
 import { useDataStreamDispatch } from "./DataStreamProvider";
 import { useBatchedDataStreamAppend } from "@/app/hooks/useBatchedDataStreamAppend";
-import { removeDraft } from "@/lib/utils/client-storage";
+import {
+  readChatComputerSidebarState,
+  removeChatComputerSidebarState,
+  removeDraft,
+} from "@/lib/utils/client-storage";
+import {
+  evictCachedComputerWorkspaceFileTabs,
+  syncCachedComputerWorkspaceFileTabsUser,
+} from "@/lib/utils/computer-sidebar-tab-cache";
 import { useMarkSidebarTaskVisited } from "@/app/hooks/useMarkSidebarTaskVisited";
 import { parseRateLimitWarning } from "@/lib/utils/parse-rate-limit-warning";
 import { formatTaskUiCopy } from "@/app/utils/task-ui-copy";
@@ -730,8 +738,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     chatMode,
     setChatMode,
     sidebarOpen,
+    sidebarExplicitCloseCount,
     sidebarContent,
     openSidebar,
+    restoreSidebar,
     closeSidebar,
     chatSidebarOpen,
     initializeChat,
@@ -793,6 +803,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   useEffect(() => {
     resetForUser(user?.id);
   }, [resetForUser, user?.id]);
+
+  useEffect(() => {
+    syncCachedComputerWorkspaceFileTabsUser(user?.id);
+  }, [user?.id]);
 
   useEffect(() => {
     if (!computerSidebarOverlay || !sidebarOpen) return;
@@ -3636,6 +3650,85 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     rateLimitWarning?.warningType === "token-bucket" &&
     rateLimitWarning.remainingPercent === 0;
 
+  useEffect(() => {
+    if (isChatNotFound) {
+      evictChatCache(chatId);
+      removeChatComputerSidebarState(chatId, user?.id);
+      evictCachedComputerWorkspaceFileTabs(chatId);
+    }
+  }, [chatId, evictChatCache, isChatNotFound, user?.id]);
+
+  // Remove a chat's remembered Computer sidebar state only on explicit user close.
+  const lastExplicitCloseCountRef = useRef(sidebarExplicitCloseCount ?? 0);
+  useEffect(() => {
+    const currentCount = sidebarExplicitCloseCount ?? 0;
+    if (currentCount === lastExplicitCloseCountRef.current) return;
+    lastExplicitCloseCountRef.current = currentCount;
+    removeChatComputerSidebarState(chatId, user?.id);
+    evictCachedComputerWorkspaceFileTabs(chatId);
+  }, [chatId, sidebarExplicitCloseCount, user?.id]);
+
+  const initialComputerSidebarState = useMemo(
+    () =>
+      isExistingChat && !isChatNotFound && user?.id
+        ? readChatComputerSidebarState(chatId, user.id)
+        : undefined,
+    [chatId, isChatNotFound, isExistingChat, user?.id],
+  );
+  const sidebarOpenRef = useLatestRef(sidebarOpen);
+  const lastRestoredSidebarKeyRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (isChatNotFound) {
+      if (sidebarOpenRef.current) {
+        closeSidebar({ preserveForChat: true });
+      }
+      lastRestoredSidebarKeyRef.current = `not-found:${chatId}`;
+      return;
+    }
+
+    if (!isExistingChat || !user?.id || !isConvexAuthenticated) {
+      const nonExistingKey = `draft:${chatId}`;
+      if (
+        !isExistingChat &&
+        lastRestoredSidebarKeyRef.current !== null &&
+        lastRestoredSidebarKeyRef.current !== nonExistingKey &&
+        sidebarOpenRef.current
+      ) {
+        closeSidebar({ preserveForChat: true });
+      }
+      if (!isExistingChat) {
+        lastRestoredSidebarKeyRef.current = nonExistingKey;
+      }
+      return;
+    }
+
+    const restoreKey = `${user.id}:${chatId}`;
+    const previousKey = lastRestoredSidebarKeyRef.current;
+    if (previousKey === restoreKey) return;
+    lastRestoredSidebarKeyRef.current = restoreKey;
+
+    // A draft gaining its saved /c/<id> route keeps whatever live sidebar state it already has.
+    if (previousKey === `draft:${chatId}`) return;
+
+    const saved = readChatComputerSidebarState(chatId, user.id);
+    if (saved?.open) {
+      restoreSidebar?.(
+        saved.nestedView?.kind === "goal" ? { kind: "goal", chatId } : null,
+      );
+    } else if (sidebarOpenRef.current) {
+      closeSidebar({ preserveForChat: true });
+    }
+  }, [
+    chatId,
+    closeSidebar,
+    isChatNotFound,
+    isConvexAuthenticated,
+    isExistingChat,
+    restoreSidebar,
+    sidebarOpenRef,
+    user?.id,
+  ]);
+
   // Seed header metadata immediately from the sidebar or visited-chat preview cache
   // while the full Convex chat document resolves.
   const cachedChatPreview =
@@ -3656,12 +3749,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           share_id: cachedChatPreview.shareId,
         }
       : undefined);
-
-  useEffect(() => {
-    if (isChatNotFound) {
-      evictChatCache(chatId);
-    }
-  }, [chatId, evictChatCache, isChatNotFound]);
 
   useEffect(() => {
     if (!chatDataForCurrentChat) return;
@@ -4162,6 +4249,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
               {(sidebarOpen || hasOpenedComputerSidebar) && (
                 <ComputerSidebar
                   key={chatId ?? "new"}
+                  userId={user?.id}
+                  initialWorkspaceState={initialComputerSidebarState}
                   stopGoalRunBeforeControl={stopGoalRunBeforeControl}
                   continueGoal={async (goal) => {
                     if (computerSendDisabledReason)

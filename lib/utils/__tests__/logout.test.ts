@@ -14,6 +14,7 @@ jest.mock("@/lib/intercom/client", () => ({
   shutdownIntercomSession: jest.fn(),
 }));
 jest.mock("@/lib/utils/client-storage", () => ({
+  clearAllChatComputerSidebarStates: jest.fn(),
   clearAllDrafts: jest.fn(),
   clearSelectedModelFromStorage: jest.fn(),
   clearSidebarTaskLastVisitedAt: jest.fn(),

@@ -218,24 +218,43 @@ export type LoadedWorkspaceFile = {
   loadedAt: number;
 };
 
+export type WorkspaceFilesLocation = {
+  filesSource: "chat" | "workspace";
+  workspacePath: string;
+  workspaceTree: boolean;
+  workspaceGrid: boolean;
+};
+
 export function LiveWorkspaceFilesPanel({
   messages,
   chatId,
   environment,
   onOpenFile,
+  initialPath = "",
+  initialTree = true,
+  initialGrid = false,
+  onNavigationChange,
 }: {
   messages: any[];
   chatId: string;
   environment?: string;
   onOpenFile?: (file: LoadedWorkspaceFile) => void;
+  initialPath?: string;
+  initialTree?: boolean;
+  initialGrid?: boolean;
+  onNavigationChange?: (location: {
+    path: string;
+    tree: boolean;
+    grid: boolean;
+  }) => void;
 }) {
-  const [path, setPath] = useState("");
+  const [path, setPath] = useState(initialPath);
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
   const [offset, setOffset] = useState(0);
   const [version, setVersion] = useState(0);
-  const [grid, setGrid] = useState(false);
-  const [tree, setTree] = useState(true);
+  const [grid, setGrid] = useState(initialGrid);
+  const [tree, setTree] = useState(initialTree);
   const [treeSearch, setTreeSearch] = useState("");
   const [listing, setListing] = useState<WorkspaceListing | null>(null);
   const [status, setStatus] = useState<WorkspaceStatus | null>(null);
@@ -260,6 +279,10 @@ export function LiveWorkspaceFilesPanel({
       messageId: message.id,
     })),
   );
+
+  useEffect(() => {
+    onNavigationChange?.({ path, tree, grid });
+  }, [grid, onNavigationChange, path, tree]);
 
   useEffect(() => {
     previewCacheRef.current.clear();
@@ -1130,6 +1153,8 @@ export function WorkspaceFilesPanel({
   onOpenWorkspaceFile,
   savedFilesLoading = false,
   openRequest = 0,
+  initialLocation,
+  onLocationChange,
 }: {
   messages: any[];
   chatId: string;
@@ -1138,14 +1163,49 @@ export function WorkspaceFilesPanel({
   savedFilesLoading?: boolean;
   /** Changes on each explicit Files open, which returns the view to This chat. */
   openRequest?: number;
+  initialLocation?: Partial<WorkspaceFilesLocation>;
+  onLocationChange?: (location: WorkspaceFilesLocation) => void;
 }) {
   const { sandboxPreference } = useGlobalState();
-  const [tab, setTab] = useState<"chat" | "workspace">("chat");
+  const [tab, setTab] = useState<"chat" | "workspace">(
+    initialLocation?.filesSource ?? "chat",
+  );
+  const [workspaceNav, setWorkspaceNav] = useState(() => ({
+    path: initialLocation?.workspacePath ?? "",
+    tree: initialLocation?.workspaceTree ?? true,
+    grid: initialLocation?.workspaceGrid ?? false,
+  }));
   const [seenRequest, setSeenRequest] = useState(openRequest);
   if (seenRequest !== openRequest) {
     setSeenRequest(openRequest);
     setTab("chat");
   }
+  const handleWorkspaceNavChange = useCallback(
+    (next: { path: string; tree: boolean; grid: boolean }) => {
+      setWorkspaceNav((current) =>
+        current.path === next.path &&
+        current.tree === next.tree &&
+        current.grid === next.grid
+          ? current
+          : next,
+      );
+    },
+    [],
+  );
+  useEffect(() => {
+    onLocationChange?.({
+      filesSource: tab,
+      workspacePath: workspaceNav.path,
+      workspaceTree: workspaceNav.tree,
+      workspaceGrid: workspaceNav.grid,
+    });
+  }, [
+    onLocationChange,
+    tab,
+    workspaceNav.grid,
+    workspaceNav.path,
+    workspaceNav.tree,
+  ]);
   return (
     <div className="flex min-h-0 flex-1 flex-col sm:pt-3">
       <div
@@ -1180,6 +1240,10 @@ export function WorkspaceFilesPanel({
           chatId={chatId}
           messages={messages}
           environment={sandboxPreference}
+          initialPath={workspaceNav.path}
+          initialTree={workspaceNav.tree}
+          initialGrid={workspaceNav.grid}
+          onNavigationChange={handleWorkspaceNavChange}
           onOpenFile={onOpenWorkspaceFile}
         />
       )}

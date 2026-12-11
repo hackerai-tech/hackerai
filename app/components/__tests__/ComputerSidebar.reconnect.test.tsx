@@ -12,6 +12,10 @@ import {
 import type { SidebarContent, SidebarFile } from "@/types/chat";
 import { createToolInputErrorContent } from "@/lib/chat/tool-error-display";
 import { extractAllSidebarContent } from "@/lib/utils/sidebar-utils";
+import {
+  readChatComputerSidebarState,
+  writeChatComputerSidebarState,
+} from "@/lib/utils/client-storage";
 import { FileUrlCacheProvider } from "@/app/contexts/FileUrlCacheContext";
 
 const mockUseQuery = jest.fn<any>();
@@ -200,6 +204,12 @@ describe("ComputerSidebar reconnect behavior", () => {
   ] as const)(
     "closes the viewed goal editor (overlay=%s, outcome=%s)",
     (overlay, outcome) => {
+      const workspace = {
+        activeTab: "files",
+        filesSource: "workspace",
+        workspacePath: "reports",
+      } as const;
+      writeChatComputerSidebarState("chat", workspace);
       mockComputerSidebarOverlay = overlay;
       mockSidebarContent = { kind: "goal", chatId: "chat" };
       const goal = {
@@ -217,6 +227,10 @@ describe("ComputerSidebar reconnect behavior", () => {
           <ComputerSidebar chatId="chat" messages={[]} status="ready" />
         );
       const { rerender } = render(view());
+      expect(readChatComputerSidebarState("chat")).toMatchObject({
+        ...workspace,
+        nestedView: { kind: "goal" },
+      });
       fireEvent.change(
         screen.getByRole("textbox", { name: "Goal objective" }),
         {
@@ -236,6 +250,10 @@ describe("ComputerSidebar reconnect behavior", () => {
       );
       rerender(view());
       expect(mockCloseSidebar).toHaveBeenCalledTimes(1);
+      expect(mockCloseSidebar).toHaveBeenCalledWith({ preserveForChat: true });
+      const restored = readChatComputerSidebarState("chat");
+      expect(restored).toMatchObject(workspace);
+      expect(restored?.nestedView).toBeUndefined();
       mockSidebarContent = null;
       rerender(view());
       mockSidebarContent = { kind: "goal", chatId: "chat" };

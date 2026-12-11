@@ -136,8 +136,8 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
   };
 
   const handleNewChat = () => {
-    // Close computer sidebar when creating new chat
-    closeSidebar();
+    // Close computer sidebar when creating new chat without erasing the previous chat's memory
+    closeSidebar({ preserveForChat: true });
 
     // Close chat sidebar when creating new chat on mobile screens
     if (isMobile) {

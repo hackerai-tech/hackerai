@@ -30,6 +30,12 @@ import {
   readSidebarTaskLastVisitedAt,
   subscribeSidebarTaskLastVisitedAt,
   AGENT_PERMISSION_MODE_STORAGE_KEY,
+  CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY,
+  clearAllChatComputerSidebarStates,
+  hasOpenChatComputerSidebarState,
+  readChatComputerSidebarState,
+  removeChatComputerSidebarState,
+  writeChatComputerSidebarState,
 } from "../client-storage";
 
 const STORAGE_KEY = "selected_model";
@@ -639,5 +645,144 @@ describe("goal intent saved with a conversation draft", () => {
     setDraftGoalMode("chat", true);
     clearAllDrafts();
     expect(isDraftGoalModeById("chat")).toBe(false);
+  });
+});
+
+describe("per-chat Computer sidebar state storage", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    clearAllChatComputerSidebarStates();
+  });
+
+  it("saves and restores exact per-chat Computer sidebar location and removes only the closed chat", () => {
+    writeChatComputerSidebarState(
+      "chat-a",
+      {
+        activeTab: "files",
+        activityToolCallId: "tc-2",
+        activityIndex: 1,
+        filesSource: "workspace",
+        workspacePath: "recon/nmap",
+        workspaceTree: false,
+        workspaceGrid: true,
+        capturedTabs: [{ capturedId: "cap-1", name: "report.md" }],
+      },
+      "user-1",
+    );
+    writeChatComputerSidebarState(
+      "chat-b",
+      {
+        activeTab: "activity",
+        activityToolCallId: "tc-9",
+        activityIndex: 4,
+      },
+      "user-1",
+    );
+
+    expect(hasOpenChatComputerSidebarState("chat-a", "user-1")).toBe(true);
+    expect(readChatComputerSidebarState("chat-a", "user-1")).toMatchObject({
+      open: true,
+      activeTab: "files",
+      activityToolCallId: "tc-2",
+      activityIndex: 1,
+      filesSource: "workspace",
+      workspacePath: "recon/nmap",
+      workspaceTree: false,
+      workspaceGrid: true,
+      capturedTabs: [{ capturedId: "cap-1", name: "report.md" }],
+    });
+
+    removeChatComputerSidebarState("chat-a", "user-1");
+    expect(readChatComputerSidebarState("chat-a", "user-1")).toBeUndefined();
+    expect(hasOpenChatComputerSidebarState("chat-a", "user-1")).toBe(false);
+    expect(readChatComputerSidebarState("chat-b", "user-1")).toMatchObject({
+      open: true,
+      activeTab: "activity",
+      activityToolCallId: "tc-9",
+      activityIndex: 4,
+    });
+  });
+
+  it("retains unsaved navigation in memory when an older snapshot is still on disk", () => {
+    writeChatComputerSidebarState("a", { activeTab: "activity" }, "user");
+    const write = jest
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementationOnce(() => {
+        throw new DOMException("Storage full", "QuotaExceededError");
+      });
+    try {
+      writeChatComputerSidebarState("b", { activeTab: "files" }, "user");
+      expect(readChatComputerSidebarState("b", "user")?.activeTab).toBe(
+        "files",
+      );
+      expect(readChatComputerSidebarState("a", "user")?.activeTab).toBe(
+        "activity",
+      );
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it("bounds both tab lists on disk without dropping an older selected tab", () => {
+    const capturedTabs = Array.from({ length: 21 }, (_, index) => ({
+      capturedId: String(index),
+      name: `file-${index}`,
+    }));
+    const subagentTabs = capturedTabs.map(({ capturedId }) => ({
+      key: capturedId,
+      subagentId: capturedId,
+      parentMessageId: "parent",
+      toolCallId: "tool",
+    }));
+    writeChatComputerSidebarState("a", {
+      activeTab: "captured:0",
+      capturedTabs,
+      subagentTabs,
+    });
+    const saved = JSON.parse(
+      window.localStorage.getItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY)!,
+    ).entries.a;
+    expect(saved.capturedTabs).toHaveLength(20);
+    expect(saved.capturedTabs).toContainEqual(capturedTabs[0]);
+    expect(saved.subagentTabs).toHaveLength(20);
+    expect(readChatComputerSidebarState("a")).toEqual(saved);
+  });
+
+  it("clears stored sidebar states when another user signs in and ignores prototype keys", () => {
+    writeChatComputerSidebarState(
+      "chat-1",
+      { activeTab: "activity" },
+      "user-1",
+    );
+    expect(readChatComputerSidebarState("toString", "user-1")).toBeUndefined();
+    expect(readChatComputerSidebarState("chat-1", "user-2")).toBeUndefined();
+    expect(
+      window.localStorage.getItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY),
+    ).toBeNull();
+  });
+
+  it("evicts the oldest entries once the per-chat store exceeds 50 chats", () => {
+    let now = 10_000;
+    const nowSpy = jest.spyOn(Date, "now").mockImplementation(() => {
+      now += 100;
+      return now;
+    });
+    try {
+      for (let i = 0; i < 55; i += 1) {
+        writeChatComputerSidebarState(
+          `chat-${i}`,
+          { activeTab: "activity", activityToolCallId: `tc-${i}` },
+          "user-1",
+        );
+      }
+      expect(readChatComputerSidebarState("chat-0", "user-1")).toBeUndefined();
+      expect(readChatComputerSidebarState("chat-4", "user-1")).toBeUndefined();
+      expect(readChatComputerSidebarState("chat-5", "user-1")).toBeDefined();
+      expect(readChatComputerSidebarState("chat-54", "user-1")).toMatchObject({
+        activityToolCallId: "tc-54",
+      });
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

@@ -36,13 +36,21 @@ import {
   type CapturedFile,
   type FileMessage,
 } from "@/lib/workspace-preview/chat-files";
-import { extractSidebarContentFromMessage } from "@/lib/utils/sidebar-utils";
+import {
+  extractAllSidebarContent,
+  extractSidebarContentFromMessage,
+  isSameSidebarContent,
+} from "@/lib/utils/sidebar-utils";
+import type { PersistedChatComputerSidebarState } from "@/lib/utils/client-storage";
+import type { CachedWorkspaceFileTab } from "@/lib/utils/computer-sidebar-tab-cache";
+import { workspaceImageTypes } from "@/lib/workspace-preview/format";
 import { useSavedChatFiles } from "../hooks/useSavedChatFiles";
 import { FileSourceDetails } from "./FileSourceDetails";
 import { CapturedFilePreview } from "./ChatFilesPanel";
 import {
   WorkspaceFilesPanel,
   type LoadedWorkspaceFile,
+  type WorkspaceFilesLocation,
 } from "./WorkspaceFilesPanel";
 import WorkspaceFilePreview from "./WorkspaceFilePreview";
 import {
@@ -87,6 +95,102 @@ const subagentTabId = (key: string) => `subagent:${key}`;
 // Handles repeat across turns; only a full ID identifies one child everywhere.
 const isSubagentHandle = (id: string) => toSubagentHandle(id) === id;
 
+function hydrateWorkspaceFileTab(tab: CachedWorkspaceFileTab): FileTab {
+  if (!tab.loaded.file.url && tab.loaded.file.text === undefined) {
+    const ext = tab.loaded.file.name.split(".").pop()?.toLowerCase() ?? "";
+    const mimeType = workspaceImageTypes[ext];
+    if (
+      mimeType &&
+      typeof URL !== "undefined" &&
+      typeof URL.createObjectURL === "function"
+    ) {
+      const url = URL.createObjectURL(
+        new Blob([tab.loaded.bytes], { type: mimeType }),
+      );
+      return {
+        id: tab.id,
+        name: tab.name,
+        kind: "workspace",
+        loaded: {
+          ...tab.loaded,
+          file: { ...tab.loaded.file, url },
+        },
+      };
+    }
+  }
+  return {
+    id: tab.id,
+    name: tab.name,
+    kind: "workspace",
+    loaded: tab.loaded,
+  };
+}
+
+function buildInitialTabs(
+  initialWorkspaceState?: PersistedChatComputerSidebarState,
+  initialWorkspaceFileTabs?: readonly CachedWorkspaceFileTab[],
+): FileTab[] {
+  const restoredCaptured: FileTab[] = (
+    initialWorkspaceState?.capturedTabs ?? []
+  ).map((tab) => ({
+    id: `captured:${tab.capturedId}`,
+    name: tab.name,
+    kind: "captured",
+    capturedId: tab.capturedId,
+  }));
+  const restoredWorkspace: FileTab[] = (initialWorkspaceFileTabs ?? []).map(
+    hydrateWorkspaceFileTab,
+  );
+  return [...restoredCaptured, ...restoredWorkspace];
+}
+
+function buildInitialSubagentTabs(
+  initialWorkspaceState?: PersistedChatComputerSidebarState,
+): SubagentTab[] {
+  return (initialWorkspaceState?.subagentTabs ?? []).map((tab) => ({
+    key: tab.key,
+    subagentId: tab.subagentId,
+    content: {
+      kind: "subagents",
+      parentMessageId: tab.parentMessageId,
+      toolCallId: tab.toolCallId,
+    },
+    ...(tab.resolvedParentMessageId
+      ? { parentMessageId: tab.resolvedParentMessageId }
+      : {}),
+  }));
+}
+
+function resolveInitialActiveTab(
+  initialWorkspaceState: PersistedChatComputerSidebarState | undefined,
+  initialTabs: readonly FileTab[],
+  initialSubagentList: SidebarSubagents | null,
+  initialSubagentTabs: readonly SubagentTab[],
+): string {
+  const requested = initialWorkspaceState?.activeTab;
+  if (!requested) return "activity";
+  if (requested === "activity" || requested === "files") return requested;
+  if (requested === "subagents") {
+    return initialSubagentList ? "subagents" : "activity";
+  }
+  if (requested.startsWith("subagent:")) {
+    return initialSubagentTabs.some(
+      (tab) => subagentTabId(tab.key) === requested,
+    )
+      ? requested
+      : initialSubagentList
+        ? "subagents"
+        : "activity";
+  }
+  if (initialTabs.some((tab) => tab.id === requested)) {
+    return requested;
+  }
+  if (requested.startsWith("workspace:") || requested.startsWith("captured:")) {
+    return "files";
+  }
+  return "activity";
+}
+
 /** Tabs belong to one chat. Captured contents always resolve from its current messages. */
 export function ComputerWorkspace({
   chatId,
@@ -96,6 +200,10 @@ export function ComputerWorkspace({
   openRequest,
   onClose,
   renderActivity,
+  initialWorkspaceState,
+  initialWorkspaceFileTabs,
+  onWorkspaceStateChange,
+  onWorkspaceFileTabsChange,
 }: {
   chatId: string;
   messages: FileMessage[];
@@ -107,20 +215,71 @@ export function ComputerWorkspace({
     content: SidebarContent | null,
     visible: boolean,
   ) => ReactNode;
+  initialWorkspaceState?: PersistedChatComputerSidebarState;
+  initialWorkspaceFileTabs?: readonly CachedWorkspaceFileTab[];
+  onWorkspaceStateChange?: (
+    state: Omit<PersistedChatComputerSidebarState, "open" | "updatedAt">,
+  ) => void;
+  onWorkspaceFileTabsChange?: (tabs: readonly CachedWorkspaceFileTab[]) => void;
 }) {
   const prefix = useId();
-  const [active, setActive] = useState("activity");
-  const [filesVisited, setFilesVisited] = useState(false);
-  const [tabs, setTabs] = useState<FileTab[]>([]);
-  const [subagentList, setSubagentList] = useState<SidebarSubagents | null>(
-    null,
+  const [tabs, setTabs] = useState<FileTab[]>(() =>
+    buildInitialTabs(initialWorkspaceState, initialWorkspaceFileTabs),
   );
-  const [subagentTabs, setSubagentTabs] = useState<SubagentTab[]>([]);
+  const [subagentList, setSubagentList] = useState<SidebarSubagents | null>(
+    () =>
+      initialWorkspaceState?.subagentList
+        ? {
+            kind: "subagents",
+            parentMessageId: initialWorkspaceState.subagentList.parentMessageId,
+            toolCallId: initialWorkspaceState.subagentList.toolCallId,
+          }
+        : null,
+  );
+  const [subagentTabs, setSubagentTabs] = useState<SubagentTab[]>(() =>
+    buildInitialSubagentTabs(initialWorkspaceState),
+  );
   // The child tab opened with the list; its persisted parent decides the list.
   const [subagentListOwner, setSubagentListOwner] = useState<string | null>(
-    null,
+    () => initialWorkspaceState?.subagentListOwner ?? null,
+  );
+  const [active, setActive] = useState(() =>
+    resolveInitialActiveTab(
+      initialWorkspaceState,
+      tabs,
+      subagentList,
+      subagentTabs,
+    ),
+  );
+  const [filesLocation, setFilesLocation] = useState<WorkspaceFilesLocation>(
+    () => ({
+      filesSource: initialWorkspaceState?.filesSource ?? "chat",
+      workspacePath: initialWorkspaceState?.workspacePath ?? "",
+      workspaceTree: initialWorkspaceState?.workspaceTree ?? true,
+      workspaceGrid: initialWorkspaceState?.workspaceGrid ?? false,
+    }),
+  );
+  const [filesVisited, setFilesVisited] = useState(() =>
+    Boolean(
+      active === "files" ||
+      initialWorkspaceState?.filesSource === "workspace" ||
+      initialWorkspaceState?.workspacePath,
+    ),
   );
   const [activity, setActivity] = useState<SidebarContent | null>(null);
+  const [restoredActivityTarget, setRestoredActivityTarget] = useState<{
+    toolCallId?: string;
+    index?: number;
+  } | null>(() =>
+    initialWorkspaceState &&
+    (initialWorkspaceState.activityToolCallId ||
+      initialWorkspaceState.activityIndex !== undefined)
+      ? {
+          toolCallId: initialWorkspaceState.activityToolCallId,
+          index: initialWorkspaceState.activityIndex,
+        }
+      : null,
+  );
   const [expanded, setExpanded] = useState(false);
   const overlay = useComputerSidebarOverlay();
   const phone = useMediaQuery(PHONE_QUERY);
@@ -131,7 +290,10 @@ export function ComputerWorkspace({
   const expandButton = useRef<HTMLButtonElement>(null);
   const backButton = useRef<HTMLButtonElement>(null);
   const pickedPreviewId = useRef<string | null>(null);
-  const [lastRequest, setLastRequest] = useState<number | null>(null);
+  const skipInitialFocusRef = useRef(Boolean(initialWorkspaceState));
+  const [lastRequest, setLastRequest] = useState<number | null>(() =>
+    initialWorkspaceState ? openRequest : null,
+  );
   // Counts explicit Files opens so the panel can return to This chat.
   const [filesRequest, setFilesRequest] = useState(0);
   const [previousSelection, setPreviousSelection] = useState(selection);
@@ -151,15 +313,36 @@ export function ComputerWorkspace({
     () => (open ? collectChatFiles(fileMessages) : EMPTY_CAPTURED_FILES),
     [open, fileMessages],
   );
+  const activityExecutions = useMemo(
+    () => (open ? extractAllSidebarContent(messages) : []),
+    [open, messages],
+  );
   const activityContent = useMemo(() => {
     if (!open) return null;
     if (activity) return activity;
+    if (restoredActivityTarget) {
+      if (activityExecutions.length === 0) return null;
+      if (restoredActivityTarget.toolCallId) {
+        const byToolCallId = activityExecutions.find(
+          (item) => item.toolCallId === restoredActivityTarget.toolCallId,
+        );
+        if (byToolCallId) return byToolCallId;
+      }
+      if (
+        restoredActivityTarget.index !== undefined &&
+        restoredActivityTarget.index >= 0 &&
+        restoredActivityTarget.index < activityExecutions.length
+      ) {
+        return activityExecutions[restoredActivityTarget.index];
+      }
+      return activityExecutions.at(-1) ?? null;
+    }
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const content = extractSidebarContentFromMessage(messages[index]);
       if (content.length) return content.at(-1) ?? null;
     }
     return null;
-  }, [open, activity, messages]);
+  }, [open, activity, activityExecutions, messages, restoredActivityTarget]);
 
   const openFiles = useCallback(() => {
     setFilesVisited(true);
@@ -285,6 +468,14 @@ export function ComputerWorkspace({
     subagentList?.parentMessageId,
     subagentIds,
   );
+  useEffect(() => {
+    for (const tab of tabs) {
+      if (tab.kind === "workspace" && tab.loaded.file.url) {
+        ownedUrls.current.set(tab.id, tab.loaded.file.url);
+      }
+    }
+  }, [tabs]);
+
   useEffect(
     () => () => {
       for (const url of ownedUrls.current.values()) URL.revokeObjectURL(url);
@@ -292,6 +483,100 @@ export function ComputerWorkspace({
     },
     [],
   );
+
+  useEffect(() => {
+    if (!onWorkspaceFileTabsChange) return;
+    const workspaceTabs: CachedWorkspaceFileTab[] = tabs
+      .filter(
+        (tab): tab is Extract<FileTab, { kind: "workspace" }> =>
+          tab.kind === "workspace",
+      )
+      .map((tab) => ({
+        id: tab.id,
+        name: tab.name,
+        loaded: tab.loaded.file.url
+          ? {
+              ...tab.loaded,
+              file: { ...tab.loaded.file, url: undefined },
+            }
+          : tab.loaded,
+      }));
+    onWorkspaceFileTabsChange(workspaceTabs);
+  }, [onWorkspaceFileTabsChange, tabs]);
+
+  useEffect(() => {
+    if (!open || !onWorkspaceStateChange) return;
+    const matchedIndex = activityContent
+      ? activityExecutions.findIndex((item) =>
+          isSameSidebarContent(item, activityContent),
+        )
+      : -1;
+    const activityToolCallId =
+      activityContent?.toolCallId ??
+      (activityContent ? undefined : restoredActivityTarget?.toolCallId);
+    const activityIndex =
+      matchedIndex >= 0
+        ? matchedIndex
+        : activityContent
+          ? undefined
+          : restoredActivityTarget?.index;
+    const capturedTabs = tabs
+      .filter(
+        (tab): tab is Extract<FileTab, { kind: "captured" }> =>
+          tab.kind === "captured",
+      )
+      .map((tab) => ({ capturedId: tab.capturedId, name: tab.name }));
+    const persistedSubagentTabs = subagentTabs.map((tab) => ({
+      key: tab.key,
+      subagentId: tab.subagentId,
+      parentMessageId: tab.content.parentMessageId,
+      toolCallId: tab.content.toolCallId,
+      ...(tab.parentMessageId
+        ? { resolvedParentMessageId: tab.parentMessageId }
+        : {}),
+    }));
+
+    onWorkspaceStateChange({
+      activeTab: active,
+      ...(activityToolCallId ? { activityToolCallId } : {}),
+      ...(activityIndex !== undefined ? { activityIndex } : {}),
+      filesSource: filesLocation.filesSource,
+      ...(filesLocation.workspacePath
+        ? { workspacePath: filesLocation.workspacePath }
+        : {}),
+      workspaceTree: filesLocation.workspaceTree,
+      workspaceGrid: filesLocation.workspaceGrid,
+      ...(capturedTabs.length > 0 ? { capturedTabs } : {}),
+      ...(subagentList
+        ? {
+            subagentList: {
+              parentMessageId: subagentList.parentMessageId,
+              toolCallId: subagentList.toolCallId,
+            },
+          }
+        : {}),
+      ...(subagentListOwner !== null ? { subagentListOwner } : {}),
+      ...(persistedSubagentTabs.length > 0
+        ? { subagentTabs: persistedSubagentTabs }
+        : {}),
+    });
+  }, [
+    active,
+    activityContent,
+    activityExecutions,
+    filesLocation.filesSource,
+    filesLocation.workspaceGrid,
+    filesLocation.workspacePath,
+    filesLocation.workspaceTree,
+    onWorkspaceStateChange,
+    open,
+    restoredActivityTarget?.index,
+    restoredActivityTarget?.toolCallId,
+    subagentList,
+    subagentListOwner,
+    subagentTabs,
+    tabs,
+  ]);
 
   // Reconcile explicit open requests before rendering the selected panel. Streaming
   // updates and Activity timeline navigation retain the user's selected tab.
@@ -301,9 +586,12 @@ export function ComputerWorkspace({
       selection &&
       !isSidebarWorkspaceFiles(selection) &&
       !isSidebarSubagents(selection)
-    )
+    ) {
       setActivity(selection);
-    else if (!selection && open) setActivity(null);
+      setRestoredActivityTarget(null);
+    } else if (!selection && open) {
+      setActivity(null);
+    }
   }
   if (open && selection && lastRequest !== openRequest) {
     setLastRequest(openRequest);
@@ -314,6 +602,7 @@ export function ComputerWorkspace({
       openSubagents(selection);
     } else {
       setActivity(selection);
+      setRestoredActivityTarget(null);
       const capture =
         isSidebarFile(selection) &&
         selection.action !== "viewing" &&
@@ -337,6 +626,10 @@ export function ComputerWorkspace({
 
   useEffect(() => {
     if (!open) return;
+    if (skipInitialFocusRef.current) {
+      skipInitialFocusRef.current = false;
+      return;
+    }
     if (phonePreview) {
       backButton.current?.focus({ preventScroll: true });
       return;
@@ -729,7 +1022,7 @@ export function ComputerWorkspace({
           >
             {activityContent ? (
               renderActivity(activityContent, open && active === "activity")
-            ) : (
+            ) : restoredActivityTarget && messages.length === 0 ? null : (
               <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
                 Agent activity appears here when tools run.
               </div>
@@ -749,6 +1042,8 @@ export function ComputerWorkspace({
                 messages={fileMessages}
                 savedFilesLoading={saved.loading}
                 openRequest={filesRequest}
+                initialLocation={filesLocation}
+                onLocationChange={setFilesLocation}
                 onOpenCapturedFile={openCaptured}
                 onOpenWorkspaceFile={openWorkspace}
               />

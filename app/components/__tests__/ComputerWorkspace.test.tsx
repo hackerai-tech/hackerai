@@ -1004,3 +1004,160 @@ it("skips chat-file scanning while closed and disables saved-file queries outsid
     initialNumItems: 14,
   });
 });
+
+it("restores an exact Activity tool execution by toolCallId across cold message hydration", () => {
+  const toolMessages = [
+    {
+      id: "m1",
+      role: "assistant" as const,
+      parts: [
+        {
+          type: "tool-shell",
+          toolCallId: "tc-first",
+          state: "output-available",
+          input: { command: "echo first" },
+          output: { output: "first\n" },
+        },
+        {
+          type: "tool-shell",
+          toolCallId: "tc-second",
+          state: "output-available",
+          input: { command: "echo second" },
+          output: { output: "second\n" },
+        },
+      ],
+    },
+  ];
+  const onWorkspaceStateChange = jest.fn();
+  const initialWorkspaceState = {
+    open: true as const,
+    updatedAt: 1,
+    activeTab: "activity",
+    activityToolCallId: "tc-first",
+    activityIndex: 0,
+  };
+
+  // Before messages hydrate on cold reload, stay quiet rather than flashing empty activity.
+  const { rerender } = render(
+    <ComputerWorkspace
+      {...props}
+      messages={[]}
+      selection={null}
+      openRequest={2}
+      initialWorkspaceState={initialWorkspaceState}
+      onWorkspaceStateChange={onWorkspaceStateChange}
+      renderActivity={(content) => (
+        <div data-testid="restored-activity">
+          {content?.toolCallId ?? "none"}
+        </div>
+      )}
+    />,
+  );
+  expect(
+    screen.queryByText("Agent activity appears here when tools run."),
+  ).not.toBeInTheDocument();
+
+  // Once messages arrive, lock onto the exact saved toolCallId (not the latest tool).
+  rerender(
+    <ComputerWorkspace
+      {...props}
+      messages={toolMessages as any}
+      selection={null}
+      openRequest={2}
+      initialWorkspaceState={initialWorkspaceState}
+      onWorkspaceStateChange={onWorkspaceStateChange}
+      renderActivity={(content) => (
+        <div data-testid="restored-activity">
+          {content?.toolCallId ?? "none"}
+        </div>
+      )}
+    />,
+  );
+  expect(screen.getByTestId("restored-activity")).toHaveTextContent("tc-first");
+  expect(onWorkspaceStateChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      activeTab: "activity",
+      activityToolCallId: "tc-first",
+      activityIndex: 0,
+    }),
+  );
+});
+
+it("restores Files tab at Workspace source and exact directory path without clobbering on initial openRequest", async () => {
+  (global.fetch as jest.Mock).mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      path: "recon/nmap",
+      entries: [],
+      total: 0,
+      nextOffset: null,
+    }),
+  });
+  const onWorkspaceStateChange = jest.fn();
+  const { rerender } = render(
+    <ComputerWorkspace
+      {...props}
+      selection={null}
+      openRequest={4}
+      initialWorkspaceState={{
+        open: true,
+        updatedAt: 1,
+        activeTab: "files",
+        filesSource: "workspace",
+        workspacePath: "recon/nmap",
+        workspaceTree: false,
+        workspaceGrid: true,
+      }}
+      onWorkspaceStateChange={onWorkspaceStateChange}
+    />,
+  );
+
+  expect(screen.getByRole("tab", { name: "Files" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  const fileSources = screen.getByRole("group", { name: "File sources" });
+  expect(
+    within(fileSources).getByRole("button", { name: "Workspace" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await waitFor(() =>
+    expect(global.fetch).toHaveBeenCalledWith(
+      "/api/workspace-files",
+      expect.objectContaining({
+        body: expect.stringContaining('"path":"recon/nmap"'),
+      }),
+    ),
+  );
+  expect(onWorkspaceStateChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      activeTab: "files",
+      filesSource: "workspace",
+      workspacePath: "recon/nmap",
+      workspaceTree: false,
+      workspaceGrid: true,
+    }),
+  );
+
+  // A subsequent explicit Files openRequest still returns to This chat.
+  rerender(
+    <ComputerWorkspace
+      {...props}
+      selection={files}
+      openRequest={5}
+      initialWorkspaceState={{
+        open: true,
+        updatedAt: 1,
+        activeTab: "files",
+        filesSource: "workspace",
+        workspacePath: "recon/nmap",
+        workspaceTree: false,
+        workspaceGrid: true,
+      }}
+      onWorkspaceStateChange={onWorkspaceStateChange}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "This chat" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+});
