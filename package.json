@@ -47,6 +47,7 @@
     "test:e2e:webkit": "playwright test --project=webkit",
     "test:e2e:mobile": "playwright test --project='Mobile Chrome' --project='Mobile Safari'",
     "test:e2e:report": "playwright show-report",
+    "test:account": "tsx scripts/test-accounts/cli.ts",
     "test:e2e:setup": "npx tsx scripts/create-test-users.ts && npx tsx scripts/verify-test-users.ts",
     "test:e2e:users:create": "npx tsx scripts/create-test-users.ts create",
     "test:e2e:users:delete": "npx tsx scripts/create-test-users.ts delete",
