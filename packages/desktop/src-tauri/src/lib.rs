@@ -824,9 +824,33 @@ fn write_desktop_file(
     Ok(())
 }
 
-async fn handle_file_stat(body: &str) -> Result<String, String> {
+/// The closed `std::io::ErrorKind` class of a file_stat's own metadata read
+/// error, read before the error is formatted. Never a path, errno or text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FileStatErrorKind {
+    PermissionDenied,
+    NotADirectory,
+    Other,
+}
+
+impl FileStatErrorKind {
+    fn of(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            std::io::ErrorKind::NotADirectory => Self::NotADirectory,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// A desktop file request's exact error string, with the closed class only
+/// when it is a file_stat's own metadata read error.
+type ObservedFileError = (String, Option<FileStatErrorKind>);
+
+async fn handle_file_stat(body: &str) -> Result<String, ObservedFileError> {
     let req: FileStatRequest =
-        serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+        serde_json::from_str(body).map_err(|e| (format!("Invalid JSON: {}", e), None))?;
     let path = std::path::Path::new(&req.path);
 
     let payload = match tokio::fs::metadata(path).await {
@@ -843,10 +867,13 @@ async fn handle_file_stat(body: &str) -> Result<String, String> {
             "kind": "missing",
             "path": req.path,
         }),
-        Err(error) => return Err(format!("Metadata error: {}", error)),
+        Err(error) => {
+            let kind = FileStatErrorKind::of(error.kind());
+            return Err((format!("Metadata error: {}", error), Some(kind)));
+        }
     };
 
-    serde_json::to_string(&payload).map_err(|e| e.to_string())
+    serde_json::to_string(&payload).map_err(|e| (e.to_string(), None))
 }
 
 /// Appends `bytes` decoded like `String::from_utf8_lossy` without letting `out`
@@ -1173,28 +1200,60 @@ async fn handle_file_list(body: &str) -> Result<String, String> {
 async fn dispatch_desktop_file_request(
     request: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    dispatch_desktop_file_request_observed(request)
+        .await
+        .map_err(|(error, _)| error)
+}
+
+/// The same single dispatch, keeping a file_stat metadata error's closed
+/// class beside its unchanged string.
+async fn dispatch_desktop_file_request_observed(
+    request: serde_json::Value,
+) -> Result<serde_json::Value, ObservedFileError> {
     let request_type = request
         .get("type")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "Desktop file request is missing a type".to_string())?;
-    let body = serde_json::to_string(&request)
-        .map_err(|error| format!("Failed to serialize desktop file request: {}", error))?;
+        .ok_or_else(|| ("Desktop file request is missing a type".to_string(), None))?;
+    let body = serde_json::to_string(&request).map_err(|error| {
+        (
+            format!("Failed to serialize desktop file request: {}", error),
+            None,
+        )
+    })?;
 
+    let unobserved = |error: String| (error, None);
     let response = match request_type {
         "file_stat" => handle_file_stat(&body).await,
-        "file_read" => handle_file_read(&body).await,
-        "file_write" => handle_file_write(&body).await,
-        "file_append" => handle_file_append(&body).await,
-        "file_remove" => handle_file_remove(&body).await,
-        "file_list" => handle_file_list(&body).await,
-        _ => Err(format!(
+        "file_read" => handle_file_read(&body).await.map_err(unobserved),
+        "file_write" => handle_file_write(&body).await.map_err(unobserved),
+        "file_append" => handle_file_append(&body).await.map_err(unobserved),
+        "file_remove" => handle_file_remove(&body).await.map_err(unobserved),
+        "file_list" => handle_file_list(&body).await.map_err(unobserved),
+        _ => Err(unobserved(format!(
             "Unsupported desktop file request type: {}",
             request_type
-        )),
+        ))),
     }?;
 
     serde_json::from_str(&response)
-        .map_err(|error| format!("Failed to parse desktop file response: {}", error))
+        .map_err(|error| unobserved(format!("Failed to parse desktop file response: {}", error)))
+}
+
+/// The exact original rejection, as a string. Only with a literal `true`
+/// opt-in is a file_stat's own metadata read error instead that same message
+/// beside its closed v1 kind; a found or missing path is never a rejection.
+fn authorized_file_rejection(
+    (error, kind): ObservedFileError,
+    include_file_stat_error_kind: &Option<serde_json::Value>,
+) -> tauri::ipc::InvokeError {
+    let opted_in = *include_file_stat_error_kind == Some(serde_json::Value::Bool(true));
+    match kind.filter(|_| opted_in) {
+        Some(kind) => tauri::ipc::InvokeError(serde_json::json!({
+            "message": error,
+            "fileStatError": { "version": 1, "kind": kind },
+        })),
+        None => tauri::ipc::InvokeError::from(error),
+    }
 }
 
 #[cfg(test)]
@@ -1419,11 +1478,14 @@ fn authorized_operation_type<'a>(
 }
 
 #[tauri::command]
-async fn authorized_desktop_file_request(
-    window: tauri::WebviewWindow,
+async fn authorized_desktop_file_request<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
     authorization_id: String,
     message: serde_json::Value,
-) -> Result<serde_json::Value, String> {
+    // Outside the signed message; only literal `true` opts in to a file_stat
+    // metadata error's closed kind. Older frontends omit it.
+    include_file_stat_error_kind: Option<serde_json::Value>,
+) -> Result<serde_json::Value, tauri::ipc::InvokeError> {
     let message = redeem_authorized_message(&authorization_id, message, &window).await?;
     let kind = authorized_operation_type(
         &message,
@@ -1458,7 +1520,9 @@ async fn authorized_desktop_file_request(
         }),
         _ => serde_json::json!({ "type": kind, "path": path }),
     };
-    dispatch_desktop_file_request(request).await
+    dispatch_desktop_file_request_observed(request)
+        .await
+        .map_err(|error| authorized_file_rejection(error, &include_file_stat_error_kind))
 }
 
 #[tauri::command]
@@ -5229,6 +5293,179 @@ mod tests {
             result.expect_err("unknown operation should fail"),
             "Unsupported desktop file request type: file_execute"
         );
+    }
+
+    /// The authorized command's rejection as the page receives it.
+    fn file_stat_rejection_value(
+        error: ObservedFileError,
+        opt_in: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        authorized_file_rejection(error, &opt_in).0
+    }
+
+    #[tokio::test]
+    async fn file_stat_metadata_error_kind_rides_only_an_opted_in_rejection() {
+        let root = unique_test_dir("stat-error-kind");
+        fs::create_dir_all(&root).expect("create root");
+        let stat = |path: String| {
+            dispatch_desktop_file_request_observed(
+                serde_json::json!({ "type": "file_stat", "path": path }),
+            )
+        };
+
+        // A path the OS rejects outright, on every platform.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut cases = vec![(
+            format!("{}\0nul", root.to_string_lossy()),
+            FileStatErrorKind::Other,
+            "other",
+        )];
+        #[cfg(unix)]
+        let locked = root.join("locked");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // A file used as a directory; Windows reports this as not found.
+            let regular = root.join("regular.txt");
+            fs::write(&regular, "x").expect("write file");
+            cases.push((
+                regular.join("child").to_string_lossy().to_string(),
+                FileStatErrorKind::NotADirectory,
+                "not_a_directory",
+            ));
+            fs::create_dir_all(&locked).expect("create locked");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock");
+            // Root bypasses directory permissions; that host cannot measure it.
+            if fs::metadata(locked.join("inner")).err().map(|e| e.kind())
+                == Some(std::io::ErrorKind::PermissionDenied)
+            {
+                cases.push((
+                    locked.join("inner").to_string_lossy().to_string(),
+                    FileStatErrorKind::PermissionDenied,
+                    "permission_denied",
+                ));
+            }
+        }
+
+        for (path, kind, label) in cases {
+            let observed = stat(path.clone()).await.expect_err("metadata error");
+            assert_eq!(observed.1, Some(kind), "{label}");
+            assert!(observed.0.starts_with("Metadata error: "), "{label}");
+            // The plain dispatch keeps the exact same string.
+            let plain = dispatch_desktop_file_request(
+                serde_json::json!({ "type": "file_stat", "path": path }),
+            )
+            .await
+            .expect_err("metadata error");
+            assert_eq!(plain, observed.0, "{label}");
+            assert_eq!(
+                file_stat_rejection_value(observed.clone(), Some(serde_json::json!(true))),
+                serde_json::json!({
+                    "message": plain,
+                    "fileStatError": { "version": 1, "kind": label },
+                }),
+            );
+            // Only literal `true`; anything else keeps the exact string.
+            for opt_in in [
+                None,
+                Some(serde_json::Value::Null),
+                Some(serde_json::json!(false)),
+                Some(serde_json::json!("true")),
+                Some(serde_json::json!(1)),
+                Some(serde_json::json!({ "value": true })),
+            ] {
+                assert_eq!(
+                    file_stat_rejection_value(observed.clone(), opt_in),
+                    serde_json::json!(plain),
+                    "{label}"
+                );
+            }
+        }
+
+        // NotFound stays the existing successful missing response.
+        let missing = root.join("missing").to_string_lossy().to_string();
+        assert_eq!(
+            stat(missing.clone()).await.expect("missing is a response"),
+            serde_json::json!({ "kind": "missing", "path": missing }),
+        );
+        // Request parse and other operations' errors are never classified.
+        let invalid = dispatch_desktop_file_request_observed(
+            serde_json::json!({ "type": "file_stat", "path": 7 }),
+        )
+        .await
+        .expect_err("invalid request");
+        assert!(invalid.0.starts_with("Invalid JSON: "));
+        assert_eq!(invalid.1, None);
+        assert_eq!(
+            file_stat_rejection_value(invalid.clone(), Some(serde_json::json!(true))),
+            serde_json::json!(invalid.0),
+        );
+        let list = dispatch_desktop_file_request_observed(serde_json::json!({
+            "type": "file_list",
+            "path": root.join("missing").to_string_lossy().to_string(),
+        }))
+        .await
+        .expect_err("list error");
+        assert!(list.0.starts_with("ReadDir error: "));
+        assert_eq!(list.1, None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o700));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn authorized_file_request_opt_in_keeps_authorization_errors_as_strings() {
+        use tauri::test::{get_ipc_response, mock_builder, INVOKE_KEY};
+        let app = mock_builder()
+            .invoke_handler(tauri::generate_handler![authorized_desktop_file_request])
+            .build(app_context())
+            .unwrap();
+        let untrusted_page =
+            tauri::WebviewUrl::External("https://untrusted.invalid/".parse().unwrap());
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", untrusted_page)
+            .build()
+            .unwrap();
+        for (id, expected) in [
+            (
+                "invalid".to_string(),
+                "Invalid Desktop operation authorization",
+            ),
+            (
+                "a".repeat(64),
+                "Desktop origin is not allowed for native authorization",
+            ),
+        ] {
+            for opt_in in [None, Some(serde_json::json!(true))] {
+                let mut body = serde_json::json!({
+                    "authorizationId": id,
+                    "message": { "type": "file_stat", "path": "." },
+                });
+                if let Some(value) = opt_in.clone() {
+                    body["includeFileStatErrorKind"] = value;
+                }
+                let response = get_ipc_response(
+                    &window,
+                    tauri::webview::InvokeRequest {
+                        cmd: "authorized_desktop_file_request".into(),
+                        callback: tauri::ipc::CallbackFn(0),
+                        error: tauri::ipc::CallbackFn(1),
+                        url: "https://hackerai.co/".parse().unwrap(),
+                        body: tauri::ipc::InvokeBody::Json(body),
+                        headers: Default::default(),
+                        invoke_key: INVOKE_KEY.to_string(),
+                    },
+                );
+                assert_eq!(
+                    response.expect_err("authorization rejects first"),
+                    serde_json::json!(expected),
+                    "{opt_in:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

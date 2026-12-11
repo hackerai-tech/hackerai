@@ -880,6 +880,12 @@ export class CentrifugoSandbox extends EventEmitter {
       receiverErrorClass === "authorized_ipc_denied"
         ? receiverDiagnostic?.nativeVersionLateLookup
         : undefined;
+    // Only beside the matched filesystem file_error: the closed class of the
+    // authorized native stat's own metadata error.
+    const receiverStatErrorKind =
+      failure === "native_error" && fileFailure === "filesystem"
+        ? receiverDiagnostic?.nativeStatErrorKind
+        : undefined;
     console.info(
       JSON.stringify({
         event: "desktop_file_capability_probe",
@@ -895,6 +901,7 @@ export class CentrifugoSandbox extends EventEmitter {
         receiver_adapter: receiverDiagnostic?.adapter,
         receiver_native_version_lookup: receiverDiagnostic?.nativeVersionLookup,
         receiver_native_version_late_lookup: receiverLateLookup,
+        receiver_native_stat_error_kind: receiverStatErrorKind,
         // Overall-deadline failures only: where the sender was when it expired.
         ...(failure === "timeout" && {
           sender_phase_version: 1,
@@ -928,6 +935,7 @@ export class CentrifugoSandbox extends EventEmitter {
               receiver_native_version_lookup:
                 receiverDiagnostic?.nativeVersionLookup,
               receiver_native_version_late_lookup: receiverLateLookup,
+              receiver_native_stat_error_kind: receiverStatErrorKind,
               ...(failure === "timeout" && {
                 sender_phase_version: 1,
                 sender_phase: sender.phase,

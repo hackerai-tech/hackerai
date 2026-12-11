@@ -85,6 +85,21 @@ export type DesktopNativeVersionLateLookup =
   | "pending"
   | "unresolved";
 
+/**
+ * The closed std::io::ErrorKind class of an authorized native file_stat's own
+ * metadata read error. Never a path, errno or native text. A missing path is
+ * a successful stat, never one of these.
+ */
+export type DesktopNativeStatErrorKind =
+  "permission_denied" | "not_a_directory" | "other";
+
+const NATIVE_STAT_ERROR_KINDS: ReadonlySet<unknown> =
+  new Set<DesktopNativeStatErrorKind>([
+    "permission_denied",
+    "not_a_directory",
+    "other",
+  ]);
+
 export interface DesktopFileReceiverDiagnostic {
   version: 1;
   stage: DesktopFileReceiverStage;
@@ -96,6 +111,11 @@ export interface DesktopFileReceiverDiagnostic {
    * authorized native invoke boundary; dropped everywhere else.
    */
   nativeVersionLateLookup?: DesktopNativeVersionLateLookup;
+  /**
+   * Optional within version 1, only at the authorized native invoke boundary;
+   * omitted when unmeasured and dropped everywhere else.
+   */
+  nativeStatErrorKind?: DesktopNativeStatErrorKind;
 }
 
 const NATIVE_VERSION_LATE_LOOKUPS: ReadonlySet<unknown> =
@@ -159,11 +179,49 @@ function ownDataValue(value: unknown, key: string): unknown {
 }
 
 /**
+ * Split an opted-in authorized file_stat rejection back into the exact native
+ * string existing handling expects, and its closed v1 kind. An envelope needs
+ * its own metadata error message and a positive integer receipt version.
+ * Future versions keep the message and omit the kind.
+ */
+export function readAuthorizedFileStatRejection(rejection: unknown): {
+  error: unknown;
+  kind?: DesktopNativeStatErrorKind;
+} {
+  try {
+    if (
+      typeof rejection !== "object" ||
+      rejection === null ||
+      Object.getPrototypeOf(rejection) !== Object.prototype
+    )
+      return { error: rejection };
+    const message = ownDataValue(rejection, "message");
+    const receipt = ownDataValue(rejection, "fileStatError");
+    const version = ownDataValue(receipt, "version");
+    if (
+      typeof message !== "string" ||
+      !message.startsWith("Metadata error: ") ||
+      typeof version !== "number" ||
+      !Number.isSafeInteger(version) ||
+      version < 1
+    )
+      return { error: rejection };
+    const kind = version === 1 ? ownDataValue(receipt, "kind") : undefined;
+    return NATIVE_STAT_ERROR_KINDS.has(kind)
+      ? { error: message, kind: kind as DesktopNativeStatErrorKind }
+      : { error: message };
+  } catch {
+    return { error: rejection };
+  }
+}
+
+/**
  * Read a file_error's optional receiver diagnostic as a fresh closed copy.
  * Accessors, inherited or unknown values and inconsistent groups are ignored,
  * and reading can never throw into the original failure. An unusable optional
- * version lookup, or a late lookup outside its exact timed-out authorized
- * invoke, is omitted without discarding a valid stage and adapter.
+ * version lookup, a late lookup outside its exact timed-out authorized invoke,
+ * or a stat error kind outside the authorized invoke, is omitted without
+ * discarding a valid stage and adapter.
  */
 export function readDesktopFileReceiverDiagnostic(
   fileError: unknown,
@@ -179,10 +237,13 @@ export function readDesktopFileReceiverDiagnostic(
     if (allowed && !allowed.has(adapter as DesktopFileReceiverAdapter))
       return undefined;
     const nativeVersionLookup = ownDataValue(diagnostic, "nativeVersionLookup");
+    const authorizedInvoke =
+      stage === "native_invoke" && adapter === "authorized_native";
+    const statErrorKind = authorizedInvoke
+      ? ownDataValue(diagnostic, "nativeStatErrorKind")
+      : undefined;
     const lateLookup =
-      nativeVersionLookup === "timeout" &&
-      stage === "native_invoke" &&
-      adapter === "authorized_native"
+      nativeVersionLookup === "timeout" && authorizedInvoke
         ? ownDataValue(diagnostic, "nativeVersionLateLookup")
         : undefined;
     return {
@@ -194,6 +255,9 @@ export function readDesktopFileReceiverDiagnostic(
       }),
       ...(NATIVE_VERSION_LATE_LOOKUPS.has(lateLookup) && {
         nativeVersionLateLookup: lateLookup as DesktopNativeVersionLateLookup,
+      }),
+      ...(NATIVE_STAT_ERROR_KINDS.has(statErrorKind) && {
+        nativeStatErrorKind: statErrorKind as DesktopNativeStatErrorKind,
       }),
     };
   } catch {
