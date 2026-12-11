@@ -239,12 +239,13 @@ async function markCustomerBlocked(
  * the claim ledger sends the event to manual review like other cleanup steps.
  *
  * Stripe accepts this report only for card charges. For a Link early fraud
- * warning, its exact card-only rejection returns false so the caller can queue
- * durable review without detaching or blocking the customer.
+ * warning or fraudulent dispute, its exact card-only rejection returns false
+ * so the caller can queue durable review without detaching or blocking the
+ * customer.
  */
 async function reportChargeFraudulent(
   chargeId: string,
-  isLinkWarningCharge: boolean,
+  isLinkCharge: boolean,
 ): Promise<boolean> {
   try {
     await stripe.charges.update(chargeId, {
@@ -258,7 +259,7 @@ async function reportChargeFraudulent(
       return true;
     }
     if (
-      isLinkWarningCharge &&
+      isLinkCharge &&
       err instanceof Stripe.errors.StripeInvalidRequestError &&
       err.statusCode === 400 &&
       err.param === "fraud_details" &&
@@ -363,7 +364,7 @@ async function blockFraudulentUser(
   sourceCreatedUnix: number,
   eventId: string,
   claimToken: string,
-  isLinkWarningCharge = false,
+  isLinkCharge = false,
 ): Promise<FraudHandlerOutcome> {
   // Suspend first so a customer deleted during Stripe cleanup cannot prevent
   // the local safety control from being applied. The upsert is replay-safe.
@@ -392,10 +393,7 @@ async function blockFraudulentUser(
   }
   await expireOpenCheckoutSessions(customerId);
   await cancelAllSubscriptions(customerId);
-  if (
-    chargeId &&
-    !(await reportChargeFraudulent(chargeId, isLinkWarningCharge))
-  ) {
+  if (chargeId && !(await reportChargeFraudulent(chargeId, isLinkCharge))) {
     // Cleanup has started, so keep the claim in review rather than completing
     // or replaying it. Support decides the Link account disposition.
     return { customerId, reason: LINK_RADAR_REPORT_UNSUPPORTED };
@@ -519,6 +517,7 @@ async function handleDisputeCreated(
       dispute.created,
       eventId,
       claimToken,
+      charge.payment_method_details?.type === "link",
     );
   } else {
     // Non-fraudulent dispute (unrecognized, duplicate, product issue, etc.).
