@@ -211,11 +211,38 @@ export function filterBrowserState(
   };
 }
 
-function stringLeaves(value: unknown, into: string[]) {
-  if (typeof value === "string") into.push(value);
-  else if (Array.isArray(value)) value.forEach((v) => stringLeaves(v, into));
-  else if (isRecord(value))
-    Object.values(value).forEach((v) => stringLeaves(v, into));
+const MAX_JSON_PARSE_DEPTH = 6;
+const MAX_JSON_TRAVERSAL_DEPTH = 32;
+const JSON_CANDIDATE = /^\s*[[{"]/;
+
+function stringLeaves(
+  value: unknown,
+  into: string[],
+  parseDepth = 0,
+  traversalDepth = 0,
+) {
+  if (traversalDepth > MAX_JSON_TRAVERSAL_DEPTH) return;
+  if (typeof value === "string") {
+    into.push(value);
+    if (parseDepth < MAX_JSON_PARSE_DEPTH && JSON_CANDIDATE.test(value)) {
+      try {
+        const parsed = JSON.parse(value);
+        if (parsed !== value) {
+          stringLeaves(parsed, into, parseDepth + 1, traversalDepth + 1);
+        }
+      } catch {
+        // Not JSON: the raw value above already covers it.
+      }
+    }
+  } else if (Array.isArray(value)) {
+    for (const entry of value) {
+      stringLeaves(entry, into, parseDepth, traversalDepth + 1);
+    }
+  } else if (isRecord(value)) {
+    for (const entry of Object.values(value)) {
+      stringLeaves(entry, into, parseDepth, traversalDepth + 1);
+    }
+  }
 }
 
 const listOf = (value: unknown): unknown[] =>
@@ -228,15 +255,15 @@ const valueOf = (item: unknown) => {
 /**
  * Every value in a browser state of any shape, for the run's redactor:
  * cookies and the localStorage and sessionStorage of every origin, with the
- * string leaves of JSON values. Nothing is filtered, so a raw export from the
- * live browser also covers what the save drops.
+ * string leaves of nested JSON values under a depth bound. Nothing is filtered,
+ * so a raw export from the live browser also covers what the save drops.
  */
 export function browserStateValues(state: unknown): string[] {
   const raw = state as { cookies?: unknown; origins?: unknown } | null;
   const values: string[] = [];
   for (const cookie of listOf(raw?.cookies)) {
     const value = valueOf(cookie);
-    if (value !== undefined) values.push(value);
+    if (value !== undefined) stringLeaves(value, values);
   }
   for (const origin of listOf(raw?.origins)) {
     const entry = origin as {
@@ -248,15 +275,7 @@ export function browserStateValues(state: unknown): string[] {
       ...listOf(entry?.sessionStorage),
     ]) {
       const value = valueOf(item);
-      if (value === undefined) continue;
-      values.push(value);
-      if (/^\s*[[{]/.test(value)) {
-        try {
-          stringLeaves(JSON.parse(value), values);
-        } catch {
-          // Not JSON: the raw value above already covers it.
-        }
-      }
+      if (value !== undefined) stringLeaves(value, values);
     }
   }
   return values;

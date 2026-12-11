@@ -668,6 +668,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             ptySessionManager,
             session,
             buildPtyParserLogContext(session.sessionId),
+            context.redactSavedLoginText,
           );
           await ptySessionManager.checkpoint(session);
           // If the command finished during the quiet window (e.g. a one-shot
@@ -675,11 +676,16 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           // `interact_terminal_session send` against a dead session. Read it
           // after the checkpoint, during which the outcome may be lost.
           const exited = await peekExited(session);
+          const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
           return {
             result: {
               ...recoveryFields(session),
               pid: session.pid,
-              output: capOutput(stripAnsi(new TextDecoder().decode(delta))),
+              output: capOutput(
+                context.redactSavedLoginText
+                  ? context.redactSavedLoginText(decodedDelta)
+                  : decodedDelta,
+              ),
               sessionSnapshot: snapshots.cleaned,
               ...(snapshots.raw !== undefined
                 ? { rawSnapshot: snapshots.raw }

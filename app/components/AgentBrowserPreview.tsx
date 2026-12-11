@@ -438,6 +438,7 @@ export function AgentBrowserPreview({
     setPreviewState("loading");
     setRefreshDeferred(null);
     setExitOpen(false);
+    setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
     let savedRequestId: string | null = null;
     try {
       savedRequestId = noteStorageKey

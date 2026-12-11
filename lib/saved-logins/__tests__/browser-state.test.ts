@@ -295,4 +295,49 @@ describe("values a saved login puts in the redactor", () => {
       ]),
     );
   });
+
+  it("recursively extracts leaves from double-encoded and nested JSON storage values under a depth bound", () => {
+    const doubleEncoded = JSON.stringify({
+      auth: JSON.stringify({
+        token: "synthetic-nested-jwt-11",
+        nested: JSON.stringify({
+          refresh: 'synthetic-quote-"12"\\end',
+        }),
+      }),
+    });
+    const quotedLeaf = JSON.stringify("synthetic-quoted-leaf-13");
+    const jsonCookie = JSON.stringify({
+      session: JSON.stringify({ id: "synthetic-cookie-nested-14" }),
+    });
+    let deep = JSON.stringify({ secret: "synthetic-too-deep-15" });
+    for (let i = 0; i < 8; i++) {
+      deep = JSON.stringify({ layer: deep });
+    }
+
+    const values = savedLoginValues({
+      cookies: [cookie({ value: jsonCookie })],
+      origins: [
+        {
+          origin: "https://app.example.test",
+          localStorage: [
+            { name: "persist:root", value: doubleEncoded },
+            { name: "quoted", value: quotedLeaf },
+            { name: "deep", value: deep },
+          ],
+          sessionStorage: [],
+        },
+      ],
+    });
+
+    expect(values).toEqual(
+      expect.arrayContaining([
+        doubleEncoded,
+        "synthetic-nested-jwt-11",
+        'synthetic-quote-"12"\\end',
+        "synthetic-quoted-leaf-13",
+        "synthetic-cookie-nested-14",
+      ]),
+    );
+    expect(values).not.toContain("synthetic-too-deep-15");
+  });
 });

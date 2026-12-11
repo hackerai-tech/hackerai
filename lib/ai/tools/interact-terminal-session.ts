@@ -567,10 +567,16 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           ptySessionManager,
           session,
           buildPtyParserLogContext(session.sessionId),
+          context.redactSavedLoginText,
         );
+        const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
         return {
           result: {
-            output: capOutput(stripAnsi(new TextDecoder().decode(delta))),
+            output: capOutput(
+              context.redactSavedLoginText
+                ? context.redactSavedLoginText(decodedDelta)
+                : decodedDelta,
+            ),
             sessionSnapshot: snapshots.cleaned,
             ...(snapshots.raw !== undefined
               ? { rawSnapshot: snapshots.raw }
@@ -607,10 +613,16 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           ptySessionManager,
           session,
           buildPtyParserLogContext(session.sessionId),
+          context.redactSavedLoginText,
         );
         const exited = alreadyExited ?? (await peekExited(session));
+        const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
         const out: Record<string, unknown> = {
-          output: capOutput(stripAnsi(new TextDecoder().decode(delta))),
+          output: capOutput(
+            context.redactSavedLoginText
+              ? context.redactSavedLoginText(decodedDelta)
+              : decodedDelta,
+          ),
           sessionSnapshot: snapshots.cleaned,
           ...(snapshots.raw !== undefined
             ? { rawSnapshot: snapshots.raw }
@@ -629,13 +641,22 @@ export const createInteractTerminalSession = (context: ToolContext) => {
 
         const snapshot = ptySessionManager.snapshot(session);
         const rawText = new TextDecoder().decode(snapshot);
-        const persistedRaw = formatPersistedRawSnapshot(rawText);
+        const redactedRaw = context.redactSavedLoginText
+          ? context.redactSavedLoginText(rawText)
+          : rawText;
+        const strippedRaw = stripAnsi(redactedRaw);
+        const persistedRaw = formatPersistedRawSnapshot(redactedRaw);
         return {
           result: {
-            output: capOutput(stripAnsi(rawText)),
+            output: capOutput(
+              context.redactSavedLoginText
+                ? context.redactSavedLoginText(strippedRaw)
+                : strippedRaw,
+            ),
             sessionSnapshot: await cleanPtyForUI(
               rawText,
               buildPtyParserLogContext(session.sessionId),
+              context.redactSavedLoginText,
             ),
             ...(persistedRaw !== undefined
               ? { rawSnapshot: persistedRaw }

@@ -22,12 +22,9 @@ const wellFormed = (value: string) =>
 /** Every form in which output can carry the value. Never throws. */
 const valueForms = (value: string) => {
   const safe = wellFormed(value);
-  return [
-    value,
-    safe,
-    encodeURIComponent(safe),
-    JSON.stringify(value).slice(1, -1),
-  ];
+  const json1 = JSON.stringify(value).slice(1, -1);
+  const json2 = JSON.stringify(json1).slice(1, -1);
+  return [value, safe, encodeURIComponent(safe), json1, json2];
 };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> => {
@@ -73,10 +70,48 @@ export class SavedLoginRedactor {
     this.pattern = new RegExp(sorted.map(escapeRegExp).join("|"), "g");
   }
 
+  /**
+   * Finds the earliest match at or after `from` and merges any saved values
+   * starting inside it that extend further, so partially overlapping values
+   * mask as one span without leaking either tail.
+   */
+  private nextMergedMatch(
+    text: string,
+    from: number,
+  ): { start: number; end: number } | null {
+    const pattern = this.pattern;
+    if (!pattern) return null;
+    pattern.lastIndex = from;
+    const match = pattern.exec(text);
+    if (!match) return null;
+    const start = match.index;
+    let end = start + match[0].length;
+    for (let j = start + 1; j < end; j++) {
+      const candidates = this.byFirstChar.get(text[j]);
+      if (!candidates) continue;
+      for (const value of candidates) {
+        if (j + value.length <= end) break;
+        if (text.startsWith(value, j)) {
+          end = j + value.length;
+          break;
+        }
+      }
+    }
+    return { start, end };
+  }
+
   redact(text: string): string {
-    return this.pattern
-      ? text.replace(this.pattern, SAVED_LOGIN_REDACTION)
-      : text;
+    if (!this.pattern) return text;
+    let match = this.nextMergedMatch(text, 0);
+    if (!match) return text;
+    let out = "";
+    let position = 0;
+    while (match) {
+      out += text.slice(position, match.start) + SAVED_LOGIN_REDACTION;
+      position = match.end;
+      match = this.nextMergedMatch(text, position);
+    }
+    return out + text.slice(position);
   }
 
   /**
@@ -143,16 +178,23 @@ export class SavedLoginRedactor {
           return out;
         }
         const text = carry + chunk;
-        // No suffix starting before `cut` is a strict prefix of any saved value,
-        // so matches starting before `cut` cannot grow or be superseded by a
-        // longer overlapping value arriving in later chunks.
+        // No suffix starting before `cut` is a strict prefix of any saved value.
+        // A merged match ending at or before `cut` cannot grow or overlap a
+        // value completing in later chunks; a match extending past `cut` stays
+        // in `carry` until its overlap resolves or flush() runs.
         const cut = text.length - this.trailingPrefixLength(text);
         let out = "";
         let position = 0;
-        for (const match of text.matchAll(pattern)) {
-          if (match.index >= cut) break;
-          out += text.slice(position, match.index) + SAVED_LOGIN_REDACTION;
-          position = match.index + match[0].length;
+        while (position < cut) {
+          const match = this.nextMergedMatch(text, position);
+          if (!match || match.start >= cut) break;
+          if (match.end > cut) {
+            out += text.slice(position, match.start);
+            carry = text.slice(match.start);
+            return out;
+          }
+          out += text.slice(position, match.start) + SAVED_LOGIN_REDACTION;
+          position = match.end;
         }
         if (position < cut) {
           out += text.slice(position, cut);
