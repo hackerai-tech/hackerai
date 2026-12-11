@@ -1,3 +1,6 @@
+/** Optimistic selection sentinel used while navigating from an active task to a fresh task. */
+export const NEW_CHAT_OPTIMISTIC_ID = "__new__";
+
 export const getRouteChatIdFromPathname = (
   pathname: string | null | undefined,
 ): string | null => {

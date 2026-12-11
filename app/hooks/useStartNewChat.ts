@@ -4,6 +4,9 @@ import { useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useGlobalStateActions } from "@/app/contexts/GlobalState";
+import { NEW_CHAT_OPTIMISTIC_ID } from "@/app/components/chat-route";
+
+export { NEW_CHAT_OPTIMISTIC_ID };
 
 type StartNewChatOptions = {
   projectId?: string;
@@ -18,6 +21,7 @@ export function useStartNewChat() {
     initializeNewChat,
     setActiveProjectId,
     setChatSidebarOpen,
+    setOptimisticChatId,
     setSandboxPreference,
   } = useGlobalStateActions();
 
@@ -26,6 +30,7 @@ export function useStartNewChat() {
       closeSidebar();
       if (isMobile) setChatSidebarOpen(false);
 
+      setOptimisticChatId?.(NEW_CHAT_OPTIMISTIC_ID);
       initializeNewChat();
       setActiveProjectId(projectId ?? null);
       if (useDesktop) setSandboxPreference("desktop");
@@ -41,6 +46,7 @@ export function useStartNewChat() {
       router,
       setActiveProjectId,
       setChatSidebarOpen,
+      setOptimisticChatId,
       setSandboxPreference,
     ],
   );

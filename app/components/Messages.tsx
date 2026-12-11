@@ -1112,7 +1112,7 @@ export const Messages = memo(function Messages({
       setCachedUrl={setCachedUrl}
       loadImageUrl={loadImageUrl}
     >
-      <div className="relative flex-1 min-h-0">
+      <div className="relative flex-1 min-h-0 chat-view-enter">
         <LegendList<ChatTimelineRow>
           ref={handleTimelineRef}
           data={timelineRows}

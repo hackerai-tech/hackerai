@@ -137,7 +137,7 @@ export function ChatContextDetails({
               aria-label={summary}
               data-testid="context-details-trigger"
               className={cn(
-                "flex size-8 shrink-0 items-center justify-center rounded-md transition-colors outline-none hover:bg-muted/30 focus-visible:ring-[3px] focus-visible:ring-ring/50 md:size-7",
+                "flex size-8 shrink-0 items-center justify-center rounded-md transition-colors outline-none hover:bg-muted/30 focus-visible:ring-[3px] focus-visible:ring-ring/50 animate-in fade-in-0 duration-150 motion-reduce:animate-none md:size-7",
                 open && "bg-muted/30",
               )}
             >

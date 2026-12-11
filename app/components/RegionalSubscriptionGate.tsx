@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useOptionalChatRoutePresentation } from "@/app/contexts/ChatRoutePresentationContext";
 import { useUpgrade } from "@/app/hooks/useUpgrade";
 import { redirectToPricing } from "@/app/hooks/usePricingDialog";
 import { Button } from "@/components/ui/button";
@@ -210,6 +211,7 @@ export function RegionalSubscriptionGate({
     isCheckingProPlan,
     regionalSubscriptionFirstPossible = true,
   } = useGlobalState();
+  const routePresentation = useOptionalChatRoutePresentation();
   const userId = user?.id;
   const eligible =
     regionalSubscriptionFirstPossible &&
@@ -217,10 +219,21 @@ export function RegionalSubscriptionGate({
     subscription === "free" &&
     !isCheckingProPlan &&
     !running;
-  const [result, setResult] = useState<{
-    userId: string;
-    assignment: RegionalSubscriptionAssignment | null;
-  }>();
+  const cachedResult =
+    eligible && userId
+      ? routePresentation?.getRegionalSubscriptionCache(userId)
+      : undefined;
+  const [result, setResult] = useState<
+    | {
+        userId: string;
+        assignment: RegionalSubscriptionAssignment | null;
+      }
+    | undefined
+  >(() =>
+    cachedResult
+      ? { userId: cachedResult.userId, assignment: cachedResult.assignment }
+      : undefined,
+  );
   const capturedControl = useRef<string | null>(null);
 
   useEffect(() => {
@@ -228,11 +241,13 @@ export function RegionalSubscriptionGate({
     let active = true;
     let controller: AbortController | undefined;
     let timeout: ReturnType<typeof setTimeout> | undefined;
-    let lastFetchAt = 0;
+    const cached = routePresentation?.getRegionalSubscriptionCache(userId);
+    let lastFetchAt = cached?.fetchedAt ?? 0;
     const refresh = () => {
       controller?.abort();
       clearTimeout(timeout);
-      lastFetchAt = Date.now();
+      const fetchedAt = Date.now();
+      lastFetchAt = fetchedAt;
       const request = new AbortController();
       controller = request;
       timeout = setTimeout(() => request.abort(), 5_000);
@@ -247,8 +262,15 @@ export function RegionalSubscriptionGate({
             (assignment.variant === "test" ||
               assignment.variant === "control") &&
             isSubscriptionFirstCountry(assignment.country);
-          if (active && controller === request)
-            setResult({ userId, assignment: valid ? assignment : null });
+          if (active && controller === request) {
+            const resolvedAssignment = valid ? assignment : null;
+            routePresentation?.setRegionalSubscriptionCache({
+              userId,
+              assignment: resolvedAssignment,
+              fetchedAt,
+            });
+            setResult({ userId, assignment: resolvedAssignment });
+          }
         })
         .catch(() => {
           if (active && controller === request)
@@ -262,7 +284,12 @@ export function RegionalSubscriptionGate({
       if (Date.now() - lastFetchAt < FOCUS_RECHECK_MIN_INTERVAL_MS) return;
       refresh();
     };
-    refresh();
+    if (
+      !cached ||
+      Date.now() - cached.fetchedAt >= FOCUS_RECHECK_MIN_INTERVAL_MS
+    ) {
+      refresh();
+    }
     window.addEventListener("focus", refreshOnFocus);
     return () => {
       active = false;
@@ -270,9 +297,14 @@ export function RegionalSubscriptionGate({
       clearTimeout(timeout);
       window.removeEventListener("focus", refreshOnFocus);
     };
-  }, [eligible, userId]);
+  }, [eligible, routePresentation, userId]);
 
-  const current = eligible && result?.userId === userId ? result : undefined;
+  const current =
+    eligible && result?.userId === userId
+      ? result
+      : cachedResult
+        ? { userId: cachedResult.userId, assignment: cachedResult.assignment }
+        : undefined;
   const assignment = current?.assignment;
   useEffect(() => {
     if (assignment?.variant !== "control" || capturedControl.current === userId)

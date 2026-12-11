@@ -124,6 +124,37 @@ const CustomizeHackerAIDialog = dynamic(
   { ssr: false },
 );
 
+const preloadSettingsTabChunk = (tabId: string, isTeam: boolean) => {
+  switch (tabId) {
+    case "Security":
+      void import("./SecurityTab");
+      break;
+    case "Data controls":
+      void import("./DataControlsTab");
+      break;
+    case "Agents":
+      void import("./AgentsTab");
+      break;
+    case "Remote Control":
+      void import("./RemoteControlTab");
+      break;
+    case "Usage":
+      void import("./UsageTab");
+      break;
+    case "Extra Usage":
+      void (isTeam
+        ? import("./TeamExtraUsageSection")
+        : import("./ExtraUsageSection"));
+      break;
+    case "Members":
+      void import("./TeamTab");
+      break;
+    case "Account":
+      void import("./AccountTab");
+      break;
+  }
+};
+
 interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -332,6 +363,18 @@ const SettingsDialog = ({
                           key={tab.id}
                           data-testid={`settings-tab-${tab.id.toLowerCase().replace(/\s+/g, "-")}`}
                           type="button"
+                          onPointerEnter={() =>
+                            preloadSettingsTabChunk(
+                              tab.id,
+                              subscription === "team",
+                            )
+                          }
+                          onFocus={() =>
+                            preloadSettingsTabChunk(
+                              tab.id,
+                              subscription === "team",
+                            )
+                          }
                           onClick={() => setActiveTab(tab.id)}
                           className={`group flex items-center gap-1.5 px-1 py-2 text-sm leading-5 max-md:whitespace-nowrap md:h-12 md:gap-2.5 md:self-stretch md:px-4 md:rounded-lg hover:bg-muted transition-colors ${
                             activeTab === tab.id
@@ -366,44 +409,49 @@ const SettingsDialog = ({
                 </div>
               )}
               <div className="flex-1 self-stretch items-start overflow-y-auto px-4 pt-4 pb-4 md:px-6 md:pt-4 min-h-0">
-                {activeTab === "Personalization" && (
-                  <PersonalizationTab
-                    onCustomInstructions={handleCustomInstructions}
-                    // onManageMemories={handleManageMemories}
-                    onManageNotes={handleManageNotes}
-                    subscription={subscription}
-                  />
-                )}
+                <div
+                  key={activeTab}
+                  className="animate-in fade-in-0 duration-150 motion-reduce:animate-none"
+                >
+                  {activeTab === "Personalization" && (
+                    <PersonalizationTab
+                      onCustomInstructions={handleCustomInstructions}
+                      // onManageMemories={handleManageMemories}
+                      onManageNotes={handleManageNotes}
+                      subscription={subscription}
+                    />
+                  )}
 
-                {activeTab === "Security" && <SecurityTab />}
+                  {activeTab === "Security" && <SecurityTab />}
 
-                {activeTab === "Data controls" && <DataControlsTab />}
+                  {activeTab === "Data controls" && <DataControlsTab />}
 
-                {activeTab === "Agents" && <AgentsTab />}
+                  {activeTab === "Agents" && <AgentsTab />}
 
-                {activeTab === "Saved logins" && (
-                  <SavedLoginsTab onClose={() => onOpenChange(false)} />
-                )}
+                  {activeTab === "Saved logins" && (
+                    <SavedLoginsTab onClose={() => onOpenChange(false)} />
+                  )}
 
-                {activeTab === "Remote Control" && <RemoteControlTab />}
+                  {activeTab === "Remote Control" && <RemoteControlTab />}
 
-                {activeTab === "Usage" && <UsageTab />}
+                  {activeTab === "Usage" && <UsageTab />}
 
-                {activeTab === "Extra Usage" && (
-                  <div className="space-y-2">
-                    {subscription === "team" ? (
-                      <TeamExtraUsageSection />
-                    ) : (
-                      <ExtraUsageSection />
-                    )}
-                  </div>
-                )}
+                  {activeTab === "Extra Usage" && (
+                    <div className="space-y-2">
+                      {subscription === "team" ? (
+                        <TeamExtraUsageSection />
+                      ) : (
+                        <ExtraUsageSection />
+                      )}
+                    </div>
+                  )}
 
-                {activeTab === "Members" && <TeamTab />}
+                  {activeTab === "Members" && <TeamTab />}
 
-                {activeTab === "Account" && (
-                  <AccountTab teamAdminOverride={isTeamAdmin} />
-                )}
+                  {activeTab === "Account" && (
+                    <AccountTab teamAdminOverride={isTeamAdmin} />
+                  )}
+                </div>
               </div>
             </div>
           </div>

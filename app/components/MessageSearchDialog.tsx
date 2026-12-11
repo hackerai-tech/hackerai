@@ -28,6 +28,7 @@ import {
 } from "date-fns";
 import { useGlobalStateActions } from "../contexts/GlobalState";
 import { useSharedChatList } from "../contexts/ChatLayoutLists";
+import { useOptionalChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useChats } from "../hooks/useChats";
 import {
@@ -67,8 +68,14 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
   const { user } = useAuth();
   const router = useRouter();
   const convex = useConvex();
-  const { setChatSidebarOpen, closeSidebar, markChatNavigationStarted } =
-    useGlobalStateActions();
+  const {
+    setChatSidebarOpen,
+    closeSidebar,
+    markChatNavigationStarted,
+    initializeChat,
+    setOptimisticChatId,
+  } = useGlobalStateActions();
+  const routePresentation = useOptionalChatRoutePresentation();
   const isMobile = useIsMobile();
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -308,7 +315,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
     chatsLoaderEl,
   ]);
 
-  const handleChatClick = (chatId: string) => {
+  const handleChatClick = (chatId: string, chatTitle?: string) => {
     // Close computer sidebar when navigating to a chat
     closeSidebar();
 
@@ -317,7 +324,15 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
       setChatSidebarOpen(false);
     }
 
-    markChatNavigationStarted();
+    if (chatTitle) {
+      routePresentation?.setChatPreview({ id: chatId, title: chatTitle });
+    }
+    setOptimisticChatId?.(chatId);
+    if (initializeChat) {
+      initializeChat(chatId);
+    } else {
+      markChatNavigationStarted();
+    }
     router.push(`/c/${chatId}`);
     onClose();
   };
@@ -463,7 +478,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
                           <div
                             key={chat.id}
                             className="px-6 py-3 hover:bg-muted/50 cursor-pointer transition-colors border-b border-border/50 last:border-b-0"
-                            onClick={() => handleChatClick(chat.id)}
+                            onClick={() => handleChatClick(chat.id, chat.title)}
                           >
                             <div className="flex items-center gap-3">
                               <MessageSquare
@@ -544,7 +559,9 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
                   <div
                     key={`${message.id}-${index}`}
                     className="px-6 py-3 hover:bg-muted/50 cursor-pointer transition-colors border-b border-border/50 last:border-b-0"
-                    onClick={() => handleChatClick(message.chat_id)}
+                    onClick={() =>
+                      handleChatClick(message.chat_id, message.chat_title)
+                    }
                   >
                     <div className="flex items-start justify-between gap-3 mb-2">
                       <div className="flex items-center gap-3 min-w-0">

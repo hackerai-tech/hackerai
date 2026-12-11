@@ -22,4 +22,23 @@ describe("SlowLoadingNotice", () => {
     unmount();
     expect(jest.getTimerCount()).toBe(0);
   });
+
+  it("defers visual loading feedback until delayMs elapses and still recovers after 15 seconds", () => {
+    render(
+      <SlowLoadingNotice label="Loading task…" delayMs={150} showSkeleton />,
+    );
+    const status = screen.getByRole("status");
+    expect(status).toHaveAttribute("data-loading-visible", "false");
+    expect(status).toHaveClass("opacity-0");
+
+    act(() => jest.advanceTimersByTime(149));
+    expect(status).toHaveAttribute("data-loading-visible", "false");
+
+    act(() => jest.advanceTimersByTime(1));
+    expect(status).toHaveAttribute("data-loading-visible", "true");
+    expect(status).toHaveClass("opacity-100");
+
+    act(() => jest.advanceTimersByTime(14_850));
+    expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
+  });
 });
