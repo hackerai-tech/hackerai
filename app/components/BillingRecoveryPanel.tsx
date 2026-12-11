@@ -277,6 +277,10 @@ export function BillingRecoveryPanel({
               review || recovery ? "payment_method" : undefined,
               {
                 surface,
+                ...(recovery &&
+                  status.latestInvoiceId && {
+                    renewalInvoiceId: status.latestInvoiceId,
+                  }),
                 returnPath: window.location.pathname,
               },
             );

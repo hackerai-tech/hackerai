@@ -1,6 +1,9 @@
 "use server";
 
 import { headers } from "next/headers";
+import { after } from "next/server";
+import { CURRENT_SUBSCRIPTION_STATUSES } from "@/lib/billing/current-subscription";
+import { isPayableRenewalInvoice } from "@/lib/billing/renewal-invoice";
 import { stripe } from "../../app/api/stripe";
 import { isExpectedBillingContextError } from "@/lib/actions/billing-action-errors";
 import { getBillingActionContext } from "@/lib/actions/billing-context";
@@ -15,6 +18,32 @@ import {
   paidFunnelProperties,
 } from "@/lib/analytics/paid-funnel";
 import { assertUserCanStartBillingTransaction } from "@/lib/suspensions";
+
+// Never look up a client-supplied invoice. Match the displayed ID against
+// the authenticated customer's single current subscription instead.
+async function verifiedRenewal(customer: string, displayedId: string) {
+  const subscriptions = await stripe.subscriptions.list(
+    { customer, limit: 10, expand: ["data.latest_invoice"] },
+    { timeout: 3000, maxNetworkRetries: 0 },
+  );
+  const current = subscriptions.data.filter((s) =>
+    CURRENT_SUBSCRIPTION_STATUSES.has(s.status),
+  );
+  if (subscriptions.has_more || current.length !== 1) return;
+  const subscription = current[0];
+  const invoice = subscription.latest_invoice;
+  if (
+    !invoice ||
+    typeof invoice === "string" ||
+    invoice.id !== displayedId ||
+    !isPayableRenewalInvoice(subscription, invoice, customer)
+  )
+    return;
+  return {
+    stripe_invoice_id: invoice.id,
+    stripe_subscription_id: subscription.id,
+  };
+}
 
 export default async function redirectToBillingPortal(
   flow?: BillingPortalFlow,
@@ -103,15 +132,37 @@ export default async function redirectToBillingPortal(
   }
 
   if (flow === "payment_method") {
-    phLogger.event(
-      PAID_FUNNEL_EVENTS.paymentUpdateOpened,
-      paidFunnelProperties({
-        ...billingFields,
-        surface: options?.surface ?? "account_settings",
-        stripe_billing_portal_session_id: billingPortalSession.id,
-        $insert_id: `${PAID_FUNNEL_EVENTS.paymentUpdateOpened}:${billingPortalSession.id}:${context.user.id}`,
-      }),
-    );
+    const sessionId = billingPortalSession.id;
+    const openedAt = new Date();
+    const capture = (renewal?: Awaited<ReturnType<typeof verifiedRenewal>>) =>
+      phLogger.event(
+        PAID_FUNNEL_EVENTS.paymentUpdateOpened,
+        paidFunnelProperties({
+          ...billingFields,
+          ...renewal,
+          eventTimestamp: openedAt,
+          surface: options?.surface ?? "account_settings",
+          stripe_billing_portal_session_id: sessionId,
+          $insert_id: `${PAID_FUNNEL_EVENTS.paymentUpdateOpened}:${sessionId}:${context.user.id}`,
+        }),
+      );
+    const displayedId = options?.renewalInvoiceId;
+    if (
+      typeof displayedId === "string" &&
+      /^in_[A-Za-z0-9_]{1,252}$/.test(displayedId)
+    ) {
+      // A slow or unavailable analytics lookup must never delay card recovery.
+      after(async () => {
+        const renewal = await verifiedRenewal(
+          stripeCustomerId,
+          displayedId,
+        ).catch(() => undefined);
+        capture(renewal);
+        await phLogger.flush();
+      });
+    } else {
+      capture();
+    }
   }
 
   return billingPortalSession.url;

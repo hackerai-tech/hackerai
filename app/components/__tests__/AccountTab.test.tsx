@@ -268,7 +268,11 @@ describe("AccountTab", () => {
     await waitFor(() => {
       expect(mockRedirectToBillingPortal).toHaveBeenCalledWith(
         "payment_method",
-        { surface: "account_settings", returnPath: "/" },
+        {
+          surface: "account_settings",
+          returnPath: "/",
+          renewalInvoiceId: "in_past_due",
+        },
       );
     });
     expect(queuedEvents()).toContainEqual([
@@ -279,6 +283,17 @@ describe("AccountTab", () => {
       }),
     ]);
     expect(window.location.hash).toBe("#payment-method");
+
+    const standalone = screen
+      .getAllByRole("button", { name: "Update card" })
+      .find((button) => !alert.contains(button));
+    await user.click(standalone!);
+    expect(mockRedirectToBillingPortal).toHaveBeenLastCalledWith(
+      "payment_method",
+      {
+        renewalInvoiceId: "in_past_due",
+      },
+    );
   });
 
   it("does not offer the direct payment update flow after retries are exhausted", async () => {

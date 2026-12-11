@@ -46,6 +46,23 @@ function createContext(initialRows: Record<string, any>[] = []) {
         );
         return chain;
       }),
+      filter: jest.fn(
+        (build: (q: any) => (row: Record<string, any>) => boolean) => {
+          matches = matches.filter(
+            build({
+              field: (name: string) => name,
+              eq:
+                (name: string, value: unknown) => (row: Record<string, any>) =>
+                  row[name] === value,
+            }),
+          );
+          return chain;
+        },
+      ),
+      first: jest.fn(
+        async () =>
+          matches.sort((a, b) => a.occurred_at - b.occurred_at)[0] ?? null,
+      ),
       unique: jest.fn(async () => matches[0] ?? null),
       order: jest.fn(() => {
         matches.sort((a, b) => b.occurred_at - a.occurred_at);
@@ -105,6 +122,58 @@ describe("involuntary churn lifecycle records", () => {
         recovery_result: "pending",
       }),
     ]);
+  });
+
+  it("preserves the earliest Stripe failure across retries, replays and Team membership changes", async () => {
+    const { ctx } = createContext();
+    const { recordEvent } = await import("../involuntaryChurn");
+    const record = (overrides: Record<string, unknown>) =>
+      (recordEvent as any).handler(ctx, { ...baseArgs, ...overrides });
+    await record({
+      stripeEventId: "evt-other",
+      stripeInvoiceId: "in-other",
+      occurredAt: 10,
+    });
+    await record({
+      stripeEventId: "evt-end",
+      stripeEventType: "customer.subscription.deleted",
+      occurredAt: 20,
+    });
+    const retry = {
+      stripeEventId: "evt-retry",
+      attemptCount: 2,
+      occurredAt: 300,
+    };
+    expect((await record(retry)).firstFailureAt).toBeUndefined();
+    // The first failure arrives after the automatic retry.
+    expect((await record({})).firstFailureAt).toBe(100);
+    expect(await record(retry)).toMatchObject({
+      inserted: false,
+      firstFailureAt: 100,
+    });
+    // Manual retries can still carry attempt_count=1.
+    expect(
+      (
+        await record({
+          stripeEventId: "evt-manual",
+          userId: "user-2",
+          occurredAt: 200,
+        })
+      ).firstFailureAt,
+    ).toBe(100);
+    expect(
+      (await record({ stripeEventId: "evt-earlier", occurredAt: 90 }))
+        .firstFailureAt,
+    ).toBe(90);
+    expect(
+      (
+        await record({
+          stripeEventId: "evt-later",
+          attemptCount: 3,
+          occurredAt: 400,
+        })
+      ).firstFailureAt,
+    ).toBe(90);
   });
 
   it("records a recovered invoice only after a known failure", async () => {

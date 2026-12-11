@@ -61,6 +61,8 @@ export type BillingPortalFlow = "payment_method";
 export type BillingRecoverySurface =
   "account_settings" | "blocked_chat" | "chat_notice" | "pricing_dialog";
 export type BillingPortalOptions = {
+  /** Displayed invoice hint for analytics only. Never selects what Stripe bills. */
+  renewalInvoiceId?: string;
   surface?: BillingRecoverySurface;
   returnPath?: string;
 };

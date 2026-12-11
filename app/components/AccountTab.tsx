@@ -296,7 +296,12 @@ const AccountTab = ({ teamAdminOverride }: AccountTabProps = {}) => {
     if (isOpeningBillingPortal) return;
     setIsOpeningBillingPortal(true);
     try {
-      const url = await openBillingPortal(flow);
+      const url =
+        flow === "payment_method"
+          ? await openBillingPortal(flow, {
+              renewalInvoiceId: currentCancellationStatus?.latestInvoiceId,
+            })
+          : await openBillingPortal(flow);
       window.location.href = url;
     } catch (error) {
       toast.error(

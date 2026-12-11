@@ -17,6 +17,7 @@ export async function POST(request: NextRequest) {
   try {
     const body = (await request.json().catch(() => null)) as {
       flow?: unknown;
+      renewalInvoiceId?: unknown;
       surface?: unknown;
       returnPath?: unknown;
     } | null;
@@ -49,6 +50,11 @@ export async function POST(request: NextRequest) {
     }
     const url = await redirectToBillingPortal(flow, {
       ...(surface && { surface }),
+      ...(flow === "payment_method" &&
+        typeof body?.renewalInvoiceId === "string" &&
+        body.renewalInvoiceId.length <= 255 && {
+          renewalInvoiceId: body.renewalInvoiceId,
+        }),
       ...(returnPath && { returnPath }),
     });
     return NextResponse.json({ url });

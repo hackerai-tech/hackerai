@@ -126,6 +126,7 @@ describe("BillingRecoveryPanel", () => {
     await userEvent.click(screen.getByRole("button", { name: "Update card" }));
     await waitFor(() =>
       expect(mockPortal).toHaveBeenCalledWith("payment_method", {
+        renewalInvoiceId: "in_renewal",
         surface: "pricing_dialog",
         returnPath: "/c/test",
       }),
@@ -498,6 +499,7 @@ describe("BillingRecoveryPanel", () => {
       );
       await waitFor(() => expect(window.location.hash).toBe("#card"));
       expect(mockPortal).toHaveBeenCalledWith("payment_method", {
+        renewalInvoiceId: "in_renewal",
         surface: "chat_notice",
         returnPath: "/c/test",
       });
@@ -592,6 +594,7 @@ describe("BillingRecoveryPanel", () => {
       );
       await waitFor(() => expect(window.location.hash).toBe("#card"));
       expect(mockPortal).toHaveBeenCalledWith("payment_method", {
+        renewalInvoiceId: "in_renewal",
         surface: "chat_notice",
         returnPath: "/c/test",
       });

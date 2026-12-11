@@ -155,6 +155,7 @@ describe("billing API routes", () => {
             request({
               flow: "payment_method",
               surface,
+              renewalInvoiceId: "in_recovery",
               returnPath: "/c/test",
             }) as never,
           )
@@ -164,6 +165,7 @@ describe("billing API routes", () => {
         "payment_method",
         {
           surface,
+          renewalInvoiceId: "in_recovery",
           returnPath: "/c/test",
         },
       );
