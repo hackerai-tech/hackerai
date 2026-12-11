@@ -1573,11 +1573,13 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     expect(ansiView.result.rawSnapshot).toContain("\x1b[32m");
     expect(ansiView.result.rawSnapshot).not.toContain("\uFFFD");
 
-    // Model output must still omit rawSnapshot.
+    // Model output must omit rawSnapshot and sessionSnapshot (UI-only xterm replay),
+    // while keeping bounded output for the model and full sessionSnapshot for UI persistence.
     const modelOutput = await (tool.toModelOutput as any)({ output: ansiView });
-    expect(JSON.parse(modelOutput.value).result).not.toHaveProperty(
-      "rawSnapshot",
-    );
+    const parsedModelResult = JSON.parse(modelOutput.value).result;
+    expect(parsedModelResult).not.toHaveProperty("rawSnapshot");
+    expect(parsedModelResult).not.toHaveProperty("sessionSnapshot");
+    expect(parsedModelResult.output).toContain("scan-result");
   });
 
   test("does not re-stream full prior ring buffer as data-terminal on repeated send/wait/view calls", async () => {

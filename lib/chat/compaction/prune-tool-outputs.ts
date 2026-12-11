@@ -50,6 +50,33 @@ export const TOOL_OUTPUT_TOKEN_BUDGET = 40_000;
  */
 const PRUNE_MINIMUM_SAVINGS = 20_000;
 
+/**
+ * Batch advancement threshold for checkpointed in-run model message pruning.
+ * Once older tool outputs are pruned into placeholders, the prefix stays frozen
+ * until this many additional tokens of prunable tool output accumulate past the
+ * protection window, preserving provider KV prompt caching across steps.
+ */
+export const PRUNE_BATCH_SAVINGS = 40_000;
+
+/**
+ * Extra active images tolerated after an initial image-elision checkpoint
+ * before advancing the elision boundary in a single cache-friendly batch.
+ */
+export const MODEL_IMAGE_ELISION_BATCH_BUFFER = 3;
+
+export interface ModelPruneCheckpointState {
+  /** Tool call IDs already replaced by placeholders in earlier steps. */
+  prunedToolCallIds: Set<string>;
+  /** Image output part keys (`${toolCallId}:${outputIdx}`) already elided. */
+  elidedImageKeys: Set<string>;
+}
+
+export const createModelPruneCheckpointState =
+  (): ModelPruneCheckpointState => ({
+    prunedToolCallIds: new Set<string>(),
+    elidedImageKeys: new Set<string>(),
+  });
+
 // ---------------------------------------------------------------------------
 // Token counting for a tool output
 // ---------------------------------------------------------------------------
@@ -147,10 +174,14 @@ const replaceModelToolOutputValue = (
 export function limitModelImageToolResults(
   messages: Array<Record<string, unknown>>,
   maxImages: number = MODEL_IMAGE_TOOL_RESULT_LIMIT,
+  checkpoint?: ModelPruneCheckpointState,
+  batchBuffer: number = MODEL_IMAGE_ELISION_BATCH_BUFFER,
 ): ModelImageToolResultLimit {
   const normalizedMaxImages = Math.max(0, Math.floor(maxImages));
+  const normalizedBatchBuffer = Math.max(1, Math.floor(batchBuffer));
   let totalImageCount = 0;
   const imagePartsToElide = new Set<string>();
+  const activeImages: Array<{ partKey: string; imageKey?: string }> = [];
 
   for (let mi = messages.length - 1; mi >= 0; mi--) {
     const message = messages[mi];
@@ -166,10 +197,41 @@ export function limitModelImageToolResults(
       for (let oi = outputValue.length - 1; oi >= 0; oi--) {
         if (!isModelImageOutputPart(outputValue[oi])) continue;
         totalImageCount++;
-        if (totalImageCount > normalizedMaxImages) {
-          imagePartsToElide.add(`${mi}:${pi}:${oi}`);
+        const partKey = `${mi}:${pi}:${oi}`;
+        const imageKey =
+          typeof part.toolCallId === "string"
+            ? `${part.toolCallId}:${oi}`
+            : undefined;
+        if (
+          checkpoint &&
+          imageKey &&
+          checkpoint.elidedImageKeys.has(imageKey)
+        ) {
+          imagePartsToElide.add(partKey);
+          continue;
         }
+        activeImages.push({ partKey, imageKey });
       }
+    }
+  }
+
+  if (checkpoint) {
+    // Freeze the already-elided prefix across steps until a full batch of
+    // additional images arrives (initial elision still triggers past maxImages).
+    const elisionTrigger =
+      checkpoint.elidedImageKeys.size > 0
+        ? normalizedMaxImages + normalizedBatchBuffer
+        : normalizedMaxImages + 1;
+    if (activeImages.length >= elisionTrigger) {
+      for (let idx = normalizedMaxImages; idx < activeImages.length; idx++) {
+        const entry = activeImages[idx];
+        imagePartsToElide.add(entry.partKey);
+        if (entry.imageKey) checkpoint.elidedImageKeys.add(entry.imageKey);
+      }
+    }
+  } else {
+    for (let idx = normalizedMaxImages; idx < activeImages.length; idx++) {
+      imagePartsToElide.add(activeImages[idx].partKey);
     }
   }
 
@@ -248,8 +310,12 @@ export interface ModelPruneResult {
 export function pruneModelMessages(
   messages: Array<Record<string, unknown>>,
   budget: number = TOOL_OUTPUT_TOKEN_BUDGET,
-  minimumSavings: number = PRUNE_MINIMUM_SAVINGS,
+  minimumSavings?: number,
+  checkpoint?: ModelPruneCheckpointState,
 ): ModelPruneResult {
+  const resolvedMinimumSavings =
+    minimumSavings ??
+    (checkpoint ? PRUNE_BATCH_SAVINGS : PRUNE_MINIMUM_SAVINGS);
   // Step 1: Index tool-call args by toolCallId for placeholder building
   const argsById = new Map<string, unknown>();
   for (const msg of messages) {
@@ -264,8 +330,17 @@ export function pruneModelMessages(
     }
   }
 
-  // Step 2: Collect tool-result entries newest→oldest
+  // Step 2: Collect tool-result entries newest→oldest, separating any
+  // previously checkpointed tool outputs so the pruned prefix stays frozen.
   let remainingBudget = budget;
+  const frozenPrunedEntries: Array<{
+    msgIdx: number;
+    partIdx: number;
+    toolName: string;
+    toolCallId: string;
+    output: unknown;
+    tokens: number;
+  }> = [];
   const toolEntries: Array<{
     msgIdx: number;
     partIdx: number;
@@ -297,18 +372,28 @@ export function pruneModelMessages(
       if (part.output == null) continue;
 
       const tokens = countOutputTokens(modelOutputValue);
-      toolEntries.push({
+      const entry = {
         msgIdx: mi,
         partIdx: pi,
         toolName: part.toolName,
         toolCallId: part.toolCallId,
         output: part.output,
         tokens,
-      });
+      };
+      if (
+        checkpoint &&
+        typeof part.toolCallId === "string" &&
+        checkpoint.prunedToolCallIds.has(part.toolCallId)
+      ) {
+        frozenPrunedEntries.push(entry);
+        continue;
+      }
+      toolEntries.push(entry);
     }
   }
 
-  if (toolEntries.length === 0) {
+  const allToolOutputCount = toolEntries.length + frozenPrunedEntries.length;
+  if (allToolOutputCount === 0) {
     return {
       messages,
       prunedCount: 0,
@@ -319,37 +404,69 @@ export function pruneModelMessages(
     };
   }
 
-  const totalToolOutputTokens = toolEntries.reduce((s, e) => s + e.tokens, 0);
+  const totalToolOutputTokens =
+    toolEntries.reduce((s, e) => s + e.tokens, 0) +
+    frozenPrunedEntries.reduce((s, e) => s + e.tokens, 0);
 
-  // Step 3: Determine which to prune
-  let prunedCount = 0;
-  let tokensSaved = 0;
-  const toPrune = new Set<string>();
+  // Step 3: Determine newly prunable entries past the protection window.
+  const newlyPrunable: typeof toolEntries = [];
+  let newTokensSaved = 0;
 
   for (const entry of toolEntries) {
     if (remainingBudget <= 0) {
-      toPrune.add(`${entry.msgIdx}:${entry.partIdx}`);
-      prunedCount++;
+      newlyPrunable.push(entry);
       const args = argsById.get(entry.toolCallId);
       const placeholder = buildPlaceholderFromParts(
         entry.toolName,
         args,
         entry.output,
       );
-      tokensSaved += entry.tokens - safeCountTokens(placeholder);
+      newTokensSaved += entry.tokens - safeCountTokens(placeholder);
       continue;
     }
     remainingBudget -= entry.tokens;
   }
 
-  if (prunedCount === 0 || tokensSaved < minimumSavings) {
+  const toPrune = new Set<string>();
+  let prunedCount = 0;
+  let tokensSaved = 0;
+
+  // Replay previously checkpointed tool results identically so the prompt
+  // prefix stays byte-for-byte stable until the next batch threshold is met.
+  for (const entry of frozenPrunedEntries) {
+    toPrune.add(`${entry.msgIdx}:${entry.partIdx}`);
+    prunedCount++;
+    const args = argsById.get(entry.toolCallId);
+    const placeholder = buildPlaceholderFromParts(
+      entry.toolName,
+      args,
+      entry.output,
+    );
+    tokensSaved += entry.tokens - safeCountTokens(placeholder);
+  }
+
+  const shouldAdvanceBatch =
+    newlyPrunable.length > 0 && newTokensSaved >= resolvedMinimumSavings;
+  if (shouldAdvanceBatch) {
+    for (const entry of newlyPrunable) {
+      toPrune.add(`${entry.msgIdx}:${entry.partIdx}`);
+      if (checkpoint && typeof entry.toolCallId === "string") {
+        checkpoint.prunedToolCallIds.add(entry.toolCallId);
+      }
+      prunedCount++;
+    }
+    tokensSaved += newTokensSaved;
+  }
+
+  if (prunedCount === 0) {
     return {
       messages,
       prunedCount: 0,
       tokensSaved: 0,
       totalToolOutputTokens,
-      toolOutputCount: toolEntries.length,
-      skipReason: prunedCount === 0 ? "within-budget" : "below-minimum-savings",
+      toolOutputCount: allToolOutputCount,
+      skipReason:
+        newlyPrunable.length === 0 ? "within-budget" : "below-minimum-savings",
     };
   }
 
@@ -384,7 +501,7 @@ export function pruneModelMessages(
     prunedCount,
     tokensSaved,
     totalToolOutputTokens,
-    toolOutputCount: toolEntries.length,
+    toolOutputCount: allToolOutputCount,
     skipReason: null,
   };
 }

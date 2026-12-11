@@ -329,7 +329,8 @@ describe("paid 480K context through the shared Agent runner", () => {
   );
 
   it.each([
-    ["a smaller transparent fallback", ["x-ai/grok-4.6"], 468_000],
+    ["a smaller transparent fallback", ["x-ai/grok-4.5"], 468_000],
+    ["a price-cliff transparent fallback", ["x-ai/grok-4.6"], 195_000],
     ["an unverified fallback", ["vendor/unknown-model"], 276_000],
   ])("bounds the budget by %s", async (_label, fallbacks, budget) => {
     mockFallbackSlugs.mockReturnValue(fallbacks);
@@ -354,7 +355,7 @@ describe("paid 480K context through the shared Agent runner", () => {
       fits.prepareStep({ steps: [], stepNumber: 0, messages }),
     ).resolves.toBeDefined();
 
-    mockFallbackSlugs.mockReturnValue([...FULL_ROUTE, "x-ai/grok-4.6"]);
+    mockFallbackSlugs.mockReturnValue([...FULL_ROUTE, "x-ai/grok-4.5"]);
     const overflow = await start(createContext(), newState());
     await expect(
       overflow.prepareStep({ steps: [], stepNumber: 0, messages }),
@@ -387,7 +388,7 @@ describe("paid 480K context through the shared Agent runner", () => {
       fits.prepareStep({ steps: [], stepNumber: 0, messages }),
     ).resolves.toBeDefined();
 
-    mockFallbackSlugs.mockReturnValue([...FULL_ROUTE, "x-ai/grok-4.6"]);
+    mockFallbackSlugs.mockReturnValue([...FULL_ROUTE, "x-ai/grok-4.5"]);
     const state = newState();
     const overflow = await start(createContext({ tools }), state);
     expect(state.ctxUsage.maxTokens).toBe(468_000);

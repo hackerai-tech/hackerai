@@ -9,6 +9,7 @@ import { createBrowserHandoffNoteProjector } from "@/lib/ai/browser-handoff/cont
 import {
   limitModelImageToolResults,
   pruneModelMessages,
+  type ModelPruneCheckpointState,
 } from "@/lib/chat/compaction/prune-tool-outputs";
 import { POST_SUMMARIZATION_CONTINUATION_PROMPT } from "@/lib/chat/post-summarization-continuation";
 import {
@@ -144,6 +145,10 @@ export function createSubagentModelContext(
       options.usageTracker.accumulateSummarization(usage),
   });
   let checkpoint: RollingModelContextCheckpoint | undefined;
+  const modelPruneCheckpoint: ModelPruneCheckpointState = {
+    prunedToolCallIds: new Set<string>(),
+    elidedImageKeys: new Set<string>(),
+  };
   let checkpointCreatedThisAttempt = false;
   let summaryCount = 0;
   let lastProviderInputTokens = 0;
@@ -278,10 +283,17 @@ export function createSubagentModelContext(
         ),
       );
       let compactedPrefixLength: number | undefined;
+      const estimateImageCheckpoint: ModelPruneCheckpointState = {
+        prunedToolCallIds: new Set(modelPruneCheckpoint.prunedToolCallIds),
+        elidedImageKeys: new Set(modelPruneCheckpoint.elidedImageKeys),
+      };
       const estimatedTokens =
         estimateSummaryInputTokens(
-          limitModelImageToolResults(rolling as Array<Record<string, unknown>>)
-            .messages as ModelMessage[],
+          limitModelImageToolResults(
+            rolling as Array<Record<string, unknown>>,
+            undefined,
+            estimateImageCheckpoint,
+          ).messages as ModelMessage[],
         ) + overheadTokens;
       if (
         (lastProviderInputTokens > budget.thresholdTokens ||
@@ -339,6 +351,8 @@ export function createSubagentModelContext(
               ),
               rawMessageCursor: rawMessages.length,
             };
+            modelPruneCheckpoint.prunedToolCallIds.clear();
+            modelPruneCheckpoint.elidedImageKeys.clear();
             checkpointCreatedThisAttempt = true;
             rolling = next.baseMessages;
             compactedPrefixLength = next.summaryMessageCount;
@@ -359,8 +373,14 @@ export function createSubagentModelContext(
         compactedPrefixLength,
       );
       const prepared = pruneModelMessages(
-        limitModelImageToolResults(projected as Array<Record<string, unknown>>)
-          .messages,
+        limitModelImageToolResults(
+          projected as Array<Record<string, unknown>>,
+          undefined,
+          modelPruneCheckpoint,
+        ).messages,
+        undefined,
+        undefined,
+        modelPruneCheckpoint,
       ).messages as ModelMessage[];
       const preparedTokens =
         estimateSummaryInputTokens(prepared) + overheadTokens;

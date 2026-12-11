@@ -418,9 +418,11 @@ describe("fitsAgentRecoveryContext", () => {
       // Paid Kimi keeps its transparent Grok fallback, so Grok bounds it.
       ["moonshotai/kimi-k3", ["x-ai/grok-4.6"]],
     ] as const) {
-      expect(fits(modelId, 448_000, fallbacks && [...fallbacks])).toBe(true);
-      expect(fits(modelId, 448_001, fallbacks && [...fallbacks])).toBe(false);
+      expect(fits(modelId, 175_500, fallbacks && [...fallbacks])).toBe(true);
+      expect(fits(modelId, 175_501, fallbacks && [...fallbacks])).toBe(false);
     }
+    expect(fits("x-ai/grok-4.5", 448_000)).toBe(true);
+    expect(fits("x-ai/grok-4.5", 448_001)).toBe(false);
     expect(fits("moonshotai/kimi-k3", 480_000)).toBe(true);
   });
 

@@ -1,5 +1,21 @@
 import { isInferenceCyberModel } from "./inference";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "./grok-bedrock";
 import type { ModelMessage } from "ai";
+
+/**
+ * Models/routes that require explicit `cache_control: { type: "ephemeral" }`
+ * breakpoints for provider prompt caching: Anthropic models and Grok 4.6 on
+ * Amazon Bedrock (`supports_implicit_caching: false`, zero cache-write surcharge).
+ */
+export function supportsExplicitPromptCaching(
+  requestedModelSlug: string,
+  modelName?: string,
+): boolean {
+  return (
+    requestedModelSlug.startsWith("anthropic/") ||
+    modelName === GROK_4_6_BEDROCK_MODEL_KEY
+  );
+}
 
 type PromptCacheOptions = {
   openrouter?: {
@@ -27,8 +43,11 @@ export function buildPromptCacheOptions(
 export function addPromptCacheBreakpoints(
   messages: ModelMessage[],
   requestedModelSlug: string,
+  modelName?: string,
 ): ModelMessage[] {
-  if (!requestedModelSlug.startsWith("anthropic/")) return messages;
+  if (!supportsExplicitPromptCaching(requestedModelSlug, modelName)) {
+    return messages;
+  }
   const marker = { cacheControl: { type: "ephemeral" } };
   // Re-decoration must not retain old rolling markers from a prior request.
   // Only cache hints are removed; reasoning signatures and all other metadata
