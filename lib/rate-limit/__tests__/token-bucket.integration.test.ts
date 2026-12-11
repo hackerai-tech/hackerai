@@ -687,6 +687,13 @@ describe("token-bucket async functions", () => {
           expect(mockRefundToBalance).toHaveBeenCalledWith(
             "user-123",
             debit[1],
+            [
+              {
+                operationId: debit[3],
+                amountPoints: debit[1],
+                remainingPoints: 0,
+              },
+            ],
           );
         } else {
           expect(mockRefundToBalance).not.toHaveBeenCalled();
@@ -880,6 +887,7 @@ describe("token-bucket async functions", () => {
         "user-123",
         36,
         undefined,
+        expect.any(String),
       );
     });
 
@@ -980,14 +988,22 @@ describe("token-bucket async functions", () => {
         {
           pointsDeducted: 17,
           extraUsagePointsDeducted: 38,
+          extraUsageDebits: [
+            { operationId: "admission", remainingPoints: 24 },
+            { operationId: "step", remainingPoints: 14 },
+          ],
         },
       );
 
-      expect(mockRefundToBalance).toHaveBeenCalledWith("user-123", 19);
+      expect(mockRefundToBalance).toHaveBeenCalledWith("user-123", 19, [
+        { operationId: "step", amountPoints: 14, remainingPoints: 0 },
+        { operationId: "admission", amountPoints: 5, remainingPoints: 19 },
+      ]);
       expect(mockHincrbyFn).not.toHaveBeenCalled();
       expect(result).toEqual({
         includedPointsDeducted: 17,
         extraUsagePointsDeducted: 19,
+        extraUsageDebits: [{ operationId: "admission", remainingPoints: 19 }],
         uncoveredPoints: 0,
         usageDeductionFailed: false,
       });
@@ -1866,6 +1882,7 @@ describe("token-bucket async functions", () => {
         {
           pointsDeducted: 0,
           extraUsagePointsDeducted: 8,
+          extraUsageDebits: [{ operationId: "admission", remainingPoints: 8 }],
         },
       );
 
@@ -1874,10 +1891,18 @@ describe("token-bucket async functions", () => {
         "user-123",
         52,
         undefined,
+        expect.any(String),
       );
       expect(result).toEqual({
         includedPointsDeducted: 0,
         extraUsagePointsDeducted: 60,
+        extraUsageDebits: [
+          { operationId: "admission", remainingPoints: 8 },
+          {
+            operationId: mockDeductFromBalance.mock.calls[0][3],
+            remainingPoints: 52,
+          },
+        ],
         uncoveredPoints: 0,
         usageDeductionFailed: false,
       });
@@ -1920,6 +1945,7 @@ describe("token-bucket async functions", () => {
         "user-123",
         60,
         undefined,
+        expect.any(String),
       );
       expect(result).toMatchObject({
         includedPointsDeducted: 40,
@@ -1974,10 +2000,17 @@ describe("token-bucket async functions", () => {
         "user-123",
         44,
         undefined,
+        expect.any(String),
       );
       expect(result).toEqual({
         includedPointsDeducted: 16,
         extraUsagePointsDeducted: 44,
+        extraUsageDebits: [
+          {
+            operationId: mockDeductFromBalance.mock.calls[0][3],
+            remainingPoints: 44,
+          },
+        ],
         uncoveredPoints: 0,
         usageDeductionFailed: false,
       });
@@ -2019,6 +2052,7 @@ describe("token-bucket async functions", () => {
         "user-123",
         44,
         undefined,
+        expect.any(String),
       );
       expect(result).toEqual({
         includedPointsDeducted: 16,
@@ -2159,6 +2193,7 @@ describe("token-bucket async functions", () => {
         "user-123",
         44,
         undefined,
+        expect.any(String),
       );
       expect(result).toEqual({
         includedPointsDeducted: 16,
@@ -2237,10 +2272,17 @@ describe("token-bucket async functions", () => {
         "user-123",
         33,
         undefined,
+        expect.any(String),
       );
       expect(result).toEqual({
         includedPointsDeducted: 10,
         extraUsagePointsDeducted: 33,
+        extraUsageDebits: [
+          {
+            operationId: mockDeductFromBalance.mock.calls[0][3],
+            remainingPoints: 33,
+          },
+        ],
         uncoveredPoints: 0,
         usageDeductionFailed: false,
       });
@@ -2261,10 +2303,17 @@ describe("token-bucket async functions", () => {
         "user-123",
         43,
         undefined,
+        expect.any(String),
       );
       expect(result).toEqual({
         includedPointsDeducted: 0,
         extraUsagePointsDeducted: 43,
+        extraUsageDebits: [
+          {
+            operationId: mockDeductFromBalance.mock.calls[0][3],
+            remainingPoints: 43,
+          },
+        ],
         uncoveredPoints: 0,
         usageDeductionFailed: false,
       });
@@ -2370,10 +2419,17 @@ describe("token-bucket async functions", () => {
         "user-123",
         43,
         undefined,
+        expect.any(String),
       );
       expect(result).toEqual({
         includedPointsDeducted: 0,
         extraUsagePointsDeducted: 43,
+        extraUsageDebits: [
+          {
+            operationId: mockDeductFromBalance.mock.calls[0][3],
+            remainingPoints: 43,
+          },
+        ],
         uncoveredPoints: 0,
         usageDeductionFailed: false,
       });

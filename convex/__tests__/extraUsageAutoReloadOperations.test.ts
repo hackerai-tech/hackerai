@@ -17,6 +17,7 @@ jest.mock("convex/values", () => ({
     null: jest.fn(() => "null"),
     optional: jest.fn(() => "optional"),
     object: jest.fn(() => "object"),
+    array: jest.fn(() => "array"),
     union: jest.fn(() => "union"),
     literal: jest.fn(() => "literal"),
   },

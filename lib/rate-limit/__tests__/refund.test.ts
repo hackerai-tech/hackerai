@@ -33,7 +33,9 @@ describe("UsageRefundTracker", () => {
     );
   });
 
-  const createTracker = () => {
+  const createTracker = (
+    extraUsageDebits?: RateLimitInfo["extraUsageDebits"],
+  ) => {
     let RefundTracker: typeof import("../refund").UsageRefundTracker;
     jest.isolateModules(() => {
       jest.doMock("../token-bucket", () => ({ refundUsage }));
@@ -47,6 +49,7 @@ describe("UsageRefundTracker", () => {
       limit: 1_000,
       pointsDeducted: 100,
       extraUsagePointsDeducted: 50,
+      extraUsageDebits,
     });
     return tracker;
   };
@@ -178,20 +181,27 @@ describe("UsageRefundTracker", () => {
       })
       .mockResolvedValueOnce({
         includedPointsRefunded: 0,
-        extraUsagePointsRefunded: 50,
+        extraUsagePointsRefunded: 75,
         includedRefundFailed: false,
         extraUsageRefundFailed: false,
       });
-    const tracker = createTracker();
+    const admission = { operationId: "admission", remainingPoints: 50 };
+    const step = { operationId: "step", remainingPoints: 25 };
+    const tracker = createTracker([admission]);
+    tracker.addDeductions({
+      includedPointsDeducted: 0,
+      extraUsagePointsDeducted: 25,
+      extraUsageDebits: [step],
+    });
 
     await expect(tracker.refundWithResult()).resolves.toMatchObject({
       status: "partial",
       includedPointsRefunded: 100,
-      extraUsagePointsRemaining: 50,
+      extraUsagePointsRemaining: 75,
     });
     await expect(tracker.refundWithResult()).resolves.toMatchObject({
       status: "refunded",
-      extraUsagePointsRefunded: 50,
+      extraUsagePointsRefunded: 75,
       includedPointsRemaining: 0,
       extraUsagePointsRemaining: 0,
     });
@@ -204,18 +214,20 @@ describe("UsageRefundTracker", () => {
       "user-123",
       "pro",
       100,
-      50,
+      75,
       undefined,
       expect.any(String),
+      [admission, step],
     );
     expect(refundUsage).toHaveBeenNthCalledWith(
       2,
       "user-123",
       "pro",
       0,
-      50,
+      75,
       undefined,
       undefined,
+      [admission, step],
     );
   });
 

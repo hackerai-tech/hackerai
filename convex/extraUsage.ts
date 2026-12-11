@@ -1,4 +1,9 @@
-import { recordWalletDebit } from "./lib/settlementReceipts";
+import {
+  getWalletUsageMonth,
+  recordWalletDebit,
+  recordWalletRefund,
+  walletRefundAllocations,
+} from "./lib/settlementReceipts";
 import { getExtraUsageBundle } from "../lib/billing/extra-usage-bundles";
 import {
   internalMutation,
@@ -39,15 +44,10 @@ const sanitizePurchaseError = (error: string): string =>
     .trim()
     .slice(0, MAX_PURCHASE_ERROR_LENGTH);
 
-const currentMonthString = (): string => {
-  const now = new Date();
-  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
-};
-
 const getMonthlySpentPointsForCurrentMonth = (
   settings: Doc<"extra_usage"> | null,
 ): number => {
-  if (!settings || settings.monthly_reset_date !== currentMonthString()) {
+  if (!settings || settings.monthly_reset_date !== getWalletUsageMonth()) {
     return 0;
   }
   return settings.monthly_spent_points ?? 0;
@@ -1021,7 +1021,7 @@ export const deductPoints = mutation({
           }
         : undefined,
       args.settlementDebitSequence,
-      async () => {
+      async (currentMonth) => {
         // Get current settings
         const settings = await ctx.db
           .query("extra_usage")
@@ -1065,10 +1065,6 @@ export const deductPoints = mutation({
             monthlyCapExceeded: false,
           };
         }
-
-        // Calculate current month for tracking
-        const now = new Date();
-        const currentMonth = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
 
         // Reset monthly spending if month changed
         let monthlySpentPoints = settings.monthly_spent_points ?? 0;
@@ -1390,15 +1386,14 @@ export const completeAutoReloadOperation = internalMutation({
 
 /**
  * Refund points to user balance (for failed requests or preflight over-reservations).
- * This is the reverse of deductPoints - adds points back to the balance and
- * decrements current-month spending so refunded reservations do not consume
- * the user's monthly spending cap.
+ * Only proven debits from the current month restore space under its cap.
  */
 export const refundPoints = mutation({
   args: {
     serviceKey: v.string(),
     userId: v.string(),
     amountPoints: v.number(),
+    debits: v.optional(walletRefundAllocations),
   },
   returns: v.object({
     success: v.boolean(),
@@ -1419,42 +1414,57 @@ export const refundPoints = mutation({
       };
     }
 
+    const currentMonth = getWalletUsageMonth();
+    const { balancePoints, currentMonthPoints } = await recordWalletRefund(
+      ctx,
+      args,
+      currentMonth,
+    );
+
     // Get current settings
     const settings = await ctx.db
       .query("extra_usage")
       .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
       .first();
 
+    if (balancePoints === 0) {
+      const balance = settings?.balance_points ?? 0;
+      return {
+        success: true,
+        newBalancePoints: balance,
+        newBalanceDollars: pointsToDollars(balance),
+        noOp: true,
+      };
+    }
+
     if (!settings) {
       // No settings record means no balance to refund to - create one
       await ctx.db.insert("extra_usage", {
         user_id: args.userId,
-        balance_points: args.amountPoints,
+        balance_points: balancePoints,
         updated_at: Date.now(),
       });
 
       convexLogger.info("points_refunded", {
         user_id: args.userId,
-        amount_points: args.amountPoints,
+        amount_points: balancePoints,
         previous_balance_points: 0,
-        new_balance_points: args.amountPoints,
+        new_balance_points: balancePoints,
         created_new_record: true,
       });
 
       return {
         success: true,
-        newBalancePoints: args.amountPoints,
-        newBalanceDollars: pointsToDollars(args.amountPoints),
+        newBalancePoints: balancePoints,
+        newBalanceDollars: pointsToDollars(balancePoints),
       };
     }
 
     const currentBalancePoints = settings.balance_points ?? 0;
-    const newBalancePoints = currentBalancePoints + args.amountPoints;
-    const now = new Date();
-    const currentMonth = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+    const newBalancePoints = currentBalancePoints + balancePoints;
     const newMonthlySpentPoints =
-      settings.monthly_reset_date === currentMonth
-        ? Math.max(0, (settings.monthly_spent_points ?? 0) - args.amountPoints)
+      currentMonthPoints > 0 && settings.monthly_reset_date === currentMonth
+        ? Math.max(0, (settings.monthly_spent_points ?? 0) - currentMonthPoints)
         : undefined;
 
     await ctx.db.patch(settings._id, {
@@ -1467,7 +1477,7 @@ export const refundPoints = mutation({
 
     convexLogger.info("points_refunded", {
       user_id: args.userId,
-      amount_points: args.amountPoints,
+      amount_points: balancePoints,
       previous_balance_points: currentBalancePoints,
       new_balance_points: newBalancePoints,
       ...(newMonthlySpentPoints !== undefined && {
