@@ -165,18 +165,22 @@ export const deliver = internalAction({
       );
       if (blocker) outcome = { status: "canceled", error: blocker };
     }
-    if (!outcome)
-      outcome =
-        variant === "control"
-          ? { status: "canceled", error: "holdout" }
-          : await sendNotice(
-              email!,
-              buildCheckoutRecoveryEmail({
-                appUrl: claim.appUrl,
-                requestedPlan: claim.requestedPlan,
-                unsubscribeToken: claim.unsubscribeToken,
-              }),
-            );
+    if (!outcome && variant === "control")
+      outcome = { status: "canceled", error: "holdout" };
+    if (!outcome) {
+      outcome = await sendNotice(
+        email!,
+        buildCheckoutRecoveryEmail({
+          appUrl: claim.appUrl,
+          requestedPlan: claim.requestedPlan,
+          unsubscribeToken: claim.unsubscribeToken,
+        }),
+      );
+      // Cloudflare may have accepted a message before answering 5xx. Record it
+      // as uncertain so the reminder is never sent twice; 409/429 still retry.
+      if (outcome.status === "retry" && /^http_5/.test(outcome.error ?? ""))
+        outcome = { status: "uncertain", error: outcome.error };
+    }
 
     await ctx.runMutation(internal.checkoutRecovery.finish, {
       recoveryId,

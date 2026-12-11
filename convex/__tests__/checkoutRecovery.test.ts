@@ -203,6 +203,21 @@ test("a throttled send is retried, and Stripe redelivery never queues twice", as
   expect(exposures()).toHaveLength(1);
 });
 
+test("a Cloudflare server error is never resent, since the reminder may have gone out", async () => {
+  const fetch = jest
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValue(
+      Response.json({ errors: [{ code: 10000 }] }, { status: 502 }),
+    );
+  const { enqueue, attempt, rows } = harness();
+
+  await enqueue();
+  await attempt(rows()[0]._id);
+  expect(rows()[0]).toMatchObject({ status: "uncertain", attempts: 1 });
+  await attempt(rows()[0]._id);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 test("the holdout arm is exposed at the same point but gets no email", async () => {
   const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
   flagResult.mockResolvedValue({ enabled: true, variant: "control" });
