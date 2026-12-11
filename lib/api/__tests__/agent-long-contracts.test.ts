@@ -2394,6 +2394,28 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(taskSrc).not.toMatch(/hasObservedUsage\s*=\s*hasObservedUsage/);
   });
 
+  test("parallel title generation and trigger compute do not block zero-usage refunds or rescue release", () => {
+    expect(taskSrc).toContain(
+      "usageTracker.addTitleGenerationCost(costDollars)",
+    );
+    expect(chatHandlerSrc).toContain(
+      "usageTracker.addTitleGenerationCost(costDollars)",
+    );
+
+    const noUsageGuardIdx = taskSrc.indexOf("if (!usageTracker.hasUsage)");
+    const triggerCostAddIdx = taskSrc.indexOf(
+      "usageTracker.addTriggerRunCost(triggerRunCost)",
+    );
+    expect(noUsageGuardIdx).toBeGreaterThan(-1);
+    expect(triggerCostAddIdx).toBeGreaterThan(noUsageGuardIdx);
+
+    const zeroUsageSlice = taskSrc.slice(noUsageGuardIdx, triggerCostAddIdx);
+    expect(zeroUsageSlice).toContain(
+      "releasePaidDailyFreeAllowanceReservation()",
+    );
+    expect(zeroUsageSlice).toContain("usageRefundTracker.refund()");
+  });
+
   test("task catch records structured metadata for dashboard filtering", () => {
     expect(taskSrc).toMatch(/recordAgentLongFailureForDashboard/);
     expect(taskSrc).toMatch(/errorCategory/);

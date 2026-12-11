@@ -34,7 +34,7 @@ describe("BudgetMonitor", () => {
       "pro",
     );
 
-    const decision = monitor.checkAfterStep(0.0005);
+    const decision = monitor.checkAfterStep(0.0005); // 6 billed pts (1.2x) → 76%
 
     expect(decision.type).toBe("continue");
     expect(writer.write).toHaveBeenCalledWith(
@@ -42,7 +42,7 @@ describe("BudgetMonitor", () => {
         type: "data-rate-limit-warning",
         data: expect.objectContaining({
           warningType: "token-bucket",
-          remainingPercent: 25,
+          remainingPercent: 24,
           severity: "info",
         }),
       }),
@@ -60,7 +60,7 @@ describe("BudgetMonitor", () => {
       "pro",
     );
 
-    const decision = monitor.checkAfterStep(0.0005);
+    const decision = monitor.checkAfterStep(0.0005); // 6 billed pts (1.2x) → 91%
 
     expect(decision.type).toBe("continue");
     expect(writer.write).toHaveBeenCalledWith(
@@ -68,7 +68,7 @@ describe("BudgetMonitor", () => {
         type: "data-rate-limit-warning",
         data: expect.objectContaining({
           warningType: "token-bucket",
-          remainingPercent: 10,
+          remainingPercent: 9,
           severity: "warning",
         }),
       }),
@@ -350,9 +350,137 @@ describe("BudgetMonitor", () => {
       }),
     );
   });
+  it("applies 1.2x included billing and 1.5x Extra Usage dollar conversion (1.8x total) on paid overflow", () => {
+    const writer = makeWriter();
+    // $1.00 included remaining (10_000 pts) + $0.90 Extra Usage balance (6_000 pts at 1.5x).
+    // Raw cost of $1.3333 -> 16_000 billed pts (10_000 included + 6_000 extra = $0.90) fits;
+    // $1.34 -> 16_080 billed pts (6_080 extra = $0.912) exceeds the $0.90 balance.
+    const monitor = new BudgetMonitor(
+      {
+        monthlyLimitPoints: 250_000,
+        monthlyRemainingAtStart: 10_000,
+        monthlyResetTime: new Date("2026-06-30T00:00:00.000Z"),
+        extraUsageEnabledAtStart: true,
+        extraUsageHasBalanceAtStart: true,
+        extraUsageBalanceAtStart: 0.9,
+        extraUsageAutoReload: false,
+      },
+      writer,
+      "pro",
+    );
+
+    expect(monitor.checkAfterStep(1.3333)).toEqual({ type: "continue" });
+    expect(monitor.getStopHeadroom()?.remainingPoints).toBe(0);
+
+    const abort = monitor.checkAfterStep(1.34);
+    expect(abort).toMatchObject({
+      type: "abort",
+      details: {
+        capReason: "monthly_exhausted",
+        billingStopReason: "extra_usage_balance_insufficient",
+        overflowDollars: 0.91,
+      },
+    });
+  });
+
+  it("tracks chargeAllUsage runs strictly against Extra Usage without included warnings", () => {
+    const writer = makeWriter();
+    // Pro user with full $25 included balance running an extra-only model with $0.90 balance (6_000 pts).
+    const monitor = new BudgetMonitor(
+      {
+        monthlyLimitPoints: 250_000,
+        monthlyRemainingAtStart: 250_000,
+        monthlyResetTime: new Date("2026-06-30T00:00:00.000Z"),
+        extraUsageEnabledAtStart: true,
+        extraUsageHasBalanceAtStart: true,
+        extraUsageBalanceAtStart: 0.9,
+        extraUsageAutoReload: false,
+        chargeAllUsage: true,
+      },
+      writer,
+      "pro",
+    );
+
+    // $0.50 raw -> 6_000 billed pts -> $0.90 Extra Usage -> exactly fits, no included warning.
+    expect(monitor.checkAfterStep(0.5)).toEqual({ type: "continue" });
+    expect(writer.write).not.toHaveBeenCalled();
+    expect(monitor.getStopHeadroom()?.remainingPoints).toBe(0);
+
+    // $0.51 raw -> 6_120 billed pts -> $0.918 Extra Usage -> aborts even though included is full.
+    expect(monitor.checkAfterStep(0.51)).toMatchObject({
+      type: "abort",
+      details: {
+        capReason: "monthly_exhausted",
+        billingStopReason: "extra_usage_balance_insufficient",
+      },
+    });
+  });
 });
 
 describe("captureBudgetSnapshot", () => {
+  it("restores upfront pointsDeducted so preflight reservations are not double-counted mid-stream", () => {
+    // Pre-run remaining was 100_000; checkTokenBucketLimit reserved 30_000, leaving 70_000.
+    const rateLimitInfo: RateLimitInfo = {
+      remaining: 70_000,
+      resetTime: new Date("2026-06-30T00:00:00.000Z"),
+      limit: 250_000,
+      pointsDeducted: 30_000,
+      monthly: {
+        remaining: 70_000,
+        limit: 250_000,
+        resetTime: new Date("2026-06-30T00:00:00.000Z"),
+      },
+    };
+    const snapshot = captureBudgetSnapshot({
+      rateLimitInfo,
+      extraUsageConfig: undefined,
+      subscription: "pro",
+    });
+
+    expect(snapshot).toMatchObject({
+      monthlyLimitPoints: 250_000,
+      monthlyRemainingAtStart: 100_000,
+      chargeAllUsage: false,
+      applyUsageMultiplier: true,
+    });
+
+    // A $7.00 raw step costs 84_000 billed points (< 100_000 pre-run remaining)
+    // and must continue rather than aborting prematurely at 70_000.
+    const monitor = new BudgetMonitor(snapshot!, makeWriter(), "pro");
+    expect(monitor.checkAfterStep(7.0)).toEqual({ type: "continue" });
+  });
+
+  it("clamps restored monthlyRemainingAtStart to monthlyLimitPoints and captures chargeAllUsage", () => {
+    const rateLimitInfo: RateLimitInfo = {
+      remaining: 245_000,
+      resetTime: new Date("2026-06-30T00:00:00.000Z"),
+      limit: 250_000,
+      pointsDeducted: 10_000,
+      monthly: {
+        remaining: 245_000,
+        limit: 250_000,
+        resetTime: new Date("2026-06-30T00:00:00.000Z"),
+      },
+    };
+
+    const snapshot = captureBudgetSnapshot({
+      rateLimitInfo,
+      extraUsageConfig: {
+        enabled: true,
+        hasBalance: true,
+        balanceDollars: 20,
+        autoReloadEnabled: false,
+        chargeAllUsage: true,
+      },
+      subscription: "pro",
+    });
+
+    expect(snapshot).toMatchObject({
+      monthlyRemainingAtStart: 250_000,
+      chargeAllUsage: true,
+    });
+  });
+
   it("includes monthly extra-usage remaining for mid-stream guardrails", () => {
     const rateLimitInfo: RateLimitInfo = {
       remaining: 10,
@@ -471,19 +599,19 @@ describe("BudgetMonitor stop headroom", () => {
     const monitor = new BudgetMonitor(noExtraUsage, makeWriter(), "pro");
     // A run starting near its limit has no step cost to project from yet.
     expect(monitor.getStopHeadroom()).toBeUndefined();
-    monitor.checkAfterStep(0.0005); // 5 points → 85%
+    monitor.checkAfterStep(0.0005); // 6 billed points (1.2x) → 86%
     expect(monitor.getStopHeadroom()).toEqual({
-      remainingPoints: 15,
-      recentStepCostPoints: 5,
-      usedPercent: 85,
+      remainingPoints: 14,
+      recentStepCostPoints: 6,
+      usedPercent: 86,
     });
-    monitor.checkAfterStep(0.0011); // a 6-point step
-    for (const cost of [0.0012, 0.0013, 0.0014]) monitor.checkAfterStep(cost);
-    // The expensive step has left the recent window.
+    monitor.checkAfterStep(0.001); // 12 total billed points (a 6-point step)
+    for (const cost of [0.0011, 0.0012, 0.0013]) monitor.checkAfterStep(cost);
+    // Costs map to 14, 15, 16 billed points (2, 1, 1); the 6-point step left the window.
     expect(monitor.getStopHeadroom()).toEqual({
-      remainingPoints: 6,
-      recentStepCostPoints: 1,
-      usedPercent: 94,
+      remainingPoints: 4,
+      recentStepCostPoints: 2,
+      usedPercent: 96,
     });
   });
 
@@ -498,12 +626,12 @@ describe("BudgetMonitor stop headroom", () => {
     [
       "a balance covers some overflow",
       { extraUsageAutoReload: false, extraUsageBalanceAtStart: 0.002 },
-      20,
+      13, // floor(0.002 / 1.5 * 10_000) Extra Usage budget points
     ],
     [
       "a monthly cap limits auto-reload",
       { extraUsageMonthlyRemainingAtStart: 0.001 },
-      10,
+      6, // floor(0.001 / 1.5 * 10_000) Extra Usage budget points
     ],
   ])("counts extra usage when %s", (_, overrides, overflowPoints) => {
     const monitor = new BudgetMonitor(
@@ -511,8 +639,8 @@ describe("BudgetMonitor stop headroom", () => {
       makeWriter(),
       "pro",
     );
-    monitor.checkAfterStep(0.0011);
-    expect(monitor.getStopHeadroom()?.remainingPoints).toBe(9 + overflowPoints);
+    monitor.checkAfterStep(0.0011); // ceil(0.0011 * 10_000 * 1.2) = 14 billed points -> 6 remaining
+    expect(monitor.getStopHeadroom()?.remainingPoints).toBe(6 + overflowPoints);
   });
 
   it("reports no stop when uncapped auto-reload absorbs overflow", () => {

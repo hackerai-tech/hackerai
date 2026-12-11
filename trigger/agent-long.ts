@@ -3786,8 +3786,7 @@ export const agentLongTask = task({
                   writer,
                   (title) => updateChatTitle({ chatId, title }),
                   (costDollars) => {
-                    usageTracker.providerCost += costDollars;
-                    usageTracker.nonModelCost += costDollars;
+                    usageTracker.addTitleGenerationCost(costDollars);
                     chatLogger?.getBuilder().addToolCost(costDollars);
                   },
                 )
@@ -4104,20 +4103,22 @@ export const agentLongTask = task({
                   usageTracker.nonModelCost += sandboxCost;
                   chatLogger?.getBuilder().addToolCost(sandboxCost);
                 }
+                if (!usageTracker.hasUsage) {
+                  // Release an unused rescue lease and refund any preflight
+                  // reservation so a failed or canceled start with no model or
+                  // sandbox work does not consume credits or hold the 6h lease.
+                  if (paidDailyFreeAllowanceReservation) {
+                    await releasePaidDailyFreeAllowanceReservation();
+                    hasRecordedUsage = paidDailyFreeAllowanceFinalized;
+                  }
+                  await usageRefundTracker.refund().catch(() => {});
+                  return;
+                }
                 const triggerRunUsage = getTriggerRunUsage();
                 const triggerRunCost = triggerRunUsage.totalCostDollars;
                 if (triggerRunCost > 0) {
                   usageTracker.addTriggerRunCost(triggerRunCost);
                   chatLogger?.getBuilder().addToolCost(triggerRunCost);
-                }
-                if (!usageTracker.hasUsage) {
-                  // Release an unused rescue lease so a failed provider start
-                  // does not block the user's next sequential rescue.
-                  if (paidDailyFreeAllowanceReservation) {
-                    await releasePaidDailyFreeAllowanceReservation();
-                    hasRecordedUsage = paidDailyFreeAllowanceFinalized;
-                  }
-                  return;
                 }
                 hasRecordedUsage = true;
                 const settled = await settleFinalChatUsage({

@@ -1275,8 +1275,7 @@ export const createChatHandler = () => {
                   writer,
                   (title) => updateChatTitle({ chatId, title }),
                   (costDollars) => {
-                    usageTracker.providerCost += costDollars;
-                    usageTracker.nonModelCost += costDollars;
+                    usageTracker.addTitleGenerationCost(costDollars);
                     chatLogger?.getBuilder().addToolCost(costDollars);
                   },
                 )
@@ -1502,12 +1501,14 @@ export const createChatHandler = () => {
                     sandboxCostRecorded = true;
 
                     if (!usageTracker.hasUsage) {
-                      // Release an unused rescue lease so a failed provider start
-                      // does not block the user's next sequential rescue.
+                      // Release an unused rescue lease and refund any preflight
+                      // reservation so a failed provider start does not charge
+                      // preflight or block the user's next sequential rescue.
                       if (paidDailyFreeAllowanceReservation) {
                         await releasePaidDailyFreeAllowanceReservation();
                         hasRecordedUsage = paidDailyFreeAllowanceFinalized;
                       }
+                      await usageRefundTracker.refund();
                       // Nothing billable survived, but discarded retries were
                       // still incurred. Report them without charging.
                       await reportIncompleteAskUsageCost?.("settlement");

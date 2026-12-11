@@ -290,6 +290,7 @@ it("attributes the first title wait separately from settlement in every finishin
     });
     const releaseFreeRunLockOnce = jest.fn(async () => {});
     const reportIncompleteAskUsageCost = jest.fn(async () => {});
+    const refundUsage = jest.fn(async () => {});
     const helperText = ts.transpile(`(${usageHelper!.getText(source)})`);
     const deductAccumulatedUsage = vm.runInNewContext(helperText, {
       observeFinish,
@@ -299,6 +300,7 @@ it("attributes the first title wait separately from settlement in every finishin
       sandboxCostRecorded: false,
       getSandboxSessionUsage: () => sandbox.promise,
       usageTracker: { hasUsage: false },
+      usageRefundTracker: { refund: refundUsage },
       paidDailyFreeAllowanceReservation: null,
       releaseFreeRunLockOnce,
       reportIncompleteAskUsageCost,
@@ -327,6 +329,7 @@ it("attributes the first title wait separately from settlement in every finishin
     // Usage settlement no longer releases the free run lock: both finalizers
     // hold it until the final persist and activation count complete.
     expect(releaseFreeRunLockOnce).not.toHaveBeenCalled();
+    expect(refundUsage).toHaveBeenCalledTimes(1);
     expect(reportIncompleteAskUsageCost).toHaveBeenCalledWith("settlement");
     expect(jest.getTimerCount()).toBe(0);
   }

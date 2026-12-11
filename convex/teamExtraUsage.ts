@@ -747,8 +747,9 @@ export const completeTeamAutoReloadOperation = internalMutation({
 });
 
 /**
- * Refund points to team balance (for failed requests).
- * Also decrements member's monthly_spent so they can spend again later.
+ * Refund points to team balance (for failed requests or preflight over-reservations).
+ * Also decrements current-month team and member monthly_spent so refunded
+ * reservations do not consume monthly spending caps.
  */
 export const refundTeamPoints = mutation({
   args: {
@@ -794,14 +795,22 @@ export const refundTeamPoints = mutation({
       };
     }
 
+    const currentMonth = currentMonthString();
     const newBalancePoints = (team.balance_points ?? 0) + args.amountPoints;
+    const newTeamMonthlySpent =
+      team.monthly_reset_date === currentMonth
+        ? Math.max(0, (team.monthly_spent_points ?? 0) - args.amountPoints)
+        : undefined;
 
     await ctx.db.patch(team._id, {
       balance_points: newBalancePoints,
+      ...(newTeamMonthlySpent !== undefined && {
+        monthly_spent_points: newTeamMonthlySpent,
+      }),
       updated_at: Date.now(),
     });
 
-    // Decrement member's monthly spent to free up their cap
+    // Decrement member's current-month spent to free up their cap
     const member = await ctx.db
       .query("team_member_usage")
       .withIndex("by_org_user", (q) =>
@@ -809,7 +818,11 @@ export const refundTeamPoints = mutation({
       )
       .first();
 
-    if (member) {
+    if (
+      member &&
+      (member.monthly_reset_date === undefined ||
+        member.monthly_reset_date === currentMonth)
+    ) {
       const newSpent = Math.max(
         0,
         (member.monthly_spent_points ?? 0) - args.amountPoints,
@@ -825,6 +838,9 @@ export const refundTeamPoints = mutation({
       user_id: args.userId,
       amount_points: args.amountPoints,
       new_balance_points: newBalancePoints,
+      ...(newTeamMonthlySpent !== undefined && {
+        team_monthly_spent_points: newTeamMonthlySpent,
+      }),
     });
 
     return {
