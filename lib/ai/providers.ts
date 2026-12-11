@@ -9,6 +9,7 @@ import {
   DEEPSEEK_1017_CANONICAL_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
 import {
+  ERGO_1_CANONICAL_SLUG,
   ERGO_1_SLUG,
   MAX_ERGO_MODEL_KEY,
 } from "@/lib/experiments/max-ergo-keys";
@@ -1314,17 +1315,75 @@ export const DEEPSEEK_V4_PRO_0813_SLUG = "deepseek/deepseek-v4-pro-0813";
 export const AMAZON_ERGO_1_SLUG = "amazon/ergo-1.0";
 export const ABUSE_REVIEW_MODEL_KEY = "abuse-review-model";
 
+/**
+ * Preferred OpenRouter endpoint order for DeepSeek V4.1 Flash within the
+ * account's Allowed Providers. Uses exact variant slugs where providers also
+ * expose higher-cost `/fast` tiers, keeping `allow_fallbacks: true` for
+ * resilience and cross-model fallbacks.
+ */
+export const DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING: {
+  order: string[];
+  allow_fallbacks: true;
+} = {
+  order: [
+    "morph/fp8",
+    "inference-net/fp8",
+    "inference-net/us",
+    "reka",
+    "fireworks/spot",
+    "together/spot",
+    "modal",
+    "fireworks",
+    "baseten",
+    "together",
+    "google-vertex/global",
+  ],
+  allow_fallbacks: true,
+};
+
+/**
+ * Preferred OpenRouter endpoint order for Amazon Ergo 1.0 within the account's
+ * Allowed Providers. Prefers lower-cost, lower-TTFT ZDR endpoints first,
+ * Bedrock global over Bedrock US, and places Reka last due to higher cache-read
+ * pricing, while keeping `allow_fallbacks: true`.
+ */
+export const ERGO_1_PROVIDER_ROUTING: {
+  order: string[];
+  allow_fallbacks: true;
+} = {
+  order: [
+    "inference-net/mxfp4",
+    "morph/fp4",
+    "amazon-bedrock/global",
+    "amazon-bedrock/us",
+    "reka",
+  ],
+  allow_fallbacks: true,
+};
+
 export const getOpenRouterProviderRoutingForModel = (
   modelSlug: string,
   modelName?: string,
 ):
   | { sort: "latency"; data_collection: "deny" }
   | typeof AMAZON_BEDROCK_ONLY_ROUTING
+  | typeof DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING
+  | typeof ERGO_1_PROVIDER_ROUTING
   | undefined => {
-  // Max pins Grok 4.6 to Amazon Bedrock. Ergo uses every OpenRouter
-  // provider; the shared transport keeps each request zero-data-retention.
+  // Max pins Grok 4.6 to Amazon Bedrock. DeepSeek V4.1 Flash and Ergo 1.0
+  // prefer cheaper, fast ZDR endpoints in order with fallbacks enabled; the
+  // shared transport keeps every request zero-data-retention.
   if (modelName === GROK_4_6_BEDROCK_MODEL_KEY) {
     return AMAZON_BEDROCK_ONLY_ROUTING;
+  }
+  if (
+    modelSlug === DEEPSEEK_1017_SLUG ||
+    modelSlug === DEEPSEEK_1017_CANONICAL_SLUG
+  ) {
+    return DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING;
+  }
+  if (modelSlug === ERGO_1_SLUG || modelSlug === ERGO_1_CANONICAL_SLUG) {
+    return ERGO_1_PROVIDER_ROUTING;
   }
   if (modelSlug === GLM_5_3_FLASH_SLUG) {
     return { sort: "latency", data_collection: "deny" };
