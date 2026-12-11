@@ -26,6 +26,7 @@ export function paymentRiskShadowEnabled(): boolean {
 
 export type PaymentRiskShadowIntakeStatus =
   | AutoReloadIneligibleReason
+  | "environment_mismatch"
   | "not_personal_owner"
   | "after_cutoff"
   | "qualified"
@@ -57,6 +58,14 @@ export async function observeAutoReloadPayment(
   const invoice = await stripe.invoices.retrieve(args.invoiceId, {
     expand: ["payments"],
   });
+  const target = process.env.VERCEL_ENV;
+  if (
+    (target !== "production" &&
+      target !== "preview" &&
+      target !== "development") ||
+    invoice.livemode !== (target === "production")
+  )
+    return "environment_mismatch";
   const qualified = qualifyAutoReloadInvoice(invoice);
   if (!qualified.qualified) return qualified.reason;
   const paymentIntentId = invoicePaymentIntentId(invoice);

@@ -322,7 +322,8 @@ export const reviewMessages = query({
     if (
       !review ||
       review.state !== "running" ||
-      review.trigger_run_id !== args.runId
+      review.trigger_run_id !== args.runId ||
+      (await isUserDeletionFenced(ctx.db, review.user_id))
     )
       return null;
     return await readReviewMessageExcerpt(ctx, {
@@ -330,6 +331,7 @@ export const reviewMessages = query({
       from: review.trigger_at - PAYMENT_RISK_SHADOW_READ_WINDOW_MS,
       to: review.trigger_at,
       keep: "newest",
+      asOfCutoff: true,
       messageChars: REVIEW_MESSAGE_CHARS,
       totalChars: Number.POSITIVE_INFINITY,
     });

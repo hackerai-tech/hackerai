@@ -347,6 +347,7 @@ describe("claimed review", () => {
     const message = (text: string, at: number) => ({
       _id: text,
       _creationTime: at,
+      update_time: at,
       user_id: USER,
       chat_id: "chat_1",
       role: "user",
@@ -359,11 +360,19 @@ describe("claimed review", () => {
       message("too early", triggerAt - 25 * HOUR),
       message("before trigger", triggerAt - HOUR),
       message("after trigger", triggerAt + MINUTE),
+      {
+        ...message("edited later", triggerAt - MINUTE),
+        update_time: triggerAt,
+      },
+      {
+        ...message("private handoff", triggerAt - MINUTE),
+        is_browser_handoff: true,
+      },
     ];
     const { reviewMessages } = await shadow();
     expect(await reviewMessages.handler(createCtx(tables), claimArgs)).toEqual({
       messages: [{ role: "user", text: "before trigger" }],
-      truncated: false,
+      truncated: true,
     });
     expect(
       await reviewMessages.handler(createCtx(tables), {

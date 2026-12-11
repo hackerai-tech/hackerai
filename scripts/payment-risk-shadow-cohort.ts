@@ -25,7 +25,8 @@ cohort. The file holds 1-${MAX_ENTRIES} entries of {"stripeCustomerId", "chicago
 Stripe and WorkOS exactly as the live webhook does; only invoices paid before
 --cutoff count, and each review reads messages only up to its own trigger
 payment. Without --execute nothing is written or queued.
-Environment: NEXT_PUBLIC_CONVEX_URL, CONVEX_SERVICE_ROLE_KEY, STRIPE_SECRET_KEY,
+Environment: VERCEL_ENV (production for live Stripe, preview or development for test),
+NEXT_PUBLIC_CONVEX_URL, CONVEX_SERVICE_ROLE_KEY, STRIPE_SECRET_KEY,
 WORKOS_API_KEY, and TRIGGER_SECRET_KEY with --execute.`;
 
 /** A day never legitimately holds more auto-reload invoices than this. */
@@ -186,6 +187,8 @@ export async function main(
       } catch {
         throw new CliError("cohort_unavailable");
       }
+      if (invoices.length >= MAX_DAY_INVOICES)
+        throw new CliError("cohort_unavailable");
       // Payment order, so a review is due exactly at the fifth payment.
       const candidates = invoices
         .filter((invoice) => {
@@ -224,7 +227,6 @@ export async function main(
       results.push({
         entry: index,
         invoicesListed: invoices.length,
-        listCapped: invoices.length >= MAX_DAY_INVOICES,
         candidates: candidates.length,
         statuses,
       });

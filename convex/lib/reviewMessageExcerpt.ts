@@ -35,6 +35,7 @@ export async function readReviewMessageExcerpt(
     from: number;
     to: number;
     keep: "oldest" | "newest";
+    asOfCutoff?: boolean;
     messageChars: number;
     totalChars: number;
   },
@@ -66,6 +67,7 @@ export async function readReviewMessageExcerpt(
     if (
       message.source_message_id !== undefined ||
       message.is_hidden === true ||
+      (args.asOfCutoff && message.is_browser_handoff === true) ||
       (message.role !== "user" && message.role !== "assistant")
     ) {
       continue;
@@ -85,6 +87,11 @@ export async function readReviewMessageExcerpt(
       chatDeleting.set(message.chat_id, deleting);
     }
     if (deleting) continue;
+    if (args.asOfCutoff && message.update_time >= args.to) {
+      // The original text at payment time is unavailable after an edit.
+      truncated = true;
+      continue;
+    }
     const { text, truncated: messageTruncated } =
       extractMessageTextWithCoverage(message.parts, args.messageChars);
     truncated ||= messageTruncated;

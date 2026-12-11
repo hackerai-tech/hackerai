@@ -41,6 +41,7 @@ const recordedOutcome = () =>
 
 beforeEach(() => {
   jest.clearAllMocks();
+  process.env.NEXT_PUBLIC_CONVEX_URL = payload.convexUrl;
   process.env.CONVEX_SERVICE_ROLE_KEY = "synthetic-service-key";
   convex.query.mockResolvedValue({
     messages: [
@@ -54,6 +55,24 @@ beforeEach(() => {
       ? { status: "claimed", userId: "user_subject", source: "live" }
       : { status: "recorded" },
   );
+});
+
+it("refuses another deployment before presenting any service credentials", async () => {
+  await expect(
+    task.run({ ...payload, convexUrl: "https://other.convex.cloud" }, options),
+  ).resolves.toEqual({ status: "environment_mismatch" });
+  expect(convex.mutation).not.toHaveBeenCalled();
+  expect(convex.query).not.toHaveBeenCalled();
+});
+
+it("skips a withdrawn excerpt without publishing a review", async () => {
+  convex.query.mockResolvedValueOnce(null);
+  await expect(task.run(payload, options)).resolves.toEqual({
+    status: "ineligible",
+  });
+  expect(mutations()).toEqual(["paymentRiskShadow:claimReview"]);
+  expect(phLogger.event).not.toHaveBeenCalled();
+  expect(classifyNewPayerReview).not.toHaveBeenCalled();
 });
 
 it("calls no model when this run did not claim the day", async () => {

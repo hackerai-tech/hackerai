@@ -69,7 +69,10 @@ export const paymentRiskShadowReviewTask = schemaTask({
   run: async (payload, { ctx }) => {
     const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
     if (!serviceKey) throw new Error("CONVEX_SERVICE_ROLE_KEY is not set");
-    setConvexUrl(payload.convexUrl);
+    const configuredUrl = process.env.NEXT_PUBLIC_CONVEX_URL?.trim();
+    if (!configuredUrl || payload.convexUrl !== configuredUrl)
+      return { status: "environment_mismatch" };
+    setConvexUrl(configuredUrl);
     const identity = {
       serviceKey,
       stripeCustomerId: payload.stripeCustomerId,
@@ -92,8 +95,8 @@ export const paymentRiskShadowReviewTask = schemaTask({
       api.paymentRiskShadow.reviewMessages,
       identity,
     );
-    const messages = excerpt?.messages ?? [];
-    const readTruncated = excerpt?.truncated ?? false;
+    if (!excerpt) return { status: "ineligible" };
+    const { messages, truncated: readTruncated } = excerpt;
     const metered = meterClassifier(classifyNewPayerReview);
     const review = await reviewNewPayer({
       messages,
@@ -135,6 +138,8 @@ export const paymentRiskShadowReviewTask = schemaTask({
         },
       },
     );
+
+    if (recorded.status !== "recorded") return { status: recorded.status };
 
     // Closed labels and counts only: never identifiers beyond the account,
     // message text, citations or model prose.

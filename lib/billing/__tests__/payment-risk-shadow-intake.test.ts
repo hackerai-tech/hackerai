@@ -38,6 +38,7 @@ const observe = async (
 // Synthetic identifiers only. 10:00 Chicago (CDT) on 2026-07-10.
 const PAID_SECONDS = Date.parse("2026-07-10T15:00:00Z") / 1000;
 const canonicalInvoice = {
+  livemode: true,
   id: "in_synthetic1",
   status: "paid",
   currency: "usd",
@@ -66,6 +67,7 @@ const succeededIntent = {
 describe("observeAutoReloadPayment", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    process.env.VERCEL_ENV = "production";
     process.env.CONVEX_SERVICE_ROLE_KEY = "synthetic-service-key";
     mockRetrieveInvoice.mockResolvedValue(canonicalInvoice);
     mockRetrieveIntent.mockResolvedValue(succeededIntent);
@@ -123,6 +125,15 @@ describe("observeAutoReloadPayment", () => {
   });
 
   it.each([
+    [
+      "a test invoice in Production",
+      () =>
+        mockRetrieveInvoice.mockResolvedValue({
+          ...canonicalInvoice,
+          livemode: false,
+        }),
+      "environment_mismatch",
+    ],
     [
       "an invoice no longer paid",
       () =>
