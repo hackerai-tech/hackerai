@@ -85,6 +85,8 @@ describe("resolveAllowedCapturePath", () => {
         "/workspace/evidence/../etc/passwd",
         "/workspace/evidence/idor.http\0.txt",
         "file:/workspace/evidence/setup.http#L1-L20",
+        "/workspace/evidence/./setup.http",
+        "/workspace/evidence//setup.http",
         "/workspace/evidence/setup.http",
         "/workspace/evidence/exploit.http",
       ]),

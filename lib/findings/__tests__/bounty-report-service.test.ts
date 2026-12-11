@@ -972,6 +972,7 @@ describe("per-step capture provenance", () => {
     finding.evidence_refs = [
       "https://app.example.test/api/v2/drafts",
       `file:${SETUP_REF}#L1-L15`,
+      "/workspace/evidence/./setup.http",
       SETUP_REF,
       EXPLOIT_REF,
     ];

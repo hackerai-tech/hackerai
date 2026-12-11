@@ -1,3 +1,4 @@
+import { posix as posixPath, win32 as win32Path } from "node:path";
 import { evidenceFilePath } from "@/lib/ai/subagents/evidence-references";
 import type {
   BountyHeader,
@@ -39,6 +40,11 @@ type CapturedExchange = {
 
 const normalizeNewlines = (value: string) => value.replace(/\r\n?|\n/g, "\n");
 
+const normalizeSafePath = (resolved: string): string =>
+  /^[A-Za-z]:[\\/]/.test(resolved)
+    ? win32Path.normalize(resolved)
+    : posixPath.normalize(resolved);
+
 const safeEvidencePath = (raw: string): string | null => {
   const trimmed = raw.trim();
   if (!trimmed || CONTROL_CHARS.test(trimmed)) return null;
@@ -46,7 +52,7 @@ const safeEvidencePath = (raw: string): string | null => {
   const resolved = evidenceFilePath(trimmed);
   if (!resolved || CONTROL_CHARS.test(resolved)) return null;
   if (TRAVERSAL_SEGMENT.test(resolved)) return null;
-  return resolved;
+  return normalizeSafePath(resolved);
 };
 
 /**
