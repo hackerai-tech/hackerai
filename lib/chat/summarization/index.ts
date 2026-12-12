@@ -105,8 +105,9 @@ const SUMMARIZATION_RETRY_MODEL_BY_MODE: Record<ChatMode, string> = {
 const SUMMARIZATION_RETRY_FALLBACK_MODEL_SLUGS = [DEEPSEEK_1017_SLUG] as const;
 const SUMMARIZATION_ATTEMPT_ERROR_KEY = "__hackeraiSummarizationAttempt";
 // Final summary-only recovery for a rolling Grok Bedrock checkpoint whose
-// policy chain ends in a GLM Flash timeout. Registered with a 1M context.
-const GROK_ROLLING_TIMEOUT_RECOVERY_MODEL = "model-deepseek-v4-pro-0813";
+// policy chain ends in a GLM Flash timeout. Non-Flash GLM 5.3 is registered
+// with a 1M context and supports strict output on our allowed ZDR routes.
+const GROK_ROLLING_TIMEOUT_RECOVERY_MODEL = "model-glm-5.3";
 
 const getLanguageModelId = (
   languageModel: LanguageModel,
@@ -717,6 +718,7 @@ const generateSummaryTextWithRetry = async ({
                 nextStepModelName === MAX_ERGO_MODEL_KEY) &&
               index === models.length - 1 &&
               modelName === COMPACTION_FALLBACK_MODEL &&
+              !models.includes(GROK_ROLLING_TIMEOUT_RECOVERY_MODEL) &&
               isCompactionTimeout(error)
             ) {
               grokTimeoutRecovery = true;
