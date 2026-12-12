@@ -190,11 +190,22 @@ describe("buildSaveLoginRequest", () => {
   });
 });
 
-function Harness({ chatId = "chat-1" }: { chatId?: string }) {
+function Harness({
+  chatId = "chat-1",
+  browserSessionId,
+}: {
+  chatId?: string;
+  browserSessionId?: string;
+}) {
   const [value, setValue] = useState(EMPTY_SAVE_LOGIN_DRAFT);
   return (
     <>
-      <SaveLoginFields chatId={chatId} value={value} onChange={setValue} />
+      <SaveLoginFields
+        chatId={chatId}
+        browserSessionId={browserSessionId}
+        value={value}
+        onChange={setValue}
+      />
       <output data-testid="draft">{JSON.stringify(value)}</output>
     </>
   );
@@ -309,6 +320,46 @@ describe("SaveLoginFields", () => {
     await waitFor(() => expect(getSavedLoginReauth()).toBeNull());
     const value = JSON.parse(screen.getByTestId("draft").textContent!);
     expect(value.replaceSavedLoginId).toBeUndefined();
+  });
+
+  it("binds a Sign in again prefill to the first browser session that uses it", async () => {
+    const target = savedLogin();
+    mockLogins = [target];
+    startSavedLoginReauth(target, "chat-1");
+
+    const first = render(<Harness browserSessionId="session-a" />);
+    await waitFor(() =>
+      expect(
+        JSON.parse(screen.getByTestId("draft").textContent!)
+          .replaceSavedLoginId,
+      ).toBe("saved_logins:1"),
+    );
+    expect(getSavedLoginReauth()?.browserSessionId).toBe("session-a");
+    // The claim survives a full reload of the tab's module state.
+    jest.isolateModules(() => {
+      const reloaded = jest.requireActual(
+        "@/app/hooks/useSavedLogins",
+      ) as typeof import("@/app/hooks/useSavedLogins");
+      expect(reloaded.getSavedLoginReauth()?.browserSessionId).toBe(
+        "session-a",
+      );
+    });
+    first.unmount();
+
+    // A later session in the same chat neither prefills nor offers it...
+    const second = render(<Harness browserSessionId="session-b" />);
+    const later = JSON.parse(screen.getByTestId("draft").textContent!);
+    expect(later.save).toBe(false);
+    expect(later.replaceSavedLoginId).toBeUndefined();
+    // ...and its deleted-target check cannot clear session A's target.
+    mockLogins = [];
+    second.rerender(<Harness browserSessionId="session-b" />);
+    expect(getSavedLoginReauth()?.browserSessionId).toBe("session-a");
+    second.unmount();
+
+    // Session A's own check still clears the deleted target.
+    render(<Harness browserSessionId="session-a" />);
+    await waitFor(() => expect(getSavedLoginReauth()).toBeNull());
   });
 
   it("clears a manually chosen replacement when that login is deleted in another tab", async () => {

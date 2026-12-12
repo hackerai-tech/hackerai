@@ -327,7 +327,9 @@ const FilePartRendererComponent = ({
                   aria-label={`Loading ${part.name || part.filename || "image"}`}
                   role="status"
                 >
-                  <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+                  {canLoadImage ? (
+                    <Loader2 className="h-5 w-5 animate-spin motion-reduce:animate-none text-muted-foreground" />
+                  ) : null}
                 </div>
               </div>
             );
@@ -442,6 +444,7 @@ const FilePartRendererComponent = ({
     fileUrl,
     urlError,
     showsInlineImage,
+    canLoadImage,
     FilePreviewCard,
   ]);
 

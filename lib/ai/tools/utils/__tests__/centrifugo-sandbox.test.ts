@@ -5953,6 +5953,116 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
+    describe("Desktop command origin on the error-frame warning", () => {
+      let warn: jest.SpyInstance;
+      beforeEach(() => {
+        warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      });
+      afterEach(() => warn.mockRestore());
+      const errorWarnings = () =>
+        warn.mock.calls
+          .filter(([tag]) => tag === "[local-command]")
+          .map(([, value]) => JSON.parse(value))
+          .filter((record) => record.event === "local_command_error_received");
+      const emitErrorFrame = async () => {
+        await jest.advanceTimersByTimeAsync(0);
+        const sub = mockSubscriptions[0];
+        sub.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        sub.emit("publication", {
+          data: { commandId: FIXED_UUID, ...errorOf("spawn failed") },
+        });
+        return sub;
+      };
+
+      // Any read, coercion or serialization of the marker hits a trap.
+      const trap = jest.fn(() => {
+        throw new Error("marker inspected");
+      });
+      const untrusted = new Proxy(
+        {},
+        {
+          get: trap,
+          has: trap,
+          ownKeys: trap,
+          getOwnPropertyDescriptor: trap,
+          getPrototypeOf: trap,
+        },
+      );
+      it.each([
+        ["a terminal tool", true, "terminal_tool", "terminal_tool"],
+        ["a file tool helper", true, "file_tool_helper", "file_tool_helper"],
+        ["a setup command", true, "sandbox_setup", "sandbox_setup"],
+        ["an unmarked caller", true, undefined, "unattributed"],
+        ["an unlisted label", true, "attachment_copy", "unattributed"],
+        ["a near-miss label", true, "Terminal_Tool", "unattributed"],
+        ["a non-string marker", true, untrusted, "unattributed"],
+        ["a non-Desktop runner", false, "terminal_tool", undefined],
+        ["an unknown host", undefined, "terminal_tool", undefined],
+      ] as const)("labels %s", async (_case, isDesktop, origin, expected) => {
+        trap.mockClear();
+        const sandbox = createSandbox(
+          isDesktop === undefined ? {} : ({ isDesktop } as object),
+        );
+        const promise = sandbox.commands.run(
+          "private-command --token secret",
+          { timeoutMs: 5000 },
+          undefined,
+          origin as never,
+        );
+        const sub = await emitErrorFrame();
+        await expect(promise).resolves.toMatchObject({ exitCode: -1 });
+
+        const [record] = errorWarnings();
+        expect(errorWarnings()).toHaveLength(1);
+        if (expected === undefined)
+          expect(record).not.toHaveProperty("desktop_command_origin_v1");
+        else expect(record.desktop_command_origin_v1).toBe(expected);
+        // Only the existing fields plus at most the one closed label.
+        expect(Object.keys(record).sort()).toEqual(
+          [
+            "command_id",
+            "connection_id",
+            "event",
+            "message",
+            "service",
+            "stderr_length",
+            "stdout_length",
+            ...(expected === undefined ? [] : ["desktop_command_origin_v1"]),
+          ].sort(),
+        );
+        expect(trap).not.toHaveBeenCalled();
+        // The marker never reaches the host.
+        const published = JSON.stringify(sub.publish.mock.calls);
+        expect(published).toContain("private-command --token secret");
+        for (const label of [
+          "terminal_tool",
+          "file_tool_helper",
+          "sandbox_setup",
+          "desktop_command_origin",
+        ])
+          expect(published).not.toContain(label);
+      });
+
+      it("labels a Desktop setup probe that receives an error frame", async () => {
+        const sandbox = createDesktopSandbox();
+        const detected = sandbox.detectShell().catch(() => undefined);
+        const sub = await emitErrorFrame();
+        await detected;
+
+        expect(sub.publish.mock.calls[0][0]).toMatchObject({
+          type: "command",
+          command: "echo $BASH_VERSION",
+        });
+        expect(JSON.stringify(sub.publish.mock.calls)).not.toContain(
+          "sandbox_setup",
+        );
+        expect(errorWarnings()[0]).toMatchObject({
+          desktop_command_origin_v1: "sandbox_setup",
+        });
+      });
+    });
+
     const exitOf = (exitCode: number) => ({ type: "exit", exitCode });
     it.each([
       ["a delivered exit 1", [exitOf(1)], "exit_1"],
@@ -10634,10 +10744,16 @@ describe("CentrifugoSandbox", () => {
         "/tmp/hackerai-upload/image.png",
       );
 
-      expect(run).toHaveBeenNthCalledWith(1, "where curl 2>nul", {
-        displayName: "",
-        timeoutMs: 30000,
-      });
+      expect(run).toHaveBeenNthCalledWith(
+        1,
+        "where curl 2>nul",
+        {
+          displayName: "",
+          timeoutMs: 30000,
+        },
+        undefined,
+        "sandbox_setup",
+      );
       const commands = run.mock.calls.map(([command]) => command as string);
       const command = commands.find(
         (command) =>
@@ -10921,14 +11037,26 @@ describe("CentrifugoSandbox", () => {
           "/tmp/hackerai-upload/image.png",
         );
 
-        expect(run).toHaveBeenNthCalledWith(1, "command -v curl || true", {
-          displayName: "",
-          timeoutMs: 30000,
-        });
-        expect(run).toHaveBeenNthCalledWith(2, "command -v wget || true", {
-          displayName: "",
-          timeoutMs: 30000,
-        });
+        expect(run).toHaveBeenNthCalledWith(
+          1,
+          "command -v curl || true",
+          {
+            displayName: "",
+            timeoutMs: 30000,
+          },
+          undefined,
+          "sandbox_setup",
+        );
+        expect(run).toHaveBeenNthCalledWith(
+          2,
+          "command -v wget || true",
+          {
+            displayName: "",
+            timeoutMs: 30000,
+          },
+          undefined,
+          "sandbox_setup",
+        );
         expect(run).toHaveBeenNthCalledWith(
           3,
           expect.stringContaining("wget -q --tries=3 --waitretry=1"),
@@ -11919,14 +12047,26 @@ describe("CentrifugoSandbox", () => {
         await promise;
 
         expect(run).toHaveBeenCalledTimes(3);
-        expect(run).toHaveBeenNthCalledWith(1, "wget 2>&1 | head -1", {
-          displayName: "",
-          timeoutMs: 30000,
-        });
-        expect(run).toHaveBeenNthCalledWith(2, "wget 2>&1 | head -1", {
-          displayName: "",
-          timeoutMs: 30000,
-        });
+        expect(run).toHaveBeenNthCalledWith(
+          1,
+          "wget 2>&1 | head -1",
+          {
+            displayName: "",
+            timeoutMs: 30000,
+          },
+          undefined,
+          "sandbox_setup",
+        );
+        expect(run).toHaveBeenNthCalledWith(
+          2,
+          "wget 2>&1 | head -1",
+          {
+            displayName: "",
+            timeoutMs: 30000,
+          },
+          undefined,
+          "sandbox_setup",
+        );
         expect(run).toHaveBeenNthCalledWith(
           3,
           expect.stringContaining("wget -q --method=PUT"),
@@ -12282,14 +12422,26 @@ describe("CentrifugoSandbox", () => {
         await promise;
 
         expect(run).toHaveBeenCalledTimes(4);
-        expect(run).toHaveBeenNthCalledWith(1, "command -v curl || true", {
-          displayName: "",
-          timeoutMs: 30000,
-        });
-        expect(run).toHaveBeenNthCalledWith(2, "command -v curl || true", {
-          displayName: "",
-          timeoutMs: 30000,
-        });
+        expect(run).toHaveBeenNthCalledWith(
+          1,
+          "command -v curl || true",
+          {
+            displayName: "",
+            timeoutMs: 30000,
+          },
+          undefined,
+          "sandbox_setup",
+        );
+        expect(run).toHaveBeenNthCalledWith(
+          2,
+          "command -v curl || true",
+          {
+            displayName: "",
+            timeoutMs: 30000,
+          },
+          undefined,
+          "sandbox_setup",
+        );
         expect(run).toHaveBeenNthCalledWith(
           4,
           expect.stringContaining("curl -fsSL"),
@@ -12993,7 +13145,12 @@ describe("CentrifugoSandbox", () => {
         await answer(10);
         await expect(download).resolves.toBeUndefined();
         expect(calls).toHaveLength(11);
-        for (const { args } of calls.slice(9)) expect(args).toHaveLength(2);
+        // Its setup conversion carries only the caller marker; the download
+        // command carries neither.
+        expect(calls.slice(9).map(({ args }) => args.slice(2))).toEqual([
+          [undefined, "sandbox_setup"],
+          [],
+        ]);
       } finally {
         warn.mockRestore();
       }

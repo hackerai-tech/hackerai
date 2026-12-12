@@ -30,7 +30,10 @@ it("reopens a saved local attachment through the picker and actual preview compo
     type: "text/plain",
   });
   Object.defineProperty(file, "slice", {
-    value: () => ({ text: async () => "saved local text" }),
+    value: () => ({
+      arrayBuffer: async () =>
+        new TextEncoder().encode("saved local text").buffer,
+    }),
   });
   jest.mocked(readLocalPreviewFile).mockResolvedValue(file);
   render(<LocalFilePreviewCard fileName="notes.txt" />);

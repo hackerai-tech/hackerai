@@ -21,6 +21,23 @@ const listing = (
   total: entries.length,
   nextOffset,
 });
+it("enables preview for both JPEG aliases in the workspace", () => {
+  render(
+    <WorkspaceFileTree
+      initial={listing([entry("photo.JFIF"), entry("photo.jpe")])}
+      load={jest.fn()}
+      onFile={jest.fn()}
+      filter=""
+      busy={false}
+    />,
+  );
+  for (const name of ["photo.JFIF", "photo.jpe"]) {
+    expect(
+      screen.getByRole("button", { name: `Preview ${name}` }),
+    ).toBeEnabled();
+  }
+});
+
 it("lazily expands folders, preserves sibling branches, paginates and selects an exact nested path", async () => {
   const onFile = jest.fn();
   const load = jest.fn(async (path, offset) =>

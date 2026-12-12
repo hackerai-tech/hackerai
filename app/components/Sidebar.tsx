@@ -124,6 +124,7 @@ const DesktopSidebarContent: FC<{
               }`}
               aria-hidden={isCollapsed}
               inert={isCollapsed}
+              data-sidebar-list-hidden={isCollapsed ? "true" : undefined}
               data-testid="sidebar-chat-list-visibility"
             >
               {/* Keep project subscriptions and section state alive across collapse. */}

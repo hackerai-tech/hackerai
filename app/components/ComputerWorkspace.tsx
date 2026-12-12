@@ -467,6 +467,7 @@ export function ComputerWorkspace({
   const subagentSummaries = useSubagentTabSummaries(
     subagentList?.parentMessageId,
     subagentIds,
+    open,
   );
   useEffect(() => {
     for (const tab of tabs) {
@@ -504,22 +505,27 @@ export function ComputerWorkspace({
     onWorkspaceFileTabsChange(workspaceTabs);
   }, [onWorkspaceFileTabsChange, tabs]);
 
+  const matchedActivityIndex = useMemo(
+    () =>
+      open && activityContent
+        ? activityExecutions.findIndex((item) =>
+            isSameSidebarContent(item, activityContent),
+          )
+        : -1,
+    [activityContent, activityExecutions, open],
+  );
+  const persistedActivityToolCallId =
+    activityContent?.toolCallId ??
+    (activityContent ? undefined : restoredActivityTarget?.toolCallId);
+  const persistedActivityIndex =
+    matchedActivityIndex >= 0
+      ? matchedActivityIndex
+      : activityContent
+        ? undefined
+        : restoredActivityTarget?.index;
+
   useEffect(() => {
     if (!open || !onWorkspaceStateChange) return;
-    const matchedIndex = activityContent
-      ? activityExecutions.findIndex((item) =>
-          isSameSidebarContent(item, activityContent),
-        )
-      : -1;
-    const activityToolCallId =
-      activityContent?.toolCallId ??
-      (activityContent ? undefined : restoredActivityTarget?.toolCallId);
-    const activityIndex =
-      matchedIndex >= 0
-        ? matchedIndex
-        : activityContent
-          ? undefined
-          : restoredActivityTarget?.index;
     const capturedTabs = tabs
       .filter(
         (tab): tab is Extract<FileTab, { kind: "captured" }> =>
@@ -538,8 +544,12 @@ export function ComputerWorkspace({
 
     onWorkspaceStateChange({
       activeTab: active,
-      ...(activityToolCallId ? { activityToolCallId } : {}),
-      ...(activityIndex !== undefined ? { activityIndex } : {}),
+      ...(persistedActivityToolCallId
+        ? { activityToolCallId: persistedActivityToolCallId }
+        : {}),
+      ...(persistedActivityIndex !== undefined
+        ? { activityIndex: persistedActivityIndex }
+        : {}),
       filesSource: filesLocation.filesSource,
       ...(filesLocation.workspacePath
         ? { workspacePath: filesLocation.workspacePath }
@@ -562,16 +572,14 @@ export function ComputerWorkspace({
     });
   }, [
     active,
-    activityContent,
-    activityExecutions,
     filesLocation.filesSource,
     filesLocation.workspaceGrid,
     filesLocation.workspacePath,
     filesLocation.workspaceTree,
     onWorkspaceStateChange,
     open,
-    restoredActivityTarget?.index,
-    restoredActivityTarget?.toolCallId,
+    persistedActivityIndex,
+    persistedActivityToolCallId,
     subagentList,
     subagentListOwner,
     subagentTabs,
@@ -1060,6 +1068,7 @@ export function ComputerWorkspace({
             >
               <SubagentListPanel
                 content={subagentList}
+                shown={open && active === "subagents"}
                 onOpen={(subagentId) =>
                   openSubagentTab(subagentId, subagentList)
                 }

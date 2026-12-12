@@ -59,7 +59,6 @@ import {
 import { voidUnpaidCanceledRenewalInvoice } from "@/lib/billing/canceled-renewal-invoice";
 import { requireLatePaymentReview } from "@/lib/billing/late-payment-review";
 import {
-  isLateRenewalRestartEnabled,
   restartPeriodAfterLateRenewal,
   wasRecentlyRestartedFromInvoice,
 } from "@/lib/billing/late-renewal-period-restart";
@@ -1254,15 +1253,9 @@ async function restartLateRenewalPeriod(args: {
   };
   includedUsagePoints?: number;
 }): Promise<void> {
-  // Team customers resolve to members in no particular order, so the flag
-  // could not be evaluated for the purchaser. Personal plans have one user.
+  // Only personal subscriptions with one identifiable payer can restart.
   const [payerUserId, ...otherUserIds] = args.userIds;
-  if (
-    !payerUserId ||
-    otherUserIds.length > 0 ||
-    args.tier === "team" ||
-    !(await isLateRenewalRestartEnabled(payerUserId))
-  ) {
+  if (!payerUserId || otherUserIds.length > 0 || args.tier === "team") {
     return;
   }
 

@@ -1,5 +1,12 @@
 import { parseDelimitedPreview } from "../delimited-preview";
-import { workspacePreviewDocument } from "../format";
+import { workspaceImageTypes, workspacePreviewDocument } from "../format";
+
+it.each(["jfif", "jpe"])(
+  "uses the JPEG media type for .%s previews",
+  (extension) => {
+    expect(workspaceImageTypes[extension]).toBe("image/jpeg");
+  },
+);
 
 it("preserves quoted delimiters, multiline values, escaped quotes and BOM in table previews", () => {
   expect(

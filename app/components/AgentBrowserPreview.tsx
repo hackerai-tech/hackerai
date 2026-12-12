@@ -45,6 +45,7 @@ import {
 import {
   clearSavedLoginReauth,
   getSavedLoginReauth,
+  savedLoginReauthBelongsTo,
 } from "@/app/hooks/useSavedLogins";
 import {
   isVisuallyActive,
@@ -472,8 +473,14 @@ export function AgentBrowserPreview({
       pending.fromSessionId !== sessionId
         ? pending.draft
         : null;
-    if (isolationEnabled)
-      setSaveLoginDraft(transferredDraft ?? EMPTY_SAVE_LOGIN_DRAFT);
+    // Replacement prefills belong to one browser session. Only an explicit
+    // protected sign-in transition carries them to a new viewer.
+    setSaveLoginDraft((draft) => {
+      if (transferredDraft) return transferredDraft;
+      return isolationEnabled || draft.replaceSavedLoginId
+        ? EMPTY_SAVE_LOGIN_DRAFT
+        : draft;
+    });
     setSignInToSaveNotice(!!transferredDraft);
     let savedRequestId: string | null = null;
     try {
@@ -1125,17 +1132,19 @@ export function AgentBrowserPreview({
 
   // Clear Sign in again only once the worker finishes saving (or reports the
   // target was deleted), so a transient export/filter failure can be retried.
+  // Another browser session's outcome never clears a target this one claimed.
   const loginSave = session?.loginSave;
   const loginSaveStatus = loginSave?.status;
   const loginSaveCode =
     loginSave && "code" in loginSave ? loginSave.code : undefined;
   useEffect(() => {
+    if (!activeSessionId) return;
     if (loginSaveStatus !== "saved" && loginSaveCode !== "not_found") return;
     const reauth = getSavedLoginReauth();
-    if (reauth && reauth.chatId === chatId) {
+    if (reauth && savedLoginReauthBelongsTo(reauth, chatId, activeSessionId)) {
       clearSavedLoginReauth();
     }
-  }, [chatId, loginSaveStatus, loginSaveCode]);
+  }, [chatId, activeSessionId, loginSaveStatus, loginSaveCode]);
 
   useLayoutEffect(() => {
     if (grant && fullScreen) inputRef.current?.focus({ preventScroll: true });
@@ -2327,6 +2336,7 @@ export function AgentBrowserPreview({
             {offerSaveLogin && (
               <SaveLoginFields
                 chatId={chatId}
+                browserSessionId={activeSessionId}
                 value={saveLoginDraft}
                 onChange={setSaveLoginDraft}
                 disabled={busy || exitRetryAvailable}

@@ -256,6 +256,38 @@ test("typing hides the suggestion and clearing the draft restores it after a cal
   expect(send).not.toHaveBeenCalled();
 });
 
+test("a one-line suggestion does not expand the chat back to the new-task height", async () => {
+  const composer = (minRows: number) => (
+    <ComposerStateProvider>
+      <ChatInputTextarea
+        draftId="chat"
+        chatMode="ask"
+        minRows={minRows}
+        prediction={suggestions[0]}
+        onEnterSubmit={send}
+      />
+    </ComposerStateProvider>
+  );
+  let height = 73;
+  const bounds = jest
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(() => ({ height }) as DOMRect);
+  try {
+    const view = render(composer(3));
+    height = 28;
+    view.rerender(composer(1));
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(950);
+    });
+    expect(screen.getByText("⇥ Tab")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("chat-input").parentElement?.style.transition,
+    ).toBe("");
+  } finally {
+    bounds.mockRestore();
+  }
+});
+
 test("paces fast-resolving suggestions until the settle window without delaying slower generations", async () => {
   render(
     <ComposerStateProvider>

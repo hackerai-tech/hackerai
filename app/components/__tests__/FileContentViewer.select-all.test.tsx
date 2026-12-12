@@ -11,7 +11,9 @@ describe("FileContentViewer select all", () => {
     Object.defineProperty(file, "slice", {
       configurable: true,
       value: jest.fn((start = 0, end = contents.length) => ({
-        text: jest.fn(async () => contents.slice(start, end)),
+        text: async () => contents.slice(start, end),
+        arrayBuffer: async () =>
+          new TextEncoder().encode(contents).slice(start, end).buffer,
       })),
     });
     return file;

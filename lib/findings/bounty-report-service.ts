@@ -8,6 +8,11 @@ import {
 } from "@/convex/findingBountyReportValidators";
 import { getConvexClient } from "@/lib/db/convex-client";
 import {
+  captureContainsStepExchange,
+  resolveAllowedCapturePath,
+  resolveAllowedCapturePaths,
+} from "./bounty-capture-verification";
+import {
   BountyReportError,
   bountyReportSections,
   canExportBountyReport,
@@ -35,12 +40,21 @@ type StoredSecret = Extract<
   { success: true }
 >["secrets"][number];
 
+export type BountyStepAgentInput = Omit<BountyStep, "provenance"> & {
+  capture_ref?: string;
+};
+
+export type CaptureFileReader = (
+  path: string,
+  abortSignal?: AbortSignal,
+) => Promise<string | Uint8Array | null>;
+
 /** What the Agent supplies; the finding supplies everything else. */
 export type BountyReportAgentInput = {
   asset?: string;
   cweName?: string;
   accounts: BountyAccount[];
-  steps: Array<Omit<BountyStep, "provenance">>;
+  steps: BountyStepAgentInput[];
   cvss40: { metrics: Cvss40Breakdown; basis: Partial<Cvss40Basis> };
 };
 
@@ -138,12 +152,14 @@ export const deriveBountyChecks = (
 const CWE = /^CWE-(\d+)$/;
 
 /**
- * The report from the finding and the Agent's input. Every step is
- * reconstructed: the Agent rebuilt it from the finding's evidence.
+ * The report from the finding and the Agent's input. Per-step provenance is
+ * supplied only by server-side capture verification; unverified steps default
+ * to reconstructed and `capture_ref` is never persisted on stored steps.
  */
 export const buildBountyReport = (
   finding: FindingDetail,
   input: BountyReportAgentInput,
+  provenances?: ReadonlyArray<BountyStep["provenance"]>,
 ): BountyReport => {
   if (!input.steps.some((step) => step.kind === "exploit"))
     throw new BountyReportError(
@@ -163,11 +179,83 @@ export const buildBountyReport = (
     cvss40: input.cvss40,
     impact: finding.impact,
     accounts: input.accounts,
-    steps: input.steps.map((step) => ({
+    steps: input.steps.map(({ capture_ref: _captureRef, ...step }, index) => ({
       ...step,
-      provenance: "reconstructed" as const,
+      provenance:
+        step.request && provenances?.[index] === "captured"
+          ? ("captured" as const)
+          : ("reconstructed" as const),
     })),
   };
+};
+
+const resolveStepProvenances = async (
+  finding: FindingDetail,
+  steps: readonly BountyStepAgentInput[],
+  readCaptureFile?: CaptureFileReader,
+  abortSignal?: AbortSignal,
+): Promise<Array<BountyStep["provenance"]>> => {
+  if (!readCaptureFile || !finding.evidence_refs?.length) {
+    return steps.map(() => "reconstructed");
+  }
+  const cache = new Map<string, ReturnType<CaptureFileReader>>();
+  const loadFile = (path: string) => {
+    let pending = cache.get(path);
+    if (!pending) {
+      pending = Promise.resolve()
+        .then(() => readCaptureFile(path, abortSignal))
+        .catch((error) => {
+          if (abortSignal?.aborted) throw error;
+          return null;
+        });
+      cache.set(path, pending);
+    }
+    return pending;
+  };
+
+  const allowedPaths = resolveAllowedCapturePaths(finding.evidence_refs);
+  const provenances: Array<BountyStep["provenance"]> = [];
+  for (const step of steps) {
+    abortSignal?.throwIfAborted();
+    if (!step.request) {
+      provenances.push("reconstructed");
+      continue;
+    }
+    if (step.capture_ref?.trim()) {
+      const allowedPath = resolveAllowedCapturePath(
+        step.capture_ref,
+        finding.evidence_refs,
+      );
+      if (!allowedPath) {
+        provenances.push("reconstructed");
+        continue;
+      }
+      const content = await loadFile(allowedPath);
+      abortSignal?.throwIfAborted();
+      provenances.push(
+        content !== null && captureContainsStepExchange(content, step)
+          ? "captured"
+          : "reconstructed",
+      );
+      continue;
+    }
+
+    // No capture_ref: search the finding's saved evidence files. Only a unique
+    // match counts as captured; zero or multiple matches stay reconstructed so
+    // an explicit capture_ref is required to disambiguate.
+    let matches = 0;
+    for (const candidatePath of allowedPaths) {
+      abortSignal?.throwIfAborted();
+      const content = await loadFile(candidatePath);
+      abortSignal?.throwIfAborted();
+      if (content !== null && captureContainsStepExchange(content, step)) {
+        matches += 1;
+        if (matches > 1) break;
+      }
+    }
+    provenances.push(matches === 1 ? "captured" : "reconstructed");
+  }
+  return provenances;
 };
 
 /** Where a likely secret's value sits in the finding, read again on download. */
@@ -246,6 +334,7 @@ export async function composeBountyReport({
   triggerRunId,
   expectedUpdatedAt,
   input,
+  readCaptureFile,
   abortSignal,
 }: {
   userId: string;
@@ -255,6 +344,7 @@ export async function composeBountyReport({
   triggerRunId?: string;
   expectedUpdatedAt: number;
   input: BountyReportAgentInput;
+  readCaptureFile?: CaptureFileReader;
   abortSignal?: AbortSignal;
 }) {
   const finding = await readFinding(userId, chatId, findingId);
@@ -267,14 +357,25 @@ export async function composeBountyReport({
       "The report changed. Read it again with get_report before composing.",
     );
 
+  const provenances = await resolveStepProvenances(
+    finding,
+    input.steps,
+    readCaptureFile,
+    abortSignal,
+  );
+  abortSignal?.throwIfAborted();
+
   let redacted;
   let markdown;
   try {
     // The finding's own labelled credentials are redacted wherever the
     // report repeats them; the finding's text is not copied into the report.
-    redacted = redactBountyReport(buildBountyReport(finding, input), {
-      sourceTexts: BOUNTY_RESTORE_FIELDS.map((field) => finding[field]),
-    });
+    redacted = redactBountyReport(
+      buildBountyReport(finding, input, provenances),
+      {
+        sourceTexts: BOUNTY_RESTORE_FIELDS.map((field) => finding[field]),
+      },
+    );
     markdown = renderRedactedBountyReportMarkdown(redacted);
   } catch (error) {
     if (error instanceof BountyReportError)
@@ -349,6 +450,7 @@ const loadReport = async (
   userId: string,
   findingId: string,
   version?: number,
+  includeVersions = true,
 ) => {
   const result = await getConvexClient().query(
     api.findingBountyReports.getForBackend,
@@ -357,6 +459,7 @@ const loadReport = async (
       userId,
       findingId,
       ...(version !== undefined && { version }),
+      ...(includeVersions === false && { includeVersions: false }),
     },
   );
   if (!result.available) return null;
@@ -378,8 +481,9 @@ const loadCheckedReport = async (
   userId: string,
   findingId: string,
   version?: number,
+  includeVersions = true,
 ) => {
-  const row = await loadReport(userId, findingId, version);
+  const row = await loadReport(userId, findingId, version, includeVersions);
   if (!row) return null;
   const finding = needsFinding(row.secrets)
     ? await readFinding(userId, row.chat_id, findingId)
@@ -482,7 +586,7 @@ export async function renderBountyReportDownload({
   findingId: string;
   version?: number;
 }) {
-  const loaded = await loadCheckedReport(userId, findingId, version);
+  const loaded = await loadCheckedReport(userId, findingId, version, false);
   if (!loaded) return failure("not_found", "The report is not available.");
   const { row, checks, canExport, restored } = loaded;
   if (!canExport)

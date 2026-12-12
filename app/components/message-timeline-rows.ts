@@ -56,8 +56,44 @@ export type ChatTimelineRow =
 
 export type StableChatTimelineRowsState = {
   byId: ReadonlyMap<string, ChatTimelineRow>;
+  snapshots?: ReadonlyMap<string, CommittedTimelineRowSnapshot>;
   result: ChatTimelineRow[];
 };
+
+type CommittedReasoningBlockSnapshot = {
+  startIndex: number;
+  isLatestVisible: boolean;
+  isTrailing: boolean;
+  parts: unknown[];
+};
+
+type CommittedActivitySnapshot = {
+  part: unknown;
+  groupedParts: Array<{ partIndex: number; part: unknown }> | null;
+  reasoningBlocks: CommittedReasoningBlockSnapshot[] | null;
+  fileDetails: ChatMessage["fileDetails"];
+  subagentParts: unknown[] | null;
+  toolCallId: string | undefined;
+  terminalChunks: readonly string[] | undefined;
+  diffPart: unknown;
+  autoReviewCount: number;
+  unkeyedAutoReviewCount: number;
+};
+
+type CommittedTimelineRowSnapshot =
+  | {
+      kind: "message";
+      parts: unknown[];
+      fileDetails: ChatMessage["fileDetails"];
+    }
+  | {
+      kind: "agent-activity";
+      activity: CommittedActivitySnapshot;
+    }
+  | {
+      kind: "agent-tool-group";
+      activities: CommittedActivitySnapshot[];
+    };
 
 export type DeriveChatTimelineRowsOptions = {
   messages: readonly ChatMessage[];
@@ -68,6 +104,460 @@ export type DeriveChatTimelineRowsOptions = {
 };
 
 const EMPTY_MESSAGE_IDS: ReadonlySet<string> = new Set();
+
+const REDACTED_REASONING_PATTERN = /^(\[REDACTED\])+$/;
+
+const SUBAGENT_PART_TYPES = new Set([
+  "tool-delegate_task",
+  "tool-create_agent",
+  "tool-continue_agent",
+  "tool-list_agents",
+  "tool-send_message_to_agent",
+  "tool-wait_for_agents",
+  "tool-cancel_agent",
+]);
+
+type MessagePartContext = {
+  latestVisibleReasoningBlockStart: number;
+  diffPartByToolCallId: Map<string, unknown> | null;
+  autoReviewCountByToolCallId: Map<string, number> | null;
+  unkeyedAutoReviewCount: number;
+  subagentParts: unknown[] | null;
+};
+
+function getMessagePartContext(
+  message: ChatMessage,
+  cache: Map<ChatMessage, MessagePartContext>,
+): MessagePartContext {
+  const cached = cache.get(message);
+  if (cached) return cached;
+
+  const parts = Array.isArray(message.parts) ? message.parts : [];
+  let latestVisibleReasoningBlockStart = -1;
+  let diffPartByToolCallId: Map<string, unknown> | null = null;
+  let autoReviewCountByToolCallId: Map<string, number> | null = null;
+  let unkeyedAutoReviewCount = 0;
+  let subagentParts: unknown[] | null = null;
+
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index] as {
+      type?: string;
+      text?: string;
+      data?: { toolCallId?: unknown };
+    };
+    const partType = part?.type;
+
+    if (partType === "reasoning" && parts[index - 1]?.type !== "reasoning") {
+      let end = index;
+      let text = part.text ?? "";
+      while (parts[end + 1]?.type === "reasoning") {
+        end++;
+        text += (parts[end] as { text?: string }).text ?? "";
+      }
+      const trimmed = text.trim();
+      if (trimmed && !REDACTED_REASONING_PATTERN.test(trimmed)) {
+        latestVisibleReasoningBlockStart = index;
+      }
+    } else if (partType === "data-diff") {
+      const toolCallId = part.data?.toolCallId;
+      if (typeof toolCallId === "string" && toolCallId.length > 0) {
+        if (!diffPartByToolCallId) diffPartByToolCallId = new Map();
+        diffPartByToolCallId.set(toolCallId, part);
+      }
+    } else if (
+      typeof partType === "string" &&
+      (partType === "data-agent-auto-review" ||
+        partType.startsWith("data-agent-auto-review-"))
+    ) {
+      const toolCallId = part.data?.toolCallId;
+      if (typeof toolCallId === "string" && toolCallId.length > 0) {
+        if (!autoReviewCountByToolCallId)
+          autoReviewCountByToolCallId = new Map();
+        autoReviewCountByToolCallId.set(
+          toolCallId,
+          (autoReviewCountByToolCallId.get(toolCallId) ?? 0) + 1,
+        );
+      } else {
+        unkeyedAutoReviewCount++;
+      }
+    } else if (
+      partType === "data-subagent-lifecycle" ||
+      partType === "tool-create_agent" ||
+      partType === "tool-delegate_task"
+    ) {
+      if (!subagentParts) subagentParts = [];
+      subagentParts.push(part);
+    }
+  }
+
+  const context: MessagePartContext = {
+    latestVisibleReasoningBlockStart,
+    diffPartByToolCallId,
+    autoReviewCountByToolCallId,
+    unkeyedAutoReviewCount,
+    subagentParts,
+  };
+  cache.set(message, context);
+  return context;
+}
+
+function shallowClonePart(part: unknown): unknown {
+  if (typeof part !== "object" || part === null) return part;
+  if (Array.isArray(part)) return part.slice();
+  return { ...(part as Record<string, unknown>) };
+}
+
+function snapshotReasoningBlock(
+  parts: ChatMessage["parts"],
+  startIndex: number,
+  latestVisibleStart: number,
+): CommittedReasoningBlockSnapshot {
+  let end = startIndex;
+  while (parts[end + 1]?.type === "reasoning") {
+    end++;
+  }
+  const blockParts: unknown[] = [];
+  for (let index = startIndex; index <= end; index++) {
+    blockParts.push(shallowClonePart(parts[index]));
+  }
+  return {
+    startIndex,
+    isLatestVisible: startIndex === latestVisibleStart,
+    isTrailing: end === parts.length - 1,
+    parts: blockParts,
+  };
+}
+
+function doesReasoningBlockMatchSnapshot(
+  snapshot: CommittedReasoningBlockSnapshot,
+  nextParts: ChatMessage["parts"],
+  nextLatestVisibleStart: number,
+): boolean {
+  if (
+    snapshot.isLatestVisible !==
+    (snapshot.startIndex === nextLatestVisibleStart)
+  ) {
+    return false;
+  }
+  let nextEnd = snapshot.startIndex;
+  while (nextParts[nextEnd + 1]?.type === "reasoning") {
+    nextEnd++;
+  }
+  const nextLen = nextEnd - snapshot.startIndex + 1;
+  if (nextLen !== snapshot.parts.length) return false;
+  if (snapshot.isTrailing !== (nextEnd === nextParts.length - 1)) {
+    return false;
+  }
+  for (let offset = 0; offset < nextLen; offset++) {
+    if (
+      !arePartsShallowEqual(
+        snapshot.parts[offset],
+        nextParts[snapshot.startIndex + offset],
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function captureActivitySnapshot(
+  message: ChatMessage,
+  terminalChunksByToolCallId: Map<string, readonly string[]>,
+  activity: AgentWorkActivity,
+  contextCache: Map<ChatMessage, MessagePartContext>,
+): CommittedActivitySnapshot {
+  const part = activity.part as { type?: string };
+  const partType = part?.type;
+  const context = getMessagePartContext(message, contextCache);
+
+  let reasoningBlocks: CommittedReasoningBlockSnapshot[] | null = null;
+  if (partType === "reasoning") {
+    reasoningBlocks = [
+      snapshotReasoningBlock(
+        message.parts,
+        activity.partIndex,
+        context.latestVisibleReasoningBlockStart,
+      ),
+    ];
+  } else if (activity.groupedParts) {
+    for (const grouped of activity.groupedParts) {
+      if (grouped.part?.type === "reasoning") {
+        if (!reasoningBlocks) reasoningBlocks = [];
+        reasoningBlocks.push(
+          snapshotReasoningBlock(
+            message.parts,
+            grouped.partIndex,
+            context.latestVisibleReasoningBlockStart,
+          ),
+        );
+      }
+    }
+  }
+
+  const tracksSubagents =
+    Boolean(activity.groupedParts) ||
+    (typeof partType === "string" && SUBAGENT_PART_TYPES.has(partType));
+  const toolCallId = getPartToolCallId(part);
+  const rawChunks = toolCallId
+    ? terminalChunksByToolCallId.get(toolCallId)
+    : undefined;
+
+  return {
+    part: shallowClonePart(activity.part),
+    groupedParts: activity.groupedParts
+      ? activity.groupedParts.map((grouped) => ({
+          partIndex: grouped.partIndex,
+          part: shallowClonePart(grouped.part),
+        }))
+      : null,
+    reasoningBlocks,
+    fileDetails: message.fileDetails,
+    subagentParts:
+      tracksSubagents && context.subagentParts
+        ? context.subagentParts.map(shallowClonePart)
+        : null,
+    toolCallId,
+    terminalChunks: rawChunks ? rawChunks.slice() : undefined,
+    diffPart: toolCallId
+      ? shallowClonePart(context.diffPartByToolCallId?.get(toolCallId))
+      : undefined,
+    autoReviewCount: toolCallId
+      ? (context.autoReviewCountByToolCallId?.get(toolCallId) ?? 0)
+      : 0,
+    unkeyedAutoReviewCount: context.unkeyedAutoReviewCount,
+  };
+}
+
+function captureRowSnapshot(
+  row: ChatTimelineRow,
+  contextCache: Map<ChatMessage, MessagePartContext>,
+): CommittedTimelineRowSnapshot | undefined {
+  if (row.kind === "message") {
+    if (row.message.role !== "assistant") return undefined;
+    const parts = Array.isArray(row.message.parts) ? row.message.parts : [];
+    return {
+      kind: "message",
+      parts: parts.map(shallowClonePart),
+      fileDetails: row.message.fileDetails,
+    };
+  }
+  if (row.kind === "agent-activity") {
+    return {
+      kind: "agent-activity",
+      activity: captureActivitySnapshot(
+        row.message,
+        row.terminalChunksByToolCallId,
+        row,
+        contextCache,
+      ),
+    };
+  }
+  if (row.kind === "agent-tool-group") {
+    return {
+      kind: "agent-tool-group",
+      activities: row.activities.map((activity) =>
+        captureActivitySnapshot(
+          row.message,
+          row.terminalChunksByToolCallId,
+          activity,
+          contextCache,
+        ),
+      ),
+    };
+  }
+  return undefined;
+}
+
+function getPartToolCallId(part: unknown): string | undefined {
+  const candidate = part as {
+    toolCallId?: unknown;
+    data?: { toolCallId?: unknown };
+  };
+  const id = candidate?.data?.toolCallId ?? candidate?.toolCallId;
+  return typeof id === "string" && id.length > 0 ? id : undefined;
+}
+
+function areChunkArraysEqual(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return (left?.length ?? 0) === (right?.length ?? 0);
+  if (left.length !== right.length) return false;
+  for (let index = left.length - 1; index >= 0; index--) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+function arePartsShallowEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (
+    typeof left !== "object" ||
+    left === null ||
+    typeof right !== "object" ||
+    right === null
+  ) {
+    return false;
+  }
+  // @ai-sdk/react snapshots shallow-clone every part via `{ ...part }` on each
+  // streaming chunk while preserving nested field object references.
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftRecord);
+  const rightKeys = Object.keys(rightRecord);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (let index = 0; index < leftKeys.length; index++) {
+    const key = leftKeys[index];
+    if (
+      !Object.hasOwn(rightRecord, key) ||
+      !Object.is(leftRecord[key], rightRecord[key])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areSubagentPartsEqual(
+  left: unknown[] | null,
+  right: unknown[] | null,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index++) {
+    if (!arePartsShallowEqual(left[index], right[index])) return false;
+  }
+  return true;
+}
+
+function areGroupedPartsMatchingSnapshot(
+  snapshot: Array<{ partIndex: number; part: unknown }> | null,
+  next: AgentWorkActivity["groupedParts"],
+): boolean {
+  if (!snapshot && !next) return true;
+  if (!snapshot || !next || snapshot.length !== next.length) return false;
+  for (let index = 0; index < snapshot.length; index++) {
+    if (
+      snapshot[index].partIndex !== next[index].partIndex ||
+      !arePartsShallowEqual(snapshot[index].part, next[index].part)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isActivityUnchangedAgainstSnapshot(
+  snapshot: CommittedActivitySnapshot,
+  nextMessage: ChatMessage,
+  nextTerminalChunks: Map<string, readonly string[]>,
+  nextActivity: AgentWorkActivity,
+  contextCache: Map<ChatMessage, MessagePartContext>,
+): boolean {
+  if (
+    !arePartsShallowEqual(snapshot.part, nextActivity.part) ||
+    !areGroupedPartsMatchingSnapshot(
+      snapshot.groupedParts,
+      nextActivity.groupedParts,
+    )
+  ) {
+    return false;
+  }
+
+  const part = nextActivity.part as { type?: string; state?: string };
+  const partType = part?.type;
+
+  // Text parts in work rows can contain sandbox links resolved from message.parts.
+  if (partType === "text") return false;
+  // Active approval requests react to streaming auto-review metadata.
+  if (part?.state === "approval-requested") return false;
+
+  if (
+    partType === "tool-get_terminal_files" &&
+    snapshot.fileDetails !== nextMessage.fileDetails
+  ) {
+    return false;
+  }
+
+  const nextContext = getMessagePartContext(nextMessage, contextCache);
+
+  if (partType === "reasoning") {
+    const blockSnapshot = snapshot.reasoningBlocks?.[0];
+    if (!blockSnapshot || blockSnapshot.startIndex !== nextActivity.partIndex) {
+      return false;
+    }
+    return doesReasoningBlockMatchSnapshot(
+      blockSnapshot,
+      nextMessage.parts,
+      nextContext.latestVisibleReasoningBlockStart,
+    );
+  }
+
+  if (
+    nextActivity.groupedParts ||
+    (typeof partType === "string" && SUBAGENT_PART_TYPES.has(partType))
+  ) {
+    if (
+      !areSubagentPartsEqual(snapshot.subagentParts, nextContext.subagentParts)
+    ) {
+      return false;
+    }
+    if (nextActivity.groupedParts) {
+      let reasoningIndex = 0;
+      for (const grouped of nextActivity.groupedParts) {
+        if (grouped.part?.type === "reasoning") {
+          const blockSnapshot = snapshot.reasoningBlocks?.[reasoningIndex++];
+          if (
+            !blockSnapshot ||
+            blockSnapshot.startIndex !== grouped.partIndex ||
+            !doesReasoningBlockMatchSnapshot(
+              blockSnapshot,
+              nextMessage.parts,
+              nextContext.latestVisibleReasoningBlockStart,
+            )
+          ) {
+            return false;
+          }
+        }
+      }
+      if (reasoningIndex !== (snapshot.reasoningBlocks?.length ?? 0)) {
+        return false;
+      }
+    }
+  }
+
+  const toolCallId = getPartToolCallId(part);
+  if (toolCallId !== snapshot.toolCallId) return false;
+  if (toolCallId) {
+    if (
+      !areChunkArraysEqual(
+        snapshot.terminalChunks,
+        nextTerminalChunks.get(toolCallId),
+      )
+    ) {
+      return false;
+    }
+    if (
+      !arePartsShallowEqual(
+        snapshot.diffPart,
+        nextContext.diffPartByToolCallId?.get(toolCallId),
+      )
+    ) {
+      return false;
+    }
+    if (
+      snapshot.autoReviewCount !==
+        (nextContext.autoReviewCountByToolCallId?.get(toolCallId) ?? 0) ||
+      snapshot.unkeyedAutoReviewCount !== nextContext.unkeyedAutoReviewCount
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
 
 type FileCardProjection = { keptKey: string; message: ChatMessage };
 
@@ -311,40 +801,64 @@ export function deriveChatTimelineRows({
 }
 
 export function createStableChatTimelineRowsState(): StableChatTimelineRowsState {
-  return { byId: new Map(), result: [] };
+  return { byId: new Map(), snapshots: new Map(), result: [] };
 }
 
 /**
  * Reuses row objects whose rendered inputs did not change. LegendList can then
  * skip settled rows while the active assistant message continues streaming.
+ *
+ * `@ai-sdk/react`'s `pushMessage` stores the live mutable message reference on
+ * chunk 1 without shallow-cloning, so active rows compare against detached
+ * committed snapshots rather than live references on `previousRow`.
  */
 export function stabilizeChatTimelineRows(
   rows: ChatTimelineRow[],
   previous: StableChatTimelineRowsState,
 ): StableChatTimelineRowsState {
   const byId = new Map<string, ChatTimelineRow>();
+  const snapshots = new Map<string, CommittedTimelineRowSnapshot>();
+  const contextCache = new Map<ChatMessage, MessagePartContext>();
   let anyChanged = rows.length !== previous.result.length;
 
   const result = rows.map((row, index) => {
     const previousRow = previous.byId.get(row.id);
-    const stableRow =
-      previousRow && isChatTimelineRowUnchanged(previousRow, row)
-        ? previousRow
-        : row;
+    const previousSnapshot = previous.snapshots?.get(row.id);
+    const isLastRow = index === rows.length - 1;
+    const unchanged =
+      previousRow !== undefined &&
+      isChatTimelineRowUnchanged(
+        previousRow,
+        previousSnapshot,
+        row,
+        isLastRow,
+        contextCache,
+      );
+    const stableRow = unchanged ? previousRow : row;
 
     byId.set(row.id, stableRow);
+    const nextSnapshot = unchanged
+      ? previousSnapshot
+      : captureRowSnapshot(row, contextCache);
+    if (nextSnapshot) {
+      snapshots.set(row.id, nextSnapshot);
+    }
+
     if (!anyChanged && previous.result[index] !== stableRow) {
       anyChanged = true;
     }
     return stableRow;
   });
 
-  return anyChanged ? { byId, result } : previous;
+  return anyChanged ? { byId, snapshots, result } : previous;
 }
 
 function isChatTimelineRowUnchanged(
   previous: ChatTimelineRow,
+  previousSnapshot: CommittedTimelineRowSnapshot | undefined,
   next: ChatTimelineRow,
+  isLastRow: boolean,
+  contextCache: Map<ChatMessage, MessagePartContext>,
 ): boolean {
   if (
     previous.kind !== next.kind ||
@@ -355,10 +869,35 @@ function isChatTimelineRowUnchanged(
   }
 
   if (previous.kind === "message" && next.kind === "message") {
-    return (
-      previous.message === next.message &&
-      previous.workPresentation === next.workPresentation
-    );
+    if (
+      previous.message !== next.message ||
+      previous.workPresentation !== next.workPresentation
+    ) {
+      return false;
+    }
+    // Live first-chunk `pushMessage` references can mutate `parts` in place
+    // before `replaceMessage` clones them; verify committed part snapshots on
+    // the trailing assistant message row.
+    if (isLastRow && next.message.role === "assistant") {
+      if (previousSnapshot?.kind !== "message") return false;
+      const nextParts = Array.isArray(next.message.parts)
+        ? next.message.parts
+        : [];
+      if (
+        previousSnapshot.fileDetails !== next.message.fileDetails ||
+        previousSnapshot.parts.length !== nextParts.length
+      ) {
+        return false;
+      }
+      for (let index = 0; index < nextParts.length; index++) {
+        if (
+          !arePartsShallowEqual(previousSnapshot.parts[index], nextParts[index])
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   if (
@@ -366,7 +905,7 @@ function isChatTimelineRowUnchanged(
     next.kind === "agent-work-header"
   ) {
     return (
-      previous.message === next.message &&
+      previous.message.id === next.message.id &&
       previous.canToggle === next.canToggle &&
       previous.durationMs === next.durationMs &&
       previous.expanded === next.expanded &&
@@ -376,19 +915,37 @@ function isChatTimelineRowUnchanged(
   }
 
   if (previous.kind === "agent-activity" && next.kind === "agent-activity") {
-    // terminalChunksByToolCallId is derived from message.parts. When the
-    // immutable message reference is unchanged, the derived terminal data is
-    // unchanged too even though the Map instance was rebuilt.
-    return (
-      previous.message === next.message &&
-      previous.part === next.part &&
-      previous.partIndex === next.partIndex &&
-      previous.isLastMessage === next.isLastMessage &&
-      previous.keepLatestReasoningOpenDuringStreaming ===
-        next.keepLatestReasoningOpenDuringStreaming &&
-      previous.suppressReasoningAutoOpen === next.suppressReasoningAutoOpen &&
-      previous.deferReasoningCollapseUntilParent ===
+    if (
+      previous.message.id !== next.message.id ||
+      previous.partIndex !== next.partIndex ||
+      previous.isLastMessage !== next.isLastMessage ||
+      previous.keepLatestReasoningOpenDuringStreaming !==
+        next.keepLatestReasoningOpenDuringStreaming ||
+      previous.suppressReasoningAutoOpen !== next.suppressReasoningAutoOpen ||
+      previous.deferReasoningCollapseUntilParent !==
         next.deferReasoningCollapseUntilParent
+    ) {
+      return false;
+    }
+
+    if (
+      !previous.isLastMessage &&
+      !next.isLastMessage &&
+      previous.message === next.message
+    ) {
+      return true;
+    }
+
+    if (previousSnapshot?.kind !== "agent-activity") {
+      return false;
+    }
+
+    return isActivityUnchangedAgainstSnapshot(
+      previousSnapshot.activity,
+      next.message,
+      next.terminalChunksByToolCallId,
+      next,
+      contextCache,
     );
   }
 
@@ -396,21 +953,47 @@ function isChatTimelineRowUnchanged(
     previous.kind === "agent-tool-group" &&
     next.kind === "agent-tool-group"
   ) {
-    return (
-      previous.message === next.message &&
-      previous.isLastMessage === next.isLastMessage &&
-      previous.restored === next.restored &&
-      previous.settled === next.settled &&
-      previous.summary === next.summary &&
-      previous.activities.length === next.activities.length &&
-      previous.activities.every((activity, index) => {
+    if (
+      previous.message.id !== next.message.id ||
+      previous.isLastMessage !== next.isLastMessage ||
+      previous.restored !== next.restored ||
+      previous.settled !== next.settled ||
+      previous.summary !== next.summary ||
+      previous.activities.length !== next.activities.length ||
+      !previous.activities.every((activity, index) => {
         const nextActivity = next.activities[index];
         return (
           activity.id === nextActivity?.id &&
-          activity.part === nextActivity.part &&
           activity.partIndex === nextActivity.partIndex
         );
       })
+    ) {
+      return false;
+    }
+
+    if (
+      !previous.isLastMessage &&
+      !next.isLastMessage &&
+      previous.message === next.message
+    ) {
+      return true;
+    }
+
+    if (
+      previousSnapshot?.kind !== "agent-tool-group" ||
+      previousSnapshot.activities.length !== next.activities.length
+    ) {
+      return false;
+    }
+
+    return next.activities.every((activity, index) =>
+      isActivityUnchangedAgainstSnapshot(
+        previousSnapshot.activities[index],
+        next.message,
+        next.terminalChunksByToolCallId,
+        activity,
+        contextCache,
+      ),
     );
   }
 

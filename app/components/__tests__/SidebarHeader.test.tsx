@@ -11,6 +11,7 @@ jest.mock("next/navigation", () => ({
 jest.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }));
 const mockToggleSidebar = jest.fn();
 const mockStartNewChat = jest.fn();
+const mockCloseSidebar = jest.fn();
 let mockSubscription: SubscriptionTier = "free";
 let mockIsCheckingProPlan = false;
 
@@ -34,7 +35,7 @@ jest.mock("@/components/icons/hackerai-svg", () => ({
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({
     subscription: mockSubscription,
-    closeSidebar: jest.fn(),
+    closeSidebar: mockCloseSidebar,
     setChatSidebarOpen: jest.fn(),
     isCheckingProPlan: mockIsCheckingProPlan,
   }),
@@ -76,8 +77,9 @@ describe("SidebarHeaderContent", () => {
       />,
     );
 
-    const findings = screen.getByRole("button", { name: "Open findings" });
+    const findings = screen.getByRole("link", { name: "Open findings" });
     const schedules = screen.getByRole("link", { name: "Schedules" });
+    expect(findings).toHaveAttribute("href", "/findings");
     expect(
       findings.compareDocumentPosition(schedules) &
         Node.DOCUMENT_POSITION_FOLLOWING,
@@ -232,9 +234,63 @@ describe("findings navigation", () => {
         />,
       );
       expect(
-        screen.getByRole("button", { name: "Open findings" }),
+        screen.getByRole("link", { name: "Open findings" }),
       ).toHaveAttribute("aria-current", "page");
       mockPathname = "/";
     },
   );
+
+  it.each([
+    ["expanded overlay", false, true, true],
+    ["collapsed overlay", true, true, true],
+    ["expanded desktop", false, false, false],
+    ["collapsed desktop", true, false, false],
+  ])(
+    "closes panels on a plain click from the %s sidebar",
+    (_label, isCollapsed, isMobileOverlay, closesOverlay) => {
+      mockCloseSidebar.mockClear();
+      mockSchedulesVisible = true;
+      const handleCloseSidebar = jest.fn();
+      render(
+        <SidebarHeaderContent
+          handleCloseSidebar={handleCloseSidebar}
+          isCollapsed={isCollapsed}
+          isMobileOverlay={isMobileOverlay}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("link", { name: "Open findings" }));
+      fireEvent.click(screen.getByRole("link", { name: "Schedules" }));
+
+      expect(mockCloseSidebar).toHaveBeenCalledTimes(2);
+      expect(mockCloseSidebar).toHaveBeenCalledWith({ preserveForChat: true });
+      expect(handleCloseSidebar).toHaveBeenCalledTimes(closesOverlay ? 2 : 0);
+      mockSchedulesVisible = false;
+    },
+  );
+
+  it("leaves panels open for modified or non-primary clicks", () => {
+    mockCloseSidebar.mockClear();
+    mockSchedulesVisible = true;
+    const handleCloseSidebar = jest.fn();
+    render(
+      <SidebarHeaderContent
+        handleCloseSidebar={handleCloseSidebar}
+        isCollapsed={false}
+        isMobileOverlay
+      />,
+    );
+    const findings = screen.getByRole("link", { name: "Open findings" });
+    const schedules = screen.getByRole("link", { name: "Schedules" });
+
+    fireEvent.click(findings, { metaKey: true });
+    fireEvent.click(findings, { ctrlKey: true });
+    fireEvent.click(schedules, { shiftKey: true });
+    fireEvent.click(schedules, { altKey: true });
+    fireEvent.click(schedules, { button: 1 });
+
+    expect(mockCloseSidebar).not.toHaveBeenCalled();
+    expect(handleCloseSidebar).not.toHaveBeenCalled();
+    mockSchedulesVisible = false;
+  });
 });

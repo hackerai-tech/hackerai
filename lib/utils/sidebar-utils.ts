@@ -88,15 +88,61 @@ const getWebSearchQuery = (input: unknown): string => {
  * it is known to be false, terminal calls that never received a result are
  * interrupted rather than executing. Leave it undefined when run state is unknown.
  */
+type CachedSidebarExtraction = {
+  parts: Message["parts"];
+  partsLength: number;
+  lastPart: unknown;
+  result: SidebarContent[];
+};
+
+const settledSidebarContentCache = new WeakMap<
+  Message,
+  CachedSidebarExtraction
+>();
+const unknownRunSidebarContentCache = new WeakMap<
+  Message,
+  CachedSidebarExtraction
+>();
+
 export function extractSidebarContentFromMessage(
   message: Message,
   isRunActive?: boolean,
 ): SidebarContent[] {
+  return extractSidebarContentFromMessageInternal(message, isRunActive, false);
+}
+
+function extractSidebarContentFromMessageInternal(
+  message: Message,
+  isRunActive: boolean | undefined,
+  allowUnknownRunCache: boolean,
+): SidebarContent[] {
+  if (message.role !== "assistant" || !message.parts) return [];
+
+  const cache =
+    isRunActive === false
+      ? settledSidebarContentCache
+      : isRunActive === undefined && allowUnknownRunCache
+        ? unknownRunSidebarContentCache
+        : null;
+  const parts = message.parts;
+  const partsLength = parts.length;
+  const lastPart = partsLength > 0 ? parts[partsLength - 1] : undefined;
+  if (cache) {
+    const cached = cache.get(message);
+    if (
+      cached &&
+      cached.parts === parts &&
+      cached.partsLength === partsLength &&
+      cached.lastPart === lastPart
+    ) {
+      return cached.result;
+    }
+  }
+
   const contentList: SidebarContent[] = [];
-  if (message.role !== "assistant" || !message.parts) return contentList;
 
   // Collect terminal output from data-terminal parts (for streaming)
-  const terminalDataMap = new Map<string, string>();
+  const terminalChunksMap = new Map<string, string[]>();
   const autoReviewStatusByToolCallId = new Map<
     string,
     NonNullable<ReturnType<typeof parseAgentAutoReviewLifecycle>>["status"]
@@ -107,12 +153,18 @@ export function extractSidebarContentFromMessage(
     { originalContent: string; modifiedContent: string }
   >();
 
-  message.parts.forEach((part) => {
+  parts.forEach((part) => {
     if (part.type === "data-terminal" && part.data?.toolCallId) {
       const toolCallId = part.data.toolCallId;
       const terminalOutput = part.data?.terminal || "";
-      const existing = terminalDataMap.get(toolCallId) || "";
-      terminalDataMap.set(toolCallId, existing + terminalOutput);
+      let chunks = terminalChunksMap.get(toolCallId);
+      if (!chunks) {
+        chunks = [];
+        terminalChunksMap.set(toolCallId, chunks);
+      }
+      if (terminalOutput) {
+        chunks.push(terminalOutput);
+      }
     }
     if (part.type === "data-agent-auto-review-lifecycle") {
       const lifecycle = parseAgentAutoReviewLifecycle(part.data);
@@ -131,6 +183,11 @@ export function extractSidebarContentFromMessage(
       });
     }
   });
+
+  const terminalDataMap = new Map<string, string>();
+  for (const [toolCallId, chunks] of terminalChunksMap) {
+    terminalDataMap.set(toolCallId, chunks.join(""));
+  }
 
   message.parts.forEach((part) => {
     // Hold tool entries back until the LLM finishes generating tool input.
@@ -960,6 +1017,15 @@ export function extractSidebarContentFromMessage(
     }
   });
 
+  if (cache) {
+    cache.set(message, {
+      parts,
+      partsLength,
+      lastPart,
+      result: contentList,
+    });
+  }
+
   return contentList;
 }
 
@@ -971,14 +1037,14 @@ export function extractAllSidebarContent(
   messages: Message[],
   isRunActive?: boolean,
 ): SidebarContent[] {
-  return messages.flatMap((message, index) =>
-    extractSidebarContentFromMessage(
+  return messages.flatMap((message, index) => {
+    const isLastMessage = index === messages.length - 1;
+    return extractSidebarContentFromMessageInternal(
       message,
-      isRunActive === undefined
-        ? undefined
-        : isRunActive && index === messages.length - 1,
-    ),
-  );
+      isRunActive === undefined ? undefined : isRunActive && isLastMessage,
+      !isLastMessage,
+    );
+  });
 }
 
 const getToolCallId = (content: SidebarContent): string | undefined =>

@@ -604,6 +604,21 @@ function parseFileResponseMessage(data: unknown): FileResponseMessage | null {
   }
 }
 
+/** Server-internal caller of a command; never published to the host. */
+export type DesktopCommandOrigin =
+  "terminal_tool" | "file_tool_helper" | "sandbox_setup";
+
+/** Fixed labels only: compares the marker, never reads or stringifies it. */
+function desktopCommandOriginLabel(
+  origin: unknown,
+): DesktopCommandOrigin | "unattributed" {
+  return origin === "terminal_tool" ||
+    origin === "file_tool_helper" ||
+    origin === "sandbox_setup"
+    ? origin
+    : "unattributed";
+}
+
 /** Fixed labels only; never the arbitrary status itself. */
 export type DeliveredExitCategory =
   "exit_1" | "exit_2" | "exit_126" | "exit_127" | "other_nonzero";
@@ -1444,6 +1459,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       },
       /** Server-internal diagnostics only; never published to the host. */
       copyOwnerStage?: AttachmentLocalCopyOwnerStage,
+      /** Server-internal caller marker for the Desktop error-frame warning. */
+      commandOrigin?: DesktopCommandOrigin,
     ): Promise<{
       stdout: string;
       stderr: string;
@@ -2144,6 +2161,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   stdout_length: stdout.length,
                   stderr_length: stderr.length,
                   message: message.message,
+                  ...(this.connectionInfo.isDesktop === true && {
+                    desktop_command_origin_v1:
+                      desktopCommandOriginLabel(commandOrigin),
+                  }),
                 }),
               );
               if (terminalReceived) break;
@@ -2836,6 +2857,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             displayName: options.displayName ?? "",
           },
           options.copyOwnerStage,
+          "sandbox_setup",
         );
         options.signal?.throwIfAborted();
         if (
@@ -3372,6 +3394,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       range?: [number, number];
       maxFullBytes?: number;
       maxResultBytes?: number;
+      signal?: AbortSignal;
+      timeoutMs?: number;
     } = {},
   ): Promise<FileReadResultMessage> {
     return this.runFileRequest<FileReadResultMessage>(
@@ -3387,7 +3411,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           : {}),
       },
       new Set(["file_read_result"]),
-      120000,
+      options.timeoutMs ?? 120000,
+      options.signal,
     );
   }
 
@@ -3549,6 +3574,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         range?: [number, number];
         maxFullBytes?: number;
         maxResultBytes?: number;
+        signal?: AbortSignal;
+        timeoutMs?: number;
       },
     ): Promise<FileReadResultMessage> => {
       return this.readNativeTextFile(rawPath, options);

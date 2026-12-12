@@ -668,6 +668,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             ptySessionManager,
             session,
             buildPtyParserLogContext(session.sessionId),
+            context.redactSavedLoginText,
           );
           await ptySessionManager.checkpoint(session);
           // If the command finished during the quiet window (e.g. a one-shot
@@ -675,11 +676,16 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           // `interact_terminal_session send` against a dead session. Read it
           // after the checkpoint, during which the outcome may be lost.
           const exited = await peekExited(session);
+          const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
           return {
             result: {
               ...recoveryFields(session),
               pid: session.pid,
-              output: capOutput(stripAnsi(new TextDecoder().decode(delta))),
+              output: capOutput(
+                context.redactSavedLoginText
+                  ? context.redactSavedLoginText(decodedDelta)
+                  : decodedDelta,
+              ),
               sessionSnapshot: snapshots.cleaned,
               ...(snapshots.raw !== undefined
                 ? { rawSnapshot: snapshots.raw }
@@ -1514,13 +1520,23 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               commandDispatchAttempted = true;
               if (is_background) {
                 return retryWithBackoff(async () => {
-                  const result = await sandboxInstance.commands.run(
-                    effectiveCommand,
-                    {
-                      ...runOptions,
-                      background: true,
-                    },
-                  );
+                  const backgroundOptions = {
+                    ...runOptions,
+                    background: true as const,
+                  };
+                  // The caller marker is a separate server-internal
+                  // Centrifugo argument, never an SDK option.
+                  const result = await (isCentrifugoSandbox(sandboxInstance)
+                    ? sandboxInstance.commands.run(
+                        effectiveCommand,
+                        backgroundOptions,
+                        undefined,
+                        "terminal_tool",
+                      )
+                    : sandboxInstance.commands.run(
+                        effectiveCommand,
+                        backgroundOptions,
+                      ));
                   return {
                     stdout: result.stdout,
                     stderr: result.stderr,
@@ -1554,7 +1570,12 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               return measureTerminalWait(() =>
                 retryWithBackoff(
                   () =>
-                    sandboxInstance.commands.run(effectiveCommand, runOptions),
+                    sandboxInstance.commands.run(
+                      effectiveCommand,
+                      runOptions,
+                      undefined,
+                      "terminal_tool",
+                    ),
                   retryOptions,
                 ),
               );

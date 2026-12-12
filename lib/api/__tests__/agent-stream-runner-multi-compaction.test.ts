@@ -2,6 +2,7 @@ import { LocalConnectionLostError } from "@/lib/chat/local-connection-stop";
 import { createAgentSteerInbox } from "@/lib/chat/agent-steer";
 import type { ModelMessage, UIMessage } from "ai";
 import { deserialize, serialize } from "node:v8";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { historyDigest, sourceMessageDigests } from "@/lib/chat/model-history";
 import { sampleCacheHistoryStart } from "@/lib/analytics/cache-history";
 import { phLogger } from "@/lib/posthog/server";
@@ -125,6 +126,7 @@ jest.mock("@/lib/api/chat-stream-helpers", () => ({
 }));
 jest.mock("@/lib/chat/summarization", () => ({
   compactModelMessagesInRun: mockCompactModelMessagesInRun,
+  startRollingTranscriptSave: () => () => "",
 }));
 jest.mock("@/lib/chat/summarization/provider-pressure", () => ({
   getProviderPromptPressure: mockGetProviderPromptPressure,
@@ -3477,6 +3479,208 @@ describe("createAgentStream repeated compaction", () => {
       }
     },
   );
+
+  describe("background rolling checkpoints", () => {
+    const threshold = getSummarizationThresholdTokens(MAX_TOKENS_PAID);
+    const prefix: ModelMessage[] = [
+      { role: "user", content: "Old request " + " earlier".repeat(12_000) },
+    ];
+    const tail: ModelMessage[] = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolName: "read_file",
+            toolCallId: "call-after-cut",
+            input: {},
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolName: "read_file",
+            toolCallId: "call-after-cut",
+            output: { type: "text", value: "late result" },
+          },
+        ],
+      },
+    ];
+    const summary = (text: string) => ({
+      summaryMessage: uiMessage("summary", text),
+      summaryText: text,
+      summarizationUsage: { inputTokens: 100, outputTokens: 20 },
+      userMessageContextTokens: 0,
+    });
+    async function setup(enabled = true) {
+      mockHistoryFlag.mockResolvedValue(enabled);
+      mockGetProviderPromptPressure.mockReturnValue(null);
+      const tracker = {
+        hasSummarized: false,
+        summarizationCount: 0,
+        recordSummarization: jest.fn(),
+        recordSummarizationUsage: jest.fn(),
+      };
+      const state = initAgentStreamState([uiMessage("initial", "Continue")], {
+        usedTokens: 1000,
+        maxTokens: MAX_TOKENS_PAID,
+      });
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          usageTracker: {},
+          summarizationTracker: tracker,
+        }) as any,
+        state,
+      )) as any;
+      let step = 0;
+      const prepare = async (
+        ratio: number,
+        messages: ModelMessage[] = prefix,
+      ) => {
+        state.lastStepInputTokens = Math.ceil(threshold * ratio);
+        return stream.prepareStep({
+          stepNumber: ++step,
+          steps: Array.from({ length: step }, () => ({ toolResults: [] })),
+          messages,
+        });
+      };
+      return { prepare, tracker, stream };
+    }
+
+    it("keeps generating while a single summary runs and replays the later tool pair once on every continuation", async () => {
+      const { prepare, tracker } = await setup();
+      let complete!: (value: ReturnType<typeof summary>) => void;
+      mockCompactModelMessagesInRun.mockReturnValueOnce(
+        new Promise((resolve) => {
+          complete = resolve;
+        }),
+      );
+      await prepare(0.6);
+      expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+      const first = await prepare(0.65);
+      expect(JSON.stringify(first.messages)).toContain("Old request");
+      await prepare(0.9, [...prefix, ...tail]);
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+      expect(mockCompactModelMessagesInRun.mock.calls[0][0]).toMatchObject({
+        background: true,
+        modelMessages: prefix,
+      });
+      expect(tracker.recordSummarization).not.toHaveBeenCalled();
+      const prepared = summary("prepared summary");
+      complete(prepared);
+      const atLimit = await prepare(1.01, [...prefix, ...tail]);
+      const next = await prepare(0.1, [
+        ...prefix,
+        ...tail,
+        { role: "assistant", content: "after adoption" },
+      ]);
+      for (const request of [atLimit, next]) {
+        const text = JSON.stringify(request.messages);
+        expect(text).toContain("prepared summary");
+        expect(text).not.toContain("Old request");
+        expect(text.match(/late result/g)).toHaveLength(1);
+        expect(text.match(/call-after-cut/g)).toHaveLength(2);
+      }
+      expect(JSON.stringify(next.messages)).toContain("after adoption");
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+      expect(tracker.recordSummarizationUsage).toHaveBeenCalledTimes(1);
+      expect(tracker.recordSummarizationUsage).toHaveBeenCalledWith(
+        prepared.summarizationUsage,
+        expect.anything(),
+      );
+      expect(tracker.recordSummarization).toHaveBeenCalledWith(
+        4,
+        undefined,
+        expect.anything(),
+      );
+    });
+    it.each(["failed", "stale", "oversized"])(
+      "uses the full current history when early work is %s",
+      async (reason) => {
+        const { prepare } = await setup();
+        mockCompactModelMessagesInRun
+          .mockResolvedValueOnce(
+            reason === "failed" ? null : summary("discard"),
+          )
+          .mockResolvedValueOnce(summary("fresh summary"));
+        await prepare(0.7);
+        const live: ModelMessage[] = [
+          ...(reason === "stale"
+            ? [
+                {
+                  role: "user" as const,
+                  content: "edited " + "previous ".repeat(12000),
+                },
+              ]
+            : prefix),
+          ...tail,
+        ];
+        if (reason === "oversized")
+          live.push({ role: "user", content: "new ".repeat(30000) });
+        const request = await prepare(1.1, live);
+        expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(2);
+        expect(
+          mockCompactModelMessagesInRun.mock.calls[1][0].modelMessages,
+        ).toEqual(live);
+        expect(JSON.stringify(request.messages)).toContain("fresh summary");
+      },
+    );
+    it("aborts speculation when the stream ends without taking the checkpoint", async () => {
+      const { prepare, stream, tracker } = await setup();
+      let aborted = false;
+      mockCompactModelMessagesInRun.mockImplementationOnce(
+        ({ abortSignal }) =>
+          new Promise((resolve) => {
+            abortSignal.addEventListener("abort", () => {
+              aborted = true;
+              resolve(null);
+            });
+          }),
+      );
+      await prepare(0.75);
+      await stream.onAbort({ steps: [] });
+      expect(aborted).toBe(true);
+      expect(tracker.recordSummarization).not.toHaveBeenCalled();
+    });
+    it("waits for late summary usage before completing cancellation without adopting the result", async () => {
+      const { prepare, stream, tracker } = await setup();
+      const generation = Promise.withResolvers<ReturnType<typeof summary>>();
+      mockCompactModelMessagesInRun.mockReturnValueOnce(generation.promise);
+      await prepare(0.75);
+
+      const { abortSignal } = mockCompactModelMessagesInRun.mock.calls[0][0];
+      const finished = jest.fn();
+      const cancellation = stream.onAbort({ steps: [] }).then(finished);
+      // Let the rest of the abort handler run if it failed to await generation.
+      await nextTurn();
+      expect(abortSignal.aborted).toBe(true);
+      expect(finished).not.toHaveBeenCalled();
+
+      const late = summary("completed after Stop");
+      generation.resolve(late);
+      await cancellation;
+      expect(tracker.recordSummarizationUsage).toHaveBeenCalledTimes(1);
+      expect(tracker.recordSummarizationUsage).toHaveBeenCalledWith(
+        late.summarizationUsage,
+        expect.anything(),
+      );
+      expect(tracker.recordSummarization).not.toHaveBeenCalled();
+    });
+    it("keeps foreground-only behavior when disabled", async () => {
+      const { prepare } = await setup(false);
+      await prepare(0.9);
+      expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+      mockCompactModelMessagesInRun.mockResolvedValueOnce(
+        summary("foreground"),
+      );
+      await prepare(1.1);
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    });
+  });
 
   it("passes the effective Grok Bedrock key to rolling compaction and sends its checkpoint", async () => {
     mockGetProviderPromptPressure.mockReturnValue(null);

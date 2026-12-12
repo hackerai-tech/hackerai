@@ -3,6 +3,11 @@ import {
   createPtyParserLogBudget,
   type PtyParserLogContext,
 } from "../pty-output-formatter";
+import { DEFAULT_PTY_COLS } from "../pty-session-manager";
+import {
+  SAVED_LOGIN_REDACTION,
+  SavedLoginRedactor,
+} from "@/lib/saved-logins/shared/redactor";
 
 const LOG_CONTEXT: PtyParserLogContext = {
   service: "agent-long",
@@ -83,5 +88,37 @@ describe("cleanPtyForUI", () => {
     expect(context.log_budget.remaining_logs).toBe(0);
 
     warnSpy.mockRestore();
+  });
+
+  it("redacts a saved value longer than DEFAULT_PTY_COLS before xterm wraps it", async () => {
+    const longToken = `synthetic-jwt-${"A".repeat(DEFAULT_PTY_COLS + 30)}-tail99`;
+    const redactor = new SavedLoginRedactor();
+    redactor.add([longToken]);
+    const redact = (text: string) => redactor.redact(text);
+
+    // Without pre-wrap redaction, xterm splits the token across lines at DEFAULT_PTY_COLS.
+    const unwrappedPlain = await cleanPtyForUI(
+      `Authorization: Bearer ${longToken}\r\n`,
+      LOG_CONTEXT,
+    );
+    expect(unwrappedPlain).toContain("\n");
+    expect(redactor.redact(unwrappedPlain)).toContain("synthetic-jwt-");
+
+    // With pre-wrap redaction, plain and ANSI-colored tokens > DEFAULT_PTY_COLS are masked cleanly.
+    const cleanedPlain = await cleanPtyForUI(
+      `Authorization: Bearer ${longToken}\r\n`,
+      LOG_CONTEXT,
+      redact,
+    );
+    expect(cleanedPlain).toBe(`Authorization: Bearer ${SAVED_LOGIN_REDACTION}`);
+    expect(cleanedPlain).not.toContain("synthetic-jwt-");
+    expect(cleanedPlain).not.toContain("-tail99");
+
+    const splitAt = Math.floor(longToken.length / 2);
+    const ansiRaw = `Bearer \x1b[32m${longToken.slice(0, splitAt)}\x1b[0m${longToken.slice(splitAt)}\r\n`;
+    const cleanedAnsi = await cleanPtyForUI(ansiRaw, LOG_CONTEXT, redact);
+    expect(cleanedAnsi).toBe(`Bearer ${SAVED_LOGIN_REDACTION}`);
+    expect(cleanedAnsi).not.toContain("synthetic-jwt-");
+    expect(cleanedAnsi).not.toContain("-tail99");
   });
 });

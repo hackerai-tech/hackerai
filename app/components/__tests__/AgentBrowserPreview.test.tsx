@@ -4016,6 +4016,148 @@ describe("saving the login on exit", () => {
       ).not.toBeChecked();
     },
   );
+
+  it("keeps a Sign in again prefill with the browser session that first used it, across retries and remounts", async () => {
+    mockSavedLoginsEnabled = true;
+    startSavedLoginReauth(
+      {
+        _id: "saved_logins:1" as SavedLoginSummary["_id"],
+        scope: "personal",
+        name: "Staging admin",
+        account_role: "admin",
+        origins: ["https://staging.example.test"],
+        check_path: "/secure",
+        identity_marker: "Welcome",
+        status: "logged_out",
+        cookie_count: 1,
+        storage_origin_count: 0,
+        state_bytes: 100,
+        created_at: 1,
+        updated_at: 1,
+      },
+      "chat",
+    );
+    const viewer = () => (
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />
+    );
+    const openExit = async () => {
+      await takeControl();
+      fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+      await act(async () => {});
+    };
+    const saveBox = () =>
+      screen.getByRole("checkbox", { name: /Save this login/ });
+    try {
+      const first = render(viewer());
+      await act(async () => {});
+      await openExit();
+      expect(saveBox()).toBeChecked();
+      expect(screen.getByLabelText("Name")).toHaveValue("Staging admin");
+      expect(getSavedLoginReauth()?.browserSessionId).toBe("session-a");
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Send and continue" }),
+        );
+      });
+      expect(actions.at(-1)?.saveLogin).toMatchObject({
+        replaceSavedLoginId: "saved_logins:1",
+      });
+
+      // Same-session retry after a failed save, from a remounted viewer.
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        loginSave: { status: "failed", code: "unavailable" },
+      };
+      first.unmount();
+      const retry = render(viewer());
+      await act(async () => {});
+      await openExit();
+      expect(saveBox()).toBeChecked();
+      expect(screen.getByLabelText("Name")).toHaveValue("Staging admin");
+
+      // A later browser session in the same chat starts fresh without anyone
+      // clearing the shared Sign in again target first.
+      mockSession = { sessionId: "session-b", state: "agent" };
+      retry.rerender(viewer());
+      await act(async () => {});
+      await openExit();
+      expect(saveBox()).not.toBeChecked();
+
+      // Remounting the viewer in session B must not bring the old target back.
+      retry.unmount();
+      const later = render(viewer());
+      await act(async () => {});
+      await openExit();
+      expect(saveBox()).not.toBeChecked();
+
+      fireEvent.click(saveBox());
+      expect(screen.getByLabelText("Name")).toHaveValue("");
+      expect(screen.getByLabelText("Account role")).toHaveValue("");
+      expect(screen.getByLabelText("Sites")).toHaveValue("");
+
+      fireEvent.change(screen.getByLabelText("Name"), {
+        target: { value: "Fresh login" },
+      });
+      fireEvent.change(screen.getByLabelText("Account role"), {
+        target: { value: "member" },
+      });
+      fireEvent.change(screen.getByLabelText("Sites"), {
+        target: { value: "https://fresh.example.test" },
+      });
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Send and continue" }),
+        );
+      });
+
+      expect(actions.at(-1)).toMatchObject({
+        action: "resume",
+        grant: "grant-a",
+        saveLogin: {
+          name: "Fresh login",
+          accountRole: "member",
+          origins: ["https://fresh.example.test"],
+          scope: "personal",
+        },
+      });
+      expect(actions.at(-1)?.saveLogin).not.toHaveProperty(
+        "replaceSavedLoginId",
+      );
+
+      // Session B's own save outcomes cannot clear session A's target.
+      for (const loginSave of [
+        { status: "saved" },
+        { status: "failed", code: "not_found" },
+      ]) {
+        mockSession = { sessionId: "session-b", state: "agent", loginSave };
+        later.rerender(viewer());
+        await act(async () => {});
+        expect(getSavedLoginReauth()?.browserSessionId).toBe("session-a");
+      }
+      later.unmount();
+
+      // Session A's completed save still clears it.
+      mockSession = {
+        sessionId: "session-a",
+        state: "agent",
+        loginSave: { status: "saved" },
+      };
+      render(viewer());
+      await act(async () => {});
+      expect(getSavedLoginReauth()).toBeNull();
+    } finally {
+      act(() => {
+        clearSavedLoginReauth();
+      });
+    }
+  });
 });
 
 describe("wire-byte polling optimizations", () => {

@@ -219,6 +219,25 @@ const parsePartialSaveBody = async (
   return parsed;
 };
 
+type PartialSaveDenialStage =
+  "history_access" | "chat_lookup" | "run_correlation";
+
+// Typed denials return before terminal logging. Record only which access
+// check denied, never request values, identifiers or error contents.
+const reportPartialSaveDenial = (stage: PartialSaveDenialStage) => {
+  try {
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        event: "agent_long_client_partial_save_denied",
+        stage,
+      }),
+    );
+  } catch {
+    // A diagnostic must never change the denial response.
+  }
+};
+
 export const createAgentPartialSavePost =
   () =>
   async (req: NextRequest): Promise<Response> => {
@@ -401,6 +420,15 @@ export const createAgentPartialSavePost =
           ? error
           : undefined;
       if (error instanceof ChatSDKError && !databaseError) {
+        if (
+          error.type === "forbidden" &&
+          error.surface === "chat" &&
+          error.statusCode === 403 &&
+          (stage === "history_access" ||
+            stage === "chat_lookup" ||
+            stage === "run_correlation")
+        )
+          reportPartialSaveDenial(stage);
         return error.toResponse();
       }
       const causeCode =

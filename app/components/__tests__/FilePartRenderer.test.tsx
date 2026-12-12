@@ -314,5 +314,50 @@ describe("FilePartRenderer", () => {
       expect(fetchMock).not.toHaveBeenCalledWith(oldUrl);
       expect(startBlobDownload).toHaveBeenCalledWith(blob, "report.txt");
     });
+
+    it("does not spin a loader icon while an off-screen image placeholder is deferred", () => {
+      let observerCallback: IntersectionObserverCallback | undefined;
+      const OriginalIntersectionObserver = globalThis.IntersectionObserver;
+      class MockIntersectionObserver implements IntersectionObserver {
+        readonly root = null;
+        readonly rootMargin = "";
+        readonly thresholds = [];
+        constructor(callback: IntersectionObserverCallback) {
+          observerCallback = callback;
+        }
+        disconnect() {}
+        observe() {}
+        takeRecords(): IntersectionObserverEntry[] {
+          return [];
+        }
+        unobserve() {}
+      }
+      globalThis.IntersectionObserver = MockIntersectionObserver;
+
+      try {
+        mockGetFileUrlAction.mockReturnValueOnce(new Promise(() => {}));
+        const { container } = renderWithCache({
+          fileId: "file-offscreen" as FilePart["fileId"],
+          name: "capture.png",
+          mediaType: "image/png",
+        });
+
+        expect(
+          screen.getByRole("status", { name: "Loading capture.png" }),
+        ).toBeInTheDocument();
+        expect(container.querySelector(".animate-spin")).toBeNull();
+
+        act(() => {
+          observerCallback?.(
+            [{ isIntersecting: true } as IntersectionObserverEntry],
+            {} as IntersectionObserver,
+          );
+        });
+
+        expect(container.querySelector(".animate-spin")).not.toBeNull();
+      } finally {
+        globalThis.IntersectionObserver = OriginalIntersectionObserver;
+      }
+    });
   });
 });

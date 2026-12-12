@@ -21,6 +21,8 @@ type AgentActivityRowProps = {
   terminalChunksByToolCallId: Map<string, readonly string[]>;
 };
 
+const EMPTY_TERMINAL_OUTPUT_MAP = new Map<string, string>();
+
 export const AgentActivityRow = memo(function AgentActivityRow({
   deferReasoningCollapseUntilParent,
   isLastMessage,
@@ -38,12 +40,17 @@ export const AgentActivityRow = memo(function AgentActivityRow({
     const toolCallId =
       (part as { data?: { toolCallId?: unknown } }).data?.toolCallId ??
       (part as { toolCallId?: unknown }).toolCallId;
-    if (typeof toolCallId !== "string") return new Map<string, string>();
+    if (typeof toolCallId !== "string") return EMPTY_TERMINAL_OUTPUT_MAP;
 
     return new Map([
       [toolCallId, (terminalChunksByToolCallId.get(toolCallId) ?? []).join("")],
     ]);
   }, [part, terminalChunksByToolCallId]);
+
+  const groupedPartValues = useMemo(
+    () => groupedParts?.map(({ part: groupedPart }) => groupedPart),
+    [groupedParts],
+  );
 
   return (
     <div
@@ -51,10 +58,10 @@ export const AgentActivityRow = memo(function AgentActivityRow({
       data-testid="agent-activity-row"
     >
       <div className="prose max-w-none min-w-0 overflow-hidden dark:prose-invert">
-        {groupedParts ? (
+        {groupedPartValues ? (
           <SubagentToolGroup
             message={message}
-            parts={groupedParts.map(({ part: groupedPart }) => groupedPart)}
+            parts={groupedPartValues}
             status={status}
           />
         ) : (

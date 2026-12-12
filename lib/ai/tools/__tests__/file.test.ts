@@ -1007,6 +1007,42 @@ describe("file tool large text safety", () => {
     expect(sandbox.files.read).not.toHaveBeenCalled();
   });
 
+  test.each([
+    ["a local host", { localLinux: true }, [undefined, "file_tool_helper"]],
+    ["a cloud sandbox", undefined, []],
+  ] as const)(
+    "keeps file helper attribution internal when dispatching to %s",
+    async (_case, sandboxOptions, internal) => {
+      const commandRun = jest.fn(async () => ({
+        stdout: JSON.stringify({
+          path: "/tmp/example.ts",
+          sizeBytes: 9,
+          totalLines: 1,
+          content: "line one\n",
+          startLine: 1,
+          truncated: false,
+        }),
+        stderr: "",
+        exitCode: 0,
+      }));
+      const sandbox = makeSandbox(commandRun, sandboxOptions);
+      const tool = createFile(makeContext(sandbox));
+
+      await runTool(tool, {
+        action: "read",
+        path: "/tmp/example.ts",
+        brief: "Read example.ts",
+      });
+
+      expect(commandRun).toHaveBeenCalled();
+      for (const [, options, ...rest] of commandRun.mock.calls as unknown[][]) {
+        // A separate internal argument, never a provider command option.
+        expect(JSON.stringify(options)).not.toContain("file_tool_helper");
+        expect(rest).toEqual(internal);
+      }
+    },
+  );
+
   test("uses native desktop readText for Windows desktop reads", async () => {
     const { sandbox, commandRun } = makeNativeDesktopSandbox();
     const tool = createFile(makeContext(sandbox));

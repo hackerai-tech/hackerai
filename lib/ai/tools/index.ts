@@ -414,6 +414,9 @@ export const createTools = (
     backgroundProcessTracker,
     ptySessionManager,
     ptyParserLogBudget: createPtyParserLogBudget(),
+    redactSavedLoginText: savedLogins
+      ? (text) => savedLogins.redactor.redact(text)
+      : undefined,
     mode,
     modelName,
     getCurrentModelName: () => currentModelName,

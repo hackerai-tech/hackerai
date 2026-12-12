@@ -23,11 +23,15 @@ type Tables = Record<string, Row[]>;
 /** Minimal in-memory Convex reader/writer for index equality/range reads. */
 function createCtx(tables: Tables) {
   let nextId = 1;
-  // Bytes of documents returned to the transaction, as Convex counts reads.
-  const reads = { bytes: 0 };
-  const counted = <T>(value: T): T => {
-    for (const row of [value].flat())
-      if (row) reads.bytes += Buffer.byteLength(JSON.stringify(row));
+  // Bytes and report-row counts returned to the transaction, as Convex counts reads.
+  const reads = { bytes: 0, reportRows: 0 };
+  const counted = <T>(value: T, table?: string): T => {
+    for (const row of [value].flat()) {
+      if (row) {
+        reads.bytes += Buffer.byteLength(JSON.stringify(row));
+        if (table === "finding_bounty_reports") reads.reportRows += 1;
+      }
+    }
     return value;
   };
   const query = (table: string) => ({
@@ -58,13 +62,13 @@ function createCtx(tables: Tables) {
           direction = d;
           return result;
         },
-        first: async () => counted(rows()[0] ?? null),
+        first: async () => counted(rows()[0] ?? null, table),
         unique: async () => {
           const all = rows();
           if (all.length > 1) throw new Error("not unique");
-          return counted(all[0] ?? null);
+          return counted(all[0] ?? null, table);
         },
-        take: async (n: number) => counted(rows().slice(0, n)),
+        take: async (n: number) => counted(rows().slice(0, n), table),
       };
       return result;
     },
@@ -183,12 +187,17 @@ describe("Finding bug bounty report versions", () => {
       secretId,
       decision,
     });
-  const read = (version?: number, userId = "user-1") =>
+  const read = (
+    version?: number,
+    userId = "user-1",
+    includeVersions?: boolean,
+  ) =>
     mod.getForBackend.handler(ctx, {
       serviceKey: "k",
       userId,
       findingId: "finding-1",
       ...(version !== undefined && { version }),
+      ...(includeVersions !== undefined && { includeVersions }),
     });
 
   it("composes only the owner's finding in its source chat at the read revision", async () => {
@@ -441,5 +450,132 @@ describe("Finding bug bounty report versions", () => {
     });
     expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
     expect(tables.finding_bounty_reports).toHaveLength(60);
+  });
+
+  it("uses kept_versions on compose to bound getForBackend reads on latest, older and pruned versions", async () => {
+    const bigMarkdown = "m".repeat(100 * 1024);
+    for (let n = 1; n <= 6; n++) {
+      expect(await composeReport({ markdown: bigMarkdown })).toMatchObject({
+        version: n,
+      });
+    }
+    const latestRow = tables.finding_bounty_reports.find(
+      (row) => row.version === 6,
+    );
+    expect(latestRow?.kept_versions).toEqual([6, 5, 4, 3, 2]);
+
+    // Latest-version path (omitted version): strictly 1 report row read.
+    ctx.reads.bytes = 0;
+    ctx.reads.reportRows = 0;
+    expect(await read()).toMatchObject({
+      available: true,
+      versions: [6, 5, 4, 3, 2],
+      report: { version: 6 },
+    });
+    expect(ctx.reads.reportRows).toBe(1);
+    expect(ctx.reads.bytes).toBeLessThan(150 * 1024);
+
+    // Explicit latest version: also strictly 1 report row read.
+    ctx.reads.bytes = 0;
+    ctx.reads.reportRows = 0;
+    expect(await read(6)).toMatchObject({
+      available: true,
+      versions: [6, 5, 4, 3, 2],
+      report: { version: 6 },
+    });
+    expect(ctx.reads.reportRows).toBe(1);
+
+    // Older kept version: reads latest + target (2 report rows, not all 5).
+    ctx.reads.bytes = 0;
+    ctx.reads.reportRows = 0;
+    expect(await read(3)).toMatchObject({
+      available: true,
+      versions: [6, 5, 4, 3, 2],
+      report: { version: 3 },
+    });
+    expect(ctx.reads.reportRows).toBe(2);
+    expect(ctx.reads.bytes).toBeLessThan(250 * 1024);
+
+    // Pruned version: rejected from kept_versions in 1 report row read.
+    ctx.reads.reportRows = 0;
+    expect(await read(1)).toEqual({ available: false });
+    expect(ctx.reads.reportRows).toBe(1);
+  });
+
+  it("falls back to the bounded scan for legacy rows without kept_versions, then upgrades on next compose", async () => {
+    tables.finding_bounty_reports = [1, 2, 3].map((version) => ({
+      _id: `legacy-${version}`,
+      user_id: "user-1",
+      chat_id: "chat-1",
+      finding_id: "finding-1",
+      assistant_message_id: "message-1",
+      version,
+      finding_updated_at: 100,
+      schema_version: 1,
+      created_at: version * 1000,
+      report: JSON.stringify({ title: `Legacy v${version}` }),
+      markdown: `# Legacy v${version}\n`,
+      secrets: [],
+    }));
+
+    expect(await read()).toMatchObject({
+      available: true,
+      versions: [3, 2, 1],
+      report: { version: 3 },
+    });
+    expect(await read(1)).toMatchObject({
+      available: true,
+      versions: [3, 2, 1],
+      report: { version: 1 },
+    });
+    expect(await read(99)).toEqual({ available: false });
+
+    // Next compose populates kept_versions from the existing owned rows and
+    // enables the 1-row fast path.
+    expect(await composeReport()).toMatchObject({ success: true, version: 4 });
+    ctx.reads.reportRows = 0;
+    expect(await read()).toMatchObject({
+      available: true,
+      versions: [4, 3, 2, 1],
+      report: { version: 4 },
+    });
+    expect(ctx.reads.reportRows).toBe(1);
+  });
+
+  it("reads strictly one report row and omits versions when includeVersions is false", async () => {
+    // Seed legacy rows without kept_versions to verify includeVersions=false
+    // never triggers the multi-row scan either.
+    tables.finding_bounty_reports = [1, 2, 3].map((version) => ({
+      _id: `legacy-${version}`,
+      user_id: "user-1",
+      chat_id: "chat-1",
+      finding_id: "finding-1",
+      assistant_message_id: "message-1",
+      version,
+      finding_updated_at: 100,
+      schema_version: 1,
+      created_at: version * 1000,
+      report: JSON.stringify({ title: `Legacy v${version}` }),
+      markdown: `# Legacy v${version}\n`,
+      secrets: [],
+    }));
+
+    ctx.reads.reportRows = 0;
+    expect(await read(undefined, "user-1", false)).toMatchObject({
+      available: true,
+      versions: [],
+      report: { version: 3 },
+    });
+    expect(ctx.reads.reportRows).toBe(1);
+
+    ctx.reads.reportRows = 0;
+    expect(await read(1, "user-1", false)).toMatchObject({
+      available: true,
+      versions: [],
+      report: { version: 1 },
+    });
+    expect(ctx.reads.reportRows).toBe(1);
+
+    expect(await read(1, "user-2", false)).toEqual({ available: false });
   });
 });
