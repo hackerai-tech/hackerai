@@ -1605,6 +1605,16 @@ describe("native authorization send receipt", () => {
         ...parsed,
         ...offsets,
       });
+      const getAttempts = jest.fn(() => timed.tcpAttempts);
+      const accessor = Object.defineProperty({ ...timed }, "tcpAttempts", {
+        enumerable: true,
+        get: getAttempts,
+      });
+      expect(
+        parseNativeAuthorizationSendConnector(accessor, "windows"),
+      ).toBeNull();
+      expect(getAttempts).not.toHaveBeenCalled();
+
       // Equal offsets at the bounds, a returned connection, eight attempts.
       for (const change of [
         { tcpFirstAttemptMs: 0, tcpConnectedMs: 0 },
@@ -1669,13 +1679,6 @@ describe("native authorization send receipt", () => {
         [{ ...timed, tcpAttempts: 0 }, "windows"],
         [{ ...timed, tcpAttempts: 9 }, "windows"],
         [{ ...timed, tcpAttempts: 1.5 }, "windows"],
-        [
-          Object.defineProperty({ ...progress, version: 5 }, "tcpAttempts", {
-            enumerable: true,
-            get: () => 1,
-          }),
-          "windows",
-        ],
       ] as const)
         expect(
           parseNativeAuthorizationSendConnector(value, platform),
