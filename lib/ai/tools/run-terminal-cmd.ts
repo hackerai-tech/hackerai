@@ -1514,13 +1514,23 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               commandDispatchAttempted = true;
               if (is_background) {
                 return retryWithBackoff(async () => {
-                  const result = await sandboxInstance.commands.run(
-                    effectiveCommand,
-                    {
-                      ...runOptions,
-                      background: true,
-                    },
-                  );
+                  const backgroundOptions = {
+                    ...runOptions,
+                    background: true as const,
+                  };
+                  // The caller marker is a separate server-internal
+                  // Centrifugo argument, never an SDK option.
+                  const result = await (isCentrifugoSandbox(sandboxInstance)
+                    ? sandboxInstance.commands.run(
+                        effectiveCommand,
+                        backgroundOptions,
+                        undefined,
+                        "terminal_tool",
+                      )
+                    : sandboxInstance.commands.run(
+                        effectiveCommand,
+                        backgroundOptions,
+                      ));
                   return {
                     stdout: result.stdout,
                     stderr: result.stderr,
@@ -1554,7 +1564,12 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               return measureTerminalWait(() =>
                 retryWithBackoff(
                   () =>
-                    sandboxInstance.commands.run(effectiveCommand, runOptions),
+                    sandboxInstance.commands.run(
+                      effectiveCommand,
+                      runOptions,
+                      undefined,
+                      "terminal_tool",
+                    ),
                   retryOptions,
                 ),
               );

@@ -1326,7 +1326,7 @@ async function runSandboxCommand(
       undefined,
       envVars,
     );
-    const result = await sandbox.commands.run(command, {
+    const runOptions = {
       ...commandOptions,
       ...(isE2BSandbox(sandbox) && e2bUser ? { user: e2bUser } : {}),
       envs: envVars,
@@ -1334,7 +1334,11 @@ async function runSandboxCommand(
     } as ReturnType<typeof buildSandboxCommandOptions> & {
       user?: "root" | "user";
       envs?: Record<string, string>;
-    });
+    };
+    // The caller marker is a separate server-internal Centrifugo argument.
+    const result = await (isCentrifugoSandbox(sandbox)
+      ? sandbox.commands.run(command, runOptions, undefined, "file_tool_helper")
+      : sandbox.commands.run(command, runOptions));
     return {
       stdout: result.stdout ?? "",
       stderr: result.stderr ?? "",

@@ -468,8 +468,44 @@ it.each([
   },
 );
 
+it.each([
+  ["foreground", undefined, undefined],
+  ["foreground", copyOwner, undefined],
+  ["signaled", undefined, new AbortController().signal],
+  ["signaled", copyOwner, new AbortController().signal],
+] as const)(
+  "forwards a caller origin to a Centrifugo %s command with owner %s",
+  async (_mode, owner, signal) => {
+    const result = { stdout: "", stderr: "", exitCode: 0 };
+    const sandbox = {
+      sandboxKind: "centrifugo",
+      commands: { run: jest.fn(async () => result) },
+    };
+    const options = { displayName: "", timeoutMs: 30_000 };
+    await expect(
+      runAttachmentCommand(
+        sandbox as any,
+        "private command",
+        signal,
+        options,
+        owner,
+        "sandbox_setup",
+      ),
+    ).resolves.toBe(result);
+    // The owner is unchanged and the origin is its own internal argument.
+    expect(sandbox.commands.run.mock.calls).toEqual([
+      [
+        "private command",
+        signal ? { ...options, signal } : options,
+        owner,
+        "sandbox_setup",
+      ],
+    ]);
+  },
+);
+
 it.each([false, true])(
-  "keeps the exact E2B command options when a local-copy owner is supplied (signal=%s)",
+  "keeps the exact E2B command options when a local-copy owner and origin are supplied (signal=%s)",
   async (withSignal) => {
     const result = { stdout: "", stderr: "", exitCode: 0 };
     const handle = {
@@ -491,6 +527,7 @@ it.each([false, true])(
         withSignal ? new AbortController().signal : undefined,
         options,
         copyOwner,
+        "sandbox_setup",
       ),
     ).resolves.toEqual(result);
     expect(sandbox.commands.run.mock.calls).toEqual([

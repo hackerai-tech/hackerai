@@ -306,9 +306,12 @@ describe("run_terminal_cmd — PTY action dispatch", () => {
         is_background: false,
         interactive: false,
       });
+      // A direct foreground command carries the internal caller marker.
       expect(run).toHaveBeenCalledWith(
         expect.stringContaining(command),
         expect.anything(),
+        undefined,
+        "terminal_tool",
       );
       expect(result).toMatchObject({
         result: { exitCode, output: expect.stringContaining(stdout) },
@@ -1544,6 +1547,8 @@ exit 7
     expect(sandbox.commands.run).toHaveBeenCalledWith(
       expect.stringContaining("agent-browser open https://example.com"),
       expect.anything(),
+      undefined,
+      "terminal_tool",
     );
     for (const [, options] of sandbox.commands.run.mock.calls)
       expect(options).not.toHaveProperty("envVars");
@@ -2289,6 +2294,14 @@ exit 7
       };
     };
 
+    // A direct background command carries the same internal caller marker,
+    // never as an option the host receives.
+    expect(nonE2B.commands.run).toHaveBeenCalledTimes(1);
+    const [[command, options, ...internal]] = nonE2B.commands.run.mock.calls;
+    expect(command).toContain("sleep 30");
+    expect(options).toMatchObject({ background: true });
+    expect(JSON.stringify(options)).not.toContain("terminal_tool");
+    expect(internal).toEqual([undefined, "terminal_tool"]);
     expect(result.result.pid).toBe(1689);
     expect(result.result.session).toBeUndefined();
     expect(result.result.resumable).toBe(false);
