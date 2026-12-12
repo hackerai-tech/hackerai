@@ -1,4 +1,10 @@
-import type { LanguageModel, LanguageModelMiddleware } from "ai";
+import {
+  streamText,
+  type LanguageModel,
+  type LanguageModelMiddleware,
+} from "ai";
+import { MockLanguageModelV3 } from "ai/test";
+import { getInferenceUserImageBytesBucket } from "../agent-long-memory-telemetry";
 import {
   getProviderRequestSizeRecoveryDiagnostics,
   withProviderRequestSizeRecovery,
@@ -46,12 +52,16 @@ const setup = () => {
       "Summary: completed tool effects are recorded; continue from here.",
     );
   const commit = jest.fn();
-  const wrap = (nextModel = model) =>
+  const wrap = (
+    nextModel = model,
+    observePrompt?: (prompt: Params["prompt"] | undefined) => void,
+  ) =>
     withProviderRequestSizeRecovery(nextModel, {
       state,
       abortSignal: controller.signal,
       compact,
       commit,
+      observePrompt,
     }) as Exclude<LanguageModel, string>;
   return { controller, state, result, doStream, model, compact, commit, wrap };
 };
@@ -219,5 +229,105 @@ describe("provider request size recovery", () => {
       request_size_last_stream_boundary: "stream_returned",
       request_size_first_attempt_stage: "no_attempt",
     });
+  });
+
+  it("observes each sent prompt, clears after a rejection, and isolates observer failures", async () => {
+    const h = setup();
+    h.doStream.mockRejectedValueOnce(rejection());
+    const seen: unknown[] = [];
+    const observe = jest.fn((prompt: Params["prompt"] | undefined) => {
+      seen.push(prompt);
+      throw new Error("observer failure");
+    });
+    await expect(h.wrap(h.model, observe).doStream(params)).resolves.toBe(
+      h.result,
+    );
+    expect(seen).toEqual([
+      params.prompt,
+      undefined,
+      h.doStream.mock.calls[1][0].prompt,
+    ]);
+  });
+
+  it("observes URL images the SDK downloaded into the converted request", async () => {
+    const MIB = 1024 * 1024;
+    const sizes: Record<string, [number, string]> = {
+      "https://files.example.test/a.png": [5 * MIB, "image/png"],
+      "https://files.example.test/b.jpg": [4 * MIB, "image/jpeg"],
+      // Downloaded bytes, but not an image: would cross 32 MiB if counted.
+      "https://files.example.test/c.pdf": [30 * MIB, "application/pdf"],
+    };
+    const download = jest.fn(
+      async (requests: Array<{ url: URL; isUrlSupportedByModel: boolean }>) =>
+        requests.map(({ url, isUrlSupportedByModel }) => {
+          if (isUrlSupportedByModel) return null;
+          const [bytes, mediaType] = sizes[url.href];
+          return { data: new Uint8Array(bytes), mediaType };
+        }),
+    );
+    const inner = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: {
+                inputTokens: {
+                  total: 1,
+                  noCache: 1,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                },
+                outputTokens: { total: 0, text: 0, reasoning: 0 },
+              },
+            });
+            controller.close();
+          },
+        }),
+      }),
+    });
+    const buckets: unknown[] = [];
+    const h = setup();
+    const result = streamText({
+      model: h.wrap(inner as never, (prompt) =>
+        buckets.push(prompt && getInferenceUserImageBytesBucket(prompt)),
+      ),
+      experimental_download: download as never,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Compare these." },
+            {
+              type: "image",
+              image: new URL("https://files.example.test/a.png"),
+            },
+            {
+              type: "file",
+              mediaType: "image/jpeg",
+              data: new URL("https://files.example.test/b.jpg"),
+            },
+            {
+              type: "file",
+              mediaType: "application/pdf",
+              data: new URL("https://files.example.test/c.pdf"),
+            },
+          ],
+        },
+      ],
+    });
+    await result.consumeStream();
+    expect(download).toHaveBeenCalledTimes(1);
+    const sent = inner.doStreamCalls[0].prompt.flatMap((message) =>
+      message.role === "user" ? message.content : [],
+    );
+    expect(
+      sent
+        .filter((part) => part.type === "file")
+        .map((part) => part.data instanceof Uint8Array),
+    ).toEqual([true, true, true]);
+    // 9 MiB of user images; the PDF's bytes are omitted.
+    expect(buckets).toEqual(["8_to_32_mib"]);
   });
 });

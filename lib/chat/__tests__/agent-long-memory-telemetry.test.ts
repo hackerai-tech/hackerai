@@ -12,6 +12,7 @@ import type { AgentCgroupMemoryFields } from "../agent-cgroup-memory";
 import {
   AgentLongMemoryTelemetry,
   getAgentToolStartFamily,
+  getInferenceUserImageBytesBucket,
 } from "../agent-long-memory-telemetry";
 import type {
   ProviderRequestDiagnostics,
@@ -255,6 +256,176 @@ describe("AgentLongMemoryTelemetry", () => {
     expect(JSON.stringify(emit.mock.calls)).not.toMatch(
       /never-retain|private-stage/,
     );
+  });
+
+  describe("Inference user inline image bytes", () => {
+    // Views share one lazily backed buffer; contents are never read.
+    const buffer = new ArrayBuffer(64 * MIB);
+    const image = (bytes: number, mediaType = "image/png") => ({
+      type: "file",
+      mediaType,
+      data: new Uint8Array(buffer, 0, bytes),
+    });
+    const userPrompt = (...parts: unknown[]) => [
+      { role: "system", content: "system" },
+      { role: "user", content: [{ type: "text", text: "look" }, ...parts] },
+    ];
+
+    it.each([
+      [1, "under_8_mib"],
+      [8 * MIB - 1, "under_8_mib"],
+      [8 * MIB, "8_to_32_mib"],
+      [32 * MIB - 1, "8_to_32_mib"],
+      [32 * MIB, "32_to_64_mib"],
+      [64 * MIB - 1, "32_to_64_mib"],
+      [64 * MIB, "64_mib_or_more"],
+    ])("buckets %i bytes as %s", (bytes, bucket) => {
+      expect(getInferenceUserImageBytesBucket(userPrompt(image(bytes)))).toBe(
+        bucket,
+      );
+    });
+
+    it("sums only user image views across messages, excluding PDFs and other roles", () => {
+      const omitted = 8 * MIB;
+      const prompt = [
+        ...userPrompt(image(3 * MIB, "IMAGE/JPEG")),
+        {
+          role: "user",
+          content: [
+            image(4 * MIB, "image/*"),
+            image(omitted, "application/pdf"),
+          ],
+        },
+        { role: "assistant", content: [image(omitted)] },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "t",
+              toolName: "file",
+              output: {
+                type: "content",
+                value: [
+                  { type: "image-data", data: "AA", mediaType: "image/png" },
+                ],
+              },
+            },
+          ],
+        },
+      ];
+      // 7 MiB counted; any one omitted part would cross 8 MiB.
+      expect(getInferenceUserImageBytesBucket(prompt)).toBe("under_8_mib");
+
+      expect(
+        getInferenceUserImageBytesBucket([
+          ...prompt,
+          { role: "user", content: [image(MIB)] },
+        ]),
+      ).toBe("8_to_32_mib");
+    });
+
+    it.each([
+      [
+        "URL",
+        { ...image(1), data: new URL("https://files.example.test/a.png") },
+      ],
+      ["base64", { ...image(1), data: "AAAA" }],
+      ["ArrayBuffer", { ...image(1), data: buffer }],
+      ["missing type", { type: "file", data: new Uint8Array(buffer) }],
+      ["empty", image(0)],
+      ["unconverted part", { type: "image", data: new Uint8Array(buffer) }],
+    ])("omits an ambiguous total when a user image is %s", (_name, part) => {
+      expect(
+        getInferenceUserImageBytesBucket(userPrompt(image(MIB), part)),
+      ).toBeUndefined();
+    });
+
+    it("never invokes accessors while measuring a converted prompt", () => {
+      const get = jest.fn(() => 0);
+      const bad = Object.defineProperty(image(1), "data", { get });
+      const list = userPrompt(image(MIB));
+      Object.defineProperty(list, 0, { get });
+      const view = image(1);
+      Object.defineProperty(view.data, "byteLength", { get });
+      for (const prompt of [
+        userPrompt(image(MIB), bad),
+        list,
+        userPrompt(view),
+      ]) {
+        expect(getInferenceUserImageBytesBucket(prompt)).toBeUndefined();
+      }
+      expect(get).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["text only", userPrompt()],
+      ["only a PDF", userPrompt(image(MIB, "application/pdf"))],
+      ["missing content", [{ role: "user" }]],
+      ["invalid part", userPrompt(image(MIB), null)],
+      ["no prompt", undefined],
+      ["non-array prompt", { role: "user" }],
+      [
+        "throwing prompt",
+        new Proxy([{ role: "user", content: [] }], {
+          get: () => {
+            throw new Error("trap");
+          },
+        }),
+      ],
+    ])("is unknown for %s", (_name, prompt) => {
+      expect(getInferenceUserImageBytesBucket(prompt)).toBeUndefined();
+    });
+
+    it("keeps a bucket only within the current provider stream without resetting its timing", () => {
+      let now = 1_000;
+      const emit = jest.fn();
+      const telemetry = new AgentLongMemoryTelemetry({
+        runId: "run_images",
+        chatId: "chat_images",
+        userId: "user_images",
+        now: () => now,
+        emit,
+        readCgroupMemory: () => ({}),
+      });
+      const sample = () => {
+        telemetry.checkpoint({ phase: "provider_request", force: true });
+        return emit.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+      };
+      const field = "inference_user_inline_image_bytes_v1";
+
+      telemetry.recordActivity({ operation: "prepare_step" });
+      telemetry.recordActivity({ inferenceUserImageBytes: "8_to_32_mib" });
+      expect(sample()).not.toHaveProperty(field);
+
+      telemetry.recordActivity({ operation: "provider_stream" });
+      now = 5_000;
+      telemetry.recordActivity({ inferenceUserImageBytes: "32_to_64_mib" });
+      expect(sample()).toMatchObject({
+        active_operation: "provider_stream",
+        operation_age_ms: 4_000,
+        stream_chunk_count: 0,
+        [field]: "32_to_64_mib",
+      });
+
+      // A replacement request reports its own bucket.
+      telemetry.recordActivity({ inferenceUserImageBytes: "under_8_mib" });
+      expect(sample()).toMatchObject({ [field]: "under_8_mib" });
+
+      for (const clear of [null, "private-canary", undefined]) {
+        telemetry.recordActivity({ inferenceUserImageBytes: "8_to_32_mib" });
+        telemetry.recordActivity({ inferenceUserImageBytes: clear as never });
+        expect(sample()).not.toHaveProperty(field);
+      }
+
+      // Any later boundary drops it, including a new provider stream.
+      telemetry.recordActivity({ inferenceUserImageBytes: "64_mib_or_more" });
+      telemetry.recordActivity({ operation: "tool_execution" });
+      expect(sample()).not.toHaveProperty(field);
+      telemetry.recordActivity({ operation: "provider_stream" });
+      expect(sample()).not.toHaveProperty(field);
+      expect(JSON.stringify(emit.mock.calls)).not.toContain("private-canary");
+    });
   });
 
   it("labels only the last observed built-in tool start on existing tool checkpoints", () => {
