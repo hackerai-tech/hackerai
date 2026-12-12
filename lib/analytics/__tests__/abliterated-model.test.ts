@@ -1,6 +1,7 @@
 import type { LanguageModel } from "ai";
 import { AbliteratedModelTelemetry } from "../abliterated-model";
 import { guardLanguageModelProviderResponse } from "@/lib/ai/provider-response-guard";
+import { withStreamErrorParts } from "@/lib/ai/stream-error-parts";
 import { PLATFORM_AUTHORIZATION_ANNOTATION } from "@/lib/chat/platform-authorization";
 import {
   ABLITERATED_PRO_THREE_STEPS_KEY,
@@ -652,6 +653,42 @@ describe("treatment stream telemetry", () => {
       provider_outcome_count: 1,
     });
     expect(pending.provider_pending_count).toBe(1); // snapshots cannot change after capture
+  });
+  it("records a stop that reaches the stream as an error part as aborted", async () => {
+    const telemetry = create();
+    const stop = new AbortController();
+    const source = model([]);
+    if (typeof source === "string") throw new Error("unexpected model");
+    // Ask's direct Inference adapter rejects its reader when the user's stop
+    // aborts the request; stream-error-parts turns that into an error part.
+    source.doStream = jest.fn(async () => ({
+      stream: new ReadableStream({
+        start(controller) {
+          controller.enqueue({ type: "reasoning-delta", id: "r", delta: "…" });
+          stop.signal.addEventListener("abort", () =>
+            controller.error(new DOMException("stopped", "AbortError")),
+          );
+        },
+      }),
+    }));
+    const wrapped = telemetry.wrap(withStreamErrorParts(source), 0);
+    if (typeof wrapped === "string") throw new Error("unexpected model");
+    const result = await wrapped.doStream({
+      prompt: [],
+      abortSignal: stop.signal,
+    });
+    const reader = result.stream.getReader();
+    await reader.read();
+    stop.abort();
+    expect((await reader.read()).value).toMatchObject({ type: "error" });
+    expect(
+      events("abliterated_model_provider_outcome")[0].properties.outcome,
+    ).toBe("aborted");
+    expect(telemetry.getSummary()).toMatchObject({
+      provider_aborted_count: 1,
+      provider_error_count: 0,
+      inference_provider_error_count: 0,
+    });
   });
   it("does not call reasoning-only output a successful answer", async () => {
     await consume(
