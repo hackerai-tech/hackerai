@@ -6,6 +6,8 @@ import { toast } from "sonner";
 import type { ChatMessage } from "@/types";
 import { captureMessageFeedback } from "@/lib/analytics/client";
 import { useLatestRef } from "@/app/hooks/useLatestRef";
+import { useMutationAuthDiagnostic } from "@/app/hooks/useMutationAuthDiagnostic";
+import { FEEDBACK_CREATE_AUTH_DIAGNOSTIC } from "@/lib/analytics/feedback-create-auth-diagnostics";
 
 interface UseFeedbackProps {
   messages: ChatMessage[];
@@ -18,8 +20,12 @@ export const useFeedback = ({ messages, setMessages }: UseFeedbackProps) => {
     string | null
   >(null);
 
-  // Convex mutation for feedback
-  const createFeedback = useMutation(api.feedback.createFeedback);
+  // Convex mutation for feedback; an exact missing-identity rejection is
+  // also attributed, without changing the promise any caller handles.
+  const createFeedback = useMutationAuthDiagnostic(
+    useMutation(api.feedback.createFeedback),
+    FEEDBACK_CREATE_AUTH_DIAGNOSTIC,
+  );
   const messagesRef = useLatestRef(messages);
 
   // Handle feedback submission (positive/negative)

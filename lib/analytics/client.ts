@@ -120,6 +120,8 @@ function captureWithPostHogClient(
           properties.file_action_auth_diagnostic_version === 1) ||
         (event === "project_create_auth_diagnostic" &&
           properties.project_create_auth_diagnostic_version === 1) ||
+        (event === "feedback_create_auth_diagnostic" &&
+          properties.feedback_create_auth_diagnostic_version === 1) ||
         (event === DESKTOP_STREAM_CANCEL_NONCONFIRMATION_EVENT &&
           properties.version ===
             DESKTOP_STREAM_CANCEL_NONCONFIRMATION_VERSION)) &&
