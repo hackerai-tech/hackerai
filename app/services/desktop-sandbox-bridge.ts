@@ -1097,15 +1097,11 @@ export class DesktopSandboxBridge {
   }
 
   /**
-   * Frontend context read at a held heartbeat's deadline stop, for the same
-   * owner and generation the hold began under. The hold only begins while our
-   * token recovery holds that owner's Convex session in loading, so this is
-   * the state near the deadline to compare with that entry. It is not backend
-   * state and does not attribute the stop: no request was sent, so it carries
-   * no Convex function or request ID. Closed values only; omitted when the
-   * owner or generation changed or the fenced read failed. Relay telemetry
-   * still samples per signature: a repeated stop's summary carries the last
-   * stop's snapshot.
+   * Sample the same owner's frontend state when a hold expires. For a
+   * rejected heartbeat, the original request and rejection fields stay
+   * separate from this snapshot. No new request runs during the hold.
+   * Omit the snapshot if the owner or generation changed or the read failed.
+   * Sampled relay summaries retain the last stop's snapshot.
    */
   private heartbeatAuthHoldDeadlineSnapshot(): Record<string, string | number> {
     let fenced: NativeAuthFrontendState | undefined;
@@ -1314,7 +1310,7 @@ export class DesktopSandboxBridge {
     return { gate, hold, wake: answer };
   }
 
-  /** A deferred rejection that never recovered stops as it would have. */
+  /** Preserve the original rejection when a deferred heartbeat cannot resume. */
   private stopRejectedHeartbeat(
     diagnostics: Record<string, string | number>,
     holdEnd: HeartbeatAuthHoldEnd,
@@ -1324,6 +1320,7 @@ export class DesktopSandboxBridge {
       ...diagnostics,
       source: "heartbeat_auth_retry",
       holdEnd,
+      ...(holdEnd === "deadline" && this.heartbeatAuthHoldDeadlineSnapshot()),
     });
     this.terminateClient("unauthenticated");
   }
