@@ -6,6 +6,7 @@ import type { Id } from "@/convex/_generated/dataModel";
 import { isMacPlatform } from "@/lib/keyboard-shortcuts";
 import { isPdfFile, isTextViewableFile } from "@/lib/utils/file-utils";
 import {
+  decodePreviewText,
   fetchRangePreviewBytes,
   FILE_CONTENT_VIEWER_RANGE_BYTES,
 } from "@/lib/utils/s3-range-preview";
@@ -150,8 +151,13 @@ export const FileContentViewer = ({
             await import("@/lib/utils/docx-preview");
           text = await extractDocxPreview(await readableFile.arrayBuffer());
         } else if (readableFile) {
-          text = await readableFile.slice(0, 1024 * 1024).text();
-          if (!cancelled && readableFile.size > 1024 * 1024) setTruncated(true);
+          const partial = readableFile.size > 1024 * 1024;
+          const prefix = readableFile.slice(0, 1024 * 1024);
+          text = decodePreviewText(
+            new Uint8Array(await prefix.arrayBuffer()),
+            partial,
+          );
+          if (!cancelled && partial) setTruncated(true);
         } else {
           // Restored-from-draft attachment: fetch only the bounded preview prefix
           // using an HTTP Range request so multi-megabyte drafts don't download in full.
@@ -170,7 +176,7 @@ export const FileContentViewer = ({
             },
           );
           if (cancelled) return;
-          text = new TextDecoder("utf-8").decode(preview.bytes);
+          text = decodePreviewText(preview.bytes, preview.truncated);
           if (preview.truncated) setTruncated(true);
         }
 
