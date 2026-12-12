@@ -693,4 +693,48 @@ describe("the checks lifecycle", () => {
       markdown: freshRender({ "high_entropy-1": "keep" }),
     });
   });
+
+  it("skips the version list when rendering a download while keeping versions on the view", async () => {
+    await compose();
+    await compose();
+    await setBountySecretDecision({
+      ...read,
+      version: 2,
+      secretId: "high_entropy-1",
+      decision: "redact",
+    });
+
+    const querySpy = jest.spyOn(mockClient, "query");
+    try {
+      const view = await getBountyReportView({ ...read, version: 2 });
+      expect(view).toMatchObject({
+        success: true,
+        version: 2,
+        versions: [2, 1],
+      });
+      const viewCall = querySpy.mock.calls.find(
+        ([ref]) =>
+          getFunctionName(ref) === "findingBountyReports:getForBackend",
+      );
+      expect(viewCall?.[1]).not.toHaveProperty("includeVersions");
+
+      querySpy.mockClear();
+      const download = await renderBountyReportDownload({
+        ...read,
+        version: 2,
+      });
+      expect(download).toMatchObject({ success: true, version: 2 });
+      const downloadCall = querySpy.mock.calls.find(
+        ([ref]) =>
+          getFunctionName(ref) === "findingBountyReports:getForBackend",
+      );
+      expect(downloadCall?.[1]).toMatchObject({
+        findingId: "finding-1",
+        version: 2,
+        includeVersions: false,
+      });
+    } finally {
+      querySpy.mockRestore();
+    }
+  });
 });
