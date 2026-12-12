@@ -2459,6 +2459,135 @@ describe("createAgentStream repeated compaction", () => {
     });
   });
 
+  it.each([
+    { modelName: "model-inference-cyber", expected: true },
+    { modelName: "test-model", expected: false },
+  ])(
+    "buckets the actual Inference request's inline user images: $modelName",
+    async ({ modelName, expected }) => {
+      const sdk = jest.requireActual("ai");
+      const wrap = jest.mocked(require("ai").wrapLanguageModel);
+      wrap.mockImplementation(sdk.wrapLanguageModel);
+      try {
+        mockGetProviderPromptPressure.mockReturnValue(null);
+        const emit = jest.fn();
+        const telemetry = new AgentLongMemoryTelemetry({
+          runId: "run_images",
+          chatId: "chat",
+          userId: "user",
+          emit,
+          readCgroupMemory: () => ({}),
+        });
+        const sample = () => {
+          telemetry.checkpoint({ phase: "provider_request", force: true });
+          return (emit.mock.calls.at(-1)?.[0]
+            ?.inference_user_inline_image_bytes_v1 ?? "absent") as string;
+        };
+        const samples: string[] = [];
+        mockCompactModelMessagesInRun.mockImplementationOnce(async () => {
+          samples.push(sample());
+          return {
+            summaryMessage: uiMessage(
+              "summary",
+              "<context_summary>Compacted</context_summary>",
+            ),
+            summarizationUsage: {},
+          };
+        });
+        const doStream = jest
+          .fn()
+          .mockImplementationOnce(async () => {
+            samples.push(sample());
+            throw Object.assign(
+              new Error("Content-Length exceeds 5242880 byte limit"),
+              { statusCode: 413 },
+            );
+          })
+          .mockImplementation(async () => {
+            samples.push(sample());
+            return {
+              stream: new ReadableStream({
+                start(controller) {
+                  controller.close();
+                },
+              }),
+            };
+          });
+        const model = {
+          specificationVersion: "v3",
+          provider: "test",
+          modelId: "test-model",
+          supportedUrls: {},
+          doGenerate: jest.fn(),
+          doStream,
+        };
+        const state = initAgentStreamState(
+          [uiMessage("original", "old evidence ".repeat(1000))],
+          { usedTokens: 4000, maxTokens: 128000 },
+        );
+        const stream = (await createAgentStream(
+          modelName,
+          createTestStreamContext({
+            selectedModelOverride: "hackerai-max",
+            onMemoryActivity: (activity: AgentMemoryActivity) =>
+              telemetry.recordActivity(activity),
+            trackedProvider: { languageModel: () => model },
+            usageTracker: { recordModelCall: jest.fn() },
+            summarizationTracker: {
+              hasSummarized: false,
+              summarizationCount: 0,
+              recordSummarization: jest.fn(),
+              recordSummarizationUsage: jest.fn(),
+            },
+          }) as any,
+          state,
+        )) as any;
+        const raw: ModelMessage[] = [
+          { role: "user", content: "old evidence ".repeat(1000) },
+        ];
+        const prepared = await stream.prepareStep({ steps: [], messages: raw });
+        stream.experimental_onStepStart({
+          model: prepared.model ?? stream.model,
+        });
+        // Converted shape: the SDK already downloaded these URL images.
+
+        await (prepared.model ?? stream.model).doStream({
+          prompt: [
+            { role: "system", content: "system" },
+            {
+              role: "user",
+              content: [
+                { type: "text", text: raw[0].content },
+                ...[128, 256].map((size) => ({
+                  type: "file",
+                  mediaType: "image/png",
+                  data: new Uint8Array(size),
+                })),
+              ],
+            },
+          ],
+        });
+        samples.push(sample());
+        await stream.prepareStep({
+          steps: [{ toolResults: [], response: { messages: [] } }],
+          messages: raw,
+        });
+        samples.push(sample());
+
+        expect(samples).toEqual(
+          expected
+            ? // Rejected original, compaction, text-only replacement, after
+              // return, next step.
+              ["under_8_mib", "absent", "absent", "absent", "absent"]
+            : Array(5).fill("absent"),
+        );
+        expect(doStream).toHaveBeenCalledTimes(2);
+      } finally {
+        wrap.mockImplementation(({ model }: any) => model);
+      }
+    },
+  );
+
   it.each(
     [
       { enabled: false, tokens: 190_000 },

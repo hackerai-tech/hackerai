@@ -368,6 +368,8 @@ export function withProviderRequestSizeRecovery(
     configuredModelName?: string;
     compact: () => Promise<string | undefined>;
     commit: (summary: string, retryParams: ProviderRequestRetryParams) => void;
+    /** Diagnostics: each prompt sent to doStream, then undefined if it rejects. */
+    observePrompt?: (prompt: Prompt | undefined) => void;
   },
 ): LanguageModel {
   if (typeof model === "string" || model.specificationVersion !== "v3")
@@ -411,6 +413,13 @@ export function withProviderRequestSizeRecovery(
                 ),
               }
             : requestedParams;
+        const observe = (prompt?: Prompt) => {
+          try {
+            options.observePrompt?.(prompt);
+          } catch {
+            // Diagnostics must never change the provider request.
+          }
+        };
         const retryImages = async (
           omittedCount: number,
           details?: Pick<
@@ -428,11 +437,13 @@ export function withProviderRequestSizeRecovery(
             prompt: omitOlderUserImages(params.prompt, omittedCount),
           };
           try {
+            observe(retryParams.prompt);
             const result = await model.doStream(retryParams);
             state.lastStreamBoundary = "stream_returned";
             imageDownload.stage = "retry_stream_returned";
             return result;
           } catch (retryError) {
+            observe();
             state.lastStreamBoundary = "do_stream_rejected";
             imageDownload.stage = "retry_rejected";
             throw retryError;
@@ -440,9 +451,11 @@ export function withProviderRequestSizeRecovery(
         };
         let result: StreamResult;
         try {
+          observe(params.prompt);
           result = await model.doStream(params);
           state.lastStreamBoundary = "stream_returned";
         } catch (error) {
+          observe();
           state.lastStreamBoundary = "do_stream_rejected";
           if (
             (deepSeek || glm) &&
@@ -532,11 +545,13 @@ export function withProviderRequestSizeRecovery(
           // Same model, system, tools, tool choice and provider options. A second
           // rejection (including a lower upstream limit) propagates normally.
           try {
+            observe(retryParams.prompt);
             const result = await model.doStream(retryParams);
             state.lastStreamBoundary = "stream_returned";
             state.firstAttemptStage = "retry_stream_returned";
             return result;
           } catch (retryError) {
+            observe();
             state.lastStreamBoundary = "do_stream_rejected";
             state.firstAttemptStage = "retry_rejected";
             throw retryError;

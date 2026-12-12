@@ -245,6 +245,7 @@ import {
 import { createPromptSerializationTools } from "@/lib/ai/tools/prompt-serialization";
 import {
   getAgentToolStartFamily,
+  getInferenceUserImageBytesBucket,
   type AgentMemoryActivity,
   type InferenceRequestSizeCompactionSnapshot,
 } from "@/lib/chat/agent-long-memory-telemetry";
@@ -1359,6 +1360,16 @@ export async function createAgentStream(
             configuredModelName: activeStepModelName,
             compact: compactRejectedRequest,
             commit: commitRejectedRequestSummary,
+            // The converted request: SDK-downloaded URL images are bytes here.
+            ...(ctx.onMemoryActivity &&
+              isInferenceCyberModel(activeStepModelName) && {
+                observePrompt: (prompt) =>
+                  reportMemoryActivity({
+                    inferenceUserImageBytes:
+                      (prompt && getInferenceUserImageBytesBucket(prompt)) ??
+                      null,
+                  }),
+              }),
           })
         : recoveryModel;
     const guardedModel = guardLanguageModelProviderResponse(sizeRecoveryModel, {

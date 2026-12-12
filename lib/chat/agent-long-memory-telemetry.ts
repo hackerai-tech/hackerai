@@ -161,6 +161,73 @@ type InferenceRequestSizeCompactionFields = {
   transcript_saving_completion: InferenceRequestSizeCompactionSnapshot["transcriptSaving"];
 };
 
+const MIB = 1024 * 1024;
+const INFERENCE_USER_IMAGE_BYTE_BUCKETS = [
+  "under_8_mib",
+  "8_to_32_mib",
+  "32_to_64_mib",
+  "64_mib_or_more",
+] as const;
+export type InferenceUserImageBytesBucket =
+  (typeof INFERENCE_USER_IMAGE_BYTE_BUCKETS)[number];
+
+// Read the typed array's internal byte length without consulting a custom getter.
+const viewByteLength = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  "byteLength",
+)?.get;
+
+/**
+ * Sum user image occurrences after SDK conversion. Omit the whole reading
+ * when an image is ambiguous so a partial sum cannot look like a small input.
+ * No image contents, URLs, or references are retained.
+ */
+export const getInferenceUserImageBytesBucket = (
+  prompt: unknown,
+): InferenceUserImageBytesBucket | undefined => {
+  try {
+    if (!Array.isArray(prompt)) return undefined;
+    let bytes = 0;
+    for (let i = 0; i < prompt.length; i++) {
+      const message = ownDataValue(prompt, String(i));
+      if (typeof message !== "object" || !message) return undefined;
+      const role = ownDataValue(message, "role");
+      if (role === "system" || role === "assistant" || role === "tool")
+        continue;
+      if (role !== "user") return undefined;
+      const content = ownDataValue(message, "content");
+      if (!Array.isArray(content)) return undefined;
+      for (let j = 0; j < content.length; j++) {
+        const part = ownDataValue(content, String(j));
+        if (typeof part !== "object" || !part) return undefined;
+        const type = ownDataValue(part, "type");
+        if (type === "text") continue;
+        if (type !== "file") return undefined;
+        const mediaType = ownDataValue(part, "mediaType");
+        if (typeof mediaType !== "string" || !mediaType.includes("/"))
+          return undefined;
+        if (!/^image\//i.test(mediaType)) continue;
+        const data = ownDataValue(part, "data");
+        if (!(data instanceof Uint8Array) || Object.hasOwn(data, "byteLength"))
+          return undefined;
+        const length = viewByteLength?.call(data);
+        if (!length) return undefined;
+        bytes += length;
+      }
+    }
+    if (!bytes) return undefined;
+    return bytes < 8 * MIB
+      ? "under_8_mib"
+      : bytes < 32 * MIB
+        ? "8_to_32_mib"
+        : bytes < 64 * MIB
+          ? "32_to_64_mib"
+          : "64_mib_or_more";
+  } catch {
+    return undefined;
+  }
+};
+
 export type AgentMemoryActivity =
   /** toolStartFamily is honored only on a tool_execution boundary. */
   | { operation: MemoryOperation; toolStartFamily?: ToolStartFamily }
@@ -168,7 +235,9 @@ export type AgentMemoryActivity =
   /** null removes the snapshot from later checkpoints. */
   | {
       inferenceRequestSizeCompaction: InferenceRequestSizeCompactionSnapshot | null;
-    };
+    }
+  /** Kept only within the current provider_stream; null or unknown clears it. */
+  | { inferenceUserImageBytes: InferenceUserImageBytesBucket | null };
 
 type MemoryCheckpointInput = {
   phase: MemoryCheckpointPhase;
@@ -200,6 +269,7 @@ type MemoryCheckpointEvent = V8MemoryFields &
     stream_max_delta_utf16_units: number;
     stream_last_chunk_age_ms?: number;
     inference_request_size_compaction?: InferenceRequestSizeCompactionFields;
+    inference_user_inline_image_bytes_v1?: InferenceUserImageBytesBucket;
     checkpoint_reason:
       | "initial"
       | "forced"
@@ -370,6 +440,7 @@ export class AgentLongMemoryTelemetry {
   private streamToolInputUnits = 0;
   private streamMaxDeltaUnits = 0;
   private inferenceCompaction: InferenceRequestSizeCompactionFields | undefined;
+  private inferenceUserImageBytes: InferenceUserImageBytesBucket | undefined;
 
   /** Bind local readers without changing checkpoint selection or sampling cadence. */
   constructor(private readonly options: AgentLongMemoryTelemetryOptions) {
@@ -401,6 +472,19 @@ export class AgentLongMemoryTelemetry {
 
   recordActivity(activity: AgentMemoryActivity): void {
     try {
+      if ("inferenceUserImageBytes" in activity) {
+        // Does not restart operation timing. Outside a provider request, or
+        // for an unknown value, clear rather than keep an earlier bucket.
+        this.inferenceUserImageBytes = undefined;
+        const bucket = ownDataValue(activity, "inferenceUserImageBytes");
+        this.inferenceUserImageBytes =
+          this.activeOperation === "provider_stream"
+            ? INFERENCE_USER_IMAGE_BYTE_BUCKETS.find(
+                (value) => value === bucket,
+              )
+            : undefined;
+        return;
+      }
       if ("inferenceRequestSizeCompaction" in activity) {
         const snapshot = activity.inferenceRequestSizeCompaction;
         if (snapshot === null) {
@@ -436,6 +520,7 @@ export class AgentLongMemoryTelemetry {
         // Compaction runs inside one provider request. A later lifecycle
         // boundary must not inherit its state if the runner never cleared it.
         this.inferenceCompaction = undefined;
+        this.inferenceUserImageBytes = undefined;
         this.activeOperation = activity.operation;
         this.operationStartedAt = now;
         // Keep only the latest start's validated label. A later unclassified
@@ -585,6 +670,11 @@ export class AgentLongMemoryTelemetry {
         // It cannot identify which pending work allocated memory.
         ...(this.inferenceCompaction && {
           inference_request_size_compaction: { ...this.inferenceCompaction },
+        }),
+        // Converted user image bytes in the latest Inference request.
+        // This does not measure live memory or encoded request size.
+        ...(this.inferenceUserImageBytes && {
+          inference_user_inline_image_bytes_v1: this.inferenceUserImageBytes,
         }),
         checkpoint_reason: reason,
         // Time between successful in-process samples, not a physical OOM peak
