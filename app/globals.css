@@ -483,17 +483,7 @@ html[data-app-hidden="true"] *::after {
   }
 
   .sidebar-chat-scroll {
-    scrollbar-color: transparent transparent;
-  }
-
-  .sidebar-chat-scroll[data-scrolling="true"] {
-    scrollbar-color: var(--scrollbar-thumb) transparent;
-  }
-
-  @media (hover: hover) {
-    .sidebar-chat-scroll:hover {
-      scrollbar-color: var(--scrollbar-thumb) transparent;
-    }
+    scrollbar-color: var(--sidebar-scroll-thumb) transparent;
   }
 }
 
@@ -529,24 +519,52 @@ html[data-app-hidden="true"] *::after {
   background: var(--scrollbar-track);
 }
 
-/* Preserve scrollbar space so task titles do not shift when it appears. */
+/* Animate the inherited color because native scrollbar parts don't reliably
+   support transitions themselves. */
+@property --sidebar-scroll-thumb {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+
+.sidebar-chat-scroll {
+  --sidebar-scroll-thumb: transparent;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar-chat-scroll {
+    transition: --sidebar-scroll-thumb 150ms ease-out;
+  }
+}
+
+.sidebar-chat-scroll[data-scrolling="true"] {
+  --sidebar-scroll-thumb: var(--scrollbar-thumb);
+  transition: none;
+}
+
+@media (hover: hover) {
+  .sidebar-chat-scroll:hover {
+    --sidebar-scroll-thumb: var(--scrollbar-thumb);
+    transition: none;
+  }
+}
+
 .sidebar-chat-scroll::-webkit-scrollbar,
 .sidebar-chat-scroll::-webkit-scrollbar-track,
 .sidebar-chat-scroll::-webkit-scrollbar-corner {
   background: transparent;
 }
 
+/* Paint 4px (8px on hover or drag) inside the same 12px hit area so task
+   titles stay put as the thumb appears and expands. */
 .sidebar-chat-scroll::-webkit-scrollbar-thumb {
-  background-color: transparent;
-  border-color: transparent;
+  background-color: var(--sidebar-scroll-thumb);
+  background-clip: padding-box;
+  border: 4px solid transparent;
 }
 
-.sidebar-chat-scroll[data-scrolling="true"]::-webkit-scrollbar-thumb {
-  background-color: var(--scrollbar-thumb);
-}
-
-@media (hover: hover) {
-  .sidebar-chat-scroll:hover::-webkit-scrollbar-thumb {
-    background-color: var(--scrollbar-thumb);
-  }
+.sidebar-chat-scroll::-webkit-scrollbar-thumb:hover,
+.sidebar-chat-scroll::-webkit-scrollbar-thumb:active {
+  background-color: var(--scrollbar-thumb-hover);
+  border-width: 2px;
 }
