@@ -25,6 +25,11 @@ export type SavedLoginReauthTarget = {
   startedAt: number;
   /** Bound when the Sign in again chat sends its first Agent message. */
   chatId?: string;
+  /**
+   * Bound when a takeover in that chat first prefills the target. Later
+   * browser sessions in the same chat start without it.
+   */
+  browserSessionId?: string;
 };
 
 /** Maximum lifetime for a pending Sign in again target before it expires. */
@@ -217,6 +222,9 @@ function parseReauthTarget(raw: unknown): SavedLoginReauthTarget | null {
     ...(typeof record.chatId === "string" && record.chatId
       ? { chatId: record.chatId }
       : {}),
+    ...(typeof record.browserSessionId === "string" && record.browserSessionId
+      ? { browserSessionId: record.browserSessionId }
+      : {}),
   };
   return isReauthExpired(parsed) ? null : parsed;
 }
@@ -372,6 +380,39 @@ export function bindSavedLoginReauthChat(
   reauthTarget = { ...current, chatId };
   persistReauthTarget(reauthTarget);
   notifyReauth();
+}
+
+/**
+ * Whether a Sign in again target may act in this chat's browser session: it
+ * is bound to the chat and either unclaimed or claimed by that same session.
+ */
+export function savedLoginReauthBelongsTo(
+  target: SavedLoginReauthTarget,
+  chatId: string,
+  browserSessionId?: string,
+): boolean {
+  return (
+    target.chatId === chatId &&
+    (!target.browserSessionId || target.browserSessionId === browserSessionId)
+  );
+}
+
+/**
+ * Claims the chat's target for the browser session whose takeover prefills
+ * it, so retries in that session keep it and later sessions never reuse it.
+ */
+export function claimSavedLoginReauthForBrowserSession(
+  chatId: string,
+  browserSessionId: string,
+): boolean {
+  const current = loadReauthTarget();
+  if (!current || !savedLoginReauthBelongsTo(current, chatId, browserSessionId))
+    return false;
+  if (current.browserSessionId) return true;
+  reauthTarget = { ...current, browserSessionId };
+  persistReauthTarget(reauthTarget);
+  notifyReauth();
+  return true;
 }
 
 export function clearSavedLoginReauth() {
