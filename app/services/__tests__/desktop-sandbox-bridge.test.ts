@@ -4078,6 +4078,89 @@ describe("heartbeat auth hold", () => {
       }
     });
 
+    it.each<[string, "owner" | "fenced" | "fault"]>([
+      ["adds the hold snapshot beside the rejection-time diagnostics", "owner"],
+      [
+        "omits the snapshot when the hold lost its owner or generation",
+        "fenced",
+      ],
+      ["omits the snapshot when the fenced read fails", "fault"],
+    ])("%s at the deadline stop", async (_label, fence) => {
+      let decision: unknown = {
+        mode: "recovery",
+        outcome: "pending",
+        result: "pending",
+        age: "lt_1s",
+        context: "same",
+      };
+      const readHeartbeatAuthHoldFrontendState = jest.fn(() => {
+        if (fence === "fault") throw new Error("fence failed");
+        return fence === "owner" ? frontend : undefined;
+      });
+      const { bridge, config, onTerminated, commit } =
+        await rejectedDuringRecovery({
+          readHeartbeatAuthHoldFrontendState,
+          readNativeAuthTokenDecision: () => decision,
+        });
+      try {
+        // State moves on after the rejection while the hold continues.
+        decision = {
+          mode: "recovery",
+          outcome: "null",
+          result: "no_result",
+          age: "lt_1m",
+          context: "superseded",
+        };
+        commit(LOADING, "ready");
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - 1,
+        );
+        expect(onTerminated).not.toHaveBeenCalled();
+        expect(readHeartbeatAuthHoldFrontendState).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+
+        expect(onTerminated).toHaveBeenCalledTimes(1);
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(readHeartbeatAuthHoldFrontendState).toHaveBeenCalledTimes(1);
+        const stops = heartbeatStops();
+        expect(stops).toEqual([
+          expect.objectContaining({
+            convex_function: "localSandbox:heartbeatDesktop",
+            convex_request_id: "0123456789abcdef",
+            native_auth_frontend_state: LOADING,
+            native_auth_provider_state: "token_recovery",
+            native_auth_token_outcome: "pending",
+            native_auth_token_context: "same",
+            source: "heartbeat_auth_retry",
+            holdEnd: "deadline",
+          }),
+        ]);
+        expect(
+          Object.fromEntries(
+            Object.entries(stops[0] ?? {}).filter(([key]) =>
+              key.startsWith("hold_deadline_"),
+            ),
+          ),
+        ).toEqual(
+          fence === "owner"
+            ? {
+                hold_deadline_snapshot_version: 1,
+                hold_deadline_frontend_state: LOADING,
+                hold_deadline_provider_state: "ready",
+                hold_deadline_token_mode: "recovery",
+                hold_deadline_token_outcome: "null",
+                hold_deadline_token_result: "no_result",
+                hold_deadline_token_age: "lt_1m",
+                hold_deadline_token_context: "superseded",
+              }
+            : {},
+        );
+      } finally {
+        await bridge.stop();
+      }
+    });
+
     it("keeps the original timeout when a clock rollback wakes a pending hold", async () => {
       const { bridge, config, onTerminated, commit } =
         await rejectedDuringRecovery();
@@ -4125,8 +4208,9 @@ describe("heartbeat auth hold", () => {
       ["Convex settles unauthenticated", () => UNAUTHENTICATED, "user-1"],
       ["another account commits", () => AUTHENTICATED, "user-2"],
     ])("stays terminal unsent when %s", async (_label, next, nextOwner) => {
+      const readHeartbeatAuthHoldFrontendState = jest.fn(() => LOADING);
       const { bridge, config, onTerminated, commit } =
-        await rejectedDuringRecovery();
+        await rejectedDuringRecovery({ readHeartbeatAuthHoldFrontendState });
       try {
         owner = nextOwner;
         commit(next());
@@ -4139,6 +4223,10 @@ describe("heartbeat auth hold", () => {
             holdEnd: "auth_ended",
           }),
         ]);
+        expect(heartbeatStops()[0]).not.toHaveProperty(
+          "hold_deadline_snapshot_version",
+        );
+        expect(readHeartbeatAuthHoldFrontendState).not.toHaveBeenCalled();
       } finally {
         await bridge.stop();
       }
