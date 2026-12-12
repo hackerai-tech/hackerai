@@ -322,6 +322,12 @@ export const registerForBackend = mutation({
       state: "agent",
       ...(args.acceptsLoginSaves && { accepts_login_saves: true }),
       ...(args.isolatedBrowser && { isolated_browser: true }),
+      // The new viewer owns the outcome, never the consumed request.
+      ...(args.replacingSessionId &&
+        args.isolatedBrowser &&
+        current?.protected_signin_claimed_at !== undefined && {
+          protected_signin_claimed_at: current.protected_signin_claimed_at,
+        }),
       expires_at: args.expiresAt,
       updated_at: Date.now(),
     });
@@ -1007,9 +1013,14 @@ export const requestProtectedSignInForBackend = mutation({
       protected_signin_request: {
         target_url: targetUrl,
         origins,
-        requested_at: Date.now(),
+        requested_at: Math.max(
+          Date.now(),
+          (row.protected_signin_claimed_at ?? 0) + 1,
+          (row.login_save_result?.finished_at ?? 0) + 1,
+        ),
       },
       protected_signin_claimed_at: undefined,
+      login_save_result: undefined,
     });
     return "requested";
   },
@@ -1023,13 +1034,40 @@ export const takeProtectedSignInForWorker = mutation({
     validateServiceKey(args.serviceKey);
     if (!hasSavedLoginRuntimeIsolation()) return null;
     const row = await getSession(ctx, args.sessionId, args.userId);
+    if (!row?.protected_signin_request || row.state !== "agent") return null;
+    // The browser side effect must never run twice. A retry needs a new user request.
+    const request = row.protected_signin_request;
+    await ctx.db.patch(row._id, {
+      protected_signin_request: undefined,
+      protected_signin_claimed_at: request.requested_at,
+    });
+    return request;
+  },
+});
+
+export const finishProtectedSignInForWorker = mutation({
+  args: { ...serviceSessionArgs, requestedAt: v.number(), failed: v.boolean() },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    if (!hasSavedLoginRuntimeIsolation()) return false;
+    const row = await getSession(ctx, args.sessionId, args.userId);
     if (
-      !row?.protected_signin_request ||
-      row.state !== "agent" ||
-      (row.protected_signin_claimed_at ?? 0) + LOGIN_SAVE_CLAIM_MS > Date.now()
+      !row ||
+      row.protected_signin_claimed_at !== args.requestedAt ||
+      row.login_save_request
     )
-      return null;
-    await ctx.db.patch(row._id, { protected_signin_claimed_at: Date.now() });
-    return row.protected_signin_request;
+      return false;
+    await ctx.db.patch(row._id, {
+      protected_signin_claimed_at: undefined,
+      ...(args.failed && {
+        login_save_result: {
+          status: "failed" as const,
+          code: "failed" as const,
+          finished_at: Math.max(Date.now(), args.requestedAt),
+        },
+      }),
+    });
+    return true;
   },
 });

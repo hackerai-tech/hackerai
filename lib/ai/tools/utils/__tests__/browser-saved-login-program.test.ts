@@ -37,6 +37,11 @@ if (process.env.FAKE_NAVIGATION) {
   record.locked = lock.status === 1;
   const current = path.join(bin,'current-url');
   const [op, arg] = args.slice(2);
+  if(op==="batch") record.batch=JSON.parse(fs.readFileSync(0,"utf8"));
+  if(op==="click" && process.env.FAKE_ACTION_ERROR){
+    process.stderr.write("Element not found: private-fixture");
+    process.exit(1);
+  }
   const target = process.env.FAKE_NAVIGATION;
   const ext = process.env.AGENT_BROWSER_EXTENSIONS;
   if (op === 'open' || op === 'screenshot') {
@@ -510,7 +515,11 @@ function verifyResumedBroker() {
         allowedOrigins,
       }),
     });
-    assert.notEqual(failed.status, 0);
+    assert.equal(failed.status, 0);
+    assert.deepEqual(JSON.parse(failed.stdout), {
+      ok: false,
+      error: "Browser command failed (exit 1).",
+    });
     assert.ok(h.calls().some((c) => c.args.includes("snapshot")));
     assert.equal(broker(h, "click").ok, false);
     assert.equal(
@@ -1040,6 +1049,85 @@ export function verifyProtectedSessionRefusals() {
 
 if (typeof it !== "undefined") {
   const linux = process.platform === "linux" ? it : it.skip;
+  it("keeps 48 KiB of headroom under Linux's 128 KiB single argument limit", () => {
+    const maxArgumentBytes = 128 * 1024;
+    const requiredHeadroom = 48 * 1024;
+    for (const gate of [false, true]) {
+      const command = browserSessionCommand(
+        "prepare",
+        "/dev/shm/hackerai-browser-" + "a".repeat(24),
+        1_900_000_000_999,
+        gate,
+      );
+      expect(Buffer.byteLength(command) + 1).toBeLessThanOrEqual(
+        maxArgumentBytes - requiredHeadroom,
+      );
+      expect(command.match(/def write_cli_at_prepare_receipt/g)).toHaveLength(
+        1,
+      );
+    }
+  });
+
+  linux(
+    "a failed extension write leaves no partial policy and a retry succeeds",
+    () => {
+      withHarness((h) => {
+        writeFileSync(
+          h.bin + "/sitecustomize.py",
+          [
+            "from pathlib import Path",
+            "write = Path.write_text",
+            "def interrupted(self, *args, **kwargs):",
+            "    if self.name == 'ready.js': raise OSError('interrupted')",
+            "    return write(self, *args, **kwargs)",
+            "Path.write_text = interrupted",
+          ].join("\n"),
+        );
+        expect(broker(h, "open", { PYTHONPATH: h.bin }).ok).toBe(false);
+        expect(
+          readdirSync(h.root).filter((p) => p.includes("navigation-")),
+        ).toEqual([]);
+        expect(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok).toBe(
+          true,
+        );
+      });
+    },
+  );
+  linux(
+    "passes literal dash-prefixed form values through one stdin command",
+    () => {
+      withHarness((h) => {
+        for (const [action, value] of [
+          ["fill", "--help"],
+          ["type", "-123"],
+          ["select", "-option"],
+        ] as const) {
+          h.resetCalls();
+          expect(
+            broker(
+              h,
+              { action, target: "@e1", value },
+              { FAKE_NAVIGATION: accountUrl },
+            ).ok,
+          ).toBe(true);
+          const call = h.calls().find((c) => c.batch);
+          expect(call.batch).toEqual([[action, "@e1", value]]);
+          expect(call.args).not.toContain(value);
+        }
+      });
+    },
+  );
+  linux("reports a useful CLI reason without forwarding raw stderr", () => {
+    withHarness((h) => {
+      const result = broker(h, "click", {
+        FAKE_ACTION_ERROR: "1",
+        FAKE_NAVIGATION: accountUrl,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.error).toMatch(/element not found/i);
+      expect(JSON.stringify(result)).not.toContain("private-fixture");
+    });
+  });
   linux(
     "isolated login checks block redirects before reading the destination",
     verifyIsolatedCheck,
@@ -1056,7 +1144,7 @@ if (typeof it !== "undefined") {
     withHarness((h) => {
       const actions: ProtectedBrowserAction[] = [
         { action: "click", target: "-h" },
-        { action: "fill", target: "@e1", value: "--help" },
+        { action: "type", target: "@e1", value: "--delay" },
         { action: "press", key: "--version" },
         { action: "wait", text: "--help" },
       ];

@@ -43,6 +43,25 @@ describe("IsolatedBrowserSandboxManager", () => {
     jest.restoreAllMocks();
   });
 
+  it("includes the successful creation round trip in the settled cost", async () => {
+    let now = 100;
+    const manager = new IsolatedBrowserSandboxManager({
+      userId: "owner",
+      nowPerf: () => now,
+      createSandbox: async () => {
+        now += 750;
+        return makeFakeSandbox();
+      },
+    });
+    await manager.acquire();
+    now += 250;
+    await manager.kill();
+    expect(manager.getUsage()).toEqual({
+      runtimeMs: 1000,
+      costDollars: 1000 * e2bCostPerMs(CLOUD_WORKSPACE_SIZES.standard),
+    });
+  });
+
   it("applies the owner's offline policy and regional proxy at creation", async () => {
     const proxy = {
       address: "proxy.example.test:1080",
@@ -77,7 +96,12 @@ describe("IsolatedBrowserSandboxManager", () => {
       "browser-eu:stable-build",
       expect.objectContaining({
         metadata: expect.objectContaining({ template: "browser-eu:stable" }),
-        network: { allowOut: [], denyOut: ["0.0.0.0/0"], egressProxy: proxy },
+        network: {
+          allowOut: [],
+          denyOut: ["0.0.0.0/0"],
+          egressProxy: proxy,
+          exposeLocalhostPorts: false,
+        },
       }),
     );
     expect(Template.getTags).toHaveBeenCalledWith(
@@ -86,6 +110,33 @@ describe("IsolatedBrowserSandboxManager", () => {
     );
     expect(readNetworkSettings).toHaveBeenCalledWith("user_1");
     await manager.kill();
+  });
+
+  it("does not retry without loopback protection on an unsupported template", async () => {
+    jest.replaceProperty(process, "env", {
+      NODE_ENV: "test",
+      E2B_TEMPLATE: "browser",
+    });
+    jest.mocked(readNetworkSettings).mockResolvedValueOnce(null);
+    jest
+      .mocked(Template.getTags)
+      .mockResolvedValueOnce([
+        { tag: "default", buildId: "old-build", createdAt: new Date(0) },
+      ]);
+    jest
+      .mocked(Sandbox.create)
+      .mockRejectedValueOnce(new Error("unsupported envd"));
+    const manager = new IsolatedBrowserSandboxManager({ userId: "user_1" });
+    await expect(manager.acquire()).rejects.toThrow("unsupported envd");
+    expect(Sandbox.create).toHaveBeenCalledTimes(1);
+    expect(Sandbox.create).toHaveBeenCalledWith(
+      "browser:old-build",
+      expect.objectContaining({
+        retries: 0,
+        network: expect.objectContaining({ exposeLocalhostPorts: false }),
+      }),
+    );
+    expect(manager.getUsage().runtimeMs).toBe(0);
   });
 
   it.each(["missing tag", "lookup failure"])(

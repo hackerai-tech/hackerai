@@ -1265,6 +1265,64 @@ describe("saving a login after takeover", () => {
     }
   });
 
+  it.each([false, true])(
+    "settles a failed sign-in once on the current viewer (replaced %s)",
+    async (replaced) => {
+      mockRuntimeIsolation = true;
+      try {
+        const { ctx, scope, row, register, publicState } = await takeOver();
+        const origin = "https://app.example.test";
+        expect(
+          await browser.requestProtectedSignInForBackend.handler(ctx as never, {
+            ...scope,
+            grant,
+            targetUrl: origin,
+            origins: [origin],
+          }),
+        ).toBe("requested");
+        row.state = "agent";
+        const request = await browser.takeProtectedSignInForWorker.handler(
+          ctx as never,
+          scope,
+        );
+        expect(request).toBeTruthy();
+        jest.useFakeTimers();
+        jest.advanceTimersByTime(121_000);
+        expect(
+          await browser.takeProtectedSignInForWorker.handler(
+            ctx as never,
+            scope,
+          ),
+        ).toBeNull();
+        const sessionId = replaced ? "b".repeat(32) : scope.sessionId;
+        if (replaced)
+          expect(
+            await register("parent", "run-parent", sessionId, 600_000, true, {
+              isolatedBrowser: true,
+              replacingSessionId: scope.sessionId,
+            }),
+          ).toBe(true);
+        const finish = (requestedAt: number) =>
+          browser.finishProtectedSignInForWorker.handler(ctx as never, {
+            ...scope,
+            sessionId,
+            requestedAt,
+            failed: true,
+          });
+        expect(await finish(request!.requested_at + 1)).toBe(false);
+        expect(await finish(request!.requested_at)).toBe(true);
+        expect(await finish(request!.requested_at)).toBe(false);
+        expect(await publicState()).toMatchObject({
+          sessionId,
+          loginSave: { status: "failed", code: "failed" },
+        });
+        expect(row.protected_signin_request).toBeUndefined();
+      } finally {
+        mockRuntimeIsolation = false;
+      }
+    },
+  );
+
   it("enforces isolated_browser for direct saves and records seamless protected sign-in transitions when isolation is active", async () => {
     const actualIsolation = jest.requireActual(
       "../../lib/security/saved-login-runtime-isolation",

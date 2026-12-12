@@ -1,4 +1,8 @@
 import { tool } from "ai";
+import {
+  MAX_VIEW_IMAGE_BYTES,
+  validateImageBytes,
+} from "@/lib/utils/image-validation";
 import { z } from "zod";
 import type {
   BrowserSessions,
@@ -120,6 +124,7 @@ const protectedBrowserInputSchema = z.discriminatedUnion("action", [
 export function createProtectedBrowser(
   sessions: BrowserSessions,
   signal?: AbortSignal,
+  reloadSavedLogins?: () => Promise<unknown>,
 ) {
   return tool({
     description:
@@ -157,7 +162,36 @@ export function createProtectedBrowser(
         session,
         rest as ProtectedBrowserAction,
         effectiveSignal,
+        reloadSavedLogins,
       );
+    },
+    toModelOutput({ output }) {
+      if (!output || typeof output !== "object" || !("imageBase64" in output))
+        return { type: "json" as const, value: output };
+      const { imageBase64: data } = output;
+      if (
+        output.ok &&
+        typeof data === "string" &&
+        data.length <= 4 * Math.ceil(MAX_VIEW_IMAGE_BYTES / 3)
+      ) {
+        const bytes = Buffer.from(data, "base64");
+        if (
+          bytes.length <= MAX_VIEW_IMAGE_BYTES &&
+          bytes.toString("base64") === data &&
+          validateImageBytes(bytes, "image/png").valid
+        )
+          return {
+            type: "content" as const,
+            value: [
+              { type: "text" as const, text: "Protected browser screenshot" },
+              { type: "image-data" as const, mediaType: "image/png", data },
+            ],
+          };
+      }
+      return {
+        type: "text" as const,
+        value: "Screenshot unavailable. Capture a smaller image and try again.",
+      };
     },
   });
 }

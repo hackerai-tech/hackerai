@@ -32,6 +32,25 @@ import { INFERENCE_MAX_IMAGES_PER_REQUEST } from "@/lib/ai/inference";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { createFileViewPreviewUrlResolver } from "@/lib/ai/tools/utils/file-view-preview-urls";
 
+import { BrowserSessions } from "@/lib/ai/tools/utils/browser-sessions";
+import { IsolatedBrowserSandboxManager } from "@/lib/ai/tools/utils/isolated-browser-sandbox";
+import { getFunctionName } from "convex/server";
+const mockHandoffClient = jest.fn();
+let mockTransitionEnabled = false;
+jest.mock("@/lib/db/convex-client", () => {
+  const actual = jest.requireActual("@/lib/db/convex-client");
+  return {
+    ...actual,
+    getConvexClient: (...args: unknown[]) =>
+      mockTransitionEnabled
+        ? mockHandoffClient(...args)
+        : actual.getConvexClient(...args),
+  };
+});
+jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
+  hasSavedLoginRuntimeIsolation: () => mockTransitionEnabled,
+}));
+
 const mockStreamText = jest.fn();
 const mockLimitModelImageToolResults = jest.fn();
 const mockSummaryGenerateText = jest.fn();
@@ -3866,6 +3885,110 @@ describe("createAgentStream repeated compaction", () => {
           );
           jest.mocked(phLogger.event).mockClear();
         }
+      }
+    },
+  );
+
+  it.each(["blocked navigation", "failed creation"])(
+    "continues prepareStep after %s during protected sign-in",
+    async (failure) => {
+      mockTransitionEnabled = true;
+      let current = "",
+        pending = true;
+      const finish = jest.fn();
+      const origin = "https://app.example.test";
+      const take = jest.fn(() => {
+        pending = false;
+        return { target_url: origin, origins: [origin], requested_at: 123 };
+      });
+      mockHandoffClient.mockReturnValue({
+        query: async (ref: never, args: { sessionId: string }) =>
+          getFunctionName(ref).endsWith(":getExitNotesForBackend")
+            ? []
+            : args.sessionId === current
+              ? {
+                  runActive: true,
+                  state: "agent",
+                  updatedAt: 1,
+                  protectedSignInPending: pending,
+                }
+              : null,
+        mutation: async (ref: never, args: { sessionId: string }) => {
+          const name = getFunctionName(ref);
+          if (name.endsWith(":registerForBackend")) current = args.sessionId;
+          if (name.endsWith(":takeProtectedSignInForWorker")) return take();
+          if (name.endsWith(":finishProtectedSignInForWorker")) finish(args);
+          return true;
+        },
+      });
+      const fake = (sandboxId: string) =>
+        ({
+          sandboxId,
+          commands: {
+            run: async (cmd: string) => ({
+              exitCode: 0,
+              stdout: cmd.includes("' 'prepare' '")
+                ? "/bin"
+                : JSON.stringify({ ok: false, blocked: true }),
+            }),
+          },
+          kill: async () => {},
+        }) as never;
+      const manager = new IsolatedBrowserSandboxManager({
+        userId: "owner",
+        createSandbox: async () => {
+          if (failure === "failed creation")
+            throw new Error("provider unavailable");
+          return fake("browser");
+        },
+      });
+      const owner = new BrowserSessions(
+        {
+          serviceKey: "fixture",
+          userId: "owner",
+          chatId: "chat",
+          agentId: "parent",
+          runId: "run",
+        },
+        undefined,
+        undefined,
+        manager,
+      );
+      await owner.prepare(fake("workspace"));
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          waitForBrowserHandoff: () => owner.waitForAgentControl(),
+          getBrowserHandoffNotes: () => owner.getExitNotes(),
+          usageTracker: {},
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        }) as any,
+        initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: 128000,
+        }),
+      )) as any;
+      const step = () =>
+        stream.prepareStep({
+          steps: [],
+          messages: [{ role: "user", content: "Inspect" }],
+        });
+      try {
+        const result = await step();
+        expect(JSON.stringify(result.messages)).toContain("Login not saved");
+        await step();
+        expect(take).toHaveBeenCalledTimes(1);
+        expect(finish).toHaveBeenCalledTimes(1);
+        expect(finish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            sessionId: current,
+            requestedAt: 123,
+            failed: true,
+          }),
+        );
+      } finally {
+        await owner.cleanup();
+        mockTransitionEnabled = false;
       }
     },
   );

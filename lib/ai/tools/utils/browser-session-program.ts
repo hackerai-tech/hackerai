@@ -112,10 +112,36 @@ def cli(name, *args, timeout=30, capture=False):
                 'HACKERAI_SAVED_LOGIN_STATE', 'HACKERAI_BROWSER_BROKER_ACTION',
                 'HACKERAI_BROWSER_ALLOWED_ORIGINS'):
         env.pop(key, None)
-    return subprocess.run([real_cli(), '--session', name, *args], env=env,
-                          stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-                          timeout=timeout, check=True)
+    # Form values beginning with '-' are literal data. Batch reads a single
+    # typed command from stdin, outside the CLI's global flag parser.
+    literal = action == 'broker-action' and args[0] in ('fill','type','select') and args[2].startswith('-')
+    command = ['batch','--bail'] if literal else args
+    data = json.dumps([args]).encode() if literal else None
+    try:
+        return subprocess.run([real_cli(), '--session', name, *command], env=env,
+                              stdin=None if literal else subprocess.DEVNULL, input=data,
+                              stderr=subprocess.PIPE if action == 'broker-action' else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                              timeout=timeout, check=True)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+        if action != 'broker-action':
+            raise
+        # Never return the command, selector, page text or raw stderr.
+        reason = (error.stderr or b'')[:4096].lower()
+        if isinstance(error, subprocess.TimeoutExpired) or b'timeout' in reason or b'timed out' in reason:
+            message = 'Browser action timed out.'
+        elif b'not found' in reason or b'no element' in reason:
+            message = 'Element not found. Take a new snapshot.'
+        elif b'strict mode' in reason or b'multiple elements' in reason:
+            message = 'Multiple elements matched. Use a more specific target.'
+        elif b'not visible' in reason or b'not interactable' in reason or b'disabled' in reason:
+            message = 'The target is not currently interactive.'
+        elif b'net::err_' in reason:
+            message = 'Page request failed. Check connectivity and the site address.'
+        else:
+            message = 'Browser command failed (exit %d).' % error.returncode
+        print(json.dumps({'ok':False,'error':message}))
+        sys.exit(0)
 
 def protect(name):
     """Mark a session as holding a saved login; the gate wrapper reads this."""
@@ -192,7 +218,6 @@ def navigation_policy(name, origins, resumed_daemon=None):
     digest = hashlib.sha256(json.dumps(allowed).encode()).hexdigest()
     ext = root / ('navigation-' + digest)
     if not ext.exists():
-        ext.mkdir(mode=0o700)
         manifest = {
             'manifest_version': 3, 'name': 'Navigation policy', 'version': '1',
             'permissions': ['declarativeNetRequest'], 'host_permissions': ['<all_urls>'],
@@ -209,13 +234,19 @@ def navigation_policy(name, origins, resumed_daemon=None):
         for i, origin in enumerate(allowed):
             rules.append({'id': i + 2, 'priority': 2, 'action': {'type': 'allow'},
                           'condition': dict(documents, regexFilter='^' + re.escape(origin) + '/')})
-        (ext / 'rules.json').write_text(json.dumps(rules))
-        (ext / 'refused.html').write_text('<title>Navigation blocked</title>')
-        (ext / 'ready.html').write_text('<script src="ready.js"></script>')
-        (ext / 'ready.js').write_text(
-            "chrome.declarativeNetRequest.getEnabledRulesets().then(ids => {"
-            "if (ids.includes('navigation')) document.title = 'Policy ready'; });")
-        (ext / 'manifest.json').write_text(json.dumps(manifest))
+        # gate.lock serializes writers. Publish the entire policy in one rename.
+        stage = pathlib.Path(__import__('tempfile').mkdtemp(prefix='.navigation-',dir=root))
+        try:
+            (stage / 'rules.json').write_text(json.dumps(rules))
+            (stage / 'refused.html').write_text('<title>Navigation blocked</title>')
+            (stage / 'ready.html').write_text('<script src="ready.js"></script>')
+            (stage / 'ready.js').write_text(
+                "chrome.declarativeNetRequest.getEnabledRulesets().then(ids => {"
+                "if (ids.includes('navigation')) document.title = 'Policy ready'; });")
+            (stage / 'manifest.json').write_text(json.dumps(manifest))
+            stage.rename(ext)
+        finally:
+            shutil.rmtree(stage,ignore_errors=True)
     os.environ['AGENT_BROWSER_EXTENSIONS'] = str(ext)
     # The pinned CLI otherwise forces headed mode for extensions.
     os.environ['AGENT_BROWSER_ARGS'] = os.environ.get('AGENT_BROWSER_ARGS', '') + ',--headless=new'
@@ -258,7 +289,7 @@ if action == 'prepare':
     (root / 'state').mkdir(mode=0o700)
     (root / 'config.json').write_text('{}')
     write_cli_at_prepare_receipt([1, 2])  # Version1, not checked; never a daemon version.
-    if len(sys.argv) > 5 and sys.argv[5] == 'gate':
+    if sys.argv[-1] == 'gate':
         real = shutil.which('agent-browser')
         if not real:
             raise RuntimeError('agent-browser unavailable')
@@ -839,7 +870,9 @@ trap '_hackerai_browser_guard "$BASH_COMMAND"' DEBUG
                        stderr=subprocess.DEVNULL, timeout=10, check=True)
     try:
         # Survives worker termination; stops promptly after ordinary cleanup.
-        subprocess.Popen([sys.executable, '-c', sys.argv[4], 'expire', directory, sys.argv[3]],
+        # Reuse the interpreter's original -c source, keeping it off the wire a second time.
+        program = sys.orig_argv[sys.orig_argv.index('-c') + 1]
+        subprocess.Popen([sys.executable, '-c', program, 'expire', directory, sys.argv[3]],
                          start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          close_fds=True)
@@ -847,7 +880,7 @@ trap '_hackerai_browser_guard "$BASH_COMMAND"' DEBUG
         shutil.rmtree(root)
         shutil.rmtree(shim_root, ignore_errors=True)
         raise
-    if len(sys.argv) > 5 and sys.argv[5] == 'gate':
+    if sys.argv[-1] == 'gate':
         print(os.environ.get('PATH', ''))
 elif action == 'expire':
     deadline = float(sys.argv[3])
@@ -1100,7 +1133,11 @@ elif action == 'broker-action':
     gate = hold_gate()
     # The CLI recognizes flags anywhere in argv, even in a selector or value.
     # Only the broker may add flags. Reject ambiguous input before any CLI call.
-    if any(str(value).startswith('-') for value in (name, *spec.values())):
+    # The type subcommand still interprets its own two options inside a batch.
+    form = op in ('fill', 'type', 'select')
+    args = [v for k,v in spec.items() if not (form and k == 'value')]
+    if (any(str(value).startswith('-') for value in (name, *args)) or
+            (op == 'type' and spec.get('value') in ('--clear', '--delay'))):
         print(json.dumps({'ok': False, 'error': 'Browser arguments cannot start with a dash.'}))
         sys.exit(0)
     verify = root / 'verify-required'
@@ -1144,15 +1181,10 @@ elif action == 'broker-action':
         output = cli(name, *argv, capture=True, timeout=30).stdout.decode('utf-8', 'replace')
     elif op in ('click', 'dblclick', 'hover', 'focus', 'check', 'uncheck'):
         output = cli(name, op, str(spec['target']), capture=True, timeout=20).stdout.decode('utf-8', 'replace')
-    elif op == 'fill':
-        output = cli(name, 'fill', str(spec['target']), str(spec['value']), capture=True, timeout=20).stdout.decode('utf-8', 'replace')
-    elif op == 'type':
-        argv = ['type']
-        if spec.get('clear'): argv.append('--clear')
-        argv.extend([str(spec['target']), str(spec['value'])])
+    elif op in ('fill','type','select'):
+        argv = [op, str(spec['target']), str(spec['value'])]
+        if op == 'type' and spec.get('clear'): argv.append('--clear')
         output = cli(name, *argv, capture=True, timeout=20).stdout.decode('utf-8', 'replace')
-    elif op == 'select':
-        output = cli(name, 'select', str(spec['target']), str(spec['value']), capture=True, timeout=20).stdout.decode('utf-8', 'replace')
     elif op == 'press':
         output = cli(name, 'press', str(spec['key']), capture=True, timeout=15).stdout.decode('utf-8', 'replace')
     elif op == 'scroll':
@@ -1187,6 +1219,9 @@ elif action == 'broker-action':
             if spec.get('full'): argv.append('--full')
             argv.append(str(shot))
             cli(name, *argv, timeout=30)
+            if shot.stat().st_size > 10 * 1024 * 1024:
+                print(json.dumps({'ok':False,'error':'Screenshot too large. Capture a smaller image.'}))
+                sys.exit(0)
             output = __import__('base64').b64encode(shot.read_bytes()).decode()
         finally:
             shutil.rmtree(directory, ignore_errors=True)
@@ -1219,7 +1254,7 @@ export function browserSessionCommand(
 ): string {
   const args = [BROWSER_SESSION_PROGRAM, action, directory];
   if (action === "prepare") {
-    args.push(String(expiresAt / 1000), BROWSER_SESSION_PROGRAM);
+    args.push(String(expiresAt / 1000));
     args.push(gate ? "gate" : "");
   }
   return `python3 -c ${args.map(quote).join(" ")}`;

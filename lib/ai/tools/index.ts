@@ -158,8 +158,6 @@ export type CreateToolsRuntimePolicy = {
   savedLogins?: SavedLoginRunHooks<AnySandbox>;
   /** Scheduled runs load selected logins unattended and never accept saves. */
   allowSavedLoginSaves?: boolean;
-  /** Additional user-declared scope origins allowed for protected browser sessions. */
-  savedLoginScopeOrigins?: readonly string[];
   /** Test hook: inject a custom isolated browser sandbox manager. */
   isolatedBrowserSandbox?: IsolatedBrowserSandboxManager;
 };
@@ -385,7 +383,6 @@ export const createTools = (
         runtimePolicy.onBrowserOwnershipLost,
         runtimePolicy.onBrowserHandoffAbandoned,
         isolatedBrowserSandbox,
-        runtimePolicy.savedLoginScopeOrigins,
       )
     : undefined;
   const savedLogins = browserSessions ? runtimePolicy.savedLogins : undefined;
@@ -463,6 +460,23 @@ export const createTools = (
     fileViewPreviewUrls?.rememberUserImage(fileId, url);
   }
 
+  /** Loads the chat's selected logins in a Cloud sandbox; returns run context. */
+  const loadSavedLogins = async (): Promise<string | undefined> => {
+    if (!savedLogins || !browserSessions) return undefined;
+    if (hasSavedLoginRuntimeIsolation()) {
+      if (sandboxManager.getEffectivePreference() !== "e2b")
+        return "The saved logins selected for this chat were not loaded: they work in Cloud runs only.";
+      return savedLogins.load(
+        browserSessions,
+        undefined as unknown as AnySandbox,
+      );
+    }
+    const current = await ensureSandbox();
+    if (!isE2BSandbox(current))
+      return "The saved logins selected for this chat were not loaded: they work in Cloud runs only.";
+    return savedLogins.load(browserSessions, current);
+  };
+
   const buildTools = (): ToolSet => {
     // Create all available tools. This is intentionally a factory rather than a
     // one-time object so model-specific tool schemas can be rebuilt for
@@ -480,6 +494,7 @@ export const createTools = (
           protected_browser: createProtectedBrowser(
             browserSessions,
             runtimePolicy.signal,
+            loadSavedLogins,
           ),
         }),
       run_terminal_cmd: createRunTerminalCmd(context),
@@ -703,22 +718,7 @@ export const createTools = (
       Promise.resolve([]),
     cleanupBrowserSessions: () =>
       browserSessions?.cleanup() ?? Promise.resolve(),
-    /** Loads the chat's selected logins in a Cloud sandbox; returns run context. */
-    loadSavedLogins: async (): Promise<string | undefined> => {
-      if (!savedLogins || !browserSessions) return undefined;
-      if (hasSavedLoginRuntimeIsolation()) {
-        if (sandboxManager.getEffectivePreference() !== "e2b")
-          return "The saved logins selected for this chat were not loaded: they work in Cloud runs only.";
-        return savedLogins.load(
-          browserSessions,
-          undefined as unknown as AnySandbox,
-        );
-      }
-      const current = await ensureSandbox();
-      if (!isE2BSandbox(current))
-        return "The saved logins selected for this chat were not loaded: they work in Cloud runs only.";
-      return savedLogins.load(browserSessions, current);
-    },
+    loadSavedLogins,
     getSandbox,
     ensureSandbox,
     getTodoManager,

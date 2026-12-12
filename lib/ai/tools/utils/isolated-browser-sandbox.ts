@@ -70,10 +70,10 @@ export type IsolatedBrowserSandboxOptions = {
   killSandbox?: (sandbox: Sandbox, cluster: E2BClusterConfig) => Promise<void>;
 };
 
-async function defaultCreateSandbox(
+async function prepareSandboxCreation(
   args: IsolatedBrowserSandboxCreateArgs,
   resolveBuild = resolveE2BTemplateBuild,
-): Promise<Sandbox> {
+): Promise<() => Promise<Sandbox>> {
   const egress = managedEgressForCluster(
     resolveManagedEgress(args.userId),
     args.cluster.cluster,
@@ -83,18 +83,24 @@ async function defaultCreateSandbox(
     args.template,
     args.cluster.connectionOptions,
   );
-  return Sandbox.create(template, {
-    ...args.cluster.connectionOptions,
-    network: desiredE2BNetwork(
-      settings?.policy ?? DEFAULT_NETWORK_POLICY,
-      egress,
-    ),
-    retries: 0,
-    timeoutMs: args.timeoutMs,
-    lifecycle: { onTimeout: "kill", autoResume: false },
-    secure: true,
-    metadata: args.metadata,
-  });
+  return () =>
+    Sandbox.create(template, {
+      ...args.cluster.connectionOptions,
+      network: {
+        ...desiredE2BNetwork(
+          settings?.policy ?? DEFAULT_NETWORK_POLICY,
+          egress,
+        ),
+        // envd >= 0.12.0. Older builds must refuse creation. The takeover
+        // relay binds to all interfaces, so it remains reachable.
+        exposeLocalhostPorts: false,
+      },
+      retries: 0,
+      timeoutMs: args.timeoutMs,
+      lifecycle: { onTimeout: "kill", autoResume: false },
+      secure: true,
+      metadata: args.metadata,
+    });
 }
 
 async function defaultKillSandbox(
@@ -124,9 +130,6 @@ export class IsolatedBrowserSandboxManager {
   private readonly resources: WorkspaceResources;
   private readonly nowPerf: () => number;
   private readonly nowWall: () => number;
-  private readonly createSandboxFn: (
-    args: IsolatedBrowserSandboxCreateArgs,
-  ) => Promise<Sandbox>;
   private readonly killSandboxFn: (
     sandbox: Sandbox,
     cluster: E2BClusterConfig,
@@ -165,9 +168,6 @@ export class IsolatedBrowserSandboxManager {
     this.resources = options.resources ?? CLOUD_WORKSPACE_SIZES.standard;
     this.nowPerf = options.nowPerf ?? (() => performance.now());
     this.nowWall = options.nowWall ?? (() => Date.now());
-    this.createSandboxFn =
-      options.createSandbox ??
-      ((args) => defaultCreateSandbox(args, options.resolveTemplateBuild));
     this.killSandboxFn = options.killSandbox ?? defaultKillSandbox;
   }
 
@@ -212,7 +212,7 @@ export class IsolatedBrowserSandboxManager {
       await this.renewLease().catch(() => undefined);
       signal?.throwIfAborted();
       if (this.remainingLifetimeMs() <= 0) {
-        await this.kill();
+        await this.releaseExpired();
         throw new Error("Protected browser session expired.");
       }
       if (this.closed || this.sandbox !== sandbox) {
@@ -238,15 +238,26 @@ export class IsolatedBrowserSandboxManager {
     };
 
     const creation = (async () => {
-      const created = await this.createSandboxFn({
+      const args = {
         userId: this.options.userId,
         template: cluster.template,
         cluster,
         timeoutMs: initialTimeoutMs,
         metadata,
         resources: this.resources,
-      });
+      };
+      const { createSandbox, resolveTemplateBuild } = this.options;
+      const create = createSandbox
+        ? () => createSandbox(args)
+        : await prepareSandboxCreation(args, resolveTemplateBuild);
+      signal?.throwIfAborted();
+      if (this.closed) throw new Error("Protected browser session has ended.");
+      const requestedAt = this.nowPerf();
+      const created = await create();
+      // Failed creation attempts cost nothing. Settle the successful round
+      // trip once, separately from the live VM's sliding lease.
       const createdAtPerf = this.nowPerf();
+      this.settledRuntimeMs += Math.max(0, createdAtPerf - requestedAt);
       const createdAtWall = this.nowWall();
       rememberE2BSandboxBilledResources(created, this.resources);
 
@@ -285,10 +296,7 @@ export class IsolatedBrowserSandboxManager {
     if (this.closed || !this.sandbox) return;
     const now = this.nowPerf();
     const remaining = this.remainingLifetimeMs(now);
-    if (remaining <= 0) {
-      await this.kill();
-      return;
-    }
+    if (remaining <= 0) return;
     const nextTimeoutMs = Math.min(this.ttlMs, wholeSecondsMs(remaining));
     const deadline = now + nextTimeoutMs;
     if (deadline < this.leaseExpiresAtPerf) return;
@@ -309,6 +317,11 @@ export class IsolatedBrowserSandboxManager {
       runtimeMs,
       costDollars: runtimeMs * e2bCostPerMs(this.resources),
     };
+  }
+
+  /** Retire an expired VM without ending the run or clearing its build pin. */
+  async releaseExpired(): Promise<void> {
+    if (!this.closed && this.sandbox && !this.active) await this.killOnce();
   }
 
   /** Hard-kills the ephemeral browser VM and settles its billable runtime. */

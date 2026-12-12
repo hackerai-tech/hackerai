@@ -3,6 +3,7 @@ import { inflateSync } from "node:zlib";
 const PNG_SIGNATURE = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
 ]);
+export const MAX_VIEW_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_PNG_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 
 export type ImageValidationResult =

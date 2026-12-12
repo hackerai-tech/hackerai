@@ -1,5 +1,6 @@
 /** @jest-environment node */
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { convertToModelMessages } from "ai";
 import type { Sandbox } from "@e2b/code-interpreter";
 import { getFunctionName } from "convex/server";
 import type { AnySandbox } from "@/types";
@@ -937,6 +938,165 @@ describe("lazy isolated browser sandbox runtime", () => {
         expiresAt: Date.now() + 60_000,
       }),
     ).rejects.toThrow(BrowserPreviewUnavailable);
+  });
+
+  it.each(["declined", "rejected"])(
+    "shares one %s registration per isolated preparation burst",
+    async (failure) => {
+      const mutation = jest.fn(async () => {
+        if (failure === "rejected") throw new Error("offline");
+        return false;
+      });
+      jest.mocked(getConvexClient).mockReturnValue({ mutation } as never);
+      const owner = isolatedOwner(makeFakeSandbox("isolated"), {
+        handoff: true,
+      });
+      const burst = () =>
+        Promise.allSettled(
+          Array.from({ length: 5 }, () => owner.prepareIsolated()),
+        );
+      for (const n of [1, 2]) {
+        expect((await burst()).map((r) => r.status)).toEqual(
+          Array(5).fill("rejected"),
+        );
+        expect(mutation).toHaveBeenCalledTimes(n);
+      }
+      mutation.mockResolvedValueOnce(true);
+      expect((await burst()).every((r) => r.status === "fulfilled")).toBe(true);
+      expect(mutation).toHaveBeenCalledTimes(3);
+      await owner.cleanup();
+    },
+  );
+
+  it("releases the viewer and reloads a saved session after 16 idle minutes", async () => {
+    let now = 0;
+    const created: FakeSandbox[] = [],
+      registered: string[] = [],
+      closed: string[] = [];
+    jest.mocked(getConvexClient).mockReturnValue({
+      query: async () => ({ runActive: true, state: "agent", updatedAt: 1 }),
+      mutation: async (ref: never, args: { sessionId: string }) => {
+        const name = getFunctionName(ref);
+        if (name.endsWith(":registerForBackend"))
+          registered.push(args.sessionId);
+        if (name.endsWith(":closeForBackend")) closed.push(args.sessionId);
+        return true;
+      },
+    } as never);
+    const manager = new IsolatedBrowserSandboxManager({
+      userId: scope.userId,
+      nowPerf: () => now,
+      nowWall: () => now,
+      createSandbox: async () => {
+        const vm = makeFakeSandbox("browser-" + created.length, async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ ok: true, output: "fresh snapshot" }),
+        }));
+        created.push(vm);
+        return vm;
+      },
+    });
+    const owner = new BrowserSessions(scope, undefined, undefined, manager);
+    const load = () =>
+      owner.loadSessionState(created[0], "saved-test", STATE, [
+        "https://app.example.test",
+      ]);
+    const reload = jest.fn(load);
+    await load();
+    expect(owner.hasIsolatedSession()).toBe(true);
+    expect(owner.listProtectedSessions()).toHaveLength(1);
+    now = 16 * 60_000;
+    expect(owner.listProtectedSessions()).toEqual([]);
+    expect(owner.hasIsolatedSession()).toBe(false);
+    await expect(owner.waitForAgentControl()).resolves.toBe(false);
+    expect(closed).toEqual([registered[0]]);
+    expect(manager.getUsage().runtimeMs).toBe(15 * 60_000);
+    await owner.prepare(makeFakeSandbox("workspace"));
+    expect(registered).toHaveLength(2);
+    expect(owner.hasIsolatedSession()).toBe(false);
+    const tool = createProtectedBrowser(owner, undefined, reload);
+    const execute = tool.execute as (
+      input: unknown,
+      opts: { toolCallId: string; messages: [] },
+    ) => Promise<unknown>;
+    const options = { toolCallId: "shot", messages: [] as [] };
+    await expect(
+      execute(
+        { action: "click", session: "saved-test", target: "@e1" },
+        options,
+      ),
+    ).rejects.toThrow(/snapshot/i);
+    await expect(
+      execute({ action: "snapshot", session: "saved-test" }, options),
+    ).resolves.toMatchObject({ ok: true, output: "fresh snapshot" });
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(created).toHaveLength(2);
+    expect(
+      created[1].commands.run.mock.calls.some(([cmd]) =>
+        cmd.includes("' 'load-login' '"),
+      ),
+    ).toBe(true);
+    expect(new Set(registered).size).toBe(3);
+    expect(owner.hasIsolatedSession()).toBe(true);
+    await owner.cleanup();
+    expect(created.map((vm) => vm.kill.mock.calls.length)).toEqual([1, 1]);
+  });
+
+  it("formats validated protected screenshots as bounded model images", async () => {
+    const tool = createProtectedBrowser(
+      isolatedOwner(makeFakeSandbox("image")),
+    );
+    const png =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+    const format = async (data: string) => {
+      const history = await convertToModelMessages(
+        [
+          {
+            id: "response",
+            role: "assistant",
+            parts: [
+              {
+                type: "tool-protected_browser",
+                state: "output-available",
+                toolCallId: "shot",
+                input: { action: "screenshot", session: "sign-in" },
+                output: { ok: true, session: "sign-in", imageBase64: data },
+              },
+            ],
+          },
+        ],
+        { tools: { protected_browser: tool } },
+      );
+      const message = history[1];
+      if (message.role !== "tool" || message.content[0].type !== "tool-result")
+        throw new Error("Missing screenshot result");
+      return message.content[0].output;
+    };
+    const output = await format(png);
+    expect(output).toMatchObject({
+      type: "content",
+      value: expect.arrayContaining([
+        { type: "image-data", mediaType: "image/png", data: png },
+      ]),
+    });
+    const { limitModelImageToolResults } =
+      await import("@/lib/chat/compaction/prune-tool-outputs");
+    const bounded = limitModelImageToolResults(
+      [
+        {
+          role: "tool",
+          content: [{ type: "tool-result", toolCallId: "shot", output }],
+        },
+      ],
+      0,
+    );
+    expect(bounded.elidedImageCount).toBe(1);
+    expect(JSON.stringify(bounded.messages)).not.toContain(png);
+    for (const bad of ["invalid-image", "a".repeat(14_000_000)]) {
+      const rejected = await format(bad);
+      expect(rejected.type).toBe("text");
+      expect(JSON.stringify(rejected).length).toBeLessThan(200);
+    }
   });
 
   function protectedRun(
