@@ -1,8 +1,7 @@
 import type Stripe from "stripe";
-import { getPostHogBooleanFlagDecisionForUser } from "@/lib/posthog/server";
 import { stripeObjectId } from "./subscription-payment-failure";
 
-/**
+/*
  * A renewal that is paid late used to buy a shortened period: Stripe keeps the
  * original billing date, so a customer who was blocked for two weeks paid the
  * full price for the remaining two. When such a renewal is recovered, restart
@@ -15,7 +14,6 @@ import { stripeObjectId } from "./subscription-payment-failure";
  * amount on the invoice that bills it, so the customer pays nothing now and
  * the regular price at the new renewal date.
  */
-export const LATE_RENEWAL_RESTART_FLAG = "late-renewal-period-restart";
 
 /** Shorter delays are ordinary retry latency and are left on the old date. */
 export const LATE_RENEWAL_RESTART_MIN_DELAY_SECONDS = 3 * 24 * 60 * 60;
@@ -475,18 +473,4 @@ export async function restartPeriodAfterLateRenewal(
       false,
     );
   }
-}
-
-/** Off unless the flag explicitly resolves to true for the paying user. */
-export async function isLateRenewalRestartEnabled(
-  userId: string,
-): Promise<boolean> {
-  return (
-    (await getPostHogBooleanFlagDecisionForUser(
-      LATE_RENEWAL_RESTART_FLAG,
-      userId,
-      undefined,
-      { sendFeatureFlagEvents: false },
-    )) === true
-  );
 }
