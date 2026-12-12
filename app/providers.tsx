@@ -53,6 +53,7 @@ import {
 import { sanitizeChatPerformanceEvent } from "@/lib/analytics/chat-performance-privacy";
 import { sanitizeServerActionClientContextEvent } from "@/lib/analytics/server-action-privacy";
 import { sanitizeFileActionAuthDiagnosticEvent } from "@/lib/analytics/file-auth-diagnostics";
+import { sanitizeProjectCreateAuthDiagnosticEvent } from "@/lib/analytics/project-create-auth-diagnostics";
 import { sanitizeAgentHttp413DiagnosticEvent } from "@/lib/analytics/agent-start-privacy";
 import { sanitizeDesktopOperationReadinessEvent } from "@/lib/analytics/desktop-operation-readiness";
 import {
@@ -289,17 +290,20 @@ export function PostHogProvider({
               sanitizeDesktopOperationReadinessEvent(
                 sanitizeAgentHttp413DiagnosticEvent(
                   sanitizeFileActionAuthDiagnosticEvent(
-                    sanitizeServerActionClientContextEvent(
-                      sanitizeContextFeedbackEvent(
-                        sanitizeChatPerformanceEvent(
-                          sanitizeDesktopAckEvent(
-                            sanitizeAgentCancellationEvent(
-                              sanitizeDiffViewEvent(
-                                sanitizeFrontendExceptionUrlProperties(event),
+                    sanitizeProjectCreateAuthDiagnosticEvent(
+                      sanitizeServerActionClientContextEvent(
+                        sanitizeContextFeedbackEvent(
+                          sanitizeChatPerformanceEvent(
+                            sanitizeDesktopAckEvent(
+                              sanitizeAgentCancellationEvent(
+                                sanitizeDiffViewEvent(
+                                  sanitizeFrontendExceptionUrlProperties(event),
+                                ),
                               ),
                             ),
                           ),
                         ),
+                        committedDiagnosticExpectation,
                       ),
                       committedDiagnosticExpectation,
                     ),
