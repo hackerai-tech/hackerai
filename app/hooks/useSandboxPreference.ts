@@ -95,6 +95,7 @@ let bridgeStateListener:
     ) => void)
   | null = null;
 let bridgeRetryListener: (() => void) | null = null;
+let bridgeAuthRecoveryFlushListener: (() => void) | null = null;
 let bridgeStatus: DesktopBridgeStatus = "idle";
 let bridgeEnvironmentId: string | undefined;
 // Page-lifetime: reports this page's reconnects so a stopped run can continue.
@@ -643,7 +644,6 @@ export function useSandboxPreference(
   const refreshTokenRef = useRef(refreshTokenMutation);
   const disconnectRef = useRef(disconnectMutation);
   const heartbeatRef = useRef(heartbeatMutation);
-  const flushConvexAuthRecoveryRef = useRef<() => void>(() => {});
   useEffect(() => {
     connectDesktopRef.current = connectDesktopMutation;
     refreshTokenRef.current = refreshTokenMutation;
@@ -755,6 +755,7 @@ export function useSandboxPreference(
       syncDesktopEnvironmentId(undefined);
       bridgeStateListener = null;
       bridgeRetryListener = null;
+      bridgeAuthRecoveryFlushListener = null;
       bridgeStatus = "idle";
       bridgeEnvironmentId = undefined;
       advanceBridgeGeneration();
@@ -818,6 +819,7 @@ export function useSandboxPreference(
       bridgeStartPromise = null;
       bridgeStateListener = null;
       bridgeRetryListener = null;
+      bridgeAuthRecoveryFlushListener = null;
       bridgeStatus = "idle";
       bridgeEnvironmentId = undefined;
       const bridge = activeBridge;
@@ -1031,7 +1033,7 @@ export function useSandboxPreference(
               releasedRegistrationGenerations.delete(generation);
               if (bridgeStartPromise === startPromise) {
                 bridgeStartPromise = null;
-                flushConvexAuthRecoveryRef.current();
+                bridgeAuthRecoveryFlushListener?.();
               }
             });
           bridgeStartPromise = startPromise;
@@ -1172,8 +1174,15 @@ export function useSandboxPreference(
     ({ fromAuthRecovery = false }: { fromAuthRecovery?: boolean } = {}) => {
       if (!isAuthenticated || !isTauriEnvironment()) return;
       // A live bridge owns its bounded transport recovery. Keep its callbacks
-      // valid (and any running commands intact) when Retry is clicked mid-reconnect.
-      if (activeBridge?.getConnectionId()) return;
+      // valid (and any running commands intact) when Retry is clicked mid-reconnect,
+      // while letting an explicit Retry wake an offline-paused relay even if
+      // WKWebView reports a stale `navigator.onLine === false`.
+      if (activeBridge?.getConnectionId()) {
+        if (!fromAuthRecovery) {
+          activeBridge.resumeIfOfflinePaused?.(true);
+        }
+        return;
+      }
       advanceBridgeGeneration();
       bridgeRecoveryExhausted = false;
       bridgeRecoveryPausedOffline = false;
@@ -1227,8 +1236,13 @@ export function useSandboxPreference(
       bridgeConvexAuthRecoveryAttempted = true;
       restartDesktopBridge({ fromAuthRecovery: true });
     };
-    flushConvexAuthRecoveryRef.current = flushConvexAuthRecovery;
+    bridgeAuthRecoveryFlushListener = flushConvexAuthRecovery;
     flushConvexAuthRecovery();
+    return () => {
+      if (bridgeAuthRecoveryFlushListener === flushConvexAuthRecovery) {
+        bridgeAuthRecoveryFlushListener = null;
+      }
+    };
   }, [
     isAuthenticated,
     committedOwnerId,

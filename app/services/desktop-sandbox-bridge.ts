@@ -966,13 +966,16 @@ export class DesktopSandboxBridge {
   private successfulRelayConnections = 0;
   private relayStarted = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private reconnectOnlineListener: (() => void) | null = null;
+  private reconnectOnlineListener: ((force?: boolean) => void) | null = null;
+  private reconnectResumeCleanup: (() => void) | null = null;
+  private clientOnlineTokenListener: (() => void) | null = null;
   private offlinePaused = false;
   private wakeReconnectInProgress = false;
   private wakeProbeInFlight = false;
   private tokenIssuedAtMs: number | null = null;
   private tokenTtlMs = DEFAULT_CENTRIFUGO_TOKEN_TTL_MS;
   private tokenClearedForRefresh = false;
+  private tokenRefreshSeq = 0;
   /** When the current wait for a ready subscription began. */
   private reconnectWaitStartedAt: number | null = null;
   /** Last session challenge or dispatched operation for this connection. */
@@ -1033,15 +1036,47 @@ export class DesktopSandboxBridge {
    * elapsed wall-clock time shows the token has expired (e.g., across OS sleep
    * or a long disconnect). Immune to client/server clock skew.
    */
-  private clearExpiredTokenIfNeeded(client: Centrifuge): boolean {
+  private clearExpiredTokenIfNeeded(
+    client: Centrifuge,
+    { ignoreOffline = false }: { ignoreOffline?: boolean } = {},
+  ): boolean {
     if (this.tokenClearedForRefresh || !this.isTokenNearExpiry()) {
       return false;
     }
-    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    if (
+      !ignoreOffline &&
+      typeof navigator !== "undefined" &&
+      navigator.onLine === false
+    ) {
       return false;
     }
     this.tokenClearedForRefresh = true;
     (client as { setToken?: (token: string) => void }).setToken?.("");
+    return true;
+  }
+
+  /**
+   * Resume a Centrifuge client paused during an offline wait. When `force` is
+   * true (explicit user Retry), bypass `navigator.onLine === false` so a stale
+   * WKWebView offline flag cannot strand the bridge.
+   */
+  resumeIfOfflinePaused(force = false): boolean {
+    if (
+      this.isStoppingOrStopped ||
+      !this.relayStarted ||
+      !this.reconnectOnlineListener
+    ) {
+      return false;
+    }
+    if (
+      !force &&
+      typeof navigator !== "undefined" &&
+      navigator.onLine === false
+    ) {
+      return false;
+    }
+    const resume = this.reconnectOnlineListener;
+    resume(force);
     return true;
   }
 
@@ -1063,13 +1098,7 @@ export class DesktopSandboxBridge {
     const subscription = this.subscription;
     if (!client || !subscription) return;
 
-    if (this.reconnectOnlineListener) {
-      const resume = this.reconnectOnlineListener;
-      this.reconnectOnlineListener = null;
-      if (typeof window !== "undefined") {
-        window.removeEventListener("online", resume);
-      }
-      resume();
+    if (this.resumeIfOfflinePaused(false)) {
       return;
     }
 
@@ -1092,6 +1121,7 @@ export class DesktopSandboxBridge {
 
     if (this.isTokenNearExpiry()) {
       this.clearExpiredTokenIfNeeded(client);
+      this.tokenRefreshSeq += 1;
       this.wakeReconnectInProgress = true;
       try {
         client.disconnect();
@@ -1136,6 +1166,7 @@ export class DesktopSandboxBridge {
         }
         if (client.state === State.Connected) {
           this.clearExpiredTokenIfNeeded(client);
+          this.tokenRefreshSeq += 1;
           this.wakeReconnectInProgress = true;
           try {
             client.disconnect();
@@ -1247,6 +1278,12 @@ export class DesktopSandboxBridge {
       this.heartbeatInFlightGeneration === generation
     )
       return;
+
+    // Auto-resume if WKWebView dropped the DOM `online` event while the relay
+    // was paused offline and connectivity is back on the heartbeat tick.
+    if (this.offlinePaused) {
+      this.resumeIfOfflinePaused(false);
+    }
 
     // Convex queues unresolved mutations across disconnects. Keep the timer from
     // building a heartbeat backlog while the current request is still pending
@@ -1831,15 +1868,23 @@ export class DesktopSandboxBridge {
       .catch(() => {});
   }
 
+  private clearClientOnlineTokenListener(): void {
+    if (this.clientOnlineTokenListener) {
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", this.clientOnlineTokenListener);
+      }
+      this.clientOnlineTokenListener = null;
+    }
+  }
+
   private clearReconnectTimer(): void {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
-    if (this.reconnectOnlineListener) {
-      if (typeof window !== "undefined") {
-        window.removeEventListener("online", this.reconnectOnlineListener);
-      }
-      this.reconnectOnlineListener = null;
+    if (this.reconnectResumeCleanup) {
+      this.reconnectResumeCleanup();
+      this.reconnectResumeCleanup = null;
     }
+    this.reconnectOnlineListener = null;
     this.offlinePaused = false;
     this.reconnectWaitStartedAt = null;
   }
@@ -1894,11 +1939,11 @@ export class DesktopSandboxBridge {
         // Do not tear down the bridge while still offline. Always wait for
         // connectivity to return, then apply the retirement bound (preserving
         // active run/command holds) once online.
-        const onOnline = () => {
-          if (this.reconnectOnlineListener === onOnline) {
-            this.reconnectOnlineListener = null;
-          }
-          window.removeEventListener("online", onOnline);
+        const onOnline = (force = false) => {
+          if (this.reconnectOnlineListener !== onOnline) return;
+          this.reconnectOnlineListener = null;
+          this.reconnectResumeCleanup?.();
+          this.reconnectResumeCleanup = null;
           const wasOfflinePaused = this.offlinePaused;
           this.offlinePaused = false;
           if (this.isStoppingOrStopped || !this.relayStarted) return;
@@ -1919,23 +1964,60 @@ export class DesktopSandboxBridge {
             this.terminateClient("transport_disconnected");
             return;
           }
-          if (wasOfflinePaused && this.client) {
-            this.clearExpiredTokenIfNeeded(this.client);
-            this.config.onConnectionState?.("connecting");
-            this.client.connect();
+          if (this.client) {
+            this.clearExpiredTokenIfNeeded(this.client, {
+              ignoreOffline: force,
+            });
+            if (wasOfflinePaused) {
+              this.config.onConnectionState?.("connecting");
+              this.client.connect();
+            }
           }
           this.watchRelayReconnect();
         };
+        const handleWindowOnline = () => onOnline(false);
+        const handleWindowFocus = () => {
+          if (navigator.onLine !== false) onOnline(false);
+        };
+        const handleVisibilityChange = () => {
+          if (
+            typeof document !== "undefined" &&
+            document.visibilityState === "visible" &&
+            navigator.onLine !== false
+          ) {
+            onOnline(false);
+          }
+        };
         this.reconnectOnlineListener = onOnline;
-        window.addEventListener("online", onOnline, { once: true });
+        this.reconnectResumeCleanup = () => {
+          window.removeEventListener("online", handleWindowOnline);
+          window.removeEventListener("focus", handleWindowFocus);
+          if (typeof document !== "undefined") {
+            document.removeEventListener(
+              "visibilitychange",
+              handleVisibilityChange,
+            );
+          }
+        };
+        window.addEventListener("online", handleWindowOnline, { once: true });
+        window.addEventListener("focus", handleWindowFocus);
+        if (typeof document !== "undefined") {
+          document.addEventListener("visibilitychange", handleVisibilityChange);
+        }
         // Pause Centrifuge's 5s reconnect loop while offline so it does not
         // spin sockets/timers/error telemetry indefinitely. Only pause when no
-        // legacy (non-ack-v1) command is running, since legacy publish retries
-        // do not treat clientDisconnected as transient.
-        const canPauseClient =
-          this.client !== null &&
-          this.activeCommands.size === this.acknowledgedOutputs.size;
+        // legacy (non-ack-v1) command is running or draining retained output,
+        // since legacy publish retries do not treat clientDisconnected as transient.
+        const hasLegacyCommand =
+          [...this.activeCommands].some(
+            (id) => !this.acknowledgedOutputs.has(id),
+          ) ||
+          [...this.commandDeliveryDeadlines.keys()].some(
+            (id) => !this.acknowledgedOutputs.has(id),
+          );
+        const canPauseClient = this.client !== null && !hasLegacyCommand;
         if (canPauseClient && this.client) {
+          this.tokenRefreshSeq += 1;
           this.offlinePaused = true;
           try {
             this.client.disconnect();
@@ -1944,8 +2026,11 @@ export class DesktopSandboxBridge {
           }
         }
         // Close the race where connectivity returned before listener setup.
-        if (navigator.onLine !== false) {
-          onOnline();
+        if (
+          this.reconnectOnlineListener === onOnline &&
+          navigator.onLine !== false
+        ) {
+          onOnline(false);
         }
         return;
       }
@@ -1970,6 +2055,8 @@ export class DesktopSandboxBridge {
     this.wakeReconnectInProgress = false;
     this.tokenIssuedAtMs = null;
     this.tokenClearedForRefresh = false;
+    this.tokenRefreshSeq = 0;
+    this.clearClientOnlineTokenListener();
     this.abortTokenAuthHolds();
     this.killTrackedPtySessions();
     this.cleanupActiveCommandChannels();
@@ -2039,6 +2126,8 @@ export class DesktopSandboxBridge {
     this.tokenIssuedAtMs = null;
     this.tokenTtlMs = DEFAULT_CENTRIFUGO_TOKEN_TTL_MS;
     this.tokenClearedForRefresh = false;
+    this.tokenRefreshSeq = 0;
+    this.clearClientOnlineTokenListener();
     this.killedPtySessions.clear();
     this.relayAwaitingAuthenticatedHeartbeat = false;
     this.isStoppingOrStopped = false;
@@ -2209,6 +2298,7 @@ export class DesktopSandboxBridge {
       this.startupGeneration === generation;
     const invokeTokenRefresh = async (
       alreadyHeld: boolean,
+      refreshSeq: number,
     ): Promise<string> => {
       if (!isCurrentTokenConnection()) {
         throw new Error(
@@ -2242,7 +2332,7 @@ export class DesktopSandboxBridge {
               connectionId,
               generation,
               recovery.wake,
-              () => invokeTokenRefresh(true),
+              () => invokeTokenRefresh(true, ++this.tokenRefreshSeq),
               (holdEnd) => {
                 this.stopRejectedTokenRefresh(
                   connectionId,
@@ -2282,7 +2372,7 @@ export class DesktopSandboxBridge {
             "[DesktopSandboxBridge] Cannot refresh token: connectionId is null",
           );
         }
-        if (isCurrentTokenConnection()) {
+        if (isCurrentTokenConnection() && refreshSeq === this.tokenRefreshSeq) {
           this.recordTokenIssued(result.centrifugoToken, refreshStartedAt);
         }
         return result.centrifugoToken;
@@ -2321,15 +2411,16 @@ export class DesktopSandboxBridge {
             "[DesktopSandboxBridge] Cannot refresh token: connectionId is null",
           );
         }
+        const refreshSeq = ++this.tokenRefreshSeq;
         const gate = this.config.heartbeatAuthGate;
-        if (!gate) return invokeTokenRefresh(false);
+        if (!gate) return invokeTokenRefresh(false, refreshSeq);
         return this.holdTokenRefreshForAuth(
           gate,
           new AbortController(),
           connectionId,
           generation,
           undefined,
-          (held) => invokeTokenRefresh(held),
+          (held) => invokeTokenRefresh(held, refreshSeq),
           (holdEnd) => {
             this.stopHeldTokenRefresh(holdEnd);
             throw new Error(`Centrifugo refresh aborted: ${holdEnd}`);
@@ -2675,6 +2766,24 @@ export class DesktopSandboxBridge {
           );
         });
     });
+
+    this.clearClientOnlineTokenListener();
+    if (typeof window !== "undefined") {
+      // Registered before client.connect() so it runs ahead of Centrifuge's
+      // internal online listener and clears expired JWTs before <30s reconnects.
+      const onClientOnline = () => {
+        if (
+          this.isStoppingOrStopped ||
+          this.client !== client ||
+          client.state !== State.Connecting
+        ) {
+          return;
+        }
+        this.clearExpiredTokenIfNeeded(client);
+      };
+      this.clientOnlineTokenListener = onClientOnline;
+      window.addEventListener("online", onClientOnline);
+    }
 
     this.subscription.subscribe();
     client.connect();
@@ -5605,6 +5714,8 @@ export class DesktopSandboxBridge {
     this.wakeReconnectInProgress = false;
     this.tokenIssuedAtMs = null;
     this.tokenClearedForRefresh = false;
+    this.tokenRefreshSeq = 0;
+    this.clearClientOnlineTokenListener();
     this.registrationAuthWait?.abort();
     this.registrationAuthWait = null;
     this.abortTokenAuthHolds();

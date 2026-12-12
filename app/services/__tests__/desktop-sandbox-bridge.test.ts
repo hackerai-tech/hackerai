@@ -18241,4 +18241,161 @@ describe("DPR bridge auth recovery, reconnect watchdog, PTY lifecycle, and clean
     ).toHaveLength(1);
     await bridgeAcl.stop();
   });
+
+  it("does not pause Centrifuge offline while a legacy command is active or draining retained output", async () => {
+    jest.useFakeTimers();
+    const online = jest
+      .spyOn(navigator, "onLine", "get")
+      .mockReturnValue(false);
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    try {
+      await bridge.start();
+      mockClient.disconnect.mockClear();
+
+      // Case 1: 1 finished ack-v1 output still in acknowledgedOutputs + 1 active legacy command
+      // (both collections have size 1, but command IDs differ — must NOT pause).
+      const internals = bridge as unknown as {
+        activeCommands: Set<string>;
+        acknowledgedOutputs: Map<string, { stop: () => void }>;
+        commandDeliveryDeadlines: Map<string, number>;
+      };
+      internals.activeCommands.add("legacy-cmd-1");
+      internals.acknowledgedOutputs.set("ack-cmd-done", { stop: jest.fn() });
+
+      getClientHandler("connecting")({ code: 1, reason: "offline" });
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(mockClient.disconnect).not.toHaveBeenCalled();
+
+      // Reset reconnect wait cleanly before Case 2.
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      getSubscriptionHandler("subscribed")({
+        recovered: false,
+        wasRecovering: true,
+      });
+
+      // Case 2: 0 activeCommands, 0 acknowledgedOutputs, but a legacy command is still
+      // draining retained output in commandDeliveryDeadlines — must NOT pause.
+      internals.activeCommands.clear();
+      internals.acknowledgedOutputs.clear();
+      internals.commandDeliveryDeadlines.set(
+        "legacy-draining-1",
+        Date.now() + 120_000,
+      );
+      online.mockReturnValue(false);
+      getClientHandler("connecting")({ code: 1, reason: "offline" });
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(mockClient.disconnect).not.toHaveBeenCalled();
+    } finally {
+      online.mockRestore();
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("recovers an offline-paused relay via focus, heartbeat, or explicit forced retry even if online event was missed", async () => {
+    jest.useFakeTimers();
+    const online = jest
+      .spyOn(navigator, "onLine", "get")
+      .mockReturnValue(false);
+    const bridge = new DesktopSandboxBridge(buildConfig());
+    try {
+      await bridge.start();
+      mockClient.disconnect.mockClear();
+      mockClient.connect.mockClear();
+
+      // 1) Offline pause -> missed `online` -> window focus while online resumes.
+      getClientHandler("connecting")({ code: 1, reason: "offline" });
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(mockClient.disconnect).toHaveBeenCalledTimes(1);
+
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("focus"));
+      expect(mockClient.connect).toHaveBeenCalledTimes(1);
+
+      // Re-enter offline pause with navigator.onLine stuck false (WKWebView quirk).
+      getSubscriptionHandler("subscribed")({
+        recovered: false,
+        wasRecovering: true,
+      });
+      online.mockReturnValue(false);
+      mockClient.disconnect.mockClear();
+      mockClient.connect.mockClear();
+      getClientHandler("connecting")({ code: 1, reason: "offline" });
+      await jest.advanceTimersByTimeAsync(30_000);
+      expect(mockClient.disconnect).toHaveBeenCalledTimes(1);
+
+      // Non-forced resume respects navigator.onLine === false; forced Retry overrides it.
+      expect(bridge.resumeIfOfflinePaused(false)).toBe(false);
+      expect(mockClient.connect).not.toHaveBeenCalled();
+      expect(bridge.resumeIfOfflinePaused(true)).toBe(true);
+      expect(mockClient.connect).toHaveBeenCalledTimes(1);
+    } finally {
+      online.mockRestore();
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
+
+  it("ignores stale overlapping getToken completion and pre-clears expired JWT on pre-30s online return", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2026-12-12T10:00:00Z"));
+    let resolveFirst!: (v: { ok: true; centrifugoToken: string }) => void;
+    let resolveSecond!: (v: { ok: true; centrifugoToken: string }) => void;
+    const refreshMock = jest
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+    const online = jest.spyOn(navigator, "onLine", "get").mockReturnValue(true);
+    const bridge = new DesktopSandboxBridge(
+      buildConfig({ refreshCentrifugoTokenDesktop: refreshMock }),
+    );
+    try {
+      await bridge.start();
+      mockClient.setToken.mockClear();
+
+      // Start refresh #1 at 10:00, then start refresh #2 at 10:50.
+      const p1 = mockClientOptions!.getToken!();
+      jest.setSystemTime(new Date("2026-12-12T10:50:00Z"));
+      const p2 = mockClientOptions!.getToken!();
+
+      // #2 resolves first (fresh until ~11:49), then stale #1 resolves late (would expire at ~10:59).
+      resolveSecond({ ok: true, centrifugoToken: createTestJwt("user-123") });
+      await p2;
+      resolveFirst({ ok: true, centrifugoToken: createTestJwt("user-123") });
+      await p1;
+
+      // At 11:10, #2 is only 20m old (fresh), while #1 would look 70m old (expired).
+      // Stale #1 must NOT have overwritten tokenIssuedAtMs.
+      jest.setSystemTime(new Date("2026-12-12T11:10:00Z"));
+      getClientHandler("connecting")({ code: 1, reason: "transport closed" });
+      expect(mockClient.setToken).not.toHaveBeenCalled();
+
+      // Pre-30s online recovery while connecting after >59m offline must clear expired JWT.
+      jest.setSystemTime(new Date("2026-12-12T11:55:00Z"));
+      online.mockReturnValue(false);
+      mockClient.state = "connecting";
+      getClientHandler("connecting")({ code: 1, reason: "offline" });
+      expect(mockClient.setToken).not.toHaveBeenCalled();
+
+      online.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      expect(mockClient.setToken).toHaveBeenCalledTimes(1);
+      expect(mockClient.setToken).toHaveBeenCalledWith("");
+    } finally {
+      online.mockRestore();
+      await bridge.stop();
+      jest.useRealTimers();
+    }
+  });
 });
