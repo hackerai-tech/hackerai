@@ -1,6 +1,13 @@
 import { Sandbox } from "@e2b/code-interpreter";
 import { BROWSER_SESSION_MAX_LIFETIME_MS } from "@/lib/ai/browser-handoff/constants";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
+import {
+  desiredE2BNetwork,
+  managedEgressForCluster,
+  resolveManagedEgress,
+} from "@/lib/cloud-network/managed-egress";
+import { DEFAULT_NETWORK_POLICY } from "@/lib/cloud-network/policy";
+import { readNetworkSettings } from "@/lib/cloud-network/service";
 import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import { getE2BClusterRouting, type E2BClusterConfig } from "./e2b-cluster";
 import { e2bCostPerMs } from "./e2b-cost";
@@ -34,6 +41,7 @@ export type IsolatedBrowserSandboxUsage = {
 };
 
 export type IsolatedBrowserSandboxCreateArgs = {
+  userId: string;
   template: string;
   cluster: E2BClusterConfig;
   timeoutMs: number;
@@ -57,8 +65,17 @@ export type IsolatedBrowserSandboxOptions = {
 async function defaultCreateSandbox(
   args: IsolatedBrowserSandboxCreateArgs,
 ): Promise<Sandbox> {
+  const egress = managedEgressForCluster(
+    resolveManagedEgress(args.userId),
+    args.cluster.cluster,
+  );
+  const settings = await readNetworkSettings(args.userId);
   return Sandbox.create(args.template, {
     ...args.cluster.connectionOptions,
+    network: desiredE2BNetwork(
+      settings?.policy ?? DEFAULT_NETWORK_POLICY,
+      egress,
+    ),
     retries: 0,
     timeoutMs: args.timeoutMs,
     lifecycle: { onTimeout: "kill", autoResume: false },
@@ -106,6 +123,7 @@ export class IsolatedBrowserSandboxManager {
   private cluster: E2BClusterConfig | null = null;
   private pending: Promise<Sandbox> | null = null;
   private startedAtPerf: number | null = null;
+  private leaseExpiresAtPerf = 0;
   private expiresAtWall: number | null = null;
   private settledRuntimeMs = 0;
   private closed = false;
@@ -131,20 +149,29 @@ export class IsolatedBrowserSandboxManager {
   }
 
   get active(): boolean {
-    return this.sandbox !== null && !this.closed;
+    return this.currentSandbox !== null;
   }
 
   get currentSandbox(): Sandbox | null {
-    return this.closed ? null : this.sandbox;
+    return this.closed || this.remainingLifetimeMs() <= 0 ? null : this.sandbox;
   }
 
   get expiresAt(): number | null {
     return this.expiresAtWall;
   }
 
+  private runningTimeMs(): number {
+    if (this.startedAtPerf === null) return 0;
+    const end = Math.min(
+      this.nowPerf(),
+      this.leaseExpiresAtPerf,
+      this.startedAtPerf + this.maxLifetimeMs,
+    );
+    return Math.max(0, end - this.startedAtPerf);
+  }
+
   private settleRunningTime(): void {
-    if (this.startedAtPerf === null) return;
-    this.settledRuntimeMs += Math.max(0, this.nowPerf() - this.startedAtPerf);
+    this.settledRuntimeMs += this.runningTimeMs();
     this.startedAtPerf = null;
   }
 
@@ -158,13 +185,17 @@ export class IsolatedBrowserSandboxManager {
       throw new Error("Protected browser session has ended.");
     }
     if (this.sandbox) {
-      const remaining = this.remainingLifetimeMs();
-      if (remaining <= 0) {
+      const sandbox = this.sandbox;
+      await this.renewLease().catch(() => undefined);
+      signal?.throwIfAborted();
+      if (this.remainingLifetimeMs() <= 0) {
         await this.kill();
         throw new Error("Protected browser session expired.");
       }
-      await this.renewLease().catch(() => undefined);
-      return this.sandbox;
+      if (this.closed || this.sandbox !== sandbox) {
+        throw new Error("Protected browser session has ended.");
+      }
+      return sandbox;
     }
     if (this.pending) {
       return this.pending;
@@ -185,6 +216,7 @@ export class IsolatedBrowserSandboxManager {
 
     const creation = (async () => {
       const created = await this.createSandboxFn({
+        userId: this.options.userId,
         template: cluster.template,
         cluster,
         timeoutMs: initialTimeoutMs,
@@ -205,19 +237,27 @@ export class IsolatedBrowserSandboxManager {
       this.sandbox = created;
       this.cluster = cluster;
       this.startedAtPerf = createdAtPerf;
+      this.leaseExpiresAtPerf = createdAtPerf + initialTimeoutMs;
       this.expiresAtWall = createdAtWall + this.maxLifetimeMs;
       return created;
     })();
 
     this.pending = creation;
-    void creation.finally(() => {
+    try {
+      return await creation;
+    } finally {
       if (this.pending === creation) this.pending = null;
-    });
-    return creation;
+    }
   }
 
+  /** Only a live lease can use the remaining hard lifetime for renewal. */
   private remainingLifetimeMs(): number {
-    if (this.expiresAtWall === null) return 0;
+    if (
+      this.expiresAtWall === null ||
+      this.nowPerf() >= this.leaseExpiresAtPerf
+    ) {
+      return 0;
+    }
     return Math.max(0, this.expiresAtWall - this.nowWall());
   }
 
@@ -230,18 +270,20 @@ export class IsolatedBrowserSandboxManager {
       return;
     }
     const nextTimeoutMs = Math.min(this.ttlMs, remaining);
-    if (typeof this.sandbox.setTimeout === "function") {
-      await this.sandbox.setTimeout(nextTimeoutMs);
+    const sandbox = this.sandbox;
+    if (typeof sandbox.setTimeout === "function") {
+      const deadline = this.nowPerf() + nextTimeoutMs;
+      await sandbox.setTimeout(nextTimeoutMs);
+      if (!this.closed && this.sandbox === sandbox) {
+        // Concurrent renewals may complete out of order.
+        this.leaseExpiresAtPerf = Math.max(this.leaseExpiresAtPerf, deadline);
+      }
     }
   }
 
   /** Runtime and dollar cost of the ephemeral browser VM; zero if never started. */
   getUsage(): IsolatedBrowserSandboxUsage {
-    const runningMs =
-      this.startedAtPerf !== null
-        ? Math.max(0, this.nowPerf() - this.startedAtPerf)
-        : 0;
-    const runtimeMs = this.settledRuntimeMs + runningMs;
+    const runtimeMs = this.settledRuntimeMs + this.runningTimeMs();
     return {
       runtimeMs,
       costDollars: runtimeMs * e2bCostPerMs(this.resources),

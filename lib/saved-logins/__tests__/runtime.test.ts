@@ -562,6 +562,28 @@ describe("loading the chat's logins", () => {
     expect(context).not.toContain("Browser session");
   });
 
+  it("closes a blocked check without a landing URL instead of loading an unknown login", async () => {
+    const convex = fakeConvex({
+      "savedLogins:getForWorker": () => row("a", "alice"),
+      "savedLogins:recordUseForWorker": () => null,
+    });
+    const run = new runtime.SavedLoginRun<string>(
+      { ...scope, savedLoginIds: ["a"] },
+      convex.client,
+    );
+    const fake = fakeBrowser(`${ORIGIN}/account`, true);
+    fake.browser.checkSession = async () => ({
+      url: null,
+      marker: false,
+      blocked: true,
+    });
+    fake.bind(run);
+    const context = await run.load(fake.browser, "sandbox");
+    expect(fake.closed).toEqual(["saved-alice"]);
+    expect(convex.calls.at(-1)?.args.status).toBe("logged_out");
+    expect(context).not.toContain("Browser session");
+  });
+
   it("skips a login it may not use or cannot open", async () => {
     const tampered = row("b", "bob");
     tampered.envelope = encryptSavedLogin(

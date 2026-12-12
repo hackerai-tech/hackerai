@@ -1,9 +1,16 @@
 /** @jest-environment node */
-import type { Sandbox } from "@e2b/code-interpreter";
+import { Sandbox } from "@e2b/code-interpreter";
+import { readNetworkSettings } from "@/lib/cloud-network/service";
 
 const mockIsolation = jest.fn(() => true);
 jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
   hasSavedLoginRuntimeIsolation: () => mockIsolation(),
+}));
+jest.mock("@/lib/cloud-network/service", () => ({
+  readNetworkSettings: jest.fn(),
+}));
+jest.mock("@e2b/code-interpreter", () => ({
+  Sandbox: { create: jest.fn() },
 }));
 
 import {
@@ -20,8 +27,8 @@ function makeFakeSandbox(sandboxId = "sbx_browser_1") {
     setTimeout: jest.fn(async () => undefined),
     commands: { run: jest.fn(async () => ({ exitCode: 0, stdout: "" })) },
   } as unknown as Sandbox & {
-    kill: jest.Mock<() => Promise<void>>;
-    setTimeout: jest.Mock<(ms: number) => Promise<void>>;
+    kill: jest.MockedFunction<() => Promise<void>>;
+    setTimeout: jest.MockedFunction<(ms: number) => Promise<void>>;
   };
 }
 
@@ -29,6 +36,135 @@ describe("IsolatedBrowserSandboxManager", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockIsolation.mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("applies the owner's offline policy and regional proxy at creation", async () => {
+    const proxy = {
+      address: "proxy.example.test:1080",
+      username: "fixture",
+      password: "fixture",
+    };
+    jest.replaceProperty(process, "env", {
+      NODE_ENV: "test",
+      E2B_EU_API_KEY: "fixture",
+      E2B_MANAGED_EGRESS_CLUSTERS: "eu",
+      E2B_MANAGED_EGRESS_USERS: "user_1",
+      E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify(proxy),
+      E2B_MANAGED_EGRESS_DESTINATIONS: "*",
+    });
+    jest.mocked(readNetworkSettings).mockResolvedValueOnce({
+      policy: { mode: "offline", allow: [] },
+      revision: 1,
+      status: "ready",
+    });
+    jest.mocked(Sandbox.create).mockResolvedValueOnce(makeFakeSandbox());
+    const manager = new IsolatedBrowserSandboxManager({
+      userId: "user_1",
+      triggerRegion: "eu-central-1",
+    });
+    await manager.acquire();
+    expect(Sandbox.create).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        network: { allowOut: [], denyOut: ["0.0.0.0/0"], egressProxy: proxy },
+      }),
+    );
+    expect(readNetworkSettings).toHaveBeenCalledWith("user_1");
+    await manager.kill();
+  });
+
+  it("never creates with open egress on a failed policy lookup", async () => {
+    jest.replaceProperty(process, "env", { NODE_ENV: "test" });
+    const error = new Error("settings unavailable");
+    jest.mocked(readNetworkSettings).mockRejectedValueOnce(error);
+    jest.mocked(Sandbox.create).mockResolvedValueOnce(makeFakeSandbox());
+    const manager = new IsolatedBrowserSandboxManager({ userId: "user_1" });
+    await expect(manager.acquire()).rejects.toBe(error);
+    expect(Sandbox.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects a cached acquisition when killed during lease renewal", async () => {
+    const fake = makeFakeSandbox();
+    const manager = new IsolatedBrowserSandboxManager({
+      userId: "user_1",
+      createSandbox: async () => fake,
+    });
+    await manager.acquire();
+    let finish!: () => void;
+    fake.setTimeout.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const pending = manager.acquire();
+    await manager.kill();
+    finish();
+    await expect(pending).rejects.toThrow("ended");
+  });
+
+  it("propagates a failed creation once and allows retry", async () => {
+    const error = new Error("create failed");
+    const fake = makeFakeSandbox();
+    const createSandbox = jest
+      .fn(async () => fake)
+      .mockRejectedValueOnce(error);
+    const manager = new IsolatedBrowserSandboxManager({
+      userId: "user_1",
+      createSandbox,
+    });
+    await expect(manager.acquire()).rejects.toBe(error);
+    // Let Node report any unhandled rejection from the pending creation cleanup.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(manager.acquire()).resolves.toBe(fake);
+    await manager.kill();
+  });
+
+  it("stops billing at the last successful lease deadline, even after cleanup", async () => {
+    let now = 0;
+    const fake = makeFakeSandbox();
+    const manager = new IsolatedBrowserSandboxManager({
+      userId: "user_1",
+      createSandbox: async () => fake,
+      nowPerf: () => now,
+      nowWall: () => now,
+    });
+    await manager.acquire();
+    now = 5 * 60_000;
+    await manager.renewLease();
+    now = 16 * 60_000;
+    expect(manager.getUsage().runtimeMs).toBe(now);
+    fake.setTimeout.mockRejectedValueOnce(new Error("not renewed"));
+    await expect(manager.renewLease()).rejects.toThrow("not renewed");
+    now = 25 * 60_000;
+    const expected = {
+      runtimeMs: 20 * 60_000,
+      costDollars: 20 * 60_000 * e2bCostPerMs(CLOUD_WORKSPACE_SIZES.standard),
+    };
+    expect(manager.getUsage()).toEqual(expected);
+    await manager.kill();
+    expect(manager.getUsage()).toEqual(expected);
+  });
+
+  it("does not revive a sandbox after its initial 15 minute lease", async () => {
+    let now = 0;
+    const fake = makeFakeSandbox();
+    const manager = new IsolatedBrowserSandboxManager({
+      userId: "user_1",
+      createSandbox: async () => fake,
+      nowPerf: () => now,
+      nowWall: () => now,
+    });
+    await manager.acquire();
+    now = 20 * 60_000;
+    expect(manager.active).toBe(false);
+    expect(manager.currentSandbox).toBeNull();
+    await expect(manager.acquire()).rejects.toThrow("expired");
+    expect(fake.setTimeout).not.toHaveBeenCalled();
+    expect(manager.getUsage().runtimeMs).toBe(15 * 60_000);
   });
 
   it("keeps the pause gate enforced when hasSavedLoginRuntimeIsolation is false", async () => {

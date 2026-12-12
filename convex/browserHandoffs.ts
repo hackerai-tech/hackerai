@@ -237,6 +237,7 @@ export const registerForBackend = mutation({
     expiresAt: v.number(),
     acceptsLoginSaves: v.optional(v.boolean()),
     isolatedBrowser: v.optional(v.boolean()),
+    replacingSessionId: v.optional(v.string()),
   },
   returns: v.boolean(),
   handler: async (ctx, args) => {
@@ -278,6 +279,27 @@ export const registerForBackend = mutation({
         match.run_id === args.runId &&
         match.state !== "closed"
       );
+    // Transferring the viewer between runtimes must compare against the
+    // current owner in the same mutation that retires its grant.
+    const current = existing[0];
+    if (args.replacingSessionId !== undefined) {
+      if (
+        !current ||
+        current.session_id !== args.replacingSessionId ||
+        current.user_id !== args.userId ||
+        current.run_id !== args.runId ||
+        current.state !== "agent" ||
+        current.expires_at <= Date.now()
+      )
+        return false;
+    } else if (
+      current?.isolated_browser &&
+      current.run_id === args.runId &&
+      current.state !== "closed" &&
+      current.expires_at > Date.now()
+    ) {
+      return false;
+    }
     for (const row of existing) {
       if (row.state !== "closed") {
         await ctx.db.patch(row._id, {
@@ -974,7 +996,13 @@ export const requestProtectedSignInForBackend = mutation({
     )
       return "unavailable";
     if (!row.accepts_login_saves) return "not_taken";
-    if (row.protected_signin_request) return "pending";
+    const pending = row.protected_signin_request;
+    if (
+      pending?.target_url === targetUrl &&
+      pending.origins.length === origins.length &&
+      pending.origins.every((origin, i) => origin === origins[i])
+    )
+      return "pending";
     await ctx.db.patch(row._id, {
       protected_signin_request: {
         target_url: targetUrl,

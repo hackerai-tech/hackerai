@@ -372,11 +372,13 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
           target,
           row.identity_marker,
         );
-        const status = classifySavedLoginCheck({
-          target,
-          finalUrl: check.url ?? undefined,
-          markerFound: check.marker ?? undefined,
-        });
+        const status = check.blocked
+          ? "logged_out"
+          : classifySavedLoginCheck({
+              target,
+              finalUrl: check.url ?? undefined,
+              markerFound: check.marker ?? undefined,
+            });
         await this.convex()
           .mutation(api.savedLogins.recordUseForWorker, {
             serviceKey,

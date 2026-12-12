@@ -302,7 +302,9 @@ export function AgentBrowserPreview({
   const [saveLoginDraft, setSaveLoginDraft] = useState(EMPTY_SAVE_LOGIN_DRAFT);
   const [signInToSaveNotice, setSignInToSaveNotice] = useState(false);
   const pendingSignInDraft = useRef<{
-    fromSessionId: string | undefined;
+    scope: string;
+    runId: string;
+    fromSessionId: string;
     draft: typeof EMPTY_SAVE_LOGIN_DRAFT;
   } | null>(null);
   const [hasTakenControl, setHasTakenControl] = useState(false);
@@ -312,7 +314,11 @@ export function AgentBrowserPreview({
     started: Promise<void>;
   } | null>(null);
   const [exitRetryAvailable, setExitRetryAvailable] = useState(false);
-  const lastSession = useRef<{ scope: string; id: string } | null>(null);
+  const lastSession = useRef<{
+    scope: string;
+    id: string;
+    runId: string;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [takingControl, setTakingControl] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -349,10 +355,15 @@ export function AgentBrowserPreview({
   const resumingRef = useRef(false);
   const scope = `${chatId}:${agentId}`;
   if (session?.sessionId)
-    lastSession.current = { scope, id: session.sessionId };
-  const sessionId =
-    session?.sessionId ??
-    (lastSession.current?.scope === scope ? lastSession.current.id : undefined);
+    lastSession.current = {
+      scope,
+      id: session.sessionId,
+      runId: session.runId,
+    };
+  const currentSession =
+    lastSession.current?.scope === scope ? lastSession.current : null;
+  const sessionId = currentSession?.id;
+  const runId = currentSession?.runId;
   const activeSessionId = session?.sessionId;
   const noteStorageKey = sessionId
     ? `hackerai:browser-handoff-note:${scope}:${sessionId}`
@@ -443,16 +454,17 @@ export function AgentBrowserPreview({
     setPreviewState("loading");
     setRefreshDeferred(null);
     setExitOpen(false);
-    if (
-      pendingSignInDraft.current &&
-      pendingSignInDraft.current.fromSessionId !== sessionId
-    ) {
-      setSaveLoginDraft(pendingSignInDraft.current.draft);
-      pendingSignInDraft.current = null;
-    } else {
-      setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
-      setSignInToSaveNotice(false);
-    }
+    const pending = pendingSignInDraft.current;
+    pendingSignInDraft.current = null;
+    const transferredDraft =
+      pending &&
+      pending.scope === scope &&
+      pending.runId === runId &&
+      pending.fromSessionId !== sessionId
+        ? pending.draft
+        : null;
+    setSaveLoginDraft(transferredDraft ?? EMPTY_SAVE_LOGIN_DRAFT);
+    setSignInToSaveNotice(!!transferredDraft);
     let savedRequestId: string | null = null;
     try {
       savedRequestId = noteStorageKey
@@ -490,7 +502,7 @@ export function AgentBrowserPreview({
     mouseRef.current = null;
     touchRef.current = null;
     setTouchMode("scroll");
-  }, [sessionId, noteStorageKey]);
+  }, [sessionId, noteStorageKey, scope, runId]);
 
   const post = useCallback(
     async (
@@ -1242,6 +1254,16 @@ export function AgentBrowserPreview({
       } catch {
         // Retain the in-memory retry key when storage is unavailable.
       }
+      // The worker can register a replacement before the HTTP response arrives.
+      pendingSignInDraft.current =
+        saveLogin.request && session
+          ? {
+              scope,
+              runId: session.runId,
+              fromSessionId: session.sessionId,
+              draft: saveLoginDraft,
+            }
+          : null;
       const data = await post({
         action: "resume",
         grant: activeGrant,
@@ -1251,6 +1273,8 @@ export function AgentBrowserPreview({
         ...(saveLogin.request && { saveLogin: saveLogin.request }),
       });
       if (!mountedRef.current || sessionIdRef.current !== sessionId) return;
+      if (data.protectedSignInTransition !== true)
+        pendingSignInDraft.current = null;
       grantRef.current = null;
       setGrant(null);
       if (data.restart) {
@@ -1278,14 +1302,9 @@ export function AgentBrowserPreview({
       setExitOpen(false);
       setNote("");
       if (data.protectedSignInTransition === true) {
-        pendingSignInDraft.current = {
-          fromSessionId: sessionId,
-          draft: saveLoginDraft,
-        };
         setSignInToSaveNotice(true);
         setPreviewState("loading");
       } else {
-        pendingSignInDraft.current = null;
         setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
         setSignInToSaveNotice(false);
       }
@@ -1307,6 +1326,7 @@ export function AgentBrowserPreview({
       }
     } catch (cause) {
       if (!mountedRef.current || sessionIdRef.current !== sessionId) return;
+      pendingSignInDraft.current = null;
       if (cause instanceof BrowserRequestError && cause.saveLoginRejected) {
         // Nothing was resumed or saved: keep control and note, but remove this
         // attempt's persisted retry key so reopening the sidebar does not

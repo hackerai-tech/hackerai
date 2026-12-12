@@ -109,7 +109,8 @@ def cli(name, *args, timeout=30, capture=False):
     for key in ('AGENT_BROWSER_SESSION', 'AGENT_BROWSER_SESSION_NAME', 'AGENT_BROWSER_PROFILE',
                 'AGENT_BROWSER_STATE', 'AGENT_BROWSER_RESTORE', 'AGENT_BROWSER_NAMESPACE',
                 'AGENT_BROWSER_CDP', 'AGENT_BROWSER_AUTO_CONNECT', 'AGENT_BROWSER_PROVIDER',
-                'HACKERAI_SAVED_LOGIN_STATE', 'HACKERAI_BROWSER_BROKER_ACTION'):
+                'HACKERAI_SAVED_LOGIN_STATE', 'HACKERAI_BROWSER_BROKER_ACTION',
+                'HACKERAI_BROWSER_ALLOWED_ORIGINS'):
         env.pop(key, None)
     return subprocess.run([real_cli(), '--session', name, *args], env=env,
                           stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -156,6 +157,78 @@ def origin_of(raw_url):
         host = '[' + host + ']'
     default_port = 80 if scheme == 'http' else 443
     return f'{scheme}://{host}' if port is None or port == default_port else f'{scheme}://{host}:{port}'
+
+def hold_gate():
+    # One action per process. Keep the descriptor open through the last URL
+    # check, so a pause cannot transfer control while the broker is running.
+    fd = os.open(str(root / 'gate.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    if (root / 'paused').exists():
+        if action != 'broker-action':
+            sys.exit(75)
+        print(json.dumps({'ok': False, 'error': 'Browser control is paused.'}))
+        sys.exit(0)
+    return fd
+
+def current_url(name):
+    return cli(name, 'get', 'url', capture=True, timeout=8).stdout.decode('utf-8', 'replace').strip()
+
+def navigation_policy(name, origins):
+    # The CLI's domain filter cannot distinguish schemes or ports. Install
+    # Chromium document rules before the first navigation. They also cover
+    # redirect hops, page-initiated navigations and the time between calls.
+    import hashlib, re
+    if not isinstance(origins, list) or not origins or any(not o or origin_of(o) != o for o in origins):
+        raise RuntimeError('Invalid protected origins')
+    allowed = sorted(set(origins))
+    digest = hashlib.sha256(json.dumps(allowed).encode()).hexdigest()
+    ext = root / ('navigation-' + digest)
+    if not ext.exists():
+        ext.mkdir(mode=0o700)
+        manifest = {
+            'manifest_version': 3, 'name': 'Navigation policy', 'version': '1',
+            'permissions': ['declarativeNetRequest'], 'host_permissions': ['<all_urls>'],
+            'declarative_net_request': {'rule_resources': [
+                {'id': 'navigation', 'enabled': True, 'path': 'rules.json'}]},
+            'web_accessible_resources': [
+                {'resources': ['refused.html'], 'matches': ['<all_urls>']}],
+        }
+        documents = {'resourceTypes': ['main_frame']}
+        rules = [{
+            'id': 1, 'priority': 1, 'condition': documents,
+            'action': {'type': 'redirect', 'redirect': {'extensionPath': '/refused.html'}},
+        }]
+        for i, origin in enumerate(allowed):
+            rules.append({'id': i + 2, 'priority': 2, 'action': {'type': 'allow'},
+                          'condition': dict(documents, regexFilter='^' + re.escape(origin) + '/')})
+        (ext / 'rules.json').write_text(json.dumps(rules))
+        (ext / 'refused.html').write_text('<title>Navigation blocked</title>')
+        (ext / 'ready.html').write_text('<script src="ready.js"></script>')
+        (ext / 'ready.js').write_text(
+            "chrome.declarativeNetRequest.getEnabledRulesets().then(ids => {"
+            "if (ids.includes('navigation')) document.title = 'Policy ready'; });")
+        (ext / 'manifest.json').write_text(json.dumps(manifest))
+    os.environ['AGENT_BROWSER_EXTENSIONS'] = str(ext)
+    # The pinned CLI otherwise forces headed mode for extensions.
+    os.environ['AGENT_BROWSER_ARGS'] = os.environ.get('AGENT_BROWSER_ARGS', '') + ',--headless=new'
+    os.environ['AGENT_BROWSER_NO_XVFB'] = '1'
+    # A failed startup may leave a nonblank error page. Only reuse a verified
+    # policy in the same live daemon, even when reusing the same session name.
+    def generation():
+        sock = (root / 'sockets' / (name + '.sock')).lstat()
+        return f'{digest}:{sock.st_dev}:{sock.st_ino}:{sock.st_ctime_ns}'
+    ready = root / ('navigation-active-' + hashlib.sha256(name.encode()).hexdigest())
+    if current_url(name) == 'about:blank' or not ready.exists() or ready.read_text() != generation():
+        ready.unlink(missing_ok=True)
+        # Chromium derives the ID of an unpacked extension from its path.
+        digits = hashlib.sha256(str(ext).encode()).hexdigest()[:32]
+        extension_id = ''.join(chr(97 + int(d, 16)) for d in digits)
+        cli(name, 'open', 'chrome-extension://' + extension_id + '/ready.html')
+        if cli(name, 'get', 'title', capture=True).stdout.strip() != b'Policy ready':
+            raise RuntimeError('Navigation policy unavailable')
+        cli(name, 'open', 'about:blank')
+        ready.write_text(generation())
+    return allowed
 
 def transfer_directory():
     """A fresh private directory for one state file; the caller removes it in finally.
@@ -901,6 +974,10 @@ elif action == 'load-login':
     # environment and exists on disk only for the load call.
     validate()
     name = session_name(sys.argv[3])
+    policy = os.environ.get('HACKERAI_BROWSER_ALLOWED_ORIGINS')
+    if policy is not None:
+        gate = hold_gate()
+        navigation_policy(name, json.loads(policy))
     sealed = __import__('base64').b64decode(os.environ['HACKERAI_SAVED_LOGIN_STATE'], validate=True)
     protect(name)
     directory = transfer_directory()
@@ -910,7 +987,8 @@ elif action == 'load-login':
         with os.fdopen(fd, 'wb') as output:
             output.write(sealed)
         cli(name, 'state', 'load', str(path))
-        set_active_session(name)
+        if policy is not None:
+            set_active_session(name)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
 elif action == 'check-login':
@@ -921,18 +999,38 @@ elif action == 'check-login':
     url, marker = sys.argv[4], (sys.argv[5] if len(sys.argv) > 5 else '')
     parse = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit
     landed, found = None, None
+    policy = os.environ.get('HACKERAI_BROWSER_ALLOWED_ORIGINS')
+    def require_allowed(value):
+        if policy is not None and origin_of(value) not in allowed:
+            print(json.dumps({'blocked': True, 'url': None, 'marker': False}))
+            sys.exit(0)
     try:
-        cli(name, 'open', url)
+        if policy is not None:
+            gate = hold_gate()
+            allowed = navigation_policy(name, json.loads(policy))
+            require_allowed(url)
+        try:
+            cli(name, 'open', url)
+        except subprocess.CalledProcessError:
+            if policy is not None:
+                # Offline Chrome error pages indicate a transport failure.
+                # A refusal document still indicates a blocked navigation.
+                failed_url = current_url(name)
+                if origin_of(failed_url) or failed_url.startswith('chrome-extension://'):
+                    require_allowed(failed_url)
+            raise
         deadline = time.monotonic() + 5
         while True:
-            before = cli(name, 'get', 'url', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
+            before = current_url(name)
+            require_allowed(before)
             parts = parse(before)
             candidate_url = parts.scheme + '://' + parts.netloc + parts.path
             if not marker:
                 landed = candidate_url
                 break
             text = cli(name, 'get', 'text', 'body', capture=True, timeout=10).stdout.decode('utf-8', 'replace')
-            after = cli(name, 'get', 'url', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
+            after = current_url(name)
+            require_allowed(after)
             after_parts = parse(after)
             after_url = after_parts.scheme + '://' + after_parts.netloc + after_parts.path
             if after_url != candidate_url:
@@ -987,18 +1085,19 @@ elif action == 'broker-action':
     name = session_name(sys.argv[3])
     spec = json.loads(os.environ['HACKERAI_BROWSER_BROKER_ACTION'])
     op = spec.get('action')
-    allowed_origins = {o for o in (origin_of(x) for x in spec.get('allowedOrigins', [])) if o}
-    if not allowed_origins:
-        raise RuntimeError('Protected session requires allowed origins')
+    gate = hold_gate()
+    try:
+        allowed_origins = navigation_policy(name, spec.get('allowedOrigins'))
+    except Exception:
+        print(json.dumps({'ok': False, 'error': 'Navigation policy unavailable.'}))
+        sys.exit(0)
     protect(name)
     set_active_session(name)
-    def current_url_if_running():
-        try:
-            return cli(name, 'get', 'url', capture=True, timeout=8).stdout.decode('utf-8', 'replace').strip()
-        except Exception:
-            return ''
-    before_url = current_url_if_running()
+    before_url = current_url(name)
     safe_before = before_url if origin_of(before_url) in allowed_origins else ''
+    if op not in ('open', 'close') and not safe_before and before_url != 'about:blank':
+        print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': origin_of(before_url)}))
+        sys.exit(0)
     if op == 'open':
         target = spec.get('url', '')
         target_origin = origin_of(target)
@@ -1064,28 +1163,18 @@ elif action == 'broker-action':
             if spec.get('full'): argv.append('--full')
             argv.append(str(shot))
             cli(name, *argv, timeout=30)
-            image_b64 = __import__('base64').b64encode(shot.read_bytes()).decode()
+            output = __import__('base64').b64encode(shot.read_bytes()).decode()
         finally:
             shutil.rmtree(directory, ignore_errors=True)
-        after_url = current_url_if_running()
-        after_origin = origin_of(after_url)
-        if after_url.lower() != 'about:blank' and (not after_origin or after_origin not in allowed_origins):
-            try: cli(name, 'open', safe_before or 'about:blank', timeout=15)
-            except Exception: pass
-            print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': after_origin, 'url': safe_before or 'about:blank'}))
-            sys.exit(0)
-        print(json.dumps({'ok': True, 'url': after_url, 'imageBase64': image_b64}))
-        sys.exit(0)
     else:
         raise RuntimeError('Unsupported protected browser action')
-    after_url = current_url_if_running()
+    after_url = current_url(name)
     after_origin = origin_of(after_url)
     if after_url.lower() != 'about:blank' and (not after_origin or after_origin not in allowed_origins):
-        try: cli(name, 'open', safe_before or 'about:blank', timeout=15)
-        except Exception: pass
-        print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': after_origin, 'url': safe_before or 'about:blank'}))
+        print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': after_origin}))
         sys.exit(0)
-    print(json.dumps({'ok': True, 'url': after_url, 'output': output}))
+    field = 'imageBase64' if op == 'screenshot' else 'output'
+    print(json.dumps({'ok': True, 'url': after_url, field: output}))
 else:
     raise RuntimeError('Unknown browser session action')
 `;

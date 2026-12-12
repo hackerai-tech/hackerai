@@ -125,6 +125,23 @@ function makeFakeSandbox(
   } as unknown as FakeSandbox;
 }
 
+function isolatedOwner(
+  sandbox: FakeSandbox,
+  options: { handoff?: boolean; origins?: string[] } = {},
+) {
+  const manager = new IsolatedBrowserSandboxManager({
+    userId: scope.userId,
+    createSandbox: async () => sandbox,
+  });
+  return new BrowserSessions(
+    options.handoff ? scope : undefined,
+    undefined,
+    undefined,
+    manager,
+    options.origins,
+  );
+}
+
 describe("lazy isolated browser sandbox runtime", () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -132,7 +149,10 @@ describe("lazy isolated browser sandbox runtime", () => {
     jest.spyOn(console, "info").mockImplementation(() => {});
     jest.spyOn(console, "warn").mockImplementation(() => {});
   });
-  afterEach(() => jest.restoreAllMocks());
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
 
   it("never passes saved-login key, state, socket, or profile to the Agent VM", async () => {
     const agentSandbox = makeFakeSandbox("sbx_agent_1");
@@ -221,13 +241,13 @@ describe("lazy isolated browser sandbox runtime", () => {
     expect(agentEnv.AGENT_BROWSER_ENCRYPTION_KEY).not.toBe(isolatedKey);
     expect(agentEnv.HACKERAI_SAVED_LOGIN_STATE).toBeUndefined();
 
-    // Registration marked the browser VM as isolatedBrowser: true and Agent VM without it.
+    // Preparing an ordinary terminal must not replace the protected viewer.
     const isoReg = registeredCalls.find(
       (c) => c.sandboxId === "sbx_browser_iso_1",
     );
     const agentReg = registeredCalls.find((c) => c.sandboxId === "sbx_agent_1");
     expect(isoReg?.isolatedBrowser).toBe(true);
-    expect(agentReg?.isolatedBrowser).toBeUndefined();
+    expect(agentReg).toBeUndefined();
 
     await owner.cleanup();
     expect(isolatedSandbox.kill).toHaveBeenCalledTimes(1);
@@ -463,99 +483,295 @@ describe("lazy isolated browser sandbox runtime", () => {
     await owner.cleanup();
   });
 
-  it("seamlessly transitions an Agent-VM pending sign-in request into the isolated browser and parks it waiting", async () => {
-    const agentSandbox = makeFakeSandbox("sbx_agent_trans");
-    const isolatedSandbox = makeFakeSandbox(
-      "sbx_iso_trans",
-      async (command) => {
-        if (command.includes("' 'broker-action' '")) {
+  it.each(["blocked", "rejected"])(
+    "does not list a %s sign-in alias on retry",
+    async (failure) => {
+      let open = false;
+      const isolated = makeFakeSandbox("sbx_signin", async () => {
+        if (!open && failure === "rejected")
+          throw new Error("open unavailable");
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ ok: open, blocked: !open }),
+        };
+      });
+      const owner = isolatedOwner(isolated);
+      const login = "https://app.example.test/login";
+      await expect(owner.startProtectedSignIn(login)).rejects.toThrow();
+      expect(owner.listProtectedSessions()).toEqual([]);
+      open = true;
+      const { sessionName } = await owner.startProtectedSignIn(login);
+      expect(owner.listProtectedSessions()).toEqual([
+        { sessionName, allowedOrigins: ["https://app.example.test"] },
+      ]);
+      await owner.cleanup();
+    },
+  );
+
+  it("keeps an alias available for retry until close succeeds", async () => {
+    let close = false;
+    const isolated = makeFakeSandbox("sbx_close", async (command) => {
+      if (command.includes("' 'close-login' '") && !close)
+        throw new Error("close unavailable");
+      return { exitCode: 0, stdout: JSON.stringify({ ok: true }) };
+    });
+    const owner = isolatedOwner(isolated);
+    const { sessionName } = await owner.startProtectedSignIn(
+      "https://app.example.test/login",
+    );
+    await expect(owner.closeSession(isolated, sessionName)).rejects.toThrow(
+      "close unavailable",
+    );
+    expect(owner.listProtectedSessions()).toEqual([
+      { sessionName, allowedOrigins: ["https://app.example.test"] },
+    ]);
+    close = true;
+    await owner.closeSession(isolated, sessionName);
+    expect(owner.listProtectedSessions()).toEqual([]);
+    await owner.cleanup();
+  });
+
+  it("uses the same origin policy on load and check, separating a blocked redirect from a failed check", async () => {
+    const observed: Array<string | undefined> = [];
+    let unavailable = false;
+    const isolated = makeFakeSandbox(
+      "sbx_restored",
+      async (command, options) => {
+        observed.push(options?.envs?.HACKERAI_BROWSER_ALLOWED_ORIGINS);
+        if (command.includes("' 'check-login' '")) {
+          if (unavailable) throw new Error("offline");
           return {
             exitCode: 0,
-            stdout: JSON.stringify({
-              ok: true,
-              url: "https://app.example.test/login",
-              output: "",
-            }),
+            stdout: JSON.stringify({ blocked: true, url: null, marker: false }),
           };
         }
         return { exitCode: 0, stdout: "" };
       },
     );
-
-    let agentSid = "";
-    let isoSid = "";
-    let transitioned = false;
-    const waitRequests: Array<Record<string, unknown>> = [];
-
-    jest.mocked(getConvexClient).mockReturnValue({
-      query: jest.fn(async (_ref: unknown, args: { sessionId: string }) => {
-        if (args.sessionId === agentSid) {
-          return transitioned
-            ? { runActive: false, state: "closed", updatedAt: 1 }
-            : {
-                runActive: true,
-                state: "agent",
-                updatedAt: 1,
-                protectedSignInPending: true,
-                protectedSignInRequestedAt: 100,
-              };
-        }
-        if (args.sessionId === isoSid) {
-          // First query (to park it waiting) sees "agent"; subsequent loop sees "agent" after resume.
-          return {
-            runActive: true,
-            state: "agent",
-            updatedAt: 2,
-            isolatedBrowser: true,
-          };
-        }
-        return null;
-      }),
-      mutation: jest.fn(async (ref: unknown, args: Record<string, unknown>) => {
-        const name = getFunctionName(ref as never);
-        if (name === "browserHandoffs:registerForBackend") {
-          if (args.sandboxId === "sbx_agent_trans") {
-            agentSid = String(args.sessionId);
-          } else {
-            isoSid = String(args.sessionId);
-            transitioned = true;
-          }
-          return true;
-        }
-        if (name === "browserHandoffs:takeProtectedSignInForWorker") {
-          return {
-            target_url: "https://app.example.test/login",
-            origins: ["https://app.example.test"],
-            requested_at: 100,
-          };
-        }
-        if (name === "browserHandoffs:requestWaitForBackend") {
-          waitRequests.push(args);
-          return true;
-        }
-        return true;
-      }),
-    } as never);
-
-    const manager = new IsolatedBrowserSandboxManager({
-      userId: scope.userId,
-      createSandbox: async () => isolatedSandbox,
+    const owner = isolatedOwner(isolated, {
+      origins: ["https://scope.example.test"],
     });
-    const owner = new BrowserSessions(scope, undefined, undefined, manager);
-    await owner.prepare(agentSandbox as unknown as AnySandbox, "internal");
-
-    const waited = await owner.waitForAgentControl();
-    expect(waited).toBe(true);
-    expect(isoSid).toMatch(/^[a-f0-9]{32}$/);
-    expect(waitRequests).toHaveLength(1);
-    expect(waitRequests[0]?.sessionId).toBe(isoSid);
-    expect(owner.hasIsolatedSession()).toBe(true);
-
+    const target = "https://app.example.test/account";
+    await owner.loadSessionState(isolated, "saved-test", STATE, [
+      "https://app.example.test",
+    ]);
+    await expect(
+      owner.checkSession(isolated, "saved-test", target),
+    ).resolves.toEqual({ url: null, marker: false, blocked: true });
+    const policy = JSON.stringify([
+      "https://app.example.test",
+      "https://scope.example.test",
+    ]);
+    expect(observed).toEqual([policy, policy]);
+    await expect(
+      owner.checkSession(
+        isolated,
+        "saved-test",
+        "https://outside.example.test",
+      ),
+    ).resolves.toMatchObject({ blocked: true });
+    expect(observed).toHaveLength(2);
+    unavailable = true;
+    await expect(
+      owner.checkSession(isolated, "saved-test", target),
+    ).resolves.toEqual({ url: null, marker: null });
     await owner.cleanup();
-    expect(isolatedSandbox.kill).toHaveBeenCalledTimes(1);
   });
 
+  it("does not restore a saved session without an origin policy", async () => {
+    const isolated = makeFakeSandbox("sbx_empty_policy");
+    const owner = isolatedOwner(isolated);
+    await expect(
+      owner.loadSessionState(isolated, "saved-test", STATE, []),
+    ).rejects.toThrow(SavedLoginStateError);
+    expect(owner.listProtectedSessions()).toEqual([]);
+    await owner.cleanup();
+  });
+
+  it("keeps viewer ownership until close, then reuses the VM with a fresh registration", async () => {
+    let replacedOutsideRun = false;
+    const isolated = makeFakeSandbox("sbx_registered", async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ ok: true }),
+    }));
+    const ordinary = makeFakeSandbox("sbx_ordinary");
+    const viewers: Array<{
+      sessionId: string;
+      sandboxId: string;
+      replacingSessionId?: string;
+    }> = [];
+    jest.mocked(getConvexClient).mockReturnValue({
+      query: jest.fn(async (ref: unknown, args: { sessionId: string }) => {
+        if (
+          getFunctionName(ref as never) ===
+          "browserHandoffs:getExitNotesForBackend"
+        )
+          return args.sessionId === viewers[0].sessionId
+            ? [{ id: "n1", text: "First takeover" }]
+            : [];
+        return !replacedOutsideRun &&
+          args.sessionId === viewers.at(-1)?.sessionId
+          ? { runActive: true, state: "agent", updatedAt: 1 }
+          : null;
+      }),
+      mutation: jest.fn(
+        async (ref: unknown, args: (typeof viewers)[number]) => {
+          if (
+            getFunctionName(ref as never) ===
+            "browserHandoffs:registerForBackend"
+          )
+            viewers.push(args);
+          return true;
+        },
+      ),
+    } as never);
+    const owner = isolatedOwner(isolated, { handoff: true });
+    const login = "https://app.example.test/login";
+    const first = await owner.startProtectedSignIn(login);
+    await owner.closeSession(ordinary, first.sessionName);
+    await owner.prepare(ordinary);
+    expect(owner.hasIsolatedSession()).toBe(false);
+    await owner.startProtectedSignIn(login);
+    await owner.prepareIsolated();
+    expect(viewers.map((v) => v.sandboxId)).toEqual([
+      "sbx_registered",
+      "sbx_ordinary",
+      "sbx_registered",
+    ]);
+    expect(new Set(viewers.map((v) => v.sessionId)).size).toBe(3);
+    expect(viewers[1].replacingSessionId).toBe(viewers[0].sessionId);
+    expect(viewers[2].replacingSessionId).toBe(viewers[1].sessionId);
+    await expect(owner.waitForAgentControl()).resolves.toBe(false);
+    await expect(owner.getExitNotes()).resolves.toEqual([
+      { id: "n1", text: "First takeover" },
+    ]);
+    replacedOutsideRun = true;
+    await expect(owner.prepareIsolated().then(() => undefined)).rejects.toThrow(
+      /ownership/,
+    );
+    expect(viewers).toHaveLength(3);
+    await owner.cleanup();
+  });
+
+  it.each(["waiting", "rejected", "human", "inactive"])(
+    "uses the protected handoff status before reporting takeover (%s)",
+    async (outcome) => {
+      jest.useFakeTimers();
+      const agentSandbox = makeFakeSandbox("sbx_agent_trans");
+      const isolatedSandbox = makeFakeSandbox(
+        "sbx_iso_trans",
+        async (command) => {
+          if (command.includes("' 'broker-action' '")) {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                ok: true,
+                url: "https://app.example.test/login",
+                output: "",
+              }),
+            };
+          }
+          return { exitCode: 0, stdout: "" };
+        },
+      );
+
+      let agentSid = "";
+      let isoSid = "";
+      let transitioned = false;
+      let isolatedState = "agent";
+      let sawHold = false;
+      const waitRequests: Array<Record<string, unknown>> = [];
+
+      jest.mocked(getConvexClient).mockReturnValue({
+        query: jest.fn(async (_ref: unknown, args: { sessionId: string }) => {
+          if (args.sessionId === agentSid) {
+            return transitioned
+              ? { runActive: false, state: "closed", updatedAt: 1 }
+              : {
+                  runActive: true,
+                  state: "agent",
+                  updatedAt: 1,
+                  protectedSignInPending: true,
+                  protectedSignInRequestedAt: 100,
+                };
+          }
+          if (args.sessionId === isoSid) {
+            if (isolatedState !== "agent") sawHold = true;
+            return {
+              runActive: outcome !== "inactive",
+              state: isolatedState,
+              updatedAt: 2,
+              isolatedBrowser: true,
+            };
+          }
+          return null;
+        }),
+        mutation: jest.fn(
+          async (ref: unknown, args: Record<string, unknown>) => {
+            const name = getFunctionName(ref as never);
+            if (name === "browserHandoffs:registerForBackend") {
+              if (args.sandboxId === "sbx_agent_trans") {
+                agentSid = String(args.sessionId);
+              } else {
+                isoSid = String(args.sessionId);
+                transitioned = true;
+              }
+              return true;
+            }
+            if (name === "browserHandoffs:takeProtectedSignInForWorker") {
+              return {
+                target_url: "https://app.example.test/login",
+                origins: ["https://app.example.test"],
+                requested_at: 100,
+              };
+            }
+            if (name === "browserHandoffs:requestWaitForBackend") {
+              waitRequests.push(args);
+              if (outcome === "waiting" || outcome === "human")
+                isolatedState = outcome;
+              return outcome === "waiting";
+            }
+            return true;
+          },
+        ),
+      } as never);
+
+      const manager = new IsolatedBrowserSandboxManager({
+        userId: scope.userId,
+        createSandbox: async () => isolatedSandbox,
+      });
+      const owner = new BrowserSessions(scope, undefined, undefined, manager);
+      await owner.prepare(agentSandbox as unknown as AnySandbox, "internal");
+
+      const waiting = owner.waitForAgentControl();
+      if (outcome === "rejected" || outcome === "inactive") {
+        await expect(waiting).rejects.toThrow(/handoff|ownership/i);
+        await owner.cleanup();
+        return;
+      }
+      await jest.advanceTimersByTimeAsync(0);
+      expect(sawHold).toBe(true);
+      expect(await Promise.race([waiting, Promise.resolve("pending")])).toBe(
+        "pending",
+      );
+      isolatedState = "agent";
+      await jest.advanceTimersByTimeAsync(1000);
+      await expect(waiting).resolves.toBe(true);
+      expect(isoSid).toMatch(/^[a-f0-9]{32}$/);
+      expect(waitRequests).toHaveLength(1);
+      expect(waitRequests[0]?.sessionId).toBe(isoSid);
+      expect(owner.hasIsolatedSession()).toBe(true);
+
+      await owner.cleanup();
+      expect(isolatedSandbox.kill).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("enforces connectBrowserSandbox parity and blocks cross-type sandbox mismatches", async () => {
+    jest.replaceProperty(process, "env", {
+      ...process.env,
+      E2B_TEMPLATE: "terminal-agent-sandbox",
+    });
     const fakeConnected = { sandboxId: "sbx_iso_preview" };
     jest.mocked(E2BSandbox.connect).mockResolvedValue(fakeConnected as never);
 

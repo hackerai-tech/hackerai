@@ -111,6 +111,7 @@ function fixture() {
     sessionId = scope.sessionId,
     lifetimeMs = 60_000,
     acceptsLoginSaves?: boolean,
+    transfer?: { isolatedBrowser?: boolean; replacingSessionId?: string },
   ) =>
     browser.registerForBackend.handler(ctx as never, {
       serviceKey: "key",
@@ -123,6 +124,7 @@ function fixture() {
       directory: "/dev/shm/hackerai-browser-0123456789abcdef01234567",
       expiresAt: Date.now() + lifetimeMs,
       ...(acceptsLoginSaves !== undefined && { acceptsLoginSaves }),
+      ...transfer,
     });
   return { rows, ctx, scope, register };
 }
@@ -206,6 +208,52 @@ describe("browser handoff ownership", () => {
       }),
     ).toBe(true);
     expect(row.state).toBe("waiting");
+  });
+
+  it("keeps a protected viewer when a late ordinary registration arrives", async () => {
+    const { register, rows, scope } = fixture();
+    await register("parent", "run-parent", scope.sessionId, 60_000, true, {
+      isolatedBrowser: true,
+    });
+    expect(await register("parent", "run-parent", "b".repeat(32))).toBe(false);
+    expect(rows.browser_handoffs).toHaveLength(1);
+    expect(rows.browser_handoffs[0].state).toBe("agent");
+  });
+
+  it("transfers only the current viewer and never supersedes a takeover", async () => {
+    const { register, rows, scope, ctx } = fixture();
+    await register();
+    const next = "b".repeat(32);
+    const transfer = (sessionId: string, replacingSessionId: string) =>
+      register("parent", "run-parent", sessionId, 60_000, true, {
+        replacingSessionId,
+        isolatedBrowser: sessionId === next,
+      });
+    expect(await transfer(next, scope.sessionId)).toBe(true);
+    expect(await transfer(next, scope.sessionId)).toBe(true);
+    expect(rows.browser_handoffs[0].state).toBe("closed");
+    const grant = "g".repeat(32);
+    expect(
+      await browser.beginTakeoverForBackend.handler(ctx as never, {
+        ...scope,
+        sessionId: next,
+        grant,
+      }),
+    ).toBe(true);
+    expect(await transfer("c".repeat(32), next)).toBe(false);
+    expect(rows.browser_handoffs[1]).toMatchObject({
+      state: "claiming",
+      grant,
+    });
+    await browser.abortTakeoverForBackend.handler(ctx as never, {
+      ...scope,
+      sessionId: next,
+      grant,
+      paused: false,
+    });
+    expect(await transfer("c".repeat(32), scope.sessionId)).toBe(false);
+    expect(await transfer("c".repeat(32), next)).toBe(true);
+    expect(rows.browser_handoffs).toHaveLength(3);
   });
 
   it("rejects stale, foreign and expired handoff wait requests", async () => {
@@ -1153,6 +1201,68 @@ describe("saving a login after takeover", () => {
       status: "failed",
       code: "nothing_to_save",
     });
+  });
+
+  it("updates a retried sign-in after recovery but leaves identical requests pending", async () => {
+    mockRuntimeIsolation = true;
+    try {
+      const { ctx, scope, row } = await takeOver();
+      const request = (
+        targetUrl: string,
+        origins: string[],
+        currentGrant = grant,
+      ) =>
+        browser.requestProtectedSignInForBackend.handler(ctx as never, {
+          ...scope,
+          grant: currentGrant,
+          targetUrl,
+          origins,
+        });
+      const first = "https://app.example.test";
+      const second = "https://other.example.test";
+      expect(await request(first, [first])).toBe("requested");
+      expect(await request(first + "/?ignored", [first])).toBe("pending");
+      await browser.beginResumeForBackend.handler(ctx as never, {
+        ...scope,
+        grant,
+      });
+      await browser.abortResumeForBackend.handler(ctx as never, scope);
+      const newGrant = "n".repeat(32);
+      await browser.beginTakeoverForBackend.handler(ctx as never, {
+        ...scope,
+        grant: newGrant,
+      });
+      await browser.finishTakeoverForBackend.handler(ctx as never, {
+        ...scope,
+        grant: newGrant,
+        browserSessionName: "shop",
+      });
+      expect(await request(second, [second], grant)).toBe("unavailable");
+      expect(await request(second, [second], newGrant)).toBe("requested");
+      expect(await request(second, [second, first], newGrant)).toBe(
+        "requested",
+      );
+      expect(await request(second + "/login", [second, first], newGrant)).toBe(
+        "requested",
+      );
+      expect(row.protected_signin_request).toMatchObject({
+        target_url: second + "/login",
+        origins: [second, first],
+      });
+      await browser.beginResumeForBackend.handler(ctx as never, {
+        ...scope,
+        grant: newGrant,
+      });
+      await browser.finishResumeForBackend.handler(ctx as never, scope);
+      expect(
+        await browser.takeProtectedSignInForWorker.handler(ctx as never, scope),
+      ).toMatchObject({
+        target_url: second + "/login",
+        origins: [second, first],
+      });
+    } finally {
+      mockRuntimeIsolation = false;
+    }
   });
 
   it("enforces isolated_browser for direct saves and records seamless protected sign-in transitions when isolation is active", async () => {

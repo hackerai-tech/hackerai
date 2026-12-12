@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import {
+  brokerBrowserCommand,
   browserSessionCommand,
   savedLoginCommand,
 } from "../browser-session-program";
@@ -25,6 +26,50 @@ const record = { args, restoreSave: process.env.AGENT_BROWSER_RESTORE_SAVE,
   env: Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     key.startsWith('AGENT_BROWSER_') || key.toLowerCase().includes('proxy'))) };
 const state = at('state');
+if (process.env.FAKE_NAVIGATION) {
+  const { spawnSync } = require('node:child_process');
+  const root = path.dirname(process.env.AGENT_BROWSER_SOCKET_DIR);
+  fs.closeSync(fs.openSync(path.join(process.env.AGENT_BROWSER_SOCKET_DIR,args[1]+'.sock'),'a'));
+  const lock = spawnSync('python3',['-c',
+    "import fcntl,sys; f=open(sys.argv[1],'a'); fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)",
+    path.join(root,'gate.lock')]);
+  record.locked = lock.status === 1;
+  const current = path.join(bin,'current-url');
+  const [op, arg] = args.slice(2);
+  const target = process.env.FAKE_NAVIGATION;
+  const ext = process.env.AGENT_BROWSER_EXTENSIONS;
+  if (op === 'open' || op === 'screenshot') {
+    // Simulate Chromium evaluating the installed static rules at each document
+    // request. The ledger records only requests that would reach the server.
+    const rules = ext ? JSON.parse(fs.readFileSync(path.join(ext,'rules.json'),'utf8')) : [];
+    const requests = op === 'open' ? [arg] : [];
+    if (op === 'screenshot' || arg.startsWith('http')) requests.push(target);
+    record.sent = [];
+    for (const url of requests) {
+      if (url.startsWith('http')) {
+        const rule = rules.filter(r => r.condition.resourceTypes.includes('main_frame')
+          && (!r.condition.regexFilter || new RegExp(r.condition.regexFilter).test(url)))
+          .sort((a,b) => b.priority - a.priority)[0];
+        if (rule && rule.action.type !== 'allow') {
+          fs.writeFileSync(current,'chrome-extension://fixture/refused.html');
+          break;
+        }
+        record.sent.push(url);
+      }
+      fs.writeFileSync(current,url);
+    }
+    if (op === 'screenshot') fs.writeFileSync(args.at(-1),'fixture');
+  }
+  if (op === 'get' && arg === 'title' && !process.env.FAKE_UNAVAILABLE)
+    process.stdout.write('Policy ready');
+  if (op === 'get' && arg === 'url')
+    process.stdout.write(fs.existsSync(current) ? fs.readFileSync(current) : 'about:blank');
+  if (op === 'get' && arg === 'text') process.stdout.write('Signed in');
+  fs.appendFileSync(path.join(bin, 'calls'), JSON.stringify(record)+'\n');
+  if (op === 'open' && arg.startsWith('http') && process.env.FAKE_NAVIGATION_ERROR)
+    process.exit(1);
+  process.exit(0);
+}
 if (state >= 0) {
   const file = args[state + 2];
   record.directoryMode = (fs.statSync(path.dirname(file)).mode & 0o777).toString(8);
@@ -331,6 +376,7 @@ export function verifySavedLoginExport() {
 
 export function verifySavedLoginLoad() {
   withHarness((h) => {
+    writeFileSync(h.root + "/active-session", "ordinary");
     const loaded = h.shell(
       savedLoginCommand("load-login", h.root, "saved-admin"),
       { HACKERAI_SAVED_LOGIN_STATE: SEALED },
@@ -350,6 +396,7 @@ export function verifySavedLoginLoad() {
     assert.equal(call.hasState, false);
     assert.deepEqual(h.transferDirectories(), []);
     assert.deepEqual(h.protectedSessions(), ["saved-admin"]);
+    assert.equal(readFileSync(h.root + "/active-session", "utf8"), "ordinary");
 
     const failed = h.shell(
       savedLoginCommand("load-login", h.root, "saved-other"),
@@ -358,6 +405,123 @@ export function verifySavedLoginLoad() {
     assert.notEqual(failed.status, 0);
     assert.deepEqual(h.transferDirectories(), []);
     assert.deepEqual(h.protectedSessions(), ["saved-admin", "saved-other"]);
+  });
+}
+
+const accountUrl = "https://app.example.test/account";
+const allowedOrigins = [
+  "https://app.example.test",
+  "https://login.example.test",
+];
+const redirected = "https://app.example.test:8443/other";
+
+function broker(
+  h: Harness,
+  action: string,
+  extra: Record<string, string> = {},
+) {
+  const result = h.shell(brokerBrowserCommand(h.root, "saved-admin"), {
+    FAKE_NAVIGATION: redirected,
+    HACKERAI_BROWSER_BROKER_ACTION: JSON.stringify({
+      action,
+      url: accountUrl,
+      allowedOrigins,
+    }),
+    ...extra,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+export function verifyBrokerRedirects(action: string) {
+  withHarness((h) => {
+    const result = broker(h, action);
+    assert.deepEqual(
+      h.calls().flatMap((c) => c.sent ?? []),
+      action === "open" ? [accountUrl] : [],
+    );
+    assert.equal(result.blocked, true);
+    assert.equal(result.imageBase64, undefined);
+  });
+}
+
+export function verifyBrokerGate() {
+  withHarness((h) => {
+    const target = "https://login.example.test/return";
+    const result = broker(h, "open", { FAKE_NAVIGATION: target });
+    assert.equal(result.ok, true);
+    assert.equal(result.url, target);
+    assert.ok(h.calls().length > 0 && h.calls().every((c) => c.locked));
+    assert.equal(h.shell(browserSessionCommand("pause", h.root, 0)).status, 0);
+    writeFileSync(h.root + "/active-session", "human");
+    h.resetCalls();
+    assert.equal(broker(h, "screenshot").ok, false);
+    const loading = h.shell(
+      savedLoginCommand("load-login", h.root, "saved-admin"),
+      {
+        HACKERAI_BROWSER_ALLOWED_ORIGINS: JSON.stringify(allowedOrigins),
+        HACKERAI_SAVED_LOGIN_STATE: SEALED,
+        FAKE_NAVIGATION: target,
+      },
+    );
+    assert.notEqual(loading.status, 0);
+    assert.deepEqual(h.calls(), []);
+    assert.equal(readFileSync(h.root + "/active-session", "utf8"), "human");
+  });
+}
+
+export function verifyIsolatedCheck() {
+  withHarness((h) => {
+    const run = (target: string, extra = {}) => {
+      const result = h.shell(
+        savedLoginCommand("check-login", h.root, "saved-admin", {
+          url: accountUrl,
+          marker: "Signed in",
+        }),
+        {
+          HACKERAI_BROWSER_ALLOWED_ORIGINS: JSON.stringify(allowedOrigins),
+          FAKE_NAVIGATION: target,
+          ...extra,
+        },
+      );
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout);
+    };
+    const result = run(redirected);
+    assert.deepEqual(
+      h.calls().flatMap((c) => c.sent ?? []),
+      [accountUrl],
+    );
+    assert.equal(result.blocked, true);
+    assert.equal(
+      h.calls().some((c) => c.args.includes("text")),
+      false,
+    );
+    const failed = { FAKE_NAVIGATION_ERROR: "1" };
+    assert.equal(run(redirected, failed).blocked, true);
+    assert.deepEqual(run(accountUrl, failed), { url: null, marker: null });
+    assert.deepEqual(run(accountUrl), { url: accountUrl, marker: true });
+  });
+}
+
+export function verifyPolicyUnavailable() {
+  withHarness((h) => {
+    // A failed startup can leave a nonblank error page in the daemon.
+    const unavailable = { FAKE_UNAVAILABLE: "1", FAKE_NAVIGATION: accountUrl };
+    assert.equal(broker(h, "open", unavailable).ok, false);
+    assert.equal(broker(h, "open", unavailable).ok, false);
+    assert.deepEqual(
+      h.calls().flatMap((c) => c.sent ?? []),
+      [],
+    );
+    assert.equal(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok, true);
+    rmSync(h.root + "/sockets/saved-admin.sock");
+    h.resetCalls();
+    assert.equal(broker(h, "open", unavailable).ok, false);
+    assert.deepEqual(
+      h.calls().flatMap((c) => c.sent ?? []),
+      [],
+    );
   });
 }
 
@@ -819,6 +983,24 @@ export function verifyProtectedSessionRefusals() {
 
 if (typeof it !== "undefined") {
   const linux = process.platform === "linux" ? it : it.skip;
+  linux(
+    "isolated login checks block redirects before reading the destination",
+    verifyIsolatedCheck,
+  );
+  linux(
+    "broker actions hold the handoff lock through the final check",
+    verifyBrokerGate,
+  );
+  linux(
+    "an unavailable origin policy prevents opening the page",
+    verifyPolicyUnavailable,
+  );
+  for (const action of ["open", "screenshot"]) {
+    linux(
+      "a protected " + action + " prevents cross-port navigation before commit",
+      () => verifyBrokerRedirects(action),
+    );
+  }
   linux("save-login exports only the daemon's sealed file and removes it", () =>
     verifySavedLoginExport(),
   );
