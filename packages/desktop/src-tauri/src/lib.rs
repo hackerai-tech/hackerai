@@ -1332,6 +1332,7 @@ async fn redeem_authorized_message<R: tauri::Runtime>(
         false,
         false,
         false,
+        false,
     )
     .await
 }
@@ -1340,6 +1341,8 @@ async fn redeem_authorized_message<R: tauri::Runtime>(
 /// timing only when the connector and timing observers also exist.
 /// `include_connector_tcp_progress` is honored only on Windows beside the
 /// connector observer, and only for the send failure's snapshot.
+/// `include_connector_tcp_timing`, only beside it, makes a trustworthy
+/// `tcp_connected` snapshot v5 with that call's TCP offsets.
 /// `include_connector_pool_checkout` likewise, only for the shared Windows
 /// stream client. `include_connector_client_retirement`, only beside it, sends
 /// that send's v3 snapshot after its lease settles, as v4 with the outcome.
@@ -1356,6 +1359,7 @@ async fn redeem_authorized_message_observed<R: tauri::Runtime, F, G, H, I, J>(
     response_read_timing_observer: Option<J>,
     include_read_timing_connector: bool,
     include_connector_tcp_progress: bool,
+    include_connector_tcp_timing: bool,
     include_connector_pool_checkout: bool,
     include_connector_client_retirement: bool,
 ) -> Result<serde_json::Value, String>
@@ -1399,6 +1403,7 @@ where
         &endpoint,
         connector_phase_observer,
         include_connector_tcp_progress,
+        include_connector_tcp_timing,
         include_connector_pool_checkout,
         include_connector_client_retirement,
     )
@@ -1738,6 +1743,10 @@ struct AuthorizedStreamRequest<R: tauri::Runtime> {
     // makes that channel's send failure snapshot v2 with the single call's
     // TCP progress when trustworthy. Anything else keeps the exact v1.
     include_connector_tcp_progress: Option<serde_json::Value>,
+    // Only literal `true`, beside the TCP progress opt-in and only on
+    // Windows, makes that snapshot v5 with the single call's first TCP
+    // attempt and stream offsets when trustworthy. Anything else keeps v2.
+    include_connector_tcp_timing: Option<serde_json::Value>,
     // Only literal `true`, beside the connector channel and only on Windows,
     // makes that channel's snapshot of a send timeout with no connector call
     // v3 when that send was seen checking out a pooled connection. Anything
@@ -1838,6 +1847,9 @@ impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
             ))?,
             include_connector_tcp_progress: CommandArg::from_command(item(
                 "includeConnectorTcpProgress",
+            ))?,
+            include_connector_tcp_timing: CommandArg::from_command(item(
+                "includeConnectorTcpTiming",
             ))?,
             include_connector_pool_checkout: CommandArg::from_command(item(
                 "includeConnectorPoolCheckout",
@@ -2046,6 +2058,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         on_authorization_response_read_timing_diagnostic,
         include_response_read_timing_connector,
         include_connector_tcp_progress,
+        include_connector_tcp_timing,
         include_connector_pool_checkout,
         include_connector_client_retirement,
         include_stream_fence_origin,
@@ -2162,6 +2175,8 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_response_read_timing_connector == Some(serde_json::Value::Bool(true)),
         // Likewise the v1 connector snapshot; ignored off Windows.
         cfg!(windows) && include_connector_tcp_progress == Some(serde_json::Value::Bool(true)),
+        // Likewise the v2 snapshot; v5 only beside the progress opt-in.
+        cfg!(windows) && include_connector_tcp_timing == Some(serde_json::Value::Bool(true)),
         // Likewise; v3 only for a send timeout seen checking out a pooled
         // connection.
         cfg!(windows) && include_connector_pool_checkout == Some(serde_json::Value::Bool(true)),
@@ -3632,6 +3647,7 @@ mod tests {
                                 body["includeStreamFenceDarwinStop"] = value.clone();
                                 body["includeResponseReadTimingConnector"] = value.clone();
                                 body["includeConnectorTcpProgress"] = value.clone();
+                                body["includeConnectorTcpTiming"] = value.clone();
                                 body["includeConnectorPoolCheckout"] = value.clone();
                                 body["includeConnectorClientRetirement"] = value.clone();
                             }

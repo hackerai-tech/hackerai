@@ -11164,6 +11164,47 @@ describe("native authorization send receipt", () => {
       expect(connectorKeys(finals()[0].properties)).toHaveLength(4);
     });
 
+    it("offers TCP timing beside progress and records a Windows v5 snapshot", async () => {
+      const { calls } = await run(
+        (call) => {
+          channels(call).receipt.onmessage!({
+            ...timedOut,
+            platform: "windows",
+          });
+          channels(call).connector.onmessage!({
+            version: 5,
+            phase: "pending",
+            attempts: 1,
+            elapsedMs: 8_000,
+            tcpProgress: "tcp_connected",
+            tcpFirstAttemptMs: 3,
+            tcpConnectedMs: 7_990,
+            tcpAttempts: 2,
+          });
+          return reject(unavailable);
+        },
+        { nativeOs: "windows" },
+      );
+      expect(calls[0]).toMatchObject({
+        includeConnectorTcpProgress: true,
+        includeConnectorTcpTiming: true,
+      });
+      const expected = {
+        native_authorization_connector_version: 5,
+        native_authorization_connector_phase: "pending",
+        native_authorization_connector_attempts: 1,
+        native_authorization_connector_elapsed_ms: 8_000,
+        native_authorization_connector_tcp_progress: "tcp_connected",
+        native_authorization_connector_tcp_first_attempt_ms: 3,
+        native_authorization_connector_tcp_connected_ms: 7_990,
+        native_authorization_connector_tcp_attempts: 2,
+      };
+      const final = finals()[0];
+      expect(final.properties).toMatchObject(expected);
+      expect(connectorKeys(final.properties)).toHaveLength(8);
+      expect(sanitizeDesktopAckEvent(final).properties).toMatchObject(expected);
+    });
+
     const pooledSnapshot = {
       version: 3,
       phase: "not_started",
@@ -11434,6 +11475,27 @@ describe("native authorization send receipt", () => {
         }),
       ],
       ["extra field", "windows", () => ({ ...tcpSnapshot, host: "PRIVATE" })],
+      [
+        "timing beside v2",
+        "windows",
+        () => ({
+          ...tcpSnapshot,
+          tcpFirstAttemptMs: 1,
+          tcpConnectedMs: 2,
+          tcpAttempts: 1,
+        }),
+      ],
+      [
+        "timing after the call's own time",
+        "windows",
+        () => ({
+          ...tcpSnapshot,
+          version: 5,
+          tcpFirstAttemptMs: 1,
+          tcpConnectedMs: 32,
+          tcpAttempts: 1,
+        }),
+      ],
     ])(
       "drops a TCP progress snapshot with %s",
       async (_case, nativeOs, snapshot) => {
@@ -11449,6 +11511,9 @@ describe("native authorization send receipt", () => {
           { nativeOs },
         );
         expect(calls[0].includeConnectorTcpProgress).toBe(
+          nativeOs === "windows" ? true : undefined,
+        );
+        expect(calls[0].includeConnectorTcpTiming).toBe(
           nativeOs === "windows" ? true : undefined,
         );
         expect(connectorKeys(finals()[0].properties)).toEqual([]);
@@ -11727,6 +11792,7 @@ describe("native authorization send receipt", () => {
       expect(calls[0]).not.toHaveProperty("onAuthorizationDiagnostic");
       expect(calls[0]).not.toHaveProperty("onAuthorizationConnectorDiagnostic");
       expect(calls[0]).not.toHaveProperty("includeConnectorTcpProgress");
+      expect(calls[0]).not.toHaveProperty("includeConnectorTcpTiming");
       expect(calls[0]).not.toHaveProperty("includeConnectorPoolCheckout");
       expect(calls[0]).not.toHaveProperty("includeConnectorClientRetirement");
     });
