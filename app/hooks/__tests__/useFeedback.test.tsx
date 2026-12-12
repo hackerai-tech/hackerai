@@ -6,6 +6,7 @@ const mockCreateFeedback = jest.fn();
 
 jest.mock("convex/react", () => ({
   useMutation: () => mockCreateFeedback,
+  useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
 }));
 
 jest.mock("@/convex/_generated/api", () => ({
