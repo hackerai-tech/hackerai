@@ -206,22 +206,6 @@ export const composeForBackend = mutation({
       args.secrets,
       ownedBy(latest, args.userId, access.chat.id) ? latest.secrets : [],
     );
-    await ctx.db.insert("finding_bounty_reports", {
-      user_id: args.userId,
-      chat_id: access.chat.id,
-      finding_id: args.findingId,
-      assistant_message_id: args.assistantMessageId,
-      ...(args.triggerRunId !== undefined && {
-        trigger_run_id: args.triggerRunId,
-      }),
-      version,
-      finding_updated_at: access.finding.updated_at,
-      schema_version: 1,
-      created_at: Date.now(),
-      report: args.report,
-      markdown: args.markdown,
-      secrets,
-    });
 
     const expired = await ctx.db
       .query("finding_bounty_reports")
@@ -231,7 +215,54 @@ export const composeForBackend = mutation({
           .lte("version", version - BOUNTY_REPORT_VERSIONS_KEPT),
       )
       .take(BOUNTY_REPORT_DELETE_BATCH_ROWS);
-    for (const row of expired) await ctx.db.delete(row._id);
+    const deletedVersions = new Set<number>();
+    for (const row of expired) {
+      deletedVersions.add(row.version);
+      await ctx.db.delete(row._id);
+    }
+
+    let priorKept: number[];
+    if (!latest) {
+      priorKept = [];
+    } else if (
+      ownedBy(latest, args.userId, access.chat.id) &&
+      latest.kept_versions !== undefined
+    ) {
+      priorKept = latest.kept_versions;
+    } else {
+      const existing = await ctx.db
+        .query("finding_bounty_reports")
+        .withIndex("by_finding_and_version", (q) =>
+          q.eq("finding_id", args.findingId),
+        )
+        .order("desc")
+        .take(BOUNTY_REPORT_VERSIONS_KEPT);
+      priorKept = existing
+        .filter((row) => ownedBy(row, args.userId, access.chat.id))
+        .map((row) => row.version);
+    }
+    const keptVersions = [
+      version,
+      ...priorKept.filter((v) => v !== version && !deletedVersions.has(v)),
+    ];
+
+    await ctx.db.insert("finding_bounty_reports", {
+      user_id: args.userId,
+      chat_id: access.chat.id,
+      finding_id: args.findingId,
+      assistant_message_id: args.assistantMessageId,
+      ...(args.triggerRunId !== undefined && {
+        trigger_run_id: args.triggerRunId,
+      }),
+      version,
+      kept_versions: keptVersions,
+      finding_updated_at: access.finding.updated_at,
+      schema_version: 1,
+      created_at: Date.now(),
+      report: args.report,
+      markdown: args.markdown,
+      secrets,
+    });
 
     return { success: true as const, version, secrets };
   },
@@ -244,6 +275,7 @@ export const getForBackend = query({
     userId: v.string(),
     findingId: v.string(),
     version: v.optional(v.number()),
+    includeVersions: v.optional(v.boolean()),
   },
   returns: v.union(
     v.object({ available: v.literal(false) }),
@@ -257,6 +289,51 @@ export const getForBackend = query({
     validateServiceKey(args.serviceKey);
     const access = await authorizeFinding(ctx, args.userId, args.findingId);
     if (!access) return { available: false as const };
+
+    if (args.includeVersions === false) {
+      const row =
+        args.version === undefined
+          ? await latestVersion(ctx, args.findingId)
+          : await findVersion(ctx, args.findingId, args.version);
+      if (!ownedBy(row, args.userId, access.chat.id))
+        return { available: false as const };
+      return {
+        available: true as const,
+        versions: [],
+        report: toView(row),
+      };
+    }
+
+    const latest = await latestVersion(ctx, args.findingId);
+    if (!latest) return { available: false as const };
+
+    // Fast path: latest caches kept_versions on compose, so reading the latest
+    // version touches 1 report document and reading an older kept version
+    // touches at most 2 (instead of scanning all kept full-size rows).
+    if (
+      ownedBy(latest, args.userId, access.chat.id) &&
+      latest.kept_versions !== undefined
+    ) {
+      if (args.version === undefined || args.version === latest.version) {
+        return {
+          available: true as const,
+          versions: latest.kept_versions,
+          report: toView(latest),
+        };
+      }
+      if (!latest.kept_versions.includes(args.version))
+        return { available: false as const };
+      const row = await findVersion(ctx, args.findingId, args.version);
+      if (!ownedBy(row, args.userId, access.chat.id))
+        return { available: false as const };
+      return {
+        available: true as const,
+        versions: latest.kept_versions,
+        report: toView(row),
+      };
+    }
+
+    // Legacy fallback for rows stored before kept_versions existed.
     const rows = (
       await ctx.db
         .query("finding_bounty_reports")

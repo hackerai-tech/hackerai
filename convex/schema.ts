@@ -1064,6 +1064,7 @@ export default defineSchema({
     assistant_message_id: v.string(),
     trigger_run_id: v.optional(v.string()),
     version: v.number(),
+    kept_versions: v.optional(v.array(v.number())),
     finding_updated_at: v.number(),
     schema_version: v.literal(1),
     created_at: v.number(),

@@ -349,6 +349,7 @@ const loadReport = async (
   userId: string,
   findingId: string,
   version?: number,
+  includeVersions = true,
 ) => {
   const result = await getConvexClient().query(
     api.findingBountyReports.getForBackend,
@@ -357,6 +358,7 @@ const loadReport = async (
       userId,
       findingId,
       ...(version !== undefined && { version }),
+      ...(includeVersions === false && { includeVersions: false }),
     },
   );
   if (!result.available) return null;
@@ -378,8 +380,9 @@ const loadCheckedReport = async (
   userId: string,
   findingId: string,
   version?: number,
+  includeVersions = true,
 ) => {
-  const row = await loadReport(userId, findingId, version);
+  const row = await loadReport(userId, findingId, version, includeVersions);
   if (!row) return null;
   const finding = needsFinding(row.secrets)
     ? await readFinding(userId, row.chat_id, findingId)
@@ -482,7 +485,7 @@ export async function renderBountyReportDownload({
   findingId: string;
   version?: number;
 }) {
-  const loaded = await loadCheckedReport(userId, findingId, version);
+  const loaded = await loadCheckedReport(userId, findingId, version, false);
   if (!loaded) return failure("not_found", "The report is not available.");
   const { row, checks, canExport, restored } = loaded;
   if (!canExport)
