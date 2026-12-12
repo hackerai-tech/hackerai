@@ -1,14 +1,8 @@
 import type Stripe from "stripe";
-import { getPostHogBooleanFlagDecisionForUser } from "@/lib/posthog/server";
 import {
-  isLateRenewalRestartEnabled,
   restartPeriodAfterLateRenewal,
   wasRecentlyRestartedFromInvoice,
 } from "../late-renewal-period-restart";
-
-jest.mock("@/lib/posthog/server", () => ({
-  getPostHogBooleanFlagDecisionForUser: jest.fn(),
-}));
 
 const DAY = 86_400;
 const PERIOD_START = 1_800_000_000;
@@ -466,21 +460,4 @@ describe("late renewal period restart", () => {
       wasRecentlyRestartedFromInvoice(subscription, "in_other", NOW + DAY),
     ).toBe(false);
   });
-
-  it.each([
-    [true, true],
-    [false, false],
-    [null, false],
-  ])(
-    "is enabled only by an explicit flag decision (%s)",
-    async (decision, enabled) => {
-      jest
-        .mocked(getPostHogBooleanFlagDecisionForUser)
-        .mockResolvedValue(decision);
-
-      await expect(isLateRenewalRestartEnabled("user_1")).resolves.toBe(
-        enabled,
-      );
-    },
-  );
 });
