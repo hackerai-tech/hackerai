@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
 import {
   advanceConvexAuthTokenDecisionContext,
+  beginConvexAuthRecoveryDecision,
   beginConvexAuthTokenDecision,
   createConvexAuthTokenDecisionOwner,
   deriveConvexAuthProviderState,
   publishConvexAuthProviderState,
   readClosedConvexAuthTokenDecision,
   readConvexAuthProviderState,
+  readConvexAuthRecoveryStep,
   readConvexAuthStaleServerAction,
   readConvexAuthTokenDecision,
   setConvexAuthStaleServerAction,
@@ -268,6 +270,75 @@ describe("Convex auth token decision diagnostics", () => {
       clear();
     }
     expect(readConvexAuthStaleServerAction()).toBe(false);
+  });
+
+  it("reports a recovery step only for the exact latest pending same-context attempt", () => {
+    const owner = createConvexAuthTokenDecisionOwner();
+    const step = () =>
+      readConvexAuthRecoveryStep(
+        readConvexAuthTokenDecision()?.attempt ?? null,
+      );
+    // An unpublished owner's step is never read.
+    const unpublished = beginConvexAuthRecoveryDecision(owner, true);
+    unpublished.enterStep("refresh");
+    expect(step()).toBeUndefined();
+
+    const clear = publishConvexAuthProviderState("token_recovery", owner);
+    try {
+      const older = beginConvexAuthRecoveryDecision(owner, true);
+      expect(step()).toBeUndefined();
+      older.enterStep("get_access_token");
+      expect(step()).toBe("get_access_token");
+      older.enterStep("reconcile_session");
+      expect(step()).toBe("reconcile_session");
+      // Only the attempt's own identity reads it.
+      expect(readConvexAuthRecoveryStep({})).toBeUndefined();
+      expect(readConvexAuthRecoveryStep(null)).toBeUndefined();
+
+      // A newer attempt starts without a step, and the older one's late
+      // update or settle does not reach it.
+      const newer = beginConvexAuthRecoveryDecision(owner, true);
+      older.enterStep("refresh");
+      older.settle("null");
+      expect(step()).toBeUndefined();
+      newer.enterStep("refresh");
+      expect(step()).toBe("refresh");
+
+      // Settled: no step, even after a late update.
+      newer.settle("exception_fallback");
+      newer.enterStep("get_access_token");
+      expect(step()).toBeUndefined();
+
+      // Context switched while pending: no step before or after a late update.
+      const switched = beginConvexAuthRecoveryDecision(owner, true);
+      switched.enterStep("get_access_token");
+      advanceConvexAuthTokenDecisionContext(owner);
+      expect(step()).toBeUndefined();
+      switched.enterStep("reconcile_session");
+      expect(step()).toBeUndefined();
+
+      // An attempt begun for an older context is not observed at all.
+      const latest = readConvexAuthTokenDecision()?.attempt;
+      const stale = beginConvexAuthRecoveryDecision(owner, false);
+      stale.enterStep("refresh");
+      expect(readConvexAuthTokenDecision()?.attempt).toBe(latest);
+      expect(step()).toBeUndefined();
+
+      // Ordinary attempts never carry one and keep their existing shape.
+      beginConvexAuthTokenDecision(owner, "ordinary", true);
+      expect(step()).toBeUndefined();
+      expect(Object.keys(readConvexAuthTokenDecision() ?? {}).sort()).toEqual([
+        "age",
+        "attempt",
+        "context",
+        "mode",
+        "outcome",
+        "result",
+      ]);
+    } finally {
+      clear();
+    }
+    expect(step()).toBeUndefined();
   });
 
   it("never invokes a getter on the read value", () => {

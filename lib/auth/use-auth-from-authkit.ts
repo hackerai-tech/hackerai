@@ -21,6 +21,7 @@ import { isCrossTabTokenSharingEnabled } from "@/lib/auth/feature-flags";
 import { tokenMatchesWorkOSSession } from "@/lib/auth/workos-token-scope";
 import {
   advanceConvexAuthTokenDecisionContext,
+  beginConvexAuthRecoveryDecision,
   beginConvexAuthTokenDecision,
   createConvexAuthTokenDecisionOwner,
   deriveConvexAuthProviderState,
@@ -298,6 +299,7 @@ export function useAuthFromAuthKit(
     if (!isRecovering) return;
     let cancelled = false;
     let pending = false;
+    let clearPendingStep: (() => void) | undefined;
     let refreshMismatchedToken = false;
     let hiddenDesktopFailureCount = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -331,11 +333,11 @@ export function useAuthFromAuthKit(
         return;
       }
       pending = true;
-      const settle = beginConvexAuthTokenDecision(
+      const { settle, enterStep, clearStep } = beginConvexAuthRecoveryDecision(
         tokenDecisions,
-        "recovery",
         authContextRef.current === recovery?.context,
       );
+      clearPendingStep = clearStep;
       const requestContext = tokenDecisions.context;
       const setStale = (stale: boolean) =>
         setConvexAuthStaleServerAction(tokenDecisions, requestContext, stale);
@@ -344,6 +346,7 @@ export function useAuthFromAuthKit(
         // The SDK can keep returning an unexpired token after a failed refresh.
         // If reconciling the session left it in place, bypass that cache on the
         // next bounded retry.
+        enterStep(refreshMismatchedToken ? "refresh" : "get_access_token");
         const fetched = await observeAuthKitTokenCall(
           refreshMismatchedToken ? refresh : getAccessToken,
           () =>
@@ -360,7 +363,10 @@ export function useAuthFromAuthKit(
         // missing, so the session check reconciles AuthKit's committed scope.
         const token = isUsableToken(fetched) ? fetched : undefined;
         refreshMismatchedToken = !!fetched && !token;
-        if (!token) await reconcileMissingToken();
+        if (!token) {
+          enterStep("reconcile_session");
+          await reconcileMissingToken();
+        }
         if (cancelled || authContextRef.current !== recovery?.context) {
           settle("context_superseded");
           return;
@@ -382,6 +388,7 @@ export function useAuthFromAuthKit(
             : "exception_fallback",
         );
       } finally {
+        clearPendingStep = undefined;
         pending = false;
       }
       if (!cancelled) {
@@ -424,6 +431,8 @@ export function useAuthFromAuthKit(
     document.addEventListener("visibilitychange", retry);
     return () => {
       cancelled = true;
+      // The SDK call may outlive this effect without a newer token attempt.
+      clearPendingStep?.();
       clearTimeout(timer);
       window.removeEventListener("online", retry);
       window.removeEventListener("focus", retry);

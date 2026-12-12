@@ -47,6 +47,8 @@ import {
 } from "@/lib/centrifugo/presence";
 import { DESKTOP_COMMAND_DELIVERY_GRACE_MS } from "@/lib/centrifugo/types";
 import {
+  advanceConvexAuthTokenDecisionContext,
+  beginConvexAuthRecoveryDecision,
   beginConvexAuthTokenDecision,
   createConvexAuthTokenDecisionOwner,
   publishConvexAuthProviderState,
@@ -3271,6 +3273,40 @@ describe("heartbeat auth hold", () => {
       }
     });
 
+    it("never names a recovery step for a pre-send hold", async () => {
+      const owner = createConvexAuthTokenDecisionOwner();
+      const clear = publishConvexAuthProviderState("token_recovery", owner);
+      const { gate } = heartbeatGate(true, "hold");
+      const config = buildConfig({
+        heartbeatAuthGate: gate,
+        readHeartbeatAuthHoldFrontendState: () =>
+          "owner_present_convex_loading",
+      });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        beginConvexAuthRecoveryDecision(owner, true).enterStep(
+          "get_access_token",
+        );
+        await jest.advanceTimersByTimeAsync(
+          2 * LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+        );
+        const properties = holdStop();
+        expect(properties).toEqual(
+          expect.objectContaining({
+            holdEnd: "deadline",
+            hold_deadline_token_mode: "recovery",
+            hold_deadline_token_outcome: "pending",
+            hold_deadline_token_context: "same",
+          }),
+        );
+        expect(snapshotKeys(properties)).toHaveLength(8);
+      } finally {
+        clear();
+        await bridge.stop();
+      }
+    });
+
     it("keeps closed values only, reporting a malformed read as unavailable", async () => {
       const { gate } = heartbeatGate(true, "hold");
       const config = buildConfig({
@@ -4161,6 +4197,91 @@ describe("heartbeat auth hold", () => {
         await bridge.stop();
       }
     });
+
+    it.each<
+      [
+        string,
+        (
+          owner: ReturnType<typeof createConvexAuthTokenDecisionOwner>,
+          recovery: ReturnType<typeof beginConvexAuthRecoveryDecision>,
+          clear: () => void,
+        ) => void,
+        string | undefined,
+        boolean?,
+      ]
+    >([
+      ["names the getter await still pending", () => {}, "get_access_token"],
+      [
+        "names a later await of the same attempt",
+        (_owner, recovery) => recovery.enterStep("reconcile_session"),
+        "reconcile_session",
+      ],
+      [
+        "omits a settled attempt",
+        (_owner, recovery) => recovery.settle("null"),
+        undefined,
+      ],
+      [
+        "omits an attempt superseded by a newer one",
+        (owner) => beginConvexAuthTokenDecision(owner, "ordinary", true),
+        undefined,
+      ],
+      [
+        "omits an attempt from a replaced auth context",
+        (owner, recovery) => {
+          advanceConvexAuthTokenDecisionContext(owner);
+          recovery.enterStep("refresh");
+        },
+        undefined,
+      ],
+      ["omits a missing provider", (_o, _r, clear) => clear(), undefined],
+      ["omits a fenced hold", () => {}, undefined, true],
+    ])(
+      "recovery step at the deadline stop: %s",
+      async (_label, change, expected, fenced = false) => {
+        const owner = createConvexAuthTokenDecisionOwner();
+        const clear = publishConvexAuthProviderState("token_recovery", owner);
+        // Pending at the rejection too: its diagnostics never carry the step.
+        const recovery = beginConvexAuthRecoveryDecision(owner, true);
+        recovery.enterStep("get_access_token");
+        const { bridge, onTerminated } = await rejectedDuringRecovery({
+          readHeartbeatAuthHoldFrontendState: () =>
+            fenced ? undefined : frontend,
+        });
+        try {
+          change(owner, recovery, clear);
+          await jest.advanceTimersByTimeAsync(
+            LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+          );
+          expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+          const stops = heartbeatStops();
+          expect(stops).toEqual([
+            expect.objectContaining({
+              source: "heartbeat_auth_retry",
+              holdEnd: "deadline",
+              native_auth_token_mode: "recovery",
+              native_auth_token_outcome: "pending",
+            }),
+          ]);
+          expect(
+            Object.entries(stops[0] ?? {}).filter(([key]) =>
+              key.includes("recovery_step"),
+            ),
+          ).toEqual(
+            expected ? [["hold_deadline_recovery_step_v1", expected]] : [],
+          );
+          if (!fenced) {
+            expect(stops[0]).toHaveProperty(
+              "hold_deadline_snapshot_version",
+              1,
+            );
+          }
+        } finally {
+          clear();
+          await bridge.stop();
+        }
+      },
+    );
 
     it("keeps the original timeout when a clock rollback wakes a pending hold", async () => {
       const { bridge, config, onTerminated, commit } =

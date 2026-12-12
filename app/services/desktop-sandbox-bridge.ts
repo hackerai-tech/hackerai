@@ -114,6 +114,7 @@ import { isUnauthenticatedConvexError } from "@/lib/auth/expected-auth-errors";
 import {
   readClosedConvexAuthProviderState,
   readClosedConvexAuthTokenDecision,
+  readConvexAuthRecoveryStep,
   readConvexAuthTokenDecision,
   type ClosedConvexAuthTokenDecision,
   type ConvexAuthProviderState,
@@ -1243,8 +1244,12 @@ export class DesktopSandboxBridge {
    * separate from this snapshot. No new request runs during the hold.
    * Omit the snapshot if the owner or generation changed or the read failed.
    * Sampled relay summaries retain the last stop's snapshot.
+   * `recoveryStep` (a rejected heartbeat's hold only) adds which AuthKit await
+   * the same-context pending recovery attempt is still in, if it is in one.
    */
-  private heartbeatAuthHoldDeadlineSnapshot(): Record<string, string | number> {
+  private heartbeatAuthHoldDeadlineSnapshot(
+    recoveryStep = false,
+  ): Record<string, string | number> {
     let fenced: NativeAuthFrontendState | undefined;
     try {
       fenced = this.config.readHeartbeatAuthHoldFrontendState?.();
@@ -1255,6 +1260,13 @@ export class DesktopSandboxBridge {
     const tokenDecision = readNativeAuthTokenDecision(
       this.config.readNativeAuthTokenDecision,
     );
+    const step =
+      recoveryStep &&
+      tokenDecision.mode === "recovery" &&
+      tokenDecision.outcome === "pending" &&
+      tokenDecision.context === "same"
+        ? readConvexAuthRecoveryStep(tokenDecision.attempt)
+        : undefined;
     return {
       hold_deadline_snapshot_version: 1,
       hold_deadline_frontend_state: readNativeAuthFrontendState(() => fenced),
@@ -1266,6 +1278,7 @@ export class DesktopSandboxBridge {
       hold_deadline_token_result: tokenDecision.result,
       hold_deadline_token_age: tokenDecision.age,
       hold_deadline_token_context: tokenDecision.context,
+      ...(step && { hold_deadline_recovery_step_v1: step }),
     };
   }
 
@@ -1467,7 +1480,8 @@ export class DesktopSandboxBridge {
       ...diagnostics,
       source: "heartbeat_auth_retry",
       holdEnd,
-      ...(holdEnd === "deadline" && this.heartbeatAuthHoldDeadlineSnapshot()),
+      ...(holdEnd === "deadline" &&
+        this.heartbeatAuthHoldDeadlineSnapshot(true)),
     });
     this.terminateClient("unauthenticated");
   }
