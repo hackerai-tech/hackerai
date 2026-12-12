@@ -210,7 +210,7 @@ export function ChatInputTextarea({
       clearTimeout(fallbackTimer);
       clearInlineHeight();
     };
-  }, [activePrediction, disabled, input]);
+  }, [activePrediction, disabled, input, minRows]);
 
   useEffect(() => {
     if (!activePrediction || !predictionRef.current) return;
