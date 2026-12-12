@@ -381,7 +381,7 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
           row.identity_marker,
         );
         const status = check.blocked
-          ? "logged_out"
+          ? "unknown"
           : classifySavedLoginCheck({
               target,
               finalUrl: check.url ?? undefined,
@@ -399,7 +399,7 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
           })
           .catch(() => console.warn("[saved-logins] status unavailable"));
         phLogger.event("saved_login_loaded", { userId, status });
-        if (status === "logged_out") {
+        if (check.blocked || status === "logged_out") {
           try {
             await browser.closeSession(sandbox, sessionName);
             if (check.blocked) blocked.push(row.name);

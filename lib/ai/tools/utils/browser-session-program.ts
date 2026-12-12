@@ -1098,6 +1098,11 @@ elif action == 'broker-action':
     spec = json.loads(os.environ['HACKERAI_BROWSER_BROKER_ACTION'])
     op = spec.get('action')
     gate = hold_gate()
+    # The CLI recognizes flags anywhere in argv, even in a selector or value.
+    # Only the broker may add flags. Reject ambiguous input before any CLI call.
+    if any(str(value).startswith('-') for value in (name, *spec.values())):
+        print(json.dumps({'ok': False, 'error': 'Browser arguments cannot start with a dash.'}))
+        sys.exit(0)
     verify = root / 'verify-required'
     active = root / 'active-session'
     resuming = verify.exists()

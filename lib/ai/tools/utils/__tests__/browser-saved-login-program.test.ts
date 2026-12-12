@@ -13,6 +13,7 @@ import {
   browserSessionCommand,
   savedLoginCommand,
 } from "../browser-session-program";
+import type { ProtectedBrowserAction } from "../browser-sessions";
 
 // A fake CLI records each call, the transfer file it was handed and the
 // modes it saw, so the Python actions can be checked without a browser.
@@ -429,16 +430,16 @@ const redirected = "https://app.example.test:8443/other";
 
 function broker(
   h: Harness,
-  action: string,
+  action: string | ProtectedBrowserAction,
   extra: Record<string, string> = {},
   name = "saved-admin",
 ) {
   const result = h.shell(brokerBrowserCommand(h.root, name), {
     FAKE_NAVIGATION: redirected,
     HACKERAI_BROWSER_BROKER_ACTION: JSON.stringify({
-      action,
-      url: accountUrl,
-      target: "@e1",
+      ...(typeof action === "string"
+        ? { action, url: accountUrl, target: "@e1" }
+        : action),
       allowedOrigins,
     }),
     ...extra,
@@ -494,8 +495,12 @@ function verifyResumedBroker() {
     assert.equal(broker(h, "click").ok, false);
     assert.equal(broker(h, "screenshot").ok, false);
     assert.equal(broker(h, "snapshot", {}, "saved-other").ok, false);
-    assert.deepEqual(h.calls(), []);
+    // The CLI can exit successfully for help without taking a snapshot.
+    const help = broker(h, { action: "snapshot", selector: "--help" });
     assert.equal(existsSync(marker), true);
+    assert.equal(help.ok, false);
+    assert.equal(broker(h, "click").ok, false);
+    assert.deepEqual(h.calls(), []);
 
     const failed = h.shell(brokerBrowserCommand(h.root, "saved-admin"), {
       FAKE_NAVIGATION: accountUrl,
@@ -1047,6 +1052,27 @@ if (typeof it !== "undefined") {
     "resumed broker requires a successful snapshot of the same session",
     verifyResumedBroker,
   );
+  linux("broker rejects option-shaped arguments before dispatch", () => {
+    withHarness((h) => {
+      const actions: ProtectedBrowserAction[] = [
+        { action: "click", target: "-h" },
+        { action: "fill", target: "@e1", value: "--help" },
+        { action: "press", key: "--version" },
+        { action: "wait", text: "--help" },
+      ];
+      for (const action of actions) {
+        assert.equal(broker(h, action).ok, false, action.action);
+      }
+      assert.deepEqual(h.calls(), []);
+      const valid = broker(h, {
+        action: "snapshot",
+        selector: "#account-menu",
+        compact: true,
+      });
+      assert.equal(valid.ok, true);
+      assert.ok(h.calls().some((c) => c.args.includes("#account-menu")));
+    });
+  });
   linux("a replacement daemon cannot verify the resumed session", () => {
     withHarness((h) => {
       assert.equal(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok, true);
