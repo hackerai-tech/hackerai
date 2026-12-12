@@ -2,6 +2,7 @@ import { LocalConnectionLostError } from "@/lib/chat/local-connection-stop";
 import { createAgentSteerInbox } from "@/lib/chat/agent-steer";
 import type { ModelMessage, UIMessage } from "ai";
 import { deserialize, serialize } from "node:v8";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { historyDigest, sourceMessageDigests } from "@/lib/chat/model-history";
 import { sampleCacheHistoryStart } from "@/lib/analytics/cache-history";
 import { phLogger } from "@/lib/posthog/server";
@@ -3624,6 +3625,30 @@ describe("createAgentStream repeated compaction", () => {
       await prepare(0.75);
       await stream.onAbort({ steps: [] });
       expect(aborted).toBe(true);
+      expect(tracker.recordSummarization).not.toHaveBeenCalled();
+    });
+    it("waits for late summary usage before completing cancellation without adopting the result", async () => {
+      const { prepare, stream, tracker } = await setup();
+      const generation = Promise.withResolvers<ReturnType<typeof summary>>();
+      mockCompactModelMessagesInRun.mockReturnValueOnce(generation.promise);
+      await prepare(0.75);
+
+      const { abortSignal } = mockCompactModelMessagesInRun.mock.calls[0][0];
+      const finished = jest.fn();
+      const cancellation = stream.onAbort({ steps: [] }).then(finished);
+      // Let the rest of the abort handler run if it failed to await generation.
+      await nextTurn();
+      expect(abortSignal.aborted).toBe(true);
+      expect(finished).not.toHaveBeenCalled();
+
+      const late = summary("completed after Stop");
+      generation.resolve(late);
+      await cancellation;
+      expect(tracker.recordSummarizationUsage).toHaveBeenCalledTimes(1);
+      expect(tracker.recordSummarizationUsage).toHaveBeenCalledWith(
+        late.summarizationUsage,
+        expect.anything(),
+      );
       expect(tracker.recordSummarization).not.toHaveBeenCalled();
     });
     it("keeps foreground-only behavior when disabled", async () => {
