@@ -9,7 +9,10 @@ import {
 import fs from "node:fs";
 import type { AgentCgroupMemoryFields } from "../agent-cgroup-memory";
 
-import { AgentLongMemoryTelemetry } from "../agent-long-memory-telemetry";
+import {
+  AgentLongMemoryTelemetry,
+  getAgentToolStartFamily,
+} from "../agent-long-memory-telemetry";
 import type {
   ProviderRequestDiagnostics,
   ProviderRequestRetentionDiagnostics,
@@ -252,6 +255,149 @@ describe("AgentLongMemoryTelemetry", () => {
     expect(JSON.stringify(emit.mock.calls)).not.toMatch(
       /never-retain|private-stage/,
     );
+  });
+
+  it("labels only the last observed built-in tool start on existing tool checkpoints", () => {
+    const emit = jest.fn();
+    const telemetry = new AgentLongMemoryTelemetry({
+      runId: "run_tool_family",
+      chatId: "chat_tool_family",
+      userId: "user_tool_family",
+      emit,
+    });
+    const start = (toolName: string, extra: Record<string, unknown> = {}) => {
+      const toolStartFamily = getAgentToolStartFamily({
+        toolCall: {
+          type: "tool-call",
+          toolCallId: "call_private_id",
+          toolName,
+          input: { command: "cat /private/secret" },
+          ...extra,
+        },
+        messages: [{ role: "user", content: "private message" }],
+      });
+      telemetry.recordActivity({
+        operation: "tool_execution",
+        ...(toolStartFamily && { toolStartFamily }),
+      });
+    };
+    let forcedSnapshots = 0;
+    const snapshotAt = () => {
+      forcedSnapshots++;
+      telemetry.checkpoint({ phase: "provider_request", force: true });
+      return emit.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    };
+
+    start("run_terminal_cmd");
+    expect(emit).not.toHaveBeenCalled();
+    expect(snapshotAt()).toMatchObject({
+      active_operation: "tool_execution",
+      last_tool_start_family_v1: "terminal",
+    });
+    // Overlapping starts report the latest one, not every running call.
+    start("file_write");
+    expect(snapshotAt()).toMatchObject({ last_tool_start_family_v1: "file" });
+    // An unknown start must not inherit the earlier label.
+    start("mcp__private_server__private_tool");
+    const unknown = snapshotAt();
+    expect(unknown.active_operation).toBe("tool_execution");
+    expect(unknown).not.toHaveProperty("last_tool_start_family_v1");
+
+    start("delegate_task");
+    expect(snapshotAt()).toMatchObject({
+      last_tool_start_family_v1: "subagent",
+    });
+    telemetry.recordActivity({ operation: "step_finalize" });
+    expect(snapshotAt()).not.toHaveProperty("last_tool_start_family_v1");
+    // A later unlabeled start does not resurrect a discarded label.
+    telemetry.recordActivity({ operation: "tool_execution" });
+    expect(snapshotAt()).not.toHaveProperty("last_tool_start_family_v1");
+
+    start("browser_handoff");
+    expect(snapshotAt()).toMatchObject({
+      last_tool_start_family_v1: "browser",
+    });
+    start("web_search");
+    expect(snapshotAt()).toMatchObject({
+      last_tool_start_family_v1: "other_built_in",
+    });
+    telemetry.recordActivity({ operation: "provider_stream" });
+    expect(snapshotAt()).not.toHaveProperty("last_tool_start_family_v1");
+    // The sink validates labels and honors them only for tool execution.
+    telemetry.recordActivity({
+      operation: "provider_stream",
+      toolStartFamily: "terminal",
+    });
+    expect(snapshotAt()).not.toHaveProperty("last_tool_start_family_v1");
+    start("file");
+    telemetry.recordActivity({
+      operation: "tool_execution",
+      toolStartFamily: "private-family-canary" as never,
+    });
+    expect(snapshotAt()).not.toHaveProperty("last_tool_start_family_v1");
+
+    start("file");
+    const getter = jest.fn(() => "terminal");
+    telemetry.recordActivity(
+      Object.defineProperty(
+        { operation: "tool_execution" as const },
+        "toolStartFamily",
+        {
+          get: getter,
+        },
+      ),
+    );
+    expect(snapshotAt()).not.toHaveProperty("last_tool_start_family_v1");
+    expect(getter).not.toHaveBeenCalled();
+
+    // Forced snapshots are the only emissions. Activity never adds one.
+    expect(emit).toHaveBeenCalledTimes(forcedSnapshots);
+    expect(JSON.stringify(emit.mock.calls)).not.toMatch(
+      /private|mcp__|run_terminal_cmd|file_write|call_|canary/,
+    );
+  });
+
+  it("classifies only exact static built-in tool starts without invoking accessors", () => {
+    const toolNameGetter = jest.fn(() => "run_terminal_cmd");
+    const toolCallGetter = jest.fn(() => ({ toolName: "run_terminal_cmd" }));
+    const call = (toolCall: unknown) => getAgentToolStartFamily({ toolCall });
+    expect(call({ toolName: "get_terminal_files" })).toBe("file");
+    for (const unclassified of [
+      undefined,
+      null,
+      "run_terminal_cmd",
+      {},
+      { toolName: 7 },
+      { toolName: "RUN_TERMINAL_CMD" },
+      { toolName: "custom_tool" },
+      { toolName: "constructor" },
+      { toolName: "__proto__" },
+      { toolName: "run_terminal_cmd", dynamic: true },
+      { toolName: "run_terminal_cmd", dynamic: "false" },
+      { toolName: "run_terminal_cmd", invalid: true },
+      { toolName: "run_terminal_cmd", providerExecuted: true },
+      Object.defineProperty({}, "toolName", { get: toolNameGetter }),
+      Object.defineProperty({ toolName: "file" }, "dynamic", {
+        get: toolNameGetter,
+      }),
+      new Proxy(
+        {},
+        {
+          getOwnPropertyDescriptor: () => {
+            throw new Error("trap");
+          },
+        },
+      ),
+    ])
+      expect(call(unclassified)).toBeUndefined();
+    expect(getAgentToolStartFamily(undefined)).toBeUndefined();
+    expect(
+      getAgentToolStartFamily(
+        Object.defineProperty({}, "toolCall", { get: toolCallGetter }),
+      ),
+    ).toBeUndefined();
+    expect(toolNameGetter).not.toHaveBeenCalled();
+    expect(toolCallGetter).not.toHaveBeenCalled();
   });
 
   it("keeps width counters finite without retaining supplied diagnostic objects", () => {
