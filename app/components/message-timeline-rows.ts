@@ -185,6 +185,35 @@ function areChunkArraysEqual(
   return true;
 }
 
+function arePartsShallowEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (
+    typeof left !== "object" ||
+    left === null ||
+    typeof right !== "object" ||
+    right === null
+  ) {
+    return false;
+  }
+  // @ai-sdk/react snapshots shallow-clone every part via `{ ...part }` on each
+  // streaming chunk while preserving nested field object references.
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftRecord);
+  const rightKeys = Object.keys(rightRecord);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (let index = 0; index < leftKeys.length; index++) {
+    const key = leftKeys[index];
+    if (
+      !Object.hasOwn(rightRecord, key) ||
+      !Object.is(leftRecord[key], rightRecord[key])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function areReasoningBlocksEqual(
   prevParts: ChatMessage["parts"],
   nextParts: ChatMessage["parts"],
@@ -211,7 +240,7 @@ function areReasoningBlocksEqual(
     return false;
   }
   for (let index = startIndex; index <= prevEnd; index++) {
-    if (prevParts[index] !== nextParts[index]) return false;
+    if (!arePartsShallowEqual(prevParts[index], nextParts[index])) return false;
   }
   return true;
 }
@@ -223,7 +252,7 @@ function areSubagentPartsEqual(
   if (left === right) return true;
   if (!left || !right || left.length !== right.length) return false;
   for (let index = 0; index < left.length; index++) {
-    if (left[index] !== right[index]) return false;
+    if (!arePartsShallowEqual(left[index], right[index])) return false;
   }
   return true;
 }
@@ -305,8 +334,10 @@ function isActivityUnchangedForStreamingMessage(
       return false;
     }
     if (
-      prevContext.diffPartByToolCallId?.get(toolCallId) !==
-      nextContext.diffPartByToolCallId?.get(toolCallId)
+      !arePartsShallowEqual(
+        prevContext.diffPartByToolCallId?.get(toolCallId),
+        nextContext.diffPartByToolCallId?.get(toolCallId),
+      )
     ) {
       return false;
     }
@@ -330,7 +361,7 @@ function areGroupedPartsEqual(
   if (!left || !right || left.length !== right.length) return false;
   for (let index = 0; index < left.length; index++) {
     if (
-      left[index].part !== right[index].part ||
+      !arePartsShallowEqual(left[index].part, right[index].part) ||
       left[index].partIndex !== right[index].partIndex
     ) {
       return false;
@@ -648,7 +679,7 @@ function isChatTimelineRowUnchanged(
   if (previous.kind === "agent-activity" && next.kind === "agent-activity") {
     if (
       previous.message.id !== next.message.id ||
-      previous.part !== next.part ||
+      !arePartsShallowEqual(previous.part, next.part) ||
       previous.partIndex !== next.partIndex ||
       previous.isLastMessage !== next.isLastMessage ||
       previous.keepLatestReasoningOpenDuringStreaming !==
@@ -689,7 +720,7 @@ function isChatTimelineRowUnchanged(
         const nextActivity = next.activities[index];
         return (
           activity.id === nextActivity?.id &&
-          activity.part === nextActivity.part &&
+          arePartsShallowEqual(activity.part, nextActivity.part) &&
           activity.partIndex === nextActivity.partIndex &&
           areGroupedPartsEqual(activity.groupedParts, nextActivity.groupedParts)
         );

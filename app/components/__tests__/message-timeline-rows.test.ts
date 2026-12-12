@@ -794,7 +794,14 @@ describe("deriveChatTimelineRows", () => {
     ];
     const deriveStreaming = (parts: unknown[]) =>
       deriveChatTimelineRows({
-        messages: [agentMessage(parts as ChatMessage["parts"])],
+        // Match @ai-sdk/react's snapshot cloning (`parts.map(part => ({ ...part }))`).
+        messages: [
+          agentMessage(
+            parts.map((part) => ({
+              ...(part as Record<string, unknown>),
+            })) as ChatMessage["parts"],
+          ),
+        ],
         status: "streaming",
         lastAssistantMessageIndex: 0,
         expandedAgentMessageIds: new Set(),
@@ -820,22 +827,35 @@ describe("deriveChatTimelineRows", () => {
     const firstById = byId(first);
     const secondById = byId(second);
 
-    const headerId = "work-header:agent-1";
+    const headerId = "work-header:assistant-1";
+    const firstHeader = firstById.get(headerId);
     const settledGroup = first.result.find(
       (row) => row.kind === "agent-tool-group",
     )!;
     const settledReasoningRow = first.result.find(
-      (row) => row.kind === "agent-activity" && row.part === settledReasoning,
+      (row) =>
+        row.kind === "agent-activity" &&
+        row.part.type === "reasoning" &&
+        row.partIndex === 1,
     )!;
     const liveShellRow = first.result.find(
       (row) =>
-        (row.kind === "agent-activity" && row.part === liveShell) ||
+        (row.kind === "agent-activity" &&
+          (row.part as { toolCallId?: string }).toolCallId === "shell-live") ||
         (row.kind === "agent-tool-group" &&
-          row.activities.some((activity) => activity.part === liveShell)),
+          row.activities.some(
+            (activity) =>
+              (activity.part as { toolCallId?: string }).toolCallId ===
+              "shell-live",
+          )),
     )!;
 
-    // Header, settled reasoning, and settled tool group keep object identity across live chunks.
-    expect(secondById.get(headerId)).toBe(firstById.get(headerId));
+    // Header, settled reasoning, and settled tool group keep object identity across cloned SDK snapshots.
+    expect(firstHeader).toBeDefined();
+    expect(settledGroup).toBeDefined();
+    expect(settledReasoningRow).toBeDefined();
+    expect(liveShellRow).toBeDefined();
+    expect(secondById.get(headerId)).toBe(firstHeader);
     expect(secondById.get(settledGroup.id)).toBe(settledGroup);
     expect(secondById.get(settledReasoningRow.id)).toBe(settledReasoningRow);
     // Live tool receiving new terminal chunks invalidates as expected.

@@ -59,7 +59,8 @@ let sidebarTaskLastVisitedAtSubscriberCount = 0;
 let draftStoreMemory:
   { raw: string | null; store: ConversationDraftStore } | undefined;
 let chatComputerSidebarStoreMemory:
-  { raw: string | null; store: ChatComputerSidebarStore } | undefined;
+  | { raw: string | null; store: ChatComputerSidebarStore; dirty: boolean }
+  | undefined;
 
 const isBrowser = (): boolean => typeof window !== "undefined";
 
@@ -989,7 +990,7 @@ const readChatComputerSidebarStore = (): ChatComputerSidebarStore => {
       return chatComputerSidebarStoreMemory.store;
     }
     const store = parseChatComputerSidebarStore(raw);
-    chatComputerSidebarStoreMemory = { raw, store };
+    chatComputerSidebarStoreMemory = { raw, store, dirty: false };
     return store;
   } catch {
     return (
@@ -1028,7 +1029,7 @@ const writeChatComputerSidebarStore = (
   try {
     if (Object.keys(store.entries).length === 0) {
       window.localStorage.removeItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY);
-      chatComputerSidebarStoreMemory = { raw: null, store };
+      chatComputerSidebarStoreMemory = { raw: null, store, dirty: false };
       return;
     }
     const raw = JSON.stringify({
@@ -1036,9 +1037,9 @@ const writeChatComputerSidebarStore = (
       entries: store.entries,
     });
     window.localStorage.setItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY, raw);
-    chatComputerSidebarStoreMemory = { raw, store };
+    chatComputerSidebarStoreMemory = { raw, store, dirty: false };
   } catch {
-    chatComputerSidebarStoreMemory = { raw: previousRaw, store };
+    chatComputerSidebarStoreMemory = { raw: previousRaw, store, dirty: true };
   }
 };
 
@@ -1169,6 +1170,7 @@ export const writeChatComputerSidebarState = (
   };
 
   if (
+    !chatComputerSidebarStoreMemory?.dirty &&
     !switchedUser &&
     current.userId === nextUserId &&
     Object.hasOwn(current.entries, chatId) &&
@@ -1226,6 +1228,7 @@ export const clearAllChatComputerSidebarStates = (): void => {
         PersistedChatComputerSidebarState
       >,
     },
+    dirty: false,
   };
   try {
     window.localStorage.removeItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY);

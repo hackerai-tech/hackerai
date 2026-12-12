@@ -822,4 +822,39 @@ describe("per-chat Computer sidebar state storage", () => {
       setItemSpy.mockRestore();
     }
   });
+
+  it("retries persistence for an equal write after a transient storage failure", () => {
+    const state = {
+      activeTab: "files",
+      filesSource: "workspace" as const,
+      workspacePath: "src",
+    };
+    const setItemSpy = jest
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementationOnce(() => {
+        throw new DOMException("Storage full", "QuotaExceededError");
+      });
+    try {
+      writeChatComputerSidebarState("chat-1", state, "user-1");
+      expect(
+        window.localStorage.getItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY),
+      ).toBeNull();
+      expect(readChatComputerSidebarState("chat-1", "user-1")).toMatchObject(
+        state,
+      );
+
+      // Identical write must retry disk persistence once storage is writable.
+      writeChatComputerSidebarState("chat-1", { ...state }, "user-1");
+      expect(setItemSpy).toHaveBeenCalledTimes(2);
+      expect(
+        window.localStorage.getItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY),
+      ).toContain('"workspacePath":"src"');
+
+      // Once saved, subsequent identical writes skip again.
+      writeChatComputerSidebarState("chat-1", { ...state }, "user-1");
+      expect(setItemSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
 });
