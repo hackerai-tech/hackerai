@@ -459,7 +459,11 @@ export class AbliteratedModelTelemetry {
                     toolCalls++;
                     expose();
                   }
-                  if (part.type === "error") finish("error");
+                  // A direct adapter's reader rejects when the user's stop
+                  // aborts its request; stream-error-parts delivers that
+                  // rejection here as an error part, not a provider failure.
+                  if (part.type === "error")
+                    finish(params.abortSignal?.aborted ? "aborted" : "error");
                   if (part.type === "finish") {
                     finish(
                       part.finishReason.unified === "error"
