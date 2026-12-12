@@ -243,9 +243,10 @@ import {
   sanitizeToolResultAuthorization,
 } from "@/lib/chat/platform-authorization";
 import { createPromptSerializationTools } from "@/lib/ai/tools/prompt-serialization";
-import type {
-  AgentMemoryActivity,
-  InferenceRequestSizeCompactionSnapshot,
+import {
+  getAgentToolStartFamily,
+  type AgentMemoryActivity,
+  type InferenceRequestSizeCompactionSnapshot,
 } from "@/lib/chat/agent-long-memory-telemetry";
 import {
   startSummarizationProgress,
@@ -2536,8 +2537,15 @@ export async function createAgentStream(
       if (!abortSignal.aborted && !countMaxAdapterCalls)
         ctx.onProviderRequestStart?.(model.modelId);
     },
-    experimental_onToolCallStart: () => {
-      reportMemoryActivity({ operation: "tool_execution" });
+    experimental_onToolCallStart: (event) => {
+      // Forward only a closed family, never the SDK tool call or messages.
+      const toolStartFamily = ctx.onMemoryActivity
+        ? getAgentToolStartFamily(event)
+        : undefined;
+      reportMemoryActivity({
+        operation: "tool_execution",
+        ...(toolStartFamily && { toolStartFamily }),
+      });
       ctx.onModelStreamFinish?.();
     },
 

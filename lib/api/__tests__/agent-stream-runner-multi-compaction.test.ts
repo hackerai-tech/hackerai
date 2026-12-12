@@ -7682,6 +7682,17 @@ describe("createAgentStream repeated compaction", () => {
       chunk: { type: "tool-input-delta", delta: "private-command" },
     });
     stream.experimental_onToolCallStart();
+    const toolStart = (toolName: string) => ({
+      toolCall: {
+        type: "tool-call",
+        toolCallId: "call_private",
+        toolName,
+        input: { command: "private-command" },
+      },
+      messages: [{ role: "user", content: "private-message" }],
+    });
+    stream.experimental_onToolCallStart(toolStart("run_terminal_cmd"));
+    stream.experimental_onToolCallStart(toolStart("private_custom_tool"));
     await stream.onStepFinish({
       response: { modelId: "test-provider", messages: [] },
       content: [],
@@ -7697,10 +7708,16 @@ describe("createAgentStream repeated compaction", () => {
       { delta: "reasoning", utf16Units: 14 },
       { delta: "tool_input", utf16Units: 15 },
       { operation: "tool_execution" },
+      { operation: "tool_execution", toolStartFamily: "terminal" },
+      { operation: "tool_execution" },
       { operation: "step_finalize" },
     ]);
+    // Unclassified starts omit the key rather than forwarding a raw value.
+    expect(onMemoryActivity.mock.calls[7]?.[0]).not.toHaveProperty(
+      "toolStartFamily",
+    );
     expect(JSON.stringify(onMemoryActivity.mock.calls)).not.toMatch(
-      /secret|private/,
+      /secret|private|run_terminal_cmd|call_/,
     );
     onMemoryActivity.mockImplementation(() => {
       throw new Error("sink failed");
@@ -7709,6 +7726,9 @@ describe("createAgentStream repeated compaction", () => {
       stream.experimental_onStepStart({ model: { modelId: "test-provider" } }),
     ).not.toThrow();
     expect(() => stream.experimental_onToolCallStart()).not.toThrow();
+    expect(() =>
+      stream.experimental_onToolCallStart(toolStart("run_terminal_cmd")),
+    ).not.toThrow();
     await expect(
       stream.onChunk({ chunk: { type: "reasoning-delta", text: "safe" } }),
     ).resolves.toBeUndefined();

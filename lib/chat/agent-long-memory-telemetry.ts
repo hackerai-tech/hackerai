@@ -44,6 +44,99 @@ type MemoryCheckpointPhase =
 type MemoryOperation =
   "prepare_step" | "provider_stream" | "tool_execution" | "step_finalize";
 
+const TOOL_START_FAMILIES = [
+  "terminal",
+  "file",
+  "browser",
+  "subagent",
+  "other_built_in",
+] as const;
+type ToolStartFamily = (typeof TOOL_START_FAMILIES)[number];
+
+// Exact built-in Agent runtime names. Custom, MCP, dynamic and newly added
+// tools stay unlabeled until they are deliberately classified here.
+const BUILT_IN_TOOL_START_FAMILIES: ReadonlyMap<string, ToolStartFamily> =
+  new Map([
+    ...(["run_terminal_cmd", "interact_terminal_session"] as const).map(
+      (name) => [name, "terminal"] as const,
+    ),
+    // get_terminal_files transfers sandbox files; group it by payload.
+    ...(["file", "file_edit", "file_write", "get_terminal_files"] as const).map(
+      (name) => [name, "file"] as const,
+    ),
+    ["browser_handoff", "browser"] as const,
+    ...(
+      [
+        "delegate_task",
+        "continue_agent",
+        "list_agents",
+        "send_message_to_agent",
+        "wait_for_agents",
+        "cancel_agent",
+      ] as const
+    ).map((name) => [name, "subagent"] as const),
+    ...(
+      [
+        "todo_write",
+        "wait_for_user",
+        "web_search",
+        "open_url",
+        "search_skills",
+        "load_skill",
+        "create_note",
+        "list_notes",
+        "update_note",
+        "delete_note",
+        "get_note",
+        "create_vulnerability_report",
+        "list_reports",
+        "get_report",
+        "update_vulnerability_report",
+        "get_finding_retests",
+        "start_finding_retest",
+        "complete_finding_retest",
+        "get_finding_hunts",
+        "start_finding_hunt",
+        "record_finding_hunt_candidate",
+        "complete_finding_hunt",
+        "compose_bounty_report",
+        "manage_schedules",
+      ] as const
+    ).map((name) => [name, "other_built_in"] as const),
+  ]);
+
+/** Read an own data property; accessors are never invoked. */
+const ownDataValue = (value: object, key: string): unknown => {
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+  if (descriptor && !("value" in descriptor)) throw new Error("accessor");
+  return descriptor?.value;
+};
+
+/**
+ * Classify an SDK tool-call start event to a closed family. Returns undefined
+ * for unknown, custom, dynamic, invalid or malformed calls. Never retains or
+ * returns the event, tool name, ID, input or messages.
+ */
+export const getAgentToolStartFamily = (
+  event: unknown,
+): ToolStartFamily | undefined => {
+  try {
+    if (typeof event !== "object" || event === null) return undefined;
+    const toolCall = ownDataValue(event, "toolCall");
+    if (typeof toolCall !== "object" || toolCall === null) return undefined;
+    for (const key of ["dynamic", "invalid", "providerExecuted"]) {
+      const flag = ownDataValue(toolCall, key);
+      if (flag !== undefined && flag !== false) return undefined;
+    }
+    const toolName = ownDataValue(toolCall, "toolName");
+    return typeof toolName === "string"
+      ? BUILT_IN_TOOL_START_FAMILIES.get(toolName)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 const INFERENCE_COMPACTION_STAGES = [
   "preparing_inputs",
   "compaction_outstanding",
@@ -69,7 +162,8 @@ type InferenceRequestSizeCompactionFields = {
 };
 
 export type AgentMemoryActivity =
-  | { operation: MemoryOperation }
+  /** toolStartFamily is honored only on a tool_execution boundary. */
+  | { operation: MemoryOperation; toolStartFamily?: ToolStartFamily }
   | { delta: "text" | "reasoning" | "tool_input"; utf16Units: number }
   /** null removes the snapshot from later checkpoints. */
   | {
@@ -98,6 +192,7 @@ type MemoryCheckpointEvent = V8MemoryFields &
     activity_version: 1;
     active_operation: "unobserved" | MemoryOperation;
     operation_age_ms?: number;
+    last_tool_start_family_v1?: ToolStartFamily;
     stream_chunk_count: number;
     stream_text_utf16_units: number;
     stream_reasoning_utf16_units: number;
@@ -267,6 +362,7 @@ export class AgentLongMemoryTelemetry {
   private periodicTimer: ReturnType<typeof setInterval> | undefined;
   private activeOperation: "unobserved" | MemoryOperation = "unobserved";
   private operationStartedAt: number | undefined;
+  private lastToolStartFamily: ToolStartFamily | undefined;
   private lastChunkAt: number | undefined;
   private streamChunkCount = 0;
   private streamTextUnits = 0;
@@ -342,6 +438,15 @@ export class AgentLongMemoryTelemetry {
         this.inferenceCompaction = undefined;
         this.activeOperation = activity.operation;
         this.operationStartedAt = now;
+        // Keep only the latest start's validated label. A later unclassified
+        // start or any other lifecycle boundary discards an earlier one.
+        this.lastToolStartFamily = undefined;
+        if (this.activeOperation === "tool_execution") {
+          const family = ownDataValue(activity, "toolStartFamily");
+          this.lastToolStartFamily = TOOL_START_FAMILIES.find(
+            (value) => value === family,
+          );
+        }
         return;
       }
       if (!["text", "reasoning", "tool_input"].includes(activity.delta)) return;
@@ -460,6 +565,13 @@ export class AgentLongMemoryTelemetry {
           this.operationStartedAt === undefined
             ? undefined
             : finiteNonNegative(now - this.operationStartedAt),
+        // Family of the last observed tool start in this tool_execution
+        // boundary. Overlapping calls may still run; this is neither proof the
+        // labeled call is active nor an allocation-site attribution.
+        ...(this.activeOperation === "tool_execution" &&
+          this.lastToolStartFamily && {
+            last_tool_start_family_v1: this.lastToolStartFamily,
+          }),
         stream_chunk_count: this.streamChunkCount,
         stream_text_utf16_units: this.streamTextUnits,
         stream_reasoning_utf16_units: this.streamReasoningUnits,
