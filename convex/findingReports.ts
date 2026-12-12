@@ -13,6 +13,7 @@ import {
   isUserBlockedFromChatHistory,
 } from "./lib/suspensionGuards";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
+import { hasRequiredTermsReceipt } from "./termsAcceptances";
 import {
   agentRunTemplate,
   reportStatus,
@@ -640,7 +641,11 @@ export const agentRunRequest = query({
       row.state === "archived" ||
       row.prompt === undefined ||
       row.chat_id === undefined ||
-      !row.runs.some((run) => run.at === args.at && run.status === "completed")
+      !row.runs.some(
+        (run) => run.at === args.at && run.status === "completed",
+      ) ||
+      // The occurrence is skipped and the schedule keeps its next run.
+      !(await hasRequiredTermsReceipt(ctx.db, args.userId))
     )
       return null;
     return {

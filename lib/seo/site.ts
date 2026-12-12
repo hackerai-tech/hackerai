@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { TERMS_RELEASE } from "@/lib/legal/terms-acceptance";
 import { PRICING } from "@/lib/pricing/config";
 
 export const SITE_NAME = "HackerAI";
@@ -27,7 +28,8 @@ export const PUBLIC_PAGE_LAST_MODIFIED = {
   trust: "2026-11-23",
   abuse: "2026-11-08",
   privacy: "2026-11-10",
-  terms: "2026-11-10",
+  // The Terms page date is the version users accept.
+  terms: TERMS_RELEASE.version,
 } as const;
 
 export function formatPublicPageDate(date: string): string {
