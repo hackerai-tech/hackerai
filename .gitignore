@@ -19,6 +19,8 @@
 /playwright/.cache/
 /e2e/test-files/
 /e2e/.auth/
+/.test-secrets/
+/.playwright-cli/
 .env.e2e
 .playwright-mcp
 
