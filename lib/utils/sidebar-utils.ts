@@ -108,12 +108,20 @@ export function extractSidebarContentFromMessage(
   message: Message,
   isRunActive?: boolean,
 ): SidebarContent[] {
+  return extractSidebarContentFromMessageInternal(message, isRunActive, false);
+}
+
+function extractSidebarContentFromMessageInternal(
+  message: Message,
+  isRunActive: boolean | undefined,
+  allowUnknownRunCache: boolean,
+): SidebarContent[] {
   if (message.role !== "assistant" || !message.parts) return [];
 
   const cache =
     isRunActive === false
       ? settledSidebarContentCache
-      : isRunActive === undefined
+      : isRunActive === undefined && allowUnknownRunCache
         ? unknownRunSidebarContentCache
         : null;
   const parts = message.parts;
@@ -1029,14 +1037,14 @@ export function extractAllSidebarContent(
   messages: Message[],
   isRunActive?: boolean,
 ): SidebarContent[] {
-  return messages.flatMap((message, index) =>
-    extractSidebarContentFromMessage(
+  return messages.flatMap((message, index) => {
+    const isLastMessage = index === messages.length - 1;
+    return extractSidebarContentFromMessageInternal(
       message,
-      isRunActive === undefined
-        ? undefined
-        : isRunActive && index === messages.length - 1,
-    ),
-  );
+      isRunActive === undefined ? undefined : isRunActive && isLastMessage,
+      !isLastMessage,
+    );
+  });
 }
 
 const getToolCallId = (content: SidebarContent): string | undefined =>

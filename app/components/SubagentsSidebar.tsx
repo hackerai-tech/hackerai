@@ -1109,8 +1109,10 @@ const useSubagentDetailTelemetry = (
 };
 
 const useListOpenedTelemetry = (parentMessageId: string, resolved = true) => {
+  const recordedParentIds = useRef(new Set<string>());
   useEffect(() => {
-    if (!resolved) return;
+    if (!resolved || recordedParentIds.current.has(parentMessageId)) return;
+    recordedParentIds.current.add(parentMessageId);
     captureAuthenticatedEvent("subagent_sidebar_opened", {
       parent_message_id: parentMessageId,
       view: "list",
