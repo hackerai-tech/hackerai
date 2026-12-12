@@ -400,49 +400,47 @@ const matchResponseStatusLine = (line: string) => {
   };
 };
 
+// HTTP framing counts bytes. Decode a chunked entity only after joining
+// its payload bytes, since a chunk boundary can split a UTF-8 character.
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const readRawLine = (
-  content: string,
+  content: Buffer,
   offset: number,
 ): { line: string; nextOffset: number } => {
   let end = offset;
   while (end < content.length) {
-    const ch = content.charCodeAt(end);
+    const ch = content[end];
     if (ch === 10) {
-      return { line: content.slice(offset, end), nextOffset: end + 1 };
+      return {
+        line: utf8.decode(content.subarray(offset, end)),
+        nextOffset: end + 1,
+      };
     }
     if (ch === 13) {
       const next =
-        end + 1 < content.length && content.charCodeAt(end + 1) === 10
-          ? end + 2
-          : end + 1;
-      return { line: content.slice(offset, end), nextOffset: next };
+        end + 1 < content.length && content[end + 1] === 10 ? end + 2 : end + 1;
+      return {
+        line: utf8.decode(content.subarray(offset, end)),
+        nextOffset: next,
+      };
     }
     end++;
   }
-  return { line: content.slice(offset, end), nextOffset: end };
+  return { line: utf8.decode(content.subarray(offset, end)), nextOffset: end };
 };
 
-const utf8ByteLengthOfCodePoint = (cp: number) =>
-  cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-
 const consumeUtf8Bytes = (
-  content: string,
+  content: Buffer,
   startOffset: number,
   byteCount: number,
-): { body: string; nextOffset: number; complete: boolean } => {
-  let pos = startOffset;
-  let bytes = 0;
-  while (pos < content.length && bytes < byteCount) {
-    const cp = content.codePointAt(pos)!;
-    const cpBytes = utf8ByteLengthOfCodePoint(cp);
-    if (bytes + cpBytes > byteCount) break;
-    bytes += cpBytes;
-    pos += cp > 0xffff ? 2 : 1;
-  }
+) => {
+  if (byteCount > content.length - startOffset)
+    return { body: null, nextOffset: content.length, complete: false };
+  const nextOffset = startOffset + byteCount;
   return {
-    body: content.slice(startOffset, pos),
-    nextOffset: pos,
-    complete: bytes === byteCount,
+    body: utf8.decode(content.subarray(startOffset, nextOffset)),
+    nextOffset,
+    complete: true,
   };
 };
 
@@ -476,11 +474,11 @@ const hasChunkedEncoding = (headers: readonly CapturedHeader[]): boolean =>
   );
 
 const consumeChunkedBody = (
-  content: string,
+  content: Buffer,
   startOffset: number,
 ): { body: string; nextOffset: number } | null => {
   let pos = startOffset;
-  const parts: string[] = [];
+  const parts: Buffer[] = [];
   while (pos < content.length) {
     const { line, nextOffset } = readRawLine(content, pos);
     const sizeToken = line.split(";", 1)[0].trim();
@@ -494,15 +492,14 @@ const consumeChunkedBody = (
         const trailer = readRawLine(content, pos);
         pos = trailer.nextOffset;
         if (trailer.line === "") {
-          return { body: parts.join(""), nextOffset: pos };
+          return { body: utf8.decode(Buffer.concat(parts)), nextOffset: pos };
         }
       }
       return null;
     }
-    const consumed = consumeUtf8Bytes(content, pos, chunkSize);
-    if (!consumed.complete) return null;
-    parts.push(consumed.body);
-    pos = consumed.nextOffset;
+    if (chunkSize > content.length - pos) return null;
+    parts.push(content.subarray(pos, pos + chunkSize));
+    pos += chunkSize;
     if (pos >= content.length) return null;
     const sep = readRawLine(content, pos);
     if (sep.line !== "") return null;
@@ -521,7 +518,7 @@ const isBodylessResponse = (requestMethod: string, status: number): boolean =>
  * Checks whether `offset` begins a genuine new raw HTTP request block rather
  * than ambiguous request-line-shaped prose inside an unframed body.
  */
-const startsNewRawRequest = (content: string, offset: number): boolean => {
+const startsNewRawRequest = (content: Buffer, offset: number): boolean => {
   const first = readRawLine(content, offset);
   const req = matchRequestLine(first.line);
   if (!req) return false;
@@ -538,7 +535,7 @@ const startsNewRawRequest = (content: string, offset: number): boolean => {
   return false;
 };
 
-const parseRawHttpExchanges = (content: string): CapturedExchange[] => {
+const parseRawHttpExchanges = (content: Buffer): CapturedExchange[] => {
   const exchanges: CapturedExchange[] = [];
   let offset = 0;
 
@@ -960,18 +957,28 @@ const parseJsonExchanges = (content: string): CapturedExchange[] => {
  * matching response in the same captured exchange.
  */
 export const captureContainsStepExchange = (
-  content: string,
+  content: string | Uint8Array,
   step: { request?: BountyRequest; response?: BountyResponse },
 ): boolean => {
-  if (!step.request || !content || content.includes("\0")) return false;
-  const exchanges = [
-    ...parseRawHttpExchanges(content),
-    ...parseJsonExchanges(content),
-  ];
-  return exchanges.some(
-    (exchange) =>
-      requestMatchesExchange(exchange, step.request!) &&
-      (!step.response ||
-        responseMatchesExchange(exchange.response, step.response)),
-  );
+  if (!step.request || !content.length) return false;
+  const bytes =
+    typeof content === "string"
+      ? Buffer.from(content)
+      : Buffer.from(content.buffer, content.byteOffset, content.byteLength);
+  if (bytes.includes(0)) return false;
+  try {
+    const exchanges = parseRawHttpExchanges(bytes);
+    if (exchanges.length === 0)
+      exchanges.push(...parseJsonExchanges(utf8.decode(bytes)));
+    return exchanges.some(
+      (exchange) =>
+        requestMatchesExchange(exchange, step.request!) &&
+        (!step.response ||
+          responseMatchesExchange(exchange.response, step.response)),
+    );
+  } catch (error) {
+    // A binary or malformed text capture cannot verify a step.
+    if (error instanceof TypeError) return false;
+    throw error;
+  }
 };

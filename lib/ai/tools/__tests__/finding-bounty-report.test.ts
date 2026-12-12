@@ -233,10 +233,12 @@ describe("compose_bounty_report", () => {
     });
     expect(schema.safeParse(withRef).success).toBe(true);
 
-    const streamOf = (text: string) =>
+    const streamOf = (text: string | Uint8Array) =>
       new ReadableStream<Uint8Array>({
         start(controller) {
-          controller.enqueue(new TextEncoder().encode(text));
+          controller.enqueue(
+            typeof text === "string" ? new TextEncoder().encode(text) : text,
+          );
           controller.close();
         },
       });
@@ -254,20 +256,50 @@ describe("compose_bounty_report", () => {
     expect(getSandbox).not.toHaveBeenCalled();
     const passed = compose.mock.calls[0][0] as {
       input: { steps: Array<{ capture_ref?: string }> };
-      readCaptureFile?: (path: string) => Promise<string | null>;
+      readCaptureFile?: (path: string) => Promise<string | Uint8Array | null>;
     };
     expect(passed.input.steps[0].capture_ref).toBe(
       "/workspace/evidence/idor.http",
     );
     expect(typeof passed.readCaptureFile).toBe("function");
-    expect(await passed.readCaptureFile!("/workspace/evidence/idor.http")).toBe(
-      "GET /api/v2/drafts/10482 HTTP/1.1\n",
-    );
+    expect(
+      await passed.readCaptureFile!("/workspace/evidence/idor.http"),
+    ).toEqual(new TextEncoder().encode("GET /api/v2/drafts/10482 HTTP/1.1\n"));
     expect(getSandbox).toHaveBeenCalledTimes(1);
     expect(read).toHaveBeenCalledWith(
       "/workspace/evidence/idor.http",
       expect.objectContaining({ format: "stream", user: "user" }),
     );
+
+    // HTTP chunks can split the bytes of a single UTF-8 character.
+    const wire = Buffer.concat([
+      Buffer.from(
+        "GET /stream HTTP/1.1\r\nHost: app.example.test\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n",
+      ),
+      Buffer.from([0xc3]),
+      Buffer.from("\r\n1\r\n"),
+      Buffer.from([0xa9]),
+      Buffer.from("\r\n0\r\n\r\n"),
+    ]);
+    read.mockResolvedValueOnce(streamOf(wire));
+    const captured = await passed.readCaptureFile!("/workspace/utf8.http");
+    const { captureContainsStepExchange } =
+      await import("@/lib/findings/bounty-capture-verification");
+    const step = {
+      request: {
+        method: "GET",
+        url: "https://app.example.test/stream",
+        headers: [],
+      },
+      response: { status: 200, headers: [], body: "é" },
+    };
+    expect(captureContainsStepExchange(captured!, step)).toBe(true);
+    expect(
+      captureContainsStepExchange(captured!, {
+        ...step,
+        response: { ...step.response, body: "wrong" },
+      }),
+    ).toBe(false);
 
     // Binary content and failing sandbox reads fail closed as null.
     read.mockResolvedValueOnce(streamOf("HTTP/1.1 200 OK\0binary"));
@@ -279,6 +311,31 @@ describe("compose_bounty_report", () => {
       await passed.readCaptureFile!("/workspace/evidence/missing.http"),
     ).toBeNull();
   });
+
+  it.each([false, true])(
+    "skips unbounded reads when stat is unavailable (native relay %s)",
+    async (native) => {
+      const read = jest.fn().mockResolvedValue("unbounded");
+      const getSandbox = async () => ({
+        sandbox: {
+          sandboxKind: "centrifugo",
+          supportsNativeFileRelay: () => native,
+          files: { read, readText: read },
+        },
+      });
+      compose.mockResolvedValue({
+        success: false,
+        error: "conflict",
+        message: "x",
+      });
+      await run(input(), { ...context, sandboxManager: { getSandbox } });
+      const passed = compose.mock.calls[0][0] as {
+        readCaptureFile: (path: string) => Promise<unknown>;
+      };
+      expect(await passed.readCaptureFile("/workspace/sample.http")).toBeNull();
+      expect(read).not.toHaveBeenCalled();
+    },
+  );
 
   it("stats oversized native files before readText, rejects truncated reads, forwards deadline signal, and aborts pending getSandbox", async () => {
     const stat = jest.fn<any>();

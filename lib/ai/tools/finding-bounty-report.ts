@@ -212,7 +212,7 @@ const readBoundedStream = async (
   stream: ReadableStream<Uint8Array>,
   maxBytes: number,
   signal?: AbortSignal,
-): Promise<string | null> => {
+): Promise<Uint8Array | null> => {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -238,8 +238,7 @@ const readBoundedStream = async (
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  const decoded = new TextDecoder("utf-8", { ignoreBOM: true }).decode(merged);
-  return decoded.includes("\0") ? null : decoded;
+  return merged.includes(0) ? null : merged;
 };
 
 const withTimeoutSignal = (abortSignal?: AbortSignal): AbortSignal => {
@@ -275,7 +274,7 @@ const readFromSandbox = async (
   sandbox: AnySandbox,
   path: string,
   abortSignal?: AbortSignal,
-): Promise<string | null> => {
+): Promise<string | Uint8Array | null> => {
   const signal = withTimeoutSignal(abortSignal);
   if (isCentrifugoSandbox(sandbox) && sandbox.supportsNativeFileRelay?.()) {
     const nativeFiles = sandbox.files as unknown as {
@@ -301,24 +300,24 @@ const readFromSandbox = async (
         error?: string;
       }>;
     };
-    if (nativeFiles.readText) {
+    if (nativeFiles.readText && nativeFiles.stat) {
       // Stat first so oversized or non-regular files fail closed without
       // triggering a full disk line-count scan in the desktop reader.
-      if (nativeFiles.stat) {
-        const info = await raceSignal(
-          nativeFiles.stat(path, {
-            signal,
-            timeoutMs: CAPTURE_READ_TIMEOUT_MS,
-          }),
+      const info = await raceSignal(
+        nativeFiles.stat(path, {
           signal,
-        );
-        if (
-          info.kind !== "file" ||
-          typeof info.sizeBytes !== "number" ||
-          info.sizeBytes > MAX_CAPTURE_FILE_BYTES
-        ) {
-          return null;
-        }
+          timeoutMs: CAPTURE_READ_TIMEOUT_MS,
+        }),
+        signal,
+      );
+      if (
+        info.kind !== "file" ||
+        typeof info.sizeBytes !== "number" ||
+        !Number.isSafeInteger(info.sizeBytes) ||
+        info.sizeBytes < 0 ||
+        info.sizeBytes > MAX_CAPTURE_FILE_BYTES
+      ) {
+        return null;
       }
       const payload = await raceSignal(
         nativeFiles.readText(path, {
@@ -334,6 +333,7 @@ const readFromSandbox = async (
         payload.tooLarge ||
         payload.truncated ||
         typeof payload.content !== "string" ||
+        Buffer.byteLength(payload.content, "utf8") > MAX_CAPTURE_FILE_BYTES ||
         payload.content.includes("\0")
       ) {
         return null;
@@ -370,21 +370,9 @@ const readFromSandbox = async (
     return null;
   }
 
-  const genericFiles = (
-    sandbox as unknown as {
-      files?: { read?: (target: string) => Promise<string> };
-    }
-  ).files;
-  if (typeof genericFiles?.read !== "function") return null;
-  const content = await raceSignal(genericFiles.read(path), signal);
-  if (
-    typeof content !== "string" ||
-    Buffer.byteLength(content, "utf8") > MAX_CAPTURE_FILE_BYTES ||
-    content.includes("\0")
-  ) {
-    return null;
-  }
-  return content;
+  // Command-only transports expose a whole-file read with no size bound.
+  // Leave provenance reconstructed when no bounded reader is available.
+  return null;
 };
 
 const createSandboxCaptureReader = (

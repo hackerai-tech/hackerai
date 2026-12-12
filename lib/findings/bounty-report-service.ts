@@ -47,7 +47,7 @@ export type BountyStepAgentInput = Omit<BountyStep, "provenance"> & {
 export type CaptureFileReader = (
   path: string,
   abortSignal?: AbortSignal,
-) => Promise<string | null>;
+) => Promise<string | Uint8Array | null>;
 
 /** What the Agent supplies; the finding supplies everything else. */
 export type BountyReportAgentInput = {
@@ -198,8 +198,8 @@ const resolveStepProvenances = async (
   if (!readCaptureFile || !finding.evidence_refs?.length) {
     return steps.map(() => "reconstructed");
   }
-  const cache = new Map<string, Promise<string | null>>();
-  const loadFile = (path: string): Promise<string | null> => {
+  const cache = new Map<string, ReturnType<CaptureFileReader>>();
+  const loadFile = (path: string) => {
     let pending = cache.get(path);
     if (!pending) {
       pending = Promise.resolve()
