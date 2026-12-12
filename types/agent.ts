@@ -770,6 +770,8 @@ export interface ToolContext {
   ptySessionManager: PtySessionManager;
   /** Caps aggregated xterm diagnostics across this request or durable task run. */
   ptyParserLogBudget?: PtyParserLogBudget;
+  /** Redacts active saved-login values before PTY formatting can wrap or truncate them. */
+  redactSavedLoginText?: (text: string) => string;
   mode: ChatMode;
   /** Configured model key for this request, used for model-aware tool capabilities. */
   modelName?: string;

@@ -3827,6 +3827,112 @@ describe("saving the login on exit", () => {
     expect(actions.at(-1)).not.toHaveProperty("saveLogin");
     expect(actions.at(-1)?.requestId).not.toBe(rejectedRequestId);
   });
+
+  it("clears the save login draft and replacement target when sessionId changes", async () => {
+    mockSavedLoginsEnabled = true;
+    startSavedLoginReauth(
+      {
+        _id: "saved_logins:1" as SavedLoginSummary["_id"],
+        scope: "personal",
+        name: "Staging admin",
+        account_role: "admin",
+        origins: ["https://staging.example.test"],
+        check_path: "/secure",
+        identity_marker: "Welcome",
+        status: "logged_out",
+        cookie_count: 1,
+        storage_origin_count: 0,
+        state_bytes: 100,
+        created_at: 1,
+        updated_at: 1,
+      },
+      "chat",
+    );
+    try {
+      const view = render(
+        <AgentBrowserPreview
+          chatId="chat"
+          agentId="parent"
+          liveSelection
+          browserRequested
+          runActive
+        />,
+      );
+      await act(async () => {});
+      await takeControl();
+      fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+      await act(async () => {});
+      expect(
+        screen.getByRole("checkbox", { name: /Save this login/ }),
+      ).toBeChecked();
+      expect(screen.getByLabelText("Name")).toHaveValue("Staging admin");
+
+      // Clear reauth so only the component's local saveLoginDraft could leak
+      // session A's draft and replaceSavedLoginId into session B.
+      act(() => {
+        clearSavedLoginReauth();
+      });
+
+      mockSession = { sessionId: "session-b", state: "agent" };
+      view.rerender(
+        <AgentBrowserPreview
+          chatId="chat"
+          agentId="parent"
+          liveSelection
+          browserRequested
+          runActive
+        />,
+      );
+      await act(async () => {});
+
+      await takeControl();
+      fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+      await act(async () => {});
+      expect(
+        screen.getByRole("checkbox", { name: /Save this login/ }),
+      ).not.toBeChecked();
+
+      fireEvent.click(
+        screen.getByRole("checkbox", { name: /Save this login/ }),
+      );
+      expect(screen.getByLabelText("Name")).toHaveValue("");
+      expect(screen.getByLabelText("Account role")).toHaveValue("");
+      expect(screen.getByLabelText("Sites")).toHaveValue("");
+
+      fireEvent.change(screen.getByLabelText("Name"), {
+        target: { value: "Fresh login" },
+      });
+      fireEvent.change(screen.getByLabelText("Account role"), {
+        target: { value: "member" },
+      });
+      fireEvent.change(screen.getByLabelText("Sites"), {
+        target: { value: "https://fresh.example.test" },
+      });
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Send and continue" }),
+        );
+      });
+
+      expect(actions.at(-1)).toMatchObject({
+        action: "resume",
+        grant: "grant-a",
+        saveLogin: {
+          name: "Fresh login",
+          accountRole: "member",
+          origins: ["https://fresh.example.test"],
+          scope: "personal",
+        },
+      });
+      expect(actions.at(-1)?.saveLogin).not.toHaveProperty(
+        "replaceSavedLoginId",
+      );
+    } finally {
+      act(() => {
+        clearSavedLoginReauth();
+      });
+    }
+  });
 });
 
 describe("wire-byte polling optimizations", () => {

@@ -31,7 +31,15 @@ import { createInteractTerminalSession } from "../interact-terminal-session";
 import { createRunTerminalCmd } from "../run-terminal-cmd";
 import { createCommandSessionHandle } from "../utils/command-session-handle";
 import type { PtyHandle } from "../utils/e2b-pty-adapter";
-import { PtySessionManager } from "../utils/pty-session-manager";
+import {
+  DEFAULT_PTY_COLS,
+  PtySessionManager,
+} from "../utils/pty-session-manager";
+import { guardSavedLoginOutput } from "@/lib/saved-logins/shared/output-guard";
+import {
+  SAVED_LOGIN_REDACTION,
+  SavedLoginRedactor,
+} from "@/lib/saved-logins/shared/redactor";
 import type { PtyExitResult } from "../utils/pty-exited-promise";
 import { hasUncertainProviderToolOutcome } from "@/lib/chat/agent-long-provider-retry";
 
@@ -1619,5 +1627,71 @@ describe("interact_terminal_session — PTY action dispatch", () => {
       .filter((w: any) => w?.type === "data-terminal")
       .reduce((sum, w: any) => sum + String(w.data?.terminal ?? "").length, 0);
     expect(sendTerminalBytes).toBe(0);
+  });
+
+  test("redacts a saved login token longer than DEFAULT_PTY_COLS across sessionSnapshot and wait/view results", async () => {
+    const longToken = `synthetic-long-session-${"K".repeat(DEFAULT_PTY_COLS + 25)}-end88`;
+    const redactor = new SavedLoginRedactor();
+    redactor.add([longToken]);
+
+    const e2b = makeFakeE2BSandbox();
+    const handle = makeFakeHandle();
+    const { context, writerWrites } = makeContext({ sandbox: e2b });
+    const guarded = guardSavedLoginOutput(context.writer, redactor);
+    context.writer = guarded.writer;
+    context.redactSavedLoginText = (text) => redactor.redact(text);
+
+    const sessionId = await createSession(context, handle);
+    const tools = guarded.guardTools({
+      interact_terminal_session: createInteractTerminalSession(context),
+    });
+    const tool = tools.interact_terminal_session as ReturnType<
+      typeof createInteractTerminalSession
+    >;
+
+    // Prior context is consumed before waitForOutput. Deliver this delta
+    // during the wait so truncating first would leave a partial token.
+    const head = Math.floor(8192 * 0.7);
+    const delta = "x".repeat(head - 40) + longToken + "y".repeat(3000);
+    mockWaitForOutput.mockImplementationOnce(async (...args) => {
+      handle.emit(new TextEncoder().encode(delta));
+      return immediateWaitForOutput(...args);
+    });
+
+    const waitRes = (await runTool(tool, {
+      action: "wait",
+      session: sessionId,
+      timeout: 0.05,
+    })) as { result: { output: string; sessionSnapshot: string } };
+    expect(waitRes.result.output).toContain(SAVED_LOGIN_REDACTION);
+    expect(waitRes.result.output).toContain("[truncated");
+    expect(waitRes.result.output).not.toContain("synthetic-long-session-");
+    expect(waitRes.result.output).not.toContain("-end88");
+    expect(waitRes.result.sessionSnapshot).toContain(SAVED_LOGIN_REDACTION);
+    expect(waitRes.result.sessionSnapshot).not.toContain(
+      "synthetic-long-session-",
+    );
+    expect(waitRes.result.sessionSnapshot).not.toContain("-end88");
+
+    const viewRes = (await runTool(tool, {
+      action: "view",
+      session: sessionId,
+    })) as { result: { output: string; sessionSnapshot: string } };
+    expect(viewRes.result.output).toContain(SAVED_LOGIN_REDACTION);
+    expect(viewRes.result.output).not.toContain("synthetic-long-session-");
+    expect(viewRes.result.output).not.toContain("-end88");
+    expect(viewRes.result.sessionSnapshot).toContain(SAVED_LOGIN_REDACTION);
+    expect(viewRes.result.sessionSnapshot).not.toContain(
+      "synthetic-long-session-",
+    );
+    expect(viewRes.result.sessionSnapshot).not.toContain("-end88");
+
+    const streamed = writerWrites
+      .filter((w: any) => w?.type === "data-terminal")
+      .map((w: any) => String(w.data?.terminal ?? ""))
+      .join("");
+    expect(streamed).toContain(SAVED_LOGIN_REDACTION);
+    expect(streamed).not.toContain("synthetic-long-session-");
+    expect(streamed).not.toContain("-end88");
   });
 });

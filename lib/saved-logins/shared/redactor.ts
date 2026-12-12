@@ -22,12 +22,9 @@ const wellFormed = (value: string) =>
 /** Every form in which output can carry the value. Never throws. */
 const valueForms = (value: string) => {
   const safe = wellFormed(value);
-  return [
-    value,
-    safe,
-    encodeURIComponent(safe),
-    JSON.stringify(value).slice(1, -1),
-  ];
+  const json1 = JSON.stringify(value).slice(1, -1);
+  const json2 = JSON.stringify(json1).slice(1, -1);
+  return [value, safe, encodeURIComponent(safe), json1, json2];
 };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> => {
@@ -73,10 +70,48 @@ export class SavedLoginRedactor {
     this.pattern = new RegExp(sorted.map(escapeRegExp).join("|"), "g");
   }
 
+  /**
+   * Finds the earliest match at or after `from` and merges any saved values
+   * starting inside it that extend further, so partially overlapping values
+   * mask as one span without leaking either tail.
+   */
+  private nextMergedMatch(
+    text: string,
+    from: number,
+  ): { start: number; end: number } | null {
+    const pattern = this.pattern;
+    if (!pattern) return null;
+    pattern.lastIndex = from;
+    const match = pattern.exec(text);
+    if (!match) return null;
+    const start = match.index;
+    let end = start + match[0].length;
+    for (let j = start + 1; j < end; j++) {
+      const candidates = this.byFirstChar.get(text[j]);
+      if (!candidates) continue;
+      for (const value of candidates) {
+        if (j + value.length <= end) break;
+        if (text.startsWith(value, j)) {
+          end = j + value.length;
+          break;
+        }
+      }
+    }
+    return { start, end };
+  }
+
   redact(text: string): string {
-    return this.pattern
-      ? text.replace(this.pattern, SAVED_LOGIN_REDACTION)
-      : text;
+    if (!this.pattern) return text;
+    let match = this.nextMergedMatch(text, 0);
+    if (!match) return text;
+    let out = "";
+    let position = 0;
+    while (match) {
+      out += text.slice(position, match.start) + SAVED_LOGIN_REDACTION;
+      position = match.end;
+      match = this.nextMergedMatch(text, position);
+    }
+    return out + text.slice(position);
   }
 
   /**
@@ -134,38 +169,33 @@ export class SavedLoginRedactor {
    */
   stream(): RedactionStream {
     let carry = "";
+    // A match can extend into the undecided suffix. Emit its marker once
+    // and remember how far it covers the suffix, even across many chunks.
+    let maskedPrefix = 0;
+    const consume = (text: string, cut: number) => {
+      let out = "";
+      let position = maskedPrefix;
+      let scan = 0;
+      while (scan < cut) {
+        const match = this.nextMergedMatch(text, scan);
+        if (!match || match.start >= cut) break;
+        if (match.start >= position) {
+          out += text.slice(position, match.start) + SAVED_LOGIN_REDACTION;
+        }
+        position = Math.max(position, match.end);
+        scan = match.end;
+      }
+      carry = text.slice(cut);
+      maskedPrefix = Math.max(0, position - cut);
+      return out + text.slice(position, cut);
+    };
     return {
       push: (chunk) => {
-        const pattern = this.pattern;
-        if (!pattern) {
-          const out = carry + chunk;
-          carry = "";
-          return out;
-        }
+        if (!this.pattern) return chunk;
         const text = carry + chunk;
-        // No suffix starting before `cut` is a strict prefix of any saved value,
-        // so matches starting before `cut` cannot grow or be superseded by a
-        // longer overlapping value arriving in later chunks.
-        const cut = text.length - this.trailingPrefixLength(text);
-        let out = "";
-        let position = 0;
-        for (const match of text.matchAll(pattern)) {
-          if (match.index >= cut) break;
-          out += text.slice(position, match.index) + SAVED_LOGIN_REDACTION;
-          position = match.index + match[0].length;
-        }
-        if (position < cut) {
-          out += text.slice(position, cut);
-          position = cut;
-        }
-        carry = text.slice(position);
-        return out;
+        return consume(text, text.length - this.trailingPrefixLength(text));
       },
-      flush: () => {
-        const out = this.redact(carry);
-        carry = "";
-        return out;
-      },
+      flush: () => consume(carry, carry.length),
     };
   }
 }
