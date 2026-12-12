@@ -619,15 +619,29 @@ describe("in-band peek bounds", () => {
     expect(doStream).toHaveBeenCalledTimes(1);
   });
 
-  it("forwards without retrying once the metadata bound is exhausted", async () => {
+  const metadataParts = (length: number) =>
+    Array.from({ length }, (_, i) => ({
+      type: "response-metadata",
+      id: `gen-${i}`,
+    }));
+
+  it("replaces the rejected call after exactly eight metadata parts", async () => {
+    const replacement = { type: "response-metadata", id: "gen-retry" };
+    const { model, doStream } = wrap(providerStream([replacement]).stream);
+    const rejected = providerStream([
+      ...metadataParts(8),
+      { type: "error", error: { code: 413, message: MARKER } },
+    ]);
+    doStream.mockResolvedValueOnce({ stream: rejected.stream as never });
+    const reader = (await model.doStream(params)).stream.getReader();
+    expect(doStream).toHaveBeenCalledTimes(2);
+    expect((await reader.read()).value).toEqual(replacement);
+    expect((await reader.read()).done).toBe(true);
+  });
+
+  it("forwards the original error after exactly nine metadata parts", async () => {
     const error = { code: 413, message: MARKER };
-    const parts: Part[] = [
-      ...Array.from({ length: 20 }, (_, i) => ({
-        type: "response-metadata",
-        id: `gen-${i}`,
-      })),
-      { type: "error", error },
-    ];
+    const parts: Part[] = [...metadataParts(9), { type: "error", error }];
     const source = providerStream(parts);
     const { model, doStream } = wrap(source.stream);
     const result = await model.doStream(params);
