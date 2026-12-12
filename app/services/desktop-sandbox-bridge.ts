@@ -3530,10 +3530,12 @@ export class DesktopSandboxBridge {
               ...(ioChannel && { onAuthorizationIoDiagnostic: ioChannel }),
               ...(connectorChannel && {
                 onAuthorizationConnectorDiagnostic: connectorChannel,
-                // Older Windows builds ignore the opt-ins and keep v1, or
-                // v3 without the client retirement, which stays valid.
+                // Older Windows builds ignore the opt-ins and keep v1, v2
+                // without the TCP timing, or v3 without the client
+                // retirement, which stay valid.
                 ...(this.nativePlatform === "windows" && {
                   includeConnectorTcpProgress: true,
+                  includeConnectorTcpTiming: true,
                   includeConnectorPoolCheckout: true,
                   includeConnectorClientRetirement: true,
                 }),

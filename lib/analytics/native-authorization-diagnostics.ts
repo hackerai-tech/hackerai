@@ -192,6 +192,14 @@ const CONNECTOR_TCP_PROGRESS = [
 ] as const;
 const CONNECTOR_TCP_KEYS = [...CONNECTOR_KEYS, "tcpProgress"] as const;
 type ConnectorTcpProgress = (typeof CONNECTOR_TCP_PROGRESS)[number];
+/** v5: a `tcp_connected` call's first TCP attempt and stream offsets from
+ * its start, with its bounded TCP attempt count. All three or none. */
+const CONNECTOR_TCP_TIMING_KEYS = [
+  ...CONNECTOR_TCP_KEYS,
+  "tcpFirstAttemptMs",
+  "tcpConnectedMs",
+  "tcpAttempts",
+] as const;
 /** Positive only: absence is no trustworthy observation, never "not pooled". */
 const CONNECTOR_POOL_CHECKOUT = "observed";
 const CONNECTOR_POOL_KEYS = [...CONNECTOR_KEYS, "poolCheckout"] as const;
@@ -809,6 +817,10 @@ export interface NativeAuthorizationSendConnector {
   readonly attempts: number;
   readonly elapsedMs: number | null;
   readonly tcpProgress?: ConnectorTcpProgress;
+  /** Only beside `tcp_connected`: offsets from the single call's start. */
+  readonly tcpFirstAttemptMs?: number;
+  readonly tcpConnectedMs?: number;
+  readonly tcpAttempts?: number;
   /** This send checked out a pooled connection; not a written request. */
   readonly poolCheckout?: ConnectorPoolCheckout;
   /** Only beside `poolCheckout`: how this send's own lease settled. */
@@ -816,7 +828,7 @@ export interface NativeAuthorizationSendConnector {
 }
 
 export interface NativeAuthorizationConnectorDiagnostic {
-  readonly native_authorization_connector_version: 1 | 2 | 3 | 4;
+  readonly native_authorization_connector_version: 1 | 2 | 3 | 4 | 5;
   /** The connector's own state at the send failure; never a request write. */
   readonly native_authorization_connector_phase: ConnectorPhase;
   readonly native_authorization_connector_attempts: number;
@@ -828,6 +840,12 @@ export interface NativeAuthorizationConnectorDiagnostic {
   readonly native_authorization_connector_pool_checkout?: ConnectorPoolCheckout;
   /** Only v4: what that send's own lease settlement found. */
   readonly native_authorization_connector_client_retirement?: ConnectorClientRetirement;
+  /** Only v5, all three: the TCP offsets of a `tcp_connected` call. They
+   * tell a late TCP connection from a stall after it; never a TLS state or
+   * a written request. */
+  readonly native_authorization_connector_tcp_first_attempt_ms?: number;
+  readonly native_authorization_connector_tcp_connected_ms?: number;
+  readonly native_authorization_connector_tcp_attempts?: number;
 }
 
 const CONNECTOR_PROPERTIES = [
@@ -838,6 +856,9 @@ const CONNECTOR_PROPERTIES = [
   "native_authorization_connector_tcp_progress",
   "native_authorization_connector_pool_checkout",
   "native_authorization_connector_client_retirement",
+  "native_authorization_connector_tcp_first_attempt_ms",
+  "native_authorization_connector_tcp_connected_ms",
+  "native_authorization_connector_tcp_attempts",
 ] as const satisfies readonly (keyof NativeAuthorizationConnectorDiagnostic)[];
 
 export const NATIVE_AUTHORIZATION_CONNECTOR_PROPERTIES: ReadonlySet<string> =
@@ -878,6 +899,26 @@ function isConnectorTcpProgress(
   );
 }
 
+/** Offsets belong only to a Windows `tcp_connected` single call, in order
+ * within its own time, with 1..8 TCP attempts. */
+const isConnectorTcpTiming = (
+  progress: unknown,
+  elapsedMs: unknown,
+  firstAttemptMs: unknown,
+  connectedMs: unknown,
+  tcpAttempts: unknown,
+): boolean =>
+  progress === "tcp_connected" &&
+  isElapsed(elapsedMs) &&
+  isElapsed(firstAttemptMs) &&
+  isElapsed(connectedMs) &&
+  firstAttemptMs <= connectedMs &&
+  connectedMs <= elapsedMs &&
+  typeof tcpAttempts === "number" &&
+  Number.isSafeInteger(tcpAttempts) &&
+  tcpAttempts >= 1 &&
+  tcpAttempts <= MAX_CONNECTOR_ATTEMPTS;
+
 /** A pooled checkout belongs only to a Windows send that made no connector
  * call; the send receipt must also be a timeout where both are joined. */
 const isConnectorPoolCheckout = (
@@ -895,7 +936,8 @@ const isConnectorClientRetirement = (
   CONNECTOR_CLIENT_RETIREMENTS.some((value) => value === retirement);
 
 /** Copy only the closed native connector schema. The headers path stays v1.
- * v4 is accepted only where v3 is, and only with its closed settlement. */
+ * v4 is accepted only where v3 is, and only with its closed settlement; v5
+ * only where v2 is `tcp_connected`, and only with its ordered offsets. */
 export function parseNativeAuthorizationSendConnector(
   value: unknown,
   platform: string | null,
@@ -910,6 +952,42 @@ export function parseNativeAuthorizationSendConnector(
       windows && !tcp && !pool
         ? readClosedObject(value, CONNECTOR_RETIREMENT_KEYS)
         : null;
+    const timed =
+      windows && !tcp && !pool && !retired
+        ? readClosedObject(value, CONNECTOR_TCP_TIMING_KEYS)
+        : null;
+    if (timed) {
+      const [
+        version,
+        phase,
+        attempts,
+        elapsedMs,
+        tcpProgress,
+        tcpFirstAttemptMs,
+        tcpConnectedMs,
+        tcpAttempts,
+      ] = timed;
+      return version === 5 &&
+        isConnector(phase, attempts, elapsedMs) &&
+        isConnectorTcpProgress(tcpProgress, phase, attempts, platform) &&
+        isConnectorTcpTiming(
+          tcpProgress,
+          elapsedMs,
+          tcpFirstAttemptMs,
+          tcpConnectedMs,
+          tcpAttempts,
+        )
+        ? (Object.freeze({
+            phase,
+            attempts,
+            elapsedMs,
+            tcpProgress,
+            tcpFirstAttemptMs,
+            tcpConnectedMs,
+            tcpAttempts,
+          }) as NativeAuthorizationSendConnector)
+        : null;
+    }
     const values = legacy ?? tcp ?? pool ?? retired;
     if (!values) return null;
     const [version, phase, attempts, elapsedMs, extra, retirement] = values;
@@ -949,7 +1027,9 @@ export function nativeAuthorizationConnectorDiagnostic(
           ? 3
           : connector.tcpProgress === undefined
             ? 1
-            : 2,
+            : connector.tcpFirstAttemptMs === undefined
+              ? 2
+              : 5,
     native_authorization_connector_phase: connector.phase,
     native_authorization_connector_attempts: connector.attempts,
     native_authorization_connector_elapsed_ms: connector.elapsedMs,
@@ -969,13 +1049,23 @@ export function nativeAuthorizationConnectorDiagnostic(
           native_authorization_connector_client_retirement:
             connector.clientRetirement,
         }),
+    ...(connector.tcpFirstAttemptMs === undefined
+      ? {}
+      : {
+          native_authorization_connector_tcp_first_attempt_ms:
+            connector.tcpFirstAttemptMs,
+          native_authorization_connector_tcp_connected_ms:
+            connector.tcpConnectedMs,
+          native_authorization_connector_tcp_attempts: connector.tcpAttempts,
+        }),
   });
 }
 
 /** Read the complete connector group from any property bag's own data
  * properties, or nothing at all. Callers join it only to a valid v1 group;
  * a missing group is unknown, never `not_started`. Versions 3 and 4 need
- * a send timeout. Version 4 also requires a non-connect error. */
+ * a send timeout. Version 4 also requires a non-connect error. Version 5
+ * needs all three offsets of a valid `tcp_connected` progress. */
 export function readNativeAuthorizationConnector(
   source: unknown,
   diagnostic: Pick<
@@ -996,20 +1086,36 @@ export function readNativeAuthorizationConnector(
       tcpProgress,
       poolCheckout,
       clientRetirement,
+      tcpFirstAttemptMs,
+      tcpConnectedMs,
+      tcpAttempts,
     ] = readDataProperties(source, CONNECTOR_PROPERTIES);
     if (!isConnector(phase, attempts, elapsedMs)) return null;
     const hasTcp = Object.hasOwn(source, CONNECTOR_PROPERTIES[4]);
     const hasPool = Object.hasOwn(source, CONNECTOR_PROPERTIES[5]);
     const hasRetirement = Object.hasOwn(source, CONNECTOR_PROPERTIES[6]);
+    const hasTiming = CONNECTOR_PROPERTIES.slice(7).some((key) =>
+      Object.hasOwn(source, key),
+    );
     if (
       version === 1
-        ? hasTcp || hasPool || hasRetirement
-        : version === 2
+        ? hasTcp || hasPool || hasRetirement || hasTiming
+        : version === 2 || version === 5
           ? hasPool ||
             hasRetirement ||
-            !isConnectorTcpProgress(tcpProgress, phase, attempts, platform)
+            !isConnectorTcpProgress(tcpProgress, phase, attempts, platform) ||
+            (version === 2
+              ? hasTiming
+              : !isConnectorTcpTiming(
+                  tcpProgress,
+                  elapsedMs,
+                  tcpFirstAttemptMs,
+                  tcpConnectedMs,
+                  tcpAttempts,
+                ))
           : (version === 3 ? hasRetirement : version !== 4) ||
             hasTcp ||
+            hasTiming ||
             diagnostic.native_authorization_send_timeout !== true ||
             !isConnectorPoolCheckout(poolCheckout, phase, platform) ||
             (version === 4 &&
@@ -1021,7 +1127,10 @@ export function readNativeAuthorizationConnector(
       phase,
       attempts,
       elapsedMs,
-      ...(version === 2 ? { tcpProgress } : {}),
+      ...(version === 2 || version === 5 ? { tcpProgress } : {}),
+      ...(version === 5
+        ? { tcpFirstAttemptMs, tcpConnectedMs, tcpAttempts }
+        : {}),
       ...(version === 3 || version === 4 ? { poolCheckout } : {}),
       ...(version === 4 ? { clientRetirement } : {}),
     } as NativeAuthorizationSendConnector);
