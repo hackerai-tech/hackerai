@@ -229,6 +229,8 @@ describe("startup compaction through the real AI SDK", () => {
       });
       expect(result.needsSummarization).toBe(true);
       expect(inference.doGenerateCalls).toHaveLength(1);
+      expect(inference.doGenerateCalls[0].maxOutputTokens).toBe(16_384);
+      expect(deepSeek.doGenerateCalls[0].maxOutputTokens).toBe(8_192);
       expect(inference.doGenerateCalls[0].providerOptions).toEqual({
         inference: { reasoningEffort: "low" },
       });

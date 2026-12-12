@@ -104,7 +104,7 @@ describe("compaction model assignment and telemetry", () => {
       expect(assignment.fallbackModel).toBeUndefined();
     },
   );
-  it("uses GLM for every authorization context without a flag lookup when Inference is not configured", async () => {
+  it("uses GLM for every authorization context without an Inference flag lookup when Inference is not configured", async () => {
     for (const platformAuthorized of [false, true]) {
       const policy = new CompactionModelPolicy({
         ...context,
@@ -130,7 +130,12 @@ describe("compaction model assignment and telemetry", () => {
       );
       mockEvent.mockClear();
     }
-    expect(mockFlag).not.toHaveBeenCalled();
+    expect(mockFlag).not.toHaveBeenCalledWith(
+      "inference_cyber_v1",
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+    );
   });
   it("records safe provider rejection facts without response content", async () => {
     const policy = new CompactionModelPolicy(context);
@@ -330,7 +335,14 @@ describe("compaction model assignment and telemetry", () => {
     const first = await policy.resolve();
     mockFlag.mockResolvedValue(false);
     expect(await policy.resolve()).toBe(first);
-    expect(mockFlag).toHaveBeenCalledTimes(1);
+    expect(first.largeSummary).toBe(true);
+    expect(mockFlag).toHaveBeenCalledTimes(2);
+    expect(mockFlag).toHaveBeenCalledWith(
+      "summary-output-16k-v1",
+      "test-user",
+      undefined,
+      { sendFeatureFlagEvents: false },
+    );
     expect(mockFlag).toHaveBeenCalledWith(
       "inference_cyber_v1",
       "test-user",
