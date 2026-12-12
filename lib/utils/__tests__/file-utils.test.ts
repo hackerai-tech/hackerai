@@ -56,6 +56,11 @@ describe("file-utils preview classification", () => {
     ["setup.csh", "application/x-csh"],
     ["Module.pm", ""],
     ["script.pl", ""],
+    ["setup.PS1", ""],
+    ["build.bat", "application/octet-stream"],
+    ["install.cmd", ""],
+    ["script", "application/x-powershell"],
+    ["script", "application/x-bat"],
   ])("previews %s (type %j) as text", (fileName, type) => {
     const file = new File(["print 1;\n"], fileName, { type });
 

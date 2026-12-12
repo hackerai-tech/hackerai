@@ -88,6 +88,22 @@ export function trimTrailingIncompleteUtf8(
   return bytes;
 }
 
+function utf16BomEncoding(bytes: Uint8Array): "utf-16le" | "utf-16be" | null {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) return "utf-16le";
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) return "utf-16be";
+  return null;
+}
+
+/**
+ * Decode preview bytes as UTF-16 when they start with a UTF-16 BOM, otherwise
+ * UTF-8. For truncated prefixes, streaming omits an incomplete final character.
+ */
+export function decodePreviewText(bytes: Uint8Array, truncated: boolean) {
+  return new TextDecoder(utf16BomEncoding(bytes) ?? "utf-8").decode(bytes, {
+    stream: truncated,
+  });
+}
+
 async function readUpToBytes(
   response: Response,
   maxBytes: number,
@@ -229,6 +245,10 @@ export async function fetchRangePreviewBytes(
       exceededLimit || (contentLength !== null && contentLength > maxBytes);
   }
 
-  const bytes = truncated ? trimTrailingIncompleteUtf8(rawBytes) : rawBytes;
+  // UTF-8 trimming would drop valid UTF-16 bytes such as a final 0xe9.
+  const bytes =
+    truncated && !utf16BomEncoding(rawBytes)
+      ? trimTrailingIncompleteUtf8(rawBytes)
+      : rawBytes;
   return { bytes, truncated, status };
 }

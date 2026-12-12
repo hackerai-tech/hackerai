@@ -21,6 +21,8 @@ describe("FileContentViewer", () => {
       configurable: true,
       value: jest.fn((start = 0, end = contents.length) => ({
         text: jest.fn(async () => contents.slice(start, end)),
+        arrayBuffer: async () =>
+          new TextEncoder().encode(contents.slice(start, end)).buffer,
       })),
     });
 
@@ -172,6 +174,52 @@ describe("FileContentViewer", () => {
     ).toBeInTheDocument();
     expect(createObjectURL).not.toHaveBeenCalled();
     expect(container.querySelector("iframe")).not.toBeInTheDocument();
+  });
+
+  it("reads a PowerShell file with a UTF-16LE byte order mark", async () => {
+    const bytes = Uint8Array.of(0xff, 0xfe, 0x23, 0, 0x20, 0, 0xe9, 0);
+    const file = new File([bytes], "setup.ps1");
+    // jsdom lacks the browser's Blob reading methods.
+    jest.spyOn(file, "slice").mockReturnValue(
+      Object.assign(new Blob([bytes]), {
+        text: async () => new TextDecoder().decode(bytes),
+        arrayBuffer: async () => bytes.buffer,
+      }),
+    );
+    renderViewer(file);
+    expect(await screen.findByText("# é")).toBeVisible();
+  });
+
+  it("keeps the final UTF-16BE character in a partial PowerShell draft", async () => {
+    const originalFetch = global.fetch;
+    const bytes = Uint8Array.of(0xfe, 0xff, 0, 0x23, 0, 0x20, 0, 0xe9);
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      status: 206,
+      headers: new Headers({ "content-range": "bytes 0-7/20" }),
+      arrayBuffer: async () => bytes.buffer,
+    });
+    try {
+      const file = { name: "draft.ps1", type: "", size: 20, lastModified: 0 };
+      render(
+        <FileUrlCacheProvider
+          getCachedUrl={() => "https://example.com/draft"}
+          setCachedUrl={() => undefined}
+        >
+          <FileContentViewer
+            isOpen
+            onClose={() => undefined}
+            file={file}
+            fileName={file.name}
+            fileId="draft"
+          />
+        </FileUrlCacheProvider>,
+      );
+      expect(await screen.findByText("# é")).toBeVisible();
+      expect(screen.getByText(/Preview truncated/)).toBeVisible();
+    } finally {
+      global.fetch = originalFetch;
+    }
   });
 
   it("fetches restored S3 text drafts with Range: bytes=0-524287 and marks 206 Partial Content truncated", async () => {

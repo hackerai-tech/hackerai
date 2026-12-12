@@ -17,7 +17,9 @@ function makeTextFile(contents: string): File {
   const file = new File([contents], "notes.txt", { type: "text/plain" });
   Object.defineProperty(file, "slice", {
     configurable: true,
-    value: () => ({ text: async () => contents }),
+    value: () => ({
+      arrayBuffer: async () => new TextEncoder().encode(contents).buffer,
+    }),
   });
   return file;
 }
