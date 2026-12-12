@@ -1,5 +1,7 @@
 import { describe, expect, it } from "@jest/globals";
 import {
+  customerBalanceCoveredRenewal,
+  type CustomerBalanceRenewalInput,
   getInvoicePaidBucketResetMode,
   replacedSubscriptionPeriodFromUpdateInvoice,
   type SubscriptionInvoiceLineFacts,
@@ -251,5 +253,202 @@ describe("replacedSubscriptionPeriodFromUpdateInvoice", () => {
     },
   ])("rejects $name", ({ lines, reason }) => {
     expect(classify(lines)).toEqual({ kind: "not_applicable", reason });
+  });
+});
+
+describe("customerBalanceCoveredRenewal", () => {
+  const periodStart = 1_790_000_000;
+  const periodEnd = periodStart + 30 * 24 * 60 * 60;
+  const renewalLine: SubscriptionInvoiceLineFacts = {
+    subscriptionId: "sub_1",
+    priceId: "price_pro",
+    proration: false,
+    amount: 2_500,
+    quantity: 1,
+    periodStartSeconds: periodStart,
+    periodEndSeconds: periodEnd,
+  };
+  // Observed shape: a $25 renewal settled from a $40 credit balance.
+  const covered: CustomerBalanceRenewalInput = {
+    invoice: {
+      billing_reason: "subscription_cycle",
+      status: "paid",
+      paid_out_of_band: false,
+      total: 2_500,
+      amount_paid: 0,
+      amount_due: 0,
+      amount_remaining: 0,
+      starting_balance: -4_000,
+      ending_balance: -1_500,
+    },
+    lines: [renewalLine],
+    subscription: {
+      id: "sub_1",
+      status: "active",
+      singleItem: true,
+      monthly: true,
+      priceId: "price_pro",
+      unitAmount: 2_500,
+      quantity: 1,
+      currentPeriodStartSeconds: periodStart,
+      currentPeriodEndSeconds: periodEnd,
+    },
+  };
+  const withInvoice = (
+    invoice: Partial<CustomerBalanceRenewalInput["invoice"]>,
+  ) => ({
+    ...covered,
+    invoice: { ...covered.invoice, ...invoice },
+  });
+  const withSubscription = (
+    subscription: Partial<CustomerBalanceRenewalInput["subscription"]>,
+  ) => ({
+    ...covered,
+    subscription: { ...covered.subscription, ...subscription },
+  });
+  const withLine = (line: Partial<SubscriptionInvoiceLineFacts>) => ({
+    ...covered,
+    lines: [{ ...renewalLine, ...line }],
+  });
+
+  it("accepts a full-price current renewal paid from the credit balance", () => {
+    expect(customerBalanceCoveredRenewal(covered)).toEqual({ kind: "covered" });
+    // A balance that is exactly used up still covered the whole invoice.
+    expect(
+      customerBalanceCoveredRenewal(
+        withInvoice({ starting_balance: -2_500, ending_balance: 0 }),
+      ),
+    ).toEqual({ kind: "covered" });
+  });
+
+  it.each([
+    {
+      name: "a manual invoice",
+      input: withInvoice({ billing_reason: "manual" }),
+      reason: "not_a_renewal",
+    },
+    {
+      name: "a first subscription invoice",
+      input: withInvoice({ billing_reason: "subscription_create" }),
+      reason: "not_a_renewal",
+    },
+    {
+      name: "an invoice marked paid out of band",
+      input: withInvoice({ paid_out_of_band: true }),
+      reason: "invoice_not_paid_by_stripe",
+    },
+    {
+      name: "a fully discounted renewal",
+      input: withInvoice({
+        total: 0,
+        starting_balance: -4_000,
+        ending_balance: -4_000,
+      }),
+      reason: "non_positive_total",
+    },
+    {
+      name: "a balance that covered only part of the total",
+      input: withInvoice({
+        amount_due: 1_000,
+        amount_remaining: 1_000,
+        starting_balance: -1_500,
+        ending_balance: 0,
+      }),
+      reason: "amount_collected_or_outstanding",
+    },
+    {
+      name: "no credit balance before the invoice",
+      input: withInvoice({ starting_balance: 0, ending_balance: 2_500 }),
+      reason: "balance_did_not_cover_total",
+    },
+    {
+      name: "a balance change that differs from the total",
+      input: withInvoice({ ending_balance: -2_000 }),
+      reason: "balance_did_not_cover_total",
+    },
+    {
+      name: "a missing ending balance",
+      input: withInvoice({ ending_balance: null }),
+      reason: "balance_did_not_cover_total",
+    },
+    {
+      name: "a past-due subscription",
+      input: withSubscription({ status: "past_due" }),
+      reason: "subscription_not_single_monthly_item",
+    },
+    {
+      name: "an annual subscription",
+      input: withSubscription({ monthly: false }),
+      reason: "subscription_not_single_monthly_item",
+    },
+    {
+      name: "a subscription with several items",
+      input: withSubscription({ singleItem: false }),
+      reason: "subscription_not_single_monthly_item",
+    },
+    {
+      name: "a tiered Price without a unit amount",
+      input: withSubscription({ unitAmount: null }),
+      reason: "subscription_not_single_monthly_item",
+    },
+    {
+      name: "an extra invoice line",
+      input: {
+        ...covered,
+        lines: [renewalLine, { ...renewalLine, priceId: "price_addon" }],
+      },
+      reason: "unexpected_invoice_lines",
+    },
+    {
+      name: "a prorated line",
+      input: withLine({ proration: true }),
+      reason: "line_not_full_price_renewal",
+    },
+    {
+      name: "a line for another subscription",
+      input: withLine({ subscriptionId: "sub_other" }),
+      reason: "line_not_full_price_renewal",
+    },
+    {
+      name: "a line for a different Price",
+      input: withLine({ priceId: "price_other" }),
+      reason: "line_not_full_price_renewal",
+    },
+    {
+      name: "a line for a different quantity",
+      input: withLine({ quantity: 2, amount: 5_000 }),
+      reason: "line_not_full_price_renewal",
+    },
+    {
+      name: "a partly discounted renewal",
+      input: withInvoice({ total: 2_000, ending_balance: -2_000 }),
+      reason: "line_not_full_price_renewal",
+    },
+    {
+      name: "a renewal for an earlier period",
+      input: withLine({
+        periodStartSeconds: periodStart - 30 * 24 * 60 * 60,
+        periodEndSeconds: periodStart,
+      }),
+      reason: "period_not_current",
+    },
+    {
+      name: "a subscription without a current period",
+      input: withSubscription({ currentPeriodStartSeconds: undefined }),
+      reason: "period_not_current",
+    },
+    {
+      name: "a period end missing from both the line and the item",
+      input: {
+        ...withSubscription({ currentPeriodEndSeconds: undefined }),
+        lines: [{ ...renewalLine, periodEndSeconds: undefined }],
+      },
+      reason: "period_not_current",
+    },
+  ])("rejects $name", ({ input, reason }) => {
+    expect(customerBalanceCoveredRenewal(input)).toEqual({
+      kind: "not_applicable",
+      reason,
+    });
   });
 });
