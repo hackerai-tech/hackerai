@@ -41,6 +41,7 @@ import {
   readDesktopInvocationSpawnHintDiagnostic,
   readDesktopInvocationUnknownDiagnostic,
   readDesktopStreamFenceDiagnostic,
+  readDesktopStreamFenceProcessErrorSourceDiagnostic,
   readDesktopStreamFenceRendererCancelDiagnostic,
   readDesktopStreamFenceWindowsLeaderWaitDiagnostic,
   type DesktopInvocationAdmissionDiagnostic,
@@ -48,6 +49,7 @@ import {
   type DesktopInvocationSpawnHintDiagnostic,
   type DesktopInvocationUnknownDiagnostic,
   type DesktopStreamFenceDiagnostic,
+  type DesktopStreamFenceProcessErrorSourceDiagnostic,
   type DesktopStreamFenceRendererCancelDiagnostic,
   type DesktopStreamFenceWindowsLeaderWaitDiagnostic,
 } from "./desktop-invocation-rejection-diagnostics";
@@ -107,7 +109,8 @@ type DesktopAckSettlement = Readonly<AcknowledgedCommandSettlement> & {
   streamFence?: DesktopStreamFenceDiagnostic &
     Partial<
       DesktopStreamFenceRendererCancelDiagnostic &
-        DesktopStreamFenceWindowsLeaderWaitDiagnostic
+        DesktopStreamFenceWindowsLeaderWaitDiagnostic &
+        DesktopStreamFenceProcessErrorSourceDiagnostic
     >;
 };
 
@@ -439,6 +442,14 @@ export class DesktopAckTelemetry {
           result.streamFence,
           streamFence,
         );
+      // Only beside a validated `owner_process_error` origin on the same
+      // acknowledged terminal.
+      const processErrorSource =
+        readDesktopStreamFenceProcessErrorSourceDiagnostic(
+          result.streamFence,
+          streamFence,
+          result.terminalAcknowledged === true,
+        );
       this.capture(
         "desktop_ack_command_settled",
         {
@@ -489,6 +500,7 @@ export class DesktopAckTelemetry {
           ...streamFence,
           ...streamFenceRendererCancel,
           ...windowsLeaderWait,
+          ...processErrorSource,
         },
         dedupeKey,
       );

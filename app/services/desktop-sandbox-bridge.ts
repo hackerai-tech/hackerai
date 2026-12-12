@@ -88,6 +88,7 @@ import {
   desktopInvocationSpawnHintDiagnostic,
   desktopInvocationUnknownDiagnostic,
   desktopStreamFenceDiagnostic,
+  desktopStreamFenceProcessErrorSourceDiagnostic,
   desktopStreamFenceRendererCancelDiagnostic,
   desktopStreamFenceWindowsLeaderWaitDiagnostic,
   parseNativeStreamFenceRejection,
@@ -98,6 +99,7 @@ import {
   type DesktopStreamFenceCancelWaitOwnerPhase,
   type DesktopStreamFenceCleanupFailure,
   type DesktopStreamFenceOrigin,
+  type DesktopStreamFenceProcessErrorSource,
   type DesktopStreamFenceStopRequestSource,
   type DesktopStreamFenceWindowsLeaderState,
   type NativeStreamFenceDarwinStop,
@@ -3089,6 +3091,7 @@ export class DesktopSandboxBridge {
       null;
     let streamFenceDarwinStop: NativeStreamFenceDarwinStop | null = null;
     let windowsLeaderState: DesktopStreamFenceWindowsLeaderState | null = null;
+    let processErrorSource: DesktopStreamFenceProcessErrorSource | null = null;
     let sendReceipt: NativeAuthorizationSendReceipt | null = null;
     let sendCause: NativeAuthorizationSendCause | null = null;
     let sendTransport: NativeAuthorizationSendTransport | null = null;
@@ -3191,6 +3194,11 @@ export class DesktopSandboxBridge {
           streamFence,
           windowsLeaderState,
         );
+        const processErrorSourceDiagnostic =
+          desktopStreamFenceProcessErrorSourceDiagnostic(
+            streamFence,
+            processErrorSource,
+          );
         const rendererCancel =
           cancelAttempts &&
           desktopStreamFenceRendererCancelDiagnostic(
@@ -3222,6 +3230,7 @@ export class DesktopSandboxBridge {
                     ...streamFence,
                     ...rendererCancel,
                     ...windowsLeaderWait,
+                    ...processErrorSourceDiagnostic,
                   },
                 }),
               }),
@@ -3555,11 +3564,14 @@ export class DesktopSandboxBridge {
               // the taskkill opt-in only with both, and its root report
               // opt-in only with all three. An older native app ignores it
               // and keeps the v1 taskkill receipt, which is still accepted.
+              // The process error source opt-in, offered only beside the
+              // origin one, likewise leaves an older app's origin unchanged.
               ...(streamFenceOffered && {
                 includeStreamFenceOrigin: true,
                 includeStreamFenceCleanup: true,
                 includeStreamFenceWindowsTaskkill: true,
                 includeStreamFenceWindowsTaskkillRootReport: true,
+                includeStreamFenceProcessErrorSource: true,
               }),
               // Only with the origin opt-in, and only to Windows Desktop. An
               // older native app ignores it and keeps the origin alone. The
@@ -3609,6 +3621,7 @@ export class DesktopSandboxBridge {
           windowsLeaderState = streamFenceWindowsOffered
             ? (fenceRejection?.windowsLeaderState ?? null)
             : null;
+          processErrorSource = fenceRejection?.processErrorSource ?? null;
           if (invocationTrace.adapter) {
             // One read of the message yields every class.
             const rejection = classifyNativeInvocationRejectionMessage(error);
