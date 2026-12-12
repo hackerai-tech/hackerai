@@ -6,12 +6,14 @@ import {
   desktopInvocationSpawnHintDiagnostic,
   desktopInvocationUnknownDiagnostic,
   desktopStreamFenceDiagnostic,
+  desktopStreamFenceProcessErrorSourceDiagnostic,
   parseNativeStreamFenceRejection,
   readDesktopInvocationAdmissionDiagnostic,
   readDesktopInvocationRejectionDiagnostic,
   readDesktopInvocationSpawnHintDiagnostic,
   readDesktopInvocationUnknownDiagnostic,
   readDesktopStreamFenceDiagnostic,
+  readDesktopStreamFenceProcessErrorSourceDiagnostic,
   type DesktopInvocationRejectionDiagnostic,
   type DesktopInvocationUnknownDiagnostic,
 } from "../desktop-invocation-rejection-diagnostics";
@@ -3972,6 +3974,146 @@ describe("stream fence origin", () => {
         ])
           expect(read(changing(change))).toEqual(treeGroups);
       });
+    });
+  });
+
+  describe("process error source", () => {
+    const processError = { version: 1, origin: "owner_process_error" };
+    const sourceKey = "desktop_stream_fence_process_error_source_v1";
+    const processErrorGroup = {
+      desktop_stream_fence_version: 1,
+      desktop_stream_fence_origin: "owner_process_error",
+    };
+    /** A plain-looking rejection whose `streamFence` reads as `after` once
+     * `trigger` was read, as a hostile proxy could. */
+    const switching = (
+      target: Record<string, unknown>,
+      trigger: string,
+      key: string,
+      after: unknown,
+    ) => {
+      let triggered = false;
+      return new Proxy(target, {
+        getOwnPropertyDescriptor(object, property) {
+          const descriptor = Reflect.getOwnPropertyDescriptor(object, property);
+          if (property === trigger) triggered = true;
+          return property === key && triggered && descriptor
+            ? { ...descriptor, value: after }
+            : descriptor;
+        },
+      });
+    };
+
+    it.each(["unproven_launch", "process_error_cleanup"])(
+      "keeps the exact message and origin beside the closed %s source",
+      (source) => {
+        const parsed = parseNativeStreamFenceRejection({
+          ...rejection(processError),
+          streamFenceProcessErrorSource: { version: 1, source },
+        });
+        expect(parsed).toEqual({
+          message: STOP_UNCONFIRMED,
+          origin: "owner_process_error",
+          processErrorSource: source,
+        });
+        const fence = desktopStreamFenceDiagnostic(
+          authorizedUnknown,
+          stopUnconfirmed,
+          parsed!.origin,
+        );
+        expect(fence).toEqual(processErrorGroup);
+        expect(
+          desktopStreamFenceProcessErrorSourceDiagnostic(
+            fence,
+            parsed!.processErrorSource,
+          ),
+        ).toEqual({ [sourceKey]: source });
+      },
+    );
+
+    it("drops only the source when reading it changed the validated origin", () => {
+      const parsed = parseNativeStreamFenceRejection(
+        switching(
+          {
+            ...rejection(processError),
+            streamFenceProcessErrorSource: {
+              version: 1,
+              source: "unproven_launch",
+            },
+          },
+          "streamFenceProcessErrorSource",
+          "streamFence",
+          { version: 1, origin: "owner_timeout" },
+        ),
+      );
+      expect(parsed).toEqual({
+        message: STOP_UNCONFIRMED,
+        origin: "owner_process_error",
+      });
+    });
+
+    it("reads the property only beside its acknowledged origin, unchanged by the read", () => {
+      const fence = desktopStreamFenceDiagnostic(
+        authorizedUnknown,
+        stopUnconfirmed,
+        "owner_process_error",
+      );
+      const bag = { ...processErrorGroup, [sourceKey]: "unproven_launch" };
+      expect(
+        readDesktopStreamFenceProcessErrorSourceDiagnostic(bag, fence, true),
+      ).toEqual({ [sourceKey]: "unproven_launch" });
+      // An unacknowledged terminal, another origin, a different parent bag
+      // or a read that changed the origin never keeps it.
+      expect(
+        readDesktopStreamFenceProcessErrorSourceDiagnostic(bag, fence, false),
+      ).toBeNull();
+      const timeout = desktopStreamFenceDiagnostic(
+        authorizedUnknown,
+        stopUnconfirmed,
+        "owner_timeout",
+      );
+      expect(
+        desktopStreamFenceProcessErrorSourceDiagnostic(
+          timeout,
+          "unproven_launch",
+        ),
+      ).toBeNull();
+      expect(
+        readDesktopStreamFenceProcessErrorSourceDiagnostic(
+          { ...bag, desktop_stream_fence_origin: "owner_timeout" },
+          timeout,
+          true,
+        ),
+      ).toBeNull();
+      expect(
+        readDesktopStreamFenceProcessErrorSourceDiagnostic(
+          { ...bag, desktop_stream_fence_origin: "owner_timeout" },
+          fence,
+          true,
+        ),
+      ).toBeNull();
+      expect(
+        readDesktopStreamFenceProcessErrorSourceDiagnostic(
+          switching(
+            bag,
+            sourceKey,
+            "desktop_stream_fence_origin",
+            "owner_timeout",
+          ),
+          fence,
+          true,
+        ),
+      ).toBeNull();
+      const getter = { ...processErrorGroup } as Record<string, unknown>;
+      Object.defineProperty(getter, sourceKey, {
+        enumerable: true,
+        get() {
+          throw new Error("PRIVATE");
+        },
+      });
+      expect(
+        readDesktopStreamFenceProcessErrorSourceDiagnostic(getter, fence, true),
+      ).toBeNull();
     });
   });
 

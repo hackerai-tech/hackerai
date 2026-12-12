@@ -146,6 +146,15 @@ pub(crate) struct Unproven {
 }
 
 impl Unproven {
+    #[cfg(test)]
+    pub(crate) fn with_unexpected_resume(child: Child, job: StreamJob) -> Self {
+        Self {
+            child,
+            job: Some(job),
+            unexpected_resume: true,
+        }
+    }
+
     /// Never provable, whatever its cleanup confirms.
     pub(crate) fn may_have_run(&self) -> bool {
         self.unexpected_resume

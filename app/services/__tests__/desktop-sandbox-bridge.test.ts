@@ -15223,6 +15223,9 @@ describe("native authorization send receipt", () => {
       expect(calls[0]).not.toHaveProperty(
         "includeStreamFenceWindowsTaskkillRootReport",
       );
+      expect(calls[0]).not.toHaveProperty(
+        "includeStreamFenceProcessErrorSource",
+      );
       expect(sequencedFrames(replies[0])).toEqual([
         expect.objectContaining({ type: "error", message: "[object Object]" }),
       ]);
@@ -15250,6 +15253,9 @@ describe("native authorization send receipt", () => {
         );
         expect(calls[0]).not.toHaveProperty(
           "includeStreamFenceStopRequestSource",
+        );
+        expect(calls[0]).not.toHaveProperty(
+          "includeStreamFenceProcessErrorSource",
         );
         expect(sequencedFrames(replies[0])).toEqual([
           expect.objectContaining({ type: "error", message: stopUnconfirmed }),
@@ -15413,6 +15419,194 @@ describe("native authorization send receipt", () => {
           ).not.toContain("PRIVATE");
         },
       );
+    });
+
+    describe("process error source receipt", () => {
+      const processError = { version: 1, origin: "owner_process_error" };
+      const processErrorGroup = {
+        desktop_stream_fence_version: 1,
+        desktop_stream_fence_origin: "owner_process_error",
+      };
+      const sourceKey = "desktop_stream_fence_process_error_source_v1";
+      const sourceGetter = () => {
+        const hostile = { ...fenced(processError) } as Record<string, unknown>;
+        Object.defineProperty(hostile, "streamFenceProcessErrorSource", {
+          enumerable: true,
+          get() {
+            throw new Error("PRIVATE");
+          },
+        });
+        return hostile;
+      };
+
+      // [case, native rejection, origin kept, source kept]
+      it.each<[string, () => unknown, string, string | null]>([
+        [
+          "an unproven launch",
+          () => ({
+            ...fenced(processError),
+            streamFenceProcessErrorSource: {
+              version: 1,
+              source: "unproven_launch",
+            },
+          }),
+          "owner_process_error",
+          "unproven_launch",
+        ],
+        [
+          "a process error's unconfirmed cleanup",
+          () => ({
+            ...fenced(processError),
+            streamFenceProcessErrorSource: {
+              version: 1,
+              source: "process_error_cleanup",
+            },
+          }),
+          "owner_process_error",
+          "process_error_cleanup",
+        ],
+        [
+          "an older native app's origin alone",
+          () => fenced(processError),
+          "owner_process_error",
+          null,
+        ],
+        [
+          "an unlisted source",
+          () => ({
+            ...fenced(processError),
+            streamFenceProcessErrorSource: { version: 1, source: "PRIVATE" },
+          }),
+          "owner_process_error",
+          null,
+        ],
+        [
+          "a version mismatch",
+          () => ({
+            ...fenced(processError),
+            streamFenceProcessErrorSource: {
+              version: 2,
+              source: "unproven_launch",
+            },
+          }),
+          "owner_process_error",
+          null,
+        ],
+        [
+          "an extra private field",
+          () => ({
+            ...fenced(processError),
+            streamFenceProcessErrorSource: {
+              version: 1,
+              source: "unproven_launch",
+              pid: "PRIVATE",
+            },
+          }),
+          "owner_process_error",
+          null,
+        ],
+        ["a source getter", sourceGetter, "owner_process_error", null],
+        [
+          "another origin",
+          () => ({
+            ...fenced({ version: 1, origin: "owner_delivery_failed" }),
+            streamFenceProcessErrorSource: {
+              version: 1,
+              source: "unproven_launch",
+            },
+          }),
+          "owner_delivery_failed",
+          null,
+        ],
+      ])(
+        "keeps the product error and forwards only a closed source for %s",
+        async (_name, rejection, origin, source) => {
+          const { calls, replies } = await run(
+            () => Promise.reject(rejection()),
+            {
+              version: "0.0.108",
+              nativeOs:
+                source === "process_error_cleanup" ? "darwin" : "windows",
+            },
+          );
+          expect(calls).toHaveLength(1);
+          expect(calls[0].includeStreamFenceProcessErrorSource).toBe(true);
+          expect(calls[0].message).not.toHaveProperty(
+            "includeStreamFenceProcessErrorSource",
+          );
+          expect(sequencedFrames(replies[0])).toEqual([
+            expect.objectContaining({
+              type: "error",
+              message: stopUnconfirmed,
+            }),
+          ]);
+          const [final] = finals();
+          expect(final.properties).toMatchObject({
+            desktop_stream_fence_version: 1,
+            desktop_stream_fence_origin: origin,
+          });
+          if (source) {
+            expect(final.properties?.[sourceKey]).toBe(source);
+            expect(fenceKeys(final.properties)).toHaveLength(3);
+          } else {
+            expect(final.properties).not.toHaveProperty(sourceKey);
+            expect(fenceKeys(final.properties)).toHaveLength(2);
+          }
+          const serialized = JSON.stringify(final);
+          expect(serialized).not.toContain("PRIVATE");
+          expect(serialized).not.toContain("streamFence");
+        },
+      );
+
+      it("keeps the source only beside its validated origin on an acknowledged terminal", async () => {
+        await run(
+          () =>
+            Promise.reject({
+              ...fenced(processError),
+              streamFenceProcessErrorSource: {
+                version: 1,
+                source: "unproven_launch",
+              },
+            }),
+          { version: "0.0.98", nativeOs: "windows" },
+        );
+        const [final] = finals();
+        expect(final.properties).toMatchObject({
+          ...processErrorGroup,
+          [sourceKey]: "unproven_launch",
+        });
+        const kept = sanitizeDesktopAckEvent({
+          ...final,
+          properties: { ...final.properties },
+        });
+        expect(kept.properties?.[sourceKey]).toBe("unproven_launch");
+        const unacknowledged = sanitizeDesktopAckEvent({
+          ...final,
+          properties: { ...final.properties, terminalAcknowledged: false },
+        });
+        expect(unacknowledged.properties).toMatchObject(processErrorGroup);
+        expect(unacknowledged.properties).not.toHaveProperty(sourceKey);
+        const wrongOrigin = sanitizeDesktopAckEvent({
+          ...final,
+          properties: {
+            ...final.properties,
+            desktop_stream_fence_origin: "owner_timeout",
+          },
+        });
+        expect(wrongOrigin.properties?.desktop_stream_fence_origin).toBe(
+          "owner_timeout",
+        );
+        expect(wrongOrigin.properties).not.toHaveProperty(sourceKey);
+        const unlisted = sanitizeDesktopAckEvent({
+          ...final,
+          properties: { ...final.properties, [sourceKey]: "PRIVATE" },
+        });
+        expect(unlisted.properties).toMatchObject(processErrorGroup);
+        expect(unlisted.properties).not.toHaveProperty(sourceKey);
+        expect(
+          JSON.stringify([kept, unacknowledged, wrongOrigin, unlisted]),
+        ).not.toContain("PRIVATE");
+      });
     });
 
     describe("stop cleanup failure", () => {
