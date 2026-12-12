@@ -75,6 +75,13 @@ plus 128 MiB, without removing files. It also prepares the workspace so the
 next cold reboot keeps `/tmp` on disk. A full mount then reports "No space
 left on device" instead of freezing the workspace.
 
+The guard runs at most once a minute per workspace across servers, claimed in
+Redis (`cloud_workspace_temp_storage_guard:v1:<sandboxId>`). Once both mounts
+are bounded or on disk it checks that workspace again after 24 hours; a
+failure, or a mount it could not inspect or shrink, is retried after a minute.
+Without Redis the guard does not run. Each run logs one outcome: `applied`,
+`protected`, `incomplete`, `unrecognized` or `failed`.
+
 ## Workspace size
 
 Builds are resizable: a workspace starts at 4 vCPU and 4096 MiB and can run at
