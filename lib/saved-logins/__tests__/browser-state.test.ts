@@ -8,6 +8,7 @@ import {
   sealAgentBrowserState,
 } from "../browser-state";
 import { SAVED_LOGIN_MAX_PLAINTEXT_BYTES } from "../../../convex/lib/savedLoginEnvelope";
+import { SAVED_LOGIN_REDACTION, SavedLoginRedactor } from "../shared/redactor";
 
 const RUN_KEY = "ab".repeat(32);
 const NOW = Date.UTC(2026, 11, 8);
@@ -265,6 +266,23 @@ describe("filtering a saved browser state", () => {
 });
 
 describe("values a saved login puts in the redactor", () => {
+  it("masks a standalone leaf from deeply nested storage after filtering", () => {
+    const origin = "https://app.example.test";
+    const leaf = "synthetic-deep-storage-value";
+    const value =
+      '{"child":'.repeat(1000) + JSON.stringify(leaf) + "}".repeat(1000);
+    const { state } = filterBrowserState(
+      {
+        cookies: [],
+        origins: [{ origin, localStorage: [{ name: "data", value }] }],
+      },
+      [origin],
+    );
+    const redactor = new SavedLoginRedactor();
+    redactor.add(savedLoginValues(state));
+    expect(redactor.redact(leaf)).toBe(SAVED_LOGIN_REDACTION);
+  });
+
   it("includes cookie values, storage values and JSON string leaves", () => {
     const values = savedLoginValues({
       cookies: [cookie({ value: "synthetic-cookie-7" })],

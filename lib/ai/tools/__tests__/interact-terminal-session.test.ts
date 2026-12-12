@@ -1649,14 +1649,22 @@ describe("interact_terminal_session — PTY action dispatch", () => {
       typeof createInteractTerminalSession
     >;
 
-    handle.emit(new TextEncoder().encode(`Cookie: sid=${longToken}\r\n`));
-    await new Promise((r) => setTimeout(r, 10));
+    // Prior context is consumed before waitForOutput. Deliver this delta
+    // during the wait so truncating first would leave a partial token.
+    const head = Math.floor(8192 * 0.7);
+    const delta = "x".repeat(head - 40) + longToken + "y".repeat(3000);
+    mockWaitForOutput.mockImplementationOnce(async (...args) => {
+      handle.emit(new TextEncoder().encode(delta));
+      return immediateWaitForOutput(...args);
+    });
 
     const waitRes = (await runTool(tool, {
       action: "wait",
       session: sessionId,
       timeout: 0.05,
     })) as { result: { output: string; sessionSnapshot: string } };
+    expect(waitRes.result.output).toContain(SAVED_LOGIN_REDACTION);
+    expect(waitRes.result.output).toContain("[truncated");
     expect(waitRes.result.output).not.toContain("synthetic-long-session-");
     expect(waitRes.result.output).not.toContain("-end88");
     expect(waitRes.result.sessionSnapshot).toContain(SAVED_LOGIN_REDACTION);

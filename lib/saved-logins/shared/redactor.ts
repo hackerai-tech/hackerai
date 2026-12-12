@@ -169,45 +169,33 @@ export class SavedLoginRedactor {
    */
   stream(): RedactionStream {
     let carry = "";
+    // A match can extend into the undecided suffix. Emit its marker once
+    // and remember how far it covers the suffix, even across many chunks.
+    let maskedPrefix = 0;
+    const consume = (text: string, cut: number) => {
+      let out = "";
+      let position = maskedPrefix;
+      let scan = 0;
+      while (scan < cut) {
+        const match = this.nextMergedMatch(text, scan);
+        if (!match || match.start >= cut) break;
+        if (match.start >= position) {
+          out += text.slice(position, match.start) + SAVED_LOGIN_REDACTION;
+        }
+        position = Math.max(position, match.end);
+        scan = match.end;
+      }
+      carry = text.slice(cut);
+      maskedPrefix = Math.max(0, position - cut);
+      return out + text.slice(position, cut);
+    };
     return {
       push: (chunk) => {
-        const pattern = this.pattern;
-        if (!pattern) {
-          const out = carry + chunk;
-          carry = "";
-          return out;
-        }
+        if (!this.pattern) return chunk;
         const text = carry + chunk;
-        // No suffix starting before `cut` is a strict prefix of any saved value.
-        // A merged match ending at or before `cut` cannot grow or overlap a
-        // value completing in later chunks; a match extending past `cut` stays
-        // in `carry` until its overlap resolves or flush() runs.
-        const cut = text.length - this.trailingPrefixLength(text);
-        let out = "";
-        let position = 0;
-        while (position < cut) {
-          const match = this.nextMergedMatch(text, position);
-          if (!match || match.start >= cut) break;
-          if (match.end > cut) {
-            out += text.slice(position, match.start);
-            carry = text.slice(match.start);
-            return out;
-          }
-          out += text.slice(position, match.start) + SAVED_LOGIN_REDACTION;
-          position = match.end;
-        }
-        if (position < cut) {
-          out += text.slice(position, cut);
-          position = cut;
-        }
-        carry = text.slice(position);
-        return out;
+        return consume(text, text.length - this.trailingPrefixLength(text));
       },
-      flush: () => {
-        const out = this.redact(carry);
-        carry = "";
-        return out;
-      },
+      flush: () => consume(carry, carry.length),
     };
   }
 }

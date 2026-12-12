@@ -196,6 +196,18 @@ describe("saved login redaction", () => {
     expect(out).toContain(SAVED_LOGIN_REDACTION);
   });
 
+  it("emits one mask promptly for a continuing overlap and preserves its trailing context", () => {
+    const redactor = withValues("aaaa", "aabc", "bcde");
+    const stream = redactor.stream();
+    expect(stream.push("before aaaa")).toBe(`before ${SAVED_LOGIN_REDACTION}`);
+    let tail = "";
+    for (let i = 0; i < 512; i++) tail += stream.push("aaaa");
+    tail += stream.push("b") + stream.push("cdeaaaa!") + stream.flush();
+    // The overlap extends through "bcde". The adjacent "aaaa" is a new match.
+    expect(tail).toBe(`${SAVED_LOGIN_REDACTION}!`);
+    expect(stream.push("aaaa") + stream.flush()).toBe(SAVED_LOGIN_REDACTION);
+  });
+
   it("masks partially overlapping saved values without leaking either tail across single-shot and multi-chunk streams", () => {
     const first = "synthetic_shared_mid";
     const second = "shared_mid_tail_omega";

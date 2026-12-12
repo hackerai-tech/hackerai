@@ -212,35 +212,30 @@ export function filterBrowserState(
 }
 
 const MAX_JSON_PARSE_DEPTH = 6;
-const MAX_JSON_TRAVERSAL_DEPTH = 32;
 const JSON_CANDIDATE = /^\s*[[{"]/;
 
-function stringLeaves(
-  value: unknown,
-  into: string[],
-  parseDepth = 0,
-  traversalDepth = 0,
-) {
-  if (traversalDepth > MAX_JSON_TRAVERSAL_DEPTH) return;
-  if (typeof value === "string") {
-    into.push(value);
-    if (parseDepth < MAX_JSON_PARSE_DEPTH && JSON_CANDIDATE.test(value)) {
+function stringLeaves(raw: string, into: string[]) {
+  // Only decoding another embedded string spends a parse level. Walk each
+  // decoded tree once, without recursion or a cutoff on object nesting.
+  const pending: { value: unknown; parseDepth: number }[] = [
+    { value: raw, parseDepth: 0 },
+  ];
+  while (pending.length) {
+    const { value, parseDepth } = pending.pop()!;
+    if (typeof value === "string") {
+      into.push(value);
+      if (parseDepth >= MAX_JSON_PARSE_DEPTH || !JSON_CANDIDATE.test(value))
+        continue;
       try {
-        const parsed = JSON.parse(value);
-        if (parsed !== value) {
-          stringLeaves(parsed, into, parseDepth + 1, traversalDepth + 1);
-        }
+        pending.push({ value: JSON.parse(value), parseDepth: parseDepth + 1 });
       } catch {
-        // Not JSON: the raw value above already covers it.
+        // The raw string is already covered.
       }
-    }
-  } else if (Array.isArray(value)) {
-    for (const entry of value) {
-      stringLeaves(entry, into, parseDepth, traversalDepth + 1);
-    }
-  } else if (isRecord(value)) {
-    for (const entry of Object.values(value)) {
-      stringLeaves(entry, into, parseDepth, traversalDepth + 1);
+    } else if (value !== null && typeof value === "object") {
+      const entries = Array.isArray(value) ? value : Object.values(value);
+      for (let i = entries.length - 1; i >= 0; i--) {
+        pending.push({ value: entries[i], parseDepth });
+      }
     }
   }
 }
@@ -255,7 +250,7 @@ const valueOf = (item: unknown) => {
 /**
  * Every value in a browser state of any shape, for the run's redactor:
  * cookies and the localStorage and sessionStorage of every origin, with the
- * string leaves of nested JSON values under a depth bound. Nothing is filtered,
+ * string leaves of JSON values under a decoding bound. Nothing is filtered,
  * so a raw export from the live browser also covers what the save drops.
  */
 export function browserStateValues(state: unknown): string[] {
