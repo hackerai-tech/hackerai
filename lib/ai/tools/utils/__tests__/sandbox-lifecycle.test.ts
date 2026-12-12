@@ -67,6 +67,12 @@ jest.mock("../cloud-workspace-identity", () => ({
   })),
   finishWorkspaceCreation: jest.fn(async () => {}),
 }));
+import {
+  finishWorkspaceCreation,
+  listWorkspaceInventory,
+  startWorkspaceCreation,
+  workspaceBinding,
+} from "../cloud-workspace-identity";
 import { readCloudWorkspaceState } from "../cloud-workspace-guard";
 import { readNetworkSettings } from "@/lib/cloud-network/service";
 import {
@@ -794,6 +800,161 @@ describe("E2B sandbox lease lifecycle", () => {
     );
     // A new workspace comes from the current image, so there is nothing to bound.
     expect(guardWorkspaceTempStorage).not.toHaveBeenCalled();
+  });
+
+  describe("create step observations", () => {
+    const reason = "PRIVATE_ABORT_REASON";
+    const created = { sandboxId: "sandbox-2" } as unknown as Sandbox;
+    let controller: AbortController;
+    const abort = () => controller.abort(reason);
+    const acquire = (reportCreateStep?: (step: string) => void) =>
+      ensureSandboxConnection(
+        { userID: "user-1", setSandbox: jest.fn() },
+        { signal: controller.signal, reportCreateStep },
+      );
+    let log: jest.SpyInstance;
+
+    beforeEach(() => {
+      controller = new AbortController();
+      sandboxApi.list.mockReturnValue({ nextItems: jest.fn(async () => []) });
+      // Like fetch, an already-aborted signal rejects with its reason.
+      sandboxApi.create.mockImplementation(async (_template, { signal }) => {
+        signal.throwIfAborted();
+        return created;
+      });
+      log = jest.spyOn(console, "error").mockImplementation(() => {});
+    });
+    afterEach(() => log.mockRestore());
+
+    it.each([
+      {
+        abortedDuring: "the inventory recheck",
+        arrange: () =>
+          jest
+            .mocked(listWorkspaceInventory)
+            .mockImplementationOnce(async () => {
+              abort();
+              return [];
+            }),
+        steps: [],
+        creates: 0,
+        finalizes: 0,
+      },
+      {
+        abortedDuring: "the reservation transition",
+        arrange: () =>
+          jest
+            .mocked(startWorkspaceCreation)
+            .mockImplementationOnce(async (_user, reserved) => {
+              abort();
+              return { ...reserved, step: "creating" };
+            }),
+        steps: ["reservation_transition", "create_invoked_signal_aborted"],
+        creates: 1,
+        finalizes: 0,
+      },
+      {
+        abortedDuring: "the wait for create",
+        arrange: () =>
+          sandboxApi.create.mockImplementationOnce(
+            async (_template, { signal }) => {
+              abort();
+              throw signal.reason;
+            },
+          ),
+        steps: ["reservation_transition", "create_invoked_signal_live"],
+        creates: 1,
+        finalizes: 0,
+      },
+      {
+        abortedDuring: "a rejected binding persistence",
+        arrange: () =>
+          jest
+            .mocked(finishWorkspaceCreation)
+            .mockImplementationOnce(async () => {
+              abort();
+              throw new Error("PRIVATE_STORE_DETAIL");
+            }),
+        steps: [
+          "reservation_transition",
+          "create_invoked_signal_live",
+          "binding_finalize",
+        ],
+        creates: 1,
+        finalizes: 1,
+      },
+      {
+        abortedDuring: "a binding persistence that then succeeded",
+        arrange: () =>
+          jest
+            .mocked(finishWorkspaceCreation)
+            .mockImplementationOnce(async () => {
+              abort();
+              return workspaceBinding(
+                "sandbox-2",
+                "us-east-1",
+                "created",
+                "test-token",
+              );
+            }),
+        steps: [
+          "reservation_transition",
+          "create_invoked_signal_live",
+          "binding_finalize",
+          "binding_persisted",
+        ],
+        creates: 1,
+        finalizes: 1,
+      },
+    ])(
+      "labels an abort during $abortedDuring without another attempt",
+      async ({ arrange, steps, creates, finalizes }) => {
+        arrange();
+        const reported: string[] = [];
+        await expect(acquire((step) => reported.push(step))).rejects.toBe(
+          reason,
+        );
+        expect(reported).toEqual(steps);
+        expect(sandboxApi.create).toHaveBeenCalledTimes(creates);
+        if (creates)
+          expect(sandboxApi.create.mock.calls[0][1].signal).toBe(
+            controller.signal,
+          );
+        expect(startWorkspaceCreation).toHaveBeenCalledTimes(creates);
+        expect(finishWorkspaceCreation).toHaveBeenCalledTimes(finalizes);
+      },
+    );
+
+    it("keeps create arguments and the result when reporting throws", async () => {
+      await expect(acquire()).resolves.toEqual({ sandbox: created });
+      const unobserved = sandboxApi.create.mock.calls[0];
+      sandboxApi.create.mockClear();
+      const report = jest.fn(() => {
+        throw new Error("diagnostic sink failed");
+      });
+
+      await expect(acquire(report)).resolves.toEqual({ sandbox: created });
+      expect(report.mock.calls).toEqual([
+        ["reservation_transition"],
+        ["create_invoked_signal_live"],
+        ["binding_finalize"],
+        ["binding_persisted"],
+      ]);
+      expect(sandboxApi.create.mock.calls).toEqual([unobserved]);
+      expect(finishWorkspaceCreation).toHaveBeenLastCalledWith(
+        "user-1",
+        expect.objectContaining({ step: "creating" }),
+        "sandbox-2",
+      );
+    });
+
+    it("reports no create step on the reuse path", async () => {
+      listSandbox();
+      sandboxApi.connect.mockResolvedValue({ sandboxId: "sandbox-1" });
+      const report = jest.fn();
+      await acquire(report);
+      expect(report).not.toHaveBeenCalled();
+    });
   });
 
   it("creates a new workspace with its stored network restrictions already applied", async () => {

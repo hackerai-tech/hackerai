@@ -108,7 +108,10 @@ jest.mock("../../lib/db/subagents", () => ({
 import { getActiveTriggerRunsForUser } from "../../lib/db/actions";
 import { listActiveSubagentsForUser } from "../../lib/db/subagents";
 import { Sandbox, Template } from "@e2b/code-interpreter";
-import { getPostHogBooleanFlagDecisionForUser } from "../../lib/posthog/server";
+import {
+  getPostHogBooleanFlagDecisionForUser,
+  phLogger,
+} from "../../lib/posthog/server";
 import {
   ensureCloudSandboxConnection,
   terminateCloudSandboxesForUser,
@@ -338,6 +341,28 @@ it("keeps an unknown create outcome fenced when no exact token match exists", as
   });
 });
 
+it("reports cancellation during create without releasing the unresolved reservation", async () => {
+  const controller = new AbortController();
+  const reason = "synthetic cancellation";
+  jest.mocked(Sandbox.create).mockImplementationOnce(async () => {
+    controller.abort(reason);
+    throw reason;
+  });
+  await expect(acquire("us-east-1", controller.signal)).rejects.toBe(reason);
+  expect(phLogger.event).toHaveBeenCalledWith(
+    "cloud_sandbox_acquisition_failed",
+    expect.objectContaining({
+      acquisition_create_step: "create_invoked_signal_live",
+      acquisition_error_is_signal_reason: true,
+    }),
+  );
+  const held = await state();
+  expect(held).toMatchObject({ phase: "provisioning", step: "creating" });
+  await expect(acquire()).rejects.toThrow();
+  expect(await state()).toEqual(held);
+  expect(Sandbox.create).toHaveBeenCalledTimes(1);
+});
+
 it("saves a late successful creation after cancellation before allowing a retry", async () => {
   const controller = new AbortController();
   jest.mocked(Sandbox.create).mockImplementationOnce((async (
@@ -348,6 +373,10 @@ it("saves a late successful creation after cancellation before allowing a retry"
   }) as never);
   await expect(acquire("us-east-1", controller.signal)).rejects.toThrow(
     "cancelled",
+  );
+  expect(phLogger.event).toHaveBeenCalledWith(
+    "cloud_sandbox_acquisition_failed",
+    expect.objectContaining({ acquisition_create_step: "binding_persisted" }),
   );
   expect(await state()).toMatchObject({
     phase: "e2b",
