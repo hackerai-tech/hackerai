@@ -27,7 +27,8 @@ import {
   CLOUD_RESUME_DEADLINE_MS,
   type ReportCloudAcquisitionStage,
 } from "./cloud-acquisition-budget";
-import { Sandbox, Template } from "@e2b/code-interpreter";
+import { Sandbox } from "@e2b/code-interpreter";
+import { resolveE2BTemplateBuild } from "./e2b-template-build";
 import {
   CURRENT_E2B_SANDBOX_VERSION,
   isRecoverableE2BSandboxVersion,
@@ -497,30 +498,11 @@ export const ensureSandboxConnection = async (
     // Create only after a durable, exclusive first-workspace reservation.
     phase = "create";
     options.reportStage?.("create");
-    // Select an explicitly tagged image so deploying app code before the new
-    // image cannot label an old template v13. A missing tag keeps legacy v12
-    // creation working; lookup failures are not permission to guess a version.
-    const [templateName, templateTag = "default"] =
-      createCluster.template.split(":");
-    const tags = await Template.getTags(templateName, {
-      ...createCluster.connectionOptions,
-      ...requestOptions,
-      requestTimeoutMs: 10_000,
-    });
-    const selectedBuild = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(
-      templateTag,
-    )
-      ? templateTag
-      : tags.find(({ tag }) => tag === templateTag)?.buildId;
-    if (!selectedBuild)
-      throw new Error("E2B template tag has no verified build");
-    const versionBuild = tags.find(
-      ({ tag }) => tag === SANDBOX_VERSION,
-    )?.buildId;
-    const createVersion =
-      selectedBuild === versionBuild ? SANDBOX_VERSION : "v12";
-    // Pin the resolved build, not a mutable tag that could change before create.
-    const createTemplate = `${templateName}:${selectedBuild}`;
+    const { template: createTemplate, version: createVersion } =
+      await resolveE2BTemplateBuild(createCluster.template, {
+        ...createCluster.connectionOptions,
+        ...requestOptions,
+      });
     // Shares the reconciliation builder, with the proxy of the cluster that
     // will host the workspace. Managed egress was validated before routing.
     const network = desiredE2BNetwork(

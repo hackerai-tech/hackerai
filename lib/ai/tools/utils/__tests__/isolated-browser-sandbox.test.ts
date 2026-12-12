@@ -1,5 +1,5 @@
 /** @jest-environment node */
-import { Sandbox } from "@e2b/code-interpreter";
+import { Sandbox, Template } from "@e2b/code-interpreter";
 import { readNetworkSettings } from "@/lib/cloud-network/service";
 
 const mockIsolation = jest.fn(() => true);
@@ -11,6 +11,7 @@ jest.mock("@/lib/cloud-network/service", () => ({
 }));
 jest.mock("@e2b/code-interpreter", () => ({
   Sandbox: { create: jest.fn() },
+  Template: { getTags: jest.fn() },
 }));
 
 import {
@@ -51,6 +52,7 @@ describe("IsolatedBrowserSandboxManager", () => {
     jest.replaceProperty(process, "env", {
       NODE_ENV: "test",
       E2B_EU_API_KEY: "fixture",
+      E2B_EU_TEMPLATE: "browser-eu:stable",
       E2B_MANAGED_EGRESS_CLUSTERS: "eu",
       E2B_MANAGED_EGRESS_USERS: "user_1",
       E2B_MANAGED_EGRESS_EU_PROXY: JSON.stringify(proxy),
@@ -61,6 +63,10 @@ describe("IsolatedBrowserSandboxManager", () => {
       revision: 1,
       status: "ready",
     });
+    jest.mocked(Template.getTags).mockResolvedValueOnce([
+      { tag: "default", buildId: "default-build", createdAt: new Date(0) },
+      { tag: "stable", buildId: "stable-build", createdAt: new Date(0) },
+    ]);
     jest.mocked(Sandbox.create).mockResolvedValueOnce(makeFakeSandbox());
     const manager = new IsolatedBrowserSandboxManager({
       userId: "user_1",
@@ -68,14 +74,44 @@ describe("IsolatedBrowserSandboxManager", () => {
     });
     await manager.acquire();
     expect(Sandbox.create).toHaveBeenCalledWith(
-      expect.any(String),
+      "browser-eu:stable-build",
       expect.objectContaining({
+        metadata: expect.objectContaining({ template: "browser-eu:stable" }),
         network: { allowOut: [], denyOut: ["0.0.0.0/0"], egressProxy: proxy },
       }),
+    );
+    expect(Template.getTags).toHaveBeenCalledWith(
+      "browser-eu",
+      expect.objectContaining({ apiKey: "fixture", requestTimeoutMs: 10_000 }),
     );
     expect(readNetworkSettings).toHaveBeenCalledWith("user_1");
     await manager.kill();
   });
+
+  it.each(["missing tag", "lookup failure"])(
+    "does not create or bill a browser without a resolved build (%s)",
+    async (failure) => {
+      jest.replaceProperty(process, "env", {
+        NODE_ENV: "test",
+        E2B_TEMPLATE: "browser",
+      });
+      jest.mocked(readNetworkSettings).mockResolvedValueOnce(null);
+      if (failure === "missing tag") {
+        jest.mocked(Template.getTags).mockResolvedValueOnce([]);
+      } else {
+        jest
+          .mocked(Template.getTags)
+          .mockRejectedValueOnce(new Error("lookup failed"));
+      }
+      jest.mocked(Sandbox.create).mockResolvedValue(makeFakeSandbox());
+      const manager = new IsolatedBrowserSandboxManager({ userId: "user_1" });
+      await expect(manager.acquire()).rejects.toThrow(
+        failure === "missing tag" ? "no verified build" : "lookup failed",
+      );
+      expect(Sandbox.create).not.toHaveBeenCalled();
+      expect(manager.getUsage()).toEqual({ runtimeMs: 0, costDollars: 0 });
+    },
+  );
 
   it("never creates with open egress on a failed policy lookup", async () => {
     jest.replaceProperty(process, "env", { NODE_ENV: "test" });
@@ -252,6 +288,79 @@ describe("IsolatedBrowserSandboxManager", () => {
       150_000 * e2bCostPerMs(CLOUD_WORKSPACE_SIZES.standard),
       10,
     );
+  });
+
+  it.each([
+    { ttlMs: 120 * 60_000, maxLifetimeMs: undefined, cap: 60 * 60_000 },
+    { ttlMs: 15 * 60_000, maxLifetimeMs: 10 * 60_000, cap: 10 * 60_000 },
+    { ttlMs: 60 * 60_000, maxLifetimeMs: 120 * 60_000, cap: 60 * 60_000 },
+  ])(
+    "bounds creation, renewal and billing for TTL $ttlMs and maximum $maxLifetimeMs",
+    async ({ ttlMs, maxLifetimeMs, cap }) => {
+      let now = 0;
+      const fake = makeFakeSandbox();
+      const createSandbox = jest.fn(async () => fake);
+      const manager = new IsolatedBrowserSandboxManager({
+        userId: "user_1",
+        ttlMs,
+        maxLifetimeMs,
+        nowPerf: () => now,
+        nowWall: () => now,
+        createSandbox,
+      });
+
+      await manager.acquire();
+      expect(createSandbox).toHaveBeenCalledWith(
+        expect.objectContaining({ timeoutMs: cap }),
+      );
+      expect(manager.expiresAt).toBe(cap);
+      now = cap / 2;
+      await manager.renewLease();
+      expect(fake.setTimeout).toHaveBeenCalledWith(cap / 2);
+      now = cap + 1;
+      await expect(manager.acquire()).rejects.toThrow("expired");
+      expect(manager.getUsage().runtimeMs).toBe(cap);
+    },
+  );
+
+  it("only requests whole seconds that fit inside the remaining lifetime", async () => {
+    let now = 0;
+    const fake = makeFakeSandbox();
+    const createSandbox = jest.fn(async () => fake);
+    const manager = new IsolatedBrowserSandboxManager({
+      userId: "user_1",
+      ttlMs: 2_500,
+      maxLifetimeMs: 3_500,
+      nowPerf: () => now,
+      createSandbox,
+    });
+    await manager.acquire();
+    expect(createSandbox).toHaveBeenCalledWith(
+      expect.objectContaining({ timeoutMs: 2_000 }),
+    );
+    now = 1_750;
+    await manager.renewLease();
+    expect(fake.setTimeout).toHaveBeenCalledWith(1_000);
+    now = 2_600;
+    await manager.renewLease();
+    expect(fake.setTimeout).toHaveBeenCalledTimes(1);
+    now = 2_750;
+    expect(manager.active).toBe(false);
+    expect(manager.getUsage().runtimeMs).toBe(2_750);
+    await manager.kill();
+  });
+
+  it.each([
+    { ttlMs: 500 },
+    { maxLifetimeMs: 250 },
+    { ttlMs: Infinity },
+    { maxLifetimeMs: NaN },
+    { ttlMs: 0 },
+    { maxLifetimeMs: -1 },
+  ])("rejects invalid sandbox durations %p", (options) => {
+    expect(
+      () => new IsolatedBrowserSandboxManager({ userId: "user_1", ...options }),
+    ).toThrow(RangeError);
   });
 
   it.each([-10, 0, 10])(

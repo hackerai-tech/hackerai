@@ -11,6 +11,7 @@ import { readNetworkSettings } from "@/lib/cloud-network/service";
 import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import { getE2BClusterRouting, type E2BClusterConfig } from "./e2b-cluster";
 import { e2bCostPerMs } from "./e2b-cost";
+import { resolveE2BTemplateBuild } from "./e2b-template-build";
 import {
   CLOUD_WORKSPACE_SIZES,
   rememberE2BSandboxBilledResources,
@@ -34,6 +35,12 @@ export const ISOLATED_BROWSER_SANDBOX_MAX_LIFETIME_MS = Math.min(
   BROWSER_SESSION_MAX_LIFETIME_MS,
   60 * 60 * 1000,
 );
+
+// E2B rounds timeouts up to seconds. Round down before sending a lease so
+// the provider cannot round it past the configured limit.
+function wholeSecondsMs(ms: number): number {
+  return Math.floor(ms / 1_000) * 1_000;
+}
 
 export type IsolatedBrowserSandboxUsage = {
   runtimeMs: number;
@@ -70,7 +77,11 @@ async function defaultCreateSandbox(
     args.cluster.cluster,
   );
   const settings = await readNetworkSettings(args.userId);
-  return Sandbox.create(args.template, {
+  const { template } = await resolveE2BTemplateBuild(
+    args.template,
+    args.cluster.connectionOptions,
+  );
+  return Sandbox.create(template, {
     ...args.cluster.connectionOptions,
     network: desiredE2BNetwork(
       settings?.policy ?? DEFAULT_NETWORK_POLICY,
@@ -131,17 +142,24 @@ export class IsolatedBrowserSandboxManager {
   private killPromise: Promise<void> | null = null;
 
   constructor(private readonly options: IsolatedBrowserSandboxOptions) {
-    this.ttlMs = Math.max(
-      1_000,
-      options.ttlMs ?? ISOLATED_BROWSER_SANDBOX_TTL_MS,
+    const ttlMs = options.ttlMs ?? ISOLATED_BROWSER_SANDBOX_TTL_MS;
+    const maxLifetimeMs =
+      options.maxLifetimeMs ?? ISOLATED_BROWSER_SANDBOX_MAX_LIFETIME_MS;
+    if (
+      !Number.isSafeInteger(ttlMs) ||
+      ttlMs < 1_000 ||
+      !Number.isSafeInteger(maxLifetimeMs) ||
+      maxLifetimeMs < 1_000
+    ) {
+      throw new RangeError(
+        "Sandbox durations must be integer milliseconds of at least one second.",
+      );
+    }
+    this.maxLifetimeMs = Math.min(
+      maxLifetimeMs,
+      ISOLATED_BROWSER_SANDBOX_MAX_LIFETIME_MS,
     );
-    this.maxLifetimeMs = Math.max(
-      this.ttlMs,
-      Math.min(
-        BROWSER_SESSION_MAX_LIFETIME_MS,
-        options.maxLifetimeMs ?? ISOLATED_BROWSER_SANDBOX_MAX_LIFETIME_MS,
-      ),
-    );
+    this.ttlMs = wholeSecondsMs(Math.min(ttlMs, this.maxLifetimeMs));
     this.resources = options.resources ?? CLOUD_WORKSPACE_SIZES.standard;
     this.nowPerf = options.nowPerf ?? (() => performance.now());
     this.nowWall = options.nowWall ?? (() => Date.now());
@@ -205,7 +223,7 @@ export class IsolatedBrowserSandboxManager {
     const cluster = getE2BClusterRouting(
       this.options.triggerRegion,
     ).createCluster;
-    const initialTimeoutMs = Math.min(this.ttlMs, this.maxLifetimeMs);
+    const initialTimeoutMs = this.ttlMs;
     const metadata: Record<string, string> = {
       purpose: ISOLATED_BROWSER_SANDBOX_PURPOSE,
       browserUserID: this.options.userId,
@@ -267,10 +285,11 @@ export class IsolatedBrowserSandboxManager {
       await this.kill();
       return;
     }
-    const nextTimeoutMs = Math.min(this.ttlMs, remaining);
+    const nextTimeoutMs = Math.min(this.ttlMs, wholeSecondsMs(remaining));
+    const deadline = now + nextTimeoutMs;
+    if (deadline < this.leaseExpiresAtPerf) return;
     const sandbox = this.sandbox;
     if (typeof sandbox.setTimeout === "function") {
-      const deadline = now + nextTimeoutMs;
       await sandbox.setTimeout(nextTimeoutMs);
       if (!this.closed && this.sandbox === sandbox) {
         // Concurrent renewals may complete out of order.

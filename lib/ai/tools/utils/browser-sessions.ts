@@ -46,6 +46,7 @@ type BrowserSession = {
   isolated: boolean;
   ready: Promise<string | undefined>;
   registered: boolean;
+  registration?: Promise<void>;
   preparationReason: BrowserPreparationReason;
   preparationReported?: boolean;
   /** Start of the latest held-browser keepalive, including failed attempts. */
@@ -569,7 +570,16 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     session.sandbox = sandbox;
     const originalPath = await session.ready;
     if (this.closed) throw new Error("Browser session ownership has ended.");
-    if (gate) await this.registerViewer(session, sandboxId);
+    if (gate) {
+      // Share a declined or failed attempt too. Only a later prepare should retry.
+      const current = session;
+      current.registration ??= this.registerViewer(current, sandboxId).finally(
+        () => {
+          current.registration = undefined;
+        },
+      );
+      await current.registration;
+    }
     if (
       session.registered &&
       this.handoffScope &&
