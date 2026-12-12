@@ -2,6 +2,9 @@
 
 This directory contains utility scripts for local development and testing.
 
+For interactive sign-in and agent access to Free, Pro and Ultra on local or
+Preview, see [Test account sessions](test-accounts/README.md).
+
 ## Rate Limit Management
 
 ### Reset Rate Limits

@@ -37,11 +37,13 @@ function testPassword(tier: TestUserTier): string {
 }
 
 /** Email-only maintenance does not require authentication credentials. */
-export function getTestUserEmails(): Record<TestUserTier, string> {
+export function getTestUserEmails(
+  env: Record<string, string | undefined> = process.env,
+): Record<TestUserTier, string> {
   return {
-    free: process.env.TEST_FREE_TIER_USER ?? DEFAULTS.free.email,
-    pro: process.env.TEST_PRO_TIER_USER ?? DEFAULTS.pro.email,
-    ultra: process.env.TEST_ULTRA_TIER_USER ?? DEFAULTS.ultra.email,
+    free: env.TEST_FREE_TIER_USER ?? DEFAULTS.free.email,
+    pro: env.TEST_PRO_TIER_USER ?? DEFAULTS.pro.email,
+    ultra: env.TEST_ULTRA_TIER_USER ?? DEFAULTS.ultra.email,
   };
 }
 
