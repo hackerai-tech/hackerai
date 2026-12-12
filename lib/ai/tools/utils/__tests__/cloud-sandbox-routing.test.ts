@@ -500,6 +500,107 @@ describe("E2B cloud acquisition", () => {
   });
 
   it.each([
+    { reported: [], expected: "before_reservation_transition" },
+    {
+      reported: ["reservation_transition", "create_invoked_signal_aborted"],
+      expected: "create_invoked_signal_aborted",
+    },
+  ] as const)(
+    "labels an aborted create with its last create step ($expected)",
+    async ({ reported, expected }) => {
+      const controller = new AbortController();
+      const reason = "PRIVATE_ABORT_REASON";
+      ensure.mockImplementationOnce(async (_owner, options) => {
+        options?.reportStage?.("create");
+        for (const step of reported) options?.reportCreateStep?.(step);
+        controller.abort(reason);
+        throw controller.signal.reason;
+      });
+      const publish = jest.fn();
+      await expect(
+        ensureCloudSandboxConnection({
+          userId: "user-1",
+          setSandbox: publish,
+          signal: controller.signal,
+        }),
+      ).rejects.toBe(reason);
+      expect(ensure).toHaveBeenCalledTimes(1);
+      expect(failedEvents()).toEqual([
+        expect.objectContaining({
+          acquisition_error_is_signal_reason: true,
+          acquisition_last_reported_stage: "create",
+          acquisition_create_step: expected,
+          cloud_sandbox_acquisition_failed_event_version: 7,
+        }),
+      ]);
+      expect(
+        JSON.stringify(jest.mocked(phLogger.event).mock.calls),
+      ).not.toContain(reason);
+      expect(publish).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { name: "a create error without abort", stage: "create", abort: false },
+    { name: "an aborted connect", stage: "connect", abort: true },
+    {
+      name: "an abort after create returned",
+      stage: "create",
+      abort: true,
+      returned: true,
+    },
+  ] as const)(
+    "omits the create step for $name",
+    async ({ stage, abort, ...rest }) => {
+      const returned = "returned" in rest;
+      const controller = new AbortController();
+      const original = new Error("PRIVATE_PROVIDER_DETAIL");
+      ensure.mockImplementationOnce(async (_owner, options) => {
+        options?.reportStage?.(stage);
+        options?.reportCreateStep?.("create_invoked_signal_live");
+        if (returned) return { sandbox: { sandboxId: "new-e2b" } as Sandbox };
+        if (abort) controller.abort(original);
+        throw original;
+      });
+      if (returned)
+        network.mockImplementationOnce(async () => {
+          controller.abort(original);
+          throw original;
+        });
+      await expect(
+        ensureCloudSandboxConnection({
+          userId: "user-1",
+          setSandbox: jest.fn(),
+          signal: controller.signal,
+        }),
+      ).rejects.toBe(original);
+      expect(failedEvents()).toHaveLength(1);
+      expect(failedEvents()[0]).toMatchObject({
+        acquisition_signal_aborted: abort,
+      });
+      expect(failedEvents()[0]).not.toHaveProperty("acquisition_create_step");
+    },
+  );
+
+  it("records no create step on a successful create", async () => {
+    ensure.mockImplementationOnce(async (_owner, options) => {
+      options?.reportStage?.("create");
+      options?.reportCreateStep?.("binding_persisted");
+      return { sandbox: { sandboxId: "new-e2b" } as Sandbox };
+    });
+    const publish = jest.fn();
+    await ensureCloudSandboxConnection({
+      userId: "user-1",
+      setSandbox: publish,
+    });
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(failedEvents()).toEqual([]);
+    expect(
+      JSON.stringify(jest.mocked(phLogger.event).mock.calls),
+    ).not.toContain("acquisition_create_step");
+  });
+
+  it.each([
     { pausedResume: true, outcome: "success" },
     { pausedResume: false, outcome: "error" },
     { pausedResume: undefined, outcome: "success" },
