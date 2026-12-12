@@ -324,6 +324,11 @@ export class IsolatedBrowserSandboxManager {
     if (!this.closed && this.sandbox && !this.active) await this.killOnce();
   }
 
+  /** Drop a failed first open without closing the run or a later VM. */
+  async releaseUnused(sandbox: Sandbox): Promise<void> {
+    if (!this.closed && this.sandbox === sandbox) await this.killOnce();
+  }
+
   /** Hard-kills the ephemeral browser VM and settles its billable runtime. */
   kill(): Promise<void> {
     this.closed = true;

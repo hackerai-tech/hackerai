@@ -97,6 +97,7 @@ export type ProtectedBrowserActionResult = {
   ok: boolean;
   session: string;
   url?: string;
+  reloadContext?: string;
   output?: string;
   imageBase64?: string;
   closed?: boolean;
@@ -235,9 +236,10 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   private isolatedSession?: BrowserSession;
   private retirement?: Promise<void>;
   private readonly savedSessionNames = new Set<string>();
-  private reloading?: Promise<unknown>;
+  private reloading?: Promise<string | void>;
   private transition?: Promise<boolean | null>;
   private transitionNotice?: { id: string; text: string };
+  private unreportedSignInFailure?: { sessionId: string; requestedAt: number };
   private protectedSignInCounter = 0;
   private closed = false;
   private cleanupPromise?: Promise<void>;
@@ -654,7 +656,10 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   }
 
   /** Lazily acquires and prepares the dedicated ephemeral browser VM. */
-  async prepareIsolated(signal?: AbortSignal): Promise<{
+  async prepareIsolated(
+    signal?: AbortSignal,
+    purpose: "setup" | "action" = "setup",
+  ): Promise<{
     session: BrowserSession;
     env: Record<string, string>;
   }> {
@@ -668,7 +673,10 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     }
     if (this.isolatedSession || this.retirement)
       await this.retireExpiredBrowser();
-    const sandbox = await this.isolatedBrowser.acquire(signal);
+    // Page commands earn an extension only after they succeed.
+    const sandbox =
+      (purpose === "action" && this.isolatedBrowser.currentSandbox) ||
+      (await this.isolatedBrowser.acquire(signal));
     const sandboxId = sandbox.sandboxId;
     if (!sandboxId) {
       throw new SavedLoginStateError("unavailable");
@@ -789,7 +797,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       this.protectedSessionOrigins.set(sessionName, allowedOrigins);
       return {
         sessionName,
-        url: result.url ?? url,
+        url: result.url ?? url.split(/[?#]/, 1)[0],
         allowedOrigins: [...allowedOrigins],
       };
     } finally {
@@ -805,40 +813,52 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     sessionName: string,
     action: ProtectedBrowserAction,
     signal?: AbortSignal,
-    reloadSavedLogins?: () => Promise<unknown>,
+    reloadSavedLogins?: (
+      aliases: ReadonlySet<string>,
+    ) => Promise<string | void>,
   ): Promise<ProtectedBrowserActionResult> {
     signal?.throwIfAborted();
+    const refreshing = this.reloading;
     await this.retireExpiredBrowser();
-    // Never replay an interaction against a replacement page. Only a fresh
-    // snapshot can re-run the worker's authorized loader and identity checks.
-    if (this.reloading) await withCancellation(this.reloading, signal);
-    if (
+    // Never replay an interaction selected against the previous page.
+    const expired =
       this.savedSessionNames.has(sessionName) &&
-      !this.protectedSessionOrigins.has(sessionName)
-    ) {
-      if (action.action !== "snapshot" || !reloadSavedLogins)
+      !this.protectedSessionOrigins.has(sessionName);
+    let reload = refreshing ?? this.reloading;
+    if (reload || expired) {
+      if (action.action !== "snapshot" || (!reload && !reloadSavedLogins))
         throw new Error(
           "Saved browser session expired. Take a fresh snapshot to reload the login.",
         );
-      // Reload the selection once. An alias omitted by the new selection
-      // must not cause another restore over the freshly opened sessions.
-      this.reloading = reloadSavedLogins()
-        .then(() => {
-          for (const name of this.savedSessionNames) {
-            if (!this.protectedSessionOrigins.has(name))
-              this.savedSessionNames.delete(name);
-          }
-        })
-        .finally(() => {
-          this.reloading = undefined;
-        });
-      await withCancellation(this.reloading, signal);
+      if (!reload && reloadSavedLogins) {
+        this.reloading = reload = reloadSavedLogins(
+          new Set(this.savedSessionNames),
+        )
+          .then((context) => {
+            for (const name of this.savedSessionNames)
+              if (!this.protectedSessionOrigins.has(name))
+                this.savedSessionNames.delete(name);
+            return context;
+          })
+          .finally(() => {
+            this.reloading = undefined;
+          });
+      }
     }
+    const reloadContext = reload && (await withCancellation(reload, signal));
     const allowedOrigins = this.protectedSessionOrigins.get(sessionName);
     if (!allowedOrigins?.length) {
+      if (reloadContext)
+        return { ok: false, session: sessionName, error: reloadContext };
       throw new Error(`Unknown protected browser session "${sessionName}".`);
     }
-    return this.runProtectedAction(sessionName, action, allowedOrigins, signal);
+    const result = await this.runProtectedAction(
+      sessionName,
+      action,
+      allowedOrigins,
+      signal,
+    );
+    return reloadContext ? { ...result, reloadContext } : result;
   }
 
   private async runProtectedAction(
@@ -858,8 +878,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       );
       normalizedAction = { action: "open", url: validatedUrl };
     }
-    const { session, env } = await this.prepareIsolated(signal);
-    await this.isolatedBrowser.renewLease().catch(() => undefined);
+    const { session, env } = await this.prepareIsolated(signal, "action");
     signal?.throwIfAborted();
     if (this.closed || this.isolatedBrowser.currentSandbox !== session.sandbox)
       throw new Error("Protected browser session expired.");
@@ -884,6 +903,17 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       ProtectedBrowserActionResult,
       "session"
     >;
+    if (parsed.ok && !parsed.blocked && !parsed.closed) {
+      if (this.isolatedBrowser.currentSandbox !== session.sandbox)
+        throw new Error("Protected browser session expired.");
+      await this.isolatedBrowser.renewLease().catch(() => undefined);
+      signal?.throwIfAborted();
+      if (
+        this.closed ||
+        this.isolatedBrowser.currentSandbox !== session.sandbox
+      )
+        throw new Error("Protected browser session expired.");
+    }
     if (parsed.ok && parsed.closed) {
       this.protectedSessionOrigins.delete(sessionName);
       this.savedSessionNames.delete(sessionName);
@@ -895,8 +925,10 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
         blocked: true,
         blockedOrigin: parsed.blockedOrigin ?? null,
         url: parsed.url,
-        error: new ProtectedNavigationBlockedError(parsed.blockedOrigin ?? null)
-          .message,
+        error:
+          new ProtectedNavigationBlockedError(parsed.blockedOrigin ?? null)
+            .message +
+          " Go back, open an allowed page and take a fresh snapshot, or close the session.",
       };
     }
     return { ...parsed, session: sessionName };
@@ -1023,10 +1055,10 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
         const clear = () => {
           session.keepalive = undefined;
         };
-        session.keepalive = this.probeHandoffBrowser(session).then(
-          clear,
-          clear,
-        );
+        session.keepalive = Promise.all([
+          this.probeHandoffBrowser(session),
+          session.isolated ? this.isolatedBrowser?.renewLease() : undefined,
+        ]).then(clear, clear);
       }
       return session.keepalive;
     });
@@ -1402,70 +1434,145 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       throw new Error("Protected browser handoff was not accepted.");
   }
 
+  /** Return the viewer first so the failed save stays visible on a live session. */
+  private async releaseFailedTransition(
+    previous: BrowserSession,
+    signal?: AbortSignal,
+  ) {
+    const browser = this.isolatedBrowser;
+    const unused = browser?.currentSandbox;
+    if (
+      !unused ||
+      !browser ||
+      this.protectedSessionOrigins.size ||
+      this.pendingProtectedOpens
+    )
+      return;
+    if (
+      this.viewer?.isolated &&
+      !previous.isolated &&
+      isE2BSandbox(previous.sandbox)
+    ) {
+      await this.ensureViewer(previous, previous.sandbox.sandboxId, signal);
+    }
+    if (
+      this.viewer?.isolated ||
+      this.protectedSessionOrigins.size ||
+      this.pendingProtectedOpens ||
+      browser.currentSandbox !== unused
+    )
+      return;
+    this.sessions.delete(unused.sandboxId);
+    this.isolatedSession = undefined;
+    await browser.releaseUnused(unused);
+  }
+
   private async transitionToSignIn(
     session: BrowserSession,
+    requestedAt: number | undefined,
     signal?: AbortSignal,
   ) {
     const scope = this.handoffScope!;
-    const request = await withCancellation(
-      getConvexClient(signal).mutation(
-        api.browserHandoffs.takeProtectedSignInForWorker,
-        {
-          serviceKey: scope.serviceKey,
-          userId: scope.userId,
-          sessionId: session.sessionId,
-        },
-      ),
-      signal,
-    );
-    if (!request) return null;
-    let failed = false;
+    const originalId = session.sessionId;
+    const identity = { serviceKey: scope.serviceKey, userId: scope.userId };
+    const wasActive = this.isolatedBrowser?.active;
+    let reason: string | undefined;
+    const checkOwnership = (error: unknown) => {
+      signal?.throwIfAborted();
+      if (this.closed || this.abandoned || Date.now() >= this.expiresAt)
+        throw error;
+    };
+
     try {
+      const request = await withCancellation(
+        getConvexClient(signal).mutation(
+          api.browserHandoffs.takeProtectedSignInForWorker,
+          { ...identity, sessionId: originalId },
+        ),
+        signal,
+      );
+      if (!request) return null;
+      requestedAt = request.requested_at;
       await this.startProtectedSignIn(
         request.target_url,
         request.origins,
         signal,
       );
     } catch (error) {
-      signal?.throwIfAborted();
-      if (this.closed || this.abandoned || Date.now() >= this.expiresAt)
-        throw error;
-      failed = true;
-      const reason =
+      checkOwnership(error);
+      reason =
         error instanceof ProtectedNavigationBlockedError
           ? "The navigation policy blocked the sign-in page."
           : "The protected browser could not open the sign-in page.";
+      if (!wasActive) await this.releaseFailedTransition(session, signal);
+    }
+
+    // Retry only the outcome. Never repeat the browser side effect when a
+    // response is lost, even if the backend is down for multiple steps.
+    if (requestedAt !== undefined) {
+      const outcome = {
+        sessionId: this.viewer?.sessionId ?? originalId,
+        requestedAt,
+      };
+      try {
+        await this.publishSignInOutcome(outcome, !!reason, signal);
+      } catch (error) {
+        checkOwnership(error);
+        reason ??= "Could not confirm the sign-in request.";
+        this.unreportedSignInFailure = outcome;
+        await this.retrySignInFailure(signal);
+      }
+    }
+    if (reason) {
       this.transitionNotice = {
-        id: "sign-in-" + session.sessionId + "-" + request.requested_at,
+        id: `sign-in-${originalId}-${requestedAt}`,
         text:
           "Browser status: Login not saved. " +
           reason +
           " Tell the user they can retry the save. No takeover occurred.",
       };
+      return false;
     }
-    // Opening the page may already have transferred ownership to the new row.
-    await withCancellation(
-      getConvexClient(signal).mutation(
-        api.browserHandoffs.finishProtectedSignInForWorker,
-        {
-          serviceKey: scope.serviceKey,
-          userId: scope.userId,
-          sessionId: this.viewer?.sessionId ?? session.sessionId,
-          requestedAt: request.requested_at,
-          failed,
-        },
-      ),
-      signal,
-    );
-    if (failed) return false;
     this.transitionNotice = undefined;
     await this.requestProtectedHandoff(signal);
     return true;
   }
 
+  private publishSignInOutcome(
+    outcome: { sessionId: string; requestedAt: number },
+    failed: boolean,
+    signal?: AbortSignal,
+  ) {
+    const { serviceKey, userId } = this.handoffScope!;
+    return withCancellation(
+      getConvexClient(signal).mutation(
+        api.browserHandoffs.finishProtectedSignInForWorker,
+        { serviceKey, userId, ...outcome, failed },
+      ),
+      signal,
+    );
+  }
+
+  private async retrySignInFailure(signal?: AbortSignal) {
+    const pending = this.unreportedSignInFailure;
+    if (!pending) return;
+    try {
+      await this.publishSignInOutcome(pending, true, signal);
+      if (this.unreportedSignInFailure === pending)
+        this.unreportedSignInFailure = undefined;
+    } catch {
+      signal?.throwIfAborted();
+      // Leave the timestamped receipt for the next control boundary.
+    }
+  }
+
   /** Hold the owning Agent at model, tool and normal-completion boundaries. */
   async waitForAgentControl(signal?: AbortSignal): Promise<boolean> {
     let waited = false;
+    if (this.unreportedSignInFailure && !this.closed && !this.abandoned) {
+      signal?.throwIfAborted();
+      await this.retrySignInFailure(signal);
+    }
     let retryableSaveAttempts = 0;
     const settledSaves = new Set<string>();
     while (true) {
@@ -1536,12 +1643,16 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       const pending =
         hasSavedLoginRuntimeIsolation() &&
         current.find(
-          ({ state }) =>
-            state.state === "agent" && state.protectedSignInPending,
+          ({ session, state }) =>
+            state.state === "agent" &&
+            state.protectedSignInPending &&
+            this.transitionNotice?.id !==
+              `sign-in-${session.sessionId}-${state.protectedSignInRequestedAt}`,
         );
       if (pending) {
         this.transition ??= this.transitionToSignIn(
           pending.session,
+          pending.state.protectedSignInRequestedAt,
           signal,
         ).finally(() => {
           this.transition = undefined;
@@ -1614,9 +1725,6 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
         ),
         signal,
       );
-      if (current.some(({ session }) => session.isolated)) {
-        await this.isolatedBrowser?.renewLease().catch(() => undefined);
-      }
       await abortableDelay(1000, signal);
     }
   }

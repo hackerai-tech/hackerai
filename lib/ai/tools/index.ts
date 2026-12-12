@@ -461,7 +461,9 @@ export const createTools = (
   }
 
   /** Loads the chat's selected logins in a Cloud sandbox; returns run context. */
-  const loadSavedLogins = async (): Promise<string | undefined> => {
+  const loadSavedLogins = async (
+    reloadAliases?: ReadonlySet<string>,
+  ): Promise<string | undefined> => {
     if (!savedLogins || !browserSessions) return undefined;
     if (hasSavedLoginRuntimeIsolation()) {
       if (sandboxManager.getEffectivePreference() !== "e2b")
@@ -469,6 +471,7 @@ export const createTools = (
       return savedLogins.load(
         browserSessions,
         undefined as unknown as AnySandbox,
+        reloadAliases,
       );
     }
     const current = await ensureSandbox();

@@ -183,6 +183,12 @@ def origin_of(raw_url):
         host = '[' + host + ']'
     default_port = 80 if scheme == 'http' else 443
     return f'{scheme}://{host}' if port is None or port == default_port else f'{scheme}://{host}:{port}'
+def page_location(url):
+    origin = origin_of(url)
+    if not origin:
+        return 'about:blank'
+    path = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit(url).path
+    return origin + (path or '/')
 
 def hold_gate():
     # One action per process. Keep the descriptor open through the last URL
@@ -266,8 +272,18 @@ def navigation_policy(name, origins, resumed_daemon=None):
         # Chromium derives the ID of an unpacked extension from its path.
         digits = hashlib.sha256(str(ext).encode()).hexdigest()[:32]
         extension_id = ''.join(chr(97 + int(d, 16)) for d in digits)
-        cli(name, 'open', 'chrome-extension://' + extension_id + '/ready.html')
-        if cli(name, 'get', 'title', capture=True).stdout.strip() != b'Policy ready':
+        document = 'chrome-extension://' + extension_id + '/ready.html'
+        # On cold start Chromium can open the URL before registering the
+        # extension. Retry only its local document, never a site request.
+        for attempt in range(2):
+            if attempt:
+                time.sleep(0.2)
+            cli(name, 'open', document)
+            if current_url(name) != document:
+                raise RuntimeError('Unexpected policy document')
+            if cli(name, 'get', 'title', capture=True).stdout.strip() == b'Policy ready':
+                break
+        else:
             raise RuntimeError('Navigation policy unavailable')
         cli(name, 'open', 'about:blank')
         ready.write_text(generation())
@@ -870,9 +886,8 @@ trap '_hackerai_browser_guard "$BASH_COMMAND"' DEBUG
                        stderr=subprocess.DEVNULL, timeout=10, check=True)
     try:
         # Survives worker termination; stops promptly after ordinary cleanup.
-        # Reuse the interpreter's original -c source, keeping it off the wire a second time.
-        program = sys.orig_argv[sys.orig_argv.index('-c') + 1]
-        subprocess.Popen([sys.executable, '-c', program, 'expire', directory, sys.argv[3]],
+        # The prepare launcher keeps the source in argv[0] for the expiry worker.
+        subprocess.Popen([sys.executable, '-c', sys.argv[0], 'expire', directory, sys.argv[3]],
                          start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          close_fds=True)
@@ -933,7 +948,7 @@ elif action in ('pause', 'resume'):
             (root / 'paused').touch(mode=0o600)
         else:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            (root / 'verify-required').touch(mode=0o600)
+            (root / 'verify-required').write_text('')
             (root / 'paused').unlink(missing_ok=True)
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -1143,7 +1158,9 @@ elif action == 'broker-action':
     verify = root / 'verify-required'
     active = root / 'active-session'
     resuming = verify.exists()
-    if resuming and (op != 'snapshot' or not active.is_file() or active.read_text().strip() != name):
+    recovery = op in ('back', 'open', 'close')
+    if resuming and (not active.is_file() or active.read_text().strip() != name or
+                     (op != 'snapshot' and not (recovery and verify.read_text() == 'blocked'))):
         print(json.dumps({'ok': False, 'error': 'Take a fresh snapshot of the resumed browser session first.'}))
         sys.exit(0)
     try:
@@ -1155,10 +1172,17 @@ elif action == 'broker-action':
     protect(name)
     set_active_session(name)
     before_url = current_url(name)
-    safe_before = before_url if origin_of(before_url) in allowed_origins else ''
-    if op not in ('open', 'close') and not safe_before and before_url != 'about:blank':
-        print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': origin_of(before_url)}))
+    def blocked_page(url):
+        # A blocked document has no admissible snapshot. Keep the guard and
+        # only authorize a recovery operation on this same verified daemon.
+        if resuming and op == 'snapshot' and daemon_generation(name) == resumed_daemon:
+            verify.write_text('blocked')
+        print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': origin_of(url)}))
         sys.exit(0)
+
+    safe_before = page_location(before_url) if origin_of(before_url) in allowed_origins else ''
+    if not recovery and not safe_before and before_url != 'about:blank':
+        blocked_page(before_url)
     if op == 'open':
         target = spec.get('url', '')
         target_origin = origin_of(target)
@@ -1169,6 +1193,7 @@ elif action == 'broker-action':
         output = ''
     elif op == 'close':
         cli(name, 'close', timeout=15)
+        if resuming: verify.unlink()
         print(json.dumps({'ok': True, 'closed': True}))
         sys.exit(0)
     elif op == 'snapshot':
@@ -1201,12 +1226,14 @@ elif action == 'broker-action':
         elif isinstance(spec.get('selector'), str) and spec['selector']: argv.append(spec['selector'])
         output = cli(name, *argv, capture=True, timeout=35).stdout.decode('utf-8', 'replace')
     elif op in ('back', 'forward', 'reload'):
-        output = cli(name, op, capture=True, timeout=30).stdout.decode('utf-8', 'replace')
+        # Navigation stdout may echo the full destination, including its query.
+        cli(name, op, timeout=30)
+        output = ''
     elif op == 'get_text':
         target = str(spec.get('target') or 'body')
         output = cli(name, 'get', 'text', target, capture=True, timeout=15).stdout.decode('utf-8', 'replace')
     elif op == 'get_url':
-        output = cli(name, 'get', 'url', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
+        output = page_location(before_url)
     elif op == 'get_title':
         output = cli(name, 'get', 'title', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
     elif op == 'get_value':
@@ -1230,15 +1257,18 @@ elif action == 'broker-action':
     after_url = current_url(name)
     after_origin = origin_of(after_url)
     if after_url.lower() != 'about:blank' and (not after_origin or after_origin not in allowed_origins):
-        print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': after_origin}))
-        sys.exit(0)
+        blocked_page(after_url)
     if resuming:
         if daemon_generation(name) != resumed_daemon:
             print(json.dumps({'ok': False, 'error': 'Browser session changed during handoff.'}))
             sys.exit(0)
-        verify.unlink()
+        if op == 'snapshot':
+            verify.unlink()
+        else:
+            # A recovery navigation succeeded. Inspect its new page before acting.
+            verify.write_text('')
     field = 'imageBase64' if op == 'screenshot' else 'output'
-    print(json.dumps({'ok': True, 'url': after_url, field: output}))
+    print(json.dumps({'ok': True, 'url': page_location(after_url), field: output}))
 else:
     raise RuntimeError('Unknown browser session action')
 `;
@@ -1254,6 +1284,10 @@ export function browserSessionCommand(
 ): string {
   const args = [BROWSER_SESSION_PROGRAM, action, directory];
   if (action === "prepare") {
+    // Pass the source once and retain it for the watchdog on pre-3.10 Python.
+    args.unshift(
+      "import sys; sys.argv[0] = sys.argv.pop(1); exec(sys.argv[0])",
+    );
     args.push(String(expiresAt / 1000));
     args.push(gate ? "gate" : "");
   }

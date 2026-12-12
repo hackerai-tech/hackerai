@@ -1225,8 +1225,10 @@ describe("saving a login after takeover", () => {
       await browser.beginResumeForBackend.handler(ctx as never, {
         ...scope,
         grant,
+        protectedSignInRequested: true,
       });
       await browser.abortResumeForBackend.handler(ctx as never, scope);
+      expect(row.protected_signin_request).toBeUndefined();
       const newGrant = "n".repeat(32);
       await browser.beginTakeoverForBackend.handler(ctx as never, {
         ...scope,
@@ -1252,6 +1254,7 @@ describe("saving a login after takeover", () => {
       await browser.beginResumeForBackend.handler(ctx as never, {
         ...scope,
         grant: newGrant,
+        protectedSignInRequested: true,
       });
       await browser.finishResumeForBackend.handler(ctx as never, scope);
       expect(
@@ -1317,6 +1320,134 @@ describe("saving a login after takeover", () => {
           loginSave: { status: "failed", code: "failed" },
         });
         expect(row.protected_signin_request).toBeUndefined();
+      } finally {
+        mockRuntimeIsolation = false;
+      }
+    },
+  );
+
+  it.each(["unclaimed", "returned viewer"])(
+    "settles the failed sign-in once (%s)",
+    async (stage) => {
+      mockRuntimeIsolation = true;
+      try {
+        const { scope, ctx, row, publicState, register } = await takeOver();
+        const origin = "https://app.example.test";
+        expect(
+          await browser.requestProtectedSignInForBackend.handler(ctx as never, {
+            ...scope,
+            grant,
+            targetUrl: origin,
+            origins: [origin],
+          }),
+        ).toBe("requested");
+        const { requested_at: requestedAt } = row.protected_signin_request as {
+          requested_at: number;
+        };
+        expect(
+          await browser.beginResumeForBackend.handler(ctx as never, {
+            ...scope,
+            grant,
+            protectedSignInRequested: true,
+          }),
+        ).toBe(true);
+        expect(
+          await browser.finishResumeForBackend.handler(ctx as never, scope),
+        ).toBe(true);
+        let sessionId = scope.sessionId;
+        if (stage === "returned viewer") {
+          expect(
+            await browser.takeProtectedSignInForWorker.handler(
+              ctx as never,
+              scope,
+            ),
+          ).toBeTruthy();
+          const protectedId = "b".repeat(32);
+          expect(
+            await register("parent", "run-parent", protectedId, 600_000, true, {
+              isolatedBrowser: true,
+              replacingSessionId: sessionId,
+            }),
+          ).toBe(true);
+          expect((await publicState())?.isolatedBrowser).toBe(true);
+          sessionId = "c".repeat(32);
+          expect(
+            await register("parent", "run-parent", sessionId, 600_000, true, {
+              replacingSessionId: protectedId,
+            }),
+          ).toBe(true);
+        }
+        const finish = (timestamp: number) =>
+          browser.finishProtectedSignInForWorker.handler(ctx as never, {
+            ...scope,
+            sessionId,
+            requestedAt: timestamp,
+            failed: true,
+          });
+        expect(await finish(requestedAt + 1)).toBe(false);
+        expect(await finish(requestedAt)).toBe(true);
+        expect(await finish(requestedAt)).toBe(false);
+        expect(
+          await browser.takeProtectedSignInForWorker.handler(ctx as never, {
+            ...scope,
+            sessionId,
+          }),
+        ).toBeNull();
+        expect(await publicState()).toMatchObject({
+          sessionId,
+          loginSave: { status: "failed" },
+        });
+      } finally {
+        mockRuntimeIsolation = false;
+      }
+    },
+  );
+
+  it.each(["aborted", "without save", "expired"])(
+    "discards a pending sign-in on %s resume",
+    async (outcome) => {
+      mockRuntimeIsolation = true;
+      try {
+        const { scope, ctx, row, publicState } = await takeOver();
+        const origin = "https://app.example.test";
+        expect(
+          await browser.requestProtectedSignInForBackend.handler(ctx as never, {
+            ...scope,
+            grant,
+            targetUrl: origin,
+            origins: [origin],
+          }),
+        ).toBe("requested");
+        const begin = (save: boolean) =>
+          browser.beginResumeForBackend.handler(ctx as never, {
+            ...scope,
+            grant,
+            ...(save && { protectedSignInRequested: true }),
+          });
+        expect(await begin(outcome !== "without save")).toBe(true);
+        if (outcome === "aborted") {
+          await browser.abortResumeForBackend.handler(ctx as never, scope);
+          expect(row.protected_signin_request).toBeUndefined();
+          expect(await begin(false)).toBe(true);
+        }
+        expect(
+          await browser.finishResumeForBackend.handler(ctx as never, scope),
+        ).toBe(true);
+        if (outcome === "expired") {
+          jest.useFakeTimers();
+          jest.advanceTimersByTime(121_000);
+        }
+        expect(
+          await browser.takeProtectedSignInForWorker.handler(
+            ctx as never,
+            scope,
+          ),
+        ).toBeNull();
+        expect(row.protected_signin_request).toBeUndefined();
+        if (outcome === "expired")
+          expect((await publicState())?.loginSave).toMatchObject({
+            status: "failed",
+          });
       } finally {
         mockRuntimeIsolation = false;
       }

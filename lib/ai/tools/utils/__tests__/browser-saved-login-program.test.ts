@@ -36,6 +36,7 @@ if (process.env.FAKE_NAVIGATION) {
     path.join(root,'gate.lock')]);
   record.locked = lock.status === 1;
   const current = path.join(bin,'current-url');
+  const readyLoads = path.join(bin,'ready-loads');
   const [op, arg] = args.slice(2);
   if(op==="batch") record.batch=JSON.parse(fs.readFileSync(0,"utf8"));
   if(op==="click" && process.env.FAKE_ACTION_ERROR){
@@ -44,6 +45,11 @@ if (process.env.FAKE_NAVIGATION) {
   }
   const target = process.env.FAKE_NAVIGATION;
   const ext = process.env.AGENT_BROWSER_EXTENSIONS;
+  const previous = path.join(bin,'previous-url');
+  if (op === 'back' && fs.existsSync(previous))
+    fs.copyFileSync(previous,current);
+  if (op === 'open' && arg.startsWith('http') && fs.existsSync(current))
+    fs.copyFileSync(current,previous);
   if (op === 'open' || op === 'screenshot') {
     // Simulate Chromium evaluating the installed static rules at each document
     // request. The ledger records only requests that would reach the server.
@@ -62,6 +68,8 @@ if (process.env.FAKE_NAVIGATION) {
         }
         record.sent.push(url);
       }
+      if (process.env.FAKE_COLD_POLICY && url.startsWith('chrome-extension://'))
+        fs.appendFileSync(readyLoads,'1');
       fs.writeFileSync(current, process.env.FAKE_READY_DOCUMENT && url.startsWith('chrome-extension://')
         ? process.env.FAKE_READY_DOCUMENT : url);
     }
@@ -74,6 +82,7 @@ if (process.env.FAKE_NAVIGATION) {
     const enabled = manifest.declarative_net_request.rule_resources.some(
       rule => rule.id === 'navigation' && rule.enabled === true && rule.path === 'rules.json');
     if (enabled && fs.existsSync(path.join(ext,'ready.html')) && fs.existsSync(current)
+        && (!process.env.FAKE_COLD_POLICY || fs.statSync(readyLoads).size > 1)
         && fs.readFileSync(current,'utf8') === 'chrome-extension://' + id + '/ready.html')
       process.stdout.write('Policy ready');
   }
@@ -527,7 +536,8 @@ function verifyResumedBroker() {
       true,
     );
     assert.equal(existsSync(marker), true);
-    writeFileSync(h.bin + "/current-url", accountUrl);
+    assert.equal(broker(h, "click").ok, false);
+    assert.equal(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok, true);
     assert.equal(broker(h, "click").ok, false);
     assert.equal(broker(h, "snapshot").ok, true);
     assert.equal(existsSync(marker), false);
@@ -1049,6 +1059,108 @@ export function verifyProtectedSessionRefusals() {
 
 if (typeof it !== "undefined") {
   const linux = process.platform === "linux" ? it : it.skip;
+  linux("prepares and expires without Python 3.10 orig_argv", async () => {
+    const dir = mkdtempSync("/tmp/browser-compat-");
+    const root = mkdtempSync("/dev/shm/hackerai-browser-compat-");
+    rmSync(root, { recursive: true });
+    try {
+      writeFileSync(
+        dir + "/sitecustomize.py",
+        "import sys\nif hasattr(sys,'orig_argv'): del sys.orig_argv\n",
+      );
+      const result = spawnSync(
+        browserSessionCommand("prepare", root, Date.now() + 1000, false),
+        {
+          shell: true,
+          encoding: "utf8",
+          env: { ...process.env, PYTHONPATH: dir },
+        },
+      );
+      expect(result.status).toBe(0);
+      expect(existsSync(root)).toBe(true);
+      for (let i = 0; i < 60 && existsSync(root); i++)
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(existsSync(root)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  linux(
+    "returns only origin and path for broker URL fields and get_url",
+    () => {
+      withHarness((h) => {
+        const destination = accountUrl + "?ticket=private#section";
+        const opened = broker(h, "open", { FAKE_NAVIGATION: destination });
+        expect(opened.url).toBe(accountUrl);
+        expect(broker(h, "get_url")).toMatchObject({
+          url: accountUrl,
+          output: accountUrl,
+        });
+        expect(
+          JSON.stringify(broker(h, { action: "open", url: redirected })),
+        ).not.toContain("private");
+      });
+    },
+  );
+  linux.each(["back", "open", "close"] as const)(
+    "recovers a blocked takeover with %s under the policy lock",
+    (recovery) => {
+      withHarness((h) => {
+        expect(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok).toBe(
+          true,
+        );
+        expect(h.shell(browserSessionCommand("pause", h.root, 0)).status).toBe(
+          0,
+        );
+        const ext = readdirSync(h.root).find((file) =>
+          /^navigation-[a-f0-9]{64}$/.test(file),
+        );
+        expect(ext).toBeDefined();
+        // The simulated viewer follows an undeclared redirect while paused.
+        expect(
+          h.shell("agent-browser --session saved-admin open " + accountUrl, {
+            AGENT_BROWSER_EXTENSIONS: h.root + "/" + ext,
+            FAKE_NAVIGATION: redirected,
+          }).status,
+        ).toBe(0);
+        expect(h.calls().flatMap((c) => c.sent ?? [])).not.toContain(
+          redirected,
+        );
+        expect(h.shell(browserSessionCommand("resume", h.root, 0)).status).toBe(
+          0,
+        );
+        h.resetCalls();
+        expect(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok).toBe(
+          false,
+        );
+        expect(broker(h, "snapshot")).toMatchObject({
+          ok: false,
+          blocked: true,
+        });
+        expect(broker(h, "click").ok).toBe(false);
+        expect(broker(h, { action: "open", url: redirected }).ok).toBe(false);
+        expect(broker(h, recovery, { FAKE_NAVIGATION: accountUrl }).ok).toBe(
+          true,
+        );
+        if (recovery !== "close") {
+          expect(broker(h, "click").ok).toBe(false);
+          expect(broker(h, "back").ok).toBe(false);
+          expect(broker(h, "snapshot").ok).toBe(true);
+          expect(broker(h, "click").ok).toBe(true);
+        }
+        expect(existsSync(h.root + "/verify-required")).toBe(false);
+        expect(
+          broker(h, "open", { FAKE_NAVIGATION: accountUrl }, "saved-other").ok,
+        ).toBe(true);
+        expect(h.calls().every((c) => c.locked)).toBe(true);
+        expect(h.calls().flatMap((c) => c.sent ?? [])).not.toContain(
+          redirected,
+        );
+      });
+    },
+  );
   it("keeps 48 KiB of headroom under Linux's 128 KiB single argument limit", () => {
     const maxArgumentBytes = 128 * 1024;
     const requiredHeadroom = 48 * 1024;
@@ -1177,6 +1289,31 @@ if (typeof it !== "undefined") {
       assert.equal(existsSync(h.root + "/verify-required"), true);
     });
   });
+  linux(
+    "a cold policy retries the local document before any site request",
+    () => {
+      withHarness((h) => {
+        assert.equal(
+          broker(h, "open", {
+            FAKE_NAVIGATION: accountUrl,
+            FAKE_COLD_POLICY: "1",
+          }).ok,
+          true,
+        );
+        const calls = h.calls();
+        const firstRequest = calls.findIndex((call) => call.sent?.length);
+        assert.ok(firstRequest > 0);
+        assert.equal(
+          calls
+            .slice(0, firstRequest)
+            .filter(
+              (call) => call.args[2] === "get" && call.args[3] === "title",
+            ).length,
+          2,
+        );
+      });
+    },
+  );
   linux("policy readiness requires the expected extension document", () => {
     withHarness((h) => {
       const result = broker(h, "open", {

@@ -45,6 +45,42 @@ const toolCall = (toolCallId: string) =>
   [{}, { toolCallId, messages: [] }] as unknown as [never, never];
 
 describe("saved login output guard", () => {
+  it("preserves a protected PNG with a four-character collision while masking textual fields", async () => {
+    const png =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+    const collision = png.slice(4, 8);
+    const { guardTools } = setup([collision]);
+    const output = {
+      ok: true,
+      session: "test",
+      imageBase64: png,
+      url: "https://site.test/" + collision,
+    };
+    const tools = guardTools({
+      protected_browser: { execute: async () => output },
+      other: { execute: async () => output },
+    } as unknown as ToolSet);
+    const args = [
+      { action: "screenshot" },
+      { toolCallId: "shot", messages: [] },
+    ] as unknown as [never, never];
+    expect(await tools.protected_browser.execute!(...args)).toEqual({
+      ...output,
+      url: "https://site.test/" + SAVED_LOGIN_REDACTION,
+    });
+    expect(await tools.other.execute!(...args)).not.toHaveProperty(
+      "imageBase64",
+      png,
+    );
+    expect(
+      await tools.protected_browser.execute!(...toolCall("text")),
+    ).not.toHaveProperty("imageBase64", png);
+    output.imageBase64 = collision + "not-png";
+    expect(
+      JSON.stringify(await tools.protected_browser.execute!(...args)),
+    ).not.toContain(collision);
+  });
+
   it("masks values split across terminal chunks once the call returns", async () => {
     const { parts, writer, guardTools } = setup();
     const text = `eval: ${TOKEN} and ${SIX} and ${FOUR}\n`;

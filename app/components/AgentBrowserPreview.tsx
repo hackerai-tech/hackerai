@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { api } from "@/convex/_generated/api";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import { normalizeBrowserInputBatch } from "@/lib/ai/browser-handoff/input";
 import {
   previewActivationMask,
@@ -301,6 +302,7 @@ export function AgentBrowserPreview({
   const [note, setNote] = useState("");
   const [saveLoginDraft, setSaveLoginDraft] = useState(EMPTY_SAVE_LOGIN_DRAFT);
   const [signInToSaveNotice, setSignInToSaveNotice] = useState(false);
+  const isolationEnabled = hasSavedLoginRuntimeIsolation();
   const pendingSignInDraft = useRef<{
     scope: string;
     runId: string;
@@ -365,6 +367,7 @@ export function AgentBrowserPreview({
   const sessionId = currentSession?.id;
   const runId = currentSession?.runId;
   const activeSessionId = session?.sessionId;
+  const protectedViewer = isolationEnabled && session?.isolatedBrowser === true;
   const noteStorageKey = sessionId
     ? `hackerai:browser-handoff-note:${scope}:${sessionId}`
     : null;
@@ -440,6 +443,11 @@ export function AgentBrowserPreview({
     sessionIdRef.current = sessionId ?? null;
   }, [sessionId]);
 
+  // An ordinary viewer change in the same run must not erase an unsent draft.
+  useEffect(() => {
+    setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
+  }, [scope, runId]);
+
   useEffect(() => {
     setFullScreen(false);
     setFrame(null);
@@ -457,13 +465,15 @@ export function AgentBrowserPreview({
     const pending = pendingSignInDraft.current;
     pendingSignInDraft.current = null;
     const transferredDraft =
+      protectedViewer &&
       pending &&
       pending.scope === scope &&
       pending.runId === runId &&
       pending.fromSessionId !== sessionId
         ? pending.draft
         : null;
-    setSaveLoginDraft(transferredDraft ?? EMPTY_SAVE_LOGIN_DRAFT);
+    if (isolationEnabled)
+      setSaveLoginDraft(transferredDraft ?? EMPTY_SAVE_LOGIN_DRAFT);
     setSignInToSaveNotice(!!transferredDraft);
     let savedRequestId: string | null = null;
     try {
@@ -502,7 +512,14 @@ export function AgentBrowserPreview({
     mouseRef.current = null;
     touchRef.current = null;
     setTouchMode("scroll");
-  }, [sessionId, noteStorageKey, scope, runId]);
+  }, [
+    sessionId,
+    noteStorageKey,
+    scope,
+    runId,
+    isolationEnabled,
+    protectedViewer,
+  ]);
 
   const post = useCallback(
     async (
@@ -1256,7 +1273,7 @@ export function AgentBrowserPreview({
       }
       // The worker can register a replacement before the HTTP response arrives.
       pendingSignInDraft.current =
-        saveLogin.request && session
+        isolationEnabled && !protectedViewer && saveLogin.request && session
           ? {
               scope,
               runId: session.runId,
@@ -1301,8 +1318,7 @@ export function AgentBrowserPreview({
       setFullScreen(false);
       setExitOpen(false);
       setNote("");
-      if (data.protectedSignInTransition === true) {
-        setSignInToSaveNotice(true);
+      if (data.protectedSignInTransition === true && isolationEnabled) {
         setPreviewState("loading");
       } else {
         setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
@@ -2139,11 +2155,16 @@ export function AgentBrowserPreview({
         {session?.loginSave && (
           <SavedLoginSaveResult result={session.loginSave} />
         )}
-        {signInToSaveNotice && !session?.loginSave && (
-          <p role="status" className="text-sm text-muted-foreground">
-            Sign in once on this page to save this login.
-          </p>
-        )}
+        {signInToSaveNotice &&
+          protectedViewer &&
+          !session?.loginSave &&
+          (session?.state === "waiting" ||
+            session?.state === "claiming" ||
+            session?.state === "human") && (
+            <p role="status" className="text-sm text-muted-foreground">
+              Sign in once on this page to save this login.
+            </p>
+          )}
         {(error || pasteError) && (
           <span
             role="alert"

@@ -968,6 +968,143 @@ describe("lazy isolated browser sandbox runtime", () => {
     },
   );
 
+  it("does not extend the lease on failed protected recovery", async () => {
+    let now = 0;
+    const vm = makeFakeSandbox("lease", async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({ ok: false, blocked: true }),
+    }));
+    const manager = new IsolatedBrowserSandboxManager({
+      userId: "owner",
+      nowPerf: () => now,
+      createSandbox: async () => vm,
+    });
+    const owner = new BrowserSessions(undefined, undefined, undefined, manager);
+    await owner.loadSessionState(vm, "saved-test", STATE, [
+      "https://app.example.test",
+    ]);
+    vm.setTimeout.mockClear();
+    for (const minute of [6, 12, 14]) {
+      now = minute * 60_000;
+      await expect(
+        owner.executeProtectedAction("saved-test", { action: "snapshot" }),
+      ).resolves.toMatchObject({ blocked: true });
+    }
+    now = 16 * 60_000;
+    expect(manager.active).toBe(false);
+    expect(vm.setTimeout).not.toHaveBeenCalled();
+    await owner.cleanup();
+  });
+
+  it("throttles held viewer lease renewals across control polls", async () => {
+    jest.useFakeTimers();
+    let held = true;
+    const vm = makeFakeSandbox("held");
+    jest.mocked(getConvexClient).mockReturnValue({
+      query: async () => ({
+        runActive: true,
+        state: held ? "human" : "agent",
+        updatedAt: 1,
+      }),
+      mutation: async () => true,
+    } as never);
+    const owner = isolatedOwner(vm, { handoff: true });
+    await owner.prepareIsolated();
+    vm.setTimeout.mockClear();
+    const waiting = owner.waitForAgentControl();
+    await jest.advanceTimersByTimeAsync(6 * 60_000);
+    held = false;
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(await waiting).toBe(true);
+    expect(vm.setTimeout.mock.calls.length).toBeGreaterThan(0);
+    expect(vm.setTimeout.mock.calls.length).toBeLessThanOrEqual(2);
+    await owner.cleanup();
+  });
+
+  it("refuses a concurrent stale click while reloading a saved snapshot", async () => {
+    let now = 0;
+    const vm = makeFakeSandbox("fresh", async () => ({
+      exitCode: 0,
+      stdout: '{"ok":true}',
+    }));
+    const owner = new BrowserSessions(
+      undefined,
+      undefined,
+      undefined,
+      new IsolatedBrowserSandboxManager({
+        userId: "owner",
+        nowPerf: () => now,
+        createSandbox: async () => vm,
+      }),
+    );
+    const load = () =>
+      owner.loadSessionState(vm, "saved-test", STATE, [
+        "https://app.example.test",
+      ]);
+    await load();
+    now = 16 * 60_000;
+    const ready = Promise.withResolvers<void>(),
+      finish = Promise.withResolvers<void>();
+    const shot = owner.executeProtectedAction(
+      "saved-test",
+      { action: "snapshot" },
+      undefined,
+      async () => {
+        await load();
+        ready.resolve();
+        await finish.promise;
+        return "Reloaded saved-test";
+      },
+    );
+    await ready.promise;
+    const click = owner.executeProtectedAction("saved-test", {
+      action: "click",
+      target: "@e1",
+    });
+    const rejected = expect(click).rejects.toThrow(/snapshot|reload/i);
+    finish.resolve();
+    await Promise.all([shot, rejected]);
+    expect(
+      vm.commands.run.mock.calls.filter(([cmd]) =>
+        cmd.includes("' 'broker-action' '"),
+      ),
+    ).toHaveLength(1);
+    await owner.cleanup();
+  });
+
+  it("reports the loader result when the saved login is blocked after expiry", async () => {
+    let now = 0;
+    const vm = makeFakeSandbox("stale");
+    const owner = new BrowserSessions(
+      undefined,
+      undefined,
+      undefined,
+      new IsolatedBrowserSandboxManager({
+        userId: "owner",
+        nowPerf: () => now,
+        createSandbox: async () => vm,
+      }),
+    );
+    await owner.loadSessionState(vm, "saved-test", STATE, [
+      "https://app.example.test",
+    ]);
+    now = 16 * 60_000;
+    const reload = jest.fn(async () => "The policy blocked the login check.");
+    await expect(
+      owner.executeProtectedAction(
+        "saved-test",
+        { action: "snapshot" },
+        undefined,
+        reload,
+      ),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/policy blocked/),
+    });
+    expect(reload).toHaveBeenCalledWith(new Set(["saved-test"]));
+    await owner.cleanup();
+  });
+
   it("releases the viewer and reloads a saved session after 16 idle minutes", async () => {
     let now = 0;
     const created: FakeSandbox[] = [],

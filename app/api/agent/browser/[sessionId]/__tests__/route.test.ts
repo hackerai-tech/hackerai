@@ -3321,6 +3321,10 @@ describe("seamless protected sign-in transition on resume with saveLogin", () =>
         origins: ["https://staging.example.test"],
       }),
     );
+    expect(mockMutation).toHaveBeenCalledWith(
+      "beginResumeForBackend",
+      expect.objectContaining({ protectedSignInRequested: true }),
+    );
     expect(mockRequestLoginSave).not.toHaveBeenCalled();
   });
 

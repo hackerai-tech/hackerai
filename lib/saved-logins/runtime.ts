@@ -211,6 +211,7 @@ type SaveOutcome =
 export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
   readonly redactor = new SavedLoginRedactor();
   private readonly settledSaves = new Map<string, SaveOutcome>();
+  private readonly aliases = new Map<string, string>();
 
   constructor(
     private readonly scope: {
@@ -327,14 +328,17 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
   async load(
     browser: SavedLoginBrowser<Sandbox>,
     sandbox: Sandbox,
+    reloadAliases?: ReadonlySet<string>,
   ): Promise<string | undefined> {
     const { userId, serviceKey, chatProjectId } = this.scope;
     const loaded: LoadedLogin[] = [];
     const loggedOut: string[] = [];
     const blocked: string[] = [];
     let unavailable = 0;
-    const taken = new Set<string>();
+    const taken = new Set(this.aliases.values());
     for (const savedLoginId of this.scope.savedLoginIds) {
+      const alias = this.aliases.get(savedLoginId);
+      if (reloadAliases && (!alias || !reloadAliases.has(alias))) continue;
       let stage: FailureStage = "fetch";
       try {
         const row = await this.convex().query(api.savedLogins.getForWorker, {
@@ -364,7 +368,8 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         const { state } = filterBrowserState(parsed, row.origins);
         // Mask the values before the browser can show them anywhere.
         this.redactor.add(savedLoginValues(state));
-        const sessionName = sessionNameFor(row.name, taken);
+        const sessionName = alias ?? sessionNameFor(row.name, taken);
+        this.aliases.set(savedLoginId, sessionName);
         stage = "load";
         await browser.loadSessionState(
           sandbox,
@@ -387,18 +392,20 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
               finalUrl: check.url ?? undefined,
               markerFound: check.marker ?? undefined,
             });
-        await this.convex()
-          .mutation(api.savedLogins.recordUseForWorker, {
-            serviceKey,
-            userId,
-            savedLoginId: row._id,
-            status,
-            ...(row.updated_at !== undefined
-              ? { expectedUpdatedAt: row.updated_at }
-              : {}),
-          })
-          .catch(() => console.warn("[saved-logins] status unavailable"));
-        phLogger.event("saved_login_loaded", { userId, status });
+        if (!reloadAliases) {
+          await this.convex()
+            .mutation(api.savedLogins.recordUseForWorker, {
+              serviceKey,
+              userId,
+              savedLoginId: row._id,
+              status,
+              ...(row.updated_at !== undefined
+                ? { expectedUpdatedAt: row.updated_at }
+                : {}),
+            })
+            .catch(() => console.warn("[saved-logins] status unavailable"));
+          phLogger.event("saved_login_loaded", { userId, status });
+        }
         if (check.blocked || status === "logged_out") {
           try {
             await browser.closeSession(sandbox, sessionName);

@@ -1562,6 +1562,7 @@ export async function POST(
       api.browserHandoffs.beginResumeForBackend,
       {
         ...scope,
+        ...(protectedSignInTransition && { protectedSignInRequested: true }),
         grant: typeof body.grant === "string" ? body.grant : undefined,
       },
     );

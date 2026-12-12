@@ -59,6 +59,7 @@ const publicSession = v.object({
   runId: v.string(),
   agentId: v.string(),
   state,
+  isolatedBrowser: v.optional(v.boolean()),
   grantExpiresAt: v.union(v.number(), v.null()),
   expiresAt: v.number(),
   updatedAt: v.number(),
@@ -191,6 +192,7 @@ function publicView(row: Doc<"browser_handoffs">) {
     runId: row.run_id,
     agentId: row.agent_id,
     state: effectiveBrowserHandoffState(row),
+    ...(row.isolated_browser && { isolatedBrowser: true }),
     grantExpiresAt: row.grant_expires_at ?? null,
     expiresAt: row.expires_at,
     updatedAt: row.updated_at,
@@ -324,7 +326,6 @@ export const registerForBackend = mutation({
       ...(args.isolatedBrowser && { isolated_browser: true }),
       // The new viewer owns the outcome, never the consumed request.
       ...(args.replacingSessionId &&
-        args.isolatedBrowser &&
         current?.protected_signin_claimed_at !== undefined && {
           protected_signin_claimed_at: current.protected_signin_claimed_at,
         }),
@@ -582,7 +583,11 @@ export const releaseForBackend = mutation({
 });
 
 export const beginResumeForBackend = mutation({
-  args: { ...serviceSessionArgs, grant: v.optional(v.string()) },
+  args: {
+    ...serviceSessionArgs,
+    grant: v.optional(v.string()),
+    protectedSignInRequested: v.optional(v.boolean()),
+  },
   returns: v.boolean(),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
@@ -607,6 +612,9 @@ export const beginResumeForBackend = mutation({
       return false;
     await ctx.db.patch(row._id, {
       state: "resuming",
+      ...(!args.protectedSignInRequested && {
+        protected_signin_request: undefined,
+      }),
       grant: undefined,
       grant_expires_at: undefined,
       controlled_session_name: undefined,
@@ -642,6 +650,7 @@ export const abortResumeForBackend = mutation({
     if (row?.state === "resuming") {
       await ctx.db.patch(row._id, {
         state: "recovery",
+        protected_signin_request: undefined,
         updated_at: Date.now(),
       });
     }
@@ -1004,7 +1013,9 @@ export const requestProtectedSignInForBackend = mutation({
     if (!row.accepts_login_saves) return "not_taken";
     const pending = row.protected_signin_request;
     if (
-      pending?.target_url === targetUrl &&
+      pending &&
+      pending.requested_at + LOGIN_SAVE_CLAIM_MS > Date.now() &&
+      pending.target_url === targetUrl &&
       pending.origins.length === origins.length &&
       pending.origins.every((origin, i) => origin === origins[i])
     )
@@ -1037,6 +1048,17 @@ export const takeProtectedSignInForWorker = mutation({
     if (!row?.protected_signin_request || row.state !== "agent") return null;
     // The browser side effect must never run twice. A retry needs a new user request.
     const request = row.protected_signin_request;
+    if (request.requested_at + LOGIN_SAVE_CLAIM_MS <= Date.now()) {
+      await ctx.db.patch(row._id, {
+        protected_signin_request: undefined,
+        login_save_result: {
+          status: "failed",
+          code: "failed",
+          finished_at: Date.now(),
+        },
+      });
+      return null;
+    }
     await ctx.db.patch(row._id, {
       protected_signin_request: undefined,
       protected_signin_claimed_at: request.requested_at,
@@ -1052,13 +1074,17 @@ export const finishProtectedSignInForWorker = mutation({
     validateServiceKey(args.serviceKey);
     if (!hasSavedLoginRuntimeIsolation()) return false;
     const row = await getSession(ctx, args.sessionId, args.userId);
-    if (
-      !row ||
-      row.protected_signin_claimed_at !== args.requestedAt ||
-      row.login_save_request
-    )
+    if (!row || row.login_save_request) return false;
+    // A take can fail on either side of the commit. Settle only this request,
+    // never a later save or a different viewer's grant.
+    const unclaimed =
+      args.failed &&
+      row.state === "agent" &&
+      row.protected_signin_request?.requested_at === args.requestedAt;
+    if (!unclaimed && row.protected_signin_claimed_at !== args.requestedAt)
       return false;
     await ctx.db.patch(row._id, {
+      ...(unclaimed && { protected_signin_request: undefined }),
       protected_signin_claimed_at: undefined,
       ...(args.failed && {
         login_save_result: {

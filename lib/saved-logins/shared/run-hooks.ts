@@ -44,5 +44,6 @@ export interface SavedLoginRunHooks<Sandbox> {
   load(
     browser: SavedLoginBrowser<Sandbox>,
     sandbox: Sandbox,
+    reloadAliases?: ReadonlySet<string>,
   ): Promise<string | undefined>;
 }
