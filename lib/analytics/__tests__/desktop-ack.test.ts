@@ -1581,6 +1581,195 @@ describe("native authorization send receipt", () => {
       ).toEqual({ terminalType: "error", ...group });
     });
 
+    it("parses native TCP timing only as the exact closed v5 shape", () => {
+      const progress = {
+        version: 2,
+        phase: "pending",
+        attempts: 1,
+        elapsedMs: 8_000,
+        tcpProgress: "tcp_connected",
+      };
+      const offsets = {
+        tcpFirstAttemptMs: 2,
+        tcpConnectedMs: 7_990,
+        tcpAttempts: 2,
+      };
+      const timed = { ...progress, ...offsets, version: 5 };
+      const parsed = {
+        phase: "pending",
+        attempts: 1,
+        elapsedMs: 8_000,
+        tcpProgress: "tcp_connected",
+      };
+      expect(parseNativeAuthorizationSendConnector(timed, "windows")).toEqual({
+        ...parsed,
+        ...offsets,
+      });
+      const getAttempts = jest.fn(() => timed.tcpAttempts);
+      const accessor = Object.defineProperty({ ...timed }, "tcpAttempts", {
+        enumerable: true,
+        get: getAttempts,
+      });
+      expect(
+        parseNativeAuthorizationSendConnector(accessor, "windows"),
+      ).toBeNull();
+      expect(getAttempts).not.toHaveBeenCalled();
+
+      // Equal offsets at the bounds, a returned connection, eight attempts.
+      for (const change of [
+        { tcpFirstAttemptMs: 0, tcpConnectedMs: 0 },
+        {
+          elapsedMs: 60_000,
+          tcpFirstAttemptMs: 60_000,
+          tcpConnectedMs: 60_000,
+        },
+        { phase: "connected", elapsedMs: 12, tcpConnectedMs: 12 },
+        { phase: "failed", tcpConnectedMs: 8_000, tcpAttempts: 8 },
+      ])
+        expect(
+          parseNativeAuthorizationSendConnector(
+            { ...timed, ...change },
+            "windows",
+          ),
+        ).toEqual({ ...parsed, ...offsets, ...change });
+      // The legacy v2 still parses unchanged, without any offset.
+      expect(
+        parseNativeAuthorizationSendConnector(progress, "windows"),
+      ).toEqual(parsed);
+      for (const [value, platform] of [
+        // Windows only.
+        [timed, "linux"],
+        [timed, null],
+        // Only v5, only all three offsets, and nothing else beside them.
+        [{ ...timed, version: 2 }, "windows"],
+        [{ ...timed, version: 6 }, "windows"],
+        [{ ...progress, version: 5 }, "windows"],
+        [{ ...progress, version: 5, tcpFirstAttemptMs: 2 }, "windows"],
+        [{ ...timed, tcpAttempts: undefined }, "windows"],
+        [{ ...timed, poolCheckout: "observed" }, "windows"],
+        [{ ...timed, address: "PRIVATE" }, "windows"],
+        // Offsets belong only to a single call's returned TCP stream.
+        [{ ...timed, tcpProgress: "tcp_attempt_observed" }, "windows"],
+        [{ ...timed, tcpProgress: "no_tcp_attempt_observed" }, "windows"],
+        [
+          { ...timed, phase: "multiple", attempts: 2, elapsedMs: null },
+          "windows",
+        ],
+        [
+          { ...timed, phase: "not_started", attempts: 0, elapsedMs: null },
+          "windows",
+        ],
+        // In order within the call's own time and the bound.
+        [{ ...timed, tcpFirstAttemptMs: 7_991 }, "windows"],
+        [{ ...timed, tcpConnectedMs: 8_001 }, "windows"],
+        [
+          {
+            ...timed,
+            elapsedMs: 60_001,
+            tcpFirstAttemptMs: 0,
+            tcpConnectedMs: 0,
+          },
+          "windows",
+        ],
+        [{ ...timed, tcpFirstAttemptMs: -1 }, "windows"],
+        [{ ...timed, tcpConnectedMs: 12.5 }, "windows"],
+        [{ ...timed, tcpConnectedMs: "12" }, "windows"],
+        [{ ...timed, tcpConnectedMs: null }, "windows"],
+        // 1..8 whole attempts.
+        [{ ...timed, tcpAttempts: 0 }, "windows"],
+        [{ ...timed, tcpAttempts: 9 }, "windows"],
+        [{ ...timed, tcpAttempts: 1.5 }, "windows"],
+      ] as const)
+        expect(
+          parseNativeAuthorizationSendConnector(value, platform),
+        ).toBeNull();
+    });
+
+    it("keeps TCP timing only beside a validated Windows send receipt", () => {
+      const windows = { ...group, native_platform: "windows" };
+      const progress = {
+        ...connector,
+        native_authorization_connector_version: 2,
+        native_authorization_connector_tcp_progress: "tcp_connected",
+      };
+      const timed = {
+        ...progress,
+        native_authorization_connector_version: 5,
+        native_authorization_connector_tcp_first_attempt_ms: 1,
+        native_authorization_connector_tcp_connected_ms: 30,
+        native_authorization_connector_tcp_attempts: 1,
+      };
+      expect(
+        settle({
+          ...terminalError,
+          nativeAuthorization: windows,
+          nativeAuthorizationConnector: timed,
+        })?.properties,
+      ).toMatchObject({ ...windows, ...timed });
+      expect(
+        enrich({ terminalType: "error", ...windows, ...timed }).properties,
+      ).toEqual({ terminalType: "error", ...windows, ...timed });
+      // A v2 group still reads exactly as before, without the new keys.
+      expect(
+        enrich({ terminalType: "error", ...windows, ...progress }).properties,
+      ).toEqual({ terminalType: "error", ...windows, ...progress });
+      for (const [diagnostic, snapshot] of [
+        [group, timed],
+        [windows, { ...timed, native_authorization_connector_version: 2 }],
+        [
+          windows,
+          { ...progress, native_authorization_connector_tcp_attempts: 1 },
+        ],
+        [
+          windows,
+          {
+            ...timed,
+            native_authorization_connector_tcp_connected_ms: undefined,
+          },
+        ],
+        [
+          windows,
+          {
+            ...timed,
+            native_authorization_connector_tcp_progress: "tcp_attempt_observed",
+          },
+        ],
+        [
+          windows,
+          { ...timed, native_authorization_connector_tcp_connected_ms: 32 },
+        ],
+        [windows, { ...timed, native_authorization_connector_tcp_attempts: 9 }],
+        [
+          windows,
+          { ...timed, native_authorization_connector_tcp_attempts: "PRIVATE" },
+        ],
+        [
+          windows,
+          {
+            ...timed,
+            native_authorization_connector_pool_checkout: "observed",
+          },
+        ],
+      ] as const) {
+        expect(
+          connectorKeys(
+            settle({
+              ...terminalError,
+              nativeAuthorization: diagnostic,
+              nativeAuthorizationConnector: snapshot,
+            })?.properties,
+          ),
+        ).toEqual([]);
+        const enriched = enrich({
+          terminalType: "error",
+          ...diagnostic,
+          ...snapshot,
+        });
+        expect(connectorKeys(enriched.properties)).toEqual([]);
+        expect(JSON.stringify(enriched)).not.toContain("PRIVATE");
+      }
+    });
+
     it("keeps a pooled checkout only beside a validated Windows send timeout", () => {
       const timeout = {
         ...group,

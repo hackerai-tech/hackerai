@@ -6,6 +6,7 @@ import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
 import { Id } from "@/convex/_generated/dataModel";
 import type { AnySandbox } from "@/types";
+import type { DesktopUploadExitRoute } from "./centrifugo-sandbox";
 import {
   getSandboxLogFields,
   isCentrifugoSandbox,
@@ -464,6 +465,32 @@ function parseUploadResult(result: SandboxCommandResult): SandboxCommandResult {
   };
 }
 
+const DESKTOP_UPLOAD_EXIT_ROUTES = new Set<DesktopUploadExitRoute>([
+  "posix_curl",
+  "windows_bash_curl",
+  "windows_cmd_curl",
+  "wget",
+  "powershell",
+]);
+
+/** Only the exact typed storage-verification rejection for a HEAD 403. */
+function isAccessDeniedVerificationFailure(error: unknown): boolean {
+  try {
+    if (!(error instanceof ConvexError)) return false;
+    const data: unknown = error.data;
+    if (typeof data !== "object" || data === null) return false;
+    const fields = data as Record<string, unknown>;
+    return (
+      fields.code === "GENERATED_FILE_VERIFICATION_FAILED" &&
+      fields.generated_file_verification_diagnostic_version === 1 &&
+      fields.storage_failure_reason === "access_denied" &&
+      fields.storage_http_status === 403
+    );
+  } catch {
+    return false;
+  }
+}
+
 function formatUploadFailure(
   fullPath: string,
   result: SandboxCommandResult,
@@ -486,7 +513,7 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
   onFailure?: (
     failure: GeneratedFileTransferAttemptFailure,
   ) => void | Promise<void>;
-}): Promise<void> {
+}): Promise<DesktopUploadExitRoute | undefined> {
   const { sandbox, fullPath, uploadUrl, mediaType, signedContentLength } = args;
   const fileName = getFileNameFromPath(sandbox, fullPath);
   const sandboxType = getSandboxLogFields(sandbox).sandbox_type;
@@ -538,13 +565,22 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
     typeof sandbox.files.uploadToUrl === "function"
   ) {
     try {
-      await sandbox.files.uploadToUrl(
+      // Per call: only this resolved upload's own delivered exit 0 counts.
+      const uploadArgs = [
         fullPath,
         uploadUrl,
         mediaType,
         signedContentLength,
-      );
-      return;
+      ] as const;
+      if (sandboxType !== "desktop") {
+        await sandbox.files.uploadToUrl(...uploadArgs);
+        return undefined;
+      }
+      let exitRoute: DesktopUploadExitRoute | undefined;
+      await sandbox.files.uploadToUrl(...uploadArgs, (route) => {
+        if (DESKTOP_UPLOAD_EXIT_ROUTES.has(route)) exitRoute = route;
+      });
+      return exitRoute;
     } catch (error) {
       reportFailure("native", error);
       logger.warn("sandbox_generated_file_native_upload_failed", {
@@ -620,6 +656,8 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
     });
     throw formatUploadFailure(fullPath, result);
   }
+  // The POSIX fallback has no route receipt.
+  return undefined;
 }
 
 /**
@@ -905,6 +943,8 @@ export async function uploadSandboxFileToConvex(args: {
   // path still names the file and is the only path stated for its size.
   let transferPath = fullPath;
   let snapshot: UploadSnapshot | null = null;
+  // Set only by the transfer attempt that succeeded.
+  let desktopUploadExitRoute: DesktopUploadExitRoute | undefined;
   try {
     while (true) {
       try {
@@ -952,7 +992,7 @@ export async function uploadSandboxFileToConvex(args: {
         if (content) {
           await uploadContentToUrl({ content, uploadUrl, mediaType });
         } else {
-          await uploadGeneratedFileFromSandboxToUrl({
+          desktopUploadExitRoute = await uploadGeneratedFileFromSandboxToUrl({
             sandbox,
             fullPath: transferPath,
             uploadUrl,
@@ -1072,6 +1112,7 @@ export async function uploadSandboxFileToConvex(args: {
       sizeBytes: fileSize,
     } as UploadedFileInfo;
   } catch (error) {
+    const sandboxLogFields = getSandboxLogFields(sandbox);
     logger.error(
       "sandbox_generated_file_metadata_save_failed",
       error instanceof Error ? error : undefined,
@@ -1082,8 +1123,13 @@ export async function uploadSandboxFileToConvex(args: {
         file_name: name,
         media_type: mediaType,
         size_bytes: fileSize,
-        ...getSandboxLogFields(sandbox),
+        ...sandboxLogFields,
         error: errorToLog(error),
+        ...(desktopUploadExitRoute &&
+          sandboxLogFields.sandbox_type === "desktop" &&
+          isAccessDeniedVerificationFailure(error) && {
+            desktop_upload_exit_route_v1: desktopUploadExitRoute,
+          }),
       },
     );
     // Re-throw with properly extracted error message

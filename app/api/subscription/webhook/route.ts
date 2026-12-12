@@ -19,8 +19,10 @@ import {
 } from "@/lib/billing/checkout-payment-analytics";
 import { resolveUserIdsFromCustomer as resolveStripeCustomerUsers } from "@/lib/billing/resolve-customer-users";
 import {
+  customerBalanceCoveredRenewal,
   getInvoicePaidBucketResetMode,
   replacedSubscriptionPeriodFromUpdateInvoice,
+  type SubscriptionInvoiceLineFacts,
 } from "@/lib/billing/subscription-invoice-reset";
 import {
   priceBillingInterval,
@@ -196,6 +198,23 @@ function invoiceLineIsProration(line: Stripe.InvoiceLineItem): boolean {
     line.parent?.subscription_item_details?.proration === true ||
     line.parent?.invoice_item_details?.proration === true
   );
+}
+
+function invoiceLineFacts(
+  line: Stripe.InvoiceLineItem,
+): SubscriptionInvoiceLineFacts {
+  return {
+    subscriptionId: invoiceLineSubscriptionId(line),
+    priceId: invoiceLinePriceId(line),
+    proration: invoiceLineIsProration(line),
+    amount: line.amount,
+    ...(typeof line.quantity === "number" && { quantity: line.quantity }),
+    periodStartSeconds: line.period?.start,
+    periodEndSeconds: line.period?.end,
+    creditedInvoiceId:
+      line.parent?.subscription_item_details?.proration_details?.credited_items
+        ?.invoice ?? undefined,
+  };
 }
 
 /** Return immutable billing details recorded on a subscription invoice line. */
@@ -470,17 +489,7 @@ async function sameTierMonthlyToAnnualTransition({
   }
 
   const replaced = replacedSubscriptionPeriodFromUpdateInvoice({
-    lines: (await invoiceLineItems(invoice)).map((line) => ({
-      subscriptionId: invoiceLineSubscriptionId(line),
-      priceId: invoiceLinePriceId(line),
-      proration: invoiceLineIsProration(line),
-      amount: line.amount,
-      periodStartSeconds: line.period?.start,
-      periodEndSeconds: line.period?.end,
-      creditedInvoiceId:
-        line.parent?.subscription_item_details?.proration_details
-          ?.credited_items?.invoice ?? undefined,
-    })),
+    lines: (await invoiceLineItems(invoice)).map(invoiceLineFacts),
     subscriptionId,
     newPriceId: annualPrice.id,
     newPeriodEndSeconds: (item as { current_period_end?: number })
@@ -1228,6 +1237,86 @@ async function recordInvoluntaryChurnEvent(args: {
 // Event Handlers
 // =============================================================================
 
+/**
+ * A current renewal that charged nothing because the customer's credit
+ * balance paid it in full still starts a paid period, so it refreshes the
+ * allowance like a charged renewal. Anything less certain keeps the skip.
+ */
+async function customerBalanceRenewalResetMode(args: {
+  invoice: Stripe.Invoice;
+  subscription: Stripe.Subscription;
+  customerId: string;
+  userIds: string[];
+  orgId?: string;
+  tier: SubscriptionTier;
+}): Promise<ReturnType<typeof getInvoicePaidBucketResetMode>> {
+  const { invoice, subscription } = args;
+  const skipped = {
+    mode: "skip",
+    reason: "subscription_cycle:non_positive_amount",
+  } as const;
+  // Only an applied credit balance can explain a positive, uncharged total.
+  if ((invoice.starting_balance ?? 0) >= 0) return skipped;
+  // The customer resolver returns the entire organization. A personal
+  // subscription can only renew the allowance of its sole, verified payer.
+  if (
+    args.userIds.length !== 1 ||
+    !args.orgId ||
+    stripeObjectId(subscription.customer) !== args.customerId ||
+    metadataString(subscription.metadata, "workOSOrganizationId") !==
+      args.orgId ||
+    metadataString(subscription.metadata, "userId") !== args.userIds[0]
+  ) {
+    phLogger.info("billing_customer_balance_renewal_not_applicable", {
+      stripe_invoice_id: invoice.id,
+      skip_reason: "unverified_personal_payer",
+    });
+    return skipped;
+  }
+
+  const items = subscription.items;
+  const item = items?.data[0] as
+    | (Stripe.SubscriptionItem & {
+        current_period_start?: number;
+        current_period_end?: number;
+      })
+    | undefined;
+  const coverage = customerBalanceCoveredRenewal({
+    invoice,
+    lines: (await invoiceLineItems(invoice)).map(invoiceLineFacts),
+    subscription: {
+      id: subscription.id,
+      status: subscription.status,
+      singleItem: !items?.has_more && items?.data.length === 1,
+      monthly: isSingleIntervalPrice(item?.price, "month"),
+      priceId: item?.price?.id,
+      unitAmount: item?.price?.unit_amount,
+      quantity: item?.quantity,
+      currentPeriodStartSeconds: item?.current_period_start,
+      currentPeriodEndSeconds: item?.current_period_end,
+    },
+  });
+  const properties = {
+    userId: args.userIds[0],
+    user_ids: args.userIds,
+    org_id: args.orgId,
+    subscription_tier: args.tier,
+    stripe_customer_id: args.customerId,
+    stripe_subscription_id: subscription.id,
+    stripe_invoice_id: invoice.id,
+    total_dollars: centsToDollars(invoice.total),
+  };
+  if (coverage.kind !== "covered") {
+    phLogger.info("billing_customer_balance_renewal_not_applicable", {
+      ...properties,
+      skip_reason: coverage.reason,
+    });
+    return skipped;
+  }
+  phLogger.info("billing_customer_balance_renewal_reset", properties);
+  return { mode: "full_reset", reason: "subscription_cycle" };
+}
+
 /** Handle invoice.paid — reset rate limit buckets on subscription payment. */
 /**
  * Give a renewal that was recovered late a full billing period from the
@@ -1386,7 +1475,7 @@ async function handleInvoicePaid(
     return;
   }
 
-  const resetMode = getInvoicePaidBucketResetMode(invoice);
+  let resetMode = getInvoicePaidBucketResetMode(invoice);
   const customerResult = await resolveUserIdsFromCustomer(customerId);
   const { userIds, orgId } = customerResult;
   if (customerResult.reason === "lookup_failed") {
@@ -1601,6 +1690,22 @@ async function handleInvoicePaid(
     return;
   }
 
+  // Team renewals also clear seat debt. Keep their existing behavior until
+  // that operation is idempotent across concurrent webhook deliveries.
+  if (
+    tier !== "team" &&
+    resetMode.reason === "subscription_cycle:non_positive_amount"
+  ) {
+    resetMode = await customerBalanceRenewalResetMode({
+      invoice,
+      subscription,
+      customerId,
+      userIds,
+      orgId: orgId ?? undefined,
+      tier,
+    });
+  }
+
   const includedUsagePoints = includedUsagePointsForStripePrice(
     entitlementPrice?.id,
   );
@@ -1813,7 +1918,8 @@ async function handleInvoicePaid(
     );
   }
 
-  if (resetMode.reason === "subscription_cycle") {
+  // Only a collected renewal payment may move the Stripe billing anchor.
+  if (resetMode.reason === "subscription_cycle" && invoice.amount_paid > 0) {
     await restartLateRenewalPeriod({
       subscription,
       invoice,

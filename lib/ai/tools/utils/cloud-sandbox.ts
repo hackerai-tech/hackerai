@@ -23,7 +23,11 @@ import type {
   CloudSandboxProvider,
   CloudSandboxSelectionReason,
 } from "./cloud-sandbox-provider";
-import { ensureSandboxConnection, E2BAcquisitionError } from "./sandbox";
+import {
+  ensureSandboxConnection,
+  E2BAcquisitionError,
+  type CloudCreateStep,
+} from "./sandbox";
 import type { resolveE2BTemplateBuild } from "./e2b-template-build";
 import { isE2BSandbox } from "./sandbox-types";
 import { phLogger } from "@/lib/posthog/server";
@@ -74,7 +78,8 @@ export async function ensureCloudSandboxConnection(options: {
 }): Promise<{ sandbox: Sandbox; provider: CloudSandboxProvider }> {
   const startedAt = Date.now();
   const acquisitionId = randomUUID();
-  let lastReportedStage: CloudAcquisitionStage = "unknown";
+  // The assertion keeps TypeScript from narrowing this closure-written latch.
+  let lastReportedStage = "unknown" as CloudAcquisitionStage;
   // Keep the selection as reported when the provider connect starts.
   // Later verification reports do not describe that selected connect.
   let connectPausedResumeSelected: boolean | undefined;
@@ -111,6 +116,9 @@ export async function ensureCloudSandboxConnection(options: {
   // The network step last entered by this acquisition; "unknown" until the
   // shared network service reports one. Exported only for network_check.
   let networkSuboperation: CloudNetworkSuboperation | "unknown" = "unknown";
+  // The create step last entered; exported only while the create stage is the
+  // last one reported, so success or a later stage never carries it.
+  let createStep: CloudCreateStep | undefined;
   const recordOutcome = (outcome: "success" | "error") => {
     const fields = {
       chat_id: options.context?.chatId,
@@ -259,6 +267,9 @@ export async function ensureCloudSandboxConnection(options: {
       {
         signal: options.signal,
         reportStage,
+        reportCreateStep: (step) => {
+          createStep = step;
+        },
         initialSandbox:
           options.initialSandbox && isE2BSandbox(options.initialSandbox)
             ? options.initialSandbox
@@ -319,6 +330,12 @@ export async function ensureCloudSandboxConnection(options: {
               ? "null"
               : typeof error,
         acquisition_last_reported_stage: lastReportedStage,
+        ...(aborted && lastReportedStage === "create"
+          ? {
+              acquisition_create_step:
+                createStep ?? "before_reservation_transition",
+            }
+          : {}),
       };
     } catch {
       /* Optional diagnostics cannot mask the original acquisition failure. */

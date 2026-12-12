@@ -651,6 +651,21 @@ export interface NativeStreamFenceDarwinStop {
 /** Only this origin can carry its matched owner's phase. */
 const STREAM_FENCE_OWNER_PHASE_ORIGIN = "cancel_wait_timeout";
 
+/** Only an owner process error can carry which of its paths set the fence. */
+const STREAM_FENCE_PROCESS_ERROR_ORIGIN = "owner_process_error";
+
+/** A closed class of the native path that recorded an `owner_process_error`
+ * fence: a created shell never proven to run inside its tree, or an owner's
+ * unconfirmed cleanup after a process error during execution. Never the
+ * process, its output or an OS error. */
+const STREAM_FENCE_PROCESS_ERROR_SOURCES = [
+  "unproven_launch",
+  "process_error_cleanup",
+] as const;
+
+export type DesktopStreamFenceProcessErrorSource =
+  (typeof STREAM_FENCE_PROCESS_ERROR_SOURCES)[number];
+
 /** A closed class of the last step the owner matched by a timed-out explicit
  * cancellation wait had published when that timeout first set the fence, or
  * `released` once that owner's registration was gone. It names the owner's
@@ -744,6 +759,8 @@ const STREAM_FENCE_STOP_REQUEST_SOURCE_KEY = "streamFenceStopRequestSource";
 const STREAM_FENCE_DARWIN_STOP_KEY = "streamFenceDarwinStop";
 const STREAM_FENCE_WINDOWS_LEADER_WAIT_KEY = "streamFenceWindowsLeaderWait";
 const STREAM_FENCE_WINDOWS_LEADER_WAIT_KEYS = ["version", "state"] as const;
+const STREAM_FENCE_PROCESS_ERROR_SOURCE_KEY = "streamFenceProcessErrorSource";
+const STREAM_FENCE_PROCESS_ERROR_SOURCE_KEYS = ["version", "source"] as const;
 const STREAM_FENCE_WINDOWS_LEADER_STATES = [
   "signaled",
   "unsignaled",
@@ -795,6 +812,9 @@ export interface NativeStreamFenceRejection {
    * closed v1 `streamFenceDarwinStop` sibling. */
   readonly darwinStop?: NativeStreamFenceDarwinStop;
   readonly windowsLeaderState?: DesktopStreamFenceWindowsLeaderState;
+  /** Present only beside an `owner_process_error` origin, for the closed v1
+   * `streamFenceProcessErrorSource` sibling. */
+  readonly processErrorSource?: DesktopStreamFenceProcessErrorSource;
 }
 
 /** The closed v1 Darwin stop in `receipt`, exactly `{ version: 1, source,
@@ -937,7 +957,11 @@ function nativeTimeoutCleanupUnchanged(
  * a listed source and probe class, is read only beside an
  * `owner_stop_requested` origin's `tree_unconfirmed` cleanup failure and no
  * taskkill sibling; a malformed one, or one beside anything else, keeps every
- * other parsed receipt. Never throws; a getter never runs. */
+ * other parsed receipt. Likewise a `streamFenceProcessErrorSource` sibling,
+ * `{ version: 1, source }` with a listed source, is read only beside an
+ * `owner_process_error` origin; a malformed one, one beside any other origin,
+ * or one whose read changed that validated fence keeps every other parsed
+ * receipt. Never throws; a getter never runs. */
 export function parseNativeStreamFenceRejection(
   error: unknown,
 ): NativeStreamFenceRejection | null {
@@ -949,6 +973,8 @@ export function parseNativeStreamFenceRejection(
     sibling && own?.includes(STREAM_FENCE_DARWIN_STOP_KEY) === true;
   const leaderWaitSibling =
     own?.includes(STREAM_FENCE_WINDOWS_LEADER_WAIT_KEY) === true;
+  const processErrorSourceSibling =
+    own?.includes(STREAM_FENCE_PROCESS_ERROR_SOURCE_KEY) === true;
   const phaseSibling = own?.includes(STREAM_FENCE_OWNER_PHASE_KEY) === true;
   const sourceSibling =
     own?.includes(STREAM_FENCE_STOP_REQUEST_SOURCE_KEY) === true;
@@ -960,6 +986,7 @@ export function parseNativeStreamFenceRejection(
         (taskkillSibling ? 1 : 0) +
         (darwinSibling ? 1 : 0) +
         (leaderWaitSibling ? 1 : 0) +
+        (processErrorSourceSibling ? 1 : 0) +
         (phaseSibling ? 1 : 0) +
         (sourceSibling ? 1 : 0) ||
     !STREAM_FENCE_REJECTION_KEYS.every((key) => own.includes(key))
@@ -1065,6 +1092,33 @@ export function parseNativeStreamFenceRejection(
           (known) => known === leaderWait[1],
         )
       : undefined;
+  const processErrorSourceReceipt =
+    processErrorSourceSibling && origin === STREAM_FENCE_PROCESS_ERROR_ORIGIN
+      ? readClosedOwnData(
+          readOwnDataValues(error as object, [
+            STREAM_FENCE_PROCESS_ERROR_SOURCE_KEY,
+          ])?.[0],
+          STREAM_FENCE_PROCESS_ERROR_SOURCE_KEYS,
+        )
+      : null;
+  // Reading the receipt can change the fence on a proxy: it joins only the
+  // exact origin pair validated above, else drops alone.
+  const recheckedProcessErrorFence =
+    processErrorSourceReceipt?.[0] === 1
+      ? readClosedOwnData(
+          readOwnDataValues(error as object, [
+            STREAM_FENCE_REJECTION_KEYS[1],
+          ])?.[0],
+          STREAM_FENCE_ORIGIN_KEYS,
+        )
+      : null;
+  const processErrorSource =
+    recheckedProcessErrorFence?.[0] === 1 &&
+    recheckedProcessErrorFence[1] === STREAM_FENCE_PROCESS_ERROR_ORIGIN
+      ? STREAM_FENCE_PROCESS_ERROR_SOURCES.find(
+          (known) => known === processErrorSourceReceipt?.[1],
+        )
+      : undefined;
   return Object.freeze({
     message: STOP_UNCONFIRMED_MESSAGE,
     origin,
@@ -1074,6 +1128,7 @@ export function parseNativeStreamFenceRejection(
     ...(stopRequestSource && { stopRequestSource }),
     ...(darwinStop && { darwinStop }),
     ...(windowsLeaderState && { windowsLeaderState }),
+    ...(processErrorSource && { processErrorSource }),
   });
 }
 
@@ -1238,6 +1293,15 @@ const WINDOWS_LEADER_WAIT_PROPERTIES = [
   "desktop_stream_fence_windows_leader_wait_state",
 ] as const satisfies readonly (keyof DesktopStreamFenceWindowsLeaderWaitDiagnostic)[];
 
+/** One closed property: which native path recorded an
+ * `owner_process_error` fence. */
+export interface DesktopStreamFenceProcessErrorSourceDiagnostic {
+  readonly desktop_stream_fence_process_error_source_v1: DesktopStreamFenceProcessErrorSource;
+}
+
+const PROCESS_ERROR_SOURCE_PROPERTY =
+  "desktop_stream_fence_process_error_source_v1" satisfies keyof DesktopStreamFenceProcessErrorSourceDiagnostic;
+
 /** Every group: the final whitelist strips every one and re-adds only the
  * validated copy. */
 export const DESKTOP_STREAM_FENCE_PROPERTIES: ReadonlySet<string> = new Set([
@@ -1251,6 +1315,7 @@ export const DESKTOP_STREAM_FENCE_PROPERTIES: ReadonlySet<string> = new Set([
   ...STREAM_FENCE_OWNER_PHASE_PROPERTIES,
   ...STREAM_FENCE_RENDERER_CANCEL_PROPERTIES,
   ...WINDOWS_LEADER_WAIT_PROPERTIES,
+  PROCESS_ERROR_SOURCE_PROPERTY,
 ]);
 
 /** The Windows taskkill group's own properties. Any one present, valid or not,
@@ -1901,6 +1966,59 @@ export function readDesktopStreamFenceWindowsLeaderWaitDiagnostic(
     if (!parentKeys.every((key, index) => rechecked[index] === fence[key]))
       return null;
     return desktopStreamFenceWindowsLeaderWaitDiagnostic(fence, state);
+  } catch {
+    return null;
+  }
+}
+
+/** The process error source property for a listed source, or null unless it
+ * refines a validated `owner_process_error` fence group. */
+export function desktopStreamFenceProcessErrorSourceDiagnostic(
+  fence: DesktopStreamFenceDiagnostic | null,
+  source: unknown,
+): DesktopStreamFenceProcessErrorSourceDiagnostic | null {
+  if (fence?.desktop_stream_fence_origin !== STREAM_FENCE_PROCESS_ERROR_ORIGIN)
+    return null;
+  const known = STREAM_FENCE_PROCESS_ERROR_SOURCES.find(
+    (value) => value === source,
+  );
+  return known
+    ? Object.freeze({ [PROCESS_ERROR_SOURCE_PROPERTY]: known })
+    : null;
+}
+
+/** Read the process error source property from the property bag that `fence`
+ * was validated from, or nothing at all. No property is read unless `fence`
+ * holds an `owner_process_error` origin on an acknowledged terminal. An
+ * invalid value, or one whose read changed the validated origin pair, drops
+ * alone. A getter never runs; a throwing proxy reads as nothing. */
+export function readDesktopStreamFenceProcessErrorSourceDiagnostic(
+  source: unknown,
+  fence: DesktopStreamFenceDiagnostic | null,
+  terminalAcknowledged: boolean,
+): DesktopStreamFenceProcessErrorSourceDiagnostic | null {
+  if (
+    !terminalAcknowledged ||
+    fence?.desktop_stream_fence_origin !== STREAM_FENCE_PROCESS_ERROR_ORIGIN ||
+    typeof source !== "object" ||
+    source === null
+  )
+    return null;
+  try {
+    const [processErrorSource] = ownDataValuesOrUndefined(source, [
+      PROCESS_ERROR_SOURCE_PROPERTY,
+    ]);
+    const rechecked = ownDataValuesOrUndefined(source, STREAM_FENCE_PROPERTIES);
+    if (
+      !STREAM_FENCE_PROPERTIES.every(
+        (key, index) => rechecked[index] === fence[key],
+      )
+    )
+      return null;
+    return desktopStreamFenceProcessErrorSourceDiagnostic(
+      fence,
+      processErrorSource,
+    );
   } catch {
     return null;
   }

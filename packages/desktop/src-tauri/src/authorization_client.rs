@@ -42,13 +42,15 @@ pub fn retire_all() {
 /// the validated loaded origin, with the connector report for that POST
 /// alone. Run the send `within` the report's scope. The returned lease must be
 /// settled with `SharedLease::after_send` so post-connect timeouts retire the
-/// cached client. `tcp_progress`, `pool_checkout`, and `client_retirement`
-/// diagnostics remain gated strictly to Windows `Operation::StreamCommand`.
+/// cached client. `tcp_progress`, `tcp_timing`, `pool_checkout`, and
+/// `client_retirement` diagnostics remain gated strictly to Windows
+/// `Operation::StreamCommand`.
 pub(crate) async fn client<H>(
     operation: Operation,
     endpoint: &str,
     connector_observer: Option<H>,
     tcp_progress: bool,
+    tcp_timing: bool,
     pool_checkout: bool,
     client_retirement: bool,
 ) -> reqwest::Result<(
@@ -70,6 +72,7 @@ where
         observe_shared_send(
             connector_observer,
             windows_stream && tcp_progress,
+            windows_stream && tcp_timing,
             windows_stream && pool_checkout,
             windows_stream && client_retirement,
         ),
@@ -717,6 +720,7 @@ mod shared_tests {
                     .push(serde_json::to_value(snapshot).unwrap())
             }),
             true,
+            false,
             pool_checkout,
             client_retirement,
         )
@@ -1559,6 +1563,7 @@ mod shared_tests {
             false,
             false,
             false,
+            false,
         )
         .await
         .unwrap();
@@ -1566,6 +1571,7 @@ mod shared_tests {
             Operation::Standard,
             &server.url,
             None::<fn(ConnectorPhaseSnapshot)>,
+            false,
             false,
             false,
             false,
@@ -1599,6 +1605,7 @@ mod shared_tests {
             false,
             false,
             false,
+            false,
         )
         .await
         .unwrap();
@@ -1606,6 +1613,7 @@ mod shared_tests {
             Operation::StreamCommand,
             &server.url,
             None::<fn(ConnectorPhaseSnapshot)>,
+            false,
             false,
             false,
             false,
@@ -1641,6 +1649,7 @@ mod shared_tests {
             false,
             false,
             false,
+            false,
         )
         .await
         .unwrap();
@@ -1648,6 +1657,7 @@ mod shared_tests {
             Operation::StreamCommand,
             &server.url,
             None::<fn(ConnectorPhaseSnapshot)>,
+            false,
             false,
             false,
             false,

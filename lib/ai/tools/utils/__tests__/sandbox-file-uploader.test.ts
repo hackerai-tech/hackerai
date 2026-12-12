@@ -8,6 +8,7 @@ jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: jest.fn(),
 }));
 
+import { ConvexError } from "convex/values";
 import { generateS3UploadUrl } from "@/convex/s3Utils";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { LocalFileRequestError } from "../local-sandbox-errors";
@@ -1351,5 +1352,236 @@ describe("uploadSandboxFileToConvex", () => {
         size: 4321,
       }),
     );
+  });
+
+  describe("Desktop upload exit route on a registration failure", () => {
+    const verificationFailure = (
+      reason: string,
+      httpStatus: number | null,
+      code = "GENERATED_FILE_VERIFICATION_FAILED",
+    ) =>
+      new ConvexError({
+        code,
+        message: "The uploaded file could not be verified in storage.",
+        generated_file_verification_diagnostic_version: 1,
+        storage_failure_reason: reason,
+        storage_http_status: httpStatus,
+      });
+
+    function makeDesktopSandbox(
+      route: string | null,
+      connection: { isDesktop?: boolean } = { isDesktop: true },
+    ) {
+      const sandbox = {
+        ...makeSandbox(12),
+        getConnectionInfo: () => ({
+          connectionId: "private-connection",
+          name: "private-host",
+          ...connection,
+        }),
+      };
+      sandbox.files.uploadToUrl.mockImplementation((async (
+        ...args: unknown[]
+      ) => {
+        const observer = args[4] as ((value: string) => void) | undefined;
+        if (route) observer?.(route);
+      }) as any);
+      return sandbox;
+    }
+
+    const saveFailureEvents = () =>
+      consoleErrorSpy.mock.calls
+        .map(([line]) => JSON.parse(line))
+        .filter(
+          (value) =>
+            value.event === "sandbox_generated_file_metadata_save_failed",
+        );
+
+    async function registrationFailure(sandbox: unknown, error: unknown) {
+      mockConvexAction.mockRejectedValueOnce(error);
+      const outcome = await uploadSandboxFileToConvex({
+        sandbox: sandbox as any,
+        userId: "u1",
+        fullPath: "/private/project/report.txt",
+      }).then(
+        () => undefined,
+        (rejection: Error) => rejection,
+      );
+      const events = saveFailureEvents();
+      expect(events).toHaveLength(1);
+      consoleErrorSpy.mockClear();
+      return { event: events[0], outcome };
+    }
+
+    // Timestamps and error stacks differ per call; nothing else may.
+    const withoutVolatile = ({
+      timestamp: _timestamp,
+      desktop_upload_exit_route_v1: _route,
+      error: { stack: _stack, ...error },
+      ...rest
+    }: Record<string, any>) => ({ ...rest, error });
+
+    test.each([
+      "posix_curl",
+      "windows_bash_curl",
+      "windows_cmd_curl",
+      "wget",
+      "powershell",
+    ])(
+      "appends only the closed %s route to an access-denied verification failure",
+      async (route) => {
+        const silent = await registrationFailure(
+          makeDesktopSandbox(null),
+          verificationFailure("access_denied", 403),
+        );
+        const labeled = await registrationFailure(
+          makeDesktopSandbox(route),
+          verificationFailure("access_denied", 403),
+        );
+
+        expect(labeled.event.desktop_upload_exit_route_v1).toBe(route);
+        expect(silent.event).not.toHaveProperty("desktop_upload_exit_route_v1");
+        // One closed field is the only change to the existing record.
+        expect(withoutVolatile(labeled.event)).toEqual(
+          withoutVolatile(silent.event),
+        );
+        expect(labeled.outcome).toEqual(silent.outcome);
+        expect(labeled.outcome).toBeInstanceOf(Error);
+        expect(String(labeled.outcome)).not.toContain(route);
+      },
+    );
+
+    test("never logs an unrecognized upload route", async () => {
+      const { event } = await registrationFailure(
+        makeDesktopSandbox("private-upload-path"),
+        verificationFailure("access_denied", 403),
+      );
+      expect(event).not.toHaveProperty("desktop_upload_exit_route_v1");
+      expect(JSON.stringify(event)).not.toContain("private-upload-path");
+    });
+
+    test.each([
+      [
+        "an unsupported diagnostic version",
+        new ConvexError({
+          ...verificationFailure("access_denied", 403).data,
+          generated_file_verification_diagnostic_version: 2,
+        }),
+      ],
+      ["a different storage reason", verificationFailure("not_found", 404)],
+      ["access denied without 403", verificationFailure("access_denied", null)],
+      [
+        "another typed code",
+        verificationFailure("access_denied", 403, "GENERATED_FILE_SAVE_FAILED"),
+      ],
+      ["an untyped error", new Error("access_denied 403")],
+      [
+        "an untyped object",
+        {
+          code: "GENERATED_FILE_VERIFICATION_FAILED",
+          storage_failure_reason: "access_denied",
+          storage_http_status: 403,
+        },
+      ],
+    ])("omits the route for %s", async (_case, error) => {
+      const { event } = await registrationFailure(
+        makeDesktopSandbox("posix_curl"),
+        error,
+      );
+      expect(event).not.toHaveProperty("desktop_upload_exit_route_v1");
+    });
+
+    test.each([
+      ["a remote connection", { isDesktop: false }],
+      ["an unknown host without native relay", {}],
+    ])("never offers an observer to %s", async (_case, connection) => {
+      const sandbox = makeDesktopSandbox("posix_curl", connection);
+      const { event } = await registrationFailure(
+        sandbox,
+        verificationFailure("access_denied", 403),
+      );
+      expect(sandbox.files.uploadToUrl).toHaveBeenCalledWith(
+        "/private/project/report.txt",
+        "https://s3.example/upload",
+        "application/octet-stream",
+        12,
+      );
+      expect(event.sandbox_type).toBe("remote-connection");
+      expect(event).not.toHaveProperty("desktop_upload_exit_route_v1");
+    });
+
+    test("omits the route for an E2B sandbox", async () => {
+      const { event } = await registrationFailure(
+        makeSandbox(12, true),
+        verificationFailure("access_denied", 403),
+      );
+      expect(event.sandbox_type).toBe("cloud");
+      expect(event).not.toHaveProperty("desktop_upload_exit_route_v1");
+    });
+
+    test("does not keep a route from a native attempt that then failed", async () => {
+      const sandbox = makeDesktopSandbox(null);
+      sandbox.files.uploadToUrl.mockImplementationOnce((async (
+        ...args: unknown[]
+      ) => {
+        (args[4] as (value: string) => void)("posix_curl");
+        throw new Error("native upload failed");
+      }) as any);
+
+      const { event } = await registrationFailure(
+        sandbox,
+        verificationFailure("access_denied", 403),
+      );
+
+      // The POSIX fallback carried the transfer and has no route receipt.
+      expect(sandbox.commands.run).toHaveBeenCalledWith(
+        expect.stringContaining("curl -fsSL -X PUT"),
+        expect.anything(),
+      );
+      expect(event).not.toHaveProperty("desktop_upload_exit_route_v1");
+    });
+
+    test("does not carry a route into a later upload", async () => {
+      const sandbox = makeDesktopSandbox("windows_cmd_curl");
+      await uploadSandboxFileToConvex({
+        sandbox: sandbox as any,
+        userId: "u1",
+        fullPath: "/private/project/first.txt",
+      });
+      sandbox.files.uploadToUrl.mockImplementation(async () => undefined);
+
+      const { event } = await registrationFailure(
+        sandbox,
+        verificationFailure("access_denied", 403),
+      );
+
+      expect(event).not.toHaveProperty("desktop_upload_exit_route_v1");
+    });
+
+    test("ignores an observer called after its upload returned", async () => {
+      let late: ((value: string) => void) | undefined;
+      const sandbox = makeDesktopSandbox(null);
+      sandbox.files.uploadToUrl.mockImplementation((async (
+        ...args: unknown[]
+      ) => {
+        late = args[4] as (value: string) => void;
+      }) as any);
+      mockConvexAction.mockImplementationOnce(async () => {
+        late?.("posix_curl");
+        throw verificationFailure("access_denied", 403);
+      });
+
+      await expect(
+        uploadSandboxFileToConvex({
+          sandbox: sandbox as any,
+          userId: "u1",
+          fullPath: "/private/project/report.txt",
+        }),
+      ).rejects.toThrow("could not be verified");
+
+      expect(saveFailureEvents()[0]).not.toHaveProperty(
+        "desktop_upload_exit_route_v1",
+      );
+    });
   });
 });

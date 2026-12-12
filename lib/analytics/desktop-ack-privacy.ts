@@ -33,6 +33,7 @@ import {
   readDesktopInvocationSpawnHintDiagnostic,
   readDesktopInvocationUnknownDiagnostic,
   readDesktopStreamFenceDiagnostic,
+  readDesktopStreamFenceProcessErrorSourceDiagnostic,
   readDesktopStreamFenceRendererCancelDiagnostic,
   readDesktopStreamFenceWindowsLeaderWaitDiagnostic,
 } from "./desktop-invocation-rejection-diagnostics";
@@ -417,6 +418,12 @@ export function sanitizeDesktopAckEvent<
       event.properties,
       streamFence,
     );
+    const processErrorSource =
+      readDesktopStreamFenceProcessErrorSourceDiagnostic(
+        event.properties,
+        streamFence,
+        acknowledgement?.value === true,
+      );
     const properties = event.properties;
     event.properties = Object.fromEntries(
       Object.keys(properties)
@@ -506,6 +513,7 @@ export function sanitizeDesktopAckEvent<
     if (streamFenceRendererCancel)
       Object.assign(event.properties, streamFenceRendererCancel);
     if (windowsLeaderWait) Object.assign(event.properties, windowsLeaderWait);
+    if (processErrorSource) Object.assign(event.properties, processErrorSource);
   }
   delete event.$set;
   delete event.$set_once;

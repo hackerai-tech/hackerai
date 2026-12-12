@@ -379,6 +379,57 @@ describe("creating a workspace", () => {
     expect(getE2BSandboxBilledResources(created)).toEqual(standard);
   });
 
+  it.each([false, true])(
+    "labels the size fallback call by the signal observed at it (aborted: %s)",
+    async (abortDuringRefusal) => {
+      convexQuery.mockResolvedValue({ size: "performance" });
+      const controller = new AbortController();
+      const reason = "PRIVATE_ABORT_REASON";
+      const created = workspace(standard);
+      api.create
+        .mockImplementationOnce(async () => {
+          if (abortDuringRefusal) controller.abort(reason);
+          throw fixedSizeRefusal();
+        })
+        .mockImplementationOnce(async (_template, { signal }) => {
+          if (signal.aborted) throw signal.reason;
+          return created;
+        });
+      const steps: string[] = [];
+      const log = jest.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const result = ensureSandboxConnection(
+          { userID: "user-1", setSandbox: jest.fn() },
+          {
+            signal: controller.signal,
+            reportCreateStep: (step) => steps.push(step),
+          },
+        );
+        if (abortDuringRefusal) await expect(result).rejects.toBe(reason);
+        else await expect(result).resolves.toEqual({ sandbox: created });
+      } finally {
+        log.mockRestore();
+      }
+
+      expect(api.create).toHaveBeenCalledTimes(2);
+      expect(steps).toEqual(
+        abortDuringRefusal
+          ? [
+              "reservation_transition",
+              "create_invoked_signal_live",
+              "size_fallback_invoked_signal_aborted",
+            ]
+          : [
+              "reservation_transition",
+              "create_invoked_signal_live",
+              "size_fallback_invoked_signal_live",
+              "binding_finalize",
+              "binding_persisted",
+            ],
+      );
+    },
+  );
+
   it("never repeats a create whose outcome is unknown", async () => {
     convexQuery.mockResolvedValue({ size: "performance" });
     api.create.mockRejectedValue(new SandboxError("502: bad gateway", 502));

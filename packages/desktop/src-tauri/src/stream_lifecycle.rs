@@ -33,8 +33,9 @@
 //! taskkill failed, only for such a stop request which call path first asked
 //! that owner to stop, for a stop request whose only unconfirmed leg was the
 //! Unix tree stop that stop's final group probe class, and for a cancellation
-//! wait timeout the matched owner's last published step, for an optional
-//! diagnostic only; it never changes admission.
+//! wait timeout the matched owner's last published step, and for an owner
+//! process error which of its paths set it, for an optional diagnostic only;
+//! it never changes admission.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -122,18 +123,56 @@ impl TokenBucket {
     }
 }
 
-/// Takes a valid UTF-8 prefix of at most `max_bytes` from `text`, leaving any
-/// remainder in `text`. Moves the whole `String` without copying when it fits.
-pub(crate) fn split_utf8_prefix(text: &mut String, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
+/// Tauri's `Channel` switches from direct WebView eval to `ChannelDataIpcQueue`
+/// once the serialized JSON payload reaches 8192 bytes (`>= 8192`). Keep every
+/// serialized stream/PTY chunk strictly below that cutoff so output stays on
+/// the direct-eval path and never leaks in `ChannelDataIpcQueue` across page
+/// reloads or WebContent terminations.
+pub(crate) const TAURI_CHANNEL_IPC_JSON_MAX_BYTES: usize = 8191;
+/// Serialized byte overhead of `{"type":"stdout","data":}` / `{"type":"stderr","data":}`
+/// excluding `data`'s opening/closing quotes (counted by `split_ipc_chunk`).
+const STREAM_EVENT_ENVELOPE_JSON_BYTES: usize = r#"{"type":"stdout","data":}"#.len();
+const STREAM_DATA_IPC_JSON_MAX_BYTES: usize =
+    TAURI_CHANNEL_IPC_JSON_MAX_BYTES - STREAM_EVENT_ENVELOPE_JSON_BYTES;
+
+fn json_escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// Splits the longest UTF-8 prefix from `text` whose raw byte length is
+/// `<= max_raw_bytes` and whose `serde_json` serialized string length
+/// (including outer quotes and escapes) is `<= max_json_bytes`. Always advances
+/// by at least one scalar when `text` is non-empty.
+pub(crate) fn split_ipc_chunk(
+    text: &mut String,
+    max_raw_bytes: usize,
+    max_json_bytes: usize,
+) -> String {
+    if text.len() <= max_raw_bytes
+        && text.len().saturating_mul(6).saturating_add(2) <= max_json_bytes
+    {
         return std::mem::take(text);
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    let mut end = 0usize;
+    let mut json_len = 2usize; // opening and closing JSON string quotes
+    for (idx, ch) in text.char_indices() {
+        let next_raw = idx + ch.len_utf8();
+        let next_json = json_len + json_escaped_char_len(ch);
+        if next_raw > max_raw_bytes || next_json > max_json_bytes {
+            break;
+        }
+        end = next_raw;
+        json_len = next_json;
     }
     if end == 0 {
         end = text.chars().next().map_or(0, char::len_utf8);
+    }
+    if end >= text.len() {
+        return std::mem::take(text);
     }
     let remainder = text.split_off(end);
     std::mem::replace(text, remainder)
@@ -293,6 +332,26 @@ pub(crate) enum FenceOrigin {
 pub(crate) struct FenceOriginReceipt {
     version: u8,
     origin: FenceOrigin,
+}
+
+/// Which existing path recorded an `owner_process_error` fence: a created
+/// shell that was never proven to run inside its tree, or an owner's own
+/// cleanup after a process error during execution that was unconfirmed. A
+/// closed class of the code path, never the process, its output or an OS
+/// error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProcessErrorSource {
+    UnprovenLaunch,
+    ProcessErrorCleanup,
+}
+
+/// Carried only beside an `owner_process_error` origin receipt, in that same
+/// rejection, and only when separately opted in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct FenceProcessErrorSourceReceipt {
+    version: u8,
+    source: ProcessErrorSource,
 }
 
 /// Which checks of an explicit stop's or an owner timeout's existing cleanup
@@ -602,6 +661,8 @@ pub(crate) struct FenceReceipts {
     /// On macOS only, a stop request's first source and its tree-only leg's
     /// final group probe class, never beside a taskkill failure.
     pub(crate) darwin_stop: Option<FenceDarwinStopReceipt>,
+    /// Only beside an `owner_process_error` origin, the path that recorded it.
+    pub(crate) process_error_source: Option<FenceProcessErrorSourceReceipt>,
 }
 
 /// The first unconfirmed outcome. Its origin, cleanup leg, taskkill failure,
@@ -624,6 +685,8 @@ struct Fence {
     group_probe: Option<GroupProbe>,
     // Only a cancellation wait timeout records its matched owner's phase.
     owner_phase: Option<CancelWaitOwnerPhase>,
+    // Only an owner process error records which of its paths set it.
+    process_error_source: Option<ProcessErrorSource>,
 }
 
 impl Fence {
@@ -682,6 +745,14 @@ impl Fence {
             ..FenceOrigin::CancelWaitTimeout.into()
         }
     }
+
+    /// An `owner_process_error` origin recorded by `source`'s path.
+    fn process_error(source: ProcessErrorSource) -> Self {
+        Self {
+            process_error_source: Some(source),
+            ..FenceOrigin::OwnerProcessError.into()
+        }
+    }
 }
 
 impl From<FenceOrigin> for Fence {
@@ -694,6 +765,7 @@ impl From<FenceOrigin> for Fence {
             stop_source: None,
             group_probe: None,
             owner_phase: None,
+            process_error_source: None,
         }
     }
 }
@@ -851,7 +923,8 @@ impl StreamLifecycle {
     /// one. Only on macOS, for a stop request's `tree_unconfirmed` leg from
     /// the Unix tree stop, its first source and final group probe class as
     /// their closed v1 receipt. Only for a cancellation wait timeout, its
-    /// matched owner's closed v1 phase receipt.
+    /// matched owner's closed v1 phase receipt. Only for an owner process
+    /// error, the path that recorded it as its closed v1 receipt.
     pub(crate) fn fence_receipts(&self) -> Option<FenceReceipts> {
         self.state().fence.map(|fence| FenceReceipts {
             origin: FenceOriginReceipt {
@@ -882,6 +955,10 @@ impl StreamLifecycle {
                 .filter(|_| fence.taskkill.is_some_and(exposes_stop_request_source))
                 .map(|source| FenceStopRequestSourceReceipt { version: 1, source }),
             darwin_stop: darwin_stop_receipt(fence, cfg!(target_os = "macos")),
+            process_error_source: fence
+                .process_error_source
+                .filter(|_| fence.origin == FenceOrigin::OwnerProcessError)
+                .map(|source| FenceProcessErrorSourceReceipt { version: 1, source }),
         })
     }
 
@@ -1007,7 +1084,7 @@ impl StreamLifecycle {
                     let mut state = self.state();
                     state
                         .fence
-                        .get_or_insert(FenceOrigin::OwnerProcessError.into());
+                        .get_or_insert(Fence::process_error(ProcessErrorSource::UnprovenLaunch));
                 }
                 self.reject_unproven(unproven, completion, phase).await
             }
@@ -1108,7 +1185,8 @@ impl StreamLifecycle {
         }
         phase.publish(OwnerPhase::OWNER_CLEANUP);
         let confirmed = unproven.clean_up().await && !may_have_run;
-        completion.unconfirmed = unless_confirmed(confirmed, FenceOrigin::OwnerProcessError);
+        completion.unconfirmed =
+            (!confirmed).then_some(Fence::process_error(ProcessErrorSource::UnprovenLaunch));
         // Releases the registration and publishes its outcome to any waiter.
         drop(completion);
         let message = if confirmed {
@@ -1230,7 +1308,9 @@ pub(crate) async fn run(
             let _ = on_event.send(StreamEvent::Error {
                 message: format!("Process error: {}", e),
             });
-            unless_confirmed(confirmed, FenceOrigin::OwnerProcessError)
+            (!confirmed).then_some(Fence::process_error(
+                ProcessErrorSource::ProcessErrorCleanup,
+            ))
         }
         Ended::TimedOut => {
             phase.publish(OwnerPhase::OWNER_CLEANUP);
@@ -1313,7 +1393,11 @@ impl StreamBuffers {
         limiter: &mut TokenBucket,
     ) -> bool {
         while !self.stdout.is_empty() {
-            let data = split_utf8_prefix(&mut self.stdout, COALESCE_FLUSH_BYTES);
+            let data = split_ipc_chunk(
+                &mut self.stdout,
+                COALESCE_FLUSH_BYTES,
+                STREAM_DATA_IPC_JSON_MAX_BYTES,
+            );
             let len = data.len();
             if on_event.send(StreamEvent::Stdout { data }).is_err() {
                 self.stdout.clear();
@@ -1333,7 +1417,11 @@ impl StreamBuffers {
         limiter: &mut TokenBucket,
     ) -> bool {
         while !self.stderr.is_empty() {
-            let data = split_utf8_prefix(&mut self.stderr, COALESCE_FLUSH_BYTES);
+            let data = split_ipc_chunk(
+                &mut self.stderr,
+                COALESCE_FLUSH_BYTES,
+                STREAM_DATA_IPC_JSON_MAX_BYTES,
+            );
             let len = data.len();
             if on_event.send(StreamEvent::Stderr { data }).is_err() {
                 self.stderr.clear();
@@ -1357,7 +1445,11 @@ impl StreamBuffers {
 
     fn flush_best_effort(&mut self, on_event: &Channel<StreamEvent>) {
         while !self.stdout.is_empty() {
-            let data = split_utf8_prefix(&mut self.stdout, COALESCE_FLUSH_BYTES);
+            let data = split_ipc_chunk(
+                &mut self.stdout,
+                COALESCE_FLUSH_BYTES,
+                STREAM_DATA_IPC_JSON_MAX_BYTES,
+            );
             if on_event.send(StreamEvent::Stdout { data }).is_err() {
                 self.stdout.clear();
                 self.stderr.clear();
@@ -1365,7 +1457,11 @@ impl StreamBuffers {
             }
         }
         while !self.stderr.is_empty() {
-            let data = split_utf8_prefix(&mut self.stderr, COALESCE_FLUSH_BYTES);
+            let data = split_ipc_chunk(
+                &mut self.stderr,
+                COALESCE_FLUSH_BYTES,
+                STREAM_DATA_IPC_JSON_MAX_BYTES,
+            );
             if on_event.send(StreamEvent::Stderr { data }).is_err() {
                 self.stderr.clear();
                 return;
@@ -1600,6 +1696,13 @@ impl OwnedCommand {
     pub(crate) async fn release_timeout(mut self, killed: GracefulKill) {
         let _ = self.child.wait().await;
         self.completion.unconfirmed = Fence::owner_timeout(killed);
+    }
+
+    /// Reap a finished test command, then release ownership as an
+    /// unconfirmed owner process error recorded by `source`'s path does.
+    pub(crate) async fn release_process_error(mut self, source: ProcessErrorSource) {
+        let _ = self.child.wait().await;
+        self.completion.unconfirmed = Some(Fence::process_error(source));
     }
 }
 
@@ -2079,6 +2182,66 @@ mod tests {
     }
 
     #[test]
+    fn stream_lifecycle_process_error_source_is_read_only_beside_its_owner_process_error_origin() {
+        let receipts = |fence: Fence| {
+            let lifecycle = StreamLifecycle::default();
+            lifecycle.state().fence = Some(fence);
+            lifecycle.fence_receipts().expect("fenced")
+        };
+        // A fence recorded without a source, as before, reads only its origin.
+        let legacy = receipts(FenceOrigin::OwnerProcessError.into());
+        assert_eq!(legacy.process_error_source, None);
+        for (source, wire) in [
+            (ProcessErrorSource::UnprovenLaunch, "unproven_launch"),
+            (
+                ProcessErrorSource::ProcessErrorCleanup,
+                "process_error_cleanup",
+            ),
+        ] {
+            let recorded = receipts(Fence::process_error(source));
+            assert_eq!(
+                serde_json::to_value(recorded.origin).unwrap(),
+                serde_json::json!({ "version": 1, "origin": "owner_process_error" })
+            );
+            assert_eq!(
+                serde_json::to_value(recorded.process_error_source).unwrap(),
+                serde_json::json!({ "version": 1, "source": wire })
+            );
+            // Every other receipt is exactly the origin-only fence's.
+            assert_eq!(
+                FenceReceipts {
+                    process_error_source: None,
+                    ..recorded
+                },
+                legacy
+            );
+            // A stop request source never replaces or joins it.
+            assert_eq!(
+                Fence::process_error(source).requested_by(StopRequestSource::CancelIpc),
+                Fence::process_error(source)
+            );
+            // No other origin ever exposes one, even if recorded.
+            for origin in [
+                FenceOrigin::OwnerTimeout,
+                FenceOrigin::OwnerStopRequested,
+                FenceOrigin::OwnerDeliveryFailed,
+                FenceOrigin::OwnerOutcomeMissing,
+                FenceOrigin::CancelWaitTimeout,
+            ] {
+                let misattributed = Fence {
+                    process_error_source: Some(source),
+                    ..origin.into()
+                };
+                assert_eq!(
+                    receipts(misattributed).process_error_source,
+                    None,
+                    "{origin:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn stream_lifecycle_darwin_stop_receipt_is_read_only_beside_a_tree_only_stops_group_probe() {
         use CleanupFailure::*;
         use GroupProbe::*;
@@ -2308,17 +2471,81 @@ mod tests {
     }
 
     #[test]
-    fn stream_lifecycle_split_utf8_prefix_respects_scalar_boundaries() {
+    fn stream_lifecycle_split_ipc_chunk_respects_scalar_boundaries() {
         let mut text = "ab€🔒z".to_string();
         // "ab" = 2 bytes, "€" = 3 bytes -> cap of 4 must cut cleanly at "ab".
-        assert_eq!(split_utf8_prefix(&mut text, 4), "ab");
+        assert_eq!(split_ipc_chunk(&mut text, 4, 8191), "ab");
         assert_eq!(text, "€🔒z");
         // "€" = 3 bytes, "🔒" = 4 bytes -> cap of 5 must cut cleanly at "€".
-        assert_eq!(split_utf8_prefix(&mut text, 5), "€");
+        assert_eq!(split_ipc_chunk(&mut text, 5, 8191), "€");
         assert_eq!(text, "🔒z");
         // Remainder fits whole.
-        assert_eq!(split_utf8_prefix(&mut text, 10), "🔒z");
+        assert_eq!(split_ipc_chunk(&mut text, 10, 8191), "🔒z");
         assert!(text.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_lifecycle_buffers_keep_escaped_output_below_tauri_ipc_queue_cutoff() {
+        let payloads = [
+            // ANSI color output (\x1b expands 1 -> 6 bytes in JSON)
+            "\x1b[32m[+] open 443/tcp https\x1b[0m\n".repeat(1200),
+            // JSONL output (quotes + newlines expand 1 -> 2 bytes)
+            "{\"host\":\"target.example\",\"matched\":\"cve-2026-0001\",\"path\":\"/api/v1\"}\n"
+                .repeat(600),
+            // Pure control characters (worst-case 6x JSON expansion)
+            "\x1b".repeat(6144),
+        ];
+
+        for expected in payloads {
+            let (channel, events) = collecting_channel();
+            let mut buffers = StreamBuffers {
+                stdout: expected.clone(),
+                stderr: expected.clone(),
+            };
+            let mut limiter = TokenBucket::new(u64::MAX / 2, u64::MAX / 2, Instant::now());
+            assert!(buffers.flush_all(&channel, &mut limiter).await);
+
+            let recorded = events.lock().unwrap().clone();
+            assert!(!recorded.is_empty());
+            let mut reassembled_stdout = String::new();
+            let mut reassembled_stderr = String::new();
+            for json in recorded {
+                assert!(
+                    json.len() <= TAURI_CHANNEL_IPC_JSON_MAX_BYTES,
+                    "StreamEvent JSON size {} crossed Tauri's 8192-byte ChannelDataIpcQueue cutoff",
+                    json.len()
+                );
+                let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+                match parsed.get("type").and_then(|v| v.as_str()) {
+                    Some("stdout") => {
+                        reassembled_stdout.push_str(parsed["data"].as_str().unwrap());
+                    }
+                    Some("stderr") => {
+                        reassembled_stderr.push_str(parsed["data"].as_str().unwrap());
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(reassembled_stdout, expected);
+            assert_eq!(reassembled_stderr, expected);
+
+            // Also verify flush_best_effort enforces the exact same 8191-byte JSON cap.
+            let (be_channel, be_events) = collecting_channel();
+            let mut be_buffers = StreamBuffers {
+                stdout: expected.clone(),
+                stderr: String::new(),
+            };
+            be_buffers.flush_best_effort(&be_channel);
+            let mut be_reassembled = String::new();
+            for json in be_events.lock().unwrap().iter() {
+                assert!(json.len() <= TAURI_CHANNEL_IPC_JSON_MAX_BYTES);
+                let parsed: serde_json::Value = serde_json::from_str(json).unwrap();
+                if parsed.get("type").and_then(|v| v.as_str()) == Some("stdout") {
+                    be_reassembled.push_str(parsed["data"].as_str().unwrap());
+                }
+            }
+            assert_eq!(be_reassembled, expected);
+        }
     }
 
     #[test]
@@ -2961,6 +3188,78 @@ mod unix_tests {
         );
         assert_eq!(origin(&lifecycle), Some(FenceOrigin::OwnerTimeout));
         assert!(lifecycle.state().running.is_empty());
+    }
+
+    fn process_error_source(lifecycle: &StreamLifecycle) -> Option<ProcessErrorSource> {
+        lifecycle
+            .fence_receipts()
+            .and_then(|receipts| receipts.process_error_source)
+            .map(|receipt| receipt.source)
+    }
+
+    #[tokio::test]
+    async fn stream_lifecycle_fence_keeps_the_first_process_error_source_only_with_its_origin() {
+        use ProcessErrorSource::*;
+        let scratch = Scratch::new();
+        // A process error first keeps its own source over a later process
+        // error and a later stop; one after another origin records none.
+        for first_is_process_error in [true, false] {
+            let lifecycle = Arc::new(StreamLifecycle::with_update_gate(private_gate()));
+            let mut owners = Vec::new();
+            for id in ["first", "second", "third"] {
+                let cmd = platform::build_command(&long_tree(&scratch, id), None, None);
+                owners.push(started(
+                    lifecycle.launch(lifecycle.admit(), id, cmd).await,
+                ));
+            }
+            let mut owners = owners.into_iter();
+            let stop = Fence::stop_requested(CleanupFailure::TreeUnconfirmed, None)
+                .requested_by(StopRequestSource::CancelIpc);
+            let first = if first_is_process_error {
+                Fence::process_error(ProcessErrorCleanup)
+            } else {
+                stop
+            };
+            release_with(owners.next().unwrap(), Some(first)).await;
+            release_with(
+                owners.next().unwrap(),
+                Some(Fence::process_error(UnprovenLaunch)),
+            )
+            .await;
+            release_with(owners.next().unwrap(), Some(stop)).await;
+            let expected = if first_is_process_error {
+                (
+                    FenceOrigin::OwnerProcessError,
+                    Some(ProcessErrorCleanup),
+                    None,
+                )
+            } else {
+                (
+                    FenceOrigin::OwnerStopRequested,
+                    None,
+                    Some(CleanupFailure::TreeUnconfirmed),
+                )
+            };
+            assert_eq!(
+                (
+                    origin(&lifecycle).unwrap(),
+                    process_error_source(&lifecycle),
+                    cleanup(&lifecycle),
+                ),
+                expected
+            );
+            // Admission is fenced exactly as before.
+            let cmd = platform::build_command("true", None, None);
+            assert_eq!(
+                lifecycle
+                    .launch(lifecycle.admit(), "later", cmd)
+                    .await
+                    .err()
+                    .as_deref(),
+                Some(STOP_UNCONFIRMED)
+            );
+            assert_eq!(process_error_source(&lifecycle), expected.1);
+        }
     }
 
     #[tokio::test]
@@ -3956,6 +4255,35 @@ mod windows_tests {
         DocumentInvalidation,
         Timeout,
         DeliveryFailed,
+    }
+
+    #[tokio::test]
+    async fn stream_lifecycle_windows_unproven_resume_fences_this_and_later_launches() {
+        let gate = private_gate();
+        let lifecycle = Arc::new(StreamLifecycle::with_update_gate(gate));
+        // Use a real shell and Job. Simulate only the unexpected resume
+        // observation, leaving launch, cleanup and admission under test.
+        let result = lifecycle
+            .launch_with(lifecycle.admit(), "uncertain", || {
+                let (child, job) = spawn_owned(&mut exiting())?;
+                Err(SpawnFailure::Unproven(Unproven::with_unexpected_resume(
+                    child, job,
+                )))
+            })
+            .await;
+        assert_eq!(result.err().as_deref(), Some(STOP_UNCONFIRMED));
+        assert!(lifecycle.state().running.is_empty());
+        assert!(gate.install().is_err());
+        let later = lifecycle
+            .launch_with(lifecycle.admit(), "later", || panic!("unexpected spawn"))
+            .await;
+        assert_eq!(later.err().as_deref(), Some(STOP_UNCONFIRMED));
+        let receipts = lifecycle.fence_receipts().expect("missing fence");
+        assert_eq!(receipts.origin.origin, FenceOrigin::OwnerProcessError);
+        assert_eq!(
+            receipts.process_error_source.unwrap().source,
+            ProcessErrorSource::UnprovenLaunch
+        );
     }
 
     /// The released bug: once the launcher exited, its stop could not reach

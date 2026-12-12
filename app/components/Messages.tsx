@@ -798,6 +798,7 @@ export const Messages = memo(function Messages({
   const timelineExtraData = useMemo(
     () => ({
       editingMessageId,
+      feedbackInputMessageId,
       status,
       finishReason,
       continueDisabledReason,
@@ -807,6 +808,7 @@ export const Messages = memo(function Messages({
     }),
     [
       editingMessageId,
+      feedbackInputMessageId,
       status,
       finishReason,
       continueDisabledReason,

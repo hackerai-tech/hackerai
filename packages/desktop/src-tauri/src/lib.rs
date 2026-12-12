@@ -1332,6 +1332,7 @@ async fn redeem_authorized_message<R: tauri::Runtime>(
         false,
         false,
         false,
+        false,
     )
     .await
 }
@@ -1340,6 +1341,8 @@ async fn redeem_authorized_message<R: tauri::Runtime>(
 /// timing only when the connector and timing observers also exist.
 /// `include_connector_tcp_progress` is honored only on Windows beside the
 /// connector observer, and only for the send failure's snapshot.
+/// `include_connector_tcp_timing`, only beside it, makes a trustworthy
+/// `tcp_connected` snapshot v5 with that call's TCP offsets.
 /// `include_connector_pool_checkout` likewise, only for the shared Windows
 /// stream client. `include_connector_client_retirement`, only beside it, sends
 /// that send's v3 snapshot after its lease settles, as v4 with the outcome.
@@ -1356,6 +1359,7 @@ async fn redeem_authorized_message_observed<R: tauri::Runtime, F, G, H, I, J>(
     response_read_timing_observer: Option<J>,
     include_read_timing_connector: bool,
     include_connector_tcp_progress: bool,
+    include_connector_tcp_timing: bool,
     include_connector_pool_checkout: bool,
     include_connector_client_retirement: bool,
 ) -> Result<serde_json::Value, String>
@@ -1399,6 +1403,7 @@ where
         &endpoint,
         connector_phase_observer,
         include_connector_tcp_progress,
+        include_connector_tcp_timing,
         include_connector_pool_checkout,
         include_connector_client_retirement,
     )
@@ -1738,6 +1743,10 @@ struct AuthorizedStreamRequest<R: tauri::Runtime> {
     // makes that channel's send failure snapshot v2 with the single call's
     // TCP progress when trustworthy. Anything else keeps the exact v1.
     include_connector_tcp_progress: Option<serde_json::Value>,
+    // Only literal `true`, beside the TCP progress opt-in and only on
+    // Windows, makes that snapshot v5 with the single call's first TCP
+    // attempt and stream offsets when trustworthy. Anything else keeps v2.
+    include_connector_tcp_timing: Option<serde_json::Value>,
     // Only literal `true`, beside the connector channel and only on Windows,
     // makes that channel's snapshot of a send timeout with no connector call
     // v3 when that send was seen checking out a pooled connection. Anything
@@ -1774,6 +1783,9 @@ struct AuthorizedStreamRequest<R: tauri::Runtime> {
     include_stream_fence_darwin_stop: Option<serde_json::Value>,
     // Only literal true beside the origin and cleanup opt-ins.
     include_stream_fence_windows_leader_wait: Option<serde_json::Value>,
+    // Only literal `true`, beside the origin opt-in and independent of the
+    // others, adds which path recorded an `owner_process_error` origin.
+    include_stream_fence_process_error_source: Option<serde_json::Value>,
 }
 
 impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
@@ -1839,6 +1851,9 @@ impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
             include_connector_tcp_progress: CommandArg::from_command(item(
                 "includeConnectorTcpProgress",
             ))?,
+            include_connector_tcp_timing: CommandArg::from_command(item(
+                "includeConnectorTcpTiming",
+            ))?,
             include_connector_pool_checkout: CommandArg::from_command(item(
                 "includeConnectorPoolCheckout",
             ))?,
@@ -1868,6 +1883,9 @@ impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
             ))?,
             include_stream_fence_windows_leader_wait: CommandArg::from_command(item(
                 "includeStreamFenceWindowsLeaderWait",
+            ))?,
+            include_stream_fence_process_error_source: CommandArg::from_command(item(
+                "includeStreamFenceProcessErrorSource",
             ))?,
         })
     }
@@ -1937,6 +1955,8 @@ fn respond_authorized_stream_command<R: tauri::Runtime>(
 /// its first source and final group probe class, as one closed v1 receipt.
 /// Separately, with the origin and owner phase opt-ins, a
 /// `cancel_wait_timeout` origin's recorded owner phase is added as that
+/// origin's sibling. Separately, with the origin and process error source
+/// opt-ins, an `owner_process_error` origin's recorded path is added as that
 /// origin's sibling.
 #[allow(clippy::too_many_arguments)]
 fn authorized_stream_rejection(
@@ -1950,6 +1970,7 @@ fn authorized_stream_rejection(
     include_stream_fence_stop_request_source: bool,
     include_stream_fence_darwin_stop: bool,
     include_stream_fence_windows_leader_wait: bool,
+    include_stream_fence_process_error_source: bool,
 ) -> tauri::ipc::InvokeError {
     let fence_rejection =
         include_stream_fence_origin && error == stream_lifecycle::STOP_UNCONFIRMED;
@@ -2013,6 +2034,14 @@ fn authorized_stream_rejection(
     {
         rejection["streamFenceCancelWaitOwnerPhase"] = serde_json::json!(phase);
     }
+    // Recorded only with its own `owner_process_error` origin, never beside
+    // a cleanup leg or owner phase.
+    if let Some(source) = receipts
+        .process_error_source
+        .filter(|_| include_stream_fence_process_error_source)
+    {
+        rejection["streamFenceProcessErrorSource"] = serde_json::json!(source);
+    }
     tauri::ipc::InvokeError(rejection)
 }
 
@@ -2046,6 +2075,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         on_authorization_response_read_timing_diagnostic,
         include_response_read_timing_connector,
         include_connector_tcp_progress,
+        include_connector_tcp_timing,
         include_connector_pool_checkout,
         include_connector_client_retirement,
         include_stream_fence_origin,
@@ -2056,6 +2086,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_stream_fence_stop_request_source,
         include_stream_fence_darwin_stop,
         include_stream_fence_windows_leader_wait,
+        include_stream_fence_process_error_source,
     } = request;
     let webview = || AsRef::<tauri::Webview<R>>::as_ref(&window).clone();
     let response_channel =
@@ -2162,6 +2193,8 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_response_read_timing_connector == Some(serde_json::Value::Bool(true)),
         // Likewise the v1 connector snapshot; ignored off Windows.
         cfg!(windows) && include_connector_tcp_progress == Some(serde_json::Value::Bool(true)),
+        // Likewise the v2 snapshot; v5 only beside the progress opt-in.
+        cfg!(windows) && include_connector_tcp_timing == Some(serde_json::Value::Bool(true)),
         // Likewise; v3 only for a send timeout seen checking out a pooled
         // connection.
         cfg!(windows) && include_connector_pool_checkout == Some(serde_json::Value::Bool(true)),
@@ -2189,6 +2222,8 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_stream_fence_darwin_stop == Some(serde_json::Value::Bool(true));
     let include_stream_fence_windows_leader_wait =
         include_stream_fence_windows_leader_wait == Some(serde_json::Value::Bool(true));
+    let include_stream_fence_process_error_source =
+        include_stream_fence_process_error_source == Some(serde_json::Value::Bool(true));
     let keep_awake = window.try_state::<keep_awake::KeepAwake>();
     let _awake = keep_awake.as_deref().map(keep_awake::KeepAwake::activity);
     execute_stream_command(
@@ -2216,6 +2251,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
             include_stream_fence_stop_request_source,
             include_stream_fence_darwin_stop,
             include_stream_fence_windows_leader_wait,
+            include_stream_fence_process_error_source,
         )
     })
 }
@@ -2268,21 +2304,77 @@ fn stop_native_work_on_exit<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 const MAX_WEB_PROCESS_RELOADS_IN_WINDOW: usize = 3;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 const WEB_PROCESS_CRASH_WINDOW: Duration = Duration::from_secs(30);
+
+/// Last trusted main-frame URL committed in the main WebView so web-process
+/// crash recovery can navigate back instead of no-op reloading `about:blank`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct LastTrustedMainUrl(std::sync::Mutex<Option<url::Url>>);
+
+/// Excludes transient auth/logout routes (which may carry one-time tokens or
+/// callback states in query strings) from being retained or replayed on crash recovery.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn is_recoverable_trusted_main_url(url: &url::Url) -> bool {
+    if !validate_origin(url.as_str()) {
+        return false;
+    }
+    let path = url.path();
+    const NON_RECOVERABLE_PREFIXES: [&str; 5] = [
+        "/desktop-callback",
+        "/desktop-login",
+        "/callback",
+        "/logout",
+        "/api/auth",
+    ];
+    !NON_RECOVERABLE_PREFIXES.iter().any(|prefix| {
+        path == *prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn fallback_url_for_blank_reload(
+    current: Option<&url::Url>,
+    last_trusted: Option<&url::Url>,
+) -> Option<url::Url> {
+    let is_blank = match current {
+        None => true,
+        Some(url) => url.scheme() == "about" || url.as_str().is_empty(),
+    };
+    if !is_blank {
+        return None;
+    }
+    if let Some(trusted) = last_trusted {
+        return Some(trusted.clone());
+    }
+    let default_url = if cfg!(debug_assertions) {
+        "http://localhost:3000"
+    } else {
+        "https://hackerai.co"
+    };
+    url::Url::parse(default_url).ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_reload_linux_web_process(reason: lifecycle_diagnostics::WebProcessTermination) -> bool {
+    reason != lifecycle_diagnostics::WebProcessTermination::Api
+}
 
 /// Bounds automatic WebView reloads after repeated web-content process
 /// terminations so a persistent crash cannot spin in an infinite reload loop.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 struct WebProcessCrashBreaker {
     max_reloads: usize,
     window: Duration,
     timestamps: std::collections::VecDeque<std::time::Instant>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 impl WebProcessCrashBreaker {
     fn new(max_reloads: usize, window: Duration) -> Self {
         Self {
@@ -2308,8 +2400,9 @@ impl WebProcessCrashBreaker {
     }
 }
 
-/// WebKitGTK does not reload after losing its web process; the document and
-/// its output channels are gone, so its commands must stop.
+/// WebKitGTK does not auto-reload after losing its web process: stop commands
+/// owned by the gone document, then trigger a bounded reload/navigation so
+/// Linux users recover instead of staying on a permanent blank window.
 #[cfg(target_os = "linux")]
 fn watch_linux_web_process(app: &tauri::App) {
     let Some(window) = app.get_webview_window("main") else {
@@ -2317,11 +2410,15 @@ fn watch_linux_web_process(app: &tauri::App) {
         return;
     };
     let handle = app.handle().clone();
+    let crash_breaker = std::sync::Mutex::new(WebProcessCrashBreaker::new(
+        MAX_WEB_PROCESS_RELOADS_IN_WINDOW,
+        WEB_PROCESS_CRASH_WINDOW,
+    ));
     let observed = window.with_webview(move |webview| {
         use webkit2gtk::WebViewExt;
         webview
             .inner()
-            .connect_web_process_terminated(move |_, reason| {
+            .connect_web_process_terminated(move |web_view, reason| {
                 let reason = lifecycle_diagnostics::WebProcessTermination::from(reason);
                 log::warn!("Desktop web process terminated: {reason:?}");
                 if let Some(diagnostics) =
@@ -2330,6 +2427,33 @@ fn watch_linux_web_process(app: &tauri::App) {
                     diagnostics.record_web_process_termination(reason);
                 }
                 invalidate_page_generation(&handle, "web process termination");
+                if !should_reload_linux_web_process(reason) {
+                    return;
+                }
+                let allow_reload = crash_breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .allow_reload(std::time::Instant::now());
+                if allow_reload {
+                    let current_url = web_view
+                        .uri()
+                        .and_then(|uri| url::Url::parse(uri.as_str()).ok());
+                    let last_trusted = handle
+                        .try_state::<LastTrustedMainUrl>()
+                        .and_then(|state| state.0.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                    if let Some(fallback) =
+                        fallback_url_for_blank_reload(current_url.as_ref(), last_trusted.as_ref())
+                    {
+                        web_view.load_uri(fallback.as_str());
+                    } else {
+                        web_view.reload();
+                    }
+                } else {
+                    log::error!(
+                        "Linux web process terminated repeatedly (>{MAX_WEB_PROCESS_RELOADS_IN_WINDOW} times within {}s); skipping automatic reload",
+                        WEB_PROCESS_CRASH_WINDOW.as_secs()
+                    );
+                }
             });
     });
     if observed.is_err() {
@@ -3158,7 +3282,12 @@ async fn execute_pty_resize(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    state.resize(&session_id, cols, rows)
+    let master = state.master(&session_id)?;
+    // ConPTY ResizePseudoConsole can block on conhost.exe under backpressure;
+    // never hold manager locks or block a Tauri async worker.
+    tauri::async_runtime::spawn_blocking(move || pty::PtyManager::resize_master(master, cols, rows))
+        .await
+        .map_err(|error| format!("PTY resize task failed: {}", error))?
 }
 
 #[tauri::command]
@@ -3630,8 +3759,10 @@ mod tests {
                                 body["includeStreamFenceCancelWaitOwnerPhase"] = value.clone();
                                 body["includeStreamFenceStopRequestSource"] = value.clone();
                                 body["includeStreamFenceDarwinStop"] = value.clone();
+                                body["includeStreamFenceProcessErrorSource"] = value.clone();
                                 body["includeResponseReadTimingConnector"] = value.clone();
                                 body["includeConnectorTcpProgress"] = value.clone();
+                                body["includeConnectorTcpTiming"] = value.clone();
                                 body["includeConnectorPoolCheckout"] = value.clone();
                                 body["includeConnectorClientRetirement"] = value.clone();
                             }
@@ -4472,6 +4603,7 @@ mod tests {
                         source,
                         darwin,
                         false,
+                        false,
                     )
                     .0,
                     *expected,
@@ -4501,6 +4633,7 @@ mod tests {
                     true,
                     true,
                     true,
+                    false,
                     false,
                 )
                 .0,
@@ -4602,6 +4735,162 @@ mod tests {
             assert_eq!(response, Err((*expected).clone()), "{label}");
         }
         assert_eq!(approvals.load(Ordering::SeqCst), cases.len());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!marker.exists(), "a fenced command ran");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[cfg(unix)]
+    async fn process_error_fenced_stream_state(
+        source: stream_lifecycle::ProcessErrorSource,
+    ) -> StreamCommandState {
+        let gate: &'static update_safety::UpdateGate =
+            Box::leak(Box::new(update_safety::UpdateGate::default()));
+        let state =
+            StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
+        let cmd = platform::build_command("exit 0", None, None);
+        match state
+            .launch(state.admit(), "process-error", cmd)
+            .await
+            .unwrap()
+        {
+            stream_lifecycle::Launch::Started(owned) => owned.release_process_error(source).await,
+            stream_lifecycle::Launch::Canceled => panic!("the owner must launch"),
+        }
+        assert!(gate.install().is_err(), "the fence also blocks updates");
+        state
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authorized_stream_command_process_error_fence_carries_its_source_only_when_opted_in() {
+        use crate::stream_lifecycle::ProcessErrorSource;
+        use serde_json::{json, Value};
+        use std::sync::atomic::Ordering;
+        use tauri::test::{get_ipc_response, mock_builder, INVOKE_KEY};
+
+        let scratch = unique_test_dir("fence-process-error-ipc");
+        fs::create_dir_all(&scratch).unwrap();
+        let marker = scratch.join("runs");
+        let exact = json!(stream_lifecycle::STOP_UNCONFIRMED);
+        let process_error = json!({
+            "message": stream_lifecycle::STOP_UNCONFIRMED,
+            "streamFence": { "version": 1, "origin": "owner_process_error" },
+        });
+        let yes = || Some(json!(true));
+        for (round, (source, wire)) in [
+            (ProcessErrorSource::UnprovenLaunch, "unproven_launch"),
+            (
+                ProcessErrorSource::ProcessErrorCleanup,
+                "process_error_cleanup",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut with_source = process_error.clone();
+            with_source["streamFenceProcessErrorSource"] = json!({ "version": 1, "source": wire });
+            // [origin opt-in, source opt-in, every other fence opt-in, expected]
+            let cases: Vec<(Option<Value>, Option<Value>, Option<Value>, &Value)> = vec![
+                (yes(), yes(), None, &with_source),
+                // Independent of every other fence opt-in, none of which adds
+                // anything beside this origin.
+                (yes(), yes(), yes(), &with_source),
+                // An older frontend keeps exactly the origin receipt.
+                (yes(), None, None, &process_error),
+                (yes(), None, yes(), &process_error),
+                (yes(), Some(json!(false)), yes(), &process_error),
+                (yes(), Some(json!("true")), None, &process_error),
+                (yes(), Some(json!(1)), None, &process_error),
+                (yes(), Some(json!({ "value": true })), None, &process_error),
+                (yes(), Some(Value::Null), None, &process_error),
+                // Without the origin opt-in, the exact string.
+                (None, yes(), yes(), &exact),
+                (Some(json!("true")), yes(), None, &exact),
+            ];
+            let state = tauri::async_runtime::block_on(process_error_fenced_stream_state(source));
+            let (port, approvals) = approve_authorizations(cases.len());
+            let app = mock_builder()
+                .manage(state)
+                .invoke_handler(with_authorized_stream_dispatch(|_| false))
+                .build(app_context())
+                .unwrap();
+            let page =
+                tauri::WebviewUrl::External(format!("http://localhost:{port}/").parse().unwrap());
+            let window = tauri::WebviewWindowBuilder::new(&app, "main", page)
+                .build()
+                .unwrap();
+            let command = format!("printf 'ran\\n' >> '{}'", marker.display());
+            for (index, (origin_opt_in, source_opt_in, others, expected)) in
+                cases.iter().enumerate()
+            {
+                let authorization = format!("{:064x}", 0xfe00 + 0x100 * round + index);
+                let label = format!("{wire} {origin_opt_in:?} {source_opt_in:?} {others:?}");
+                let mut body = json!({
+                    "authorizationId": authorization,
+                    "message": { "type": "command", "commandId": authorization, "command": command },
+                    "onEvent": "__CHANNEL__:1",
+                });
+                if let Some(value) = origin_opt_in {
+                    body["includeStreamFenceOrigin"] = value.clone();
+                }
+                if let Some(value) = source_opt_in {
+                    body["includeStreamFenceProcessErrorSource"] = value.clone();
+                }
+                if let Some(value) = others {
+                    for key in [
+                        "includeStreamFenceCleanup",
+                        "includeStreamFenceWindowsTaskkill",
+                        "includeStreamFenceWindowsTaskkillRootReport",
+                        "includeStreamFenceCancelWaitOwnerPhase",
+                        "includeStreamFenceStopRequestSource",
+                        "includeStreamFenceDarwinStop",
+                        "includeStreamFenceWindowsLeaderWait",
+                    ] {
+                        body[key] = value.clone();
+                    }
+                }
+                let response = get_ipc_response(
+                    &window,
+                    tauri::webview::InvokeRequest {
+                        cmd: AUTHORIZED_STREAM_COMMAND.into(),
+                        callback: tauri::ipc::CallbackFn(0),
+                        error: tauri::ipc::CallbackFn(1),
+                        url: "https://hackerai.co/".parse().unwrap(),
+                        body: tauri::ipc::InvokeBody::Json(body),
+                        headers: Default::default(),
+                        invoke_key: INVOKE_KEY.to_string(),
+                    },
+                )
+                .map(|_| ());
+                // Redeemed once, then fenced with the exact original message;
+                // only a literal `true` beside the origin opt-in adds the source.
+                assert_eq!(response, Err((*expected).clone()), "{label}");
+            }
+            assert_eq!(approvals.load(Ordering::SeqCst), cases.len());
+        }
+        // Another origin never carries one, even with every opt-in.
+        let state = tauri::async_runtime::block_on(cancel_wait_fenced_stream_state());
+        assert_eq!(
+            authorized_stream_rejection(
+                &state,
+                stream_lifecycle::STOP_UNCONFIRMED.into(),
+                true,
+                true,
+                true,
+                true,
+                false,
+                true,
+                true,
+                true,
+                true,
+            )
+            .0,
+            json!({
+                "message": stream_lifecycle::STOP_UNCONFIRMED,
+                "streamFence": { "version": 1, "origin": "cancel_wait_timeout" },
+            })
+        );
         std::thread::sleep(Duration::from_millis(200));
         assert!(!marker.exists(), "a fenced command ran");
         let _ = fs::remove_dir_all(&scratch);
@@ -4995,6 +5284,7 @@ mod tests {
                             opted_in,
                             opted_in,
                             false,
+                            false,
                         )
                         .0
                     })
@@ -5026,6 +5316,7 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
                 false,
             )
             .0,
@@ -5677,6 +5968,81 @@ mod tests {
         assert!(breaker.allow_reload(t0 + Duration::from_secs(35)));
     }
 
+    #[test]
+    fn linux_web_process_reload_skips_api_termination_and_reloads_crashes() {
+        assert!(!should_reload_linux_web_process(
+            lifecycle_diagnostics::WebProcessTermination::Api
+        ));
+        assert!(should_reload_linux_web_process(
+            lifecycle_diagnostics::WebProcessTermination::Crashed
+        ));
+        assert!(should_reload_linux_web_process(
+            lifecycle_diagnostics::WebProcessTermination::MemoryLimit
+        ));
+        assert!(should_reload_linux_web_process(
+            lifecycle_diagnostics::WebProcessTermination::Unknown
+        ));
+    }
+
+    #[test]
+    fn blank_web_process_reload_falls_back_to_last_trusted_or_default_url() {
+        let trusted = url::Url::parse("https://hackerai.co/c/task-123").unwrap();
+        let blank = url::Url::parse("about:blank").unwrap();
+
+        // Normal committed page uses standard reload (no fallback override).
+        assert_eq!(
+            fallback_url_for_blank_reload(Some(&trusted), Some(&trusted)),
+            None
+        );
+        // Empty or about:blank prefers last committed trusted URL.
+        assert_eq!(
+            fallback_url_for_blank_reload(Some(&blank), Some(&trusted)),
+            Some(trusted.clone())
+        );
+        assert_eq!(
+            fallback_url_for_blank_reload(None, Some(&trusted)),
+            Some(trusted)
+        );
+        // Without a prior trusted URL, falls back to the default app entry URL.
+        let default_fallback = fallback_url_for_blank_reload(Some(&blank), None)
+            .expect("expected default fallback URL");
+        assert!(
+            default_fallback.as_str().starts_with("http://localhost:3000")
+                || default_fallback.as_str().starts_with("https://hackerai.co")
+        );
+    }
+
+    #[test]
+    fn recoverable_trusted_main_url_excludes_transient_auth_and_untrusted_urls() {
+        assert!(is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/").unwrap()
+        ));
+        assert!(is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/c/task-123").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse(
+                "https://hackerai.co/desktop-callback?token=secret&desktop_state=abc"
+            )
+            .unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/desktop-login").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/callback?code=123").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/logout").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/api/auth/callback").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://evil.example/c/task-123").unwrap()
+        ));
+    }
+
     #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn handle_file_remove_unlinks_dir_symlink_without_deleting_target() {
@@ -5916,16 +6282,26 @@ pub fn run() {
         // Started is emitted when a main-frame document commits, not for
         // same-document route changes, so client navigation keeps its commands.
         .on_page_load(|webview, payload| {
-            if webview.label() == "main"
-                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-            {
-                invalidate_page_generation(webview.app_handle(), "main page load");
+            if webview.label() == "main" {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if is_recoverable_trusted_main_url(payload.url()) {
+                    if let Some(last_url) = webview.app_handle().try_state::<LastTrustedMainUrl>() {
+                        *last_url.0.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(payload.url().clone());
+                    }
+                }
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                    invalidate_page_generation(webview.app_handle(), "main page load");
+                }
             }
         })
         .manage(PendingDesktopAuthStates(std::sync::Mutex::new(
             HashMap::new(),
         )))
         .manage(SelectedLocalFiles(std::sync::Mutex::new(HashSet::new())));
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let builder = builder.manage(LastTrustedMainUrl(std::sync::Mutex::new(None)));
 
     #[cfg(target_os = "macos")]
     let builder = {
@@ -5952,9 +6328,21 @@ pub fn run() {
                 .unwrap_or_else(|e| e.into_inner())
                 .allow_reload(std::time::Instant::now());
             if allow_reload {
-                if let Err(error) = webview.reload() {
+                let current_url = webview.url().ok();
+                let last_trusted = webview
+                    .app_handle()
+                    .try_state::<LastTrustedMainUrl>()
+                    .and_then(|state| state.0.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                let recovery_result = if let Some(fallback) =
+                    fallback_url_for_blank_reload(current_url.as_ref(), last_trusted.as_ref())
+                {
+                    webview.navigate(fallback)
+                } else {
+                    webview.reload()
+                };
+                if let Err(error) = recovery_result {
                     log::error!(
-                        "Failed to reload webview after web content process termination: {error}"
+                        "Failed to recover webview after web content process termination: {error}"
                     );
                 }
             } else {

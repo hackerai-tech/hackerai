@@ -80,6 +80,15 @@ export {
 type SandboxReadyPath = SandboxBootInfo["path"];
 type E2BAcquisitionPhase = "routing" | "discovery" | "connect" | "create";
 type CloudErrorContext = ReturnType<typeof checkpointCloudErrorContext>;
+/**
+ * The create-path step last entered. A create label is the signal observed
+ * when the SDK was invoked, never whether a request was sent or its outcome.
+ */
+export type CloudCreateStep =
+  | "reservation_transition"
+  | `${"create" | "size_fallback"}_invoked_signal_${"aborted" | "live"}`
+  | "binding_finalize"
+  | "binding_persisted";
 
 const SAFE_E2B_CODES = new Set([
   "RATE_LIMIT",
@@ -172,6 +181,8 @@ export const ensureSandboxConnection = async (
   options: {
     signal?: AbortSignal;
     reportStage?: ReportCloudAcquisitionStage;
+    /** Diagnostic only; a throwing callback cannot affect acquisition. */
+    reportCreateStep?: (step: CloudCreateStep) => void;
     initialSandbox?: Sandbox | null;
     triggerRegion?: TriggerRunRegion;
     acquisitionId?: string;
@@ -529,33 +540,50 @@ export const ensureSandboxConnection = async (
     signal?.throwIfAborted();
     const size = await workspaceSize;
     signal?.throwIfAborted();
+    const reportCreateStep = (step: CloudCreateStep) => {
+      try {
+        options.reportCreateStep?.(step);
+      } catch {
+        /* Diagnostics cannot change the create path or its error. */
+      }
+    };
+    reportCreateStep("reservation_transition");
     const creating = await startWorkspaceCreation(userID, reservation);
+    let createInvocations = 0;
     // No automatic HTTP/application retry: a failed response can hide a successful
     // provider create. A future request reconciles this token from inventory.
     // Only a size refusal, which E2B returns before creating anything, is
     // repeated, at the template's own size.
-    const { sandbox, sizing } = await createAtWorkspaceSize(size, (resources) =>
-      Sandbox.create(createTemplate, {
-        network,
-        ...createCluster.connectionOptions,
-        ...requestOptions,
-        retries: 0,
-        timeoutMs: BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
-        lifecycle: { onTimeout: "pause", autoResume: true },
-        secure: true,
-        ...resources,
-        metadata: {
-          userID,
-          template: createCluster.template,
-          secure: "true",
-          sandboxVersion: createVersion,
-          e2bCluster: createCluster.cluster,
-          workspaceCreationToken: creating.token,
-        },
-      }),
+    const { sandbox, sizing } = await createAtWorkspaceSize(
+      size,
+      (resources) => {
+        reportCreateStep(
+          `${createInvocations++ ? "size_fallback" : "create"}_invoked_signal_${signal?.aborted ? "aborted" : "live"}`,
+        );
+        return Sandbox.create(createTemplate, {
+          network,
+          ...createCluster.connectionOptions,
+          ...requestOptions,
+          retries: 0,
+          timeoutMs: BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
+          lifecycle: { onTimeout: "pause", autoResume: true },
+          secure: true,
+          ...resources,
+          metadata: {
+            userID,
+            template: createCluster.template,
+            secure: "true",
+            sandboxVersion: createVersion,
+            e2bCluster: createCluster.cluster,
+            workspaceCreationToken: creating.token,
+          },
+        });
+      },
     );
+    reportCreateStep("binding_finalize");
     // Persist before observing abort: late success still owns these files.
     await finishWorkspaceCreation(userID, creating, sandbox.sandboxId);
+    reportCreateStep("binding_persisted");
     signal?.throwIfAborted();
     rememberE2BSandboxVersion(sandbox, createVersion);
     trackWorkspaceSize(userID, sandbox, sizing);
