@@ -141,7 +141,7 @@ import {
 // for an in-flight setup command's bounded Stop and the response.
 const DESKTOP_LOCAL_COPY_SETUP_BUDGET_MS = 45_000;
 
-/** agentGoals.control's exact resume refusal while a run holds the goal. */
+/** agentGoals.control uses this refusal for both active and achieved goals. */
 const GOAL_RESUME_UNSETTLED =
   "Wait for the current run to settle before resuming";
 const isGoalResumeUnsettledRejection = (error: unknown) => {
@@ -1058,7 +1058,7 @@ export const createAgentTriggerPost = ({
                     throw error;
                   const conflict = new ChatSDKError(
                     "bad_request:api",
-                    "Wait for the current run to settle before resuming.",
+                    "Check /goal status. If a run is active, wait for it to finish before resuming.",
                   );
                   conflict.statusCode = 409;
                   throw conflict;

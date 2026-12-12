@@ -4442,7 +4442,8 @@ describe("goal reservations on oversized dispatch", () => {
           code: "bad_request:api",
           message:
             "The request couldn't be processed. Please check your input and try again.",
-          cause: "Wait for the current run to settle before resuming.",
+          cause:
+            "Check /goal status. If a run is active, wait for it to finish before resuming.",
         });
         // The refused resume is the only goal write: nothing to release.
         expect(mockGoalMutation).toHaveBeenCalledTimes(1);
