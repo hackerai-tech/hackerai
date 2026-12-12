@@ -413,6 +413,8 @@ const MetaItem = ({
 );
 
 export type FindingNavigation = {
+  previousId?: string;
+  nextId?: string;
   hasPrevious: boolean;
   hasNext: boolean;
   onPrevious: () => void;
@@ -452,16 +454,23 @@ export function FindingDetail({
 }) {
   // Keep the subscription request stable; useQueries returns failures as values.
   const skipQuery = suppliedFinding !== undefined || !findingId;
-  const queries = useMemo<RequestForQueries>(
-    (): RequestForQueries =>
-      skipQuery || !findingId
-        ? {}
-        : { finding: { query: api.findings.getFinding, args: { findingId } } },
-    [skipQuery, findingId],
-  );
-  const { finding: queriedFinding } = useQueries(queries) as {
-    finding?: FindingDetailRecord | null | Error;
-  };
+  const previousId = navigation?.previousId;
+  const nextId = navigation?.nextId;
+  const queries = useMemo<RequestForQueries>(() => {
+    const requests: RequestForQueries = {};
+    if (!skipQuery) {
+      for (const id of [findingId, previousId, nextId]) {
+        if (id)
+          requests[`finding:${id}`] = {
+            query: api.findings.getFinding,
+            args: { findingId: id },
+          };
+      }
+    }
+    return requests;
+  }, [skipQuery, findingId, previousId, nextId]);
+  const queriedFinding = useQueries(queries)[`finding:${findingId}`] as
+    FindingDetailRecord | null | Error | undefined;
   const closeFinding = useMutation(api.findings.closeFinding);
   const [isCloseDialogOpen, setIsCloseDialogOpen] = useState(false);
   const [isClosing, setIsClosing] = useState(false);
