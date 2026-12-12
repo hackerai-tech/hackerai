@@ -569,6 +569,38 @@ mod platform {
     const READY_TIMEOUT: Duration = Duration::from_secs(5);
     const HEALTH_CHECK: Duration = Duration::from_secs(30);
 
+    // uutils tail can wake on every write to /dev/null. Poll the app PID
+    // instead, and stop if sleep fails so the helper cannot spin.
+    const WAIT_FOR_APP: &str =
+        "echo ready; while kill -0 \"$1\" 2>/dev/null; do sleep 5 || exit 1; done";
+
+    #[test]
+    fn idle_helper_waits_for_the_app_without_a_file_watcher() {
+        // Expose only shell builtins and a stand-in for the first sleep.
+        // A dead app must skip the wait entirely.
+        let run = |pid: u32| {
+            let output = Command::new("/bin/sh")
+                .env("PATH", "")
+                .args([
+                    "-c",
+                    &format!("sleep() {{ echo waiting; exit 0; }}; {WAIT_FOR_APP}"),
+                    "hackerai-keep-awake",
+                    &pid.to_string(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(run(std::process::id()), "ready\nwaiting\n");
+        // Larger than Linux's maximum PID, still a positive signed integer.
+        assert_eq!(run(i32::MAX as u32), "ready\n");
+    }
+
     pub(super) struct InhibitorLock(Option<Child>);
 
     pub(super) fn lock() -> InhibitorLock {
@@ -585,14 +617,14 @@ mod platform {
                     "--why=HackerAI Agent is running commands on this computer",
                     "sh",
                     "-c",
-                    "echo ready; exec tail --pid=\"$1\" -f /dev/null",
+                    WAIT_FOR_APP,
                     "hackerai-keep-awake",
                     &std::process::id().to_string(),
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                // Its own group, so release stops the inhibitor and `tail`.
+                // Its own group, so release stops the inhibitor and its children.
                 .process_group(0)
                 .spawn()
                 .map_err(|_| "inhibitor_spawn_failed")?;
