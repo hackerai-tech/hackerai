@@ -1,3 +1,4 @@
+import type { ExtraUsageRefundAllocation } from "@/types";
 import {
   EXTRA_USAGE_MULTIPLIER,
   extraUsagePointsToDollars,
@@ -420,6 +421,7 @@ export interface RefundBalanceResult {
 export async function refundToBalance(
   userId: string,
   pointsToRefund: number,
+  debits?: readonly ExtraUsageRefundAllocation[],
 ): Promise<RefundBalanceResult> {
   // No-op: nothing to refund, balance unchanged (actual balance not fetched to avoid extra call)
   if (pointsToRefund <= 0) {
@@ -438,6 +440,7 @@ export async function refundToBalance(
       serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
       userId,
       amountPoints: pointsToRefund,
+      ...(debits && { debits: [...debits] }),
     });
 
     return {
@@ -713,13 +716,13 @@ export async function deductFromTeamBalance(
 }
 
 /**
- * Refund points to team balance (for failed requests). Also decrements
- * the member's monthly_spent so they can spend again later.
+ * Refund points to the team wallet and release any proven same-month spend.
  */
 export async function refundToTeamBalance(
   organizationId: string,
   userId: string,
   pointsToRefund: number,
+  debits?: readonly ExtraUsageRefundAllocation[],
 ): Promise<RefundBalanceResult> {
   if (pointsToRefund <= 0) {
     return {
@@ -737,6 +740,7 @@ export async function refundToTeamBalance(
       organizationId,
       userId,
       amountPoints: pointsToRefund,
+      ...(debits && { debits: [...debits] }),
     });
     return {
       success: result.success,

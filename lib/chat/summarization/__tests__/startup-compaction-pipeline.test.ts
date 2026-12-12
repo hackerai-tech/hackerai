@@ -51,6 +51,9 @@ jest.doMock("@/lib/posthog/server", () => ({
   phLogger: { event: recordEvent },
   getPostHogBooleanFlagDecisionForUser: mockFlag,
 }));
+// The production transport, isolated from the mocked provider registry.
+const { createOpenRouterPatchFetch } =
+  jest.requireActual<typeof import("@/lib/ai/providers")>("@/lib/ai/providers");
 const { CompactionModelPolicy } =
   require("../compaction-policy") as typeof import("../compaction-policy");
 const { AGENT_SUMMARIZATION_PROMPT, ASK_SUMMARIZATION_PROMPT } =
@@ -956,7 +959,10 @@ describe("startup compaction through the real AI SDK", () => {
 
   describe("rolling Grok Bedrock checkpoint after a GLM Flash timeout", () => {
     const GROK_BEDROCK = "model-grok-4.6-bedrock";
-    const DEEPSEEK_PRO = "model-deepseek-v4-pro-0813";
+    const MAX_ERGO = "model-ergo-1.0-bedrock";
+    // Non-Flash GLM 5.3 has a 1M strict-ZDR endpoint; DeepSeek V4 Pro 0813
+    // has none on our allowed routes, and V4.1 Flash was tried earlier.
+    const GLM_53 = "model-glm-5.3";
     const finding =
       "Finding F-1: IDOR on /api/orders confirmed for fixture.test; PID 73142 still running.";
     const history = [
@@ -971,8 +977,8 @@ describe("startup compaction through the real AI SDK", () => {
       require("next/dist/compiled/@edge-runtime/primitives/fetch").Response;
     let glm: MockLanguageModelV3;
     let payloads: Record<string, any>[];
-    let deepSeekPro: LanguageModel;
-    let deepSeekProResponse: () => Response;
+    let glm53: LanguageModel;
+    let glm53Response: () => Response;
     let deadlines: number[];
     let restoreTimeout: () => void;
 
@@ -995,12 +1001,12 @@ describe("startup compaction through the real AI SDK", () => {
       });
       models.set("model-glm-5.3-flash", glm);
       payloads = [];
-      deepSeekProResponse = () =>
+      glm53Response = () =>
         new EdgeResponse(
           JSON.stringify({
-            id: "gen-deepseek-pro-fixture",
+            id: "gen-glm53-fixture",
             created: 0,
-            model: "deepseek/deepseek-v4-pro-0813",
+            model: "z-ai/glm-5.3",
             provider: "Fixture",
             choices: [
               {
@@ -1020,14 +1026,15 @@ describe("startup compaction through the real AI SDK", () => {
           }),
           { headers: { "content-type": "application/json" } },
         );
-      deepSeekPro = createOpenRouter({
+      // Mock only the network beneath the production OpenRouter transport.
+      glm53 = createOpenRouter({
         apiKey: "synthetic-not-a-credential",
-        fetch: async (_url, init) => {
+        fetch: createOpenRouterPatchFetch((async (_url, init) => {
           payloads.push(JSON.parse(String(init?.body)));
-          return deepSeekProResponse();
-        },
-      }).chat("deepseek/deepseek-v4-pro-0813");
-      models.set(DEEPSEEK_PRO, deepSeekPro);
+          return glm53Response();
+        }) as typeof fetch),
+      }).chat("z-ai/glm-5.3");
+      models.set(GLM_53, glm53);
       // Record each SDK total deadline without changing its behavior.
       deadlines = [];
       const original = AbortSignal.timeout.bind(AbortSignal);
@@ -1037,7 +1044,13 @@ describe("startup compaction through the real AI SDK", () => {
           deadlines.push(ms);
           return original(ms);
         });
-      restoreTimeout = () => spy.mockRestore();
+      // jsdom has no fetch Response; the patch fetch wraps the network reply.
+      const originalResponse = globalThis.Response;
+      globalThis.Response = EdgeResponse;
+      restoreTimeout = () => {
+        spy.mockRestore();
+        globalThis.Response = originalResponse;
+      };
     });
     afterEach(() => restoreTimeout());
 
@@ -1076,37 +1089,48 @@ describe("startup compaction through the real AI SDK", () => {
           return [served_model, outcome, failure_reason];
         });
 
-    it("adds one structured DeepSeek V4 Pro attempt capped at 60 seconds", async () => {
-      const result = await compact(GROK_BEDROCK);
+    it.each([GROK_BEDROCK, MAX_ERGO])(
+      "adds one structured strict-ZDR GLM 5.3 attempt capped at 60 seconds (%s)",
+      async (next) => {
+        const result = await compact(next);
 
-      expect(result?.summaryText).toContain(`## Current State\n${finding}`);
-      expect(glm.doGenerateCalls).toHaveLength(1);
-      expect(payloads).toHaveLength(1);
-      expect(payloads[0]).toMatchObject({
-        model: "deepseek/deepseek-v4-pro-0813",
-        max_tokens: 16384,
-        reasoning: { enabled: true, effort: "low" },
-        provider: {
-          sort: "latency",
-          require_parameters: true,
-          data_collection: "deny",
-        },
-        response_format: {
-          type: "json_schema",
-          json_schema: { strict: true },
-        },
-      });
-      expect(payloads[0].provider).not.toHaveProperty("order");
-      expect(payloads[0]).not.toHaveProperty("tools");
-      expect(deadlines.at(-1)).toBe(60_000);
-      expect(servedAttempts()).toEqual([
-        [INFERENCE, "error", "provider_error"],
-        [DEEPSEEK_1017, "error", "timeout"],
-        ["model-glm-5.3-flash", "error", "timeout"],
-        [DEEPSEEK_PRO, "completed", null],
-      ]);
-      expect(saveSummary).not.toHaveBeenCalled(); // Rolling stays run-scoped.
-    });
+        expect(result?.summaryText).toContain(`## Current State\n${finding}`);
+        expect(glm.doGenerateCalls).toHaveLength(1);
+        expect(payloads).toHaveLength(1);
+        expect(payloads[0]).toMatchObject({
+          model: "z-ai/glm-5.3",
+          max_tokens: 16384,
+          reasoning: { enabled: true, effort: "low" },
+          provider: {
+            sort: "latency",
+            require_parameters: true,
+            data_collection: "deny",
+            zdr: true,
+          },
+          response_format: {
+            type: "json_schema",
+            json_schema: { strict: true },
+          },
+        });
+        // Neither the Flash provider preference nor the Bedrock pin leaks.
+        expect(Object.keys(payloads[0].provider).sort()).toEqual([
+          "data_collection",
+          "require_parameters",
+          "sort",
+          "zdr",
+        ]);
+        expect(payloads[0]).not.toHaveProperty("models");
+        expect(payloads[0]).not.toHaveProperty("tools");
+        expect(deadlines.at(-1)).toBe(60_000);
+        expect(servedAttempts()).toEqual([
+          [INFERENCE, "error", "provider_error"],
+          [DEEPSEEK_1017, "error", "timeout"],
+          ["model-glm-5.3-flash", "error", "timeout"],
+          [GLM_53, "completed", null],
+        ]);
+        expect(saveSummary).not.toHaveBeenCalled(); // Rolling stays run-scoped.
+      },
+    );
 
     it.each([
       { case: "another route", next: "model-grok-4.6", fail: timeoutError },
@@ -1162,15 +1186,15 @@ describe("startup compaction through the real AI SDK", () => {
     });
 
     it.each(["timeout", "invalid"] as const)(
-      "stops after one failed DeepSeek V4 Pro attempt (%s)",
+      "stops after one failed GLM 5.3 attempt (%s)",
       async (kind) => {
-        deepSeekProResponse = () => {
+        glm53Response = () => {
           if (kind === "timeout") throw timeoutError();
           return new EdgeResponse(
             JSON.stringify({
               id: "gen-invalid-fixture",
               created: 0,
-              model: "deepseek/deepseek-v4-pro-0813",
+              model: "z-ai/glm-5.3",
               choices: [
                 {
                   index: 0,
@@ -1187,7 +1211,7 @@ describe("startup compaction through the real AI SDK", () => {
         expect(payloads).toHaveLength(1);
         expect(glm.doGenerateCalls).toHaveLength(1);
         expect(servedAttempts().at(-1)).toEqual([
-          DEEPSEEK_PRO,
+          GLM_53,
           "error",
           kind === "timeout" ? "timeout" : "missing_sections",
         ]);

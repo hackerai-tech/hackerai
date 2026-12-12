@@ -34,6 +34,52 @@ reviews:
     - "!public/**"
     - "!**/*.snap"
 
+  path_instructions:
+    - path: "{app/api/{billing,subscription,extra-usage,team/extra-usage,fraud}/**/route,lib/billing/*,convex/billingOperations}.ts"
+      instructions: |
+        Trace a payment through its actual handlers. When a webhook, confirmation
+        request or retry can process the same purchase, check that it grants
+        credit or entitlement once to the correct user or team. Show the event
+        order that duplicates a grant or marks it complete before it persists.
+
+    - path: "{convex/{extraUsage*,teamExtraUsage*,lib/settlement*},lib/{rate-limit/*,usage-tracker,api/chat-usage-settlement,chat/budget-monitor}}.ts"
+      instructions: |
+        Trace the caller's actual deduction, settlement and refund inputs before
+        reporting a mismatch. Show the sequence and resulting balance or cap.
+        Check partial refunds and retries across a UTC month boundary. A refund
+        can restore wallet credit without freeing this month's spending limit
+        when the original debit belongs to an earlier or unknown month.
+
+    - path: "{lib/api/{agent-*,chat-*},lib/chat/agent-*,trigger/agent-*,app/api/{agent-long,chat}/**/route,convex/chatStreams}.ts"
+      instructions: |
+        For shared streaming changes, follow both Ask (lib/api/chat-handler.ts)
+        and Agent (trigger/agent-long.ts). Identify which caller is affected.
+        Check whether cancellation, retry or reconnect can duplicate work, lose
+        a saved response or let an older run overwrite a newer one. Give the
+        event order and observable result, accounting for existing cleanup.
+
+    - path: "{app/api/{sandbox,workspace-files,desktop}/**/route,lib/sandbox/*,lib/ai/tools/utils/*sandbox*,convex/localSandbox}.ts"
+      instructions: |
+        Follow the authenticated user's selected workspace through routing,
+        fallback and reconnect. Flag a reachable path that sends a command or
+        file to an unauthorized user, workspace or machine. Check the affected
+        cloud, local or Desktop adapter before assuming they behave alike.
+
+    - path: "{app/services/desktop-sandbox-bridge.ts,packages/local/src/*.ts,packages/desktop/src-tauri/src/**/*.rs}"
+      instructions: |
+        Trace the operation from dispatch to completion. Check that authorization,
+        cancellation and late replies still refer to the intended session and
+        operation after reconnect. Identify the affected transport and the
+        concrete failure before suggesting a change.
+
+    - path: "{**,.agents/**}/*.{test,spec}.{ts,tsx,mts,js,mjs}"
+      instructions: |
+        Name a realistic regression the changed test would miss, such as a
+        mocked settlement hiding a duplicate charge. Prefer an observable
+        outcome. Exact call counts can be the contract for charge-once behavior.
+        Before suggesting deletion as redundant, identify the retained test
+        that covers the same failure, boundary and recovery path.
+
   auto_review:
     enabled: true
     drafts: false

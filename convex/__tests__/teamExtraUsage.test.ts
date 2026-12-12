@@ -1657,41 +1657,7 @@ describe("refundTeamPoints", () => {
     expect(team).toHaveLength(0); // no row created
   });
 
-  it("refunds team balance and decrements team and member monthly spent for the current month", async () => {
-    const currentMonth = new Date().toISOString().slice(0, 7);
-    const { ctx, team, members } = makeMockCtx({
-      team: [
-        enabledTeamRow({
-          balance_points: 20_000,
-          monthly_spent_points: 45_000,
-          monthly_reset_date: currentMonth,
-        }),
-      ],
-      members: [
-        {
-          _id: "m-1",
-          organization_id: ORG_ID,
-          user_id: USER_ID,
-          monthly_spent_points: 30_000,
-          monthly_reset_date: currentMonth,
-          updated_at: 0,
-        },
-      ],
-    });
-
-    const result = await callRefund(ctx, {
-      organizationId: ORG_ID,
-      userId: USER_ID,
-      amountPoints: 10_000,
-    });
-
-    expect(result.success).toBe(true);
-    expect(team[0].balance_points).toBe(30_000);
-    expect(team[0].monthly_spent_points).toBe(35_000);
-    expect(members[0].monthly_spent_points).toBe(20_000);
-  });
-
-  it("clamps team monthly spent at zero and preserves prior-month counters on month rollover", async () => {
+  it("credits untracked refunds without changing current or prior-month counters", async () => {
     const currentMonth = new Date().toISOString().slice(0, 7);
     const { ctx: currentCtx, team: currentTeam } = makeMockCtx({
       team: [
@@ -1708,7 +1674,8 @@ describe("refundTeamPoints", () => {
       userId: USER_ID,
       amountPoints: 5_000,
     });
-    expect(currentTeam[0].monthly_spent_points).toBe(0);
+    expect(currentTeam[0].balance_points).toBe(5_000);
+    expect(currentTeam[0].monthly_spent_points).toBe(500);
 
     const {
       ctx: staleCtx,
@@ -1744,7 +1711,7 @@ describe("refundTeamPoints", () => {
     expect(staleMembers[0].monthly_spent_points).toBe(15_000);
   });
 
-  it("refund won't take member's spent below zero", async () => {
+  it("preserves member spend on an untracked refund when the member month is absent", async () => {
     const { ctx, members } = makeMockCtx({
       team: [enabledTeamRow({ balance_points: 0 })],
       members: [
@@ -1764,7 +1731,7 @@ describe("refundTeamPoints", () => {
       amountPoints: 1_000_000, // way more than member spent
     });
 
-    expect(members[0].monthly_spent_points).toBe(0);
+    expect(members[0].monthly_spent_points).toBe(5);
   });
 
   it("creates a team row if none exists and credits the refund", async () => {

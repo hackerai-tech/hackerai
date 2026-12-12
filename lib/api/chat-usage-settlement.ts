@@ -218,6 +218,7 @@ export async function settleFinalChatUsage({
         ...rateLimitInfo,
         pointsDeducted: deductionResult.includedPointsDeducted,
         extraUsagePointsDeducted: deductionResult.extraUsagePointsDeducted,
+        extraUsageDebits: deductionResult.extraUsageDebits,
       });
       replaceUsageSettlementState(usageSettlementState, deductionResult);
     }

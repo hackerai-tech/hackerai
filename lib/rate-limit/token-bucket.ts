@@ -21,6 +21,8 @@ import type {
   SubscriptionTier,
   RateLimitInfo,
   ExtraUsageConfig,
+  ExtraUsageDebit,
+  ExtraUsageRefundAllocation,
 } from "@/types";
 import { createRedisClient, formatTimeRemaining } from "./redis";
 import {
@@ -287,6 +289,7 @@ export interface UsageDeductionResult {
   includedPointsDeducted: number;
   /** Stored points deducted from the prepaid Extra Usage balance. */
   extraUsagePointsDeducted: number;
+  extraUsageDebits?: readonly ExtraUsageDebit[];
   /** Uncovered cost expressed in included-usage pricing points. */
   uncoveredPoints: number;
   usageDeductionFailed: boolean;
@@ -363,7 +366,7 @@ const deductAdditionalUsagePoints = async ({
   extraUsageConfig,
   organizationId,
   usageSettlementId,
-  settlementOperationId,
+  settlementOperationId = randomUUID(),
 }: {
   monthly: MonthlyLimiter;
   userId: string;
@@ -444,13 +447,13 @@ const deductAdditionalUsagePoints = async ({
                 userId,
                 extraUsagePointsToDeduct,
                 usageSettlementId,
-                ...(settlementOperationId ? [settlementOperationId] : []),
+                settlementOperationId,
               )
             : await deductFromBalance(
                 userId,
                 extraUsagePointsToDeduct,
                 usageSettlementId,
-                ...(settlementOperationId ? [settlementOperationId] : []),
+                settlementOperationId,
               );
         } catch (error) {
           console.error("Failed to deduct extra usage delta:", error);
@@ -474,12 +477,22 @@ const deductAdditionalUsagePoints = async ({
     }
   }
 
-  return buildDeltaResult(
-    includedDeducted,
-    extraUsageDeducted,
-    failureReason,
-    outcomeUnknown,
-  );
+  return {
+    ...buildDeltaResult(
+      includedDeducted,
+      extraUsageDeducted,
+      failureReason,
+      outcomeUnknown,
+    ),
+    ...(extraUsageDeducted > 0 && {
+      extraUsageDebits: [
+        {
+          operationId: settlementOperationId,
+          remainingPoints: extraUsageDeducted,
+        },
+      ],
+    }),
+  };
 };
 
 const scanRedisKeys = async (
@@ -1147,6 +1160,15 @@ export const checkTokenBucketLimit = async (
       ...(extraUsagePointsDeducted !== undefined && {
         extraUsagePointsDeducted,
       }),
+      ...(extraUsageAdmissionOperationId &&
+        extraUsagePointsDeducted && {
+          extraUsageDebits: [
+            {
+              operationId: extraUsageAdmissionOperationId,
+              remainingPoints: extraUsagePointsDeducted,
+            },
+          ],
+        }),
     });
 
     // Initialize a new seat and transfer its debt in one transaction before
@@ -1228,15 +1250,18 @@ export const checkTokenBucketLimit = async (
 
           if (!monthlyResult.success) {
             try {
-              if (isTeamPool) {
-                await refundToTeamBalance(
-                  organizationId!,
-                  userId,
-                  extraUsageShortfall,
-                );
-              } else {
-                await refundToBalance(userId, extraUsageShortfall);
-              }
+              await refundExtraUsage(
+                userId,
+                subscription,
+                extraUsageShortfall,
+                organizationId,
+                [
+                  {
+                    operationId: admissionOperationId,
+                    remainingPoints: extraUsageShortfall,
+                  },
+                ],
+              );
             } catch (refundError) {
               console.error(
                 "[checkTokenBucketLimit] Failed to refund extra usage after bucket debit failed:",
@@ -1458,7 +1483,7 @@ export const deductUsage = async (
   organizationId?: string,
   initialDeduction?: Pick<
     RateLimitInfo,
-    "pointsDeducted" | "extraUsagePointsDeducted"
+    "pointsDeducted" | "extraUsagePointsDeducted" | "extraUsageDebits"
   > & { usageDeductionOutcomeUnknown?: boolean },
   actualModelName?: string,
   usageSettlementId?: string,
@@ -1513,6 +1538,7 @@ export const deductUsage = async (
     const initialExtraUsagePoints = nonNegativePoints(
       initialDeduction?.extraUsagePointsDeducted,
     );
+    let extraUsageDebits = initialDeduction?.extraUsageDebits;
     const buildDeductionResult = (
       includedDeltaPoints: number = 0,
       extraUsageDeltaPoints: number = 0,
@@ -1531,6 +1557,7 @@ export const deductUsage = async (
           nonNegativePoints(extraUsageDeltaPoints) -
           nonNegativePoints(extraUsageRefundPoints),
       ),
+      ...(extraUsageDebits?.length && { extraUsageDebits }),
       uncoveredPoints: 0,
       usageDeductionFailed: false,
     });
@@ -1592,19 +1619,19 @@ export const deductUsage = async (
       );
 
       if (extraUsageRefundTarget > 0) {
-        const isTeamPool = subscription === "team" && !!organizationId;
-        const refundResult = isTeamPool
-          ? await refundToTeamBalance(
-              organizationId!,
-              userId,
-              extraUsageRefundTarget,
-            )
-          : await refundToBalance(userId, extraUsageRefundTarget);
+        const refundResult = await refundExtraUsage(
+          userId,
+          subscription,
+          extraUsageRefundTarget,
+          organizationId,
+          extraUsageDebits,
+        );
 
         if (!refundResult.success) {
           return lastKnownDeductionResult;
         }
 
+        extraUsageDebits = refundResult.remainingDebits;
         lastKnownDeductionResult = buildDeductionResult(
           0,
           0,
@@ -1663,6 +1690,12 @@ export const deductUsage = async (
         ? `wallet-v1:${usageSettlementId}:final`
         : undefined,
     });
+    if (deltaResult.extraUsageDebits) {
+      extraUsageDebits = [
+        ...(extraUsageDebits ?? []),
+        ...deltaResult.extraUsageDebits,
+      ];
+    }
     lastKnownDeductionResult = buildDeductionResult(
       deltaResult.includedPointsDeducted,
       deltaResult.extraUsagePointsDeducted,
@@ -2816,10 +2849,53 @@ export const applyTeamSeatDebt = async (
 // Refund
 // =============================================================================
 
-/**
- * Refund usage when a request fails after credits were deducted.
- * Refunds both token bucket credits and extra usage balance.
- */
+/** Return the newest deductions first, keeping the oldest held points for usage. */
+async function refundExtraUsage(
+  userId: string,
+  subscription: SubscriptionTier,
+  amountPoints: number,
+  organizationId: string | undefined,
+  debits: readonly ExtraUsageDebit[] | undefined,
+): Promise<{ success: boolean; remainingDebits?: readonly ExtraUsageDebit[] }> {
+  let allocations: ExtraUsageRefundAllocation[] | undefined;
+  const remainingDebits = debits && [...debits];
+  if (remainingDebits) {
+    allocations = [];
+    let unallocatedPoints = amountPoints;
+    while (unallocatedPoints > 0 && remainingDebits.length > 0) {
+      const debit = remainingDebits.pop()!;
+      const amount = Math.min(unallocatedPoints, debit.remainingPoints);
+      const remainingPoints = debit.remainingPoints - amount;
+      allocations.push({
+        operationId: debit.operationId,
+        amountPoints: amount,
+        remainingPoints,
+      });
+      if (remainingPoints > 0) {
+        remainingDebits.push({ ...debit, remainingPoints });
+      }
+      unallocatedPoints -= amount;
+    }
+    // The accounting state must cover the entire refund if debit tracking is on.
+    if (unallocatedPoints > 0) return { success: false };
+  }
+
+  const result =
+    subscription === "team" && organizationId
+      ? await refundToTeamBalance(
+          organizationId,
+          userId,
+          amountPoints,
+          ...(allocations ? [allocations] : []),
+        )
+      : await refundToBalance(
+          userId,
+          amountPoints,
+          ...(allocations ? [allocations] : []),
+        );
+  return { success: result.success, remainingDebits };
+}
+
 export type UsageRefundResult = {
   includedPointsRefunded: number;
   extraUsagePointsRefunded: number;
@@ -2827,6 +2903,10 @@ export type UsageRefundResult = {
   extraUsageRefundFailed: boolean;
 };
 
+/**
+ * Refund usage when a request fails after credits were deducted.
+ * Refunds both token bucket credits and extra usage balance.
+ */
 export const refundUsage = async (
   userId: string,
   subscription: SubscriptionTier,
@@ -2834,6 +2914,7 @@ export const refundUsage = async (
   extraUsagePointsDeducted: number,
   organizationId?: string,
   includedRefundId: string = randomUUID(),
+  extraUsageDebits?: readonly ExtraUsageDebit[],
 ): Promise<UsageRefundResult> => {
   const includedRefundPromise =
     pointsDeducted > 0
@@ -2846,14 +2927,13 @@ export const refundUsage = async (
       : Promise.resolve(true);
   const extraUsageRefundPromise = (async () => {
     if (extraUsagePointsDeducted <= 0) return true;
-    const isTeamPool = subscription === "team" && !!organizationId;
-    const result = isTeamPool
-      ? await refundToTeamBalance(
-          organizationId!,
-          userId,
-          extraUsagePointsDeducted,
-        )
-      : await refundToBalance(userId, extraUsagePointsDeducted);
+    const result = await refundExtraUsage(
+      userId,
+      subscription,
+      extraUsagePointsDeducted,
+      organizationId,
+      extraUsageDebits,
+    );
     return result.success;
   })();
 

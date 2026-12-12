@@ -1,5 +1,6 @@
 import type { Sandbox } from "@e2b/code-interpreter";
 import { getPostHogBooleanFlagDecisionForUser } from "@/lib/posthog/server";
+import { createRedisClient } from "@/lib/rate-limit/redis";
 
 /**
  * Rollout for bounding temporary storage in existing Cloud workspaces. A
@@ -16,14 +17,20 @@ export const TEMP_STORAGE_GUARD_FLAG = "cloud-workspace-temp-storage-guard";
  * 512 MiB, or to current usage plus 128 MiB when more is already stored, so a
  * full mount reports "No space left on device" instead. Then make the next
  * cold reboot match the current image. Idempotent; a new-image workspace
- * reports `tmp=disk shm=ok` and changes nothing.
+ * reports `tmp=disk shm=ok` and changes nothing. A mount whose type or usage
+ * cannot be read reports `unknown`, never `disk` or `ok`.
  */
 export const TEMP_STORAGE_GUARD_SCRIPT = String.raw`
 bound() {
-  [ "$(findmnt -n -o FSTYPE "$1" 2>/dev/null)" = tmpfs ] || { echo disk; return; }
-  set -- "$1" "$2" $(df -k --output=size,used "$1" | tail -n 1)
+  fs=$(findmnt -n -o FSTYPE -T "$1" 2>/dev/null) && [ -n "$fs" ] ||
+    { echo unknown; return; }
+  [ "$fs" = tmpfs ] || { echo disk; return; }
+  set -- "$1" "$2" $(df -k --output=size,used "$1" 2>/dev/null | tail -n 1)
+  [ "$3" -gt 0 ] 2>/dev/null && [ "$4" -ge 0 ] 2>/dev/null ||
+    { echo unknown; return; }
   want=$(( $4 + 131072 > $2 ? $4 + 131072 : $2 ))
-  if [ "$want" -ge "$3" ]; then echo ok
+  if [ "$3" -le "$2" ]; then echo ok
+  elif [ "$want" -ge "$3" ]; then echo unchanged
   elif mount -o remount,size="$want"k "$1" 2>/dev/null; then echo "$want"k
   else echo unchanged; fi
 }
@@ -36,11 +43,79 @@ exit 0
 `;
 
 const GUARD_TIMEOUT_MS = 10_000;
-const OUTCOME = /^tmp=(disk|ok|unchanged|\d+k) shm=(disk|ok|unchanged|\d+k)$/;
+/**
+ * One run per workspace across servers, and the spacing between retries of a
+ * run that failed or left a mount unbounded. Outlasts the command deadline so
+ * a run cannot overlap the next one.
+ */
+const RETRY_AFTER_SECONDS = 60;
+/** A workspace whose mounts were verified bounded is checked again after this. */
+const RECHECK_AFTER_SECONDS = 24 * 60 * 60;
+const OUTCOME =
+  /^tmp=(disk|ok|unchanged|unknown|\d+k) shm=(disk|ok|unchanged|unknown|\d+k)$/;
+const BOUNDED = /^(disk|ok|\d+k)$/;
+const ALREADY_BOUNDED = /^(disk|ok)$/;
+
+// Extends only the claim this run made, so a run that outlived its claim
+// cannot postpone a newer one.
+const KEEP_CLAIM_SCRIPT = `if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('EXPIRE', KEYS[1], ARGV[2])
+end
+return 0`;
+
+export const tempStorageGuardKey = (sandboxId: string) =>
+  `cloud_workspace_temp_storage_guard:v1:${sandboxId}`;
+
+type GuardReport =
+  | {
+      outcome: "applied" | "protected" | "incomplete";
+      tmp: string;
+      shm: string;
+    }
+  | { outcome: "unrecognized" | "failed" };
 
 /**
- * Applies the guard after connecting to an existing workspace. Never throws:
- * a failure leaves the workspace as it was and the next connection retries.
+ * `applied`: a mount was shrunk and both are now bounded. `protected`: both
+ * were already bounded. `incomplete`: a mount could not be inspected or
+ * shrunk. These and `unrecognized` output or a `failed` run retry later.
+ */
+function readReport(stdout: string): GuardReport {
+  const match = OUTCOME.exec(stdout.trim());
+  if (!match) return { outcome: "unrecognized" };
+  const [, tmp, shm] = match;
+  if (!BOUNDED.test(tmp) || !BOUNDED.test(shm)) {
+    return { outcome: "incomplete", tmp, shm };
+  }
+  if (ALREADY_BOUNDED.test(tmp) && ALREADY_BOUNDED.test(shm)) {
+    return { outcome: "protected", tmp, shm };
+  }
+  return { outcome: "applied", tmp, shm };
+}
+
+/**
+ * Claims the workspace's next run. Without coordination the guard is skipped
+ * rather than run on every connection.
+ */
+async function claimRun(sandboxId: string) {
+  try {
+    const redis = createRedisClient();
+    if (!redis) return null;
+    const key = tempStorageGuardKey(sandboxId);
+    const token = crypto.randomUUID();
+    const claimed = await redis.set(key, token, {
+      nx: true,
+      ex: RETRY_AFTER_SECONDS,
+    });
+    return claimed === "OK" ? { redis, key, token } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Applies the guard after connecting to an existing workspace, at most once a
+ * minute per workspace and once a day after its mounts are verified bounded.
+ * A failure can leave a partial change. A later connection retries it.
  */
 export async function guardWorkspaceTempStorage(
   userId: string,
@@ -54,32 +129,36 @@ export async function guardWorkspaceTempStorage(
       { sendFeatureFlagEvents: false },
     );
     if (enabled !== true) return;
+  } catch {
+    return;
+  }
+  const claim = await claimRun(sandbox.sandboxId);
+  if (!claim) return;
+
+  let report: GuardReport;
+  try {
     const result = await sandbox.commands.run(TEMP_STORAGE_GUARD_SCRIPT, {
       user: "root",
       timeoutMs: GUARD_TIMEOUT_MS,
       requestTimeoutMs: GUARD_TIMEOUT_MS,
     });
-    const match = OUTCOME.exec(result.stdout.trim());
-    if (!match) {
-      console.info("Cloud workspace temporary storage guard", {
-        sandboxId: sandbox.sandboxId,
-        outcome: "unrecognized",
-      });
-      return;
-    }
-    const [, tmp, shm] = match;
-    // Only report workspaces the guard changed or could not change.
-    if (/^(disk|ok)$/.test(tmp) && /^(disk|ok)$/.test(shm)) return;
-    console.info("Cloud workspace temporary storage guard", {
-      sandboxId: sandbox.sandboxId,
-      outcome: "applied",
-      tmp,
-      shm,
-    });
+    report = readReport(result.stdout);
   } catch {
-    console.info("Cloud workspace temporary storage guard", {
-      sandboxId: sandbox.sandboxId,
-      outcome: "failed",
-    });
+    report = { outcome: "failed" };
   }
+  if (report.outcome === "applied" || report.outcome === "protected") {
+    try {
+      await claim.redis.eval(
+        KEEP_CLAIM_SCRIPT,
+        [claim.key],
+        [claim.token, String(RECHECK_AFTER_SECONDS)],
+      );
+    } catch {
+      // The claim still expires on its own; the workspace is rechecked sooner.
+    }
+  }
+  console.info("Cloud workspace temporary storage guard", {
+    sandboxId: sandbox.sandboxId,
+    ...report,
+  });
 }

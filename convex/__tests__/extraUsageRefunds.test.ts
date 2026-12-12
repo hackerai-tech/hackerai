@@ -88,56 +88,12 @@ async function callRefundPoints(
   });
 }
 
-async function callDeductPoints(
-  ctx: any,
-  args: { userId?: string; amountPoints: number },
-) {
-  const { deductPoints } = await import("../extraUsage");
-  return (deductPoints as any).handler(ctx, {
-    serviceKey: SERVICE_KEY,
-    userId: args.userId ?? USER_ID,
-    amountPoints: args.amountPoints,
-  });
-}
-
 describe("extraUsage.refundPoints", () => {
   beforeEach(() => {
     jest.clearAllMocks();
   });
 
-  it("decrements current-month monthly_spent_points so refunded reservations do not exhaust the spending cap", async () => {
-    const { ctx, store } = makeMockCtx([
-      {
-        _id: "eu-1",
-        user_id: USER_ID,
-        balance_points: 100_000,
-        monthly_cap_points: 50_000,
-        monthly_spent_points: 0,
-        monthly_reset_date: currentUtcMonth(),
-        updated_at: 0,
-      },
-    ]);
-
-    // Preflight over-reserves 40_000 points, then refunds 30_000 after a cached turn.
-    const firstDeduct = await callDeductPoints(ctx, { amountPoints: 40_000 });
-    expect(firstDeduct.success).toBe(true);
-    expect(store[0].monthly_spent_points).toBe(40_000);
-
-    const refund = await callRefundPoints(ctx, { amountPoints: 30_000 });
-    expect(refund).toMatchObject({
-      success: true,
-      newBalancePoints: 90_000,
-    });
-    expect(store[0].balance_points).toBe(90_000);
-    expect(store[0].monthly_spent_points).toBe(10_000);
-
-    // User can still spend up to the remaining 40_000 of their 50_000 monthly cap.
-    const secondDeduct = await callDeductPoints(ctx, { amountPoints: 40_000 });
-    expect(secondDeduct.success).toBe(true);
-    expect(store[0].monthly_spent_points).toBe(50_000);
-  });
-
-  it("clamps monthly_spent_points at zero when a refund exceeds recorded spend", async () => {
+  it("credits an untracked refund without changing current-month spend", async () => {
     const { ctx, store } = makeMockCtx([
       {
         _id: "eu-1",
@@ -152,7 +108,7 @@ describe("extraUsage.refundPoints", () => {
     await callRefundPoints(ctx, { amountPoints: 10_000 });
 
     expect(store[0].balance_points).toBe(15_000);
-    expect(store[0].monthly_spent_points).toBe(0);
+    expect(store[0].monthly_spent_points).toBe(1_000);
   });
 
   it("does not mutate a stale prior-month monthly_spent_points across a month boundary", async () => {

@@ -609,6 +609,16 @@ export type ChatMessage = UIMessage<MessageMetadata> & {
   sourceMessageId?: string;
 };
 
+/** Unrefunded points held against an applied wallet debit. */
+export type ExtraUsageDebit = {
+  operationId: string;
+  remainingPoints: number;
+};
+
+export type ExtraUsageRefundAllocation = ExtraUsageDebit & {
+  amountPoints: number;
+};
+
 export type RateLimitInfo = {
   remaining: number;
   resetTime: Date;
@@ -619,6 +629,7 @@ export type RateLimitInfo = {
   pointsDeducted?: number;
   // Extra usage points deducted (only set when extra usage balance was used)
   extraUsagePointsDeducted?: number;
+  extraUsageDebits?: readonly ExtraUsageDebit[];
   /** Durable operation identity of the initial wallet debit, if any. */
   extraUsageAdmissionOperationId?: string;
   // True when rate limiting was skipped (Redis not configured)

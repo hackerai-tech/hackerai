@@ -1,9 +1,20 @@
-import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from "@jest/globals";
 import { getFunctionName } from "convex/server";
 
 jest.mock("../lib/serviceFunctions", () => ({
   internalMutation: (definition: unknown) => definition,
+  mutation: (definition: unknown) => definition,
   query: (definition: unknown) => definition,
+}));
+jest.mock("../lib/logger", () => ({
+  convexLogger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
 }));
 jest.mock("../lib/utils", () => ({
   validateServiceKey: (key: string) => {
@@ -18,6 +29,8 @@ const {
   getForBackend,
 } = require("../settlementReceipts");
 const { recordWalletDebit } = require("../lib/settlementReceipts");
+const { deductPoints, refundPoints } = require("../extraUsage");
+const { refundTeamPoints } = require("../teamExtraUsage");
 const { runWalletSettlement } = require("../lib/settlementAction");
 
 const identity = {
@@ -343,4 +356,194 @@ describe("action-level financial fences", () => {
     ).rejects.toThrow("input mismatch");
     expect(execute).not.toHaveBeenCalled();
   });
+});
+
+describe("wallet refunds by debit receipt", () => {
+  const currentMonth = "2026-12";
+  const serviceKey = "test-key";
+  const userId = identity.user_id;
+
+  beforeEach(() => {
+    jest.useFakeTimers().setSystemTime(new Date("2026-12-10T00:00:00Z"));
+  });
+
+  afterEach(() => jest.useRealTimers());
+
+  it("restores same-month personal headroom and credits a repeated refund only once", async () => {
+    const ctx = database();
+    const [wallet] = ctx.tables.get("extra_usage")!;
+    await start(ctx);
+    await deductPoints.handler(ctx, {
+      serviceKey,
+      userId,
+      amountPoints: identity.amount_points,
+      usageSettlementId: identity.usage_settlement_id,
+      settlementOperationId: identity.operation_id,
+      settlementDebitSequence: 0,
+    });
+    const [receipt] = ctx.tables.get("usage_settlement_debits")!;
+    expect(wallet).toMatchObject({
+      balance_points: 80,
+      monthly_reset_date: currentMonth,
+      monthly_spent_points: 20,
+    });
+    expect(receipt.debit_month).toBe(currentMonth);
+
+    const partialRefund = {
+      serviceKey,
+      userId,
+      amountPoints: 5,
+      debits: [
+        {
+          operationId: identity.operation_id,
+          amountPoints: 5,
+          remainingPoints: 15,
+        },
+      ],
+    };
+    await refundPoints.handler(ctx, partialRefund);
+    await expect(
+      refundPoints.handler(ctx, partialRefund),
+    ).resolves.toMatchObject({
+      success: true,
+      noOp: true,
+    });
+    expect(wallet).toMatchObject({
+      balance_points: 85,
+      monthly_spent_points: 15,
+    });
+
+    await refundPoints.handler(ctx, {
+      ...partialRefund,
+      amountPoints: 15,
+      debits: [
+        {
+          operationId: identity.operation_id,
+          amountPoints: 15,
+          remainingPoints: 0,
+        },
+      ],
+    });
+    expect(wallet).toMatchObject({
+      balance_points: 100,
+      monthly_spent_points: 0,
+    });
+    expect(receipt.refunded_points).toBe(20);
+  });
+
+  it("credits a personal debit with no recorded month without reducing any monthly spend", async () => {
+    const ctx = database();
+    const [wallet] = ctx.tables.get("extra_usage")!;
+    Object.assign(wallet, {
+      monthly_reset_date: currentMonth,
+      monthly_spent_points: 40,
+    });
+    await ctx.db.insert("usage_settlement_debits", {
+      ...identity,
+      outcome: "applied",
+    });
+
+    await refundPoints.handler(ctx, {
+      serviceKey,
+      userId,
+      amountPoints: 20,
+      debits: [
+        {
+          operationId: identity.operation_id,
+          amountPoints: 20,
+          remainingPoints: 0,
+        },
+      ],
+    });
+
+    expect(wallet).toMatchObject({
+      balance_points: 120,
+      monthly_spent_points: 40,
+    });
+  });
+
+  it("restores team wallet credit for both receipt months and headroom for the current month", async () => {
+    const ctx = database();
+    const organizationId = "synthetic-team";
+    const team = {
+      _id: "team-wallet",
+      organization_id: organizationId,
+      balance_points: 30,
+      monthly_reset_date: currentMonth,
+      monthly_spent_points: 12,
+    };
+    const member = {
+      _id: "team-member",
+      organization_id: organizationId,
+      user_id: userId,
+      monthly_reset_date: currentMonth,
+      monthly_spent_points: 4,
+    };
+    ctx.tables.set("team_extra_usage", [team]);
+    ctx.tables.set("team_member_usage", [member]);
+    await ctx.db.insert("usage_settlement_debits", {
+      ...identity,
+      operation_id: "closed-cycle",
+      organization_id: organizationId,
+      debit_month: "2026-11",
+      outcome: "applied",
+    });
+    await ctx.db.insert("usage_settlement_debits", {
+      ...identity,
+      operation_id: "current-cycle",
+      organization_id: organizationId,
+      debit_month: currentMonth,
+      outcome: "applied",
+    });
+
+    await refundTeamPoints.handler(ctx, {
+      serviceKey,
+      userId,
+      organizationId,
+      amountPoints: 13,
+      debits: [
+        { operationId: "closed-cycle", amountPoints: 8, remainingPoints: 12 },
+        { operationId: "current-cycle", amountPoints: 5, remainingPoints: 15 },
+      ],
+    });
+
+    expect(team).toMatchObject({ balance_points: 43, monthly_spent_points: 7 });
+    expect(member.monthly_spent_points).toBe(0);
+  });
+
+  it.each([
+    ["a different owner", { user_id: "different-user" }, 20],
+    ["a different wallet", { organization_id: "different-org" }, 20],
+    ["an unapplied debit", { outcome: "not_applied" }, 20],
+    ["an amount beyond the debit", {}, 21],
+  ])(
+    "rejects a refund referencing %s without changing the wallet",
+    async (_, override, amountPoints) => {
+      const ctx = database();
+      await ctx.db.insert("usage_settlement_debits", {
+        ...identity,
+        debit_month: currentMonth,
+        outcome: "applied",
+        ...override,
+      });
+      await expect(
+        refundPoints.handler(ctx, {
+          serviceKey,
+          userId,
+          amountPoints,
+          debits: [
+            {
+              operationId: identity.operation_id,
+              amountPoints,
+              remainingPoints: 0,
+            },
+          ],
+        }),
+      ).rejects.toThrow("Wallet refund does not match an applied debit");
+      expect(ctx.tables.get("extra_usage")![0].balance_points).toBe(100);
+      expect(
+        ctx.tables.get("usage_settlement_debits")![0].refunded_points,
+      ).toBeUndefined();
+    },
+  );
 });

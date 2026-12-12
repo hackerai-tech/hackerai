@@ -4078,6 +4078,89 @@ describe("heartbeat auth hold", () => {
       }
     });
 
+    it.each<[string, "owner" | "fenced" | "fault"]>([
+      ["adds the hold snapshot beside the rejection-time diagnostics", "owner"],
+      [
+        "omits the snapshot when the hold lost its owner or generation",
+        "fenced",
+      ],
+      ["omits the snapshot when the fenced read fails", "fault"],
+    ])("%s at the deadline stop", async (_label, fence) => {
+      let decision: unknown = {
+        mode: "recovery",
+        outcome: "pending",
+        result: "pending",
+        age: "lt_1s",
+        context: "same",
+      };
+      const readHeartbeatAuthHoldFrontendState = jest.fn(() => {
+        if (fence === "fault") throw new Error("fence failed");
+        return fence === "owner" ? frontend : undefined;
+      });
+      const { bridge, config, onTerminated, commit } =
+        await rejectedDuringRecovery({
+          readHeartbeatAuthHoldFrontendState,
+          readNativeAuthTokenDecision: () => decision,
+        });
+      try {
+        // State moves on after the rejection while the hold continues.
+        decision = {
+          mode: "recovery",
+          outcome: "null",
+          result: "no_result",
+          age: "lt_1m",
+          context: "superseded",
+        };
+        commit(LOADING, "ready");
+        await jest.advanceTimersByTimeAsync(
+          LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS - 1,
+        );
+        expect(onTerminated).not.toHaveBeenCalled();
+        expect(readHeartbeatAuthHoldFrontendState).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+
+        expect(onTerminated).toHaveBeenCalledTimes(1);
+        expect(onTerminated).toHaveBeenCalledWith("unauthenticated");
+        expect(config.heartbeatDesktop).toHaveBeenCalledTimes(2);
+        expect(readHeartbeatAuthHoldFrontendState).toHaveBeenCalledTimes(1);
+        const stops = heartbeatStops();
+        expect(stops).toEqual([
+          expect.objectContaining({
+            convex_function: "localSandbox:heartbeatDesktop",
+            convex_request_id: "0123456789abcdef",
+            native_auth_frontend_state: LOADING,
+            native_auth_provider_state: "token_recovery",
+            native_auth_token_outcome: "pending",
+            native_auth_token_context: "same",
+            source: "heartbeat_auth_retry",
+            holdEnd: "deadline",
+          }),
+        ]);
+        expect(
+          Object.fromEntries(
+            Object.entries(stops[0] ?? {}).filter(([key]) =>
+              key.startsWith("hold_deadline_"),
+            ),
+          ),
+        ).toEqual(
+          fence === "owner"
+            ? {
+                hold_deadline_snapshot_version: 1,
+                hold_deadline_frontend_state: LOADING,
+                hold_deadline_provider_state: "ready",
+                hold_deadline_token_mode: "recovery",
+                hold_deadline_token_outcome: "null",
+                hold_deadline_token_result: "no_result",
+                hold_deadline_token_age: "lt_1m",
+                hold_deadline_token_context: "superseded",
+              }
+            : {},
+        );
+      } finally {
+        await bridge.stop();
+      }
+    });
+
     it("keeps the original timeout when a clock rollback wakes a pending hold", async () => {
       const { bridge, config, onTerminated, commit } =
         await rejectedDuringRecovery();
@@ -4125,8 +4208,9 @@ describe("heartbeat auth hold", () => {
       ["Convex settles unauthenticated", () => UNAUTHENTICATED, "user-1"],
       ["another account commits", () => AUTHENTICATED, "user-2"],
     ])("stays terminal unsent when %s", async (_label, next, nextOwner) => {
+      const readHeartbeatAuthHoldFrontendState = jest.fn(() => LOADING);
       const { bridge, config, onTerminated, commit } =
-        await rejectedDuringRecovery();
+        await rejectedDuringRecovery({ readHeartbeatAuthHoldFrontendState });
       try {
         owner = nextOwner;
         commit(next());
@@ -4139,6 +4223,10 @@ describe("heartbeat auth hold", () => {
             holdEnd: "auth_ended",
           }),
         ]);
+        expect(heartbeatStops()[0]).not.toHaveProperty(
+          "hold_deadline_snapshot_version",
+        );
+        expect(readHeartbeatAuthHoldFrontendState).not.toHaveBeenCalled();
       } finally {
         await bridge.stop();
       }
@@ -5409,6 +5497,7 @@ describe("file_stat receiver diagnostics", () => {
           {
             authorizationId: "private-authorization",
             message: statMessage("stat-diagnostic"),
+            includeFileStatErrorKind: true,
           },
         ],
       ],
@@ -5434,6 +5523,7 @@ describe("file_stat receiver diagnostics", () => {
           {
             authorizationId: "private-authorization",
             message: statMessage("stat-diagnostic"),
+            includeFileStatErrorKind: true,
           },
         ],
         ["desktop_file_request", legacyRequest],
@@ -5569,6 +5659,167 @@ describe("file_stat receiver diagnostics", () => {
       }
     },
   );
+
+  describe("native stat error kind", () => {
+    // A real Rust std::io::Error display; the receipt must not carry it.
+    const metadataError = "Metadata error: Permission denied (os error 13)";
+    const authorizedStat = (requestId: string) => [
+      "authorized_desktop_file_request",
+      {
+        authorizationId: "private-authorization",
+        message: statMessage(requestId),
+        includeFileStatErrorKind: true,
+      },
+    ];
+    const statIpc = (invoke: jest.Mock) =>
+      invoke.mock.calls.filter(([cmd]) =>
+        String(cmd).includes("desktop_file_request"),
+      );
+
+    it.each(["permission_denied", "not_a_directory"])(
+      "records %s beside the exact native message",
+      async (kind) => {
+        const { bridge, invoke } = await startAs("0.0.74", (cmd) =>
+          cmd === "authorized_desktop_file_request"
+            ? Promise.reject({
+                message: metadataError,
+                fileStatError: { version: 1, kind },
+              })
+            : undefined,
+        );
+        try {
+          getPublicationHandler()({ data: statMessage("stat-kind") });
+          await waitFor(() => expect(fileErrors()).toHaveLength(1));
+
+          // The same message and cause an older web or binary produces.
+          expect(fileErrors()[0]).toEqual({
+            type: "file_error",
+            requestId: "stat-kind",
+            message: metadataError,
+            fileFailure: "filesystem",
+            receiverDiagnostic: {
+              version: 1,
+              stage: "native_invoke",
+              adapter: "authorized_native",
+              nativeVersionLookup: "resolved_other",
+              nativeStatErrorKind: kind,
+            },
+          });
+          // One authorized stat; no fallback or retry.
+          expect(statIpc(invoke)).toEqual([authorizedStat("stat-kind")]);
+          expect(
+            JSON.stringify(fileErrors()[0].receiverDiagnostic),
+          ).not.toMatch(/os error|13|Permission denied|private/i);
+          expect(mockSubscription.publish).toHaveBeenCalledTimes(1);
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it.each<[string, unknown]>([
+      ["an older binary's plain string", metadataError],
+      [
+        "an unsupported version",
+        { message: metadataError, fileStatError: { version: 2, kind: "x" } },
+      ],
+      [
+        "an unknown kind",
+        {
+          message: metadataError,
+          fileStatError: { version: 1, kind: "PRIVATE" },
+        },
+      ],
+    ])(
+      "keeps the same failure without a kind for %s",
+      async (_name, rejection) => {
+        const { bridge } = await startAs("0.0.74", (cmd) =>
+          cmd === "authorized_desktop_file_request"
+            ? Promise.reject(rejection)
+            : undefined,
+        );
+        try {
+          getPublicationHandler()({ data: statMessage("stat-plain") });
+          await waitFor(() => expect(fileErrors()).toHaveLength(1));
+
+          expect(fileErrors()[0]).toEqual({
+            type: "file_error",
+            requestId: "stat-plain",
+            message: metadataError,
+            fileFailure: "filesystem",
+            receiverDiagnostic: {
+              version: 1,
+              stage: "native_invoke",
+              adapter: "authorized_native",
+              nativeVersionLookup: "resolved_other",
+            },
+          });
+        } finally {
+          await bridge.stop();
+        }
+      },
+    );
+
+    it("keeps a genuinely missing path a successful stat", async () => {
+      const { bridge, invoke } = await startAs("0.0.74", (cmd) =>
+        cmd === "authorized_desktop_file_request"
+          ? Promise.resolve({ kind: "missing", path: PRIVATE_PATH })
+          : undefined,
+      );
+      try {
+        getPublicationHandler()({ data: statMessage("stat-missing") });
+        await waitFor(() =>
+          expect(mockSubscription.publish).toHaveBeenCalledTimes(1),
+        );
+
+        expect(mockSubscription.publish).toHaveBeenCalledWith({
+          type: "file_stat_result",
+          requestId: "stat-missing",
+          kind: "missing",
+          path: PRIVATE_PATH,
+        });
+        expect(statIpc(invoke)).toEqual([authorizedStat("stat-missing")]);
+      } finally {
+        await bridge.stop();
+      }
+    });
+
+    it("never opts in other authorized file operations or legacy commands", async () => {
+      const { bridge, invoke } = await startAs("0.0.74", (cmd) =>
+        cmd === "authorized_desktop_file_request"
+          ? Promise.reject({
+              message: metadataError,
+              fileStatError: { version: 1, kind: "permission_denied" },
+            })
+          : undefined,
+      );
+      try {
+        getPublicationHandler()({
+          data: {
+            type: "file_list",
+            requestId: "list-kind",
+            path: PRIVATE_PATH,
+            targetConnectionId: "conn-123",
+            authorizationId: "private-authorization",
+          },
+        });
+        await waitFor(() => expect(fileErrors()).toHaveLength(1));
+
+        expect(statIpc(invoke)).toEqual([
+          [
+            "authorized_desktop_file_request",
+            expect.not.objectContaining({
+              includeFileStatErrorKind: expect.anything(),
+            }),
+          ],
+        ]);
+        // A structured value it did not ask for is never decoded.
+        expect(fileErrors()[0]).not.toHaveProperty("receiverDiagnostic");
+      } finally {
+        await bridge.stop();
+      }
+    });
+  });
 
   /** Starts with a controlled version lookup; fake timers drive its deadline. */
   async function startWithLookup(
