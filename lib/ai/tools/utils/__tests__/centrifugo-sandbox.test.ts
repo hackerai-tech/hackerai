@@ -6018,6 +6018,241 @@ describe("CentrifugoSandbox", () => {
     });
   });
 
+  describe("Desktop upload delivered exit route", () => {
+    const UPLOAD_URL = "https://s3.example/private-key?X-Amz-Signature=secret";
+    const linux = {
+      platform: "linux",
+      arch: "x64",
+      release: "6.8",
+      hostname: "PRIVATE-HOST",
+    };
+    const windows = { ...linux, platform: "win32", release: "10.0.22631" };
+
+    async function uploadWithFrames(
+      connection: object,
+      frames: object[],
+    ): Promise<{ observer: jest.Mock; outcome: unknown }> {
+      const sandbox = createSandbox({ osInfo: linux, ...connection });
+      (sandbox as any).shellKind = "bash";
+      (sandbox as any).httpClient = "curl";
+      const observer = jest.fn();
+      const upload = sandbox.files
+        .uploadToUrl(
+          "/private/report.txt",
+          UPLOAD_URL,
+          "text/plain",
+          12,
+          observer,
+        )
+        .then(
+          () => "resolved",
+          (error: unknown) => error,
+        );
+      await jest.advanceTimersByTimeAsync(0);
+      const sub = mockSubscriptions[0];
+      sub.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      for (const frame of frames)
+        sub.emit("publication", { data: { commandId: FIXED_UUID, ...frame } });
+      return { observer, outcome: await upload };
+    }
+
+    it("names the POSIX curl route from this call's own delivered exit 0", async () => {
+      const { observer, outcome } = await uploadWithFrames(
+        { isDesktop: true },
+        [{ type: "exit", exitCode: 0 }],
+      );
+
+      expect(outcome).toBe("resolved");
+      expect(observer).toHaveBeenCalledTimes(1);
+      expect(observer).toHaveBeenCalledWith("posix_curl");
+    });
+
+    it.each([
+      [
+        "a non-Desktop host",
+        { isDesktop: false },
+        [{ type: "exit", exitCode: 0 }],
+      ],
+      ["an unknown host", {}, [{ type: "exit", exitCode: 0 }]],
+      [
+        "a delivered failure",
+        { isDesktop: true },
+        [{ type: "exit", exitCode: 22 }],
+      ],
+      [
+        "a runner error frame",
+        { isDesktop: true },
+        [{ type: "error", message: "spawn failed" }],
+      ],
+    ])("stays silent for %s", async (_case, connection, frames) => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const { observer } = await uploadWithFrames(connection, frames);
+        expect(observer).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    function createReceiptSandbox(
+      osInfo: typeof linux,
+      shellKind: "bash" | "cmd",
+      httpClient: "curl" | "wget" | "powershell",
+      options: {
+        isDesktop?: boolean;
+        receipt?: "exit" | "error" | "none";
+      } = {},
+    ) {
+      const sandbox = createSandbox({
+        osInfo,
+        ...(options.isDesktop !== false && { isDesktop: true }),
+      } as object);
+      (sandbox as any).shellKind = shellKind;
+      (sandbox as any).httpClient = httpClient;
+      (sandbox as any).curlCaps = {
+        retryAllErrors: true,
+        retryConnrefused: true,
+        sslNoRevoke: true,
+      };
+      sandbox.files.write = jest.fn(async () => undefined);
+      sandbox.files.remove = jest.fn(async () => undefined);
+      const commands: string[] = [];
+      sandbox.commands.run = jest.fn(async (command: string) => {
+        commands.push(command);
+        if (command.includes("Write-Output"))
+          return {
+            stdout: "hackerai-powershell-ready",
+            stderr: "",
+            exitCode: 0,
+          };
+        if (command.startsWith("wget 2>&1"))
+          return { stdout: "GNU Wget 1.21", stderr: "", exitCode: 0 };
+        const result = { stdout: "", stderr: "", exitCode: 0 };
+        // Simulates the receipt only the real receiver records for its result.
+        if ((options.receipt ?? "exit") !== "none")
+          (sandbox as any).commandReceipts.set(result, {
+            commandId: "c",
+            acknowledgedOutput: false,
+            terminalAckPublished: false,
+            lastReceivedSequence: 0,
+            terminal: { type: options.receipt ?? "exit" },
+          });
+        return result;
+      }) as any;
+      return { sandbox, commands };
+    }
+
+    it.each([
+      [linux, "bash", "curl", "posix_curl"],
+      [windows, "bash", "curl", "windows_bash_curl"],
+      [windows, "cmd", "curl", "windows_cmd_curl"],
+      [linux, "bash", "wget", "wget"],
+      [windows, "cmd", "powershell", "powershell"],
+    ] as const)(
+      "labels the %s/%s/%s branch it built as %s",
+      async (osInfo, shellKind, httpClient, expected) => {
+        const path =
+          osInfo === linux ? "/private/report.txt" : "C:\\private\\report.txt";
+        const plain = createReceiptSandbox(osInfo, shellKind, httpClient);
+        await plain.sandbox.files.uploadToUrl(
+          path,
+          UPLOAD_URL,
+          "text/plain",
+          12,
+        );
+        const { sandbox, commands } = createReceiptSandbox(
+          osInfo,
+          shellKind,
+          httpClient,
+        );
+        const observer = jest.fn();
+        await sandbox.files.uploadToUrl(
+          path,
+          UPLOAD_URL,
+          "text/plain",
+          12,
+          observer,
+        );
+        expect(observer).toHaveBeenCalledTimes(1);
+        expect(observer).toHaveBeenCalledWith(expected);
+        // The observer never changes what reaches the host.
+        expect(commands).toEqual(plain.commands);
+      },
+    );
+
+    it.each([
+      ["a result without a receipt", { receipt: "none" as const }],
+      ["an error-frame receipt", { receipt: "error" as const }],
+      ["a non-Desktop host's receipt", { isDesktop: false }],
+    ])("does not vouch for %s", async (_case, options) => {
+      const { sandbox } = createReceiptSandbox(linux, "bash", "curl", options);
+      const observer = jest.fn();
+      await sandbox.files.uploadToUrl(
+        "/private/report.txt",
+        UPLOAD_URL,
+        "text/plain",
+        12,
+        observer,
+      );
+      expect(observer).not.toHaveBeenCalled();
+    });
+
+    it("reports the selected curl branch even if shell state changes while waiting", async () => {
+      const { sandbox } = createReceiptSandbox(linux, "bash", "curl");
+      const run = sandbox.commands.run;
+      sandbox.commands.run = async (...args) => {
+        const result = await run(...args);
+        (sandbox as any).shellKind = "cmd";
+        return result;
+      };
+      const observer = jest.fn();
+      await sandbox.files.uploadToUrl(
+        "/tmp/test",
+        UPLOAD_URL,
+        "text/plain",
+        12,
+        observer,
+      );
+      expect(observer).toHaveBeenCalledWith("posix_curl");
+    });
+
+    it("keeps the upload command and outcome unchanged when the observer throws", async () => {
+      const plain = createReceiptSandbox(windows, "bash", "curl");
+      await plain.sandbox.files.uploadToUrl(
+        "C:\\private\\report.txt",
+        UPLOAD_URL,
+        "text/plain",
+        12,
+      );
+      const observed = createReceiptSandbox(windows, "bash", "curl");
+      const observer = jest.fn(() => {
+        throw new Error("observer unavailable");
+      });
+
+      await expect(
+        observed.sandbox.files.uploadToUrl(
+          "C:\\private\\report.txt",
+          UPLOAD_URL,
+          "text/plain",
+          12,
+          observer,
+        ),
+      ).resolves.toBeUndefined();
+      expect(observer).toHaveBeenCalledTimes(1);
+      expect(observed.commands).toEqual(plain.commands);
+      expect(
+        (observed.sandbox.commands.run as jest.Mock).mock.calls.map(
+          ([, opts]) => opts,
+        ),
+      ).toEqual(
+        (plain.sandbox.commands.run as jest.Mock).mock.calls.map(
+          ([, opts]) => opts,
+        ),
+      );
+    });
+  });
+
   describe("commands.run command filtering", () => {
     it("ignores messages for other commandIds", async () => {
       const sandbox = createSandbox();

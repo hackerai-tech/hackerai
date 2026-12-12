@@ -608,6 +608,15 @@ function parseFileResponseMessage(data: unknown): FileResponseMessage | null {
 export type DeliveredExitCategory =
   "exit_1" | "exit_2" | "exit_126" | "exit_127" | "other_nonzero";
 
+/** The upload command branch `uploadToUrl` built, named from its own
+ * selection only: platform, detected shell and HTTP client. */
+export type DesktopUploadExitRoute =
+  | "posix_curl"
+  | "windows_bash_curl"
+  | "windows_cmd_curl"
+  | "wget"
+  | "powershell";
+
 interface CommandResult {
   stdout: string;
   stderr: string;
@@ -4218,6 +4227,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       uploadUrl: string,
       contentType: string,
       signedContentLength?: number,
+      /** Server-only, per call: told the selected route once, only when this
+       * call's own Desktop result was settled by a delivered exit 0. */
+      onDesktopDeliveredExit0?: (route: DesktopUploadExitRoute) => void,
     ): Promise<void> => {
       const { useBash, path, nativePath, escapePath, escapeValue } =
         await this.shellContext(rawPath);
@@ -4261,10 +4273,17 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           : "";
 
       let command: string;
+      let route: DesktopUploadExitRoute;
       let cleanupPowerShellScript: (() => Promise<void>) | undefined;
       if (httpClient === "curl") {
+        const windows = this.isWindows();
+        route = !windows
+          ? "posix_curl"
+          : useBash
+            ? "windows_bash_curl"
+            : "windows_cmd_curl";
         command =
-          this.isWindows() && !useBash
+          windows && !useBash
             ? `curl ${curlUploadFlags} -X PUT -H ${escapedContentType} --data-binary @${escapedPath} ${escapedUrl}`
             : buildPosixCurlUploadCommand(uploadPath, uploadUrl, contentType, {
                 sslNoRevoke:
@@ -4272,8 +4291,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 signedContentLength,
               });
       } else if (httpClient === "wget") {
+        route = "wget";
         command = `wget -q --method=PUT --header=${escapedContentType} --body-file=${escapedPath} -O - ${escapedUrl}`;
       } else {
+        route = "powershell";
         const powerShellScript = [
           "$ErrorActionPreference='Stop'",
           "$ProgressPreference='SilentlyContinue'",
@@ -4292,6 +4313,20 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           timeoutMs: 120000,
           displayName: `Uploading: ${fileName}`,
         });
+        if (
+          onDesktopDeliveredExit0 &&
+          result.exitCode === 0 &&
+          this.connectionInfo.isDesktop === true
+        ) {
+          try {
+            // Only this relay's own result settled by an `exit` frame.
+            if (this.commandReceipts.get(result)?.terminal.type === "exit") {
+              onDesktopDeliveredExit0(route);
+            }
+          } catch {
+            // Optional diagnostics must not change the upload's outcome.
+          }
+        }
         if (result.exitCode !== 0) {
           // The thrown error retains the existing redacted message. Record the
           // command outcome separately without paths, signed URLs or output.
