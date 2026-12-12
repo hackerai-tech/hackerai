@@ -556,10 +556,57 @@ describe("loading the chat's logins", () => {
     expect(fake.closed).toEqual(["saved-alice"]);
     expect(convex.calls.at(-1)?.args.status).toBe("logged_out");
     expect(context).toContain('"alice" was not loaded');
+    expect(context).toContain("the site asked to sign in again");
     expect(events()).toEqual([
       ["saved_login_loaded", { userId: "user_1", status: "logged_out" }],
     ]);
     expect(context).not.toContain("Browser session");
+  });
+
+  it("closes a policy-blocked login and records its status as unknown", async () => {
+    const convex = fakeConvex({
+      "savedLogins:getForWorker": () => row("a", "alice"),
+      "savedLogins:recordUseForWorker": () => null,
+    });
+    const run = new runtime.SavedLoginRun<string>(
+      { ...scope, savedLoginIds: ["a"] },
+      convex.client,
+    );
+    const fake = fakeBrowser(`${ORIGIN}/account`, true);
+    fake.browser.checkSession = async () => ({
+      url: null,
+      marker: false,
+      blocked: true,
+    });
+    fake.bind(run);
+    const context = await run.load(fake.browser, "sandbox");
+    expect(fake.closed).toEqual(["saved-alice"]);
+    expect(convex.calls.at(-1)?.args.status).toBe("unknown");
+    expect(events()).toEqual([
+      ["saved_login_loaded", { userId: "user_1", status: "unknown" }],
+    ]);
+    expect(context).toContain('"alice" was not loaded');
+    expect(context).toContain("navigation policy blocked");
+    expect(context).not.toContain("sign in again");
+    expect(context).not.toContain("Browser session");
+  });
+
+  it("keeps an unblocked login available when its identity is unconfirmed", async () => {
+    const convex = fakeConvex({
+      "savedLogins:getForWorker": () => row("a", "alice"),
+      "savedLogins:recordUseForWorker": () => null,
+    });
+    const run = new runtime.SavedLoginRun<string>(
+      { ...scope, savedLoginIds: ["a"] },
+      convex.client,
+    );
+    const fake = fakeBrowser(`${ORIGIN}/account`, null);
+    fake.bind(run);
+    const context = await run.load(fake.browser, "sandbox");
+    expect(convex.calls.at(-1)?.args.status).toBe("unknown");
+    expect(fake.closed).toEqual([]);
+    expect(context).toContain('Browser session "saved-alice"');
+    expect(context).toContain("not confirmed");
   });
 
   it("skips a login it may not use or cannot open", async () => {

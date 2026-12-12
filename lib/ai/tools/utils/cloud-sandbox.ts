@@ -24,6 +24,7 @@ import type {
   CloudSandboxSelectionReason,
 } from "./cloud-sandbox-provider";
 import { ensureSandboxConnection, E2BAcquisitionError } from "./sandbox";
+import type { resolveE2BTemplateBuild } from "./e2b-template-build";
 import { isE2BSandbox } from "./sandbox-types";
 import { phLogger } from "@/lib/posthog/server";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
@@ -31,6 +32,8 @@ import {
   getConfiguredE2BClustersForCleanup,
   getE2BClusterRouting,
 } from "./e2b-cluster";
+import { ISOLATED_BROWSER_SANDBOX_PURPOSE } from "./isolated-browser-sandbox";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import {
   readCloudWorkspaceState,
   assertCloudWorkspaceAvailable,
@@ -40,6 +43,7 @@ import {
 } from "./cloud-workspace-guard";
 
 export type CloudSandboxAcquisitionContext = {
+  resolveTemplateBuild?: typeof resolveE2BTemplateBuild;
   signal?: AbortSignal;
   onTimeout?: () => void;
   onFailure?: () => void;
@@ -260,6 +264,7 @@ export async function ensureCloudSandboxConnection(options: {
             ? options.initialSandbox
             : null,
         triggerRegion: workspaceRegion,
+        resolveTemplateBuild: options.context?.resolveTemplateBuild,
         acquisitionId,
         triggerRunId: options.context?.triggerRunId,
         destinationId,
@@ -433,15 +438,43 @@ export async function terminateCloudSandboxesForUser(
     const failures: unknown[] = [];
     for (const cluster of getConfiguredE2BClustersForCleanup()) {
       try {
-        const paginator = Sandbox.list({
-          ...cluster.connectionOptions,
-          // Never rely on a cluster's default list filter during data deletion.
-          query: { metadata: { userID: userId }, state: ["running", "paused"] },
-        });
         const sandboxes = [];
-        do {
-          sandboxes.push(...(await paginator.nextItems()));
-        } while (paginator.hasNext);
+        const seenSandboxIds = new Set<string>();
+        const queries: Array<{
+          metadata: Record<string, string>;
+          state: ("running" | "paused")[];
+        }> = [
+          { metadata: { userID: userId }, state: ["running", "paused"] },
+          ...(hasSavedLoginRuntimeIsolation()
+            ? [
+                {
+                  metadata: {
+                    browserUserID: userId,
+                    purpose: ISOLATED_BROWSER_SANDBOX_PURPOSE,
+                  },
+                  state: ["running", "paused"] as ("running" | "paused")[],
+                },
+              ]
+            : []),
+        ];
+        for (const query of queries) {
+          const paginator = Sandbox.list({
+            ...cluster.connectionOptions,
+            // Never rely on a cluster's default list filter during data deletion.
+            query: {
+              metadata: query.metadata,
+              state: [...query.state],
+            },
+          });
+          do {
+            for (const item of await paginator.nextItems()) {
+              if (!seenSandboxIds.has(item.sandboxId)) {
+                seenSandboxIds.add(item.sandboxId);
+                sandboxes.push(item);
+              }
+            }
+          } while (paginator.hasNext);
+        }
         let killed = 0;
         let alreadyGone = 0;
         const { isExpectedMissingResourceCleanupError } =

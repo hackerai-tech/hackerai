@@ -26,7 +26,10 @@ import {
 import type { Id } from "@/convex/_generated/dataModel";
 import { logger } from "@/lib/logger";
 import { phLogger } from "@/lib/posthog/server";
-import { validateImageBytes } from "@/lib/utils/image-validation";
+import {
+  MAX_VIEW_IMAGE_BYTES as MAX_VIEW_FILE_BYTES,
+  validateImageBytes,
+} from "@/lib/utils/image-validation";
 import { validateDownloadUrl } from "./utils/path-validation";
 import type { FileViewPreviewUrlResolver } from "./utils/file-view-preview-urls";
 import { IncompleteFileWriteError } from "./utils/incomplete-file-write";
@@ -46,7 +49,6 @@ import {
   type FileToolAction,
 } from "./schemas";
 
-const MAX_VIEW_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_TEXT_FILE_READ_BYTES = 1024 * 1024;
 const MAX_TEXT_READ_RESULT_BYTES = 1024 * 1024;
 const MAX_AUTO_REVIEW_FILE_CHANGE_CHARS = 24 * 1024;

@@ -4,6 +4,8 @@ import type { SavedLoginRedactor } from "./redactor";
 export type SavedLoginCheckResult = {
   url: string | null;
   marker: boolean | null;
+  /** A refused navigation is conclusive even when no destination was loaded. */
+  blocked?: boolean;
 };
 
 /** What the saved-login runtime needs from the run's browser owner. */
@@ -12,6 +14,7 @@ export interface SavedLoginBrowser<Sandbox> {
     sandbox: Sandbox,
     sessionName: string,
     state: object,
+    origins?: readonly string[],
   ): Promise<void>;
   checkSession(
     sandbox: Sandbox,

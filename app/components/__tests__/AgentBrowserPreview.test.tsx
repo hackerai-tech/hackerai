@@ -3482,7 +3482,7 @@ describe("capture GET activation diagnostics", () => {
 describe("saving the login on exit", () => {
   async function exitWithSave(fields: Record<string, string>) {
     mockSavedLoginsEnabled = true;
-    render(
+    const view = render(
       <AgentBrowserPreview
         chatId="chat"
         agentId="parent"
@@ -3502,6 +3502,7 @@ describe("saving the login on exit", () => {
         screen.getByRole("button", { name: "Send and continue" }),
       );
     });
+    return view;
   }
 
   it("sends the login details with the resume", async () => {
@@ -3827,6 +3828,128 @@ describe("saving the login on exit", () => {
     expect(actions.at(-1)).not.toHaveProperty("saveLogin");
     expect(actions.at(-1)?.requestId).not.toBe(rejectedRequestId);
   });
+
+  const fields = {
+    Name: "Staging admin",
+    "Account role": "admin",
+    Sites: "https://staging.example.test",
+  };
+
+  async function replaceSession(
+    view: ReturnType<typeof render>,
+    runId = "run-a",
+  ) {
+    handleAction = async (body) =>
+      response(
+        body.action === "take"
+          ? { grant: "grant-b", frame }
+          : { state: "agent", frame },
+      );
+    mockSession = { sessionId: "session-b", runId, state: "waiting" };
+    view.rerender(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />,
+    );
+    await act(async () => {});
+  }
+
+  it.each(["HTTP first", "replacement first"])(
+    "preserves save fields across a protected sign-in transition (%s)",
+    async (order) => {
+      mockSession = { sessionId: "session-a", runId: "run-a", state: "agent" };
+      let finishResume!: (response: Response) => void;
+      handleAction = async (body) =>
+        body.action === "resume"
+          ? new Promise<Response>((resolve) => {
+              finishResume = resolve;
+            })
+          : response({ grant: "grant-a", frame });
+
+      const view = await exitWithSave(fields);
+      const finish = () =>
+        act(async () => {
+          finishResume(
+            response({
+              state: "agent",
+              frame,
+              protectedSignInTransition: true,
+            }),
+          );
+        });
+      if (order === "HTTP first") await finish();
+      else await replaceSession(view);
+
+      expect(
+        screen.getByText("Sign in once on this page to save this login."),
+      ).toBeVisible();
+      expect(document.body.textContent ?? "").not.toMatch(
+        /\b(sandbox|virtual machine|container|isolated)\b/i,
+      );
+      if (order === "HTTP first") await replaceSession(view);
+
+      await takeControl();
+      fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+      expect(
+        screen.getByRole("checkbox", { name: /Save this login/ }),
+      ).toBeChecked();
+      for (const [label, value] of Object.entries(fields))
+        expect(screen.getByLabelText(label)).toHaveValue(value);
+
+      // A late completion cannot replace edits in the new takeover.
+      fireEvent.change(screen.getByLabelText("Name"), {
+        target: { value: "Edited login" },
+      });
+      if (order === "replacement first") await finish();
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Send and continue" }),
+        );
+      });
+      expect(actions.at(-1)).toMatchObject({
+        action: "resume",
+        grant: "grant-b",
+        saveLogin: {
+          name: "Edited login",
+          accountRole: "admin",
+          origins: ["https://staging.example.test"],
+          scope: "personal",
+        },
+      });
+    },
+  );
+
+  it.each(["save refused", "ordinary completion", "different run"])(
+    "does not transfer a pending draft on %s",
+    async (outcome) => {
+      mockSession = { sessionId: "session-a", runId: "run-a", state: "agent" };
+      handleAction = async (body) => {
+        if (body.action !== "resume")
+          return response({ grant: "grant-a", frame });
+        if (outcome === "save refused")
+          return response({ saveLoginRejected: true }, false, 409);
+        return response({
+          state: "agent",
+          frame,
+          protectedSignInTransition: outcome === "different run",
+        });
+      };
+      const view = await exitWithSave(fields);
+      await replaceSession(
+        view,
+        outcome === "different run" ? "run-b" : "run-a",
+      );
+      await takeControl();
+      fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+      expect(
+        screen.getByRole("checkbox", { name: /Save this login/ }),
+      ).not.toBeChecked();
+    },
+  );
 });
 
 describe("wire-byte polling optimizations", () => {

@@ -16,6 +16,7 @@ import {
   effectiveBrowserHandoffState,
 } from "./lib/browserHandoffState";
 import { syncGoalInputTiming } from "./lib/goalInputTiming";
+import { hasSavedLoginRuntimeIsolation } from "../lib/security/saved-login-runtime-isolation";
 import {
   browserLoginSaveRequestValidator,
   invalid,
@@ -90,8 +91,12 @@ const privateSession = v.object({
   // Parent runs only: when an uncontrolled handoff may be closed as abandoned.
   abandonAfter: v.optional(v.number()),
   // A "Save this login" request waits for the worker (taken with its claim).
+  acceptsLoginSaves: v.optional(v.boolean()),
+  isolatedBrowser: v.optional(v.boolean()),
   loginSavePending: v.optional(v.boolean()),
   loginSaveRequestedAt: v.optional(v.number()),
+  protectedSignInPending: v.optional(v.boolean()),
+  protectedSignInRequestedAt: v.optional(v.number()),
   expiresAt: v.number(),
   updatedAt: v.number(),
 });
@@ -231,6 +236,8 @@ export const registerForBackend = mutation({
     directory: v.string(),
     expiresAt: v.number(),
     acceptsLoginSaves: v.optional(v.boolean()),
+    isolatedBrowser: v.optional(v.boolean()),
+    replacingSessionId: v.optional(v.string()),
   },
   returns: v.boolean(),
   handler: async (ctx, args) => {
@@ -272,6 +279,27 @@ export const registerForBackend = mutation({
         match.run_id === args.runId &&
         match.state !== "closed"
       );
+    // Transferring the viewer between runtimes must compare against the
+    // current owner in the same mutation that retires its grant.
+    const current = existing[0];
+    if (args.replacingSessionId !== undefined) {
+      if (
+        !current ||
+        current.session_id !== args.replacingSessionId ||
+        current.user_id !== args.userId ||
+        current.run_id !== args.runId ||
+        current.state !== "agent" ||
+        current.expires_at <= Date.now()
+      )
+        return false;
+    } else if (
+      current?.isolated_browser &&
+      current.run_id === args.runId &&
+      current.state !== "closed" &&
+      current.expires_at > Date.now()
+    ) {
+      return false;
+    }
     for (const row of existing) {
       if (row.state !== "closed") {
         await ctx.db.patch(row._id, {
@@ -293,6 +321,13 @@ export const registerForBackend = mutation({
       directory: args.directory,
       state: "agent",
       ...(args.acceptsLoginSaves && { accepts_login_saves: true }),
+      ...(args.isolatedBrowser && { isolated_browser: true }),
+      // The new viewer owns the outcome, never the consumed request.
+      ...(args.replacingSessionId &&
+        args.isolatedBrowser &&
+        current?.protected_signin_claimed_at !== undefined && {
+          protected_signin_claimed_at: current.protected_signin_claimed_at,
+        }),
       expires_at: args.expiresAt,
       updated_at: Date.now(),
     });
@@ -334,9 +369,15 @@ export const getForBackend = query({
       state: publicView(row).state,
       grantExpiresAt: row.grant_expires_at ?? null,
       controlledSessionName: row.controlled_session_name ?? null,
+      ...(row.accepts_login_saves && { acceptsLoginSaves: true }),
+      ...(row.isolated_browser && { isolatedBrowser: true }),
       ...(row.login_save_request && {
         loginSavePending: true,
         loginSaveRequestedAt: row.login_save_request.requested_at,
+      }),
+      ...(row.protected_signin_request && {
+        protectedSignInPending: true,
+        protectedSignInRequestedAt: row.protected_signin_request.requested_at,
       }),
       expiresAt: row.expires_at,
       updatedAt: row.updated_at,
@@ -794,6 +835,7 @@ export const requestLoginSaveForBackend = mutation({
     v.literal("pending"),
     v.literal("unavailable"),
     v.literal("not_taken"),
+    v.literal("requires_protected_signin"),
   ),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
@@ -812,6 +854,11 @@ export const requestLoginSaveForBackend = mutation({
     )
       return "unavailable";
     if (!row.accepts_login_saves) return "not_taken";
+    // When runtime isolation is active, a login can be saved only from a
+    // session that lived exclusively in the dedicated browser sandbox.
+    if (hasSavedLoginRuntimeIsolation() && !row.isolated_browser) {
+      return "requires_protected_signin";
+    }
     if (row.login_save_request) return "pending";
     let projectId: Doc<"chats">["project_id"];
     if (args.scope === "project") {
@@ -896,6 +943,130 @@ export const finishLoginSaveForWorker = mutation({
           : { code: result.code }),
         finished_at: Math.max(Date.now(), row.login_save_request.requested_at),
       },
+    });
+    return true;
+  },
+});
+
+const protectedSignInRequestValidator = v.object({
+  target_url: v.string(),
+  origins: v.array(v.string()),
+  requested_at: v.number(),
+});
+
+/**
+ * Records a seamless transition from an ordinary Agent-VM takeover into a
+ * fresh protected sign-in session in the dedicated browser sandbox.
+ */
+export const requestProtectedSignInForBackend = mutation({
+  args: {
+    ...serviceSessionArgs,
+    grant: v.string(),
+    targetUrl: v.string(),
+    origins: v.array(v.string()),
+  },
+  returns: v.union(
+    v.literal("requested"),
+    v.literal("pending"),
+    v.literal("unavailable"),
+    v.literal("not_taken"),
+  ),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    if (!hasSavedLoginRuntimeIsolation()) return "not_taken";
+    const origins = validateSavedLoginOrigins(args.origins);
+    let parsedTarget: URL | null = null;
+    try {
+      parsedTarget = new URL(args.targetUrl);
+    } catch {
+      invalid("Use http or https sites");
+    }
+    if (
+      !parsedTarget ||
+      (parsedTarget.protocol !== "http:" &&
+        parsedTarget.protocol !== "https:") ||
+      parsedTarget.username ||
+      parsedTarget.password ||
+      !origins.includes(parsedTarget.origin.toLowerCase())
+    ) {
+      invalid("Sign-in target must match one of the login sites");
+      return "unavailable";
+    }
+    const targetUrl = `${parsedTarget.origin.toLowerCase()}${parsedTarget.pathname || "/"}`;
+    const row = await getSession(ctx, args.sessionId, args.userId);
+    if (
+      !row ||
+      row.state !== "human" ||
+      row.grant !== args.grant ||
+      (row.grant_expires_at ?? 0) <= Date.now()
+    )
+      return "unavailable";
+    if (!row.accepts_login_saves) return "not_taken";
+    const pending = row.protected_signin_request;
+    if (
+      pending?.target_url === targetUrl &&
+      pending.origins.length === origins.length &&
+      pending.origins.every((origin, i) => origin === origins[i])
+    )
+      return "pending";
+    await ctx.db.patch(row._id, {
+      protected_signin_request: {
+        target_url: targetUrl,
+        origins,
+        requested_at: Math.max(
+          Date.now(),
+          (row.protected_signin_claimed_at ?? 0) + 1,
+          (row.login_save_result?.finished_at ?? 0) + 1,
+        ),
+      },
+      protected_signin_claimed_at: undefined,
+      login_save_result: undefined,
+    });
+    return "requested";
+  },
+});
+
+/** Claims a pending seamless transition into the isolated browser sandbox. */
+export const takeProtectedSignInForWorker = mutation({
+  args: serviceSessionArgs,
+  returns: v.union(protectedSignInRequestValidator, v.null()),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    if (!hasSavedLoginRuntimeIsolation()) return null;
+    const row = await getSession(ctx, args.sessionId, args.userId);
+    if (!row?.protected_signin_request || row.state !== "agent") return null;
+    // The browser side effect must never run twice. A retry needs a new user request.
+    const request = row.protected_signin_request;
+    await ctx.db.patch(row._id, {
+      protected_signin_request: undefined,
+      protected_signin_claimed_at: request.requested_at,
+    });
+    return request;
+  },
+});
+
+export const finishProtectedSignInForWorker = mutation({
+  args: { ...serviceSessionArgs, requestedAt: v.number(), failed: v.boolean() },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    if (!hasSavedLoginRuntimeIsolation()) return false;
+    const row = await getSession(ctx, args.sessionId, args.userId);
+    if (
+      !row ||
+      row.protected_signin_claimed_at !== args.requestedAt ||
+      row.login_save_request
+    )
+      return false;
+    await ctx.db.patch(row._id, {
+      protected_signin_claimed_at: undefined,
+      ...(args.failed && {
+        login_save_result: {
+          status: "failed" as const,
+          code: "failed" as const,
+          finished_at: Math.max(Date.now(), args.requestedAt),
+        },
+      }),
     });
     return true;
   },

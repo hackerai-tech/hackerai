@@ -51,6 +51,15 @@ let mockPaused = true;
 let mockFailure = "capture";
 let mockLoginSavePending = false;
 let mockSavedLoginsEnabled = true;
+let mockIsolationEnabled = false;
+let mockIsolatedBrowser = false;
+let mockAcceptsLoginSaves = true;
+const mockGetActiveBrowserUrl = jest.fn(
+  async (..._args: unknown[]): Promise<string | null> => null,
+);
+const mockRequestProtectedSignIn = jest.fn(
+  async (_args: unknown): Promise<string> => "requested",
+);
 const mockRequestLoginSave = jest.fn(
   async (_args: unknown): Promise<string> => "requested",
 );
@@ -66,6 +75,8 @@ const mockMutation = jest.fn(
     }
     if (name === "requestLoginSaveForBackend")
       return mockRequestLoginSave(args);
+    if (name === "requestProtectedSignInForBackend")
+      return mockRequestProtectedSignIn(args);
     if (name === "beginTakeoverForBackend") return true;
     if (name === "finishTakeoverForBackend") return mockFailure !== "claim";
     if (name === "abortTakeoverForBackend")
@@ -142,6 +153,8 @@ jest.mock("@/lib/db/convex-client", () => ({
         state: mockState,
         runActive: mockRunActive,
         controlledSessionName: "default",
+        ...(mockAcceptsLoginSaves && { acceptsLoginSaves: true }),
+        ...(mockIsolatedBrowser && { isolatedBrowser: true }),
         ...(mockLoginSavePending && { loginSavePending: true }),
       };
     },
@@ -150,6 +163,9 @@ jest.mock("@/lib/db/convex-client", () => ({
 }));
 jest.mock("@/lib/saved-logins/shared/policy", () => ({
   isSavedTestLoginsEnabled: async () => mockSavedLoginsEnabled,
+}));
+jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
+  hasSavedLoginRuntimeIsolation: () => mockIsolationEnabled,
 }));
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: jest.fn(), info: jest.fn(), flush: jest.fn() },
@@ -197,6 +213,7 @@ jest.mock("@/lib/ai/browser-handoff/server", () => ({
       throw new BrowserPreviewUnavailable("loading");
     return mockFailure === "identity" ? "another-browser" : "default";
   }),
+  getActiveBrowserUrl: (...args: unknown[]) => mockGetActiveBrowserUrl(...args),
   setAgentBrowserPaused: (...args: Parameters<typeof mockPause>) =>
     mockPause(...args),
   captureBrowserFrame: (...args: unknown[]) => mockCapture(...args),
@@ -223,6 +240,11 @@ beforeEach(() => {
   mockFailure = "capture";
   mockLoginSavePending = false;
   mockSavedLoginsEnabled = true;
+  mockIsolationEnabled = false;
+  mockIsolatedBrowser = false;
+  mockAcceptsLoginSaves = true;
+  mockGetActiveBrowserUrl.mockResolvedValue(null);
+  mockRequestProtectedSignIn.mockResolvedValue("requested");
   mockRequestLoginSave.mockResolvedValue("requested");
 });
 
@@ -3245,4 +3267,100 @@ it("preserves the stream-port 503 and Agent rollback when its projection throws"
   expect(JSON.stringify(jest.mocked(phLogger.info).mock.calls)).not.toContain(
     "PRIVATE",
   );
+});
+
+describe("seamless protected sign-in transition on resume with saveLogin", () => {
+  const saveLogin = {
+    name: "Staging admin",
+    accountRole: "admin",
+    origins: ["https://staging.example.test"],
+    scope: "personal",
+  };
+
+  it("transitions an ordinary Agent-VM session into a protected sign-in at the same target instead of exporting from it", async () => {
+    mockFailure = "";
+    mockState = "human";
+    mockIsolationEnabled = true;
+    mockIsolatedBrowser = false;
+    mockAcceptsLoginSaves = true;
+    mockGetActiveBrowserUrl.mockResolvedValueOnce(
+      "https://staging.example.test/dashboard",
+    );
+    mockCapture.mockResolvedValueOnce({
+      image: "fresh",
+      capturedAt: Date.now(),
+    });
+
+    const response = await post(
+      {
+        url: "https://preview.example/api/agent/browser/test",
+        headers: new Headers({
+          origin: "https://preview.example",
+          "content-type": "application/json",
+        }),
+        body: jsonBody({
+          action: "resume",
+          grant: "g".repeat(32),
+          browserSessionName: "default",
+          requestId: "11111111-1111-4111-8111-111111111111",
+          note: "",
+          saveLogin,
+        }),
+      } as unknown as NextRequest,
+      { params: Promise.resolve({ sessionId: mockSessionId }) },
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      state: "agent",
+      protectedSignInTransition: true,
+    });
+    expect(mockRequestProtectedSignIn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetUrl: "https://staging.example.test/dashboard",
+        origins: ["https://staging.example.test"],
+      }),
+    );
+    expect(mockRequestLoginSave).not.toHaveBeenCalled();
+  });
+
+  it("records a direct login save when the session already lives in the isolated browser sandbox", async () => {
+    mockFailure = "";
+    mockState = "human";
+    mockIsolationEnabled = true;
+    mockIsolatedBrowser = true;
+    mockAcceptsLoginSaves = true;
+    mockCapture.mockResolvedValueOnce({
+      image: "fresh",
+      capturedAt: Date.now(),
+    });
+
+    const response = await post(
+      {
+        url: "https://preview.example/api/agent/browser/test",
+        headers: new Headers({
+          origin: "https://preview.example",
+          "content-type": "application/json",
+        }),
+        body: jsonBody({
+          action: "resume",
+          grant: "g".repeat(32),
+          browserSessionName: "default",
+          requestId: "22222222-2222-4222-8222-222222222222",
+          note: "",
+          saveLogin,
+        }),
+      } as unknown as NextRequest,
+      { params: Promise.resolve({ sessionId: mockSessionId }) },
+    );
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({
+      state: "agent",
+      loginSave: "requested",
+    });
+    expect(body).not.toHaveProperty("protectedSignInTransition");
+    expect(mockRequestLoginSave).toHaveBeenCalledTimes(1);
+    expect(mockRequestProtectedSignIn).not.toHaveBeenCalled();
+  });
 });
