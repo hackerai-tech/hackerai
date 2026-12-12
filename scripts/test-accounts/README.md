@@ -12,8 +12,9 @@ from the repository root. Capture needs a desktop. Load and verify run headless.
 
 - **Local** defaults to `http://localhost:3000`. Use a development backend with
   the test identities, real entitlements and a matching WorkOS callback. Start
-  the app as described in the [project setup](../../README.md). A self-hosted
-  `SELF_HOSTED_PLAN` override can make a Free account appear paid.
+  the app as described in the [project setup](../../README.md). Without Stripe,
+  the setup default `SELF_HOSTED_PLAN=pro` makes an unpaid account report Pro.
+  Remove the override and restart Next before capturing a real Free account.
 - **Preview** uses the existing HTTPS Vercel branch alias. Check the deployment,
   backend and WorkOS callback for this branch. Put the clean alias from Vercel
   in this checkout's ignored `.env.e2e`. Replace the example below. A deployment
@@ -43,6 +44,14 @@ pnpm test:account capture local all
 window, sign in to the requested account and select its organization if needed.
 Wait for the terminal to report success. The window closes automatically.
 For just one tier, replace `all` with `free`, `pro` or `ultra`.
+
+For self-hosted testing with unpaid identities, capture one tier at a time
+instead of using `all`. Without Stripe, set `SELF_HOSTED_PLAN=free`, restart
+Next and run `pnpm test:account capture local free`. Repeat with
+`SELF_HOSTED_PLAN=ultra` and `pnpm test:account capture local ultra`.
+Restart Next with the matching setting before verifying, loading or switching
+tiers. The setting applies to all unpaid accounts on the server. Saved sessions
+select the identity, and paid entitlements take precedence over the setting.
 
 For protected Preview, supply **one** of the following inputs once for the
 batch. Use a private Git Bash terminal with shell tracing off. The prompts

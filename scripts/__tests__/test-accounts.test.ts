@@ -46,12 +46,28 @@ test.each(["pro-plus", "team", "../pro", "__proto__", "Free"])(
   },
 );
 
+test.each(["main", "master"])(
+  "accepts a branch prefixed with %s- but rejects the production alias",
+  (branch) => {
+    const preview = (name: string) =>
+      manifest({
+        HACKERAI_PREVIEW_URL: `https://hackerai-git-${name}-hackerai.vercel.app`,
+      });
+    const fix = preview(`${branch}-fix`);
+    expect(targetFor(fix, "preview", "free").baseURL).toBe(
+      fix.baseURLs.preview,
+    );
+    expect(() => targetFor(preview(branch), "preview", "free")).toThrow(
+      /HACKERAI_PREVIEW_URL/,
+    );
+  },
+);
+
 test("rejects production, deployment URLs, and credentials in public origins", () => {
   expect(() => targetFor(config, "production", "free")).toThrow();
   for (const url of [
     undefined,
     "https://hackerai.co",
-    "https://hackerai-git-main-hackerai.vercel.app",
     "https://hackerai-123abc-hackerai.vercel.app",
     alias + ".invalid",
     alias + "/?token=private",

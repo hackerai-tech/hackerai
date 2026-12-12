@@ -65,7 +65,7 @@ export function targetFor(
 
   if (environment === "preview") {
     if (
-      !/^https:\/\/hackerai-git-(?!(?:main|master)-)[a-z0-9][a-z0-9-]*-[a-z0-9]+\.vercel\.app$/.test(
+      !/^https:\/\/hackerai-git-(?!(?:main|master)-[a-z0-9]+\.vercel\.app$)[a-z0-9][a-z0-9-]*-[a-z0-9]+\.vercel\.app$/.test(
         baseURL,
       )
     ) {
