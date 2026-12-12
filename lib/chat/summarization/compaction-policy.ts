@@ -46,6 +46,7 @@ type CompactionModel =
 export type CompactionSelection = {
   model: CompactionModel;
   fallbackModel?: CompactionModel;
+  largeSummary?: boolean;
   expandedAgentContext?: boolean;
   policy:
     | typeof INFERENCE_COMPACTION_POLICY_VERSION
@@ -116,7 +117,18 @@ export class CompactionModelPolicy {
   ) {}
 
   resolve(): Promise<CompactionSelection> {
-    return (this.assignment ??= this.evaluate());
+    return (this.assignment ??= Promise.all([
+      this.evaluate(),
+      getPostHogBooleanFlagDecisionForUser(
+        "summary-output-16k-v1",
+        this.context.userId,
+        undefined,
+        { sendFeatureFlagEvents: false },
+      ),
+    ]).then(([assignment, enabled]) => ({
+      ...assignment,
+      largeSummary: enabled === true,
+    })));
   }
 
   private async evaluate(): Promise<CompactionSelection> {
@@ -169,10 +181,16 @@ export class CompactionModelPolicy {
     };
   }
 
-  start(assignment: CompactionSelection, scope: "durable" | "run_scoped") {
+  start(
+    assignment: CompactionSelection,
+    scope: "durable" | "run_scoped",
+    background = false,
+  ) {
     const properties = {
       userId: this.context.userId,
       compaction_policy: assignment.policy,
+      background,
+      summary_output_16k: assignment.largeSummary === true,
       compaction_flag_key: isInferenceCyberModel(assignment.model)
         ? INFERENCE_CYBER_FLAG
         : null,
