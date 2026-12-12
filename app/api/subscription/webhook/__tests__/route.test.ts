@@ -2045,9 +2045,11 @@ describe("POST /api/subscription/webhook", () => {
     const paidAt = periodStart + 60;
 
     function mockCreditCoveredRenewal({
+      team = false,
       invoice: invoiceOverrides = {},
       line: lineOverrides = {},
     }: {
+      team?: boolean;
       invoice?: Record<string, unknown>;
       line?: Record<string, unknown>;
     } = {}) {
@@ -2109,12 +2111,12 @@ describe("POST /api/subscription/webhook", () => {
               current_period_end: periodEnd,
               price: {
                 id: "price_pro",
-                lookup_key: "pro-monthly-plan",
+                lookup_key: team ? "team-monthly-plan" : "pro-monthly-plan",
                 unit_amount: 2500,
                 recurring: { interval: "month", interval_count: 1 },
                 product: {
                   id: "prod_pro",
-                  name: "HackerAI Pro",
+                  name: team ? "HackerAI Team" : "HackerAI Pro",
                   metadata: {},
                 },
               },
@@ -2123,6 +2125,14 @@ describe("POST /api/subscription/webhook", () => {
         },
       } as never);
     }
+
+    it("keeps credit-only team invoices out of the seat debt reset path", async () => {
+      mockCreditCoveredRenewal({ team: true });
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      expect(mockClearOrgRemovedUsage).not.toHaveBeenCalled();
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+    });
 
     it("refreshes the allowance for the current period", async () => {
       mockCreditCoveredRenewal();

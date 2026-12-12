@@ -1674,7 +1674,12 @@ async function handleInvoicePaid(
     return;
   }
 
-  if (resetMode.reason === "subscription_cycle:non_positive_amount") {
+  // Team renewals also clear seat debt. Keep their existing behavior until
+  // that operation is idempotent across concurrent webhook deliveries.
+  if (
+    tier !== "team" &&
+    resetMode.reason === "subscription_cycle:non_positive_amount"
+  ) {
     resetMode = await customerBalanceRenewalResetMode({
       invoice,
       subscription,
