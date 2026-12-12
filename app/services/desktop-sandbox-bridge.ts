@@ -33,10 +33,12 @@ import {
   DESKTOP_NATIVE_VERSION_LATE_WINDOW_MS,
   DesktopFileBridgeError,
   getDesktopFileFailure,
+  readAuthorizedFileStatRejection,
   type DesktopFileFailure,
   type DesktopFileReceiverAdapter,
   type DesktopFileReceiverDiagnostic,
   type DesktopFileReceiverStage,
+  type DesktopNativeStatErrorKind,
   type DesktopNativeVersionLateLookup,
   type DesktopNativeVersionLookup,
 } from "@/lib/centrifugo/desktop-file-errors";
@@ -399,16 +401,19 @@ interface FileStatReceiverTrace {
   nativeVersionLookup?: DesktopNativeVersionLookup;
   /** Captured with nativeVersionLookup from the same start. */
   nativeVersionLate?: NativeVersionLateObservation;
+  /** Only from the opted-in authorized invoke's own metadata error. */
+  nativeStatErrorKind?: DesktopNativeStatErrorKind;
 }
 
 function fileStatReceiverDiagnostic(
   trace: FileStatReceiverTrace,
 ): DesktopFileReceiverDiagnostic | undefined {
   if (!trace.stage || !trace.adapter) return undefined;
+  const authorizedInvoke =
+    trace.stage === "native_invoke" && trace.adapter === "authorized_native";
   // Read once, at the failure; only the timed-out authorized invoke reports it.
   const late =
-    trace.stage === "native_invoke" &&
-    trace.adapter === "authorized_native" &&
+    authorizedInvoke &&
     trace.nativeVersionLookup === "timeout" &&
     trace.nativeVersionLate
       ? nativeVersionLateLookup(trace.nativeVersionLate)
@@ -421,6 +426,10 @@ function fileStatReceiverDiagnostic(
       nativeVersionLookup: trace.nativeVersionLookup,
     }),
     ...(late && { nativeVersionLateLookup: late }),
+    ...(authorizedInvoke &&
+      trace.nativeStatErrorKind && {
+        nativeStatErrorKind: trace.nativeStatErrorKind,
+      }),
   };
 }
 
@@ -2632,7 +2641,15 @@ export class DesktopSandboxBridge {
         ...channelArgs,
         ...authorizedOnlyArgs,
       });
-    } catch (error) {
+    } catch (rejection) {
+      // Only the opted-in file_stat's own metadata error is structured; all
+      // handling below and after sees its exact native string.
+      let error = rejection;
+      if (authorizedOnlyArgs.includeFileStatErrorKind === true) {
+        const read = readAuthorizedFileStatRejection(rejection);
+        error = read.error;
+        if (read.kind) trace.nativeStatErrorKind = read.kind;
+      }
       if (!nativeCommandMissing(error, authorizedCommand)) throw error;
       this.assertRelayOperationAllowed(message.type, generation);
       trace.adapter = "compatibility_native";
@@ -4312,7 +4329,10 @@ export class DesktopSandboxBridge {
             "desktop_file_request",
             { request },
             {},
-            {},
+            // Outside the signed message; older binaries ignore it.
+            requestType === "file_stat"
+              ? { includeFileStatErrorKind: true }
+              : {},
             trace,
           );
         } else if (usesPublishedLegacyDesktopCommands(this.nativeAppVersion)) {

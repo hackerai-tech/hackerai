@@ -1,4 +1,8 @@
-import { readDesktopFileReceiverDiagnostic } from "../desktop-file-errors";
+import {
+  getDesktopFileFailure,
+  readAuthorizedFileStatRejection,
+  readDesktopFileReceiverDiagnostic,
+} from "../desktop-file-errors";
 
 const valid = {
   version: 1,
@@ -221,6 +225,82 @@ describe("readDesktopFileReceiverDiagnostic", () => {
     });
   });
 
+  describe("native stat error kind", () => {
+    const authorizedInvoke = {
+      version: 1,
+      stage: "native_invoke",
+      adapter: "authorized_native",
+    };
+
+    it.each(["permission_denied", "not_a_directory", "other"])(
+      "keeps %s at the authorized invoke",
+      (kind) => {
+        expect(
+          readDesktopFileReceiverDiagnostic({
+            receiverDiagnostic: {
+              ...authorizedInvoke,
+              nativeStatErrorKind: kind,
+            },
+          }),
+        ).toEqual({ ...authorizedInvoke, nativeStatErrorKind: kind });
+      },
+    );
+
+    it.each<[string, Record<string, unknown>, unknown]>([
+      ["a raw OS text", authorizedInvoke, "Permission denied (os error 13)"],
+      ["an errno", authorizedInvoke, 13],
+      ["a missing path", authorizedInvoke, "not_found"],
+      ["a prototype key", authorizedInvoke, "toString"],
+      [
+        "the compatibility adapter",
+        { ...authorizedInvoke, adapter: "compatibility_native" },
+        "permission_denied",
+      ],
+      [
+        "the published legacy adapter",
+        { ...authorizedInvoke, adapter: "published_legacy_native" },
+        "permission_denied",
+      ],
+      [
+        "a later stage",
+        { ...authorizedInvoke, stage: "stat_reply_validation" },
+        "permission_denied",
+      ],
+      ["the loopback adapter", valid, "permission_denied"],
+    ])("omits it from %s and keeps the rest", (_name, diagnostic, kind) => {
+      const parsed = readDesktopFileReceiverDiagnostic({
+        receiverDiagnostic: { ...diagnostic, nativeStatErrorKind: kind },
+      });
+
+      expect(parsed).toEqual(
+        readDesktopFileReceiverDiagnostic({ receiverDiagnostic: diagnostic }),
+      );
+      expect(parsed).toBeDefined();
+      expect(parsed).not.toHaveProperty("nativeStatErrorKind");
+    });
+
+    it("never reads an accessor or inherited kind", () => {
+      const getter = jest.fn(() => "permission_denied");
+      const accessor = { ...authorizedInvoke };
+      Object.defineProperty(accessor, "nativeStatErrorKind", {
+        enumerable: true,
+        get: getter,
+      });
+      const inherited = Object.assign(
+        Object.create({ nativeStatErrorKind: "permission_denied" }) as object,
+        authorizedInvoke,
+      );
+
+      expect(
+        readDesktopFileReceiverDiagnostic({ receiverDiagnostic: accessor }),
+      ).toEqual(authorizedInvoke);
+      expect(
+        readDesktopFileReceiverDiagnostic({ receiverDiagnostic: inherited }),
+      ).toEqual(authorizedInvoke);
+      expect(getter).not.toHaveBeenCalled();
+    });
+  });
+
   it("still rejects an invalid group even with a valid lookup", () => {
     expect(
       readDesktopFileReceiverDiagnostic({
@@ -264,5 +344,104 @@ describe("readDesktopFileReceiverDiagnostic", () => {
       readDesktopFileReceiverDiagnostic({ receiverDiagnostic: throwing }),
     ).toBeUndefined();
     expect(readDesktopFileReceiverDiagnostic(revocable.proxy)).toBeUndefined();
+  });
+});
+
+describe("readAuthorizedFileStatRejection", () => {
+  const message = "Metadata error: Permission denied (os error 13)";
+
+  it.each(["permission_denied", "not_a_directory", "other"])(
+    "returns the exact native string and %s",
+    (kind) => {
+      const read = readAuthorizedFileStatRejection({
+        message,
+        fileStatError: { version: 1, kind },
+      });
+
+      expect(read).toEqual({ error: message, kind });
+      // Existing handling still classifies the unchanged string.
+      expect(getDesktopFileFailure(read.error)).toBe("filesystem");
+    },
+  );
+
+  it.each<[string, unknown]>([
+    ["a future version", { version: 2, kind: "permission_denied" }],
+    ["an unknown kind", { version: 1, kind: "not_found" }],
+    ["a raw errno", { version: 1, kind: 13 }],
+  ])("unwraps the string but omits the kind for %s", (_name, receipt) => {
+    expect(
+      readAuthorizedFileStatRejection({ message, fileStatError: receipt }),
+    ).toEqual({ error: message });
+  });
+
+  it.each<[string, unknown]>([
+    ["an older string rejection", message],
+    [
+      "an ACL denial",
+      "Command authorized_desktop_file_request not allowed by ACL",
+    ],
+    ["an Error", new Error(message)],
+    ["another structured rejection", { message, streamFence: { version: 1 } }],
+    ["a non-string message", { message: 7, fileStatError: { version: 1 } }],
+    ["a string version", { message, fileStatError: { version: "1" } }],
+    ["a missing version", { message, fileStatError: { kind: "other" } }],
+    ["no receipt object", { message, fileStatError: "permission_denied" }],
+    [
+      "another error with a receipt",
+      {
+        message: "Invalid JSON: expected a string",
+        fileStatError: { version: 1 },
+      },
+    ],
+    ["null", null],
+    ["an array", [message]],
+  ])("returns %s unchanged", (_name, rejection) => {
+    const read = readAuthorizedFileStatRejection(rejection);
+    expect(read.error).toBe(rejection);
+    expect(read).not.toHaveProperty("kind");
+  });
+
+  it("never invokes accessors or reads inherited values", () => {
+    const getter = jest.fn(() => message);
+    const accessorMessage = { fileStatError: { version: 1, kind: "other" } };
+    Object.defineProperty(accessorMessage, "message", { get: getter });
+    const accessorReceipt = { message };
+    Object.defineProperty(accessorReceipt, "fileStatError", { get: getter });
+    const accessorKind = { message, fileStatError: { version: 1 } };
+    Object.defineProperty(accessorKind.fileStatError, "kind", { get: getter });
+    const inherited = Object.assign(
+      Object.create({ fileStatError: { version: 1, kind: "other" } }) as object,
+      { message },
+    );
+
+    expect(readAuthorizedFileStatRejection(accessorMessage).error).toBe(
+      accessorMessage,
+    );
+    expect(readAuthorizedFileStatRejection(accessorReceipt).error).toBe(
+      accessorReceipt,
+    );
+    expect(readAuthorizedFileStatRejection(accessorKind)).toEqual({
+      error: message,
+    });
+    expect(readAuthorizedFileStatRejection(inherited).error).toBe(inherited);
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it("contains hostile proxies instead of throwing", () => {
+    const throwing = new Proxy(
+      {},
+      {
+        getOwnPropertyDescriptor() {
+          throw new Error("PRIVATE_TRAP");
+        },
+      },
+    );
+    const revocable = Proxy.revocable({}, {});
+    revocable.revoke();
+
+    expect(readAuthorizedFileStatRejection(throwing).error).toBe(throwing);
+    expect(readAuthorizedFileStatRejection(revocable.proxy).error).toBe(
+      revocable.proxy,
+    );
   });
 });

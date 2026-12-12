@@ -2965,6 +2965,153 @@ describe("CentrifugoSandbox", () => {
         expect(probeLogs()).toEqual([]);
       });
 
+      describe("native stat error kind", () => {
+        // A real Rust std::io::Error display behind the authorized stat.
+        const metadataError = "Metadata error: Permission denied (os error 13)";
+        const authorizedStat = {
+          ...authorizedInvoke,
+          nativeVersionLookup: "resolved_other",
+        };
+        const receiverFields = {
+          receiver_stage_version: 1,
+          receiver_stage: "native_invoke",
+          receiver_adapter: "authorized_native",
+          receiver_native_version_lookup: "resolved_other",
+        };
+
+        const probeWith = async (data: Record<string, unknown>) => {
+          const sandbox = agentDesktop(runId);
+          const { pending, reply } = await dispatchProbe(sandbox);
+          // Another request's kind must not attach to this probe.
+          reply.emit("publication", {
+            data: {
+              type: "file_error",
+              requestId: "other-request",
+              message: metadataError,
+              receiverDiagnostic: {
+                ...authorizedStat,
+                nativeStatErrorKind: "other",
+              },
+            },
+          });
+          reply.emit("publication", {
+            data: { type: "file_error", requestId: FIXED_UUID, ...data },
+          });
+          return { sandbox, error: await pending };
+        };
+
+        it.each(["permission_denied", "not_a_directory", "other"])(
+          "projects %s in both sinks for a matched filesystem failure",
+          async (kind) => {
+            const { sandbox, error } = await probeWith({
+              message: metadataError,
+              fileFailure: "filesystem",
+              receiverDiagnostic: {
+                ...authorizedStat,
+                nativeStatErrorKind: kind,
+              },
+            });
+
+            // The thrown failure and outcome are unchanged.
+            expect(error).toBeInstanceOf(DesktopFileBridgeError);
+            expect(error).toMatchObject({
+              fileFailure: "filesystem",
+              message: desktopFileUnavailableMessage("filesystem"),
+            });
+            expect(sandbox.supportsNativeFileRelay()).toBe(false);
+            const fields = {
+              outcome: "unavailable",
+              failure: "native_error",
+              file_failure: "filesystem",
+              ...receiverFields,
+              receiver_native_stat_error_kind: kind,
+            };
+            expect(probeRecords()).toEqual([
+              {
+                ...probeRecord,
+                service: "agent-long",
+                request_id: runId,
+                ...fields,
+              },
+            ]);
+            expect(probeLogs()).toEqual([
+              {
+                level: "warn",
+                event: "desktop_file_capability_probe",
+                body: "desktop_file_capability_probe",
+                attributes: {
+                  probe_mirror_version: 1,
+                  trigger_run_id: runId,
+                  ...fields,
+                },
+              },
+            ]);
+            const logs = JSON.stringify([
+              receiverLog.mock.calls,
+              emitLog.mock.calls,
+            ]);
+            expect(logs).not.toMatch(/os error|Permission denied|\/project/);
+          },
+        );
+
+        it.each<[string, Record<string, unknown>, string]>([
+          [
+            "an older receiver",
+            {
+              message: metadataError,
+              fileFailure: "filesystem",
+              receiverDiagnostic: authorizedStat,
+            },
+            "filesystem",
+          ],
+          [
+            "a non-filesystem failure",
+            {
+              message: "Desktop operation was not authorized",
+              receiverDiagnostic: {
+                ...authorizedStat,
+                nativeStatErrorKind: "permission_denied",
+              },
+            },
+            "unknown",
+          ],
+          [
+            "another adapter",
+            {
+              message: metadataError,
+              fileFailure: "filesystem",
+              receiverDiagnostic: {
+                ...authorizedStat,
+                adapter: "compatibility_native",
+                nativeStatErrorKind: "permission_denied",
+              },
+            },
+            "filesystem",
+          ],
+        ])("omits the kind for %s", async (_name, data, fileFailure) => {
+          const { error } = await probeWith(data);
+
+          expect(error).toMatchObject({
+            fileFailure,
+            message: desktopFileUnavailableMessage(
+              fileFailure as "filesystem" | "unknown",
+            ),
+          });
+          expect(probeRecords()).toHaveLength(1);
+          expect(probeRecords()[0]).toMatchObject({
+            failure: "native_error",
+            file_failure: fileFailure,
+          });
+          expect(probeRecords()[0]).not.toHaveProperty(
+            "receiver_native_stat_error_kind",
+          );
+          expect(probeLogs()).toHaveLength(1);
+          expect(
+            probeLogs()[0].attributes.receiver_native_stat_error_kind,
+          ).toBeUndefined();
+        });
+      });
+
       it("keeps the original failure when the log sink throws", async () => {
         emitLog.mockImplementationOnce(() => {
           throw new Error("sink unavailable");
