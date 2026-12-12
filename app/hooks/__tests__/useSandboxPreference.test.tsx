@@ -3150,6 +3150,67 @@ describe("useSandboxPreference", () => {
       });
       expect(lateUnlisten).toHaveBeenCalledTimes(1);
     });
+
+    it("does not fall through into startup_failed recovery when onTerminated fires during bridge.start()", async () => {
+      let capturedOnTerminated: ((reason: string) => void) | undefined;
+      (DesktopSandboxBridge as jest.Mock).mockImplementation((cfg: any) => {
+        capturedOnTerminated = cfg.onTerminated;
+        return {
+          start: jest.fn().mockImplementation(async () => {
+            capturedOnTerminated?.("session_replaced");
+            throw { code: 3, message: "client disconnected" };
+          }),
+          stop: jest.fn().mockResolvedValue(undefined),
+          getConnectionId: () => null,
+        };
+      });
+
+      const view = renderHook(() => useSandboxPreference(true, "user-a"));
+      await waitFor(() =>
+        expect(view.result.current.desktopBridgeStatus).toBe("failed"),
+      );
+      expect(DesktopSandboxBridge).toHaveBeenCalledTimes(1);
+      expect(
+        mockCaptureAuthenticatedEvent.mock.calls.filter(
+          ([event]) =>
+            event === "desktop_bridge_recovery_scheduled" ||
+            event === "desktop_bridge_recovery_exhausted",
+        ),
+      ).toHaveLength(0);
+      view.unmount();
+    });
+
+    it("treats LOCAL_SANDBOX_ACCESS_REVOKED as terminal without scheduling recovery or focus retries", async () => {
+      const revokedError = Object.assign(new Error("Access revoked"), {
+        data: { code: "LOCAL_SANDBOX_ACCESS_REVOKED" },
+      });
+      (DesktopSandboxBridge as jest.Mock).mockImplementation(() => ({
+        start: jest.fn().mockRejectedValue(revokedError),
+        stop: jest.fn().mockResolvedValue(undefined),
+        getConnectionId: () => null,
+      }));
+
+      const view = renderHook(() => useSandboxPreference(true, "user-a"));
+      await waitFor(() =>
+        expect(view.result.current.desktopBridgeStatus).toBe("failed"),
+      );
+      expect(DesktopSandboxBridge).toHaveBeenCalledTimes(1);
+
+      // Refocusing the window must not restart retry loops for revoked access.
+      act(() => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(DesktopSandboxBridge).toHaveBeenCalledTimes(1);
+      expect(
+        mockCaptureAuthenticatedEvent.mock.calls.filter(
+          ([event]) =>
+            event === "desktop_bridge_recovery_scheduled" ||
+            event === "desktop_bridge_recovery_exhausted",
+        ),
+      ).toHaveLength(0);
+      view.unmount();
+    });
   });
 });
 

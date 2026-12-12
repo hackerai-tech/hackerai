@@ -902,6 +902,7 @@ export function useSandboxPreference(
               async ({ DesktopSandboxBridge: DesktopSandboxBridgeClass }) => {
                 if (generation !== bridgeGeneration) return null;
 
+                let terminatedDuringStart = false;
                 const bridge = new DesktopSandboxBridgeClass({
                   relayTelemetry: bridgeTelemetry,
                   connectDesktop: (args) => connectDesktopRef.current(args),
@@ -963,6 +964,7 @@ export function useSandboxPreference(
                   },
                   onTerminated: (reason) => {
                     if (generation !== bridgeGeneration) return;
+                    terminatedDuringStart = true;
                     desktopReturnReporter.onTerminated();
                     if (activeBridge === bridge) activeBridge = null;
                     if (!isRecoverableDesktopTermination(reason)) {
@@ -1002,9 +1004,15 @@ export function useSandboxPreference(
                   if (pendingBridge === pendingEntry) pendingBridge = null;
                   pendingEntry.stopPromise ??= bridge.stop();
                   await pendingEntry.stopPromise;
-                  // A start canceled during its registration wait must not
-                  // report failure over the generation that replaced it.
-                  if (generation !== bridgeGeneration) return null;
+                  // A start canceled during its registration wait or already
+                  // handled by onTerminated must not overwrite terminal state
+                  // or double-schedule startup_failed recovery.
+                  if (
+                    generation !== bridgeGeneration ||
+                    terminatedDuringStart
+                  ) {
+                    return null;
+                  }
                   throw error;
                 }
 
@@ -1067,6 +1075,17 @@ export function useSandboxPreference(
               },
             },
           });
+          return;
+        }
+        if (
+          (error as { data?: { code?: unknown } })?.data?.code ===
+          "LOCAL_SANDBOX_ACCESS_REVOKED"
+        ) {
+          bridgeRecoveryExhausted = false;
+          bridgeRecoveryPausedOffline = false;
+          bridgeStoppedForConvexAuthRecovery = null;
+          clearBridgeRecovery(true);
+          publishBridgeState(false, "failed");
           return;
         }
         if (isUnauthenticatedConvexError(error)) {
