@@ -34,6 +34,14 @@ let posthogClient: PostHogClient | null = null;
 let posthogImportPromise: Promise<PostHogClient> | null = null;
 let authenticatedAnalyticsUserId: string | null = null;
 let identifiedAnalyticsUserId: string | null = null;
+// An opaque lifetime for in-flight diagnostics. A sign-out or account change
+// invalidates pending observations even if the same user signs back in.
+let permittedAnalyticsScope: symbol | null = null;
+
+export function getPermittedAnalyticsScope() {
+  return permittedAnalyticsScope;
+}
+
 const authenticatedAnalyticsListeners = new Set<() => void>();
 
 export function subscribeAuthenticatedAnalytics(listener: () => void) {
@@ -110,6 +118,8 @@ function captureWithPostHogClient(
           properties.version === 1) ||
         (event === "file_action_auth_diagnostic" &&
           properties.file_action_auth_diagnostic_version === 1) ||
+        (event === "project_create_auth_diagnostic" &&
+          properties.project_create_auth_diagnostic_version === 1) ||
         (event === DESKTOP_STREAM_CANCEL_NONCONFIRMATION_EVENT &&
           properties.version ===
             DESKTOP_STREAM_CANCEL_NONCONFIRMATION_VERSION)) &&
@@ -158,6 +168,7 @@ function queueAuthenticatedEvent(event: PendingAuthenticatedEvent) {
 export function setAuthenticatedAnalyticsUserId(userId: string | null) {
   if (authenticatedAnalyticsUserId === userId) return;
   authenticatedAnalyticsUserId = userId;
+  permittedAnalyticsScope = userId ? Symbol() : null;
   identifiedAnalyticsUserId = null;
   pendingAuthenticatedEvents.splice(0);
   notifyAuthenticatedAnalyticsListeners();
