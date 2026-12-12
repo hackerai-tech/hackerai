@@ -11,6 +11,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ChatLayoutListsProvider } from "@/app/contexts/ChatLayoutLists";
+import { useState } from "react";
 
 const mockUseProjects = jest.fn();
 jest.mock("@/app/hooks/useProjects", () => ({
@@ -160,6 +161,8 @@ Object.defineProperty(global, "ResizeObserver", {
 });
 
 const Page = require("../page").default as typeof import("../page").default;
+const { FindingsListProvider } =
+  require("@/app/contexts/FindingsList") as typeof import("@/app/contexts/FindingsList");
 
 describe("FindingsPage", () => {
   beforeEach(() => {
@@ -186,6 +189,37 @@ describe("FindingsPage", () => {
       continueCursor: "",
     });
     mockDownloadFile.mockResolvedValue(undefined);
+  });
+
+  it("keeps a loaded list across Schedules without reusing it for searches", () => {
+    let offline = false;
+    mockUsePaginatedQuery.mockImplementation(function usePage(_query, args) {
+      const [loaded] = useState(() => !offline);
+      const ready =
+        args !== "skip" && loaded && !(args as { search?: string }).search;
+      return {
+        results: ready ? [mockFinding] : [],
+        status: ready ? "Exhausted" : "LoadingFirstPage",
+        loadMore: jest.fn(),
+      };
+    });
+    const findings = (
+      <FindingsListProvider>
+        <Page />
+      </FindingsListProvider>
+    );
+    const view = render(findings);
+    expect(screen.getByText("Confirmed IDOR")).toBeVisible();
+    view.rerender(<FindingsListProvider>Schedules</FindingsListProvider>);
+    offline = true;
+    view.rerender(findings);
+    expect(screen.getByText("Confirmed IDOR")).toBeVisible();
+    expect(screen.getByText("1 active · 0 closed")).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Search findings"), {
+      target: { value: "unrelated" },
+    });
+    expect(screen.queryByText("Confirmed IDOR")).toBeNull();
+    expect(screen.getByText("Loading findings…")).toBeInTheDocument();
   });
 
   it("lists metadata and searches without a source-chat filter", async () => {
@@ -1154,6 +1188,24 @@ describe("FindingsPage", () => {
           ? rows.find((row) => row.finding_id === args.findingId)
           : answerQuery(ref, args),
       );
+    });
+
+    it("loads only neighboring reports and isolates a neighbor's error until selected", () => {
+      mockUseQuery.mockImplementation((ref: unknown, args: any) =>
+        args?.findingId === "finding-b"
+          ? new Error("unavailable")
+          : answerQuery(ref, args),
+      );
+      render(<Page />);
+      openRow("Alpha IDOR");
+      const requested = mockUseQuery.mock.calls.map(
+        ([, args]) => args?.findingId,
+      );
+      expect(requested).toContain("finding-b");
+      expect(requested).not.toContain("finding-c");
+      expect(screen.queryByText("Could not load finding")).toBeNull();
+      fireEvent.click(nextButton());
+      expect(screen.getByText("Could not load finding")).toBeVisible();
     });
 
     it("moves with J and K and the buttons, replacing the opened entry", async () => {

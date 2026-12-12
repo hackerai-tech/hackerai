@@ -274,6 +274,7 @@ function ScheduleRow({
 
 export function SchedulesPage() {
   const { data, error, mutate } = useFindingReports();
+  const loading = !data && !error;
   const [editor, setEditor] = useState<ReportSchedule | "new">();
   const [pending, setPending] = useState<string>();
   const [openReport, setOpenReport] = useState<{ id: string; at: number }>();
@@ -353,7 +354,7 @@ export function SchedulesPage() {
 
   return (
     <main className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-4xl space-y-5 px-4 py-6 sm:px-6">
+      <div className="@container mx-auto max-w-4xl space-y-5 px-4 py-6 sm:px-6">
         <header className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-1">
@@ -368,16 +369,29 @@ export function SchedulesPage() {
               </Button>
               <h1 className="text-xl font-semibold">Schedules</h1>
             </div>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {data?.agentEnabled
-                ? "Agent tasks that run on their own, and reports from your saved "
-                : "Reports from your saved "}
-              <Link href="/findings" className="underline underline-offset-2">
-                Findings
-              </Link>
-              .
-            </p>
+            {loading ? (
+              <div
+                aria-hidden="true"
+                className="mt-1 flex h-10 w-[29rem] max-w-full flex-col justify-center gap-2.5 @min-[29rem]:h-5"
+              >
+                <div className="h-2.5 w-full rounded bg-muted" />
+                <div className="h-2.5 w-1/3 rounded bg-muted @min-[29rem]:hidden" />
+              </div>
+            ) : (
+              <p className="mt-1 text-sm text-muted-foreground">
+                {data?.agentEnabled
+                  ? "Agent tasks that run on their own, and reports from your saved "
+                  : "Reports from your saved "}
+                <Link href="/findings" className="underline underline-offset-2">
+                  Findings
+                </Link>
+                .
+              </p>
+            )}
           </div>
+          {loading && (
+            <div aria-hidden="true" className="h-8 w-34 rounded-md bg-muted" />
+          )}
           {data?.enabled && (
             <Button size="sm" onClick={() => setEditor("new")}>
               <Plus /> New schedule
@@ -389,8 +403,23 @@ export function SchedulesPage() {
             Retry loading schedules
           </Button>
         )}
-        {!data && !error && (
-          <p className="text-sm text-muted-foreground">Loading schedules…</p>
+        {loading && (
+          <div role="status" className="flex flex-col gap-5">
+            {[0, 1].map((index) => (
+              <div
+                key={index}
+                aria-hidden="true"
+                className="flex flex-col items-start justify-between gap-3 rounded-xl border border-border px-4 py-3 @min-[32rem]:flex-row @min-[32rem]:items-center"
+              >
+                <div className="flex h-10 max-w-full flex-col justify-center gap-2">
+                  <div className="h-3 w-48 max-w-full rounded bg-muted" />
+                  <div className="h-2.5 w-16 rounded bg-muted" />
+                </div>
+                <div className="h-8 w-20 shrink-0 rounded-md bg-muted" />
+              </div>
+            ))}
+            <p className="sr-only">Loading schedules…</p>
+          </div>
         )}
         {data?.schedules.length === 0 && (
           <div className="flex min-h-40 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border p-5 text-center">
