@@ -69,6 +69,276 @@ export type DeriveChatTimelineRowsOptions = {
 
 const EMPTY_MESSAGE_IDS: ReadonlySet<string> = new Set();
 
+const REDACTED_REASONING_PATTERN = /^(\[REDACTED\])+$/;
+
+const SUBAGENT_PART_TYPES = new Set([
+  "tool-create_agent",
+  "tool-delegate_task",
+  "tool-send_message_to_agent",
+  "tool-wait_for_agent",
+  "tool-get_agent_status",
+  "tool-cancel_agent",
+  "tool-list_agents",
+]);
+
+type MessagePartContext = {
+  latestVisibleReasoningBlockStart: number;
+  diffPartByToolCallId: Map<string, unknown> | null;
+  autoReviewCountByToolCallId: Map<string, number> | null;
+  unkeyedAutoReviewCount: number;
+  subagentParts: unknown[] | null;
+};
+
+const messagePartContextCache = new WeakMap<ChatMessage, MessagePartContext>();
+
+function getMessagePartContext(message: ChatMessage): MessagePartContext {
+  const cached = messagePartContextCache.get(message);
+  if (cached) return cached;
+
+  const parts = Array.isArray(message.parts) ? message.parts : [];
+  let latestVisibleReasoningBlockStart = -1;
+  let diffPartByToolCallId: Map<string, unknown> | null = null;
+  let autoReviewCountByToolCallId: Map<string, number> | null = null;
+  let unkeyedAutoReviewCount = 0;
+  let subagentParts: unknown[] | null = null;
+
+  for (let index = 0; index < parts.length; index++) {
+    const part = parts[index] as {
+      type?: string;
+      text?: string;
+      data?: { toolCallId?: unknown };
+    };
+    const partType = part?.type;
+
+    if (partType === "reasoning" && parts[index - 1]?.type !== "reasoning") {
+      let end = index;
+      let text = part.text ?? "";
+      while (parts[end + 1]?.type === "reasoning") {
+        end++;
+        text += (parts[end] as { text?: string }).text ?? "";
+      }
+      const trimmed = text.trim();
+      if (trimmed && !REDACTED_REASONING_PATTERN.test(trimmed)) {
+        latestVisibleReasoningBlockStart = index;
+      }
+    } else if (partType === "data-diff") {
+      const toolCallId = part.data?.toolCallId;
+      if (typeof toolCallId === "string" && toolCallId.length > 0) {
+        if (!diffPartByToolCallId) diffPartByToolCallId = new Map();
+        diffPartByToolCallId.set(toolCallId, part);
+      }
+    } else if (
+      typeof partType === "string" &&
+      partType.startsWith("data-agent-auto-review-")
+    ) {
+      const toolCallId = part.data?.toolCallId;
+      if (typeof toolCallId === "string" && toolCallId.length > 0) {
+        if (!autoReviewCountByToolCallId)
+          autoReviewCountByToolCallId = new Map();
+        autoReviewCountByToolCallId.set(
+          toolCallId,
+          (autoReviewCountByToolCallId.get(toolCallId) ?? 0) + 1,
+        );
+      } else {
+        unkeyedAutoReviewCount++;
+      }
+    } else if (
+      partType === "data-subagent-lifecycle" ||
+      partType === "tool-create_agent" ||
+      partType === "tool-delegate_task"
+    ) {
+      if (!subagentParts) subagentParts = [];
+      subagentParts.push(part);
+    }
+  }
+
+  const context: MessagePartContext = {
+    latestVisibleReasoningBlockStart,
+    diffPartByToolCallId,
+    autoReviewCountByToolCallId,
+    unkeyedAutoReviewCount,
+    subagentParts,
+  };
+  messagePartContextCache.set(message, context);
+  return context;
+}
+
+function getPartToolCallId(part: unknown): string | undefined {
+  const candidate = part as {
+    toolCallId?: unknown;
+    data?: { toolCallId?: unknown };
+  };
+  const id = candidate?.data?.toolCallId ?? candidate?.toolCallId;
+  return typeof id === "string" && id.length > 0 ? id : undefined;
+}
+
+function areChunkArraysEqual(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return (left?.length ?? 0) === (right?.length ?? 0);
+  if (left.length !== right.length) return false;
+  for (let index = left.length - 1; index >= 0; index--) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+function areReasoningBlocksEqual(
+  prevParts: ChatMessage["parts"],
+  nextParts: ChatMessage["parts"],
+  startIndex: number,
+  prevLatestStart: number,
+  nextLatestStart: number,
+): boolean {
+  if ((startIndex === prevLatestStart) !== (startIndex === nextLatestStart)) {
+    return false;
+  }
+  let prevEnd = startIndex;
+  while (prevParts[prevEnd + 1]?.type === "reasoning") {
+    prevEnd++;
+  }
+  let nextEnd = startIndex;
+  while (nextParts[nextEnd + 1]?.type === "reasoning") {
+    nextEnd++;
+  }
+  if (prevEnd !== nextEnd) return false;
+  if (
+    (prevEnd === prevParts.length - 1) !==
+    (nextEnd === nextParts.length - 1)
+  ) {
+    return false;
+  }
+  for (let index = startIndex; index <= prevEnd; index++) {
+    if (prevParts[index] !== nextParts[index]) return false;
+  }
+  return true;
+}
+
+function areSubagentPartsEqual(
+  left: unknown[] | null,
+  right: unknown[] | null,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index++) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+function isActivityUnchangedForStreamingMessage(
+  previousMessage: ChatMessage,
+  nextMessage: ChatMessage,
+  previousTerminalChunks: Map<string, readonly string[]>,
+  nextTerminalChunks: Map<string, readonly string[]>,
+  activity: AgentWorkActivity,
+): boolean {
+  const part = activity.part as { type?: string; state?: string };
+  const partType = part?.type;
+
+  // Text parts in work rows can contain sandbox links resolved from message.parts.
+  if (partType === "text") return false;
+  // Active approval requests react to streaming auto-review metadata.
+  if (part?.state === "approval-requested") return false;
+
+  if (
+    partType === "tool-get_terminal_files" &&
+    previousMessage.fileDetails !== nextMessage.fileDetails
+  ) {
+    return false;
+  }
+
+  const prevContext = getMessagePartContext(previousMessage);
+  const nextContext = getMessagePartContext(nextMessage);
+
+  if (partType === "reasoning") {
+    return areReasoningBlocksEqual(
+      previousMessage.parts,
+      nextMessage.parts,
+      activity.partIndex,
+      prevContext.latestVisibleReasoningBlockStart,
+      nextContext.latestVisibleReasoningBlockStart,
+    );
+  }
+
+  if (
+    activity.groupedParts ||
+    (typeof partType === "string" && SUBAGENT_PART_TYPES.has(partType))
+  ) {
+    if (
+      !areSubagentPartsEqual(
+        prevContext.subagentParts,
+        nextContext.subagentParts,
+      )
+    ) {
+      return false;
+    }
+    if (activity.groupedParts) {
+      for (const grouped of activity.groupedParts) {
+        if (grouped.part?.type === "reasoning") {
+          if (
+            !areReasoningBlocksEqual(
+              previousMessage.parts,
+              nextMessage.parts,
+              grouped.partIndex,
+              prevContext.latestVisibleReasoningBlockStart,
+              nextContext.latestVisibleReasoningBlockStart,
+            )
+          ) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+
+  const toolCallId = getPartToolCallId(part);
+  if (toolCallId) {
+    if (
+      !areChunkArraysEqual(
+        previousTerminalChunks.get(toolCallId),
+        nextTerminalChunks.get(toolCallId),
+      )
+    ) {
+      return false;
+    }
+    if (
+      prevContext.diffPartByToolCallId?.get(toolCallId) !==
+      nextContext.diffPartByToolCallId?.get(toolCallId)
+    ) {
+      return false;
+    }
+    if (
+      (prevContext.autoReviewCountByToolCallId?.get(toolCallId) ?? 0) !==
+        (nextContext.autoReviewCountByToolCallId?.get(toolCallId) ?? 0) ||
+      prevContext.unkeyedAutoReviewCount !== nextContext.unkeyedAutoReviewCount
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function areGroupedPartsEqual(
+  left: AgentWorkActivity["groupedParts"],
+  right: AgentWorkActivity["groupedParts"],
+): boolean {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index++) {
+    if (
+      left[index].part !== right[index].part ||
+      left[index].partIndex !== right[index].partIndex
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 type FileCardProjection = { keptKey: string; message: ChatMessage };
 
 // Reusing the projected message while its source and kept files are unchanged
@@ -366,7 +636,7 @@ function isChatTimelineRowUnchanged(
     next.kind === "agent-work-header"
   ) {
     return (
-      previous.message === next.message &&
+      previous.message.id === next.message.id &&
       previous.canToggle === next.canToggle &&
       previous.durationMs === next.durationMs &&
       previous.expanded === next.expanded &&
@@ -376,19 +646,31 @@ function isChatTimelineRowUnchanged(
   }
 
   if (previous.kind === "agent-activity" && next.kind === "agent-activity") {
-    // terminalChunksByToolCallId is derived from message.parts. When the
-    // immutable message reference is unchanged, the derived terminal data is
-    // unchanged too even though the Map instance was rebuilt.
-    return (
-      previous.message === next.message &&
-      previous.part === next.part &&
-      previous.partIndex === next.partIndex &&
-      previous.isLastMessage === next.isLastMessage &&
-      previous.keepLatestReasoningOpenDuringStreaming ===
-        next.keepLatestReasoningOpenDuringStreaming &&
-      previous.suppressReasoningAutoOpen === next.suppressReasoningAutoOpen &&
-      previous.deferReasoningCollapseUntilParent ===
-        next.deferReasoningCollapseUntilParent
+    if (
+      previous.message.id !== next.message.id ||
+      previous.part !== next.part ||
+      previous.partIndex !== next.partIndex ||
+      previous.isLastMessage !== next.isLastMessage ||
+      previous.keepLatestReasoningOpenDuringStreaming !==
+        next.keepLatestReasoningOpenDuringStreaming ||
+      previous.suppressReasoningAutoOpen !== next.suppressReasoningAutoOpen ||
+      previous.deferReasoningCollapseUntilParent !==
+        next.deferReasoningCollapseUntilParent ||
+      !areGroupedPartsEqual(previous.groupedParts, next.groupedParts)
+    ) {
+      return false;
+    }
+
+    if (previous.message === next.message) {
+      return true;
+    }
+
+    return isActivityUnchangedForStreamingMessage(
+      previous.message,
+      next.message,
+      previous.terminalChunksByToolCallId,
+      next.terminalChunksByToolCallId,
+      next,
     );
   }
 
@@ -396,21 +678,38 @@ function isChatTimelineRowUnchanged(
     previous.kind === "agent-tool-group" &&
     next.kind === "agent-tool-group"
   ) {
-    return (
-      previous.message === next.message &&
-      previous.isLastMessage === next.isLastMessage &&
-      previous.restored === next.restored &&
-      previous.settled === next.settled &&
-      previous.summary === next.summary &&
-      previous.activities.length === next.activities.length &&
-      previous.activities.every((activity, index) => {
+    if (
+      previous.message.id !== next.message.id ||
+      previous.isLastMessage !== next.isLastMessage ||
+      previous.restored !== next.restored ||
+      previous.settled !== next.settled ||
+      previous.summary !== next.summary ||
+      previous.activities.length !== next.activities.length ||
+      !previous.activities.every((activity, index) => {
         const nextActivity = next.activities[index];
         return (
           activity.id === nextActivity?.id &&
           activity.part === nextActivity.part &&
-          activity.partIndex === nextActivity.partIndex
+          activity.partIndex === nextActivity.partIndex &&
+          areGroupedPartsEqual(activity.groupedParts, nextActivity.groupedParts)
         );
       })
+    ) {
+      return false;
+    }
+
+    if (previous.message === next.message) {
+      return true;
+    }
+
+    return next.activities.every((activity) =>
+      isActivityUnchangedForStreamingMessage(
+        previous.message,
+        next.message,
+        previous.terminalChunksByToolCallId,
+        next.terminalChunksByToolCallId,
+        activity,
+      ),
     );
   }
 

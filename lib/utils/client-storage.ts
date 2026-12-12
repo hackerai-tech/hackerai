@@ -1070,6 +1070,73 @@ function limitComputerTabs<T>(tabs: T[], isActive: (tab: T) => boolean): T[] {
   return recent;
 }
 
+const arePersistedComputerSidebarStatesEqual = (
+  left: PersistedChatComputerSidebarState,
+  right: Omit<PersistedChatComputerSidebarState, "updatedAt">,
+): boolean => {
+  if (
+    left.open !== right.open ||
+    left.activeTab !== right.activeTab ||
+    left.activityToolCallId !== right.activityToolCallId ||
+    left.activityIndex !== right.activityIndex ||
+    left.filesSource !== right.filesSource ||
+    left.workspacePath !== right.workspacePath ||
+    left.workspaceTree !== right.workspaceTree ||
+    left.workspaceGrid !== right.workspaceGrid ||
+    left.subagentListOwner !== right.subagentListOwner ||
+    left.nestedView?.kind !== right.nestedView?.kind
+  ) {
+    return false;
+  }
+
+  if (
+    left.subagentList?.parentMessageId !==
+      right.subagentList?.parentMessageId ||
+    left.subagentList?.toolCallId !== right.subagentList?.toolCallId
+  ) {
+    return false;
+  }
+
+  const leftCaptured = left.capturedTabs;
+  const rightCaptured = right.capturedTabs;
+  if ((leftCaptured?.length ?? 0) !== (rightCaptured?.length ?? 0)) {
+    return false;
+  }
+  if (leftCaptured && rightCaptured) {
+    for (let i = 0; i < leftCaptured.length; i++) {
+      if (
+        leftCaptured[i].capturedId !== rightCaptured[i].capturedId ||
+        leftCaptured[i].name !== rightCaptured[i].name
+      ) {
+        return false;
+      }
+    }
+  }
+
+  const leftSubagents = left.subagentTabs;
+  const rightSubagents = right.subagentTabs;
+  if ((leftSubagents?.length ?? 0) !== (rightSubagents?.length ?? 0)) {
+    return false;
+  }
+  if (leftSubagents && rightSubagents) {
+    for (let i = 0; i < leftSubagents.length; i++) {
+      if (
+        leftSubagents[i].key !== rightSubagents[i].key ||
+        leftSubagents[i].subagentId !== rightSubagents[i].subagentId ||
+        leftSubagents[i].parentMessageId !==
+          rightSubagents[i].parentMessageId ||
+        leftSubagents[i].toolCallId !== rightSubagents[i].toolCallId ||
+        leftSubagents[i].resolvedParentMessageId !==
+          rightSubagents[i].resolvedParentMessageId
+      ) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+};
+
 export const writeChatComputerSidebarState = (
   chatId: string,
   state: Omit<PersistedChatComputerSidebarState, "open" | "updatedAt">,
@@ -1077,12 +1144,14 @@ export const writeChatComputerSidebarState = (
 ): void => {
   if (!isBrowser() || !chatId) return;
   const current = readChatComputerSidebarStore();
-  const baseEntries: Record<string, PersistedChatComputerSidebarState> =
-    userId && current.userId && current.userId !== userId
-      ? Object.create(null)
-      : Object.assign(Object.create(null), current.entries);
-
-  baseEntries[chatId] = {
+  const switchedUser = Boolean(
+    userId && current.userId && current.userId !== userId,
+  );
+  const nextUserId = userId ?? current.userId;
+  const nextStateWithoutTimestamp: Omit<
+    PersistedChatComputerSidebarState,
+    "updatedAt"
+  > = {
     ...state,
     ...(state.capturedTabs && {
       capturedTabs: limitComputerTabs(
@@ -1097,11 +1166,32 @@ export const writeChatComputerSidebarState = (
       ),
     }),
     open: true,
+  };
+
+  if (
+    !switchedUser &&
+    current.userId === nextUserId &&
+    Object.hasOwn(current.entries, chatId) &&
+    arePersistedComputerSidebarStatesEqual(
+      current.entries[chatId],
+      nextStateWithoutTimestamp,
+    )
+  ) {
+    return;
+  }
+
+  const baseEntries: Record<string, PersistedChatComputerSidebarState> =
+    switchedUser
+      ? Object.create(null)
+      : Object.assign(Object.create(null), current.entries);
+
+  baseEntries[chatId] = {
+    ...nextStateWithoutTimestamp,
     updatedAt: Date.now(),
   };
 
   writeChatComputerSidebarStore({
-    ...((userId ?? current.userId) ? { userId: userId ?? current.userId } : {}),
+    ...(nextUserId ? { userId: nextUserId } : {}),
     entries: baseEntries,
   });
 };

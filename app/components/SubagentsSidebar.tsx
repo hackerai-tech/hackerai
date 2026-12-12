@@ -109,11 +109,17 @@ const formatElapsed = (start: number, end: number): string => {
 
 // Keep clock ticks in the label so they do not rerender the sidebar, rows,
 // or the selected child's transcript and subscriptions.
-const ElapsedTime = ({ child }: { child: ChildSummary }) => {
+const ElapsedTime = ({
+  child,
+  shown = true,
+}: {
+  child: ChildSummary;
+  shown?: boolean;
+}) => {
   const [fallbackNow] = useState(Date.now);
   const active = isActive(child.status);
   const completedAt = child.completed_at;
-  const shouldTick = active && completedAt === undefined;
+  const shouldTick = shown && active && completedAt === undefined;
   const now = useVisibleSecondTick(shouldTick);
 
   return formatElapsed(
@@ -180,11 +186,17 @@ const childDescription = (child: ChildSummary): string =>
   child.objective ??
   "No task summary yet";
 
-const StatusIcon = ({ child }: { child: ChildSummary }) => {
+const StatusIcon = ({
+  child,
+  shown = true,
+}: {
+  child: ChildSummary;
+  shown?: boolean;
+}) => {
   if (isActive(child.status)) {
     return (
       <LoaderCircle
-        className="h-5 w-5 animate-spin text-foreground motion-reduce:animate-none"
+        className={`h-5 w-5 text-foreground ${shown ? "animate-spin motion-reduce:animate-none" : ""}`}
         aria-hidden
       />
     );
@@ -200,9 +212,11 @@ const StatusIcon = ({ child }: { child: ChildSummary }) => {
 
 const ChildRow = ({
   child,
+  shown = true,
   onOpen,
 }: {
   child: ChildSummary;
+  shown?: boolean;
   onOpen: () => void;
 }) => (
   <button
@@ -212,7 +226,7 @@ const ChildRow = ({
     aria-label={`Open ${childTitle(child)}, ${childRowStatusLabel(child)}`}
   >
     <div className="flex h-9 w-9 shrink-0 items-center justify-center">
-      <StatusIcon child={child} />
+      <StatusIcon child={child} shown={shown} />
     </div>
     <div className="min-w-0 flex-1">
       <div
@@ -231,7 +245,7 @@ const ChildRow = ({
     <div className="ml-2 shrink-0 text-right text-xs tabular-nums text-muted-foreground">
       <div>{childRowStatusLabel(child)}</div>
       <div className="mt-1">
-        <ElapsedTime child={child} />
+        <ElapsedTime child={child} shown={shown} />
       </div>
     </div>
   </button>
@@ -1106,16 +1120,18 @@ const useListOpenedTelemetry = (parentMessageId: string, resolved = true) => {
 
 const RunSections = ({
   runs,
+  shown = true,
   onOpen,
 }: {
   runs: ChildSummary[] | undefined;
+  shown?: boolean;
   onOpen: (child: ChildSummary) => void;
 }) => {
   if (runs === undefined) {
     return (
       <div className="flex h-32 items-center justify-center gap-2 text-sm text-muted-foreground">
         <LoaderCircle
-          className="h-4 w-4 animate-spin motion-reduce:animate-none"
+          className={`h-4 w-4 ${shown ? "animate-spin motion-reduce:animate-none" : ""}`}
           aria-hidden
         />
         Loading subagents…
@@ -1141,6 +1157,7 @@ const RunSections = ({
               <ChildRow
                 key={child.subagent_id}
                 child={child}
+                shown={shown}
                 onOpen={() => onOpen(child)}
               />
             ))
@@ -1166,6 +1183,7 @@ const RunSections = ({
               <ChildRow
                 key={child.subagent_id}
                 child={child}
+                shown={shown}
                 onOpen={() => onOpen(child)}
               />
             ))
@@ -1180,7 +1198,13 @@ const RunSections = ({
   );
 };
 
-const RunStatus = ({ child }: { child: ChildSummary }) => {
+const RunStatus = ({
+  child,
+  shown = true,
+}: {
+  child: ChildSummary;
+  shown?: boolean;
+}) => {
   const [canceling, setCanceling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
 
@@ -1208,11 +1232,11 @@ const RunStatus = ({ child }: { child: ChildSummary }) => {
     <div className="border-b border-border/30 px-1 py-3">
       <div className="flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2 text-sm">
-          <StatusIcon child={child} />
+          <StatusIcon child={child} shown={shown} />
           <span className="font-medium">{statusLabel(child)}</span>
           <span className="text-muted-foreground">·</span>
           <span className="tabular-nums text-muted-foreground">
-            <ElapsedTime key={child.subagent_id} child={child} />
+            <ElapsedTime key={child.subagent_id} child={child} shown={shown} />
           </span>
           {outcomeLabel(child) && (
             <>
@@ -1264,15 +1288,19 @@ type TabSummaryRow = {
 export const useSubagentTabSummaries = (
   listParentMessageId: string | undefined,
   subagentIds: string[],
+  enabled = true,
 ): { activeCount: number; summaries: Map<string, SubagentTabSummary> } => {
   const runs = useQuery(
     api.subagents.listForParentMessage,
-    listParentMessageId ? { parentMessageId: listParentMessageId } : "skip",
+    enabled && listParentMessageId
+      ? { parentMessageId: listParentMessageId }
+      : "skip",
   ) as ChildSummary[] | undefined;
   const fallbackIds = useMemo(() => {
+    if (!enabled) return [];
     if (listParentMessageId && runs === undefined) return [];
     return subagentIds.filter((subagentId) => !matchRun(runs, subagentId));
-  }, [listParentMessageId, runs, subagentIds]);
+  }, [enabled, listParentMessageId, runs, subagentIds]);
   const requests = useMemo(
     () =>
       Object.fromEntries(
@@ -1340,21 +1368,29 @@ export const SubagentTabIcon = ({ status }: { status?: SubagentStatus }) => {
 /** The Subagents tab in Computer: active and finished children of one turn. */
 export const SubagentListPanel = ({
   content,
+  shown = true,
   onOpen,
 }: {
   content: SidebarSubagents;
+  shown?: boolean;
   onOpen: (subagentId: string) => void;
 }) => {
-  const runs = useQuery(api.subagents.listForParentMessage, {
-    parentMessageId: content.parentMessageId,
-  }) as ChildSummary[] | undefined;
-  useListOpenedTelemetry(content.parentMessageId);
+  const runs = useQuery(
+    api.subagents.listForParentMessage,
+    shown ? { parentMessageId: content.parentMessageId } : "skip",
+  ) as ChildSummary[] | undefined;
+  useListOpenedTelemetry(content.parentMessageId, shown);
+  if (!shown) return null;
   return (
     <div
       className="h-full min-h-0 overflow-y-auto px-1 py-2"
       aria-live="polite"
     >
-      <RunSections runs={runs} onOpen={(child) => onOpen(child.subagent_id)} />
+      <RunSections
+        runs={runs}
+        shown={shown}
+        onOpen={(child) => onOpen(child.subagent_id)}
+      />
     </div>
   );
 };
@@ -1475,7 +1511,7 @@ export const SubagentTabPanel = ({
         </div>
         {closeButton}
       </div>
-      <RunStatus key={selected.subagent_id} child={selected} />
+      <RunStatus key={selected.subagent_id} child={selected} shown={shown} />
       <Transcript
         child={selected}
         sidebarContent={transcriptContent}

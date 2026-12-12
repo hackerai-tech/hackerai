@@ -113,8 +113,12 @@ jest.mock("../MessagePartHandler", () => ({
   ),
 }));
 
-const { SubagentsSidebar, SubagentTabPanel, useSubagentTabSummaries } =
-  require("../SubagentsSidebar") as typeof import("../SubagentsSidebar");
+const {
+  SubagentListPanel,
+  SubagentsSidebar,
+  SubagentTabPanel,
+  useSubagentTabSummaries,
+} = require("../SubagentsSidebar") as typeof import("../SubagentsSidebar");
 
 const activeChild = {
   subagent_id: "sa_active",
@@ -1670,5 +1674,79 @@ describe("SubagentsSidebar", () => {
       expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled(),
     );
     delete (globalThis as { fetch?: typeof fetch }).fetch;
+  });
+
+  it("skips Convex subscriptions and 1 Hz elapsed timers when subagent panels are hidden", () => {
+    jest.useFakeTimers();
+    const setIntervalSpy = jest.spyOn(globalThis, "setInterval");
+    try {
+      mockUseQuery.mockImplementation((query: string, args: unknown) => {
+        if (args === "skip") return undefined;
+        if (query === "getOwned") return activeChild;
+        if (query === "listForParentMessage") return [activeChild];
+        return undefined;
+      });
+
+      // 1. SubagentListPanel hidden skips listForParentMessage and renders nothing.
+      const { container: listContainer } = render(
+        <SubagentListPanel
+          content={{
+            kind: "subagents",
+            parentMessageId: "parent-message",
+            toolCallId: "tool-1",
+          }}
+          shown={false}
+          onOpen={jest.fn()}
+        />,
+      );
+      expect(listContainer).toBeEmptyDOMElement();
+      expect(mockUseQuery).toHaveBeenCalledWith("listForParentMessage", "skip");
+
+      // 2. useSubagentTabSummaries disabled skips listForParentMessage and fallback queries.
+      mockUseQuery.mockClear();
+      const SummaryProbe = () => {
+        useSubagentTabSummaries("parent-message", ["sa_active"], false);
+        return null;
+      };
+      render(<SummaryProbe />);
+      expect(mockUseQuery).toHaveBeenCalledWith("listForParentMessage", "skip");
+      expect(mockUseQuery).not.toHaveBeenCalledWith(
+        "getTabSummaryOwned",
+        expect.anything(),
+      );
+
+      // 3. SubagentTabPanel stops ticking when hidden after being viewed.
+      const { rerender } = render(
+        <SubagentTabPanel
+          subagentId="sa_active"
+          content={{
+            kind: "subagents",
+            parentMessageId: "parent-message",
+            toolCallId: "tool-1",
+          }}
+          shown={true}
+          computerOpen={true}
+        />,
+      );
+      expect(setIntervalSpy).toHaveBeenCalled();
+
+      setIntervalSpy.mockClear();
+      rerender(
+        <SubagentTabPanel
+          subagentId="sa_active"
+          content={{
+            kind: "subagents",
+            parentMessageId: "parent-message",
+            toolCallId: "tool-1",
+          }}
+          shown={false}
+          computerOpen={false}
+        />,
+      );
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      setIntervalSpy.mockRestore();
+      jest.useRealTimers();
+    }
   });
 });

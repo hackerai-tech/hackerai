@@ -94,6 +94,7 @@ describe("MainSidebar", () => {
     const expandedContent = screen.getByTestId("sidebar-chat-list-visibility");
     expect(expandedContent).toHaveClass("visible", "opacity-100", "delay-200");
     expect(expandedContent).toHaveAttribute("aria-hidden", "false");
+    expect(expandedContent).not.toHaveAttribute("data-sidebar-list-hidden");
     expect(screen.getByTestId("sidebar-chat-sections")).toBeInTheDocument();
     expect(screen.getByTestId("sidebar-chat-sections")).toHaveAttribute(
       "data-pagination-enabled",
@@ -111,6 +112,10 @@ describe("MainSidebar", () => {
     );
     expect(collapsedContent).toHaveAttribute("aria-hidden", "true");
     expect(collapsedContent).toHaveAttribute("inert");
+    expect(collapsedContent).toHaveAttribute(
+      "data-sidebar-list-hidden",
+      "true",
+    );
     expect(screen.getByTestId("sidebar-chat-sections")).toBeInTheDocument();
     expect(screen.getByTestId("sidebar-chat-sections")).toHaveAttribute(
       "data-pagination-enabled",

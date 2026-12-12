@@ -1161,3 +1161,48 @@ it("restores Files tab at Workspace source and exact directory path without clob
     "true",
   );
 });
+
+it("does not re-emit workspace persistence on streaming chunks for the same active tool", () => {
+  const onWorkspaceStateChange = jest.fn();
+  const makeStreamingMessages = (chunkCount: number): ChatMessage[] => [
+    {
+      id: "assistant-1",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-run_terminal_cmd",
+          toolCallId: "tc-stream",
+          state: "input-available",
+          input: { command: "tail -f log" },
+        } as any,
+        ...Array.from({ length: chunkCount }, (_, i) => ({
+          type: "data-terminal",
+          data: { toolCallId: "tc-stream", terminal: `line ${i}\n` },
+        })),
+      ],
+    } as ChatMessage,
+  ];
+
+  const { rerender } = render(
+    <ComputerWorkspace
+      {...props}
+      messages={makeStreamingMessages(1)}
+      selection={null}
+      onWorkspaceStateChange={onWorkspaceStateChange}
+    />,
+  );
+  expect(onWorkspaceStateChange).toHaveBeenCalledTimes(1);
+
+  for (let chunk = 2; chunk <= 6; chunk += 1) {
+    rerender(
+      <ComputerWorkspace
+        {...props}
+        messages={makeStreamingMessages(chunk)}
+        selection={null}
+        onWorkspaceStateChange={onWorkspaceStateChange}
+      />,
+    );
+  }
+
+  expect(onWorkspaceStateChange).toHaveBeenCalledTimes(1);
+});

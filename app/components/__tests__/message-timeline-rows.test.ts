@@ -755,6 +755,110 @@ describe("deriveChatTimelineRows", () => {
     ).not.toBe(first.result.find((row) => row.kind === "agent-tool-group"));
   });
 
+  it("preserves settled work rows and header identity while later parts stream on the active message", () => {
+    const settledReasoning = {
+      type: "reasoning",
+      text: "Checked endpoints",
+      state: "done",
+    };
+    const settledRead = {
+      type: "tool-read_file",
+      toolCallId: "read-1",
+      output: "contents",
+      state: "output-available",
+    };
+    const settledShell = {
+      type: "tool-run_terminal_cmd",
+      toolCallId: "shell-1",
+      input: { command: "id" },
+      output: { result: { stdout: "uid=0\n", exitCode: 0 } },
+      state: "output-available",
+    };
+    const liveShell = {
+      type: "tool-run_terminal_cmd",
+      toolCallId: "shell-live",
+      input: { command: "nmap target" },
+      state: "input-available",
+    };
+    const baseParts = [
+      { type: "step-start" },
+      settledReasoning,
+      settledRead,
+      settledShell,
+      {
+        type: "data-terminal",
+        data: { toolCallId: "shell-1", terminal: "uid=0\n" },
+      },
+      { type: "step-start" },
+      liveShell,
+    ];
+    const deriveStreaming = (parts: unknown[]) =>
+      deriveChatTimelineRows({
+        messages: [agentMessage(parts as ChatMessage["parts"])],
+        status: "streaming",
+        lastAssistantMessageIndex: 0,
+        expandedAgentMessageIds: new Set(),
+      });
+
+    const first = stabilizeChatTimelineRows(
+      deriveStreaming(baseParts),
+      createStableChatTimelineRowsState(),
+    );
+    const second = stabilizeChatTimelineRows(
+      deriveStreaming([
+        ...baseParts,
+        {
+          type: "data-terminal",
+          data: { toolCallId: "shell-live", terminal: "open 443/tcp\n" },
+        },
+      ]),
+      first,
+    );
+
+    const byId = (state: typeof first) =>
+      new Map(state.result.map((row) => [row.id, row]));
+    const firstById = byId(first);
+    const secondById = byId(second);
+
+    const headerId = "work-header:agent-1";
+    const settledGroup = first.result.find(
+      (row) => row.kind === "agent-tool-group",
+    )!;
+    const settledReasoningRow = first.result.find(
+      (row) => row.kind === "agent-activity" && row.part === settledReasoning,
+    )!;
+    const liveShellRow = first.result.find(
+      (row) =>
+        (row.kind === "agent-activity" && row.part === liveShell) ||
+        (row.kind === "agent-tool-group" &&
+          row.activities.some((activity) => activity.part === liveShell)),
+    )!;
+
+    // Header, settled reasoning, and settled tool group keep object identity across live chunks.
+    expect(secondById.get(headerId)).toBe(firstById.get(headerId));
+    expect(secondById.get(settledGroup.id)).toBe(settledGroup);
+    expect(secondById.get(settledReasoningRow.id)).toBe(settledReasoningRow);
+    // Live tool receiving new terminal chunks invalidates as expected.
+    expect(secondById.get(liveShellRow.id)).not.toBe(liveShellRow);
+
+    // Adding a newer reasoning block invalidates the earlier reasoning row so it can collapse.
+    const third = stabilizeChatTimelineRows(
+      deriveStreaming([
+        ...baseParts,
+        {
+          type: "data-terminal",
+          data: { toolCallId: "shell-live", terminal: "open 443/tcp\n" },
+        },
+        { type: "reasoning", text: "New reasoning block", state: "streaming" },
+      ]),
+      second,
+    );
+    expect(byId(third).get(settledReasoningRow.id)).not.toBe(
+      settledReasoningRow,
+    );
+    expect(byId(third).get(settledGroup.id)).toBe(settledGroup);
+  });
+
   describe("generated file cards across a recovered Agent response", () => {
     const fileA = {
       fileId: "file-a",

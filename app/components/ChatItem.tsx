@@ -857,50 +857,52 @@ const ChatItem: React.FC<ChatItemProps> = ({
       </div>
 
       {/* Rename Dialog */}
-      <Dialog open={showRenameDialog} onOpenChange={setShowRenameDialog}>
-        <DialogContent className="sm:max-w-[425px]">
-          <DialogHeader>
-            <DialogTitle>Rename Task</DialogTitle>
-            <DialogDescription>
-              Enter a new name for this task.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-4 py-4">
-            <Label htmlFor={renameInputId}>Task name</Label>
-            <Input
-              ref={inputRef}
-              id={renameInputId}
-              name="taskTitle"
-              autoComplete="off"
-              value={editTitle}
-              onChange={(e) => setEditTitle(e.target.value)}
-              onKeyDown={handleInputKeyDown}
-              disabled={isRenaming}
-              placeholder="Task name…"
-              maxLength={100}
-              className="w-full"
-              autoFocus={isMobile === false}
-            />
-          </div>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={handleCancelRename}
-              disabled={isRenaming}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              onClick={handleSaveRename}
-              disabled={isRenaming || !editTitle.trim()}
-            >
-              {isRenaming ? "Saving…" : "Save"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {showRenameDialog ? (
+        <Dialog open={showRenameDialog} onOpenChange={setShowRenameDialog}>
+          <DialogContent className="sm:max-w-[425px]">
+            <DialogHeader>
+              <DialogTitle>Rename Task</DialogTitle>
+              <DialogDescription>
+                Enter a new name for this task.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="grid gap-4 py-4">
+              <Label htmlFor={renameInputId}>Task name</Label>
+              <Input
+                ref={inputRef}
+                id={renameInputId}
+                name="taskTitle"
+                autoComplete="off"
+                value={editTitle}
+                onChange={(e) => setEditTitle(e.target.value)}
+                onKeyDown={handleInputKeyDown}
+                disabled={isRenaming}
+                placeholder="Task name…"
+                maxLength={100}
+                className="w-full"
+                autoFocus={isMobile === false}
+              />
+            </div>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleCancelRename}
+                disabled={isRenaming}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                onClick={handleSaveRename}
+                disabled={isRenaming || !editTitle.trim()}
+              >
+                {isRenaming ? "Saving…" : "Save"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
 
       {/* Share Dialog */}
       {showShareDialog && (
@@ -934,52 +936,56 @@ const ChatItem: React.FC<ChatItemProps> = ({
       ) : null}
 
       {/* Delete Confirmation Dialog */}
-      <AlertDialog
-        pending={isDeleting}
-        open={showDeleteDialog}
-        onOpenChange={setShowDeleteDialog}
-      >
-        <AlertDialogContent onClick={(e) => e.stopPropagation()}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete task?</AlertDialogTitle>
-            <AlertDialogDescription asChild>
-              <div>
-                <p>
-                  This will delete <strong>{taskTitle}</strong>.
-                </p>
-                <p className="mt-2 text-sm text-muted-foreground">
-                  Visit{" "}
-                  <button
-                    type="button"
-                    className="underline hover:text-foreground"
-                    disabled={isDeleting}
-                    onClick={() => {
-                      setShowDeleteDialog(false);
-                      openSettingsDialog();
-                    }}
-                  >
-                    settings
-                  </button>{" "}
-                  to delete any notes saved during this task.
-                </p>
-              </div>
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={isDeleting}>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={(event) => {
-                event.preventDefault();
-                void handleDeleteConfirm();
-              }}
-              disabled={isDeleting}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            >
-              {isDeleting ? "Deleting…" : "Delete"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      {showDeleteDialog ? (
+        <AlertDialog
+          pending={isDeleting}
+          open={showDeleteDialog}
+          onOpenChange={setShowDeleteDialog}
+        >
+          <AlertDialogContent onClick={(e) => e.stopPropagation()}>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Delete task?</AlertDialogTitle>
+              <AlertDialogDescription asChild>
+                <div>
+                  <p>
+                    This will delete <strong>{taskTitle}</strong>.
+                  </p>
+                  <p className="mt-2 text-sm text-muted-foreground">
+                    Visit{" "}
+                    <button
+                      type="button"
+                      className="underline hover:text-foreground"
+                      disabled={isDeleting}
+                      onClick={() => {
+                        setShowDeleteDialog(false);
+                        openSettingsDialog();
+                      }}
+                    >
+                      settings
+                    </button>{" "}
+                    to delete any notes saved during this task.
+                  </p>
+                </div>
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={isDeleting}>
+                Cancel
+              </AlertDialogCancel>
+              <AlertDialogAction
+                onClick={(event) => {
+                  event.preventDefault();
+                  void handleDeleteConfirm();
+                }}
+                disabled={isDeleting}
+                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              >
+                {isDeleting ? "Deleting…" : "Delete"}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      ) : null}
     </div>
   );
 };

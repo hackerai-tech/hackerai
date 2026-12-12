@@ -785,4 +785,41 @@ describe("per-chat Computer sidebar state storage", () => {
       nowSpy.mockRestore();
     }
   });
+
+  it("skips redundant localStorage writes when persisted sidebar fields have not changed", () => {
+    const state = {
+      activeTab: "activity",
+      activityToolCallId: "tc-1",
+      activityIndex: 2,
+      filesSource: "workspace" as const,
+      workspacePath: "src",
+      workspaceTree: true,
+      workspaceGrid: false,
+      capturedTabs: [{ capturedId: "cap-1", name: "report.md" }],
+    };
+    const setItemSpy = jest.spyOn(Storage.prototype, "setItem");
+    try {
+      writeChatComputerSidebarState("chat-1", state, "user-1");
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+      // Repeated streaming-chunk writes with identical fields must not rewrite localStorage.
+      writeChatComputerSidebarState("chat-1", { ...state }, "user-1");
+      writeChatComputerSidebarState("chat-1", { ...state }, "user-1");
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+
+      // Actual navigation changes still persist immediately.
+      writeChatComputerSidebarState(
+        "chat-1",
+        { ...state, activityToolCallId: "tc-2", activityIndex: 3 },
+        "user-1",
+      );
+      expect(setItemSpy).toHaveBeenCalledTimes(2);
+      expect(readChatComputerSidebarState("chat-1", "user-1")).toMatchObject({
+        activityToolCallId: "tc-2",
+        activityIndex: 3,
+      });
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
 });

@@ -471,6 +471,13 @@ html[data-app-hidden="true"] *::after {
   transition-duration: 0s !important;
 }
 
+/* WebKit keeps CSS animations ticking inside visibility:hidden subtrees. */
+[data-sidebar-list-hidden="true"] *,
+[data-sidebar-list-hidden="true"] *::before,
+[data-sidebar-list-hidden="true"] *::after {
+  animation-play-state: paused !important;
+}
+
 /* Scrollbar Styles */
 
 /* Firefox. WebKit and Chromium ignore every ::-webkit-scrollbar rule once
