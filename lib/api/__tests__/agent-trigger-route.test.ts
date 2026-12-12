@@ -4401,6 +4401,140 @@ describe("goal reservations on oversized dispatch", () => {
       expect(mockTriggerTask).not.toHaveBeenCalled();
     },
   );
+
+  describe("goal resume before the current run settles", () => {
+    const { sessions } = require("@trigger.dev/sdk");
+    const UNSETTLED = "Wait for the current run to settle before resuming";
+    const resume = { action: "resume", expectedGeneration: 5 };
+    const send = (
+      endpoint: "/api/agent" | "/api/agent-long",
+      goal: Record<string, unknown> = resume,
+    ) =>
+      createAgentTriggerPost({ endpoint })({
+        headers: new Headers(),
+        cookies: { get: () => undefined },
+        json: async () => ({
+          chatId: "goal-chat",
+          messages: [
+            {
+              id: "input",
+              role: "user",
+              parts: [{ type: "text", text: "Resume goal" }],
+            },
+          ],
+          goal,
+          agentPermissionMode: "full_access",
+        }),
+      } as any);
+    beforeEach(() => {
+      persistedChats.set("goal-chat", { id: "goal-chat", user_id: "owner" });
+      jest.spyOn(console, "error").mockImplementation(() => {});
+    });
+    afterEach(() => jest.restoreAllMocks());
+
+    it.each(["/api/agent", "/api/agent-long"] as const)(
+      "returns 409 from %s before saving, releasing or dispatching",
+      async (endpoint) => {
+        mockGoalMutation.mockRejectedValueOnce(new ConvexError(UNSETTLED));
+        const response = await send(endpoint);
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({
+          code: "bad_request:api",
+          message:
+            "The request couldn't be processed. Please check your input and try again.",
+          cause:
+            "Check /goal status. If a run is active, wait for it to finish before resuming.",
+        });
+        // The refused resume is the only goal write: nothing to release.
+        expect(mockGoalMutation).toHaveBeenCalledTimes(1);
+        expect(mockGoalMutation).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ action: "resume", generation: 5 }),
+        );
+        expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each<[string, unknown, Record<string, unknown>, boolean]>([
+      [
+        "a goal start refused with the same data",
+        new ConvexError(UNSETTLED),
+        {
+          action: "start",
+          expectedGeneration: 7,
+          objective: "Create marker",
+          criteria: ["Marker exists"],
+          maxRuns: 1,
+        },
+        false,
+      ],
+      [
+        "a new chat's resume refused after its message is saved",
+        new ConvexError(UNSETTLED),
+        resume,
+        true,
+      ],
+      [
+        "another resume ConvexError",
+        new ConvexError("Goal changed. Reload before changing it."),
+        resume,
+        false,
+      ],
+      [
+        "a plain Error carrying the same data",
+        Object.assign(new Error(UNSETTLED), { data: UNSETTLED }),
+        resume,
+        false,
+      ],
+      [
+        "a ConvexError with an accessor instead of server data",
+        Object.defineProperty(new ConvexError("Other"), "data", {
+          get: () => UNSETTLED,
+        }),
+        resume,
+        false,
+      ],
+      [
+        "a ConvexError whose data only contains the message",
+        new ConvexError({ message: UNSETTLED }),
+        resume,
+        false,
+      ],
+    ])("keeps the generic 500 for %s", async (_, failure, goal, newChat) => {
+      if (newChat) persistedChats.clear();
+      mockGoalMutation.mockRejectedValueOnce(failure);
+      const response = await send("/api/agent", goal);
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({
+        code: "bad_request:api",
+        message: "Something went wrong. Please try again later.",
+        cause: "Failed to start agent run",
+      });
+      expect(mockGoalMutation).toHaveBeenCalledTimes(1);
+      expect(mockHandleInitialChatAndUserMessage).toHaveBeenCalledTimes(
+        newChat ? 1 : 0,
+      );
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+    });
+
+    it("releases the reservation and keeps the 500 for the same error during persistence", async () => {
+      mockHandleInitialChatAndUserMessage.mockRejectedValueOnce(
+        new ConvexError(UNSETTLED),
+      );
+      expect((await send("/api/agent")).status).toBe(500);
+      expect(mockGoalMutation).toHaveBeenCalledTimes(2);
+      expect(mockGoalMutation).toHaveBeenLastCalledWith(expect.anything(), {
+        serviceKey: "synthetic",
+        chatId: "goal-chat",
+        userId: "owner",
+        generation: 1,
+      });
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+    });
+  });
 });
 
 describe("goal reconciliation failures at Agent start", () => {
