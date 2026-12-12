@@ -2046,10 +2046,14 @@ describe("POST /api/subscription/webhook", () => {
 
     function mockCreditCoveredRenewal({
       team = false,
+      members = ["user_credit"],
+      metadata = { userId: "user_credit", workOSOrganizationId: "org_credit" },
       invoice: invoiceOverrides = {},
       line: lineOverrides = {},
     }: {
       team?: boolean;
+      members?: readonly string[];
+      metadata?: Record<string, string>;
       invoice?: Record<string, unknown>;
       line?: Record<string, unknown>;
     } = {}) {
@@ -2095,14 +2099,14 @@ describe("POST /api/subscription/webhook", () => {
       mockListMemberships.mockResolvedValue({
         autoPagination: jest
           .fn()
-          .mockResolvedValue([{ userId: "user_credit" }]),
+          .mockResolvedValue(members.map((userId) => ({ userId }))),
       } as never);
       mockRetrieveSubscription.mockResolvedValue({
         id: "sub_credit",
         customer: "cus_credit",
         status: "active",
         latest_invoice: "in_credit",
-        metadata: {},
+        metadata,
         items: {
           data: [
             {
@@ -2125,6 +2129,29 @@ describe("POST /api/subscription/webhook", () => {
         },
       } as never);
     }
+
+    it.each([
+      ["multiple active members", { members: ["user_credit", "user_other"] }],
+      ["a different member", { members: ["user_other"] }],
+      ["missing payer metadata", { metadata: {} }],
+      [
+        "another organization",
+        {
+          metadata: {
+            userId: "user_credit",
+            workOSOrganizationId: "org_other",
+          },
+        },
+      ],
+    ] as const)(
+      "skips an ambiguous personal renewal with %s",
+      async (_, overrides) => {
+        mockCreditCoveredRenewal(overrides);
+        const { POST } = await import("../route");
+        expect((await POST(makeWebhookRequest())).status).toBe(200);
+        expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+      },
+    );
 
     it("keeps credit-only team invoices out of the seat debt reset path", async () => {
       mockCreditCoveredRenewal({ team: true });

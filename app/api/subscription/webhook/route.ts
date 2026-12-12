@@ -1257,6 +1257,22 @@ async function customerBalanceRenewalResetMode(args: {
   } as const;
   // Only an applied credit balance can explain a positive, uncharged total.
   if ((invoice.starting_balance ?? 0) >= 0) return skipped;
+  // The customer resolver returns the entire organization. A personal
+  // subscription can only renew the allowance of its sole, verified payer.
+  if (
+    args.userIds.length !== 1 ||
+    !args.orgId ||
+    stripeObjectId(subscription.customer) !== args.customerId ||
+    metadataString(subscription.metadata, "workOSOrganizationId") !==
+      args.orgId ||
+    metadataString(subscription.metadata, "userId") !== args.userIds[0]
+  ) {
+    phLogger.info("billing_customer_balance_renewal_not_applicable", {
+      stripe_invoice_id: invoice.id,
+      skip_reason: "unverified_personal_payer",
+    });
+    return skipped;
+  }
 
   const items = subscription.items;
   const item = items?.data[0] as
