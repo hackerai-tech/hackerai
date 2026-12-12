@@ -712,6 +712,67 @@ describe("PostHogProvider", () => {
     view.unmount();
   });
 
+  it("exports only the committed owner's strict project create auth diagnostic", async () => {
+    const posthog = {
+      __loaded: false,
+      init: jest.fn(),
+      set_config: jest.fn(),
+      opt_in_capturing: jest.fn(),
+      has_opted_out_capturing: jest.fn(() => false),
+      identify: jest.fn(),
+      sessionRecordingStarted: jest.fn(() => false),
+      startSessionRecording: jest.fn(),
+      stopSessionRecording: jest.fn(),
+      reset: jest.fn(),
+      opt_out_capturing: jest.fn(),
+    };
+    jest.mocked(getPermittedAnalyticsUserId).mockReturnValue("user-123");
+    jest.mocked(getIdentifiedAnalyticsUserId).mockReturnValue("user-123");
+    mockLoadPostHogClient.mockResolvedValue(posthog);
+    const view = render(
+      <PostHogProvider analyticsAllowed>child</PostHogProvider>,
+    );
+    await waitFor(() => expect(posthog.init).toHaveBeenCalledTimes(1));
+    const { before_send: beforeSend } = posthog.init.mock.calls[0][1] as {
+      before_send: (event: unknown) => Record<string, unknown> | null;
+    };
+
+    const retained = {
+      token: "phc_test",
+      distinct_id: "user-123",
+      project_create_auth_diagnostic_version: 1,
+      request_convex_auth_state: "authenticated",
+      convex_auth_state: "authenticated",
+      request_provider_state: "ready",
+      provider_state: "ready",
+      request_token_mode: "ordinary",
+      request_token_outcome: "token",
+      request_token_result: "token",
+      request_token_age: "lt_1m",
+      request_token_context: "same",
+      token_attempt: "same",
+    };
+    const enriched = (properties: Record<string, unknown>) => ({
+      event: "project_create_auth_diagnostic",
+      properties: {
+        ...properties,
+        $current_url: "https://hackerai.co/c/private",
+        $pathname: "/c/private",
+      },
+    });
+
+    const sanitized = beforeSend(enriched(retained));
+    expect(sanitized).toEqual({
+      event: "project_create_auth_diagnostic",
+      properties: retained,
+    });
+    expect(JSON.stringify(sanitized)).not.toContain("private");
+    expect(
+      beforeSend(enriched({ ...retained, distinct_id: "user-other" })),
+    ).toBeNull();
+    view.unmount();
+  });
+
   it("exports only the committed owner's strict Agent start 413 diagnostic after SDK enrichment", async () => {
     const posthog = {
       __loaded: false,

@@ -154,7 +154,7 @@ function isKnown(known: readonly string[], value: unknown): value is string {
   return typeof value === "string" && known.includes(value);
 }
 
-function isProviderState(value: unknown): boolean {
+export function isProviderState(value: unknown): boolean {
   return (
     typeof value === "string" &&
     readClosedConvexAuthProviderState(() => value) === value
@@ -162,7 +162,7 @@ function isProviderState(value: unknown): boolean {
 }
 
 /** All five fields unavailable, or all five accepted by the shared closed reader. */
-function projectTokenDecision(
+export function projectTokenDecision(
   read: (key: string) => unknown,
   prefix: "request_token_" | "token_",
 ): Record<string, string> | null {
@@ -296,11 +296,30 @@ export function sanitizeFileActionAuthDiagnosticEvent<T extends object>(
   event: T | null,
   resolveExpected: () => FileActionAuthDiagnosticExpectation,
 ): T | null {
+  return sanitizeOwnedAuthDiagnosticEvent(
+    event,
+    FILE_ACTION_AUTH_DIAGNOSTIC_EVENT,
+    projectFileActionAuthDiagnostic,
+    resolveExpected,
+  );
+}
+
+/**
+ * The before_send rebuild shared by owner-bound auth diagnostics: `project`
+ * is the event's single strict schema, and only the validated transport
+ * fields above are kept beside it.
+ */
+export function sanitizeOwnedAuthDiagnosticEvent<T extends object>(
+  event: T | null,
+  eventName: string,
+  project: (read: (key: string) => unknown) => Record<string, unknown> | null,
+  resolveExpected: () => FileActionAuthDiagnosticExpectation,
+): T | null {
   if (!event) return event;
   try {
     const marker = readOwnData(event, "event");
     if (!marker) return null;
-    if (marker.value !== FILE_ACTION_AUTH_DIAGNOSTIC_EVENT) return event;
+    if (marker.value !== eventName) return event;
 
     const { owner, token } = resolveExpected();
     if (typeof owner !== "string" || !OPAQUE_ID.test(owner)) return null;
@@ -314,7 +333,7 @@ export function sanitizeFileActionAuthDiagnosticEvent<T extends object>(
     const read = (key: string) => readOwnData(properties, key)?.value;
     // A queued event must not be exported under a different current owner.
     if (read("distinct_id") !== owner) return null;
-    const schema = projectFileActionAuthDiagnostic(read);
+    const schema = project(read);
     if (!schema) return null;
 
     const transport: Record<string, unknown> = { distinct_id: owner };
@@ -340,7 +359,7 @@ export function sanitizeFileActionAuthDiagnosticEvent<T extends object>(
     }
     return {
       ...(typeof uuid === "string" && UUID.test(uuid) && { uuid }),
-      event: FILE_ACTION_AUTH_DIAGNOSTIC_EVENT,
+      event: eventName,
       properties: { ...transport, ...schema },
       ...(timestampMs !== undefined &&
         Number.isFinite(timestampMs) && { timestamp: new Date(timestampMs) }),
