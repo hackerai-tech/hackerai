@@ -13,11 +13,41 @@ jest.mock("@/lib/db/convex-client", () => ({
 }));
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { info: jest.fn(), event: jest.fn() },
+  getPostHogBooleanFlagDecisionForUser: async () => false,
+}));
+jest.mock("@/lib/suspensions", () => ({
+  assertUserCanMakeCostIncurringRequest: async () => {},
+}));
+jest.mock("@/lib/cloud-recovery/store", () => ({
+  readFailures: async () => null,
+}));
+jest.mock("@/lib/cloud-network/service", () => ({
+  readNetworkSettings: async () => null,
+  ensureCloudNetwork: async () => {},
+}));
+jest.mock("../cloud-workspace-routing", () => ({
+  resolveCloudWorkspaceRegion: async () => "us-east-1",
+}));
+jest.mock("../cloud-workspace-guard", () => ({
+  ...jest.requireActual("../cloud-workspace-guard"),
+  assertCloudWorkspaceAvailable: async () => {},
+  readCloudWorkspaceState: async () => ({
+    phase: "provisioning",
+    step: "reserved",
+    region: "us-east-1",
+  }),
+}));
+jest.mock("../cloud-workspace-identity", () => ({
+  listWorkspaceInventory: async () => [],
+  startWorkspaceCreation: async () => ({ token: "fixture" }),
+  finishWorkspaceCreation: async () => {},
 }));
 jest.mock("@e2b/code-interpreter", () => ({
   CommandExitError: class CommandExitError extends Error {},
   TimeoutError: class TimeoutError extends Error {},
+  Template: { getTags: jest.fn() },
   Sandbox: {
+    list: () => ({ nextItems: async () => [] }),
     getInfo: jest.fn(),
     connect: jest.fn(),
     create: jest.fn(),
@@ -25,7 +55,7 @@ jest.mock("@e2b/code-interpreter", () => ({
   },
 }));
 
-import { Sandbox as E2BSandbox } from "@e2b/code-interpreter";
+import { Sandbox as E2BSandbox, Template } from "@e2b/code-interpreter";
 import { getConvexClient } from "@/lib/db/convex-client";
 import {
   connectBrowserSandbox,
@@ -45,6 +75,7 @@ import {
 import { SavedLoginRedactor } from "@/lib/saved-logins/shared/redactor";
 import { ProtectedNavigationBlockedError } from "@/lib/saved-logins/shared/navigation-lock";
 import { e2bCostPerMs } from "../e2b-cost";
+import { createRunTemplateResolver } from "../e2b-template-build";
 import { CLOUD_WORKSPACE_SIZES } from "../e2b-workspace-size";
 
 const VALUE = "synthetic-isolated-cookie-91ab";
@@ -908,6 +939,167 @@ describe("lazy isolated browser sandbox runtime", () => {
     ).rejects.toThrow(BrowserPreviewUnavailable);
   });
 
+  function protectedRun(
+    runId: string,
+    manager?: IsolatedBrowserSandboxManager,
+  ) {
+    const redactor = new SavedLoginRedactor();
+    const savedLogins = {
+      redactor,
+      saveFromHandoff: jest.fn(async () => "settled" as const),
+      load: jest.fn(async () => undefined),
+    };
+    const writer = { write: jest.fn() } as never;
+
+    jest.mocked(getConvexClient).mockReturnValue({
+      query: jest.fn(async () => ({
+        runActive: true,
+        state: "agent",
+        updatedAt: 1,
+      })),
+      mutation: jest.fn(async () => true),
+    } as never);
+    return createTools(
+      "user_1",
+      "chat_1",
+      writer,
+      "agent",
+      {} as never,
+      undefined,
+      false,
+      undefined,
+      "e2b",
+      "svc",
+      undefined,
+      undefined,
+      "pro",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      runId,
+      undefined,
+      {
+        savedLogins,
+        isolatedBrowserSandbox: manager,
+        triggerRegion: "us-east-1",
+      },
+    );
+  }
+
+  async function openBrowser(run: ReturnType<typeof protectedRun>) {
+    await (
+      run.tools.protected_browser.execute as (
+        i: unknown,
+        o: { toolCallId: string; messages: unknown[] },
+      ) => Promise<unknown>
+    )(
+      { action: "start_sign_in", url: "https://app.example.test/login" },
+      { toolCallId: "pb1", messages: [] },
+    );
+  }
+
+  it("shares an in-flight lookup and permits a fresh lookup after failure", async () => {
+    const resolveBuild = createRunTemplateResolver();
+    const failure = new Error("tag lookup failed");
+    const lookup = jest
+      .mocked(Template.getTags)
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValueOnce([
+        { tag: "stable", buildId: "recovered", createdAt: new Date(0) },
+      ]);
+    const workspace = resolveBuild("browser:stable");
+    const browser = resolveBuild("browser:stable");
+    await expect(Promise.allSettled([workspace, browser])).resolves.toEqual([
+      { status: "rejected", reason: failure },
+      { status: "rejected", reason: failure },
+    ]);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    await expect(resolveBuild("browser:stable")).resolves.toMatchObject({
+      template: "browser:recovered",
+    });
+    await expect(
+      resolveBuild("browser:stable", { domain: "other.example.test" }),
+    ).rejects.toThrow("template or region changed");
+    await expect(resolveBuild("other:stable")).rejects.toThrow(
+      "template or region changed",
+    );
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["workspace", "browser"])(
+    "pins both creations to the same build when the tag moves after the %s starts",
+    async (first) => {
+      jest.replaceProperty(process, "env", {
+        NODE_ENV: "test",
+        E2B_TEMPLATE: "browser:stable",
+      });
+      const buildA = "11111111-1111-4111-8111-111111111111";
+      const buildB = "22222222-2222-4222-8222-222222222222";
+      let stable = buildA;
+      jest.mocked(Template.getTags).mockImplementation(async () => [
+        { tag: "stable", buildId: stable, createdAt: new Date(0) },
+        { tag: "v13", buildId: buildA, createdAt: new Date(0) },
+      ]);
+      const create = jest.mocked(E2BSandbox.create);
+      const workspace = makeFakeSandbox("workspace");
+      const browser = makeFakeSandbox("browser", async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ ok: true }),
+      }));
+      create
+        .mockResolvedValueOnce(first === "workspace" ? workspace : browser)
+        .mockResolvedValueOnce(first === "workspace" ? browser : workspace);
+      const run = protectedRun("first");
+      try {
+        expect(Template.getTags).not.toHaveBeenCalled();
+        if (first === "workspace") await run.ensureSandbox();
+        else await openBrowser(run);
+        stable = buildB;
+        if (first === "workspace") await openBrowser(run);
+        else await run.ensureSandbox();
+
+        expect(create.mock.calls.map(([image]) => image)).toEqual([
+          `browser:${buildA}`,
+          `browser:${buildA}`,
+        ]);
+        expect(Template.getTags).toHaveBeenCalledTimes(1);
+        expect(create).toHaveBeenCalledWith(
+          `browser:${buildA}`,
+          expect.objectContaining({
+            metadata: expect.objectContaining({
+              userID: "user_1",
+              sandboxVersion: "v13",
+            }),
+          }),
+        );
+        expect(create).toHaveBeenCalledWith(
+          `browser:${buildA}`,
+          expect.objectContaining({
+            metadata: expect.objectContaining({
+              purpose: ISOLATED_BROWSER_SANDBOX_PURPOSE,
+            }),
+          }),
+        );
+      } finally {
+        await run.cleanupBrowserSessions();
+      }
+
+      // A new run must resolve the updated tag even for the same owner.
+      create.mockResolvedValueOnce(makeFakeSandbox("next-workspace"));
+      await protectedRun("next").ensureSandbox();
+      expect(create).toHaveBeenLastCalledWith(
+        `browser:${buildB}`,
+        expect.objectContaining({
+          metadata: expect.objectContaining({ sandboxVersion: "v12" }),
+        }),
+      );
+    },
+  );
+
   it("wires isolated browser cost into e2bCostDollars, keeps regular browsing at zero extra cost, and respects the pause gate", async () => {
     let perfNow = 5000;
     const isolatedSandbox = makeFakeSandbox("sbx_cost_iso", async (command) => {
@@ -929,41 +1121,9 @@ describe("lazy isolated browser sandbox runtime", () => {
       nowPerf: () => perfNow,
       createSandbox: async () => isolatedSandbox,
     });
-    const redactor = new SavedLoginRedactor();
-    const savedLogins = {
-      redactor,
-      saveFromHandoff: jest.fn(async () => "settled" as const),
-      load: jest.fn(async () => undefined),
-    };
-    const writer = { write: jest.fn() } as never;
 
-    // 1. With pause gate OFF: protected_browser is omitted and zero cost added.
     mockIsolation.mockReturnValue(false);
-    const pausedTools = createTools(
-      "user_1",
-      "chat_1",
-      writer,
-      "agent",
-      {} as never,
-      undefined,
-      false,
-      undefined,
-      "e2b",
-      "svc",
-      undefined,
-      undefined,
-      "pro",
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      "run_paused",
-      undefined,
-      { savedLogins, isolatedBrowserSandbox: manager },
-    );
+    const pausedTools = protectedRun("run_paused", manager);
     expect(pausedTools.tools).not.toHaveProperty("protected_browser");
     expect(await pausedTools.getSandboxSessionUsage()).toEqual({
       totalCostDollars: 0,
@@ -971,41 +1131,9 @@ describe("lazy isolated browser sandbox runtime", () => {
       e2bCostDollars: 0,
     });
 
-    // 2. With isolation ON: regular browsing before any protected action has zero extra cost.
+    // Regular browsing before any protected action has zero extra cost.
     mockIsolation.mockReturnValue(true);
-    jest.mocked(getConvexClient).mockReturnValue({
-      query: jest.fn(async () => ({
-        runActive: true,
-        state: "agent",
-        updatedAt: 1,
-      })),
-      mutation: jest.fn(async () => true),
-    } as never);
-    const activeTools = createTools(
-      "user_1",
-      "chat_1",
-      writer,
-      "agent",
-      {} as never,
-      undefined,
-      false,
-      undefined,
-      "e2b",
-      "svc",
-      undefined,
-      undefined,
-      "pro",
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      "run_cost",
-      undefined,
-      { savedLogins, isolatedBrowserSandbox: manager },
-    );
+    const activeTools = protectedRun("run_cost", manager);
     expect(activeTools.tools).toHaveProperty("protected_browser");
     expect(await activeTools.getSandboxSessionUsage()).toEqual({
       totalCostDollars: 0,
@@ -1014,15 +1142,7 @@ describe("lazy isolated browser sandbox runtime", () => {
     });
 
     // Trigger lazy creation via protected_browser start_sign_in, advance 60s.
-    await (
-      activeTools.tools.protected_browser.execute as (
-        i: unknown,
-        o: { toolCallId: string; messages: unknown[] },
-      ) => Promise<unknown>
-    )(
-      { action: "start_sign_in", url: "https://app.example.test/login" },
-      { toolCallId: "pb1", messages: [] },
-    );
+    await openBrowser(activeTools);
     perfNow += 60_000;
     const usage = await activeTools.getSandboxSessionUsage();
     expect(usage.e2bRuntimeMs).toBe(60_000);

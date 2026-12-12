@@ -24,6 +24,7 @@ import type {
   CloudSandboxSelectionReason,
 } from "./cloud-sandbox-provider";
 import { ensureSandboxConnection, E2BAcquisitionError } from "./sandbox";
+import type { resolveE2BTemplateBuild } from "./e2b-template-build";
 import { isE2BSandbox } from "./sandbox-types";
 import { phLogger } from "@/lib/posthog/server";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
@@ -42,6 +43,7 @@ import {
 } from "./cloud-workspace-guard";
 
 export type CloudSandboxAcquisitionContext = {
+  resolveTemplateBuild?: typeof resolveE2BTemplateBuild;
   signal?: AbortSignal;
   onTimeout?: () => void;
   onFailure?: () => void;
@@ -262,6 +264,7 @@ export async function ensureCloudSandboxConnection(options: {
             ? options.initialSandbox
             : null,
         triggerRegion: workspaceRegion,
+        resolveTemplateBuild: options.context?.resolveTemplateBuild,
         acquisitionId,
         triggerRunId: options.context?.triggerRunId,
         destinationId,

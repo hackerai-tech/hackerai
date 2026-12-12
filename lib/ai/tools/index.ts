@@ -1,6 +1,7 @@
 import { createCloudNetworkPrompt } from "@/lib/cloud-network/prompt";
 import { BrowserSessions } from "./utils/browser-sessions";
 import { IsolatedBrowserSandboxManager } from "./utils/isolated-browser-sandbox";
+import { createRunTemplateResolver } from "./utils/e2b-template-build";
 import { guardSavedLoginOutput } from "@/lib/saved-logins/shared/output-guard";
 import type { SavedLoginRunHooks } from "@/lib/saved-logins/shared/run-hooks";
 import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
@@ -225,7 +226,13 @@ export const createTools = (
     onSandboxBoot?.(info);
   };
 
+  const isolatedRuntime = hasSavedLoginRuntimeIsolation();
+  const resolveTemplateBuild =
+    triggerRunId && runtimePolicy.savedLogins && isolatedRuntime
+      ? createRunTemplateResolver()
+      : undefined;
   const cloudSandboxContext: CloudSandboxAcquisitionContext = {
+    resolveTemplateBuild,
     signal: runtimePolicy.signal,
     onTimeout: () =>
       writer.write({
@@ -354,16 +361,15 @@ export const createTools = (
     triggerRunId,
   });
 
-  const isolatedRuntime = hasSavedLoginRuntimeIsolation();
-  const isolatedBrowserSandbox =
-    triggerRunId && runtimePolicy.savedLogins && isolatedRuntime
-      ? (runtimePolicy.isolatedBrowserSandbox ??
-        new IsolatedBrowserSandboxManager({
-          userId: userID,
-          runId: triggerRunId,
-          triggerRegion: runtimePolicy.triggerRegion,
-        }))
-      : undefined;
+  const isolatedBrowserSandbox = resolveTemplateBuild
+    ? (runtimePolicy.isolatedBrowserSandbox ??
+      new IsolatedBrowserSandboxManager({
+        userId: userID,
+        runId: triggerRunId,
+        triggerRegion: runtimePolicy.triggerRegion,
+        resolveTemplateBuild,
+      }))
+    : undefined;
   const browserSessions = triggerRunId
     ? new BrowserSessions(
         serviceKey

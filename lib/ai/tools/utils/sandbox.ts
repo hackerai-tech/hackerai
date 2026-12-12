@@ -178,6 +178,7 @@ export const ensureSandboxConnection = async (
     triggerRunId?: string;
     destinationId?: string;
     reservation?: ProvisioningWorkspace;
+    resolveTemplateBuild?: typeof resolveE2BTemplateBuild;
     workspaceOrigin?: RecoveredWorkspace["origin"];
   } = {},
 ): Promise<{ sandbox: Sandbox }> => {
@@ -498,11 +499,14 @@ export const ensureSandboxConnection = async (
     // Create only after a durable, exclusive first-workspace reservation.
     phase = "create";
     options.reportStage?.("create");
+    const resolveBuild =
+      options.resolveTemplateBuild ?? resolveE2BTemplateBuild;
     const { template: createTemplate, version: createVersion } =
-      await resolveE2BTemplateBuild(createCluster.template, {
+      await resolveBuild(createCluster.template, {
         ...createCluster.connectionOptions,
         ...requestOptions,
       });
+    signal?.throwIfAborted();
     // Shares the reconciliation builder, with the proxy of the cluster that
     // will host the workspace. Managed egress was validated before routing.
     const network = desiredE2BNetwork(

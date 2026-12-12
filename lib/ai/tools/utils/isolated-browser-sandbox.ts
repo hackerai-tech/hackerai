@@ -58,6 +58,7 @@ export type IsolatedBrowserSandboxCreateArgs = {
 
 export type IsolatedBrowserSandboxOptions = {
   userId: string;
+  resolveTemplateBuild?: typeof resolveE2BTemplateBuild;
   runId?: string;
   triggerRegion?: TriggerRunRegion;
   ttlMs?: number;
@@ -71,13 +72,14 @@ export type IsolatedBrowserSandboxOptions = {
 
 async function defaultCreateSandbox(
   args: IsolatedBrowserSandboxCreateArgs,
+  resolveBuild = resolveE2BTemplateBuild,
 ): Promise<Sandbox> {
   const egress = managedEgressForCluster(
     resolveManagedEgress(args.userId),
     args.cluster.cluster,
   );
   const settings = await readNetworkSettings(args.userId);
-  const { template } = await resolveE2BTemplateBuild(
+  const { template } = await resolveBuild(
     args.template,
     args.cluster.connectionOptions,
   );
@@ -163,7 +165,9 @@ export class IsolatedBrowserSandboxManager {
     this.resources = options.resources ?? CLOUD_WORKSPACE_SIZES.standard;
     this.nowPerf = options.nowPerf ?? (() => performance.now());
     this.nowWall = options.nowWall ?? (() => Date.now());
-    this.createSandboxFn = options.createSandbox ?? defaultCreateSandbox;
+    this.createSandboxFn =
+      options.createSandbox ??
+      ((args) => defaultCreateSandbox(args, options.resolveTemplateBuild));
     this.killSandboxFn = options.killSandbox ?? defaultKillSandbox;
   }
 
