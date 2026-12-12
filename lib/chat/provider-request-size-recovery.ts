@@ -5,6 +5,7 @@ import {
   type LanguageModelMiddleware,
 } from "ai";
 import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
+import { getSameCallDeepSeekImageDownloadPriorParts } from "@/lib/utils/openrouter-stream-error-context";
 import {
   classifyProviderOverflowError,
   extractErrorDetails,
@@ -42,6 +43,8 @@ export type ProviderRequestSizeRecoveryState = {
     omittedCount?: number;
     /** Set only for Agent GLM Flash; absent (including older state) means DeepSeek 1017. */
     model?: typeof GLM_FLASH_IMAGE_DOWNLOAD_MODEL;
+    /** Set only when a DeepSeek 1017 in-band error part spent the retry. */
+    source?: "stream_error_part";
   };
 };
 
@@ -68,6 +71,9 @@ export function getProviderRequestSizeRecoveryDiagnostics(
         state.imageDownload.omittedCount ?? 0,
       ...(state.imageDownload.model && {
         request_size_image_download_model: state.imageDownload.model,
+      }),
+      ...(state.imageDownload.source && {
+        request_size_image_download_source: state.imageDownload.source,
       }),
     }),
   };
@@ -182,6 +188,161 @@ const countUserHttpsImages = (
   return count;
 };
 
+/**
+ * Only omit images separated from the latest image batch by an assistant
+ * answer. Adjacent user messages can belong to one dispatch. Neither a tool
+ * exchange nor a trailing text-only nudge proves the batch is historical.
+ */
+const countOmittableEarlierUserImages = (
+  prompt: Prompt,
+  { allowMixedMedia = false }: { allowMixedMedia?: boolean } = {},
+): number | undefined => {
+  const latestBatch = prompt.findLastIndex(
+    (message) =>
+      message.role === "user" && message.content.some(isImageFilePart),
+  );
+  if (latestBatch < 1) return 0;
+  const boundary = prompt.findLastIndex(
+    (message, index) =>
+      index < latestBatch &&
+      message.role === "assistant" &&
+      message.content.some(
+        (part) => part.type === "text" && part.text.trim().length > 0,
+      ) &&
+      message.content.every(
+        (part) => part.type === "text" || part.type === "reasoning",
+      ),
+  );
+  if (boundary < 1) return 0;
+  let total = 0;
+  let earlier = 0;
+  for (const [index, message] of prompt.entries()) {
+    if (message.role === "system") continue;
+    if (message.role !== "user") {
+      if (!allowMixedMedia && message.content.some(isImageFilePart)) return;
+      continue;
+    }
+    for (const part of message.content) {
+      if (!isImageFilePart(part)) continue;
+      if (!isHttpsImage(part.data)) {
+        if (allowMixedMedia) continue;
+        return;
+      }
+      total++;
+      if (index < boundary) earlier++;
+    }
+  }
+  return Math.max(
+    0,
+    Math.min(earlier, total - DEEPSEEK_IMAGE_DOWNLOAD_RETAINED_IMAGES),
+  );
+};
+
+type StreamResult = Awaited<
+  ReturnType<
+    Parameters<
+      NonNullable<LanguageModelMiddleware["wrapStream"]>
+    >[0]["doStream"]
+  >
+>;
+type StreamPart =
+  StreamResult["stream"] extends ReadableStream<infer T> ? T : never;
+
+/** Bounded pre-output buffer; more metadata than this forwards unchanged. */
+const MAX_PEEKED_METADATA_PARTS = 8;
+
+/**
+ * Read only up to the first non-metadata part. When it is the same call's
+ * exact downloaded-image 413 with nothing but metadata before it, the SDK has
+ * seen nothing, so `retry` replaces the whole call: its own metadata, request
+ * and response. Anything else is forwarded unchanged, in order, on demand.
+ */
+async function replaceInBandImageRejection(
+  result: StreamResult,
+  signal: AbortSignal,
+  canRetry: () => boolean,
+  retry: () => Promise<StreamResult>,
+): Promise<StreamResult> {
+  const reader = result.stream.getReader();
+  const pending: StreamPart[] = [];
+  let done = false;
+  let failure: { error: unknown } | undefined;
+  // Until doStream returns there is no SDK reader to propagate cancellation.
+  const abort = () => {
+    void reader.cancel(signal.reason).catch(() => undefined);
+  };
+  if (signal.aborted) abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  try {
+    while (pending.length <= MAX_PEEKED_METADATA_PARTS) {
+      const next = await reader.read();
+      if (next.done) {
+        done = true;
+        break;
+      }
+      pending.push(next.value);
+      if (
+        next.value.type !== "stream-start" &&
+        next.value.type !== "response-metadata"
+      )
+        break;
+    }
+  } catch (error) {
+    failure = { error };
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+  if (signal.aborted) {
+    reader.releaseLock();
+    throw signal.reason;
+  }
+  const first = pending.at(-1);
+  if (
+    !done &&
+    !failure &&
+    first?.type === "error" &&
+    getSameCallDeepSeekImageDownloadPriorParts(first.error) ===
+      "metadata_only" &&
+    canRetry()
+  ) {
+    void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+    signal.throwIfAborted();
+    return retry();
+  }
+  return {
+    ...result,
+    stream: new ReadableStream<StreamPart>(
+      {
+        async pull(controller) {
+          const part = pending.shift();
+          if (part) return controller.enqueue(part);
+          if (failure) {
+            reader.releaseLock();
+            return controller.error(failure.error);
+          }
+          try {
+            const next = done ? undefined : await reader.read();
+            if (!next || next.done) {
+              reader.releaseLock();
+              controller.close();
+            } else controller.enqueue(next.value);
+          } catch (error) {
+            reader.releaseLock();
+            controller.error(error);
+          }
+        },
+        cancel(reason) {
+          const canceled = reader.cancel(reason);
+          reader.releaseLock();
+          return canceled;
+        },
+      },
+      { highWaterMark: 0 },
+    ),
+  };
+}
+
 const omitOlderUserImages = (prompt: Prompt, count: number): Prompt => {
   let remaining = count;
   return prompt.map((message) => {
@@ -197,7 +358,7 @@ const omitOlderUserImages = (prompt: Prompt, count: number): Prompt => {
   });
 };
 
-/** Only pre-stream rejections are replayable; never replay a partially consumed stream. */
+/** Recover only before model output. Never replay a tool or a partial response. */
 export function withProviderRequestSizeRecovery(
   model: LanguageModel,
   options: {
@@ -227,16 +388,19 @@ export function withProviderRequestSizeRecovery(
           state.imageDownload?.omittedCount !== undefined &&
           state.imageDownload.model ===
             (glm ? GLM_FLASH_IMAGE_DOWNLOAD_MODEL : undefined);
-        // Initial retry eligibility excludes mixed media. Later tool images
-        // must not bring back user images the retry already left out.
-        const currentImageCount =
-          (deepSeek || glm) && priorImageRetry
-            ? (countUserHttpsImages(requestedParams.prompt, {
-                allowMixedMedia: true,
-              }) ?? 0)
-            : 0;
-        const excessImages =
-          currentImageCount - DEEPSEEK_IMAGE_DOWNLOAD_RETAINED_IMAGES;
+        // Preserve the policy that admitted the original retry across later steps.
+        let excessImages = 0;
+        if ((deepSeek || glm) && priorImageRetry) {
+          const mixed = { allowMixedMedia: true };
+          excessImages =
+            state.imageDownload?.source === "stream_error_part"
+              ? (countOmittableEarlierUserImages(
+                  requestedParams.prompt,
+                  mixed,
+                ) ?? 0)
+              : (countUserHttpsImages(requestedParams.prompt, mixed) ?? 0) -
+                DEEPSEEK_IMAGE_DOWNLOAD_RETAINED_IMAGES;
+        }
         const params =
           excessImages > 0
             ? {
@@ -247,10 +411,37 @@ export function withProviderRequestSizeRecovery(
                 ),
               }
             : requestedParams;
+        const retryImages = async (
+          omittedCount: number,
+          details?: Pick<
+            NonNullable<ProviderRequestSizeRecoveryState["imageDownload"]>,
+            "model" | "source"
+          >,
+        ) => {
+          // Spend the run budget before starting the second HTTP request.
+          const imageDownload: NonNullable<
+            ProviderRequestSizeRecoveryState["imageDownload"]
+          > = { stage: "retrying", omittedCount, ...details };
+          state.imageDownload = imageDownload;
+          const retryParams = {
+            ...params,
+            prompt: omitOlderUserImages(params.prompt, omittedCount),
+          };
+          try {
+            const result = await model.doStream(retryParams);
+            state.lastStreamBoundary = "stream_returned";
+            imageDownload.stage = "retry_stream_returned";
+            return result;
+          } catch (retryError) {
+            state.lastStreamBoundary = "do_stream_rejected";
+            imageDownload.stage = "retry_rejected";
+            throw retryError;
+          }
+        };
+        let result: StreamResult;
         try {
-          const result = await model.doStream(params);
+          result = await model.doStream(params);
           state.lastStreamBoundary = "stream_returned";
-          return result;
         } catch (error) {
           state.lastStreamBoundary = "do_stream_rejected";
           if (
@@ -284,25 +475,7 @@ export function withProviderRequestSizeRecovery(
             }
             const omittedCount =
               imageCount - DEEPSEEK_IMAGE_DOWNLOAD_RETAINED_IMAGES;
-            // Spend the run budget before starting the second HTTP request.
-            const imageDownload: NonNullable<
-              ProviderRequestSizeRecoveryState["imageDownload"]
-            > = { stage: "retrying", omittedCount, ...imageModel };
-            state.imageDownload = imageDownload;
-            const retryParams = {
-              ...params,
-              prompt: omitOlderUserImages(params.prompt, omittedCount),
-            };
-            try {
-              const result = await model.doStream(retryParams);
-              state.lastStreamBoundary = "stream_returned";
-              imageDownload.stage = "retry_stream_returned";
-              return result;
-            } catch (retryError) {
-              state.lastStreamBoundary = "do_stream_rejected";
-              imageDownload.stage = "retry_rejected";
-              throw retryError;
-            }
+            return retryImages(omittedCount, imageModel);
           }
           if (
             state.attempted ||
@@ -369,6 +542,21 @@ export function withProviderRequestSizeRecovery(
             throw retryError;
           }
         }
+        // DeepSeek 1017 can also return a stream whose first output is the
+        // downloaded-image 413. Peek only when an unspent retry could help.
+        const inBandOmitted =
+          deepSeek && state.imageDownload?.omittedCount === undefined
+            ? (countOmittableEarlierUserImages(params.prompt) ?? 0)
+            : 0;
+        if (inBandOmitted === 0) return result;
+        return replaceInBandImageRejection(
+          result,
+          params.abortSignal
+            ? AbortSignal.any([options.abortSignal, params.abortSignal])
+            : options.abortSignal,
+          () => state.imageDownload?.omittedCount === undefined,
+          () => retryImages(inBandOmitted, { source: "stream_error_part" }),
+        );
       },
     },
   });
