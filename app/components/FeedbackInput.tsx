@@ -16,8 +16,8 @@ export const FeedbackInput = ({ onSend, onCancel }: FeedbackInputProps) => {
 
     setIsSubmitting(true);
     try {
+      // A save closes this editor; a blocked or failed one keeps the draft.
       await onSend(details.trim());
-      setDetails("");
     } catch (error) {
       console.error("Failed to send feedback:", error);
     } finally {
