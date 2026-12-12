@@ -1325,6 +1325,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       const scope = this.handoffScope;
       const sessions = [...this.sessions.values()].filter((s) => s.registered);
       if (!sessions.length) return waited;
+      const polledViewerId = this.viewer?.sessionId;
       if (Date.now() >= this.expiresAt)
         throw new Error("Browser session ownership has ended.");
       const states = await withCancellation(
@@ -1364,6 +1365,11 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
             continue;
           }
         }
+        // A transfer can retire the polled row before its registration
+        // response arrives. Poll the new viewer before declaring ownership lost.
+        if (this.viewerRegistration)
+          await withCancellation(this.viewerRegistration, signal);
+        if (this.viewer?.sessionId !== polledViewerId) continue;
         // Fail closed before any action, but let the owning worker settle its
         // already-produced output/usage as cancellation instead of provider error.
         this.onOwnershipLost?.();

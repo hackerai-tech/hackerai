@@ -168,12 +168,20 @@ def hold_gate():
             sys.exit(75)
         print(json.dumps({'ok': False, 'error': 'Browser control is paused.'}))
         sys.exit(0)
+    # A protected load or login check must not replace the human's page
+    # while the broker is waiting for its first snapshot.
+    if action != 'broker-action' and (root / 'verify-required').exists():
+        sys.exit(75)
     return fd
 
 def current_url(name):
     return cli(name, 'get', 'url', capture=True, timeout=8).stdout.decode('utf-8', 'replace').strip()
 
-def navigation_policy(name, origins):
+def daemon_generation(name):
+    sock = (root / 'sockets' / (name + '.sock')).lstat()
+    return f'{sock.st_dev}:{sock.st_ino}:{sock.st_ctime_ns}'
+
+def navigation_policy(name, origins, resumed_daemon=None):
     # The CLI's domain filter cannot distinguish schemes or ports. Install
     # Chromium document rules before the first navigation. They also cover
     # redirect hops, page-initiated navigations and the time between calls.
@@ -215,9 +223,13 @@ def navigation_policy(name, origins):
     # A failed startup may leave a nonblank error page. Only reuse a verified
     # policy in the same live daemon, even when reusing the same session name.
     def generation():
-        sock = (root / 'sockets' / (name + '.sock')).lstat()
-        return f'{digest}:{sock.st_dev}:{sock.st_ino}:{sock.st_ctime_ns}'
+        return f'{digest}:{daemon_generation(name)}'
     ready = root / ('navigation-active-' + hashlib.sha256(name.encode()).hexdigest())
+    if resumed_daemon is not None:
+        # Never bootstrap a new browser or navigate away from the resumed page.
+        if ready.read_text() != f'{digest}:{resumed_daemon}':
+            raise RuntimeError('Browser session changed during handoff')
+        return allowed
     if current_url(name) == 'about:blank' or not ready.exists() or ready.read_text() != generation():
         ready.unlink(missing_ok=True)
         # Chromium derives the ID of an unpacked extension from its path.
@@ -1086,8 +1098,15 @@ elif action == 'broker-action':
     spec = json.loads(os.environ['HACKERAI_BROWSER_BROKER_ACTION'])
     op = spec.get('action')
     gate = hold_gate()
+    verify = root / 'verify-required'
+    active = root / 'active-session'
+    resuming = verify.exists()
+    if resuming and (op != 'snapshot' or not active.is_file() or active.read_text().strip() != name):
+        print(json.dumps({'ok': False, 'error': 'Take a fresh snapshot of the resumed browser session first.'}))
+        sys.exit(0)
     try:
-        allowed_origins = navigation_policy(name, spec.get('allowedOrigins'))
+        resumed_daemon = daemon_generation(name) if resuming else None
+        allowed_origins = navigation_policy(name, spec.get('allowedOrigins'), resumed_daemon)
     except Exception:
         print(json.dumps({'ok': False, 'error': 'Navigation policy unavailable.'}))
         sys.exit(0)
@@ -1173,6 +1192,11 @@ elif action == 'broker-action':
     if after_url.lower() != 'about:blank' and (not after_origin or after_origin not in allowed_origins):
         print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': after_origin}))
         sys.exit(0)
+    if resuming:
+        if daemon_generation(name) != resumed_daemon:
+            print(json.dumps({'ok': False, 'error': 'Browser session changed during handoff.'}))
+            sys.exit(0)
+        verify.unlink()
     field = 'imageBase64' if op == 'screenshot' else 'output'
     print(json.dumps({'ok': True, 'url': after_url, field: output}))
 else:

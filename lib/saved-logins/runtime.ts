@@ -158,8 +158,10 @@ export function savedLoginRunContext(
   loaded: LoadedLogin[],
   loggedOut: string[],
   unavailable: number,
+  blocked: string[] = [],
 ): string | undefined {
-  if (!loaded.length && !loggedOut.length && !unavailable) return undefined;
+  if (!loaded.length && !loggedOut.length && !blocked.length && !unavailable)
+    return undefined;
   const isolated = hasSavedLoginRuntimeIsolation();
   const lines = ["Saved test logins for this run (selected by the user):"];
   for (const login of loaded) {
@@ -183,6 +185,11 @@ export function savedLoginRunContext(
   for (const name of loggedOut) {
     lines.push(
       `- ${quoteName(name)} was not loaded: the site asked to sign in again. Do not test as that account; the user can sign in again from Settings.`,
+    );
+  }
+  for (const name of blocked) {
+    lines.push(
+      `- ${quoteName(name)} was not loaded because the navigation policy blocked the login check. Do not test as that account.`,
     );
   }
   if (unavailable) {
@@ -324,6 +331,7 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
     const { userId, serviceKey, chatProjectId } = this.scope;
     const loaded: LoadedLogin[] = [];
     const loggedOut: string[] = [];
+    const blocked: string[] = [];
     let unavailable = 0;
     const taken = new Set<string>();
     for (const savedLoginId of this.scope.savedLoginIds) {
@@ -394,7 +402,8 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         if (status === "logged_out") {
           try {
             await browser.closeSession(sandbox, sessionName);
-            loggedOut.push(row.name);
+            if (check.blocked) blocked.push(row.name);
+            else loggedOut.push(row.name);
           } catch (closeError) {
             unavailable++;
             reportFailure("load", userId, "close_failed", "close", closeError);
@@ -414,6 +423,6 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         reportFailure("load", userId, code, stage, error);
       }
     }
-    return savedLoginRunContext(loaded, loggedOut, unavailable);
+    return savedLoginRunContext(loaded, loggedOut, unavailable, blocked);
   }
 }

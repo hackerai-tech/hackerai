@@ -188,7 +188,6 @@ describe("IsolatedBrowserSandboxManager", () => {
 
   it("is strictly lazy with zero VM cost until acquired, and omits metadata.userID", async () => {
     let perfNow = 1000;
-    let wallNow = 1_700_000_000_000;
     const fake = makeFakeSandbox("sbx_iso_1");
     const createSandbox = jest.fn(async () => fake);
 
@@ -198,7 +197,6 @@ describe("IsolatedBrowserSandboxManager", () => {
       ttlMs: 10 * 60_000,
       maxLifetimeMs: 30 * 60_000,
       nowPerf: () => perfNow,
-      nowWall: () => wallNow,
       createSandbox,
     });
 
@@ -236,10 +234,9 @@ describe("IsolatedBrowserSandboxManager", () => {
       10,
     );
 
-    // Renewing lease caps timeout at remaining lifetime.
-    wallNow += 25 * 60_000;
+    // A full lease fits within the remaining lifetime.
     await manager.renewLease();
-    expect(fake.setTimeout).toHaveBeenCalledWith(5 * 60_000);
+    expect(fake.setTimeout).toHaveBeenCalledWith(10 * 60_000);
 
     // Kill settles runtime and is idempotent.
     perfNow += 30_000;
@@ -257,22 +254,59 @@ describe("IsolatedBrowserSandboxManager", () => {
     );
   });
 
-  it("kills the browser VM when its hard TTL expires", async () => {
-    let wallNow = 1_700_000_000_000;
+  it.each([-10, 0, 10])(
+    "caps the provider lease at one hour when wall time shifts by %i minutes",
+    async (shift) => {
+      const start = 1_700_000_000_000;
+      let elapsed = 0;
+      let wallShift = 0;
+      const fake = makeFakeSandbox();
+      const manager = new IsolatedBrowserSandboxManager({
+        userId: "user_1",
+        nowPerf: () => 1_000 + elapsed,
+        nowWall: () => start + elapsed + wallShift,
+        createSandbox: async () => fake,
+      });
+
+      await manager.acquire();
+      for (let minute = 10; minute <= 40; minute += 10) {
+        elapsed = minute * 60_000;
+        await manager.renewLease();
+      }
+      elapsed = 50 * 60_000;
+      wallShift = shift * 60_000;
+      await manager.renewLease();
+      expect(fake.setTimeout).toHaveBeenLastCalledWith(10 * 60_000);
+      expect(manager.active).toBe(true);
+      expect(manager.expiresAt).toBe(start + 60 * 60_000);
+      await manager.kill();
+    },
+  );
+
+  it("rejects reacquisition at the hard cap despite a clock rollback", async () => {
+    let elapsed = 0;
+    let wallShift = 0;
     const fake = makeFakeSandbox("sbx_ttl");
     const manager = new IsolatedBrowserSandboxManager({
       userId: "user_1",
       ttlMs: 5 * 60_000,
       maxLifetimeMs: 10 * 60_000,
-      nowWall: () => wallNow,
+      nowPerf: () => elapsed,
+      nowWall: () => 1_700_000_000_000 + elapsed + wallShift,
       createSandbox: async () => fake,
     });
 
     await manager.acquire();
-    wallNow += 10 * 60_000 + 1;
+    elapsed = 4 * 60_000;
+    await manager.renewLease();
+    elapsed = 8 * 60_000;
+    wallShift = -5 * 60_000;
+    await manager.renewLease();
+    elapsed = 10 * 60_000;
 
     await expect(manager.acquire()).rejects.toThrow("expired");
     expect(fake.kill).toHaveBeenCalledTimes(1);
+    expect(manager.getUsage().runtimeMs).toBe(10 * 60_000);
   });
 
   it("kills a sandbox immediately if kill() races with in-flight creation", async () => {

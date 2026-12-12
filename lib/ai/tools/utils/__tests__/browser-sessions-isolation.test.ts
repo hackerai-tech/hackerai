@@ -653,6 +653,78 @@ describe("lazy isolated browser sandbox runtime", () => {
     await owner.cleanup();
   });
 
+  it.each(["active", "registering", "missing"])(
+    "checks ownership after a retired viewer returns null (replacement %s)",
+    async (replacement) => {
+      jest.useFakeTimers();
+      const readStarted = Promise.withResolvers<void>();
+      const oldRead = Promise.withResolvers<null>();
+      const transferStarted = Promise.withResolvers<void>();
+      const registration = Promise.withResolvers<boolean>();
+      const registered: string[] = [];
+      const reads: string[] = [];
+      const lost = jest.fn();
+      jest.mocked(getConvexClient).mockReturnValue({
+        query: jest.fn(
+          async (_ref: unknown, { sessionId }: { sessionId: string }) => {
+            reads.push(sessionId);
+            if (sessionId === registered[0]) {
+              readStarted.resolve();
+              return oldRead.promise;
+            }
+            return { runActive: true, state: "agent", updatedAt: 2 };
+          },
+        ),
+        mutation: jest.fn(
+          async (ref: unknown, { sessionId }: { sessionId: string }) => {
+            if (
+              getFunctionName(ref as never) ===
+              "browserHandoffs:registerForBackend"
+            ) {
+              registered.push(sessionId);
+              if (registered.length === 2) {
+                transferStarted.resolve();
+                return registration.promise;
+              }
+            }
+            return true;
+          },
+        ),
+      } as never);
+      const manager = new IsolatedBrowserSandboxManager({
+        userId: scope.userId,
+        createSandbox: async () => makeFakeSandbox("sbx_new_viewer"),
+      });
+      const owner = new BrowserSessions(scope, lost, undefined, manager);
+      await owner.prepare(makeFakeSandbox("sbx_old_viewer"));
+      const poll = owner.waitForAgentControl().catch((error: unknown) => error);
+      await readStarted.promise;
+      if (replacement === "missing") {
+        oldRead.resolve(null);
+        expect(await poll).toEqual(
+          new Error("Browser session ownership has ended."),
+        );
+        expect(lost).toHaveBeenCalledTimes(1);
+      } else {
+        const transfer = owner.prepareIsolated();
+        await transferStarted.promise;
+        // The backend can retire the old row before the new registration
+        // response reaches the worker.
+        if (replacement === "registering") {
+          oldRead.resolve(null);
+          await jest.advanceTimersByTimeAsync(0);
+        }
+        registration.resolve(true);
+        await transfer;
+        if (replacement === "active") oldRead.resolve(null);
+        expect(await poll).toBe(false);
+        expect(lost).not.toHaveBeenCalled();
+      }
+      expect(reads).toEqual(registered);
+      await owner.cleanup();
+    },
+  );
+
   it.each(["waiting", "rejected", "human", "inactive"])(
     "uses the protected handoff status before reporting takeover (%s)",
     async (outcome) => {

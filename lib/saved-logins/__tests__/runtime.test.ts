@@ -556,6 +556,7 @@ describe("loading the chat's logins", () => {
     expect(fake.closed).toEqual(["saved-alice"]);
     expect(convex.calls.at(-1)?.args.status).toBe("logged_out");
     expect(context).toContain('"alice" was not loaded');
+    expect(context).toContain("the site asked to sign in again");
     expect(events()).toEqual([
       ["saved_login_loaded", { userId: "user_1", status: "logged_out" }],
     ]);
@@ -581,6 +582,9 @@ describe("loading the chat's logins", () => {
     const context = await run.load(fake.browser, "sandbox");
     expect(fake.closed).toEqual(["saved-alice"]);
     expect(convex.calls.at(-1)?.args.status).toBe("logged_out");
+    expect(context).toContain('"alice" was not loaded');
+    expect(context).toContain("navigation policy blocked");
+    expect(context).not.toContain("sign in again");
     expect(context).not.toContain("Browser session");
   });
 

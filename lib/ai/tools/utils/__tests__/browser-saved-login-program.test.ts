@@ -56,16 +56,28 @@ if (process.env.FAKE_NAVIGATION) {
         }
         record.sent.push(url);
       }
-      fs.writeFileSync(current,url);
+      fs.writeFileSync(current, process.env.FAKE_READY_DOCUMENT && url.startsWith('chrome-extension://')
+        ? process.env.FAKE_READY_DOCUMENT : url);
     }
     if (op === 'screenshot') fs.writeFileSync(args.at(-1),'fixture');
   }
-  if (op === 'get' && arg === 'title' && !process.env.FAKE_UNAVAILABLE)
-    process.stdout.write('Policy ready');
+  if (op === 'get' && arg === 'title' && ext && !process.env.FAKE_UNAVAILABLE) {
+    const id = require('node:crypto').createHash('sha256').update(ext).digest('hex')
+      .slice(0,32).replace(/./g, digit => 'abcdefghijklmnop'[parseInt(digit,16)]);
+    const manifest = JSON.parse(fs.readFileSync(path.join(ext,'manifest.json'),'utf8'));
+    const enabled = manifest.declarative_net_request.rule_resources.some(
+      rule => rule.id === 'navigation' && rule.enabled === true && rule.path === 'rules.json');
+    if (enabled && fs.existsSync(path.join(ext,'ready.html')) && fs.existsSync(current)
+        && fs.readFileSync(current,'utf8') === 'chrome-extension://' + id + '/ready.html')
+      process.stdout.write('Policy ready');
+  }
   if (op === 'get' && arg === 'url')
     process.stdout.write(fs.existsSync(current) ? fs.readFileSync(current) : 'about:blank');
   if (op === 'get' && arg === 'text') process.stdout.write('Signed in');
   fs.appendFileSync(path.join(bin, 'calls'), JSON.stringify(record)+'\n');
+  if (op === 'snapshot' && process.env.FAKE_SNAPSHOT_ERROR) process.exit(1);
+  if (op === 'snapshot' && process.env.FAKE_SNAPSHOT_REDIRECT)
+    fs.writeFileSync(current,'chrome-extension://fixture/refused.html');
   if (op === 'open' && arg.startsWith('http') && process.env.FAKE_NAVIGATION_ERROR)
     process.exit(1);
   process.exit(0);
@@ -419,12 +431,14 @@ function broker(
   h: Harness,
   action: string,
   extra: Record<string, string> = {},
+  name = "saved-admin",
 ) {
-  const result = h.shell(brokerBrowserCommand(h.root, "saved-admin"), {
+  const result = h.shell(brokerBrowserCommand(h.root, name), {
     FAKE_NAVIGATION: redirected,
     HACKERAI_BROWSER_BROKER_ACTION: JSON.stringify({
       action,
       url: accountUrl,
+      target: "@e1",
       allowedOrigins,
     }),
     ...extra,
@@ -467,6 +481,44 @@ export function verifyBrokerGate() {
     assert.notEqual(loading.status, 0);
     assert.deepEqual(h.calls(), []);
     assert.equal(readFileSync(h.root + "/active-session", "utf8"), "human");
+  });
+}
+
+function verifyResumedBroker() {
+  withHarness((h) => {
+    const marker = h.root + "/verify-required";
+    assert.equal(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok, true);
+    assert.equal(h.shell(browserSessionCommand("pause", h.root, 0)).status, 0);
+    assert.equal(h.shell(browserSessionCommand("resume", h.root, 0)).status, 0);
+    h.resetCalls();
+    assert.equal(broker(h, "click").ok, false);
+    assert.equal(broker(h, "screenshot").ok, false);
+    assert.equal(broker(h, "snapshot", {}, "saved-other").ok, false);
+    assert.deepEqual(h.calls(), []);
+    assert.equal(existsSync(marker), true);
+
+    const failed = h.shell(brokerBrowserCommand(h.root, "saved-admin"), {
+      FAKE_NAVIGATION: accountUrl,
+      FAKE_SNAPSHOT_ERROR: "1",
+      HACKERAI_BROWSER_BROKER_ACTION: JSON.stringify({
+        action: "snapshot",
+        allowedOrigins,
+      }),
+    });
+    assert.notEqual(failed.status, 0);
+    assert.ok(h.calls().some((c) => c.args.includes("snapshot")));
+    assert.equal(broker(h, "click").ok, false);
+    assert.equal(
+      broker(h, "snapshot", { FAKE_SNAPSHOT_REDIRECT: "1" }).blocked,
+      true,
+    );
+    assert.equal(existsSync(marker), true);
+    writeFileSync(h.bin + "/current-url", accountUrl);
+    assert.equal(broker(h, "click").ok, false);
+    assert.equal(broker(h, "snapshot").ok, true);
+    assert.equal(existsSync(marker), false);
+    assert.equal(broker(h, "click").ok, true);
+    assert.ok(h.calls().every((c) => c.locked));
   });
 }
 
@@ -991,6 +1043,60 @@ if (typeof it !== "undefined") {
     "broker actions hold the handoff lock through the final check",
     verifyBrokerGate,
   );
+  linux(
+    "resumed broker requires a successful snapshot of the same session",
+    verifyResumedBroker,
+  );
+  linux("a replacement daemon cannot verify the resumed session", () => {
+    withHarness((h) => {
+      assert.equal(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok, true);
+      assert.equal(
+        h.shell(browserSessionCommand("pause", h.root, 0)).status,
+        0,
+      );
+      assert.equal(
+        h.shell(browserSessionCommand("resume", h.root, 0)).status,
+        0,
+      );
+      rmSync(h.root + "/sockets/saved-admin.sock");
+      assert.equal(broker(h, "snapshot").ok, false);
+      assert.equal(existsSync(h.root + "/verify-required"), true);
+    });
+  });
+  linux("policy readiness requires the expected extension document", () => {
+    withHarness((h) => {
+      const result = broker(h, "open", {
+        FAKE_NAVIGATION: accountUrl,
+        FAKE_READY_DOCUMENT: "chrome-extension://other/ready.html",
+      });
+      assert.equal(result.ok, false);
+      assert.deepEqual(
+        h.calls().flatMap((c) => c.sent ?? []),
+        [],
+      );
+    });
+  });
+  linux("policy readiness requires an enabled navigation ruleset", () => {
+    withHarness((h) => {
+      assert.equal(broker(h, "open", { FAKE_UNAVAILABLE: "1" }).ok, false);
+      const ext = readdirSync(h.root).find((file) =>
+        file.startsWith("navigation-"),
+      );
+      assert.ok(ext);
+      const path = h.root + "/" + ext + "/manifest.json";
+      const manifest = JSON.parse(readFileSync(path, "utf8"));
+      manifest.declarative_net_request.rule_resources[0].enabled = false;
+      writeFileSync(path, JSON.stringify(manifest));
+      assert.equal(
+        broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok,
+        false,
+      );
+      assert.deepEqual(
+        h.calls().flatMap((c) => c.sent ?? []),
+        [],
+      );
+    });
+  });
   linux(
     "an unavailable origin policy prevents opening the page",
     verifyPolicyUnavailable,

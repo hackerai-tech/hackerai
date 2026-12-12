@@ -124,6 +124,7 @@ export class IsolatedBrowserSandboxManager {
   private pending: Promise<Sandbox> | null = null;
   private startedAtPerf: number | null = null;
   private leaseExpiresAtPerf = 0;
+  private hardDeadlinePerf = 0;
   private expiresAtWall: number | null = null;
   private settledRuntimeMs = 0;
   private closed = false;
@@ -165,7 +166,7 @@ export class IsolatedBrowserSandboxManager {
     const end = Math.min(
       this.nowPerf(),
       this.leaseExpiresAtPerf,
-      this.startedAtPerf + this.maxLifetimeMs,
+      this.hardDeadlinePerf,
     );
     return Math.max(0, end - this.startedAtPerf);
   }
@@ -238,6 +239,7 @@ export class IsolatedBrowserSandboxManager {
       this.cluster = cluster;
       this.startedAtPerf = createdAtPerf;
       this.leaseExpiresAtPerf = createdAtPerf + initialTimeoutMs;
+      this.hardDeadlinePerf = createdAtPerf + this.maxLifetimeMs;
       this.expiresAtWall = createdAtWall + this.maxLifetimeMs;
       return created;
     })();
@@ -251,20 +253,16 @@ export class IsolatedBrowserSandboxManager {
   }
 
   /** Only a live lease can use the remaining hard lifetime for renewal. */
-  private remainingLifetimeMs(): number {
-    if (
-      this.expiresAtWall === null ||
-      this.nowPerf() >= this.leaseExpiresAtPerf
-    ) {
-      return 0;
-    }
-    return Math.max(0, this.expiresAtWall - this.nowWall());
+  private remainingLifetimeMs(now = this.nowPerf()): number {
+    if (now >= this.leaseExpiresAtPerf) return 0;
+    return Math.max(0, Math.floor(this.hardDeadlinePerf - now));
   }
 
   /** Renews the sliding TTL up to the hard lifetime ceiling. */
   async renewLease(): Promise<void> {
     if (this.closed || !this.sandbox) return;
-    const remaining = this.remainingLifetimeMs();
+    const now = this.nowPerf();
+    const remaining = this.remainingLifetimeMs(now);
     if (remaining <= 0) {
       await this.kill();
       return;
@@ -272,7 +270,7 @@ export class IsolatedBrowserSandboxManager {
     const nextTimeoutMs = Math.min(this.ttlMs, remaining);
     const sandbox = this.sandbox;
     if (typeof sandbox.setTimeout === "function") {
-      const deadline = this.nowPerf() + nextTimeoutMs;
+      const deadline = now + nextTimeoutMs;
       await sandbox.setTimeout(nextTimeoutMs);
       if (!this.closed && this.sandbox === sandbox) {
         // Concurrent renewals may complete out of order.
