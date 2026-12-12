@@ -122,18 +122,56 @@ impl TokenBucket {
     }
 }
 
-/// Takes a valid UTF-8 prefix of at most `max_bytes` from `text`, leaving any
-/// remainder in `text`. Moves the whole `String` without copying when it fits.
-pub(crate) fn split_utf8_prefix(text: &mut String, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
+/// Tauri's `Channel` switches from direct WebView eval to `ChannelDataIpcQueue`
+/// once the serialized JSON payload reaches 8192 bytes (`>= 8192`). Keep every
+/// serialized stream/PTY chunk strictly below that cutoff so output stays on
+/// the direct-eval path and never leaks in `ChannelDataIpcQueue` across page
+/// reloads or WebContent terminations.
+pub(crate) const TAURI_CHANNEL_IPC_JSON_MAX_BYTES: usize = 8191;
+/// Serialized byte overhead of `{"type":"stdout","data":}` / `{"type":"stderr","data":}`
+/// excluding `data`'s opening/closing quotes (counted by `split_ipc_chunk`).
+const STREAM_EVENT_ENVELOPE_JSON_BYTES: usize = r#"{"type":"stdout","data":}"#.len();
+const STREAM_DATA_IPC_JSON_MAX_BYTES: usize =
+    TAURI_CHANNEL_IPC_JSON_MAX_BYTES - STREAM_EVENT_ENVELOPE_JSON_BYTES;
+
+fn json_escaped_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// Splits the longest UTF-8 prefix from `text` whose raw byte length is
+/// `<= max_raw_bytes` and whose `serde_json` serialized string length
+/// (including outer quotes and escapes) is `<= max_json_bytes`. Always advances
+/// by at least one scalar when `text` is non-empty.
+pub(crate) fn split_ipc_chunk(
+    text: &mut String,
+    max_raw_bytes: usize,
+    max_json_bytes: usize,
+) -> String {
+    if text.len() <= max_raw_bytes
+        && text.len().saturating_mul(6).saturating_add(2) <= max_json_bytes
+    {
         return std::mem::take(text);
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    let mut end = 0usize;
+    let mut json_len = 2usize; // opening and closing JSON string quotes
+    for (idx, ch) in text.char_indices() {
+        let next_raw = idx + ch.len_utf8();
+        let next_json = json_len + json_escaped_char_len(ch);
+        if next_raw > max_raw_bytes || next_json > max_json_bytes {
+            break;
+        }
+        end = next_raw;
+        json_len = next_json;
     }
     if end == 0 {
         end = text.chars().next().map_or(0, char::len_utf8);
+    }
+    if end >= text.len() {
+        return std::mem::take(text);
     }
     let remainder = text.split_off(end);
     std::mem::replace(text, remainder)
@@ -1313,7 +1351,11 @@ impl StreamBuffers {
         limiter: &mut TokenBucket,
     ) -> bool {
         while !self.stdout.is_empty() {
-            let data = split_utf8_prefix(&mut self.stdout, COALESCE_FLUSH_BYTES);
+            let data = split_ipc_chunk(
+                &mut self.stdout,
+                COALESCE_FLUSH_BYTES,
+                STREAM_DATA_IPC_JSON_MAX_BYTES,
+            );
             let len = data.len();
             if on_event.send(StreamEvent::Stdout { data }).is_err() {
                 self.stdout.clear();
@@ -1333,7 +1375,11 @@ impl StreamBuffers {
         limiter: &mut TokenBucket,
     ) -> bool {
         while !self.stderr.is_empty() {
-            let data = split_utf8_prefix(&mut self.stderr, COALESCE_FLUSH_BYTES);
+            let data = split_ipc_chunk(
+                &mut self.stderr,
+                COALESCE_FLUSH_BYTES,
+                STREAM_DATA_IPC_JSON_MAX_BYTES,
+            );
             let len = data.len();
             if on_event.send(StreamEvent::Stderr { data }).is_err() {
                 self.stderr.clear();
@@ -1357,7 +1403,11 @@ impl StreamBuffers {
 
     fn flush_best_effort(&mut self, on_event: &Channel<StreamEvent>) {
         while !self.stdout.is_empty() {
-            let data = split_utf8_prefix(&mut self.stdout, COALESCE_FLUSH_BYTES);
+            let data = split_ipc_chunk(
+                &mut self.stdout,
+                COALESCE_FLUSH_BYTES,
+                STREAM_DATA_IPC_JSON_MAX_BYTES,
+            );
             if on_event.send(StreamEvent::Stdout { data }).is_err() {
                 self.stdout.clear();
                 self.stderr.clear();
@@ -1365,7 +1415,11 @@ impl StreamBuffers {
             }
         }
         while !self.stderr.is_empty() {
-            let data = split_utf8_prefix(&mut self.stderr, COALESCE_FLUSH_BYTES);
+            let data = split_ipc_chunk(
+                &mut self.stderr,
+                COALESCE_FLUSH_BYTES,
+                STREAM_DATA_IPC_JSON_MAX_BYTES,
+            );
             if on_event.send(StreamEvent::Stderr { data }).is_err() {
                 self.stderr.clear();
                 return;
@@ -2308,17 +2362,81 @@ mod tests {
     }
 
     #[test]
-    fn stream_lifecycle_split_utf8_prefix_respects_scalar_boundaries() {
+    fn stream_lifecycle_split_ipc_chunk_respects_scalar_boundaries() {
         let mut text = "ab€🔒z".to_string();
         // "ab" = 2 bytes, "€" = 3 bytes -> cap of 4 must cut cleanly at "ab".
-        assert_eq!(split_utf8_prefix(&mut text, 4), "ab");
+        assert_eq!(split_ipc_chunk(&mut text, 4, 8191), "ab");
         assert_eq!(text, "€🔒z");
         // "€" = 3 bytes, "🔒" = 4 bytes -> cap of 5 must cut cleanly at "€".
-        assert_eq!(split_utf8_prefix(&mut text, 5), "€");
+        assert_eq!(split_ipc_chunk(&mut text, 5, 8191), "€");
         assert_eq!(text, "🔒z");
         // Remainder fits whole.
-        assert_eq!(split_utf8_prefix(&mut text, 10), "🔒z");
+        assert_eq!(split_ipc_chunk(&mut text, 10, 8191), "🔒z");
         assert!(text.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_lifecycle_buffers_keep_escaped_output_below_tauri_ipc_queue_cutoff() {
+        let payloads = [
+            // ANSI color output (\x1b expands 1 -> 6 bytes in JSON)
+            "\x1b[32m[+] open 443/tcp https\x1b[0m\n".repeat(1200),
+            // JSONL output (quotes + newlines expand 1 -> 2 bytes)
+            "{\"host\":\"target.example\",\"matched\":\"cve-2026-0001\",\"path\":\"/api/v1\"}\n"
+                .repeat(600),
+            // Pure control characters (worst-case 6x JSON expansion)
+            "\x1b".repeat(6144),
+        ];
+
+        for expected in payloads {
+            let (channel, events) = collecting_channel();
+            let mut buffers = StreamBuffers {
+                stdout: expected.clone(),
+                stderr: expected.clone(),
+            };
+            let mut limiter = TokenBucket::new(u64::MAX / 2, u64::MAX / 2, Instant::now());
+            assert!(buffers.flush_all(&channel, &mut limiter).await);
+
+            let recorded = events.lock().unwrap().clone();
+            assert!(!recorded.is_empty());
+            let mut reassembled_stdout = String::new();
+            let mut reassembled_stderr = String::new();
+            for json in recorded {
+                assert!(
+                    json.len() <= TAURI_CHANNEL_IPC_JSON_MAX_BYTES,
+                    "StreamEvent JSON size {} crossed Tauri's 8192-byte ChannelDataIpcQueue cutoff",
+                    json.len()
+                );
+                let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+                match parsed.get("type").and_then(|v| v.as_str()) {
+                    Some("stdout") => {
+                        reassembled_stdout.push_str(parsed["data"].as_str().unwrap());
+                    }
+                    Some("stderr") => {
+                        reassembled_stderr.push_str(parsed["data"].as_str().unwrap());
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(reassembled_stdout, expected);
+            assert_eq!(reassembled_stderr, expected);
+
+            // Also verify flush_best_effort enforces the exact same 8191-byte JSON cap.
+            let (be_channel, be_events) = collecting_channel();
+            let mut be_buffers = StreamBuffers {
+                stdout: expected.clone(),
+                stderr: String::new(),
+            };
+            be_buffers.flush_best_effort(&be_channel);
+            let mut be_reassembled = String::new();
+            for json in be_events.lock().unwrap().iter() {
+                assert!(json.len() <= TAURI_CHANNEL_IPC_JSON_MAX_BYTES);
+                let parsed: serde_json::Value = serde_json::from_str(json).unwrap();
+                if parsed.get("type").and_then(|v| v.as_str()) == Some("stdout") {
+                    be_reassembled.push_str(parsed["data"].as_str().unwrap());
+                }
+            }
+            assert_eq!(be_reassembled, expected);
+        }
     }
 
     #[test]
