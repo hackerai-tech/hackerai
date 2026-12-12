@@ -182,4 +182,66 @@ describe("saved login redaction", () => {
     );
     expect(stream.flush()).toBe("");
   });
+
+  it("masks double-JSON-escaped forms for values containing quotes or backslashes", () => {
+    const value = 'synthetic-"quoted"\\token=42';
+    const redactor = withValues(value);
+    const doubleEncoded = JSON.stringify({
+      payload: JSON.stringify({ token: value }),
+    });
+    const out = redactor.redact(doubleEncoded);
+    expect(out).not.toContain("synthetic-");
+    expect(out).not.toContain("quoted");
+    expect(out).not.toContain("token=42");
+    expect(out).toContain(SAVED_LOGIN_REDACTION);
+  });
+
+  it("emits one mask promptly for a continuing overlap and preserves its trailing context", () => {
+    const redactor = withValues("aaaa", "aabc", "bcde");
+    const stream = redactor.stream();
+    expect(stream.push("before aaaa")).toBe(`before ${SAVED_LOGIN_REDACTION}`);
+    let tail = "";
+    for (let i = 0; i < 512; i++) tail += stream.push("aaaa");
+    tail += stream.push("b") + stream.push("cdeaaaa!") + stream.flush();
+    // The overlap extends through "bcde". The adjacent "aaaa" is a new match.
+    expect(tail).toBe(`${SAVED_LOGIN_REDACTION}!`);
+    expect(stream.push("aaaa") + stream.flush()).toBe(SAVED_LOGIN_REDACTION);
+  });
+
+  it("masks partially overlapping saved values without leaking either tail across single-shot and multi-chunk streams", () => {
+    const first = "synthetic_shared_mid";
+    const second = "shared_mid_tail_omega";
+    const third = "tail_omega_final_99";
+    const redactor = withValues(first, second, third);
+
+    const pairText = "before synthetic_shared_mid_tail_omega after";
+    const pairExpected = `before ${SAVED_LOGIN_REDACTION} after`;
+    expect(redactor.redact(pairText)).toBe(pairExpected);
+
+    for (let split = 0; split <= pairText.length; split++) {
+      const stream = redactor.stream();
+      const out =
+        stream.push(pairText.slice(0, split)) +
+        stream.push(pairText.slice(split)) +
+        stream.flush();
+      expect(out).toBe(pairExpected);
+      expect(out).not.toContain("synthetic_");
+      expect(out).not.toContain("shared_mid");
+      expect(out).not.toContain("_tail_omega");
+    }
+
+    const chainedText = "x synthetic_shared_mid_tail_omega_final_99 y";
+    const chainedExpected = `x ${SAVED_LOGIN_REDACTION} y`;
+    expect(redactor.redact(chainedText)).toBe(chainedExpected);
+
+    for (const size of [1, 2, 3, 5, 7, 11]) {
+      const stream = redactor.stream();
+      let out = "";
+      for (let i = 0; i < chainedText.length; i += size) {
+        out += stream.push(chainedText.slice(i, i + size));
+      }
+      out += stream.flush();
+      expect(out).toBe(chainedExpected);
+    }
+  });
 });

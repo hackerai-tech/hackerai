@@ -8,6 +8,7 @@ import {
   sealAgentBrowserState,
 } from "../browser-state";
 import { SAVED_LOGIN_MAX_PLAINTEXT_BYTES } from "../../../convex/lib/savedLoginEnvelope";
+import { SAVED_LOGIN_REDACTION, SavedLoginRedactor } from "../shared/redactor";
 
 const RUN_KEY = "ab".repeat(32);
 const NOW = Date.UTC(2026, 11, 8);
@@ -265,6 +266,23 @@ describe("filtering a saved browser state", () => {
 });
 
 describe("values a saved login puts in the redactor", () => {
+  it("masks a standalone leaf from deeply nested storage after filtering", () => {
+    const origin = "https://app.example.test";
+    const leaf = "synthetic-deep-storage-value";
+    const value =
+      '{"child":'.repeat(1000) + JSON.stringify(leaf) + "}".repeat(1000);
+    const { state } = filterBrowserState(
+      {
+        cookies: [],
+        origins: [{ origin, localStorage: [{ name: "data", value }] }],
+      },
+      [origin],
+    );
+    const redactor = new SavedLoginRedactor();
+    redactor.add(savedLoginValues(state));
+    expect(redactor.redact(leaf)).toBe(SAVED_LOGIN_REDACTION);
+  });
+
   it("includes cookie values, storage values and JSON string leaves", () => {
     const values = savedLoginValues({
       cookies: [cookie({ value: "synthetic-cookie-7" })],
@@ -294,5 +312,50 @@ describe("values a saved login puts in the redactor", () => {
         "synthetic-refresh-10",
       ]),
     );
+  });
+
+  it("recursively extracts leaves from double-encoded and nested JSON storage values under a depth bound", () => {
+    const doubleEncoded = JSON.stringify({
+      auth: JSON.stringify({
+        token: "synthetic-nested-jwt-11",
+        nested: JSON.stringify({
+          refresh: 'synthetic-quote-"12"\\end',
+        }),
+      }),
+    });
+    const quotedLeaf = JSON.stringify("synthetic-quoted-leaf-13");
+    const jsonCookie = JSON.stringify({
+      session: JSON.stringify({ id: "synthetic-cookie-nested-14" }),
+    });
+    let deep = JSON.stringify({ secret: "synthetic-too-deep-15" });
+    for (let i = 0; i < 8; i++) {
+      deep = JSON.stringify({ layer: deep });
+    }
+
+    const values = savedLoginValues({
+      cookies: [cookie({ value: jsonCookie })],
+      origins: [
+        {
+          origin: "https://app.example.test",
+          localStorage: [
+            { name: "persist:root", value: doubleEncoded },
+            { name: "quoted", value: quotedLeaf },
+            { name: "deep", value: deep },
+          ],
+          sessionStorage: [],
+        },
+      ],
+    });
+
+    expect(values).toEqual(
+      expect.arrayContaining([
+        doubleEncoded,
+        "synthetic-nested-jwt-11",
+        'synthetic-quote-"12"\\end',
+        "synthetic-quoted-leaf-13",
+        "synthetic-cookie-nested-14",
+      ]),
+    );
+    expect(values).not.toContain("synthetic-too-deep-15");
   });
 });

@@ -6,7 +6,9 @@ import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { siteOrigin } from "@/convex/lib/savedLoginOrigin";
 import {
+  claimSavedLoginReauthForBrowserSession,
   clearSavedLoginReauth,
+  savedLoginReauthBelongsTo,
   useSavedLoginReauth,
   useSavedLoginsEnabled,
   useSavedLoginsExposure,
@@ -132,11 +134,14 @@ function useChatProjectId(chatId: string) {
 /** "Save this login" in the takeover exit dialog. */
 export function SaveLoginFields({
   chatId,
+  browserSessionId,
   value,
   onChange,
   disabled = false,
 }: {
   chatId: string;
+  /** The taken-over browser session; a Sign in again prefill is bound to it. */
+  browserSessionId?: string;
   value: SaveLoginDraft;
   onChange: (value: SaveLoginDraft) => void;
   disabled?: boolean;
@@ -153,7 +158,11 @@ export function SaveLoginFields({
       login.scope === "personal" ||
       (projectId !== undefined && login.project_id === projectId),
   );
-  const reauthMatchesChat = reauth !== null && reauth.chatId === chatId;
+  // A target claimed by another browser session in this chat is not ours to
+  // prefill, offer, or clear.
+  const reauthMatchesChat =
+    reauth !== null &&
+    savedLoginReauthBelongsTo(reauth, chatId, browserSessionId);
   const reauthInScope =
     reauthMatchesChat &&
     (reauth.scope === "personal" ||
@@ -217,11 +226,18 @@ export function SaveLoginFields({
     }
     if (!reauthLive || appliedReauthRef.current === reauth.savedLoginId) return;
     if (value.save || value.replaceSavedLoginId) return;
+    if (
+      browserSessionId &&
+      !claimSavedLoginReauthForBrowserSession(chatId, browserSessionId)
+    )
+      return;
     appliedReauthRef.current = reauth.savedLoginId;
     const live = replaceable.find((login) => login._id === reauth.savedLoginId);
     onChange(saveLoginDraftFromTarget(live ?? reauth));
   }, [
     enabled,
+    chatId,
+    browserSessionId,
     reauth,
     reauthInScope,
     reauthLive,
@@ -298,7 +314,7 @@ export function SaveLoginFields({
                 onChange={(event) => {
                   const chosenId = event.target.value;
                   if (!chosenId) {
-                    clearSavedLoginReauth();
+                    if (reauthMatchesChat) clearSavedLoginReauth();
                     onChange({
                       ...value,
                       replaceSavedLoginId: undefined,
