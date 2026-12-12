@@ -2278,6 +2278,29 @@ const WEB_PROCESS_CRASH_WINDOW: Duration = Duration::from_secs(30);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 struct LastTrustedMainUrl(std::sync::Mutex<Option<url::Url>>);
 
+/// Excludes transient auth/logout routes (which may carry one-time tokens or
+/// callback states in query strings) from being retained or replayed on crash recovery.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn is_recoverable_trusted_main_url(url: &url::Url) -> bool {
+    if !validate_origin(url.as_str()) {
+        return false;
+    }
+    let path = url.path();
+    const NON_RECOVERABLE_PREFIXES: [&str; 5] = [
+        "/desktop-callback",
+        "/desktop-login",
+        "/callback",
+        "/logout",
+        "/api/auth",
+    ];
+    !NON_RECOVERABLE_PREFIXES.iter().any(|prefix| {
+        path == *prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn fallback_url_for_blank_reload(
     current: Option<&url::Url>,
@@ -5791,6 +5814,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn recoverable_trusted_main_url_excludes_transient_auth_and_untrusted_urls() {
+        assert!(is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/").unwrap()
+        ));
+        assert!(is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/c/task-123").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse(
+                "https://hackerai.co/desktop-callback?token=secret&desktop_state=abc"
+            )
+            .unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/desktop-login").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/callback?code=123").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/logout").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://hackerai.co/api/auth/callback").unwrap()
+        ));
+        assert!(!is_recoverable_trusted_main_url(
+            &url::Url::parse("https://evil.example/c/task-123").unwrap()
+        ));
+    }
+
     #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn handle_file_remove_unlinks_dir_symlink_without_deleting_target() {
@@ -6032,7 +6086,7 @@ pub fn run() {
         .on_page_load(|webview, payload| {
             if webview.label() == "main" {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if validate_origin(payload.url().as_str()) {
+                if is_recoverable_trusted_main_url(payload.url()) {
                     if let Some(last_url) = webview.app_handle().try_state::<LastTrustedMainUrl>() {
                         *last_url.0.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(payload.url().clone());

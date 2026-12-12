@@ -1945,6 +1945,130 @@ mod lifecycle_tests {
         assert_eq!(err, crate::stream_lifecycle::PAGE_REPLACED);
         assert!(manager.registry.lock().unwrap().sessions.is_empty());
     }
+
+    #[test]
+    fn blocking_reader_wakes_immediately_on_cancel_when_reader_stays_blocked() {
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_reader = release.clone();
+
+        struct BlockedReader(Arc<(Mutex<bool>, Condvar)>);
+        impl Read for BlockedReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                let (lock, cv) = &*self.0;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+                Ok(0)
+            }
+        }
+
+        let cancel = CancelSignal::new_blocking();
+        let (supervisor_tx, _supervisor_rx) = mpsc::channel();
+        let delivered = Arc::new(AtomicU64::new(0));
+        let delivered_clone = delivered.clone();
+        let cancel_trigger = cancel.clone();
+
+        let reader_thread = thread::spawn(move || {
+            run_pty_reader_blocking(
+                Box::new(BlockedReader(release_reader)),
+                &cancel,
+                &supervisor_tx,
+                &move |chunk| {
+                    delivered_clone.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    true
+                },
+            );
+        });
+
+        thread::sleep(Duration::from_millis(20));
+        let start = Instant::now();
+        cancel_trigger.trigger();
+        reader_thread.join().unwrap();
+        let elapsed = start.elapsed();
+
+        // Release the blocked mock feeder thread cleanly after reader_thread exited.
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "blocking PTY reader took {:?} to wake after cancel",
+            elapsed
+        );
+        assert_eq!(delivered.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn blocking_reader_drains_backpressured_pipe_to_eof_after_cancel_without_delivering() {
+        const TOTAL_CHUNKS: usize = 40;
+        const CHUNK_SIZE: usize = 4096;
+
+        struct FloodReader {
+            remaining: usize,
+            eof_reached: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl Read for FloodReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    let (lock, cv) = &*self.eof_reached;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                    return Ok(0);
+                }
+                self.remaining -= 1;
+                let n = buf.len().min(CHUNK_SIZE);
+                buf[..n].fill(b'a');
+                Ok(n)
+            }
+        }
+
+        let eof_reached = Arc::new((Mutex::new(false), Condvar::new()));
+        let cancel = CancelSignal::new_blocking();
+        let (supervisor_tx, _supervisor_rx) = mpsc::channel();
+        let delivered_after_cancel = Arc::new(AtomicU64::new(0));
+        let delivered_after_clone = delivered_after_cancel.clone();
+        let cancel_in_deliver = cancel.clone();
+        let eof_for_reader = eof_reached.clone();
+
+        run_pty_reader_blocking(
+            Box::new(FloodReader {
+                remaining: TOTAL_CHUNKS,
+                eof_reached: eof_for_reader,
+            }),
+            &cancel,
+            &supervisor_tx,
+            &move |chunk| {
+                // Cancel immediately on first delivered chunk while the feeder
+                // still has ~30+ backpressured chunks queued in the pipe.
+                if cancel_in_deliver.is_triggered() {
+                    delivered_after_clone.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                } else {
+                    cancel_in_deliver.trigger();
+                }
+                true
+            },
+        );
+
+        // Feeder must continue discarding until EOF so Windows ConPTY
+        // ClosePseudoConsole can never deadlock on an undrained output pipe.
+        let (lock, cv) = &*eof_reached;
+        let mut done = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !*done {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "feeder stopped draining backpressured pipe after cancel (ConPTY deadlock hazard)"
+            );
+            let (next, _) = cv.wait_timeout(done, remaining).unwrap();
+            done = next;
+        }
+        assert_eq!(delivered_after_cancel.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -2294,7 +2418,9 @@ mod tests {
         struct BlockedReader(Receiver<()>);
         impl Read for BlockedReader {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                self.0.recv().unwrap();
+                if self.0.recv().is_err() {
+                    return Ok(0);
+                }
                 buf[0] = b'L';
                 Ok(1)
             }
@@ -2694,129 +2820,5 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
-    }
-
-    #[test]
-    fn blocking_reader_wakes_immediately_on_cancel_when_reader_stays_blocked() {
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-        let release_reader = release.clone();
-
-        struct BlockedReader(Arc<(Mutex<bool>, Condvar)>);
-        impl Read for BlockedReader {
-            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                let (lock, cv) = &*self.0;
-                let mut done = lock.lock().unwrap();
-                while !*done {
-                    done = cv.wait(done).unwrap();
-                }
-                Ok(0)
-            }
-        }
-
-        let cancel = CancelSignal::new_blocking();
-        let (supervisor_tx, _supervisor_rx) = mpsc::channel();
-        let delivered = Arc::new(AtomicU64::new(0));
-        let delivered_clone = delivered.clone();
-        let cancel_trigger = cancel.clone();
-
-        let reader_thread = thread::spawn(move || {
-            run_pty_reader_blocking(
-                Box::new(BlockedReader(release_reader)),
-                &cancel,
-                &supervisor_tx,
-                &move |chunk| {
-                    delivered_clone.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                    true
-                },
-            );
-        });
-
-        thread::sleep(Duration::from_millis(20));
-        let start = Instant::now();
-        cancel_trigger.trigger();
-        reader_thread.join().unwrap();
-        let elapsed = start.elapsed();
-
-        // Release the blocked mock feeder thread cleanly after reader_thread exited.
-        {
-            let (lock, cv) = &*release;
-            *lock.lock().unwrap() = true;
-            cv.notify_all();
-        }
-
-        assert!(
-            elapsed < Duration::from_millis(200),
-            "blocking PTY reader took {:?} to wake after cancel",
-            elapsed
-        );
-        assert_eq!(delivered.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn blocking_reader_drains_backpressured_pipe_to_eof_after_cancel_without_delivering() {
-        const TOTAL_CHUNKS: usize = 40;
-        const CHUNK_SIZE: usize = 4096;
-
-        struct FloodReader {
-            remaining: usize,
-            eof_reached: Arc<(Mutex<bool>, Condvar)>,
-        }
-        impl Read for FloodReader {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if self.remaining == 0 {
-                    let (lock, cv) = &*self.eof_reached;
-                    *lock.lock().unwrap() = true;
-                    cv.notify_all();
-                    return Ok(0);
-                }
-                self.remaining -= 1;
-                let n = buf.len().min(CHUNK_SIZE);
-                buf[..n].fill(b'a');
-                Ok(n)
-            }
-        }
-
-        let eof_reached = Arc::new((Mutex::new(false), Condvar::new()));
-        let cancel = CancelSignal::new_blocking();
-        let (supervisor_tx, _supervisor_rx) = mpsc::channel();
-        let delivered_after_cancel = Arc::new(AtomicU64::new(0));
-        let delivered_after_clone = delivered_after_cancel.clone();
-        let cancel_in_deliver = cancel.clone();
-        let eof_for_reader = eof_reached.clone();
-
-        run_pty_reader_blocking(
-            Box::new(FloodReader {
-                remaining: TOTAL_CHUNKS,
-                eof_reached: eof_for_reader,
-            }),
-            &cancel,
-            &supervisor_tx,
-            &move |chunk| {
-                // Cancel immediately on first delivered chunk while the feeder
-                // still has ~30+ backpressured chunks queued in the pipe.
-                if cancel_in_deliver.is_triggered() {
-                    delivered_after_clone.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                } else {
-                    cancel_in_deliver.trigger();
-                }
-                true
-            },
-        );
-
-        // Feeder must continue discarding until EOF so Windows ConPTY
-        // ClosePseudoConsole can never deadlock on an undrained output pipe.
-        let (lock, cv) = &*eof_reached;
-        let mut done = lock.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !*done {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero(),
-                "feeder stopped draining backpressured pipe after cancel (ConPTY deadlock hazard)"
-            );
-            let (next, _) = cv.wait_timeout(done, remaining).unwrap();
-            done = next;
-        }
-        assert_eq!(delivered_after_cancel.load(Ordering::Relaxed), 0);
     }
 }
