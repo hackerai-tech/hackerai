@@ -2268,21 +2268,54 @@ fn stop_native_work_on_exit<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 const MAX_WEB_PROCESS_RELOADS_IN_WINDOW: usize = 3;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 const WEB_PROCESS_CRASH_WINDOW: Duration = Duration::from_secs(30);
+
+/// Last trusted main-frame URL committed in the main WebView so web-process
+/// crash recovery can navigate back instead of no-op reloading `about:blank`.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+struct LastTrustedMainUrl(std::sync::Mutex<Option<url::Url>>);
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn fallback_url_for_blank_reload(
+    current: Option<&url::Url>,
+    last_trusted: Option<&url::Url>,
+) -> Option<url::Url> {
+    let is_blank = match current {
+        None => true,
+        Some(url) => url.scheme() == "about" || url.as_str().is_empty(),
+    };
+    if !is_blank {
+        return None;
+    }
+    if let Some(trusted) = last_trusted {
+        return Some(trusted.clone());
+    }
+    let default_url = if cfg!(debug_assertions) {
+        "http://localhost:3000"
+    } else {
+        "https://hackerai.co"
+    };
+    url::Url::parse(default_url).ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_reload_linux_web_process(reason: lifecycle_diagnostics::WebProcessTermination) -> bool {
+    reason != lifecycle_diagnostics::WebProcessTermination::Api
+}
 
 /// Bounds automatic WebView reloads after repeated web-content process
 /// terminations so a persistent crash cannot spin in an infinite reload loop.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 struct WebProcessCrashBreaker {
     max_reloads: usize,
     window: Duration,
     timestamps: std::collections::VecDeque<std::time::Instant>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 impl WebProcessCrashBreaker {
     fn new(max_reloads: usize, window: Duration) -> Self {
         Self {
@@ -2308,8 +2341,9 @@ impl WebProcessCrashBreaker {
     }
 }
 
-/// WebKitGTK does not reload after losing its web process; the document and
-/// its output channels are gone, so its commands must stop.
+/// WebKitGTK does not auto-reload after losing its web process: stop commands
+/// owned by the gone document, then trigger a bounded reload/navigation so
+/// Linux users recover instead of staying on a permanent blank window.
 #[cfg(target_os = "linux")]
 fn watch_linux_web_process(app: &tauri::App) {
     let Some(window) = app.get_webview_window("main") else {
@@ -2317,11 +2351,15 @@ fn watch_linux_web_process(app: &tauri::App) {
         return;
     };
     let handle = app.handle().clone();
+    let crash_breaker = std::sync::Mutex::new(WebProcessCrashBreaker::new(
+        MAX_WEB_PROCESS_RELOADS_IN_WINDOW,
+        WEB_PROCESS_CRASH_WINDOW,
+    ));
     let observed = window.with_webview(move |webview| {
         use webkit2gtk::WebViewExt;
         webview
             .inner()
-            .connect_web_process_terminated(move |_, reason| {
+            .connect_web_process_terminated(move |web_view, reason| {
                 let reason = lifecycle_diagnostics::WebProcessTermination::from(reason);
                 log::warn!("Desktop web process terminated: {reason:?}");
                 if let Some(diagnostics) =
@@ -2330,6 +2368,33 @@ fn watch_linux_web_process(app: &tauri::App) {
                     diagnostics.record_web_process_termination(reason);
                 }
                 invalidate_page_generation(&handle, "web process termination");
+                if !should_reload_linux_web_process(reason) {
+                    return;
+                }
+                let allow_reload = crash_breaker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .allow_reload(std::time::Instant::now());
+                if allow_reload {
+                    let current_url = web_view
+                        .uri()
+                        .and_then(|uri| url::Url::parse(uri.as_str()).ok());
+                    let last_trusted = handle
+                        .try_state::<LastTrustedMainUrl>()
+                        .and_then(|state| state.0.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                    if let Some(fallback) =
+                        fallback_url_for_blank_reload(current_url.as_ref(), last_trusted.as_ref())
+                    {
+                        web_view.load_uri(fallback.as_str());
+                    } else {
+                        web_view.reload();
+                    }
+                } else {
+                    log::error!(
+                        "Linux web process terminated repeatedly (>{MAX_WEB_PROCESS_RELOADS_IN_WINDOW} times within {}s); skipping automatic reload",
+                        WEB_PROCESS_CRASH_WINDOW.as_secs()
+                    );
+                }
             });
     });
     if observed.is_err() {
@@ -3158,7 +3223,12 @@ async fn execute_pty_resize(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    state.resize(&session_id, cols, rows)
+    let master = state.master(&session_id)?;
+    // ConPTY ResizePseudoConsole can block on conhost.exe under backpressure;
+    // never hold manager locks or block a Tauri async worker.
+    tauri::async_runtime::spawn_blocking(move || pty::PtyManager::resize_master(master, cols, rows))
+        .await
+        .map_err(|error| format!("PTY resize task failed: {}", error))?
 }
 
 #[tauri::command]
@@ -5677,6 +5747,50 @@ mod tests {
         assert!(breaker.allow_reload(t0 + Duration::from_secs(35)));
     }
 
+    #[test]
+    fn linux_web_process_reload_skips_api_termination_and_reloads_crashes() {
+        assert!(!should_reload_linux_web_process(
+            lifecycle_diagnostics::WebProcessTermination::Api
+        ));
+        assert!(should_reload_linux_web_process(
+            lifecycle_diagnostics::WebProcessTermination::Crashed
+        ));
+        assert!(should_reload_linux_web_process(
+            lifecycle_diagnostics::WebProcessTermination::MemoryLimit
+        ));
+        assert!(should_reload_linux_web_process(
+            lifecycle_diagnostics::WebProcessTermination::Unknown
+        ));
+    }
+
+    #[test]
+    fn blank_web_process_reload_falls_back_to_last_trusted_or_default_url() {
+        let trusted = url::Url::parse("https://hackerai.co/c/task-123").unwrap();
+        let blank = url::Url::parse("about:blank").unwrap();
+
+        // Normal committed page uses standard reload (no fallback override).
+        assert_eq!(
+            fallback_url_for_blank_reload(Some(&trusted), Some(&trusted)),
+            None
+        );
+        // Empty or about:blank prefers last committed trusted URL.
+        assert_eq!(
+            fallback_url_for_blank_reload(Some(&blank), Some(&trusted)),
+            Some(trusted.clone())
+        );
+        assert_eq!(
+            fallback_url_for_blank_reload(None, Some(&trusted)),
+            Some(trusted)
+        );
+        // Without a prior trusted URL, falls back to the default app entry URL.
+        let default_fallback = fallback_url_for_blank_reload(Some(&blank), None)
+            .expect("expected default fallback URL");
+        assert!(
+            default_fallback.as_str().starts_with("http://localhost:3000")
+                || default_fallback.as_str().starts_with("https://hackerai.co")
+        );
+    }
+
     #[cfg(any(unix, windows))]
     #[tokio::test]
     async fn handle_file_remove_unlinks_dir_symlink_without_deleting_target() {
@@ -5916,16 +6030,26 @@ pub fn run() {
         // Started is emitted when a main-frame document commits, not for
         // same-document route changes, so client navigation keeps its commands.
         .on_page_load(|webview, payload| {
-            if webview.label() == "main"
-                && matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-            {
-                invalidate_page_generation(webview.app_handle(), "main page load");
+            if webview.label() == "main" {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if validate_origin(payload.url().as_str()) {
+                    if let Some(last_url) = webview.app_handle().try_state::<LastTrustedMainUrl>() {
+                        *last_url.0.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(payload.url().clone());
+                    }
+                }
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                    invalidate_page_generation(webview.app_handle(), "main page load");
+                }
             }
         })
         .manage(PendingDesktopAuthStates(std::sync::Mutex::new(
             HashMap::new(),
         )))
         .manage(SelectedLocalFiles(std::sync::Mutex::new(HashSet::new())));
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let builder = builder.manage(LastTrustedMainUrl(std::sync::Mutex::new(None)));
 
     #[cfg(target_os = "macos")]
     let builder = {
@@ -5952,9 +6076,21 @@ pub fn run() {
                 .unwrap_or_else(|e| e.into_inner())
                 .allow_reload(std::time::Instant::now());
             if allow_reload {
-                if let Err(error) = webview.reload() {
+                let current_url = webview.url().ok();
+                let last_trusted = webview
+                    .app_handle()
+                    .try_state::<LastTrustedMainUrl>()
+                    .and_then(|state| state.0.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                let recovery_result = if let Some(fallback) =
+                    fallback_url_for_blank_reload(current_url.as_ref(), last_trusted.as_ref())
+                {
+                    webview.navigate(fallback)
+                } else {
+                    webview.reload()
+                };
+                if let Err(error) = recovery_result {
                     log::error!(
-                        "Failed to reload webview after web content process termination: {error}"
+                        "Failed to recover webview after web content process termination: {error}"
                     );
                 }
             } else {
