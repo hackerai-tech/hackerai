@@ -18,6 +18,7 @@ import {
   mockLegendListScrollToIndex,
 } from "../../../__mocks__/@legendapp/list-react";
 import { ConvexError } from "convex/values";
+import { useMutation as getMockMutation } from "../../../__mocks__/convex-react";
 import { toast } from "sonner";
 
 jest.mock("../MessageErrorState", () => ({
@@ -57,6 +58,10 @@ jest.mock("../MessageItem", () => ({
     finishReason,
     continueDisabledReason,
     onContinue,
+    feedbackInputMessageId,
+    onFeedback,
+    onFeedbackSubmit,
+    onFeedbackCancel,
   }: {
     canEdit: boolean;
     isEditing: boolean;
@@ -69,8 +74,13 @@ jest.mock("../MessageItem", () => ({
     finishReason?: string;
     continueDisabledReason?: string;
     onContinue?: () => void;
+    feedbackInputMessageId: string | null;
+    onFeedback: (messageId: string, type: "positive" | "negative") => void;
+    onFeedbackSubmit: (details: string) => Promise<void>;
+    onFeedbackCancel: () => void;
   }) => {
     const { FinishReasonNotice } = jest.requireActual("../FinishReasonNotice");
+    const { FeedbackInput } = jest.requireActual("../FeedbackInput");
     return (
       <div
         data-testid={`message-${message.id}`}
@@ -84,6 +94,21 @@ jest.mock("../MessageItem", () => ({
         >
           Branch
         </button>
+        {message.role === "assistant" && (
+          <button
+            type="button"
+            aria-label={`Rate ${message.id} negative`}
+            onClick={() => onFeedback(message.id, "negative")}
+          >
+            Bad response
+          </button>
+        )}
+        {feedbackInputMessageId === message.id && (
+          <FeedbackInput
+            onSend={onFeedbackSubmit}
+            onCancel={onFeedbackCancel}
+          />
+        )}
         {message.role === "assistant" &&
           finishReason === "local-connection-lost" && (
             <FinishReasonNotice
@@ -136,15 +161,6 @@ jest.mock("../../hooks/useFileUrlCache", () => ({
   useFileUrlCache: () => ({
     getCachedUrl: jest.fn(),
     setCachedUrl: jest.fn(),
-  }),
-}));
-
-jest.mock("../../hooks/useFeedback", () => ({
-  useFeedback: () => ({
-    feedbackInputMessageId: null,
-    handleFeedback: jest.fn(),
-    handleFeedbackSubmit: jest.fn(),
-    handleFeedbackCancel: jest.fn(),
   }),
 }));
 
@@ -533,6 +549,66 @@ describe("Messages virtualized row invalidation", () => {
     expect(screen.getByTestId("message-editor")).toHaveTextContent(
       "Editing user-1",
     );
+  });
+
+  it("opens and closes the feedback editor for a persisted negative vote", async () => {
+    // After a reload the vote is already saved, so only the editor state
+    // changes; the row must still re-render for open, cancel and submit.
+    const createFeedback = getMockMutation().mockClear();
+    createFeedback.mockResolvedValueOnce("feedback-1");
+    const toastSuccess = jest.spyOn(toast, "success");
+    render(
+      <DataStreamProvider>
+        <Messages
+          chatId="chat-1"
+          messages={[
+            messages[0],
+            { ...messages[1], metadata: { feedbackType: "negative" } },
+          ]}
+          setMessages={jest.fn()}
+          onRegenerate={jest.fn()}
+          onRetry={jest.fn()}
+          onEditMessage={jest.fn()}
+          status="ready"
+          error={null}
+          scrollRef={createRef<HTMLElement>()}
+          contentRef={createRef<HTMLElement>()}
+          isMobile
+        />
+      </DataStreamProvider>,
+    );
+    const rateNegative = () =>
+      fireEvent.click(
+        screen.getByRole("button", { name: "Rate assistant-1 negative" }),
+      );
+
+    const editor = () => screen.queryByPlaceholderText("What went wrong?");
+    await act(async () => rateNegative());
+    expect(editor()).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText("What went wrong?"), {
+      target: { value: "Discard me" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(editor()).not.toBeInTheDocument();
+
+    await act(async () => rateNegative());
+    expect(editor()).toHaveValue("");
+    expect(createFeedback).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByPlaceholderText("What went wrong?"), {
+      target: { value: "Wrong answer" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+    expect(createFeedback).toHaveBeenCalledTimes(1);
+    expect(createFeedback).toHaveBeenCalledWith({
+      feedback_type: "negative",
+      feedback_details: "Wrong answer",
+      message_id: "assistant-1",
+    });
+    expect(toastSuccess).toHaveBeenCalledWith("Thank you for your feedback!");
+    expect(editor()).not.toBeInTheDocument();
+    toastSuccess.mockRestore();
   });
 
   it("updates the virtualized dataset identity when the task changes", () => {
