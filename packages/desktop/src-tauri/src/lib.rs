@@ -2275,7 +2275,7 @@ const WEB_PROCESS_CRASH_WINDOW: Duration = Duration::from_secs(30);
 
 /// Last trusted main-frame URL committed in the main WebView so web-process
 /// crash recovery can navigate back instead of no-op reloading `about:blank`.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct LastTrustedMainUrl(std::sync::Mutex<Option<url::Url>>);
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
