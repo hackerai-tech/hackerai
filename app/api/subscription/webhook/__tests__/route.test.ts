@@ -2039,6 +2039,184 @@ describe("POST /api/subscription/webhook", () => {
     );
   });
 
+  describe("renewal paid from the customer's credit balance", () => {
+    const periodStart = 1_790_000_000;
+    const periodEnd = periodStart + 30 * 24 * 60 * 60;
+    const paidAt = periodStart + 60;
+
+    function mockCreditCoveredRenewal({
+      invoice: invoiceOverrides = {},
+      line: lineOverrides = {},
+    }: {
+      invoice?: Record<string, unknown>;
+      line?: Record<string, unknown>;
+    } = {}) {
+      const invoice = {
+        id: "in_credit",
+        customer: "cus_credit",
+        status: "paid",
+        total: 2500,
+        amount_paid: 0,
+        amount_due: 0,
+        amount_remaining: 0,
+        starting_balance: -4000,
+        ending_balance: -1500,
+        currency: "usd",
+        billing_reason: "subscription_cycle",
+        collection_method: "charge_automatically",
+        metadata: {},
+        parent: { subscription_details: { subscription: "sub_credit" } },
+        lines: {
+          data: [
+            {
+              ...subscriptionInvoiceLine("sub_credit", "price_pro", 2500, 1),
+              period: { start: periodStart, end: periodEnd },
+              ...lineOverrides,
+            },
+          ],
+          has_more: false,
+        },
+        status_transitions: { paid_at: paidAt },
+        ...invoiceOverrides,
+      };
+      mockConstructEvent.mockReturnValue({
+        id: "evt_credit",
+        type: "invoice.paid",
+        created: paidAt,
+        data: { object: invoice },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_credit",
+        metadata: { workOSOrganizationId: "org_credit" },
+      } as never);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([{ userId: "user_credit" }]),
+      } as never);
+      mockRetrieveSubscription.mockResolvedValue({
+        id: "sub_credit",
+        customer: "cus_credit",
+        status: "active",
+        latest_invoice: "in_credit",
+        metadata: {},
+        items: {
+          data: [
+            {
+              quantity: 1,
+              current_period_start: periodStart,
+              current_period_end: periodEnd,
+              price: {
+                id: "price_pro",
+                lookup_key: "pro-monthly-plan",
+                unit_amount: 2500,
+                recurring: { interval: "month", interval_count: 1 },
+                product: {
+                  id: "prod_pro",
+                  name: "HackerAI Pro",
+                  metadata: {},
+                },
+              },
+            },
+          ],
+        },
+      } as never);
+    }
+
+    it("refreshes the allowance for the current period", async () => {
+      mockCreditCoveredRenewal();
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledTimes(1);
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledWith(
+        "user_credit",
+        "pro",
+        {
+          subscriptionId: "sub_credit",
+          invoiceId: "in_credit",
+          occurredAtMs: paidAt * 1000,
+        },
+        periodEnd,
+        undefined,
+      );
+      expect(mockPostHogInfo).toHaveBeenCalledWith(
+        "billing_customer_balance_renewal_reset",
+        expect.objectContaining({
+          stripe_invoice_id: "in_credit",
+          stripe_subscription_id: "sub_credit",
+          total_dollars: 25,
+        }),
+      );
+      expect(mockRestartPeriodAfterLateRenewal).not.toHaveBeenCalled();
+      // No cash was collected, so no revenue is recorded for the credit.
+      expect(mockConvexMutation).not.toHaveBeenCalledWith(
+        "unitEconomics.recordRevenueEvent",
+        expect.anything(),
+      );
+    });
+
+    it.each([
+      {
+        name: "a partly discounted renewal",
+        invoice: { total: 2000, ending_balance: -2000 },
+        line: {},
+        reason: "line_not_full_price_renewal",
+      },
+      {
+        name: "a prorated line",
+        invoice: {},
+        line: {
+          parent: {
+            type: "subscription_item_details",
+            subscription_item_details: {
+              subscription: "sub_credit",
+              proration: true,
+            },
+          },
+        },
+        reason: "line_not_full_price_renewal",
+      },
+      {
+        name: "a renewal for an earlier period",
+        invoice: {},
+        line: { period: { start: periodStart - 2_592_000, end: periodStart } },
+        reason: "period_not_current",
+      },
+    ])("keeps skipping $name", async ({ invoice, line, reason }) => {
+      mockCreditCoveredRenewal({ invoice, line });
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+      expect(mockPostHogInfo).toHaveBeenCalledWith(
+        "billing_customer_balance_renewal_not_applicable",
+        expect.objectContaining({
+          stripe_invoice_id: "in_credit",
+          skip_reason: reason,
+        }),
+      );
+    });
+
+    it("keeps skipping a zero-dollar renewal without a credit balance", async () => {
+      mockCreditCoveredRenewal({
+        invoice: { total: 0, starting_balance: 0, ending_balance: 0 },
+      });
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+      expect(mockPostHogInfo).not.toHaveBeenCalledWith(
+        expect.stringMatching(/^billing_customer_balance_renewal/),
+        expect.anything(),
+      );
+    });
+  });
+
   describe("payment risk shadow intake", () => {
     // A synthetic personal auto-reload invoice: one-off, no subscription.
     const autoReloadEvent = {
