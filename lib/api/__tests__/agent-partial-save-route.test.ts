@@ -595,7 +595,8 @@ describe("createAgentPartialSavePost", () => {
       );
       expect(jest.getTimerCount()).toBe(0);
       await jest.advanceTimersByTimeAsync(30_000);
-      expect(warnSpy).not.toHaveBeenCalled();
+      // The guard's only warning is its denial receipt, never a slow snapshot.
+      expect(warnSpy).toHaveBeenCalledTimes(outcome === "guard" ? 1 : 0);
     },
   );
 
@@ -1073,5 +1074,175 @@ describe("createAgentPartialSavePost", () => {
     expect(mockCreateRedisClient).not.toHaveBeenCalled();
     expect(mockGetChatById).not.toHaveBeenCalled();
     expect(mockSaveMessage).not.toHaveBeenCalled();
+  });
+
+  describe("typed access denial receipt", () => {
+    const DENIED_EVENT = "agent_long_client_partial_save_denied";
+    const historyDenial = () =>
+      new ChatSDKError("forbidden:chat", "PRIVATE_CAUSE_CANARY", {
+        suspensionCategory: "PRIVATE_METADATA_CANARY",
+      });
+    const denials = {
+      history_access: () => {
+        mockAssertUserCanAccessChatHistory.mockRejectedValue(
+          historyDenial() as never,
+        );
+        return historyDenial();
+      },
+      chat_lookup: () => {
+        mockGetChatById.mockResolvedValue(
+          chat({ user_id: "PRIVATE_OWNER_CANARY" }) as never,
+        );
+        return new ChatSDKError("forbidden:chat");
+      },
+      run_correlation: () => {
+        mockGetChatById.mockResolvedValue(
+          chat({ user_id: diagnosticUser }) as never,
+        );
+        mockVerifyAgentRunCorrelationToken.mockReturnValue(false);
+        return new ChatSDKError("forbidden:chat");
+      },
+    };
+    const deniedReceipts = () =>
+      warnSpy.mock.calls.filter(([line]) =>
+        String(line).includes(DENIED_EVENT),
+      );
+
+    it.each(
+      (Object.keys(denials) as (keyof typeof denials)[]).flatMap((stage) => [
+        [stage, "available"] as const,
+        [stage, "throwing"] as const,
+      ]),
+    )(
+      "records one closed receipt for a %s denial with a %s logger, without changing the 403",
+      async (stage, logger) => {
+        const { createAgentPartialSavePost } =
+          await import("@/lib/api/agent-partial-save-route");
+        mockGetUserID.mockResolvedValue(diagnosticUser as never);
+        const twin = denials[stage]();
+        const expectedBody = await twin.toResponse().json();
+        if (logger === "throwing")
+          warnSpy.mockImplementation(() => {
+            throw new Error("logger unavailable");
+          });
+        const req = request(diagnosticBody, {
+          "x-vercel-id": diagnosticRequestId,
+        });
+
+        const response = await createAgentPartialSavePost()(req);
+
+        expect(response.status).toBe(403);
+        expect(await response.json()).toEqual(expectedBody);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(JSON.parse(String(warnSpy.mock.calls[0][0]))).toEqual({
+          level: "warn",
+          event: DENIED_EVENT,
+          stage,
+        });
+        // A denial is not a terminal failure or a save.
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(infoSpy).not.toHaveBeenCalled();
+        expect(mockRetrieveRun).not.toHaveBeenCalled();
+        expect(mockSaveMessage).not.toHaveBeenCalled();
+        expect(mockUpdateChat).not.toHaveBeenCalled();
+        expect(req.text).toHaveBeenCalledTimes(
+          stage === "history_access" ? 0 : 1,
+        );
+        expect(mockVerifyAgentRunCorrelationToken).toHaveBeenCalledTimes(
+          stage === "run_correlation" ? 1 : 0,
+        );
+        const logged = JSON.stringify(warnSpy.mock.calls);
+        for (const secret of [
+          "PRIVATE_",
+          diagnosticUser,
+          diagnosticBody.chatId,
+          diagnosticBody.triggerRunId,
+          diagnosticRequestId,
+        ])
+          expect(logged).not.toContain(secret);
+      },
+    );
+
+    it.each([
+      [
+        "forbidden:chat while identifying the user",
+        403,
+        () =>
+          mockGetUserID.mockRejectedValue(
+            new ChatSDKError("forbidden:chat") as never,
+          ),
+      ],
+      [
+        "forbidden:auth at history access",
+        403,
+        () =>
+          mockAssertUserCanAccessChatHistory.mockRejectedValue(
+            new ChatSDKError("forbidden:auth") as never,
+          ),
+      ],
+      [
+        "offline:database at history access",
+        503,
+        () =>
+          mockAssertUserCanAccessChatHistory.mockRejectedValue(
+            new ChatSDKError("offline:database") as never,
+          ),
+      ],
+      [
+        "rate_limit:chat",
+        429,
+        () =>
+          mockCreateRedisClient.mockReturnValue({
+            eval: jest.fn().mockResolvedValue(0 as never),
+          }),
+      ],
+      [
+        "an untyped chat lookup error",
+        500,
+        () =>
+          mockGetChatById.mockRejectedValue(
+            new Error("PRIVATE_ERROR_CANARY") as never,
+          ),
+      ],
+      [
+        "forbidden:chat while saving",
+        403,
+        () =>
+          mockSaveMessage.mockRejectedValue(
+            new ChatSDKError("forbidden:chat") as never,
+          ),
+      ],
+    ] as const)(
+      "records no denial receipt for %s",
+      async (_case, status, arrange) => {
+        const { createAgentPartialSavePost } =
+          await import("@/lib/api/agent-partial-save-route");
+        arrange();
+
+        const response = await createAgentPartialSavePost()(request());
+
+        expect(response.status).toBe(status);
+        expect(deniedReceipts()).toEqual([]);
+        // Unrelated failures keep their existing terminal log.
+        expect(
+          errorSpy.mock.calls.some(([line]) =>
+            String(line).includes("agent_long_client_partial_save_failed"),
+          ),
+        ).toBe(status >= 500);
+      },
+    );
+
+    it("records no denial receipt for a 400 request rejection", async () => {
+      const { createAgentPartialSavePost } =
+        await import("@/lib/api/agent-partial-save-route");
+      const response = await createAgentPartialSavePost()(
+        request({
+          ...validBody,
+          message: { ...validBody.message, role: "user" },
+        }),
+      );
+      expect(response.status).toBe(400);
+      expect(deniedReceipts()).toEqual([]);
+    });
   });
 });
