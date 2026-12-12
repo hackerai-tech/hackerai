@@ -755,6 +755,288 @@ describe("deriveChatTimelineRows", () => {
     ).not.toBe(first.result.find((row) => row.kind === "agent-tool-group"));
   });
 
+  it("preserves settled work rows and header identity while later parts stream on the active message", () => {
+    const settledReasoning = {
+      type: "reasoning",
+      text: "Checked endpoints",
+      state: "done",
+    };
+    const settledRead = {
+      type: "tool-read_file",
+      toolCallId: "read-1",
+      output: "contents",
+      state: "output-available",
+    };
+    const settledShell = {
+      type: "tool-run_terminal_cmd",
+      toolCallId: "shell-1",
+      input: { command: "id" },
+      output: { result: { stdout: "uid=0\n", exitCode: 0 } },
+      state: "output-available",
+    };
+    const liveShell = {
+      type: "tool-run_terminal_cmd",
+      toolCallId: "shell-live",
+      input: { command: "nmap target" },
+      state: "input-available",
+    };
+    const baseParts = [
+      { type: "step-start" },
+      settledReasoning,
+      settledRead,
+      settledShell,
+      {
+        type: "data-terminal",
+        data: { toolCallId: "shell-1", terminal: "uid=0\n" },
+      },
+      { type: "step-start" },
+      liveShell,
+    ];
+    const deriveStreaming = (parts: unknown[]) =>
+      deriveChatTimelineRows({
+        // Match @ai-sdk/react's snapshot cloning (`parts.map(part => ({ ...part }))`).
+        messages: [
+          agentMessage(
+            parts.map((part) => ({
+              ...(part as Record<string, unknown>),
+            })) as ChatMessage["parts"],
+          ),
+        ],
+        status: "streaming",
+        lastAssistantMessageIndex: 0,
+        expandedAgentMessageIds: new Set(),
+      });
+
+    const first = stabilizeChatTimelineRows(
+      deriveStreaming(baseParts),
+      createStableChatTimelineRowsState(),
+    );
+    const second = stabilizeChatTimelineRows(
+      deriveStreaming([
+        ...baseParts,
+        {
+          type: "data-terminal",
+          data: { toolCallId: "shell-live", terminal: "open 443/tcp\n" },
+        },
+      ]),
+      first,
+    );
+
+    const byId = (state: typeof first) =>
+      new Map(state.result.map((row) => [row.id, row]));
+    const firstById = byId(first);
+    const secondById = byId(second);
+
+    const headerId = "work-header:assistant-1";
+    const firstHeader = firstById.get(headerId);
+    const settledGroup = first.result.find(
+      (row) => row.kind === "agent-tool-group",
+    )!;
+    const settledReasoningRow = first.result.find(
+      (row) =>
+        row.kind === "agent-activity" &&
+        row.part.type === "reasoning" &&
+        row.partIndex === 1,
+    )!;
+    const liveShellRow = first.result.find(
+      (row) =>
+        (row.kind === "agent-activity" &&
+          (row.part as { toolCallId?: string }).toolCallId === "shell-live") ||
+        (row.kind === "agent-tool-group" &&
+          row.activities.some(
+            (activity) =>
+              (activity.part as { toolCallId?: string }).toolCallId ===
+              "shell-live",
+          )),
+    )!;
+
+    // Header, settled reasoning, and settled tool group keep object identity across cloned SDK snapshots.
+    expect(firstHeader).toBeDefined();
+    expect(settledGroup).toBeDefined();
+    expect(settledReasoningRow).toBeDefined();
+    expect(liveShellRow).toBeDefined();
+    expect(secondById.get(headerId)).toBe(firstHeader);
+    expect(secondById.get(settledGroup.id)).toBe(settledGroup);
+    expect(secondById.get(settledReasoningRow.id)).toBe(settledReasoningRow);
+    // Live tool receiving new terminal chunks invalidates as expected.
+    expect(secondById.get(liveShellRow.id)).not.toBe(liveShellRow);
+
+    // Adding a newer reasoning block invalidates the earlier reasoning row so it can collapse.
+    const third = stabilizeChatTimelineRows(
+      deriveStreaming([
+        ...baseParts,
+        {
+          type: "data-terminal",
+          data: { toolCallId: "shell-live", terminal: "open 443/tcp\n" },
+        },
+        { type: "reasoning", text: "New reasoning block", state: "streaming" },
+      ]),
+      second,
+    );
+    expect(byId(third).get(settledReasoningRow.id)).not.toBe(
+      settledReasoningRow,
+    );
+    expect(byId(third).get(settledGroup.id)).toBe(settledGroup);
+  });
+
+  it("invalidates live first-chunk pushMessage rows mutated in place before replaceMessage snapshots", () => {
+    const liveReasoningPart: Record<string, unknown> = {
+      type: "reasoning",
+      text: "Initial",
+      state: "streaming",
+    };
+    const liveToolPart: Record<string, unknown> = {
+      type: "tool-web_search",
+      toolCallId: "search-1",
+      state: "input-available",
+      input: { query: "hackerai" },
+    };
+    const liveMessage = agentMessage([
+      { type: "step-start" },
+      liveReasoningPart,
+      liveToolPart,
+    ] as unknown as ChatMessage["parts"]);
+
+    const findRowForToolCall = (rows: ChatTimelineRow[], toolCallId: string) =>
+      rows.find(
+        (row) =>
+          (row.kind === "agent-activity" &&
+            (row.part as { toolCallId?: string }).toolCallId === toolCallId) ||
+          (row.kind === "agent-tool-group" &&
+            row.activities.some(
+              (activity) =>
+                (activity.part as { toolCallId?: string }).toolCallId ===
+                toolCallId,
+            )),
+      );
+
+    const deriveFor = (message: ChatMessage) =>
+      deriveChatTimelineRows({
+        messages: [message],
+        status: "streaming",
+        lastAssistantMessageIndex: 0,
+        expandedAgentMessageIds: new Set([message.id]),
+      });
+
+    const first = stabilizeChatTimelineRows(
+      deriveFor(liveMessage),
+      createStableChatTimelineRowsState(),
+    );
+    const firstReasoning = first.result.find(
+      (row) => row.kind === "agent-activity" && row.part.type === "reasoning",
+    )!;
+    const firstTool = findRowForToolCall(first.result, "search-1")!;
+    expect(firstReasoning).toBeDefined();
+    expect(firstTool).toBeDefined();
+
+    // Mutate the live objects in place just like processUIMessageStream does after pushMessage().
+    liveReasoningPart.text = "Initial + streamed delta";
+    liveToolPart.state = "output-available";
+    liveToolPart.output = { results: ["ok"] };
+
+    // 1) Unthrottled re-render with the same liveMessage object reference must invalidate.
+    const sameRefUpdate = stabilizeChatTimelineRows(
+      deriveFor(liveMessage),
+      first,
+    );
+    expect(sameRefUpdate.byId.get(firstReasoning.id)).not.toBe(firstReasoning);
+    expect(sameRefUpdate.byId.get(firstTool.id)).not.toBe(firstTool);
+
+    // 2) Mutate again and shallow-clone like replaceMessage() snapshot — must also invalidate.
+    liveReasoningPart.text = "Initial + streamed delta + done";
+    liveReasoningPart.state = "done";
+    const clonedSnapshot = {
+      ...liveMessage,
+      parts: liveMessage.parts.map((part) => ({
+        ...(part as Record<string, unknown>),
+      })),
+    } as unknown as ChatMessage;
+    const prevReasoning = sameRefUpdate.byId.get(firstReasoning.id)!;
+    const prevTool = sameRefUpdate.byId.get(firstTool.id)!;
+
+    const snapshotUpdate = stabilizeChatTimelineRows(
+      deriveFor(clonedSnapshot),
+      sameRefUpdate,
+    );
+    expect(snapshotUpdate.byId.get(firstReasoning.id)).not.toBe(prevReasoning);
+    // Unchanged tool row in the cloned snapshot still reuses identity.
+    expect(snapshotUpdate.byId.get(firstTool.id)).toBe(prevTool);
+  });
+
+  it("invalidates continue_agent and exact data-agent-auto-review rows on streaming updates", () => {
+    const derive = (parts: unknown[]) =>
+      deriveChatTimelineRows({
+        messages: [
+          agentMessage(
+            parts.map((part) => ({
+              ...(part as Record<string, unknown>),
+            })) as ChatMessage["parts"],
+          ),
+        ],
+        status: "streaming",
+        lastAssistantMessageIndex: 0,
+        expandedAgentMessageIds: new Set(["assistant-1"]),
+      });
+
+    const findRowForToolCall = (rows: ChatTimelineRow[], toolCallId: string) =>
+      rows.find(
+        (row) =>
+          (row.kind === "agent-activity" &&
+            (row.part as { toolCallId?: string }).toolCallId === toolCallId) ||
+          (row.kind === "agent-tool-group" &&
+            row.activities.some(
+              (activity) =>
+                (activity.part as { toolCallId?: string }).toolCallId ===
+                toolCallId,
+            )),
+      );
+
+    const baseParts = [
+      { type: "step-start" },
+      {
+        type: "tool-continue_agent",
+        toolCallId: "cont-1",
+        state: "input-available",
+        input: { subagent_id: "sub-1" },
+      },
+      { type: "reasoning", text: "Check shell next", state: "done" },
+      {
+        type: "tool-run_terminal_cmd",
+        toolCallId: "shell-review-1",
+        state: "output-available",
+        input: { command: "id" },
+        output: { result: { output: "uid=0" } },
+      },
+    ];
+
+    const first = stabilizeChatTimelineRows(
+      derive(baseParts),
+      createStableChatTimelineRowsState(),
+    );
+    const continueRow = findRowForToolCall(first.result, "cont-1")!;
+    const shellRow = findRowForToolCall(first.result, "shell-review-1")!;
+    expect(continueRow).toBeDefined();
+    expect(shellRow).toBeDefined();
+
+    const second = stabilizeChatTimelineRows(
+      derive([
+        ...baseParts,
+        {
+          type: "data-subagent-lifecycle",
+          data: { parent_tool_call_id: "cont-1", agent_name: "Recon" },
+        },
+        {
+          type: "data-agent-auto-review",
+          data: { toolCallId: "shell-review-1", decision: "approve" },
+        },
+      ]),
+      first,
+    );
+
+    expect(second.byId.get(continueRow.id)).not.toBe(continueRow);
+    expect(second.byId.get(shellRow.id)).not.toBe(shellRow);
+  });
+
   describe("generated file cards across a recovered Agent response", () => {
     const fileA = {
       fileId: "file-a",
