@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { RateLimitInfo, SubscriptionTier } from "@/types";
+import type { ExtraUsageDebit, RateLimitInfo, SubscriptionTier } from "@/types";
 import { refundUsage, type UsageDeductionResult } from "./token-bucket";
 
 export type UsageRefundOutcome = {
@@ -17,6 +17,7 @@ export type UsageRefundOutcome = {
 export class UsageRefundTracker {
   private pointsDeducted = 0;
   private extraUsagePointsDeducted = 0;
+  private extraUsageDebits?: readonly ExtraUsageDebit[];
   private userId: string | undefined;
   private subscription: SubscriptionTier | undefined;
   private organizationId: string | undefined;
@@ -42,6 +43,7 @@ export class UsageRefundTracker {
   recordDeductions(rateLimitInfo: RateLimitInfo): void {
     this.pointsDeducted = rateLimitInfo.pointsDeducted ?? 0;
     this.extraUsagePointsDeducted = rateLimitInfo.extraUsagePointsDeducted ?? 0;
+    this.extraUsageDebits = rateLimitInfo.extraUsageDebits;
   }
 
   /**
@@ -50,11 +52,17 @@ export class UsageRefundTracker {
   addDeductions(
     deductions: Pick<
       UsageDeductionResult,
-      "includedPointsDeducted" | "extraUsagePointsDeducted"
+      "includedPointsDeducted" | "extraUsagePointsDeducted" | "extraUsageDebits"
     >,
   ): void {
     this.pointsDeducted += deductions.includedPointsDeducted ?? 0;
     this.extraUsagePointsDeducted += deductions.extraUsagePointsDeducted ?? 0;
+    if (deductions.extraUsageDebits) {
+      this.extraUsageDebits = [
+        ...(this.extraUsageDebits ?? []),
+        ...deductions.extraUsageDebits,
+      ];
+    }
   }
 
   /**
@@ -107,6 +115,7 @@ export class UsageRefundTracker {
         this.extraUsagePointsDeducted,
         this.organizationId,
         includedRefundId,
+        ...(this.extraUsageDebits ? [this.extraUsageDebits] : []),
       );
     } catch (error) {
       console.error("Failed to refund usage:", error);
@@ -127,6 +136,8 @@ export class UsageRefundTracker {
       0,
       this.extraUsagePointsDeducted - result.extraUsagePointsRefunded,
     );
+
+    if (this.extraUsagePointsDeducted === 0) this.extraUsageDebits = undefined;
 
     const refundedAny =
       result.includedPointsRefunded > 0 || result.extraUsagePointsRefunded > 0;

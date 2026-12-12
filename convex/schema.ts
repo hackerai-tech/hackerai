@@ -2251,6 +2251,8 @@ export default defineSchema({
     previous_balance_points: v.union(v.number(), v.null()),
     new_balance_points: v.union(v.number(), v.null()),
     created_at: v.number(),
+    debit_month: v.optional(v.string()),
+    refunded_points: v.optional(v.number()),
     result: walletDebitResult,
   })
     .index("by_operation_id_and_sequence", ["operation_id", "sequence"])

@@ -1,4 +1,9 @@
-import { recordWalletDebit } from "./lib/settlementReceipts";
+import {
+  getWalletUsageMonth,
+  recordWalletDebit,
+  recordWalletRefund,
+  walletRefundAllocations,
+} from "./lib/settlementReceipts";
 import {
   internalMutation,
   mutation,
@@ -143,11 +148,6 @@ async function ensureMemberRow(
   const inserted = await ctx.db.get(id);
   if (!inserted) throw new Error("Failed to create team_member_usage row");
   return inserted;
-}
-
-function currentMonthString(): string {
-  const now = new Date();
-  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
 // =============================================================================
@@ -330,7 +330,7 @@ export const deductTeamPoints = mutation({
           }
         : undefined,
       args.settlementDebitSequence,
-      async () => {
+      async (currentMonth) => {
         const team = await ctx.db
           .query("team_extra_usage")
           .withIndex("by_org", (q) =>
@@ -373,7 +373,6 @@ export const deductTeamPoints = mutation({
           };
         }
 
-        const currentMonth = currentMonthString();
         const currentBalancePoints = team.balance_points ?? 0;
 
         // Reset team monthly spent if cycle rolled over
@@ -527,7 +526,7 @@ export const claimTeamAutoReloadOperation = internalMutation({
       0,
       Math.round(args.requestedAmountPoints),
     );
-    const currentMonth = currentMonthString();
+    const currentMonth = getWalletUsageMonth();
     const monthlySpentPoints =
       team?.monthly_reset_date === currentMonth
         ? (team.monthly_spent_points ?? 0)
@@ -757,6 +756,7 @@ export const refundTeamPoints = mutation({
     organizationId: v.string(),
     userId: v.string(),
     amountPoints: v.number(),
+    debits: v.optional(walletRefundAllocations),
   },
   returns: v.object({
     success: v.boolean(),
@@ -776,30 +776,46 @@ export const refundTeamPoints = mutation({
       };
     }
 
+    const currentMonth = getWalletUsageMonth();
+    const { balancePoints, currentMonthPoints } = await recordWalletRefund(
+      ctx,
+      args,
+      currentMonth,
+    );
+
     const team = await ctx.db
       .query("team_extra_usage")
       .withIndex("by_org", (q) => q.eq("organization_id", args.organizationId))
       .first();
 
+    if (balancePoints === 0) {
+      const balance = team?.balance_points ?? 0;
+      return {
+        success: true,
+        newBalancePoints: balance,
+        newBalanceDollars: pointsToDollars(balance),
+        noOp: true,
+      };
+    }
+
     if (!team) {
       // Nothing to refund to — create a row so it can be queried later.
       await ctx.db.insert("team_extra_usage", {
         organization_id: args.organizationId,
-        balance_points: args.amountPoints,
+        balance_points: balancePoints,
         updated_at: Date.now(),
       });
       return {
         success: true,
-        newBalancePoints: args.amountPoints,
-        newBalanceDollars: pointsToDollars(args.amountPoints),
+        newBalancePoints: balancePoints,
+        newBalanceDollars: pointsToDollars(balancePoints),
       };
     }
 
-    const currentMonth = currentMonthString();
-    const newBalancePoints = (team.balance_points ?? 0) + args.amountPoints;
+    const newBalancePoints = (team.balance_points ?? 0) + balancePoints;
     const newTeamMonthlySpent =
-      team.monthly_reset_date === currentMonth
-        ? Math.max(0, (team.monthly_spent_points ?? 0) - args.amountPoints)
+      currentMonthPoints > 0 && team.monthly_reset_date === currentMonth
+        ? Math.max(0, (team.monthly_spent_points ?? 0) - currentMonthPoints)
         : undefined;
 
     await ctx.db.patch(team._id, {
@@ -818,14 +834,10 @@ export const refundTeamPoints = mutation({
       )
       .first();
 
-    if (
-      member &&
-      (member.monthly_reset_date === undefined ||
-        member.monthly_reset_date === currentMonth)
-    ) {
+    if (currentMonthPoints > 0 && member?.monthly_reset_date === currentMonth) {
       const newSpent = Math.max(
         0,
-        (member.monthly_spent_points ?? 0) - args.amountPoints,
+        (member.monthly_spent_points ?? 0) - currentMonthPoints,
       );
       await ctx.db.patch(member._id, {
         monthly_spent_points: newSpent,
@@ -836,7 +848,7 @@ export const refundTeamPoints = mutation({
     convexLogger.info("team_points_refunded", {
       organization_id: args.organizationId,
       user_id: args.userId,
-      amount_points: args.amountPoints,
+      amount_points: balancePoints,
       new_balance_points: newBalancePoints,
       ...(newTeamMonthlySpent !== undefined && {
         team_monthly_spent_points: newTeamMonthlySpent,
@@ -898,7 +910,7 @@ export const getTeamExtraUsageStateForBackend = query({
       .first();
 
     const thresholdPoints = team?.auto_reload_threshold_points;
-    const currentMonth = currentMonthString();
+    const currentMonth = getWalletUsageMonth();
     const teamMonthlySpent =
       team?.monthly_reset_date === currentMonth
         ? (team?.monthly_spent_points ?? 0)
@@ -1000,7 +1012,7 @@ export const getTeamExtraUsageAdminView = query({
       .withIndex("by_org", (q) => q.eq("organization_id", args.organizationId))
       .collect();
 
-    const currentMonth = currentMonthString();
+    const currentMonth = getWalletUsageMonth();
 
     const teamMonthlySpent =
       team?.monthly_reset_date === currentMonth

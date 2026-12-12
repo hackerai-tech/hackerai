@@ -11,6 +11,18 @@ const _identityValidator = v.object(settlementIdentityFields);
 export type SettlementIdentity = Infer<typeof _identityValidator>;
 export type WalletDebitResult = Infer<typeof walletDebitResult>;
 
+export const walletRefundAllocations = v.array(
+  v.object({
+    operationId: v.string(),
+    amountPoints: v.number(),
+    remainingPoints: v.number(),
+  }),
+);
+
+export function getWalletUsageMonth(): string {
+  return new Date().toISOString().slice(0, 7);
+}
+
 export function validateSettlementIdentity(identity: SettlementIdentity) {
   if (
     !identity.operation_id ||
@@ -43,13 +55,14 @@ export async function recordWalletDebit<T extends WalletDebitResult>(
   ctx: MutationCtx,
   identity: SettlementIdentity | undefined,
   sequence: number | undefined,
-  execute: () => Promise<T>,
+  execute: (month: string) => Promise<T>,
 ): Promise<T> {
+  const debitMonth = getWalletUsageMonth();
   // Older callers have no operation identity. Never manufacture receipts for them.
   if (!identity) {
     if (sequence !== undefined)
       throw new Error("Missing settlement operation identity");
-    return execute();
+    return execute(debitMonth);
   }
   validateSettlementIdentity(identity);
   if (!Number.isSafeInteger(sequence) || sequence! < 0 || sequence! > 4)
@@ -94,7 +107,7 @@ export async function recordWalletDebit<T extends WalletDebitResult>(
             .first()
         )?.balance_points ?? null);
   const previousBalance = await getBalance();
-  const result = await execute();
+  const result = await execute(debitMonth);
   const newBalance = await getBalance();
   // Throwing aborts BOTH the debit and receipt if the contract ever drifts.
   if (
@@ -113,6 +126,85 @@ export async function recordWalletDebit<T extends WalletDebitResult>(
     new_balance_points: newBalance,
     result,
     created_at: Date.now(),
+    ...(result.success && { debit_month: debitMonth }),
   });
   return result;
+}
+
+/** Update debit receipts in the same transaction as the balance and cap refunds. */
+export async function recordWalletRefund(
+  ctx: MutationCtx,
+  args: {
+    userId: string;
+    organizationId?: string;
+    amountPoints: number;
+    debits?: Infer<typeof walletRefundAllocations>;
+  },
+  currentMonth: string,
+): Promise<{ balancePoints: number; currentMonthPoints: number }> {
+  if (!Number.isSafeInteger(args.amountPoints) || args.amountPoints <= 0) {
+    throw new Error("Invalid wallet refund amount");
+  }
+  // In-flight callers from before debit tracking can restore the balance only.
+  if (!args.debits) {
+    return { balancePoints: args.amountPoints, currentMonthPoints: 0 };
+  }
+
+  const seen = new Set<string>();
+  let requestedPoints = 0;
+  let balancePoints = 0;
+  let currentMonthPoints = 0;
+  for (const allocation of args.debits) {
+    const { operationId, amountPoints, remainingPoints } = allocation;
+    if (
+      !operationId ||
+      operationId.length > 200 ||
+      seen.has(operationId) ||
+      !Number.isSafeInteger(amountPoints) ||
+      amountPoints <= 0 ||
+      !Number.isSafeInteger(remainingPoints) ||
+      remainingPoints < 0
+    ) {
+      throw new Error("Invalid wallet refund allocation");
+    }
+    seen.add(operationId);
+    requestedPoints += amountPoints;
+    if (requestedPoints > args.amountPoints) {
+      throw new Error("Wallet refund allocations do not match the total");
+    }
+
+    const receipts = await ctx.db
+      .query("usage_settlement_debits")
+      .withIndex("by_operation_id_and_sequence", (q) =>
+        q.eq("operation_id", operationId),
+      )
+      .take(6);
+    const debit = receipts.find((receipt) => receipt.outcome === "applied");
+    if (
+      !debit ||
+      debit.user_id !== args.userId ||
+      debit.organization_id !== args.organizationId ||
+      remainingPoints + amountPoints > debit.amount_points
+    ) {
+      throw new Error("Wallet refund does not match an applied debit");
+    }
+
+    const alreadyRefunded = debit.refunded_points ?? 0;
+    const refundTarget = debit.amount_points - remainingPoints;
+    const newlyRefunded = refundTarget - alreadyRefunded;
+    if (newlyRefunded > amountPoints) {
+      throw new Error("Wallet refund is missing a prior credit");
+    }
+    // A repeated or superseded target never credits the wallet again.
+    if (newlyRefunded <= 0) continue;
+    await ctx.db.patch(debit._id, { refunded_points: refundTarget });
+    balancePoints += newlyRefunded;
+    if (debit.debit_month === currentMonth) {
+      currentMonthPoints += newlyRefunded;
+    }
+  }
+  if (requestedPoints !== args.amountPoints) {
+    throw new Error("Wallet refund allocations do not match the total");
+  }
+  return { balancePoints, currentMonthPoints };
 }
