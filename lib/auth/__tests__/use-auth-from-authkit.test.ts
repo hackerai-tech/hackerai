@@ -14,6 +14,7 @@ import * as sharedToken from "../shared-token";
 import {
   readClosedConvexAuthTokenDecision,
   readConvexAuthProviderState,
+  readConvexAuthRecoveryStep,
   readConvexAuthTokenDecision,
 } from "../convex-auth-diagnostics";
 
@@ -596,6 +597,100 @@ describe("useAuthFromAuthKit", () => {
           result: "no_result",
           context: "same",
         });
+      } finally {
+        view.unmount();
+      }
+    });
+
+    it("drops the pending step when an offline rerender retires the recovery effect", async () => {
+      const getter = deferred<string | undefined>();
+      mockGetAccessToken.mockRejectedValueOnce(new Error("Network error"));
+      const view = renderHook(() => useAuthFromAuthKit(mockDeps));
+      try {
+        await act(async () => {
+          await view.result.current.fetchAccessToken();
+        });
+        mockGetAccessToken.mockReturnValueOnce(getter.promise);
+        await act(async () => jest.advanceTimersByTimeAsync(10_000));
+        const attempt = readConvexAuthTokenDecision()?.attempt ?? null;
+        expect(readConvexAuthRecoveryStep(attempt)).toBe("get_access_token");
+
+        // Same account and unresolved SDK request, but the replacement
+        // effect cannot start another attempt until connectivity returns.
+        jest.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
+        mockRefresh = jest.fn<() => Promise<string | undefined>>();
+        view.rerender();
+        expect(readConvexAuthTokenDecision()?.attempt).toBe(attempt);
+        expect(readConvexAuthRecoveryStep(attempt)).toBeUndefined();
+        await act(async () => getter.resolve("late-token"));
+        expect(view.result.current.isLoading).toBe(true);
+        expect(readConvexAuthRecoveryStep(attempt)).toBeUndefined();
+      } finally {
+        view.unmount();
+      }
+    });
+
+    it("reports which AuthKit await a pending recovery attempt is in", async () => {
+      const step = () =>
+        readConvexAuthRecoveryStep(
+          readConvexAuthTokenDecision()?.attempt ?? null,
+        );
+      mockDeps.matchesToken = (token) => token !== "other-session-token";
+      const ordinary = deferred<string | undefined>();
+      mockGetAccessToken.mockReturnValueOnce(ordinary.promise);
+      const view = renderHook(() => useAuthFromAuthKit(mockDeps));
+      try {
+        let first!: Promise<string | null>;
+        act(() => {
+          first = view.result.current.fetchAccessToken();
+        });
+        // An ordinary pending attempt never reports a recovery step.
+        expect(tokenDecision()).toMatchObject({ outcome: "pending" });
+        expect(step()).toBeUndefined();
+        await act(async () => {
+          ordinary.resolve(undefined);
+          await first;
+        });
+        mockGetAccessToken.mockRejectedValueOnce(new Error("Network error"));
+        await act(async () => {
+          await view.result.current.fetchAccessToken({});
+        });
+        expect(readConvexAuthProviderState()).toBe("token_recovery");
+
+        // Attempt 1: the getter returns nothing, so it checks the session.
+        const getter = deferred<string | undefined>();
+        const session = deferred<void>();
+        mockGetAccessToken.mockReturnValueOnce(getter.promise);
+        mockRefreshAuth.mockReturnValueOnce(session.promise);
+        await act(async () => jest.advanceTimersByTimeAsync(10_000));
+        expect(tokenDecision()).toMatchObject({
+          mode: "recovery",
+          outcome: "pending",
+        });
+        expect(step()).toBe("get_access_token");
+        await act(async () => getter.resolve(undefined));
+        expect(step()).toBe("reconcile_session");
+        await act(async () => session.resolve(undefined));
+        expect(tokenDecision()).toMatchObject({ outcome: "null" });
+        expect(step()).toBeUndefined();
+
+        // Attempt 2 gets another session's token; attempt 3 bypasses the
+        // SDK cache with refresh.
+        mockGetAccessToken.mockResolvedValueOnce("other-session-token");
+        await act(async () => jest.advanceTimersByTimeAsync(10_000));
+        expect(tokenDecision()).toMatchObject({ outcome: "null" });
+        expect(step()).toBeUndefined();
+        const refreshed = deferred<string | undefined>();
+        mockRefresh.mockReturnValueOnce(refreshed.promise);
+        await act(async () => jest.advanceTimersByTimeAsync(10_000));
+        expect(step()).toBe("refresh");
+        await act(async () => refreshed.resolve("fresh-token"));
+        expect(view.result.current.isLoading).toBe(false);
+        expect(tokenDecision()).toMatchObject({
+          mode: "recovery",
+          outcome: "token",
+        });
+        expect(step()).toBeUndefined();
       } finally {
         view.unmount();
       }
