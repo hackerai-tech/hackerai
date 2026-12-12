@@ -28,6 +28,7 @@ import {
   subscriptionFirstCountryFromRequest,
 } from "@/lib/experiments/regional-subscription-first.server";
 import { NextRequest, NextResponse } from "next/server";
+import { ConvexError } from "convex/values";
 import { tasks, sessions } from "@trigger.dev/sdk";
 import type { agentLongTask } from "@/trigger/agent-long";
 import { geolocation } from "@vercel/functions";
@@ -139,6 +140,21 @@ import {
 // setup for one admission shares this budget from handler entry, leaving room
 // for an in-flight setup command's bounded Stop and the response.
 const DESKTOP_LOCAL_COPY_SETUP_BUDGET_MS = 45_000;
+
+/** agentGoals.control's exact resume refusal while a run holds the goal. */
+const GOAL_RESUME_UNSETTLED =
+  "Wait for the current run to settle before resuming";
+const isGoalResumeUnsettledRejection = (error: unknown) => {
+  try {
+    return (
+      error instanceof ConvexError &&
+      Object.getOwnPropertyDescriptor(error, "data")?.value ===
+        GOAL_RESUME_UNSETTLED
+    );
+  } catch {
+    return false;
+  }
+};
 
 // Trigger.dev rejects a single trigger payload above 3 MiB. tasks.trigger()
 // offloads large packets, but sessions.start() sends triggerConfig.basePayload
@@ -1024,16 +1040,29 @@ export const createAgentTriggerPost = ({
                 permissionMode: agentPermissionMode,
                 selectedModel: selectedModelOverride ?? "auto",
               })
-            : await goalClient.mutation(goalApi.agentGoals.control, {
-                serviceKey: goalServiceKey(),
-                chatId,
-                userId,
-                action: "resume",
-                ...(goalRequest.resumeOnReply ? { resumeOnReply: true } : {}),
-                ...(goalRequest.expectedGeneration !== undefined
-                  ? { generation: goalRequest.expectedGeneration }
-                  : {}),
-              });
+            : await goalClient
+                .mutation(goalApi.agentGoals.control, {
+                  serviceKey: goalServiceKey(),
+                  chatId,
+                  userId,
+                  action: "resume",
+                  ...(goalRequest.resumeOnReply ? { resumeOnReply: true } : {}),
+                  ...(goalRequest.expectedGeneration !== undefined
+                    ? { generation: goalRequest.expectedGeneration }
+                    : {}),
+                })
+                .catch((error: unknown) => {
+                  // Only existing chats reserve before persistence. A later
+                  // failure cannot tell the composer its send was refused.
+                  if (!existingChat || !isGoalResumeUnsettledRejection(error))
+                    throw error;
+                  const conflict = new ChatSDKError(
+                    "bad_request:api",
+                    "Wait for the current run to settle before resuming.",
+                  );
+                  conflict.statusCode = 409;
+                  throw conflict;
+                });
         reservedGoal = { chatId, userId, generation: savedGoal.generation };
         await captureGoalLifecycle(
           goalRequest.action === "start" ? "admitted" : "resumed",
