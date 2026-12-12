@@ -201,17 +201,12 @@ describe("useFeedback auth diagnostic", () => {
   );
 
   it("records the client auth state committed at dispatch and at rejection", async () => {
-    setMockConvexAuth({ isLoading: true, isAuthenticated: false });
-    unpublish();
-    unpublish = publishConvexAuthProviderState(
-      "token_recovery",
+    const settleOrdinary = beginConvexAuthTokenDecision(
       tokenDecisions,
-    );
-    const settleToken = beginConvexAuthTokenDecision(
-      tokenDecisions,
-      "recovery",
+      "ordinary",
       true,
     );
+    settleOrdinary("token", true);
     const request = deferred();
     mockMutation.mockReturnValue(request.promise);
     const setMessages = jest.fn();
@@ -224,31 +219,62 @@ describe("useFeedback auth diagnostic", () => {
       pending = result.current.handleFeedback(MESSAGE_ID, "positive");
     });
 
-    // Auth settles before the rejection arrives.
-    setMockConvexAuth({ isLoading: false, isAuthenticated: true });
+    // Auth starts token recovery while the ready dispatch is in flight.
+    setMockConvexAuth({ isLoading: true, isAuthenticated: false });
     rerender();
     unpublish();
-    unpublish = publishConvexAuthProviderState("ready", tokenDecisions);
-    settleToken("token");
-    beginConvexAuthTokenDecision(tokenDecisions, "ordinary", true);
+    unpublish = publishConvexAuthProviderState(
+      "token_recovery",
+      tokenDecisions,
+    );
+    beginConvexAuthTokenDecision(tokenDecisions, "recovery", true);
     request.reject(unauthorized());
     await act(() => pending);
     await flush();
 
+    expect(mockMutation).toHaveBeenCalledTimes(1);
     expect(diagnostics()).toEqual([
       expect.objectContaining({
-        request_convex_auth_state: "loading",
-        convex_auth_state: "authenticated",
-        request_provider_state: "token_recovery",
-        provider_state: "ready",
-        request_token_mode: "recovery",
-        request_token_outcome: "pending",
-        request_token_result: "pending",
+        request_convex_auth_state: "authenticated",
+        convex_auth_state: "loading",
+        request_provider_state: "ready",
+        provider_state: "token_recovery",
+        request_token_mode: "ordinary",
+        request_token_outcome: "token",
+        request_token_result: "token",
         request_token_context: "same",
         token_attempt: "changed",
       }),
     ]);
+    // The backend's rejection is still surfaced, not replaced by the guard.
+    expect(consoleError).toHaveBeenCalledWith(
+      "Failed to save feedback:",
+      expect.any(ConvexError),
+    );
     expect(mockToastError).toHaveBeenCalledWith(GUARD);
+  });
+
+  it("does not dispatch or report a create while Convex auth is loading", async () => {
+    setMockConvexAuth({ isLoading: true, isAuthenticated: false });
+    unpublish();
+    unpublish = publishConvexAuthProviderState(
+      "token_recovery",
+      tokenDecisions,
+    );
+    beginConvexAuthTokenDecision(tokenDecisions, "recovery", true);
+    mockMutation.mockRejectedValue(unauthorized());
+    const { result } = renderFeedback();
+
+    await act(() => result.current.handleFeedback(MESSAGE_ID, "positive"));
+    await act(() => result.current.handleFeedback(MESSAGE_ID, "negative"));
+    await flush();
+
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(consoleError).not.toHaveBeenCalled();
+    expect(mockToastError).toHaveBeenCalledWith(
+      "Your session is still loading. Please try again in a moment.",
+    );
+    expect(diagnostics()).toEqual([]);
   });
 
   it("distinguishes a signed-out Convex client at dispatch", async () => {
@@ -259,6 +285,9 @@ describe("useFeedback auth diagnostic", () => {
     await act(() => result.current.handleFeedback(MESSAGE_ID, "positive"));
     await flush();
 
+    // A settled signed-out client is still decided by the backend.
+    expect(mockMutation).toHaveBeenCalledTimes(1);
+    expect(mockToastError).toHaveBeenCalledWith(GUARD);
     expect(diagnostics()).toEqual([
       expect.objectContaining({
         request_convex_auth_state: "unauthenticated",
