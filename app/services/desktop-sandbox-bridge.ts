@@ -2179,7 +2179,6 @@ export class DesktopSandboxBridge {
       throw error;
     }
     const { connectionId, centrifugoToken, centrifugoWsUrl } = registered;
-    this.recordTokenIssued(centrifugoToken, registrationStartedAt);
 
     if (wasStopped()) {
       // stop() could not see this connection while registration was pending.
@@ -2193,6 +2192,7 @@ export class DesktopSandboxBridge {
     }
 
     this.connectionId = connectionId;
+    this.recordTokenIssued(centrifugoToken, registrationStartedAt);
     // Diagnostics only: an analytics identity switch across registration
     // forfeits this connection's optional late-version follow-up.
     if (
@@ -2282,7 +2282,9 @@ export class DesktopSandboxBridge {
             "[DesktopSandboxBridge] Cannot refresh token: connectionId is null",
           );
         }
-        this.recordTokenIssued(result.centrifugoToken, refreshStartedAt);
+        if (isCurrentTokenConnection()) {
+          this.recordTokenIssued(result.centrifugoToken, refreshStartedAt);
+        }
         return result.centrifugoToken;
       }
       if (!isCurrentTokenConnection()) {

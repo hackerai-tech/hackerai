@@ -3180,6 +3180,63 @@ describe("useSandboxPreference", () => {
       view.unmount();
     });
 
+    it("flushes Convex auth auto-recovery after a startup-terminated bridge finishes settling stop()", async () => {
+      let resolveStop!: () => void;
+      let startCalls = 0;
+      (DesktopSandboxBridge as jest.Mock).mockImplementation((cfg: any) => {
+        startCalls += 1;
+        if (startCalls === 1) {
+          return {
+            start: jest.fn().mockImplementation(async () => {
+              cfg.onTerminated?.("unauthenticated");
+              throw { code: 3, message: "client disconnected" };
+            }),
+            stop: jest.fn().mockImplementation(
+              () =>
+                new Promise<void>((resolve) => {
+                  resolveStop = resolve;
+                }),
+            ),
+            getConnectionId: () => null,
+          };
+        }
+        return {
+          start: jest.fn().mockResolvedValue("conn-recovered"),
+          stop: jest.fn().mockResolvedValue(undefined),
+          getConnectionId: () => "conn-recovered",
+        };
+      });
+
+      mockConvexAuth = () => ({
+        isLoading: true,
+        isAuthenticated: false,
+        isRefreshing: true,
+      });
+      const view = renderHook(
+        ({ authenticated }) => useSandboxPreference(authenticated, "user-a"),
+        { initialProps: { authenticated: true } },
+      );
+
+      // First start terminates as unauthenticated and pauses inside bridge.stop().
+      await waitFor(() => expect(resolveStop).toBeDefined());
+      expect(view.result.current.desktopBridgeStatus).toBe("failed");
+
+      // Auth commits ready BEFORE bridge.stop() resolves (while bridgeStartPromise is still non-null).
+      mockConvexAuth = signedInConvexAuth;
+      view.rerender({ authenticated: true });
+      expect(DesktopSandboxBridge).toHaveBeenCalledTimes(1);
+
+      // Once bridge.stop() resolves and bridgeStartPromise clears, auth recovery flushes automatically.
+      await act(async () => {
+        resolveStop();
+      });
+      await waitFor(() =>
+        expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+      );
+      expect(DesktopSandboxBridge).toHaveBeenCalledTimes(2);
+      view.unmount();
+    });
+
     it("treats LOCAL_SANDBOX_ACCESS_REVOKED as terminal without scheduling recovery or focus retries", async () => {
       const revokedError = Object.assign(new Error("Access revoked"), {
         data: { code: "LOCAL_SANDBOX_ACCESS_REVOKED" },

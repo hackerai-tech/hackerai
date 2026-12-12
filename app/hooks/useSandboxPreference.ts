@@ -643,6 +643,7 @@ export function useSandboxPreference(
   const refreshTokenRef = useRef(refreshTokenMutation);
   const disconnectRef = useRef(disconnectMutation);
   const heartbeatRef = useRef(heartbeatMutation);
+  const flushConvexAuthRecoveryRef = useRef<() => void>(() => {});
   useEffect(() => {
     connectDesktopRef.current = connectDesktopMutation;
     refreshTokenRef.current = refreshTokenMutation;
@@ -1030,6 +1031,7 @@ export function useSandboxPreference(
               releasedRegistrationGenerations.delete(generation);
               if (bridgeStartPromise === startPromise) {
                 bridgeStartPromise = null;
+                flushConvexAuthRecoveryRef.current();
               }
             });
           bridgeStartPromise = startPromise;
@@ -1191,36 +1193,42 @@ export function useSandboxPreference(
   // Automatically recover once when a bridge stopped as unauthenticated during
   // Convex auth recovery and Convex later commits authenticated for the same owner.
   useEffect(() => {
-    if (!isTauriEnvironment()) return;
-    const pending = bridgeStoppedForConvexAuthRecovery;
-    if (!pending) return;
-    if (
-      !isAuthenticated ||
-      isSigningOut() ||
-      pending.ownerId !== committedOwnerId
-    ) {
+    const flushConvexAuthRecovery = () => {
+      if (!isTauriEnvironment()) return;
+      const pending = bridgeStoppedForConvexAuthRecovery;
+      if (!pending) return;
+      if (
+        !isAuthenticated ||
+        isSigningOut() ||
+        pending.ownerId !== committedOwnerId
+      ) {
+        bridgeStoppedForConvexAuthRecovery = null;
+        return;
+      }
+      if (
+        nativeAuthFrontendState !== "owner_present_convex_authenticated" ||
+        isRefreshing
+      ) {
+        pending.waitingForLeaveReady = false;
+        return;
+      }
+      if (pending.waitingForLeaveReady) return;
+      // If a rejected start is still settling its stop(), retain the pending
+      // recovery record so startPromise.finally() flushes it immediately after.
+      if (bridgeStartPromise) return;
       bridgeStoppedForConvexAuthRecovery = null;
-      return;
-    }
-    if (
-      nativeAuthFrontendState !== "owner_present_convex_authenticated" ||
-      isRefreshing
-    ) {
-      pending.waitingForLeaveReady = false;
-      return;
-    }
-    if (pending.waitingForLeaveReady) return;
-    bridgeStoppedForConvexAuthRecovery = null;
-    if (
-      bridgeStatus !== "failed" ||
-      activeBridge?.getConnectionId() ||
-      bridgeStartPromise ||
-      bridgeRecoveryTimer
-    ) {
-      return;
-    }
-    bridgeConvexAuthRecoveryAttempted = true;
-    restartDesktopBridge({ fromAuthRecovery: true });
+      if (
+        bridgeStatus !== "failed" ||
+        activeBridge?.getConnectionId() ||
+        bridgeRecoveryTimer
+      ) {
+        return;
+      }
+      bridgeConvexAuthRecoveryAttempted = true;
+      restartDesktopBridge({ fromAuthRecovery: true });
+    };
+    flushConvexAuthRecoveryRef.current = flushConvexAuthRecovery;
+    flushConvexAuthRecovery();
   }, [
     isAuthenticated,
     committedOwnerId,
