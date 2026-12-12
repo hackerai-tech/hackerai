@@ -368,15 +368,21 @@ export function SchedulesPage() {
               </Button>
               <h1 className="text-xl font-semibold">Schedules</h1>
             </div>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {data?.agentEnabled
-                ? "Agent tasks that run on their own, and reports from your saved "
-                : "Reports from your saved "}
-              <Link href="/findings" className="underline underline-offset-2">
-                Findings
-              </Link>
-              .
-            </p>
+            {!data && !error ? (
+              <div aria-hidden="true" className="mt-1 flex h-5 items-center">
+                <div className="h-2.5 w-72 max-w-full rounded bg-muted" />
+              </div>
+            ) : (
+              <p className="mt-1 text-sm text-muted-foreground">
+                {data?.agentEnabled
+                  ? "Agent tasks that run on their own, and reports from your saved "
+                  : "Reports from your saved "}
+                <Link href="/findings" className="underline underline-offset-2">
+                  Findings
+                </Link>
+                .
+              </p>
+            )}
           </div>
           {data?.enabled && (
             <Button size="sm" onClick={() => setEditor("new")}>
@@ -390,7 +396,22 @@ export function SchedulesPage() {
           </Button>
         )}
         {!data && !error && (
-          <p className="text-sm text-muted-foreground">Loading schedules…</p>
+          <div className="flex flex-col gap-5">
+            {[0, 1].map((index) => (
+              <div
+                key={index}
+                aria-hidden="true"
+                className="flex h-16 items-center justify-between gap-3 rounded-xl border border-border px-4"
+              >
+                <div className="min-w-0 space-y-2">
+                  <div className="h-3 w-48 max-w-full rounded bg-muted" />
+                  <div className="h-2.5 w-16 rounded bg-muted" />
+                </div>
+                <div className="h-8 w-20 shrink-0 rounded-md bg-muted" />
+              </div>
+            ))}
+            <p className="sr-only">Loading schedules…</p>
+          </div>
         )}
         {data?.schedules.length === 0 && (
           <div className="flex min-h-40 flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border p-5 text-center">

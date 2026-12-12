@@ -15,6 +15,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { useCompactTaskSidebar } from "@/hooks/use-workspace-layout";
 import { useGlobalState } from "../contexts/GlobalState";
 import { ChatLayoutListsProvider } from "../contexts/ChatLayoutLists";
+import { FindingsListProvider } from "../contexts/FindingsList";
 import { useOptionalChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
 import { useChats } from "../hooks/useChats";
 import { useProjects } from "../hooks/useProjects";
@@ -336,7 +337,11 @@ function ChatLayoutContent({
             {showPersistentChat && (
               <PersistentChat autoResume={Boolean(routeChatId)} />
             )}
-            {children}
+            {pathname === "/findings" || pathname === "/schedules" ? (
+              <FindingsListProvider>{children}</FindingsListProvider>
+            ) : (
+              children
+            )}
           </div>
 
           {/* Overlay task sidebar for mobile and constrained desktop workspaces. */}

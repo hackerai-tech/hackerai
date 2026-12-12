@@ -11,12 +11,7 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  useConvex,
-  useConvexAuth,
-  usePaginatedQuery,
-  useQuery,
-} from "convex/react";
+import { useConvex, useConvexAuth } from "convex/react";
 import {
   ArrowLeft,
   ChevronRight,
@@ -75,6 +70,7 @@ import { FindingRelativeTime } from "@/app/components/findings/FindingTime";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { useProjects } from "@/app/hooks/useProjects";
 import { useSharedProjectList } from "@/app/contexts/ChatLayoutLists";
+import { useFindingsList } from "@/app/contexts/FindingsList";
 import { navigateToAuth } from "@/app/hooks/useTauri";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 import {
@@ -522,22 +518,9 @@ function FindingsPageContent() {
     isAuthenticated &&
     !isProjectFilterInvalid &&
     (project === null || Boolean(selectedProject));
-  const findingsQuery = usePaginatedQuery(
-    api.findings.listFindings,
-    canQueryFindings
-      ? {
-          ...queryFilters,
-          // Search results are ranked by relevance, whatever the sort.
-          ...(sort === "severity" && !deferredSearch ? { sort } : {}),
-        }
-      : "skip",
-    { initialNumItems: 25 },
-  );
-  // Totals come from the server for the same filters, so they cover findings
-  // that are not loaded yet.
-  const counts = useQuery(
-    api.findings.getFindingCounts,
+  const { findingsQuery, counts } = useFindingsList(
     canQueryFindings ? queryFilters : "skip",
+    sort,
   );
   const findings = (
     isProjectFilterInvalid || isProjectUnavailable || isResolvingProject
@@ -713,6 +696,8 @@ function FindingsPageContent() {
     selectFinding(target.finding_id, null);
   };
   const findingNavigation: FindingNavigation = {
+    previousId: previousFinding?.finding_id,
+    nextId: nextFinding?.finding_id,
     hasPrevious: Boolean(previousFinding),
     hasNext: Boolean(nextFinding),
     onPrevious: () => {
@@ -1257,8 +1242,33 @@ function FindingsPageContent() {
                   </div>
                 ) : isResolvingProject ||
                   findingsQuery.status === "LoadingFirstPage" ? (
-                  <div className="flex min-h-64 items-center justify-center rounded-xl border border-border text-sm text-muted-foreground">
-                    Loading findings…
+                  <div
+                    role="status"
+                    className="overflow-hidden rounded-xl border border-border"
+                  >
+                    <span className="sr-only">Loading findings…</span>
+                    <div
+                      aria-hidden="true"
+                      className="divide-y divide-border/60"
+                    >
+                      <div className="hidden h-8 bg-muted/30 @min-[36rem]:block" />
+                      {[0, 1, 2].map((row) => (
+                        <div
+                          key={row}
+                          className={cn(
+                            "grid items-center gap-4 px-4 py-4",
+                            FINDING_ROW_COLUMNS,
+                          )}
+                        >
+                          <div className="h-5 w-16 rounded bg-muted" />
+                          <div className="space-y-2">
+                            <div className="h-4 w-2/3 rounded bg-muted" />
+                            <div className="h-3 w-1/3 rounded bg-muted/60" />
+                          </div>
+                          <div className="hidden h-4 w-24 rounded bg-muted @min-[52rem]:block" />
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 ) : findings.length === 0 && hasMatches ? (
                   <div
