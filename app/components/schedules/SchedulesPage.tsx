@@ -274,6 +274,7 @@ function ScheduleRow({
 
 export function SchedulesPage() {
   const { data, error, mutate } = useFindingReports();
+  const loading = !data && !error;
   const [editor, setEditor] = useState<ReportSchedule | "new">();
   const [pending, setPending] = useState<string>();
   const [openReport, setOpenReport] = useState<{ id: string; at: number }>();
@@ -353,7 +354,7 @@ export function SchedulesPage() {
 
   return (
     <main className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-4xl space-y-5 px-4 py-6 sm:px-6">
+      <div className="@container mx-auto max-w-4xl space-y-5 px-4 py-6 sm:px-6">
         <header className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-1">
@@ -368,9 +369,13 @@ export function SchedulesPage() {
               </Button>
               <h1 className="text-xl font-semibold">Schedules</h1>
             </div>
-            {!data && !error ? (
-              <div aria-hidden="true" className="mt-1 flex h-5 items-center">
-                <div className="h-2.5 w-72 max-w-full rounded bg-muted" />
+            {loading ? (
+              <div
+                aria-hidden="true"
+                className="mt-1 flex h-10 w-[29rem] max-w-full flex-col justify-center gap-2.5 @min-[29rem]:h-5"
+              >
+                <div className="h-2.5 w-full rounded bg-muted" />
+                <div className="h-2.5 w-1/3 rounded bg-muted @min-[29rem]:hidden" />
               </div>
             ) : (
               <p className="mt-1 text-sm text-muted-foreground">
@@ -384,6 +389,9 @@ export function SchedulesPage() {
               </p>
             )}
           </div>
+          {loading && (
+            <div aria-hidden="true" className="h-8 w-34 rounded-md bg-muted" />
+          )}
           {data?.enabled && (
             <Button size="sm" onClick={() => setEditor("new")}>
               <Plus /> New schedule
@@ -395,15 +403,15 @@ export function SchedulesPage() {
             Retry loading schedules
           </Button>
         )}
-        {!data && !error && (
-          <div className="flex flex-col gap-5">
+        {loading && (
+          <div role="status" className="flex flex-col gap-5">
             {[0, 1].map((index) => (
               <div
                 key={index}
                 aria-hidden="true"
-                className="flex h-16 items-center justify-between gap-3 rounded-xl border border-border px-4"
+                className="flex flex-col items-start justify-between gap-3 rounded-xl border border-border px-4 py-3 @min-[32rem]:flex-row @min-[32rem]:items-center"
               >
-                <div className="min-w-0 space-y-2">
+                <div className="flex h-10 max-w-full flex-col justify-center gap-2">
                   <div className="h-3 w-48 max-w-full rounded bg-muted" />
                   <div className="h-2.5 w-16 rounded bg-muted" />
                 </div>

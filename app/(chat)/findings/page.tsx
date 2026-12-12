@@ -568,6 +568,10 @@ function FindingsPageContent() {
     (value) => value !== "all",
   ).length;
   const totalFindingCount = counts ? counts.active + counts.closed : 0;
+  const loadingDefaultList =
+    canQueryFindings &&
+    !hasActiveFilters &&
+    findingsQuery.status === "LoadingFirstPage";
   // The server stops counting at a bound on very large result sets; every
   // number is then a floor.
   const formatCount = (value: number) =>
@@ -1186,6 +1190,11 @@ function FindingsPageContent() {
                         </Button>
                       ) : null}
                     </div>
+                  ) : loadingDefaultList ? (
+                    <div
+                      aria-hidden="true"
+                      className="h-8 w-64 max-w-full rounded-md bg-muted"
+                    />
                   ) : null}
                 </div>
 
@@ -1217,6 +1226,11 @@ function FindingsPageContent() {
                       </div>
                     )}
                   </div>
+                ) : !counts && canQueryFindings && !hasActiveFilters ? (
+                  <div
+                    aria-hidden="true"
+                    className="mb-3 h-4 w-52 max-w-full rounded bg-muted"
+                  />
                 ) : null}
 
                 {isProjectFilterInvalid || isProjectUnavailable ? (
@@ -1244,7 +1258,7 @@ function FindingsPageContent() {
                   findingsQuery.status === "LoadingFirstPage" ? (
                   <div
                     role="status"
-                    className="overflow-hidden rounded-xl border border-border"
+                    className="overflow-hidden rounded-xl border border-border max-sm:-mx-4 max-sm:rounded-none max-sm:border-x-0"
                   >
                     <span className="sr-only">Loading findings…</span>
                     <div
@@ -1256,7 +1270,7 @@ function FindingsPageContent() {
                         <div
                           key={row}
                           className={cn(
-                            "grid items-center gap-4 px-4 py-4",
+                            "grid min-h-30 items-center gap-4 px-4 py-4 @min-[36rem]:min-h-22 @min-[52rem]:min-h-21",
                             FINDING_ROW_COLUMNS,
                           )}
                         >
