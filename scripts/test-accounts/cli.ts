@@ -84,6 +84,17 @@ async function verify(target: Target, context: BrowserContext) {
   await saveState(target, context);
 }
 
+export function checkIdentity(target: Target, email: string | null) {
+  if (
+    !email?.trim() ||
+    email.trim().toLowerCase() !== target.expectedEmail.trim().toLowerCase()
+  ) {
+    throw new AccountError(
+      "Test account identity mismatch. Check the configured tier email and re-run capture.",
+    );
+  }
+}
+
 async function openApp(
   target: Target,
   context: BrowserContext,
@@ -118,6 +129,12 @@ async function openApp(
       "Sign-in returned to a different origin. Check the WorkOS callback.",
     );
   }
+  await menu.first().click({ timeout: 10_000 });
+  checkIdentity(
+    target,
+    await page.getByTestId("user-email").textContent({ timeout: 10_000 }),
+  );
+  await page.keyboard.press("Escape");
   return page;
 }
 
@@ -142,18 +159,15 @@ async function run(
           "Preview access failed. Check the Share link or automation secret.",
         );
     }
-    const page =
-      action === "verify"
-        ? undefined
-        : await openApp(
-            target,
-            context,
-            action === "capture",
-            access?.shareURL,
-          );
+    const page = await openApp(
+      target,
+      context,
+      action === "capture",
+      access?.shareURL,
+    );
     await verify(target, context);
     console.log(`Verified ${target.environment} ${target.tier}. State saved.`);
-    if (action === "load" && page) {
+    if (action === "load") {
       await serve(browser, page);
     }
   } finally {

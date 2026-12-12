@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parse } from "dotenv";
-import type { TestUserTier } from "../test-users-config";
+import { getTestUserEmails, type TestUserTier } from "../test-users-config";
 
 export const root = resolve(__dirname, "../..");
 export const tiers = [
@@ -17,6 +17,7 @@ type Env = Record<string, string | undefined>;
 export function manifest(env: Env) {
   return {
     tiers,
+    emails: getTestUserEmails(env),
     baseURLs: {
       local: env.HACKERAI_LOCAL_URL ?? "http://localhost:3000",
       preview: env.HACKERAI_PREVIEW_URL,
@@ -26,9 +27,15 @@ export function manifest(env: Env) {
 
 export function checkoutManifest() {
   const file = resolve(root, ".env.e2e");
-  // Only select the two public origins. Never load E2E passwords into the process.
+  // Use only origins and expected identities. Do not export any login credentials.
   const config = existsSync(file) ? parse(readFileSync(file)) : {};
   return manifest({
+    TEST_FREE_TIER_USER:
+      process.env.TEST_FREE_TIER_USER ?? config.TEST_FREE_TIER_USER,
+    TEST_PRO_TIER_USER:
+      process.env.TEST_PRO_TIER_USER ?? config.TEST_PRO_TIER_USER,
+    TEST_ULTRA_TIER_USER:
+      process.env.TEST_ULTRA_TIER_USER ?? config.TEST_ULTRA_TIER_USER,
     HACKERAI_LOCAL_URL:
       process.env.HACKERAI_LOCAL_URL ?? config.HACKERAI_LOCAL_URL,
     HACKERAI_PREVIEW_URL:
@@ -40,6 +47,7 @@ export type Target = {
   environment: "local" | "preview";
   tier: TestUserTier;
   baseURL: string;
+  expectedEmail: string;
 };
 
 export function targetFor(
@@ -65,7 +73,7 @@ export function targetFor(
 
   if (environment === "preview") {
     if (
-      !/^https:\/\/hackerai-git-(?!(?:main|master)-[a-z0-9]+\.vercel\.app$)[a-z0-9][a-z0-9-]*-[a-z0-9]+\.vercel\.app$/.test(
+      !/^https:\/\/hackerai-git-(?!(?:main|master)-hackerai\.vercel\.app$)[a-z0-9][a-z0-9-]*-hackerai\.vercel\.app$/.test(
         baseURL,
       )
     ) {
@@ -77,7 +85,7 @@ export function targetFor(
   ) {
     throw invalid;
   }
-  return { environment, tier, baseURL };
+  return { environment, tier, baseURL, expectedEmail: config.emails[tier] };
 }
 
 export function previewAccess(baseURL: string, env: Env) {

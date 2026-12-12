@@ -25,7 +25,9 @@ HACKERAI_PREVIEW_URL=https://hackerai-git-qa-branch-hackerai.vercel.app
 HACKERAI_LOCAL_URL=http://localhost:3000
 ```
 
-Only these two settings are used from the file. Shell variables of the same
+The account selector also reads `TEST_FREE_TIER_USER`, `TEST_PRO_TIER_USER`
+and `TEST_ULTRA_TIER_USER` from `.env.e2e`. Set these to the expected test
+email addresses for this checkout if they differ from the repository defaults. Shell variables of the same
 name take precedence. Check the resolved target without a browser, accounts,
 state files or network requests.
 
@@ -109,7 +111,7 @@ pnpm test:account switch local free
 
 `switch` is an alias for `load`. Run only one command per environment and
 tier at a time. Each command checks the app's existing `GET /api/entitlements`
-and saves refreshed cookies after the tier matches. A provisional answer,
+and verifies the signed-in email in the account menu before saving any state. A provisional answer,
 wrong tier or failed sign-in stops the command before an agent can attach.
 
 ## Expiry and rotation

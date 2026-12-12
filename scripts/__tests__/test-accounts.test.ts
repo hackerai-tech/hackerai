@@ -1,7 +1,7 @@
 /** @jest-environment node */
 import { execFileSync, spawnSync } from "node:child_process";
 import { dirname, join, relative } from "node:path";
-import { checkTier } from "../test-accounts/cli";
+import { checkIdentity, checkTier } from "../test-accounts/cli";
 import {
   manifest,
   previewAccess,
@@ -70,6 +70,7 @@ test("rejects production, deployment URLs, and credentials in public origins", (
     "https://hackerai.co",
     "https://hackerai-123abc-hackerai.vercel.app",
     alias + ".invalid",
+    alias.replace("-hackerai.", "-another-team."),
     alias + "/?token=private",
     alias.replace("https:", "http:"),
     alias.replace("://", "://user:password@"),
@@ -183,4 +184,20 @@ test("CLI dry-run resolves a switch without Chromium, session files or Preview c
   expect(run.status).toBe(0);
   expect(run.stdout).toContain(`load preview ultra at ${alias}`);
   expect(run.stdout + run.stderr).not.toContain("private-fixture");
+});
+
+test("a valid Pro plan still requires the configured test identity", () => {
+  const expected = targetFor(
+    manifest({
+      HACKERAI_PREVIEW_URL: alias,
+      TEST_PRO_TIER_USER: "qa-pro@example.test",
+    }),
+    "preview",
+    "pro",
+  );
+  checkTier(expected, 200, { subscription: "pro" }, true);
+  expect(() => checkIdentity(expected, " QA-Pro@example.test ")).not.toThrow();
+  for (const other of ["other@example.test", "", null]) {
+    expect(() => checkIdentity(expected, other)).toThrow(/identity mismatch/i);
+  }
 });
