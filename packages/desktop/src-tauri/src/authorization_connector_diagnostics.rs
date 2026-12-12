@@ -927,6 +927,23 @@ mod tcp_progress {
             }
         }
 
+        /// Stop one past the reporting limit. The count only increases,
+        /// so each lost exchange moves us closer to that bound.
+        fn count_attempt(&self) {
+            let mut count = self.attempts.load(Ordering::SeqCst);
+            while count <= MAX_ATTEMPTS {
+                match self.attempts.compare_exchange(
+                    count,
+                    count + 1,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => count = current,
+                }
+            }
+        }
+
         /// One observed callsite hit; lock-free. The time is stored before
         /// the mark, so a mark read after it always has its time.
         pub(super) fn record(&self, mark: u8) {
@@ -937,11 +954,7 @@ mod tcp_progress {
                     + 1;
                 let first = match mark {
                     ATTEMPT => {
-                        let _ = self.attempts.fetch_update(
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                            |count| (count <= MAX_ATTEMPTS).then_some(count + 1),
-                        );
+                        self.count_attempt();
                         &self.first_attempt
                     }
                     _ => &self.connected,
