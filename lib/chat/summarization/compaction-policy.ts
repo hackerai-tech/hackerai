@@ -18,45 +18,37 @@ import { extractOpenRouterMetadataFromError } from "@/lib/api/openrouter-metadat
 import type { AgentContextPolicy } from "@/lib/ai/agent-context-budget";
 import { getSafeProviderErrorCode } from "@/lib/ai/inference-request-recovery";
 
-export const COMPACTION_POLICY_VERSION = "abliteration_glm53_fallback_v1";
+export const COMPACTION_POLICY_VERSION = "deepseek_morph_cache_v1";
 export const COMPACTION_FALLBACK_MODEL = "model-glm-5.3-flash";
-/** Inference summaries recover on DeepSeek V4.1 Flash before GLM. */
+/** Primary compaction model: 1M-context DeepSeek V4.1 Flash routed to morph/fp8 first. */
+export const DEEPSEEK_COMPACTION_PRIMARY_MODEL = DEEPSEEK_1017_MODEL_KEY;
+/** Legacy export kept for callers referencing the Inference fallback constant. */
 export const INFERENCE_COMPACTION_FALLBACK_MODEL = DEEPSEEK_1017_MODEL_KEY;
 // Keep per-model policy labels so compaction monitoring cannot mix cohorts.
-export const MAX_CONTEXT_COMPACTION_POLICY_VERSION = "max_large_v2_context_v1";
-export const PRO_CONTEXT_COMPACTION_POLICY_VERSION = "pro_large_v2_context_v1";
-export const INFERENCE_COMPACTION_POLICY_VERSION =
-  "inference_abliteration_fallback_v1";
-export const INFERENCE_MAX_CONTEXT_COMPACTION_POLICY_VERSION =
-  "max_inference_context_v1";
-export const INFERENCE_PRO_CONTEXT_COMPACTION_POLICY_VERSION =
-  "pro_inference_context_v1";
+export const MAX_CONTEXT_COMPACTION_POLICY_VERSION =
+  "max_deepseek_morph_cache_v1";
+export const PRO_CONTEXT_COMPACTION_POLICY_VERSION =
+  "pro_deepseek_morph_cache_v1";
 // Paid Auto/Fast 480K context shares the expanded summary input policy,
-// under its own labels so its compactions never mix with Pro/Max. Saved data
-// references these identifiers; keep them stable.
+// under its own labels so its compactions never mix with Pro/Max.
 export const PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION =
-  "paid_480k_large_v2_context_v1";
-export const INFERENCE_PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION =
-  "paid_480k_inference_context_v1";
+  "paid_480k_deepseek_morph_cache_v1";
 export const MAX_CONTEXT_SUMMARY_INPUT_TOKENS = 484_000;
+export const COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS = 16_384;
 type CompactionModel =
+  | typeof DEEPSEEK_1017_MODEL_KEY
   | typeof INFERENCE_CYBER_MODEL_KEY
-  | typeof COMPACTION_FALLBACK_MODEL
-  | typeof INFERENCE_COMPACTION_FALLBACK_MODEL;
+  | typeof COMPACTION_FALLBACK_MODEL;
 export type CompactionSelection = {
   model: CompactionModel;
   fallbackModel?: CompactionModel;
   largeSummary?: boolean;
   expandedAgentContext?: boolean;
   policy:
-    | typeof INFERENCE_COMPACTION_POLICY_VERSION
-    | typeof INFERENCE_MAX_CONTEXT_COMPACTION_POLICY_VERSION
-    | typeof INFERENCE_PRO_CONTEXT_COMPACTION_POLICY_VERSION
     | typeof COMPACTION_POLICY_VERSION
     | typeof MAX_CONTEXT_COMPACTION_POLICY_VERSION
     | typeof PRO_CONTEXT_COMPACTION_POLICY_VERSION
-    | typeof PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION
-    | typeof INFERENCE_PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION;
+    | typeof PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION;
   flagEnabled: boolean | null;
 };
 
@@ -117,18 +109,7 @@ export class CompactionModelPolicy {
   ) {}
 
   resolve(): Promise<CompactionSelection> {
-    return (this.assignment ??= Promise.all([
-      this.evaluate(),
-      getPostHogBooleanFlagDecisionForUser(
-        "summary-output-16k-v1",
-        this.context.userId,
-        undefined,
-        { sendFeatureFlagEvents: false },
-      ),
-    ]).then(([assignment, enabled]) => ({
-      ...assignment,
-      largeSummary: enabled === true,
-    })));
+    return (this.assignment ??= this.evaluate());
   }
 
   private async evaluate(): Promise<CompactionSelection> {
@@ -139,9 +120,18 @@ export class CompactionModelPolicy {
           (this.context.expandedAgentContext ? "expanded" : "baseline"));
     const paidContext = policy === "paid_480k";
     const expandedAgentContext = policy !== "baseline";
-    // Share the deployed generation rollout's rollback control. Compaction
-    // applies to every plan and does not change chat-generation eligibility.
-    if (
+    const policyVersion = paidContext
+      ? PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION
+      : expandedAgentContext
+        ? this.context.selectedModel === "hackerai-pro"
+          ? PRO_CONTEXT_COMPACTION_POLICY_VERSION
+          : MAX_CONTEXT_COMPACTION_POLICY_VERSION
+        : COMPACTION_POLICY_VERSION;
+    // DeepSeek V4.1 Flash (morph/fp8 first, 1M context) runs primary for both
+    // cache-aligned in-run compaction and cold startup checkpoints. When
+    // Inference Cyber is enabled, keep it as the immediate abliterated fallback
+    // before GLM 5.3 Flash.
+    const inferenceFallbackEnabled =
       isInferenceConfigured() &&
       (await getPostHogBooleanFlagDecisionForUser(
         INFERENCE_CYBER_FLAG,
@@ -151,32 +141,15 @@ export class CompactionModelPolicy {
           subscription_tier: this.context.subscription,
         },
         { sendFeatureFlagEvents: false },
-      )) === true
-    ) {
-      return {
-        model: INFERENCE_CYBER_MODEL_KEY,
-        fallbackModel: INFERENCE_COMPACTION_FALLBACK_MODEL,
-        policy: paidContext
-          ? INFERENCE_PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION
-          : expandedAgentContext
-            ? this.context.selectedModel === "hackerai-pro"
-              ? INFERENCE_PRO_CONTEXT_COMPACTION_POLICY_VERSION
-              : INFERENCE_MAX_CONTEXT_COMPACTION_POLICY_VERSION
-            : INFERENCE_COMPACTION_POLICY_VERSION,
-        flagEnabled: true,
-        ...(expandedAgentContext && { expandedAgentContext: true }),
-      };
-    }
+      )) === true;
     return {
-      model: COMPACTION_FALLBACK_MODEL,
-      policy: paidContext
-        ? PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION
-        : expandedAgentContext
-          ? this.context.selectedModel === "hackerai-pro"
-            ? PRO_CONTEXT_COMPACTION_POLICY_VERSION
-            : MAX_CONTEXT_COMPACTION_POLICY_VERSION
-          : COMPACTION_POLICY_VERSION,
-      flagEnabled: false,
+      model: DEEPSEEK_COMPACTION_PRIMARY_MODEL,
+      ...(inferenceFallbackEnabled && {
+        fallbackModel: INFERENCE_CYBER_MODEL_KEY,
+      }),
+      largeSummary: true,
+      policy: policyVersion,
+      flagEnabled: inferenceFallbackEnabled,
       ...(expandedAgentContext && { expandedAgentContext: true }),
     };
   }
@@ -185,10 +158,12 @@ export class CompactionModelPolicy {
     const properties = {
       userId: this.context.userId,
       compaction_policy: assignment.policy,
-      summary_output_16k: assignment.largeSummary === true,
-      compaction_flag_key: isInferenceCyberModel(assignment.model)
-        ? INFERENCE_CYBER_FLAG
-        : null,
+      summary_output_16k: true,
+      compaction_flag_key:
+        isInferenceCyberModel(assignment.model) ||
+        isInferenceCyberModel(assignment.fallbackModel)
+          ? INFERENCE_CYBER_FLAG
+          : null,
       compaction_flag_enabled: assignment.flagEnabled,
       compaction_moderation_selected: this.context.platformAuthorized,
       compaction_run_id: this.context.runId,
@@ -199,7 +174,7 @@ export class CompactionModelPolicy {
       baseline_model: this.context.baselineModel,
       assigned_model: assignment.model,
       persistence: scope,
-      telemetry_version: 8,
+      telemetry_version: 9,
       $process_person_profile: false,
     };
     phLogger.event("compaction_model_started", properties);
@@ -218,6 +193,7 @@ export class CompactionModelPolicy {
           | "timeout"
           | "canceled",
         error?: unknown,
+        options?: { cacheAlignedPrefix?: boolean },
       ) => {
         attempts++;
         const errorMetadata = extractOpenRouterMetadataFromError(error);
@@ -225,6 +201,7 @@ export class CompactionModelPolicy {
           ...properties,
           attempt_index: attempts,
           served_model: model,
+          cache_aligned_prefix: options?.cacheAlignedPrefix === true,
           outcome,
           failure_reason: failureReason ?? null,
           ...(failureReason === "missing_sections" &&

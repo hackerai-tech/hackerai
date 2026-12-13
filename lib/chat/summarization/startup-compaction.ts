@@ -9,6 +9,10 @@ export const STARTUP_COMPACTION_FALLBACK_MODELS = [
 
 export type StartupCompactionVariant =
   | typeof STARTUP_COMPACTION_VARIANT
+  | "deepseek_morph_cache_v1"
+  | "max_deepseek_morph_cache_v1"
+  | "pro_deepseek_morph_cache_v1"
+  | "paid_480k_deepseek_morph_cache_v1"
   | "inference_abliteration_fallback_v1"
   | "max_inference_context_v1"
   | "pro_inference_context_v1"

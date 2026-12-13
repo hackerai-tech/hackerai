@@ -819,6 +819,7 @@ export const generateSummaryText = async (
     timeout?: number;
     maxRetries?: number;
     structuredSummary?: boolean;
+    preservePrefix?: boolean;
     maxOutputTokens?: number;
     onDiscardedUsage?: (usage: SummarizationUsage) => void;
     validateText?: (text: string) => boolean;
@@ -853,14 +854,28 @@ export const generateSummaryText = async (
     (await convertToModelMessagesWithSteers(messagesToSummarize, {
       tools: tools ? createPromptSerializationTools(tools) : undefined,
     }));
-  const compactedModelMessages = compactModelMessagesForSummarization(
-    sourceModelMessages as ModelMessage[],
-  );
-  const boundedModelMessages = boundModelMessagesForSummarization(
-    compactedModelMessages,
-    { maxInputTokens: summaryInputMaxTokens },
-  );
-  const summaryModelMessages = boundedModelMessages;
+  let summaryModelMessages: ModelMessage[];
+  if (generationOptions?.preservePrefix) {
+    // Keep the exact cached conversation prefix untouched so the active
+    // provider (e.g. morph/fp8) hits its KV prompt cache instead of re-prefilling.
+    const prefixTokens = estimateSummaryInputTokens(
+      sourceModelMessages as ModelMessage[],
+    );
+    if (prefixTokens > summaryInputMaxTokens) {
+      throw new Error(
+        `Cache-aligned summary prefix exceeds input budget (${prefixTokens} > ${summaryInputMaxTokens})`,
+      );
+    }
+    summaryModelMessages = sourceModelMessages as ModelMessage[];
+  } else {
+    const compactedModelMessages = compactModelMessagesForSummarization(
+      sourceModelMessages as ModelMessage[],
+    );
+    summaryModelMessages = boundModelMessagesForSummarization(
+      compactedModelMessages,
+      { maxInputTokens: summaryInputMaxTokens },
+    );
+  }
   const estimatedCompactedInputTokens =
     estimateSummaryInputTokens(summaryModelMessages);
   if (sourceModelMessages.length > 0 && summaryModelMessages.length === 0) {

@@ -34,6 +34,7 @@ import {
 import {
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
+  isDeepSeek1017Route,
 } from "@/lib/experiments/paid-deepseek-1017";
 import type { AuxiliaryVisionDescriptionCacheWriter } from "@/lib/chat/auxiliary-vision";
 import {
@@ -193,6 +194,7 @@ import { isValidTokenCount } from "@/lib/token-usage";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
 import {
   compactModelMessagesInRun,
+  type CacheAlignedCompactionPrefix,
   type CompactModelMessagesInRunOptions,
 } from "@/lib/chat/summarization";
 import {
@@ -1883,6 +1885,17 @@ export async function createAgentStream(
       }
     | undefined;
   let rejectedRequestRecoveryMessages: ModelMessage[] | undefined;
+  let lastSentCachePrefix:
+    | {
+        modelName: string;
+        systemPrompt: string;
+        messages: ModelMessage[];
+        rawMessageCount: number;
+        activeTools: Array<keyof typeof ctx.tools> | undefined;
+        providerOptions?: Record<string, Record<string, unknown>>;
+        handoffNoteIds: Set<string>;
+      }
+    | undefined;
   let limitWrapUpNotice: string | undefined;
   const limitWrapUpNotes = () =>
     limitWrapUpNotice
@@ -1930,6 +1943,7 @@ export async function createAgentStream(
   };
   const compactRejectedRequest = async (): Promise<string | undefined> => {
     if (!rejectedRequestSource || !canSummarizeAgain()) return undefined;
+    lastSentCachePrefix = undefined;
     const diagnostic = startInferenceCompactionDiagnostic();
     try {
       await ctx.checkBudgetBeforeStep?.();
@@ -1953,7 +1967,9 @@ export async function createAgentStream(
         abortSignal,
         ensureSandbox: ctx.ensureSandbox,
         systemPromptTokens: ctx.systemPromptTokens + runtimePromptTokens,
-        chatSystemPrompt: ctx.currentSystemPrompt,
+        chatSystemPrompt: historyEnabled
+          ? frozenSystemPrompt
+          : ctx.currentSystemPrompt + cloudNetworkSection,
         maxTokens: activeContextBudget,
         providerPromptPressure: {
           reason: "provider_request_rejected",
@@ -2025,6 +2041,7 @@ export async function createAgentStream(
     retryParams: ProviderRequestRetryParams,
   ) => {
     if (!rejectedRequestSource) return;
+    lastSentCachePrefix = undefined;
     // The provider wrapper commits a smaller replacement request. Wait for
     // the retried provider call before deciding whether it cleared pressure.
     // Keep the canonical transcript untouched. Future SDK steps project from
@@ -2097,16 +2114,39 @@ export async function createAgentStream(
     rollingMessages?: ModelMessage[];
     providerOptions: unknown;
     activeTools: Array<keyof typeof ctx.tools> | undefined;
+    system?: unknown;
+    handoffNoteIds?: string[];
   }) => {
+    const rawMessages = args.rawMessages ?? args.messages;
     rejectedRequestSource = {
       messages: args.messages,
-      rawMessages: args.rawMessages ?? args.messages,
+      rawMessages,
       // Summarization markers use the local, zero-based SDK step index.
       stepIndex:
         args.source === "initial"
           ? 0
           : Math.max(0, args.stepIndex - generationStepOffset - 1),
     };
+    lastSentCachePrefix =
+      typeof args.system === "string"
+        ? {
+            modelName: args.modelName,
+            systemPrompt: args.system,
+            messages: args.messages,
+            rawMessageCount: rawMessages.length,
+            activeTools: args.activeTools,
+            providerOptions:
+              args.providerOptions &&
+              typeof args.providerOptions === "object" &&
+              !Array.isArray(args.providerOptions)
+                ? (args.providerOptions as Record<
+                    string,
+                    Record<string, unknown>
+                  >)
+                : undefined,
+            handoffNoteIds: new Set(args.handoffNoteIds ?? []),
+          }
+        : undefined;
     latestProviderRequestDiagnostics = buildProviderRequestDiagnostics({
       modelName: args.modelName,
       requestedSlug: args.requestedSlug,
@@ -2405,6 +2445,7 @@ export async function createAgentStream(
       messages,
     };
   };
+  const initialSystemPrompt = requestSystemPrompt(initialModelInfo.modelName);
   recordProviderRequestDiagnostics({
     modelName: initialModelInfo.modelName,
     requestedSlug: initialModelInfo.requestedSlug,
@@ -2415,6 +2456,8 @@ export async function createAgentStream(
     rollingMessages: initialModelMessages,
     providerOptions: initialProviderOptions,
     activeTools: initialActiveTools,
+    system: initialSystemPrompt,
+    handoffNoteIds: [],
   });
 
   const refundProviderContentBlockedIfSettled =
@@ -2457,7 +2500,7 @@ export async function createAgentStream(
       generationStepOffset,
     ),
     maxOutputTokens,
-    system: requestSystemPrompt(initialModelInfo.modelName),
+    system: initialSystemPrompt,
     messages: initialModelMessages,
     tools: ctx.tools,
     activeTools: initialActiveTools,
@@ -2863,7 +2906,9 @@ export async function createAgentStream(
               ctxMaxTokens: activeContextBudget,
               providerInputTokens: state.lastStepInputTokens,
               preparedInputTokens: durablePreparedInputTokens,
-              chatSystemPrompt: ctx.currentSystemPrompt,
+              chatSystemPrompt: historyEnabled
+                ? frozenSystemPrompt
+                : ctx.currentSystemPrompt + cloudNetworkSection,
               tools: ctx.tools,
               providerOptions: getStepProviderOptions(
                 effectiveModelInfo.modelName,
@@ -2975,6 +3020,9 @@ export async function createAgentStream(
                   continuationModelInfo.modelName,
                   { commitHistory: true },
                 );
+              const continuationSystemPrompt = requestSystemPrompt(
+                continuationModelInfo.modelName,
+              );
               recordProviderRequestDiagnostics({
                 modelName: continuationModelInfo.modelName,
                 requestedSlug: continuationModelInfo.requestedSlug,
@@ -2985,6 +3033,8 @@ export async function createAgentStream(
                 rollingMessages: summarizedModelMessages,
                 providerOptions,
                 activeTools,
+                system: continuationSystemPrompt,
+                handoffNoteIds: handoffNotes.map((note) => note.id),
               });
               markRecoveryPrepared(loopRecovery);
               preparedRuntimeCheckpoint = Boolean(checkpointNotice);
@@ -2996,7 +3046,7 @@ export async function createAgentStream(
                 activeTools,
                 providerOptions,
                 messages: preparedMessages,
-                system: requestSystemPrompt(continuationModelInfo.modelName),
+                system: continuationSystemPrompt,
                 ...(toolChoice ? { toolChoice } : {}),
               };
             }
@@ -3007,6 +3057,65 @@ export async function createAgentStream(
             // provider step advances the cursor and can become eligible again.
           } else {
             compactionAttempts.record(rawModelMessages.length);
+            const cacheAlignedPrefix: CacheAlignedCompactionPrefix | undefined =
+              (() => {
+                if (
+                  steps.length === 0 ||
+                  !lastSentCachePrefix ||
+                  !isDeepSeek1017Route(lastSentCachePrefix.modelName) ||
+                  providerPromptPressure?.reason ===
+                    "provider_request_rejected" ||
+                  rawModelMessages.length <
+                    lastSentCachePrefix.rawMessageCount ||
+                  (!ctx.auxiliaryVisionEnabled &&
+                    toolResultsContainImageViewResult(toolResults))
+                ) {
+                  return undefined;
+                }
+                const trailingRawMessages = rawModelMessages.slice(
+                  lastSentCachePrefix.rawMessageCount,
+                );
+                if (
+                  getProviderRequestMediaCounts(trailingRawMessages)
+                    .image_parts > 0
+                ) {
+                  return undefined;
+                }
+                const sanitizedTrailing = filterEmptyAssistantMessages(
+                  providerPdfAttachmentsDisabled
+                    ? omitPdfFilePartsFromModelMessages(trailingRawMessages)
+                    : trailingRawMessages,
+                ).map((message) => sanitizeToolResultAuthorization(message));
+                const pendingNoteMessages: ModelMessage[] = handoffNotes
+                  .filter(
+                    (note) => !lastSentCachePrefix!.handoffNoteIds.has(note.id),
+                  )
+                  .map((note) => ({ role: "user", content: note.text }));
+                const prefixTools = (() => {
+                  if (!lastSentCachePrefix!.activeTools) return ctx.tools;
+                  const activeSet = new Set<string>(
+                    lastSentCachePrefix!.activeTools.map(String),
+                  );
+                  const filtered = Object.fromEntries(
+                    Object.entries(ctx.tools).filter(([name]) =>
+                      activeSet.has(name),
+                    ),
+                  );
+                  return Object.keys(filtered).length > 0
+                    ? filtered
+                    : undefined;
+                })();
+                return {
+                  systemPrompt: lastSentCachePrefix.systemPrompt,
+                  messages: [
+                    ...lastSentCachePrefix.messages,
+                    ...sanitizedTrailing,
+                    ...pendingNoteMessages,
+                  ],
+                  tools: prefixTools,
+                  providerOptions: lastSentCachePrefix.providerOptions,
+                };
+              })();
             const inRunResult = await compactModelMessagesInRun({
               compactionPolicy,
               modelMessages: rollingModelMessages,
@@ -3022,11 +3131,14 @@ export async function createAgentStream(
               ensureSandbox: ctx.ensureSandbox,
               systemPromptTokens: ctx.systemPromptTokens + runtimePromptTokens,
               providerInputTokens: state.lastStepInputTokens,
-              chatSystemPrompt: ctx.currentSystemPrompt,
+              chatSystemPrompt: historyEnabled
+                ? frozenSystemPrompt
+                : ctx.currentSystemPrompt + cloudNetworkSection,
               tools: ctx.tools,
               providerOptions: getStepProviderOptions(
                 effectiveModelInfo.modelName,
               ),
+              cacheAlignedPrefix,
               maxTokens: activeContextBudget,
               providerPromptPressure,
               compactionIndex: ctx.summarizationTracker.summarizationCount + 1,
@@ -3180,6 +3292,9 @@ export async function createAgentStream(
                     continuationModelInfo.modelName,
                     { commitHistory: true },
                   );
+                const continuationSystemPrompt = requestSystemPrompt(
+                  continuationModelInfo.modelName,
+                );
                 recordProviderRequestDiagnostics({
                   modelName: continuationModelInfo.modelName,
                   requestedSlug: continuationModelInfo.requestedSlug,
@@ -3190,6 +3305,8 @@ export async function createAgentStream(
                   rollingMessages: nextBaseMessages,
                   providerOptions,
                   activeTools,
+                  system: continuationSystemPrompt,
+                  handoffNoteIds: handoffNotes.map((note) => note.id),
                 });
                 markRecoveryPrepared(loopRecovery);
                 preparedRuntimeCheckpoint = Boolean(checkpointNotice);
@@ -3201,7 +3318,7 @@ export async function createAgentStream(
                   activeTools,
                   providerOptions,
                   messages: preparedMessages,
-                  system: requestSystemPrompt(continuationModelInfo.modelName),
+                  system: continuationSystemPrompt,
                   ...(toolChoice ? { toolChoice } : {}),
                 };
               }
@@ -3296,6 +3413,9 @@ export async function createAgentStream(
           effectiveModelInfo.modelName,
           { commitHistory: true, updateResponseCursor: true },
         )) as typeof messages;
+        const stepSystemPrompt = requestSystemPrompt(
+          effectiveModelInfo.modelName,
+        );
         recordProviderRequestDiagnostics({
           modelName: effectiveModelInfo.modelName,
           requestedSlug: effectiveModelInfo.requestedSlug,
@@ -3306,6 +3426,8 @@ export async function createAgentStream(
           rollingMessages: rollingModelMessages,
           providerOptions,
           activeTools,
+          system: stepSystemPrompt,
+          handoffNoteIds: handoffNotes.map((note) => note.id),
         });
         markRecoveryPrepared(loopRecovery);
         preparedRuntimeCheckpoint = Boolean(checkpointNotice);
@@ -3317,7 +3439,7 @@ export async function createAgentStream(
           activeTools,
           providerOptions,
           messages: preparedMessages,
-          system: requestSystemPrompt(effectiveModelInfo.modelName),
+          system: stepSystemPrompt,
           ...(toolChoice ? { toolChoice } : {}),
         };
       } catch (error) {

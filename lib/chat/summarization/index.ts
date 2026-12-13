@@ -1,11 +1,16 @@
 import "server-only";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_1017_SLUG,
+  DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
+} from "@/lib/experiments/paid-deepseek-1017";
 
 import { getCompactionResponseFormat } from "./structured-summary";
 
 import {
   CompactionModelPolicy,
   COMPACTION_FALLBACK_MODEL,
+  COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS,
   MAX_CONTEXT_SUMMARY_INPUT_TOKENS,
   hasStructuredCompactionSummary,
 } from "@/lib/chat/summarization/compaction-policy";
@@ -37,7 +42,6 @@ import {
 import type { CentrifugoSandbox } from "@/lib/ai/tools/utils/centrifugo-sandbox";
 import type { Id } from "@/convex/_generated/dataModel";
 import { myProvider } from "@/lib/ai/providers";
-import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
 import {
   isRecoverableStartupCompactionError,
   isCompactionTimeout,
@@ -270,6 +274,38 @@ const buildContextCompactionProviderOptions = (
     openrouter: {
       ...(typeof openrouter.user === "string" ? { user: openrouter.user } : {}),
       reasoning: { enabled: true, effort: "low" },
+    },
+  };
+};
+
+const buildDeepSeekCompactionProviderOptions = (
+  providerOptions?: Record<string, Record<string, unknown>>,
+  preservePrefix = false,
+): Record<string, Record<string, unknown>> => {
+  const openrouter = providerOptions?.openrouter ?? {};
+  const incomingProvider =
+    preservePrefix &&
+    openrouter.provider &&
+    typeof openrouter.provider === "object" &&
+    !Array.isArray(openrouter.provider)
+      ? (openrouter.provider as Record<string, unknown>)
+      : undefined;
+  return {
+    openrouter: {
+      ...(typeof openrouter.user === "string" ? { user: openrouter.user } : {}),
+      ...(typeof openrouter.session_id === "string"
+        ? { session_id: openrouter.session_id }
+        : {}),
+      ...(preservePrefix && Array.isArray(openrouter.plugins)
+        ? { plugins: openrouter.plugins }
+        : {}),
+      reasoning: { enabled: true, effort: "low" },
+      provider: incomingProvider
+        ? { ...incomingProvider, data_collection: "deny" }
+        : {
+            ...DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
+            data_collection: "deny",
+          },
     },
   };
 };
@@ -561,6 +597,7 @@ const generateSummaryTextWithRetry = async ({
   compactionPolicy,
   persistence = "durable",
   nextStepModelName,
+  cacheAlignedPrefix,
 }: {
   messagesToSummarize: UIMessage[];
   modelMessages?: ModelMessage[];
@@ -581,6 +618,8 @@ const generateSummaryTextWithRetry = async ({
   persistence?: "durable" | "run_scoped";
   /** Set only by the ordinary rolling continuation; see compactModelMessagesInRun. */
   nextStepModelName?: string;
+  /** Exact cached prompt prefix from the preceding DeepSeek 1017 step. */
+  cacheAlignedPrefix?: CacheAlignedCompactionPrefix;
 }): Promise<
   Awaited<ReturnType<typeof generateSummaryText>> & {
     languageModel: LanguageModel;
@@ -594,26 +633,39 @@ const generateSummaryTextWithRetry = async ({
     abortSignal?.throwIfAborted();
     if (assignment && compactionPolicy) {
       const telemetry = compactionPolicy.start(assignment, persistence);
+      const deepSeekPrimary = assignment.model === DEEPSEEK_1017_MODEL_KEY;
       const inferencePrimary = isInferenceCyberModel(assignment.model);
-      // Inference recovers on the exact 1M-context DeepSeek V4.1 Flash route
-      // before GLM, retaining the 484K projection for expanded histories.
-      const deepSeekFirst = inferencePrimary;
-      const models = [
-        ...new Set([
-          assignment.model,
-          ...(deepSeekFirst ? [DEEPSEEK_1017_MODEL_KEY] : []),
-          ...(inferencePrimary
-            ? [COMPACTION_FALLBACK_MODEL]
-            : assignment.fallbackModel
-              ? [assignment.fallbackModel]
-              : []),
-          ...(deepSeekFirst
-            ? []
-            : assignment.expandedAgentContext
-              ? [DEEPSEEK_1017_MODEL_KEY]
-              : STARTUP_COMPACTION_FALLBACK_MODELS),
-        ]),
-      ];
+      const models = deepSeekPrimary
+        ? [
+            ...new Set([
+              DEEPSEEK_1017_MODEL_KEY,
+              ...(assignment.fallbackModel ? [assignment.fallbackModel] : []),
+              COMPACTION_FALLBACK_MODEL,
+            ]),
+          ]
+        : [
+            ...new Set([
+              assignment.model,
+              ...(inferencePrimary ? [DEEPSEEK_1017_MODEL_KEY] : []),
+              ...(inferencePrimary
+                ? [COMPACTION_FALLBACK_MODEL]
+                : assignment.fallbackModel
+                  ? [assignment.fallbackModel]
+                  : []),
+              ...(inferencePrimary
+                ? []
+                : assignment.expandedAgentContext
+                  ? [DEEPSEEK_1017_MODEL_KEY]
+                  : STARTUP_COMPACTION_FALLBACK_MODELS),
+            ]),
+          ];
+      const effectiveInputMaxTokens = assignment.expandedAgentContext
+        ? MAX_CONTEXT_SUMMARY_INPUT_TOKENS
+        : summaryInputMaxTokens;
+      const cacheAlignedInputBudget = Math.max(
+        effectiveInputMaxTokens,
+        MAX_CONTEXT_SUMMARY_INPUT_TOKENS,
+      );
       let servedModel: string | undefined;
       let grokTimeoutRecovery = false;
       try {
@@ -622,14 +674,40 @@ const generateSummaryTextWithRetry = async ({
           abortSignal?.throwIfAborted();
           const languageModel = myProvider.languageModel(modelName);
           const attemptStartedAt = Date.now();
-          // Expanded Max recovery needs the same complete-checkpoint safeguards
-          // even when the separate moderation compaction experiment is paused.
+          const isDeepSeek = modelName === DEEPSEEK_1017_MODEL_KEY;
+          const useCacheAlignedPrefix =
+            index === 0 &&
+            isDeepSeek &&
+            Boolean(
+              cacheAlignedPrefix && cacheAlignedPrefix.messages.length > 0,
+            ) &&
+            estimateSummaryInputTokens(cacheAlignedPrefix!.messages) <=
+              cacheAlignedInputBudget;
+          // Primary DeepSeek V4.1 Flash runs plain markdown validated by
+          // hasStructuredCompactionSummary so morph/fp8 routing and KV prefix
+          // caching stay intact without json_schema/require_parameters overrides.
           const isStructuredRecovery =
             grokTimeoutRecovery ||
-            (assignment.expandedAgentContext === true &&
-              !isInferenceCyberModel(modelName)) ||
-            (assignment.flagEnabled === true &&
-              modelName === "model-glm-5.3-flash");
+            (!isInferenceCyberModel(modelName) &&
+              !(isDeepSeek && index === 0) &&
+              (assignment.expandedAgentContext === true ||
+                deepSeekPrimary ||
+                (assignment.flagEnabled === true &&
+                  modelName === "model-glm-5.3-flash")));
+          const attemptProviderOptions = isInferenceCyberModel(modelName)
+            ? { inference: { reasoningEffort: "low" } }
+            : isDeepSeek && !isStructuredRecovery
+              ? buildDeepSeekCompactionProviderOptions(
+                  useCacheAlignedPrefix
+                    ? (cacheAlignedPrefix!.providerOptions ?? providerOptions)
+                    : providerOptions,
+                  useCacheAlignedPrefix,
+                )
+              : buildStartupCompactionProviderOptions(
+                  providerOptions,
+                  isStructuredRecovery ? mode : undefined,
+                  modelName === "model-glm-5.3-flash",
+                );
           let discardedUsage: SummarizationUsage | undefined;
           startupCompaction?.onAttempt?.({
             variant: assignment.policy,
@@ -637,26 +715,25 @@ const generateSummaryTextWithRetry = async ({
           });
           try {
             const result = await generateSummaryText(
-              messagesToSummarize,
+              useCacheAlignedPrefix ? [] : messagesToSummarize,
               languageModel,
               mode,
-              chatSystemPrompt,
+              useCacheAlignedPrefix
+                ? cacheAlignedPrefix!.systemPrompt
+                : chatSystemPrompt,
               hasExistingSummary,
-              undefined,
-              isInferenceCyberModel(modelName)
-                ? { inference: { reasoningEffort: "low" } }
-                : buildStartupCompactionProviderOptions(
-                    providerOptions,
-                    isStructuredRecovery ? mode : undefined,
-                    modelName === "model-glm-5.3-flash",
-                  ),
+              useCacheAlignedPrefix ? cacheAlignedPrefix!.tools : undefined,
+              attemptProviderOptions,
               abortSignal,
-              modelMessages,
-              assignment.expandedAgentContext
-                ? MAX_CONTEXT_SUMMARY_INPUT_TOKENS
-                : summaryInputMaxTokens,
+              useCacheAlignedPrefix
+                ? cacheAlignedPrefix!.messages
+                : modelMessages,
+              useCacheAlignedPrefix
+                ? cacheAlignedInputBudget
+                : effectiveInputMaxTokens,
               {
                 maxRetries: 0,
+                preservePrefix: useCacheAlignedPrefix,
                 // Direct providers must finish the full checkpoint before
                 // returning; retain bounded recovery and cancellation.
                 timeout: isInferenceCyberModel(modelName)
@@ -666,12 +743,7 @@ const generateSummaryTextWithRetry = async ({
                     : isStructuredRecovery
                       ? 75_000
                       : 60_000,
-                // GLM shares this budget between mandatory reasoning and text.
-                maxOutputTokens:
-                  isStructuredRecovery ||
-                  (index === 0 && assignment.largeSummary)
-                    ? 16_384
-                    : 8_192,
+                maxOutputTokens: COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS,
                 structuredSummary: isStructuredRecovery,
                 validateText: (text) =>
                   hasStructuredCompactionSummary(text, mode),
@@ -687,6 +759,9 @@ const generateSummaryTextWithRetry = async ({
               "completed",
               Date.now() - attemptStartedAt,
               result.usage,
+              undefined,
+              undefined,
+              { cacheAlignedPrefix: useCacheAlignedPrefix },
             );
             telemetry.finish("completed", modelName);
             return {
@@ -709,6 +784,7 @@ const generateSummaryTextWithRetry = async ({
                     ? "timeout"
                     : "provider_error",
               error,
+              { cacheAlignedPrefix: useCacheAlignedPrefix },
             );
             markSummarizationAttemptError(
               error,
@@ -735,9 +811,9 @@ const generateSummaryTextWithRetry = async ({
               index === models.length - 1 ||
               !(
                 isInferenceCyberModel(modelName) ||
-                // DeepSeek recovery may also reject the provider request
-                // outright. Give the assigned GLM one final attempt.
-                (deepSeekFirst && modelName === DEEPSEEK_1017_MODEL_KEY) ||
+                // DeepSeek primary or recovery may reject or refuse a prompt;
+                // advance through the remaining fallback chain cleanly.
+                isDeepSeek ||
                 error instanceof InvalidCompactionSummaryError ||
                 isMalformedProviderJsonError(error) ||
                 isRecoverableStartupCompactionError(error)
@@ -939,6 +1015,13 @@ const startTranscriptSave = ({
   };
 };
 
+export interface CacheAlignedCompactionPrefix {
+  systemPrompt: string;
+  messages: ModelMessage[];
+  tools?: ToolSet;
+  providerOptions?: Record<string, Record<string, unknown>>;
+}
+
 export interface CompactModelMessagesInRunOptions {
   compactionPolicy?: CompactionModelPolicy;
   modelMessages: ModelMessage[];
@@ -971,6 +1054,8 @@ export interface CompactModelMessagesInRunOptions {
    * in a GLM Flash timeout gets one final DeepSeek V4 Pro attempt.
    */
   nextStepModelName?: string;
+  /** Exact cached prefix from the preceding DeepSeek 1017 step for KV cache reuse. */
+  cacheAlignedPrefix?: CacheAlignedCompactionPrefix;
 }
 
 export interface InRunModelCompactionResult {
@@ -1012,6 +1097,7 @@ export const compactModelMessagesInRun = async ({
   registerBackgroundWork,
   compactionPolicy,
   nextStepModelName,
+  cacheAlignedPrefix,
 }: CompactModelMessagesInRunOptions): Promise<InRunModelCompactionResult | null> => {
   const summarizationThreshold = getSummarizationThresholdTokens(maxTokens);
   const compactionReason = getCompactionLogReason({
@@ -1072,6 +1158,7 @@ export const compactModelMessagesInRun = async ({
       compactionPolicy,
       persistence: "run_scoped",
       nextStepModelName,
+      cacheAlignedPrefix,
     });
     const transcriptSave = startTranscriptSave({
       messages: [],

@@ -7,6 +7,7 @@ import {
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
+  DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
 } from "@/lib/experiments/paid-deepseek-1017";
 import {
   ERGO_1_CANONICAL_SLUG,
@@ -1315,31 +1316,7 @@ export const DEEPSEEK_V4_PRO_0813_SLUG = "deepseek/deepseek-v4-pro-0813";
 export const AMAZON_ERGO_1_SLUG = "amazon/ergo-1.0";
 export const ABUSE_REVIEW_MODEL_KEY = "abuse-review-model";
 
-/**
- * Preferred OpenRouter endpoint order for DeepSeek V4.1 Flash within the
- * account's Allowed Providers. Uses exact variant slugs where providers also
- * expose higher-cost `/fast` tiers, keeping `allow_fallbacks: true` for
- * resilience and cross-model fallbacks.
- */
-export const DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING: {
-  order: string[];
-  allow_fallbacks: true;
-} = {
-  order: [
-    "morph/fp8",
-    "inference-net/fp8",
-    "inference-net/us",
-    "reka",
-    "fireworks/spot",
-    "together/spot",
-    "modal",
-    "fireworks",
-    "baseten",
-    "together",
-    "google-vertex/global",
-  ],
-  allow_fallbacks: true,
-};
+export { DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING };
 
 /**
  * Preferred OpenRouter endpoint order for Amazon Ergo 1.0 within the account's
