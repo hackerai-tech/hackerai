@@ -189,6 +189,9 @@ type SandboxUploadFailureDetail = {
   acquisitionStage?: CloudAcquisitionStage;
   /** Retrying cannot connect this workspace; it needs the recovery flow. */
   workspaceRecoveryRequired?: true;
+  /** User guidance only: E2B could not open the null device to start the
+   * readiness probe, so retrying the same workspace does not help. */
+  readinessStartNullDeviceMissing?: true;
   errorCode?: string;
   errorHttpStatus?: number;
   errorRequestId?: string;
@@ -2029,6 +2032,11 @@ const uploadSandboxFilesOnce = async (
       commandFailure.attachment_command_error_kind === "other"
         ? classifyE2BReadinessMissingPath(readinessFailure)
         : undefined;
+    if (
+      readinessMissingPath === "dev_null" &&
+      commandFailure?.attachment_command_handle_acquired === false
+    )
+      primaryFailure.readinessStartNullDeviceMissing = true;
     // Only the readiness probe's own SDK start timeout: no PID, so no exit.
     const readinessStartTimeoutOrigin =
       readinessFailed &&
@@ -2346,6 +2354,8 @@ export const getSandboxUploadUserMessage = (
     case "attachment_write_failed":
       return "The computer could not save the attachment. Check available disk space and filesystem permissions, then try again.";
     default: {
+      if (primaryFailure?.readinessStartNullDeviceMissing)
+        return "Your Cloud workspace couldn’t start the attachment check. Contact HackerAI support and include the chat link.";
       if (
         result.failureDetails?.[0]?.phase === "acquisition" &&
         result.failureDetails[0].sandboxReadinessReason === "connection_error"
