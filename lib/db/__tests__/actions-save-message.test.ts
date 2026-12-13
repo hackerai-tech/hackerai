@@ -1621,6 +1621,36 @@ describe("updateChat", () => {
     ).not.toContain("Too many writes per second");
   });
 
+  it.each(["causeMessage", "message", "causeName"])(
+    "recognizes a write limit beyond the structured %s cutoff without exposing the cause",
+    async (key) => {
+      const failure = Object.assign(new Error("Convex error"), {
+        data: {
+          [key]: "x".repeat(500) + " PRIVATE_SUFFIX " + writeLimitMessage,
+        },
+      });
+      const { terminalLogs, thrown, phEvents } = await runUpdateChat(
+        [failure],
+        { phase: "provider_retry", outcome: "error" },
+      );
+
+      expect(terminalLogs[0]).toMatchObject({
+        db_error_message: "Convex error",
+        finish_phase: "provider_retry",
+        finish_outcome: "error",
+        db_attempt_count: 1,
+      });
+      expect(
+        JSON.stringify({
+          terminalLogs,
+          phEvents,
+          metadata: thrown.metadata,
+          cause: thrown.cause,
+        }),
+      ).not.toMatch(/PRIVATE_SUFFIX|Too many writes per second/);
+    },
+  );
+
   it.each([
     {
       name: "a first-attempt write limit",
@@ -1691,6 +1721,19 @@ describe("updateChat", () => {
       name: "a non-write-limit failure",
       failures: () => [new Error("Invalid todos")],
       context: { phase: "primary", outcome: "error" },
+    },
+    {
+      name: "a write-limit phrase only inside a redacted credential or unrelated field",
+      failures: () => [
+        Object.assign(new Error("Convex error"), {
+          data: {
+            causeMessage: `password="${writeLimitMessage}"`,
+            prompt: writeLimitMessage,
+          },
+        }),
+      ],
+      context: { phase: "primary", outcome: "error" },
+      leaked: [writeLimitMessage],
     },
     {
       name: "an unrecognized phase",

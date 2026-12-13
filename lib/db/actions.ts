@@ -138,11 +138,13 @@ const stringifyError = (error: unknown): string => {
   return stringifyRedactedError(error);
 };
 
-const getErrorData = (error: unknown): unknown => {
+const getRawErrorData = (error: unknown): unknown => {
   if (!error || typeof error !== "object") return undefined;
-  const data = (error as { data?: unknown }).data;
-  return data === undefined ? undefined : sanitizeErrorData(data);
+  return (error as { data?: unknown }).data;
 };
+
+const getErrorData = (error: unknown): unknown =>
+  sanitizeErrorData(getRawErrorData(error));
 
 const getJsonByteLength = (value: unknown): number => {
   try {
@@ -223,6 +225,7 @@ const sanitizeErrorDataValue = (
 };
 
 const sanitizeErrorData = (data: unknown): unknown => {
+  if (data === undefined) return undefined;
   const sanitized = sanitizeErrorDataValue(data, 0, new WeakSet<object>());
   const sizeBytes = getJsonByteLength(sanitized);
   if (sizeBytes <= MAX_DATABASE_ERROR_DATA_BYTES) return sanitized;
@@ -406,6 +409,28 @@ const getRetryableReadErrorReason = (error: unknown): string | undefined => {
   return getRetryableDatabaseErrorReason(error);
 };
 
+const CONVEX_WRITE_LIMIT = /Too many writes per second/i;
+
+// Finish diagnostics can inspect the full redacted cause. Only the boolean
+// escapes this check. Retry policy and metadata still use bounded error data.
+function hasStructuredWriteLimit(data: unknown): boolean {
+  try {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+    for (const key of ["causeName", "causeMessage", "message"]) {
+      const field = Object.getOwnPropertyDescriptor(data, key);
+      if (
+        field?.enumerable &&
+        typeof field.value === "string" &&
+        CONVEX_WRITE_LIMIT.test(stringifyError(field.value))
+      )
+        return true;
+    }
+  } catch {
+    // An unreadable diagnostic must not replace the database failure.
+  }
+  return false;
+}
+
 const isConvexWriteRateLimitError = (
   message: string,
   dbErrorData: unknown,
@@ -418,7 +443,7 @@ const isConvexWriteRateLimitError = (
   ]
     .filter(Boolean)
     .join(" ");
-  return /Too many writes per second/i.test(errorText);
+  return CONVEX_WRITE_LIMIT.test(errorText);
 };
 
 const getRetryableSaveMessageErrorReason = (
@@ -631,7 +656,8 @@ const databaseError = (
   const { message: redactedMessage, upstreamHttpError } =
     getDatabaseErrorDiagnostic(error);
   const dbErrorMessage = truncateDiagnosticString(redactedMessage);
-  const dbErrorData = getErrorData(error);
+  const rawErrorData = getRawErrorData(error);
+  const dbErrorData = sanitizeErrorData(rawErrorData);
   const isChatNotFound = isChatNotFoundMessageSaveError(operation, dbErrorData);
   const isChatCanceled = isChatCanceledMessageSaveError(operation, dbErrorData);
   const isChatUnauthorized = isChatUnauthorizedError(dbErrorData);
@@ -717,7 +743,8 @@ const databaseError = (
     ...(finish &&
       operation === "chats.updateChat" &&
       event === "database_operation_failed" &&
-      isConvexWriteRateLimitError(redactedMessage, dbErrorData) &&
+      (CONVEX_WRITE_LIMIT.test(redactedMessage) ||
+        hasStructuredWriteLimit(rawErrorData)) &&
       chatFinishLogFields(finish.context, finish.attempts)),
   };
 
