@@ -1066,6 +1066,179 @@ export interface InRunModelCompactionResult {
   runtimeContextTokens?: number;
 }
 
+/** Adds the latest user intent, runtime context, todos and transcript to a checkpoint. */
+const buildInRunCompactionResult = ({
+  summary,
+  sourceUiMessages,
+  modelMessages,
+  todos,
+  savedPath,
+}: {
+  summary: { text: string; usage: SummarizationUsage };
+  sourceUiMessages: UIMessage[];
+  modelMessages: ModelMessage[];
+  todos: Todo[];
+  savedPath: string | null | undefined;
+}): InRunModelCompactionResult => {
+  const userMessageContext = buildUserMessageContext(sourceUiMessages);
+  const runtimeContext = buildRuntimeContext(sourceUiMessages, modelMessages);
+  let finalSummaryText = appendUserMessageContext(
+    summary.text,
+    userMessageContext,
+  );
+  finalSummaryText = appendRuntimeContext(finalSummaryText, runtimeContext);
+  if (savedPath) finalSummaryText += buildTranscriptNotice(savedPath);
+  return {
+    summaryMessage: buildSummaryMessage(finalSummaryText, todos),
+    summaryText: finalSummaryText,
+    summarizationUsage: summary.usage,
+    userMessageContextTokens: safeCountTokens(userMessageContext),
+    runtimeContextTokens: safeCountTokens(runtimeContext),
+  };
+};
+
+/**
+ * The first cache-aligned DeepSeek attempt of generateSummaryTextWithRetry,
+ * run ahead of demand: same model, exact prefix, provider options, 16K cap and
+ * validation, but no fallback chain, retries, compaction_model telemetry or
+ * usage callbacks into billing. The caller owns every usage receipt.
+ */
+export const generatePreparedRollingSummary = ({
+  prefix,
+  mode,
+  hasExistingSummary,
+  abortSignal,
+  onDiscardedUsage,
+}: {
+  prefix: CacheAlignedCompactionPrefix;
+  mode: ChatMode;
+  hasExistingSummary: boolean;
+  abortSignal: AbortSignal;
+  onDiscardedUsage: (usage: SummarizationUsage) => void;
+}): Promise<{ text: string; usage: SummarizationUsage }> =>
+  generateSummaryText(
+    [],
+    myProvider.languageModel(DEEPSEEK_1017_MODEL_KEY),
+    mode,
+    prefix.systemPrompt,
+    hasExistingSummary,
+    prefix.tools,
+    buildDeepSeekCompactionProviderOptions(prefix.providerOptions, true),
+    abortSignal,
+    prefix.messages,
+    MAX_CONTEXT_SUMMARY_INPUT_TOKENS,
+    {
+      maxRetries: 0,
+      preservePrefix: true,
+      timeout: 60_000,
+      maxOutputTokens: COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS,
+      structuredSummary: false,
+      validateText: (text) => hasStructuredCompactionSummary(text, mode),
+      onDiscardedUsage,
+    },
+  );
+
+/**
+ * Turns a prepared summary into the ordinary in-run checkpoint at actual
+ * demand. `accept` sees the checkpoint before any UI or transcript effect, so
+ * a rejected preparation leaves the foreground path as if it never existed.
+ */
+export const finishPreparedInRunCompaction = async ({
+  summary,
+  accept,
+  modelMessages,
+  sourceUiMessages = [],
+  transcriptModelMessages,
+  todos = [],
+  mode,
+  writer,
+  chatId,
+  subscription,
+  compactionIndex,
+  abortSignal,
+  ensureSandbox,
+  onPhaseDuration,
+  registerBackgroundWork,
+}: Pick<
+  CompactModelMessagesInRunOptions,
+  | "modelMessages"
+  | "sourceUiMessages"
+  | "transcriptModelMessages"
+  | "todos"
+  | "mode"
+  | "writer"
+  | "chatId"
+  | "subscription"
+  | "compactionIndex"
+  | "abortSignal"
+  | "ensureSandbox"
+  | "onPhaseDuration"
+  | "registerBackgroundWork"
+> & {
+  summary: { text: string; usage: SummarizationUsage };
+  accept: (result: InRunModelCompactionResult) => Promise<boolean>;
+}): Promise<InRunModelCompactionResult | null> => {
+  const resultInput = { summary, sourceUiMessages, modelMessages, todos };
+  const provisional = buildInRunCompactionResult({
+    ...resultInput,
+    savedPath: null,
+  });
+  if (!(await accept(provisional))) return null;
+  abortSignal?.throwIfAborted();
+  console.info(
+    JSON.stringify({
+      level: "info",
+      event: "agent_in_run_context_compaction_started",
+      service: "chat-handler",
+      timestamp: new Date().toISOString(),
+      chat_id: chatId ?? undefined,
+      mode,
+      subscription,
+      reason: "prepared",
+      compaction_index: compactionIndex,
+      persistence: "run_scoped",
+      model_message_count: modelMessages.length,
+    }),
+  );
+  const progress = startSummarizationProgress(
+    writer,
+    compactionIndex,
+    abortSignal,
+  );
+  try {
+    // Give a fast transcript write time to supply its recovery link. A slow
+    // sandbox must not stall a ready summary or delay Stop.
+    const transcriptSave = startTranscriptSave({
+      messages: [],
+      modelMessages: transcriptModelMessages,
+      ensureSandbox,
+      mode,
+      chatId,
+      scope: "run_scoped",
+      onPhaseDuration,
+    });
+    registerBackgroundWork?.(transcriptSave.promise.then(() => undefined));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let release!: () => void;
+    const deadline = new Promise<null>((resolve) => {
+      release = () => resolve(null);
+      timer = setTimeout(release, 1_500);
+    });
+    abortSignal?.addEventListener("abort", release, { once: true });
+    try {
+      abortSignal?.throwIfAborted();
+      const savedPath = await Promise.race([transcriptSave.promise, deadline]);
+      abortSignal?.throwIfAborted();
+      return buildInRunCompactionResult({ ...resultInput, savedPath });
+    } finally {
+      clearTimeout(timer);
+      abortSignal?.removeEventListener("abort", release);
+    }
+  } finally {
+    progress.stop();
+  }
+};
+
 /**
  * Compacts the live ModelMessage history without updating latest_summary_id.
  *
@@ -1172,15 +1345,13 @@ export const compactModelMessagesInRun = async ({
     registerBackgroundWork?.(transcriptSave.promise.then(() => undefined));
 
     const summaryResult = await summaryPromise;
-    const savedPath = transcriptSave.getSettledPath();
-    const userMessageContext = buildUserMessageContext(sourceUiMessages);
-    const runtimeContext = buildRuntimeContext(sourceUiMessages, modelMessages);
-    let finalSummaryText = appendUserMessageContext(
-      summaryResult.text,
-      userMessageContext,
-    );
-    finalSummaryText = appendRuntimeContext(finalSummaryText, runtimeContext);
-    if (savedPath) finalSummaryText += buildTranscriptNotice(savedPath);
+    const result = buildInRunCompactionResult({
+      summary: summaryResult,
+      sourceUiMessages,
+      modelMessages,
+      todos,
+      savedPath: transcriptSave.getSettledPath(),
+    });
 
     console.info(
       JSON.stringify({
@@ -1202,13 +1373,7 @@ export const compactModelMessagesInRun = async ({
       }),
     );
 
-    return {
-      summaryMessage: buildSummaryMessage(finalSummaryText, todos),
-      summaryText: finalSummaryText,
-      summarizationUsage: summaryResult.usage,
-      userMessageContextTokens: safeCountTokens(userMessageContext),
-      runtimeContextTokens: safeCountTokens(runtimeContext),
-    };
+    return result;
   } catch (error) {
     if (abortSignal?.aborted) throw error;
     const failedAttempt = getSummarizationAttemptFromError(error);

@@ -53,7 +53,10 @@ import {
   resolveAbliterationModelForGenerationStep,
   type AbliterationGenerationStepLimit,
 } from "@/lib/experiments/abliterated-model-steps";
-import { CompactionModelPolicy } from "@/lib/chat/summarization/compaction-policy";
+import {
+  CompactionModelPolicy,
+  MAX_CONTEXT_SUMMARY_INPUT_TOKENS,
+} from "@/lib/chat/summarization/compaction-policy";
 import { withProviderModelHistory } from "@/lib/ai/provider-model-history";
 import { getProviderRequestMediaCounts } from "@/lib/ai/provider-request-media";
 import { getProviderFailedImageReferenceDiagnostics } from "@/lib/ai/provider-failed-image-reference";
@@ -194,9 +197,24 @@ import { isValidTokenCount } from "@/lib/token-usage";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
 import {
   compactModelMessagesInRun,
+  finishPreparedInRunCompaction,
+  generatePreparedRollingSummary,
   type CacheAlignedCompactionPrefix,
   type CompactModelMessagesInRunOptions,
+  type InRunModelCompactionResult,
 } from "@/lib/chat/summarization";
+import {
+  isPreparedCompactionWindow,
+  PreparedRollingCompaction,
+  type PreparedCompactionBoundary,
+  type PreparedCompactionOutcome,
+  type PreparedCompactionVariant,
+} from "@/lib/chat/summarization/prepared-compaction";
+import {
+  exposePreparedCompaction,
+  getPreparedCompactionVariant,
+  reportPreparedCompaction,
+} from "@/lib/experiments/prepared-compaction";
 import {
   boundModelMessagesForSummarization,
   compactModelMessagesForSummarization,
@@ -488,6 +506,12 @@ export const retryUsesDifferentModel = (
 
 export type AgentStreamState = {
   compactionPolicy?: CompactionModelPolicy;
+  /** Prepared-compaction experiment decision, evaluated at most once per run. */
+  preparedCompactionVariant?: Promise<PreparedCompactionVariant | undefined>;
+  /** Open opportunity; its stream, a replacement stream or demand ends it. */
+  preparedCompaction?: PreparedRollingCompaction;
+  /** Compaction cycle that already had its one opportunity, across retries. */
+  preparedCompactionCycle?: number;
   cacheHistoryTelemetry?: CacheHistoryTelemetry;
   /** Current UI messages fed into the model; updated each prepareStep. */
   finalMessages: UIMessage[];
@@ -1894,8 +1918,46 @@ export async function createAgentStream(
         activeTools: Array<keyof typeof ctx.tools> | undefined;
         providerOptions?: Record<string, Record<string, unknown>>;
         handoffNoteIds: Set<string>;
+        // Keep the receipt on the request itself. A replacement must not reuse it.
+        usage?: { inputTokens?: number; cacheReadTokens?: number };
       }
     | undefined;
+  // Draining reports telemetry only; it never delays the model step.
+  const settlePreparedCompaction = (work: Promise<void>) => {
+    if (ctx.registerBackgroundWork) ctx.registerBackgroundWork(work);
+    else void work;
+  };
+  const takePreparedCompaction = () => {
+    const opportunity = state.preparedCompaction;
+    if (opportunity !== ownedPreparedCompaction) return undefined;
+    state.preparedCompaction = undefined;
+    if (
+      opportunity &&
+      opportunity.cycle !== ctx.summarizationTracker.summarizationCount
+    ) {
+      settlePreparedCompaction(opportunity.close("finish"));
+      return undefined;
+    }
+    return opportunity;
+  };
+  let ownedPreparedCompaction: PreparedRollingCompaction | undefined;
+  const closePreparedCompaction = (
+    reason: "finish" | "cancel",
+    predecessor = false,
+  ) => {
+    const opportunity = state.preparedCompaction;
+    // A late callback from an earlier stream must not end a successor's work.
+    if (
+      !opportunity ||
+      (!predecessor && opportunity !== ownedPreparedCompaction)
+    )
+      return;
+    state.preparedCompaction = undefined;
+    settlePreparedCompaction(opportunity.close(reason));
+  };
+  // A replacement stream cancels its predecessor's opportunity. The cycle
+  // stays marked, so a provider retry never launches another preparation.
+  closePreparedCompaction("cancel", true);
   let limitWrapUpNotice: string | undefined;
   const limitWrapUpNotes = () =>
     limitWrapUpNotice
@@ -1945,6 +2007,10 @@ export async function createAgentStream(
     if (!rejectedRequestSource || !canSummarizeAgain()) return undefined;
     lastSentCachePrefix = undefined;
     const diagnostic = startInferenceCompactionDiagnostic();
+    // Request-size recovery replaces the checkpoint a preparation covered.
+    const preparedOpportunity = takePreparedCompaction();
+    preparedOpportunity?.abort();
+    const demandStartedAt = Date.now();
     try {
       await ctx.checkBudgetBeforeStep?.();
       abortSignal.throwIfAborted();
@@ -2034,6 +2100,13 @@ export async function createAgentStream(
         .join("\n\n");
     } finally {
       diagnostic?.end();
+      if (preparedOpportunity)
+        settlePreparedCompaction(
+          preparedOpportunity.finish(
+            abortSignal.aborted ? "cancelled" : "stale",
+            { required: true, blockingMs: Date.now() - demandStartedAt },
+          ),
+        );
     }
   };
   const commitRejectedRequestSummary = (
@@ -2705,9 +2778,10 @@ export async function createAgentStream(
         historyEnabled = false;
         historyReplay.reset();
       }
-      let rollingModelMessages = historyEnabled
+      const projectedModelMessages = historyEnabled
         ? historyReplay.project(rawModelMessages)
         : buildRollingModelMessages(rawModelMessages, rollingContextCheckpoint);
+      let rollingModelMessages = projectedModelMessages;
       // Anchor private notes before image elision changes prior tool messages.
       rollingModelMessages = withHandoffNotes(rollingModelMessages);
       if (!historyEnabled)
@@ -2831,6 +2905,157 @@ export async function createAgentStream(
             mode: ctx.mode,
           },
         );
+        const buildCacheAlignedPrefix = ():
+          CacheAlignedCompactionPrefix | undefined => {
+          if (
+            steps.length === 0 ||
+            !lastSentCachePrefix ||
+            !isDeepSeek1017Route(lastSentCachePrefix.modelName) ||
+            providerPromptPressure?.reason === "provider_request_rejected" ||
+            rawModelMessages.length < lastSentCachePrefix.rawMessageCount ||
+            (!ctx.auxiliaryVisionEnabled &&
+              toolResultsContainImageViewResult(toolResults))
+          ) {
+            return undefined;
+          }
+          const trailingRawMessages = rawModelMessages.slice(
+            lastSentCachePrefix.rawMessageCount,
+          );
+          if (
+            getProviderRequestMediaCounts(trailingRawMessages).image_parts > 0
+          ) {
+            return undefined;
+          }
+          const sanitizedTrailing = filterEmptyAssistantMessages(
+            providerPdfAttachmentsDisabled
+              ? omitPdfFilePartsFromModelMessages(trailingRawMessages)
+              : trailingRawMessages,
+          ).map((message) => sanitizeToolResultAuthorization(message));
+          const pendingNoteMessages: ModelMessage[] = handoffNotes
+            .filter((note) => !lastSentCachePrefix!.handoffNoteIds.has(note.id))
+            .map((note) => ({ role: "user", content: note.text }));
+          const prefixTools = (() => {
+            if (!lastSentCachePrefix!.activeTools) return ctx.tools;
+            const activeSet = new Set<string>(
+              lastSentCachePrefix!.activeTools.map(String),
+            );
+            const filtered = Object.fromEntries(
+              Object.entries(ctx.tools).filter(([name]) => activeSet.has(name)),
+            );
+            return Object.keys(filtered).length > 0 ? filtered : undefined;
+          })();
+          return {
+            systemPrompt: lastSentCachePrefix.systemPrompt,
+            messages: [
+              ...lastSentCachePrefix.messages,
+              ...sanitizedTrailing,
+              ...pendingNoteMessages,
+            ],
+            tools: prefixTools,
+            providerOptions: lastSentCachePrefix.providerOptions,
+          };
+        };
+        const hasExistingSummary = () =>
+          ctx.summarizationTracker.hasSummarized ||
+          state.finalMessages.some((message) =>
+            message.parts.some(
+              (part) =>
+                part.type === "text" && part.text.includes("<context_summary>"),
+            ),
+          );
+        const hasUnsafePreparedMedia = (messages: ModelMessage[]) => {
+          const counts = getProviderRequestMediaCounts(messages);
+          return (
+            counts.image_parts > 0 ||
+            counts.pdf_file_parts > 0 ||
+            counts.other_file_parts > 0
+          );
+        };
+        const preparedBoundary = (): PreparedCompactionBoundary => ({
+          route: effectiveModelInfo.modelName,
+          checkpoint: rollingContextCheckpoint,
+          historyEnabled,
+          projection: projectedModelMessages,
+        });
+        /**
+         * Hermes-style preparation: near the paid 480K threshold, while a warm
+         * DeepSeek 1017 tool continuation proceeds, summarize the exact cached
+         * prefix once per compaction cycle. Nothing here changes the request.
+         */
+        const prepareRollingCompaction = async () => {
+          const usage = lastSentCachePrefix?.usage;
+          const cycle = ctx.summarizationTracker.summarizationCount;
+          if (
+            ctx.mode !== "agent" ||
+            contextPolicy !== "paid_480k" ||
+            state.preparedCompaction ||
+            state.preparedCompactionCycle === cycle ||
+            !canSummarizeAgain() ||
+            abortSignal.aborted ||
+            limitWrapUpNotice !== undefined ||
+            preparedFinalReport ||
+            providerPromptPressure !== null ||
+            steps.length === 0 ||
+            toolResults.length === 0 ||
+            effectiveModelInfo.modelName !== DEEPSEEK_1017_MODEL_KEY ||
+            lastSentCachePrefix?.modelName !== DEEPSEEK_1017_MODEL_KEY ||
+            !lastSentCachePrefix.providerOptions ||
+            !usage ||
+            !isPreparedCompactionWindow({
+              inputTokens: usage.inputTokens,
+              rollingTokens:
+                contextBudgetDecision.source === "rolling_check"
+                  ? contextBudgetDecision.inputTokens
+                  : 0,
+              cacheReadTokens: usage.cacheReadTokens,
+              thresholdTokens: summarizationThreshold,
+            })
+          )
+            return;
+          // One opportunity per cycle, even if this boundary proves ineligible.
+          state.preparedCompactionCycle = cycle;
+          const variant = await (state.preparedCompactionVariant ??=
+            getPreparedCompactionVariant(ctx.userId, ctx.subscription).catch(
+              () => undefined,
+            ));
+          if (!variant || abortSignal.aborted) return;
+          const prefix = buildCacheAlignedPrefix();
+          if (
+            !prefix ||
+            hasUnsafePreparedMedia(prefix.messages) ||
+            hasUnsafePreparedMedia(projectedModelMessages) ||
+            estimateSummaryInputTokens(prefix.messages) >
+              MAX_CONTEXT_SUMMARY_INPUT_TOKENS ||
+            (await compactionPolicy.resolve()).model !== DEEPSEEK_1017_MODEL_KEY
+          )
+            return;
+          if (abortSignal.aborted) return;
+          const summaryExists = hasExistingSummary();
+          const opportunity = PreparedRollingCompaction.start({
+            variant,
+            cycle,
+            boundary: preparedBoundary(),
+            parentSignal: abortSignal,
+            report: (receipt) =>
+              reportPreparedCompaction({
+                userId: ctx.userId,
+                runId: telemetryRunId,
+                variant,
+                ...receipt,
+              }),
+            generate: (signal, onDiscardedUsage) =>
+              generatePreparedRollingSummary({
+                prefix,
+                mode: ctx.mode,
+                hasExistingSummary: summaryExists,
+                abortSignal: signal,
+                onDiscardedUsage,
+              }),
+          });
+          if (!opportunity) return;
+          state.preparedCompaction = ownedPreparedCompaction = opportunity;
+          exposePreparedCompaction(ctx.userId, variant, telemetryRunId);
+        };
         const shouldCheckDurableSummary =
           ctx.summarizationTracker.summarizationCount === 0 &&
           steps.length === 0;
@@ -3057,66 +3282,16 @@ export async function createAgentStream(
             // provider step advances the cursor and can become eligible again.
           } else {
             compactionAttempts.record(rawModelMessages.length);
-            const cacheAlignedPrefix: CacheAlignedCompactionPrefix | undefined =
-              (() => {
-                if (
-                  steps.length === 0 ||
-                  !lastSentCachePrefix ||
-                  !isDeepSeek1017Route(lastSentCachePrefix.modelName) ||
-                  providerPromptPressure?.reason ===
-                    "provider_request_rejected" ||
-                  rawModelMessages.length <
-                    lastSentCachePrefix.rawMessageCount ||
-                  (!ctx.auxiliaryVisionEnabled &&
-                    toolResultsContainImageViewResult(toolResults))
-                ) {
-                  return undefined;
-                }
-                const trailingRawMessages = rawModelMessages.slice(
-                  lastSentCachePrefix.rawMessageCount,
-                );
-                if (
-                  getProviderRequestMediaCounts(trailingRawMessages)
-                    .image_parts > 0
-                ) {
-                  return undefined;
-                }
-                const sanitizedTrailing = filterEmptyAssistantMessages(
-                  providerPdfAttachmentsDisabled
-                    ? omitPdfFilePartsFromModelMessages(trailingRawMessages)
-                    : trailingRawMessages,
-                ).map((message) => sanitizeToolResultAuthorization(message));
-                const pendingNoteMessages: ModelMessage[] = handoffNotes
-                  .filter(
-                    (note) => !lastSentCachePrefix!.handoffNoteIds.has(note.id),
-                  )
-                  .map((note) => ({ role: "user", content: note.text }));
-                const prefixTools = (() => {
-                  if (!lastSentCachePrefix!.activeTools) return ctx.tools;
-                  const activeSet = new Set<string>(
-                    lastSentCachePrefix!.activeTools.map(String),
-                  );
-                  const filtered = Object.fromEntries(
-                    Object.entries(ctx.tools).filter(([name]) =>
-                      activeSet.has(name),
-                    ),
-                  );
-                  return Object.keys(filtered).length > 0
-                    ? filtered
-                    : undefined;
-                })();
-                return {
-                  systemPrompt: lastSentCachePrefix.systemPrompt,
-                  messages: [
-                    ...lastSentCachePrefix.messages,
-                    ...sanitizedTrailing,
-                    ...pendingNoteMessages,
-                  ],
-                  tools: prefixTools,
-                  providerOptions: lastSentCachePrefix.providerOptions,
-                };
-              })();
-            const inRunResult = await compactModelMessagesInRun({
+            const demandStartedAt = Date.now();
+            const preparedOpportunity = takePreparedCompaction();
+            let preparedOutcome: PreparedCompactionOutcome | undefined;
+            const compactionTrailingMessages: ModelMessage[] = [
+              { role: "user", content: POST_SUMMARIZATION_CONTINUATION_PROMPT },
+              ...(parentGate.reminder
+                ? [{ role: "user" as const, content: parentGate.reminder }]
+                : []),
+            ];
+            const inRunOptions = {
               compactionPolicy,
               modelMessages: rollingModelMessages,
               sourceUiMessages: state.sourceUiMessages ?? state.finalMessages,
@@ -3138,24 +3313,103 @@ export async function createAgentStream(
               providerOptions: getStepProviderOptions(
                 effectiveModelInfo.modelName,
               ),
-              cacheAlignedPrefix,
               maxTokens: activeContextBudget,
               providerPromptPressure,
               compactionIndex: ctx.summarizationTracker.summarizationCount + 1,
               nextStepModelName: effectiveModelInfo.modelName,
-              hasExistingSummary:
-                ctx.summarizationTracker.hasSummarized ||
-                state.finalMessages.some((message) =>
-                  message.parts.some(
-                    (part) =>
-                      part.type === "text" &&
-                      part.text.includes("<context_summary>"),
-                  ),
-                ),
+              hasExistingSummary: hasExistingSummary(),
               registerBackgroundWork: ctx.registerBackgroundWork,
-            });
+            } satisfies CompactModelMessagesInRunOptions;
+            let inRunResult: InRunModelCompactionResult | null = null;
+            let compactedBase:
+              Awaited<ReturnType<typeof buildCompactedRollingBase>> | undefined;
+            try {
+              if (preparedOpportunity?.variant === "prepared") {
+                const newMessages = preparedOpportunity.newMessages(
+                  projectedModelMessages,
+                );
+                if (
+                  providerPromptPressure !== null ||
+                  hasUnsafePreparedMedia(projectedModelMessages) ||
+                  !preparedOpportunity.matches(preparedBoundary()) ||
+                  // A large newly appended result can consume the recovered
+                  // context immediately. Re-summarize it with the foreground.
+                  estimateSummaryInputTokens(newMessages) >
+                    summarizationThreshold / 4
+                ) {
+                  preparedOutcome = "stale";
+                  preparedOpportunity.abort();
+                } else {
+                  // Waits for the one in-flight request rather than duplicating it.
+                  const taken = await preparedOpportunity.take();
+                  abortSignal.throwIfAborted();
+                  if ("outcome" in taken) {
+                    preparedOutcome = taken.outcome;
+                  } else {
+                    preparedOutcome = "ineffective";
+                    const buildPreparedBase = (
+                      compaction: InRunModelCompactionResult,
+                    ) =>
+                      buildCompactedRollingBase({
+                        compaction,
+                        sourceMessages: projectedModelMessages.slice(
+                          0,
+                          projectedModelMessages.length - newMessages.length,
+                        ),
+                        uncoveredMessages: newMessages,
+                        comparisonMessages: rollingModelMessages,
+                        tools: ctx.tools,
+                        trailingMessages: compactionTrailingMessages,
+                      });
+                    const adopted = await finishPreparedInRunCompaction({
+                      ...inRunOptions,
+                      abortSignal,
+                      summary: taken.summary,
+                      accept: async (result) =>
+                        (await buildPreparedBase(result)).effective,
+                    });
+                    const adoptedBase =
+                      adopted && (await buildPreparedBase(adopted));
+                    abortSignal.throwIfAborted();
+                    if (adopted && adoptedBase && adoptedBase.effective) {
+                      inRunResult = adopted;
+                      compactedBase = adoptedBase;
+                      preparedOutcome = "adopted";
+                    }
+                  }
+                }
+              }
+              if (!compactedBase) {
+                abortSignal.throwIfAborted();
+                inRunResult = await compactModelMessagesInRun({
+                  ...inRunOptions,
+                  cacheAlignedPrefix: buildCacheAlignedPrefix(),
+                });
+                if (inRunResult)
+                  compactedBase = await buildCompactedRollingBase({
+                    compaction: inRunResult,
+                    sourceMessages: rollingModelMessages,
+                    tools: ctx.tools,
+                    trailingMessages: compactionTrailingMessages,
+                  });
+              }
+            } finally {
+              // Blocking time covers waiting, adoption and any foreground fallback.
+              if (preparedOpportunity)
+                settlePreparedCompaction(
+                  preparedOpportunity.finish(
+                    abortSignal.aborted
+                      ? "cancelled"
+                      : (preparedOutcome ?? "failed"),
+                    {
+                      required: true,
+                      blockingMs: Date.now() - demandStartedAt,
+                    },
+                  ),
+                );
+            }
 
-            if (!inRunResult) {
+            if (!inRunResult || !compactedBase) {
               // The helper clears its transient UI state. A later raw cursor
               // may retry while the bounded attempt budget remains.
             } else {
@@ -3164,20 +3418,7 @@ export async function createAgentStream(
                 summaryMessageCount: compactedMessageCount,
                 retainedTail: retainedModelTail,
                 effective: effectiveCompaction,
-              } = await buildCompactedRollingBase({
-                compaction: inRunResult,
-                sourceMessages: rollingModelMessages,
-                tools: ctx.tools,
-                trailingMessages: [
-                  {
-                    role: "user",
-                    content: POST_SUMMARIZATION_CONTINUATION_PROMPT,
-                  },
-                  ...(parentGate.reminder
-                    ? [{ role: "user" as const, content: parentGate.reminder }]
-                    : []),
-                ],
-              });
+              } = compactedBase;
 
               if (!effectiveCompaction) {
                 ctx.summarizationTracker.recordSummarizationUsage(
@@ -3323,6 +3564,14 @@ export async function createAgentStream(
                 };
               }
             }
+          }
+        }
+
+        if (!shouldCheckDurableSummary && !shouldCompactInRun) {
+          try {
+            await prepareRollingCompaction();
+          } catch {
+            // Preparation is optional; the ordinary step proceeds unchanged.
           }
         }
 
@@ -3847,6 +4096,12 @@ export async function createAgentStream(
           };
         }
       }
+      if (lastSentCachePrefix && paidContext) {
+        lastSentCachePrefix.usage = {
+          inputTokens: reportedInputTokens,
+          cacheReadTokens: usage?.inputTokenDetails?.cacheReadTokens,
+        };
+      }
       compactionAttempts.confirm(reportedInputTokens, summarizationThreshold);
       reportContextPressure(
         ctx,
@@ -3964,6 +4219,7 @@ export async function createAgentStream(
     },
 
     onFinish: async (finishResult) => {
+      closePreparedCompaction(abortSignal.aborted ? "cancel" : "finish");
       state.providerTerminalFinishReasonBeforeAbort =
         !ctx.abortController.signal.aborted &&
         (finishResult.finishReason === "error" ||
@@ -4186,6 +4442,7 @@ export async function createAgentStream(
     },
 
     onError: async ({ error }) => {
+      closePreparedCompaction("cancel");
       // Some transports report a disconnect while settling an aborted stream.
       // Keep errors observed before Stop, but do not create a provider failure
       // from a callback that begins after the caller has canceled the request.
@@ -4301,6 +4558,7 @@ export async function createAgentStream(
     },
 
     onAbort: async ({ steps }) => {
+      closePreparedCompaction("cancel");
       if (
         ctx.abortController.signal.reason instanceof LocalConnectionLostError
       ) {

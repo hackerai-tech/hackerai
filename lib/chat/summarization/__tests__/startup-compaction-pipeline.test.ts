@@ -58,8 +58,11 @@ const { CompactionModelPolicy } =
   require("../compaction-policy") as typeof import("../compaction-policy");
 const { AGENT_SUMMARIZATION_PROMPT, ASK_SUMMARIZATION_PROMPT } =
   require("../prompts") as typeof import("../prompts");
-const { checkAndSummarizeIfNeeded, compactModelMessagesInRun } =
-  require("../index") as typeof import("../index");
+const {
+  checkAndSummarizeIfNeeded,
+  compactModelMessagesInRun,
+  generatePreparedRollingSummary,
+} = require("../index") as typeof import("../index");
 
 const DEEPSEEK_1017 = "model-deepseek-v4.1-flash-1017-pro";
 const INFERENCE = "model-inference-cyber";
@@ -335,6 +338,22 @@ describe("startup compaction through the real AI SDK", () => {
         }),
       };
 
+      const cacheAlignedPrefix = {
+        systemPrompt: "exact cached agent system prompt",
+        messages: prefixMessages,
+        tools,
+        providerOptions: {
+          openrouter: {
+            user: "user-morph",
+            session_id: "sess-morph-123",
+            provider: {
+              order: ["morph/fp8", "inference-net/fp8"],
+              allow_fallbacks: true,
+              data_collection: "deny",
+            },
+          },
+        },
+      };
       const result = await compactModelMessagesInRun({
         modelMessages: prefixMessages,
         transcriptModelMessages: prefixMessages,
@@ -347,22 +366,7 @@ describe("startup compaction through the real AI SDK", () => {
         compactionIndex: 1,
         hasExistingSummary: false,
         chatSystemPrompt: "fallback system",
-        cacheAlignedPrefix: {
-          systemPrompt: "exact cached agent system prompt",
-          messages: prefixMessages,
-          tools,
-          providerOptions: {
-            openrouter: {
-              user: "user-morph",
-              session_id: "sess-morph-123",
-              provider: {
-                order: ["morph/fp8", "inference-net/fp8"],
-                allow_fallbacks: true,
-                data_collection: "deny",
-              },
-            },
-          },
-        },
+        cacheAlignedPrefix,
         compactionPolicy: new CompactionModelPolicy({
           userId: "user-morph",
           runId: "run-morph",
@@ -418,6 +422,21 @@ describe("startup compaction through the real AI SDK", () => {
           upstream_provider: "Morph",
         }),
       );
+
+      // A different provider, request shape or prompt would forfeit reuse of
+      // the foreground prefix. Preparation itself is not a billed checkpoint.
+      recordEvent.mockClear();
+      const prepared = await generatePreparedRollingSummary({
+        prefix: cacheAlignedPrefix,
+        mode: "agent",
+        hasExistingSummary: false,
+        abortSignal: new AbortController().signal,
+        onDiscardedUsage: jest.fn(),
+      });
+      expect(prepared.usage.cacheReadTokens).toBe(45_000);
+      expect(payloads).toHaveLength(2);
+      expect(payloads[1]).toEqual(payloads[0]);
+      expect(recordEvent).not.toHaveBeenCalled();
     } finally {
       globalThis.Response = originalResponse;
     }

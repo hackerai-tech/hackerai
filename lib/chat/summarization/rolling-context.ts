@@ -12,7 +12,10 @@ import {
   ROLLING_COMPACTION_MAX_SIZE_RATIO,
   SUMMARY_RECENT_MODEL_TAIL_MAX_TOKENS,
 } from "./constants";
-import { getRecentCompleteModelTail } from "./helpers";
+import {
+  getRecentCompleteModelTail,
+  estimateSummaryInputTokens,
+} from "./helpers";
 import type { InRunModelCompactionResult } from "./index";
 
 export type RollingModelContextCheckpoint = {
@@ -132,6 +135,8 @@ export const buildCompactedRollingBase = async ({
   sourceMessages,
   tools,
   pinnedMessages = [],
+  uncoveredMessages = [],
+  comparisonMessages = sourceMessages,
   trailingMessages,
 }: {
   compaction: Pick<
@@ -142,6 +147,10 @@ export const buildCompactedRollingBase = async ({
   sourceMessages: ModelMessage[];
   tools: ToolSet;
   pinnedMessages?: readonly ModelMessage[];
+  /** Appended after the summary cut. Preserve these verbatim even when the tail budget is exhausted. */
+  uncoveredMessages?: ModelMessage[];
+  /** Live pre-compaction request including the uncovered tail. */
+  comparisonMessages?: ModelMessage[];
   trailingMessages: ModelMessage[];
 }): Promise<{
   baseMessages: ModelMessage[];
@@ -154,7 +163,7 @@ export const buildCompactedRollingBase = async ({
     { tools: createPromptSerializationTools(tools) },
   );
   const pinned = new Set(pinnedMessages);
-  const retainedTail = getRecentCompleteModelTail(
+  const coveredTail = getRecentCompleteModelTail(
     pinned.size > 0
       ? sourceMessages.filter((message) => !pinned.has(message))
       : sourceMessages,
@@ -162,9 +171,13 @@ export const buildCompactedRollingBase = async ({
       0,
       SUMMARY_RECENT_MODEL_TAIL_MAX_TOKENS -
         (compaction.userMessageContextTokens ?? 0) -
-        (compaction.runtimeContextTokens ?? 0),
+        (compaction.runtimeContextTokens ?? 0) -
+        (uncoveredMessages.length
+          ? estimateSummaryInputTokens(uncoveredMessages)
+          : 0),
     ),
   );
+  const retainedTail = [...coveredTail, ...uncoveredMessages];
   const baseMessages: ModelMessage[] = [
     ...summaryMessages,
     ...pinnedMessages,
@@ -175,6 +188,6 @@ export const buildCompactedRollingBase = async ({
     baseMessages,
     summaryMessageCount: summaryMessages.length,
     retainedTail,
-    effective: isRollingCompactionEffective(sourceMessages, baseMessages),
+    effective: isRollingCompactionEffective(comparisonMessages, baseMessages),
   };
 };
