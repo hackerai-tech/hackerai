@@ -1,5 +1,15 @@
 import { v } from "convex/values";
-import { mutation, type MutationCtx } from "./lib/serviceFunctions";
+import { internal } from "./_generated/api";
+import { evidenceDeadline, evidenceEnabled } from "./lib/newPayerEvidence";
+import {
+  NEW_PAYER_FREE_USE_WINDOW_MS,
+  NEW_PAYER_SCORE_DELAY_MS,
+} from "../lib/abuse/new-payer-risk";
+import {
+  internalMutation,
+  mutation,
+  type MutationCtx,
+} from "./lib/serviceFunctions";
 import type { Doc } from "./_generated/dataModel";
 import { validateServiceKey } from "./lib/utils";
 import { queueSuspensionNotice } from "./lib/suspensionNotices";
@@ -117,6 +127,7 @@ export const register = mutation({
       v.literal("existing"),
       v.literal("ineligible"),
     ),
+    prepareEvidence: v.optional(v.boolean()),
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
@@ -159,6 +170,9 @@ export const register = mutation({
     });
     return {
       status: admitted ? ("enrolled" as const) : ("not_admitted" as const),
+      ...((await evidenceEnabled(args.userId))
+        ? { prepareEvidence: true }
+        : {}),
     };
   },
 });
@@ -177,6 +191,75 @@ export const bindRun = mutation({
       return { bound: row.trigger_run_id === runId };
     await ctx.db.patch(row._id, { trigger_run_id: runId });
     return { bound: true };
+  },
+});
+
+// Separate from the binding so a failed or mixed-version evidence
+// setup cannot prevent scoring or change admission for enforcement.
+export const prepareEvidence = mutation({
+  args: { ...runArgs, amountCents: v.number(), paymentPoints: v.number() },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const now = Date.now();
+    if (
+      !isNewPayerIdentifier("run", args.runId) ||
+      !isFreshPaidStart(args.paidAt, now) ||
+      now >= args.paidAt + NEW_PAYER_SCORE_DELAY_MS ||
+      !Number.isSafeInteger(args.amountCents) ||
+      args.amountCents <= 0 ||
+      !Number.isFinite(args.paymentPoints) ||
+      !(await evidenceEnabled(args.userId))
+    )
+      return false;
+    const row = await enrollmentFor(ctx, {
+      userId: args.userId,
+      stripeInvoiceId: args.stripeInvoiceId,
+      paidAt: args.paidAt,
+    });
+    if (
+      !row ||
+      (row.state !== "not_admitted" &&
+        (row.state !== "enrolled" || row.trigger_run_id !== args.runId)) ||
+      (await isUserDeletionFenced(ctx.db, args.userId))
+    )
+      return false;
+    if (row.evidence_window) return row.evidence_window.run_id === args.runId;
+    const before = await ctx.db
+      .query("messages")
+      .withIndex("by_user_id", (q) =>
+        q
+          .eq("user_id", args.userId)
+          .gte("_creationTime", args.paidAt - NEW_PAYER_FREE_USE_WINDOW_MS)
+          .lt("_creationTime", args.paidAt),
+      )
+      .first();
+    await ctx.db.patch(row._id, {
+      evidence_window: {
+        run_id: args.runId,
+        started_at: now,
+        amount_cents: args.amountCents,
+        payment_points: args.paymentPoints,
+        used_before: before !== null,
+      },
+    });
+    await ctx.scheduler.runAfter(
+      evidenceDeadline(args.paidAt) - now,
+      internal.newPayerEnforcement.expireEvidence,
+      { id: row._id },
+    );
+    return true;
+  },
+});
+
+export const expireEvidence = internalMutation({
+  args: { id: v.id("new_payer_enforcements") },
+  returns: v.null(),
+  handler: async (ctx, { id }) => {
+    const row = await ctx.db.get(id);
+    if (row?.evidence_window && Date.now() >= evidenceDeadline(row.paid_at))
+      await ctx.db.patch(id, { evidence_window: undefined });
+    return null;
   },
 });
 

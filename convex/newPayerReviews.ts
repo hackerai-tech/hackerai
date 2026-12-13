@@ -1,4 +1,6 @@
 import { v, type Infer } from "convex/values";
+import { evidenceDeadline } from "./lib/newPayerEvidence";
+import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import { internalMutation, mutation } from "./lib/serviceFunctions";
 import { validateServiceKey } from "./lib/utils";
@@ -114,6 +116,8 @@ export const record = mutation({
       enrollment &&
       (enrollment.user_id !== args.userId ||
         enrollment.paid_at !== args.paidAt ||
+        (enrollment.evidence_window &&
+          enrollment.evidence_window.run_id !== args.runId) ||
         (enrollment.trigger_run_id !== undefined &&
           enrollment.trigger_run_id !== args.runId))
     )
@@ -165,6 +169,24 @@ export const record = mutation({
           }
         : {}),
     });
+    // Replace provisional protection with the ordinary flagged receipt
+    // atomically. Unknown outcomes get only the original short timeout.
+    if (
+      enrollment?.evidence_window?.run_id === args.runId &&
+      (flagged || verdict === "legitimate")
+    ) {
+      const startedAt = enrollment.evidence_window.started_at;
+      await ctx.db.patch(enrollment._id, { evidence_window: undefined });
+      await ctx.scheduler.runAfter(
+        0,
+        internal.evidenceHolds.settleReviewCopies,
+        {
+          userId: args.userId,
+          startedAt,
+          deadline: evidenceDeadline(args.paidAt),
+        },
+      );
+    }
     return { status: "recorded" as const };
   },
 });

@@ -189,6 +189,54 @@ describe("new payer risk task review receipt", () => {
       expect(emitted).not.toContain(privateValue);
   });
 
+  it("cannot reserve a suspension on a recovered partial excerpt", async () => {
+    convex.query
+      .mockResolvedValueOnce({
+        supportsEvidence: true,
+        usedBeforePaying: false,
+        firstDayCostDollars: 30,
+        firstDayChats: 2,
+        truncated: false,
+      })
+      .mockResolvedValueOnce({
+        messages: [{ role: "user", text: MESSAGE }],
+        truncated: true,
+        recoveredCount: 1,
+      });
+    await task.run(payload, options());
+    expect(convex.query.mock.calls[1][1]).toMatchObject({
+      scheduledRunId: "run_scheduled1",
+    });
+    expect(classifyNewPayerReview).toHaveBeenCalledTimes(1);
+    expect(classifyNewPayerConfirmation).not.toHaveBeenCalled();
+    expect(called()).toEqual(["newPayerReviews:record"]);
+    expect(convex.mutation.mock.calls[0][1]).toMatchObject({
+      coverage: "partial",
+      verdict: "abuse",
+    });
+  });
+
+  it.each(["test", "replay", "wrong environment"])(
+    "does not request archives on %s",
+    async (reason) => {
+      convex.query.mockResolvedValueOnce({
+        supportsEvidence: true,
+        usedBeforePaying: false,
+        firstDayCostDollars: 30,
+        firstDayChats: 2,
+        truncated: false,
+      });
+      const opts = options(reason === "test");
+      opts.ctx.run.isReplay = reason === "replay";
+      if (reason === "wrong environment")
+        opts.ctx.environment.type = "DEVELOPMENT";
+      await task.run(payload, opts);
+      expect(convex.query.mock.calls[1][1]).not.toHaveProperty(
+        "scheduledRunId",
+      );
+    },
+  );
+
   it("keeps the enforcement result when the receipt write fails", async () => {
     convex.mutation.mockImplementation(async (reference) => {
       switch (getFunctionName(reference)) {

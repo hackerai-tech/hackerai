@@ -1,6 +1,14 @@
 import { ConvexError, convexToJson, type Value } from "convex/values";
 import type { Doc, TableNames } from "../_generated/dataModel";
 import type { DatabaseReader, DatabaseWriter } from "../_generated/server";
+import { NEW_PAYER_SCORE_DELAY_MS } from "../../lib/abuse/new-payer-risk";
+import { isUserDeletionFenced } from "./userDeletionFence";
+import {
+  currentWindow,
+  lastRelease,
+  evidenceEnabled,
+  temporaryMessageLookup,
+} from "./newPayerEvidence";
 import { CHAT_ACCESS_BLOCKING_SUSPENSION_CATEGORIES } from "./chatAccessSuspensions";
 
 /**
@@ -34,7 +42,7 @@ const MAX_HOLD_SOURCES = 20;
 // one are rechecked this often, so a lifted suspension's data is released.
 const ACTIVE_RECHECK_MS = 30 * 24 * 60 * 60 * 1000;
 // Below Convex's 1 MiB document limit, with room for the copy's other fields.
-const ARCHIVE_PART_BYTES = 512 * 1024;
+export const ARCHIVE_PART_BYTES = 512 * 1024;
 const BAN_CATEGORIES = new Set<string>(
   CHAT_ACCESS_BLOCKING_SUSPENSION_CATEGORIES,
 );
@@ -193,6 +201,7 @@ export async function archiveDocument(
     change: "deleted" | "overwritten";
     archivedBy: string;
     preserveUntil: number;
+    temporary?: true;
   },
 ) {
   const bytes = new TextEncoder().encode(
@@ -207,6 +216,7 @@ export async function archiveDocument(
     archived_at: Date.now(),
     archived_by: args.archivedBy,
     preserve_until: args.preserveUntil,
+    ...(args.temporary ? { temporary: true as const } : {}),
     part,
     parts,
     data: bytes.slice(
@@ -224,20 +234,81 @@ export async function archiveDocument(
  * sent message. A held account's previous version is copied first; banned
  * accounts are refused such edits by their own ban check.
  */
-export async function preserveBeforeOverwrite<T extends "notes" | "messages">(
+export async function preserveBeforeOverwrite(
   db: DatabaseWriter,
-  table: T,
-  doc: Doc<T>,
-  archivedBy: string,
+  ...[table, doc, archivedBy]:
+    ["notes", Doc<"notes">, string] | ["messages", Doc<"messages">, string]
 ) {
   const hold = await evidenceHoldLookup(db)(doc.user_id);
-  if (!hold) return;
+  const copy = hold
+    ? { doc, preserveUntil: hold.preserveUntil }
+    : table === "messages"
+      ? await temporaryMessageLookup(db)(doc)
+      : null;
+  if (!copy) return;
   await archiveDocument(db, {
     userId: doc.user_id,
     table,
-    doc,
+    ...copy,
     change: "overwritten",
     archivedBy,
-    preserveUntil: hold.preserveUntil,
   });
+}
+
+// Bind access to a real payment window. An unrelated active ban or an
+// arbitrary caller-supplied timestamp cannot unlock archived conversations.
+export async function reviewArchiveSince(
+  db: DatabaseReader,
+  args: {
+    userId: string;
+    paidAt: number;
+    read?: "explanation";
+    scheduledRunId?: string;
+  },
+) {
+  const { userId, paidAt } = args;
+  const now = Date.now();
+  if (
+    !Number.isSafeInteger(paidAt) ||
+    now < paidAt + NEW_PAYER_SCORE_DELAY_MS ||
+    !(await evidenceEnabled(userId)) ||
+    (await isUserDeletionFenced(db, userId))
+  )
+    return undefined;
+  const current = await currentWindow(db, userId, now);
+  if (args.read !== "explanation") {
+    return current?.paidAt === paidAt &&
+      current.window.run_id === args.scheduledRunId
+      ? current.window.started_at
+      : undefined;
+  }
+  const reviews = await db
+    .query("new_payer_reviews")
+    .withIndex("by_user", (q) => q.eq("user_id", userId))
+    .order("desc")
+    .take(MAX_HOLD_SOURCES);
+  if (
+    current?.paidAt === paidAt &&
+    reviews.some(
+      (row) =>
+        row.paid_at === paidAt &&
+        row.trigger_run_id === current.window.run_id &&
+        row.verdict === "insufficient_evidence",
+    )
+  )
+    return current.window.started_at;
+  const review = reviews.find(
+    (row) =>
+      row.paid_at === paidAt &&
+      row.status === "labeled" &&
+      (row.verdict === "abuse" || row.verdict === "suspicious"),
+  );
+  if (!review) return undefined;
+  const release = await lastRelease(db, userId);
+  if (
+    review.reviewed_at <= release ||
+    now >= yearsAfter(review.reviewed_at, FLAG_HOLD_YEARS)
+  )
+    return undefined;
+  return Math.max(paidAt, release + 1);
 }

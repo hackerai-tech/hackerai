@@ -31,7 +31,10 @@ import {
   newPayerEnforcementContext,
   runNewPayerEnforcement,
 } from "@/lib/abuse/new-payer-confirmation";
-import { recordNewPayerReviewReceipt } from "@/lib/abuse/new-payer-review-receipt";
+import {
+  newPayerReviewWriteSkip,
+  recordNewPayerReviewReceipt,
+} from "@/lib/abuse/new-payer-review-receipt";
 import {
   compareNewPayerShadowReview,
   observeNewPayerReviewClassifier,
@@ -146,12 +149,23 @@ export const newPayerRiskScoreTask = schemaTask({
     if (!score.wouldReview)
       return { version: NEW_PAYER_RISK_VERSION, ...score };
 
+    const reviewIdentity = {
+      payloadConvexUrl: payload.convexUrl,
+      workerConvexUrl: process.env.NEXT_PUBLIC_CONVEX_URL,
+      run: ctx.run,
+      environmentType: ctx.environment.type,
+      userId: payload.userId,
+      stripeInvoiceId: payload.stripeInvoiceId,
+    };
     const excerpt = await getConvexClient().query(
       api.newPayerRisk.reviewMessages,
       {
         serviceKey,
         userId: payload.userId,
         paidAt: payload.payment.paidAt,
+        ...(usage.supportsEvidence && !newPayerReviewWriteSkip(reviewIdentity)
+          ? { scheduledRunId: ctx.run.id }
+          : {}),
       },
     );
     const incumbent = observeNewPayerReviewClassifier(classifyNewPayerReview);
@@ -183,7 +197,12 @@ export const newPayerRiskScoreTask = schemaTask({
     });
     await phLogger.flush();
 
-    logger.info("New payer reviewed", { status: result.status });
+    logger.info("New payer reviewed", {
+      status: result.status,
+      ...(excerpt.recoveredCount
+        ? { recoveredMessages: excerpt.recoveredCount }
+        : {}),
+    });
 
     let enforcement: string | undefined;
     if (
@@ -247,12 +266,7 @@ export const newPayerRiskScoreTask = schemaTask({
     }
 
     const receipt = await recordNewPayerReviewReceipt({
-      payloadConvexUrl: payload.convexUrl,
-      workerConvexUrl: process.env.NEXT_PUBLIC_CONVEX_URL,
-      run: ctx.run,
-      environmentType: ctx.environment.type,
-      userId: payload.userId,
-      stripeInvoiceId: payload.stripeInvoiceId,
+      ...reviewIdentity,
       paidAt: payload.payment.paidAt,
       version: NEW_PAYER_REVIEW_VERSION,
       review,

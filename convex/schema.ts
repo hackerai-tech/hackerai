@@ -1821,6 +1821,7 @@ export default defineSchema({
     change: v.union(v.literal("deleted"), v.literal("overwritten")),
     archived_at: v.number(),
     archived_by: v.string(),
+    temporary: v.optional(v.literal(true)),
     preserve_until: v.number(),
     part: v.number(),
     parts: v.number(),
@@ -1830,6 +1831,12 @@ export default defineSchema({
     data: v.bytes(),
   })
     .index("by_user_and_archived_at", ["user_id", "archived_at"])
+    .index("by_user_table_change_archived_at", [
+      "user_id",
+      "table",
+      "change",
+      "archived_at",
+    ])
     .index("by_first_part", ["first_part", "part"])
     .index("by_preserve_until", ["preserve_until"]),
 
@@ -1969,6 +1976,16 @@ export default defineSchema({
       v.literal("applied"),
     ),
     enrolled_at: v.number(),
+    // Short-lived scoring inputs, never a suspension or a general hold.
+    evidence_window: v.optional(
+      v.object({
+        run_id: v.string(),
+        started_at: v.number(),
+        amount_cents: v.number(),
+        payment_points: v.number(),
+        used_before: v.boolean(),
+      }),
+    ),
     trigger_run_id: v.optional(v.string()),
     nominated_categories: v.optional(
       v.array(newPayerEnforcementCategoryValidator),

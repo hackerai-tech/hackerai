@@ -185,6 +185,53 @@ export const shortenAfterRelease = internalMutation({
   },
 });
 
+// Only reconcile copies made by this pending review. Recheck current
+// holds on every page so an intervening operator decision wins.
+export const settleReviewCopies = internalMutation({
+  args: {
+    userId: v.string(),
+    startedAt: v.number(),
+    deadline: v.number(),
+    cursor: v.optional(v.string()),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const page = await ctx.db
+      .query("data_hold_archive")
+      .withIndex("by_user_and_archived_at", (q) =>
+        q
+          .eq("user_id", args.userId)
+          .gte("archived_at", args.startedAt)
+          .lt("archived_at", args.deadline),
+      )
+      .paginate({
+        cursor: args.cursor ?? null,
+        numItems: ARCHIVE_ROWS_PER_BATCH,
+      });
+    const copies = page.page.filter(
+      (row) => row.temporary && row.preserve_until === args.deadline,
+    );
+    if (copies.length) {
+      const hold = await getEvidenceHold(ctx.db, args.userId);
+      for (const row of copies) {
+        if (hold)
+          await ctx.db.patch(row._id, {
+            temporary: undefined,
+            preserve_until: hold.preserveUntil,
+          });
+        else await ctx.db.delete(row._id);
+      }
+    }
+    if (!page.isDone)
+      await ctx.scheduler.runAfter(
+        0,
+        internal.evidenceHolds.settleReviewCopies,
+        { ...args, cursor: page.continueCursor },
+      );
+    return null;
+  },
+});
+
 /** An account's kept copies, newest first, without their contents. */
 export const listArchiveForUser = query({
   args: {
