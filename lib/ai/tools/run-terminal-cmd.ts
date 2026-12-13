@@ -155,19 +155,6 @@ type RunTerminalCmdInput = {
   interactive: boolean;
 };
 
-type E2BCommandHandle = {
-  readonly pid: number;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly exitCode?: number;
-  wait(): Promise<{
-    stdout: string;
-    stderr: string;
-    exitCode: number;
-  }>;
-  kill(): Promise<boolean>;
-};
-
 export const createRunTerminalCmd = (context: ToolContext) => {
   const {
     sandboxManager,
@@ -1113,8 +1100,8 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             const commandAbortController = new AbortController();
             let cancelCentrifugoCommand: (() => Promise<boolean>) | null = null;
             let runPromise: Promise<{
-              stdout: string;
-              stderr: string;
+              stdout: string | undefined;
+              stderr: string | undefined;
               exitCode: number;
               pid?: number;
             }> | null = null;
@@ -1551,15 +1538,19 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                 // cannot provide identity while a command is still running.
                 // Start it through the SDK's background handle, retain that
                 // exact handle/PID for lifecycle operations, then wait here
-                // to preserve foreground behavior for the caller.
-                const started = (await retryWithBackoff(
+                // to preserve foreground behavior for the caller. The
+                // terminal handler already receives every chunk through the
+                // callbacks and bounds it; the SDK's default copy would grow
+                // without limit, including after a timeout returns.
+                const started = await retryWithBackoff(
                   () =>
                     sandboxInstance.commands.run(effectiveCommand, {
                       ...runOptions,
                       background: true,
+                      retainOutput: false,
                     }),
                   retryOptions,
-                )) as unknown as E2BCommandHandle;
+                );
                 execution = started;
                 processId = started.pid;
                 commandHandle?.setPid(started.pid);
