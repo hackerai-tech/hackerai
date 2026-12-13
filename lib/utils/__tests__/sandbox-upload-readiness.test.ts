@@ -316,6 +316,8 @@ describe("E2B readiness missing-path operand", () => {
   const devNull = startRejection("/dev/null");
   const PRIVACY_CANARY =
     /\/dev\/null|canary|\[invalid_argument\]|error starting process|no such file|private-[0-9]|token=secret/;
+  const GENERIC_GUIDANCE =
+    "Failed to upload 3 attachments to the computer. Please try again.";
 
   // A caller signal selects the adapter's background start stage.
   const stageWithStartRejection = async (
@@ -383,13 +385,15 @@ describe("E2B readiness missing-path operand", () => {
       upload_failure_phase: "readiness",
       upload_failure_readiness_probe_reason: "process_start_missing_path",
       attachment_command_stage: "start",
+      attachment_command_handle_acquired: false,
       attachment_command_error_kind: "other",
     });
     expect(getSandboxUploadFailureMetadata(result)).not.toHaveProperty(
       "e2b_readiness_missing_path_v1",
     );
+    // Retrying cannot start this workspace's probe, so do not suggest it.
     expect(getSandboxUploadUserMessage(result)).toBe(
-      "Failed to upload 3 attachments to the computer. Please try again.",
+      "Your Cloud workspace couldn’t start the attachment check. Contact HackerAI support and include the chat link.",
     );
     const [diagnostics] = events("sandbox_attachment_failure_diagnostics");
     expect(diagnostics).toMatchObject({
@@ -447,6 +451,7 @@ describe("E2B readiness missing-path operand", () => {
     } else {
       expect(diagnostics).not.toHaveProperty("e2b_readiness_missing_path_v1");
     }
+    expect(getSandboxUploadUserMessage(result)).toBe(GENERIC_GUIDANCE);
     expect(
       JSON.stringify([logs, jest.mocked(phLogger.event).mock.calls]),
     ).not.toMatch(PRIVACY_CANARY);
@@ -501,6 +506,7 @@ describe("E2B readiness missing-path operand", () => {
     });
     const [diagnostics] = events("sandbox_attachment_failure_diagnostics");
     expect(diagnostics).not.toHaveProperty("e2b_readiness_missing_path_v1");
+    expect(getSandboxUploadUserMessage(result)).toBe(GENERIC_GUIDANCE);
     expect(
       JSON.stringify([logs, jest.mocked(phLogger.event).mock.calls]),
     ).not.toMatch(PRIVACY_CANARY);
@@ -540,13 +546,14 @@ describe("E2B readiness missing-path operand", () => {
     "omits the operand for %s",
     async (_case, foreground, createError, existing) => {
       const run = jest.fn().mockRejectedValue(createError());
-      const { events, logs } = await stageWithStartRejection(
+      const { events, logs, result } = await stageWithStartRejection(
         { commands: { run } },
         foreground,
       );
       const [diagnostics] = events("sandbox_attachment_failure_diagnostics");
       expect(diagnostics).toMatchObject(existing);
       expect(diagnostics).not.toHaveProperty("e2b_readiness_missing_path_v1");
+      expect(getSandboxUploadUserMessage(result)).toBe(GENERIC_GUIDANCE);
       expect(
         JSON.stringify([logs, jest.mocked(phLogger.event).mock.calls]),
       ).not.toMatch(PRIVACY_CANARY);
