@@ -89,7 +89,17 @@ import {
 import {
   captureAuthenticatedEvent,
   captureQueuedAuthenticatedEvent,
+  getPermittedAnalyticsScope,
 } from "@/lib/analytics/client";
+import {
+  readClosedConvexClientAuthState,
+  type ConvexClientAuthState,
+} from "@/lib/analytics/file-auth-diagnostics";
+import {
+  readClosedConvexAuthProviderState,
+  readConvexAuthProviderState,
+  type ConvexAuthProviderState,
+} from "@/lib/auth/convex-auth-diagnostics";
 import {
   prepareAgentCancellationTelemetry,
   type AgentCancellationAction,
@@ -119,6 +129,14 @@ type StopSnapshot = {
     part_count: number;
     pruned_count: number;
   };
+};
+
+/** One Stop save's dispatch-time auth context, bound to its analytics scope. */
+type StopSaveAuthDispatch = {
+  scope: symbol;
+  mount: symbol;
+  convexAuth: ConvexClientAuthState;
+  providerState: ConvexAuthProviderState;
 };
 
 interface UseChatHandlersProps {
@@ -190,6 +208,11 @@ interface UseChatHandlersProps {
   onExplicitSend?: () => void;
   /** Tabbed Computer stays open when its Activity entry is deleted. */
   computerTabsEnabled?: boolean;
+  /**
+   * The caller's existing `useConvexAuth()` result. Read only as closed Stop
+   * save diagnostics; it never gates a save or cancellation.
+   */
+  convexClientAuth?: { isLoading: boolean; isAuthenticated: boolean };
 }
 
 /** Server bound for `deferredRegenerateAssistantIds` (exact chain IDs). */
@@ -257,6 +280,7 @@ export const useChatHandlers = ({
   goalGeneration,
   persistedTriggerRunId,
   computerTabsEnabled = false,
+  convexClientAuth,
 }: UseChatHandlersProps) => {
   const { user } = useAuth();
   const mayRequireTerms = accountMayRequireTerms(user?.createdAt);
@@ -342,6 +366,62 @@ export const useChatHandlers = ({
       stopGenerationRef.current += 1;
     };
   }, [chatId, currentChatIdRef]);
+  // Committed Convex client auth and this hook's mount, for Stop save
+  // diagnostics only (see useMutationAuthDiagnostic).
+  const committedConvexClientAuthRef = useCommittedRef(
+    readClosedConvexClientAuthState(() => convexClientAuth),
+  );
+  const stopSaveAuthMountRef = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    stopSaveAuthMountRef.current = Symbol();
+    return () => {
+      stopSaveAuthMountRef.current = null;
+    };
+  }, []);
+  const beginStopSaveAuth = (): StopSaveAuthDispatch | null => {
+    try {
+      const mount = stopSaveAuthMountRef.current;
+      const scope = getPermittedAnalyticsScope();
+      if (!mount || !scope) return null;
+      return {
+        mount,
+        scope,
+        convexAuth: committedConvexClientAuthRef.current,
+        providerState: readClosedConvexAuthProviderState(
+          readConvexAuthProviderState,
+        ),
+      };
+    } catch {
+      return null;
+    }
+  };
+  /**
+   * The v1 group for a rejection observed while the dispatch's mount and
+   * analytics scope (owner and consent lifetime) are still current; otherwise
+   * nothing, so the baseline event is unchanged.
+   */
+  const settleStopSaveAuth = (
+    dispatch: StopSaveAuthDispatch | null,
+  ): Record<string, string> | undefined => {
+    try {
+      if (
+        !dispatch ||
+        stopSaveAuthMountRef.current !== dispatch.mount ||
+        getPermittedAnalyticsScope() !== dispatch.scope
+      )
+        return undefined;
+      return {
+        save_auth_v1_request_convex_auth_state: dispatch.convexAuth,
+        save_auth_v1_convex_auth_state: committedConvexClientAuthRef.current,
+        save_auth_v1_request_provider_state: dispatch.providerState,
+        save_auth_v1_provider_state: readClosedConvexAuthProviderState(
+          readConvexAuthProviderState,
+        ),
+      };
+    } catch {
+      return undefined;
+    }
+  };
   const todosRef = useLatestRef(todos);
   const statusRef = useLatestRef(status);
   const isSummarizingRef = useCommittedRef(isSummarizing);
@@ -684,6 +764,7 @@ export const useChatHandlers = ({
     const recordSaveOutcome = (
       outcome: "acknowledged" | "rejected",
       error?: unknown,
+      saveAuth: StopSaveAuthDispatch | null = null,
     ) => {
       if (!snapshot || (outcome === "acknowledged" && !snapshot.diagnostics))
         return;
@@ -698,6 +779,9 @@ export const useChatHandlers = ({
                   /^\[CONVEX M\(messages:saveAssistantMessage\)\] \[Request ID: ([a-f0-9]{16})\]/,
                 )?.[1]
             : undefined;
+        const saveAuthGroup = requestId
+          ? settleStopSaveAuth(saveAuth)
+          : undefined;
         // One event per oversized or rejected Stop attempt. SDK acknowledgment may be an
         // idempotent no-op; it does not prove these exact parts were inserted.
         captureQueuedAuthenticatedEvent({
@@ -715,6 +799,7 @@ export const useChatHandlers = ({
                   ? "message_too_large"
                   : "other",
               ...(requestId && { convex_request_id: requestId }),
+              ...saveAuthGroup,
             }),
             frontend_build_commit:
               build && /^[a-f0-9]{40}$/i.test(build)
@@ -728,6 +813,7 @@ export const useChatHandlers = ({
     };
     // Preserve insert-before-cancel ordering: the backend's abort save can be
     // update-only and needs the client snapshot to exist before it patches it.
+    const saveAuth = snapshot ? beginStopSaveAuth() : null;
     const savePromise =
       snapshot !== undefined && lastMessage?.role === "assistant"
         ? saveAssistantMessage({
@@ -744,7 +830,7 @@ export const useChatHandlers = ({
               return value;
             })
             .catch((error) => {
-              recordSaveOutcome("rejected", error);
+              recordSaveOutcome("rejected", error, saveAuth);
               console.error("Failed to save message on stop:", error);
               if (options?.requireSaveSuccess) throw error;
             })

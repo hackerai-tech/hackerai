@@ -27,21 +27,24 @@ function deliver({
   event: string;
   properties?: Record<string, unknown>;
 }) {
-  return sanitizeAgentCancellationEvent({
-    event,
-    properties: {
-      ...properties,
-      token: "phc_test",
-      distinct_id: "original-user",
-      $lib: "web",
-      $current_url: "https://hackerai.co/c/CANARY?prompt=CANARY",
-      $raw_user_agent: "CANARY",
-      prompt: "CANARY",
-      cancellation_response_url: "https://CANARY.example/api/agent/cancel",
+  return sanitizeAgentCancellationEvent(
+    {
+      event,
+      properties: {
+        ...properties,
+        token: "phc_test",
+        distinct_id: "original-user",
+        $lib: "web",
+        $current_url: "https://hackerai.co/c/CANARY?prompt=CANARY",
+        $raw_user_agent: "CANARY",
+        prompt: "CANARY",
+        cancellation_response_url: "https://CANARY.example/api/agent/cancel",
+      },
+      $set: { email: "CANARY@example.com" },
+      $set_once: { $initial_referrer: "CANARY" },
     },
-    $set: { email: "CANARY@example.com" },
-    $set_once: { $initial_referrer: "CANARY" },
-  });
+    identity,
+  );
 }
 beforeEach(() => {
   jest.resetAllMocks();
@@ -364,6 +367,148 @@ it("keeps the existing cancellation and Stop snapshot allowlists", () => {
     properties: RECEIPT,
     $set: {},
   });
+});
+const STOP_SAVE_BASE = {
+  diagnostic_version: 1,
+  preparation_outcome: "not_needed",
+  save_outcome: "rejected",
+  save_error_code: "other",
+  convex_request_id: "0123456789abcdef",
+  frontend_build_commit: "a".repeat(40),
+};
+const STOP_SAVE_AUTH = {
+  save_auth_v1_request_convex_auth_state: "authenticated",
+  save_auth_v1_convex_auth_state: "unauthenticated",
+  save_auth_v1_request_provider_state: "ready",
+  save_auth_v1_provider_state: "token_recovery",
+};
+const STOP_SAVE_TRANSPORT = {
+  token: "phc_test",
+  distinct_id: "original-user",
+  $lib: "web",
+};
+it("keeps a complete Stop save auth group on a correlated rejection", () => {
+  const snapshot = deliver({
+    event: "chat_stop_snapshot_save_outcome",
+    properties: { ...STOP_SAVE_BASE, ...STOP_SAVE_AUTH },
+  });
+  expect(snapshot.properties).toEqual({
+    ...STOP_SAVE_BASE,
+    ...STOP_SAVE_AUTH,
+    ...STOP_SAVE_TRANSPORT,
+  });
+  expect(JSON.stringify(snapshot)).not.toContain("CANARY");
+});
+it.each<[string, Record<string, unknown>]>([
+  ["acknowledged", { ...STOP_SAVE_AUTH, save_outcome: "acknowledged" }],
+  ["no request ID", { ...STOP_SAVE_AUTH, convex_request_id: undefined }],
+  [
+    "uppercase request ID",
+    { ...STOP_SAVE_AUTH, convex_request_id: "0123456789ABCDEF" },
+  ],
+  [
+    "long request ID",
+    { ...STOP_SAVE_AUTH, convex_request_id: "0123456789abcdef0" },
+  ],
+  [
+    "incomplete group",
+    { ...STOP_SAVE_AUTH, save_auth_v1_provider_state: undefined },
+  ],
+  [
+    "unlisted client state",
+    { ...STOP_SAVE_AUTH, save_auth_v1_convex_auth_state: "ready" },
+  ],
+  [
+    "unlisted provider state",
+    { ...STOP_SAVE_AUTH, save_auth_v1_request_provider_state: "CANARY" },
+  ],
+  [
+    "non-string state",
+    { ...STOP_SAVE_AUTH, save_auth_v1_request_convex_auth_state: true },
+  ],
+])("drops the whole Stop save auth group for %s", (_name, overrides) => {
+  const properties: Record<string, unknown> = {
+    ...STOP_SAVE_BASE,
+    ...overrides,
+  };
+  for (const key of Object.keys(properties))
+    if (properties[key] === undefined) delete properties[key];
+  const snapshot = deliver({
+    event: "chat_stop_snapshot_save_outcome",
+    properties,
+  });
+  expect(
+    Object.keys(snapshot.properties!).filter((key) =>
+      key.startsWith("save_auth_"),
+    ),
+  ).toEqual([]);
+  const baseline = Object.fromEntries(
+    Object.entries(properties).filter(([key]) => !key.startsWith("save_auth_")),
+  );
+  expect(snapshot.properties).toEqual({ ...baseline, ...STOP_SAVE_TRANSPORT });
+  expect(JSON.stringify(snapshot)).not.toContain("CANARY");
+});
+it.each([
+  "convex_request_id",
+  "save_outcome",
+  "save_auth_v1_convex_auth_state",
+])("accepts no Stop save auth group when %s is a getter", (key) => {
+  const properties: Record<string, unknown> = {
+    ...STOP_SAVE_BASE,
+    ...STOP_SAVE_AUTH,
+  };
+  const getter = jest.fn(() => {
+    throw new Error("getter ran");
+  });
+  Object.assign(properties, STOP_SAVE_TRANSPORT);
+  Object.defineProperty(properties, key, { enumerable: true, get: getter });
+  const snapshot = sanitizeAgentCancellationEvent(
+    {
+      event: "chat_stop_snapshot_save_outcome",
+      properties,
+    },
+    identity,
+  );
+  expect(getter).not.toHaveBeenCalled();
+  const expected: Record<string, unknown> = {
+    ...STOP_SAVE_BASE,
+    ...STOP_SAVE_TRANSPORT,
+  };
+  delete expected[key];
+  expect(snapshot.properties).toEqual(expected);
+});
+it("drops inherited diagnostics and survives persistent descriptor traps", () => {
+  const baseline = { ...STOP_SAVE_BASE, ...STOP_SAVE_TRANSPORT };
+  const inherited = Object.assign(Object.create(STOP_SAVE_AUTH), baseline);
+  const hostile = new Proxy(
+    { ...baseline, ...STOP_SAVE_AUTH },
+    {
+      getOwnPropertyDescriptor(target, key) {
+        if (key === "save_auth_v1_request_convex_auth_state")
+          throw new Error("trap");
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    },
+  );
+  for (const properties of [inherited, hostile]) {
+    const sanitized = sanitizeAgentCancellationEvent(
+      {
+        event: "chat_stop_snapshot_save_outcome",
+        properties,
+      },
+      identity,
+    );
+    expect(sanitized.properties).toEqual(baseline);
+  }
+});
+it("never adds Stop save auth fields to cancellation events", () => {
+  const requested = deliver({
+    event: "agent_run_cancellation_requested",
+    properties: { ...SETTLED_ERROR, ...STOP_SAVE_BASE, ...STOP_SAVE_AUTH },
+  });
+  expect(
+    Object.keys(requested.properties!).filter((k) => k.startsWith("save_")),
+  ).toEqual([]);
 });
 it.each([
   ["accepted", "recorded rejection"],

@@ -3256,6 +3256,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     agentComputerSendDisabledReason: agentConnectionSendDisabledReason,
     pendingUserWait,
     computerTabsEnabled,
+    convexClientAuth: {
+      isLoading: isConvexAuthLoading,
+      isAuthenticated: isConvexAuthenticated,
+    },
   });
 
   // Entering the free Agent activation gate fences automatic queue delivery,

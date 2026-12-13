@@ -303,6 +303,7 @@ export function PostHogProvider({
                                       event,
                                     ),
                                   ),
+                                  committedDiagnosticOwner,
                                 ),
                               ),
                             ),

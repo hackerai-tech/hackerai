@@ -6,7 +6,14 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from "@jest/globals";
 import { useState } from "react";
 import type { ChatMessage, QueuedMessage, QueueBehavior, Todo } from "@/types";
 import { fetchAgentLongStream } from "@/lib/chat/agent-long-transport";
@@ -31,13 +38,32 @@ jest.mock("@/lib/utils/client-token-validation", () => ({
 
 const mockCaptureAuthenticatedEvent = jest.fn();
 const mockCaptureCancellationEvent = jest.fn();
+const mockStableAnalyticsScope = Symbol("analytics-scope");
+let mockGetPermittedAnalyticsScope: () => symbol | null = () =>
+  mockStableAnalyticsScope;
 jest.mock("@/lib/analytics/client", () => ({
   getIdentifiedAnalyticsUserId: () => "test-user",
+  getPermittedAnalyticsScope: () => mockGetPermittedAnalyticsScope(),
   captureQueuedAuthenticatedEvent: (...args: unknown[]) =>
     mockCaptureCancellationEvent(...args),
   captureAuthenticatedEvent: (...args: unknown[]) =>
     mockCaptureAuthenticatedEvent(...args),
 }));
+
+// Delegates to the real committed provider state unless a test makes it throw.
+let mockProviderStateFailure: Error | undefined;
+jest.mock("@/lib/auth/convex-auth-diagnostics", () => {
+  const actual = jest.requireActual<
+    typeof import("@/lib/auth/convex-auth-diagnostics")
+  >("@/lib/auth/convex-auth-diagnostics");
+  return {
+    ...actual,
+    readConvexAuthProviderState: () => {
+      if (mockProviderStateFailure) throw mockProviderStateFailure;
+      return actual.readConvexAuthProviderState();
+    },
+  };
+});
 
 const mockCancelDesktopRunLocally = jest.fn(
   async (_chatId: string, _runId: string) => undefined,
@@ -4496,7 +4522,16 @@ describe("useChatHandlers steer todo handoff", () => {
           "save_outcome",
           "save_error_code",
           "frontend_build_commit",
-          ...(expectedId ? ["convex_request_id"] : []),
+          ...(expectedId
+            ? [
+                "convex_request_id",
+                // No auth source in this harness: closed "unavailable".
+                "save_auth_v1_request_convex_auth_state",
+                "save_auth_v1_convex_auth_state",
+                "save_auth_v1_request_provider_state",
+                "save_auth_v1_provider_state",
+              ]
+            : []),
         ].sort(),
       );
       expect(JSON.stringify(outcomes)).not.toMatch(/CANARY|chat-1/);
@@ -4507,6 +4542,333 @@ describe("useChatHandlers steer todo handoff", () => {
       );
     },
   );
+
+  describe("Stop save auth diagnostics", () => {
+    const actualClient = jest.requireActual<
+      typeof import("@/lib/analytics/client")
+    >("@/lib/analytics/client");
+    const convexAuthDiagnostics =
+      require("@/lib/auth/convex-auth-diagnostics") as typeof import("@/lib/auth/convex-auth-diagnostics");
+    const { sanitizeAgentCancellationEvent } = jest.requireActual<
+      typeof import("@/lib/analytics/agent-cancellation-privacy")
+    >("@/lib/analytics/agent-cancellation-privacy");
+    // The SDK's exact redacted rejection of this mutation.
+    const SDK_REJECTION =
+      "[CONVEX M(messages:saveAssistantMessage)] [Request ID: 0123456789abcdef] Server Error\n  Called by client";
+    const BASELINE = {
+      diagnostic_version: 1,
+      preparation_outcome: "not_needed",
+      save_outcome: "rejected",
+      save_error_code: "other",
+      convex_request_id: "0123456789abcdef",
+      frontend_build_commit: expect.any(String),
+    };
+    const AUTHENTICATED = { isLoading: false, isAuthenticated: true };
+    const UNAUTHENTICATED = { isLoading: false, isAuthenticated: false };
+    let unpublishProvider: (() => void) | undefined;
+    const publishProvider = (
+      state: Parameters<
+        typeof convexAuthDiagnostics.publishConvexAuthProviderState
+      >[0],
+    ) => {
+      unpublishProvider?.();
+      unpublishProvider =
+        convexAuthDiagnostics.publishConvexAuthProviderState(state);
+    };
+
+    beforeEach(() => {
+      mockGetPermittedAnalyticsScope = actualClient.getPermittedAnalyticsScope;
+      actualClient.setAuthenticatedAnalyticsUserId("user-a");
+      publishProvider("ready");
+    });
+    afterEach(() => {
+      unpublishProvider?.();
+      unpublishProvider = undefined;
+      actualClient.setAuthenticatedAnalyticsUserId(null);
+      mockGetPermittedAnalyticsScope = () => mockStableAnalyticsScope;
+      mockProviderStateFailure = undefined;
+    });
+
+    const renderStop = (convexClientAuth?: unknown) =>
+      renderHook(
+        ({ auth }: { auth?: unknown }) =>
+          useChatHandlers({
+            chatId: "chat-1",
+            messages,
+            sendMessage: mockSendMessage,
+            stop: mockStop,
+            regenerate: jest.fn(),
+            setMessages: mockSetMessages,
+            isExistingChat: true,
+            status: "streaming",
+            isSendingNowRef: { current: false },
+            hasManuallyStoppedRef: { current: false },
+            convexClientAuth: auth as never,
+          }),
+        { initialProps: { auth: convexClientAuth } },
+      );
+    const deferSave = () => {
+      let reject!: (error: unknown) => void;
+      mockSaveAssistantMessage.mockImplementationOnce(
+        () =>
+          new Promise<null>((_resolve, rejectSave) => {
+            reject = rejectSave;
+          }),
+      );
+      return (error: unknown) => reject(error);
+    };
+    const stopOutcomes = () =>
+      mockCaptureCancellationEvent.mock.calls
+        .map(
+          ([input]) =>
+            input as { event: string; properties: Record<string, unknown> },
+        )
+        .filter((input) => input.event === "chat_stop_snapshot_save_outcome");
+    const authKeys = (properties: Record<string, unknown>) =>
+      Object.keys(properties).filter((key) => key.startsWith("save_auth_"));
+    const expectSaveThenCancel = () => {
+      expect(mockSaveAssistantMessage).toHaveBeenCalledTimes(1);
+      expect(mockCancelStream).toHaveBeenCalledTimes(1);
+      expect(mockSaveAssistantMessage.mock.invocationCallOrder[0]).toBeLessThan(
+        mockCancelStream.mock.invocationCallOrder[0],
+      );
+    };
+
+    it("records dispatch and rejection auth for an exact SDK rejection across an auth flip", async () => {
+      const rejectSave = deferSave();
+      const { result, rerender } = renderStop(AUTHENTICATED);
+      let stopped!: Promise<boolean>;
+      act(() => {
+        stopped = result.current.handleStop({ requireSavedResponse: true });
+      });
+      expectSaveThenCancel();
+      // Auth flips after dispatch and before the rejection is observed.
+      rerender({ auth: UNAUTHENTICATED });
+      publishProvider("token_recovery");
+      await act(async () => {
+        rejectSave(new Error(SDK_REJECTION));
+        expect(await stopped).toBe(false);
+      });
+      const outcomes = stopOutcomes();
+      expect(outcomes).toHaveLength(1);
+      const expected = {
+        ...BASELINE,
+        save_auth_v1_request_convex_auth_state: "authenticated",
+        save_auth_v1_convex_auth_state: "unauthenticated",
+        save_auth_v1_request_provider_state: "ready",
+        save_auth_v1_provider_state: "token_recovery",
+      };
+      expect(outcomes[0].properties).toEqual(expected);
+      // The same group survives the before_send filter unchanged.
+      expect(
+        sanitizeAgentCancellationEvent(
+          {
+            event: outcomes[0].event,
+            properties: { ...outcomes[0].properties, distinct_id: "user-a" },
+          },
+          () => "user-a",
+        ).properties,
+      ).toEqual({ ...expected, distinct_id: "user-a" });
+      expect(JSON.stringify(outcomes)).not.toMatch(
+        /Server Error|Called by|chat-1|user-a/,
+      );
+      expectSaveThenCancel();
+    });
+
+    it.each([
+      ["no auth change", "authenticated", "ready"],
+      ["loading at dispatch", "loading", "authkit_loading"],
+    ] as const)(
+      "records unchanged auth as a control (%s)",
+      async (_name, clientState, providerState) => {
+        publishProvider(providerState);
+        const rejectSave = deferSave();
+        const { result } = renderStop(
+          clientState === "loading"
+            ? { isLoading: true, isAuthenticated: false }
+            : AUTHENTICATED,
+        );
+        let stopped!: Promise<boolean>;
+        act(() => {
+          stopped = result.current.handleStop({ requireSavedResponse: true });
+        });
+        // Re-setting the same owner keeps its analytics scope.
+        actualClient.setAuthenticatedAnalyticsUserId("user-a");
+        await act(async () => {
+          rejectSave(new Error(SDK_REJECTION));
+          expect(await stopped).toBe(false);
+        });
+        expect(stopOutcomes()[0].properties).toEqual({
+          ...BASELINE,
+          save_auth_v1_request_convex_auth_state: clientState,
+          save_auth_v1_convex_auth_state: clientState,
+          save_auth_v1_request_provider_state: providerState,
+          save_auth_v1_provider_state: providerState,
+        });
+      },
+    );
+
+    it.each<
+      [
+        string,
+        {
+          beforeStop?: () => void;
+          afterDispatch: (unmount: () => void) => void;
+        },
+      ]
+    >([
+      [
+        "no analytics owner at dispatch",
+        {
+          beforeStop: () => actualClient.setAuthenticatedAnalyticsUserId(null),
+          afterDispatch: () =>
+            actualClient.setAuthenticatedAnalyticsUserId("user-a"),
+        },
+      ],
+      [
+        "no analytics owner at dispatch or rejection",
+        {
+          beforeStop: () => actualClient.setAuthenticatedAnalyticsUserId(null),
+          afterDispatch: () => {},
+        },
+      ],
+      [
+        "an owner change",
+        {
+          afterDispatch: () =>
+            actualClient.setAuthenticatedAnalyticsUserId("user-b"),
+        },
+      ],
+      [
+        "a switch back to the same owner",
+        {
+          afterDispatch: () => {
+            actualClient.setAuthenticatedAnalyticsUserId("user-b");
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          },
+        },
+      ],
+      [
+        "consent withdrawal and regrant",
+        {
+          afterDispatch: () => {
+            actualClient.setAuthenticatedAnalyticsUserId(null);
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          },
+        },
+      ],
+      ["unmount", { afterDispatch: (unmount) => unmount() }],
+      [
+        "a scope reader that throws at dispatch",
+        {
+          beforeStop: () => {
+            mockGetPermittedAnalyticsScope = () => {
+              throw new Error("private scope failure");
+            };
+          },
+          afterDispatch: () => {
+            mockGetPermittedAnalyticsScope =
+              actualClient.getPermittedAnalyticsScope;
+          },
+        },
+      ],
+      [
+        "a scope reader that throws at rejection",
+        {
+          afterDispatch: () => {
+            mockGetPermittedAnalyticsScope = () => {
+              throw new Error("private scope failure");
+            };
+          },
+        },
+      ],
+    ])(
+      "keeps the baseline rejection unaltered after %s",
+      async (_name, { beforeStop, afterDispatch }) => {
+        const rejectSave = deferSave();
+        const { result, unmount } = renderStop(AUTHENTICATED);
+        beforeStop?.();
+        let stopped!: Promise<boolean>;
+        act(() => {
+          stopped = result.current.handleStop({ requireSavedResponse: true });
+        });
+        expectSaveThenCancel();
+        afterDispatch(unmount);
+        await act(async () => {
+          rejectSave(new Error(SDK_REJECTION));
+          expect(await stopped).toBe(false);
+        });
+        const outcomes = stopOutcomes();
+        expect(outcomes).toHaveLength(1);
+        expect(outcomes[0].properties).toEqual(BASELINE);
+        expectSaveThenCancel();
+      },
+    );
+
+    it("keeps closed unavailable values when auth readers throw", async () => {
+      mockProviderStateFailure = new Error("private provider failure");
+      const rejectSave = deferSave();
+      const { result } = renderStop({
+        get isLoading(): boolean {
+          throw new Error("private auth failure");
+        },
+        isAuthenticated: true,
+      });
+      let stopped!: Promise<boolean>;
+      act(() => {
+        stopped = result.current.handleStop({ requireSavedResponse: true });
+      });
+      await act(async () => {
+        rejectSave(new Error(SDK_REJECTION));
+        expect(await stopped).toBe(false);
+      });
+      const outcomes = stopOutcomes();
+      expect(outcomes[0].properties).toEqual({
+        ...BASELINE,
+        save_auth_v1_request_convex_auth_state: "unavailable",
+        save_auth_v1_convex_auth_state: "unavailable",
+        save_auth_v1_request_provider_state: "unavailable",
+        save_auth_v1_provider_state: "unavailable",
+      });
+      expect(JSON.stringify(outcomes)).not.toContain("private");
+      expectSaveThenCancel();
+    });
+
+    it.each([
+      ["a rejection without a request ID", new Error("private failure")],
+      [
+        "another function's rejection",
+        new Error(SDK_REJECTION.replace("saveAssistantMessage", "other")),
+      ],
+      ["a non-Error rejection", SDK_REJECTION],
+    ])("adds no auth fields for %s", async (_name, error) => {
+      const rejectSave = deferSave();
+      const { result } = renderStop(AUTHENTICATED);
+      let stopped!: Promise<boolean>;
+      act(() => {
+        stopped = result.current.handleStop({ requireSavedResponse: true });
+      });
+      await act(async () => {
+        rejectSave(error);
+        expect(await stopped).toBe(false);
+      });
+      const outcomes = stopOutcomes();
+      expect(outcomes).toHaveLength(1);
+      expect(authKeys(outcomes[0].properties)).toEqual([]);
+      expect(outcomes[0].properties.convex_request_id).toBeUndefined();
+    });
+
+    it("adds no auth fields to an acknowledged save", async () => {
+      const { result } = renderStop(AUTHENTICATED);
+      await act(async () => {
+        expect(
+          await result.current.handleStop({ requireSavedResponse: true }),
+        ).toBe(true);
+      });
+      expect(stopOutcomes()).toHaveLength(0);
+      expect(mockSaveAssistantMessage).toHaveBeenCalledTimes(1);
+    });
+  });
 
   it("reports failure to goal controls when the partial response could not be saved", async () => {
     mockSaveAssistantMessage.mockRejectedValueOnce(
