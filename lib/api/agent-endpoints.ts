@@ -6,6 +6,16 @@ export const AGENT_REPLY_ENDPOINT = "/api/agent/reply" as const;
 export const AGENT_CANCEL_ENDPOINT = "/api/agent/cancel" as const;
 export const AGENT_STATUS_ENDPOINT = "/api/agent/status" as const;
 export const AGENT_PARTIAL_SAVE_ENDPOINT = "/api/agent/partial-save" as const;
+// Client-reported branch that scheduled a partial save. Never use for authorization.
+export const AGENT_PARTIAL_SAVE_ORIGIN_HEADER = "X-Agent-Partial-Save-Origin";
+export const AGENT_PARTIAL_SAVE_ORIGINS = [
+  "status_404",
+  "status_terminal",
+  "persisted_run_detached",
+] as const;
+export type AgentPartialSaveOrigin =
+  (typeof AGENT_PARTIAL_SAVE_ORIGINS)[number];
+
 export const AGENT_LOCAL_AUTO_CONTINUE_ENDPOINT =
   "/api/agent/local-auto-continue" as const;
 

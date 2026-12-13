@@ -4329,6 +4329,171 @@ describe("Chat Component Integration", () => {
       act(() => onRunClosed("run-local-before-query"));
       expect(mockChatHandlerArgs.activeTriggerRunRef?.current).toBeUndefined();
     });
+
+    describe("terminal snapshot origin", () => {
+      const runId = "run-origin";
+      const partialSaveCalls = (fetchMock: jest.Mock<typeof fetch>) =>
+        fetchMock.mock.calls.filter(
+          ([url]) => url === "/api/agent/partial-save",
+        );
+      // Streams one visible Agent answer for `runId` and routes each endpoint
+      // to its own reply; the status reply decides the reconciliation branch.
+      const startStreamingRun = (
+        statusReply: () => Partial<Response>,
+        partialSaveReplies: Array<Partial<Response>> = [],
+      ) => {
+        jest.useFakeTimers();
+        mockDesktopState = { chatMode: "agent" };
+        mockUseChat.mockReturnValue({
+          messages: [
+            {
+              id: runId,
+              role: "assistant",
+              parts: [{ type: "text", text: "Partial answer" }],
+            },
+          ],
+          sendMessage: mockSendMessage,
+          setMessages: mockSetMessages,
+          clearError: mockClearError,
+          status: "streaming",
+          stop: mockStop,
+          error: null,
+          regenerate: mockRegenerate,
+          resumeStream: mockResumeStream,
+        });
+        const fetchMock = jest.fn<typeof fetch>(async (url) => {
+          if (url === "/api/agent/status") return statusReply() as Response;
+          if (url === "/api/agent/partial-save")
+            return (partialSaveReplies.shift() ?? {
+              ok: true,
+              status: 200,
+            }) as Response;
+          return { ok: true, status: 200, json: async () => ({}) } as Response;
+        });
+        global.fetch = fetchMock;
+        return fetchMock;
+      };
+      const correlateRun = () => {
+        const options = mockUseChat.mock.calls.at(-1)![0] as {
+          onData: (part: unknown) => void;
+        };
+        act(() =>
+          options.onData({
+            type: "data-agent-run-correlation",
+            data: { runId, token: "synthetic-token" },
+          }),
+        );
+      };
+      const expectOneLabelledSave = (
+        fetchMock: jest.Mock<typeof fetch>,
+        chatId: string,
+        origin: string,
+      ) => {
+        const [[, init]] = partialSaveCalls(fetchMock);
+        expect(init?.headers).toEqual({
+          "Content-Type": "application/json",
+          "X-Agent-Partial-Save-Origin": origin,
+        });
+        // The label travels only in the header; the body keeps clientReason.
+        expect(JSON.parse(String(init?.body))).toEqual({
+          chatId,
+          message: { id: runId, role: "assistant", parts: expect.any(Array) },
+          clientReason: "resume_terminal_204",
+          triggerRunId: runId,
+          runCorrelationToken: "synthetic-token",
+        });
+        expect(String(init?.body)).not.toContain(origin);
+        return init;
+      };
+
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
+      it.each([
+        ["status_404", () => ({ ok: false, status: 404 })],
+        [
+          "status_terminal",
+          () => ({
+            ok: true,
+            status: 200,
+            json: async () => ({ terminal: true }),
+          }),
+        ],
+      ] as const)(
+        "labels the snapshot scheduled by a %s status check",
+        async (origin, statusReply) => {
+          const fetchMock = startStreamingRun(statusReply);
+          render(
+            <TestWrapper>
+              <Chat autoResume={false} />
+            </TestWrapper>,
+          );
+          correlateRun();
+
+          await act(async () => {
+            await jest.advanceTimersByTimeAsync(5_000);
+          });
+          expect(
+            fetchMock.mock.calls.filter(([url]) => url === "/api/agent/status"),
+          ).toHaveLength(1);
+          // The gated writer still waits out its grace before posting.
+          expect(partialSaveCalls(fetchMock)).toHaveLength(0);
+          await act(async () => {
+            await jest.advanceTimersByTimeAsync(500);
+          });
+
+          expect(partialSaveCalls(fetchMock)).toHaveLength(1);
+          expectOneLabelledSave(fetchMock, "queued-message-id", origin);
+        },
+      );
+
+      it("labels a detached persisted run and keeps the label on recovery retry", async () => {
+        mockRouteParams = { id: "origin-chat" };
+        mockRestoredChat = {
+          id: "origin-chat",
+          default_model_slug: "agent",
+          active_trigger_run_id: runId,
+        };
+        // A non-terminal status proves the save came from the detached branch.
+        const fetchMock = startStreamingRun(
+          () => ({ ok: true, status: 200, json: async () => ({}) }),
+          [{ ok: false, status: 503 }],
+        );
+        const view = () => (
+          <TestWrapper>
+            <Chat autoResume={false} />
+          </TestWrapper>
+        );
+        const { rerender } = render(view());
+        correlateRun();
+        delete mockRestoredChat.active_trigger_run_id;
+        await act(async () => rerender(view()));
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(500);
+        });
+
+        expect(
+          fetchMock.mock.calls.filter(([url]) => url === "/api/agent/status"),
+        ).toHaveLength(0);
+        expect(partialSaveCalls(fetchMock)).toHaveLength(1);
+        const firstInit = expectOneLabelledSave(
+          fetchMock,
+          "origin-chat",
+          "persisted_run_detached",
+        );
+
+        // The queue retains the failed write; recovery replays it unchanged.
+        await act(async () => {
+          await expect(
+            mockChatHandlerArgs.prepareAgentRecovery!(),
+          ).resolves.toBe(false);
+        });
+        const saves = partialSaveCalls(fetchMock);
+        expect(saves).toHaveLength(2);
+        expect(saves[1][1]).toEqual(firstInit);
+      });
+    });
   });
 
   describe("Error Handling", () => {

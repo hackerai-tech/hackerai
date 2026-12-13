@@ -108,6 +108,8 @@ import {
 } from "@/lib/chat/agent-routing";
 import {
   AGENT_PARTIAL_SAVE_ENDPOINT,
+  AGENT_PARTIAL_SAVE_ORIGIN_HEADER,
+  type AgentPartialSaveOrigin,
   AGENT_RESUME_ENDPOINT,
   AGENT_STATUS_ENDPOINT,
   LEGACY_AGENT_RESUME_ENDPOINT,
@@ -2416,7 +2418,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   }, [setChatNavigationHandler, stopActiveBrowserStream]);
 
   const saveAgentLongPartialSnapshot = useCallback(
-    (clientReason: string) => {
+    (clientReason: string, finishOrigin: AgentPartialSaveOrigin) => {
       const runCorrelation = agentLongRunCorrelationRef.current;
       if (!runCorrelation) return;
       const partialMessage = getLatestAgentLongAssistantMessageForPartialSave(
@@ -2452,7 +2454,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           write: async () =>
             fetchAgentPartialSaveWithDiagnostic(AGENT_PARTIAL_SAVE_ENDPOINT, {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: {
+                "Content-Type": "application/json",
+                [AGENT_PARTIAL_SAVE_ORIGIN_HEADER]: finishOrigin,
+              },
               body: requestBody,
             }),
         }),
@@ -2643,13 +2648,16 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       }
     };
 
-    const scheduleFinishLocally = () => {
+    const scheduleFinishLocally = (finishOrigin: AgentPartialSaveOrigin) => {
       if (stopped || finishTimeout !== undefined) return;
       markAgentRunUiTerminal(
         trackedAgentLongRunId ?? undefined,
         requestGeneration,
       );
-      void saveAgentLongPartialSnapshot("resume_terminal_204")?.catch(() => {
+      void saveAgentLongPartialSnapshot(
+        "resume_terminal_204",
+        finishOrigin,
+      )?.catch(() => {
         // Retain the failed request so an explicit recovery can retry the save.
       });
 
@@ -2700,14 +2708,14 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           signal: requestAbortController.signal,
         });
         if (response.status === 404) {
-          scheduleFinishLocally();
+          scheduleFinishLocally("status_404");
           return;
         }
         if (!response.ok) return;
 
         const payload = (await response.json()) as { terminal?: unknown };
         if (payload.terminal === true) {
-          scheduleFinishLocally();
+          scheduleFinishLocally("status_terminal");
         }
       } catch (error) {
         if ((error as Error).name !== "AbortError") {
@@ -2737,7 +2745,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       lastPersistedAgentRunRef.current.chatId === chatId &&
       lastPersistedAgentRunRef.current.runId === trackedAgentLongRunId;
     if (persistedRunDetached) {
-      scheduleFinishLocally();
+      scheduleFinishLocally("persisted_run_detached");
     } else {
       scheduleCompletionCheck(AGENT_LONG_SILENT_COMPLETION_POLL_DELAY_MS);
     }
