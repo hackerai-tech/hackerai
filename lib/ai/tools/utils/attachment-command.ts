@@ -1,6 +1,9 @@
 import type { AnySandbox } from "@/types";
 import type { AttachmentLocalCopyOwnerStage } from "@/lib/centrifugo/receiver-diagnostics";
-import type { DesktopCommandOrigin } from "./centrifugo-sandbox";
+import type {
+  DesktopCommandOrigin,
+  DesktopSetupProbe,
+} from "./centrifugo-sandbox";
 import { isCentrifugoSandbox, isE2BSandbox } from "./sandbox-types";
 
 export type AttachmentCommandFailureContext = {
@@ -105,8 +108,9 @@ export function throwIfAttachmentAborted(
 }
 
 /** Run only this attachment's command; cancellation must not kill a shared sandbox.
- * `copyOwnerStage` and `commandOrigin` are server-internal and reach only the
- * Centrifugo receiver; provider SDK options keep their exact shape. */
+ * `copyOwnerStage`, `commandOrigin` and `setupProbe` are server-internal and
+ * reach only the Centrifugo receiver; provider SDK options keep their exact
+ * shape. `setupProbe` is forwarded only with a `sandbox_setup` origin. */
 export async function runAttachmentCommand(
   sandbox: AnySandbox,
   command: string,
@@ -118,8 +122,14 @@ export async function runAttachmentCommand(
   },
   copyOwnerStage?: AttachmentLocalCopyOwnerStage,
   commandOrigin?: DesktopCommandOrigin,
+  setupProbe?: DesktopSetupProbe,
 ) {
   signal?.throwIfAborted();
+  // A tuple keeps every unaffected call at its exact arity.
+  const setupMarker: [] | [DesktopSetupProbe] =
+    commandOrigin === "sandbox_setup" && setupProbe !== undefined
+      ? [setupProbe]
+      : [];
   if (!signal) {
     try {
       if (commandOrigin && isCentrifugoSandbox(sandbox)) {
@@ -128,6 +138,7 @@ export async function runAttachmentCommand(
           options,
           copyOwnerStage,
           commandOrigin,
+          ...setupMarker,
         );
       }
       if (copyOwnerStage && isCentrifugoSandbox(sandbox)) {
@@ -155,6 +166,7 @@ export async function runAttachmentCommand(
           runOptions,
           copyOwnerStage,
           commandOrigin,
+          ...setupMarker,
         );
       }
       return await (copyOwnerStage

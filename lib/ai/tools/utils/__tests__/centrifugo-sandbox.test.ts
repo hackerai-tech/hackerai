@@ -6044,22 +6044,179 @@ describe("CentrifugoSandbox", () => {
           expect(published).not.toContain(label);
       });
 
-      it("labels a Desktop setup probe that receives an error frame", async () => {
-        const sandbox = createDesktopSandbox();
-        const detected = sandbox.detectShell().catch(() => undefined);
-        const sub = await emitErrorFrame();
-        await detected;
-
-        expect(sub.publish.mock.calls[0][0]).toMatchObject({
-          type: "command",
-          command: "echo $BASH_VERSION",
-        });
-        expect(JSON.stringify(sub.publish.mock.calls)).not.toContain(
+      const SETUP_PROBES = [
+        "shell_detection",
+        "path_conversion",
+        "powershell_detection",
+        "curl_capabilities",
+        "curl_detection",
+        "wget_detection",
+        "wget_version",
+      ] as const;
+      // Probe labels are only ever paired with the setup origin, so any
+      // occurrence elsewhere is a leak.
+      const probeLeak = new RegExp(
+        ["desktop_setup_probe", ...SETUP_PROBES].join("|"),
+      );
+      it.each([
+        ...SETUP_PROBES.map(
+          (probe) =>
+            [
+              `the ${probe} probe`,
+              true,
+              "sandbox_setup",
+              probe,
+              probe,
+            ] as const,
+        ),
+        ["an absent probe", true, "sandbox_setup", undefined, undefined],
+        [
+          "a near-miss probe",
+          true,
           "sandbox_setup",
-        );
-        expect(errorWarnings()[0]).toMatchObject({
-          desktop_command_origin_v1: "sandbox_setup",
+          "Shell_Detection",
+          undefined,
+        ],
+        [
+          "an unlisted probe",
+          true,
+          "sandbox_setup",
+          "directory_and_copy",
+          undefined,
+        ],
+        ["a non-string probe", true, "sandbox_setup", untrusted, undefined],
+        [
+          "a terminal tool probe",
+          true,
+          "terminal_tool",
+          "shell_detection",
+          undefined,
+        ],
+        [
+          "an unmarked caller's probe",
+          true,
+          undefined,
+          "shell_detection",
+          undefined,
+        ],
+        [
+          "a non-Desktop runner's probe",
+          false,
+          "sandbox_setup",
+          "shell_detection",
+          undefined,
+        ],
+        [
+          "an unknown host's probe",
+          undefined,
+          "sandbox_setup",
+          "shell_detection",
+          undefined,
+        ],
+      ] as const)(
+        "names a setup probe only for %s",
+        async (_case, isDesktop, origin, probe, expected) => {
+          trap.mockClear();
+          const sandbox = createSandbox(
+            isDesktop === undefined ? {} : ({ isDesktop } as object),
+          );
+          const promise = sandbox.commands.run(
+            "private-command --token secret",
+            { timeoutMs: 5000 },
+            undefined,
+            origin as never,
+            probe as never,
+          );
+          const sub = await emitErrorFrame();
+          const result = await promise;
+          expect(result).toMatchObject({ exitCode: -1 });
+
+          expect(errorWarnings()).toHaveLength(1);
+          const [record] = errorWarnings();
+          if (expected === undefined)
+            expect(record).not.toHaveProperty("desktop_setup_probe_v1");
+          else expect(record.desktop_setup_probe_v1).toBe(expected);
+          // The origin label is unchanged by the probe.
+          expect(record.desktop_command_origin_v1).toBe(
+            isDesktop === true
+              ? origin === undefined
+                ? "unattributed"
+                : origin
+              : undefined,
+          );
+          expect(Object.keys(record).sort()).toEqual(
+            [
+              "command_id",
+              "connection_id",
+              "event",
+              "message",
+              "service",
+              "stderr_length",
+              "stdout_length",
+              ...(isDesktop === true ? ["desktop_command_origin_v1"] : []),
+              ...(expected === undefined ? [] : ["desktop_setup_probe_v1"]),
+            ].sort(),
+          );
+          expect(trap).not.toHaveBeenCalled();
+          // Nowhere else: not the host, the result, other warnings or logs.
+          expect(JSON.stringify(sub.publish.mock.calls)).not.toMatch(probeLeak);
+          expect(JSON.stringify(result)).not.toMatch(probeLeak);
+          const otherWarnings = warn.mock.calls.filter(
+            ([, value]) =>
+              typeof value !== "string" ||
+              !value.includes('"local_command_error_received"'),
+          );
+          expect(JSON.stringify(otherWarnings)).not.toMatch(probeLeak);
+          expect(JSON.stringify(receiverLog.mock.calls)).not.toMatch(probeLeak);
+          expect(JSON.stringify(guardLog.mock.calls)).not.toMatch(probeLeak);
+        },
+      );
+
+      it.each([false, true])(
+        "labels a Desktop setup probe that receives an error frame (signal=%s)",
+        async (withSignal) => {
+          const sandbox = createDesktopSandbox();
+          const detected = sandbox
+            .detectShell(withSignal ? new AbortController().signal : undefined)
+            .catch(() => undefined);
+          const sub = await emitErrorFrame();
+          await detected;
+
+          expect(sub.publish.mock.calls[0][0]).toMatchObject({
+            type: "command",
+            command: "echo $BASH_VERSION",
+          });
+          expect(JSON.stringify(sub.publish.mock.calls)).not.toMatch(
+            /sandbox_setup|desktop_setup_probe|shell_detection/,
+          );
+          expect(errorWarnings()).toEqual([
+            expect.objectContaining({
+              desktop_command_origin_v1: "sandbox_setup",
+              desktop_setup_probe_v1: "shell_detection",
+            }),
+          ]);
+        },
+      );
+
+      it("names the curl capability probe on its received error frame", async () => {
+        const sandbox = createDesktopSandbox();
+        const caps = (sandbox as any).detectCurlCaps();
+        const sub = await emitErrorFrame();
+        // The error frame is still a returned result with no capabilities.
+        await expect(caps).resolves.toEqual({
+          retryAllErrors: false,
+          retryConnrefused: false,
+          sslNoRevoke: false,
         });
+        expect(sub.publish.mock.calls[0][0]).toMatchObject({
+          command: "curl --help all 2>&1",
+        });
+        expect(errorWarnings()).toEqual([
+          expect.objectContaining({
+            desktop_command_origin_v1: "sandbox_setup",
+            desktop_setup_probe_v1: "curl_capabilities",
+          }),
+        ]);
       });
     });
 
@@ -10988,6 +11145,7 @@ describe("CentrifugoSandbox", () => {
         },
         undefined,
         "sandbox_setup",
+        "curl_detection",
       );
       const commands = run.mock.calls.map(([command]) => command as string);
       const command = commands.find(
@@ -11000,6 +11158,12 @@ describe("CentrifugoSandbox", () => {
       expect(command.length).toBeLessThan(8_191);
       expect(command).not.toContain(signedUrl);
       expect(command).not.toContain("C:\\temp\\hackerai-upload");
+      // The readiness probe names its own setup call site.
+      expect(
+        run.mock.calls
+          .filter(([command]) => command.includes("hackerai-powershell-ready"))
+          .map((call) => (call as unknown[]).slice(2)),
+      ).toEqual([[undefined, "sandbox_setup", "powershell_detection"]]);
 
       const scriptChunks = commands
         .filter((command) => command.startsWith("echo "))
@@ -11281,6 +11445,7 @@ describe("CentrifugoSandbox", () => {
           },
           undefined,
           "sandbox_setup",
+          "curl_detection",
         );
         expect(run).toHaveBeenNthCalledWith(
           2,
@@ -11291,6 +11456,7 @@ describe("CentrifugoSandbox", () => {
           },
           undefined,
           "sandbox_setup",
+          "wget_detection",
         );
         expect(run).toHaveBeenNthCalledWith(
           3,
@@ -12291,6 +12457,7 @@ describe("CentrifugoSandbox", () => {
           },
           undefined,
           "sandbox_setup",
+          "wget_version",
         );
         expect(run).toHaveBeenNthCalledWith(
           2,
@@ -12301,6 +12468,7 @@ describe("CentrifugoSandbox", () => {
           },
           undefined,
           "sandbox_setup",
+          "wget_version",
         );
         expect(run).toHaveBeenNthCalledWith(
           3,
@@ -12666,6 +12834,7 @@ describe("CentrifugoSandbox", () => {
           },
           undefined,
           "sandbox_setup",
+          "curl_detection",
         );
         expect(run).toHaveBeenNthCalledWith(
           2,
@@ -12676,6 +12845,7 @@ describe("CentrifugoSandbox", () => {
           },
           undefined,
           "sandbox_setup",
+          "curl_detection",
         );
         expect(run).toHaveBeenNthCalledWith(
           4,
@@ -13363,6 +13533,20 @@ describe("CentrifugoSandbox", () => {
           ],
         ]);
         expect(warn).toHaveBeenCalledTimes(1);
+        // Each setup attempt, including the retried conversion, names its own
+        // call site; the copy commands are not setup and carry no probe.
+        expect(calls.map(({ args }) => args[4])).toEqual([
+          "shell_detection",
+          "shell_detection",
+          "path_conversion",
+          "path_conversion",
+          "path_conversion",
+          "path_conversion",
+          undefined,
+          "path_conversion",
+          undefined,
+        ]);
+        expect(calls[6].args).toHaveLength(3);
 
         // Other callers of the same shell context never carry a copy owner.
         (sandbox as any).httpClient = "curl";
@@ -13380,10 +13564,10 @@ describe("CentrifugoSandbox", () => {
         await answer(10);
         await expect(download).resolves.toBeUndefined();
         expect(calls).toHaveLength(11);
-        // Its setup conversion carries only the caller marker; the download
+        // The conversion carries the setup origin and probe. The download
         // command carries neither.
         expect(calls.slice(9).map(({ args }) => args.slice(2))).toEqual([
-          [undefined, "sandbox_setup"],
+          [undefined, "sandbox_setup", "path_conversion"],
           [],
         ]);
       } finally {
