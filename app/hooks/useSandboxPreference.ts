@@ -387,7 +387,7 @@ function createRegistrationAuthGate(
 
 // The committed snapshot while it still belongs to this bridge generation's
 // session owner; null once the generation or owner has been replaced.
-function heartbeatAuthOwnerSnapshot(
+function bridgeAuthOwnerSnapshot(
   generation: number,
   ownerId: string | undefined,
 ) {
@@ -419,7 +419,7 @@ function createHeartbeatAuthGate(
     ) {
       return false;
     }
-    const snapshot = heartbeatAuthOwnerSnapshot(generation, ownerId);
+    const snapshot = bridgeAuthOwnerSnapshot(generation, ownerId);
     if (previouslyDeferred) {
       if (
         !snapshot ||
@@ -935,7 +935,11 @@ export function useSandboxPreference(
                   ),
                   // Diagnostics only, under the heartbeat gate's own fence.
                   readHeartbeatAuthHoldFrontendState: () =>
-                    heartbeatAuthOwnerSnapshot(generation, startOwnerId)?.state,
+                    bridgeAuthOwnerSnapshot(generation, startOwnerId)?.state,
+                  // Diagnostics only, under the same fence, for registration rejections.
+                  readRegistrationAuthRefreshing: () =>
+                    bridgeAuthOwnerSnapshot(generation, startOwnerId)
+                      ?.isRefreshing,
                   observeHeartbeatAuthSettlement: (report) =>
                     observeHeartbeatAuthSettlement(
                       generation,
