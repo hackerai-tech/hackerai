@@ -795,7 +795,10 @@ describe("PostHogProvider", () => {
     view.unmount();
   });
 
-  it("exports only the committed owner's strict feedback create auth diagnostic", async () => {
+  it.each([
+    "feedback_create_auth_diagnostic",
+    "remote_control_get_token_auth_diagnostic",
+  ])("exports only the committed owner's strict %s", async (event) => {
     const posthog = {
       __loaded: false,
       init: jest.fn(),
@@ -823,7 +826,7 @@ describe("PostHogProvider", () => {
     const retained = {
       token: "phc_test",
       distinct_id: "user-123",
-      feedback_create_auth_diagnostic_version: 1,
+      [`${event}_version`]: 1,
       request_convex_auth_state: "authenticated",
       convex_auth_state: "authenticated",
       request_provider_state: "ready",
@@ -836,7 +839,7 @@ describe("PostHogProvider", () => {
       token_attempt: "same",
     };
     const enriched = (properties: Record<string, unknown>) => ({
-      event: "feedback_create_auth_diagnostic",
+      event,
       properties: {
         ...properties,
         $current_url: "https://hackerai.co/c/private",
@@ -845,10 +848,7 @@ describe("PostHogProvider", () => {
     });
 
     const sanitized = beforeSend(enriched(retained));
-    expect(sanitized).toEqual({
-      event: "feedback_create_auth_diagnostic",
-      properties: retained,
-    });
+    expect(sanitized).toEqual({ event, properties: retained });
     expect(JSON.stringify(sanitized)).not.toContain("private");
     expect(
       beforeSend(enriched({ ...retained, distinct_id: "user-other" })),

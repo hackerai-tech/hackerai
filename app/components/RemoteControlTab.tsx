@@ -19,6 +19,8 @@ import { toast } from "sonner";
 import { runCommand, convexUrlFlag } from "@/lib/utils/sandbox-command";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { useNewRemoteConnection } from "@/app/hooks/useAutoSelectNewRemoteConnection";
+import { useMutationAuthDiagnostic } from "@/app/hooks/useMutationAuthDiagnostic";
+import { REMOTE_CONTROL_GET_TOKEN_AUTH_DIAGNOSTIC } from "@/lib/analytics/remote-control-get-token-auth-diagnostics";
 import { environmentPreference } from "@/lib/sandbox/environment";
 
 /** Renders connection status and setup controls for local Remote Control. */
@@ -44,7 +46,12 @@ const RemoteControlTab = () => {
     setSelectedModel,
   } = useGlobalState();
 
-  const tokenResult = useMutation(api.localSandbox.getToken);
+  // An exact missing-identity rejection is also attributed, without changing
+  // the promise the copy handler awaits.
+  const tokenResult = useMutationAuthDiagnostic(
+    useMutation(api.localSandbox.getToken),
+    REMOTE_CONTROL_GET_TOKEN_AUTH_DIAGNOSTIC,
+  );
   const regenerateToken = useMutation(api.localSandbox.regenerateToken);
   const hideConnectSetup = useCallback(() => setShowConnectSetup(false), []);
 
