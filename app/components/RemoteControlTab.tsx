@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useMutation } from "convex/react";
+import { useConvexAuth, useMutation } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { Button } from "@/components/ui/button";
 import {
@@ -18,10 +18,18 @@ import {
 import { toast } from "sonner";
 import { runCommand, convexUrlFlag } from "@/lib/utils/sandbox-command";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useCommittedRef } from "@/app/hooks/useLatestRef";
 import { useNewRemoteConnection } from "@/app/hooks/useAutoSelectNewRemoteConnection";
 import { useMutationAuthDiagnostic } from "@/app/hooks/useMutationAuthDiagnostic";
 import { REMOTE_CONTROL_GET_TOKEN_AUTH_DIAGNOSTIC } from "@/lib/analytics/remote-control-get-token-auth-diagnostics";
 import { environmentPreference } from "@/lib/sandbox/environment";
+
+// Uncached token requests dispatched while Convex auth is still loading (for
+// example, during token recovery) have been rejected as unauthorized. Ask for
+// an explicit retry instead; a settled signed-out client still dispatches so
+// the backend decides. Matches useFeedback's message.
+const AUTH_LOADING_MESSAGE =
+  "Your session is still loading. Please try again in a moment.";
 
 /** Renders connection status and setup controls for local Remote Control. */
 const RemoteControlTab = () => {
@@ -53,6 +61,7 @@ const RemoteControlTab = () => {
     REMOTE_CONTROL_GET_TOKEN_AUTH_DIAGNOSTIC,
   );
   const regenerateToken = useMutation(api.localSandbox.regenerateToken);
+  const isAuthLoadingRef = useCommittedRef(useConvexAuth().isLoading);
   const hideConnectSetup = useCallback(() => setShowConnectSetup(false), []);
 
   useNewRemoteConnection({
@@ -72,6 +81,13 @@ const RemoteControlTab = () => {
   const activeConnections = connections ?? [];
 
   const handleCopyConnectCommand = async () => {
+    // Checked synchronously so the clipboard write below still starts within
+    // the click gesture.
+    if (!token && isAuthLoadingRef.current) {
+      toast.error(AUTH_LOADING_MESSAGE);
+      return;
+    }
+
     setIsPreparingCommand(true);
 
     try {
