@@ -281,7 +281,7 @@ const getDatabaseErrorDiagnostic = (error: unknown) => {
   const upstreamHttpError = getUpstreamHttpError(rawMessage);
   if (!upstreamHttpError) {
     return {
-      message: truncateDiagnosticString(rawMessage),
+      message: rawMessage,
       upstreamHttpError: undefined,
     };
   }
@@ -628,8 +628,9 @@ const databaseError = (
   finish?: { context: ChatFinishUpdateContext; attempts: number },
 ) => {
   const dbErrorName = error instanceof Error ? error.name : typeof error;
-  const { message: dbErrorMessage, upstreamHttpError } =
+  const { message: redactedMessage, upstreamHttpError } =
     getDatabaseErrorDiagnostic(error);
+  const dbErrorMessage = truncateDiagnosticString(redactedMessage);
   const dbErrorData = getErrorData(error);
   const isChatNotFound = isChatNotFoundMessageSaveError(operation, dbErrorData);
   const isChatCanceled = isChatCanceledMessageSaveError(operation, dbErrorData);
@@ -716,7 +717,7 @@ const databaseError = (
     ...(finish &&
       operation === "chats.updateChat" &&
       event === "database_operation_failed" &&
-      isConvexWriteRateLimitError(dbErrorMessage, dbErrorData) &&
+      isConvexWriteRateLimitError(redactedMessage, dbErrorData) &&
       chatFinishLogFields(finish.context, finish.attempts)),
   };
 

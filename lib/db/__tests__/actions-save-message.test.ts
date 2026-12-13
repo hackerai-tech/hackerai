@@ -1598,6 +1598,29 @@ describe("updateChat", () => {
     }
   };
 
+  it("recognizes a write limit beyond the log cutoff without exposing the suffix", async () => {
+    const prefix = "x".repeat(500);
+    const { terminalLogs, thrown, phEvents } = await runUpdateChat(
+      [writeLimitError(prefix)],
+      { phase: "primary", outcome: "success" },
+    );
+
+    expect(terminalLogs[0]).toMatchObject({
+      db_error_message: `${prefix}...`,
+      finish_phase: "primary",
+      finish_outcome: "success",
+      db_attempt_count: 1,
+    });
+    expect(
+      JSON.stringify({
+        terminalLogs,
+        phEvents,
+        metadata: thrown.metadata,
+        cause: thrown.cause,
+      }),
+    ).not.toContain("Too many writes per second");
+  });
+
   it.each([
     {
       name: "a first-attempt write limit",
