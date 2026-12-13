@@ -475,6 +475,138 @@ describe("CentrifugoSandbox", () => {
     },
   );
 
+  describe("a readiness reply after the Desktop readiness wait timed out", () => {
+    const LATE_FIELD = "late_operation_ready_v1";
+    async function startUncertainCommand(
+      failure: "readiness reply lost" | "publish reply lost",
+      signal?: AbortSignal,
+    ) {
+      const sandbox = new CentrifugoSandbox(
+        "user-1",
+        {
+          ...defaultConnection,
+          isDesktop: true,
+          capabilities: { commands: true, operationChannels: true },
+        },
+        defaultConfig,
+      );
+      const result = sandbox.commands
+        .run("PRIVATE_COMMAND", { timeoutMs: 10_000, signal })
+        .catch((error) => error);
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions[0];
+      const control = new MockSubscription();
+      if (failure === "publish reply lost")
+        control.publish.mockRejectedValueOnce({ code: 1, message: "timeout" });
+      mockClients[0].newSubscription.mockReturnValueOnce(control);
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(6000);
+      expect(receiverRecords().map((record) => record.phase)).toContain(
+        "dispatch_uncertain",
+      );
+      return { result, reply, control };
+    }
+
+    it.each([
+      [
+        "readiness reply lost",
+        "a matching reply",
+        { type: "operation_ready", commandId: FIXED_UUID },
+        "observed",
+      ],
+      [
+        "readiness reply lost",
+        "another command's reply",
+        { type: "operation_ready", commandId: "OTHER_COMMAND" },
+        "not_observed",
+      ],
+      [
+        "readiness reply lost",
+        "a reply correlated by another key",
+        { type: "operation_ready", requestId: FIXED_UUID },
+        "not_observed",
+      ],
+      ["readiness reply lost", "no reply", undefined, "not_observed"],
+      [
+        "publish reply lost",
+        "a matching reply",
+        { type: "operation_ready", commandId: FIXED_UUID },
+        undefined,
+      ],
+    ] as const)(
+      "after %s with %s, records %s on cleanup only and keeps the same unknown outcome",
+      async (failure, _label, late, expected) => {
+        const { result, reply, control } = await startUncertainCommand(failure);
+        if (late) reply.emit("publication", { data: { ...late } });
+        await jest.advanceTimersByTimeAsync(39_000);
+        await expect(result).resolves.toMatchObject({
+          dispatched: true,
+          retryable: false,
+        });
+        expect((await result).message).toContain(
+          "Command timeout after 45000ms",
+        );
+        expect(control.publish).toHaveBeenCalledTimes(1);
+        expect(reply.publish).not.toHaveBeenCalled();
+        expect(reply.unsubscribe).toHaveBeenCalledTimes(1);
+        expect(jest.getTimerCount()).toBe(0);
+
+        const records = receiverRecords();
+        const cleanup = records.filter((record) => record.phase === "cleanup");
+        expect(cleanup).toEqual([
+          expect.objectContaining({ reason: "deadline", elapsed_ms: 45_000 }),
+        ]);
+        if (expected) expect(cleanup[0][LATE_FIELD]).toBe(expected);
+        else expect(cleanup[0]).not.toHaveProperty(LATE_FIELD);
+        for (const record of records.filter((r) => r.phase !== "cleanup"))
+          expect(record).not.toHaveProperty(LATE_FIELD);
+        expect(JSON.stringify(records)).not.toMatch(
+          /PRIVATE_COMMAND|OTHER_COMMAND|requestId/,
+        );
+
+        // A reply after cleanup adds nothing.
+        reply.emit("publication", {
+          data: { type: "operation_ready", commandId: FIXED_UUID },
+        });
+        expect(receiverRecords()).toHaveLength(records.length);
+      },
+    );
+
+    it("keeps the readiness reply as the only addition when Stop is never acknowledged", async () => {
+      const abort = new AbortController();
+      const { result, reply, control } = await startUncertainCommand(
+        "readiness reply lost",
+        abort.signal,
+      );
+      reply.emit("publication", {
+        data: { type: "operation_ready", commandId: FIXED_UUID },
+      });
+      abort.abort();
+      await jest.advanceTimersByTimeAsync(5000);
+      expect((await result).message).toBe(
+        "Local command cancellation was not acknowledged.",
+      );
+      expect(control.publish).toHaveBeenCalledTimes(1);
+      expect(reply.publish.mock.calls.map(([message]) => message.type)).toEqual(
+        ["command_cancel", "command_cancel"],
+      );
+      expect(jest.getTimerCount()).toBe(0);
+      const cleanup = receiverRecords().filter(
+        (record) => record.phase === "cleanup",
+      );
+      expect(cleanup).toEqual([
+        expect.objectContaining({
+          reason: "cancel_failed",
+          elapsed_ms: 11_000,
+          cancel_requested: false,
+          dispatch_uncertain_reason: "operation_ready_timeout",
+          [LATE_FIELD]: "observed",
+        }),
+      ]);
+      expect(cleanup[0]).not.toHaveProperty("cancel_confirmed");
+    });
+  });
+
   it("cancels the original Desktop command after its readiness reply is lost", async () => {
     const sandbox = new CentrifugoSandbox(
       "user-1",

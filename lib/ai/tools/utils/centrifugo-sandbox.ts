@@ -1937,7 +1937,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         subscription = client.newSubscription(channel);
 
         subscription.on("publication", (ctx) => {
-          if (ctx.data?.type === "operation_ready") return;
+          const data = ctx.data;
+          if (data?.type === "operation_ready") {
+            diagnostics.operationReady(data);
+            return;
+          }
           if (settled) return;
 
           const payloadBytes = estimateRelayPayloadBytes(ctx.data);
