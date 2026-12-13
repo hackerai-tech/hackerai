@@ -1,10 +1,12 @@
 import { describe, expect, it } from "@jest/globals";
 import { myProvider, supportsMultimodalToolResults } from "@/lib/ai/providers";
+import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { calculateRawModelUsageCostDollars } from "@/lib/rate-limit/token-bucket";
 
 import {
   resolveSubagentModelForImageToolResults,
   resolveInitialSubagentModel,
+  resolveInitialSubagentModelOverride,
   resolveSubagentTextModel,
   resolveSubagentTriggerPriority,
   SUBAGENT_FREE_TEXT_MODEL,
@@ -13,16 +15,115 @@ import {
 } from "../model-routing";
 
 describe("subagent model routing", () => {
-  it("runs children on the parent's selected model", () => {
+  it("inherits the parent's selected model for medium and high complexity tasks", () => {
     for (const parentModel of [
       "model-grok-4.6",
+      "model-grok-4.6-bedrock",
+      "model-ergo-1.0",
       "model-ergo-1.0-bedrock",
       "agent-model-free",
     ]) {
       expect(
-        resolveInitialSubagentModel({ parentModel, subscription: "pro" }),
+        resolveInitialSubagentModel({
+          parentModel,
+          subscription: "pro",
+          complexity: "medium",
+        }),
+      ).toBe(parentModel);
+      expect(
+        resolveInitialSubagentModel({
+          parentModel,
+          parentSelectedModel: "hackerai-max",
+          subscription: "ultra",
+          complexity: "high",
+        }),
       ).toBe(parentModel);
     }
+  });
+
+  it("routes low-complexity paid Max children to the standard paid DeepSeek route instead of Grok/Ergo", () => {
+    for (const parentModel of [
+      "model-grok-4.6",
+      "model-grok-4.6-bedrock",
+      "model-ergo-1.0",
+      "model-ergo-1.0-bedrock",
+    ]) {
+      expect(
+        resolveInitialSubagentModel({
+          parentModel,
+          parentSelectedModel: "hackerai-max",
+          subscription: "ultra",
+          complexity: "low",
+        }),
+      ).toBe(SUBAGENT_PAID_TEXT_MODEL);
+      expect(
+        resolveInitialSubagentModelOverride({
+          parentModel,
+          parentSelectedModel: "hackerai-max",
+          subscription: "ultra",
+          complexity: "low",
+        }),
+      ).toBeUndefined();
+    }
+    // Also downgrades when only the parent model indicates Max.
+    expect(
+      resolveInitialSubagentModel({
+        parentModel: "model-grok-4.6-bedrock",
+        subscription: "pro",
+        complexity: "low",
+      }),
+    ).toBe(SUBAGENT_PAID_TEXT_MODEL);
+  });
+
+  it("preserves parent tier overrides for Fast, Pro, Auto, and non-low Max children", () => {
+    expect(
+      resolveInitialSubagentModel({
+        parentModel: DEEPSEEK_1017_MODEL_KEY,
+        parentSelectedModel: "hackerai-fast",
+        subscription: "pro",
+        complexity: "low",
+      }),
+    ).toBe(DEEPSEEK_1017_MODEL_KEY);
+    expect(
+      resolveInitialSubagentModelOverride({
+        parentModel: DEEPSEEK_1017_MODEL_KEY,
+        parentSelectedModel: "hackerai-fast",
+        subscription: "pro",
+        complexity: "low",
+      }),
+    ).toBe("hackerai-fast");
+    expect(
+      resolveInitialSubagentModelOverride({
+        parentModel: DEEPSEEK_1017_MODEL_KEY,
+        parentSelectedModel: "hackerai-pro",
+        subscription: "pro",
+        complexity: "medium",
+      }),
+    ).toBe("hackerai-pro");
+    expect(
+      resolveInitialSubagentModelOverride({
+        parentModel: SUBAGENT_PAID_TEXT_MODEL,
+        parentSelectedModel: "auto",
+        subscription: "pro",
+        complexity: "low",
+      }),
+    ).toBe("auto");
+    expect(
+      resolveInitialSubagentModelOverride({
+        parentModel: "model-grok-4.6-bedrock",
+        parentSelectedModel: "hackerai-max",
+        subscription: "ultra",
+        complexity: "medium",
+      }),
+    ).toBe("hackerai-max");
+    expect(
+      resolveInitialSubagentModelOverride({
+        parentModel: SUBAGENT_FREE_TEXT_MODEL,
+        parentSelectedModel: "auto",
+        subscription: "free",
+        complexity: "low",
+      }),
+    ).toBeUndefined();
   });
 
   it("falls back to the subscription route without a parent model", () => {

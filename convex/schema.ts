@@ -2676,6 +2676,7 @@ export default defineSchema({
       agentAutoReviewConversationContextValidator,
     ),
     selected_model: v.optional(v.string()),
+    selected_model_override: v.optional(v.string()),
     // Optional only for rows queued before billing classification was stored.
     // The worker fails those legacy rows closed before any provider request.
     billing_policy: v.optional(

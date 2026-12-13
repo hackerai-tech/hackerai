@@ -11,10 +11,12 @@ import type {
   AgentAutoReviewAuthorizationContext,
   AgentAutoReviewConversationContext,
 } from "@/lib/chat/agent-auto-review";
-import type {
-  AgentPermissionMode,
-  SandboxPreference,
-  SubscriptionTier,
+import {
+  coerceSelectedModel,
+  type AgentPermissionMode,
+  type SandboxPreference,
+  type SelectedModel,
+  type SubscriptionTier,
 } from "@/types/chat";
 import {
   cancelAgentInputSchema,
@@ -36,6 +38,7 @@ import {
 import { getSubagentSandboxIdentity } from "@/lib/ai/subagents/sandbox-identity";
 import {
   resolveInitialSubagentModel,
+  resolveInitialSubagentModelOverride,
   resolveSubagentTriggerPriority,
 } from "@/lib/ai/subagents/model-routing";
 import { getSubagentRecoveryErrorDiagnostics } from "@/lib/ai/subagents/runtime-recovery";
@@ -83,8 +86,10 @@ export type SubagentToolsRuntimeConfig = {
   localConnectionWorkerVersion?: string;
   permissionMode: AgentPermissionMode;
   subscription: SubscriptionTier;
-  /** The parent run's resolved model; new children run on it. */
+  /** The parent run's resolved model; new children inherit it unless downgraded. */
   parentModel?: string;
+  /** The parent run's normalized model selector (e.g. Fast/Pro/Auto/Max). */
+  parentSelectedModel?: SelectedModel;
   /** Immutable billing classification resolved by the parent at admission. */
   billingPolicy: SubagentBillingPolicy;
   freeQuotaSubject?: string;
@@ -231,6 +236,20 @@ export const createDelegateTaskTool = (
         skills,
       });
       const proposedSubagentId = createSubagentId();
+      const resolvedSubagentModel = resolveInitialSubagentModel({
+        parentModel: config.parentModel,
+        parentSelectedModel: config.parentSelectedModel,
+        subscription: config.subscription,
+        complexity: parsed.complexity,
+      });
+      const resolvedSubagentModelOverride = resolveInitialSubagentModelOverride(
+        {
+          parentModel: config.parentModel,
+          parentSelectedModel: config.parentSelectedModel,
+          subscription: config.subscription,
+          complexity: parsed.complexity,
+        },
+      );
       const reservation = await reserveSubagent({
         subagentId: proposedSubagentId,
         userId: context.userID,
@@ -258,9 +277,9 @@ export const createDelegateTaskTool = (
         taskComplexity: parsed.complexity,
         expectedDurationMinutes: parsed.expected_duration_minutes,
         outputKind: parsed.output_kind,
-        selectedModel: resolveInitialSubagentModel({
-          parentModel: config.parentModel,
-          subscription: config.subscription,
+        selectedModel: resolvedSubagentModel,
+        ...(resolvedSubagentModelOverride && {
+          selectedModelOverride: resolvedSubagentModelOverride,
         }),
         billingPolicy: config.billingPolicy,
         subscription: config.subscription,
@@ -338,6 +357,11 @@ export const createDelegateTaskTool = (
 
       if (record.status === "queued" && !record.trigger_run_id) {
         try {
+          const childSelectedModelOverride =
+            coerceSelectedModel(record.selected_model_override ?? null) ??
+            (reservation.outcome === "created"
+              ? resolvedSubagentModelOverride
+              : undefined);
           const key = await idempotencyKeys.create([profile, subagentId], {
             scope: "global",
           });
@@ -352,6 +376,9 @@ export const createDelegateTaskTool = (
               }),
               ...(config.freeAllowance && {
                 freeAllowance: config.freeAllowance,
+              }),
+              ...(childSelectedModelOverride && {
+                selectedModelOverride: childSelectedModelOverride,
               }),
             },
             {
@@ -495,6 +522,14 @@ export const createContinueAgentTool = (
         return { success: false, error: "The resumed subagent was not found." };
       }
       try {
+        const resumedSelectedModelOverride =
+          coerceSelectedModel(row.selected_model_override ?? null) ??
+          resolveInitialSubagentModelOverride({
+            parentModel: config.parentModel ?? row.selected_model,
+            parentSelectedModel: config.parentSelectedModel,
+            subscription: row.subscription,
+            complexity: row.task_complexity,
+          });
         const key = await idempotencyKeys.create(
           [
             "general",
@@ -514,6 +549,9 @@ export const createContinueAgentTool = (
             }),
             ...(config.freeAllowance && {
               freeAllowance: config.freeAllowance,
+            }),
+            ...(resumedSelectedModelOverride && {
+              selectedModelOverride: resumedSelectedModelOverride,
             }),
           },
           {

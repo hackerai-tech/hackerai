@@ -16,7 +16,7 @@ import type {
   SubagentProgressEventType,
   ValidationConfidence,
 } from "@/lib/ai/subagents/contracts";
-import type { SubscriptionTier } from "@/types/chat";
+import type { SelectedModel, SubscriptionTier } from "@/types/chat";
 import type {
   AgentAutoReviewAuthorizationContext,
   AgentAutoReviewConversationContext,
@@ -59,6 +59,7 @@ export type PersistedSubagent = {
   auto_review_authorization_context?: AgentAutoReviewAuthorizationContext;
   auto_review_conversation_context?: AgentAutoReviewConversationContext;
   selected_model?: string;
+  selected_model_override?: string;
   billing_policy?: SubagentBillingPolicy;
   subscription: SubscriptionTier;
   free_quota_subject?: string;
@@ -116,15 +117,38 @@ export const reserveSubagent = async (args: {
   autoReviewAuthorizationContext?: AgentAutoReviewAuthorizationContext;
   autoReviewConversationContext?: AgentAutoReviewConversationContext;
   selectedModel?: string;
+  selectedModelOverride?: SelectedModel;
   billingPolicy: SubagentBillingPolicy;
   subscription: SubscriptionTier;
   freeQuotaSubject?: string;
   userLocation?: unknown;
-}) =>
-  await getConvexClient().mutation(api.subagents.reserveForBackend, {
-    serviceKey,
-    ...args,
-  });
+}) => {
+  try {
+    return await getConvexClient().mutation(api.subagents.reserveForBackend, {
+      serviceKey,
+      ...args,
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error
+        ? error.message
+        : typeof error === "string"
+          ? error
+          : "";
+    if (
+      args.selectedModelOverride !== undefined &&
+      message.includes("selectedModelOverride") &&
+      /ArgumentValidationError|extra field/i.test(message)
+    ) {
+      const { selectedModelOverride: _ignored, ...legacyArgs } = args;
+      return await getConvexClient().mutation(api.subagents.reserveForBackend, {
+        serviceKey,
+        ...legacyArgs,
+      });
+    }
+    throw error;
+  }
+};
 
 export const getSubagent = async (
   subagentId: string,

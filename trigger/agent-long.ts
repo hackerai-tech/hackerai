@@ -3545,56 +3545,70 @@ export const agentLongTask = task({
                     revalidateAfterSuspend: revalidateAfterUserWait,
                   }),
                   ...(subagentsEnabled
-                    ? {
-                        delegate_task: createDelegateTaskTool(toolContext, {
-                          organizationId,
-                          sandboxPreference,
-                          localConnectionPin,
-                          localConnectionWorkerVersion: localConnectionPin
-                            ? ctx.deployment?.version
-                            : undefined,
-                          permissionMode: agentPermissionMode,
-                          subscription,
-                          parentModel: selectedModel,
-                          billingPolicy:
-                            subagentBillingPolicyFromParent(extraUsageConfig),
-                          freeQuotaSubject,
-                          freeAllowance,
-                          triggerRegion,
-                          approvalSessionId,
-                          autoReviewAssignment,
-                          autoReviewAuthorizationContext:
-                            extractAgentAutoReviewAuthorizationContext(
-                              messagesForProcessing,
-                            ),
-                          autoReviewConversationContext:
-                            extractAgentAutoReviewConversationContext(
-                              messagesForProcessing,
-                            ),
-                        }),
-                        continue_agent: createContinueAgentTool(toolContext, {
-                          organizationId,
-                          sandboxPreference,
-                          localConnectionPin,
-                          localConnectionWorkerVersion: localConnectionPin
-                            ? ctx.deployment?.version
-                            : undefined,
-                          permissionMode: agentPermissionMode,
-                          subscription,
-                          billingPolicy:
-                            subagentBillingPolicyFromParent(extraUsageConfig),
-                          freeQuotaSubject,
-                          freeAllowance,
-                          triggerRegion,
-                        }),
-                        list_agents: createListAgentsTool(toolContext),
-                        send_message_to_agent:
-                          createSendMessageToAgentTool(toolContext),
-                        wait_for_agents: createWaitForAgentsTool(toolContext),
-                        cancel_agent: createCancelAgentTool(toolContext),
-                        search_skills: createSearchSkillsTool(),
-                        load_skill: createLoadSkillTool(),
-                      }
+                    ? (() => {
+                        const parentSubagentModel = activeAbliteratedExperiment
+                          ? activeAbliteratedExperiment.baselineModel
+                          : selectedModel;
+                        const parentSubagentSelectedModel:
+                          SelectedModel | undefined =
+                          subscription === "free" ||
+                          paidDailyFreeAllowanceReservation
+                            ? undefined
+                            : (selectedModelOverride ?? "auto");
+                        return {
+                          delegate_task: createDelegateTaskTool(toolContext, {
+                            organizationId,
+                            sandboxPreference,
+                            localConnectionPin,
+                            localConnectionWorkerVersion: localConnectionPin
+                              ? ctx.deployment?.version
+                              : undefined,
+                            permissionMode: agentPermissionMode,
+                            subscription,
+                            parentModel: parentSubagentModel,
+                            parentSelectedModel: parentSubagentSelectedModel,
+                            billingPolicy:
+                              subagentBillingPolicyFromParent(extraUsageConfig),
+                            freeQuotaSubject,
+                            freeAllowance,
+                            triggerRegion,
+                            approvalSessionId,
+                            autoReviewAssignment,
+                            autoReviewAuthorizationContext:
+                              extractAgentAutoReviewAuthorizationContext(
+                                messagesForProcessing,
+                              ),
+                            autoReviewConversationContext:
+                              extractAgentAutoReviewConversationContext(
+                                messagesForProcessing,
+                              ),
+                          }),
+                          continue_agent: createContinueAgentTool(toolContext, {
+                            organizationId,
+                            sandboxPreference,
+                            localConnectionPin,
+                            localConnectionWorkerVersion: localConnectionPin
+                              ? ctx.deployment?.version
+                              : undefined,
+                            permissionMode: agentPermissionMode,
+                            subscription,
+                            parentModel: parentSubagentModel,
+                            parentSelectedModel: parentSubagentSelectedModel,
+                            billingPolicy:
+                              subagentBillingPolicyFromParent(extraUsageConfig),
+                            freeQuotaSubject,
+                            freeAllowance,
+                            triggerRegion,
+                          }),
+                          list_agents: createListAgentsTool(toolContext),
+                          send_message_to_agent:
+                            createSendMessageToAgentTool(toolContext),
+                          wait_for_agents: createWaitForAgentsTool(toolContext),
+                          cancel_agent: createCancelAgentTool(toolContext),
+                          search_skills: createSearchSkillsTool(),
+                          load_skill: createLoadSkillTool(),
+                        };
+                      })()
                     : {}),
                 }),
               },
