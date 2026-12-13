@@ -831,6 +831,43 @@ describe("useFileUpload desktop-local agent attachments", () => {
     );
   });
 
+  it.each([false, true])(
+    "reserves the last slot for the first valid file (overflow: %s)",
+    async (overflow) => {
+      const limit = getMaxFilesLimitForMode("ask");
+      globalState.uploadedFiles = Array.from({ length: limit - 1 }, () => ({
+        uploaded: true,
+      }));
+      const oversized = new File(
+        [new Uint8Array(6 * 1024 * 1024)],
+        "large.png",
+        { type: "image/png" },
+      );
+      const valid = new File(["hello"], "report.txt", { type: "text/plain" });
+      const files = [oversized, valid];
+      if (overflow) files.push(new File(["more"], "extra.txt"));
+      const { result } = renderHook(() => useFileUpload("ask"));
+      await act(async () => {
+        await result.current.handleDrop({
+          dataTransfer: { types: ["Files"], files },
+          preventDefault: jest.fn(),
+          stopPropagation: jest.fn(),
+        } as unknown as DragEvent);
+      });
+      expect(addUploadedFile).toHaveBeenCalledTimes(1);
+      expect(addUploadedFile.mock.calls[0][0].file.name).toBe(valid.name);
+      expect(generateS3UploadUrlAction).toHaveBeenCalledWith(
+        expect.objectContaining({ fileName: valid.name }),
+      );
+      expect(toast.error).toHaveBeenCalledWith(
+        expect.stringContaining("large.png"),
+      );
+      const truncation = expect.stringContaining("Only 1 file was added");
+      if (overflow) expect(toast.error).toHaveBeenCalledWith(truncation);
+      else expect(toast.error).not.toHaveBeenCalledWith(truncation);
+    },
+  );
+
   it("ignores internal sidebar task drags", async () => {
     const { result } = renderHook(() => useFileUpload("ask"));
     const event = {
