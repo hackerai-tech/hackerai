@@ -85,7 +85,7 @@ type ScheduleOwner = { serviceKey: string; userId: string };
 
 /**
  * GET's schedule list. The first read keeps its original timing. Only a raw
- * HTTP 502 without Retry-After, observed by this read's own signed transport
+ * HTTP 502 or 520 without Retry-After, observed by this read's signed transport
  * and surfaced by the SDK as a plain Error, may spend the request's single
  * retry. The retry, backoff included, is bounded and ends with `signal`.
  */
@@ -94,9 +94,10 @@ async function listSchedules(
   signal: AbortSignal,
   reserveRetry: () => boolean,
 ) {
-  let badGateway = false;
+  let retryStatus: 502 | 520 | undefined;
   const observe: ServiceQueryResponseObserver = ({ status, hasRetryAfter }) => {
-    badGateway = status === 502 && !hasRetryAfter;
+    retryStatus =
+      !hasRetryAfter && (status === 502 || status === 520) ? status : undefined;
   };
   try {
     return await getConvexClient(undefined, observe).query(
@@ -105,7 +106,7 @@ async function listSchedules(
     );
   } catch (error) {
     if (
-      !badGateway ||
+      retryStatus === undefined ||
       !(error instanceof Error) ||
       error.constructor !== Error ||
       signal.aborted ||
@@ -121,7 +122,7 @@ async function listSchedules(
   );
   let onAbort: (() => void) | undefined;
   const fields = {
-    reason: "bad_gateway",
+    reason: retryStatus === 520 ? "http_520" : "bad_gateway",
     retry_limit: 1,
     retry_window_ms: SCHEDULES_LIST_RETRY_WINDOW_MS,
   };

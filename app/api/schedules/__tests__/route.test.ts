@@ -771,9 +771,12 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     }
   });
 
-  it("retries one plain 502 from the list query and returns the current list", async () => {
+  it.each([
+    [502, "bad_gateway"],
+    [520, "http_520"],
+  ] as const)("recovers the list after HTTP %i", async (code, reason) => {
     arrange(HISTORY, clear);
-    arrange(LIST, status(502), success(current));
+    arrange(LIST, status(code), success(current));
 
     const started = retryStarted();
     const pending = get();
@@ -796,7 +799,7 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([
       {
         event: "schedules_list_read_retry",
-        reason: "bad_gateway",
+        reason,
         retry_limit: 1,
         retry_window_ms: 4_000,
       },
@@ -804,7 +807,7 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     expect(logs(infoSpy, "schedules_list_read_retry_result")).toEqual([
       {
         event: "schedules_list_read_retry_result",
-        reason: "bad_gateway",
+        reason,
         retry_limit: 1,
         retry_window_ms: 4_000,
         outcome: "read_succeeded",
@@ -813,9 +816,9 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     expect(errorSpy).not.toHaveBeenCalled();
   });
 
-  it("shares one retry per request: a recovered history read leaves the list 502 failing", async () => {
+  it.each([502, 520])("history retry blocks list %i retry", async (code) => {
     arrange(HISTORY, status(502), clear);
-    arrange(LIST, status(502), success(current));
+    arrange(LIST, status(code), success(current));
 
     const started = retryStarted("history_access_gate_read_retry");
     const pending = get();
@@ -835,6 +838,7 @@ describe("GET /api/schedules list read over the signed service transport", () =>
   });
 
   it.each([
+    ["520 with Retry-After", status(520, { "Retry-After": "1" })],
     ["502 with Retry-After", status(502, { "Retry-After": "1" })],
     [
       "502 with an interrupted response body",
@@ -896,9 +900,9 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     expect(mockMutation).not.toHaveBeenCalled();
   });
 
-  it("fails with the generic 500 after a second 502", async () => {
+  it.each([502, 520])("repeated list %i returns 500", async (code) => {
     arrange(HISTORY, clear);
-    arrange(LIST, status(502), status(502));
+    arrange(LIST, status(code), status(code));
 
     const started = retryStarted();
     const pending = get();
