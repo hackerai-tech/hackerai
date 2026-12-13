@@ -1,4 +1,9 @@
-import type { ExtraUsageDebit, RateLimitInfo } from "@/types";
+import { mergeIncludedDebits } from "./included-debit";
+import type {
+  ExtraUsageDebit,
+  IncludedUsageDebit,
+  RateLimitInfo,
+} from "@/types";
 import {
   billableCostDollarsToPoints,
   extraUsagePointsToIncludedPoints,
@@ -9,6 +14,7 @@ import {
 export type UsageSettlementState = {
   usageDeductionOutcomeUnknown?: boolean;
   includedPointsDeducted: number;
+  includedUsageDebit?: IncludedUsageDebit;
   extraUsagePointsDeducted: number;
   extraUsageDebits?: readonly ExtraUsageDebit[];
   uncoveredPoints: number;
@@ -26,6 +32,7 @@ export const createUsageSettlementState = (
 ): UsageSettlementState => {
   return {
     includedPointsDeducted: nonNegativePoints(rateLimitInfo.pointsDeducted),
+    includedUsageDebit: rateLimitInfo.includedUsageDebit,
     extraUsagePointsDeducted: nonNegativePoints(
       rateLimitInfo.extraUsagePointsDeducted,
     ),
@@ -39,12 +46,18 @@ export const getUsageSettlementInitialDeduction = (
   state: UsageSettlementState,
 ): Pick<
   RateLimitInfo,
-  "pointsDeducted" | "extraUsagePointsDeducted" | "extraUsageDebits"
+  | "pointsDeducted"
+  | "includedUsageDebit"
+  | "extraUsagePointsDeducted"
+  | "extraUsageDebits"
 > & {
   usageDeductionOutcomeUnknown?: boolean;
 } => ({
   pointsDeducted: state.includedPointsDeducted,
   extraUsagePointsDeducted: state.extraUsagePointsDeducted,
+  ...(state.includedUsageDebit && {
+    includedUsageDebit: state.includedUsageDebit,
+  }),
   ...(state.extraUsageDebits && { extraUsageDebits: state.extraUsageDebits }),
   ...(state.usageDeductionOutcomeUnknown && {
     usageDeductionOutcomeUnknown: true,
@@ -89,6 +102,10 @@ export const addUsageDeductionDelta = (
   state.includedPointsDeducted += nonNegativePoints(
     result.includedPointsDeducted,
   );
+  state.includedUsageDebit = mergeIncludedDebits(
+    state.includedUsageDebit,
+    result.includedUsageDebit,
+  );
   state.extraUsagePointsDeducted += nonNegativePoints(
     result.extraUsagePointsDeducted,
   );
@@ -107,6 +124,9 @@ export const addUsageDeductionDelta = (
   return {
     includedPointsDeducted: state.includedPointsDeducted,
     extraUsagePointsDeducted: state.extraUsagePointsDeducted,
+    ...(state.includedUsageDebit && {
+      includedUsageDebit: state.includedUsageDebit,
+    }),
     ...(state.extraUsageDebits && { extraUsageDebits: state.extraUsageDebits }),
     uncoveredPoints: state.uncoveredPoints,
     usageDeductionFailed: state.usageDeductionFailed,
@@ -131,6 +151,7 @@ export const replaceUsageSettlementState = (
   state.extraUsagePointsDeducted = nonNegativePoints(
     cumulativeResult.extraUsagePointsDeducted,
   );
+  state.includedUsageDebit = cumulativeResult.includedUsageDebit;
   state.extraUsageDebits = cumulativeResult.extraUsageDebits;
   state.uncoveredPoints = nonNegativePoints(cumulativeResult.uncoveredPoints);
   state.usageDeductionFailed =

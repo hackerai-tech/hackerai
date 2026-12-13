@@ -609,6 +609,12 @@ export type ChatMessage = UIMessage<MessageMetadata> & {
   sourceMessageId?: string;
 };
 
+/** Portion of an included deduction still held in its latest allowance cycle. */
+export type IncludedUsageDebit = {
+  cycleId: string;
+  remainingPoints: number;
+};
+
 /** Unrefunded points held against an applied wallet debit. */
 export type ExtraUsageDebit = {
   operationId: string;
@@ -627,6 +633,7 @@ export type RateLimitInfo = {
   monthly?: { remaining: number; limit: number; resetTime: Date };
   // Included-bucket points deducted for potential refund on error
   pointsDeducted?: number;
+  includedUsageDebit?: IncludedUsageDebit;
   // Extra usage points deducted (only set when extra usage balance was used)
   extraUsagePointsDeducted?: number;
   extraUsageDebits?: readonly ExtraUsageDebit[];

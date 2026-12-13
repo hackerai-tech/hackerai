@@ -38,6 +38,7 @@ if not held then
       redis.call("HDEL", key, "nextCycleAllocation")
     end
     tokens = allocation
+    redis.call("HDEL", key, "debitCycleId")
     -- A new allowance cycle has no debt from prior tier transitions.
     redis.call("HSET", key, "tierChangeConsumedOffset", 0)
     reset = refilledAt + interval
@@ -58,6 +59,16 @@ if held or periodEnd then
 else
   redis.call("PEXPIRE", key, math.max(1, reset - now + interval))
 end
+-- Payment resets replace the hash. Timer refills clear this field above.
+-- Assign ownership in the debit itself, never from a preceding balance peek.
+if deducted > 0 and ARGV[6] then
+  local cycleId = redis.call("HGET", key, "debitCycleId")
+  if not cycleId then
+    cycleId = ARGV[6]
+    redis.call("HSET", key, "debitCycleId", cycleId)
+  end
+  return {success and 1 or 0, tokens, reset, allocation, deducted, cycleId}
+end
 if allowPartial then
   return {success and 1 or 0, tokens, reset, allocation, deducted}
 end
@@ -75,19 +86,31 @@ export async function limitPaidBucket(
   if (!Number.isFinite(debit) || debit < 0) {
     throw new Error("Invalid paid usage debit");
   }
-  const [success, remaining, reset, limit, deducted] = await redis.eval<
-    [number, number, number, number, number],
-    [number, number, number, number, number?]
-  >(
-    PAID_BUCKET_LIMIT_SCRIPT,
-    [storageKey],
-    [tierMax, THIRTY_DAYS_MS, nowMs, Math.ceil(debit), allowPartial ? 1 : 0],
-  );
+  const [success, remaining, reset, limit, deducted, cycleId] =
+    await redis.eval<
+      [number, number, number, number, number, string],
+      [number, number, number, number, number?, string?]
+    >(
+      PAID_BUCKET_LIMIT_SCRIPT,
+      [storageKey],
+      [
+        tierMax,
+        THIRTY_DAYS_MS,
+        nowMs,
+        Math.ceil(debit),
+        allowPartial ? 1 : 0,
+        debit > 0 ? crypto.randomUUID() : "",
+      ],
+    );
   return {
     success: success === 1,
     remaining,
     reset,
     limit,
+    ...(cycleId &&
+      deducted && {
+        includedUsageDebit: { cycleId, remainingPoints: deducted },
+      }),
     ...(allowPartial && { deducted: deducted ?? 0 }),
   };
 }

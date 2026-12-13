@@ -3,6 +3,7 @@ import {
   addUsageDeductionDelta,
   createUsageSettlementState,
   getUnsettledUsagePoints,
+  getUsageSettlementInitialDeduction,
   shouldSettleUsageMidRun,
 } from "../usage-settlement";
 
@@ -66,6 +67,26 @@ describe("usage-settlement", () => {
       uncoveredPoints: 500,
       usageDeductionFailed: true,
       usageDeductionFailureReason: "insufficient_funds",
+    });
+  });
+
+  it("keeps all costs settled but only the latest cycle refundable", () => {
+    const state = createUsageSettlementState({
+      ...baseRateLimitInfo,
+      includedUsageDebit: { cycleId: "before", remainingPoints: 1000 },
+    });
+    for (const points of [10, 15]) {
+      addUsageDeductionDelta(state, {
+        includedPointsDeducted: points,
+        includedUsageDebit: { cycleId: "after", remainingPoints: points },
+        extraUsagePointsDeducted: 0,
+        uncoveredPoints: 0,
+        usageDeductionFailed: false,
+      });
+    }
+    expect(getUsageSettlementInitialDeduction(state)).toMatchObject({
+      pointsDeducted: 1025,
+      includedUsageDebit: { cycleId: "after", remainingPoints: 25 },
     });
   });
 
