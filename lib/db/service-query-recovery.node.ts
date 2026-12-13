@@ -39,6 +39,8 @@ serviceQueryRecoveryRuntime[serviceQueryRecoveryKey] = (admission) => {
     unmeasured_suspension_read: !!startup,
     // The run itself, never its startup check, a subagent or a web request.
     browser_handoff_edge_dns: !startup && scope.agentLongRun === true,
+    // The agent-long run's opted-in first check only.
+    suspension_read_http_520: !!startup && scope.agentLongRun === true,
   };
   if (admission && !admitted[admission]) return;
   // A startup check's retries also end at its stop or when the check returns.

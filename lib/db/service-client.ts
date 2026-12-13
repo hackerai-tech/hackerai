@@ -1,6 +1,7 @@
 import {
-  reserveEdgeDnsResponseRecovery,
+  reserveEdgeResponseRecovery,
   reserveServiceQueryRecovery,
+  type EdgeResponseRecoveryReason,
   type ServiceQueryRecoveryAttempt,
 } from "./service-query-recovery";
 import { abortableDelay } from "../utils/abortable-delay";
@@ -269,7 +270,7 @@ export function createServiceFetch(
         | "exhausted"
         | "canceled_or_deadline",
       remaining: number,
-      reason?: "cloudflare_1001_http_409",
+      reason?: EdgeResponseRecoveryReason,
     ) => {
       try {
         console.info(
@@ -290,7 +291,7 @@ export function createServiceFetch(
     /** The RPC's one extra physical attempt, from a reserved scope retry. */
     const retry = async (
       recovery: ServiceQueryRecoveryAttempt,
-      reason?: "cloudflare_1001_http_409",
+      reason?: EdgeResponseRecoveryReason,
     ) => {
       const retrySignal = AbortSignal.any([
         recovery.signal,
@@ -355,7 +356,7 @@ export function createServiceFetch(
         !init.signal?.aborted
       ) {
         // Only the first response; without a retry it reaches the SDK as is.
-        const recovery = reserveEdgeDnsResponseRecovery(
+        const recovery = reserveEdgeResponseRecovery(
           url,
           deployment,
           functionName,
@@ -363,8 +364,7 @@ export function createServiceFetch(
           received.response,
           received.text,
         );
-        if (recovery)
-          received = await retry(recovery, "cloudflare_1001_http_409");
+        if (recovery) received = await retry(recovery.attempt, recovery.reason);
       }
     } finally {
       clearTimeout(pendingWarning);
