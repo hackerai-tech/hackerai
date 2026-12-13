@@ -2300,6 +2300,7 @@ exit 7
     const [[command, options, ...internal]] = nonE2B.commands.run.mock.calls;
     expect(command).toContain("sleep 30");
     expect(options).toMatchObject({ background: true });
+    expect(options).not.toHaveProperty("retainOutput");
     expect(JSON.stringify(options)).not.toContain("terminal_tool");
     expect(internal).toEqual([undefined, "terminal_tool"]);
     expect(result.result.pid).toBe(1689);
@@ -2398,6 +2399,7 @@ exit 7
       // The launcher returns once the detached process records its PID; the
       // service itself is not an E2B command and has no deadline.
       expect(launcherOptions?.background).toBeUndefined();
+      expect(launcherOptions).not.toHaveProperty("retainOutput");
       expect(launcherOptions?.timeoutMs).toBeLessThanOrEqual(60_000);
       expect(background.result).toMatchObject({
         status: "running",
@@ -3795,5 +3797,159 @@ exit 7
 
     expect(result.result.error).toMatch(/spawn failed/);
     expect(ptySessionManager.list("chat-1")).toEqual([]);
+  });
+});
+
+describe("run_terminal_cmd — E2B foreground output retention", () => {
+  type StartOptions = {
+    background?: boolean;
+    retainOutput?: boolean;
+    onStdout?: (data: string) => void | Promise<void>;
+    onStderr?: (data: string) => void | Promise<void>;
+  };
+  type Chunk = readonly ["stdout" | "stderr", string];
+
+  // Mirrors e2b's CommandHandle: callbacks receive every chunk, while the
+  // handle and its result also accumulate stdout/stderr unless the command
+  // was started with `retainOutput: false`.
+  const makeSdkSandbox = (
+    chunks: readonly Chunk[],
+    exit: { exitCode: number; error?: string } = { exitCode: 0 },
+  ) => {
+    const handles: Array<{ stdout?: string; stderr?: string }> = [];
+    const write = jest.fn(async (_path: string, _data: string) => undefined);
+    const run = jest.fn(async (command: string, opts?: StartOptions) => {
+      if (!opts?.background) {
+        return {
+          stdout: command === "echo ready" ? "ready\n" : "",
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      const retained = opts.retainOutput === false ? undefined : "";
+      const handle = {
+        pid: 4321,
+        stdout: retained,
+        stderr: retained,
+        wait: async () => {
+          for (const [stream, data] of chunks) {
+            if (handle[stream] !== undefined) handle[stream] += data;
+            await (stream === "stdout" ? opts.onStdout : opts.onStderr)?.(data);
+          }
+          if (exit.exitCode !== 0) {
+            throw new (
+              CommandExitError as unknown as new (
+                message?: string,
+                exitCode?: number,
+              ) => Error
+            )(exit.error, exit.exitCode);
+          }
+          return { ...exit, stdout: handle.stdout, stderr: handle.stderr };
+        },
+        kill: jest.fn(async () => true),
+      };
+      handles.push(handle);
+      return handle;
+    });
+    const sandbox = {
+      jupyterUrl: "http://fake",
+      sandboxId: "sandbox-retention",
+      setTimeout: jest.fn(async () => undefined),
+      isRunning: jest.fn(async () => true),
+      files: { write, list: jest.fn(async () => []) },
+      commands: { run },
+    };
+    const startOptions = () =>
+      run.mock.calls.find(([, opts]) => opts?.background)?.[1];
+    return { sandbox, handles, write, startOptions };
+  };
+
+  const runForeground = async (sandbox: unknown) => {
+    const { context } = makeContext({ sandbox });
+    return (await runTool(createRunTerminalCmd(context), {
+      command: "scan target",
+      brief: "run scan",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    })) as { result: Record<string, unknown> & { output: string } };
+  };
+
+  test.each<[string, Chunk[], string]>([
+    [
+      "interleaved stdout and stderr",
+      [
+        ["stdout", "alpha\n"],
+        ["stderr", "warn: beta\n"],
+        ["stdout", "gamma\n"],
+      ],
+      "alpha\nwarn: beta\ngamma\n",
+    ],
+    ["whitespace-only output", [["stdout", "  \n"]], "  \n"],
+    ["no output", [], ""],
+  ])(
+    "reports %s from the streamed handler without SDK retention",
+    async (_label, chunks, expected) => {
+      const { sandbox, handles, startOptions } = makeSdkSandbox(chunks);
+
+      const result = await runForeground(sandbox);
+
+      expect(startOptions()).toMatchObject({
+        background: true,
+        retainOutput: false,
+      });
+      expect(handles).toHaveLength(1);
+      expect(handles[0].stdout).toBeUndefined();
+      expect(result.result).toMatchObject({
+        status: "completed",
+        processStarted: true,
+        exitCode: 0,
+        output: expected,
+      });
+      expect(result.result.error).toBeUndefined();
+    },
+  );
+
+  test.each([
+    [2, "exit status 2"],
+    [-1, "process terminated without exit status"],
+  ])(
+    "keeps streamed output and the SDK error for exit %d",
+    async (exitCode, error) => {
+      const { sandbox, handles } = makeSdkSandbox(
+        [
+          ["stdout", "partial\n"],
+          ["stderr", "fatal: boom\n"],
+        ],
+        { exitCode, error },
+      );
+
+      const result = await runForeground(sandbox);
+
+      expect(handles[0].stderr).toBeUndefined();
+      expect(result.result).toMatchObject({
+        status: "failed",
+        processStarted: true,
+        exitCode,
+        output: "partial\nfatal: boom\n",
+        error,
+      });
+    },
+  );
+
+  test("saves truncated output that the SDK did not retain", async () => {
+    const fullOutput = "streamed scan line\n".repeat(30_000);
+    const { sandbox, handles, write } = makeSdkSandbox([
+      ["stdout", fullOutput],
+    ]);
+
+    const result = await runForeground(sandbox);
+
+    expect(handles[0].stdout).toBeUndefined();
+    const saved = write.mock.calls.find(([, data]) => data === fullOutput);
+    expect(saved).toBeDefined();
+    expect(result.result.output).toContain(saved![0]);
+    expect(result.result.output.length).toBeLessThan(fullOutput.length);
+    expect(result.result).toMatchObject({ status: "completed", exitCode: 0 });
   });
 });
