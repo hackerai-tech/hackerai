@@ -949,19 +949,23 @@ function readUnprovenLaunchPath(error: object) {
   if (receipt?.[0] !== 1) return;
   const path = UNPROVEN_LAUNCH_PATHS.find((value) => value === receipt[1]);
   if (!path) return;
-  const source = readClosedOwnData(
-    readOwnDataValues(error, [STREAM_FENCE_PROCESS_ERROR_SOURCE_KEY])?.[0],
-    STREAM_FENCE_PROCESS_ERROR_SOURCE_KEYS,
-  );
+  // A proxy may replace the source while the origin is being rechecked.
+  const sameSource = () => {
+    const source = readClosedOwnData(
+      readOwnDataValues(error, [STREAM_FENCE_PROCESS_ERROR_SOURCE_KEY])?.[0],
+      STREAM_FENCE_PROCESS_ERROR_SOURCE_KEYS,
+    );
+    return source?.[0] === 1 && source[1] === "unproven_launch";
+  };
+  if (!sameSource()) return;
   const origin = readClosedOwnData(
     readOwnDataValues(error, [STREAM_FENCE_REJECTION_KEYS[1]])?.[0],
     STREAM_FENCE_ORIGIN_KEYS,
   );
   if (
-    source?.[0] === 1 &&
-    source[1] === "unproven_launch" &&
     origin?.[0] === 1 &&
-    origin[1] === STREAM_FENCE_PROCESS_ERROR_ORIGIN
+    origin[1] === STREAM_FENCE_PROCESS_ERROR_ORIGIN &&
+    sameSource()
   )
     return path;
 }
@@ -2077,12 +2081,15 @@ export function readDesktopStreamFenceProcessErrorSourceDiagnostic(
         UNPROVEN_LAUNCH_PROPERTY,
       ])?.[0];
       if (candidate !== undefined) {
+        // Require the same source on both sides of the origin read.
         const current = readOwnDataValues(source, [
           PROCESS_ERROR_SOURCE_PROPERTY,
           ...STREAM_FENCE_PROPERTIES,
+          PROCESS_ERROR_SOURCE_PROPERTY,
         ]);
         if (
           current?.[0] === processErrorSource &&
+          current.at(-1) === processErrorSource &&
           STREAM_FENCE_PROPERTIES.every(
             (key, index) => current[index + 1] === fence[key],
           )

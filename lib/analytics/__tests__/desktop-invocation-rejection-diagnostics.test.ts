@@ -4012,6 +4012,65 @@ describe("stream fence origin", () => {
       streamFenceProcessErrorSource: unproven,
       streamFenceUnprovenLaunch: launch,
     };
+    // Arm the trap only after the new path has been read. Earlier origin
+    // checks must see a stable unproven-launch source.
+    function changingSourceOnOrigin(
+      target: Record<string, unknown>,
+      path: string,
+      origin: string,
+      source: string,
+      replacement: unknown,
+    ) {
+      let armed = false;
+      return new Proxy(
+        { ...target },
+        {
+          getOwnPropertyDescriptor(object, key) {
+            if (key === path) armed = true;
+            if (armed && key === origin) object[source] = replacement;
+            return Reflect.getOwnPropertyDescriptor(object, key);
+          },
+        },
+      );
+    }
+
+    it("omits the launch path when the native origin read changes the source", () => {
+      const error = changingSourceOnOrigin(
+        launchError,
+        "streamFenceUnprovenLaunch",
+        "streamFence",
+        "streamFenceProcessErrorSource",
+        { version: 1, source: "process_error_cleanup" },
+      );
+      expect(parseNativeStreamFenceRejection(error)).toEqual({
+        message: STOP_UNCONFIRMED,
+        origin: "owner_process_error",
+        processErrorSource: "unproven_launch",
+      });
+    });
+
+    it("omits the launch path when the analytics origin read changes the source", () => {
+      const bag = changingSourceOnOrigin(
+        {
+          ...processErrorGroup,
+          [sourceKey]: "unproven_launch",
+          [launchKey]: launch.path,
+        },
+        launchKey,
+        "desktop_stream_fence_origin",
+        sourceKey,
+        "process_error_cleanup",
+      );
+      const fence = desktopStreamFenceDiagnostic(
+        authorizedUnknown,
+        stopUnconfirmed,
+        "owner_process_error",
+      );
+      expect(
+        readDesktopStreamFenceProcessErrorSourceDiagnostic(bag, fence, true),
+      ).toEqual({ [sourceKey]: "unproven_launch" });
+    });
+
     it("drops only an invalid launch path and never reads a getter", () => {
       const read = jest.fn(() => "unexpected_resume");
       for (const receipt of [
