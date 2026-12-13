@@ -1980,32 +1980,47 @@ describe("the Agent worker's first access check", () => {
     expect(recoveryOutcomes()).toEqual([]);
   });
 
-  it("ends a stalled retry at the existing deadline as a plain failure", async () => {
-    const fetch = transport(async (_path, attempt, init) => {
-      if (attempt === 1) throw unmeasured();
-      const signal = init!.signal!;
-      return new Promise<Response>((_resolve, reject) =>
-        signal.addEventListener("abort", () => reject(signal.reason), {
-          once: true,
-        }),
-      );
-    });
-    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
-    let stopped: boolean | undefined;
-    const startedAt = Date.now();
-    await inRun(async (stop) => {
-      outcome = await settle(firstCheck(stop.controller.signal));
-      stopped = stop.controller.signal.aborted;
-    });
-    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1_500);
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(stopped).toBe(false);
-    expect(outcome).toMatchObject({
-      status: "rejected",
-      reason: { message: expect.stringMatching(/timeout/i) },
-    });
-    expect(recoveryOutcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
-  });
+  // The native timeout and Date.now() can round the same interval differently.
+  // Drive only the retry deadline once the second request has started.
+  const expectRetryDeadline = async (
+    firstResponse: () => Response,
+    url = deployment,
+  ) => {
+    const deadline = new AbortController();
+    const timeout = jest
+      .spyOn(AbortSignal, "timeout")
+      .mockReturnValueOnce(deadline.signal);
+    try {
+      const fetch = transport(async (_path, attempt, init) => {
+        if (attempt === 1) return firstResponse();
+        const signal = init!.signal!;
+        return new Promise<Response>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+          deadline.abort(new DOMException("Timeout", "TimeoutError"));
+        });
+      }, url);
+      await inRun(async (stop) => {
+        const outcome = await settle(firstCheck(stop.controller.signal));
+        expect(timeout).toHaveBeenCalledWith(1_500);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(stop.controller.signal.aborted).toBe(false);
+        expect(outcome).toMatchObject({
+          status: "rejected",
+          reason: { message: expect.stringMatching(/timeout/i) },
+        });
+      });
+      expect(recoveryOutcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
+    } finally {
+      timeout.mockRestore();
+    }
+  };
+
+  it("ends a stalled retry at the existing deadline as a plain failure", () =>
+    expectRetryDeadline(() => {
+      throw unmeasured();
+    }));
 
   describe("on Cloudflare's HTTP 520 page from Production", () => {
     const production = "https://convex.haiusercontent.com";
@@ -2356,40 +2371,8 @@ describe("the Agent worker's first access check", () => {
       expect(outcome).toEqual({ status: "rejected", reason: "run cancelled" });
     });
 
-    it("ends a stalled retry at the existing deadline as a plain failure", async () => {
-      const deadline = new AbortController();
-      const timeout = jest
-        .spyOn(AbortSignal, "timeout")
-        .mockReturnValue(deadline.signal);
-      try {
-        const fetch = edge(async (_path, attempt, init) => {
-          if (attempt === 1) return originPage();
-          const signal = init!.signal!;
-          return new Promise<Response>((_resolve, reject) => {
-            signal.addEventListener("abort", () => reject(signal.reason), {
-              once: true,
-            });
-            deadline.abort(new DOMException("Timeout", "TimeoutError"));
-          });
-        });
-        let outcome: Awaited<ReturnType<typeof settle>> | undefined;
-        await inRun(async (stop) => {
-          outcome = await settle(firstCheck(stop.controller.signal));
-        });
-        expect(timeout).toHaveBeenCalledWith(1_500);
-        expect(fetch).toHaveBeenCalledTimes(2);
-        expect(outcome).toMatchObject({
-          status: "rejected",
-          reason: { message: expect.stringMatching(/timeout/i) },
-        });
-        expect(recoveryOutcomes()).toEqual([
-          "scheduled",
-          "canceled_or_deadline",
-        ]);
-      } finally {
-        timeout.mockRestore();
-      }
-    });
+    it("ends a stalled retry at the existing deadline as a plain failure", () =>
+      expectRetryDeadline(originPage, production));
   });
 });
 
