@@ -1138,6 +1138,9 @@ describe("createAgentPartialSavePost", () => {
           level: "warn",
           event: DENIED_EVENT,
           stage,
+          ...(stage === "chat_lookup" && {
+            lookup_result_v1: "owner_mismatch",
+          }),
         });
         // A denial is not a terminal failure or a save.
         expect(errorSpy).not.toHaveBeenCalled();
@@ -1231,6 +1234,110 @@ describe("createAgentPartialSavePost", () => {
         ).toBe(status >= 500);
       },
     );
+
+    describe("chat lookup result", () => {
+      // Counts reads so the diagnostic cannot re-read a record's owner.
+      const ownerRecord = (readOwner: () => string) => {
+        const record = {
+          ownerReads: 0,
+          get user_id() {
+            record.ownerReads += 1;
+            return readOwner();
+          },
+        };
+        return record;
+      };
+      const lookups = [
+        ["a missing chat", () => null, "missing"],
+        [
+          "another owner's chat",
+          () => ownerRecord(() => "PRIVATE_OWNER_CANARY"),
+          "owner_mismatch",
+        ],
+        // Only the route's own null and owner checks are labelled.
+        ["an undefined lookup result", () => undefined, undefined],
+        ["a record without an owner", () => ({}), undefined],
+        ["a malformed owner", () => ({ user_id: 17 }), undefined],
+        ["an empty owner", () => ownerRecord(() => ""), undefined],
+        [
+          "a non-record lookup result",
+          () => "PRIVATE_LOOKUP_CANARY",
+          undefined,
+        ],
+        [
+          "a typed 403 thrown by the lookup",
+          () => {
+            throw new ChatSDKError("forbidden:chat");
+          },
+          undefined,
+        ],
+        [
+          "a typed 403 thrown by the owner field",
+          () =>
+            ownerRecord(() => {
+              throw new ChatSDKError("forbidden:chat");
+            }),
+          undefined,
+        ],
+      ] as const;
+
+      it.each(
+        lookups.flatMap(([name, lookup, label]) => [
+          [name, "working", lookup, label] as const,
+          [name, "throwing", lookup, label] as const,
+        ]),
+      )(
+        "returns the same 403 for %s with a %s logger and a bounded receipt",
+        async (_name, logger, lookup, label) => {
+          const { createAgentPartialSavePost } =
+            await import("@/lib/api/agent-partial-save-route");
+          mockGetUserID.mockResolvedValue(diagnosticUser as never);
+          let looked: unknown;
+          mockGetChatById.mockImplementation((async () => {
+            looked = lookup();
+            return looked;
+          }) as never);
+          const expectedBody = await new ChatSDKError("forbidden:chat")
+            .toResponse()
+            .json();
+          if (logger === "throwing")
+            warnSpy.mockImplementation(() => {
+              throw new Error("logger unavailable");
+            });
+
+          const response = await createAgentPartialSavePost()(
+            request(diagnosticBody, { "x-vercel-id": diagnosticRequestId }),
+          );
+
+          expect(response.status).toBe(403);
+          expect(await response.json()).toEqual(expectedBody);
+          expect(warnSpy).toHaveBeenCalledTimes(1);
+          expect(JSON.parse(String(warnSpy.mock.calls[0][0]))).toEqual({
+            level: "warn",
+            event: DENIED_EVENT,
+            stage: "chat_lookup",
+            ...(label && { lookup_result_v1: label }),
+          });
+          if (looked && typeof looked === "object" && "ownerReads" in looked)
+            expect(looked.ownerReads).toBe(1);
+          expect(errorSpy).not.toHaveBeenCalled();
+          expect(infoSpy).not.toHaveBeenCalled();
+          expect(mockVerifyAgentRunCorrelationToken).not.toHaveBeenCalled();
+          expect(mockRetrieveRun).not.toHaveBeenCalled();
+          expect(mockSaveMessage).not.toHaveBeenCalled();
+          expect(mockUpdateChat).not.toHaveBeenCalled();
+          const logged = JSON.stringify(warnSpy.mock.calls);
+          for (const secret of [
+            "PRIVATE_",
+            diagnosticUser,
+            diagnosticBody.chatId,
+            diagnosticBody.triggerRunId,
+            diagnosticRequestId,
+          ])
+            expect(logged).not.toContain(secret);
+        },
+      );
+    });
 
     it("records no denial receipt for a 400 request rejection", async () => {
       const { createAgentPartialSavePost } =
