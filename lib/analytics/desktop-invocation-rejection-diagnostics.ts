@@ -666,6 +666,15 @@ const STREAM_FENCE_PROCESS_ERROR_SOURCES = [
 export type DesktopStreamFenceProcessErrorSource =
   (typeof STREAM_FENCE_PROCESS_ERROR_SOURCES)[number];
 
+// Which branch first fenced an unproven launch. Neither path establishes
+// whether a process ran or survived.
+const UNPROVEN_LAUNCH_PATHS = [
+  "unexpected_resume",
+  "cleanup_unconfirmed",
+] as const;
+export type DesktopStreamFenceUnprovenLaunchPath =
+  (typeof UNPROVEN_LAUNCH_PATHS)[number];
+
 /** A closed class of the last step the owner matched by a timed-out explicit
  * cancellation wait had published when that timeout first set the fence, or
  * `released` once that owner's registration was gone. It names the owner's
@@ -759,6 +768,7 @@ const STREAM_FENCE_STOP_REQUEST_SOURCE_KEY = "streamFenceStopRequestSource";
 const STREAM_FENCE_DARWIN_STOP_KEY = "streamFenceDarwinStop";
 const STREAM_FENCE_WINDOWS_LEADER_WAIT_KEY = "streamFenceWindowsLeaderWait";
 const STREAM_FENCE_WINDOWS_LEADER_WAIT_KEYS = ["version", "state"] as const;
+const UNPROVEN_LAUNCH_KEY = "streamFenceUnprovenLaunch";
 const STREAM_FENCE_PROCESS_ERROR_SOURCE_KEY = "streamFenceProcessErrorSource";
 const STREAM_FENCE_PROCESS_ERROR_SOURCE_KEYS = ["version", "source"] as const;
 const STREAM_FENCE_WINDOWS_LEADER_STATES = [
@@ -815,6 +825,7 @@ export interface NativeStreamFenceRejection {
   /** Present only beside an `owner_process_error` origin, for the closed v1
    * `streamFenceProcessErrorSource` sibling. */
   readonly processErrorSource?: DesktopStreamFenceProcessErrorSource;
+  readonly unprovenLaunchPath?: DesktopStreamFenceUnprovenLaunchPath;
 }
 
 /** The closed v1 Darwin stop in `receipt`, exactly `{ version: 1, source,
@@ -928,6 +939,33 @@ function nativeTimeoutCleanupUnchanged(
   );
 }
 
+/** Validate the extra receipt independently so a malformed path cannot
+ * discard the original rejection or its existing source. */
+function readUnprovenLaunchPath(error: object) {
+  const receipt = readClosedOwnData(
+    readOwnDataValues(error, [UNPROVEN_LAUNCH_KEY])?.[0],
+    ["version", "path"],
+  );
+  if (receipt?.[0] !== 1) return;
+  const path = UNPROVEN_LAUNCH_PATHS.find((value) => value === receipt[1]);
+  if (!path) return;
+  const source = readClosedOwnData(
+    readOwnDataValues(error, [STREAM_FENCE_PROCESS_ERROR_SOURCE_KEY])?.[0],
+    STREAM_FENCE_PROCESS_ERROR_SOURCE_KEYS,
+  );
+  const origin = readClosedOwnData(
+    readOwnDataValues(error, [STREAM_FENCE_REJECTION_KEYS[1]])?.[0],
+    STREAM_FENCE_ORIGIN_KEYS,
+  );
+  if (
+    source?.[0] === 1 &&
+    source[1] === "unproven_launch" &&
+    origin?.[0] === 1 &&
+    origin[1] === STREAM_FENCE_PROCESS_ERROR_ORIGIN
+  )
+    return path;
+}
+
 /** The opted-in authorized stream command's rejection for its exact
  * unconfirmed stop: a plain object whose only own properties are the data
  * properties `message`, exactly the public fence message, and `streamFence`,
@@ -961,7 +999,8 @@ function nativeTimeoutCleanupUnchanged(
  * `{ version: 1, source }` with a listed source, is read only beside an
  * `owner_process_error` origin; a malformed one, one beside any other origin,
  * or one whose read changed that validated fence keeps every other parsed
- * receipt. Never throws; a getter never runs. */
+ * receipt. Only that source's unproven launch may carry a separately
+ * requested launch path. Never throws; a getter never runs. */
 export function parseNativeStreamFenceRejection(
   error: unknown,
 ): NativeStreamFenceRejection | null {
@@ -973,6 +1012,7 @@ export function parseNativeStreamFenceRejection(
     sibling && own?.includes(STREAM_FENCE_DARWIN_STOP_KEY) === true;
   const leaderWaitSibling =
     own?.includes(STREAM_FENCE_WINDOWS_LEADER_WAIT_KEY) === true;
+  const launchSibling = own?.includes(UNPROVEN_LAUNCH_KEY) === true;
   const processErrorSourceSibling =
     own?.includes(STREAM_FENCE_PROCESS_ERROR_SOURCE_KEY) === true;
   const phaseSibling = own?.includes(STREAM_FENCE_OWNER_PHASE_KEY) === true;
@@ -987,6 +1027,7 @@ export function parseNativeStreamFenceRejection(
         (darwinSibling ? 1 : 0) +
         (leaderWaitSibling ? 1 : 0) +
         (processErrorSourceSibling ? 1 : 0) +
+        (launchSibling ? 1 : 0) +
         (phaseSibling ? 1 : 0) +
         (sourceSibling ? 1 : 0) ||
     !STREAM_FENCE_REJECTION_KEYS.every((key) => own.includes(key))
@@ -1119,8 +1160,13 @@ export function parseNativeStreamFenceRejection(
           (known) => known === processErrorSourceReceipt?.[1],
         )
       : undefined;
+  const unprovenLaunchPath =
+    launchSibling && processErrorSource === "unproven_launch"
+      ? readUnprovenLaunchPath(error as object)
+      : undefined;
   return Object.freeze({
     message: STOP_UNCONFIRMED_MESSAGE,
+    ...(unprovenLaunchPath && { unprovenLaunchPath }),
     origin,
     ...(cleanupFailure && { cleanupFailure }),
     ...(windowsTaskkill && { windowsTaskkill }),
@@ -1293,12 +1339,14 @@ const WINDOWS_LEADER_WAIT_PROPERTIES = [
   "desktop_stream_fence_windows_leader_wait_state",
 ] as const satisfies readonly (keyof DesktopStreamFenceWindowsLeaderWaitDiagnostic)[];
 
-/** One closed property: which native path recorded an
- * `owner_process_error` fence. */
+/** Native process-error source and, when supplied, its first launch path. */
 export interface DesktopStreamFenceProcessErrorSourceDiagnostic {
+  readonly desktop_stream_fence_unproven_launch_path_v1?: DesktopStreamFenceUnprovenLaunchPath;
   readonly desktop_stream_fence_process_error_source_v1: DesktopStreamFenceProcessErrorSource;
 }
 
+const UNPROVEN_LAUNCH_PROPERTY =
+  "desktop_stream_fence_unproven_launch_path_v1" satisfies keyof DesktopStreamFenceProcessErrorSourceDiagnostic;
 const PROCESS_ERROR_SOURCE_PROPERTY =
   "desktop_stream_fence_process_error_source_v1" satisfies keyof DesktopStreamFenceProcessErrorSourceDiagnostic;
 
@@ -1316,6 +1364,7 @@ export const DESKTOP_STREAM_FENCE_PROPERTIES: ReadonlySet<string> = new Set([
   ...STREAM_FENCE_RENDERER_CANCEL_PROPERTIES,
   ...WINDOWS_LEADER_WAIT_PROPERTIES,
   PROCESS_ERROR_SOURCE_PROPERTY,
+  UNPROVEN_LAUNCH_PROPERTY,
 ]);
 
 /** The Windows taskkill group's own properties. Any one present, valid or not,
@@ -1976,15 +2025,21 @@ export function readDesktopStreamFenceWindowsLeaderWaitDiagnostic(
 export function desktopStreamFenceProcessErrorSourceDiagnostic(
   fence: DesktopStreamFenceDiagnostic | null,
   source: unknown,
+  launchPath?: unknown,
 ): DesktopStreamFenceProcessErrorSourceDiagnostic | null {
   if (fence?.desktop_stream_fence_origin !== STREAM_FENCE_PROCESS_ERROR_ORIGIN)
     return null;
   const known = STREAM_FENCE_PROCESS_ERROR_SOURCES.find(
     (value) => value === source,
   );
-  return known
-    ? Object.freeze({ [PROCESS_ERROR_SOURCE_PROPERTY]: known })
-    : null;
+  if (!known) return null;
+  const path =
+    known === "unproven_launch" &&
+    UNPROVEN_LAUNCH_PATHS.find((value) => value === launchPath);
+  return Object.freeze({
+    [PROCESS_ERROR_SOURCE_PROPERTY]: known,
+    ...(path && { [UNPROVEN_LAUNCH_PROPERTY]: path }),
+  });
 }
 
 /** Read the process error source property from the property bag that `fence`
@@ -2015,9 +2070,30 @@ export function readDesktopStreamFenceProcessErrorSourceDiagnostic(
       )
     )
       return null;
+    // The path is optional. Keep the validated source if the extra read fails.
+    let path: unknown;
+    if (processErrorSource === "unproven_launch") {
+      const candidate = readOwnDataValues(source, [
+        UNPROVEN_LAUNCH_PROPERTY,
+      ])?.[0];
+      if (candidate !== undefined) {
+        const current = readOwnDataValues(source, [
+          PROCESS_ERROR_SOURCE_PROPERTY,
+          ...STREAM_FENCE_PROPERTIES,
+        ]);
+        if (
+          current?.[0] === processErrorSource &&
+          STREAM_FENCE_PROPERTIES.every(
+            (key, index) => current[index + 1] === fence[key],
+          )
+        )
+          path = candidate;
+      }
+    }
     return desktopStreamFenceProcessErrorSourceDiagnostic(
       fence,
       processErrorSource,
+      path,
     );
   } catch {
     return null;

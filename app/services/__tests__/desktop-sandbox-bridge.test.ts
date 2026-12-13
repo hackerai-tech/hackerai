@@ -15650,6 +15650,71 @@ describe("native authorization send receipt", () => {
         desktop_stream_fence_origin: "owner_process_error",
       };
       const sourceKey = "desktop_stream_fence_process_error_source_v1";
+      const launchKey = "desktop_stream_fence_unproven_launch_path_v1";
+
+      it.each([
+        ["windows", "unexpected_resume"],
+        ["windows", "cleanup_unconfirmed"],
+        ["darwin", "unexpected_resume"],
+        ["windows", "PRIVATE"],
+      ] as const)(
+        "limits the launch path to acknowledged Windows receipts (%s, %s)",
+        async (nativeOs, path) => {
+          const { calls, replies } = await run(
+            () =>
+              Promise.reject({
+                ...fenced(processError),
+                streamFenceProcessErrorSource: {
+                  version: 1,
+                  source: "unproven_launch",
+                },
+                streamFenceUnprovenLaunch: { version: 1, path },
+              }),
+            { version: "0.0.110", nativeOs },
+          );
+          expect(calls[0].includeStreamFenceUnprovenLaunch).toBe(
+            nativeOs === "windows" ? true : undefined,
+          );
+          expect(calls[0].message).not.toHaveProperty(
+            "includeStreamFenceUnprovenLaunch",
+          );
+          expect(sequencedFrames(replies[0])).toEqual([
+            expect.objectContaining({
+              type: "error",
+              message: stopUnconfirmed,
+            }),
+          ]);
+          expect(JSON.stringify(replies)).not.toContain(path);
+          const [final] = finals();
+          expect(final.properties).toMatchObject({
+            ...processErrorGroup,
+            [sourceKey]: "unproven_launch",
+          });
+          const sanitize = (override: Record<string, unknown>) =>
+            sanitizeDesktopAckEvent({
+              ...final,
+              properties: { ...final.properties, ...override },
+            }).properties;
+          const kept = sanitize({});
+          if (nativeOs === "windows" && path !== "PRIVATE") {
+            expect(final.properties?.[launchKey]).toBe(path);
+            expect(kept?.[launchKey]).toBe(path);
+            for (const override of [
+              { terminalAcknowledged: false },
+              { [sourceKey]: "process_error_cleanup" },
+              { [sourceKey]: undefined },
+              { desktop_stream_fence_origin: "owner_timeout" },
+              { [launchKey]: "PRIVATE" },
+            ])
+              expect(sanitize(override)).not.toHaveProperty(launchKey);
+          } else {
+            expect(final.properties).not.toHaveProperty(launchKey);
+            expect(kept).not.toHaveProperty(launchKey);
+          }
+          expect(JSON.stringify([final, kept])).not.toContain("PRIVATE");
+        },
+      );
+
       const sourceGetter = () => {
         const hostile = { ...fenced(processError) } as Record<string, unknown>;
         Object.defineProperty(hostile, "streamFenceProcessErrorSource", {
