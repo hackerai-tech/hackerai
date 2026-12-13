@@ -396,6 +396,12 @@ function frameBridgeSdkFields(context?: BrowserCaptureFailureContext) {
   };
 }
 
+const STATUS_SCRIPT_SELECTIONS = new Set<unknown>([
+  "staged_shm",
+  "staged_tmp",
+  "inline",
+]);
+
 type PreviewGetStage =
   | "resolve_session"
   | "connect_sandbox"
@@ -432,8 +438,10 @@ const unavailableGet = (
       capture_completed_open_preconnect_held_v1: completedOpenPreconnectHeld,
       // Appended after that, in a slot still left.
       capture_live_other_preconnect_held_v1: liveOtherPreconnectHeld,
-      // Appended after that, last of all, in a slot still left.
+      // Appended after that, in a slot still left.
       capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
+      // Appended after that, last of all, in a slot still left.
+      capture_status_script_v1: statusScript,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
       capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
       // A route decision input, not part of the unavailable event.
@@ -627,7 +635,7 @@ const unavailableGet = (
           capture_live_other_preconnect_held_v1: liveOtherPreconnectHeld,
         }),
     };
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const overlapFields = {
       ...liveOtherFields,
       // Only a fresh GET's multi-held live-other status deadline, with or without a
       // negotiated deferral, in a slot left after every other field.
@@ -640,6 +648,21 @@ const unavailableGet = (
         Object.keys(liveOtherFields).length <
           MAX_BROWSER_PREVIEW_LOG_FIELDS && {
           capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
+        }),
+    };
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...overlapFields,
+      // Only beside a logged status wait marker with the rpc_deadline origin, in
+      // a slot left after every other field, so it never displaces one.
+      ...(stage === "capture_frame" &&
+        STATUS_SCRIPT_SELECTIONS.has(statusScript) &&
+        overlapFields.capture_error_kind === "timeout" &&
+        overlapFields.capture_stage === "stream_status" &&
+        overlapFields.capture_sdk_command_phase === "wait" &&
+        overlapFields.capture_sdk_wait_timeout_origin_v1 === "rpc_deadline" &&
+        typeof overlapFields.capture_sdk_wait_progress_v1 === "string" &&
+        Object.keys(overlapFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_status_script_v1: statusScript,
         }),
     });
     after(async () => {

@@ -880,6 +880,66 @@ it("logs the failed-OPEN queue state in the final spare slot only, displacing no
   }
 });
 
+/** An SDK rpc_deadline status wait rejection beside its sampled marker. */
+const statusScriptContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "stream_status",
+  capture_error_kind: "timeout",
+  capture_command_exit_code: "none",
+  capture_sdk_command_diagnostic_version: 1,
+  capture_sdk_command_phase: "wait",
+  capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+  capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+  capture_status_script_v1: "staged_tmp",
+};
+
+it.each<[string, Record<string, unknown>]>([
+  ["a different error", { capture_error_kind: "other_error" }],
+  ["an unknown selection", { capture_status_script_v1: "PRIVATE_PATH" }],
+  ["no logged marker", { capture_sdk_wait_progress_v1: undefined }],
+  ["a start rejection", { capture_sdk_command_phase: "start" }],
+  ["another origin", { capture_sdk_wait_timeout_origin_v1: "rpc_canceled" }],
+  ["another stage", { capture_stage: "frame_bridge" }],
+])("omits the status script selection for %s", async (_case, overrides) => {
+  const fields = await failedOpenGet(
+    { ...statusScriptContext, ...overrides },
+    "",
+    false,
+  );
+  expect(fields).toHaveProperty("failure_stage", "capture_frame");
+  expect(fields).not.toHaveProperty("capture_status_script_v1");
+});
+
+it("logs the status script selection in the final spare slot only", async () => {
+  const filler = (count: number) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+    );
+  const base = await failedOpenGet(statusScriptContext, "", false);
+  expect(Object.entries(base).at(-1)).toEqual([
+    "capture_status_script_v1",
+    "staged_tmp",
+  ]);
+  const others = Object.keys(base).length - 1;
+  for (const [count, keeps] of [
+    [71 - others, true],
+    [72 - others, false],
+  ] as const) {
+    jest.mocked(phLogger.info).mockClear();
+    const fields = await failedOpenGet(
+      { ...filler(count), ...statusScriptContext },
+      "",
+      false,
+    );
+    expect(Object.keys(fields)).toHaveLength(72);
+    expect(fields).toMatchObject({
+      ...filler(count),
+      capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+      request_id: previewRequestId,
+    });
+    expect("capture_status_script_v1" in fields).toBe(keeps);
+  }
+});
+
 /** The helper's typed completed-OPEN status deadline, with its delivered progress. */
 const completedOpenContext: Partial<BrowserCaptureFailureContext> = {
   capture_stage: "stream_status",

@@ -18,6 +18,8 @@ import {
   BrowserPreviewUnavailable,
   browserSandboxIdentityFailureContext,
   browserSandboxLookupFailureContext,
+  BROWSER_DAEMON_SCRIPT_HASH,
+  clearStagedBrowserScriptsForTesting,
 } from "@/lib/ai/browser-handoff/server";
 import { browserBridgeCommand } from "@/lib/ai/browser-handoff/bridge-program";
 import sharp from "sharp";
@@ -2056,13 +2058,14 @@ describe("GET status wait progress", () => {
   };
   const connect = (
     run: (command: string, options?: Record<string, unknown>) => unknown,
+    write?: (path: string) => Promise<unknown>,
   ) => {
     jest.mocked(Sandbox.getInfo).mockResolvedValue({
       state: "running",
       metadata: VALID,
     } as never);
     jest.mocked(Sandbox.connect).mockResolvedValue({
-      files: { read: async () => "default\n" },
+      files: { read: async () => "default\n", ...(write && { write }) },
       commands: { run },
     } as never);
   };
@@ -2634,6 +2637,8 @@ describe("GET status wait progress", () => {
       ackAt = 1_200,
       rejectAt = 8_100,
       start,
+      write,
+      stagedMiss = false,
     }: {
       early?: Chunk[];
       late?: Chunk[];
@@ -2644,6 +2649,10 @@ describe("GET status wait progress", () => {
       ackAt?: number;
       rejectAt?: number;
       start?: () => unknown;
+      // Staging writes; omitted, the sandbox has none and runs inline.
+      write?: (path: string) => Promise<unknown>;
+      // The first attempt's wait settles with the staged-script-missing exit.
+      stagedMiss?: boolean;
     }) {
       let now = startAt;
       const clockReads = jest
@@ -2652,9 +2661,15 @@ describe("GET status wait progress", () => {
       let buffered = "";
       const callbackResults: unknown[] = [];
       let deliver = (_chunk: Chunk) => {};
+      let misses = stagedMiss ? 1 : 0;
       const handle = {
         pid: 1,
         wait: jest.fn(async () => {
+          if (misses-- > 0) {
+            // The retry starts on the same clock.
+            now = startAt;
+            return { exitCode: 86, stdout: "", stderr: "" };
+          }
           for (const chunk of late) deliver(chunk);
           now = rejectAt;
           throw error();
@@ -2681,7 +2696,7 @@ describe("GET status wait progress", () => {
           return handle;
         },
       );
-      connect(run);
+      connect(run, write);
       const response = await get(request(), routeContext());
       return { response, run, wait: handle.wait, clockReads, callbackResults };
     }
@@ -2721,10 +2736,12 @@ describe("GET status wait progress", () => {
           capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
           capture_sdk_write_progress_delivery_v1: bucket,
         });
-        // Appended after every existing field, so it displaces none.
-        expect(Object.keys(fields).at(-1)).toBe(
-          "capture_sdk_write_progress_delivery_v1",
-        );
+        // Appended after every existing field, so it displaces none; only
+        // the script selection follows it.
+        expect(Object.entries(fields).slice(-2)).toEqual([
+          ["capture_sdk_write_progress_delivery_v1", bucket],
+          ["capture_status_script_v1", "inline"],
+        ]);
         expect(JSON.stringify(fields)).not.toMatch(LEAKED);
       },
     );
@@ -2808,6 +2825,7 @@ describe("GET status wait progress", () => {
         expect(fields).not.toHaveProperty(
           "capture_sdk_write_progress_delivery_v1",
         );
+        expect(fields).not.toHaveProperty("capture_status_script_v1");
         expect(JSON.stringify(fields)).not.toMatch(LEAKED);
       },
     );
@@ -2987,6 +3005,7 @@ describe("GET status wait progress", () => {
         capture_sdk_command_diagnostic_version: 1,
         capture_sdk_command_phase: "start",
       });
+      expect(fields).not.toHaveProperty("capture_status_script_v1");
     });
 
     it("omits the delivery for a delivered helper exit", async () => {
@@ -3004,6 +3023,89 @@ describe("GET status wait progress", () => {
       const { fields } = loggedEvent();
       expect(progressFields(fields)).toEqual({
         capture_sdk_delivered_exit_progress_v1: "write_deadline",
+      });
+      expect(fields).not.toHaveProperty("capture_status_script_v1");
+    });
+
+    describe("status script selection", () => {
+      const SHM = `/dev/shm/hackerai-bh-daemon-${BROWSER_DAEMON_SCRIPT_HASH}.js`;
+      const TMP = `/tmp/hackerai-bh-daemon-${BROWSER_DAEMON_SCRIPT_HASH}.js`;
+      // The staging cache is per process; each case stages from scratch.
+      beforeEach(() => clearStagedBrowserScriptsForTesting());
+      afterAll(() => clearStagedBrowserScriptsForTesting());
+      /** Staging writes that succeed only for the given paths, in order of calls. */
+      const writes = (...accepted: Array<string | null>) => {
+        const results = [...accepted];
+        return jest.fn(async (path: string) => {
+          if (results.shift() !== path) throw new Error(`PRIVATE ${path}`);
+        });
+      };
+
+      it.each<[string, Parameters<typeof deliveringGet>[0], string, string]>([
+        ["the /dev/shm helper", { write: writes(SHM) }, "staged_shm", SHM],
+        ["the /tmp fallback", { write: writes(null, TMP) }, "staged_tmp", TMP],
+        ["no staging writer", {}, "inline", "node -e"],
+        ["failed staging", { write: writes(null, null) }, "inline", "node -e"],
+        [
+          "a staged miss whose rewrite falls back to /tmp",
+          { write: writes(SHM, null, TMP), stagedMiss: true },
+          "staged_tmp",
+          TMP,
+        ],
+        [
+          "a staged miss whose rewrite fails",
+          { write: writes(SHM, null, null), stagedMiss: true },
+          "inline",
+          "node -e",
+        ],
+      ])(
+        "appends the final attempt's selection for %s last",
+        async (_case, input, selection, command) => {
+          const { response, run, wait } = await deliveringGet({
+            ...input,
+            late: [{ at: 2_000, data: WRITE_PREFIX }],
+          });
+
+          expect(response.status).toBe(503);
+          expect(await response.json()).toEqual({ state: "disconnected" });
+          const attempts = input.stagedMiss ? 2 : 1;
+          expect(run).toHaveBeenCalledTimes(attempts);
+          expect(wait).toHaveBeenCalledTimes(attempts);
+          // The selection the reported command was built from.
+          expect(run.mock.calls.at(-1)![0]).toContain(command);
+          const { fields } = loggedEvent();
+          expect(progressFields(fields)).toEqual({
+            capture_sdk_command_diagnostic_version: 1,
+            capture_sdk_command_phase: "wait",
+            capture_sdk_start_ack_latency: "lt1s",
+            capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+            capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+            capture_sdk_write_progress_delivery_v1: "lt3s",
+          });
+          expect(Object.entries(fields).at(-1)).toEqual([
+            "capture_status_script_v1",
+            selection,
+          ]);
+          expect(Object.keys(fields).length).toBeLessThanOrEqual(72);
+          expect(JSON.stringify(fields)).not.toMatch(
+            /PRIVATE|hp1|likely due|timeoutMs|\/dev\/shm|\/tmp|hackerai-bh/,
+          );
+        },
+      );
+
+      it.each<[string, () => unknown]>([
+        ["a canceled request", () => sdkTimeout("rpc_canceled")],
+        ["an unclassified TimeoutError", () => timeout()],
+      ])("omits the selection for %s", async (_case, error) => {
+        await deliveringGet({
+          error,
+          write: writes(SHM),
+          late: [{ at: 2_000, data: WRITE_PREFIX }],
+        });
+
+        const { fields } = loggedEvent();
+        expect(fields).toHaveProperty("capture_sdk_wait_progress_v1");
+        expect(fields).not.toHaveProperty("capture_status_script_v1");
       });
     });
   });

@@ -779,7 +779,20 @@ type StatusCommandRejection = {
   timeoutOrigin?: StatusWaitTimeoutOrigin;
   deliveredExitProgress?: StatusProgressLabel;
   writeProgressDelivery?: StatusDeliveryElapsedLabel;
+  statusScript?: StatusScriptSelection;
 };
+
+/** Which daemon-script selection the final attempt's command was built from. */
+type StatusScriptSelection = "staged_shm" | "staged_tmp" | "inline";
+
+function statusScriptSelection(
+  path: string | null,
+): StatusScriptSelection | undefined {
+  if (path === null) return "inline";
+  if (path === STAGED_SCRIPTS.daemon.primaryPath) return "staged_shm";
+  if (path === STAGED_SCRIPTS.daemon.fallbackPath) return "staged_tmp";
+  return undefined;
+}
 
 type StatusProgressLabel =
   | (typeof BROWSER_DAEMON_PROGRESS_SEQUENCES)[keyof typeof BROWSER_DAEMON_PROGRESS_SEQUENCES]
@@ -1083,6 +1096,10 @@ export async function getPrivateStreamPort(
         } catch {
           /* Optional timing cannot replace the SDK rejection. */
         }
+        const statusScript =
+          timeoutOrigin === "rpc_deadline" && progress !== undefined
+            ? statusScriptSelection(stagedPath)
+            : undefined;
         report({
           error,
           phase: "wait",
@@ -1094,6 +1111,7 @@ export async function getPrivateStreamPort(
           ...(timeoutOrigin !== undefined && { timeoutOrigin }),
           ...(deliveredExitProgress !== undefined && { deliveredExitProgress }),
           ...(writeProgressDelivery !== undefined && { writeProgressDelivery }),
+          ...(statusScript !== undefined && { statusScript }),
         });
         throw error;
       }
@@ -1542,6 +1560,10 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // monotonic clock. Not guest write, daemon receipt or transport latency, and
   // not a cause. Absent is unmeasured, never "not delivered".
   capture_sdk_write_progress_delivery_v1?: StatusDeliveryElapsedLabel;
+  // Same rpc_deadline wait rejection beside that marker only: whether the final
+  // attempt's command was built from the staged /dev/shm or /tmp daemon helper
+  // path or the inline program. A selection, not execution or a cause.
+  capture_status_script_v1?: StatusScriptSelection;
   // Fresh_read only: the SDK read call or converting its result, with the SDK
   // projection only for sdk_read. Absent means unmeasured (other stages, older
   // builds, or a cleanup exception that replaced the failure), never none.
@@ -2771,6 +2793,7 @@ export async function captureBrowserFrame(
         | "capture_sdk_wait_progress_v1"
         | "capture_sdk_wait_timeout_origin_v1"
         | "capture_sdk_write_progress_delivery_v1"
+        | "capture_status_script_v1"
       > = {};
       try {
         // Only this exact SDK rejection; an exit already proves a returned handle.
@@ -2781,8 +2804,13 @@ export async function captureBrowserFrame(
           !(error instanceof CommandExitError)
         ) {
           sdkPhase = statusSdkPhaseContext(statusRejection);
-          const { phase, progress, timeoutOrigin, writeProgressDelivery } =
-            statusRejection;
+          const {
+            phase,
+            progress,
+            timeoutOrigin,
+            writeProgressDelivery,
+            statusScript,
+          } = statusRejection;
           sdkProgress = {
             ...(progress !== undefined && {
               capture_sdk_wait_progress_v1: progress,
@@ -2796,6 +2824,12 @@ export async function captureBrowserFrame(
               timeoutOrigin === "rpc_deadline" &&
               writeProgressDelivery !== undefined && {
                 capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
+              }),
+            ...(phase === "wait" &&
+              progress !== undefined &&
+              timeoutOrigin === "rpc_deadline" &&
+              statusScript !== undefined && {
+                capture_status_script_v1: statusScript,
               }),
           };
         }
