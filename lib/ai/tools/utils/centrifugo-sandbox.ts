@@ -619,6 +619,30 @@ function desktopCommandOriginLabel(
     : "unattributed";
 }
 
+/** Server-internal name of the `runSetupCommand` call site that issued a
+ * setup command; never published to the host. */
+export type DesktopSetupProbe =
+  | "shell_detection"
+  | "path_conversion"
+  | "powershell_detection"
+  | "curl_capabilities"
+  | "curl_detection"
+  | "wget_detection"
+  | "wget_version";
+
+/** Fixed labels only: compares the marker, never reads or stringifies it. */
+function desktopSetupProbeLabel(probe: unknown): DesktopSetupProbe | undefined {
+  return probe === "shell_detection" ||
+    probe === "path_conversion" ||
+    probe === "powershell_detection" ||
+    probe === "curl_capabilities" ||
+    probe === "curl_detection" ||
+    probe === "wget_detection" ||
+    probe === "wget_version"
+    ? probe
+    : undefined;
+}
+
 /** Fixed labels only; never the arbitrary status itself. */
 export type DeliveredExitCategory =
   "exit_1" | "exit_2" | "exit_126" | "exit_127" | "other_nonzero";
@@ -1470,6 +1494,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       copyOwnerStage?: AttachmentLocalCopyOwnerStage,
       /** Server-internal caller marker for the Desktop error-frame warning. */
       commandOrigin?: DesktopCommandOrigin,
+      /** Server-internal setup call site; labeled only with `sandbox_setup`. */
+      setupProbe?: DesktopSetupProbe,
     ): Promise<{
       stdout: string;
       stderr: string;
@@ -2173,6 +2199,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   ...(this.connectionInfo.isDesktop === true && {
                     desktop_command_origin_v1:
                       desktopCommandOriginLabel(commandOrigin),
+                    desktop_setup_probe_v1:
+                      commandOrigin === "sandbox_setup"
+                        ? desktopSetupProbeLabel(setupProbe)
+                        : undefined,
                   }),
                 }),
               );
@@ -2634,6 +2664,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       const result = await this.runSetupCommand(
         `/usr/bin/cygpath -w -- ${CentrifugoSandbox.escapePath(path)}`,
         {
+          setupProbe: "path_conversion",
           signal,
           copyOwnerStage: copyRole && `${copyRole}_native_path_conversion`,
           retryReturnedNativeTimeout: true,
@@ -2795,6 +2826,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     let probe: CommandResult;
     try {
       probe = await this.runSetupCommand("echo $BASH_VERSION", {
+        setupProbe: "shell_detection",
         signal,
         displayName: "",
         copyOwnerStage: copyRole && "shell_detection",
@@ -2846,6 +2878,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
   private async runSetupCommand(
     command: string,
     options: {
+      /** Required: names this call site on a Desktop error-frame warning. */
+      setupProbe: DesktopSetupProbe;
       displayName?: string;
       timeoutMs?: number;
       signal?: AbortSignal;
@@ -2853,7 +2887,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       copyOwnerStage?: AttachmentLocalCopyOwnerStage;
       /** The Windows path conversion only reads the shell mount mapping. */
       retryReturnedNativeTimeout?: boolean;
-    } = {},
+    },
   ): Promise<CommandResult> {
     for (let attempt = 1; attempt <= SETUP_COMMAND_MAX_ATTEMPTS; attempt++) {
       try {
@@ -2867,6 +2901,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           },
           options.copyOwnerStage,
           "sandbox_setup",
+          options.setupProbe,
         );
         options.signal?.throwIfAborted();
         if (
@@ -3103,7 +3138,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     for (const executable of candidates) {
       const result = await this.runSetupCommand(
         `${executable} -NoLogo -NoProfile -NonInteractive -Command "Write-Output 'hackerai-powershell-ready'"`,
-        { displayName: "", timeoutMs: 5_000, signal },
+        {
+          setupProbe: "powershell_detection",
+          displayName: "",
+          timeoutMs: 5_000,
+          signal,
+        },
       );
       signal?.throwIfAborted();
       this.throwIfAttachmentProbeStopUnconfirmed(result);
@@ -3198,6 +3238,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     if (this.curlCaps) return this.curlCaps;
     try {
       const probe = await this.runSetupCommand("curl --help all 2>&1", {
+        setupProbe: "curl_capabilities",
         signal,
         displayName: "",
       });
@@ -3254,7 +3295,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       const shell = await this.detectShell(signal);
       const curlCheck = await this.runSetupCommand(
         shell === "bash" ? "command -v curl || true" : "where curl 2>nul",
-        { displayName: "", signal },
+        { setupProbe: "curl_detection", displayName: "", signal },
       );
       this.throwIfAttachmentProbeStopUnconfirmed(curlCheck);
       if (
@@ -3269,6 +3310,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     }
 
     const curlCheck = await this.runSetupCommand("command -v curl || true", {
+      setupProbe: "curl_detection",
       displayName: "",
       signal,
     });
@@ -3281,6 +3323,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     }
 
     const wgetCheck = await this.runSetupCommand("command -v wget || true", {
+      setupProbe: "wget_detection",
       displayName: "",
       signal,
     });
@@ -4264,6 +4307,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
 
       if (httpClient === "wget") {
         const versionCheck = await this.runSetupCommand("wget 2>&1 | head -1", {
+          setupProbe: "wget_version",
           displayName: "",
         });
         if (versionCheck.stdout.toLowerCase().includes("busybox")) {
