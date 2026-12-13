@@ -52,6 +52,7 @@ import {
   LOCAL_COMMAND_RELAY_UNSUBSCRIBED_ERROR_CODE,
   LocalCommandDispatchError,
   LocalCommandRelayUnsubscribedError,
+  NativePathResolutionError,
   isLocalCommandRelayUnsubscribedError,
   getLocalFileRequestFailure,
 } from "../local-sandbox-errors";
@@ -6044,6 +6045,15 @@ describe("CentrifugoSandbox", () => {
           expect(published).not.toContain(label);
       });
 
+      const PATH_SOURCES = [
+        "file_relay_probe",
+        "file_request_path",
+        "file_write_root",
+        "copy_source",
+        "copy_destination",
+        "shell_path",
+        "transfer_script",
+      ] as const;
       const SETUP_PROBES = [
         "shell_detection",
         "path_conversion",
@@ -6056,9 +6066,87 @@ describe("CentrifugoSandbox", () => {
       // Probe labels are only ever paired with the setup origin, so any
       // occurrence elsewhere is a leak.
       const probeLeak = new RegExp(
-        ["desktop_setup_probe", ...SETUP_PROBES].join("|"),
+        [
+          "desktop_setup_probe",
+          "desktop_path_conversion_source",
+          ...SETUP_PROBES,
+          ...PATH_SOURCES,
+        ].join("|"),
       );
       it.each([
+        ...PATH_SOURCES.map(
+          (source) =>
+            [
+              `the ${source} marker`,
+              true,
+              "sandbox_setup",
+              `path_conversion_${source}`,
+              "path_conversion",
+              source,
+            ] as const,
+        ),
+        [
+          "a near-miss marker",
+          true,
+          "sandbox_setup",
+          "path_conversion_Copy_Source",
+          undefined,
+          undefined,
+        ],
+        [
+          "an unlisted marker",
+          true,
+          "sandbox_setup",
+          "path_conversion_cache",
+          undefined,
+          undefined,
+        ],
+        [
+          "a bare source name",
+          true,
+          "sandbox_setup",
+          "copy_source",
+          undefined,
+          undefined,
+        ],
+        [
+          "an inherited property",
+          true,
+          "sandbox_setup",
+          "__proto__",
+          undefined,
+        ],
+        [
+          "a conversion without an origin",
+          true,
+          undefined,
+          "path_conversion_copy_source",
+          undefined,
+        ],
+        [
+          "a terminal tool's marker",
+          true,
+          "terminal_tool",
+          "path_conversion_copy_source",
+          undefined,
+          undefined,
+        ],
+        [
+          "a non-Desktop runner's marker",
+          false,
+          "sandbox_setup",
+          "path_conversion_copy_source",
+          undefined,
+          undefined,
+        ],
+        [
+          "an unknown host's marker",
+          undefined,
+          "sandbox_setup",
+          "path_conversion_copy_source",
+          undefined,
+          undefined,
+        ],
         ...SETUP_PROBES.map(
           (probe) =>
             [
@@ -6115,7 +6203,8 @@ describe("CentrifugoSandbox", () => {
         ],
       ] as const)(
         "names a setup probe only for %s",
-        async (_case, isDesktop, origin, probe, expected) => {
+        async (_case, isDesktop, origin, probe, expected, ...extra) => {
+          const [source] = extra;
           trap.mockClear();
           const sandbox = createSandbox(
             isDesktop === undefined ? {} : ({ isDesktop } as object),
@@ -6136,6 +6225,7 @@ describe("CentrifugoSandbox", () => {
           if (expected === undefined)
             expect(record).not.toHaveProperty("desktop_setup_probe_v1");
           else expect(record.desktop_setup_probe_v1).toBe(expected);
+          expect(record.desktop_path_conversion_source_v1).toBe(source);
           // The origin label is unchanged by the probe.
           expect(record.desktop_command_origin_v1).toBe(
             isDesktop === true
@@ -6155,6 +6245,9 @@ describe("CentrifugoSandbox", () => {
               "stdout_length",
               ...(isDesktop === true ? ["desktop_command_origin_v1"] : []),
               ...(expected === undefined ? [] : ["desktop_setup_probe_v1"]),
+              ...(source === undefined
+                ? []
+                : ["desktop_path_conversion_source_v1"]),
             ].sort(),
           );
           expect(trap).not.toHaveBeenCalled();
@@ -6218,6 +6311,148 @@ describe("CentrifugoSandbox", () => {
           }),
         ]);
       });
+
+      const windowsDesktop = (
+        files: boolean,
+        workingDirectory?: string,
+      ): CentrifugoSandbox => {
+        const sandbox = new CentrifugoSandbox(
+          "user-1",
+          {
+            ...defaultConnection,
+            isDesktop: true,
+            capabilities: { commands: true, files },
+            osInfo: {
+              platform: "win32",
+              arch: "x64",
+              release: "10.0.22631",
+              hostname: "WIN-DEV",
+            },
+          },
+          defaultConfig,
+          workingDirectory,
+        );
+        // Git Bash is already known, so the conversion is the first command.
+        (sandbox as any).shellKind = "bash";
+        return sandbox;
+      };
+      it.each([
+        [
+          "the file relay probe",
+          () => windowsDesktop(false, "/tmp/PRIVATE_PROJECT"),
+          (sandbox: CentrifugoSandbox) => sandbox.confirmNativeFileRelay(),
+          "/tmp/PRIVATE_PROJECT/.",
+          "file_relay_probe",
+        ],
+        [
+          "a native file request path",
+          () => windowsDesktop(true),
+          (sandbox: CentrifugoSandbox) =>
+            sandbox.files.read("/tmp/PRIVATE_FILE.txt"),
+          "/tmp/PRIVATE_FILE.txt",
+          "file_request_path",
+        ],
+        [
+          "a native write's project root",
+          () => windowsDesktop(true, "/tmp/PRIVATE_PROJECT"),
+          (sandbox: CentrifugoSandbox) =>
+            sandbox.files.write("C:\\PRIVATE\\a.txt", "PRIVATE_CONTENT"),
+          "/tmp/PRIVATE_PROJECT",
+          "file_write_root",
+        ],
+        [
+          "a local copy source",
+          () => windowsDesktop(false),
+          (sandbox: CentrifugoSandbox) =>
+            sandbox.files.copyLocal("/tmp/PRIVATE_SRC.pdf", "C:\\PRIVATE.pdf"),
+          "/tmp/PRIVATE_SRC.pdf",
+          "copy_source",
+        ],
+        [
+          "a local copy destination",
+          () => windowsDesktop(false),
+          (sandbox: CentrifugoSandbox) =>
+            sandbox.files.copyLocal("C:\\PRIVATE.pdf", "/tmp/PRIVATE_DST.pdf"),
+          "/tmp/PRIVATE_DST.pdf",
+          "copy_destination",
+        ],
+        [
+          "a shell file operation",
+          () => windowsDesktop(false),
+          (sandbox: CentrifugoSandbox) =>
+            sandbox.files.read("/tmp/PRIVATE_FILE.txt"),
+          "/tmp/PRIVATE_FILE.txt",
+          "shell_path",
+        ],
+        [
+          "a PowerShell transfer script",
+          () => {
+            const sandbox = windowsDesktop(false);
+            (sandbox as any).powerShellExecutable = "powershell.exe";
+            return sandbox;
+          },
+          (sandbox: CentrifugoSandbox) =>
+            (sandbox as any).preparePowerShellCommand("PRIVATE_SCRIPT"),
+          `/tmp/hackerai-transfer-${FIXED_UUID}.ps1`,
+          "transfer_script",
+        ],
+      ] as const)(
+        "names %s when its path conversion receives an error frame",
+        async (_case, create, operate, path, source) => {
+          const sandbox = create();
+          const outcome = Promise.resolve(operate(sandbox)).then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+          const sub = await emitErrorFrame();
+          const error = await outcome;
+          // The probe leaves file access unverified; every other caller still
+          // refuses to guess a location.
+          if (source === "file_relay_probe") {
+            expect(error).toMatchObject({ name: "DesktopFileBridgeError" });
+            expect(sandbox.supportsNativeFileRelay()).toBe(false);
+          } else expect(error).toBeInstanceOf(NativePathResolutionError);
+
+          expect(mockSubscriptions).toHaveLength(1);
+          expect(sub.publish.mock.calls).toHaveLength(1);
+          expect(sub.publish.mock.calls[0][0]).toMatchObject({
+            type: "command",
+            command: `/usr/bin/cygpath -w -- '${path}'`,
+          });
+          const wire = JSON.stringify(sub.publish.mock.calls);
+          expect(wire).not.toMatch(/sandbox_setup|path_conversion/);
+          expect(wire).not.toMatch(probeLeak);
+          expect(errorWarnings()).toEqual([
+            expect.objectContaining({
+              desktop_command_origin_v1: "sandbox_setup",
+              desktop_setup_probe_v1: "path_conversion",
+              desktop_path_conversion_source_v1: source,
+            }),
+          ]);
+
+          // The next command on the same sandbox carries none of it.
+          const next = sandbox.commands.run(
+            "PRIVATE_NEXT",
+            { timeoutMs: 5000 },
+            undefined,
+            "terminal_tool",
+          );
+          await jest.advanceTimersByTimeAsync(0);
+          const nextSub = mockSubscriptions[1];
+          nextSub.emit("subscribed");
+          await jest.advanceTimersByTimeAsync(0);
+          nextSub.emit("publication", {
+            data: { commandId: FIXED_UUID, ...errorOf("spawn failed") },
+          });
+          await expect(next).resolves.toMatchObject({ exitCode: -1 });
+          const nextRecord = errorWarnings()[1];
+          expect(nextRecord.desktop_command_origin_v1).toBe("terminal_tool");
+          expect(nextRecord).not.toHaveProperty("desktop_setup_probe_v1");
+          expect(nextRecord).not.toHaveProperty(
+            "desktop_path_conversion_source_v1",
+          );
+        },
+      );
     });
 
     const exitOf = (exitCode: number) => ({ type: "exit", exitCode });
@@ -7069,6 +7304,10 @@ describe("CentrifugoSandbox", () => {
         }
         await write;
         expect(Buffer.from(chunks.join(""), "base64").toString()).toBe(content);
+        expect(run.mock.calls.map((call) => call[4])).toEqual([
+          "path_conversion_file_request_path",
+          "path_conversion_file_write_root",
+        ]);
         expect(run).toHaveBeenCalledTimes(2);
       }
     });
@@ -13538,12 +13777,12 @@ describe("CentrifugoSandbox", () => {
         expect(calls.map(({ args }) => args[4])).toEqual([
           "shell_detection",
           "shell_detection",
-          "path_conversion",
-          "path_conversion",
-          "path_conversion",
-          "path_conversion",
+          "path_conversion_copy_source",
+          "path_conversion_copy_source",
+          "path_conversion_copy_destination",
+          "path_conversion_copy_source",
           undefined,
-          "path_conversion",
+          "path_conversion_copy_destination",
           undefined,
         ]);
         expect(calls[6].args).toHaveLength(3);
@@ -13567,7 +13806,7 @@ describe("CentrifugoSandbox", () => {
         // The conversion carries the setup origin and probe. The download
         // command carries neither.
         expect(calls.slice(9).map(({ args }) => args.slice(2))).toEqual([
-          [undefined, "sandbox_setup", "path_conversion"],
+          [undefined, "sandbox_setup", "path_conversion_shell_path"],
           [],
         ]);
       } finally {
