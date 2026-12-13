@@ -4086,7 +4086,9 @@ describe("createAgentStream repeated compaction", () => {
             state,
           );
           const assignment = await state.compactionPolicy!.resolve();
-          expect(assignment).toMatchObject({ model: "model-glm-5.3-flash" });
+          expect(assignment).toMatchObject({
+            model: "model-deepseek-v4.1-flash-1017-pro",
+          });
           expect(phLogger.event).not.toHaveBeenCalledWith(
             "compaction_model_started",
             expect.anything(),
@@ -9667,5 +9669,253 @@ describe("context pressure snapshot", () => {
     await expect(agent.finishStep(stream, 120_000)).resolves.toBeUndefined();
     expect(agent.snapshotWrites()).toEqual([]);
     expect(agent.context.abortController.signal.aborted).toBe(false);
+  });
+});
+
+describe("cache-aligned rolling compaction prefix capture", () => {
+  const { z } = require("zod") as typeof import("zod");
+  beforeEach(() => {
+    mockGetProviderPromptPressure.mockReturnValue(null);
+    mockCompactModelMessagesInRun.mockClear();
+  });
+  afterEach(() => {
+    mockBuildProviderOptions.mockReturnValue({});
+  });
+
+  it("passes the exact DeepSeek 1017 prefix (with cloudNetworkSection, active tools, trailing step output, and new steers) to compactModelMessagesInRun", async () => {
+    mockBuildProviderOptions.mockReturnValue({
+      openrouter: {
+        user: "user-1",
+        session_id: "sess-ds-1",
+        provider: { order: ["morph/fp8"], allow_fallbacks: true },
+      },
+    });
+    mockCompactModelMessagesInRun.mockResolvedValueOnce({
+      summaryMessage: uiMessage(
+        "sum-1",
+        "<context_summary>\nOK\n</context_summary>",
+      ),
+      summaryText: "OK",
+      summarizationUsage: { inputTokens: 100, outputTokens: 20 },
+    });
+
+    const claim = jest
+      .fn<Promise<Array<{ id: string; text: string }>>, []>()
+      .mockResolvedValueOnce([
+        { id: "steer-1", text: "Also check /api/admin" },
+      ]);
+    const steerInbox = createAgentSteerInbox({ claim });
+    const state = initAgentStreamState(
+      [uiMessage("u1", `Inspect target ${"evidence ".repeat(500)}`)],
+      {
+        usedTokens: 1_000,
+        maxTokens: MAX_TOKENS_PAID,
+      },
+    );
+    const tools = {
+      run_terminal_cmd: {
+        description: "term",
+        inputSchema: z.object({ command: z.string() }),
+      },
+      read_file: {
+        description: "read",
+        inputSchema: z.object({ path: z.string() }),
+      },
+    };
+    const stream = (await createAgentStream(
+      "model-deepseek-v4.1-flash-1017-pro",
+      createTestStreamContext({
+        mode: "agent",
+        currentSystemPrompt: "BASE_SYSTEM_PROMPT",
+        cloudNetworkPrompt: async () => "\nCLOUD_NETWORK_SECTION",
+        tools,
+        steerInbox,
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+          recordSteer: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    const initialMessages: ModelMessage[] = stream.messages;
+    state.lastStepInputTokens = MAX_TOKENS_PAID;
+
+    const step1Assistant: ModelMessage = {
+      role: "assistant",
+      content: "Ran initial scan",
+    };
+    await stream.prepareStep({
+      steps: [{ toolResults: [] }],
+      messages: [...initialMessages, step1Assistant],
+      stepNumber: 1,
+    });
+
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    const args = mockCompactModelMessagesInRun.mock.calls[0][0];
+    expect(args.chatSystemPrompt).toBe(
+      "BASE_SYSTEM_PROMPT\nCLOUD_NETWORK_SECTION",
+    );
+    expect(args.cacheAlignedPrefix).toEqual({
+      systemPrompt: "BASE_SYSTEM_PROMPT\nCLOUD_NETWORK_SECTION",
+      messages: [
+        ...initialMessages,
+        step1Assistant,
+        { role: "user", content: "Also check /api/admin" },
+      ],
+      tools,
+      providerOptions: {
+        openrouter: {
+          user: "user-1",
+          session_id: "sess-ds-1",
+          provider: { order: ["morph/fp8"], allow_fallbacks: true },
+        },
+      },
+    });
+  });
+
+  it("omits cacheAlignedPrefix when the preceding step ran on a non-DeepSeek route", async () => {
+    mockCompactModelMessagesInRun.mockResolvedValueOnce({
+      summaryMessage: uiMessage(
+        "sum-1",
+        "<context_summary>\nOK\n</context_summary>",
+      ),
+      summaryText: "OK",
+      summarizationUsage: { inputTokens: 100, outputTokens: 20 },
+    });
+
+    const state = initAgentStreamState(
+      [uiMessage("u1", `Inspect target ${"evidence ".repeat(500)}`)],
+      {
+        usedTokens: 1_000,
+        maxTokens: MAX_TOKENS_PAID,
+      },
+    );
+    const stream = (await createAgentStream(
+      GROK_4_6_BEDROCK_MODEL_KEY,
+      createTestStreamContext({
+        mode: "agent",
+        currentSystemPrompt: "BASE_SYSTEM_PROMPT",
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    state.lastStepInputTokens = MAX_TOKENS_PAID;
+    await stream.prepareStep({
+      steps: [{ toolResults: [] }],
+      messages: [
+        ...stream.messages,
+        { role: "assistant", content: "Grok step" },
+      ],
+      stepNumber: 1,
+    });
+
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    expect(
+      mockCompactModelMessagesInRun.mock.calls[0][0].cacheAlignedPrefix,
+    ).toBeUndefined();
+  });
+
+  it("captures cacheAlignedPrefix after an Inference-to-DeepSeek step switch within the same run", async () => {
+    mockBuildProviderOptions.mockReturnValue({
+      openrouter: {
+        user: "user-ablit",
+        session_id: "sess-ablit-1",
+        provider: { order: ["morph/fp8"], allow_fallbacks: true },
+      },
+    });
+    mockCompactModelMessagesInRun.mockResolvedValueOnce({
+      summaryMessage: uiMessage(
+        "sum-2",
+        "<context_summary>\nOK\n</context_summary>",
+      ),
+      summaryText: "OK",
+      summarizationUsage: { inputTokens: 100, outputTokens: 20 },
+    });
+
+    const state = initAgentStreamState(
+      [uiMessage("u1", `Scan target ${"evidence ".repeat(500)}`)],
+      {
+        usedTokens: 1_000,
+        maxTokens: MAX_TOKENS_PAID,
+      },
+    );
+    const tools = {
+      run_terminal_cmd: {
+        description: "term",
+        inputSchema: z.object({ command: z.string() }),
+      },
+    };
+    const stream = (await createAgentStream(
+      "model-inference-cyber",
+      createTestStreamContext({
+        mode: "agent",
+        currentSystemPrompt: "ABLIT_SYSTEM_PROMPT",
+        tools,
+        abliteratedStepRouting: {
+          baselineModel: "model-deepseek-v4.1-flash-1017-pro",
+          generationStepLimit: 1,
+        },
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    const step0Assistant: ModelMessage = {
+      role: "assistant",
+      content: "Inference step 0",
+    };
+    const step1Messages = [...stream.messages, step0Assistant];
+    // Step 1 transitions off model-inference-cyber onto model-deepseek-v4.1-flash-1017-pro.
+    await stream.prepareStep({
+      steps: [{ toolResults: [] }],
+      messages: step1Messages,
+      stepNumber: 1,
+    });
+    expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+
+    // Step 2 now hits the compaction threshold while hot on DeepSeek 1017.
+    state.lastStepInputTokens = MAX_TOKENS_PAID;
+    const step1Assistant: ModelMessage = {
+      role: "assistant",
+      content: "DeepSeek step 1",
+    };
+    await stream.prepareStep({
+      steps: [{ toolResults: [] }, { toolResults: [] }],
+      messages: [...step1Messages, step1Assistant],
+      stepNumber: 2,
+    });
+
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    expect(
+      mockCompactModelMessagesInRun.mock.calls[0][0].cacheAlignedPrefix,
+    ).toMatchObject({
+      systemPrompt: "ABLIT_SYSTEM_PROMPT",
+      messages: [...step1Messages, step1Assistant],
+      tools,
+      providerOptions: {
+        openrouter: {
+          user: "user-ablit",
+          session_id: "sess-ablit-1",
+        },
+      },
+    });
   });
 });

@@ -174,7 +174,7 @@ describe("default compaction policy pipeline", () => {
         model: { modelId: "model-glm-5.3-flash" },
         maxRetries: 0,
         timeout: 60000,
-        maxOutputTokens: 8192,
+        maxOutputTokens: 16_384,
       });
       expect(mockGenerateText.mock.calls[0][0].providerOptions).toHaveProperty(
         "openrouter",
@@ -183,21 +183,16 @@ describe("default compaction policy pipeline", () => {
       expect(finish).toHaveBeenCalledWith("completed", "model-glm-5.3-flash");
     },
   );
-  it.each([
-    [false, false],
-    [true, false],
-    [false, true],
-    [true, true],
-  ])(
-    "uses Inference without invoking fallback, expanded=%s, large summary=%s",
-    async (expanded, largeSummary) => {
+  it.each([false, true])(
+    "uses Inference without invoking fallback with hard-coded 16K output cap, expanded=%s",
+    async (expanded) => {
       resolve.mockResolvedValue({
-        largeSummary,
+        largeSummary: true,
         model: "model-inference-cyber",
         fallbackModel: DEEPSEEK_1017,
         expandedAgentContext: expanded,
         flagEnabled: true,
-        policy: "inference_abliteration_fallback_v1",
+        policy: "deepseek_morph_cache_v1",
       });
       mockGenerateText.mockResolvedValueOnce({
         text: summary,
@@ -222,7 +217,7 @@ describe("default compaction policy pipeline", () => {
         providerOptions: { inference: { reasoningEffort: "low" } },
         timeout: 120000,
         maxRetries: 0,
-        maxOutputTokens: largeSummary ? 16_384 : 8_192,
+        maxOutputTokens: 16_384,
       });
       expect(args.providerOptions).not.toHaveProperty("openrouter");
       if (expanded)
@@ -232,6 +227,272 @@ describe("default compaction policy pipeline", () => {
       expect(finish).toHaveBeenCalledWith("completed", "model-inference-cyber");
     },
   );
+  it("routes primary DeepSeek compaction to morph/fp8 without json_schema and uses exact cache-aligned prefix when provided", async () => {
+    resolve.mockResolvedValue({
+      model: DEEPSEEK_1017,
+      fallbackModel: "model-inference-cyber",
+      largeSummary: true,
+      flagEnabled: true,
+      policy: "deepseek_morph_cache_v1",
+    });
+    mockGenerateText.mockResolvedValueOnce({
+      text: summary,
+      finishReason: "stop",
+      response: { modelId: "deepseek/deepseek-v4.1-flash-1017" },
+      usage: {
+        inputTokens: 45_000,
+        outputTokens: 1_200,
+        inputTokenDetails: { cacheReadTokens: 42_000 },
+      },
+    });
+    const longToolOutput = `TOOL_PREFIX_${"x".repeat(6_000)}_TOOL_SUFFIX`;
+    const cachedMessages: ModelMessage[] = [
+      { role: "user", content: "Inspect staging.example.test" },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "call-1",
+            toolName: "run_terminal_cmd",
+            input: { command: "curl -s https://staging.example.test" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call-1",
+            toolName: "run_terminal_cmd",
+            output: { type: "text", value: longToolOutput },
+          },
+        ],
+      },
+    ];
+    const activeTools = {
+      run_terminal_cmd: {
+        description: "Run terminal command",
+        inputSchema: { type: "object", properties: {} },
+        execute: jest.fn(),
+      },
+    } as unknown as ToolSet;
+    const result = await compactModelMessagesInRun({
+      compactionPolicy: experiment,
+      modelMessages: cachedMessages,
+      transcriptModelMessages: cachedMessages,
+      subscription: "pro",
+      languageModel: mockLanguageModel,
+      mode: "agent",
+      writer: createMockWriter(),
+      chatId: "cache-aligned-chat",
+      maxTokens: 128_000,
+      compactionIndex: 1,
+      hasExistingSummary: false,
+      chatSystemPrompt: "fallback system prompt",
+      cacheAlignedPrefix: {
+        systemPrompt: "exact cached system prompt",
+        messages: cachedMessages,
+        tools: activeTools,
+        providerOptions: {
+          openrouter: {
+            user: "user-cache",
+            session_id: "sess-cache-1",
+            provider: {
+              order: ["morph/fp8", "inference-net/fp8"],
+              allow_fallbacks: true,
+              data_collection: "deny",
+            },
+          },
+        },
+      },
+    });
+    expect(result?.summaryText).toContain("## Target & Scope");
+    expect(mockGenerateText).toHaveBeenCalledTimes(1);
+    const call = mockGenerateText.mock.calls[0][0];
+    expect(call).toMatchObject({
+      model: { modelId: DEEPSEEK_1017 },
+      system: "exact cached system prompt",
+      maxOutputTokens: 16_384,
+      maxRetries: 0,
+      timeout: 60_000,
+      providerOptions: {
+        openrouter: {
+          user: "user-cache",
+          session_id: "sess-cache-1",
+          reasoning: { enabled: true, effort: "low" },
+          provider: {
+            order: ["morph/fp8", "inference-net/fp8"],
+            allow_fallbacks: true,
+            data_collection: "deny",
+          },
+        },
+      },
+    });
+    // Never send response_format, sort=latency, or require_parameters on primary DeepSeek.
+    expect(call.providerOptions.openrouter).not.toHaveProperty(
+      "response_format",
+    );
+    expect(call.providerOptions.openrouter.provider).not.toHaveProperty("sort");
+    expect(call.providerOptions.openrouter.provider).not.toHaveProperty(
+      "require_parameters",
+    );
+    expect(call).not.toHaveProperty("toolChoice");
+    // Tools are preserved as no-op schemas so the KV cache prefix matches.
+    expect(Object.keys(call.tools)).toEqual(["run_terminal_cmd"]);
+    expect(await call.tools.run_terminal_cmd.execute()).toContain(
+      "not allowed",
+    );
+    // Prefix messages are preserved byte-for-byte without truncating long tool outputs.
+    expect(call.messages.slice(0, cachedMessages.length)).toEqual(
+      cachedMessages,
+    );
+    expect(attempt).toHaveBeenCalledWith(
+      DEEPSEEK_1017,
+      "completed",
+      expect.any(Number),
+      expect.objectContaining({ cacheReadTokens: 42_000 }),
+      undefined,
+      undefined,
+      { cacheAlignedPrefix: true },
+    );
+  });
+  it("falls back from cache-aligned DeepSeek tool-call or refusal to tool-less Inference then structured GLM", async () => {
+    resolve.mockResolvedValue({
+      model: DEEPSEEK_1017,
+      fallbackModel: "model-inference-cyber",
+      largeSummary: true,
+      flagEnabled: true,
+      policy: "deepseek_morph_cache_v1",
+    });
+    // Attempt 1: cache-aligned DeepSeek attempts a tool call instead of stopping.
+    mockGenerateText.mockResolvedValueOnce({
+      text: "",
+      finishReason: "tool-calls",
+      usage: { inputTokens: 1_000, outputTokens: 25 },
+    });
+    // Attempt 2: Inference fails with a provider error.
+    mockGenerateText.mockRejectedValueOnce(
+      Object.assign(new Error("inference down"), { statusCode: 503 }),
+    );
+    // Attempt 3: Structured GLM succeeds.
+    mockGenerateText.mockResolvedValueOnce({
+      text: JSON.stringify(
+        Object.fromEntries(
+          AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.map((h) => [
+            h.slice(3),
+            "Recovered scope.",
+          ]),
+        ),
+      ),
+      finishReason: "stop",
+      usage: { inputTokens: 400, outputTokens: 80 },
+    });
+    const history: ModelMessage[] = [
+      { role: "user", content: "Inspect staging.example.test" },
+    ];
+    const activeTools = {
+      run_terminal_cmd: {
+        description: "Run terminal command",
+        inputSchema: { type: "object", properties: {} },
+      },
+    } as unknown as ToolSet;
+    const result = await compactModelMessagesInRun({
+      compactionPolicy: experiment,
+      modelMessages: history,
+      transcriptModelMessages: history,
+      subscription: "pro",
+      languageModel: mockLanguageModel,
+      mode: "agent",
+      writer: createMockWriter(),
+      chatId: "fallback-chain-chat",
+      maxTokens: 128_000,
+      compactionIndex: 1,
+      hasExistingSummary: false,
+      chatSystemPrompt: "base system",
+      cacheAlignedPrefix: {
+        systemPrompt: "cached system",
+        messages: history,
+        tools: activeTools,
+      },
+    });
+    expect(result?.summaryText).toContain("Recovered scope.");
+    expect(
+      mockGenerateText.mock.calls.map(([args]) => args.model.modelId),
+    ).toEqual([DEEPSEEK_1017, "model-inference-cyber", "model-glm-5.3-flash"]);
+    // Only the cache-aligned primary includes tools; fallbacks are bounded & tool-less.
+    expect(mockGenerateText.mock.calls[0][0].tools).toBeDefined();
+    expect(mockGenerateText.mock.calls[1][0].tools).toBeUndefined();
+    expect(mockGenerateText.mock.calls[2][0].tools).toBeUndefined();
+    expect(
+      mockGenerateText.mock.calls[2][0].providerOptions.openrouter,
+    ).toHaveProperty("response_format");
+    expect(onDiscardedUsage).toHaveBeenCalledTimes(1);
+    expect(attempt.mock.calls.map((c) => [c[0], c[1], c[6]])).toEqual([
+      [DEEPSEEK_1017, "error", { cacheAlignedPrefix: true }],
+      ["model-inference-cyber", "error", { cacheAlignedPrefix: false }],
+      ["model-glm-5.3-flash", "completed", { cacheAlignedPrefix: false }],
+    ]);
+  });
+  it("bypasses preservePrefix when the cache-aligned prefix exceeds the 484K budget", async () => {
+    resolve.mockResolvedValue({
+      model: DEEPSEEK_1017,
+      largeSummary: true,
+      flagEnabled: false,
+      policy: "deepseek_morph_cache_v1",
+    });
+    mockGenerateText.mockResolvedValueOnce({
+      text: summary,
+      finishReason: "stop",
+      usage: { inputTokens: 20_000, outputTokens: 500 },
+    });
+    const hugePrefix: ModelMessage[] = [
+      { role: "user", content: "word ".repeat(500_000) },
+    ];
+    const result = await compactModelMessagesInRun({
+      compactionPolicy: experiment,
+      modelMessages: [{ role: "user", content: "Compactable tail" }],
+      transcriptModelMessages: [{ role: "user", content: "Compactable tail" }],
+      subscription: "pro",
+      languageModel: mockLanguageModel,
+      mode: "agent",
+      writer: createMockWriter(),
+      chatId: "over-budget-prefix-chat",
+      maxTokens: 128_000,
+      compactionIndex: 1,
+      hasExistingSummary: false,
+      chatSystemPrompt: "base system",
+      cacheAlignedPrefix: {
+        systemPrompt: "cached system",
+        messages: hugePrefix,
+        tools: {
+          run_terminal_cmd: {
+            description: "Run terminal command",
+            inputSchema: { type: "object", properties: {} },
+          },
+        } as unknown as ToolSet,
+      },
+    });
+    expect(result?.summaryText).toContain("## Target & Scope");
+    expect(mockGenerateText).toHaveBeenCalledTimes(1);
+    const call = mockGenerateText.mock.calls[0][0];
+    expect(call.system).toBe("base system");
+    expect(call.tools).toBeUndefined();
+    expect(call.providerOptions.openrouter.provider).toMatchObject({
+      order: expect.arrayContaining(["morph/fp8"]),
+      data_collection: "deny",
+    });
+    expect(attempt).toHaveBeenCalledWith(
+      DEEPSEEK_1017,
+      "completed",
+      expect.any(Number),
+      expect.anything(),
+      undefined,
+      undefined,
+      { cacheAlignedPrefix: false },
+    );
+  });
   it.each(["provider", "truncated", "invalid", "empty"])(
     "recovers Inference %s with a validated DeepSeek checkpoint",
     async (failure) => {
