@@ -760,7 +760,9 @@ describe("agent-long chat UI — completion reconciliation", () => {
     expect(agentPartialSaveRouteSrc).toMatch(
       /getChatStatusForBackend\(\{\s*id:\s*body\.chatId\s*\}\)/,
     );
-    expect(agentPartialSaveRouteSrc).toMatch(/chat\.user_id\s*!==\s*userId/);
+    expect(agentPartialSaveRouteSrc).toMatch(
+      /const ownerId = chat && chat\.user_id;\s*if \(!chat \|\| ownerId !== userId\) \{[^}]*throw new ChatSDKError\("forbidden:chat"\)/,
+    );
     expect(agentPartialSaveRouteSrc).toMatch(
       /message\.role\s*!==\s*"assistant"/,
     );
