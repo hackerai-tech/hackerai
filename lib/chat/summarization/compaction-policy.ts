@@ -181,15 +181,10 @@ export class CompactionModelPolicy {
     };
   }
 
-  start(
-    assignment: CompactionSelection,
-    scope: "durable" | "run_scoped",
-    background = false,
-  ) {
+  start(assignment: CompactionSelection, scope: "durable" | "run_scoped") {
     const properties = {
       userId: this.context.userId,
       compaction_policy: assignment.policy,
-      background,
       summary_output_16k: assignment.largeSummary === true,
       compaction_flag_key: isInferenceCyberModel(assignment.model)
         ? INFERENCE_CYBER_FLAG

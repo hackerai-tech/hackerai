@@ -190,16 +190,12 @@ import {
   safeCountTokens,
 } from "@/lib/token-utils";
 import { isValidTokenCount } from "@/lib/token-usage";
-import { BackgroundCompaction } from "@/lib/chat/summarization/background-compaction";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
 import {
   compactModelMessagesInRun,
-  startRollingTranscriptSave,
-  type InRunModelCompactionResult,
   type CompactModelMessagesInRunOptions,
 } from "@/lib/chat/summarization";
 import {
-  buildSummaryMessage,
   boundModelMessagesForSummarization,
   compactModelMessagesForSummarization,
   estimateSummaryInputTokens,
@@ -250,7 +246,6 @@ import {
   type InferenceRequestSizeCompactionSnapshot,
 } from "@/lib/chat/agent-long-memory-telemetry";
 import {
-  startSummarizationProgress,
   writeSummarizationCleared,
   writeSummarizationCompleted,
 } from "@/lib/utils/stream-writer-utils";
@@ -1262,8 +1257,6 @@ export async function createAgentStream(
     ctx.abortController.signal,
     assistantContentLoopAbortController.signal,
   ]);
-  const background = new BackgroundCompaction(abortSignal);
-  let backgroundEnabled: Promise<boolean | null> | undefined;
   // Free Ask hides its usage meter with a zero display budget. Compaction still
   // needs the existing subscription budget to retain source history.
   let activeContextBudget =
@@ -1937,7 +1930,6 @@ export async function createAgentStream(
   };
   const compactRejectedRequest = async (): Promise<string | undefined> => {
     if (!rejectedRequestSource || !canSummarizeAgain()) return undefined;
-    await background.close();
     const diagnostic = startInferenceCompactionDiagnostic();
     try {
       await ctx.checkBudgetBeforeStep?.();
@@ -2799,15 +2791,15 @@ export async function createAgentStream(
         const shouldCheckDurableSummary =
           ctx.summarizationTracker.summarizationCount === 0 &&
           steps.length === 0;
-        const estimateRollingInput = async (
-          projection: ModelMessage[],
-        ): Promise<number> => {
+        // Records the value only when the existing short-circuited comparison
+        // actually evaluates it; no additional estimate is computed.
+        const rollingCheckInputTokens = async (): Promise<number> => {
           // The route-aware send guard counts parsed-file annotations attached
           // to the prepared request and the memoized tool schema estimate.
           // Count both here so compaction triggers before that guard fails.
           const decisionProjection = projectOpenRouterFileAnnotationsForRequest(
             {
-              messages: projection,
+              messages: rollingModelMessages,
               annotations: openRouterFileAnnotations,
               routeAwareContext,
               modelId: effectiveModelInfo.requestedSlug,
@@ -2819,119 +2811,21 @@ export async function createAgentStream(
                 decisionProjection.messages,
                 decisionProjection.annotations,
               )
-            : projection;
+            : rollingModelMessages;
           const inputTokens =
             estimateSummaryInputTokens(decisionMessages) +
             ctx.systemPromptTokens +
             runtimePromptTokens +
             (routeAwareContext ? await getToolSchemaInputEstimate() : 0);
+          contextBudgetDecision = { source: "rolling_check", inputTokens };
           return inputTokens;
         };
-        let rollingEstimate = 0;
-        if (
-          !shouldCheckDurableSummary &&
-          providerPromptPressure === null &&
-          state.lastStepInputTokens <= summarizationThreshold &&
-          ctx.mode === "agent"
-        ) {
-          rollingEstimate = await estimateRollingInput(rollingModelMessages);
-          contextBudgetDecision = {
-            source: "rolling_check",
-            inputTokens: rollingEstimate,
-          };
-        }
-        const rollingTokens = Math.max(
-          state.lastStepInputTokens,
-          rollingEstimate,
-        );
         const shouldCompactInRun =
           !shouldCheckDurableSummary &&
           (providerPromptPressure !== null ||
-            rollingTokens > summarizationThreshold);
-        const rollingInput = (): CompactModelMessagesInRunOptions => ({
-          compactionPolicy,
-          modelMessages: rollingModelMessages,
-          sourceUiMessages: state.sourceUiMessages ?? state.finalMessages,
-          transcriptModelMessages: rawModelMessages,
-          subscription: ctx.subscription,
-          languageModel: effectiveModelInfo.languageModel,
-          mode: ctx.mode,
-          writer: ctx.writer,
-          chatId: ctx.chatId,
-          todos: ctx.getTodoManager().getAllTodos(),
-          abortSignal,
-          ensureSandbox: ctx.ensureSandbox,
-          systemPromptTokens: ctx.systemPromptTokens + runtimePromptTokens,
-          providerInputTokens: state.lastStepInputTokens,
-          chatSystemPrompt: ctx.currentSystemPrompt,
-          tools: ctx.tools,
-          providerOptions: getStepProviderOptions(effectiveModelInfo.modelName),
-          maxTokens: activeContextBudget,
-          providerPromptPressure,
-          compactionIndex: ctx.summarizationTracker.summarizationCount + 1,
-          nextStepModelName: effectiveModelInfo.modelName,
-          hasExistingSummary:
-            ctx.summarizationTracker.hasSummarized ||
-            state.finalMessages.some((message) =>
-              message.parts.some(
-                (part) =>
-                  part.type === "text" &&
-                  part.text.includes("<context_summary>"),
-              ),
-            ),
-          registerBackgroundWork: ctx.registerBackgroundWork,
-        });
-
-        const route = JSON.stringify([
-          effectiveModelInfo.modelName,
-          effectiveModelInfo.requestedSlug,
-          activeContextBudget,
-          historyEnabled,
-        ]);
-        if (
-          ctx.mode === "agent" &&
-          steps.length > 0 &&
-          !shouldCompactInRun &&
-          !limitWrapUpNotice &&
-          generationStepIndex + 1 < configuredMaxSteps &&
-          !abortSignal.aborted &&
-          !background.active &&
-          canSummarizeAgain() &&
-          !compactionAttempts.pendingVerdict &&
-          rollingTokens >= summarizationThreshold * 0.65 &&
-          (await (backgroundEnabled ??= getPostHogBooleanFlagDecisionForUser(
-            "agent-background-compaction-v1",
-            ctx.userId,
-            undefined,
-            { sendFeatureFlagEvents: false },
-          ))) === true
-        ) {
-          const input = rollingInput();
-          background.start(
-            rollingModelMessages,
-            route,
-            async (signal, snapshot) => {
-              phLogger.event("agent_background_compaction_started", {
-                userId: ctx.userId,
-                compaction_run_id: telemetryRunId,
-                $process_person_profile: false,
-              });
-              const result = await compactModelMessagesInRun({
-                ...input,
-                background: true,
-                abortSignal: signal,
-                modelMessages: snapshot,
-              });
-              // Charge generated work exactly once, including unused checkpoints.
-              if (result)
-                ctx.summarizationTracker.recordSummarizationUsage(
-                  result.summarizationUsage,
-                  ctx.usageTracker,
-                );
-              return result;
-            },
-          );
-        }
+            state.lastStepInputTokens > summarizationThreshold ||
+            (ctx.mode === "agent" &&
+              (await rollingCheckInputTokens()) > summarizationThreshold));
 
         if (
           canSummarizeAgain() &&
@@ -3113,17 +3007,56 @@ export async function createAgentStream(
             // provider step advances the cursor and can become eligible again.
           } else {
             compactionAttempts.record(rawModelMessages.length);
-            const input = rollingInput();
-            const buildBase = (
-              compaction: InRunModelCompactionResult,
-              cursor = rollingModelMessages.length,
-            ) =>
-              buildCompactedRollingBase({
-                compaction,
-                sourceMessages: rollingModelMessages.slice(0, cursor),
+            const inRunResult = await compactModelMessagesInRun({
+              compactionPolicy,
+              modelMessages: rollingModelMessages,
+              sourceUiMessages: state.sourceUiMessages ?? state.finalMessages,
+              transcriptModelMessages: rawModelMessages,
+              subscription: ctx.subscription,
+              languageModel: effectiveModelInfo.languageModel,
+              mode: ctx.mode,
+              writer: ctx.writer,
+              chatId: ctx.chatId,
+              todos: ctx.getTodoManager().getAllTodos(),
+              abortSignal: ctx.abortController.signal,
+              ensureSandbox: ctx.ensureSandbox,
+              systemPromptTokens: ctx.systemPromptTokens + runtimePromptTokens,
+              providerInputTokens: state.lastStepInputTokens,
+              chatSystemPrompt: ctx.currentSystemPrompt,
+              tools: ctx.tools,
+              providerOptions: getStepProviderOptions(
+                effectiveModelInfo.modelName,
+              ),
+              maxTokens: activeContextBudget,
+              providerPromptPressure,
+              compactionIndex: ctx.summarizationTracker.summarizationCount + 1,
+              nextStepModelName: effectiveModelInfo.modelName,
+              hasExistingSummary:
+                ctx.summarizationTracker.hasSummarized ||
+                state.finalMessages.some((message) =>
+                  message.parts.some(
+                    (part) =>
+                      part.type === "text" &&
+                      part.text.includes("<context_summary>"),
+                  ),
+                ),
+              registerBackgroundWork: ctx.registerBackgroundWork,
+            });
+
+            if (!inRunResult) {
+              // The helper clears its transient UI state. A later raw cursor
+              // may retry while the bounded attempt budget remains.
+            } else {
+              const {
+                baseMessages: nextBaseMessages,
+                summaryMessageCount: compactedMessageCount,
+                retainedTail: retainedModelTail,
+                effective: effectiveCompaction,
+              } = await buildCompactedRollingBase({
+                compaction: inRunResult,
+                sourceMessages: rollingModelMessages,
                 tools: ctx.tools,
                 trailingMessages: [
-                  ...rollingModelMessages.slice(cursor),
                   {
                     role: "user",
                     content: POST_SUMMARIZATION_CONTINUATION_PROMPT,
@@ -3133,79 +3066,10 @@ export async function createAgentStream(
                     : []),
                 ],
               });
-            let base: Awaited<ReturnType<typeof buildBase>> | undefined;
-            let usage: InRunModelCompactionResult["summarizationUsage"];
-            if (background.active) {
-              const started = Date.now();
-              // Only a real compaction may write a transcript. The current cut
-              // includes all work done since the speculative request started.
-              input.transcriptNotice = startRollingTranscriptSave(input);
-              // A ready checkpoint should not flash a progress indicator.
-              let progress:
-                ReturnType<typeof startSummarizationProgress> | undefined;
-              const timer = setTimeout(() => {
-                progress = startSummarizationProgress(
-                  ctx.writer,
-                  input.compactionIndex,
-                  abortSignal,
-                );
-              }, 500);
-              const prepared = await background
-                .take(rollingModelMessages, route)
-                .finally(() => {
-                  clearTimeout(timer);
-                  progress?.stop();
-                });
-              abortSignal.throwIfAborted();
-              if (prepared) {
-                const { result, cursor } = prepared;
-                const candidate = await buildBase(
-                  {
-                    ...result,
-                    summaryMessage: buildSummaryMessage(
-                      result.summaryText + input.transcriptNotice(),
-                      input.todos,
-                    ),
-                  },
-                  cursor,
-                );
-                // A large tool result can erase the gains from an early cut.
-                if (
-                  candidate.effective &&
-                  !getProviderPromptPressure(candidate.baseMessages, {
-                    mode: ctx.mode,
-                  }) &&
-                  (await estimateRollingInput(candidate.baseMessages)) <=
-                    summarizationThreshold
-                ) {
-                  base = candidate;
-                }
-              }
-              phLogger.event("agent_background_compaction_consumed", {
-                userId: ctx.userId,
-                compaction_run_id: telemetryRunId,
-                adopted: !!base,
-                wait_ms: Date.now() - started,
-                $process_person_profile: false,
-              });
-            }
-            if (!base) {
-              const result = await compactModelMessagesInRun(input);
-              if (result) {
-                base = await buildBase(result);
-                usage = result.summarizationUsage;
-              }
-            }
-            if (base) {
-              const {
-                baseMessages: nextBaseMessages,
-                summaryMessageCount: compactedMessageCount,
-                retainedTail: retainedModelTail,
-                effective: effectiveCompaction,
-              } = base;
+
               if (!effectiveCompaction) {
                 ctx.summarizationTracker.recordSummarizationUsage(
-                  usage,
+                  inRunResult.summarizationUsage,
                   ctx.usageTracker,
                 );
                 writeSummarizationCleared(
@@ -3229,7 +3093,7 @@ export async function createAgentStream(
               } else {
                 ctx.summarizationTracker.recordSummarization(
                   steps.length,
-                  usage,
+                  inRunResult.summarizationUsage,
                   ctx.usageTracker,
                 );
                 writeSummarizationCompleted(
@@ -3987,19 +3851,17 @@ export async function createAgentStream(
       // A final response can arrive while the user is taking control. Hold normal
       // completion so caller cleanup cannot close the browser underneath them.
       ctx.onModelStreamFinish?.();
-      const drained = background.close();
       const handoffAbandoned = () =>
         ctx.abortController.signal.reason instanceof
         BrowserHandoffAbandonedError;
-      try {
-        if (!abortSignal.aborted)
+      if (!abortSignal.aborted) {
+        try {
           await ctx.waitForBrowserHandoff?.(abortSignal);
-      } catch (error) {
-        // An abandoned handoff is a resumable stop: settle this response's
-        // usage below. Any other interruption still propagates unchanged.
-        if (!handoffAbandoned()) throw error;
-      } finally {
-        await drained;
+        } catch (error) {
+          // An abandoned handoff is a resumable stop: settle this response's
+          // usage below. Any other interruption still propagates unchanged.
+          if (!handoffAbandoned()) throw error;
+        }
       }
       // Close terminals first: a confirmed exit is a known outcome, so an
       // open healthy session never reads as uncertain work below. A kill
@@ -4202,12 +4064,10 @@ export async function createAgentStream(
     },
 
     onError: async ({ error }) => {
-      const wasAborted = ctx.abortController.signal.aborted;
-      await background.close();
       // Some transports report a disconnect while settling an aborted stream.
       // Keep errors observed before Stop, but do not create a provider failure
       // from a callback that begins after the caller has canceled the request.
-      if (wasAborted) {
+      if (ctx.abortController.signal.aborted) {
         await refundProviderContentBlockedIfSettled({ error, settled: false });
         if (
           !isProviderContentBlockedFinishReasonError(error) &&
@@ -4319,7 +4179,6 @@ export async function createAgentStream(
     },
 
     onAbort: async ({ steps }) => {
-      await background.close();
       if (
         ctx.abortController.signal.reason instanceof LocalConnectionLostError
       ) {

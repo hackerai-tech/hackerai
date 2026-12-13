@@ -560,7 +560,6 @@ const generateSummaryTextWithRetry = async ({
   onRetry,
   compactionPolicy,
   persistence = "durable",
-  background = false,
   nextStepModelName,
 }: {
   messagesToSummarize: UIMessage[];
@@ -580,7 +579,6 @@ const generateSummaryTextWithRetry = async ({
   onRetry?: () => void;
   compactionPolicy?: CompactionModelPolicy;
   persistence?: "durable" | "run_scoped";
-  background?: boolean;
   /** Set only by the ordinary rolling continuation; see compactModelMessagesInRun. */
   nextStepModelName?: string;
 }): Promise<
@@ -595,11 +593,7 @@ const generateSummaryTextWithRetry = async ({
     const assignment = await compactionPolicy?.resolve();
     abortSignal?.throwIfAborted();
     if (assignment && compactionPolicy) {
-      const telemetry = compactionPolicy.start(
-        assignment,
-        persistence,
-        background,
-      );
+      const telemetry = compactionPolicy.start(assignment, persistence);
       const inferencePrimary = isInferenceCyberModel(assignment.model);
       // Inference recovers on the exact 1M-context DeepSeek V4.1 Flash route
       // before GLM, retaining the 484K projection for expanded histories.
@@ -721,8 +715,6 @@ const generateSummaryTextWithRetry = async ({
               index === 0 ? "primary" : "fallback",
               modelName,
             );
-            // Spend at most one speculative attempt. Retry the full live history only when due.
-            if (background) throw error;
             if (
               !abortSignal?.aborted &&
               // Both Max experiment arms keep the same compaction recovery.
@@ -948,10 +940,6 @@ const startTranscriptSave = ({
 };
 
 export interface CompactModelMessagesInRunOptions {
-  /** Speculation must not touch the sandbox or emit progress into the live stream. */
-  background?: boolean;
-  /** Reuse the save already started while waiting for a speculative result. */
-  transcriptNotice?: () => string;
   compactionPolicy?: CompactionModelPolicy;
   modelMessages: ModelMessage[];
   /** UI history excludes synthetic SDK continuation/approval messages. */
@@ -993,30 +981,6 @@ export interface InRunModelCompactionResult {
   runtimeContextTokens?: number;
 }
 
-export const startRollingTranscriptSave = ({
-  transcriptModelMessages,
-  ensureSandbox,
-  mode,
-  chatId,
-  onPhaseDuration,
-  registerBackgroundWork,
-}: CompactModelMessagesInRunOptions) => {
-  const save = startTranscriptSave({
-    messages: [],
-    modelMessages: transcriptModelMessages,
-    ensureSandbox,
-    mode,
-    chatId,
-    scope: "run_scoped",
-    onPhaseDuration,
-  });
-  registerBackgroundWork?.(save.promise.then(() => undefined));
-  return () => {
-    const path = save.getSettledPath();
-    return path ? buildTranscriptNotice(path) : "";
-  };
-};
-
 /**
  * Compacts the live ModelMessage history without updating latest_summary_id.
  *
@@ -1024,32 +988,31 @@ export const startRollingTranscriptSave = ({
  * yet, so persisting this summary would make reloads duplicate that work. The
  * caller keeps the result as a run-scoped rolling checkpoint instead.
  */
-export const compactModelMessagesInRun = async (
-  options: CompactModelMessagesInRunOptions,
-): Promise<InRunModelCompactionResult | null> => {
-  const {
-    background,
-    modelMessages,
-    sourceUiMessages = [],
-    subscription,
-    mode,
-    writer,
-    chatId,
-    todos = [],
-    abortSignal,
-    systemPromptTokens = 0,
-    providerInputTokens = 0,
-    chatSystemPrompt = "",
-    tools,
-    providerOptions,
-    maxTokens,
-    providerPromptPressure,
-    compactionIndex,
-    hasExistingSummary,
-    onPhaseDuration,
-    compactionPolicy,
-    nextStepModelName,
-  } = options;
+export const compactModelMessagesInRun = async ({
+  modelMessages,
+  sourceUiMessages = [],
+  transcriptModelMessages,
+  subscription,
+  mode,
+  writer,
+  chatId,
+  todos = [],
+  abortSignal,
+  ensureSandbox,
+  systemPromptTokens = 0,
+  providerInputTokens = 0,
+  chatSystemPrompt = "",
+  tools,
+  providerOptions,
+  maxTokens,
+  providerPromptPressure,
+  compactionIndex,
+  hasExistingSummary,
+  onPhaseDuration,
+  registerBackgroundWork,
+  compactionPolicy,
+  nextStepModelName,
+}: CompactModelMessagesInRunOptions): Promise<InRunModelCompactionResult | null> => {
   const summarizationThreshold = getSummarizationThresholdTokens(maxTokens);
   const compactionReason = getCompactionLogReason({
     providerPromptPressure,
@@ -1061,7 +1024,6 @@ export const compactModelMessagesInRun = async (
     JSON.stringify({
       level: "info",
       event: "agent_in_run_context_compaction_started",
-      background: !!background,
       service: "chat-handler",
       timestamp: new Date().toISOString(),
       chat_id: chatId ?? undefined,
@@ -1085,14 +1047,15 @@ export const compactModelMessagesInRun = async (
         providerPromptPressure?.serializedMessageBytes,
     }),
   );
-  const progress = background
-    ? undefined
-    : startSummarizationProgress(writer, compactionIndex, abortSignal);
+  const progress = startSummarizationProgress(
+    writer,
+    compactionIndex,
+    abortSignal,
+  );
 
   try {
     const summaryPromise = generateSummaryTextWithRetry({
-      background,
-      onRetry: progress?.retry,
+      onRetry: progress.retry,
       messagesToSummarize: [],
       modelMessages,
       mode,
@@ -1110,10 +1073,19 @@ export const compactModelMessagesInRun = async (
       persistence: "run_scoped",
       nextStepModelName,
     });
-    const transcriptNotice = background
-      ? undefined
-      : (options.transcriptNotice ?? startRollingTranscriptSave(options));
+    const transcriptSave = startTranscriptSave({
+      messages: [],
+      modelMessages: transcriptModelMessages,
+      ensureSandbox,
+      mode,
+      chatId,
+      scope: "run_scoped",
+      onPhaseDuration,
+    });
+    registerBackgroundWork?.(transcriptSave.promise.then(() => undefined));
+
     const summaryResult = await summaryPromise;
+    const savedPath = transcriptSave.getSettledPath();
     const userMessageContext = buildUserMessageContext(sourceUiMessages);
     const runtimeContext = buildRuntimeContext(sourceUiMessages, modelMessages);
     let finalSummaryText = appendUserMessageContext(
@@ -1121,7 +1093,7 @@ export const compactModelMessagesInRun = async (
       userMessageContext,
     );
     finalSummaryText = appendRuntimeContext(finalSummaryText, runtimeContext);
-    finalSummaryText += transcriptNotice?.() ?? "";
+    if (savedPath) finalSummaryText += buildTranscriptNotice(savedPath);
 
     console.info(
       JSON.stringify({
@@ -1163,10 +1135,10 @@ export const compactModelMessagesInRun = async (
       fallbackResult: "no_summarization",
       error,
     });
-    if (!background) writeSummarizationFailed(writer, compactionIndex);
+    writeSummarizationFailed(writer, compactionIndex);
     return null;
   } finally {
-    progress?.stop();
+    progress.stop();
   }
 };
 

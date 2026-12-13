@@ -460,42 +460,6 @@ describe("default compaction policy pipeline", () => {
     expect(mockGenerateText).toHaveBeenCalledTimes(1);
     expect(finish).toHaveBeenCalledWith("aborted", undefined);
   });
-  it("does not write progress, create a transcript or spend a fallback on speculative failure", async () => {
-    const writer = createMockWriter();
-    const ensureSandbox =
-      jest.fn<NonNullable<import("../index").EnsureSandbox>>();
-    resolve.mockResolvedValue({
-      model: "model-inference-cyber",
-      flagEnabled: true,
-      largeSummary: true,
-    });
-    mockGenerateText.mockResolvedValueOnce({
-      text: "truncated",
-      finishReason: "length",
-      usage: { inputTokens: 100, outputTokens: 16_384 },
-    });
-    const result = await compactModelMessagesInRun({
-      background: true,
-      modelMessages: [{ role: "user", content: "Continue" }],
-      transcriptModelMessages: [],
-      subscription: "pro",
-      languageModel: mockLanguageModel,
-      mode: "agent",
-      writer,
-      ensureSandbox,
-      chatId: "test",
-      maxTokens: 100000,
-      compactionIndex: 1,
-      hasExistingSummary: false,
-      compactionPolicy: experiment,
-    });
-    expect(result).toBeNull();
-    expect(mockGenerateText).toHaveBeenCalledTimes(1);
-    expect(mockGenerateText.mock.calls[0][0].maxOutputTokens).toBe(16_384);
-    expect(onDiscardedUsage).toHaveBeenCalledTimes(1);
-    expect(ensureSandbox).not.toHaveBeenCalled();
-    expect(writer.write).not.toHaveBeenCalled();
-  });
   it("uses the same policy for rolling compaction", async () => {
     mockGenerateText.mockResolvedValueOnce({
       text: summary,
@@ -525,7 +489,6 @@ describe("default compaction policy pipeline", () => {
     expect(start).toHaveBeenCalledWith(
       expect.objectContaining({ model: "model-glm-5.3-flash" }),
       "run_scoped",
-      false,
     );
   });
   it("never evaluates assignment when compaction is unnecessary", async () => {
@@ -652,7 +615,6 @@ describe("default compaction policy pipeline", () => {
     expect(start).toHaveBeenCalledWith(
       expect.objectContaining({ model: "model-glm-5.3-flash" }),
       "run_scoped",
-      false,
     );
   });
 });
