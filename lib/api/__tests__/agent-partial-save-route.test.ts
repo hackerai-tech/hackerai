@@ -1341,6 +1341,7 @@ describe("createAgentPartialSavePost", () => {
 
     describe("client finish origin", () => {
       const ORIGIN_HEADER = "X-Agent-Partial-Save-Origin";
+      const STATE_HEADER = "X-Agent-Detached-Chat-State";
       const originRequest = (headers: Headers) => {
         const req = request(diagnosticBody);
         req.headers = headers;
@@ -1471,8 +1472,125 @@ describe("createAgentPartialSavePost", () => {
           expect(
             await postDenied(originRequest(withOrigin("status_404"))),
           ).toEqual({ level: "warn", event: DENIED_EVENT, ...receipt });
+          jest.clearAllMocks();
+          arrange();
+          const detached = withOrigin("persisted_run_detached");
+          detached.set(STATE_HEADER, "chat_null");
+          expect(await postDenied(originRequest(detached))).toEqual({
+            level: "warn",
+            event: DENIED_EVENT,
+            ...receipt,
+          });
         },
       );
+
+      describe("client detached chat state", () => {
+        const missingReceipt = {
+          level: "warn",
+          event: DENIED_EVENT,
+          stage: "chat_lookup",
+          lookup_result_v1: "missing",
+        };
+        const withState = (origin: string[], ...states: string[]) => {
+          const headers = withOrigin(...origin);
+          for (const state of states) headers.append(STATE_HEADER, state);
+          return headers;
+        };
+        beforeEach(() => {
+          mockGetChatById.mockResolvedValue(null as never);
+        });
+
+        it.each(["chat_null", "chat_unloaded", "run_cleared"])(
+          "adds the client-reported %s state beside the detached origin",
+          async (state) => {
+            expect(
+              await postDenied(
+                originRequest(withState(["persisted_run_detached"], state)),
+              ),
+            ).toEqual({
+              ...missingReceipt,
+              client_finish_origin_v1: "persisted_run_detached",
+              client_detached_chat_state_v1: state,
+            });
+          },
+        );
+
+        it.each([
+          [
+            "an old detached client without the header",
+            () => withState(["persisted_run_detached"]),
+          ],
+          [
+            "an unknown state",
+            () => withState(["persisted_run_detached"], "PRIVATE_STATE_CANARY"),
+          ],
+          [
+            "a state with different casing",
+            () => withState(["persisted_run_detached"], "Chat_Null"),
+          ],
+          [
+            "a state with a suffix",
+            () => withState(["persisted_run_detached"], "chat_null_v2"),
+          ],
+          ["an empty state", () => withState(["persisted_run_detached"], "")],
+          [
+            "duplicate states",
+            () =>
+              withState(["persisted_run_detached"], "chat_null", "chat_null"),
+          ],
+          [
+            "mixed duplicate states",
+            () =>
+              withState(
+                ["persisted_run_detached"],
+                "chat_unloaded",
+                "run_cleared",
+              ),
+          ],
+          [
+            "a throwing state header read",
+            () =>
+              ({
+                get: (name: string) => {
+                  if (name.toLowerCase() === STATE_HEADER.toLowerCase())
+                    throw new Error("PRIVATE_HEADER_CANARY");
+                  return name.toLowerCase() === ORIGIN_HEADER.toLowerCase()
+                    ? "persisted_run_detached"
+                    : null;
+                },
+              }) as unknown as Headers,
+          ],
+        ])("omits only the state field for %s", async (_case, headers) => {
+          expect(await postDenied(originRequest(headers()))).toEqual({
+            ...missingReceipt,
+            client_finish_origin_v1: "persisted_run_detached",
+          });
+        });
+
+        it.each([
+          ["a status_404 origin", ["status_404"], "status_404"],
+          ["a status_terminal origin", ["status_terminal"], "status_terminal"],
+          ["no origin", [], undefined],
+          ["a forged origin", ["PRIVATE_ORIGIN_CANARY"], undefined],
+          [
+            "duplicate detached origins",
+            ["persisted_run_detached", "persisted_run_detached"],
+            undefined,
+          ],
+        ] as const)(
+          "ignores a valid state sent with %s",
+          async (_case, origin, receiptOrigin) => {
+            expect(
+              await postDenied(
+                originRequest(withState([...origin], "chat_null")),
+              ),
+            ).toEqual({
+              ...missingReceipt,
+              ...(receiptOrigin && { client_finish_origin_v1: receiptOrigin }),
+            });
+          },
+        );
+      });
 
       it.each([
         ["a saved snapshot", () => undefined, 200],
@@ -1491,10 +1609,18 @@ describe("createAgentPartialSavePost", () => {
             await import("@/lib/api/agent-partial-save-route");
           arrange();
           const req = request(validBody, { [ORIGIN_HEADER]: "status_404" });
+          const detachedReq = request(validBody, {
+            [ORIGIN_HEADER]: "persisted_run_detached",
+            [STATE_HEADER]: "chat_null",
+          });
 
           const response = await createAgentPartialSavePost()(req);
+          const detachedResponse =
+            await createAgentPartialSavePost()(detachedReq);
 
           expect(response.status).toBe(status);
+          expect(detachedResponse.status).toBe(status);
+          expect(await detachedResponse.json()).toEqual(await response.json());
           expect(deniedReceipts()).toEqual([]);
           const logged = JSON.stringify([
             ...infoSpy.mock.calls,
@@ -1508,10 +1634,18 @@ describe("createAgentPartialSavePost", () => {
           );
           expect(logged).not.toContain("client_finish_origin");
           expect(logged).not.toContain("status_404");
-          if (status === 200)
+          expect(logged).not.toContain("client_detached_chat_state");
+          expect(logged).not.toContain("persisted_run_detached");
+          expect(logged).not.toContain("chat_null");
+          if (status === 200) {
+            expect(mockSaveMessage).toHaveBeenCalledTimes(2);
+            expect(mockSaveMessage.mock.calls[1]).toEqual(
+              mockSaveMessage.mock.calls[0],
+            );
             expect(mockSaveMessage).toHaveBeenCalledWith(
               expect.objectContaining({ message: validBody.message }),
             );
+          }
         },
       );
     });
