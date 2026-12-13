@@ -19,6 +19,7 @@ import {
 import {
   DndContext,
   KeyboardSensor,
+  MouseSensor,
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
@@ -482,6 +483,41 @@ describe("ChatItem project actions", () => {
     expect(screen.getByTestId("chat-item-chat-1")).not.toHaveClass("p-2");
     expect(screen.getByTestId("chat-item-chat-2")).not.toHaveClass("p-2");
   });
+
+  it.each(["dialog", "row"])(
+    "handles mouse drags starting in the %s",
+    async (source) => {
+      const onDragStart = jest.fn();
+      function Harness() {
+        const sensors = useSensors(
+          useSensor(MouseSensor, { activationConstraint: { distance: 8 } }),
+        );
+        return (
+          <DndContext sensors={sensors} onDragStart={onDragStart}>
+            <ChatItem id="chat-1" title="Target notes" />
+          </DndContext>
+        );
+      }
+      render(<Harness />);
+      const target =
+        source === "dialog"
+          ? await openRenameDialog(userEvent.setup())
+          : screen.getByText("Target notes");
+      // Flush the sensor's delayed document click listener cleanup before the next test.
+      jest.useFakeTimers();
+      try {
+        fireEvent.mouseDown(target, { button: 0, clientX: 10, clientY: 10 });
+        fireEvent.mouseMove(document, { clientX: 50, clientY: 10 });
+        fireEvent.mouseUp(document);
+      } finally {
+        act(() => {
+          jest.runOnlyPendingTimers();
+        });
+        jest.useRealTimers();
+      }
+      expect(onDragStart).toHaveBeenCalledTimes(source === "dialog" ? 0 : 1);
+    },
+  );
 
   it("keeps the entire task row clickable and removes the dedicated drag handle", () => {
     render(<ChatItem id="chat-1" title="Target notes" />);
