@@ -1,6 +1,22 @@
 import "@testing-library/jest-dom";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, it, expect, jest, beforeEach } from "@jest/globals";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from "@jest/globals";
+import { ConvexError } from "convex/values";
 
 type MockConnection = {
   connectionId: string;
@@ -34,7 +50,18 @@ jest.mock("@/convex/_generated/api", () => ({
   },
 }));
 
+const mockCapture = jest.fn();
+jest.mock("posthog-js", () => ({
+  __esModule: true,
+  default: {
+    __loaded: true,
+    capture: mockCapture,
+    get_distinct_id: () => "user_a",
+  },
+}));
+
 jest.mock("convex/react", () => ({
+  ...jest.requireActual<object>("convex/react"),
   useMutation: jest.fn((mutation: string) =>
     mutation === "getToken" ? mockGetToken : mockRegenerateToken,
   ),
@@ -66,6 +93,23 @@ const { RemoteControlTab } = jest.requireActual<
   typeof import("../RemoteControlTab")
 >("../RemoteControlTab");
 const { toast } = jest.requireMock<typeof import("sonner")>("sonner");
+const {
+  confirmAuthenticatedAnalyticsUserId,
+  loadPostHogClient,
+  setAuthenticatedAnalyticsUserId,
+} = jest.requireActual<typeof import("@/lib/analytics/client")>(
+  "@/lib/analytics/client",
+);
+const { createConvexAuthTokenDecisionOwner, publishConvexAuthProviderState } =
+  jest.requireActual<typeof import("@/lib/auth/convex-auth-diagnostics")>(
+    "@/lib/auth/convex-auth-diagnostics",
+  );
+const {
+  REMOTE_CONTROL_GET_TOKEN_AUTH_DIAGNOSTIC,
+  sanitizeRemoteControlGetTokenAuthDiagnosticEvent,
+} = jest.requireActual<
+  typeof import("@/lib/analytics/remote-control-get-token-auth-diagnostics")
+>("@/lib/analytics/remote-control-get-token-auth-diagnostics");
 
 const remoteConnection: MockConnection = {
   connectionId: "conn-remote-1",
@@ -103,21 +147,21 @@ const desktopConnection: MockConnection = {
   isDesktop: true,
 };
 
-describe("RemoteControlTab", () => {
-  beforeEach(() => {
-    jest.clearAllMocks();
-    mockConnections = [];
-    mockSandboxPreference = "e2b";
-    mockChatMode = "ask";
-    mockGetToken.mockResolvedValue({ token: "test-token" });
-    mockRegenerateToken.mockResolvedValue({ token: "regenerated-token" });
-    mockWriteText.mockResolvedValue(undefined);
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: { writeText: mockWriteText },
-    });
+beforeEach(() => {
+  jest.clearAllMocks();
+  mockConnections = [];
+  mockSandboxPreference = "e2b";
+  mockChatMode = "ask";
+  mockGetToken.mockResolvedValue({ token: "test-token" });
+  mockRegenerateToken.mockResolvedValue({ token: "regenerated-token" });
+  mockWriteText.mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText: mockWriteText },
   });
+});
 
+describe("RemoteControlTab", () => {
   it("hides setup when a new local connection appears", async () => {
     mockConnections = [remoteConnection];
     const { rerender } = render(<RemoteControlTab />);
@@ -367,5 +411,325 @@ describe("RemoteControlTab", () => {
     });
     expect(mockWriteText).not.toHaveBeenCalled();
     expect(toast.success).not.toHaveBeenCalled();
+  });
+});
+
+const DIAGNOSTIC_EVENT = "remote_control_get_token_auth_diagnostic";
+const GUARD = "Unauthorized: User not authenticated";
+
+/** The rejection the Convex browser client builds for getToken's guard. */
+function unauthorized(
+  data: unknown = { code: "UNAUTHORIZED", message: GUARD },
+) {
+  const error = new ConvexError(
+    "[CONVEX M(localSandbox:getToken)] [Request ID: 0123456789abcdef] Server Error\n  Called by client",
+  );
+  // The SDK's forwardData assigns the server's errorData after construction.
+  (error as { data: unknown }).data = data;
+  return error;
+}
+
+function diagnostics() {
+  return mockCapture.mock.calls
+    .filter(([event]) => event === DIAGNOSTIC_EVENT)
+    .map(([, properties]) => properties as Record<string, unknown>);
+}
+
+function setOwner(owner: string | null) {
+  act(() => {
+    setAuthenticatedAnalyticsUserId(owner);
+    if (owner) confirmAuthenticatedAnalyticsUserId(owner);
+  });
+}
+
+const flush = () => act(async () => {});
+
+const REPORTED = {
+  remote_control_get_token_auth_diagnostic_version: 1,
+  request_convex_auth_state: "authenticated",
+  convex_auth_state: "authenticated",
+  request_provider_state: "ready",
+  provider_state: "ready",
+  request_token_mode: "unavailable",
+  request_token_outcome: "unavailable",
+  request_token_result: "unavailable",
+  request_token_age: "unavailable",
+  request_token_context: "unavailable",
+  token_attempt: "unavailable",
+};
+
+describe("RemoteControlTab getToken auth diagnostic", () => {
+  let unpublish: () => void;
+  let consoleError: ReturnType<typeof jest.spyOn>;
+
+  const { setMockConvexAuth, resetMockConvexAuth } =
+    jest.requireMock<typeof import("../../../__mocks__/convex-react")>(
+      "convex/react",
+    );
+  const originalKey = process.env.NEXT_PUBLIC_POSTHOG_KEY;
+  const originalBuild = process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+
+  beforeAll(async () => {
+    delete process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test";
+    await loadPostHogClient();
+  });
+
+  beforeEach(() => {
+    setOwner("user_a");
+    unpublish = publishConvexAuthProviderState(
+      "ready",
+      createConvexAuthTokenDecisionOwner(),
+    );
+    consoleError = jest.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterAll(() => {
+    if (originalKey === undefined) delete process.env.NEXT_PUBLIC_POSTHOG_KEY;
+    else process.env.NEXT_PUBLIC_POSTHOG_KEY = originalKey;
+    if (originalBuild !== undefined)
+      process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = originalBuild;
+  });
+
+  afterEach(() => {
+    resetMockConvexAuth();
+    mockCapture.mockReset();
+    consoleError.mockRestore();
+    unpublish();
+    setAuthenticatedAnalyticsUserId(null);
+  });
+
+  const copy = () =>
+    fireEvent.click(
+      screen.getByRole("button", { name: "Copy connect command" }),
+    );
+  const copyFailed = () =>
+    waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Failed to copy connect command",
+      ),
+    );
+
+  it("reports an uncached copy's exact guard rejection once and keeps its handling", async () => {
+    const error = unauthorized();
+    let reject!: (error: unknown) => void;
+    mockGetToken.mockReturnValueOnce(
+      new Promise((_, fail) => {
+        reject = fail;
+      }),
+    );
+    setMockConvexAuth({ isAuthenticated: false, isLoading: true });
+    const view = render(<RemoteControlTab />);
+
+    copy();
+    resetMockConvexAuth();
+    view.rerender(<RemoteControlTab />);
+    reject(error);
+    await copyFailed();
+    await flush();
+
+    // One dispatch per click, no retry, no clipboard write or success.
+    expect(mockGetToken).toHaveBeenCalledTimes(1);
+    expect(mockGetToken).toHaveBeenCalledWith();
+    expect(mockWriteText).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(consoleError).toHaveBeenCalledWith(
+      "Failed to prepare connect command:",
+      error,
+    );
+    expect(
+      screen.getByRole("button", { name: "Copy connect command" }),
+    ).toBeEnabled();
+    // Exactly the closed fields; nothing from the error, command or URL.
+    expect(diagnostics()).toEqual([
+      { ...REPORTED, request_convex_auth_state: "loading" },
+    ]);
+    expect(JSON.stringify(diagnostics())).not.toMatch(
+      /Request ID|0123456789abcdef|localSandbox|getToken|Unauthorized|UNAUTHORIZED|--token|test-token|https?:/,
+    );
+  });
+
+  it.each<[string, () => unknown]>([
+    [
+      "the revoked-access rejection",
+      () =>
+        unauthorized({
+          code: "LOCAL_SANDBOX_ACCESS_REVOKED",
+          message: "Local sandbox access is unavailable for this account.",
+        }),
+    ],
+    [
+      "another guard's message",
+      () =>
+        unauthorized({ code: "UNAUTHORIZED", message: "Not authenticated" }),
+    ],
+    [
+      "extra error data",
+      () => unauthorized({ code: "UNAUTHORIZED", message: GUARD, detail: "x" }),
+    ],
+    ["a plain Error with the guard text", () => new Error(GUARD)],
+    ["string error data", () => new ConvexError(GUARD)],
+  ])("does not report %s", async (_, make) => {
+    mockGetToken.mockRejectedValue(make());
+    render(<RemoteControlTab />);
+
+    copy();
+    await copyFailed();
+    await flush();
+    expect(mockGetToken).toHaveBeenCalledTimes(1);
+    expect(diagnostics()).toEqual([]);
+  });
+
+  it("does not report a successful or cached copy", async () => {
+    render(<RemoteControlTab />);
+
+    copy();
+    await waitFor(() => expect(mockWriteText).toHaveBeenCalledTimes(1));
+    // The cached token is reused even if a later getToken would be rejected.
+    mockGetToken.mockRejectedValue(unauthorized());
+    fireEvent.click(
+      screen.getByRole("button", { name: "Connect command copied" }),
+    );
+    await waitFor(() => expect(mockWriteText).toHaveBeenCalledTimes(2));
+    await flush();
+
+    expect(mockGetToken).toHaveBeenCalledTimes(1);
+    expect(mockWriteText).toHaveBeenLastCalledWith(
+      expect.stringContaining("--token test-token"),
+    );
+    expect(toast.success).toHaveBeenCalledTimes(2);
+    expect(diagnostics()).toEqual([]);
+  });
+
+  it("does not report a token reset rejected by the same guard", async () => {
+    render(<RemoteControlTab />);
+    copy();
+    const reset = await screen.findByRole("button", { name: "Reset token" });
+    mockRegenerateToken.mockRejectedValue(unauthorized());
+
+    fireEvent.click(reset);
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Failed to reset access token"),
+    );
+    await flush();
+    expect(mockRegenerateToken).toHaveBeenCalledTimes(1);
+    expect(diagnostics()).toEqual([]);
+  });
+
+  it("drops a rejection after the analytics owner changes", async () => {
+    let reject!: (error: unknown) => void;
+    mockGetToken.mockReturnValue(
+      new Promise((_, fail) => {
+        reject = fail;
+      }),
+    );
+    render(<RemoteControlTab />);
+
+    copy();
+    setOwner("user_b");
+    reject(unauthorized());
+    await copyFailed();
+    await flush();
+    expect(diagnostics()).toEqual([]);
+  });
+
+  it("attributes the report to the loaded frontend build", async () => {
+    process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = "A".repeat(40);
+    try {
+      mockGetToken.mockRejectedValue(unauthorized());
+      render(<RemoteControlTab />);
+
+      copy();
+      await copyFailed();
+      await flush();
+      expect(diagnostics()).toEqual([
+        { ...REPORTED, hackerai_frontend_build_commit: "a".repeat(40) },
+      ]);
+    } finally {
+      delete process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+    }
+  });
+
+  it("keeps the existing failure handling when analytics throws", async () => {
+    mockCapture.mockImplementation(() => {
+      throw new Error("SDK unavailable");
+    });
+    const error = unauthorized();
+    mockGetToken.mockRejectedValue(error);
+    render(<RemoteControlTab />);
+
+    copy();
+    await copyFailed();
+    await flush();
+    expect(mockCapture).toHaveBeenCalled();
+    expect(mockGetToken).toHaveBeenCalledTimes(1);
+    expect(consoleError).toHaveBeenCalledWith(
+      "Failed to prepare connect command:",
+      error,
+    );
+  });
+});
+
+describe("RemoteControlTab getToken auth diagnostic privacy", () => {
+  it("rebuilds only the committed owner's closed fields in before_send", () => {
+    const retained = {
+      token: "phc_test",
+      distinct_id: "user_a",
+      $lib: "web",
+      ...REPORTED,
+      hackerai_frontend_build_commit: "a".repeat(40),
+    };
+    const enriched = (properties: Record<string, unknown>) => ({
+      event: DIAGNOSTIC_EVENT,
+      properties: {
+        ...properties,
+        $current_url: "https://hackerai.co/c/private",
+        $pathname: "/c/private",
+        command: "npx @hackerai/local --token private",
+        access_token: "private",
+        $set: { email: "private" },
+      },
+    });
+    const expected = () => ({ owner: "user_a", token: "phc_test" });
+
+    const sanitized = sanitizeRemoteControlGetTokenAuthDiagnosticEvent(
+      enriched(retained),
+      expected,
+    );
+    expect(sanitized).toEqual({
+      event: DIAGNOSTIC_EVENT,
+      properties: retained,
+    });
+    expect(JSON.stringify(sanitized)).not.toMatch(/private|--token/);
+    expect(
+      sanitizeRemoteControlGetTokenAuthDiagnosticEvent(
+        enriched({ ...retained, distinct_id: "user_b" }),
+        expected,
+      ),
+    ).toBeNull();
+    expect(
+      sanitizeRemoteControlGetTokenAuthDiagnosticEvent(
+        enriched({
+          ...retained,
+          remote_control_get_token_auth_diagnostic_version: undefined,
+          feedback_create_auth_diagnostic_version: 1,
+        }),
+        expected,
+      ),
+    ).toBeNull();
+  });
+
+  it("matches only getToken's exact guard data", () => {
+    expect(
+      REMOTE_CONTROL_GET_TOKEN_AUTH_DIAGNOSTIC.isRejection(unauthorized()),
+    ).toBe(true);
+    expect(
+      REMOTE_CONTROL_GET_TOKEN_AUTH_DIAGNOSTIC.isRejection(
+        Object.defineProperty(new ConvexError("x"), "data", {
+          get: () => ({ code: "UNAUTHORIZED", message: GUARD }),
+        }),
+      ),
+    ).toBe(false);
   });
 });
