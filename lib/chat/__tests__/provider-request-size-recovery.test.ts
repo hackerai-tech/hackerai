@@ -142,6 +142,101 @@ describe("provider request size recovery", () => {
     },
   );
 
+  describe("summary size guard on converted byte content", () => {
+    // The pre-fix contract: strict UTF-8 bytes of the JSON-serialized prompt.
+    const nativeBytes = (value: unknown) =>
+      new TextEncoder().encode(JSON.stringify(value)).byteLength;
+    const promptWith = (
+      ...content: Extract<Params["prompt"][number], { role: "user" }>["content"]
+    ) => [params.prompt[0], { role: "user", content }] as Params["prompt"];
+    const text = (value: string) => ({ type: "text" as const, text: value });
+    const image = (data: Uint8Array) => ({
+      type: "file" as const,
+      mediaType: "image/png",
+      data,
+    });
+    // Indices cross 10, 100 and 1000; values cover 1, 2 and 3 digits.
+    const bytes = Uint8Array.from({ length: 1001 }, (_, index) => index % 256);
+    const prompts: Array<[string, Params["prompt"]]> = [
+      ["text only", promptWith(text("historie déjà vu 💥 ".repeat(20)))],
+      ["one image", promptWith(text("Look ✓"), image(bytes))],
+      [
+        "several and empty images",
+        promptWith(
+          image(new Uint8Array(0)),
+          image(bytes.subarray(7, 130)),
+          text("between"),
+          image(Uint8Array.of(0, 9, 10, 99, 100, 255)),
+          image(new Uint8Array(0)),
+        ),
+      ],
+      ["a Buffer through its toJSON", promptWith(image(Buffer.from(bytes)))],
+    ];
+    // A summary whose retry prompt is `delta` UTF-8 bytes from the original.
+    const summaryFor = (original: Params["prompt"], delta: number) => {
+      const unicode = "💥é";
+      const base = nativeBytes([
+        original[0],
+        { role: "user", content: [text(unicode)] },
+      ]);
+      return unicode + "x".repeat(nativeBytes(original) - base + delta);
+    };
+
+    it.each(
+      prompts.flatMap(([name, prompt]) =>
+        [-1, 0, 1].map((delta) => [name, delta, prompt] as const),
+      ),
+    )(
+      "%s: retries only when the summary is smaller (%i bytes)",
+      async (_name, delta, prompt) => {
+        const h = setup();
+        const error = rejection();
+        h.doStream.mockRejectedValueOnce(error);
+        h.compact.mockResolvedValue(summaryFor(prompt, delta));
+        const call = h.wrap().doStream({ ...params, prompt });
+        if (delta < 0) {
+          await expect(call).resolves.toBe(h.result);
+          expect(nativeBytes(h.doStream.mock.calls[1][0].prompt)).toBe(
+            nativeBytes(prompt) - 1,
+          );
+          expect(h.commit).toHaveBeenCalledTimes(1);
+        } else {
+          await expect(call).rejects.toBe(error);
+          expect(h.doStream).toHaveBeenCalledTimes(1);
+          expect(h.commit).not.toHaveBeenCalled();
+          expect(h.state.firstAttemptStage).toBe("summary_not_smaller");
+        }
+      },
+    );
+
+    it("does not serialize downloaded image bytes as indexed JSON", async () => {
+      const h = setup();
+      h.doStream.mockRejectedValueOnce(rejection());
+      const data = new Uint8Array(256 * 1024).fill(200);
+      const stringify = jest.spyOn(JSON, "stringify");
+      try {
+        await expect(
+          h.wrap().doStream({
+            ...params,
+            prompt: promptWith(
+              text("Compare"),
+              image(data),
+              image(data.subarray(32)),
+            ),
+          }),
+        ).resolves.toBe(h.result);
+        const lengths = stringify.mock.results.map(({ value }) =>
+          typeof value === "string" ? value.length : 0,
+        );
+        expect(lengths.length).toBeGreaterThan(0);
+        // Indexed JSON for either view would exceed this bound.
+        expect(Math.max(...lengths)).toBeLessThan(data.byteLength);
+      } finally {
+        stringify.mockRestore();
+      }
+    });
+  });
+
   it("preserves the compaction failure without projecting its contents or retrying", async () => {
     const h = setup();
     const error = new Error("PRIVATE compaction contents");

@@ -343,6 +343,42 @@ async function replaceInBandImageRejection(
   };
 }
 
+/**
+ * Preserve the strict JSON size comparison without materializing millions of
+ * indexed properties for SDK downloads. Count the ASCII inside {"0":v0,...}
+ * directly. Buffer.toJSON, URLs and non-byte content keep native serialization.
+ * SDK byte arrays have no extra enumerable fields. Ignoring any custom fields
+ * on a download would only make the original prompt look smaller.
+ */
+const jsonUtf8Bytes = (prompt: Prompt) => {
+  let omitted = 0;
+  const json = JSON.stringify(prompt, (_key, item: unknown) => {
+    if (
+      !ArrayBuffer.isView(item) ||
+      Object.getPrototypeOf(item) !== Uint8Array.prototype ||
+      Object.hasOwn(item, "length")
+    ) {
+      return item;
+    }
+    const bytes = item as Uint8Array;
+    const length = bytes.length;
+    if (length === 0) return {};
+
+    // Two quotes, a colon, one index digit and a comma per entry except
+    // the last comma. Every index >= 10, 100, ... adds another digit.
+    omitted += 5 * length - 1;
+    for (let power = 10; power < length; power *= 10) {
+      omitted += length - power;
+    }
+    for (let i = 0; i < length; i++) {
+      const byte = bytes[i];
+      omitted += byte < 10 ? 1 : byte < 100 ? 2 : 3;
+    }
+    return {};
+  });
+  return new TextEncoder().encode(json).byteLength + omitted;
+};
+
 const omitOlderUserImages = (prompt: Prompt, count: number): Prompt => {
   let remaining = count;
   return prompt.map((message) => {
@@ -533,9 +569,7 @@ export function withProviderRequestSizeRecovery(
             ...params.prompt.filter((message) => message.role === "system"),
             { role: "user", content: [{ type: "text", text: summary }] },
           ];
-          const bytes = (value: unknown) =>
-            new TextEncoder().encode(JSON.stringify(value)).byteLength;
-          if (bytes(prompt) >= bytes(params.prompt)) {
+          if (jsonUtf8Bytes(prompt) >= jsonUtf8Bytes(params.prompt)) {
             state.firstAttemptStage = "summary_not_smaller";
             throw error;
           }
