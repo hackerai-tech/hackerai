@@ -359,7 +359,9 @@ export const createDelegateTaskTool = (
         try {
           const childSelectedModelOverride =
             coerceSelectedModel(record.selected_model_override ?? null) ??
-            resolvedSubagentModelOverride;
+            (reservation.outcome === "created"
+              ? resolvedSubagentModelOverride
+              : undefined);
           const key = await idempotencyKeys.create([profile, subagentId], {
             scope: "global",
           });

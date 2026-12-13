@@ -139,6 +139,54 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
     expect(triggerPayload).not.toHaveProperty("selectedModelOverride");
   });
 
+  it("does not apply a duplicate call's Max override onto a reused queued low-complexity DeepSeek child", async () => {
+    mockConvexMutation.mockResolvedValueOnce({
+      outcome: "existing",
+      subagentId: "sa_low_max",
+      status: "queued",
+    });
+    mockConvexQuery.mockResolvedValueOnce({
+      subagent_id: "sa_low_max",
+      parent_message_id: "msg_parent_1",
+      name: "Recon helper",
+      status: "queued",
+      selected_model: SUBAGENT_PAID_TEXT_MODEL,
+    });
+
+    const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      sandboxPreference: "e2b",
+      permissionMode: "auto_review",
+      subscription: "ultra",
+      parentModel: "model-grok-4.6-bedrock",
+      parentSelectedModel: "hackerai-max",
+      billingPolicy: "extra_only",
+      triggerRegion: "us-east-1",
+    });
+
+    const result = await delegateTool.execute!(
+      {
+        name: "Recon helper",
+        task: "Check robots.txt and sitemap endpoints",
+        success_criteria: ["List discovered endpoints"],
+        inherit_context: false,
+        context_refs: null,
+        skills: null,
+        capabilities: ["terminal"],
+        complexity: "medium",
+        expected_duration_minutes: 5,
+        output_kind: "research_notes",
+      },
+      { toolCallId: "tc_dup_1", messages: [] },
+    );
+
+    expect(result).toMatchObject({ success: true });
+    const triggerPayload = mockTasksTrigger.mock.calls[0]?.[1] as Record<
+      string,
+      unknown
+    >;
+    expect(triggerPayload).not.toHaveProperty("selectedModelOverride");
+  });
+
   it("forwards hackerai-fast override on reservation and trigger payload, retrying cleanly on Convex deploy skew", async () => {
     mockConvexMutation
       .mockRejectedValueOnce(
