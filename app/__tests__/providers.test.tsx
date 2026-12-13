@@ -371,6 +371,28 @@ describe("PostHogProvider", () => {
     });
     expect(stopSnapshot?.properties).toEqual(stopSnapshotProperties);
     expect(JSON.stringify(stopSnapshot)).not.toContain("private");
+    const auth = {
+      save_auth_v1_request_convex_auth_state: "authenticated",
+      save_auth_v1_convex_auth_state: "loading",
+      save_auth_v1_request_provider_state: "ready",
+      save_auth_v1_provider_state: "token_recovery",
+    };
+    jest.mocked(getPermittedAnalyticsUserId).mockReturnValue("user-123");
+    jest.mocked(getIdentifiedAnalyticsUserId).mockReturnValue("user-123");
+    for (const distinct_id of ["user-123", "other"]) {
+      const base = {
+        ...stopSnapshotProperties,
+        distinct_id,
+        save_outcome: "rejected",
+      };
+      const event = config.before_send({
+        event: "chat_stop_snapshot_save_outcome",
+        properties: { ...base, ...auth, $current_url: "private" },
+      });
+      expect(event?.properties).toEqual(
+        distinct_id === "user-123" ? { ...base, ...auth } : base,
+      );
+    }
     const diffProperties = {
       token: "test-ingestion-token",
       distinct_id: "user-123",
