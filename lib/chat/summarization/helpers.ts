@@ -421,6 +421,48 @@ export const compactModelMessagesForSummarization = <T extends ModelMessage>(
   return changed ? compacted : messages;
 };
 
+// The SDK or provider may fetch tool images even for a text summary.
+// Project only bounded summary requests. The cached prefix, retained tail
+// and replay history must keep their original tool results.
+const replaceToolResultImageUrlsForSummary = (
+  messages: ModelMessage[],
+): ModelMessage[] =>
+  messages.map((message) => {
+    if (message.role !== "tool" || !Array.isArray(message.content))
+      return message;
+
+    let changed = false;
+    const content = message.content.map((part) => {
+      if (
+        part.type !== "tool-result" ||
+        part.output?.type !== "content" ||
+        !Array.isArray(part.output.value)
+      ) {
+        return part;
+      }
+
+      let replaced = false;
+      const value = part.output.value.map((item) => {
+        if (
+          item &&
+          typeof item === "object" &&
+          "type" in item &&
+          item.type === "image-url"
+        ) {
+          replaced = true;
+          return toTextModelContentPart(
+            "[Attached image: URL omitted for summary]",
+          );
+        }
+        return item;
+      });
+      if (!replaced) return part;
+      changed = true;
+      return { ...part, output: { ...part.output, value } };
+    });
+    return changed ? { ...message, content } : message;
+  });
+
 const getToolPartIds = (
   message: ModelMessage,
   partType: "tool-call" | "tool-result",
@@ -869,7 +911,9 @@ export const generateSummaryText = async (
     summaryModelMessages = sourceModelMessages as ModelMessage[];
   } else {
     const compactedModelMessages = compactModelMessagesForSummarization(
-      sourceModelMessages as ModelMessage[],
+      replaceToolResultImageUrlsForSummary(
+        sourceModelMessages as ModelMessage[],
+      ),
     );
     summaryModelMessages = boundModelMessagesForSummarization(
       compactedModelMessages,

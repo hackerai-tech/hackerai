@@ -115,6 +115,83 @@ const createMockWriter = (): UIMessageStreamWriter =>
 
 const mockLanguageModel = { modelId: "test-model" } as unknown as LanguageModel;
 
+// Shapes match the file tool's preview handoff: sibling text plus a signed
+// image URL. The short URL stays under the generic long-URL sanitizer limit.
+const SHORT_SIGNED_IMAGE_URL =
+  "https://uploads.example.test/u/chart.png?X-Amz-Expires=300&X-Amz-Signature=abc123";
+const LONG_SIGNED_IMAGE_URL = `https://uploads.example.test/u/chart.png?X-Amz-Credential=${"c".repeat(300)}&X-Amz-Signature=${"s".repeat(300)}`;
+const createImageViewHistory = (imageUrl: string): ModelMessage[] => [
+  {
+    role: "user",
+    content: "Review the chart, then compare https://docs.example.test/report",
+  },
+  {
+    role: "assistant",
+    content: [
+      {
+        type: "tool-call",
+        toolCallId: "call-view",
+        toolName: "file",
+        input: { action: "view", path: "/home/user/chart.png" },
+      },
+    ],
+  },
+  {
+    role: "tool",
+    content: [
+      {
+        type: "tool-result",
+        toolCallId: "call-view",
+        toolName: "file",
+        output: {
+          type: "content",
+          value: [
+            { type: "text", text: "Viewed /home/user/chart.png (image/png)" },
+            { type: "image-url", url: imageUrl },
+          ],
+        },
+      },
+    ],
+  },
+  {
+    role: "assistant",
+    content: [
+      {
+        type: "tool-call",
+        toolCallId: "call-head",
+        toolName: "run_terminal_cmd",
+        input: { command: "curl -sI https://cdn.example.test/logo.png" },
+      },
+    ],
+  },
+  {
+    role: "tool",
+    content: [
+      {
+        type: "tool-result",
+        toolCallId: "call-head",
+        toolName: "run_terminal_cmd",
+        output: {
+          type: "json",
+          value: { url: "https://cdn.example.test/logo.png", status: 200 },
+        },
+      },
+    ],
+  },
+];
+/** Provider boundary: a summary request fails when the provider fetches an image URL. */
+const rejectFetchedImageUrls =
+  (success: Record<string, unknown>) =>
+  async (args: { messages: ModelMessage[] }) => {
+    if (JSON.stringify(args.messages).includes('"type":"image-url"')) {
+      throw Object.assign(
+        new Error("Failed to download image-url: HTTP 403 Forbidden"),
+        { statusCode: 403 },
+      );
+    }
+    return success;
+  };
+
 describe("default compaction policy pipeline", () => {
   const DEEPSEEK_1017 = "model-deepseek-v4.1-flash-1017-pro";
   const STARTUP_FALLBACK = "model-deepseek-v4-flash-vision-pro";
@@ -877,6 +954,171 @@ describe("default compaction policy pipeline", () => {
       expect.objectContaining({ model: "model-glm-5.3-flash" }),
       "run_scoped",
     );
+  });
+  it("recovers through bounded GLM when a signed image URL in the exact cached prefix is rejected", async () => {
+    resolve.mockResolvedValue({
+      model: DEEPSEEK_1017,
+      fallbackModel: "model-inference-cyber",
+      largeSummary: true,
+      flagEnabled: true,
+      policy: "deepseek_morph_cache_v1",
+    });
+    const history = createImageViewHistory(SHORT_SIGNED_IMAGE_URL);
+    const structuredSummary = {
+      text: JSON.stringify(
+        Object.fromEntries(
+          AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.map((h) => [
+            h.slice(3),
+            "Chart reviewed; compare report next.",
+          ]),
+        ),
+      ),
+      finishReason: "stop",
+      usage: { inputTokens: 400, outputTokens: 80 },
+    };
+    mockGenerateText
+      .mockImplementation(rejectFetchedImageUrls(structuredSummary) as never)
+      .mockImplementationOnce(
+        rejectFetchedImageUrls(structuredSummary) as never,
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error("inference down"), { statusCode: 503 }),
+      );
+    const result = await compactModelMessagesInRun({
+      compactionPolicy: experiment,
+      modelMessages: history,
+      transcriptModelMessages: history,
+      subscription: "pro",
+      languageModel: mockLanguageModel,
+      mode: "agent",
+      writer: createMockWriter(),
+      chatId: "signed-image-chat",
+      maxTokens: 128_000,
+      compactionIndex: 1,
+      hasExistingSummary: false,
+      chatSystemPrompt: "base system",
+      cacheAlignedPrefix: {
+        systemPrompt: "cached system",
+        messages: history,
+        tools: {
+          file: {
+            description: "File tool",
+            inputSchema: { type: "object", properties: {} },
+          },
+        } as unknown as ToolSet,
+      },
+    });
+
+    expect(result?.summaryText).toContain("Chart reviewed");
+    const calls = mockGenerateText.mock.calls.map(([args]) => args);
+    expect(calls.map((args) => args.model.modelId)).toEqual([
+      DEEPSEEK_1017,
+      "model-inference-cyber",
+      "model-glm-5.3-flash",
+    ]);
+    // The exact cache-aligned prefix is still sent byte-for-byte.
+    expect(calls[0].messages.slice(0, history.length)).toEqual(history);
+    const glmInput = JSON.stringify(calls[2].messages);
+    expect(glmInput).not.toContain("image-url");
+    expect(glmInput).not.toContain("uploads.example.test");
+    expect(glmInput).toContain("Viewed /home/user/chart.png (image/png)");
+    expect(attempt.mock.calls.map((c) => [c[0], c[1], c[6]])).toEqual([
+      [DEEPSEEK_1017, "error", { cacheAlignedPrefix: true }],
+      ["model-inference-cyber", "error", { cacheAlignedPrefix: false }],
+      ["model-glm-5.3-flash", "completed", { cacheAlignedPrefix: false }],
+    ]);
+  });
+});
+
+describe("bounded summary input with tool-result image URLs", () => {
+  const success = {
+    text: "Synthetic summary",
+    finishReason: "stop",
+    usage: { inputTokens: 10, outputTokens: 5 },
+  };
+  const summarize = (
+    history: ModelMessage[],
+    options?: { preservePrefix?: boolean },
+  ) =>
+    generateSummaryText(
+      [],
+      mockLanguageModel,
+      "agent",
+      "system",
+      false,
+      undefined,
+      undefined,
+      undefined,
+      history,
+      undefined,
+      options,
+    );
+  const toolResults = (messages: ModelMessage[]) =>
+    messages.flatMap((message) =>
+      message.role === "tool" && Array.isArray(message.content)
+        ? message.content
+        : [],
+    );
+
+  beforeEach(() => {
+    mockGenerateText.mockReset();
+    mockGenerateText.mockImplementation(
+      rejectFetchedImageUrls(success) as never,
+    );
+  });
+  afterEach(() => mockGenerateText.mockReset());
+
+  it.each([
+    ["short", SHORT_SIGNED_IMAGE_URL],
+    ["long", LONG_SIGNED_IMAGE_URL],
+  ])(
+    "replaces a %s signed image URL with a text placeholder and keeps the rest",
+    async (_shape, imageUrl) => {
+      const history = createImageViewHistory(imageUrl);
+      const before = JSON.parse(JSON.stringify(history));
+
+      await expect(summarize(history)).resolves.toMatchObject({
+        text: "Synthetic summary",
+      });
+
+      const sent = mockGenerateText.mock.calls[0][0].messages as ModelMessage[];
+      expect(JSON.stringify(sent)).not.toContain("uploads.example.test");
+      const [viewResult, headResult] = toolResults(sent);
+      expect(viewResult).toEqual({
+        type: "tool-result",
+        toolCallId: "call-view",
+        toolName: "file",
+        output: {
+          type: "content",
+          value: [
+            { type: "text", text: "Viewed /home/user/chart.png (image/png)" },
+            {
+              type: "text",
+              text: expect.stringMatching(/^\[Attached image: [^\]]*\]$/),
+            },
+          ],
+        },
+      });
+      // Tool pairs, unrelated JSON URLs and direct user text are unchanged.
+      expect(headResult).toEqual(toolResults(history)[1]);
+      expect(sent.slice(0, 2)).toEqual(history.slice(0, 2));
+      expect(sent[3]).toEqual(history[3]);
+      expect(history).toEqual(before);
+    },
+  );
+
+  it("keeps image URLs in the exact cached prefix and the retained model tail", async () => {
+    const history = createImageViewHistory(SHORT_SIGNED_IMAGE_URL);
+    mockGenerateText.mockReset();
+    mockGenerateText.mockResolvedValueOnce(success);
+
+    await summarize(history, { preservePrefix: true });
+
+    expect(
+      mockGenerateText.mock.calls[0][0].messages.slice(0, history.length),
+    ).toEqual(history);
+    expect(compactModelMessagesForSummarization(history)).toBe(history);
+    expect(getRecentCompleteModelTail(history, 10_000)).toEqual(history);
   });
 });
 
