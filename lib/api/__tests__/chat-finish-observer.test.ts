@@ -244,14 +244,64 @@ it("exports only closed stages and validated opaque context", async () => {
   });
 });
 
-it("attributes the first title wait separately from settlement in every finishing caller", async () => {
+function chatHandlerSource() {
   const filename = path.resolve(__dirname, "../chat-handler.ts");
-  const source = ts.createSourceFile(
+  return ts.createSourceFile(
     filename,
     fs.readFileSync(filename, "utf8"),
     ts.ScriptTarget.Latest,
     true,
   );
+}
+
+it("labels each rejected chat update with its own finish phase and outcome", async () => {
+  const source = chatHandlerSource();
+  const updates: ts.CallExpression[] = [];
+  function visit(node: ts.Node) {
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.getText(source) === "observeFinish" &&
+      ts.isStringLiteral(node.arguments[0]) &&
+      node.arguments[0].text === "update_chat"
+    ) {
+      updates.push(node);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  expect(updates).toHaveLength(2);
+  const phases = new Set<string>();
+  for (const call of updates) {
+    const phase = (call.arguments[2] as ts.StringLiteral).text;
+    phases.add(phase);
+    const outcome = phase === "primary" ? "aborted" : "success";
+    const failure = new Error("Too many writes per second");
+    const updateChat = jest.fn(async () => {
+      throw failure;
+    });
+    const result = vm.runInNewContext(call.getText(source), {
+      ...context,
+      observeFinish: createChatFinishObserver(context),
+      updateChat,
+      generatedTitle: "Title",
+      state: { streamFinishReason: "stop" },
+      mergedTodos: [],
+      sandboxManager: { getEffectivePreference: () => "e2b" },
+      selectedModelOverride: undefined,
+      outcome,
+    });
+    await expect(result).rejects.toBe(failure);
+    expect(updateChat).toHaveBeenCalledTimes(1);
+    expect(updateChat).toHaveBeenCalledWith(
+      expect.objectContaining({ chatId: context.chatId, finishReason: "stop" }),
+      { phase, outcome },
+    );
+  }
+  expect(phases).toEqual(new Set(["primary", "provider_retry"]));
+});
+
+it("attributes the first title wait separately from settlement in every finishing caller", async () => {
+  const source = chatHandlerSource();
   const initializers: ts.CallExpression[] = [];
   const usageCalls: ts.Expression[] = [];
   let usageHelper: ts.ArrowFunction | undefined;
