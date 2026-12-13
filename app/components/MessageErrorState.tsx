@@ -260,7 +260,7 @@ const MessageErrorContent = ({
       ...(decision.retry ? {} : { skipped_reason: decision.reason }),
       cap_reason: capReason,
     });
-    if (decision.retry) onRetry();
+    if (decision.retry) onRetry({ source: "extra_usage_resume" });
   }, [onRetry, capReason]);
 
   const handlePurchaseCredits = async (amountDollars: number) => {

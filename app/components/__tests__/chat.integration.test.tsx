@@ -284,11 +284,14 @@ jest.mock("../MemoizedMarkdown", () => ({
 }));
 
 jest.mock("../Messages", () => ({
-  Messages: ({ messages, onBranchMessage }: any) => (
+  Messages: ({ messages, onBranchMessage, onRetry }: any) => (
     <div data-testid="messages-component">
       {messages.length} messages
       <button type="button" onClick={() => onBranchMessage("assistant-1")}>
         Branch message
+      </button>
+      <button type="button" onClick={() => void onRetry()}>
+        Retry
       </button>
     </div>
   ),
@@ -2712,6 +2715,82 @@ describe("Chat Component Integration", () => {
         if (previousKey === undefined)
           delete process.env.NEXT_PUBLIC_POSTHOG_KEY;
         else process.env.NEXT_PUBLIC_POSTHOG_KEY = previousKey;
+      }
+    });
+
+    it("holds Retry's saved-request check until session loading finishes", async () => {
+      const AUTH_LOADING_MESSAGE =
+        "Your session is still loading. Please try again in a moment.";
+      const convexReact = require("convex/react");
+      const { getFunctionName } = require("convex/server");
+      const toastError = jest.spyOn(toast, "error");
+      const query = convexReact.useConvex().query;
+      try {
+        mockUseRealChatHandlers = true;
+        mockRouteParams = { id: "retry-chat" };
+        mockRestoredChat = { id: "retry-chat", default_model_slug: "ask" };
+        mockUseChat.mockReturnValue({
+          ...mockUseChat(),
+          messages: [
+            {
+              id: "user-1",
+              role: "user",
+              parts: [{ type: "text", text: "Scan the target" }],
+            },
+          ],
+          error: new Error("Send failed"),
+        });
+        query.mockImplementation(async (fn: unknown) =>
+          getFunctionName(fn) === "messages:isUserMessagePersisted"
+            ? true
+            : undefined,
+        );
+        const persistenceChecks = () =>
+          query.mock.calls.filter(
+            ([fn]: [unknown]) =>
+              getFunctionName(fn) === "messages:isUserMessagePersisted",
+          );
+        convexReact.setMockConvexAuth({
+          isLoading: true,
+          isAuthenticated: false,
+        });
+        const view = () => (
+          <TestWrapper>
+            <Chat autoResume={false} />
+          </TestWrapper>
+        );
+        const { rerender } = render(view());
+        mockSetMessages.mockClear();
+
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+        });
+        expect(toastError).toHaveBeenCalledWith(AUTH_LOADING_MESSAGE);
+        expect(persistenceChecks()).toEqual([]);
+        expect(mockSetMessages).not.toHaveBeenCalled();
+        expect(mockRegenerate).not.toHaveBeenCalled();
+
+        convexReact.setMockConvexAuth({
+          isLoading: false,
+          isAuthenticated: true,
+        });
+        await act(async () => rerender(view()));
+        expect(persistenceChecks()).toEqual([]);
+
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+        });
+        await waitFor(() => expect(mockRegenerate).toHaveBeenCalledTimes(1));
+        expect(
+          persistenceChecks().map(([, args]: [unknown, unknown]) => args),
+        ).toEqual([{ chatId: "retry-chat", messageId: "user-1" }]);
+        expect(mockRegenerate).toHaveBeenCalledWith({
+          body: expect.objectContaining({ regenerate: true }),
+        });
+      } finally {
+        // clearAllMocks keeps implementations; later tests expect the default.
+        query.mockReset();
+        toastError.mockRestore();
       }
     });
 

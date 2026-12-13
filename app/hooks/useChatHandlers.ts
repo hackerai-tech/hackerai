@@ -209,11 +209,15 @@ interface UseChatHandlersProps {
   /** Tabbed Computer stays open when its Activity entry is deleted. */
   computerTabsEnabled?: boolean;
   /**
-   * The caller's existing `useConvexAuth()` result. Read only as closed Stop
-   * save diagnostics; it never gates a save or cancellation.
+   * The caller's existing `useConvexAuth()` result. Stop save diagnostics read
+   * it as closed state; it never gates a save or cancellation. Retry also reads
+   * its committed `isLoading` before the saved-request check.
    */
   convexClientAuth?: { isLoading: boolean; isAuthenticated: boolean };
 }
+
+const AUTH_LOADING_MESSAGE =
+  "Your session is still loading. Please try again in a moment.";
 
 /** Server bound for `deferredRegenerateAssistantIds` (exact chain IDs). */
 const MAX_DEFERRED_REGENERATE_ASSISTANT_IDS = 256;
@@ -230,6 +234,8 @@ export class FreeAskEditBlockedError extends Error {
 }
 
 export type RetryOptions = {
+  /** The one-shot return from checkout already consumed its resume flag. */
+  source?: "extra_usage_resume";
   limitRescue?: LimitRescueRequest;
   /** Override the model for this retry, e.g. Auto for the daily allowance. */
   selectedModel?: SelectedModel;
@@ -2131,6 +2137,17 @@ export const useChatHandlers = ({
       // unavailable check must not turn a saved request into a new submission.
       let retryUnpersistedMessage = false;
       if (lastUserId) {
+        // handleRetryRef supplies the latest committed auth state. An interactive
+        // check can fail without identity during recovery. Keep the transcript
+        // intact and leave the one-shot checkout return on its existing path.
+        if (
+          isUserMessagePersisted &&
+          convexClientAuth?.isLoading === true &&
+          options.source !== "extra_usage_resume"
+        ) {
+          toast.error(AUTH_LOADING_MESSAGE);
+          return;
+        }
         try {
           retryUnpersistedMessage = isUserMessagePersisted
             ? !(await isUserMessagePersisted(lastUserId))

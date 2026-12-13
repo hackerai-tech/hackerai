@@ -218,6 +218,7 @@ describe("MessageErrorState", () => {
     expect(screen.queryByRole("button", { name: /^reconnect$/i })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /^retry$/i }));
     expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledWith();
     expect(onReconnect).not.toHaveBeenCalled();
   });
 
@@ -562,6 +563,7 @@ describe("MessageErrorState", () => {
     );
 
     expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledWith({ source: "extra_usage_resume" });
     expect(window.location.search).not.toContain("extra-usage-resume");
     expect(captureAuthenticatedEvent).toHaveBeenCalledWith(
       "extra_usage_resume_retry",

@@ -1888,3 +1888,187 @@ describe("failed local attachment admission", () => {
     expect(mockRegenerate).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("Retry while Convex auth is loading", () => {
+  const AUTH_LOADING_MESSAGE =
+    "Your session is still loading. Please try again in a moment.";
+  type Auth = { isLoading: boolean; isAuthenticated: boolean };
+  const loading: Auth = { isLoading: true, isAuthenticated: false };
+  const settled: Auth = { isLoading: false, isAuthenticated: true };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockChatMode = "ask";
+    mockMutation.mockImplementation(async () => undefined);
+  });
+  afterEach(() => {
+    mockChatMode = "ask";
+    if (originalFetch) {
+      Object.defineProperty(globalThis, "fetch", {
+        configurable: true,
+        value: originalFetch,
+      });
+    } else {
+      Reflect.deleteProperty(globalThis, "fetch");
+    }
+  });
+
+  const renderRetry = (
+    initialAuth: Auth,
+    // null renders without a saved-request check.
+    check: ((messageId: string) => Promise<boolean>) | null = async () => true,
+  ) => {
+    const stop = jest.fn();
+    const isUserMessagePersisted = check ? jest.fn(check) : undefined;
+    const view = renderHook(
+      ({ auth }: { auth: Auth }) =>
+        useChatHandlers({
+          chatId: "chat-1",
+          messages,
+          sendMessage: mockSendMessage,
+          stop,
+          regenerate: mockRegenerate,
+          setMessages: mockSetMessages,
+          isExistingChat: true,
+          isUserMessagePersisted,
+          status: "error",
+          isSendingNowRef: { current: false },
+          hasManuallyStoppedRef: { current: false },
+          prepareAgentRecovery: async () => false,
+          convexClientAuth: auth,
+        }),
+      { initialProps: { auth: initialAuth } },
+    );
+    return { ...view, stop, isUserMessagePersisted };
+  };
+
+  const expectUntouched = (chat: ReturnType<typeof renderRetry>) => {
+    expect(chat.isUserMessagePersisted).not.toHaveBeenCalled();
+    expect(chat.stop).not.toHaveBeenCalled();
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(mockSetMessages).not.toHaveBeenCalled();
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    expect(mockRegenerate).not.toHaveBeenCalled();
+  };
+
+  it("sends no check while loading, then the user's next Retry proceeds", async () => {
+    const chat = renderRetry(loading);
+    await act(async () => {
+      await chat.result.current.handleRetry();
+    });
+    expectUntouched(chat);
+    expect(require("sonner").toast.error).toHaveBeenCalledWith(
+      AUTH_LOADING_MESSAGE,
+    );
+
+    // Nothing retries on its own once auth settles.
+    chat.rerender({ auth: settled });
+    await act(async () => {});
+    expect(chat.isUserMessagePersisted).not.toHaveBeenCalled();
+    expect(mockRegenerate).not.toHaveBeenCalled();
+
+    // The blocked click released the pending guard, so a manual Retry runs.
+    await act(async () => {
+      await chat.result.current.handleRetry();
+    });
+    expect(chat.isUserMessagePersisted).toHaveBeenCalledWith("user-1");
+    expect(mockSetMessages).toHaveBeenCalledWith([messages[0]]);
+    expect(mockRegenerate).toHaveBeenCalledTimes(1);
+    expect(mockRegenerate).toHaveBeenCalledWith({
+      body: expect.objectContaining({ regenerate: true }),
+    });
+  });
+
+  it("keeps the one-shot extra-usage return on its existing persistence path", async () => {
+    const chat = renderRetry(loading);
+    await act(async () => {
+      await chat.result.current.handleRetry({ source: "extra_usage_resume" });
+    });
+    expect(chat.isUserMessagePersisted).toHaveBeenCalledTimes(1);
+    expect(mockRegenerate).toHaveBeenCalledTimes(1);
+    expect(mockRegenerate.mock.calls[0][0]).not.toHaveProperty("body.source");
+    expect(require("sonner").toast.error).not.toHaveBeenCalled();
+  });
+
+  it("reads committed auth state from a retained Retry callback", async () => {
+    const chat = renderRetry(settled);
+    const retainedRetry = chat.result.current.handleRetry;
+    chat.rerender({ auth: loading });
+    await act(async () => {
+      await retainedRetry();
+    });
+    expectUntouched(chat);
+
+    const retainedWhileLoading = chat.result.current.handleRetry;
+    chat.rerender({ auth: settled });
+    await act(async () => {
+      await retainedWhileLoading();
+    });
+    expect(chat.isUserMessagePersisted).toHaveBeenCalledTimes(1);
+    expect(mockRegenerate).toHaveBeenCalledTimes(1);
+  });
+
+  it("finishes a check already in flight when auth starts loading", async () => {
+    let resolveCheck!: (persisted: boolean) => void;
+    const chat = renderRetry(
+      settled,
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveCheck = resolve;
+        }),
+    );
+    let retry!: Promise<void>;
+    await act(async () => {
+      retry = chat.result.current.handleRetry();
+    });
+    chat.rerender({ auth: loading });
+    await act(async () => {
+      resolveCheck(true);
+      await retry;
+    });
+    expect(chat.isUserMessagePersisted).toHaveBeenCalledTimes(1);
+    expect(mockRegenerate).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets a settled signed-out client send the check so the server decides", async () => {
+    const chat = renderRetry({ isLoading: false, isAuthenticated: false });
+    await act(async () => {
+      await chat.result.current.handleRetry();
+    });
+    expect(chat.isUserMessagePersisted).toHaveBeenCalledWith("user-1");
+    expect(mockRegenerate).toHaveBeenCalledTimes(1);
+    expect(require("sonner").toast.error).not.toHaveBeenCalledWith(
+      AUTH_LOADING_MESSAGE,
+    );
+  });
+
+  it("keeps the saved-history fallback when no check is wired", async () => {
+    const chat = renderRetry(loading, null);
+    await act(async () => {
+      await chat.result.current.handleRetry();
+    });
+    expect(mockRegenerate).toHaveBeenCalledWith({
+      body: expect.objectContaining({ regenerate: true }),
+    });
+  });
+
+  it("still delegates Agent Retry to saved-task recovery while loading", async () => {
+    mockChatMode = "agent";
+    Object.defineProperty(globalThis, "fetch", {
+      configurable: true,
+      value: jest.fn(async () => ({ status: 204 }) as Response),
+    });
+    const chat = renderRetry(loading);
+    await act(async () => {
+      await chat.result.current.handleRetry();
+    });
+    expect(chat.isUserMessagePersisted).not.toHaveBeenCalled();
+    expect(mockSendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ metadata: { isAutoContinue: true } }),
+      expect.anything(),
+    );
+    expect(require("sonner").toast.error).not.toHaveBeenCalledWith(
+      AUTH_LOADING_MESSAGE,
+    );
+  });
+});
