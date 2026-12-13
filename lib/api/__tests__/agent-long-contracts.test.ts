@@ -684,7 +684,7 @@ describe("agent-long chat UI — completion reconciliation", () => {
     );
     expect(reconciliationSrc).toMatch(/persistedRunDetached/);
     expect(reconciliationSrc).toMatch(
-      /persistedRunDetached[\s\S]*scheduleFinishLocally\(\)/,
+      /if \(persistedRunDetached\) \{\s*scheduleFinishLocally\("persisted_run_detached"\)/,
     );
     expect(statusSrc).toMatch(/active_trigger_run_id\s*!==\s*runId/);
     expect(statusSrc).toMatch(/status:\s*"DETACHED",\s*terminal:\s*true/);
@@ -692,12 +692,17 @@ describe("agent-long chat UI — completion reconciliation", () => {
       /status\s*===\s*"COMPLETED"\s*\|\|\s*status\s*===\s*"DETACHED"/,
     );
     expect(reconciliationSrc).not.toMatch(/AGENT_RESUME_ENDPOINT/);
-    expect(reconciliationSrc).toMatch(/scheduleFinishLocally\(\)/);
+    expect(reconciliationSrc).toMatch(
+      /response\.status\s*===\s*404\) \{\s*scheduleFinishLocally\("status_404"\)/,
+    );
+    expect(reconciliationSrc).toMatch(
+      /payload\.terminal\s*===\s*true\) \{\s*scheduleFinishLocally\("status_terminal"\)/,
+    );
     expect(reconciliationSrc).toMatch(/finishLocally\(\)/);
     expect(chatComponentSrc).toMatch(/AGENT_PARTIAL_SAVE_ENDPOINT/);
     expect(chatComponentSrc).toMatch(/saveAgentLongPartialSnapshot/);
     expect(chatComponentSrc).toMatch(
-      /saveAgentLongPartialSnapshot\("resume_terminal_204"\)/,
+      /saveAgentLongPartialSnapshot\(\s*"resume_terminal_204",\s*finishOrigin,?\s*\)/,
     );
     expect(chatComponentSrc).toMatch(
       /getLatestAgentLongAssistantMessageForPartialSave/,

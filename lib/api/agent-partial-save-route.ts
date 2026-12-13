@@ -2,6 +2,11 @@ import { runs } from "@trigger.dev/sdk";
 import { NextRequest, NextResponse } from "next/server";
 import type { UIMessagePart } from "ai";
 
+import {
+  AGENT_PARTIAL_SAVE_ORIGIN_HEADER,
+  AGENT_PARTIAL_SAVE_ORIGINS,
+  type AgentPartialSaveOrigin,
+} from "@/lib/api/agent-endpoints";
 import { getUserID } from "@/lib/auth/get-user-id";
 import {
   getChatStatusForBackend,
@@ -223,11 +228,26 @@ type PartialSaveDenialStage =
   "history_access" | "chat_lookup" | "run_correlation";
 type ChatLookupDenialResult = "missing" | "owner_mismatch";
 
-// Typed denials return before terminal logging. Record only which access
-// check denied, never request values, identifiers or error contents.
+// Client-reported and untrusted: names the client branch that scheduled the
+// snapshot, never why the chat is missing. Any other value, including old
+// clients' absent header, combined duplicates or a throwing read, is omitted.
+const readClientFinishOrigin = (
+  req: NextRequest,
+): AgentPartialSaveOrigin | undefined => {
+  try {
+    const value = req.headers.get(AGENT_PARTIAL_SAVE_ORIGIN_HEADER);
+    return AGENT_PARTIAL_SAVE_ORIGINS.find((origin) => origin === value);
+  } catch {
+    return undefined;
+  }
+};
+
+// Typed denials return before terminal logging. Keep only closed labels,
+// without raw header values, identifiers or error contents.
 const reportPartialSaveDenial = (
   stage: PartialSaveDenialStage,
   lookupResult: ChatLookupDenialResult | undefined,
+  clientFinishOrigin: AgentPartialSaveOrigin | undefined,
 ) => {
   try {
     console.warn(
@@ -236,6 +256,7 @@ const reportPartialSaveDenial = (
         event: "agent_long_client_partial_save_denied",
         stage,
         lookup_result_v1: lookupResult,
+        client_finish_origin_v1: clientFinishOrigin,
       }),
     );
   } catch {
@@ -440,7 +461,13 @@ export const createAgentPartialSavePost =
             stage === "chat_lookup" ||
             stage === "run_correlation")
         )
-          reportPartialSaveDenial(stage, chatLookupDenial);
+          reportPartialSaveDenial(
+            stage,
+            chatLookupDenial,
+            stage === "chat_lookup" && chatLookupDenial === "missing"
+              ? readClientFinishOrigin(req)
+              : undefined,
+          );
         return error.toResponse();
       }
       const causeCode =

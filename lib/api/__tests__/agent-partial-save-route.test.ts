@@ -1339,6 +1339,183 @@ describe("createAgentPartialSavePost", () => {
       );
     });
 
+    describe("client finish origin", () => {
+      const ORIGIN_HEADER = "X-Agent-Partial-Save-Origin";
+      const originRequest = (headers: Headers) => {
+        const req = request(diagnosticBody);
+        req.headers = headers;
+        return req;
+      };
+      const withOrigin = (...values: string[]) => {
+        const headers = new Headers({ "x-vercel-id": diagnosticRequestId });
+        for (const value of values) headers.append(ORIGIN_HEADER, value);
+        return headers;
+      };
+      const postDenied = async (req: unknown) => {
+        const { createAgentPartialSavePost } =
+          await import("@/lib/api/agent-partial-save-route");
+        mockGetUserID.mockResolvedValue(diagnosticUser as never);
+        const expectedBody = await new ChatSDKError("forbidden:chat")
+          .toResponse()
+          .json();
+
+        const response = await createAgentPartialSavePost()(req as any);
+
+        // The label never changes the denial or reaches any later step.
+        expect(response.status).toBe(403);
+        expect(await response.json()).toEqual(expectedBody);
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(infoSpy).not.toHaveBeenCalled();
+        expect(mockSaveMessage).not.toHaveBeenCalled();
+        expect(mockUpdateChat).not.toHaveBeenCalled();
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        const logged = JSON.stringify(warnSpy.mock.calls);
+        for (const secret of [
+          "PRIVATE_",
+          diagnosticUser,
+          diagnosticBody.chatId,
+          diagnosticBody.triggerRunId,
+          diagnosticRequestId,
+        ])
+          expect(logged).not.toContain(secret);
+        return JSON.parse(String(warnSpy.mock.calls[0][0]));
+      };
+
+      it.each(["status_404", "status_terminal", "persisted_run_detached"])(
+        "adds the client-reported %s label to a missing-chat receipt",
+        async (origin) => {
+          mockGetChatById.mockResolvedValue(null as never);
+
+          expect(await postDenied(originRequest(withOrigin(origin)))).toEqual({
+            level: "warn",
+            event: DENIED_EVENT,
+            stage: "chat_lookup",
+            lookup_result_v1: "missing",
+            client_finish_origin_v1: origin,
+          });
+        },
+      );
+
+      it.each([
+        ["an old client without the header", () => withOrigin()],
+        ["an unknown label", () => withOrigin("PRIVATE_ORIGIN_CANARY")],
+        ["a label with different casing", () => withOrigin("Status_404")],
+        ["a label with a suffix", () => withOrigin("status_404_v2")],
+        ["duplicate labels", () => withOrigin("status_404", "status_404")],
+        [
+          "mixed duplicate labels",
+          () => withOrigin("status_terminal", "persisted_run_detached"),
+        ],
+        [
+          "a throwing header read",
+          () =>
+            ({
+              get: (name: string) => {
+                if (name.toLowerCase() === ORIGIN_HEADER.toLowerCase())
+                  throw new Error("PRIVATE_HEADER_CANARY");
+                return null;
+              },
+            }) as unknown as Headers,
+        ],
+      ])(
+        "keeps the missing-chat receipt unlabelled for %s",
+        async (_case, headers) => {
+          mockGetChatById.mockResolvedValue(null as never);
+
+          expect(await postDenied(originRequest(headers()))).toEqual({
+            level: "warn",
+            event: DENIED_EVENT,
+            stage: "chat_lookup",
+            lookup_result_v1: "missing",
+          });
+        },
+      );
+
+      it.each([
+        [
+          "another owner's chat",
+          () =>
+            mockGetChatById.mockResolvedValue(
+              chat({ user_id: "PRIVATE_OWNER_CANARY" }) as never,
+            ),
+          { stage: "chat_lookup", lookup_result_v1: "owner_mismatch" },
+        ],
+        [
+          "an unlabelled lookup denial",
+          () => mockGetChatById.mockResolvedValue(undefined as never),
+          { stage: "chat_lookup" },
+        ],
+        [
+          "a history access denial",
+          () =>
+            mockAssertUserCanAccessChatHistory.mockRejectedValue(
+              new ChatSDKError("forbidden:chat") as never,
+            ),
+          { stage: "history_access" },
+        ],
+        [
+          "a run correlation denial",
+          () => {
+            mockGetChatById.mockResolvedValue(
+              chat({ user_id: diagnosticUser }) as never,
+            );
+            mockVerifyAgentRunCorrelationToken.mockReturnValue(false);
+          },
+          { stage: "run_correlation" },
+        ],
+      ] as const)(
+        "omits a valid label from %s",
+        async (_case, arrange, receipt) => {
+          arrange();
+
+          expect(
+            await postDenied(originRequest(withOrigin("status_404"))),
+          ).toEqual({ level: "warn", event: DENIED_EVENT, ...receipt });
+        },
+      );
+
+      it.each([
+        ["a saved snapshot", () => undefined, 200],
+        [
+          "a failed save",
+          () =>
+            mockSaveMessage.mockRejectedValue(
+              new Error("PRIVATE_ERROR_CANARY") as never,
+            ),
+          500,
+        ],
+      ] as const)(
+        "keeps %s and its log unchanged by a valid label",
+        async (_case, arrange, status) => {
+          const { createAgentPartialSavePost } =
+            await import("@/lib/api/agent-partial-save-route");
+          arrange();
+          const req = request(validBody, { [ORIGIN_HEADER]: "status_404" });
+
+          const response = await createAgentPartialSavePost()(req);
+
+          expect(response.status).toBe(status);
+          expect(deniedReceipts()).toEqual([]);
+          const logged = JSON.stringify([
+            ...infoSpy.mock.calls,
+            ...warnSpy.mock.calls,
+            ...errorSpy.mock.calls,
+          ]);
+          expect(logged).toContain(
+            status === 200
+              ? "agent_long_client_partial_saved"
+              : "agent_long_client_partial_save_failed",
+          );
+          expect(logged).not.toContain("client_finish_origin");
+          expect(logged).not.toContain("status_404");
+          if (status === 200)
+            expect(mockSaveMessage).toHaveBeenCalledWith(
+              expect.objectContaining({ message: validBody.message }),
+            );
+        },
+      );
+    });
+
     it("records no denial receipt for a 400 request rejection", async () => {
       const { createAgentPartialSavePost } =
         await import("@/lib/api/agent-partial-save-route");
