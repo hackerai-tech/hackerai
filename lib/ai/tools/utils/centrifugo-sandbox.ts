@@ -619,9 +619,21 @@ function desktopCommandOriginLabel(
     : "unattributed";
 }
 
-/** Server-internal name of the `runSetupCommand` call site that issued a
- * setup command; never published to the host. */
+/** Worker-only markers for calls to toNativePath. Never sent to the host. */
+const PATH_CONVERSION_SOURCES = {
+  path_conversion_file_relay_probe: "file_relay_probe",
+  path_conversion_file_request_path: "file_request_path",
+  path_conversion_file_write_root: "file_write_root",
+  path_conversion_copy_source: "copy_source",
+  path_conversion_copy_destination: "copy_destination",
+  path_conversion_shell_path: "shell_path",
+  path_conversion_transfer_script: "transfer_script",
+} as const;
+
+type DesktopPathConversionProbe = keyof typeof PATH_CONVERSION_SOURCES;
+
 export type DesktopSetupProbe =
+  | DesktopPathConversionProbe
   | "shell_detection"
   | "path_conversion"
   | "powershell_detection"
@@ -630,17 +642,30 @@ export type DesktopSetupProbe =
   | "wget_detection"
   | "wget_version";
 
-/** Fixed labels only: compares the marker, never reads or stringifies it. */
-function desktopSetupProbeLabel(probe: unknown): DesktopSetupProbe | undefined {
-  return probe === "shell_detection" ||
-    probe === "path_conversion" ||
-    probe === "powershell_detection" ||
-    probe === "curl_capabilities" ||
-    probe === "curl_detection" ||
-    probe === "wget_detection" ||
-    probe === "wget_version"
-    ? probe
-    : undefined;
+/** Only fixed labels. Never coerce an unrecognized marker or inspect the command. */
+function desktopSetupProbeFields(probe: unknown) {
+  if (
+    typeof probe === "string" &&
+    Object.hasOwn(PATH_CONVERSION_SOURCES, probe)
+  ) {
+    return {
+      desktop_setup_probe_v1: "path_conversion",
+      desktop_path_conversion_source_v1:
+        PATH_CONVERSION_SOURCES[probe as DesktopPathConversionProbe],
+    };
+  }
+  return {
+    desktop_setup_probe_v1:
+      probe === "shell_detection" ||
+      probe === "path_conversion" ||
+      probe === "powershell_detection" ||
+      probe === "curl_capabilities" ||
+      probe === "curl_detection" ||
+      probe === "wget_detection" ||
+      probe === "wget_version"
+        ? probe
+        : undefined,
+  };
 }
 
 /** Fixed labels only; never the arbitrary status itself. */
@@ -1174,13 +1199,21 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     // leave a pending native mutation or an unhandled subscription callback.
     const nativePath = await this.toNativePath(
       this.resolveWorkingPath(input.path),
+      probe
+        ? "path_conversion_file_relay_probe"
+        : "path_conversion_file_request_path",
       signal,
       nativePaths,
     );
     const allowedRoot =
       this.workingDirectory &&
       (input.type === "file_write" || input.type === "file_append")
-        ? await this.toNativePath(this.workingDirectory, signal, nativePaths)
+        ? await this.toNativePath(
+            this.workingDirectory,
+            "path_conversion_file_write_root",
+            signal,
+            nativePaths,
+          )
         : undefined;
     signal?.throwIfAborted();
     const requestId = crypto.randomUUID();
@@ -2199,10 +2232,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   ...(this.connectionInfo.isDesktop === true && {
                     desktop_command_origin_v1:
                       desktopCommandOriginLabel(commandOrigin),
-                    desktop_setup_probe_v1:
-                      commandOrigin === "sandbox_setup"
-                        ? desktopSetupProbeLabel(setupProbe)
-                        : undefined,
+                    ...(commandOrigin === "sandbox_setup" &&
+                      desktopSetupProbeFields(setupProbe)),
                   }),
                 }),
               );
@@ -2646,6 +2677,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
   /** Resolve POSIX mount paths using the same Windows shell that created them. */
   private async toNativePath(
     path: string,
+    /** Names this call site on a Desktop error-frame warning. */
+    setupProbe: DesktopPathConversionProbe,
     signal?: AbortSignal,
     nativePaths?: Map<string, string>,
     copyRole?: LocalCopyRole,
@@ -2664,7 +2697,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       const result = await this.runSetupCommand(
         `/usr/bin/cygpath -w -- ${CentrifugoSandbox.escapePath(path)}`,
         {
-          setupProbe: "path_conversion",
+          setupProbe,
           signal,
           copyOwnerStage: copyRole && `${copyRole}_native_path_conversion`,
           retryReturnedNativeTimeout: true,
@@ -2964,6 +2997,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     if (observation) observation.stage = "native_path_conversion";
     const nativePath = await this.toNativePath(
       this.resolveWorkingPath(rawPath),
+      copyRole === "source"
+        ? "path_conversion_copy_source"
+        : copyRole === "destination"
+          ? "path_conversion_copy_destination"
+          : "path_conversion_shell_path",
       signal,
       undefined,
       copyRole,
@@ -3406,6 +3444,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       : `/tmp/${scriptName}`;
     const nativeScriptPath = await this.toNativePath(
       this.resolveWorkingPath(scriptPath),
+      "path_conversion_transfer_script",
       signal,
     );
     try {
