@@ -1,6 +1,6 @@
 import { createOpenRouterCacheSessionId } from "@/lib/ai/openrouter-cache-session";
 import { buildProviderOptions } from "@/lib/api/chat-stream-helpers";
-import type { SubscriptionTier } from "@/types";
+import type { SelectedModel, SubscriptionTier } from "@/types";
 import {
   SUBAGENT_RESULT_DEADLINE_SECONDS,
   type SubagentProfile,
@@ -12,16 +12,21 @@ export function buildSubagentProviderOptions({
   modelName,
   requestedModelSlug,
   subscription,
+  selectedModelOverride,
 }: {
   userId: string;
   subagentId: string;
   modelName: string;
   requestedModelSlug: string;
   subscription: SubscriptionTier;
+  selectedModelOverride?: SelectedModel;
 }) {
   return buildProviderOptions(true, userId, modelName, "agent", {
     requestedModelSlug,
     subscription,
+    selectedModelOverride,
+    isPaidAutoAgentRequest:
+      subscription !== "free" && selectedModelOverride === "auto",
     cacheSessionId: createOpenRouterCacheSessionId({
       chatId: subagentId,
       mode: "subagent",

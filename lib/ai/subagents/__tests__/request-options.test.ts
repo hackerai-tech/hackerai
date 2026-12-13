@@ -1,5 +1,6 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import { createActiveRuntimeBudget } from "@/lib/chat/active-runtime-budget";
+import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { SUBAGENT_RESULT_DEADLINE_SECONDS } from "../contracts";
 import {
   buildSubagentProviderOptions,
@@ -23,6 +24,60 @@ describe("subagent request options and active deadline clock", () => {
     });
     expect(options.openrouter.user).toBe("user-123");
     expect(typeof options.openrouter.session_id).toBe("string");
+  });
+
+  it("preserves forwarded parent tier reasoning policies across Fast, Pro, Auto, and Max children", () => {
+    const fast = buildSubagentProviderOptions({
+      userId: "user-123",
+      subagentId: "subagent-fast",
+      modelName: DEEPSEEK_1017_MODEL_KEY,
+      requestedModelSlug: "deepseek/deepseek-v4.1-flash-1017",
+      subscription: "pro",
+      selectedModelOverride: "hackerai-fast",
+    }) as Record<string, Record<string, unknown>>;
+    expect(fast.openrouter.reasoning).toEqual({
+      enabled: true,
+      effort: "low",
+    });
+
+    const pro = buildSubagentProviderOptions({
+      userId: "user-123",
+      subagentId: "subagent-pro",
+      modelName: DEEPSEEK_1017_MODEL_KEY,
+      requestedModelSlug: "deepseek/deepseek-v4.1-flash-1017",
+      subscription: "pro",
+      selectedModelOverride: "hackerai-pro",
+    }) as Record<string, Record<string, unknown>>;
+    expect(pro.openrouter.reasoning).toEqual({
+      enabled: true,
+      effort: "max",
+    });
+
+    const auto = buildSubagentProviderOptions({
+      userId: "user-123",
+      subagentId: "subagent-auto",
+      modelName: "model-deepseek-v4-flash-vision-pro",
+      requestedModelSlug: "deepseek/deepseek-v4.1-flash-1017",
+      subscription: "pro",
+      selectedModelOverride: "auto",
+    }) as Record<string, Record<string, unknown>>;
+    expect(auto.openrouter.reasoning).toEqual({
+      enabled: true,
+      effort: "max",
+    });
+
+    const maxGrok = buildSubagentProviderOptions({
+      userId: "user-123",
+      subagentId: "subagent-max",
+      modelName: "model-grok-4.6-bedrock",
+      requestedModelSlug: "x-ai/grok-4.6",
+      subscription: "ultra",
+      selectedModelOverride: "hackerai-max",
+    }) as Record<string, Record<string, unknown>>;
+    expect(maxGrok.openrouter.reasoning).toEqual({
+      enabled: true,
+      effort: "high",
+    });
   });
 
   it("does not count paused approval waits toward the 12-minute deadline reminder", () => {

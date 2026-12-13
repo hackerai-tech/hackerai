@@ -4,6 +4,7 @@ import { makeFunctionReference } from "convex/server";
 import { getConvexClient } from "./convex-client";
 import {
   MODEL_HISTORY_MAX_BYTES,
+  MODEL_HISTORY_MAX_DECOMPRESSED_BYTES,
   type ModelHistorySnapshot,
 } from "@/lib/chat/model-history";
 
@@ -60,7 +61,7 @@ export function encodeModelHistoryPayload(rawJson: string): string {
 /**
  * Transparently decodes either a `"gz1:<base64>"` gzip string or a legacy
  * uncompressed UTF-8 JSON string. Fails closed (returns `null`) on corrupt data
- * or decompressed payloads exceeding `MODEL_HISTORY_MAX_BYTES`.
+ * or decompressed payloads exceeding `MODEL_HISTORY_MAX_DECOMPRESSED_BYTES`.
  */
 export function decodeModelHistoryPayload(
   payload: StoredModelHistoryPayload,
@@ -68,7 +69,10 @@ export function decodeModelHistoryPayload(
   if (payload === null) return null;
   if (typeof payload !== "string") return null;
   if (!payload.startsWith(MODEL_HISTORY_GZIP_PREFIX)) {
-    return payload;
+    return Buffer.byteLength(payload, "utf8") >
+      MODEL_HISTORY_MAX_DECOMPRESSED_BYTES
+      ? null
+      : payload;
   }
   try {
     const compressed = Buffer.from(
@@ -76,7 +80,7 @@ export function decodeModelHistoryPayload(
       "base64",
     );
     return gunzipSync(compressed, {
-      maxOutputLength: MODEL_HISTORY_MAX_BYTES,
+      maxOutputLength: MODEL_HISTORY_MAX_DECOMPRESSED_BYTES,
     }).toString("utf8");
   } catch {
     return null;
@@ -121,9 +125,11 @@ export async function saveModelHistory(
   snapshot: ModelHistorySnapshot,
 ) {
   const rawJson = JSON.stringify(snapshot);
-  if (Buffer.byteLength(rawJson, "utf8") > MODEL_HISTORY_MAX_BYTES)
+  if (Buffer.byteLength(rawJson, "utf8") > MODEL_HISTORY_MAX_DECOMPRESSED_BYTES)
     return "too_large" as const;
   const payload = encodeModelHistoryPayload(rawJson);
+  if (Buffer.byteLength(payload, "utf8") > MODEL_HISTORY_MAX_BYTES)
+    return "too_large" as const;
   const saved = await withHistoryDeadline(
     getConvexClient().mutation(saveReference, {
       chatId,

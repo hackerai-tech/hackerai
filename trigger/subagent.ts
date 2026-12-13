@@ -201,9 +201,11 @@ import {
 } from "@/lib/chat/agent-approval-authorization";
 import { getAgentApprovalSandboxIdentity } from "@/lib/ai/tools/utils/sandbox-fallback";
 import {
+  coerceSelectedModel,
   serializeSandboxScopedAgentApprovalTargetPrefix,
   type AnySandbox,
   type AgentToolApprovalInputRecord,
+  type SelectedModel,
 } from "@/types";
 import type { PersistedAgentApprovalTargetGrant } from "@/lib/chat/agent-approval-grants";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
@@ -228,6 +230,8 @@ type SubagentTaskPayload = {
   localConnectionPin?: LocalConnectionPin;
   /** The parent's frozen weekly Free window. Absent (old payloads): monthly. */
   freeAllowance?: FreeAllowancePolicy;
+  /** Normalized tier selector forwarded from delegation/continuation. */
+  selectedModelOverride?: SelectedModel;
 };
 
 type CancellationCleanup = {
@@ -691,6 +695,14 @@ export const subagentTask = task({
     let triggerRunCostRecorded = false;
     const selectedModel =
       row.selected_model ?? resolveSubagentTextModel(row.subscription);
+    const selectedModelOverride =
+      row.subscription === "free"
+        ? undefined
+        : (coerceSelectedModel(
+            row.selected_model_override ??
+              payload.selectedModelOverride ??
+              null,
+          ) ?? undefined);
     let activeModelName = selectedModel;
     // A recovery model the user did not pick bills at no more than
     // DeepSeek 1017's rates.
@@ -698,6 +710,7 @@ export const subagentTask = task({
       getPaidRecoveryBillingRateCap({
         routeModel: selectedModel,
         subscription: row.subscription,
+        selectedModelOverride,
       }),
     );
     metadata
@@ -848,7 +861,7 @@ export const subagentTask = task({
         reportRecordedUsageCost(
           usageTracker.createUsageCostRecord({
             selectedModel,
-            selectedModelOverride: selectedModel,
+            selectedModelOverride: selectedModelOverride ?? selectedModel,
             responseModel,
             configuredModelId: selectedModel,
             accountingModel: responseModel ?? selectedModel,
@@ -890,7 +903,7 @@ export const subagentTask = task({
         mode: "agent" as const,
         subscription: row.subscription,
         selectedModel,
-        selectedModelOverride: selectedModel,
+        selectedModelOverride: selectedModelOverride ?? selectedModel,
         responseModel,
         configuredModelId: selectedModel,
         accountingModel: responseModel ?? selectedModel,
@@ -1427,6 +1440,7 @@ export const subagentTask = task({
                 modelName,
                 requestedModelSlug: provider.languageModel(modelName).modelId,
                 subscription: row.subscription,
+                selectedModelOverride,
               });
             const getGuardedLanguageModel = (
               modelName: string,
@@ -1543,6 +1557,7 @@ export const subagentTask = task({
               triggerRunId: ctx.run.id,
               subscription: row.subscription,
               baselineModel: selectedModel,
+              selectedModel: selectedModelOverride,
               systemPrompt,
               writer,
               abortSignal: activeAbort.signal,

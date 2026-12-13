@@ -525,7 +525,12 @@ describe("subagent reservation", () => {
 
   it("creates a depth-one queued validation child", async () => {
     const { ctx, insert, runAfter } = makeCtx({});
-    await expect(reserveForBackend.handler(ctx, args)).resolves.toEqual({
+    await expect(
+      reserveForBackend.handler(ctx, {
+        ...args,
+        selectedModelOverride: "hackerai-max",
+      }),
+    ).resolves.toEqual({
       outcome: "created",
       subagentId: "sa_new",
       status: "queued",
@@ -552,6 +557,8 @@ describe("subagent reservation", () => {
           omittedEntryCount: 1,
           truncatedEntryCount: 1,
         },
+        selected_model: "agent-model",
+        selected_model_override: "hackerai-max",
         billing_policy: "extra_only",
         cost_limit_dollars: 1,
       }),
