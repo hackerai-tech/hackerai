@@ -435,6 +435,150 @@ describe("default compaction policy pipeline", () => {
       { cacheAlignedPrefix: true },
     );
   });
+  describe("prepared rolling compaction", () => {
+    const cachedMessages: ModelMessage[] = [
+      { role: "user", content: "Inspect staging.example.test" },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: "call-1",
+            toolName: "run_terminal_cmd",
+            input: { command: "curl -s https://staging.example.test" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call-1",
+            toolName: "run_terminal_cmd",
+            output: { type: "text", value: `OUT_${"x".repeat(6_000)}` },
+          },
+        ],
+      },
+    ];
+    const prefix = {
+      systemPrompt: "exact cached system prompt",
+      messages: cachedMessages,
+      tools: {
+        run_terminal_cmd: {
+          description: "Run terminal command",
+          inputSchema: { type: "object", properties: {} },
+        },
+      } as unknown as ToolSet,
+      providerOptions: {
+        openrouter: {
+          user: "user-cache",
+          session_id: "sess-cache-1",
+          plugins: [{ id: "response-healing" }],
+          provider: { order: ["morph/fp8"], allow_fallbacks: true },
+        },
+      },
+    };
+    const { generatePreparedRollingSummary, finishPreparedInRunCompaction } =
+      require("../index") as typeof import("../index");
+    it("reports a refused preparation only to the speculative receipt and never retries", async () => {
+      // A refused preparation is discarded with its usage and never falls back.
+      mockGenerateText.mockResolvedValueOnce({
+        text: "I can't help with that.",
+        finishReason: "stop",
+        usage: { inputTokens: 450_000, outputTokens: 12 },
+      });
+      const discarded = jest.fn();
+      await expect(
+        generatePreparedRollingSummary({
+          prefix,
+          mode: "agent",
+          hasExistingSummary: true,
+          abortSignal: new AbortController().signal,
+          onDiscardedUsage: discarded,
+        }),
+      ).rejects.toThrow();
+      expect(mockGenerateText).toHaveBeenCalledTimes(1);
+      expect(mockGenerateText).toHaveBeenCalledWith(
+        expect.objectContaining({ maxRetries: 0 }),
+      );
+      expect(discarded).toHaveBeenCalledWith(
+        expect.objectContaining({ inputTokens: 450_000, outputTokens: 12 }),
+      );
+      expect(start).not.toHaveBeenCalled();
+      expect(onDiscardedUsage).not.toHaveBeenCalled();
+    });
+
+    it("has no UI or transcript effect until the checkpoint is accepted, then saves the transcript at demand", async () => {
+      const writer = createMockWriter();
+      const write = jest.fn<() => Promise<void>>().mockResolvedValue();
+      const ensureSandbox = jest.fn(async () => ({
+        commands: {
+          run: jest.fn<() => Promise<any>>().mockResolvedValue({
+            stdout: "",
+            stderr: "",
+            exitCode: 0,
+          }),
+        },
+        files: { write },
+      }));
+      const input = {
+        summary: { text: summary, usage: { inputTokens: 1, outputTokens: 1 } },
+        modelMessages: cachedMessages,
+        sourceUiMessages: [
+          {
+            id: "u1",
+            role: "user" as const,
+            parts: [{ type: "text" as const, text: "Latest scope" }],
+          },
+        ],
+        transcriptModelMessages: cachedMessages,
+        todos: [
+          { id: "t1", content: "Check admin", status: "pending" },
+        ] as Todo[],
+        mode: "agent" as const,
+        writer,
+        chatId: "chat",
+        subscription: "pro" as const,
+        compactionIndex: 2,
+        ensureSandbox: ensureSandbox as any,
+      };
+
+      const rejected = await finishPreparedInRunCompaction({
+        ...input,
+        accept: async (result) => {
+          expect(result.summaryText).toContain("Latest scope");
+          return false;
+        },
+      });
+      expect(rejected).toBeNull();
+      expect(writer.write).not.toHaveBeenCalled();
+      expect(ensureSandbox).not.toHaveBeenCalled();
+
+      const adopted = await finishPreparedInRunCompaction({
+        ...input,
+        accept: async () => true,
+      });
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(adopted?.summaryText).toContain("Transcript location:");
+      expect(adopted?.summaryText).toContain("Latest scope");
+      expect(JSON.stringify(adopted?.summaryMessage)).toContain("Check admin");
+      expect(adopted?.summarizationUsage).toEqual(input.summary.usage);
+      expect(mockGenerateText).not.toHaveBeenCalled();
+
+      const stopped = new AbortController();
+      const interrupted = finishPreparedInRunCompaction({
+        ...input,
+        abortSignal: stopped.signal,
+        accept: async () => true,
+        ensureSandbox: () => {
+          stopped.abort();
+          return new Promise<never>(() => {});
+        },
+      });
+      await expect(interrupted).rejects.toMatchObject({ name: "AbortError" });
+    });
+  });
   it("falls back from cache-aligned DeepSeek tool-call or refusal to tool-less Inference then structured GLM", async () => {
     resolve.mockResolvedValue({
       model: DEEPSEEK_1017,

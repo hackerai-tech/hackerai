@@ -105,8 +105,27 @@ jest.mock("@/lib/api/chat-stream-helpers", () => ({
   }) => responseModel ?? modelName,
   runSummarizationStep: mockRunSummarizationStep,
 }));
+const mockGeneratePreparedRollingSummary = jest.fn();
+const mockGetPreparedCompactionVariant = jest.fn();
+const mockExposePreparedCompaction = jest.fn();
+const mockReportPreparedCompaction = jest.fn();
 jest.mock("@/lib/chat/summarization", () => ({
   compactModelMessagesInRun: mockCompactModelMessagesInRun,
+  // The provider request is the external boundary; adoption runs for real.
+  generatePreparedRollingSummary: (...args: unknown[]) =>
+    mockGeneratePreparedRollingSummary(...args),
+  finishPreparedInRunCompaction: (...args: [any]) =>
+    jest
+      .requireActual("@/lib/chat/summarization")
+      .finishPreparedInRunCompaction(...args),
+}));
+jest.mock("@/lib/experiments/prepared-compaction", () => ({
+  getPreparedCompactionVariant: (...args: unknown[]) =>
+    mockGetPreparedCompactionVariant(...args),
+  exposePreparedCompaction: (...args: unknown[]) =>
+    mockExposePreparedCompaction(...args),
+  reportPreparedCompaction: (...args: unknown[]) =>
+    mockReportPreparedCompaction(...args),
 }));
 jest.mock("@/lib/chat/summarization/provider-pressure", () => ({
   getProviderPromptPressure: mockGetProviderPromptPressure,
@@ -3589,7 +3608,7 @@ describe("createAgentStream repeated compaction", () => {
   );
 
   it("waits for the rolling threshold, then compacts once on demand and keeps the recent tool pair", async () => {
-    // Every flag is on, so no flag-gated path may summarize below the threshold.
+    // A non-eligible route must continue to summarize only on demand.
     mockHistoryFlag.mockResolvedValue(true);
     mockGetProviderPromptPressure.mockReturnValue(null);
     const threshold = getSummarizationThresholdTokens(MAX_TOKENS_PAID);
@@ -9917,5 +9936,476 @@ describe("cache-aligned rolling compaction prefix capture", () => {
         },
       },
     });
+  });
+});
+
+describe("prepared rolling compaction", () => {
+  const DS = "model-deepseek-v4.1-flash-1017-pro";
+  const summaryUsage = { inputTokens: 452_000, outputTokens: 900 };
+  const toolTurn = (id: string, output: string): ModelMessage[] => [
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "tool-call",
+          toolCallId: id,
+          toolName: "run_terminal_cmd",
+          input: { command: `scan ${id}` },
+        },
+      ],
+    },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: id,
+          toolName: "run_terminal_cmd",
+          output: { type: "text", value: output },
+        },
+      ],
+    },
+  ];
+  const deferred = <T>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const OLD_OUTPUT = "evidence ".repeat(20_000);
+  const count = (value: unknown, needle: string) =>
+    JSON.stringify(value).split(needle).length - 1;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockStreamText.mockImplementation((options) => options);
+    mockGetProviderPromptPressure.mockReturnValue(null);
+    mockHistoryFlag.mockResolvedValue(false);
+    mockBuildProviderOptions.mockReturnValue({
+      openrouter: { user: "user", session_id: "sess" },
+    });
+    mockLimitModelImageToolResults.mockImplementation(
+      (messages: ModelMessage[]) => ({
+        messages,
+        totalImageCount: 0,
+        elidedImageCount: 0,
+      }),
+    );
+    mockPruneToolOutputs.mockImplementation((messages) => ({
+      messages,
+      prunedCount: 0,
+    }));
+    mockAppendAssistantDelta.mockReturnValue({ detected: false });
+    mockGetPreparedCompactionVariant.mockResolvedValue("prepared");
+  });
+  afterEach(() => {
+    mockCompactModelMessagesInRun.mockReset();
+    mockGeneratePreparedRollingSummary.mockReset();
+    mockBuildProviderOptions.mockReturnValue({});
+  });
+
+  /** Drives provider steps: usage for the previous request, then the next boundary. */
+  const setup = async (overrides: Record<string, unknown> = {}) => {
+    const { SummarizationTracker } = jest.requireActual(
+      "@/lib/api/chat-stream-helpers",
+    );
+    const { UsageTracker } = jest.requireActual("@/lib/usage-tracker");
+    const tracker = new SummarizationTracker();
+    const usageTracker = new UsageTracker();
+    jest.spyOn(tracker, "recordSummarization");
+    jest.spyOn(tracker, "recordSummarizationUsage");
+    jest.spyOn(usageTracker, "accumulateStep");
+    const background: Promise<void>[] = [];
+    const abortController = new AbortController();
+    const transcriptWrite = jest.fn(async () => undefined);
+    const context = createTestStreamContext({
+      trackedProvider: {
+        languageModel: (name: string) => ({
+          modelId: name === DS ? DEEPSEEK_1017_SLUG : name,
+        }),
+      },
+      summarizationTracker: tracker,
+      usageTracker,
+      abortController,
+      registerBackgroundWork: (work: Promise<void>) => background.push(work),
+      ensureSandbox: jest.fn(async () => ({
+        commands: { run: jest.fn(async () => ({ exitCode: 0 })) },
+        files: { write: transcriptWrite },
+      })),
+      ...overrides,
+    }) as any;
+    const state = initAgentStreamState(
+      [uiMessage("u1", "Audit api.example.test")],
+      { usedTokens: 1_000, maxTokens: 500_000 },
+    );
+    const start = async () =>
+      (await createAgentStream(DS, context, state)) as any;
+    const stream = await start();
+    let raw: ModelMessage[] = [...stream.messages];
+    let steps: Array<{ toolResults: unknown[] }> = [];
+    const finish = (target: any, usage: { input: number; cacheRead: number }) =>
+      target.onStepFinish({
+        usage: {
+          inputTokens: usage.input,
+          outputTokens: 10,
+          inputTokenDetails: { cacheReadTokens: usage.cacheRead },
+        },
+        response: { modelId: DEEPSEEK_1017_SLUG, messages: [] },
+        toolCalls: [],
+        toolResults: [],
+      });
+    const step = async (
+      target: any,
+      turn: ModelMessage[],
+      usage?: { input: number; cacheRead: number },
+      { replaceHistory = false } = {},
+    ) => {
+      if (usage) await finish(target, usage);
+      raw = replaceHistory ? turn : [...raw, ...turn];
+      const toolResults = turn
+        .filter((message) => message.role === "tool")
+        .flatMap((message) => message.content as unknown[]);
+      steps = [...steps, { toolResults }];
+      return target.prepareStep({
+        steps,
+        messages: raw,
+        stepNumber: steps.length,
+      });
+    };
+    return {
+      tracker,
+      usageTracker,
+      background,
+      transcriptWrite,
+      abortController,
+      history: () => raw,
+      state,
+      stream,
+      start,
+      step,
+    };
+  };
+  const warm = (input: number) => ({ input, cacheRead: input - 10_000 });
+
+  it("adopts a prepared checkpoint at demand and appends new tool tails exactly once", async () => {
+    const run = await setup();
+    const pending = deferred<{ text: string; usage: typeof summaryUsage }>();
+    mockGeneratePreparedRollingSummary.mockReturnValue(pending.promise);
+
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    // Below the window: nothing is prepared or exposed.
+    await run.step(run.stream, toolTurn("a", "A_RESULT"), warm(430_000));
+    expect(mockGetPreparedCompactionVariant).not.toHaveBeenCalled();
+    const launched = await run.step(
+      run.stream,
+      toolTurn("b", "NEW_B_RESULT"),
+      warm(450_000),
+    );
+    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+    const [{ prefix, hasExistingSummary }] =
+      mockGeneratePreparedRollingSummary.mock.calls[0];
+    expect(hasExistingSummary).toBe(false);
+    expect(prefix.messages.slice(-2)).toEqual(toolTurn("b", "NEW_B_RESULT"));
+    expect(prefix.providerOptions).toEqual({
+      openrouter: { user: "user", session_id: "sess" },
+    });
+    // The ordinary request is unchanged and nothing user-visible happened.
+    expect(JSON.stringify(launched.messages)).toContain(OLD_OUTPUT);
+    expect(mockExposePreparedCompaction).toHaveBeenCalledWith(
+      "user",
+      "prepared",
+      expect.any(String),
+    );
+    expect(run.tracker.recordSummarization).not.toHaveBeenCalled();
+
+    // Further in-window steps never start a second request.
+    await run.step(run.stream, toolTurn("c", "NEW_C_RESULT"), warm(465_000));
+    pending.resolve({ text: "PREPARED SUMMARY", usage: summaryUsage });
+    await pending.promise;
+    // Completion alone has no checkpoint, UI or transcript effect.
+    expect(run.transcriptWrite).not.toHaveBeenCalled();
+    const demanded = await run.step(
+      run.stream,
+      toolTurn("d", "NEW_D_RESULT"),
+      warm(490_000),
+    );
+    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+    expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+    expect(run.transcriptWrite).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(demanded.messages)).toContain("Transcript location:");
+
+    const next = await run.step(
+      run.stream,
+      toolTurn("e", "NEW_E_RESULT"),
+      warm(60_000),
+    );
+    for (const request of [demanded, next]) {
+      expect(count(request.messages, "PREPARED SUMMARY")).toBe(1);
+      expect(JSON.stringify(request.messages)).not.toContain(OLD_OUTPUT);
+      // Work after the covered boundary appears verbatim exactly once.
+      for (const marker of ["NEW_C_RESULT", "NEW_D_RESULT"])
+        expect(count(request.messages, marker)).toBe(1);
+    }
+    expect(count(next.messages, "NEW_E_RESULT")).toBe(1);
+    expect(run.tracker.recordSummarization).toHaveBeenCalledTimes(1);
+    expect(run.tracker.recordSummarization).toHaveBeenCalledWith(
+      expect.any(Number),
+      summaryUsage,
+      run.usageTracker,
+    );
+    expect(
+      run.usageTracker.measurementProperties(DS).usage_summary_records,
+    ).toBe(1);
+    expect(run.usageTracker.summarizationInputTokens).toBe(
+      summaryUsage.inputTokens,
+    );
+    await Promise.all(run.background);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: "user",
+        variant: "prepared",
+        outcome: "adopted",
+        required: true,
+        blockingMs: expect.any(Number),
+        usage: summaryUsage,
+      }),
+    );
+  });
+
+  it("records the control arm's foreground blocking without preparing", async () => {
+    mockGetPreparedCompactionVariant.mockResolvedValue("control");
+    const foregroundUsage = { inputTokens: 470_000, outputTokens: 800 };
+    mockCompactModelMessagesInRun.mockResolvedValueOnce({
+      summaryMessage: uiMessage("s", "<context_summary>FG</context_summary>"),
+      summaryText: "FG",
+      summarizationUsage: foregroundUsage,
+      userMessageContextTokens: 0,
+    });
+    const run = await setup();
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    expect(mockExposePreparedCompaction).toHaveBeenCalledWith(
+      "user",
+      "control",
+      expect.any(String),
+    );
+    await run.step(run.stream, toolTurn("b", "B"), warm(490_000));
+    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    expect(run.tracker.recordSummarization).toHaveBeenCalledWith(
+      expect.any(Number),
+      foregroundUsage,
+      run.usageTracker,
+    );
+    await Promise.all(run.background);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
+    expect(mockReportPreparedCompaction.mock.calls[0][0]).toEqual({
+      userId: "user",
+      runId: expect.any(String),
+      variant: "control",
+      outcome: "control",
+      required: true,
+      blockingMs: expect.any(Number),
+    });
+  });
+
+  it.each([
+    ["stale boundary", "stale"],
+    ["failed preparation", "failed"],
+  ] as const)(
+    "falls back to the foreground once after a %s and keeps its usage out of user usage",
+    async (_label, outcome) => {
+      const discardedUsage = { inputTokens: 451_000, outputTokens: 40 };
+      mockGeneratePreparedRollingSummary.mockImplementation(
+        async ({ onDiscardedUsage }: any) => {
+          if (outcome === "failed") {
+            onDiscardedUsage(discardedUsage);
+            throw new Error("missing_sections");
+          }
+          return { text: "PREPARED SUMMARY", usage: discardedUsage };
+        },
+      );
+      mockCompactModelMessagesInRun.mockResolvedValueOnce({
+        summaryMessage: uiMessage("s", "<context_summary>FG</context_summary>"),
+        summaryText: "FG",
+        summarizationUsage: { inputTokens: 1, outputTokens: 1 },
+        userMessageContextTokens: 0,
+      });
+      const run = await setup();
+      await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+      await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+      // A failed cycle is never relaunched on later in-window steps.
+      await run.step(run.stream, toolTurn("b", "B"), warm(455_000));
+      await run.step(
+        run.stream,
+        outcome === "stale"
+          ? // An earlier message changed, so the longer live history no
+            // longer begins with the covered boundary.
+            [
+              { role: "user", content: `rewritten ${OLD_OUTPUT}` },
+              ...run.history().slice(1),
+              ...toolTurn("c", "C"),
+            ]
+          : toolTurn("c", "C"),
+        warm(490_000),
+        { replaceHistory: outcome === "stale" },
+      );
+      expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+      expect(
+        run.usageTracker.measurementProperties(DS).usage_summary_records,
+      ).toBe(1);
+      expect(run.usageTracker.summarizationInputTokens).toBe(1);
+      expect(run.tracker.recordSummarization).not.toHaveBeenCalledWith(
+        expect.anything(),
+        discardedUsage,
+        expect.anything(),
+      );
+      await Promise.all(run.background);
+      expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
+      expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          outcome,
+          required: true,
+          usage: discardedUsage,
+        }),
+      );
+    },
+  );
+
+  it("aborts and drains on Stop, reporting late usage only to the experiment", async () => {
+    const lateUsage = { inputTokens: 448_000, outputTokens: 300 };
+    let signal!: AbortSignal;
+    mockGeneratePreparedRollingSummary.mockImplementation(
+      ({ abortSignal, onDiscardedUsage }: any) =>
+        new Promise((_resolve, reject) => {
+          signal = abortSignal;
+          abortSignal.addEventListener("abort", () => {
+            onDiscardedUsage(lateUsage);
+            reject(new Error("aborted"));
+          });
+        }),
+    );
+    const run = await setup();
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    run.abortController.abort();
+    await run.stream.onAbort({ steps: [] });
+    expect(signal.aborted).toBe(true);
+    await Promise.all(run.background);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        outcome: "cancelled",
+        required: false,
+        blockingMs: 0,
+        usage: lateUsage,
+      }),
+    );
+    expect(run.tracker.recordSummarizationUsage).not.toHaveBeenCalled();
+    expect(run.tracker.recordSummarization).not.toHaveBeenCalled();
+    expect(run.usageTracker.accumulateStep).toHaveBeenCalledTimes(1);
+    expect(
+      run.usageTracker.measurementProperties(DS).usage_summary_records,
+    ).toBe(0);
+  });
+
+  it("keeps a completed but unused summary off the user ledger on a normal finish", async () => {
+    mockGeneratePreparedRollingSummary.mockResolvedValueOnce({
+      text: "unused",
+      usage: summaryUsage,
+    });
+    const run = await setup();
+    await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
+    await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    const before = run.usageTracker.computeCostDollars(DS);
+    await run.stream.onFinish({
+      steps: [],
+      finishReason: "stop",
+      text: "Done",
+      usage: {},
+      totalUsage: {},
+    });
+    await Promise.all(run.background);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        outcome: "unused",
+        required: false,
+        blockingMs: 0,
+        usage: summaryUsage,
+      }),
+    );
+    expect(run.usageTracker.computeCostDollars(DS)).toBe(before);
+    expect(
+      run.usageTracker.measurementProperties(DS).usage_summary_records,
+    ).toBe(0);
+    expect(run.transcriptWrite).not.toHaveBeenCalled();
+  });
+
+  it("cancels on a replacement stream and never relaunches the same cycle", async () => {
+    mockGeneratePreparedRollingSummary.mockImplementation(
+      ({ abortSignal }) =>
+        new Promise((_, reject) =>
+          abortSignal.addEventListener(
+            "abort",
+            () => reject(abortSignal.reason),
+            { once: true },
+          ),
+        ),
+    );
+    const run = await setup();
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+    const replacement = await run.start();
+    await run.step(replacement, toolTurn("b", "B"));
+    await run.step(replacement, toolTurn("c", "C"), warm(455_000));
+    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+    const [{ abortSignal }] = mockGeneratePreparedRollingSummary.mock.calls[0];
+    expect(abortSignal.aborted).toBe(true);
+    expect(run.state.preparedCompaction).toBeUndefined();
+    expect(mockGetPreparedCompactionVariant).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<
+    [string, Record<string, unknown>, { input: number; cacheRead: number }]
+  >([
+    ["a cold prompt cache", {}, { input: 450_000, cacheRead: 300_000 }],
+    ["the threshold already crossed", {}, warm(480_000)],
+    ["free Agent", { subscription: "free" }, warm(450_000)],
+    [
+      "an explicit Max selection",
+      { selectedModelOverride: "hackerai-max" },
+      warm(450_000),
+    ],
+    ["Ask", { mode: "ask" }, warm(450_000)],
+  ])("does not prepare with %s", async (_label, overrides, usage) => {
+    const run = await setup(overrides);
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await run.step(run.stream, toolTurn("a", "A"), usage);
+    expect(mockGetPreparedCompactionVariant).not.toHaveBeenCalled();
+    expect(mockExposePreparedCompaction).not.toHaveBeenCalled();
+    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+  });
+
+  it("does not prepare at a text-only boundary or during a wrap-up", async () => {
+    const run = await setup({
+      limitWrapUp: { prepare: () => "Wrap up now." },
+    });
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    const plain = await setup();
+    await plain.step(plain.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await plain.step(
+      plain.stream,
+      [{ role: "assistant", content: "thinking" }],
+      warm(450_000),
+    );
+    expect(mockGetPreparedCompactionVariant).not.toHaveBeenCalled();
+    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
   });
 });
