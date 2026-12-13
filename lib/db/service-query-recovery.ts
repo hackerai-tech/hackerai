@@ -12,9 +12,12 @@ export interface ServiceQueryRecoveryAttempt {
 /**
  * `unmeasured_suspension_read`: only inside the Agent worker's opted-in first
  * access check. `browser_handoff_edge_dns`: only in an agent-long run scope.
+ * `suspension_read_http_520`: only in that check inside an agent-long run.
  */
 export type ServiceQueryRecoveryAdmission =
-  "unmeasured_suspension_read" | "browser_handoff_edge_dns";
+  | "unmeasured_suspension_read"
+  | "browser_handoff_edge_dns"
+  | "suspension_read_http_520";
 
 export const serviceQueryRecoveryRuntime = globalThis as typeof globalThis & {
   [serviceQueryRecoveryKey]?: (
@@ -94,6 +97,8 @@ export function reserveServiceQueryRecovery(
 const PRODUCTION_ORIGIN = "https://convex.haiusercontent.com";
 const EDGE_DNS_TITLE =
   "DNS resolution error | convex.haiusercontent.com | Cloudflare";
+const ORIGIN_520_TITLE =
+  "haiusercontent.com | 520: Web server is returning an unknown error";
 // Bound scanning of the buffered response body in UTF-16 code units.
 const MAX_EDGE_PAGE_LENGTH = 64 * 1024;
 const MAX_ELEMENTS = 16;
@@ -119,9 +124,36 @@ const elementBodies = (html: string, tag: string, limit: number) => {
 };
 
 /**
+ * True for a bounded HTML document with exactly one `title` equal to `title`.
+ * Contrary headers, when present, veto: a non-HTML type, another server, or a
+ * Cloudflare error type that disagrees with the expected code.
+ */
+const hasEdgePageTitle = (
+  headers: Headers,
+  text: string,
+  title: string,
+  errorType: "1001" | "520",
+): boolean => {
+  if (
+    text.length > MAX_EDGE_PAGE_LENGTH ||
+    !/^\s*(?:<!doctype html\s*>|<html(?:\s|>))/i.test(text)
+  )
+    return false;
+  const contentType = headers.get("content-type");
+  const server = headers.get("server");
+  const cfErrorType = headers.get("cf-error-type");
+  if (contentType !== null && !/^text\/html(?:;|$)/i.test(contentType))
+    return false;
+  if (server !== null && server.toLowerCase() !== "cloudflare") return false;
+  if (cfErrorType !== null && cfErrorType !== errorType) return false;
+  const titles = elementBodies(text, "title", 2);
+  return titles.length === 1 && titles[0].trim() === title;
+};
+
+/**
  * Cloudflare's own Error 1001 page for the Production domain: one exact title
  * plus its "Error 1001" heading or its `errorCode: 1001` script property.
- * Cloudflare documents 1001 as HTTP 409. Contrary headers, when present, veto.
+ * Cloudflare documents 1001 as HTTP 409.
  */
 const isEdgeDnsErrorPage = (
   status: number,
@@ -130,19 +162,9 @@ const isEdgeDnsErrorPage = (
 ): boolean => {
   if (
     status !== 409 ||
-    text.length > MAX_EDGE_PAGE_LENGTH ||
-    !/^\s*(?:<!doctype html\s*>|<html(?:\s|>))/i.test(text)
+    !hasEdgePageTitle(headers, text, EDGE_DNS_TITLE, "1001")
   )
     return false;
-  const contentType = headers.get("content-type");
-  const server = headers.get("server");
-  const errorType = headers.get("cf-error-type");
-  if (contentType !== null && !/^text\/html(?:;|$)/i.test(contentType))
-    return false;
-  if (server !== null && server.toLowerCase() !== "cloudflare") return false;
-  if (errorType !== null && errorType !== "1001") return false;
-  const titles = elementBodies(text, "title", 2);
-  if (titles.length !== 1 || titles[0].trim() !== EDGE_DNS_TITLE) return false;
   const heading = elementBodies(text, "h1", MAX_ELEMENTS).some(
     (body) =>
       body.length <= 1024 &&
@@ -159,30 +181,54 @@ const isEdgeDnsErrorPage = (
   );
 };
 
+/** Cloudflare's own HTTP 520 page for the domain, with no Retry-After. */
+const isOrigin520Page = (status: number, headers: Headers, text: string) =>
+  status === 520 &&
+  !headers.has("retry-after") &&
+  hasEdgePageTitle(headers, text, ORIGIN_520_TITLE, "520") &&
+  /^\s*<!doctype html\s*>/i.test(text);
+
+export type EdgeResponseRecoveryReason =
+  "cloudflare_1001_http_409" | "cloudflare_http_520";
+
 /**
- * A signed Browser handoff read on Production that Cloudflare's edge answered
- * with its DNS resolution error (1001) instead of reaching Convex. Only an
- * agent-long run scope accepts this admission; every other response is kept.
+ * A signed Production read that Cloudflare's edge answered with its own error
+ * page instead of Convex's response: DNS resolution error 1001 on a Browser
+ * handoff read, in an agent-long run; or HTTP 520 on the suspension read, only
+ * in that run's opted-in first access check. Every other response is kept.
  */
-export function reserveEdgeDnsResponseRecovery(
+export function reserveEdgeResponseRecovery(
   url: URL,
   deployment: string,
   functionName: string | undefined,
   signed: boolean,
   response: { status: number; headers: Headers },
   text: string,
-): ServiceQueryRecoveryAttempt | undefined {
+):
+  | { attempt: ServiceQueryRecoveryAttempt; reason: EdgeResponseRecoveryReason }
+  | undefined {
   if (
     !signed ||
     url.origin !== PRODUCTION_ORIGIN ||
     new URL(deployment).origin !== PRODUCTION_ORIGIN ||
-    url.pathname !== "/api/query" ||
-    (functionName !== "browserHandoffs:getForBackend" &&
-      functionName !== "browserHandoffs:getExitNotesForBackend") ||
-    !isEdgeDnsErrorPage(response.status, response.headers, text)
+    url.pathname !== "/api/query"
   )
     return;
-  return serviceQueryRecoveryRuntime[serviceQueryRecoveryKey]?.(
-    "browser_handoff_edge_dns",
-  );
+  const reserve = serviceQueryRecoveryRuntime[serviceQueryRecoveryKey];
+  if (!reserve) return;
+  if (
+    functionName === "userSuspensions:getActiveByUser" &&
+    isOrigin520Page(response.status, response.headers, text)
+  ) {
+    const attempt = reserve("suspension_read_http_520");
+    if (attempt) return { attempt, reason: "cloudflare_http_520" };
+  }
+  if (
+    (functionName === "browserHandoffs:getForBackend" ||
+      functionName === "browserHandoffs:getExitNotesForBackend") &&
+    isEdgeDnsErrorPage(response.status, response.headers, text)
+  ) {
+    const attempt = reserve("browser_handoff_edge_dns");
+    if (attempt) return { attempt, reason: "cloudflare_1001_http_409" };
+  }
 }

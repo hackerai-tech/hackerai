@@ -1525,6 +1525,7 @@ describe("the Agent worker's first access check", () => {
       attempt: number,
       init?: RequestInit,
     ) => Promise<Response>,
+    url = deployment,
   ) => {
     const attempts: Record<string, number> = {};
     globalThis.fetch = jest.fn(async (_url, init) => {
@@ -1532,7 +1533,7 @@ describe("the Agent worker's first access check", () => {
       attempts[path] = (attempts[path] ?? 0) + 1;
       return respond(path, attempts[path], init);
     });
-    convexClient.setConvexUrl(deployment);
+    convexClient.setConvexUrl(url);
     return globalThis.fetch as jest.Mock;
   };
   const sends = (fetch: jest.Mock, name = SUSPENSION_READ) =>
@@ -2004,6 +2005,391 @@ describe("the Agent worker's first access check", () => {
       reason: { message: expect.stringMatching(/timeout/i) },
     });
     expect(recoveryOutcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
+  });
+
+  describe("on Cloudflare's HTTP 520 page from Production", () => {
+    const production = "https://convex.haiusercontent.com";
+    const TITLE =
+      "haiusercontent.com | 520: Web server is returning an unknown error";
+    /** Synthetic page with the measured doctype and title. */
+    const originPage = ({
+      title = TITLE,
+      status = 520,
+      headers = {} as Record<string, string>,
+      body = "",
+    } = {}) => {
+      const response = new Response(
+        `<!DOCTYPE html>\n<html lang="en-US"><head><title>${title}</title></head>` +
+          `<body><div id="cf-wrapper"><h1><span>Web server is returning an unknown error</span>` +
+          `<span>Error code 520</span></h1><p>Visit cloudflare.com for more information.</p>` +
+          `${body}</div></body></html>`,
+        { status, headers },
+      );
+      // Edge headers were not retained; keep only those a case supplies.
+      if (!("content-type" in headers)) response.headers.delete("content-type");
+      return response;
+    };
+    const edge = (
+      respond: (
+        path: string,
+        attempt: number,
+        init?: RequestInit,
+      ) => Promise<Response>,
+    ) => transport(respond, production);
+    const firstThenValue =
+      (value: unknown, first: () => Response = () => originPage()) =>
+      async (_path: string, attempt: number) =>
+        attempt === 1 ? first() : rpcValue(value);
+    const recoveries = () =>
+      jsonEvents().filter(
+        (entry) => entry.event === "convex_service_query_recovery",
+      );
+
+    it("recovers the first check once with a fresh proof and allows startup", async () => {
+      const fetch = edge(firstThenValue(null));
+      let outcome: unknown;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(outcome).toEqual({ status: "fulfilled" });
+      const bodies = fetch.mock.calls.map(
+        ([, init]) => JSON.parse(String(init.body)).args[0],
+      );
+      expect(bodies).toHaveLength(2);
+      for (const body of bodies) {
+        expect(body).toMatchObject({ userId: "owner" });
+        expect(
+          await verifyServiceArgs(
+            { deployment: production, name: SUSPENSION_READ, type: "query" },
+            body,
+            secret,
+          ),
+        ).toBe(true);
+      }
+      expect(bodies[0].serviceKey).not.toEqual(bodies[1].serviceKey);
+      expect(recoveries()).toEqual([
+        expect.objectContaining({
+          function_name: SUSPENSION_READ,
+          outcome: "scheduled",
+          reason: "cloudflare_http_520",
+          remaining_scope_retries: 1,
+        }),
+        expect.objectContaining({
+          outcome: "response_received",
+          reason: "cloudflare_http_520",
+        }),
+      ]);
+      expect(
+        JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
+      ).not.toContain(secret);
+    });
+
+    it("keeps a suspension returned by the recovered read blocked", async () => {
+      const fetch = edge(firstThenValue(suspended));
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(
+        outcome?.status === "rejected" &&
+          outcome.reason instanceof ChatSDKError,
+      ).toBe(true);
+      expect(outcome).toMatchObject({
+        reason: {
+          type: "forbidden",
+          metadata: { suspensionCategory: "policy" },
+        },
+      });
+    });
+
+    it("fails closed without stacking when the retry also gets the page", async () => {
+      const fetch = edge(async () => originPage());
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(outcome).toMatchObject({
+        status: "rejected",
+        reason: { message: expect.stringContaining("520") },
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(recoveries().map((entry) => entry.outcome)).toEqual([
+        "scheduled",
+        "response_received",
+      ]);
+    });
+
+    it("does not retry a 520 that answered a transport recovery", async () => {
+      const fetch = edge(async (_path, attempt) => {
+        if (attempt === 1) throw unmeasured();
+        return originPage();
+      });
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(outcome?.status).toBe("rejected");
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(recoveries().map((entry) => entry.reason)).toEqual([
+        undefined,
+        undefined,
+      ]);
+    });
+
+    it.each([
+      [
+        "HTML without the observed doctype",
+        () =>
+          new Response(`<html><head><title>${TITLE}</title></head></html>`, {
+            status: 520,
+            headers: { "content-type": "text/html" },
+          }),
+      ],
+      ["HTTP 502", () => originPage({ status: 502 })],
+      ["HTTP 530", () => originPage({ status: 530 })],
+      [
+        "a Retry-After header",
+        () => originPage({ headers: { "retry-after": "1" } }),
+      ],
+      [
+        "another title",
+        () =>
+          originPage({
+            title: "haiusercontent.com | 521: Web server is down",
+          }),
+      ],
+      ["extra title text", () => originPage({ title: `${TITLE} (cached)` })],
+      ["a second title", () => originPage({ body: `<title>${TITLE}</title>` })],
+      [
+        "the title outside an HTML document",
+        () => {
+          const response = new Response(`error: <title>${TITLE}</title>`, {
+            status: 520,
+          });
+          response.headers.delete("content-type");
+          return response;
+        },
+      ],
+      [
+        "a JSON content type",
+        () => originPage({ headers: { "content-type": "application/json" } }),
+      ],
+      [
+        "another server",
+        () => originPage({ headers: { server: "convex-backend" } }),
+      ],
+      [
+        "a Cloudflare error type header",
+        () => originPage({ headers: { "cf-error-type": "1001" } }),
+      ],
+      [
+        "an oversized body",
+        () => originPage({ body: `<!--${"x".repeat(70_000)}-->` }),
+      ],
+      [
+        "Cloudflare's 1001 page on HTTP 409",
+        () =>
+          originPage({
+            status: 409,
+            title:
+              "DNS resolution error | convex.haiusercontent.com | Cloudflare",
+            body: "<h1>Error 1001</h1>",
+          }),
+      ],
+    ])("sends the first check once after %s", async (_label, page) => {
+      const fetch = edge(firstThenValue(null, page));
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(outcome?.status).toBe("rejected");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(recoveries()).toEqual([]);
+    });
+
+    it("still accepts the page with Cloudflare's HTML headers", async () => {
+      const fetch = edge(
+        firstThenValue(null, () =>
+          originPage({
+            headers: {
+              "content-type": "text/html; charset=UTF-8",
+              server: "cloudflare",
+              "cf-error-type": "520",
+            },
+          }),
+        ),
+      );
+      let outcome: unknown;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(outcome).toEqual({ status: "fulfilled" });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      [
+        "a subagent run's check",
+        (read: () => Promise<unknown>) =>
+          registeredMiddleware({
+            task: "hackerai-subagent",
+            signal: new AbortController().signal,
+            next: () =>
+              runWithStartupSuspensionReadRecovery(
+                read,
+                new AbortController().signal,
+              ),
+          }),
+      ],
+      [
+        "a web request's check",
+        (read: () => Promise<unknown>) =>
+          runWithServiceQueryRecovery(() =>
+            runWithStartupSuspensionReadRecovery(
+              read,
+              new AbortController().signal,
+            ),
+          ),
+      ],
+      [
+        "a later check in the agent-long run",
+        (read: () => Promise<unknown>) =>
+          inRun(async () => void (await read())),
+      ],
+      ["no scope", (read: () => Promise<unknown>) => read()],
+    ])("does not retry in %s", async (_label, scope) => {
+      const fetch = edge(firstThenValue(null));
+      await expect(scope(() => assertAccess("owner"))).rejects.toThrow("520");
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      [
+        "another signed read",
+        "chats:getChatById",
+        { serviceKey: secret, id: "chat" },
+      ],
+      ["an unsigned suspension read", SUSPENSION_READ, { userId: "owner" }],
+    ])("does not retry %s", async (_label, name, args) => {
+      const fetch = edge(firstThenValue(null));
+      await inRun(async (stop) => {
+        await expect(
+          runWithStartupSuspensionReadRecovery(
+            () =>
+              convexClient
+                .getConvexClient()
+                .query(makeFunctionReference<"query">(name), args),
+            stop.controller.signal,
+          ),
+        ).rejects.toThrow("520");
+      });
+      expect(sends(fetch, name)).toBe(1);
+    });
+
+    it("does not retry a non-Production deployment", async () => {
+      const fetch = transport(firstThenValue(null));
+      await inRun(async (stop) => {
+        await expect(firstCheck(stop.controller.signal)).rejects.toThrow("520");
+      });
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not recover after earlier reads spent the run's budget", async () => {
+      const fetch = edge(async (path, attempt) =>
+        path === SUSPENSION_READ
+          ? attempt === 1
+            ? originPage()
+            : rpcValue(null)
+          : Promise.reject(reset()),
+      );
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        await Promise.allSettled([
+          convexClient
+            .getConvexClient()
+            .query(reference, { serviceKey: secret }),
+          convexClient
+            .getConvexClient()
+            .query(reference, { serviceKey: secret }),
+        ]);
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(sends(fetch, "localSandbox:listConnectionsForBackend")).toBe(4);
+      expect(sends(fetch)).toBe(1);
+      expect(outcome).toMatchObject({
+        status: "rejected",
+        reason: { message: expect.stringContaining("520") },
+      });
+    });
+
+    it("ends a platform stop during backoff with the platform's own reason", async () => {
+      const platform = new AbortController();
+      const fetch = edge(async () => {
+        setTimeout(() => platform.abort("run cancelled"), 10);
+        return originPage();
+      });
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      }, platform);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(outcome).toEqual({ status: "rejected", reason: "run cancelled" });
+      expect(recoveries().map((entry) => entry.outcome)).toEqual([
+        "scheduled",
+        "canceled_or_deadline",
+      ]);
+    });
+
+    it("does not continue startup when the retry resolves alongside a platform stop", async () => {
+      const platform = new AbortController();
+      const fetch = edge(async (_path, attempt) => {
+        if (attempt === 1) return originPage();
+        platform.abort("run cancelled");
+        return rpcValue(null);
+      });
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      }, platform);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(outcome).toEqual({ status: "rejected", reason: "run cancelled" });
+    });
+
+    it("ends a stalled retry at the existing deadline as a plain failure", async () => {
+      const deadline = new AbortController();
+      const timeout = jest
+        .spyOn(AbortSignal, "timeout")
+        .mockReturnValue(deadline.signal);
+      try {
+        const fetch = edge(async (_path, attempt, init) => {
+          if (attempt === 1) return originPage();
+          const signal = init!.signal!;
+          return new Promise<Response>((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            });
+            deadline.abort(new DOMException("Timeout", "TimeoutError"));
+          });
+        });
+        let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+        await inRun(async (stop) => {
+          outcome = await settle(firstCheck(stop.controller.signal));
+        });
+        expect(timeout).toHaveBeenCalledWith(1_500);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(outcome).toMatchObject({
+          status: "rejected",
+          reason: { message: expect.stringMatching(/timeout/i) },
+        });
+        expect(recoveryOutcomes()).toEqual([
+          "scheduled",
+          "canceled_or_deadline",
+        ]);
+      } finally {
+        timeout.mockRestore();
+      }
+    });
   });
 });
 
