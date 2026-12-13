@@ -7,6 +7,7 @@ import { sampleCacheHistoryStart } from "@/lib/analytics/cache-history";
 import { phLogger } from "@/lib/posthog/server";
 import { ModelHistoryTimeoutError } from "@/lib/db/model-history";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
+import { createProviderContentBlockedFinishReasonError } from "@/lib/utils/error-utils";
 import { createAgentRuntimeCheckpoint } from "@/lib/chat/agent-runtime-checkpoint";
 import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
 import {
@@ -171,7 +172,6 @@ jest.mock("@/lib/provider-usage-cost", () => ({
 jest.mock("@/lib/utils/error-utils", () => ({
   ...jest.requireActual("@/lib/utils/error-utils"),
   classifyProviderOverflowError: () => null,
-  isProviderContentBlockedFinishReasonError: () => false,
 }));
 
 const {
@@ -4611,6 +4611,36 @@ describe("createAgentStream repeated compaction", () => {
       expect(refund).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("refunds a zero-usage content block reported after Stop only when the stream aborts", async () => {
+    const controller = new AbortController();
+    const refund = jest.fn(async () => {});
+    const state = initAgentStreamState([], {
+      usedTokens: 0,
+      maxTokens: 128_000,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        abortController: controller,
+        usageTracker: { hasUsage: false },
+        usageRefundTracker: { refund },
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+      }) as any,
+      state,
+    )) as any;
+
+    controller.abort();
+    await stream.onError({
+      error: createProviderContentBlockedFinishReasonError(),
+    });
+    expect(refund).not.toHaveBeenCalled();
+
+    // Stop suppresses late provider errors, so onAbort cannot replay the block.
+    expect(state.providerError).toBeUndefined();
+    await stream.onAbort({ steps: [] });
+    expect(refund).toHaveBeenCalledTimes(1);
+  });
 
   it.each([true, false])(
     "resolves a terminal finish around cancellation (finish first: %s)",
