@@ -1,6 +1,7 @@
 import type { GenericId } from "convex/values";
 import type { Doc, TableNames } from "../_generated/dataModel";
 import type { DatabaseWriter } from "../_generated/server";
+import { temporaryMessageLookup } from "./newPayerEvidence";
 import { assertUserCanAccessChatHistory } from "./suspensionGuards";
 import {
   archiveDocument,
@@ -98,6 +99,7 @@ export function guardContentDeletes(
     return check;
   };
   const holdFor = evidenceHoldLookup(db);
+  const pendingMessage = temporaryMessageLookup(db);
 
   const protect = async (
     table: TableNames,
@@ -107,14 +109,18 @@ export function guardContentDeletes(
     if (typeof owner !== "string") return;
     if (options.visibility === "public") await assertOwnerNotBanned(owner);
     const hold = NOT_COPIED.has(table) ? null : await holdFor(owner);
-    if (hold)
+    const copy = hold
+      ? { doc, preserveUntil: hold.preserveUntil }
+      : table === "messages"
+        ? await pendingMessage(doc as Doc<"messages">)
+        : null;
+    if (copy)
       await archiveDocument(db, {
         userId: owner,
         table,
-        doc,
+        ...copy,
         change: "deleted",
         archivedBy: await options.functionName(),
-        preserveUntil: hold.preserveUntil,
       });
   };
 

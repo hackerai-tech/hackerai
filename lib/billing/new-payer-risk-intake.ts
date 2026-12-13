@@ -6,6 +6,7 @@ import { getConvexClient, getConvexUrl } from "@/lib/db/convex-client";
 import { invoicePaymentIntentId } from "@/lib/billing/subscription-payment-failure";
 import {
   countDeclinedCards,
+  paymentPoints,
   NEW_PAYER_DECLINE_WINDOW_MS,
   NEW_PAYER_SCORE_DELAY_MS,
 } from "@/lib/abuse/new-payer-risk";
@@ -94,6 +95,7 @@ export async function queueNewPayerRiskScore(args: {
   // score and review scheduled exactly as before, without enrollment.
   const target = newPayerEnforcementEnrollmentTarget();
   let enforcement: NewPayerRiskPayload["enforcement"];
+  let prepareEvidence = false;
   if (
     target &&
     invoice.id === args.invoiceId &&
@@ -104,7 +106,7 @@ export async function queueNewPayerRiskScore(args: {
     user.id === args.userId
   ) {
     try {
-      enforcement = await enrollForEnforcement({
+      const registration = await enrollForEnforcement({
         target,
         livemode: invoice.livemode,
         customerId: args.customerId,
@@ -114,6 +116,11 @@ export async function queueNewPayerRiskScore(args: {
         chargeId: charge.id,
         chargeCreated: charge.created,
       });
+      if (registration?.status === "enrolled") enforcement = { target };
+      prepareEvidence =
+        !!registration &&
+        "prepareEvidence" in registration &&
+        registration.prepareEvidence === true;
     } catch {
       console.warn("[New payer] Enforcement enrollment failed");
     }
@@ -171,6 +178,25 @@ export async function queueNewPayerRiskScore(args: {
       console.warn("[New payer] Enforcement run not bound");
     }
   }
+  if (prepareEvidence) {
+    try {
+      const prepared = await getConvexClient().mutation(
+        api.newPayerEnforcement.prepareEvidence,
+        {
+          serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+          userId: args.userId,
+          stripeInvoiceId: args.invoiceId,
+          paidAt,
+          runId: handle.id,
+          amountCents: charge.amount,
+          paymentPoints: paymentPoints(payload.payment),
+        },
+      );
+      if (!prepared) console.warn("[New payer] Evidence window not prepared");
+    } catch {
+      console.warn("[New payer] Evidence window unavailable");
+    }
+  }
   return "queued";
 }
 
@@ -193,7 +219,7 @@ async function enrollForEnforcement(args: {
   paidAt: number;
   chargeId: string;
   chargeCreated: number;
-}): Promise<NewPayerRiskPayload["enforcement"]> {
+}) {
   if (args.livemode !== targetLivemode(args.target)) return undefined;
   const earlier = await stripe.charges.list({
     customer: args.customerId,
@@ -207,17 +233,13 @@ async function enrollForEnforcement(args: {
     earlier.data.some((charge) => charge.paid && charge.id !== args.chargeId)
   )
     return undefined;
-  const { status } = await getConvexClient().mutation(
-    api.newPayerEnforcement.register,
-    {
-      serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
-      userId: args.userId,
-      stripeInvoiceId: args.invoiceId,
-      stripeCustomerId: args.customerId,
-      paidAt: args.paidAt,
-      target: args.target,
-      livemode: args.livemode,
-    },
-  );
-  return status === "enrolled" ? { target: args.target } : undefined;
+  return await getConvexClient().mutation(api.newPayerEnforcement.register, {
+    serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+    userId: args.userId,
+    stripeInvoiceId: args.invoiceId,
+    stripeCustomerId: args.customerId,
+    paidAt: args.paidAt,
+    target: args.target,
+    livemode: args.livemode,
+  });
 }
