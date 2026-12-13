@@ -31,6 +31,10 @@ describe("token-bucket async functions", () => {
   const mockRefundToBalance = jest.fn();
   const mockDeductFromTeamBalance = jest.fn();
   const mockRefundToTeamBalance = jest.fn();
+  const held = (remainingPoints: number) => ({
+    cycleId: "cycle",
+    remainingPoints,
+  });
   const originalNodeEnv = process.env.NODE_ENV;
 
   beforeEach(() => {
@@ -781,7 +785,7 @@ describe("token-bucket async functions", () => {
         undefined,
         0,
         undefined,
-        { pointsDeducted: 60 },
+        { pointsDeducted: 60, includedUsageDebit: held(60) },
         undefined,
         "zero-cost",
       );
@@ -794,10 +798,44 @@ describe("token-bucket async functions", () => {
       expect(mockEvalFn).toHaveBeenCalledWith(
         expect.any(String),
         ["usage:monthly:user-123:pro"],
-        ["usage-refund:zero-cost:settlement-refund", 60, 250000],
+        ["usage-refund:zero-cost:settlement-refund", 60, 250000, "cycle"],
       );
       expect(mockLimitFn).not.toHaveBeenCalled();
     });
+
+    it.each([
+      [0, 0, 20, 0],
+      [0.004, 48, 12, 8],
+    ])(
+      "releases only the new-cycle share for final cost %s",
+      async (cost, settled, refunded, heldAfter) => {
+        const { deductUsage } = getIsolatedModule();
+        const result = await deductUsage(
+          "user-123",
+          "pro",
+          0,
+          0,
+          0,
+          undefined,
+          cost,
+          undefined,
+          0,
+          undefined,
+          { pointsDeducted: 60, includedUsageDebit: held(20) },
+          undefined,
+          "cross",
+        );
+        expect(mockEvalFn).toHaveBeenCalledWith(
+          expect.any(String),
+          ["usage:monthly:user-123:pro"],
+          ["usage-refund:cross:settlement-refund", refunded, 250000, "cycle"],
+        );
+        expect(result.includedPointsDeducted).toBe(settled);
+        expect(result.includedUsageDebit).toEqual(
+          heldAfter ? held(heldAfter) : undefined,
+        );
+      },
+    );
 
     it("retains the actual charge and reports failure when an estimate refund is not stored", async () => {
       const { deductUsage } = getIsolatedModule();
@@ -817,7 +855,7 @@ describe("token-bucket async functions", () => {
           undefined,
           0,
           undefined,
-          { pointsDeducted: 60 },
+          { pointsDeducted: 60, includedUsageDebit: held(60) },
         );
         expect(result).toMatchObject({
           includedPointsDeducted: 60,
@@ -952,6 +990,13 @@ describe("token-bucket async functions", () => {
         500, // actual output (ignored when provider cost provided)
         undefined,
         providerCostDollars,
+        undefined,
+        0,
+        undefined,
+        {
+          pointsDeducted: estimatedCost,
+          includedUsageDebit: held(estimatedCost),
+        },
       );
 
       // Should refund the difference (60 - 24 = 36 points)
@@ -960,7 +1005,12 @@ describe("token-bucket async functions", () => {
       expect(mockEvalFn).toHaveBeenCalledWith(
         expect.stringContaining('redis.call("HSET", bucketKey'),
         ["usage:monthly:user-123:pro"],
-        [expect.stringMatching(/^usage-refund:/), expectedRefund, 250_000],
+        [
+          expect.stringMatching(/^usage-refund:/),
+          expectedRefund,
+          250_000,
+          "cycle",
+        ],
       );
       // Should NOT call limiter to deduct more
       expect(mockLimitFn).not.toHaveBeenCalled();
@@ -1071,6 +1121,13 @@ describe("token-bucket async functions", () => {
         actualOutputTokens,
         undefined,
         undefined, // no provider cost, use token calculation
+        undefined,
+        0,
+        undefined,
+        {
+          pointsDeducted: estimatedCost,
+          includedUsageDebit: held(estimatedCost),
+        },
       );
 
       // Should refund the difference (60 - 30 = 30 points)
@@ -1078,7 +1135,12 @@ describe("token-bucket async functions", () => {
       expect(mockEvalFn).toHaveBeenCalledWith(
         expect.stringContaining('redis.call("HSET", bucketKey'),
         ["usage:monthly:user-123:pro"],
-        [expect.stringMatching(/^usage-refund:/), expectedRefund, 250_000],
+        [
+          expect.stringMatching(/^usage-refund:/),
+          expectedRefund,
+          250_000,
+          "cycle",
+        ],
       );
     });
 
@@ -1262,12 +1324,14 @@ describe("token-bucket async functions", () => {
         0,
         undefined,
         "refund-123",
+        undefined,
+        held(1000),
       );
 
       expect(mockEvalFn).toHaveBeenCalledWith(
         expect.stringContaining('redis.call("HSET", bucketKey'),
         ["usage:monthly:user-123:pro"],
-        ["usage-refund:refund-123", 1000, 250_000],
+        ["usage-refund:refund-123", 1000, 250_000, "cycle"],
       );
       expect(result).toEqual({
         includedPointsRefunded: 1000,
@@ -1280,7 +1344,16 @@ describe("token-bucket async functions", () => {
     it("should refund extra usage balance when provided", async () => {
       const { refundUsage } = getIsolatedModule();
 
-      await refundUsage("user-123", "pro", 1000, 500);
+      await refundUsage(
+        "user-123",
+        "pro",
+        1000,
+        500,
+        undefined,
+        undefined,
+        undefined,
+        held(1000),
+      );
 
       expect(mockRefundToBalance).toHaveBeenCalledWith("user-123", 500);
     });
@@ -1307,7 +1380,16 @@ describe("token-bucket async functions", () => {
         newBalanceDollars: 0,
       });
 
-      const result = await refundUsage("user-123", "pro", 1000, 500);
+      const result = await refundUsage(
+        "user-123",
+        "pro",
+        1000,
+        500,
+        undefined,
+        undefined,
+        undefined,
+        held(1000),
+      );
 
       expect(result).toEqual({
         includedPointsRefunded: 1000,
@@ -1317,38 +1399,30 @@ describe("token-bucket async functions", () => {
       });
     });
 
-    it("should cap refunded tokens at bucket limit", async () => {
-      const { refundUsage, getBudgetLimits } = getIsolatedModule();
-      const { monthly: monthlyLimit } = getBudgetLimits("pro");
-
-      await refundUsage("user-123", "pro", 50000, 0, undefined, "refund-cap");
-
-      expect(mockEvalFn).toHaveBeenCalledWith(
-        expect.stringContaining("math.min(currentTokens + pointsToRefund"),
-        ["usage:monthly:user-123:pro"],
-        ["usage-refund:refund-cap", 50_000, monthlyLimit],
-      );
-    });
-
-    it("caps refunds at the stored cycle allocation", async () => {
+    it("does not credit a replacement bucket or report expired points as refunded", async () => {
       const { refundUsage } = getIsolatedModule();
-
-      await refundUsage(
+      mockEvalFn.mockResolvedValueOnce([2, 249999]);
+      const result = await refundUsage(
         "user-123",
         "pro",
-        50_000,
+        1000,
         0,
         undefined,
-        "refund-cycle",
+        "old",
+        undefined,
+        held(1000),
       );
+      expect(result).toMatchObject({
+        includedPointsRefunded: 0,
+        includedRefundFailed: false,
+      });
+    });
 
-      expect(mockEvalFn).toHaveBeenCalledWith(
-        expect.stringContaining(
-          'redis.call("HGET", bucketKey, "cycleAllocation")',
-        ),
-        ["usage:monthly:user-123:pro"],
-        ["usage-refund:refund-cycle", 50_000, 250_000],
-      );
+    it("cannot restore included points without a debit identity", async () => {
+      const { refundUsage } = getIsolatedModule();
+      const result = await refundUsage("user-123", "pro", 1000, 0);
+      expect(result.includedPointsRefunded).toBe(0);
+      expect(mockEvalFn).not.toHaveBeenCalled();
     });
 
     it("retries an ambiguous response without applying the bucket refund twice", async () => {
@@ -1361,13 +1435,31 @@ describe("token-bucket async functions", () => {
         .mockResolvedValueOnce([0, 51_000]);
 
       await expect(
-        refundUsage("user-123", "pro", 1_000, 0, undefined, "refund-ambiguous"),
+        refundUsage(
+          "user-123",
+          "pro",
+          1_000,
+          0,
+          undefined,
+          "refund-ambiguous",
+          undefined,
+          held(1000),
+        ),
       ).resolves.toMatchObject({
         includedPointsRefunded: 0,
         includedRefundFailed: true,
       });
       await expect(
-        refundUsage("user-123", "pro", 1_000, 0, undefined, "refund-ambiguous"),
+        refundUsage(
+          "user-123",
+          "pro",
+          1_000,
+          0,
+          undefined,
+          "refund-ambiguous",
+          undefined,
+          held(1000),
+        ),
       ).resolves.toMatchObject({
         includedPointsRefunded: 1_000,
         includedRefundFailed: false,
@@ -1377,7 +1469,7 @@ describe("token-bucket async functions", () => {
         2,
         expect.any(String),
         ["usage:monthly:user-123:pro"],
-        ["usage-refund:refund-ambiguous", 1_000, 250_000],
+        ["usage-refund:refund-ambiguous", 1_000, 250_000, "cycle"],
       );
       consoleError.mockRestore();
     });
@@ -2665,22 +2757,32 @@ describe("token-bucket async functions", () => {
       expect(mockLimitFn.mock.calls.length).toBeGreaterThan(2);
     });
 
-    it("failed request flow: check -> error -> refund", async () => {
+    it("uses the debit cycle even if the allowance changed after the peek", async () => {
       const { checkTokenBucketLimit, refundUsage } = getIsolatedModule();
-
-      const rateLimitInfo = await checkTokenBucketLimit(
+      mockLimitFn
+        .mockResolvedValueOnce({ success: true, remaining: 100, reset: 1000 })
+        .mockResolvedValueOnce({
+          success: true,
+          remaining: 249988,
+          reset: 2000,
+          includedUsageDebit: held(12),
+        });
+      const info = await checkTokenBucketLimit("user-123", "pro", 2000);
+      expect(info.pointsDeducted).toBe(12);
+      await refundUsage(
         "user-123",
         "pro",
-        2000,
+        12,
+        0,
+        undefined,
+        "failed",
+        undefined,
+        info.includedUsageDebit,
       );
-      const deducted = rateLimitInfo.pointsDeducted ?? 0;
-
-      await refundUsage("user-123", "pro", deducted, 0);
-
       expect(mockEvalFn).toHaveBeenCalledWith(
-        expect.stringContaining('redis.call("HSET", bucketKey'),
+        expect.any(String),
         ["usage:monthly:user-123:pro"],
-        [expect.stringMatching(/^usage-refund:/), deducted, 250_000],
+        ["usage-refund:failed", 12, 250000, "cycle"],
       );
     });
   });

@@ -97,6 +97,8 @@ describe("UsageRefundTracker", () => {
       125,
       undefined,
       expect.any(String),
+      undefined,
+      undefined,
     );
   });
 
@@ -218,6 +220,7 @@ describe("UsageRefundTracker", () => {
       undefined,
       expect.any(String),
       [admission, step],
+      undefined,
     );
     expect(refundUsage).toHaveBeenNthCalledWith(
       2,
@@ -228,6 +231,76 @@ describe("UsageRefundTracker", () => {
       undefined,
       undefined,
       [admission, step],
+      undefined,
+    );
+  });
+
+  it("retires expired included points without claiming a refund or retrying", async () => {
+    const tracker = createEmptyTracker();
+    tracker.setUser("user-123", "pro");
+    const includedUsageDebit = { cycleId: "old", remainingPoints: 10 };
+    tracker.addDeductions({
+      includedPointsDeducted: 10,
+      includedUsageDebit,
+      extraUsagePointsDeducted: 0,
+    });
+    refundUsage.mockResolvedValueOnce({
+      includedPointsRefunded: 0,
+      extraUsagePointsRefunded: 0,
+      includedRefundFailed: false,
+      extraUsageRefundFailed: false,
+    });
+    await expect(tracker.refundWithResult()).resolves.toMatchObject({
+      status: "skipped",
+      includedPointsRefunded: 0,
+      includedPointsRemaining: 0,
+    });
+    await tracker.refund();
+    expect(refundUsage).toHaveBeenCalledTimes(1);
+    expect(refundUsage).toHaveBeenCalledWith(
+      "user-123",
+      "pro",
+      10,
+      0,
+      undefined,
+      expect.any(String),
+      undefined,
+      includedUsageDebit,
+    );
+  });
+
+  it("keeps a new cycle's debit separate when retrying a lost response", async () => {
+    const tracker = createEmptyTracker();
+    tracker.setUser("user-123", "pro");
+    const add = (cycleId: string, points: number) =>
+      tracker.addDeductions({
+        includedPointsDeducted: points,
+        includedUsageDebit: { cycleId, remainingPoints: points },
+        extraUsagePointsDeducted: 0,
+      });
+    add("old", 10);
+    refundUsage.mockResolvedValueOnce({
+      includedPointsRefunded: 0,
+      extraUsagePointsRefunded: 0,
+      includedRefundFailed: true,
+      extraUsageRefundFailed: false,
+    });
+    await tracker.refund();
+    add("new", 7);
+    await expect(tracker.refundWithResult()).resolves.toMatchObject({
+      includedPointsRemaining: 7,
+    });
+    await tracker.refund();
+    expect(refundUsage.mock.calls[1]).toEqual(refundUsage.mock.calls[0]);
+    expect(refundUsage).toHaveBeenLastCalledWith(
+      "user-123",
+      "pro",
+      7,
+      0,
+      undefined,
+      expect.any(String),
+      undefined,
+      { cycleId: "new", remainingPoints: 7 },
     );
   });
 

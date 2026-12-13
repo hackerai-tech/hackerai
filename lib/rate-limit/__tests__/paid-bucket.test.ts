@@ -24,7 +24,7 @@ describe("paid bucket adapter", () => {
   it("reports the exact partial debit for final settlement", async () => {
     const evalMock = jest
       .fn()
-      .mockResolvedValue([0, 0, 1790812800000, 100, 40]);
+      .mockResolvedValue([0, 0, 1790812800000, 100, 40, "new-cycle"]);
     const result = await limitPaidBucket(
       { eval: evalMock } as unknown as Pick<Redis, "eval">,
       "usage:monthly:user_1:pro",
@@ -37,6 +37,7 @@ describe("paid bucket adapter", () => {
       success: false,
       remaining: 0,
       deducted: 40,
+      includedUsageDebit: { cycleId: "new-cycle", remainingPoints: 40 },
     });
   });
 

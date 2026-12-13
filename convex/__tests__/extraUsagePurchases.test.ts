@@ -198,6 +198,32 @@ describe("extra usage purchase ledger", () => {
     jest.restoreAllMocks();
   });
 
+  it.each([
+    [14.93, 99533],
+    [14.94, 99600],
+    [14.95, 99666],
+  ])(
+    "credits a $%s auto-reload exactly once",
+    async (amountDollars, points) => {
+      const { ctx, tables } = createMockCtx();
+      const { addCredits } = await import("../extraUsage");
+      const credit = () =>
+        (addCredits as any).handler(ctx, {
+          serviceKey: SERVICE_KEY,
+          userId: "user_123",
+          amountDollars,
+          idempotencyKey: "personal_auto_reload:op",
+          revenueSource: "extra_usage_auto_reload",
+        });
+
+      await credit();
+      await credit();
+      expect(tables.extra_usage.map((row) => row.balance_points)).toEqual([
+        points,
+      ]);
+    },
+  );
+
   it("records a created purchase row at Checkout session creation", async () => {
     const { ctx, tables } = createMockCtx();
 
