@@ -5,6 +5,7 @@ import {
   isPositiveFiniteNumber,
 } from "@/lib/provider-usage-cost";
 import { calculateRawModelUsageCostDollars } from "@/lib/rate-limit";
+import { usesCanonicalTokenBilling } from "@/lib/rate-limit/usage-pricing";
 import type { ModelBillingRateCap } from "@/lib/chat/paid-deepseek-recovery";
 import { isValidTokenCount } from "@/lib/token-usage";
 import type { UsageDeductionFailureReason } from "@/lib/rate-limit";
@@ -659,9 +660,15 @@ export class UsageTracker {
     return modelSteps.reduce((totalCost, stepCost) => {
       const stepModel = stepCost.modelName ?? accountingModel ?? selectedModel;
       const authoritativeCost = stepCost.authoritativeCost ?? stepCost.rawCost;
-      const cost = isPositiveFiniteNumber(authoritativeCost)
-        ? authoritativeCost
-        : tokenCost(stepCost, stepModel);
+      const hasBillableTokens =
+        stepCost.inputReported &&
+        (stepCost.inputTokens > 0 || stepCost.outputTokens > 0);
+      const cost =
+        usesCanonicalTokenBilling(stepModel) && hasBillableTokens
+          ? tokenCost(stepCost, stepModel)
+          : isPositiveFiniteNumber(authoritativeCost)
+            ? authoritativeCost
+            : tokenCost(stepCost, stepModel);
       return (
         totalCost +
         (cap && cappedModelSteps.has(stepCost) && cap.appliesTo.has(stepModel)

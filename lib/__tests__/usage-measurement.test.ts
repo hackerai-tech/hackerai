@@ -166,7 +166,10 @@ it("reports known incurred cost across providers without changing billable cost"
 
   const billable = tracker.computeCostDollars("model");
   // The discarded Inference and OpenRouter legs are not billable after retry.
-  expect(billable).toBe(0.25 + 0.125 + 0.0625);
+  // The served DeepSeek V4.1 Flash step bills at its canonical token rate
+  // (10 input @ $0.30/M + 1 output @ $1.20/M = $0.0000042) while observed
+  // OpenRouter measurement keeps the actual $0.25 provider invoice.
+  expect(billable).toBeCloseTo(0.0000042 + 0.125 + 0.0625, 10);
   expect(tracker.measurementProperties("model")).toMatchObject({
     usage_measurement_version: 2,
     usage_discarded_retry_cost_dollars: 2.5,
