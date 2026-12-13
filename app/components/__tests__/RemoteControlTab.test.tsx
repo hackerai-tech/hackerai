@@ -89,6 +89,10 @@ jest.mock("sonner", () => ({
   },
 }));
 
+const { setMockConvexAuth, resetMockConvexAuth } =
+  jest.requireMock<typeof import("../../../__mocks__/convex-react")>(
+    "convex/react",
+  );
 const { RemoteControlTab } = jest.requireActual<
   typeof import("../RemoteControlTab")
 >("../RemoteControlTab");
@@ -414,6 +418,189 @@ describe("RemoteControlTab", () => {
   });
 });
 
+describe("RemoteControlTab while the session is loading", () => {
+  const SESSION_LOADING =
+    "Your session is still loading. Please try again in a moment.";
+
+  afterEach(() => {
+    resetMockConvexAuth();
+  });
+
+  it("asks for an explicit retry instead of requesting a token, then copies once ready", async () => {
+    const consoleError = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    setMockConvexAuth({ isAuthenticated: false, isLoading: true });
+    const view = render(<RemoteControlTab />);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Copy connect command" }),
+    );
+
+    // Rejected before any busy state, dispatch, clipboard write or log.
+    expect(
+      screen.getByRole("button", { name: "Copy connect command" }),
+    ).toBeEnabled();
+    expect(
+      screen.queryByText("Preparing connect command..."),
+    ).not.toBeInTheDocument();
+    await act(async () => {});
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith(SESSION_LOADING);
+    expect(mockGetToken).not.toHaveBeenCalled();
+    expect(mockWriteText).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(consoleError).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("button", { name: "Reset token" }),
+    ).not.toBeInTheDocument();
+    consoleError.mockRestore();
+
+    resetMockConvexAuth();
+    view.rerender(<RemoteControlTab />);
+    expect(mockGetToken).not.toHaveBeenCalled();
+    expect(mockWriteText).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Copy connect command" }),
+    );
+
+    await waitFor(() =>
+      expect(mockWriteText).toHaveBeenCalledWith(
+        expect.stringContaining("--token test-token"),
+      ),
+    );
+    expect(mockGetToken).toHaveBeenCalledTimes(1);
+    expect(toast.success).toHaveBeenCalledWith(
+      "Connect command copied. Paste it into your terminal.",
+    );
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the cached command and token reset available", async () => {
+    const view = render(<RemoteControlTab />);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Copy connect command" }),
+    );
+    const reset = await screen.findByRole("button", { name: "Reset token" });
+
+    setMockConvexAuth({ isAuthenticated: false, isLoading: true });
+    view.rerender(<RemoteControlTab />);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Connect command copied" }),
+    );
+    await waitFor(() => expect(mockWriteText).toHaveBeenCalledTimes(2));
+    expect(mockWriteText).toHaveBeenLastCalledWith(
+      expect.stringContaining("--token test-token"),
+    );
+    expect(mockGetToken).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(reset);
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenLastCalledWith(
+        "Access token reset. Existing connections were stopped.",
+      ),
+    );
+    expect(mockRegenerateToken).toHaveBeenCalledTimes(1);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("still lets a settled signed-out client request a token", async () => {
+    const consoleError = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    mockGetToken.mockRejectedValue(new Error("Unauthorized"));
+    setMockConvexAuth({ isAuthenticated: false, isLoading: false });
+    render(<RemoteControlTab />);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Copy connect command" }),
+    );
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Failed to copy connect command",
+      ),
+    );
+    expect(mockGetToken).toHaveBeenCalledTimes(1);
+    expect(toast.error).not.toHaveBeenCalledWith(SESSION_LOADING);
+    consoleError.mockRestore();
+  });
+
+  describe("with ClipboardItem", () => {
+    const originalItem = Object.getOwnPropertyDescriptor(
+      globalThis,
+      "ClipboardItem",
+    );
+    const mockWrite = jest.fn<(items: unknown[]) => Promise<void>>();
+    class FakeClipboardItem {
+      constructor(readonly items: Record<string, Promise<Blob>>) {}
+    }
+
+    beforeEach(() => {
+      mockWrite.mockReset();
+      mockWrite.mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { write: mockWrite, writeText: mockWriteText },
+      });
+      Object.defineProperty(globalThis, "ClipboardItem", {
+        configurable: true,
+        writable: true,
+        value: FakeClipboardItem,
+      });
+    });
+
+    afterEach(() => {
+      if (originalItem)
+        Object.defineProperty(globalThis, "ClipboardItem", originalItem);
+      else delete (globalThis as { ClipboardItem?: unknown }).ClipboardItem;
+    });
+
+    it("starts the clipboard write within the click once ready", async () => {
+      setMockConvexAuth({ isAuthenticated: false, isLoading: true });
+      const view = render(<RemoteControlTab />);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Copy connect command" }),
+      );
+      await act(async () => {});
+      expect(mockWrite).not.toHaveBeenCalled();
+      expect(mockGetToken).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledWith(SESSION_LOADING);
+
+      resetMockConvexAuth();
+      view.rerender(<RemoteControlTab />);
+      let resolveToken!: (value: { token: string }) => void;
+      mockGetToken.mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveToken = resolve;
+        }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Copy connect command" }),
+      );
+
+      // Safari requires the write to begin synchronously with the gesture.
+      expect(mockWrite).toHaveBeenCalledTimes(1);
+      expect(mockGetToken).toHaveBeenCalledTimes(1);
+      const [item] = mockWrite.mock.calls[0][0] as FakeClipboardItem[];
+      resolveToken({ token: "test-token" });
+      const blob = await item.items["text/plain"];
+      const text = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as string);
+        reader.readAsText(blob);
+      });
+      expect(text).toContain("--token test-token");
+      await waitFor(() =>
+        expect(toast.success).toHaveBeenCalledWith(
+          "Connect command copied. Paste it into your terminal.",
+        ),
+      );
+      expect(mockWriteText).not.toHaveBeenCalled();
+    });
+  });
+});
+
 const DIAGNOSTIC_EVENT = "remote_control_get_token_auth_diagnostic";
 const GUARD = "Unauthorized: User not authenticated";
 
@@ -462,10 +649,6 @@ describe("RemoteControlTab getToken auth diagnostic", () => {
   let unpublish: () => void;
   let consoleError: ReturnType<typeof jest.spyOn>;
 
-  const { setMockConvexAuth, resetMockConvexAuth } =
-    jest.requireMock<typeof import("../../../__mocks__/convex-react")>(
-      "convex/react",
-    );
   const originalKey = process.env.NEXT_PUBLIC_POSTHOG_KEY;
   const originalBuild = process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
 
@@ -518,11 +701,16 @@ describe("RemoteControlTab getToken auth diagnostic", () => {
         reject = fail;
       }),
     );
-    setMockConvexAuth({ isAuthenticated: false, isLoading: true });
     const view = render(<RemoteControlTab />);
 
     copy();
-    resetMockConvexAuth();
+    // Auth falls back into token recovery while the request is in flight.
+    setMockConvexAuth({ isAuthenticated: false, isLoading: true });
+    unpublish();
+    unpublish = publishConvexAuthProviderState(
+      "token_recovery",
+      createConvexAuthTokenDecisionOwner(),
+    );
     view.rerender(<RemoteControlTab />);
     reject(error);
     await copyFailed();
@@ -543,7 +731,11 @@ describe("RemoteControlTab getToken auth diagnostic", () => {
     ).toBeEnabled();
     // Exactly the closed fields; nothing from the error, command or URL.
     expect(diagnostics()).toEqual([
-      { ...REPORTED, request_convex_auth_state: "loading" },
+      {
+        ...REPORTED,
+        convex_auth_state: "loading",
+        provider_state: "token_recovery",
+      },
     ]);
     expect(JSON.stringify(diagnostics())).not.toMatch(
       /Request ID|0123456789abcdef|localSandbox|getToken|Unauthorized|UNAUTHORIZED|--token|test-token|https?:/,
