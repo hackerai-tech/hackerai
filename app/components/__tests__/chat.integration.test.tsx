@@ -28,6 +28,16 @@ import type { FileMessagePart } from "@/types/file";
 
 jest.mock("uuid", () => ({
   v4: jest.fn(() => "queued-message-id"),
+  // Queued analytics derive their event UUID from v5.
+  v5: jest.requireActual<typeof import("uuid")>("uuid").v5,
+}));
+const mockPostHogCapture = jest.fn();
+jest.mock("posthog-js", () => ({
+  __esModule: true,
+  default: {
+    __loaded: true,
+    capture: (...args: unknown[]) => mockPostHogCapture(...args),
+  },
 }));
 
 // ===== IMPORTANT: Mock all dependencies BEFORE importing Chat =====
@@ -2646,6 +2656,64 @@ describe("Chat Component Integration", () => {
         expect(mockSetMessages).not.toHaveBeenCalled();
       },
     );
+
+    it("attributes each persistence check's server failure to its caller", async () => {
+      const analytics = require("@/lib/analytics/client");
+      const previousKey = process.env.NEXT_PUBLIC_POSTHOG_KEY;
+      try {
+        process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test";
+        await analytics.loadPostHogClient();
+        analytics.setAuthenticatedAnalyticsUserId("user_a");
+        analytics.confirmAuthenticatedAnalyticsUserId("user_a");
+        mockDesktopState = { chatMode: "agent" };
+        const failure = new Error(
+          "[CONVEX Q(messages:isUserMessagePersisted)] [Request ID: 0123456789abcdef] Server Error\n  Called by client",
+        );
+        const query = require("convex/react").useConvex().query;
+        query.mockRejectedValueOnce(failure);
+        render(
+          <TestWrapper>
+            <Chat autoResume={false} />
+          </TestWrapper>,
+        );
+        // A failed lookup still leaves the outcome unknown.
+        await expect(
+          mockChatHandlerArgs.sendAdmittedMessage!({ text: "Use blue" }),
+        ).rejects.toBeInstanceOf(GoalSubmissionUnconfirmedError);
+        // The retry check throws a cached failure synchronously, unchanged.
+        query.mockImplementationOnce(() => {
+          throw failure;
+        });
+        expect(() =>
+          mockChatHandlerArgs.isUserMessagePersisted!("msg_saved"),
+        ).toThrow(failure);
+        await act(async () => {});
+
+        expect(query.mock.calls.map(([, args]) => args)).toEqual([
+          { chatId: expect.any(String), messageId: expect.any(String) },
+          { chatId: expect.any(String), messageId: "msg_saved" },
+        ]);
+        expect(
+          mockPostHogCapture.mock.calls
+            .filter(([event]) => event === "chat_persistence_check_rejected")
+            .map(([, properties]) => properties),
+        ).toEqual([
+          expect.objectContaining({
+            caller: "failed_admission",
+            convex_request_id: "0123456789abcdef",
+          }),
+          expect.objectContaining({
+            caller: "retry",
+            convex_request_id: "0123456789abcdef",
+          }),
+        ]);
+      } finally {
+        act(() => analytics.setAuthenticatedAnalyticsUserId(null));
+        if (previousKey === undefined)
+          delete process.env.NEXT_PUBLIC_POSTHOG_KEY;
+        else process.env.NEXT_PUBLIC_POSTHOG_KEY = previousKey;
+      }
+    });
 
     it("preserves server guidance when goal admission is rejected", async () => {
       mockDesktopState = { chatMode: "agent" };

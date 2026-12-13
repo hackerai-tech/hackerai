@@ -795,10 +795,35 @@ describe("PostHogProvider", () => {
     view.unmount();
   });
 
-  it.each([
-    "feedback_create_auth_diagnostic",
-    "remote_control_get_token_auth_diagnostic",
-  ])("exports only the committed owner's strict %s", async (event) => {
+  const mutationAuthFields = {
+    request_token_mode: "ordinary",
+    request_token_outcome: "token",
+    request_token_result: "token",
+    request_token_age: "lt_1m",
+    request_token_context: "same",
+    token_attempt: "same",
+  };
+  it.each<[string, Record<string, unknown>]>([
+    [
+      "feedback_create_auth_diagnostic",
+      { feedback_create_auth_diagnostic_version: 1, ...mutationAuthFields },
+    ],
+    [
+      "remote_control_get_token_auth_diagnostic",
+      {
+        remote_control_get_token_auth_diagnostic_version: 1,
+        ...mutationAuthFields,
+      },
+    ],
+    [
+      "chat_persistence_check_rejected",
+      {
+        chat_persistence_check_rejected_version: 1,
+        caller: "retry",
+        convex_request_id: "0123456789abcdef",
+      },
+    ],
+  ])("exports only the committed owner's strict %s", async (event, fields) => {
     const posthog = {
       __loaded: false,
       init: jest.fn(),
@@ -826,17 +851,11 @@ describe("PostHogProvider", () => {
     const retained = {
       token: "phc_test",
       distinct_id: "user-123",
-      [`${event}_version`]: 1,
       request_convex_auth_state: "authenticated",
       convex_auth_state: "authenticated",
       request_provider_state: "ready",
       provider_state: "ready",
-      request_token_mode: "ordinary",
-      request_token_outcome: "token",
-      request_token_result: "token",
-      request_token_age: "lt_1m",
-      request_token_context: "same",
-      token_attempt: "same",
+      ...fields,
     };
     const enriched = (properties: Record<string, unknown>) => ({
       event,
@@ -844,6 +863,7 @@ describe("PostHogProvider", () => {
         ...properties,
         $current_url: "https://hackerai.co/c/private",
         $pathname: "/c/private",
+        chat_id: "private-chat",
       },
     });
 

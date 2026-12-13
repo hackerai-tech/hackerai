@@ -182,6 +182,7 @@ import { finalizeNewChatRoute, getRouteChatIdFromPathname } from "./chat-route";
 import { ChatPerformanceTracker } from "@/lib/analytics/chat-performance";
 import { useChatPerformance } from "@/app/hooks/useChatPerformance";
 import { useBrowserResponsiveness } from "@/app/hooks/useBrowserResponsiveness";
+import { useChatPersistenceCheck } from "@/app/hooks/useChatPersistenceCheck";
 import {
   adoptPendingSavedLoginReauthChatId,
   disarmPendingSavedLoginReauthHandoff,
@@ -727,6 +728,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     isLoading: isConvexAuthLoading,
     isAuthenticated: isConvexAuthenticated,
   } = useConvexAuth();
+  // Attributes a messages:isUserMessagePersisted server failure to its caller.
+  const observePersistenceCheck = useChatPersistenceCheck({
+    isLoading: isConvexAuthLoading,
+    isAuthenticated: isConvexAuthenticated,
+  });
   const [streamingState, dispatchStreaming] = useReducer(
     streamingReducer,
     initialStreamingState,
@@ -1991,12 +1997,12 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           let persistenceTimeout: ReturnType<typeof setTimeout> | undefined;
           try {
             persisted = await Promise.race([
-              convex
-                .query(api.messages.isUserMessagePersisted, {
+              observePersistenceCheck("failed_admission", () =>
+                convex.query(api.messages.isUserMessagePersisted, {
                   chatId,
                   messageId: id,
-                })
-                .catch(() => undefined),
+                }),
+              ).catch(() => undefined),
               new Promise<undefined>((resolve) => {
                 persistenceTimeout = setTimeout(
                   () => resolve(undefined),
@@ -2037,6 +2043,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       chatId,
       sendMessage,
       convex,
+      observePersistenceCheck,
       setMessages,
       clearError,
       computerSendDisabledReasonRef,
@@ -3232,7 +3239,12 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     setMessages,
     isExistingChat,
     isUserMessagePersisted: (messageId) =>
-      convex.query(api.messages.isUserMessagePersisted, { chatId, messageId }),
+      observePersistenceCheck("retry", () =>
+        convex.query(api.messages.isUserMessagePersisted, {
+          chatId,
+          messageId,
+        }),
+      ),
     status,
     isSummarizing: summarizationStatus?.status === "started",
     goalState: persistedGoal?.state,
