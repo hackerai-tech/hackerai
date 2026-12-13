@@ -104,6 +104,8 @@ let mockRestoredChat:
       };
     }
   | undefined;
+// Set to return an exact chat subscription result, including null or undefined.
+let mockChatQueryResult: { value: unknown } | undefined;
 let mockDesktopState: Partial<
   ReturnType<typeof import("@/app/contexts/GlobalState").useGlobalState>
 > = {};
@@ -142,6 +144,11 @@ jest.mock("convex/react", () => {
         ].includes(getFunctionName(query))
       )
         return mockLocalConnections;
+      if (
+        mockChatQueryResult &&
+        getFunctionName(query) === "chats:getChatByIdFromClient"
+      )
+        return mockChatQueryResult.value;
       return getFunctionName(query) === "chats:getChatByIdFromClient" &&
         mockRestoredChat
         ? mockRestoredChat
@@ -645,6 +652,7 @@ describe("Chat Component Integration", () => {
     convexReact.resetMockConvexQueries?.();
     mockRouteParams = {};
     mockRestoredChat = undefined;
+    mockChatQueryResult = undefined;
     mockDesktopState = {};
     mockIsAtBottom = true;
     mockLocalConnections = undefined;
@@ -4388,11 +4396,15 @@ describe("Chat Component Integration", () => {
         fetchMock: jest.Mock<typeof fetch>,
         chatId: string,
         origin: string,
+        detachedChatState?: string,
       ) => {
         const [[, init]] = partialSaveCalls(fetchMock);
         expect(init?.headers).toEqual({
           "Content-Type": "application/json",
           "X-Agent-Partial-Save-Origin": origin,
+          ...(detachedChatState && {
+            "X-Agent-Detached-Chat-State": detachedChatState,
+          }),
         });
         // The label travels only in the header; the body keeps clientReason.
         expect(JSON.parse(String(init?.body))).toEqual({
@@ -4403,6 +4415,8 @@ describe("Chat Component Integration", () => {
           runCorrelationToken: "synthetic-token",
         });
         expect(String(init?.body)).not.toContain(origin);
+        if (detachedChatState)
+          expect(String(init?.body)).not.toContain(detachedChatState);
         return init;
       };
 
@@ -4481,6 +4495,7 @@ describe("Chat Component Integration", () => {
           fetchMock,
           "origin-chat",
           "persisted_run_detached",
+          "run_cleared",
         );
 
         // The queue retains the failed write; recovery replays it unchanged.
@@ -4492,6 +4507,101 @@ describe("Chat Component Integration", () => {
         const saves = partialSaveCalls(fetchMock);
         expect(saves).toHaveLength(2);
         expect(saves[1][1]).toEqual(firstInit);
+      });
+
+      describe("detached chat state", () => {
+        const activeChat = () => ({
+          id: "origin-chat",
+          default_model_slug: "agent",
+          active_trigger_run_id: runId,
+        });
+        // Starts on a loaded active run, then detaches it by replacing the
+        // chat subscription result exactly.
+        const detachWith = async (
+          result: unknown,
+          partialSaveReplies: Array<Partial<Response>> = [],
+        ) => {
+          mockRouteParams = { id: "origin-chat" };
+          mockChatQueryResult = { value: activeChat() };
+          const fetchMock = startStreamingRun(
+            () => ({ ok: true, status: 200, json: async () => ({}) }),
+            partialSaveReplies,
+          );
+          const view = () => (
+            <TestWrapper>
+              <Chat autoResume={false} />
+            </TestWrapper>
+          );
+          const { rerender } = render(view());
+          correlateRun();
+          mockChatQueryResult = { value: result };
+          await act(async () => rerender(view()));
+          return { fetchMock, rerender: () => rerender(view()) };
+        };
+        const expectNoStatusPolls = (fetchMock: jest.Mock<typeof fetch>) =>
+          expect(
+            fetchMock.mock.calls.filter(([url]) => url === "/api/agent/status"),
+          ).toHaveLength(0);
+
+        it.each([
+          ["a null chat result", null, "chat_null"],
+          ["an unloaded chat result", undefined, "chat_unloaded"],
+          [
+            "another chat's record",
+            { id: "another-chat", default_model_slug: "agent" },
+            undefined,
+          ],
+        ] as const)(
+          "labels a detached save after %s",
+          async (_case, result, state) => {
+            const { fetchMock } = await detachWith(result);
+            await act(async () => {
+              await jest.advanceTimersByTimeAsync(500);
+            });
+
+            expectNoStatusPolls(fetchMock);
+            expect(partialSaveCalls(fetchMock)).toHaveLength(1);
+            expectOneLabelledSave(
+              fetchMock,
+              "origin-chat",
+              "persisted_run_detached",
+              state,
+            );
+          },
+        );
+
+        it("keeps the scheduled state through grace and recovery retry", async () => {
+          const { fetchMock, rerender } = await detachWith(null, [
+            { ok: false, status: 503 },
+          ]);
+          // Later subscription results neither relabel nor add a request.
+          mockChatQueryResult = { value: undefined };
+          await act(async () => rerender());
+          await act(async () => {
+            await jest.advanceTimersByTimeAsync(500);
+          });
+          expect(partialSaveCalls(fetchMock)).toHaveLength(1);
+          const firstInit = expectOneLabelledSave(
+            fetchMock,
+            "origin-chat",
+            "persisted_run_detached",
+            "chat_null",
+          );
+
+          mockChatQueryResult = {
+            value: { id: "origin-chat", default_model_slug: "agent" },
+          };
+          await act(async () => rerender());
+          await act(async () => {
+            await expect(
+              mockChatHandlerArgs.prepareAgentRecovery!(),
+            ).resolves.toBe(false);
+          });
+          expectNoStatusPolls(fetchMock);
+          const saves = partialSaveCalls(fetchMock);
+          expect(saves).toHaveLength(2);
+          expect(saves[1][1]).toEqual(firstInit);
+        });
       });
     });
   });

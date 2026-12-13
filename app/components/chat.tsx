@@ -107,6 +107,8 @@ import {
   shouldUseAgentLongForAgent,
 } from "@/lib/chat/agent-routing";
 import {
+  AGENT_DETACHED_CHAT_STATE_HEADER,
+  type AgentDetachedChatState,
   AGENT_PARTIAL_SAVE_ENDPOINT,
   AGENT_PARTIAL_SAVE_ORIGIN_HEADER,
   type AgentPartialSaveOrigin,
@@ -1137,6 +1139,19 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     chatDataForCurrentChat,
   );
   const activeTriggerRunRef = useLatestRef(activeTriggerRunId);
+  // Read only when a detached persisted run schedules its save; another
+  // chat's record is left unlabelled.
+  const detachedChatStateRef = useCommittedRef<
+    AgentDetachedChatState | undefined
+  >(
+    chatData === null
+      ? "chat_null"
+      : chatData === undefined
+        ? "chat_unloaded"
+        : chatDataForCurrentChat && !activeTriggerRunId
+          ? "run_cleared"
+          : undefined,
+  );
   const hasLoadedCurrentChat = chatDataForCurrentChat !== undefined;
 
   useEffect(() => {
@@ -2418,7 +2433,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   }, [setChatNavigationHandler, stopActiveBrowserStream]);
 
   const saveAgentLongPartialSnapshot = useCallback(
-    (clientReason: string, finishOrigin: AgentPartialSaveOrigin) => {
+    (
+      clientReason: string,
+      finishOrigin: AgentPartialSaveOrigin,
+      detachedChatState?: AgentDetachedChatState,
+    ) => {
       const runCorrelation = agentLongRunCorrelationRef.current;
       if (!runCorrelation) return;
       const partialMessage = getLatestAgentLongAssistantMessageForPartialSave(
@@ -2457,6 +2476,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
               headers: {
                 "Content-Type": "application/json",
                 [AGENT_PARTIAL_SAVE_ORIGIN_HEADER]: finishOrigin,
+                ...(finishOrigin === "persisted_run_detached" &&
+                  detachedChatState && {
+                    [AGENT_DETACHED_CHAT_STATE_HEADER]: detachedChatState,
+                  }),
               },
               body: requestBody,
             }),
@@ -2648,7 +2671,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       }
     };
 
-    const scheduleFinishLocally = (finishOrigin: AgentPartialSaveOrigin) => {
+    const scheduleFinishLocally = (
+      finishOrigin: AgentPartialSaveOrigin,
+      detachedChatState?: AgentDetachedChatState,
+    ) => {
       if (stopped || finishTimeout !== undefined) return;
       markAgentRunUiTerminal(
         trackedAgentLongRunId ?? undefined,
@@ -2657,6 +2683,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       void saveAgentLongPartialSnapshot(
         "resume_terminal_204",
         finishOrigin,
+        detachedChatState,
       )?.catch(() => {
         // Retain the failed request so an explicit recovery can retry the save.
       });
@@ -2745,7 +2772,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       lastPersistedAgentRunRef.current.chatId === chatId &&
       lastPersistedAgentRunRef.current.runId === trackedAgentLongRunId;
     if (persistedRunDetached) {
-      scheduleFinishLocally("persisted_run_detached");
+      scheduleFinishLocally(
+        "persisted_run_detached",
+        detachedChatStateRef.current,
+      );
     } else {
       scheduleCompletionCheck(AGENT_LONG_SILENT_COMPLETION_POLL_DELAY_MS);
     }
@@ -2764,6 +2794,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     activeTriggerRunRef,
     activeTriggerRunId,
     agentLongSubmissionGeneration,
+    detachedChatStateRef,
     agentLongRunId,
     chatId,
     isExistingChatRef,
