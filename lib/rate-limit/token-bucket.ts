@@ -55,6 +55,7 @@ export {
   EXTRA_USAGE_REQUEST_MULTIPLIER,
   includedPointsToExtraUsagePoints,
   extraUsagePointsToIncludedPoints,
+  usesCanonicalTokenBilling,
 } from "./usage-pricing";
 
 // =============================================================================
@@ -87,9 +88,9 @@ const GROK_4_6_LONG_CONTEXT_PRICING: ModelPricing = {
   cacheWrite: 4.0,
 };
 const GROK_4_6_LONG_CONTEXT_PROMPT_TOKENS = 200_000;
-// Amazon Bedrock US rate, the highest input and output rate among Ergo's
-// OpenRouter providers; a few charge more for cache reads. Provider-reported
-// actual costs remain authoritative.
+// Amazon Bedrock US rate, used as Ergo 1.0's canonical billing rate card and
+// fallback estimate. Observed COGS measurement still records actual upstream
+// provider invoices separately.
 const ERGO_1_PRICING: ModelPricing = {
   input: 1.1,
   output: 3.3,
@@ -157,7 +158,8 @@ const DEEPSEEK_V4_1_FLASH_PRICING: ModelPricing = {
 /** Model pricing: $/1M tokens per model, including provider cache rates. */
 const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
   default: DEFAULT_PRICING,
-  // Snapshot peak ceiling; provider-reported actual costs remain authoritative.
+  // Canonical billing rate card for multi-provider DeepSeek V4.1 Flash routes;
+  // observed COGS measurement still records actual provider invoices separately.
   [DEEPSEEK_1017_MODEL_KEY]: DEEPSEEK_V4_1_FLASH_PRICING,
   [DEEPSEEK_1017_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
   [DEEPSEEK_1017_CANONICAL_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,

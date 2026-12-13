@@ -244,20 +244,37 @@ describe("Inference usage accounting through the installed SDK", () => {
       cacheReadTokens: 2400,
       costSource: "hybrid",
     });
-    expect(record.modelCostDollars).toBeCloseTo(cost * 2 + 0.002, 8);
-    expect(record.costDollars).toBeCloseTo(cost * 2 + 0.003, 8);
+    // Canonical token billing prices the DeepSeek V4.1 Flash continuation from
+    // its reported tokens (200 uncached @ $0.30/M + 800 cached @ $0.006/M +
+    // 200 output @ $1.20/M = $0.0003048), while observed BYOK provider cost
+    // keeps the exact $0.002 upstream invoice.
+    const continuationCanonicalCost =
+      (200 * 0.3 + 800 * 0.006 + 200 * 1.2) / 1_000_000;
+    expect(record.modelCostDollars).toBeCloseTo(
+      cost * 2 + continuationCanonicalCost,
+      8,
+    );
+    expect(record.costDollars).toBeCloseTo(
+      cost * 2 + continuationCanonicalCost + 0.001,
+      8,
+    );
     expect(tracker.providerCost).toBeCloseTo(0.002, 8);
+    expect(
+      tracker.measurementProperties("agent-model")
+        .usage_openrouter_model_cost_dollars,
+    ).toBeCloseTo(0.002, 8);
   });
 });
 
 it("settles non-BYOK OpenRouter usage at its charged cost", async () => {
   const openRouter = createOpenRouter({ apiKey: "synthetic-test-key" });
+  const providerBilledModel = "z-ai/glm-5.3-flash";
   fetchMock.mockResolvedValueOnce(
     new Response(
       JSON.stringify({
         id: "gen-non-byok",
         created: 1,
-        model: "deepseek/deepseek-v4.1-flash-1017",
+        model: providerBilledModel,
         choices: [
           {
             index: 0,
@@ -277,7 +294,7 @@ it("settles non-BYOK OpenRouter usage at its charged cost", async () => {
   );
 
   const completion = await generateText({
-    model: openRouter("deepseek/deepseek-v4.1-flash-1017"),
+    model: openRouter(providerBilledModel),
     prompt: "Synthetic non-BYOK request",
   });
   expect(completion.usage.raw).toMatchObject({
@@ -290,8 +307,8 @@ it("settles non-BYOK OpenRouter usage at its charged cost", async () => {
 
   expect(
     tracker.createUsageCostRecord({
-      selectedModel: "deepseek/deepseek-v4.1-flash-1017",
-      configuredModelId: "deepseek/deepseek-v4.1-flash-1017",
+      selectedModel: providerBilledModel,
+      configuredModelId: providerBilledModel,
       rateLimitInfo: { remaining: 1000, limit: 1000, resetTime: new Date() },
     }).modelCostDollars,
   ).toBeCloseTo(0.0015, 8);

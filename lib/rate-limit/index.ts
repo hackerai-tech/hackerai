@@ -49,6 +49,7 @@ export {
   applyTeamSeatDebt,
   billableCostDollarsToPoints,
   calculateRawModelUsageCostDollars,
+  usesCanonicalTokenBilling,
   calculateTokenCost,
   calculateRawTokenCost,
   getBudgetLimits,
