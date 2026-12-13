@@ -2376,7 +2376,7 @@ describe("the Agent worker's first access check", () => {
   });
 });
 
-describe("Cloudflare's DNS error on Browser handoff reads in an Agent run", () => {
+describe("Cloudflare errors on Browser handoff reads in an Agent run", () => {
   const production = "https://convex.haiusercontent.com";
   const STATE = "browserHandoffs:getForBackend";
   const NOTES = "browserHandoffs:getExitNotesForBackend";
@@ -2861,5 +2861,323 @@ describe("Cloudflare's DNS error on Browser handoff reads in an Agent run", () =
     release();
     await expect(detached).resolves.toMatchObject({ status: "rejected" });
     expect(sends(fetch, STATE)).toHaveLength(1);
+  });
+
+  describe("on Cloudflare's HTTP 524 for the Browser state read", () => {
+    const RAY = "8f3a1b2c4d5e6f70-IAD";
+    /**
+     * The measured receipt: status 524 and a valid edge ray. The incident
+     * retained no body or other headers, so the body is opaque here.
+     */
+    const timeout524 = ({
+      status = 524,
+      headers = { "cf-ray": RAY } as Record<string, string>,
+      body = "opaque edge body",
+    } = {}) => {
+      const response = new Response(body, { status, headers });
+      if (!("content-type" in headers)) response.headers.delete("content-type");
+      return response;
+    };
+    const reasons = () => recoveries().map((entry) => entry.reason);
+    const outcomes = () => recoveries().map((entry) => entry.outcome);
+
+    it("recovers once with a fresh proof before dispatching the guarded tool once", async () => {
+      const fetch = transport(() => timeout524(), [STATE]);
+      let result: unknown;
+      let tool!: ReturnType<typeof guardedTool>;
+      await agentLong(async () => {
+        const sessions = await owner();
+        tool = guardedTool(sessions);
+        result = await tool.run();
+        await sessions.cleanup();
+      });
+      expect(result).toBe("dispatched");
+      expect(tool.execute).toHaveBeenCalledTimes(1);
+      const bodies = sends(fetch, STATE).map(
+        ([, init]) => JSON.parse(String(init.body)).args[0],
+      );
+      expect(bodies).toHaveLength(2);
+      for (const body of bodies) {
+        expect(
+          await verifyServiceArgs(
+            { deployment: production, name: STATE, type: "query" },
+            body,
+            secret,
+          ),
+        ).toBe(true);
+      }
+      expect(bodies[0].serviceKey).not.toEqual(bodies[1].serviceKey);
+      expect(recoveries()).toEqual([
+        expect.objectContaining({
+          function_name: STATE,
+          outcome: "scheduled",
+          reason: "cloudflare_http_524",
+          remaining_scope_retries: 1,
+        }),
+        expect.objectContaining({
+          outcome: "response_received",
+          reason: "cloudflare_http_524",
+        }),
+      ]);
+      const logs = JSON.stringify([...warn.mock.calls, ...info.mock.calls]);
+      expect(logs).not.toContain(secret);
+      expect(logs).not.toContain("opaque edge body");
+    });
+
+    it.each([
+      ["no body", { body: "" }],
+      [
+        "Cloudflare's own headers and an HTML page",
+        {
+          headers: {
+            "cf-ray": RAY,
+            server: "cloudflare",
+            "cf-error-type": "524",
+            "content-type": "text/html; charset=UTF-8",
+          },
+          body: "<!DOCTYPE html><title>A timeout occurred</title>",
+        },
+      ],
+    ])("accepts the receipt with %s", async (_label, page) => {
+      const fetch = transport(() => timeout524(page), [STATE]);
+      await agentLong(async () => {
+        await expect(stateQuery()).resolves.toMatchObject({ state: "agent" });
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(reasons()).toEqual(["cloudflare_http_524", "cloudflare_http_524"]);
+    });
+
+    const rayed = (ray: string) => () =>
+      timeout524({ headers: { "cf-ray": ray } });
+    it.each([
+      ["HTTP 522", () => timeout524({ status: 522 })],
+      ["HTTP 504", () => timeout524({ status: 504 })],
+      ["HTTP 502", () => timeout524({ status: 502 })],
+      [
+        "an application error on HTTP 200",
+        () =>
+          new Response(
+            JSON.stringify({ status: "error", errorMessage: "Not found" }),
+            { status: 200, headers: { "cf-ray": RAY } },
+          ),
+      ],
+      ["an auth error on HTTP 401", () => timeout524({ status: 401 })],
+      ["no cf-ray", () => timeout524({ headers: {} })],
+      ["a 15-digit ray", rayed("8f3a1b2c4d5e6f7-IAD")],
+      ["a non-hex ray", rayed("8f3a1b2c4d5e6fzz-IAD")],
+      ["an uppercase-hex ray", rayed("8F3A1B2C4D5E6F70-IAD")],
+      ["a four-letter colo", rayed("8f3a1b2c4d5e6f70-IADX")],
+      ["a digit in the colo", rayed("8f3a1b2c4d5e6f70-IA1")],
+      ["a ray without a colo", rayed("8f3a1b2c4d5e6f70")],
+      ["two joined rays", rayed(`${RAY}, 8f3a1b2c4d5e6f71-IAD`)],
+      [
+        "a Retry-After header",
+        () => timeout524({ headers: { "cf-ray": RAY, "retry-after": "1" } }),
+      ],
+      [
+        "another server",
+        () => timeout524({ headers: { "cf-ray": RAY, server: "convex" } }),
+      ],
+      [
+        "a contrary Cloudflare error type",
+        () =>
+          timeout524({ headers: { "cf-ray": RAY, "cf-error-type": "520" } }),
+      ],
+      [
+        "a challenge",
+        () =>
+          timeout524({
+            headers: { "cf-ray": RAY, "cf-mitigated": "challenge" },
+          }),
+      ],
+    ])("does not retry %s", async (_label, page) => {
+      const fetch = transport(page, [STATE]);
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(1);
+      expect(recoveries()).toEqual([]);
+    });
+
+    it.each(outsideAgentLong)("does not retry in %s", async (_label, scope) => {
+      const fetch = transport(() => timeout524(), [STATE]);
+      await expect(scope(() => stateQuery())).rejects.toThrow();
+      expect(sends(fetch, STATE)).toHaveLength(1);
+    });
+
+    it.each([
+      [
+        "the exit-notes read",
+        () =>
+          convexClient
+            .getConvexClient()
+            .query(makeFunctionReference<"query">(NOTES), {
+              serviceKey: secret,
+              userId: "owner",
+              sessionId: "session",
+            }),
+        NOTES,
+      ],
+      [
+        "an unsigned state read",
+        () =>
+          convexClient
+            .getConvexClient()
+            .query(makeFunctionReference<"query">(STATE), { sessionId: "s" }),
+        STATE,
+      ],
+      [
+        "another recoverable read",
+        () =>
+          convexClient
+            .getConvexClient()
+            .query(makeFunctionReference<"query">("chats:getChatById"), {
+              serviceKey: secret,
+              id: "chat",
+            }),
+        "chats:getChatById",
+      ],
+    ])("does not retry %s", async (_label, read, name) => {
+      const fetch = transport(() => timeout524(), [name]);
+      await agentLong(async () => {
+        await expect(read()).rejects.toThrow();
+      });
+      expect(sends(fetch, name)).toHaveLength(1);
+      expect(recoveries()).toEqual([]);
+    });
+
+    it("does not retry a non-Production deployment", async () => {
+      const fetch = transport(() => timeout524(), [STATE]);
+      convexClient.setConvexUrl(deployment);
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(1);
+    });
+
+    it("blocks the tool if ownership ended during the timed-out read", async () => {
+      const fetch = transport(
+        () => timeout524(),
+        [STATE],
+        (path) =>
+          rpcValue(
+            path === STATE ? { state: "agent", runActive: false } : true,
+          ),
+      );
+      await agentLong(async () => {
+        const sessions = await owner();
+        const tool = guardedTool(sessions);
+        await expect(tool.run()).rejects.toThrow(
+          "Browser session ownership has ended.",
+        );
+        expect(tool.execute).not.toHaveBeenCalled();
+        await sessions.cleanup();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+    });
+
+    it("fails closed without stacking when the retry also gets a 524", async () => {
+      const fetch = transport(
+        () => timeout524(),
+        [],
+        (path) => (path === STATE ? timeout524() : rpcValue(true)),
+      );
+      let tool!: ReturnType<typeof guardedTool>;
+      let outcome: unknown;
+      await agentLong(async () => {
+        const sessions = await owner();
+        tool = guardedTool(sessions);
+        outcome = await settle(tool.run());
+        await sessions.cleanup();
+      });
+      expect(outcome).toMatchObject({ status: "rejected" });
+      expect(tool.execute).not.toHaveBeenCalled();
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(outcomes()).toEqual(["scheduled", "response_received"]);
+    });
+
+    it("does not retry a 524 that answered a transport recovery", async () => {
+      const fetch = transport(
+        () => timeout524(),
+        [],
+        (path, attempt) => {
+          if (path !== STATE) return rpcValue(true);
+          if (attempt === 1) throw reset();
+          return timeout524();
+        },
+      );
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(reasons()).toEqual([undefined, undefined]);
+    });
+
+    it("does not recover after earlier reads spent the run's budget", async () => {
+      const goal = makeFunctionReference<"query">("agentGoals:getForBackend");
+      const fetch = transport(() => timeout524(), [STATE]);
+      (fetch as jest.Mock)
+        .mockImplementationOnce(async () => {
+          throw reset();
+        })
+        .mockImplementationOnce(async () => rpcValue(null))
+        .mockImplementationOnce(async () => {
+          throw reset();
+        });
+      await agentLong(async () => {
+        const client = convexClient.getConvexClient();
+        await client.query(goal, { serviceKey: secret });
+        await client.query(goal, { serviceKey: secret });
+        await expect(stateQuery()).rejects.toThrow();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(1);
+      expect(reasons()).toEqual([undefined, undefined, undefined, undefined]);
+    });
+
+    it("starts no retry when the run stops during backoff", async () => {
+      const platform = new AbortController();
+      const fetch = transport(() => {
+        setTimeout(() => platform.abort(new Error("run cancelled")), 20);
+        return timeout524();
+      }, [STATE]);
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow("run cancelled");
+      }, platform.signal);
+      expect(sends(fetch, STATE)).toHaveLength(1);
+      expect(outcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
+    });
+
+    it("ends a stalled retry at the existing deadline as a plain failure", async () => {
+      const deadline = new AbortController();
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      const spy = jest
+        .spyOn(AbortSignal, "timeout")
+        .mockImplementation((ms) =>
+          ms === 1_500 ? deadline.signal : timeout(ms),
+        );
+      const fetch = transport(
+        () => timeout524(),
+        [STATE],
+        () => rpcValue(null),
+      );
+      (fetch as jest.Mock)
+        .mockImplementationOnce(async () => timeout524())
+        .mockImplementationOnce(
+          (_url, init: RequestInit) =>
+            new Promise<Response>((_resolve, reject) => {
+              const signal = init.signal!;
+              signal.addEventListener("abort", () => reject(signal.reason), {
+                once: true,
+              });
+              deadline.abort(new DOMException("Timeout", "TimeoutError"));
+            }),
+        );
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow(/timeout/i);
+      });
+      expect(spy).toHaveBeenCalledWith(1_500);
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(outcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
+    });
   });
 });

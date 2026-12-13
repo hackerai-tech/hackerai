@@ -11,12 +11,14 @@ export interface ServiceQueryRecoveryAttempt {
 
 /**
  * `unmeasured_suspension_read`: only inside the Agent worker's opted-in first
- * access check. `browser_handoff_edge_dns`: only in an agent-long run scope.
+ * access check. `browser_handoff_edge_dns` and `browser_state_read_http_524`:
+ * only in an agent-long run scope, never its first check.
  * `suspension_read_http_520`: only in that check inside an agent-long run.
  */
 export type ServiceQueryRecoveryAdmission =
   | "unmeasured_suspension_read"
   | "browser_handoff_edge_dns"
+  | "browser_state_read_http_524"
   | "suspension_read_http_520";
 
 export const serviceQueryRecoveryRuntime = globalThis as typeof globalThis & {
@@ -188,14 +190,30 @@ const isOrigin520Page = (status: number, headers: Headers, text: string) =>
   hasEdgePageTitle(headers, text, ORIGIN_520_TITLE, "520") &&
   /^\s*<!doctype html\s*>/i.test(text);
 
+// Only the status and ray were retained for the 524. Match those without
+// inspecting the body, and defer to any contrary headers or retry guidance.
+const isEdgeTimeout = (status: number, headers: Headers) => {
+  if (status !== 524) return false;
+  const server = headers.get("server");
+  const cfErrorType = headers.get("cf-error-type");
+  return (
+    /^[0-9a-f]{16}-[A-Z]{3}$/.test(headers.get("cf-ray") ?? "") &&
+    !headers.has("retry-after") &&
+    !headers.has("cf-mitigated") &&
+    (server === null || server.toLowerCase() === "cloudflare") &&
+    (cfErrorType === null || cfErrorType === "524")
+  );
+};
+
 export type EdgeResponseRecoveryReason =
-  "cloudflare_1001_http_409" | "cloudflare_http_520";
+  "cloudflare_1001_http_409" | "cloudflare_http_520" | "cloudflare_http_524";
 
 /**
  * A signed Production read that Cloudflare's edge answered with its own error
  * page instead of Convex's response: DNS resolution error 1001 on a Browser
- * handoff read, in an agent-long run; or HTTP 520 on the suspension read, only
- * in that run's opted-in first access check. Every other response is kept.
+ * handoff read, or HTTP 524 on the Browser state read, in an agent-long run;
+ * or HTTP 520 on the suspension read, only in that run's opted-in first access
+ * check. Every other response is kept.
  */
 export function reserveEdgeResponseRecovery(
   url: URL,
@@ -230,5 +248,12 @@ export function reserveEdgeResponseRecovery(
   ) {
     const attempt = reserve("browser_handoff_edge_dns");
     if (attempt) return { attempt, reason: "cloudflare_1001_http_409" };
+  }
+  if (
+    functionName === "browserHandoffs:getForBackend" &&
+    isEdgeTimeout(response.status, response.headers)
+  ) {
+    const attempt = reserve("browser_state_read_http_524");
+    if (attempt) return { attempt, reason: "cloudflare_http_524" };
   }
 }
