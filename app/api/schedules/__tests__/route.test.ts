@@ -318,6 +318,30 @@ describe("POST /api/schedules Agent tasks", () => {
     expect(mockMutation).not.toHaveBeenCalled();
   });
 
+  it.each([undefined, 0])(
+    "resumes a Findings report without Agent access (revision %s)",
+    async (revision) => {
+      mockQuery.mockResolvedValue([{ id: "report-1", state: "paused" }]);
+      mockAgentRuns.mockResolvedValue(false);
+
+      const response = await post({
+        action: "resume",
+        id: "report-1",
+        revision,
+      });
+
+      expect(response.status).toBe(200);
+      expect(mockAgentRuns).not.toHaveBeenCalled();
+      expect(mockMutation.mock.calls[0][1]).toMatchObject({
+        id: "report-1",
+        state: "active",
+      });
+      expect(mockMutation.mock.calls[0][1]).not.toHaveProperty(
+        "confirmedRevision",
+      );
+    },
+  );
+
   it("binds activation to the revision submitted by an eligible owner", async () => {
     const resume = { action: "resume", id: "task-1", revision: 4 };
     mockAgentRuns.mockResolvedValue(false);

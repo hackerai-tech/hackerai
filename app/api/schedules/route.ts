@@ -460,14 +460,21 @@ async function handlePost(
       return NextResponse.json({ id: saved });
     }
     if (!id) return refuse("Choose a schedule.", 400, "invalid");
+    // Only the stored schedule determines whether a revision confirms an
+    // Agent task. Convex rejects missing or stale confirmations on activation.
+    const hasRevision =
+      action === "resume" && Number.isSafeInteger(body.revision);
+    const schedule =
+      action === "run" || hasRevision
+        ? (await db.query(api.findingReports.list, owner)).find(
+            (row) => row.id === id,
+          )
+        : undefined;
+    const isAgent = schedule?.prompt !== undefined;
     if (action === "run") {
       // A reminder also needs its experiment arm, so the flag gates a manual
       // run as it gates a due one. Report runs keep the check above.
-      const schedule = (await db.query(api.findingReports.list, owner)).find(
-        (row) => row.id === id,
-      );
       const isReminder = schedule?.findingId !== undefined;
-      const isAgent = schedule?.prompt !== undefined;
       const reminderAccess =
         isReminder && (await canUseRetestReminders(userId, subscription));
       const agentAccess =
@@ -527,8 +534,7 @@ async function handlePost(
             ? "archived"
             : undefined;
     if (!state) return refuse("Choose an action.", 400, "invalid");
-    const confirming =
-      state === "active" && Number.isSafeInteger(body.revision);
+    const confirming = hasRevision && isAgent;
     if (confirming && !(await canUseScheduledAgentRuns(userId, subscription)))
       return refuse(
         "Agent tasks are unavailable for this account.",
