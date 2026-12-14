@@ -1,6 +1,7 @@
 import {
   exposePreparedCompaction,
   getPreparedCompactionVariant,
+  getPreparationPolicy,
   reportPreparedCompaction,
 } from "../prepared-compaction";
 import {
@@ -81,4 +82,45 @@ it("separates discarded spend from adopted charges and unreported cancellations"
     null,
   ]);
   expect(JSON.stringify(receipts)).not.toContain("private-id");
+});
+
+it("counts a deferred opportunity once per flag and distinguishes no request from missing usage", async () => {
+  assignment.mockResolvedValueOnce("predictive");
+  const policy = await getPreparationPolicy("sample", "pro");
+  expect(assignment).toHaveBeenCalledWith(
+    "agent-prepared-compaction-v3",
+    "sample",
+    expect.objectContaining({ sendFeatureFlagEvents: false }),
+  );
+  expect(capture).not.toHaveBeenCalled();
+  exposePreparedCompaction("sample", "prepared", "run", policy);
+  expect(
+    capture.mock.calls.map(([event, props]) => [
+      event,
+      props?.$feature_flag,
+      props?.$feature_flag_response,
+    ]),
+  ).toEqual([
+    ["$experiment_exposure", "agent-prepared-compaction-v2", "prepared"],
+    ["$experiment_exposure", "agent-prepared-compaction-v3", "predictive"],
+  ]);
+  reportPreparedCompaction({ ...opportunity, policy, outcome: "skipped" });
+  reportPreparedCompaction({
+    ...opportunity,
+    policy,
+    outcome: "timeout",
+    required: true,
+  });
+  expect(
+    capture.mock.calls
+      .slice(2)
+      .map(([, props]) => [
+        props?.preparation_policy,
+        props?.preparation_started,
+        props?.discarded_cost_dollars,
+      ]),
+  ).toEqual([
+    ["predictive", false, 0],
+    ["predictive", true, null],
+  ]);
 });

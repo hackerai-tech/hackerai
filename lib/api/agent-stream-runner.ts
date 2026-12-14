@@ -204,8 +204,10 @@ import {
   type InRunModelCompactionResult,
 } from "@/lib/chat/summarization";
 import {
+  CompactionForecast,
   isPreparedCompactionWindow,
   PreparedRollingCompaction,
+  type GeneratePreparedSummary,
   type PreparedCompactionBoundary,
   type PreparedCompactionOutcome,
   type PreparedCompactionVariant,
@@ -213,6 +215,7 @@ import {
 import { reservePreparedCompactionOpportunity } from "@/lib/rate-limit/prepared-compaction";
 import {
   exposePreparedCompaction,
+  getPreparationPolicy,
   getPreparedCompactionVariant,
   reportPreparedCompaction,
 } from "@/lib/experiments/prepared-compaction";
@@ -1941,6 +1944,7 @@ export async function createAgentStream(
     }
     return opportunity;
   };
+  const compactionForecast = new CompactionForecast();
   let ownedPreparedCompaction: PreparedRollingCompaction | undefined;
   const closePreparedCompaction = (
     reason: "finish" | "cancel",
@@ -2986,11 +2990,15 @@ export async function createAgentStream(
         const prepareRollingCompaction = async () => {
           const usage = lastSentCachePrefix?.usage;
           const cycle = ctx.summarizationTracker.summarizationCount;
+          const pending = state.preparedCompaction;
           if (
             ctx.mode !== "agent" ||
             contextPolicy !== "paid_480k" ||
-            state.preparedCompaction ||
-            state.preparedCompactionCycle === cycle ||
+            (pending &&
+              (pending !== ownedPreparedCompaction ||
+                !pending.deferred ||
+                pending.cycle !== cycle)) ||
+            (!pending && state.preparedCompactionCycle === cycle) ||
             !canSummarizeAgain() ||
             abortSignal.aborted ||
             limitWrapUpNotice !== undefined ||
@@ -3001,24 +3009,54 @@ export async function createAgentStream(
             effectiveModelInfo.modelName !== DEEPSEEK_1017_MODEL_KEY ||
             lastSentCachePrefix?.modelName !== DEEPSEEK_1017_MODEL_KEY ||
             !lastSentCachePrefix.providerOptions ||
-            !usage ||
+            !usage
+          )
+            return;
+
+          // Sample the existing pressure estimate before the preparation window.
+          // No extra tokenization and no speculative work outside V2 eligibility.
+          const rollingTokens =
+            contextBudgetDecision.source === "rolling_check"
+              ? contextBudgetDecision.inputTokens
+              : 0;
+          const imminent = compactionForecast.observe({
+            tokens: Math.max(rollingTokens, usage.inputTokens ?? 0),
+            threshold: summarizationThreshold,
+            nowMs: Date.now(),
+            cycle,
+          });
+          if (
             !isPreparedCompactionWindow({
               inputTokens: usage.inputTokens,
-              rollingTokens:
-                contextBudgetDecision.source === "rolling_check"
-                  ? contextBudgetDecision.inputTokens
-                  : 0,
+              rollingTokens,
               cacheReadTokens: usage.cacheReadTokens,
               thresholdTokens: summarizationThreshold,
             })
           )
             return;
-          // One opportunity per cycle, even if this boundary proves ineligible.
+
+          const shouldLaunch = () => {
+            if (!imminent || generationStepIndex + 2 >= configuredMaxSteps)
+              return false;
+            const todos = ctx.getTodoManager().getAllTodos();
+            return (
+              todos.length === 0 ||
+              todos.some(
+                (todo) =>
+                  todo.status === "pending" || todo.status === "in_progress",
+              )
+            );
+          };
+          if (pending && !shouldLaunch()) return;
+          // Only the first eligible boundary can reserve a daily slot. A deferred
+          // opportunity rechecks the live route, cache and prefix before launch.
           state.preparedCompactionCycle = cycle;
-          const variant = await (state.preparedCompactionVariant ??=
-            getPreparedCompactionVariant(ctx.userId, ctx.subscription).catch(
-              () => undefined,
-            ));
+          const variant =
+            pending?.variant ??
+            (await (state.preparedCompactionVariant ??=
+              getPreparedCompactionVariant(ctx.userId, ctx.subscription).catch(
+                () => undefined,
+              )));
           if (!variant || abortSignal.aborted) return;
           const prefix = buildCacheAlignedPrefix();
           if (
@@ -3030,6 +3068,23 @@ export async function createAgentStream(
             (await compactionPolicy.resolve()).model !== DEEPSEEK_1017_MODEL_KEY
           )
             return;
+          if (abortSignal.aborted) return;
+          const summaryExists = hasExistingSummary();
+          const generate: GeneratePreparedSummary = (
+            signal,
+            onDiscardedUsage,
+          ) =>
+            generatePreparedRollingSummary({
+              prefix,
+              mode: ctx.mode,
+              hasExistingSummary: summaryExists,
+              abortSignal: signal,
+              onDiscardedUsage,
+            });
+          if (pending) {
+            pending.launch(preparedBoundary(), generate);
+            return;
+          }
           if (
             !(await reservePreparedCompactionOpportunity(
               ctx.userId,
@@ -3038,31 +3093,34 @@ export async function createAgentStream(
             abortSignal.aborted
           )
             return;
-          const summaryExists = hasExistingSummary();
+          const policy =
+            variant === "prepared"
+              ? await getPreparationPolicy(ctx.userId, ctx.subscription).catch(
+                  () => undefined,
+                )
+              : undefined;
+          if (abortSignal.aborted) return;
+          const predictive = policy === "predictive";
           const opportunity = PreparedRollingCompaction.start({
             variant,
             cycle,
             boundary: preparedBoundary(),
             parentSignal: abortSignal,
+            predictive,
+            defer: predictive && !shouldLaunch(),
             report: (receipt) =>
               reportPreparedCompaction({
                 userId: ctx.userId,
                 runId: telemetryRunId,
                 variant,
+                policy,
                 ...receipt,
               }),
-            generate: (signal, onDiscardedUsage) =>
-              generatePreparedRollingSummary({
-                prefix,
-                mode: ctx.mode,
-                hasExistingSummary: summaryExists,
-                abortSignal: signal,
-                onDiscardedUsage,
-              }),
+            generate,
           });
           if (!opportunity) return;
           state.preparedCompaction = ownedPreparedCompaction = opportunity;
-          exposePreparedCompaction(ctx.userId, variant, telemetryRunId);
+          exposePreparedCompaction(ctx.userId, variant, telemetryRunId, policy);
         };
         const shouldCheckDurableSummary =
           ctx.summarizationTracker.summarizationCount === 0 &&
@@ -3332,7 +3390,10 @@ export async function createAgentStream(
             let compactedBase:
               Awaited<ReturnType<typeof buildCompactedRollingBase>> | undefined;
             try {
-              if (preparedOpportunity?.variant === "prepared") {
+              if (
+                preparedOpportunity?.variant === "prepared" &&
+                !preparedOpportunity.deferred
+              ) {
                 const newMessages = preparedOpportunity.newMessages(
                   projectedModelMessages,
                 );
@@ -3392,6 +3453,7 @@ export async function createAgentStream(
                 inRunResult = await compactModelMessagesInRun({
                   ...inRunOptions,
                   cacheAlignedPrefix: buildCacheAlignedPrefix(),
+                  preparedPrimaryTimedOut: preparedOutcome === "timeout",
                 });
                 if (inRunResult)
                   compactedBase = await buildCompactedRollingBase({

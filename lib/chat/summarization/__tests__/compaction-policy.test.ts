@@ -141,6 +141,20 @@ describe("compaction model assignment and telemetry", () => {
     }
     expect(mockFlag).not.toHaveBeenCalled();
   });
+  it("counts direct recovery after a prepared timeout as fallback without inventing a foreground attempt", async () => {
+    const policy = new CompactionModelPolicy(context);
+    const telemetry = policy.start(await policy.resolve(), "run_scoped");
+    telemetry.attempt("model-glm-5.3-flash", "completed", 1000);
+    telemetry.finish("completed", "model-glm-5.3-flash");
+    expect(mockEvent).toHaveBeenLastCalledWith(
+      "compaction_model_finished",
+      expect.objectContaining({
+        attempt_count: 1,
+        primary_success: false,
+        fallback_used: true,
+      }),
+    );
+  });
   it("only counts tool pairing on otherwise unclassified Inference 400s", async () => {
     const policy = new CompactionModelPolicy(context);
     const attempt = policy.start(await policy.resolve(), "run_scoped");

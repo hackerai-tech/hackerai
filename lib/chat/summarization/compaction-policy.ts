@@ -210,6 +210,7 @@ export class CompactionModelPolicy {
     };
     phLogger.event("compaction_model_started", properties);
     let attempts = 0;
+    let fallbackUsed = false;
     const startedAt = Date.now();
     return {
       onDiscardedUsage: this.context.onDiscardedUsage,
@@ -227,6 +228,8 @@ export class CompactionModelPolicy {
         options?: { cacheAlignedPrefix?: boolean },
       ) => {
         attempts++;
+        // A timed-out preparation can send the very first foreground request to recovery.
+        fallbackUsed ||= attempts > 1 || model !== assignment.model;
         const errorMetadata = extractOpenRouterMetadataFromError(error);
         const failure = compactionProviderFailure(error);
         phLogger.event("compaction_model_attempt_finished", {
@@ -272,8 +275,9 @@ export class CompactionModelPolicy {
           outcome,
           served_model: model ?? null,
           attempt_count: attempts,
-          fallback_used: attempts > 1,
-          primary_success: outcome === "completed" && attempts === 1,
+          fallback_used: fallbackUsed,
+          primary_success:
+            outcome === "completed" && attempts === 1 && !fallbackUsed,
           duration_ms: Date.now() - startedAt,
         }),
     };

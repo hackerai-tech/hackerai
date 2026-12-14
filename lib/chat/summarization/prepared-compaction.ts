@@ -2,6 +2,7 @@ import type { ModelMessage } from "ai";
 import { historyDigest } from "@/lib/chat/model-history";
 import { isValidTokenCount } from "@/lib/token-usage";
 import type { SummarizationUsage } from "./helpers";
+import { isCompactionTimeout } from "./startup-compaction";
 
 /** Prepare only in the last stretch before the paid 480K rolling threshold. */
 export const PREPARED_COMPACTION_MIN_INPUT_TOKENS = 440_000;
@@ -9,6 +10,14 @@ export const PREPARED_COMPACTION_MIN_INPUT_TOKENS = 440_000;
 export const PREPARED_COMPACTION_MIN_CACHE_READ_RATIO = 0.9;
 /** Bound on waiting for an aborted request to return its late usage. */
 export const PREPARED_COMPACTION_DRAIN_MS = 5_000;
+/** Forecast lead time: roughly one prepared summary's generation time. */
+export const COMPACTION_FORECAST_HORIZON_MS = 45_000;
+/** Longest a predictive preparation may block demand before fallback. */
+export const PREDICTIVE_COMPACTION_DEMAND_WAIT_MS = 10_000;
+/** Growth across a longer pause (approval, slow tool) is not the current pace. */
+const FORECAST_MAX_SAMPLE_GAP_MS = 3 * 60_000;
+/** Recent growth rates retained; older steps do not describe the current pace. */
+const FORECAST_MAX_RATES = 4;
 
 export type PreparedCompactionVariant = "control" | "prepared";
 export type PreparedCompactionOutcome =
@@ -16,9 +25,11 @@ export type PreparedCompactionOutcome =
   | "adopted"
   | "unused"
   | "failed"
+  | "timeout"
   | "stale"
   | "ineffective"
-  | "cancelled";
+  | "cancelled"
+  | "skipped";
 export type PreparedSummary = { text: string; usage: SummarizationUsage };
 export type PreparedCompactionReceipt = {
   outcome: PreparedCompactionOutcome;
@@ -26,8 +37,9 @@ export type PreparedCompactionReceipt = {
   blockingMs: number;
   usage?: SummarizationUsage;
   preparationMs?: number;
+  timeoutSource?: "provider" | "demand_wait";
 };
-type GeneratePreparedSummary = (
+export type GeneratePreparedSummary = (
   signal: AbortSignal,
   onDiscardedUsage: (usage: SummarizationUsage) => void,
 ) => Promise<PreparedSummary>;
@@ -53,6 +65,64 @@ export const isPreparedCompactionWindow = ({
   Math.max(rollingTokens, inputTokens) < thresholdTokens &&
   cacheReadTokens >= inputTokens * PREPARED_COMPACTION_MIN_CACHE_READ_RATIO;
 
+/**
+ * Predicts, per compaction cycle, whether context growth reaches the
+ * threshold within the forecast horizon. The pace is the lower median of the
+ * recent per-step growth rates, so one large tool result cannot trigger a
+ * forecast on its own. Requires two consecutive increases; a shrink, cycle
+ * change or long pause restarts the series, and repeated or out-of-order
+ * samples are ignored.
+ */
+export class CompactionForecast {
+  private cycle: number | undefined;
+  private samples: { tokens: number; nowMs: number }[] = [];
+
+  observe({
+    tokens,
+    threshold,
+    nowMs,
+    cycle,
+  }: {
+    tokens: number;
+    threshold: number;
+    nowMs: number;
+    cycle: number;
+  }): boolean {
+    if (
+      !isValidTokenCount(tokens) ||
+      !isValidTokenCount(threshold) ||
+      threshold === 0 ||
+      !Number.isFinite(nowMs)
+    )
+      return false;
+    const last = this.samples.at(-1);
+    if (
+      !last ||
+      cycle !== this.cycle ||
+      tokens < last.tokens ||
+      nowMs - last.nowMs > FORECAST_MAX_SAMPLE_GAP_MS
+    ) {
+      this.cycle = cycle;
+      this.samples = [{ tokens, nowMs }];
+      return false;
+    }
+    if (tokens === last.tokens || nowMs <= last.nowMs) return false;
+    this.samples.push({ tokens, nowMs });
+    if (this.samples.length > FORECAST_MAX_RATES + 1) this.samples.shift();
+    if (tokens >= threshold || this.samples.length < 3) return false;
+    const rates = this.samples
+      .slice(1)
+      .map(
+        (sample, index) =>
+          (sample.tokens - this.samples[index].tokens) /
+          (sample.nowMs - this.samples[index].nowMs),
+      )
+      .sort((a, b) => a - b);
+    const rate = rates[Math.floor((rates.length - 1) / 2)];
+    return threshold - tokens <= rate * COMPACTION_FORECAST_HORIZON_MS;
+  }
+}
+
 /** The rolling projection a preparation covers, before per-request notes. */
 export type PreparedCompactionBoundary = {
   route: string;
@@ -75,8 +145,19 @@ const digestOf = (messages: ModelMessage[]): string | undefined => {
   }
 };
 
+const fingerprint = ({
+  projection,
+  ...identity
+}: PreparedCompactionBoundary): Snapshot | undefined => {
+  const digest = digestOf(projection);
+  return digest === undefined
+    ? undefined
+    : Object.freeze({ ...identity, length: projection.length, digest });
+};
+
 type TakeResult =
-  { summary: PreparedSummary } | { outcome: "failed" | "cancelled" };
+  | { summary: PreparedSummary }
+  | { outcome: "failed" | "timeout" | "cancelled" };
 
 /**
  * One run-local, single-flight preparation for one compaction cycle. The
@@ -85,50 +166,64 @@ type TakeResult =
  * the summary is adopted only at ordinary demand after `matches`. Every
  * opportunity is reported exactly once, after its request has drained, so
  * rejected and late usage reaches only the experiment report.
+ *
+ * A predictive opportunity bounds demand waiting and may be deferred: it then
+ * holds nothing until `launch` fingerprints the next eligible step's boundary,
+ * and is reported as skipped if it never starts.
  */
 export class PreparedRollingCompaction {
   private readonly controller = new AbortController();
-  private readonly settled: Promise<void>;
+  private settled: Promise<void> = Promise.resolve();
   private summary: PreparedSummary | undefined;
   private usage: SummarizationUsage | undefined;
-  private failed = false;
-  private readonly startedAt = Date.now();
+  private failure: "failed" | "timeout" | undefined;
+  private started = false;
   private preparationMs: number | undefined;
   private finished: Promise<void> | undefined;
 
   private constructor(
     readonly variant: PreparedCompactionVariant,
     readonly cycle: number,
-    private readonly snapshot: Snapshot,
+    readonly predictive: boolean,
+    private snapshot: Snapshot | undefined,
+    private pendingLaunch: boolean,
     private readonly parentSignal: AbortSignal,
     private readonly report: (receipt: PreparedCompactionReceipt) => void,
-    generate: GeneratePreparedSummary | undefined,
-  ) {
-    if (!generate) {
-      this.settled = Promise.resolve();
-      return;
-    }
-    const onParentAbort = () => this.controller.abort(parentSignal.reason);
+  ) {}
+
+  private run(generate: GeneratePreparedSummary): void {
+    const { controller, parentSignal } = this;
+    const onParentAbort = () => controller.abort(parentSignal.reason);
     if (parentSignal.aborted) onParentAbort();
     else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    const startedAt = Date.now();
+    this.started = true;
     this.settled = (async () => {
       try {
-        this.controller.signal.throwIfAborted();
-        const result = await generate(this.controller.signal, (usage) => {
+        controller.signal.throwIfAborted();
+        const result = await generate(controller.signal, (usage) => {
           this.usage = usage;
         });
         this.usage = result.usage;
-        if (!this.controller.signal.aborted) this.summary = result;
-      } catch {
-        if (!this.controller.signal.aborted) this.failed = true;
+        if (!controller.signal.aborted) this.summary = result;
+      } catch (error) {
+        if (!controller.signal.aborted)
+          this.failure =
+            this.predictive && isCompactionTimeout(error)
+              ? "timeout"
+              : "failed";
       } finally {
-        this.preparationMs = Date.now() - this.startedAt;
+        this.preparationMs = Date.now() - startedAt;
         parentSignal.removeEventListener("abort", onParentAbort);
       }
     })();
   }
 
-  /** Returns undefined when the boundary cannot be fingerprinted safely. */
+  /**
+   * Returns undefined when the boundary cannot be fingerprinted safely. A
+   * deferred predictive preparation ignores `boundary` and `generate`; its
+   * `launch` supplies both.
+   */
   static start(args: {
     variant: PreparedCompactionVariant;
     cycle: number;
@@ -136,23 +231,58 @@ export class PreparedRollingCompaction {
     parentSignal: AbortSignal;
     report: (receipt: PreparedCompactionReceipt) => void;
     generate: GeneratePreparedSummary;
+    /** Forecast-started: demand waits at most PREDICTIVE_COMPACTION_DEMAND_WAIT_MS. */
+    predictive?: boolean;
+    /** Predictive prepared arm only: start no work until `launch`. */
+    defer?: boolean;
   }): PreparedRollingCompaction | undefined {
-    const { projection, ...identity } = args.boundary;
-    const digest = digestOf(projection);
-    if (!digest) return undefined;
-    return new PreparedRollingCompaction(
+    const predictive = args.predictive === true;
+    const prepared = args.variant === "prepared";
+    const deferred = predictive && prepared && args.defer === true;
+    const snapshot = deferred ? undefined : fingerprint(args.boundary);
+    if (!deferred && !snapshot) return undefined;
+    const opportunity = new PreparedRollingCompaction(
       args.variant,
       args.cycle,
-      Object.freeze({ ...identity, length: projection.length, digest }),
+      predictive,
+      snapshot,
+      deferred,
       args.parentSignal,
       args.report,
-      args.variant === "prepared" ? args.generate : undefined,
     );
+    if (prepared && !deferred) opportunity.run(args.generate);
+    return opportunity;
+  }
+
+  /** A predictive preparation still waiting for its `launch`. */
+  get deferred(): boolean {
+    return (
+      this.pendingLaunch &&
+      !this.finished &&
+      !this.controller.signal.aborted &&
+      !this.parentSignal.aborted
+    );
+  }
+
+  /**
+   * Starts a deferred preparation from the current boundary. Only the first
+   * call while still deferred has any effect; an unfingerprintable boundary
+   * leaves the opportunity unstarted.
+   */
+  launch(
+    boundary: PreparedCompactionBoundary,
+    generate: GeneratePreparedSummary,
+  ): void {
+    if (!this.deferred) return;
+    this.pendingLaunch = false;
+    this.snapshot = fingerprint(boundary);
+    if (this.snapshot) this.run(generate);
   }
 
   /** Revalidates the covered prefix and route against the current projection. */
   matches(current: PreparedCompactionBoundary): boolean {
     const { snapshot } = this;
+    if (!snapshot) return false;
     return (
       current.route === snapshot.route &&
       current.checkpoint === snapshot.checkpoint &&
@@ -164,10 +294,13 @@ export class PreparedRollingCompaction {
 
   /** Messages appended to the projection after the covered boundary. */
   newMessages(projection: ModelMessage[]): ModelMessage[] {
-    return projection.slice(this.snapshot.length);
+    return projection.slice(this.snapshot?.length ?? 0);
   }
 
-  /** Waits for the single in-flight request; never starts another one. */
+  /**
+   * Waits for the single in-flight request; never starts another one. A
+   * predictive wait is bounded from demand, then aborts the request.
+   */
   async take(): Promise<TakeResult> {
     // Stop must release the foreground even if the transport takes longer to
     // settle. finish() owns the bounded wait for a late cost receipt.
@@ -175,22 +308,28 @@ export class PreparedRollingCompaction {
     if (this.parentSignal.aborted || signal.aborted)
       return { outcome: "cancelled" };
     let release!: () => void;
-    const cancelled = new Promise<void>((resolve) => {
+    const released = new Promise<void>((resolve) => {
       release = resolve;
     });
+    let timedOut = false;
+    const timer = this.predictive
+      ? setTimeout(() => {
+          timedOut = true;
+          this.controller.abort();
+        }, PREDICTIVE_COMPACTION_DEMAND_WAIT_MS)
+      : undefined;
     signal.addEventListener("abort", release, { once: true });
     try {
-      await Promise.race([this.settled, cancelled]);
+      await Promise.race([this.settled, released]);
     } finally {
+      clearTimeout(timer);
       signal.removeEventListener("abort", release);
     }
-    if (this.parentSignal.aborted || signal.aborted)
-      return { outcome: "cancelled" };
+    if (this.parentSignal.aborted) return { outcome: "cancelled" };
+    if (timedOut) return { outcome: "timeout" };
+    if (signal.aborted) return { outcome: "cancelled" };
     if (this.summary) return { summary: this.summary };
-    return {
-      outcome:
-        this.parentSignal.aborted || !this.failed ? "cancelled" : "failed",
-    };
+    return { outcome: this.failure ?? "cancelled" };
   }
 
   /** Stops an unneeded request before foreground work starts. */
@@ -216,7 +355,16 @@ export class PreparedRollingCompaction {
       clearTimeout(timer);
       try {
         this.report({
-          outcome: this.variant === "control" ? "control" : outcome,
+          outcome:
+            this.variant === "control"
+              ? "control"
+              : !this.started
+                ? "skipped"
+                : outcome,
+          ...(outcome === "timeout" && {
+            timeoutSource:
+              this.failure === "timeout" ? "provider" : "demand_wait",
+          }),
           required,
           blockingMs: Math.max(0, Math.round(blockingMs)),
           ...(this.usage && { usage: this.usage }),
@@ -237,9 +385,7 @@ export class PreparedRollingCompaction {
     return this.finish(
       reason === "cancel" || this.parentSignal.aborted
         ? "cancelled"
-        : this.failed
-          ? "failed"
-          : "unused",
+        : (this.failure ?? "unused"),
       { required: false, blockingMs: 0 },
     );
   }
