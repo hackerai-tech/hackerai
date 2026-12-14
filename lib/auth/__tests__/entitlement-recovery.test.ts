@@ -160,17 +160,22 @@ describe("resolveAuthorizedSubscription on a deployment without Stripe", () => {
     ).resolves.toEqual({ tier: "free" });
   });
 
-  it("does not elevate a Free token from a leftover plan when Stripe is missing", async () => {
-    delete process.env.STRIPE_SECRET_KEY;
-    process.env.SELF_HOSTED_PLAN = "pro";
-    const { deps } = setup();
-    await expect(
-      resolveAuthorizedSubscription(
-        { userId: "user_stale", tokenSubscription: "free" },
-        deps,
-      ),
-    ).resolves.toBe("free");
-  });
+  it.each([undefined, "false"])(
+    "does not elevate a Free token from a leftover plan when Stripe is missing (mode=%s)",
+    async (mode) => {
+      if (mode === undefined) delete process.env.SELF_HOSTED_MODE;
+      else process.env.SELF_HOSTED_MODE = mode;
+      delete process.env.STRIPE_SECRET_KEY;
+      process.env.SELF_HOSTED_PLAN = "pro";
+      const { deps } = setup();
+      await expect(
+        resolveAuthorizedSubscription(
+          { userId: "user_stale", tokenSubscription: "free" },
+          deps,
+        ),
+      ).resolves.toBe("free");
+    },
+  );
 
   it("gives a Free token Pro without billing or store access", async () => {
     delete process.env.STRIPE_SECRET_KEY;

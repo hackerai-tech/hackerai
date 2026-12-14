@@ -434,8 +434,7 @@ async function cleanupUserDataForUser(
       stats.hasMore = true;
   }
   const budget: ReadBudget = {
-    // The hold check reads at most a few dozen small records, leaving most
-    // of the budget for cleanup.
+    // Include any older incidents examined after an operator release.
     remaining: MAX_CLEANUP_DOCS_PER_MUTATION - preflightReads,
     remainingBytes: MAX_CLEANUP_READ_BYTES,
   };

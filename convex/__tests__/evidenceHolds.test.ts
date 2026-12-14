@@ -215,6 +215,48 @@ describe("which accounts are held", () => {
     await expect(holdOf(fake, "banned")).resolves.not.toBeNull();
   });
 
+  it.each(["resolved_at", "updated_at"])(
+    "preserves an older incident resolved recently by %s behind expired warnings",
+    async (timestamp) => {
+      const fake = database();
+      await suspend(fake, "warned", "early_fraud_warning", {
+        status: "resolved",
+        source_created_at: OVER_THREE_YEARS_AGO,
+        [timestamp]: NOW - DAY,
+      });
+      for (let i = 0; i < 6; i++)
+        await suspend(fake, "warned", "early_fraud_warning", {
+          status: "resolved",
+          source_created_at: THIRTEEN_MONTHS_AGO - DAY + i,
+          [timestamp]: THIRTEEN_MONTHS_AGO + i,
+        });
+      await expect(holdOf(fake, "warned")).resolves.toEqual({
+        preserveUntil: yearsAfter(NOW - DAY, 1),
+      });
+    },
+  );
+
+  it("skips a released incident when finding the latest eligible resolution", async () => {
+    const fake = database();
+    await fake.db.insert("data_hold_releases", {
+      user_id: "warned",
+      released_at: NOW - 5 * DAY,
+    });
+    await suspend(fake, "warned", "early_fraud_warning", {
+      status: "resolved",
+      source_created_at: NOW - 4 * DAY,
+      resolved_at: NOW - 2 * DAY,
+    });
+    await suspend(fake, "warned", "early_fraud_warning", {
+      status: "resolved",
+      source_created_at: NOW - 6 * DAY,
+      resolved_at: NOW - DAY,
+    });
+    await expect(holdOf(fake, "warned")).resolves.toEqual({
+      preserveUntil: yearsAfter(NOW - 2 * DAY, 1),
+    });
+  });
+
   it("finds a ban or fraud warning behind many newer billing disputes", async () => {
     const fake = database();
     await suspend(fake, "banned", "security_abuse", { status: "active" });

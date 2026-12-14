@@ -38,10 +38,6 @@ export const FLAG_HOLD_YEARS = 1;
 export const EVIDENCE_HOLD_CODE = "EVIDENCE_HOLD";
 // The newest records of each kind decide; a longer history is unusual.
 const MAX_HOLD_SOURCES = 20;
-// Lifted suspensions read per held category, newest first. Each category is
-// read through its own index range, so rows that hold nothing (billing
-// disputes) can never crowd a ban or fraud warning out of the lookup.
-const MAX_RESOLVED_PER_CATEGORY = 5;
 // An active suspension has no end date. Copies and kept files taken during
 // one are rechecked this often, so a lifted suspension's data is released.
 const ACTIVE_RECHECK_MS = 30 * 24 * 60 * 60 * 1000;
@@ -91,41 +87,50 @@ export async function getEvidenceHold(
   const releasedAt = release?.released_at ?? Number.NEGATIVE_INFINITY;
   let until = Number.NEGATIVE_INFINITY;
 
-  const suspensions: Doc<"user_suspensions">[] = [];
-  for (const category of HELD_SUSPENSION_CATEGORIES)
-    for (const [status, limit] of [
-      ["active", 1],
-      ["resolved", MAX_RESOLVED_PER_CATEGORY],
-    ] as const)
-      suspensions.push(
-        ...(await db
-          .query("user_suspensions")
-          .withIndex("by_user_status_category_source_created", (q) =>
-            q
-              .eq("user_id", userId)
-              .eq("status", status)
-              .eq("category", category),
-          )
-          .order("desc")
-          .take(limit)),
-      );
-  countReads(suspensions.length);
-  for (const suspension of suspensions) {
-    const years = BAN_CATEGORIES.has(suspension.category)
+  for (const category of HELD_SUSPENSION_CATEGORIES) {
+    const years = BAN_CATEGORIES.has(category)
       ? BAN_HOLD_YEARS
       : FLAG_HOLD_YEARS;
-    const startedAt = suspension.source_created_at ?? suspension.created_at;
-    if (suspension.status === "active")
+    const active = await db
+      .query("user_suspensions")
+      .withIndex("by_user_status_category_source_created", (q) =>
+        q.eq("user_id", userId).eq("status", "active").eq("category", category),
+      )
+      .order("desc")
+      .first();
+    if (active) {
+      countReads(1);
       until = Math.max(
         until,
-        yearsAfter(startedAt, years),
+        yearsAfter(active.source_created_at ?? active.created_at, years),
         now + ACTIVE_RECHECK_MS,
       );
-    else if (startedAt > releasedAt)
-      until = Math.max(
-        until,
-        yearsAfter(suspension.resolved_at ?? suspension.updated_at, years),
-      );
+    }
+
+    // Retention starts at resolution, even for a much older incident. Legacy
+    // rows without resolved_at are ordered separately by updated_at.
+    for (const legacy of [false, true]) {
+      const resolved = db
+        .query("user_suspensions")
+        .withIndex("by_user_status_category_resolved_updated", (q) => {
+          const range = q
+            .eq("user_id", userId)
+            .eq("status", "resolved")
+            .eq("category", category);
+          return legacy
+            ? range.eq("resolved_at", undefined)
+            : range.gte("resolved_at", 0);
+        })
+        .order("desc");
+      for await (const row of resolved) {
+        countReads(1);
+        const expires = yearsAfter(row.resolved_at ?? row.updated_at, years);
+        if (expires <= now || expires <= until) break;
+        if ((row.source_created_at ?? row.created_at) <= releasedAt) continue;
+        until = expires;
+        break;
+      }
+    }
   }
 
   const reviews = await db

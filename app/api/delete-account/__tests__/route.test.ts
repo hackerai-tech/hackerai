@@ -329,9 +329,18 @@ describe("POST /api/delete-account", () => {
     "keeps operator holds out from the sandbox step until the request ends (fails=%s)",
     async (fails) => {
       mockListOrganizationMemberships.mockResolvedValue({ data: [] } as never);
-      if (fails) mockDeleteUser.mockRejectedValueOnce(new Error("boom"));
-
-      const response = await POST(request() as any);
+      const started = Promise.withResolvers<void>();
+      const deletion = Promise.withResolvers<void>();
+      mockDeleteUser.mockImplementationOnce(() => {
+        started.resolve();
+        return deletion.promise;
+      });
+      const pending = POST(request() as any);
+      await started.promise;
+      expect(mockReleaseDeletionClaim).not.toHaveBeenCalled();
+      if (fails) deletion.reject(new Error("boom"));
+      else deletion.resolve();
+      const response = await pending;
 
       expect(response.status).toBe(fails ? 500 : 200);
       expect(
@@ -340,9 +349,6 @@ describe("POST /api/delete-account", () => {
         mockTerminateCloudSandboxesForUser.mock.invocationCallOrder[0],
       );
       expect(mockReleaseDeletionClaim).toHaveBeenCalledTimes(1);
-      expect(
-        mockReleaseDeletionClaim.mock.invocationCallOrder[0],
-      ).toBeGreaterThan(mockDeleteUser.mock.invocationCallOrder[0]);
     },
   );
 

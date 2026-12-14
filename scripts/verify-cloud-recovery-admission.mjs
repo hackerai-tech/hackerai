@@ -904,6 +904,16 @@ try {
     ...recoverableByRefusal,
     lastFailedAt: 110,
   });
+  // Deduplicate the acquisition, but keep its latest observation for ordering.
+  startIncident();
+  failed("first", { ...unknown, lastFailedAt: 100 });
+  assert.equal(failed("first", { ...unknown, lastFailedAt: 200 }), 0);
+  assert.equal(failed("second", { ...refusal, lastFailedAt: 150 }), 1);
+  assert.deepEqual(stored(), {
+    attempts: ["first", "second"],
+    ...supportOnly,
+    lastFailedAt: 200,
+  });
   // Older evidence for another target never replaces newer evidence; newer
   // evidence for another target still starts a new record.
   startIncident();

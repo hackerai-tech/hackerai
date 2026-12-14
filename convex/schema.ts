@@ -1931,6 +1931,13 @@ export default defineSchema({
       "category",
       "source_created_at",
     ])
+    .index("by_user_status_category_resolved_updated", [
+      "user_id",
+      "status",
+      "category",
+      "resolved_at",
+      "updated_at",
+    ])
     .index("by_user_and_source", ["user_id", "source_id"])
     .index("by_customer_and_status", ["stripe_customer_id", "status"]),
 

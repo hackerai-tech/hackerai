@@ -194,6 +194,10 @@ export async function recordResumeFailure(args: {
            if id == ARGV[2] then
              if next.reason ~= prior.reason or next.uncertain ~= prior.uncertain or (next.uncertain and next.timeoutOnly ~= prior.timeoutOnly) then
                redis.call('SET', KEYS[1], cjson.encode(next), 'EX', 86400)
+             elseif next.lastFailedAt ~= prior.lastFailedAt then
+               -- Same acquisition and classification: advance the idle window
+               -- without renewing the evidence record's lifetime.
+               redis.call('SET', KEYS[1], cjson.encode(next), 'KEEPTTL')
              end
              return 0
            end

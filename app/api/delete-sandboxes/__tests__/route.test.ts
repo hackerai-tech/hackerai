@@ -208,12 +208,21 @@ describe("POST /api/delete-sandboxes", () => {
   it.each([false, true])(
     "claims the account only while the workspace is destroyed (fails=%s)",
     async (fails) => {
-      if (fails)
-        mockTerminateCloudSandboxesForUser.mockRejectedValueOnce(
-          new Error("cleanup failed"),
-        );
-
-      const response = await POST({} as any);
+      const started = Promise.withResolvers<void>();
+      const deletion =
+        Promise.withResolvers<
+          Awaited<ReturnType<typeof terminateCloudSandboxesForUser>>
+        >();
+      mockTerminateCloudSandboxesForUser.mockImplementationOnce(() => {
+        started.resolve();
+        return deletion.promise;
+      });
+      const pending = POST({} as any);
+      await started.promise;
+      expect(mockReleaseDeletionClaim).not.toHaveBeenCalled();
+      if (fails) deletion.reject(new Error("cleanup failed"));
+      else deletion.resolve({ total: 1, killed: 1, alreadyGone: 0 });
+      const response = await pending;
 
       expect(response.status).toBe(fails ? 500 : 204);
       const claimed = jest.mocked(claimEvidenceDeletion).mock
@@ -222,9 +231,6 @@ describe("POST /api/delete-sandboxes", () => {
         mockTerminateCloudSandboxesForUser.mock.invocationCallOrder[0];
       expect(claimed).toBeLessThan(terminated);
       expect(mockReleaseDeletionClaim).toHaveBeenCalledTimes(1);
-      expect(
-        mockReleaseDeletionClaim.mock.invocationCallOrder[0],
-      ).toBeGreaterThan(terminated);
     },
   );
 
