@@ -1,4 +1,5 @@
 import {
+  isDesktopTerminalWriteBlocked,
   classifyPersistenceFailure,
   checkpointFailureOrigin,
   checkpointCommandContext,
@@ -44,6 +45,25 @@ function nativeFilesystemReportedPlatform(sandbox: AnySandbox): unknown {
     return Object.getOwnPropertyDescriptor(osInfo, "platform")?.value;
   } catch {
     return undefined;
+  }
+}
+
+/** Only a relay-marked error from a host that identifies itself as Desktop. */
+function desktopStopUnconfirmedFailure(
+  sandbox: AnySandbox,
+  error: unknown,
+): boolean {
+  try {
+    if (!isDesktopTerminalWriteBlocked(error) || !isCentrifugoSandbox(sandbox))
+      return false;
+    const connection = sandbox.getConnectionInfo();
+    return (
+      !!connection &&
+      typeof connection === "object" &&
+      Object.getOwnPropertyDescriptor(connection, "isDesktop")?.value === true
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -187,9 +207,36 @@ export function createTerminalRecordStore(
   let lastSaveFailure:
     | {
         session: string;
-        fields: Record<string, string | number>;
+        fields: Record<string, string | number | boolean>;
       }
     | undefined;
+  // One fixed slot: the first session whose failed save carried Desktop's
+  // stop-unconfirmed receipt. Only saves begun after that failure settled
+  // count, and measuring ends at its first success. Never reset or reassigned.
+  type StopObservation = {
+    session: string;
+    blockedReported: boolean;
+    finished: boolean;
+  };
+  let afterDesktopStop: StopObservation | undefined;
+  const reportAfterDesktopStop = (
+    prior: StopObservation | undefined,
+    session: string,
+    outcome: "blocked_again" | "saved",
+  ) => {
+    if (!prior || prior.finished || prior.session !== session) return;
+    if (outcome === "saved") prior.finished = true;
+    else if (prior.blockedReported) return;
+    else prior.blockedReported = true;
+    try {
+      phLogger.info("terminal_record_after_desktop_stop", {
+        diagnostic_version: 1,
+        outcome,
+      });
+    } catch {
+      // Optional diagnostics must not change a best-effort save result.
+    }
+  };
   const pathFor = (session: string) => {
     if (!/^[a-f0-9]{8}$/.test(session))
       throw new Error("Invalid terminal session ID");
@@ -263,9 +310,12 @@ export function createTerminalRecordStore(
       let failureCategory: PersistenceFailureCategory | undefined;
       let fileFailure: DesktopFileFailure | undefined;
       let failureOrigin: CheckpointFailureOrigin | undefined;
+      const priorStop = afterDesktopStop;
+      let writeSession: string | undefined;
       try {
         const validated = recordSchema.parse(record);
         const path = pathFor(record.session);
+        writeSession = validated.session;
         const content = JSON.stringify(validated);
         payloadBytes = Buffer.byteLength(content, "utf8");
         if (ownerOnlyPosix) {
@@ -284,6 +334,7 @@ export function createTerminalRecordStore(
         outcome = "success";
         if (lastSaveFailure?.session === record.session)
           lastSaveFailure = undefined;
+        reportAfterDesktopStop(priorStop, validated.session, "saved");
         return path;
       } catch (error) {
         failureOrigin = checkpointFailureOrigin(error);
@@ -296,6 +347,15 @@ export function createTerminalRecordStore(
             fileFailure = parseDesktopFileFailure(error.fileFailure);
         } catch {
           // Optional adapter context must not change a best-effort save result.
+        }
+        const stopUnconfirmed = desktopStopUnconfirmedFailure(sandbox, error);
+        if (stopUnconfirmed && writeSession) {
+          afterDesktopStop ??= {
+            session: writeSession,
+            blockedReported: false,
+            finished: false,
+          };
+          reportAfterDesktopStop(priorStop, writeSession, "blocked_again");
         }
         try {
           const local = isCentrifugoSandbox(sandbox);
@@ -336,6 +396,10 @@ export function createTerminalRecordStore(
                     cloudContext?.cloud_error_kind === "no_space"
                       ? ownerContext
                       : {}),
+                    ...(stopUnconfirmed &&
+                      session === writeSession && {
+                        desktop_stop_unconfirmed: true,
+                      }),
                   },
                 }
               : undefined;

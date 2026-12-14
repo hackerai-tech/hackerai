@@ -3,6 +3,11 @@ import {
   recordAttachmentDownloadFailure,
 } from "../attachment-download-diagnostics";
 import { AcknowledgedCommandOutput } from "@/packages/local/src/acknowledged-command-output";
+import {
+  createTerminalRecordStore,
+  terminalSandboxInstance,
+  type TerminalExecutionRecord,
+} from "../terminal-execution-record";
 import { saveFullOutputToFile } from "../terminal-output-saver";
 import { IncompleteFileWriteError } from "../incomplete-file-write";
 import { phLogger } from "@/lib/posthog/server";
@@ -6098,9 +6103,9 @@ describe("CentrifugoSandbox", () => {
           .filter(([tag]) => tag === "[local-command]")
           .map(([, value]) => JSON.parse(value))
           .filter((record) => record.event === "local_command_error_received");
-      const emitErrorFrame = async (message = "spawn failed") => {
+      const emitErrorFrame = async (message = "spawn failed", index = 0) => {
         await jest.advanceTimersByTimeAsync(0);
-        const sub = mockSubscriptions[0];
+        const sub = mockSubscriptions[index];
         sub.emit("subscribed");
         await jest.advanceTimersByTimeAsync(0);
         sub.emit("publication", {
@@ -6518,13 +6523,78 @@ describe("CentrifugoSandbox", () => {
         (sandbox as any).shellKind = "bash";
         return sandbox;
       };
-      it.each(["shell_detection", "path_conversion"] as const)(
-        "does not dispatch a second full-output save after Desktop blocks %s",
-        async (stage) => {
+      it.each([
+        ["shell_detection", 32],
+        ["path_conversion", 32],
+        ["shell_detection", 64 * 1024],
+        ["path_conversion", 64 * 1024],
+      ] as const)(
+        "distinguishes a blocked checkpoint from a later blocked write during %s (%i bytes)",
+        async (stage, bytes) => {
           const sandbox = windowsDesktop(true);
           if (stage === "shell_detection")
             (sandbox as any).shellKind = undefined;
-          const save = saveFullOutputToFile(sandbox, "PRIVATE_OUTPUT");
+          const store = createTerminalRecordStore(sandbox, "user", "scope");
+          const record: TerminalExecutionRecord = {
+            version: 1,
+            session: "abcd1234",
+            sandboxInstance: terminalSandboxInstance(sandbox),
+            command: "PRIVATE_COMMAND",
+            pid: 1,
+            status: "running",
+            exitCode: null,
+            exitReason: null,
+            createdAt: 1,
+            updatedAt: 2,
+            output: "x".repeat(bytes),
+            outputTruncated: false,
+            artifactPaths: [],
+          };
+          const first = store.save(record);
+          await emitErrorFrame(STOP);
+          await expect(first).resolves.toBeNull();
+          store.reportCheckpointIssue({
+            terminalSessionId: record.session,
+            sessionKind: "pty",
+            reason: "save_unacknowledged",
+          });
+
+          const next = store.save({ ...record, updatedAt: 3 });
+          await emitErrorFrame(STOP, 1);
+          await expect(next).resolves.toBeNull();
+          expect(errorWarnings().map((w) => w.desktop_setup_probe_v1)).toEqual([
+            stage,
+            stage,
+          ]);
+          expect(
+            guardLog.mock.calls.filter(([event]) =>
+              event.startsWith("terminal_record_"),
+            ),
+          ).toEqual([
+            [
+              "terminal_record_checkpoint_unconfirmed",
+              expect.objectContaining({ desktop_stop_unconfirmed: true }),
+            ],
+            [
+              "terminal_record_after_desktop_stop",
+              { diagnostic_version: 1, outcome: "blocked_again" },
+            ],
+          ]);
+        },
+      );
+
+      it.each([
+        ["shell_detection", 32],
+        ["path_conversion", 32],
+        ["shell_detection", 64 * 1024],
+        ["path_conversion", 64 * 1024],
+      ] as const)(
+        "does not dispatch a second full-output save after Desktop blocks %s (%i bytes)",
+        async (stage, bytes) => {
+          const sandbox = windowsDesktop(true);
+          if (stage === "shell_detection")
+            (sandbox as any).shellKind = undefined;
+          const save = saveFullOutputToFile(sandbox, "x".repeat(bytes));
           await emitErrorFrame(STOP);
           await jest.advanceTimersByTimeAsync(1000);
           expect(errorWarnings()).toEqual([
