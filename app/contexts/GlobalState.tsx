@@ -1228,8 +1228,9 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     setSandboxPreference,
   ]);
 
-  // Free Agent runs only on the user's own computer: select an existing one
-  // when nothing is selected. Never sends anything; the draft stays put.
+  // Free Agent runs only on the user's own computer: select a connected
+  // Desktop when nothing is selected. Other runners need an explicit choice.
+  // Never sends anything; the draft stays put.
   useEffect(() => {
     if (!freeAgentGateActive) return;
     const nextPreference = selectFreeAgentGateSandboxPreference(

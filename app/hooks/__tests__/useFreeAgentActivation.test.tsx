@@ -76,10 +76,23 @@ describe("selectFreeAgentGateSandboxPreference", () => {
     ).toBe("desktop-environment:env-1");
   });
 
-  it("falls back to the newest remote runner", () => {
+  it("selects the newest of several connected Desktops", () => {
+    const newerDesktop = {
+      connectionId: "desktop-session-2",
+      environmentId: "env-2",
+      isDesktop: true,
+      createdAt: 4,
+    };
+    expect(
+      selectFreeAgentGateSandboxPreference("e2b", [desktop, newerDesktop]),
+    ).toBe("desktop-environment:env-2");
+  });
+
+  it("never auto-selects a remote runner, even the only connection", () => {
+    expect(selectFreeAgentGateSandboxPreference("e2b", [remoteNew])).toBeNull();
     expect(
       selectFreeAgentGateSandboxPreference("e2b", [remoteOld, remoteNew]),
-    ).toBe("runner-new");
+    ).toBeNull();
   });
 });
 

@@ -1963,6 +1963,64 @@ describe("userDeletion", () => {
     });
   });
 
+  it("drains large legacy scope records before dropping the only chat pointer", async () => {
+    const { deleteAllUserDataByService, cleanupDeletedUserResidue } =
+      await import("../userDeletion");
+    const tables: Tables = {
+      chats: [{ _id: "owner", id: "chat", user_id: "user_123" }],
+      engagement_scope_events: [
+        ...Array.from({ length: 10 }, (_, i) => ({
+          _id: `event-${i}`,
+          chat_id: "chat",
+          source_text: "x".repeat(900 * 1024),
+        })),
+        { _id: "other-event", chat_id: "other" },
+      ],
+      engagement_scopes: [
+        { _id: "scope", chat_id: "chat", user_id: "user_123" },
+        { _id: "other-scope", chat_id: "other", user_id: "other-user" },
+      ],
+    };
+    const { ctx, readCounter, deletedIds } = createMockCtx(tables);
+    const serviceKey = "service_key";
+    const preview = await cleanupDeletedUserResidue.handler(ctx as any, {
+      serviceKey,
+      userIds: ["user_123"],
+      dryRun: true,
+    });
+    expect(preview.deleted.engagement_scope_events).toBeGreaterThan(0);
+    expect(preview.hasMore).toBe(true);
+    expect(readCounter.bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+    expect(deletedIds).toHaveLength(0);
+    let done = false;
+    for (let pass = 0; pass < 10 && !done; pass++) {
+      readCounter.bytes = 0;
+      const result = await deleteAllUserDataByService.handler(ctx as any, {
+        serviceKey,
+        userId: "user_123",
+      });
+      // The fake charges a second read for each delete, on top of the
+      // 4 MiB scan budget checked by the dry run above.
+      expect(readCounter.bytes).toBeLessThanOrEqual(8 * 1024 * 1024);
+      if (tables.engagement_scope_events.length > 1) {
+        expect(tables.chats).toHaveLength(1);
+        expect(result.hasMore).toBe(true);
+      }
+      done = !result.hasMore;
+    }
+    expect(done).toBe(true);
+    expect(tables.chats).toHaveLength(0);
+    expect(tables.engagement_scope_events.map((row) => row._id)).toEqual([
+      "other-event",
+    ]);
+    expect(tables.engagement_scopes.map((row) => row._id)).toEqual([
+      "other-scope",
+    ]);
+    expect(deletedIds.indexOf("scope")).toBeLessThan(
+      deletedIds.indexOf("owner"),
+    );
+  });
+
   it("makes progress deleting near-limit chats with stable ownership records", async () => {
     const { deleteAllUserDataByService } = await import("../userDeletion");
     const { getDocumentSize } = await import("convex/values");
