@@ -354,6 +354,26 @@ pub(crate) struct FenceProcessErrorSourceReceipt {
     source: ProcessErrorSource,
 }
 
+/// Why an `unproven_launch` fence was unconfirmed: the initial thread's
+/// resume was not exactly this launch's, so the shell may have run outside
+/// its tree whatever its cleanup confirmed, or a shell that never ran had a
+/// cleanup that did not confirm its stop and reap. A closed class of the code
+/// path, never the process, its output or an OS error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UnprovenLaunchPath {
+    UnexpectedResume,
+    CleanupUnconfirmed,
+}
+
+/// Carried only beside an `unproven_launch` process error source receipt, in
+/// that same rejection, and only when separately opted in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct FenceUnprovenLaunchReceipt {
+    version: u8,
+    path: UnprovenLaunchPath,
+}
+
 /// Which checks of an explicit stop's or an owner timeout's existing cleanup
 /// were unconfirmed: the tree termination, the bounded leader wait, or both.
 /// The leader wait either reached its existing deadline or returned an error,
@@ -663,6 +683,9 @@ pub(crate) struct FenceReceipts {
     pub(crate) darwin_stop: Option<FenceDarwinStopReceipt>,
     /// Only beside an `owner_process_error` origin, the path that recorded it.
     pub(crate) process_error_source: Option<FenceProcessErrorSourceReceipt>,
+    /// Only beside that origin's `unproven_launch` source, why it was
+    /// unconfirmed.
+    pub(crate) unproven_launch: Option<FenceUnprovenLaunchReceipt>,
 }
 
 /// The first unconfirmed outcome. Its origin, cleanup leg, taskkill failure,
@@ -687,6 +710,8 @@ struct Fence {
     owner_phase: Option<CancelWaitOwnerPhase>,
     // Only an owner process error records which of its paths set it.
     process_error_source: Option<ProcessErrorSource>,
+    // Only an unproven launch's process error records why it was unconfirmed.
+    unproven_launch: Option<UnprovenLaunchPath>,
 }
 
 impl Fence {
@@ -753,6 +778,29 @@ impl Fence {
             ..FenceOrigin::OwnerProcessError.into()
         }
     }
+
+    /// An `unproven_launch` process error unconfirmed by `path`.
+    fn unproven_launch(path: UnprovenLaunchPath) -> Self {
+        Self {
+            unproven_launch: Some(path),
+            ..Self::process_error(ProcessErrorSource::UnprovenLaunch)
+        }
+    }
+
+    /// A rejected unproven launch's outcome: unconfirmed by its resume
+    /// whenever the shell may have run, whatever its cleanup reported, and
+    /// otherwise by its cleanup; None only when the cleanup of a shell that
+    /// never ran confirmed it.
+    fn after_unproven_cleanup(may_have_run: bool, cleaned_up: bool) -> Option<Self> {
+        let path = if may_have_run {
+            UnprovenLaunchPath::UnexpectedResume
+        } else if !cleaned_up {
+            UnprovenLaunchPath::CleanupUnconfirmed
+        } else {
+            return None;
+        };
+        Some(Self::unproven_launch(path))
+    }
 }
 
 impl From<FenceOrigin> for Fence {
@@ -766,6 +814,7 @@ impl From<FenceOrigin> for Fence {
             group_probe: None,
             owner_phase: None,
             process_error_source: None,
+            unproven_launch: None,
         }
     }
 }
@@ -959,6 +1008,13 @@ impl StreamLifecycle {
                 .process_error_source
                 .filter(|_| fence.origin == FenceOrigin::OwnerProcessError)
                 .map(|source| FenceProcessErrorSourceReceipt { version: 1, source }),
+            unproven_launch: fence
+                .unproven_launch
+                .filter(|_| {
+                    fence.origin == FenceOrigin::OwnerProcessError
+                        && fence.process_error_source == Some(ProcessErrorSource::UnprovenLaunch)
+                })
+                .map(|path| FenceUnprovenLaunchReceipt { version: 1, path }),
         })
     }
 
@@ -1082,9 +1138,9 @@ impl StreamLifecycle {
                 // cleaned up.
                 if unproven.may_have_run() {
                     let mut state = self.state();
-                    state
-                        .fence
-                        .get_or_insert(Fence::process_error(ProcessErrorSource::UnprovenLaunch));
+                    state.fence.get_or_insert(Fence::unproven_launch(
+                        UnprovenLaunchPath::UnexpectedResume,
+                    ));
                 }
                 self.reject_unproven(unproven, completion, phase).await
             }
@@ -1184,9 +1240,9 @@ impl StreamLifecycle {
             self.update_gate.block_for_unconfirmed_command();
         }
         phase.publish(OwnerPhase::OWNER_CLEANUP);
-        let confirmed = unproven.clean_up().await && !may_have_run;
-        completion.unconfirmed =
-            (!confirmed).then_some(Fence::process_error(ProcessErrorSource::UnprovenLaunch));
+        let cleaned_up = unproven.clean_up().await;
+        completion.unconfirmed = Fence::after_unproven_cleanup(may_have_run, cleaned_up);
+        let confirmed = completion.unconfirmed.is_none();
         // Releases the registration and publishes its outcome to any waiter.
         drop(completion);
         let message = if confirmed {
@@ -1703,6 +1759,14 @@ impl OwnedCommand {
     pub(crate) async fn release_process_error(mut self, source: ProcessErrorSource) {
         let _ = self.child.wait().await;
         self.completion.unconfirmed = Some(Fence::process_error(source));
+    }
+
+    /// Reap a finished test command, then release ownership as a rejected
+    /// unproven launch whose shell `may_have_run` and whose cleanup reported
+    /// `cleaned_up` does.
+    pub(crate) async fn release_unproven_launch(mut self, may_have_run: bool, cleaned_up: bool) {
+        let _ = self.child.wait().await;
+        self.completion.unconfirmed = Fence::after_unproven_cleanup(may_have_run, cleaned_up);
     }
 }
 
@@ -2236,6 +2300,84 @@ mod tests {
                     receipts(misattributed).process_error_source,
                     None,
                     "{origin:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stream_lifecycle_unproven_launch_path_is_read_only_beside_its_unproven_launch_source() {
+        use UnprovenLaunchPath::*;
+        let receipts = |fence: Fence| {
+            let lifecycle = StreamLifecycle::default();
+            lifecycle.state().fence = Some(fence);
+            lifecycle.fence_receipts().expect("fenced")
+        };
+        // A fence recorded with only its source, as before, reads no path.
+        let legacy = receipts(Fence::process_error(ProcessErrorSource::UnprovenLaunch));
+        assert_eq!(legacy.unproven_launch, None);
+        // [shell may have run, its cleanup confirmed, expected path]
+        for (may_have_run, cleaned_up, expected) in [
+            // Never provable, whatever its cleanup confirmed.
+            (true, true, Some((UnexpectedResume, "unexpected_resume"))),
+            (true, false, Some((UnexpectedResume, "unexpected_resume"))),
+            (
+                false,
+                false,
+                Some((CleanupUnconfirmed, "cleanup_unconfirmed")),
+            ),
+            // A shell that never ran and was confirmed stopped is not fenced.
+            (false, true, None),
+        ] {
+            let label = format!("{may_have_run} {cleaned_up}");
+            let fence = Fence::after_unproven_cleanup(may_have_run, cleaned_up);
+            let Some((path, wire)) = expected else {
+                assert_eq!(fence, None, "{label}");
+                continue;
+            };
+            let recorded = receipts(fence.expect(&label));
+            assert_eq!(
+                serde_json::to_value(recorded.unproven_launch).unwrap(),
+                serde_json::json!({ "version": 1, "path": wire }),
+                "{label}"
+            );
+            // Every other receipt, its origin and source included, is exactly
+            // the source-only fence's.
+            assert_eq!(
+                FenceReceipts {
+                    unproven_launch: None,
+                    ..recorded
+                },
+                legacy,
+                "{label}"
+            );
+            // A stop request source never replaces or joins it.
+            assert_eq!(
+                Fence::unproven_launch(path).requested_by(StopRequestSource::CancelIpc),
+                Fence::unproven_launch(path)
+            );
+            // Never exposed beside another source or origin, even if recorded.
+            let beside_cleanup = Fence {
+                unproven_launch: Some(path),
+                ..Fence::process_error(ProcessErrorSource::ProcessErrorCleanup)
+            };
+            assert_eq!(receipts(beside_cleanup).unproven_launch, None, "{label}");
+            for origin in [
+                FenceOrigin::OwnerTimeout,
+                FenceOrigin::OwnerStopRequested,
+                FenceOrigin::OwnerDeliveryFailed,
+                FenceOrigin::OwnerOutcomeMissing,
+                FenceOrigin::CancelWaitTimeout,
+            ] {
+                let misattributed = Fence {
+                    process_error_source: Some(ProcessErrorSource::UnprovenLaunch),
+                    unproven_launch: Some(path),
+                    ..origin.into()
+                };
+                assert_eq!(
+                    receipts(misattributed).unproven_launch,
+                    None,
+                    "{origin:?} {label}"
                 );
             }
         }
@@ -3263,6 +3405,81 @@ mod unix_tests {
     }
 
     #[tokio::test]
+    async fn stream_lifecycle_fence_keeps_the_first_unproven_launch_path_only_with_its_source() {
+        use UnprovenLaunchPath::*;
+        let scratch = Scratch::new();
+        let path = |lifecycle: &StreamLifecycle| {
+            lifecycle
+                .fence_receipts()
+                .and_then(|receipts| receipts.unproven_launch)
+                .map(|receipt| receipt.path)
+        };
+        // An unproven launch first keeps its own path over a later one's; one
+        // after another process error records none.
+        // [first outcome, a later unproven launch, expected source and path]
+        for (first, later, expected) in [
+            (
+                Fence::after_unproven_cleanup(false, false),
+                Fence::after_unproven_cleanup(true, false),
+                (
+                    Some(ProcessErrorSource::UnprovenLaunch),
+                    Some(CleanupUnconfirmed),
+                ),
+            ),
+            (
+                Fence::after_unproven_cleanup(true, true),
+                Fence::after_unproven_cleanup(false, false),
+                (
+                    Some(ProcessErrorSource::UnprovenLaunch),
+                    Some(UnexpectedResume),
+                ),
+            ),
+            (
+                Some(Fence::process_error(
+                    ProcessErrorSource::ProcessErrorCleanup,
+                )),
+                Fence::after_unproven_cleanup(true, false),
+                (Some(ProcessErrorSource::ProcessErrorCleanup), None),
+            ),
+        ] {
+            let lifecycle = Arc::new(StreamLifecycle::with_update_gate(private_gate()));
+            let mut owners = Vec::new();
+            for id in ["first", "second", "third"] {
+                let cmd = platform::build_command(&long_tree(&scratch, id), None, None);
+                owners.push(started(lifecycle.launch(lifecycle.admit(), id, cmd).await));
+            }
+            let mut owners = owners.into_iter();
+            release_with(owners.next().unwrap(), first).await;
+            release_with(owners.next().unwrap(), later).await;
+            release_with(
+                owners.next().unwrap(),
+                Some(
+                    Fence::stop_requested(CleanupFailure::TreeUnconfirmed, None)
+                        .requested_by(StopRequestSource::CancelIpc),
+                ),
+            )
+            .await;
+            assert_eq!(origin(&lifecycle), Some(FenceOrigin::OwnerProcessError));
+            assert_eq!(
+                (process_error_source(&lifecycle), path(&lifecycle)),
+                expected
+            );
+            assert_eq!(cleanup(&lifecycle), None);
+            // Admission is fenced exactly as before.
+            let cmd = platform::build_command("true", None, None);
+            assert_eq!(
+                lifecycle
+                    .launch(lifecycle.admit(), "later", cmd)
+                    .await
+                    .err()
+                    .as_deref(),
+                Some(STOP_UNCONFIRMED)
+            );
+            assert_eq!(path(&lifecycle), expected.1);
+        }
+    }
+
+    #[tokio::test]
     async fn stream_lifecycle_cancel_wait_timeout_keeps_its_origin_after_the_owner_confirms() {
         let scratch = Scratch::new();
         let gate = private_gate();
@@ -4283,6 +4500,11 @@ mod windows_tests {
         assert_eq!(
             receipts.process_error_source.unwrap().source,
             ProcessErrorSource::UnprovenLaunch
+        );
+        // Fenced first by the resume itself, whatever the cleanup confirmed.
+        assert_eq!(
+            receipts.unproven_launch.unwrap().path,
+            UnprovenLaunchPath::UnexpectedResume
         );
     }
 

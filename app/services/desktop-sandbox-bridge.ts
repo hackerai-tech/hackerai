@@ -100,6 +100,7 @@ import {
   type DesktopStreamFenceCleanupFailure,
   type DesktopStreamFenceOrigin,
   type DesktopStreamFenceProcessErrorSource,
+  type DesktopStreamFenceUnprovenLaunchPath,
   type DesktopStreamFenceStopRequestSource,
   type DesktopStreamFenceWindowsLeaderState,
   type NativeStreamFenceDarwinStop,
@@ -3411,6 +3412,7 @@ export class DesktopSandboxBridge {
     let streamFenceDarwinStop: NativeStreamFenceDarwinStop | null = null;
     let windowsLeaderState: DesktopStreamFenceWindowsLeaderState | null = null;
     let processErrorSource: DesktopStreamFenceProcessErrorSource | null = null;
+    let unprovenLaunchPath: DesktopStreamFenceUnprovenLaunchPath | undefined;
     let sendReceipt: NativeAuthorizationSendReceipt | null = null;
     let sendCause: NativeAuthorizationSendCause | null = null;
     let sendTransport: NativeAuthorizationSendTransport | null = null;
@@ -3517,6 +3519,7 @@ export class DesktopSandboxBridge {
           desktopStreamFenceProcessErrorSourceDiagnostic(
             streamFence,
             processErrorSource,
+            unprovenLaunchPath,
           );
         const rendererCancel =
           cancelAttempts &&
@@ -3902,6 +3905,7 @@ export class DesktopSandboxBridge {
                 includeStreamFenceCancelWaitOwnerPhase: true,
                 includeStreamFenceStopRequestSource: true,
                 includeStreamFenceWindowsLeaderWait: true,
+                includeStreamFenceUnprovenLaunch: true,
               }),
               // Only with the origin and cleanup opt-ins, and only to Darwin
               // Desktop. An older native app ignores it and keeps the cleanup.
@@ -3943,6 +3947,9 @@ export class DesktopSandboxBridge {
             ? (fenceRejection?.windowsLeaderState ?? null)
             : null;
           processErrorSource = fenceRejection?.processErrorSource ?? null;
+          unprovenLaunchPath = streamFenceWindowsOffered
+            ? fenceRejection?.unprovenLaunchPath
+            : undefined;
           if (invocationTrace.adapter) {
             // One read of the message yields every class.
             const rejection = classifyNativeInvocationRejectionMessage(error);
