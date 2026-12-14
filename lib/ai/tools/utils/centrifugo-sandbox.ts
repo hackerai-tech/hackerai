@@ -630,7 +630,39 @@ const PATH_CONVERSION_SOURCES = {
   path_conversion_transfer_script: "transfer_script",
 } as const;
 
-type DesktopPathConversionProbe = keyof typeof PATH_CONVERSION_SOURCES;
+/** Worker-only markers for a Desktop file request's own path, by operation. */
+const FILE_REQUEST_PATH_TYPES = {
+  path_conversion_file_stat_request_path: "file_stat",
+  path_conversion_file_read_request_path: "file_read",
+  path_conversion_file_write_request_path: "file_write",
+  path_conversion_file_append_request_path: "file_append",
+  path_conversion_file_remove_request_path: "file_remove",
+  path_conversion_file_list_request_path: "file_list",
+} as const satisfies Record<string, FileRequestInput["type"]>;
+
+type DesktopPathConversionProbe =
+  keyof typeof PATH_CONVERSION_SOURCES | keyof typeof FILE_REQUEST_PATH_TYPES;
+
+/** A diagnostic must not evaluate an accessor before path resolution. */
+function fileRequestPathProbe(
+  input: FileRequestInput,
+): DesktopPathConversionProbe {
+  try {
+    const type: unknown = Object.getOwnPropertyDescriptor(input, "type")?.value;
+    switch (type) {
+      case "file_stat":
+      case "file_read":
+      case "file_write":
+      case "file_append":
+      case "file_remove":
+      case "file_list":
+        return `path_conversion_${type}_request_path`;
+    }
+  } catch {
+    // Preserve the original conversion if the descriptor cannot be inspected.
+  }
+  return "path_conversion_file_request_path";
+}
 
 export type DesktopSetupProbe =
   | DesktopPathConversionProbe
@@ -651,7 +683,18 @@ function desktopSetupProbeFields(probe: unknown) {
     return {
       desktop_setup_probe_v1: "path_conversion",
       desktop_path_conversion_source_v1:
-        PATH_CONVERSION_SOURCES[probe as DesktopPathConversionProbe],
+        PATH_CONVERSION_SOURCES[probe as keyof typeof PATH_CONVERSION_SOURCES],
+    };
+  }
+  if (
+    typeof probe === "string" &&
+    Object.hasOwn(FILE_REQUEST_PATH_TYPES, probe)
+  ) {
+    return {
+      desktop_setup_probe_v1: "path_conversion",
+      desktop_path_conversion_source_v1: "file_request_path",
+      desktop_file_request_type_v1:
+        FILE_REQUEST_PATH_TYPES[probe as keyof typeof FILE_REQUEST_PATH_TYPES],
     };
   }
   return {
@@ -1199,9 +1242,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     // leave a pending native mutation or an unhandled subscription callback.
     const nativePath = await this.toNativePath(
       this.resolveWorkingPath(input.path),
-      probe
-        ? "path_conversion_file_relay_probe"
-        : "path_conversion_file_request_path",
+      probe ? "path_conversion_file_relay_probe" : fileRequestPathProbe(input),
       signal,
       nativePaths,
     );
