@@ -143,6 +143,80 @@ const identityCheck = (value: unknown, expected: "chat_id" | "user_id") =>
     ? (`${expected}_mismatch` as const)
     : (`${expected}_missing_or_invalid` as const);
 
+/**
+ * One delayed metadata re-read for a caller's request. A worker can be
+ * dequeued or executing before its first metadata flush (about 1s) reaches
+ * the run, so a read in that window sees no metadata at all.
+ */
+type GoalRunMetadataRecheck = {
+  /** The caller's request; its cancellation ends the wait and the read. */
+  signal: AbortSignal;
+  /** Observes only a re-read that verified the run's identity. */
+  onRecovered?: () => void;
+};
+
+// Limit the extra read to states compatible with provider startup.
+const METADATA_RECHECK_STATUSES = new Set(["QUEUED", "DEQUEUED", "EXECUTING"]);
+const METADATA_RECHECK_DELAY_MS = 1_500;
+// Bounds the wait and the read together.
+const METADATA_RECHECK_BUDGET_MS = 3_000;
+
+/** The same run, once, or undefined when canceled, out of time or failed. */
+async function rereadRunMetadata(
+  retrieve: (typeof import("@trigger.dev/sdk"))["runs"]["retrieve"],
+  runId: string,
+  request: AbortSignal,
+) {
+  if (request.aborted) return undefined;
+  const deadline = performance.now() + METADATA_RECHECK_BUDGET_MS;
+  const stop = new AbortController();
+  const abort = () => stop.abort();
+  request.addEventListener("abort", abort, { once: true });
+  const budget = setTimeout(abort, METADATA_RECHECK_BUDGET_MS);
+  let delay: ReturnType<typeof setTimeout> | undefined;
+  const stopped = new Promise<undefined>((resolve) =>
+    stop.signal.addEventListener("abort", () => resolve(undefined), {
+      once: true,
+    }),
+  );
+  try {
+    const waited = await Promise.race([
+      new Promise<true>((resolve) => {
+        delay = setTimeout(() => resolve(true), METADATA_RECHECK_DELAY_MS);
+      }),
+      stopped,
+    ]);
+    if (!waited || stop.signal.aborted || performance.now() >= deadline)
+      return undefined;
+    // The patched SDK passes `signal` to this read's fetch.
+    const options = {
+      ...SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS,
+      retry: { maxAttempts: 1 },
+      signal: stop.signal,
+    };
+    const fresh = await Promise.race([
+      // A late result or rejection is consumed here and ignored.
+      retrieve(runId, options),
+      stopped,
+    ]);
+    if (
+      stop.signal.aborted ||
+      performance.now() >= deadline ||
+      fresh?.id !== runId
+    )
+      return undefined;
+    return fresh;
+  } catch {
+    // The original refusal stands if Trigger cannot supply the second read.
+    return undefined;
+  } finally {
+    clearTimeout(delay);
+    clearTimeout(budget);
+    request.removeEventListener("abort", abort);
+    stop.abort();
+  }
+}
+
 /** Reconcile only a recorded, owned run. Unknown/provider failures never authorize a restart. */
 export async function reconcileGoal(
   chatId: string,
@@ -153,6 +227,9 @@ export async function reconcileGoal(
   scope?: ConvexCallScope,
   // Observes only an identity refusal; it cannot alter the refusal.
   onIdentityDenied?: (denial: GoalRunIdentityDenial) => void,
+  // Opt-in for a run first read with no metadata during startup; omitted
+  // callers keep the single read.
+  metadataRecheck?: GoalRunMetadataRecheck,
 ) {
   // Diagnostics name the step in progress; they cannot alter reconciliation.
   const enter = (step: GoalReconciliationStep) => {
@@ -167,18 +244,33 @@ export async function reconcileGoal(
   if (!goal?.activeRunId) return goal;
   enter("retrieve_run");
   const { runs } = await import("@trigger.dev/sdk");
-  const run = await runs.retrieve(
+  const initial = await runs.retrieve(
     goal.activeRunId,
     SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS,
   );
-  const metadata = run.metadata as Record<string, unknown> | undefined;
-  // Keep each metadata field to the guard's single, short-circuited read.
+  const initialMetadata = initial.metadata;
+  const fresh =
+    initialMetadata == null &&
+    metadataRecheck &&
+    METADATA_RECHECK_STATUSES.has(initial.status)
+      ? await rereadRunMetadata(
+          runs.retrieve,
+          goal.activeRunId,
+          metadataRecheck.signal,
+        )
+      : undefined;
+  // Use one snapshot for both identity and settlement. Never combine partial
+  // metadata across reads or take a status from a different run.
+  const run = fresh ?? initial;
+  const metadata = (fresh ? fresh.metadata : initialMetadata) as
+    Record<string, unknown> | undefined;
   const runChatId = metadata?.chatId;
   const runUserId = runChatId === chatId ? metadata?.userId : undefined;
   if (runChatId !== chatId || runUserId !== userId) {
+    // Preserve the first failed check, even if the re-read also failed.
     try {
       onIdentityDenied?.(
-        metadata == null
+        initialMetadata == null
           ? "metadata_absent"
           : runChatId !== chatId
             ? identityCheck(runChatId, "chat_id")
@@ -191,6 +283,13 @@ export async function reconcileGoal(
       "forbidden:chat",
       "Goal run identity could not be verified.",
     );
+  }
+  if (fresh) {
+    try {
+      metadataRecheck?.onRecovered?.();
+    } catch {
+      // A diagnostic cannot change the verified result.
+    }
   }
   if (
     ![

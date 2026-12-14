@@ -115,6 +115,21 @@ describe("reconcileGoal step observation", () => {
     expect(clear).not.toHaveBeenCalled();
   });
 
+  // Only the status GET opts in; e.g. the Agent route keeps one read.
+  it("refuses a starting run without metadata at once for callers that did not opt in", async () => {
+    query.mockResolvedValueOnce(activeGoal);
+    retrieve
+      .mockResolvedValueOnce({ status: "EXECUTING" } as never)
+      .mockResolvedValueOnce(terminalRun("EXECUTING"));
+    const denied = jest.fn();
+    await expect(
+      reconcileGoal("chat", "owner", undefined, undefined, denied),
+    ).rejects.toBeInstanceOf(ChatSDKError);
+    expect(denied).toHaveBeenCalledWith("metadata_absent");
+    expect(retrieve).toHaveBeenCalledTimes(1);
+    expect(mutation).not.toHaveBeenCalled();
+  });
+
   it("settles a terminal run, records the lifecycle and returns the settled goal", async () => {
     query.mockResolvedValueOnce(activeGoal);
     retrieve.mockResolvedValueOnce(terminalRun("CANCELED"));
