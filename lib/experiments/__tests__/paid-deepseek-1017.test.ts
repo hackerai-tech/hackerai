@@ -3,6 +3,8 @@ import { evaluateFlashRouting } from "../flash-routing";
 import {
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
+  DEEPSEEK_1214_CANONICAL_SLUG,
+  DEEPSEEK_1214_SLUG,
 } from "../paid-deepseek-1017";
 import { myProvider, supportsMultimodalToolResults } from "@/lib/ai/providers";
 import {
@@ -17,6 +19,7 @@ import {
   resolveAgentModelAfterSummarization,
 } from "@/lib/api/agent-stream-runner";
 import { calculateRawTokenCost } from "@/lib/rate-limit/token-bucket";
+import { usesCanonicalTokenBilling } from "@/lib/rate-limit/usage-pricing";
 import { selectModel } from "@/lib/chat/chat-processor";
 
 const base = {
@@ -249,4 +252,20 @@ describe("paid 1017 routing", () => {
       calculateRawTokenCost(1000000, "input", DEEPSEEK_1017_MODEL_KEY),
     ).toEqual(calculateRawTokenCost(1000000, "input", base.selectedModel));
   });
+  it.each([DEEPSEEK_1214_SLUG, DEEPSEEK_1214_CANONICAL_SLUG])(
+    "bills a 1017 route step served by %s at unchanged 1017 rates under its own served key",
+    (responseModel) => {
+      const accountingModel = resolveServedModelForCostAccounting({
+        modelName: DEEPSEEK_1017_MODEL_KEY,
+        responseModel,
+      });
+      expect(accountingModel).toBe(DEEPSEEK_1214_SLUG);
+      expect(usesCanonicalTokenBilling(accountingModel)).toBe(true);
+      for (const type of ["input", "output"] as const) {
+        expect(calculateRawTokenCost(1_000_000, type, accountingModel)).toBe(
+          calculateRawTokenCost(1_000_000, type, DEEPSEEK_1017_MODEL_KEY),
+        );
+      }
+    },
+  );
 });

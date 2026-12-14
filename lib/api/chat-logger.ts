@@ -1,4 +1,13 @@
 import {
+  FLASH_SNAPSHOT_FLAG,
+  type FlashExposure,
+} from "@/lib/experiments/deepseek-flash-1214";
+import {
+  DEEPSEEK_1017_SLUG,
+  DEEPSEEK_1214_SLUG,
+  normalizeFlashSnapshot,
+} from "@/lib/experiments/paid-deepseek-1017";
+import {
   AGENT_MODEL_CONTEXT_FLAG,
   type AgentModelContextVariant,
   type AgentModelContextFlag,
@@ -1487,6 +1496,7 @@ export function resolveAgentAbortSource({
 }
 
 type AgentCompletionAnalyticsArgs = {
+  flashExposure?: FlashExposure;
   agentModelContextVariant?: AgentModelContextVariant;
   agentModelContextFlag?: AgentModelContextFlag;
   cacheHistoryTelemetry?: import("@/lib/analytics/cache-history").CacheHistoryTelemetry;
@@ -1991,6 +2001,51 @@ export function captureAgentCompletionAnalytics(
     args.hasResponseContent &&
     !args.stepLimitTelemetry?.stepLimitReached &&
     args.finishReason === "stop";
+  // One terminal receipt per exposed chat request. Never count a tool step,
+  // a utility generation, or an unused provider fallback as another reply.
+  if (args.flashExposure) {
+    const { variant, firstChunkMs } = args.flashExposure;
+    const served = normalizeFlashSnapshot(args.responseModel ?? "");
+    const usage = args.usageMeasurement;
+    const costRecorded =
+      !!usage &&
+      usage.usage_model_records > 0 &&
+      usage.usage_unreported_model_records === 0 &&
+      usage.usage_model_records >= usage.usage_model_calls_started;
+    const id = args.triggerRunId ?? args.responseMessageId;
+    try {
+      posthog?.capture({
+        distinctId: userId,
+        event: "deepseek_flash_response_outcome",
+        properties: {
+          [`$feature/${FLASH_SNAPSHOT_FLAG}`]: variant,
+          ...(id && { $insert_id: `${id}:flash-1214-outcome` }),
+          mode,
+          subscription_tier: subscription,
+          outcome,
+          natural_completion: naturalCompletion,
+          user_stopped: args.abortSource === "user_stop",
+          served_snapshot:
+            served === DEEPSEEK_1214_SLUG
+              ? "1214"
+              : served === DEEPSEEK_1017_SLUG
+                ? "1017"
+                : served
+                  ? "other"
+                  : "unknown",
+          fallback_served: args.fallbackServed,
+          timing_recorded: firstChunkMs !== undefined,
+          first_chunk_ms: firstChunkMs,
+          slow_start: firstChunkMs !== undefined && firstChunkMs > 10_000,
+          cost_recorded: costRecorded,
+          model_cost_usd: usage?.usage_observed_model_cost_dollars,
+          $process_person_profile: false,
+        },
+      });
+    } catch {
+      // Experiment reporting must not interrupt persistence or billing.
+    }
+  }
   if (args.experiment?.key === FREE_ASK_DEEPSEEK_1017_KEY) {
     try {
       posthog?.capture({

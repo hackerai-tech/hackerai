@@ -1,4 +1,8 @@
 import {
+  recordFlashExposure,
+  type FlashExposure,
+} from "@/lib/experiments/deepseek-flash-1214";
+import {
   INFERENCE_MAX_IMAGES_PER_REQUEST,
   isInferenceCyberModel,
 } from "@/lib/ai/inference";
@@ -35,6 +39,10 @@ import {
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
   isDeepSeek1017Route,
+  isDeepSeek1017RouteServedModelId,
+  FLASH_PRIMARY_HEADER,
+  DEEPSEEK_1214_SLUG,
+  normalizeFlashSnapshot,
 } from "@/lib/experiments/paid-deepseek-1017";
 import type { AuxiliaryVisionDescriptionCacheWriter } from "@/lib/chat/auxiliary-vision";
 import {
@@ -416,13 +424,11 @@ const isSameHistoryRouteModel = (
 ): boolean => {
   if (responseModelId === historyRoute) return true;
   if (responseModelId.startsWith(`${historyRoute}-`)) return true;
-  if (
-    historyRoute === "deepseek/deepseek-v4.1-flash-1017" &&
-    responseModelId === "deepseek/deepseek-v4.1-flash-20261017"
-  ) {
-    return true;
-  }
-  return false;
+  // The logical 1017 route may be served by either DeepSeek snapshot.
+  return (
+    isDeepSeek1017RouteServedModelId(historyRoute) &&
+    isDeepSeek1017RouteServedModelId(responseModelId)
+  );
 };
 
 export const resolveAgentModelForImageToolResults = (
@@ -495,8 +501,15 @@ export const resolveFallbackServedTelemetry = ({
   fallbackModels: string[];
 }): boolean | undefined => {
   if (!responseModel) return undefined;
-  if (responseModel === requestedModel) return false;
-  return fallbackModels.includes(responseModel) ? true : undefined;
+  const served = normalizeFlashSnapshot(responseModel);
+  if (served === normalizeFlashSnapshot(requestedModel)) return false;
+  if (requestedModel === DEEPSEEK_1214_SLUG && served === DEEPSEEK_1017_SLUG)
+    return true;
+  return fallbackModels.includes(served) ||
+    (served === DEEPSEEK_1214_SLUG &&
+      fallbackModels.includes(DEEPSEEK_1017_SLUG))
+    ? true
+    : undefined;
 };
 
 export const retryUsesDifferentModel = (
@@ -509,6 +522,7 @@ export const retryUsesDifferentModel = (
 // ---------------------------------------------------------------------------
 
 export type AgentStreamState = {
+  flashExposure?: FlashExposure;
   compactionPolicy?: CompactionModelPolicy;
   /** Prepared-compaction experiment decision, evaluated at most once per run. */
   preparedCompactionVariant?: Promise<PreparedCompactionVariant | undefined>;
@@ -1279,6 +1293,12 @@ export async function createAgentStream(
   const requestedLanguageModel = ctx.trackedProvider.languageModel(modelName);
   const requestedSlug = requestedLanguageModel.modelId;
   let lastRequestedSlug = requestedSlug;
+  // The provider adapter keeps the registry's logical ID. Attribute a 1017
+  // recovery only when the actual request started with 1214.
+  const wirePrimary = (headers: unknown) =>
+    getResponseHeader(headers, FLASH_PRIMARY_HEADER) === DEEPSEEK_1214_SLUG
+      ? DEEPSEEK_1214_SLUG
+      : lastRequestedSlug;
   let activeStepModelName = modelName;
   let activeStepRouting: ModelStepRouting = {};
   const assistantContentLoopMonitor = createAssistantContentLoopMonitor();
@@ -1348,6 +1368,8 @@ export async function createAgentStream(
           ? withProviderModelHistory(attemptModel, {
               configured: activeStepModelName,
               generationStep: stepIndex + 1,
+              onFlashDispatch: (variant) =>
+                recordFlashExposure(state, ctx.userId, variant),
               onStart: (entry) => {
                 ctx.chatLogger?.recordProviderModelCall(entry);
                 if (countMaxAdapterCalls && !abortSignal.aborted) {
@@ -1479,7 +1501,7 @@ export async function createAgentStream(
     state.responseModel = lastStep?.response?.modelId ?? state.responseModel;
     state.responseModel ??= lastRequestedSlug;
     state.fallbackServed = resolveFallbackServedTelemetry({
-      requestedModel: lastRequestedSlug,
+      requestedModel: wirePrimary(lastStep?.response?.headers),
       responseModel: state.responseModel,
       fallbackModels: getFallbackSlugs(activeStepModelName, ctx.mode, {
         hasMultimodalToolResults: streamHasImageViewResults,
@@ -3946,6 +3968,15 @@ export async function createAgentStream(
           });
         }
       }
+      if (
+        state.flashExposure &&
+        state.flashExposure.firstChunkMs === undefined
+      ) {
+        state.flashExposure.firstChunkMs = Math.max(
+          0,
+          Date.now() - state.flashExposure.startedAt,
+        );
+      }
       ctx.onModelChunk?.();
       if (chunk.chunk.type === "text-delta") {
         if (state.postSummarizationContinuationActive) {
@@ -4092,7 +4123,7 @@ export async function createAgentStream(
           servedModel: response?.modelId,
           confirmedProviderFallback:
             resolveFallbackServedTelemetry({
-              requestedModel: lastRequestedSlug,
+              requestedModel: wirePrimary(response?.headers),
               responseModel: response?.modelId,
               fallbackModels: getFallbackSlugs(activeStepModelName, ctx.mode, {
                 hasMultimodalToolResults: streamHasImageViewResults,
@@ -4452,8 +4483,9 @@ export async function createAgentStream(
         selectedModelOverride: ctx.selectedModelOverride,
         subscription: ctx.subscription,
       });
+      const requested = wirePrimary(response?.headers);
       state.fallbackServed = resolveFallbackServedTelemetry({
-        requestedModel: lastRequestedSlug,
+        requestedModel: requested,
         responseModel: state.responseModel,
         fallbackModels: fallbackSlugs,
       });
@@ -4465,9 +4497,12 @@ export async function createAgentStream(
       }
       if (state.fallbackServed && state.responseModel) {
         ctx.chatLogger?.recordModelFallback({
-          requested: lastRequestedSlug,
+          requested,
           served: state.responseModel,
-          chain: fallbackSlugs,
+          chain:
+            requested === DEEPSEEK_1214_SLUG
+              ? [DEEPSEEK_1017_SLUG, ...fallbackSlugs.slice(0, 2)]
+              : fallbackSlugs,
           model: activeStepModelName,
         });
       }

@@ -1,3 +1,4 @@
+import { withFlashRoutingUser } from "@/lib/experiments/deepseek-flash-1214";
 import { schemaTask } from "@trigger.dev/sdk";
 import { api } from "@/convex/_generated/api";
 import { createServiceConvexClient } from "@/lib/db/service-client";
@@ -40,7 +41,10 @@ export const newPayerReviewExplainTask = schemaTask({
       messages: excerpt.messages,
       readLimitReached: excerpt.truncated,
       publicKey,
-      classify: classifyNewPayerExplanation,
+      classify: (prompt) =>
+        withFlashRoutingUser(payload.userId, () =>
+          classifyNewPayerExplanation(prompt),
+        ),
     });
   },
 });

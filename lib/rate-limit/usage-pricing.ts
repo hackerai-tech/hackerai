@@ -2,6 +2,8 @@ import {
   DEEPSEEK_1017_CANONICAL_SLUG,
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
+  DEEPSEEK_1214_CANONICAL_SLUG,
+  DEEPSEEK_1214_SLUG,
 } from "../experiments/paid-deepseek-1017";
 import {
   ERGO_1_CANONICAL_SLUG,
@@ -21,6 +23,8 @@ const CANONICAL_TOKEN_BILLED_MODEL_IDS: ReadonlySet<string> = new Set([
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
+  DEEPSEEK_1214_SLUG,
+  DEEPSEEK_1214_CANONICAL_SLUG,
   "model-deepseek-v4-flash-vision",
   "model-deepseek-v4-flash-vision-pro",
   "agent-model-free",

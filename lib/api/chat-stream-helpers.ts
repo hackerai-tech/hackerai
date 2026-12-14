@@ -3,6 +3,9 @@ import {
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
+  DEEPSEEK_1214_SLUG,
+  DEEPSEEK_1214_CANONICAL_SLUG,
+  isDeepSeek1017RouteServedModelId,
 } from "@/lib/experiments/paid-deepseek-1017";
 /**
  * Chat Stream Helpers
@@ -1183,6 +1186,9 @@ function resolveFallbackSlugs(
 const OPENROUTER_RESPONSE_MODEL_COST_KEYS: Record<string, string> = {
   [DEEPSEEK_1017_SLUG]: DEEPSEEK_1017_MODEL_KEY,
   [DEEPSEEK_1017_CANONICAL_SLUG]: DEEPSEEK_1017_MODEL_KEY,
+  // Keep the served snapshot visible while using the same rate card.
+  [DEEPSEEK_1214_SLUG]: DEEPSEEK_1214_SLUG,
+  [DEEPSEEK_1214_CANONICAL_SLUG]: DEEPSEEK_1214_SLUG,
   "deepseek/deepseek-v4-flash": "deepseek/deepseek-v4-flash",
   "deepseek/deepseek-v4-flash-20260423": "deepseek/deepseek-v4-flash",
   // Historical provider responses keep their original rates even though the
@@ -1215,6 +1221,13 @@ function areEquivalentProviderModelIds(
   secondModelId: string,
 ): boolean {
   if (firstModelId === secondModelId) return true;
+  // The transport expands the logical route. Exclude it as a unit so a
+  // content-filter retry cannot reintroduce the snapshot that just refused.
+  if (
+    isDeepSeek1017RouteServedModelId(firstModelId) &&
+    isDeepSeek1017RouteServedModelId(secondModelId)
+  )
+    return true;
   const firstKey = resolveOpenRouterResponseModelCostKey(firstModelId);
   const secondKey = resolveOpenRouterResponseModelCostKey(secondModelId);
   return firstKey !== undefined && firstKey === secondKey;
@@ -1319,8 +1332,7 @@ export function buildProviderOptions(
   const isExplicitPaidFlashTier =
     mode === "agent" &&
     modelName === DEEPSEEK_1017_MODEL_KEY &&
-    (modelId === DEEPSEEK_1017_SLUG ||
-      modelId === DEEPSEEK_1017_CANONICAL_SLUG) &&
+    isDeepSeek1017RouteServedModelId(modelId) &&
     (options.selectedModelOverride === "hackerai-fast" ||
       options.selectedModelOverride === "hackerai-pro");
   const baseProviderRouting = modelId
