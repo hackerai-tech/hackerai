@@ -2524,6 +2524,37 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
     ).not.toContain(secret);
   });
 
+  it("keeps a 503 Browser read closed without spending a retry or dispatching the tool", async () => {
+    const fetch = transport(
+      () =>
+        new Response("PRIVATE upstream", {
+          status: 503,
+          headers: { "Retry-After": "120" },
+        }),
+    );
+    await agentLong(async () => {
+      const sessions = await owner();
+      const tool = guardedTool(sessions);
+      expect(await settle(tool.run())).toMatchObject({ status: "rejected" });
+      expect(tool.execute).not.toHaveBeenCalled();
+      await sessions.cleanup();
+    });
+    expect(sends(fetch, STATE)).toHaveLength(1);
+    expect(recoveries()).toEqual([]);
+    const receipts = jsonEvents().filter(
+      (x) =>
+        x.event === "convex_service_rpc_failed" && x.function_name === STATE,
+    );
+    expect(receipts).toEqual([
+      expect.objectContaining({
+        status_code: 503,
+        query_503_retry_after_v1: true,
+        query_503_cf_mitigated_v1: false,
+      }),
+    ]);
+    expect(JSON.stringify(receipts)).not.toContain("PRIVATE");
+  });
+
   it("recovers the exit-notes read and returns the saved notes", async () => {
     const fetch = transport(() => edgePage());
     let notes: unknown;
