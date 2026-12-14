@@ -125,7 +125,23 @@ export const getSavedFilesByChatId = query({
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return { page: [], isDone: true, continueCursor: "" };
     await assertUserCanAccessChatHistory(ctx, identity.subject);
-    await assertChatHistoryOwner(ctx, args.chatId, identity.subject);
+    try {
+      await assertChatHistoryOwner(ctx, args.chatId, identity.subject);
+    } catch (error) {
+      if (
+        !(error instanceof ConvexError) ||
+        error.data?.code !== "CHAT_NOT_FOUND"
+      ) {
+        throw error;
+      }
+      // A live Files subscription can outlast its chat. Finish pagination
+      // without reading messages or files if neither owner record exists.
+      convexLogger.info("saved_files_chat_missing", {
+        page_kind:
+          args.paginationOpts.cursor === null ? "initial" : "continuation",
+      });
+      return { page: [], isDone: true, continueCursor: "" };
+    }
     const result = await ctx.db
       .query("messages")
       .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
