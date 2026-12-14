@@ -590,6 +590,16 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             ? await prepareBrowserEnv(sandbox, command, true)
             : undefined;
 
+          // Validate the guard before creating a persistent Cloud shell.
+          const initialInput = isE2B
+            ? withBrowserGatePath(
+                context.browserSessions && agentBrowserEnv
+                  ? `umask 077; unset AGENT_BROWSER_SESSION_NAME AGENT_BROWSER_PROFILE AGENT_BROWSER_STATE; ${command}`
+                  : command,
+                agentBrowserEnv,
+              )
+            : undefined;
+
           // Factory is invoked BY `ptySessionManager.create` — this ensures
           // that if the concurrency cap is hit, the factory is never called
           // and no PTY is spawned (see FIX 4).
@@ -631,16 +641,9 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           // For E2B, the PTY starts a bare shell — fire the command + Enter
           // so the shell actually runs it. For Centrifugo, the command is
           // passed in pty_create and the local runner spawns it directly.
-          if (!isCentrifugo) {
+          if (initialInput !== undefined) {
             await session.handle.sendInput(
-              new TextEncoder().encode(
-                withBrowserGatePath(
-                  context.browserSessions && agentBrowserEnv
-                    ? `umask 077; unset AGENT_BROWSER_SESSION_NAME AGENT_BROWSER_PROFILE AGENT_BROWSER_STATE; ${command}`
-                    : command,
-                  agentBrowserEnv,
-                ) + "\n",
-              ),
+              new TextEncoder().encode(initialInput + "\n"),
             );
           }
           session.lastActivityAt = Date.now();

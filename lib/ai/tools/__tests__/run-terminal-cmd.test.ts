@@ -1552,7 +1552,7 @@ exit 7
     expect(afterCall?.[0]).toContain("guard.sh");
   });
 
-  test("reuses cached Cloud readiness across consecutive commands and reconnects if the cached sandbox dies before dispatch", async () => {
+  async function checkCachedSandboxRecovery(failure: "command" | "gate") {
     const firstSandbox = makeFakeE2BSandbox();
     firstSandbox.sandboxId = "sandbox-cached-1";
     let failFirstSandbox = false;
@@ -1598,13 +1598,28 @@ exit 7
     );
 
     let activeSandbox: any = firstSandbox;
-    const { context, sandboxManager } = makeContext({ sandbox: firstSandbox });
+    const { context, sandboxManager } = makeContext({
+      sandbox: firstSandbox,
+    });
     sandboxManager.getSandbox = jest.fn(async () => ({
       sandbox: activeSandbox,
     }));
     sandboxManager.resetSandbox = jest.fn(async () => {
       activeSandbox = secondSandbox;
     });
+    if (failure === "gate") {
+      context.browserSessions = {
+        hasHandoffScope: () => true,
+        prepare: async (target: unknown) => {
+          if (target === firstSandbox && failFirstSandbox)
+            throw new Error("Sandbox not found");
+          const id = target === firstSandbox ? "1" : "2";
+          return {
+            PATH: "/tmp/hackerai-browser-" + id.repeat(24) + "/bin:/usr/bin",
+          };
+        },
+      } as unknown as NonNullable<ToolContext["browserSessions"]>;
+    }
     const tool = createRunTerminalCmd(context);
 
     // First command probes readiness once.
@@ -1649,10 +1664,52 @@ exit 7
         ([command]) => command === "echo ready",
       ),
     ).toHaveLength(1);
+    if (failure === "gate") {
+      expect(
+        firstSandbox.commands.run.mock.calls.some(([cmd]) =>
+          cmd.includes("echo three"),
+        ),
+      ).toBe(false);
+      const dispatches = secondSandbox.commands.run.mock.calls.filter(([cmd]) =>
+        cmd.includes("echo three"),
+      );
+      expect(dispatches).toHaveLength(1);
+      expect(dispatches[0][0]).toContain(
+        "source /tmp/hackerai-browser-222222222222222222222222/bin/../guard.sh",
+      );
+    }
     expect(third).toMatchObject({
       result: { exitCode: 0, output: expect.stringContaining("recovered") },
     });
-  });
+  }
+
+  test("reuses cached Cloud readiness across consecutive commands and reconnects if the cached sandbox dies before dispatch", () =>
+    checkCachedSandboxRecovery("command"));
+
+  test("reinstalls the guard on the replacement sandbox when gate preparation loses a cached sandbox", () =>
+    checkCachedSandboxRecovery("gate"));
+
+  test.each(["rejected", "missing", "invalid"])(
+    "blocks PTY creation when the scoped gate is %s",
+    async (failure) => {
+      const { context } = makeContext({ sandbox: makeFakeE2BSandbox() });
+      context.browserSessions = {
+        hasHandoffScope: () => true,
+        prepare: async () => {
+          if (failure === "rejected") throw new Error("gate unavailable");
+          return failure === "missing" ? {} : { PATH: "/usr/bin" };
+        },
+      } as unknown as NonNullable<ToolContext["browserSessions"]>;
+      const failed = await runTool(createRunTerminalCmd(context), {
+        command: "echo blocked",
+        is_background: false,
+        interactive: true,
+        timeout: 5,
+      });
+      expect(failed).toMatchObject({ result: { exitCode: 1 } });
+      expect(mockCreateE2BPtyHandle).not.toHaveBeenCalled();
+    },
+  );
 
   test("injects the idle timeout into cloud interactive browser shells", async () => {
     const fakeHandle = makeFakeHandle();
