@@ -831,6 +831,187 @@ describe("AgentLongMemoryTelemetry", () => {
     expect(JSON.stringify(emit.mock.calls)).not.toContain("private V8");
   });
 
+  describe("V8 heap space usage", () => {
+    const HEAP_SPACE_KEYS = [
+      "v8_old_space_used_bytes",
+      "v8_new_space_used_bytes",
+      "v8_large_object_space_used_bytes",
+      "v8_new_large_object_space_used_bytes",
+    ];
+    const space = (space_name: unknown, space_used_size: unknown) => ({
+      space_name,
+      space_size: 999 * MIB,
+      space_used_size,
+      space_available_size: 998 * MIB,
+      physical_space_size: 997 * MIB,
+    });
+    const validSpaces = () => [
+      space("old_space", 120 * MIB),
+      space("new_space", 4 * MIB),
+      space("large_object_space", 30 * MIB),
+      space("new_large_object_space", 0),
+    ];
+    const heapSpaceFields = (event: unknown) =>
+      Object.fromEntries(
+        Object.entries(event as Record<string, unknown>).filter(([key]) =>
+          /^v8_.*space/.test(key),
+        ),
+      );
+    const checkpointWith = (readV8HeapSpaces: () => unknown) => {
+      const emit = jest.fn();
+      const telemetry = new AgentLongMemoryTelemetry({
+        runId: "run_spaces",
+        chatId: "chat_spaces",
+        userId: "user_spaces",
+        emit,
+        readHeapLimit: () => 416 * MIB,
+        readV8Memory: () => ({
+          total_physical_size: 160 * MIB,
+          malloced_memory: 3 * MIB,
+          peak_malloced_memory: 9 * MIB,
+        }),
+        readV8HeapSpaces,
+      });
+      expect(telemetry.checkpoint({ phase: "run_failed", force: true })).toBe(
+        true,
+      );
+      expect(emit.mock.calls[0]?.[0]).toMatchObject({
+        event: "agent_long_memory_checkpoint",
+        heap_limit_bytes: 416 * MIB,
+        v8_heap_physical_bytes: 160 * MIB,
+      });
+      return emit.mock.calls[0]?.[0];
+    };
+
+    it("reports used bytes of four exact spaces only on emitted checkpoints", () => {
+      const readV8HeapSpaces = jest.fn((): unknown => [
+        space("code_space", 50 * MIB),
+        space("new_large_object_space", 0),
+        space("OLD_SPACE", 70 * MIB),
+        space("large_object_space", 30 * MIB),
+        space("old_space ", 80 * MIB),
+        space("trusted_large_object_space", 90 * MIB),
+        space("new_space", 4 * MIB),
+        space("old_space", 120 * MIB),
+      ]);
+      const emit = jest.fn();
+      const telemetry = new AgentLongMemoryTelemetry({
+        runId: "run_spaces",
+        chatId: "chat_spaces",
+        userId: "user_spaces",
+        emit,
+        now: () => 1_000,
+        readHeapLimit: () => 416 * MIB,
+        readV8HeapSpaces,
+        readMemory: () => ({
+          rss: 300 * MIB,
+          heapTotal: 180 * MIB,
+          heapUsed: 100 * MIB,
+          external: 10 * MIB,
+          arrayBuffers: 0,
+        }),
+      });
+
+      expect(telemetry.checkpoint({ phase: "provider_request" })).toBe(true);
+      expect(heapSpaceFields(emit.mock.calls[0]?.[0])).toEqual({
+        v8_old_space_used_bytes: 120 * MIB,
+        v8_new_space_used_bytes: 4 * MIB,
+        v8_large_object_space_used_bytes: 30 * MIB,
+        v8_new_large_object_space_used_bytes: 0,
+      });
+      expect(telemetry.checkpoint({ phase: "provider_request" })).toBe(false);
+      expect(readV8HeapSpaces).toHaveBeenCalledTimes(1);
+
+      readV8HeapSpaces.mockReturnValue([
+        space("old_space", 64 * MIB),
+        space("new_space", 0),
+        space("large_object_space", 8 * MIB),
+        space("new_large_object_space", 1 * MIB),
+      ]);
+      expect(telemetry.checkpoint({ phase: "run_failed", force: true })).toBe(
+        true,
+      );
+      expect(readV8HeapSpaces).toHaveBeenCalledTimes(2);
+      expect(heapSpaceFields(emit.mock.calls[1]?.[0])).toEqual({
+        v8_old_space_used_bytes: 64 * MIB,
+        v8_new_space_used_bytes: 0,
+        v8_large_object_space_used_bytes: 8 * MIB,
+        v8_new_large_object_space_used_bytes: 1 * MIB,
+      });
+    });
+
+    it.each([
+      NaN,
+      Infinity,
+      -1,
+      0.5,
+      Number.MAX_SAFE_INTEGER + 1,
+      "1024",
+      1024n,
+      null,
+      undefined,
+    ])("omits only a space whose used bytes are invalid (%s)", (invalid) => {
+      const spaces = validSpaces();
+      spaces[0] = space("old_space", invalid);
+      expect(heapSpaceFields(checkpointWith(() => spaces))).toEqual({
+        v8_new_space_used_bytes: 4 * MIB,
+        v8_large_object_space_used_bytes: 30 * MIB,
+        v8_new_large_object_space_used_bytes: 0,
+      });
+    });
+
+    it("omits missing, malformed and ambiguous spaces independently", () => {
+      expect(
+        heapSpaceFields(
+          checkpointWith(() => [
+            null,
+            "old_space",
+            { space_used_size: 7 * MIB },
+            space(new String("old_space"), 7 * MIB),
+            space("new_space", 4 * MIB),
+            space("new_space", 5 * MIB),
+            space("large_object_space", 30 * MIB),
+          ]),
+        ),
+      ).toEqual({ v8_large_object_space_used_bytes: 30 * MIB });
+    });
+
+    it.each([
+      ["a non-array result", () => ({ old_space: 120 * MIB })],
+      ["an empty result", () => []],
+      [
+        "a throwing reader",
+        () => {
+          throw new Error("private heap space failure");
+        },
+      ],
+    ])("keeps the checkpoint without space fields for %s", (_, read) => {
+      const event = checkpointWith(read);
+      for (const key of HEAP_SPACE_KEYS) expect(event).not.toHaveProperty(key);
+      expect(JSON.stringify(event)).not.toContain("private heap space");
+    });
+
+    it("skips an accessor without invoking it or dropping other spaces", () => {
+      const getter = jest.fn(() => 7 * MIB);
+      const spaces: unknown[] = validSpaces();
+      spaces[0] = Object.defineProperty(
+        { space_name: "old_space" },
+        "space_used_size",
+        {
+          get: getter,
+          enumerable: true,
+        },
+      );
+      const event = checkpointWith(() => spaces);
+      expect(heapSpaceFields(event)).toEqual({
+        v8_new_space_used_bytes: 4 * MIB,
+        v8_large_object_space_used_bytes: 30 * MIB,
+        v8_new_large_object_space_used_bytes: 0,
+      });
+      expect(getter).not.toHaveBeenCalled();
+    });
+  });
+
   it("emits an initial privacy-safe provider checkpoint", () => {
     jest.spyOn(process, "constrainedMemory").mockReturnValue(1024 * MIB);
     jest.spyOn(process, "resourceUsage").mockReturnValue({
@@ -858,6 +1039,12 @@ describe("AgentLongMemoryTelemetry", () => {
         peak_malloced_memory: 4 * MIB,
         unrelated_private_field: "never copy the complete statistics object",
       }),
+      readV8HeapSpaces: () => [
+        { space_name: "old_space", space_used_size: 150 * MIB },
+        { space_name: "new_space", space_used_size: 8 * MIB },
+        { space_name: "large_object_space", space_used_size: 40 * MIB },
+        { space_name: "new_large_object_space", space_used_size: 0 },
+      ],
     });
 
     expect(
@@ -902,6 +1089,10 @@ describe("AgentLongMemoryTelemetry", () => {
       v8_heap_physical_bytes: 240 * MIB,
       v8_malloced_bytes: 2 * MIB,
       v8_malloced_peak_bytes: 4 * MIB,
+      v8_old_space_used_bytes: 150 * MIB,
+      v8_new_space_used_bytes: 8 * MIB,
+      v8_large_object_space_used_bytes: 40 * MIB,
+      v8_new_large_object_space_used_bytes: 0,
       provider_request: providerRequest,
       retention,
     });
