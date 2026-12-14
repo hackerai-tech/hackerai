@@ -210,6 +210,7 @@ export const createTools = (
   // example the turn-start background inventory) must not keep a lease alive.
   let runLeaseClosed = false;
   let suspendedE2BLeaseWaitCount = 0;
+  let pendingHeartbeatStop: Promise<void> | null = null;
   let currentModelName = modelName;
   let sandboxOperationQueue: Promise<void> = Promise.resolve();
   let pendingSandbox: Promise<AnySandbox> | null = null;
@@ -254,11 +255,10 @@ export const createTools = (
         // Let the late client's sandbox auto-pause instead of holding the
         // acquisition lease; the run has already released its own.
         void releaseE2BSandboxIdleLeaseBestEffort(newSandbox);
-      } else if (
-        runtimePolicy.keepE2BLeaseAliveForRun &&
-        !runLeaseHeartbeat &&
-        suspendedE2BLeaseWaitCount === 0
-      ) {
+      } else if (suspendedE2BLeaseWaitCount > 0) {
+        // Shorten a late client published while a wait is already suspended.
+        void releaseE2BSandboxIdleLeaseBestEffort(newSandbox);
+      } else if (runtimePolicy.keepE2BLeaseAliveForRun && !runLeaseHeartbeat) {
         runLeaseHeartbeat = startE2BSandboxLeaseHeartbeat(
           () => lastE2BSandbox,
           "run_heartbeat",
@@ -648,12 +648,30 @@ export const createTools = (
     return released;
   };
 
+  const stopHeartbeat = async (): Promise<void> => {
+    const heartbeat = runLeaseHeartbeat;
+    runLeaseHeartbeat = null;
+    if (heartbeat) {
+      const previousStop = pendingHeartbeatStop;
+      const currentStop = Promise.all([
+        previousStop ?? Promise.resolve(),
+        heartbeat.stop(),
+      ])
+        .then(() => undefined)
+        .finally(() => {
+          if (pendingHeartbeatStop === currentStop) {
+            pendingHeartbeatStop = null;
+          }
+        });
+      pendingHeartbeatStop = currentStop;
+    }
+    await pendingHeartbeatStop;
+  };
+
   const stopE2BSandboxRunLeaseHeartbeat = async (): Promise<void> => {
     runLeaseClosed = true;
     suspendedE2BLeaseWaitCount = 0;
-    const heartbeat = runLeaseHeartbeat;
-    runLeaseHeartbeat = null;
-    await heartbeat?.stop();
+    await stopHeartbeat();
   };
 
   /**
@@ -663,9 +681,7 @@ export const createTools = (
   const suspendE2BSandboxLeaseForWait = async (): Promise<void> => {
     if (runLeaseClosed) return;
     suspendedE2BLeaseWaitCount += 1;
-    const heartbeat = runLeaseHeartbeat;
-    runLeaseHeartbeat = null;
-    await heartbeat?.stop();
+    await stopHeartbeat();
     if (lastE2BSandbox && !runLeaseClosed) {
       await releaseE2BSandboxIdleLeaseBestEffort(lastE2BSandbox);
     }

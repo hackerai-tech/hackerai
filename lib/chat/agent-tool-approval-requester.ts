@@ -827,6 +827,15 @@ export const buildAgentToolApprovalRequester = ({
         }
       }
 
+      if (!signal.aborted && onWaitSuspend) {
+        waitLeaseSuspended = true;
+        try {
+          await onWaitSuspend();
+        } catch {
+          // Best-effort lease shortening must never abort an approval wait.
+        }
+      }
+
       // One absolute deadline per request; durable waits never restart it.
       const approvalDeadline = Date.now() + AGENT_APPROVAL_WAIT_TIMEOUT_MS;
       const slotClaim = await claimApprovalSlot(
@@ -911,14 +920,6 @@ export const buildAgentToolApprovalRequester = ({
         send: (record: unknown) => sessionInput.send(record),
       };
       let approvalWaitCounted = false;
-      if (!signal.aborted && onWaitSuspend) {
-        waitLeaseSuspended = true;
-        try {
-          await onWaitSuspend();
-        } catch {
-          // Best-effort lease shortening must never abort an approval wait.
-        }
-      }
       while (!signal.aborted) {
         const approvalWaitStartedAt = Date.now();
         activeRuntimeBudget.pause();
