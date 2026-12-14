@@ -10,6 +10,55 @@ import {
   START_CHECKPOINT_DELAY_MS,
 } from "../pty-session-manager";
 import { createCommandSessionHandle } from "../command-session-handle";
+import { markDesktopStopUnconfirmed } from "../local-sandbox-errors";
+import { phLogger } from "@/lib/posthog/server";
+
+const FOLLOW_UP_EVENT = "terminal_record_after_desktop_stop";
+
+/** Native-file Desktop store whose writes the test settles one at a time. */
+function desktopStoreFixture(
+  connectionInfo: () => unknown = () => ({
+    connectionId: "desktop-relay",
+    environmentId: "desktop-installation",
+    isDesktop: true,
+  }),
+) {
+  const { sandbox } = sandboxFixture();
+  const writes: Array<{
+    resolve: () => void;
+    reject: (error: unknown) => void;
+  }> = [];
+  sandbox.files.write.mockImplementation(
+    () =>
+      new Promise<void>((resolve, reject) => writes.push({ resolve, reject })),
+  );
+  const local = {
+    ...sandbox,
+    sandboxKind: "centrifugo" as const,
+    getConnectionId: () => "desktop-relay",
+    getWorkingDirectory: () => "/Users/test/project",
+    isWindows: () => false,
+    supportsNativeFileRelay: () => true,
+    getConnectionInfo: connectionInfo,
+  };
+  const store = createTerminalRecordStore(local as any, "u", "stop-follow-up");
+  const info = jest.spyOn(phLogger, "info").mockImplementation(() => {});
+  const followUps = () =>
+    info.mock.calls.filter(([message]) => message === FOLLOW_UP_EVENT);
+  const reportedFailure = (session: string) => {
+    info.mockClear();
+    store.reportCheckpointIssue({
+      terminalSessionId: session,
+      sessionKind: "command",
+      reason: "save_unacknowledged",
+    });
+    return info.mock.calls[0]?.[1];
+  };
+  return { store, writes, info, followUps, reportedFailure };
+}
+
+const stopUnconfirmed = () =>
+  markDesktopStopUnconfirmed(new Error("Failed to write file"));
 
 function sandboxFixture() {
   const data = new Map<string, string>();
@@ -679,6 +728,160 @@ describe("terminal execution records", () => {
     expect(
       await createTerminalRecordStore(sandbox, "u", "c").save(record()),
     ).toBeNull();
+  });
+
+  describe("after a Desktop stop-unconfirmed checkpoint", () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    it("marks the failure and reports each later outcome of that session once", async () => {
+      const { store, writes, followUps, reportedFailure } =
+        desktopStoreFixture();
+      const first = store.save(record());
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await first).toBeNull();
+      expect(reportedFailure("abcdef12")).toMatchObject({
+        desktop_stop_unconfirmed: true,
+      });
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const blocked = store.save(record());
+        writes.shift()!.reject(stopUnconfirmed());
+        expect(await blocked).toBeNull();
+      }
+      // Another session's success is not evidence about the marked one.
+      const other = store.save(record({ session: "12345678" }));
+      writes.shift()!.resolve();
+      expect(await other).toMatch(/\/12345678\.json$/);
+      expect(followUps()).toEqual([
+        [FOLLOW_UP_EVENT, { diagnostic_version: 1, outcome: "blocked_again" }],
+      ]);
+
+      const saved = store.save(record());
+      writes.shift()!.resolve();
+      expect(await saved).toMatch(/\/abcdef12\.json$/);
+      // Measurement ends at the first success; later outcomes add nothing.
+      const blockedLater = store.save(record());
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await blockedLater).toBeNull();
+      const savedLater = store.save(record());
+      writes.shift()!.resolve();
+      expect(await savedLater).toMatch(/\/abcdef12\.json$/);
+      expect(followUps()).toEqual([
+        [FOLLOW_UP_EVENT, { diagnostic_version: 1, outcome: "blocked_again" }],
+        [FOLLOW_UP_EVENT, { diagnostic_version: 1, outcome: "saved" }],
+      ]);
+    });
+
+    it.each([
+      [
+        "an unmarked error with the same text",
+        () => ({ isDesktop: true }),
+        () =>
+          Object.assign(new Error("desktop_stop_unconfirmed"), {
+            desktopStopUnconfirmed: true,
+          }),
+      ],
+      [
+        "a non-Desktop local host",
+        () => ({ isDesktop: false }),
+        stopUnconfirmed,
+      ],
+      ["an unknown host kind", () => ({}), stopUnconfirmed],
+      [
+        "connection metadata that becomes unreadable",
+        (() => {
+          let reads = 0;
+          // The store reads identity once at creation, then disconnects.
+          return () => {
+            if (reads++ > 0) throw new Error("disconnected");
+            return { isDesktop: true };
+          };
+        })(),
+        stopUnconfirmed,
+      ],
+    ])("ignores %s", async (_label, connectionInfo, failure) => {
+      const { store, writes, followUps, reportedFailure } =
+        desktopStoreFixture(connectionInfo);
+      const first = store.save(record());
+      writes.shift()!.reject(failure());
+      expect(await first).toBeNull();
+      expect(reportedFailure("abcdef12")).not.toHaveProperty(
+        "desktop_stop_unconfirmed",
+      );
+      const saved = store.save(record());
+      writes.shift()!.resolve();
+      expect(await saved).toMatch(/\/abcdef12\.json$/);
+      expect(followUps()).toEqual([]);
+    });
+
+    it("ignores a cloud failure carrying the marker", async () => {
+      const { sandbox } = sandboxFixture();
+      const info = jest.spyOn(phLogger, "info").mockImplementation(() => {});
+      const store = createTerminalRecordStore(sandbox, "u", "cloud");
+      sandbox.files.write.mockRejectedValueOnce(stopUnconfirmed());
+      expect(await store.save(record())).toBeNull();
+      store.reportCheckpointIssue({
+        terminalSessionId: "abcdef12",
+        sessionKind: "command",
+        reason: "save_unacknowledged",
+      });
+      expect(info.mock.calls[0][1]).not.toHaveProperty(
+        "desktop_stop_unconfirmed",
+      );
+      expect(await store.save(record())).toMatch(/\/abcdef12\.json$/);
+      expect(
+        info.mock.calls.filter(([message]) => message === FOLLOW_UP_EVENT),
+      ).toEqual([]);
+    });
+
+    it("counts only saves begun after the mark, for the first marked session", async () => {
+      const { store, writes, followUps } = desktopStoreFixture();
+      const marking = store.save(record());
+      const overlappingBlocked = store.save(record());
+      const overlappingSaved = store.save(record());
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await marking).toBeNull();
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await overlappingBlocked).toBeNull();
+      writes.shift()!.resolve();
+      expect(await overlappingSaved).toMatch(/\/abcdef12\.json$/);
+      expect(followUps()).toEqual([]);
+
+      // A second marked session does not take over the slot.
+      const otherMarked = store.save(record({ session: "12345678" }));
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await otherMarked).toBeNull();
+      const otherSaved = store.save(record({ session: "12345678" }));
+      writes.shift()!.resolve();
+      expect(await otherSaved).toMatch(/\/12345678\.json$/);
+      expect(followUps()).toEqual([]);
+
+      const saved = store.save(record());
+      writes.shift()!.resolve();
+      expect(await saved).toMatch(/\/abcdef12\.json$/);
+      expect(followUps()).toEqual([
+        [FOLLOW_UP_EVENT, { diagnostic_version: 1, outcome: "saved" }],
+      ]);
+    });
+
+    it("keeps save results when the logger throws", async () => {
+      const { store, writes, info } = desktopStoreFixture();
+      info.mockImplementation(() => {
+        throw new Error("logger offline");
+      });
+      const first = store.save(record());
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await first).toBeNull();
+      const blocked = store.save(record());
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await blocked).toBeNull();
+      const saved = store.save(record());
+      writes.shift()!.resolve();
+      expect(await saved).toMatch(/\/abcdef12\.json$/);
+      expect(
+        info.mock.calls.filter(([message]) => message === FOLLOW_UP_EVENT),
+      ).toHaveLength(2);
+    });
   });
 
   it("does not delay cancellation on slow persistence and coalesces the final state", async () => {

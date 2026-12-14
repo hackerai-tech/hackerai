@@ -1,9 +1,7 @@
-import {
-  getLocalFileRequestFailure,
-  isDesktopStopUnconfirmed,
-} from "./local-sandbox-errors";
+import { getLocalFileRequestFailure } from "./local-sandbox-errors";
 import {
   classifyPersistenceFailure as classifyTerminalOutputPersistenceFailure,
+  isDesktopTerminalWriteBlocked,
   persistenceCommandError,
   PersistenceError,
   type PersistenceFailureCategory as TerminalOutputPersistenceFailureCategory,
@@ -344,7 +342,7 @@ export async function saveFullOutputToFile(
     // The native process blocks further streamed commands after this receipt.
     // Retrying the same save would repeat the blocked setup command.
     const stopUnconfirmed =
-      provider === "desktop" && isDesktopStopUnconfirmed(firstError);
+      provider === "desktop" && isDesktopTerminalWriteBlocked(firstError);
     if (
       stopUnconfirmed ||
       !canRetryPersistenceFailure(provider, firstCategory)

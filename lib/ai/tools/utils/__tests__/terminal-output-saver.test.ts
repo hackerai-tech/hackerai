@@ -1,9 +1,13 @@
+import { IncompleteFileWriteError } from "../incomplete-file-write";
 import {
   LocalFileRequestError,
   markDesktopStopUnconfirmed,
   NativePathResolutionError,
 } from "../local-sandbox-errors";
-import { persistenceCommandError } from "../persistence-failure";
+import {
+  isDesktopTerminalWriteBlocked,
+  persistenceCommandError,
+} from "../persistence-failure";
 import { createHash } from "node:crypto";
 import { describe, expect, it, jest } from "@jest/globals";
 import { phLogger } from "@/lib/posthog/server";
@@ -424,6 +428,28 @@ describe("saveFullOutputToFile", () => {
     expect(sandbox.files.write).toHaveBeenCalledTimes(2);
     infoSpy.mockRestore();
     jest.useRealTimers();
+  });
+
+  it("only follows a native chunk failure's direct data cause for a Desktop stop", () => {
+    const marked = markDesktopStopUnconfirmed(new Error("blocked"));
+    const chunk = new IncompleteFileWriteError(0, 2, "write", {
+      cause: marked,
+    });
+    expect(isDesktopTerminalWriteBlocked(chunk)).toBe(true);
+    expect(
+      isDesktopTerminalWriteBlocked(new Error("wrapped", { cause: marked })),
+    ).toBe(false);
+    expect(
+      isDesktopTerminalWriteBlocked(
+        new IncompleteFileWriteError(0, 2, "write", {
+          cause: new Error("blocked"),
+        }),
+      ),
+    ).toBe(false);
+    const getter = jest.fn(() => marked);
+    Object.defineProperty(chunk, "cause", { get: getter });
+    expect(isDesktopTerminalWriteBlocked(chunk)).toBe(false);
+    expect(getter).not.toHaveBeenCalled();
   });
 
   // HAC-311: the relay marks an error only from its own receipt of Desktop's
