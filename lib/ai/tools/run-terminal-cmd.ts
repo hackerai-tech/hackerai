@@ -159,9 +159,6 @@ type RunTerminalCmdInput = {
   interactive: boolean;
 };
 
-const mentionsAgentBrowser = (command: string): boolean =>
-  /(?:^|[^A-Za-z0-9_-])agent-browser(?:$|[^A-Za-z0-9_-])/.test(command);
-
 const isPreDispatchSandboxUnavailableError = (error: unknown): boolean =>
   isE2BSandboxUnavailableError(error) ||
   (error instanceof Error &&
@@ -296,32 +293,21 @@ export const createRunTerminalCmd = (context: ToolContext) => {
     interactiveShell = false,
   ): Promise<Record<string, string> | undefined> => {
     const env = getAgentBrowserRuntimeEnv(command);
-    const required = !!context.browserSessions && (interactiveShell || !!env);
-    // Avoid preparing a browser namespace, watchdog, and shell DEBUG trap on
-    // Cloud runs that never touch the browser. Once a browser session exists
-    // (or a command references agent-browser indirectly), keep gating active.
-    const gateOnly =
-      !!context.browserSessions &&
-      !required &&
-      context.browserSessions.hasHandoffScope() &&
-      (context.browserSessions.hasPreparedSession?.(sandbox) === true ||
-        mentionsAgentBrowser(command));
-    if (!env && !required && !gateOnly) return undefined;
-    let sessionEnv: Record<string, string> | undefined;
-    try {
-      sessionEnv = await context.browserSessions?.prepare(
-        sandbox,
-        gateOnly
-          ? "gate_only"
-          : interactiveShell
-            ? "interactive_shell"
-            : "recognized_browser_command",
-      );
-    } catch (error) {
-      if (!gateOnly) throw error;
-      console.warn("[run-terminal-cmd] browser gate unavailable");
+    // An ordinary script can outlive this step and run during a later
+    // takeover. Install the guard before dispatch, even on the first command.
+    const scoped = context.browserSessions?.hasHandoffScope();
+    if (!env && !scoped && !(interactiveShell && context.browserSessions))
       return undefined;
-    }
+    const sessionEnv = await context.browserSessions?.prepare(
+      sandbox,
+      interactiveShell
+        ? "interactive_shell"
+        : env
+          ? "recognized_browser_command"
+          : "gate_only",
+    );
+    if (scoped && !sessionEnv?.PATH)
+      throw new Error("Browser command gate path is missing.");
     return {
       AGENT_BROWSER_IDLE_TIMEOUT_MS: String(AGENT_BROWSER_IDLE_TIMEOUT_MS),
       ...env,
@@ -604,6 +590,16 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             ? await prepareBrowserEnv(sandbox, command, true)
             : undefined;
 
+          // Validate the guard before creating a persistent Cloud shell.
+          const initialInput = isE2B
+            ? withBrowserGatePath(
+                context.browserSessions && agentBrowserEnv
+                  ? `umask 077; unset AGENT_BROWSER_SESSION_NAME AGENT_BROWSER_PROFILE AGENT_BROWSER_STATE; ${command}`
+                  : command,
+                agentBrowserEnv,
+              )
+            : undefined;
+
           // Factory is invoked BY `ptySessionManager.create` — this ensures
           // that if the concurrency cap is hit, the factory is never called
           // and no PTY is spawned (see FIX 4).
@@ -645,16 +641,9 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           // For E2B, the PTY starts a bare shell — fire the command + Enter
           // so the shell actually runs it. For Centrifugo, the command is
           // passed in pty_create and the local runner spawns it directly.
-          if (!isCentrifugo) {
+          if (initialInput !== undefined) {
             await session.handle.sendInput(
-              new TextEncoder().encode(
-                withBrowserGatePath(
-                  context.browserSessions && agentBrowserEnv
-                    ? `umask 077; unset AGENT_BROWSER_SESSION_NAME AGENT_BROWSER_PROFILE AGENT_BROWSER_STATE; ${command}`
-                    : command,
-                  agentBrowserEnv,
-                ) + "\n",
-              ),
+              new TextEncoder().encode(initialInput + "\n"),
             );
           }
           session.lastActivityAt = Date.now();
