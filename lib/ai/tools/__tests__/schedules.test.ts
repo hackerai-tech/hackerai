@@ -1,5 +1,6 @@
 /** @jest-environment node */
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import { ConvexError } from "convex/values";
 
 const enabled = jest.fn<any>();
 const query = jest.fn<any>();
@@ -239,6 +240,7 @@ describe("manage_schedules", () => {
       created: true,
       cadence: "interval",
     });
+    expect(properties).not.toHaveProperty("rejection_reason");
     expect(JSON.stringify(properties)).not.toContain("Private target name");
   });
 
@@ -259,18 +261,78 @@ describe("manage_schedules", () => {
     });
   });
 
-  it("refuses an Agent task from a run that needs approvals or when the flag is off", async () => {
+  it("tells a run needing approvals apart from a flag or plan refusal", async () => {
+    const reasons = () =>
+      logEvent.mock.calls.map(
+        ([, properties]) => (properties as any).rejection_reason,
+      );
     agentRuns.mockResolvedValue(true);
-    // No template: this run asks for approvals or uses the user's computer.
+    // No template: this run asks for approvals or uses the user's computer,
+    // even with Full access there.
     await expect(run(agentTask)).resolves.toMatchObject({
       success: false,
       error: "unavailable",
+      reason: "requires_cloud_full_access",
     });
     agentRuns.mockResolvedValue(false);
     await expect(
       run(agentTask, undefined, { region: "us-east-1" }),
-    ).resolves.toMatchObject({ success: false, error: "unavailable" });
+    ).resolves.toMatchObject({ reason: "agent_tasks_unavailable" });
+    enabled.mockResolvedValue(false);
+    await expect(
+      run(agentTask, undefined, { region: "us-east-1" }),
+    ).resolves.toMatchObject({ reason: "account_unavailable" });
     expect(mutation).not.toHaveBeenCalled();
+    expect(reasons()).toEqual([
+      "requires_cloud_full_access",
+      "agent_tasks_unavailable",
+      "account_unavailable",
+    ]);
+    // The task's targets are user content and never reach analytics.
+    expect(JSON.stringify(logEvent.mock.calls)).not.toContain("example.com");
+  });
+
+  it.each([
+    [
+      "You can have 3 active Agent tasks. Pause or archive one first.",
+      "agent_capacity",
+    ],
+    ["An Agent task can repeat at most every 6 hours.", "agent_interval"],
+    ["This schedule is archived.", "archived"],
+    [
+      "Delete an archived schedule to make room for a new one.",
+      "schedule_limit",
+    ],
+    ["Choose a future date and time.", "invalid"],
+  ])("names the server's refusal %j as %s", async (message, reason) => {
+    agentRuns.mockResolvedValue(true);
+    mutation.mockRejectedValue(new ConvexError(message));
+    await expect(
+      run(agentTask, undefined, { region: "us-east-1" }),
+    ).resolves.toMatchObject({ success: false, reason, message });
+    const [, properties] = logEvent.mock.calls[0] as [string, any];
+    expect(properties).toMatchObject({
+      outcome: "rejected",
+      rejection_reason: reason,
+    });
+    expect(JSON.stringify(properties)).not.toContain(message);
+  });
+
+  it("reports a server failure without a rejection reason", async () => {
+    mutation.mockRejectedValue(new Error("connection reset"));
+    const result = await run({
+      action: "update",
+      schedule_id: "schedule-1",
+      name: "Renamed",
+    });
+    expect(result).toEqual({
+      success: false,
+      error: "general",
+      message: "Schedules could not be updated. Try again later.",
+    });
+    const [, properties] = logEvent.mock.calls[0] as [string, object];
+    expect(properties).toMatchObject({ outcome: "failed" });
+    expect(properties).not.toHaveProperty("rejection_reason");
   });
 
   it("won't turn a Findings report into an Agent task", async () => {
