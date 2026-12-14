@@ -4,7 +4,11 @@ import {
   TERMINAL_RECORD_RETENTION_MS,
   type TerminalExecutionRecord,
 } from "../terminal-execution-record";
-import { PtySessionManager, MAX_BUFFER_BYTES } from "../pty-session-manager";
+import {
+  PtySessionManager,
+  MAX_BUFFER_BYTES,
+  START_CHECKPOINT_DELAY_MS,
+} from "../pty-session-manager";
 import { createCommandSessionHandle } from "../command-session-handle";
 
 function sandboxFixture() {
@@ -724,6 +728,79 @@ describe("terminal execution records", () => {
       expect(save.mock.calls.length).toBeLessThanOrEqual(2);
     } finally {
       release();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  it("defers the start checkpoint for fast commands and persists running state after the delay", async () => {
+    jest.useFakeTimers();
+    const { sandbox } = sandboxFixture();
+    const store = createTerminalRecordStore(sandbox, "u", "deferred-start");
+    const manager = new PtySessionManager();
+    try {
+      // Fast command completes before START_CHECKPOINT_DELAY_MS: only one write.
+      const fastHandle = createCommandSessionHandle({ kill: async () => true });
+      const fastSession = await manager.create("deferred-start", {
+        createHandle: async () => fastHandle,
+        cols: 120,
+        rows: 30,
+        kind: "command",
+        sandboxIdentity: "e2b",
+        originalCommand: "echo fast",
+        executionRecord: {
+          ...store,
+          pruneOnStart: false,
+          sandboxInstance: "e2b:sandbox-one",
+          artifactPaths: [],
+        },
+      });
+      await jest.advanceTimersByTimeAsync(100);
+      expect(sandbox.files.write).not.toHaveBeenCalled();
+      fastHandle.emitText("fast\n");
+      fastHandle.resolveExit(0);
+      await jest.advanceTimersByTimeAsync(0);
+      await manager.forget("deferred-start", fastSession.sessionId);
+      expect(sandbox.files.write).toHaveBeenCalledTimes(1);
+      expect(await store.read(fastSession.sessionId)).toMatchObject({
+        status: "completed",
+        exitCode: 0,
+        output: "fast\n",
+      });
+
+      // Slow command persists a running checkpoint once the delay elapses.
+      sandbox.files.write.mockClear();
+      const slowHandle = createCommandSessionHandle({ kill: async () => true });
+      const slowSession = await manager.create("deferred-start", {
+        createHandle: async () => slowHandle,
+        cols: 120,
+        rows: 30,
+        kind: "command",
+        sandboxIdentity: "e2b",
+        originalCommand: "sleep 10",
+        executionRecord: {
+          ...store,
+          pruneOnStart: false,
+          sandboxInstance: "e2b:sandbox-one",
+          artifactPaths: [],
+        },
+      });
+      await jest.advanceTimersByTimeAsync(START_CHECKPOINT_DELAY_MS);
+      expect(sandbox.files.write).toHaveBeenCalledTimes(1);
+      expect(await store.read(slowSession.sessionId)).toMatchObject({
+        status: "running",
+        exitCode: null,
+      });
+      slowHandle.resolveExit(0);
+      await jest.advanceTimersByTimeAsync(0);
+      await manager.forget("deferred-start", slowSession.sessionId);
+      expect(sandbox.files.write).toHaveBeenCalledTimes(2);
+      expect(await store.read(slowSession.sessionId)).toMatchObject({
+        status: "completed",
+        exitCode: 0,
+      });
+    } finally {
+      await manager.closeAll("deferred-start");
       jest.clearAllTimers();
       jest.useRealTimers();
     }

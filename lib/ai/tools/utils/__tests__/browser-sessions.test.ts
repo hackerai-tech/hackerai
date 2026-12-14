@@ -346,6 +346,16 @@ describe("managed browser ownership", () => {
     await Promise.all(owners.map((owner) => owner.cleanup()));
   });
 
+  it("reports prepared session state only while a sandbox namespace is active", async () => {
+    const target = sandbox() as unknown as AnySandbox;
+    const owner = new BrowserSessions();
+    expect(owner.hasPreparedSession(target)).toBe(false);
+    await owner.prepare(target, "recognized_browser_command");
+    expect(owner.hasPreparedSession(target)).toBe(true);
+    await owner.cleanup();
+    expect(owner.hasPreparedSession(target)).toBe(false);
+  });
+
   it("shares preparation across simultaneous calls but rejects commands after cleanup", async () => {
     const target = sandbox();
     const owner = new BrowserSessions();

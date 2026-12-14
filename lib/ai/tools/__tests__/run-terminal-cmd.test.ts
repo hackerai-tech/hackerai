@@ -1372,14 +1372,19 @@ exit 7
       },
     };
     const { context } = makeContext({ sandbox: e2b });
-    const prepareBrowser = jest.fn(async () => ({
-      AGENT_BROWSER_SOCKET_DIR: "/dev/shm/test-browser/sockets",
-      HACKERAI_BROWSER_STATE_DIR: "/dev/shm/test-browser/state",
-      PATH: "/tmp/hackerai-browser-000000000000000000000000/bin:/usr/bin",
-    }));
+    let prepared = false;
+    const prepareBrowser = jest.fn(async () => {
+      prepared = true;
+      return {
+        AGENT_BROWSER_SOCKET_DIR: "/dev/shm/test-browser/sockets",
+        HACKERAI_BROWSER_STATE_DIR: "/dev/shm/test-browser/state",
+        PATH: "/tmp/hackerai-browser-000000000000000000000000/bin:/usr/bin",
+      };
+    });
     context.browserSessions = {
       prepare: prepareBrowser,
       hasHandoffScope: jest.fn(() => false),
+      hasPreparedSession: jest.fn(() => prepared),
     } as unknown as NonNullable<ToolContext["browserSessions"]>;
     const tool = createRunTerminalCmd(context);
 
@@ -1478,6 +1483,188 @@ exit 7
     } finally {
       warning.mockRestore();
     }
+  });
+
+  test("skips eager browser gate setup on non-browser Cloud runs until browser usage or indirect reference occurs", async () => {
+    const e2b = makeFakeE2BSandbox();
+    e2b.commands.run = jest.fn(async (command: string, opts?: any) => {
+      if (command === "echo ready") {
+        return { stdout: "ready\n", stderr: "", exitCode: 0 };
+      }
+      if (opts?.background) {
+        return {
+          pid: 902,
+          wait: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+          kill: async () => true,
+        };
+      }
+      return { stdout: "", stderr: "", exitCode: 0 };
+    });
+    const { context } = makeContext({ sandbox: e2b });
+    let prepared = false;
+    const prepareBrowser = jest.fn(async () => {
+      prepared = true;
+      return {
+        AGENT_BROWSER_SOCKET_DIR: "/dev/shm/lazy-browser/sockets",
+        HACKERAI_BROWSER_STATE_DIR: "/dev/shm/lazy-browser/state",
+        PATH: "/tmp/hackerai-browser-222222222222222222222222/bin:/usr/bin",
+      };
+    });
+    context.browserSessions = {
+      prepare: prepareBrowser,
+      hasHandoffScope: () => true,
+      hasPreparedSession: () => prepared,
+    } as unknown as NonNullable<ToolContext["browserSessions"]>;
+    const tool = createRunTerminalCmd(context);
+
+    // Ordinary non-browser command before any browser session: no prepare or guard.sh.
+    await runTool(tool, {
+      command: "echo hello",
+      brief: "run plain command",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    expect(prepareBrowser).not.toHaveBeenCalled();
+    const plainCall = e2b.commands.run.mock.calls.find(
+      ([command]) => command === "echo hello",
+    );
+    expect(plainCall).toBeDefined();
+    expect(plainCall?.[1]).not.toHaveProperty("envs");
+
+    // Indirect / absolute-path reference still triggers gate_only + guard.sh.
+    await runTool(tool, {
+      command: "/usr/local/bin/agent-browser open https://example.com",
+      brief: "indirect browser path",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    expect(prepareBrowser).toHaveBeenCalledTimes(1);
+    expect(prepareBrowser).toHaveBeenLastCalledWith(e2b, "gate_only");
+    const indirectCall = e2b.commands.run.mock.calls.find(([command]) =>
+      command.includes("/usr/local/bin/agent-browser open https://example.com"),
+    );
+    expect(indirectCall?.[0]).toContain(
+      "source /tmp/hackerai-browser-222222222222222222222222/bin/../guard.sh || exit 75;",
+    );
+
+    // Once prepared, subsequent ordinary commands stay gated.
+    await runTool(tool, {
+      command: "echo after-browser",
+      brief: "subsequent command after browser prepared",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    expect(prepareBrowser).toHaveBeenCalledTimes(2);
+    expect(prepareBrowser).toHaveBeenLastCalledWith(e2b, "gate_only");
+    const afterCall = e2b.commands.run.mock.calls.find(([command]) =>
+      command.includes("echo after-browser"),
+    );
+    expect(afterCall?.[0]).toContain("guard.sh");
+  });
+
+  test("reuses cached Cloud readiness across consecutive commands and reconnects if the cached sandbox dies before dispatch", async () => {
+    const firstSandbox = makeFakeE2BSandbox();
+    firstSandbox.sandboxId = "sandbox-cached-1";
+    let failFirstSandbox = false;
+    firstSandbox.commands.run = jest.fn(async (command: string, opts?: any) => {
+      if (command === "echo ready") {
+        return { stdout: "ready\n", stderr: "", exitCode: 0 };
+      }
+      if (failFirstSandbox) {
+        const err = new Error("Sandbox is probably not running anymore");
+        err.name = "NotFoundError";
+        throw err;
+      }
+      if (opts?.background) {
+        return {
+          pid: 1001,
+          wait: async () => ({ stdout: "ok\n", stderr: "", exitCode: 0 }),
+          kill: async () => true,
+        };
+      }
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+
+    const secondSandbox = makeFakeE2BSandbox();
+    secondSandbox.sandboxId = "sandbox-cached-2";
+    secondSandbox.commands.run = jest.fn(
+      async (command: string, opts?: any) => {
+        if (command === "echo ready") {
+          return { stdout: "ready\n", stderr: "", exitCode: 0 };
+        }
+        if (opts?.background) {
+          return {
+            pid: 1002,
+            wait: async () => ({
+              stdout: "recovered\n",
+              stderr: "",
+              exitCode: 0,
+            }),
+            kill: async () => true,
+          };
+        }
+        return { stdout: "recovered\n", stderr: "", exitCode: 0 };
+      },
+    );
+
+    let activeSandbox: any = firstSandbox;
+    const { context, sandboxManager } = makeContext({ sandbox: firstSandbox });
+    sandboxManager.getSandbox = jest.fn(async () => ({
+      sandbox: activeSandbox,
+    }));
+    sandboxManager.resetSandbox = jest.fn(async () => {
+      activeSandbox = secondSandbox;
+    });
+    const tool = createRunTerminalCmd(context);
+
+    // First command probes readiness once.
+    const first = await runTool(tool, {
+      command: "echo one",
+      brief: "first command",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    expect(first).toMatchObject({ result: { exitCode: 0 } });
+
+    // Second command within TTL skips echo ready.
+    const second = await runTool(tool, {
+      command: "echo two",
+      brief: "second command",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    expect(second).toMatchObject({ result: { exitCode: 0 } });
+    expect(
+      firstSandbox.commands.run.mock.calls.filter(
+        ([command]) => command === "echo ready",
+      ),
+    ).toHaveLength(1);
+
+    // Sandbox dies before dispatch on third command: resets, reconnects, runs on replacement.
+    failFirstSandbox = true;
+    const third = await runTool(tool, {
+      command: "echo three",
+      brief: "third command after sandbox pause",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    expect(sandboxManager.resetSandbox).toHaveBeenCalledWith(
+      "terminal_health_check_failed",
+    );
+    expect(
+      secondSandbox.commands.run.mock.calls.filter(
+        ([command]) => command === "echo ready",
+      ),
+    ).toHaveLength(1);
+    expect(third).toMatchObject({
+      result: { exitCode: 0, output: expect.stringContaining("recovered") },
+    });
   });
 
   test("injects the idle timeout into cloud interactive browser shells", async () => {

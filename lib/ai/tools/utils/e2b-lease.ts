@@ -35,6 +35,24 @@ const logLeaseFailure = (
   );
 };
 
+const lastLeaseRefreshedAt = new WeakMap<Sandbox, number>();
+const activeRunHeartbeats = new Set<() => Sandbox | null>();
+
+export const markE2BSandboxLeaseFresh = (sandbox: Sandbox): void => {
+  lastLeaseRefreshedAt.set(sandbox, Date.now());
+};
+
+const hasActiveRunLeaseHeartbeat = (sandbox: Sandbox): boolean => {
+  for (const getActiveSandbox of activeRunHeartbeats) {
+    try {
+      if (getActiveSandbox() === sandbox) return true;
+    } catch {
+      // Ignore failures from unrelated heartbeat getters.
+    }
+  }
+  return false;
+};
+
 export const refreshE2BSandboxLease = async (
   sandbox: Sandbox,
 ): Promise<number> => {
@@ -44,6 +62,7 @@ export const refreshE2BSandboxLease = async (
   await sandbox.setTimeout(BASH_SANDBOX_AUTOPAUSE_TIMEOUT, {
     requestTimeoutMs: E2B_SANDBOX_LEASE_REQUEST_TIMEOUT_MS,
   });
+  markE2BSandboxLeaseFresh(sandbox);
   return BASH_SANDBOX_AUTOPAUSE_TIMEOUT;
 };
 
@@ -54,6 +73,14 @@ export const refreshE2BSandboxLeaseBestEffort = async (
     logFailure?: boolean;
   },
 ): Promise<boolean> => {
+  if (
+    (options.source === "default_manager_cache" ||
+      options.source === "hybrid_manager_cache") &&
+    Date.now() - (lastLeaseRefreshedAt.get(sandbox) ?? -Infinity) <
+      E2B_SANDBOX_LEASE_HEARTBEAT_INTERVAL_MS
+  ) {
+    return true;
+  }
   try {
     await refreshE2BSandboxLease(sandbox);
     return true;
@@ -78,6 +105,7 @@ export const refreshE2BSandboxLeaseBestEffort = async (
 export const releaseE2BSandboxIdleLeaseBestEffort = async (
   sandbox: Sandbox,
 ): Promise<boolean> => {
+  lastLeaseRefreshedAt.delete(sandbox);
   try {
     await sandbox.setTimeout(E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS, {
       requestTimeoutMs: E2B_SANDBOX_LEASE_REQUEST_TIMEOUT_MS,
@@ -130,9 +158,11 @@ export const startE2BSandboxLeaseHeartbeat = (
   (
     heartbeat as ReturnType<typeof setInterval> & { unref?: () => void }
   ).unref?.();
+  if (source === "run_heartbeat") activeRunHeartbeats.add(getSandbox);
 
   return {
     stop: async () => {
+      if (source === "run_heartbeat") activeRunHeartbeats.delete(getSandbox);
       clearInterval(heartbeat);
       await refreshInFlight;
     },
@@ -144,6 +174,9 @@ export const withE2BSandboxLeaseHeartbeat = async <T>(
   sandbox: Sandbox,
   operation: () => Promise<T>,
 ): Promise<T> => {
+  if (hasActiveRunLeaseHeartbeat(sandbox)) {
+    return await operation();
+  }
   const heartbeat = startE2BSandboxLeaseHeartbeat(
     () => sandbox,
     "foreground_heartbeat",
