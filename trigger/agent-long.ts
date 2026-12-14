@@ -3330,6 +3330,8 @@ export const agentLongTask = task({
               }
             };
             let approvalSandboxManager: SandboxManager | undefined;
+            let suspendE2BLeaseForWait: (() => Promise<void>) | undefined;
+            let resumeE2BLeaseAfterWait: (() => void) | undefined;
             const resolveApprovalSandboxIdentity = async () => {
               if (!approvalSandboxManager) {
                 throw new Error("Sandbox manager is unavailable for approval");
@@ -3368,6 +3370,12 @@ export const agentLongTask = task({
                       await releaseFreeRunLockOnce();
                     }
                   : undefined,
+              onWaitSuspend: async () => {
+                await suspendE2BLeaseForWait?.();
+              },
+              onWaitResume: () => {
+                resumeE2BLeaseAfterWait?.();
+              },
               revalidateAfterSuspend: revalidateAfterApprovalSuspend,
               revalidateAfterAutoReview,
               autoReviewAssignment,
@@ -3434,6 +3442,8 @@ export const agentLongTask = task({
               getSandboxSessionUsage,
               releaseE2BSandboxIdleLease,
               stopE2BSandboxRunLeaseHeartbeat,
+              suspendE2BSandboxLeaseForWait,
+              resumeE2BSandboxLeaseAfterWait,
               cleanupBrowserSessions: cleanupToolBrowsers,
               loadSavedLogins,
               setCurrentModelName,
@@ -3534,6 +3544,12 @@ export const agentLongTask = task({
                       subscription === "free"
                         ? releaseFreeRunLockOnce
                         : undefined,
+                    onWaitSuspend: async () => {
+                      await suspendE2BLeaseForWait?.();
+                    },
+                    onWaitResume: () => {
+                      resumeE2BLeaseAfterWait?.();
+                    },
                     pauseActiveTime: runtimeBudget.pause,
                     resumeActiveTime: runtimeBudget.resume,
                     abortRun: (outcome) =>
@@ -3633,6 +3649,8 @@ export const agentLongTask = task({
               runReporting.setGeneralDelegationAvailable();
             cleanupBrowserSessions = cleanupToolBrowsers;
             approvalSandboxManager = sandboxManager;
+            suspendE2BLeaseForWait = suspendE2BSandboxLeaseForWait;
+            resumeE2BLeaseAfterWait = resumeE2BSandboxLeaseAfterWait;
             stopLocalConnectionWatch = sandboxManager.stopOnLocalDisconnect?.(
               (error) => {
                 // A side-table lookup proves construction without invoking

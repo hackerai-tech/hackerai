@@ -140,10 +140,14 @@ const buildRequester = ({
   approvalSessionWaits = createAgentApprovalSessionWaits(),
   signal = new AbortController().signal,
   onApprovalExpired = jest.fn(),
+  onWaitSuspend,
+  onWaitResume,
 }: {
   approvalSessionWaits?: ReturnType<typeof createAgentApprovalSessionWaits>;
   signal?: AbortSignal;
   onApprovalExpired?: () => void;
+  onWaitSuspend?: () => Promise<void>;
+  onWaitResume?: () => void;
 } = {}) => {
   const onPostWaitAuthorizationDenied = jest.fn();
   const writer = {
@@ -186,6 +190,8 @@ const buildRequester = ({
     onAutoReviewCircuitBreaker: jest.fn(),
     onPostWaitAuthorizationDenied,
     onApprovalExpired,
+    onWaitSuspend,
+    onWaitResume,
   });
   if (!requester) throw new Error("Expected an approval requester");
   return {
@@ -1284,5 +1290,30 @@ describe("host command guard approvals", () => {
     expect(mockReviewAgentToolAction).not.toHaveBeenCalled();
     expect(slotClaims()).toBe(1);
     expect(result.settled).toBe(false);
+  });
+
+  it("calls onWaitSuspend before waiting for approval and pairs onWaitResume after decision even if suspend throws", async () => {
+    const events: string[] = [];
+    const onWaitSuspend = jest.fn(async () => {
+      events.push("suspend");
+      throw new Error("best-effort lease release failed");
+    });
+    const onWaitResume = jest.fn(() => {
+      events.push("resume");
+    });
+    const { requester } = buildRequester({ onWaitSuspend, onWaitResume });
+
+    const pending = track(requester(request));
+    await flush();
+    expect(events).toEqual(["suspend"]);
+    expect(mockSessionWait).toHaveBeenCalledTimes(1);
+
+    mockSessionWaits[0].resolve({
+      ok: true,
+      output: signedDecision(pendingApprovalId(), "approve"),
+    });
+    await flush();
+    expect(pending.value).toMatchObject({ approved: true });
+    expect(events).toEqual(["suspend", "resume"]);
   });
 });

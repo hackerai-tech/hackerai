@@ -9,6 +9,7 @@ import {
   assertCloudWorkspaceAvailable,
   readCloudWorkspaceState,
 } from "@/lib/ai/tools/utils/cloud-workspace-guard";
+import { E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS } from "@/lib/ai/tools/utils/e2b-lease";
 
 jest.mock("@e2b/code-interpreter", () => ({
   Sandbox: { list: jest.fn(), getInfo: jest.fn(), connect: jest.fn() },
@@ -233,6 +234,24 @@ it("reads without changing a running Agent's sandbox timeout", async () => {
   expect(jest.mocked(Sandbox.connect).mock.calls[0][1]).not.toHaveProperty(
     "timeoutMs",
   );
+});
+
+it("applies the short idle-release timeout only when resuming a paused workspace", async () => {
+  jest.mocked(Sandbox.getInfo).mockResolvedValue({
+    sandboxId: "sandbox",
+    state: "paused",
+    metadata: { userID: "owner", template: "terminal-agent-sandbox" },
+  } as any);
+
+  await accessCloudWorkspaceFiles(
+    "owner",
+    "us-east-1",
+    input({ sandboxId: "sandbox", action: "resume" }),
+  );
+
+  expect(jest.mocked(Sandbox.connect).mock.calls[0][1]).toMatchObject({
+    timeoutMs: E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS,
+  });
 });
 
 it("returns a 0-byte unchanged preview when knownRevision matches", async () => {

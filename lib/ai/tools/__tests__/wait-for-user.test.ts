@@ -35,6 +35,8 @@ const execute = async (
     signal?: AbortSignal;
     abortRun?: (outcome: "timed_out" | "failed") => void;
     beforeSuspend?: () => Promise<void>;
+    onWaitSuspend?: () => Promise<void>;
+    onWaitResume?: () => void;
     pauseActiveTime?: () => void;
     resumeActiveTime?: () => void;
     revalidateAfterSuspend?: (toolCallId: string) => Promise<void>;
@@ -244,6 +246,59 @@ describe("wait_for_user", () => {
         expect(identity).toEqual(contextToIdentity("tool-1"));
     },
   );
+
+  it("suspends the E2B lease right before waiting and resumes it on wake, even if suspend rejects", async () => {
+    const order: string[] = [];
+    const onWaitSuspend = jest.fn(async () => {
+      order.push("suspend");
+      throw new Error("e2b setTimeout failed");
+    });
+    const onWaitResume = jest.fn(() => {
+      order.push("resume");
+    });
+    forToken.mockImplementation(async () => {
+      order.push("wait");
+      return {
+        ok: true,
+        output: {
+          chatId: "chat-1",
+          userId: "user-1",
+          runId: "run-1",
+          toolCallId: "tool-1",
+          replyId: "reply-1",
+          text: "Continue",
+        },
+      };
+    });
+
+    await expect(
+      execute({}, { onWaitSuspend, onWaitResume }),
+    ).resolves.toMatchObject({
+      success: true,
+      wait_outcome: "message_arrived",
+      reply: "Continue",
+    });
+
+    expect(order).toEqual(["suspend", "wait", "resume"]);
+    expect(onWaitSuspend).toHaveBeenCalledTimes(1);
+    expect(onWaitResume).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not suspend the E2B lease when beforeSuspend fails", async () => {
+    const onWaitSuspend = jest.fn(async () => {});
+    const onWaitResume = jest.fn();
+    const beforeSuspend = jest.fn(async () => {
+      throw new Error("lock release failed");
+    });
+
+    await expect(
+      execute({}, { beforeSuspend, onWaitSuspend, onWaitResume }),
+    ).rejects.toThrow("lock release failed");
+
+    expect(onWaitSuspend).not.toHaveBeenCalled();
+    expect(onWaitResume).not.toHaveBeenCalled();
+    expect(forToken).not.toHaveBeenCalled();
+  });
 });
 
 // The product stop must wake only this invocation's token, wait for the

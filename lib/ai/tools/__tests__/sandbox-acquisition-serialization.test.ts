@@ -719,4 +719,120 @@ describe("sandbox acquisition serialization", () => {
       setHandlerSpy.mockRestore();
     }
   });
+
+  it("pauses the run lease heartbeat and releases E2B idle lease during waits, then restarts after resume", async () => {
+    const stopFirst = jest.fn(async () => {});
+    const stopSecond = jest.fn(async () => {});
+    mockStartLeaseHeartbeat
+      .mockReturnValueOnce({ stop: stopFirst })
+      .mockReturnValueOnce({ stop: stopSecond });
+    const e2bSandbox = { provider: "e2b", sandboxId: "e2b-wait" };
+    mockIsE2BSandbox.mockImplementation((s: unknown) => s === e2bSandbox);
+
+    const created = createTools(
+      "user-1",
+      "chat-1",
+      {} as never,
+      "agent",
+      {} as never,
+      undefined,
+      true,
+      undefined,
+      "e2b",
+      "service-key",
+      undefined,
+      undefined,
+      "pro",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "run-wait",
+      undefined,
+      { keepE2BLeaseAliveForRun: true },
+    );
+
+    mockTrackSandboxUsage?.(e2bSandbox);
+    expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(1);
+
+    await created.suspendE2BSandboxLeaseForWait();
+    expect(stopFirst).toHaveBeenCalledTimes(1);
+    expect(mockReleaseIdleLease).toHaveBeenCalledWith(e2bSandbox);
+
+    // Nested wait does not restart the heartbeat prematurely when only one resumes.
+    await created.suspendE2BSandboxLeaseForWait();
+    created.resumeE2BSandboxLeaseAfterWait();
+    expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(1);
+
+    created.resumeE2BSandboxLeaseAfterWait();
+    expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(2);
+
+    await created.stopE2BSandboxRunLeaseHeartbeat();
+    expect(stopSecond).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases a late-published E2B client during a wait and joins an in-flight suspension heartbeat stop at run end", async () => {
+    let resolveStop!: () => void;
+    const stopPromise = new Promise<void>((resolve) => {
+      resolveStop = resolve;
+    });
+    const stopFirst = jest.fn(() => stopPromise);
+    mockStartLeaseHeartbeat.mockReturnValueOnce({ stop: stopFirst });
+    const firstSandbox = { provider: "e2b", sandboxId: "e2b-first" };
+    const lateSandbox = { provider: "e2b", sandboxId: "e2b-late" };
+    mockIsE2BSandbox.mockImplementation(
+      (s: unknown) => s === firstSandbox || s === lateSandbox,
+    );
+
+    const created = createTools(
+      "user-1",
+      "chat-1",
+      {} as never,
+      "agent",
+      {} as never,
+      undefined,
+      true,
+      undefined,
+      "e2b",
+      "service-key",
+      undefined,
+      undefined,
+      "pro",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "run-wait-race",
+      undefined,
+      { keepE2BLeaseAliveForRun: true },
+    );
+
+    mockTrackSandboxUsage?.(firstSandbox);
+    const suspendPromise = created.suspendE2BSandboxLeaseForWait();
+
+    // A late client published while suspended must get its idle lease shortened immediately.
+    mockTrackSandboxUsage?.(lateSandbox);
+    expect(mockReleaseIdleLease).toHaveBeenCalledWith(lateSandbox);
+    expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(1);
+
+    // Run-end stop must wait for the in-flight suspension heartbeat stop before returning.
+    let runEndStopped = false;
+    const runEndStopPromise = created
+      .stopE2BSandboxRunLeaseHeartbeat()
+      .then(() => {
+        runEndStopped = true;
+      });
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(runEndStopped).toBe(false);
+
+    resolveStop();
+    await Promise.all([suspendPromise, runEndStopPromise]);
+    expect(runEndStopped).toBe(true);
+  });
 });

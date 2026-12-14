@@ -55,6 +55,7 @@ jest.mock("../utils/sandbox-file-uploader", () => ({
 import { phLogger } from "@/lib/posthog/server";
 import { CommandExitError, InvalidArgumentError } from "@e2b/code-interpreter";
 import { convertToModelMessages, type UIMessage } from "ai";
+import { AGENT_BROWSER_IDLE_TIMEOUT_MS } from "../utils/agent-browser-runtime";
 import { createRunTerminalCmd } from "../run-terminal-cmd";
 import { getAgentApprovalSandboxIdentity } from "../utils/sandbox-fallback";
 import { MAX_COMMAND_EXECUTION_TIME } from "../utils/sandbox-command-options";
@@ -1431,7 +1432,7 @@ exit 7
 
     expect(browserCall?.[1]).toMatchObject({
       envs: {
-        AGENT_BROWSER_IDLE_TIMEOUT_MS: "900000",
+        AGENT_BROWSER_IDLE_TIMEOUT_MS: String(AGENT_BROWSER_IDLE_TIMEOUT_MS),
         AGENT_BROWSER_SOCKET_DIR: "/dev/shm/test-browser/sockets",
         HACKERAI_BROWSER_STATE_DIR: "/dev/shm/test-browser/state",
         PATH: "/tmp/hackerai-browser-000000000000000000000000/bin:/usr/bin",
@@ -1730,7 +1731,9 @@ exit 7
     expect(mockCreateE2BPtyHandle).toHaveBeenCalledWith(
       e2b,
       expect.objectContaining({
-        envs: { AGENT_BROWSER_IDLE_TIMEOUT_MS: "900000" },
+        envs: {
+          AGENT_BROWSER_IDLE_TIMEOUT_MS: String(AGENT_BROWSER_IDLE_TIMEOUT_MS),
+        },
       }),
     );
     expect(mockPhEvent).toHaveBeenCalledWith(
@@ -1814,7 +1817,7 @@ exit 7
       e2b,
       expect.objectContaining({
         envs: {
-          AGENT_BROWSER_IDLE_TIMEOUT_MS: "900000",
+          AGENT_BROWSER_IDLE_TIMEOUT_MS: String(AGENT_BROWSER_IDLE_TIMEOUT_MS),
           AGENT_BROWSER_SOCKET_DIR: "/dev/shm/owned-browser/sockets",
           AGENT_BROWSER_CONFIG: "/dev/shm/owned-browser/config.json",
           PATH: "/tmp/hackerai-browser-111111111111111111111111/bin:/usr/bin",
