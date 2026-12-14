@@ -1,4 +1,9 @@
-import { LocalFileRequestError } from "../local-sandbox-errors";
+import {
+  LocalFileRequestError,
+  markDesktopStopUnconfirmed,
+  NativePathResolutionError,
+} from "../local-sandbox-errors";
+import { persistenceCommandError } from "../persistence-failure";
 import { createHash } from "node:crypto";
 import { describe, expect, it, jest } from "@jest/globals";
 import { phLogger } from "@/lib/posthog/server";
@@ -420,6 +425,106 @@ describe("saveFullOutputToFile", () => {
     infoSpy.mockRestore();
     jest.useRealTimers();
   });
+
+  // HAC-311: the relay marks an error only from its own receipt of Desktop's
+  // native stop-unconfirmed frame. A second save would hit the same blocked
+  // setup command. Unmarked twins still retry.
+  it.each([
+    [
+      "native path resolution",
+      () =>
+        new NativePathResolutionError("command_failed", {
+          commandId: "0f8fad5b-d9cb-469f-a165-70867728950e",
+          receiverMode: "desktop_isolated",
+        }),
+    ],
+    [
+      "shell persistence command",
+      () =>
+        persistenceCommandError("Failed to create directory", {
+          exitCode: -1,
+          stderr: "PRIVATE /Users/someone/project stderr",
+        }),
+    ],
+  ] as const)(
+    "skips the retry only for a %s failure marked stop-unconfirmed",
+    async (_source, createError) => {
+      jest.useFakeTimers();
+      const event = jest.spyOn(phLogger, "event").mockImplementation(() => {});
+      const info = jest.spyOn(console, "info").mockImplementation(() => {});
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const save = async (error: Error) => {
+        const sandbox = createSandbox({
+          sandboxKind: "centrifugo",
+          nativeFileRelay: true,
+        });
+        // A replayed write would succeed, exposing any false recovery.
+        sandbox.files.write
+          .mockRejectedValueOnce(error)
+          .mockResolvedValueOnce(undefined);
+        const terminalWriter = jest.fn(async () => undefined);
+        const message = saveTruncatedOutput({
+          handler: {
+            wasTruncated: () => true,
+            getFullOutput: () => "PRIVATE output",
+            wasFullOutputCapped: () => false,
+          } as any,
+          sandbox: sandbox as any,
+          terminalWriter,
+          scopeId: CHAT_ID,
+        });
+        await jest.advanceTimersByTimeAsync(250);
+        return { message: await message, writes: sandbox.files.write };
+      };
+      try {
+        const control = createError();
+        expect(classifyTerminalOutputPersistenceFailure(control)).toBe(
+          "unknown",
+        );
+        const unmarked = await save(control);
+        expect(unmarked.writes).toHaveBeenCalledTimes(2);
+        expect(unmarked.message).not.toBe(FULL_OUTPUT_SAVE_FAILED_MESSAGE);
+        expect(event.mock.calls.at(-1)?.[1]).toMatchObject({
+          result: "recovered",
+          retry_decision: "retried",
+          attempt_count: 2,
+        });
+        expect(event.mock.calls.at(-1)?.[1]).not.toHaveProperty(
+          "desktop_stop_unconfirmed",
+        );
+
+        event.mockClear();
+        info.mockClear();
+        warn.mockClear();
+        const marked = await save(markDesktopStopUnconfirmed(createError()));
+        expect(marked.writes).toHaveBeenCalledTimes(1);
+        expect(marked.message).toBe(FULL_OUTPUT_SAVE_FAILED_MESSAGE);
+        expect(event.mock.calls).toHaveLength(1);
+        const [name, fields] = event.mock.calls[0];
+        expect(name).toBe("terminal_output_persistence_result");
+        expect(fields).toMatchObject({
+          provider: "desktop",
+          result: "failed",
+          failure_category: "unknown",
+          retry_decision: "not_retryable",
+          attempt_count: 1,
+          desktop_stop_unconfirmed: true,
+        });
+        expect(info).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledTimes(1);
+        const logged = JSON.parse(warn.mock.calls[0][0] as string);
+        expect(logged).toMatchObject({ desktop_stop_unconfirmed: true });
+        expect(JSON.stringify([event.mock.calls, logged])).not.toMatch(
+          /PRIVATE|someone|0f8fad5b/,
+        );
+      } finally {
+        event.mockRestore();
+        info.mockRestore();
+        warn.mockRestore();
+        jest.useRealTimers();
+      }
+    },
+  );
 
   it("classifies inactive desktop connections as relay unavailable", () => {
     expect(

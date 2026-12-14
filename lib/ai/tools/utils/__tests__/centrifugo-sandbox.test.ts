@@ -3,6 +3,7 @@ import {
   recordAttachmentDownloadFailure,
 } from "../attachment-download-diagnostics";
 import { AcknowledgedCommandOutput } from "@/packages/local/src/acknowledged-command-output";
+import { saveFullOutputToFile } from "../terminal-output-saver";
 import { IncompleteFileWriteError } from "../incomplete-file-write";
 import { phLogger } from "@/lib/posthog/server";
 import { emitPostHogLog } from "@/lib/posthog/logs";
@@ -6097,13 +6098,13 @@ describe("CentrifugoSandbox", () => {
           .filter(([tag]) => tag === "[local-command]")
           .map(([, value]) => JSON.parse(value))
           .filter((record) => record.event === "local_command_error_received");
-      const emitErrorFrame = async () => {
+      const emitErrorFrame = async (message = "spawn failed") => {
         await jest.advanceTimersByTimeAsync(0);
         const sub = mockSubscriptions[0];
         sub.emit("subscribed");
         await jest.advanceTimersByTimeAsync(0);
         sub.emit("publication", {
-          data: { commandId: FIXED_UUID, ...errorOf("spawn failed") },
+          data: { commandId: FIXED_UUID, ...errorOf(message) },
         });
         return sub;
       };
@@ -6517,6 +6518,23 @@ describe("CentrifugoSandbox", () => {
         (sandbox as any).shellKind = "bash";
         return sandbox;
       };
+      it.each(["shell_detection", "path_conversion"] as const)(
+        "does not dispatch a second full-output save after Desktop blocks %s",
+        async (stage) => {
+          const sandbox = windowsDesktop(true);
+          if (stage === "shell_detection")
+            (sandbox as any).shellKind = undefined;
+          const save = saveFullOutputToFile(sandbox, "PRIVATE_OUTPUT");
+          await emitErrorFrame(STOP);
+          await jest.advanceTimersByTimeAsync(1000);
+          expect(errorWarnings()).toEqual([
+            expect.objectContaining({ desktop_setup_probe_v1: stage }),
+          ]);
+          expect(mockSubscriptions).toHaveLength(1);
+          await expect(save).resolves.toBeNull();
+        },
+      );
+
       it.each([
         [
           "the file relay probe",
