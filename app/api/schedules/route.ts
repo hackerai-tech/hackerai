@@ -1,4 +1,5 @@
 import { geolocation } from "@vercel/functions";
+import { rejectUnsafeRequest } from "@/lib/security/same-origin-request";
 import { after, NextRequest, NextResponse } from "next/server";
 import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
@@ -298,6 +299,8 @@ const TRACKED_ACTIONS = new Set<string>([
 ]);
 
 export async function POST(req: NextRequest) {
+  const rejected = rejectUnsafeRequest(req, { jsonBody: true });
+  if (rejected) return rejected;
   let tracked: Tracked | undefined;
   const response = await handlePost(req, (fields) => {
     tracked = fields;
@@ -408,7 +411,7 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
         ...(id ? { id } : {}),
         ...(organizationId ? { organizationId } : {}),
         ...(findingId !== undefined && { findingId }),
-        ...(prompt !== undefined && { prompt, agentRun }),
+        ...(prompt !== undefined && { prompt, agentRun, userConfirmed: true }),
       });
       if (findingId !== undefined && definition.timing.type !== "interval")
         captureRetestReminder(userId, RETEST_REMINDER_EVENTS.scheduleCreated, {
@@ -479,7 +482,16 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
             ? "archived"
             : undefined;
     if (!state) return failure("Choose an action.", 400);
-    await db.mutation(api.findingReports.setState, { ...owner, id, state });
+    const confirming =
+      state === "active" && Number.isSafeInteger(body.revision);
+    if (confirming && !(await canUseScheduledAgentRuns(userId, subscription)))
+      return failure("Agent tasks are unavailable for this account.", 403);
+    await db.mutation(api.findingReports.setState, {
+      ...owner,
+      id,
+      state,
+      ...(confirming && { confirmedRevision: body.revision }),
+    });
     return NextResponse.json({ ok: true });
   } catch (error) {
     return handleError(error);

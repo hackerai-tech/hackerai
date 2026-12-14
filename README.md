@@ -22,9 +22,8 @@ Coding agents should start with [AGENTS.md](AGENTS.md).
 ### Prerequisites
 
 The required services below run HackerAI in Ask mode. Everything else is
-optional and can be added later. Without Stripe, `SELF_HOSTED_PLAN=pro` gives
-every account the Pro plan, so each feature works as soon as you configure the
-service it needs. [`.env.local.example`](.env.local.example)
+optional and can be added later. Self-hosted installs can opt into an
+unbilled plan. [`.env.local.example`](.env.local.example)
 groups every variable the same way.
 
 **Required:**
@@ -64,14 +63,14 @@ still works, but expect more refused or watered-down answers.
 
 #### Plans
 
-Without `STRIPE_SECRET_KEY`, nobody can buy a plan, so upgrade, Extra Usage and
-billing controls are hidden and every account gets the plan `SELF_HOSTED_PLAN`
-names: `free`, `pro`, `pro-plus` or `ultra`. `pnpm run setup` and
-`.env.local.example` set it to `pro` in `.env.local` and on your Convex
-deployment. If it is unset, accounts stay Free, so a hosted deployment that
-loses its Stripe key never gives paid plans away.
+Without Stripe, billing controls are hidden. To give users an unbilled
+plan on a self-hosted install, set `SELF_HOSTED_MODE=true` and
+`SELF_HOSTED_PLAN` to `free`, `pro`, `pro-plus` or `ultra` in the app,
+worker and Convex environments. Existing self-hosted installs must also
+opt in. A missing or invalid plan grants no paid access.
 
-Once `STRIPE_SECRET_KEY` is set, `SELF_HOSTED_PLAN` is ignored and plans come
+Set `SELF_HOSTED_MODE=false` everywhere before enabling billing. Once
+`STRIPE_SECRET_KEY` is set, `SELF_HOSTED_PLAN` is ignored and plans come
 only from WorkOS entitlements that WorkOS syncs from Stripe. Set this up only
 when you are working on billing:
 
@@ -84,6 +83,8 @@ when you are working on billing:
    session token.
 3. Set the `STRIPE_*` variables in `.env.local` and on Convex, forward webhooks
    with `stripe listen --forward-to`, then subscribe through the app.
+   For Team Extra Usage, send both `checkout.session.completed` and
+   `checkout.session.async_payment_succeeded` to `/api/team/extra-usage/webhook`.
 
 ### Clone the repo
 

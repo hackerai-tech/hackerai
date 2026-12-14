@@ -6,6 +6,10 @@ jest.mock("../lib/evidenceHolds", () => ({
   evidenceHoldLookup: () => async () => null,
   preserveBeforeOverwrite: async () => undefined,
 }));
+// Ban and reservation-cap checks are covered in fileStorage.reservations.test.ts.
+jest.mock("../lib/suspensionGuards", () => ({
+  assertUserCanAccessChatHistory: async () => undefined,
+}));
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: jest.fn((config: any) => config),
   internalMutation: jest.fn((config: any) => config),
@@ -14,6 +18,9 @@ jest.mock("../lib/serviceFunctions", () => ({
   MutationCtx: {},
 }));
 jest.mock("convex/values", () => ({
+  getDocumentSize:
+    jest.requireActual<typeof import("convex/values")>("convex/values")
+      .getDocumentSize,
   v: {
     id: jest.fn(() => "id"),
     null: jest.fn(() => "null"),
@@ -556,10 +563,11 @@ describe("fileStorage - Aggregate Integration", () => {
         is_attached: false,
       };
       const unique = jest.fn<any>().mockResolvedValue(null);
+      const take = jest.fn<any>().mockResolvedValue([]);
       const mockCtx: any = {
         db: {
           query: jest.fn<any>().mockReturnValue({
-            withIndex: jest.fn<any>().mockReturnValue({ unique }),
+            withIndex: jest.fn<any>().mockReturnValue({ unique, take }),
           }),
           insert: jest.fn<any>().mockResolvedValue(testFileId),
           get: jest.fn<any>().mockResolvedValue(mockFile),
@@ -668,7 +676,9 @@ describe("fileStorage - Aggregate Integration", () => {
       const mockQueryBuilder: any = {
         withIndex: jest.fn<any>().mockReturnThis(),
         order: jest.fn<any>().mockReturnThis(),
-        take: jest.fn<any>().mockResolvedValue(mockFiles),
+        async *[Symbol.asyncIterator]() {
+          yield* mockFiles;
+        },
       };
 
       const mockCtx: any = {

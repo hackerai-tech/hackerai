@@ -1,5 +1,24 @@
 import type { ChatMode } from "@/types/chat";
 import type { LocalDesktopFile } from "@/types/file";
+import { MAX_PROVIDER_IMAGE_SIZE_BYTES } from "./upload-policy";
+
+/** Bind provider-sized image uploads to their bytes without extra PUT headers. */
+export async function imageUploadChecksum(
+  file: File,
+): Promise<string | undefined> {
+  if (
+    !file.type.startsWith("image/") ||
+    file.size > MAX_PROVIDER_IMAGE_SIZE_BYTES ||
+    !globalThis.crypto?.subtle ||
+    !file.arrayBuffer
+  )
+    return undefined;
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    await file.arrayBuffer(),
+  );
+  return btoa(String.fromCharCode(...new Uint8Array(digest)));
+}
 
 /** The committed account and organization an upload was started under. */
 export interface UploadScope {

@@ -69,7 +69,7 @@ const manageSchedulesInputSchema = z
       .max(MAX_AGENT_PROMPT_LENGTH)
       .optional()
       .describe(
-        "Makes the schedule an Agent task: each run sends this prompt to this chat and starts a full Agent run, as if the user sent it. Write it as the user's self-contained request, naming the exact targets. Omit for a read-only Findings report. On update, give it only to change an Agent task's prompt.",
+        "Creates a paused Agent task for this chat. Write a self-contained request naming the exact targets. Only the user can edit or activate it in /schedules. Omit for a read-only Findings report.",
       ),
     cadence: z
       .enum(["once", "interval", "weekly"])
@@ -119,6 +119,7 @@ const manageSchedulesTool = {
   description: `Manage the user's schedules. Two kinds:
 - Agent task (with prompt): each run sends the prompt to this chat and starts a full, unattended Agent run in the cloud sandbox with Full access. It costs usage like any run and stops at a $${SCHEDULED_RUN_CAP_DOLLARS} per-run cap. Repeats at most every 6 hours; at most 3 can be active. Before creating one, confirm with the user the exact targets, that they are authorized to test them on that schedule, and the timing.
 - Findings report (no prompt): periodically posts a read-only summary of the user's saved Findings into its own chat. It runs no Agent work and never contacts targets.
+Agent tasks are created paused. Only the user can edit or activate them in /schedules. Tell the user to review the task there and select Resume to activate it.
 Use it only when the user asks to see, create, change, pause or resume a schedule. Call list first to get schedule ids. The user can also manage schedules at /schedules.`,
   inputSchema: manageSchedulesInputSchema,
 };
@@ -275,8 +276,14 @@ export const createManageSchedules = (
             ? input.prompt !== undefined
             : existing?.prompt !== undefined;
         if (isAgent && action !== "pause") {
-          // Resuming changes no run settings, so any run may do it.
-          if (action !== "resume" && !agentRun) {
+          if (action !== "create") {
+            outcome = "rejected";
+            return failure(
+              "unavailable",
+              "Only the user can edit or resume an Agent task in /schedules.",
+            );
+          }
+          if (!agentRun) {
             outcome = "rejected";
             return failure(
               "unavailable",
@@ -357,9 +364,10 @@ export const createManageSchedules = (
           action,
           schedule_id: id,
           ...(saved && { schedule: describeSchedule(saved) }),
-          ...(isAgent && {
-            note: `Each run posts here as a new message and starts an Agent run, capped at $${SCHEDULED_RUN_CAP_DOLLARS}.`,
-          }),
+          ...(isAgent &&
+            action === "create" && {
+              note: `Saved paused. The user must review this task in /schedules and select Resume. Each run posts here and costs up to $${SCHEDULED_RUN_CAP_DOLLARS}.`,
+            }),
           manage_url: "/schedules",
         };
       } catch (error) {

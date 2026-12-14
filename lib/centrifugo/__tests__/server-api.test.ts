@@ -88,23 +88,36 @@ describe("Centrifugo HTTP Server API client", () => {
       expect(init.signal).toBeInstanceOf(AbortSignal);
     });
 
-    it("cancels the response body and throws on non-2xx HTTP responses", async () => {
-      const cancel = jest.fn().mockResolvedValue(undefined);
-      (global.fetch as jest.Mock).mockResolvedValue({
-        ok: false,
-        status: 503,
-        body: { cancel },
-      });
+    // A 5xx answers a request that was sent and may have been published; a 4xx
+    // is refused before publication, so callers may fail it definitely.
+    it.each([
+      [500, true],
+      [502, true],
+      [503, true],
+      [400, false],
+      [401, false],
+      [413, false],
+    ])(
+      "cancels the body of HTTP %s and reports uncertain delivery: %s",
+      async (status, uncertain) => {
+        const cancel = jest.fn().mockResolvedValue(undefined);
+        (global.fetch as jest.Mock).mockResolvedValue({
+          ok: false,
+          status,
+          body: { cancel },
+        });
 
-      await expect(
-        publishViaCentrifugoServerApi("sandbox:connection:c1#u1", { a: 1 }),
-      ).rejects.toMatchObject({
-        name: "CentrifugoServerApiError",
-        status: 503,
-        timedOut: false,
-      });
-      expect(cancel).toHaveBeenCalledTimes(1);
-    });
+        const caught = await publishViaCentrifugoServerApi(
+          "sandbox:connection:c1#u1",
+          { a: 1 },
+        ).catch((error: unknown) => error);
+
+        expect(caught).toBeInstanceOf(CentrifugoServerApiError);
+        expect(caught).toMatchObject({ status, timedOut: false });
+        expect(isCentrifugoPublishTimeout(caught)).toBe(uncertain);
+        expect(cancel).toHaveBeenCalledTimes(1);
+      },
+    );
 
     it("throws on Centrifugo API-level errors returned with HTTP 200", async () => {
       (global.fetch as jest.Mock).mockResolvedValue({

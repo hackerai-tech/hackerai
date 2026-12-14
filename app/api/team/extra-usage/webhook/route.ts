@@ -25,7 +25,8 @@ const WEBHOOK_LOG_CONTEXT = {
  *
  * Configure this webhook in Stripe Dashboard:
  * - Endpoint URL: https://your-domain.com/api/team/extra-usage/webhook
- * - Events to listen: checkout.session.completed
+ * - Subscribe to checkout.session.completed and checkout.session.async_payment_succeeded.
+ *   Failed or pending payments have no credits to reverse.
  */
 export async function POST(req: NextRequest) {
   const body = await req.text();
@@ -77,18 +78,28 @@ export async function POST(req: NextRequest) {
   }
 
   switch (event.type) {
-    case "checkout.session.completed": {
+    case "checkout.session.completed":
+    case "checkout.session.async_payment_succeeded": {
       const session = event.data.object as Stripe.Checkout.Session;
-      if (session.metadata?.type !== "team_extra_usage_purchase") {
+      // Delayed methods complete Checkout before money settles. Both paid
+      // events and the return page share one Checkout-session receipt.
+      if (
+        session.metadata?.type !== "team_extra_usage_purchase" ||
+        session.payment_status !== "paid"
+      ) {
         return NextResponse.json({ received: true });
       }
 
       const organizationId = session.metadata.organizationId;
       const amountDollars = session.metadata.amountDollars
-        ? parseFloat(session.metadata.amountDollars)
+        ? Number(session.metadata.amountDollars)
         : NaN;
 
-      if (!organizationId || isNaN(amountDollars)) {
+      if (
+        !organizationId ||
+        !Number.isFinite(amountDollars) ||
+        amountDollars <= 0
+      ) {
         console.error(
           "[Team Extra Usage Webhook] Invalid metadata in checkout session:",
           session.id,

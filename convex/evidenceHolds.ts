@@ -6,6 +6,7 @@ import { assertAbuseOperator } from "./lib/abuseResponse";
 import {
   FLAG_HOLD_YEARS,
   BAN_HOLD_YEARS,
+  assertNoEvidenceHold,
   evidenceHoldLookup,
   getEvidenceHold,
   yearsAfter,
@@ -23,6 +24,11 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 // read and write limits even when every one is rewritten.
 const ARCHIVE_ROWS_PER_BATCH = 16;
 const RECEIPTS_PER_BATCH = 100;
+// Longer than either deletion route may run, so a live request keeps its
+// claim. A request that dies without releasing it delays new operator holds
+// on that account by at most this long.
+export const DELETION_CLAIM_MS = 15 * 60 * 1000;
+const MAX_DELETION_CLAIMS_PER_USER = 10;
 
 function boundedReason(reason: string) {
   const trimmed = reason.trim();
@@ -42,6 +48,55 @@ export const isHeldForBackend = query({
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
     return (await getEvidenceHold(ctx.db, args.userId)) !== null;
+  },
+});
+
+/**
+ * Claim the account for a deletion outside Convex (its Cloud workspace, or
+ * the account itself), checking for a hold in the same transaction. Take the
+ * claim just before the first irreversible external step and release it when
+ * the request ends; `place` refuses while a claim is live, so a hold placed
+ * concurrently either refuses this deletion here or waits for it to finish.
+ * Throws the neutral evidence-hold error when the account is held.
+ */
+export const claimDeletionForBackend = mutation({
+  args: { serviceKey: v.string(), userId: v.string() },
+  returns: v.id("evidence_deletion_claims"),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    await assertNoEvidenceHold(ctx.db, args.userId);
+    const now = Date.now();
+    // Oldest first, so claims abandoned by failed requests are removed here.
+    const claims = await ctx.db
+      .query("evidence_deletion_claims")
+      .withIndex("by_user_and_expires_at", (q) => q.eq("user_id", args.userId))
+      .take(MAX_DELETION_CLAIMS_PER_USER + 1);
+    let live = 0;
+    for (const claim of claims)
+      if (claim.expires_at <= now) await ctx.db.delete(claim._id);
+      else live++;
+    if (live >= MAX_DELETION_CLAIMS_PER_USER)
+      throw new Error("Too many deletions are in progress for this account");
+    return await ctx.db.insert("evidence_deletion_claims", {
+      user_id: args.userId,
+      expires_at: now + DELETION_CLAIM_MS,
+    });
+  },
+});
+
+/** End a claim when its request finishes, whether or not deletion succeeded. */
+export const releaseDeletionClaimForBackend = mutation({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    claimId: v.id("evidence_deletion_claims"),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const claim = await ctx.db.get(args.claimId);
+    if (claim?.user_id === args.userId) await ctx.db.delete(claim._id);
+    return null;
   },
 });
 
@@ -78,6 +133,19 @@ export const place = mutation({
         : now + Math.round(args.days) * DAY_MS;
     if (!(expiresAt > now && expiresAt <= yearsAfter(now, BAN_HOLD_YEARS)))
       throw new Error("A hold lasts 1 day to 3 years");
+    // A deletion that already passed its hold check may be destroying data
+    // outside Convex. Placing the hold now would claim preservation it cannot
+    // give, so the operator retries once that step has finished.
+    const deleting = await ctx.db
+      .query("evidence_deletion_claims")
+      .withIndex("by_user_and_expires_at", (q) =>
+        q.eq("user_id", args.userId).gt("expires_at", now),
+      )
+      .first();
+    if (deleting)
+      throw new Error(
+        "This account's data is being deleted; place the hold again in a few minutes",
+      );
     const hold = {
       user_id: args.userId,
       reference: args.reference,

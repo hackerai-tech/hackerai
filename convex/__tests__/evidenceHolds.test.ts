@@ -40,9 +40,11 @@ import { purgeExpiredUnattachedFiles } from "../fileStorage";
 import {
   archiveDocument,
   getEvidenceHold,
+  isEvidenceHoldError,
   preserveBeforeOverwrite,
   yearsAfter,
 } from "../lib/evidenceHolds";
+import { guardContentDeletes } from "../lib/contentDeletionGuard";
 import {
   scheduleFileDeletion,
   scheduleUntrackedFileObjectDeletion,
@@ -212,6 +214,29 @@ describe("which accounts are held", () => {
     });
     await expect(holdOf(fake, "banned")).resolves.not.toBeNull();
   });
+
+  it("finds a ban or fraud warning behind many newer billing disputes", async () => {
+    const fake = database();
+    await suspend(fake, "banned", "security_abuse", { status: "active" });
+    await suspend(fake, "warned", "early_fraud_warning", {
+      status: "resolved",
+      resolved_at: ELEVEN_MONTHS_AGO,
+    });
+    for (const userId of ["banned", "warned", "disputes_only"])
+      for (let i = 0; i < 25; i++)
+        await suspend(fake, userId, "dispute_billing_hold", {
+          status: i % 2 ? "active" : "resolved",
+          resolved_at: NOW - DAY,
+        });
+
+    expect((await holdOf(fake, "banned"))!.preserveUntil).toBeGreaterThan(
+      NOW + 29 * DAY,
+    );
+    await expect(holdOf(fake, "warned")).resolves.toEqual({
+      preserveUntil: yearsAfter(ELEVEN_MONTHS_AGO, 1),
+    });
+    await expect(holdOf(fake, "disputes_only")).resolves.toBeNull();
+  });
 });
 
 describe("scheduled cleanups", () => {
@@ -286,37 +311,93 @@ describe("scheduled cleanups", () => {
     expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps held accounts' unsent uploads and their stored objects", async () => {
+  it("moves held accounts' expired uploads out of the purge until the hold ends", async () => {
     const fake = database();
-    await suspend(fake, "banned", "security_abuse", { status: "active" });
-    const firstHeld = NOW - 3 * DAY;
-    const upload = (userId: string, key: string, createdAt: number) =>
+    await review(fake, "flagged", "in_1", "suspicious", NOW - DAY);
+    const heldUntil = yearsAfter(NOW - DAY, 1);
+    const upload = async (userId: string, key: string, createdAt: number) =>
       fake.db.insert("files", {
         user_id: userId,
+        upload_reservation_id: await fake.db.insert(
+          "file_upload_reservations",
+          { user_id: userId },
+        ),
         is_attached: false,
         s3_key: key,
         _creationTime: createdAt,
       });
-    for (let i = 0; i < 1000; i++)
-      await upload("banned", `held${i}`, firstHeld + i);
+    for (let i = 0; i < 150; i++)
+      await upload("flagged", `held${i}`, NOW - 3 * DAY + i);
     await upload("clean", "clean", NOW - 2 * DAY);
-    const ctx = cronContext(fake);
+    // Production mutations run with this guard; it copies a held row.
+    const db = guardContentDeletes(fake.db as any, {
+      visibility: "internal",
+      functionName: async () => "fileStorage:purgeExpiredUnattachedFiles",
+    });
+    const ctx = cronContext({ ...fake, db } as Fake);
 
     await run(crons.runPurge, ctx, {});
-    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(0, "crons.runPurge", {
-      after: firstHeld + 999,
-    });
-    await run(crons.runPurge, ctx, ctx.scheduler.runAfter.mock.calls[0][2]);
 
-    const keys = fake.tables.files.map((file) => file.s3_key);
-    expect(keys).toHaveLength(1000);
-    expect(keys).not.toContain("clean");
+    // Nothing is left for later runs to read again.
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+    expect(fake.tables.files).toEqual([]);
+    expect(fake.tables.file_upload_reservations).toEqual([]);
     expect(fake.scheduler.runAfter).toHaveBeenCalledTimes(1);
     expect(fake.scheduler.runAfter).toHaveBeenCalledWith(
       0,
       "s3Cleanup.deleteS3ObjectAction",
       { s3Key: "clean" },
     );
+    // The held rows and objects are kept until the hold ends.
+    expect(fake.tables.data_hold_archive).toHaveLength(150);
+    expect(fake.tables.pendingFileDeletions).toHaveLength(150);
+    for (const kept of [
+      ...fake.tables.data_hold_archive.map((row) => row.preserve_until),
+      ...fake.tables.pendingFileDeletions.map((row) => row.held_until),
+    ])
+      expect(kept).toBe(heldUntil);
+
+    // The daily maintenance then deletes both.
+    jest.spyOn(Date, "now").mockReturnValue(heldUntil + 1);
+    fake.scheduler.runAfter.mockClear();
+    while (
+      (await run(holds.releaseHeldFileDeletions, fake, { limit: 100 })).released
+    );
+    while ((await run(holds.purgeExpiredArchive, fake, { limit: 16 })).deleted);
+    expect(fake.scheduler.runAfter).toHaveBeenCalledTimes(150);
+    expect(fake.scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      "s3Cleanup.deleteTrackedS3Object",
+      { deletionId: fake.tables.pendingFileDeletions[0]._id },
+    );
+    expect(fake.tables.data_hold_archive).toEqual([]);
+  });
+
+  it("stops a purge batch once it has copied enough held bytes", async () => {
+    const fake = database();
+    await review(fake, "flagged", "in_1", "suspicious", NOW - DAY);
+    for (let i = 0; i < 6; i++)
+      await fake.db.insert("files", {
+        user_id: "flagged",
+        is_attached: false,
+        content: "x".repeat(900_000),
+        _creationTime: NOW - 3 * DAY + i,
+      });
+    const batch = (after?: number) =>
+      run(purgeExpiredUnattachedFiles, fake, {
+        cutoffTimeMs: NOW - DAY,
+        after,
+      });
+
+    const first = await batch();
+    expect(first).toEqual({
+      deletedCount: 5,
+      resumeAfter: NOW - 3 * DAY + 4,
+    });
+    await expect(batch(first.resumeAfter)).resolves.toEqual({
+      deletedCount: 1,
+      resumeAfter: null,
+    });
   });
 });
 
@@ -517,6 +598,64 @@ describe("operator holds", () => {
     await expect(holdOf(fake, "flagged")).resolves.toEqual({
       preserveUntil: yearsAfter(NOW + DAY, 1),
     });
+  });
+
+  it("serializes a new hold with a deletion that has passed its hold check", async () => {
+    const fake = database();
+    const claim = (userId = "flagged") =>
+      run(holds.claimDeletionForBackend, fake, {
+        serviceKey: "service",
+        userId,
+      });
+    const releaseClaim = (claimId: string, userId = "flagged") =>
+      run(holds.releaseDeletionClaimForBackend, fake, {
+        serviceKey: "service",
+        userId,
+        claimId,
+      });
+
+    const deleting = await claim();
+    await expect(place(fake)).rejects.toThrow("being deleted");
+    expect(fake.tables.data_holds ?? []).toEqual([]);
+    // Only the request that claimed the account can end its claim.
+    await releaseClaim(deleting, "other");
+    await expect(place(fake)).rejects.toThrow("being deleted");
+    // Another account's deletion does not block this hold.
+    await place(fake, { userId: "other", reference: "case-2" });
+
+    // Once the deletion step has ended, the hold is placed and refuses the
+    // next deletion, such as a retry, before anything else is destroyed.
+    await releaseClaim(deleting);
+    await place(fake);
+    expect(isEvidenceHoldError(await claim().catch((error) => error))).toBe(
+      true,
+    );
+  });
+
+  it("lets a hold be placed after a failed request's claim expires", async () => {
+    const fake = database();
+    await run(holds.claimDeletionForBackend, fake, {
+      serviceKey: "service",
+      userId: "flagged",
+    });
+    jest.spyOn(Date, "now").mockReturnValue(NOW + holds.DELETION_CLAIM_MS);
+
+    await expect(place(fake)).resolves.toEqual(expect.any(String));
+    // A later claim also removes the abandoned one.
+    await run(holds.release, fake, {
+      ...operator,
+      userId: "flagged",
+      reason: "Resolved",
+    });
+    await run(holds.claimDeletionForBackend, fake, {
+      serviceKey: "service",
+      userId: "flagged",
+    });
+    expect(fake.tables.evidence_deletion_claims).toEqual([
+      expect.objectContaining({
+        expires_at: NOW + 2 * holds.DELETION_CLAIM_MS,
+      }),
+    ]);
   });
 
   it("frees kept copies and files on release, keeping what a ban still holds", async () => {

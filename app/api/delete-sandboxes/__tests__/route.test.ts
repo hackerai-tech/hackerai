@@ -10,8 +10,12 @@ import {
   CloudWorkspaceUnavailableError,
 } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
-import { getEvidenceHoldRefusal } from "@/lib/evidence-holds";
+import {
+  claimEvidenceDeletion,
+  getEvidenceHoldRefusal,
+} from "@/lib/evidence-holds";
 import { ChatSDKError } from "@/lib/errors";
+import { ConvexError } from "convex/values";
 import { POST } from "../route";
 
 jest.mock("next/server", () => ({ after: jest.fn() }));
@@ -37,8 +41,12 @@ jest.mock("@/lib/api/agent-deletion-cleanup", () => ({
 jest.mock("@/lib/suspensions", () => ({
   assertUserCanAccessChatHistory: jest.fn(),
 }));
+const mockReleaseDeletionClaim = jest.fn();
+const heldResponse = { status: 403 } as Response;
 jest.mock("@/lib/evidence-holds", () => ({
   getEvidenceHoldRefusal: jest.fn().mockResolvedValue(null),
+  claimEvidenceDeletion: jest.fn(),
+  evidenceHoldResponse: jest.fn(() => heldResponse),
 }));
 
 jest.mock("@/lib/posthog/server", () => ({
@@ -125,6 +133,10 @@ describe("POST /api/delete-sandboxes", () => {
       canceledTriggerRuns: 2,
       closedApprovalSessions: 1,
     });
+    mockReleaseDeletionClaim.mockResolvedValue(undefined);
+    jest
+      .mocked(claimEvidenceDeletion)
+      .mockResolvedValue({ release: mockReleaseDeletionClaim });
   });
 
   afterEach(() => {
@@ -180,6 +192,41 @@ describe("POST /api/delete-sandboxes", () => {
     expect(mockCancelSubagentsForUserDeletion).not.toHaveBeenCalled();
     expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();
   });
+
+  it("refuses a hold placed after the early check before destroying the workspace", async () => {
+    jest
+      .mocked(claimEvidenceDeletion)
+      .mockRejectedValueOnce(
+        new ConvexError({ code: "EVIDENCE_HOLD", message: "held" }),
+      );
+
+    await expect(POST({} as any)).resolves.toBe(heldResponse);
+    expect(claimEvidenceDeletion).toHaveBeenCalledWith("user_123");
+    expect(mockTerminateCloudSandboxesForUser).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    "claims the account only while the workspace is destroyed (fails=%s)",
+    async (fails) => {
+      if (fails)
+        mockTerminateCloudSandboxesForUser.mockRejectedValueOnce(
+          new Error("cleanup failed"),
+        );
+
+      const response = await POST({} as any);
+
+      expect(response.status).toBe(fails ? 500 : 204);
+      const claimed = jest.mocked(claimEvidenceDeletion).mock
+        .invocationCallOrder[0];
+      const terminated =
+        mockTerminateCloudSandboxesForUser.mock.invocationCallOrder[0];
+      expect(claimed).toBeLessThan(terminated);
+      expect(mockReleaseDeletionClaim).toHaveBeenCalledTimes(1);
+      expect(
+        mockReleaseDeletionClaim.mock.invocationCallOrder[0],
+      ).toBeGreaterThan(terminated);
+    },
+  );
 
   it("returns no operational details after successful deletion", async () => {
     mockTerminateCloudSandboxesForUser.mockResolvedValue({

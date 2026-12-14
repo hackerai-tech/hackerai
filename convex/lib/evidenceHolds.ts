@@ -27,7 +27,7 @@ import { CHAT_ACCESS_BLOCKING_SUSPENSION_CATEGORIES } from "./chatAccessSuspensi
  * A release (data_hold_releases) ends holds that began before it, for example
  * a ban issued by mistake; a suspension that is still active keeps holding.
  *
- * While an account is held, scheduled cleanups skip its rows, every content
+ * While an account is held, cleanups preserve its evidence. Every content
  * row it loses is copied to data_hold_archive first (contentDeletionGuard.ts),
  * and its stored files are kept (fileDeletion.ts). Deleting the account or its
  * cloud workspace cannot be copied, so it is refused with a neutral message
@@ -38,6 +38,10 @@ export const FLAG_HOLD_YEARS = 1;
 export const EVIDENCE_HOLD_CODE = "EVIDENCE_HOLD";
 // The newest records of each kind decide; a longer history is unusual.
 const MAX_HOLD_SOURCES = 20;
+// Lifted suspensions read per held category, newest first. Each category is
+// read through its own index range, so rows that hold nothing (billing
+// disputes) can never crowd a ban or fraud warning out of the lookup.
+const MAX_RESOLVED_PER_CATEGORY = 5;
 // An active suspension has no end date. Copies and kept files taken during
 // one are rechecked this often, so a lifted suspension's data is released.
 const ACTIVE_RECHECK_MS = 30 * 24 * 60 * 60 * 1000;
@@ -46,7 +50,18 @@ export const ARCHIVE_PART_BYTES = 512 * 1024;
 const BAN_CATEGORIES = new Set<string>(
   CHAT_ACCESS_BLOCKING_SUSPENSION_CATEGORIES,
 );
-const NOT_HELD_CATEGORIES = new Set<string>(["dispute_billing_hold"]);
+type SuspensionCategory = Doc<"user_suspensions">["category"];
+// Every category except dispute_billing_hold. Keyed by the category type so
+// a new category fails type checking until it is classified here.
+const HELD_SUSPENSION_CATEGORIES = Object.keys({
+  early_fraud_warning: true,
+  dispute_fraudulent: true,
+  support_confirmed_fraud: true,
+  security_abuse: true,
+} satisfies Record<
+  Exclude<SuspensionCategory, "dispute_billing_hold">,
+  true
+>) as Exclude<SuspensionCategory, "dispute_billing_hold">[];
 
 export type EvidenceHold = {
   /** Copies and files kept now are kept at least until this time. */
@@ -76,14 +91,26 @@ export async function getEvidenceHold(
   const releasedAt = release?.released_at ?? Number.NEGATIVE_INFINITY;
   let until = Number.NEGATIVE_INFINITY;
 
-  const suspensions = await db
-    .query("user_suspensions")
-    .withIndex("by_user_id", (q) => q.eq("user_id", userId))
-    .order("desc")
-    .take(MAX_HOLD_SOURCES);
+  const suspensions: Doc<"user_suspensions">[] = [];
+  for (const category of HELD_SUSPENSION_CATEGORIES)
+    for (const [status, limit] of [
+      ["active", 1],
+      ["resolved", MAX_RESOLVED_PER_CATEGORY],
+    ] as const)
+      suspensions.push(
+        ...(await db
+          .query("user_suspensions")
+          .withIndex("by_user_status_category_source_created", (q) =>
+            q
+              .eq("user_id", userId)
+              .eq("status", status)
+              .eq("category", category),
+          )
+          .order("desc")
+          .take(limit)),
+      );
   countReads(suspensions.length);
   for (const suspension of suspensions) {
-    if (NOT_HELD_CATEGORIES.has(suspension.category)) continue;
     const years = BAN_CATEGORIES.has(suspension.category)
       ? BAN_HOLD_YEARS
       : FLAG_HOLD_YEARS;

@@ -1,5 +1,6 @@
 import JSZip from "jszip";
 import { extractDocxPreview } from "../docx-preview";
+import { inlineDocxRuby } from "../docx-ruby";
 
 // Exercise Mammoth's actual browser adapter, as selected by the frontend bundler.
 jest.mock("mammoth/lib/unzip", () =>
@@ -153,9 +154,24 @@ it("rejects an archive without a main document part", async () => {
   await expect(extractDocxPreview(bytes)).rejects.toThrow();
 });
 
+it("keeps the complete phonetic guide after an unclosed one", async () => {
+  const zip = documentZip();
+  zip.file(
+    "word/footnotes.xml",
+    "<w:ruby " +
+      "<w:ruby><w:rt><w:t>reading</w:t></w:rt><w:rubyBase><w:t>base</w:t></w:rubyBase></w:ruby>",
+  );
+  await inlineDocxRuby(zip);
+  expect(await zip.file("word/footnotes.xml")!.async("string")).toBe(
+    '<w:ruby <w:t xml:space="preserve">base(reading)</w:t>',
+  );
+});
+
 it("rejects a small compressed archive that expands beyond the preview budget", async () => {
   const zip = documentZip();
-  zip.file("word/large.xml", "x".repeat(21 * 1024 * 1024));
+  // Each part fits by itself. The document and its notes share the budget.
+  zip.file("word/footnotes.xml", "x".repeat(11 * 1024 * 1024));
+  zip.file("word/endnotes.xml", "y".repeat(10 * 1024 * 1024));
   const bytes = await zip.generateAsync({
     type: "arraybuffer",
     compression: "DEFLATE",

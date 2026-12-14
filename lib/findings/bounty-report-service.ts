@@ -8,9 +8,14 @@ import {
 } from "@/convex/findingBountyReportValidators";
 import { getConvexClient } from "@/lib/db/convex-client";
 import {
-  captureContainsStepExchange,
+  compileCaptureStep,
+  createCaptureVerificationBudget,
+  matchCaptureStep,
+  parseCapture,
   resolveAllowedCapturePath,
   resolveAllowedCapturePaths,
+  UNREADABLE_CAPTURE,
+  type ParsedCapture,
 } from "./bounty-capture-verification";
 import {
   BountyReportError,
@@ -213,11 +218,27 @@ const resolveStepProvenances = async (
     return pending;
   };
 
+  // Every step shares one parse of each file and one bound on the work.
+  const budget = createCaptureVerificationBudget();
+  const captures = new Map<string, ParsedCapture>();
+  const loadCapture = async (path: string) => {
+    const content = await loadFile(path);
+    abortSignal?.throwIfAborted();
+    let capture = captures.get(path);
+    if (!capture) {
+      capture =
+        content === null ? UNREADABLE_CAPTURE : parseCapture(content, budget);
+      captures.set(path, capture);
+    }
+    return capture;
+  };
+
   const allowedPaths = resolveAllowedCapturePaths(finding.evidence_refs);
   const provenances: Array<BountyStep["provenance"]> = [];
   for (const step of steps) {
     abortSignal?.throwIfAborted();
-    if (!step.request) {
+    const expected = compileCaptureStep(step);
+    if (!expected) {
       provenances.push("reconstructed");
       continue;
     }
@@ -230,10 +251,9 @@ const resolveStepProvenances = async (
         provenances.push("reconstructed");
         continue;
       }
-      const content = await loadFile(allowedPath);
-      abortSignal?.throwIfAborted();
+      const capture = await loadCapture(allowedPath);
       provenances.push(
-        content !== null && captureContainsStepExchange(content, step)
+        matchCaptureStep(capture, expected, budget) === "match"
           ? "captured"
           : "reconstructed",
       );
@@ -242,13 +262,18 @@ const resolveStepProvenances = async (
 
     // No capture_ref: search the finding's saved evidence files. Only a unique
     // match counts as captured; zero or multiple matches stay reconstructed so
-    // an explicit capture_ref is required to disambiguate.
+    // an explicit capture_ref is required to disambiguate. A file that cannot
+    // be verified might also match, so it leaves the step reconstructed too.
     let matches = 0;
     for (const candidatePath of allowedPaths) {
       abortSignal?.throwIfAborted();
-      const content = await loadFile(candidatePath);
-      abortSignal?.throwIfAborted();
-      if (content !== null && captureContainsStepExchange(content, step)) {
+      const capture = await loadCapture(candidatePath);
+      const result = matchCaptureStep(capture, expected, budget);
+      if (result === "unverifiable") {
+        matches = 0;
+        break;
+      }
+      if (result === "match") {
         matches += 1;
         if (matches > 1) break;
       }

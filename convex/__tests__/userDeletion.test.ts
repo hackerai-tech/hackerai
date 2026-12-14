@@ -1832,6 +1832,16 @@ describe("userDeletion", () => {
       feedback_id: `feedback-user-${index}`,
       update_time: index,
     }));
+    // A fraud warning lifted long ago: read by the hold check, holds nothing.
+    tables.user_suspensions[0] = {
+      _id: "suspension-user",
+      user_id: "user_123",
+      status: "resolved",
+      category: "early_fraud_warning",
+      created_at: 1,
+      updated_at: 1,
+      resolved_at: 1,
+    };
     const { ctx, readCounter } = createMockCtx(tables);
 
     const firstBatch = await deleteAllUserDataByService.handler(ctx as any, {

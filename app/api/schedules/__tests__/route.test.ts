@@ -97,8 +97,15 @@ const mockHistoryGuard = jest.fn(),
   mockAgentRuns = jest.fn(),
   mockEnqueue = jest.fn();
 
-const post = (body: unknown) =>
-  route.POST({ json: async () => body } as unknown as NextRequest);
+const post = (body: unknown, origin = "https://example.test") =>
+  route.POST({
+    url: "https://example.test/api/schedules",
+    headers: new Headers({
+      "content-type": "application/json",
+      origin,
+    }),
+    json: async () => body,
+  } as unknown as NextRequest);
 const once = { type: "once", at: Date.now() + 7 * 24 * 60 * 60 * 1000 };
 const saveReminder = {
   action: "save",
@@ -260,6 +267,29 @@ describe("POST /api/schedules Agent tasks", () => {
     expect(mockMutation).not.toHaveBeenCalled();
   });
 
+  it("rejects cross-origin task activation before writing a schedule", async () => {
+    const response = await post(
+      { action: "resume", id: "task-1", revision: 0 },
+      "https://other.test",
+    );
+    expect(response.status).toBe(403);
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
+  it("binds activation to the revision submitted by an eligible owner", async () => {
+    const resume = { action: "resume", id: "task-1", revision: 4 };
+    mockAgentRuns.mockResolvedValue(false);
+    expect((await post(resume)).status).toBe(403);
+    expect(mockMutation).not.toHaveBeenCalled();
+    mockAgentRuns.mockResolvedValue(true);
+    expect((await post(resume)).status).toBe(200);
+    expect(mockMutation.mock.calls[0][1]).toMatchObject({
+      id: "task-1",
+      state: "active",
+      confirmedRevision: 4,
+    });
+  });
+
   it("saves the task with the request's placement for its runs", async () => {
     mockMutation.mockResolvedValue("task-1");
 
@@ -267,6 +297,7 @@ describe("POST /api/schedules Agent tasks", () => {
 
     expect(mockMutation.mock.calls[0][1]).toMatchObject({
       prompt: "Re-run recon on example.com",
+      userConfirmed: true,
       agentRun: {
         region: "eu-central-1",
         region_class: "europe",

@@ -1,9 +1,10 @@
 import type JSZip from "jszip";
 
 // w:ruby cannot nest; never scan past the next one, so an unclosed tag stays linear.
-const RUBY = /<w:ruby\b[^>]*(?<!\/)>((?:(?!<w:ruby\b)[\s\S])*?)<\/w:ruby>/g;
-const PART = /<w:(rt|rubyBase)\b[^>]*(?<!\/)>([\s\S]*?)<\/w:\1>/g;
-const TEXT = /<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g;
+const RUBY = /<w:ruby\b[^<>]*(?<!\/)>((?:(?!<w:ruby\b)[\s\S])*?)<\/w:ruby>/g;
+const PART =
+  /<w:(rt|rubyBase)\b[^<>]*(?<!\/)>((?:(?!<w:(?:rt|rubyBase)\b)[\s\S])*?)<\/w:\1>/g;
+const TEXT = /<w:t(?:\s[^<>]*)?>([^<]*)<\/w:t>/g;
 // Mammoth matches this exact type and resolves any namespace prefix.
 const OFFICE_DOCUMENT =
   /\bType\s*=\s*["']http:\/\/schemas\.openxmlformats\.org\/officeDocument\/2006\/relationships\/officeDocument["']/;
@@ -16,7 +17,7 @@ export async function inlineDocxRuby(zip: JSZip): Promise<boolean> {
   // mammoth resolves (first related part that exists, else word/document.xml) and the notes.
   const rels = (await zip.file("_rels/.rels")?.async("string")) ?? "";
   const main =
-    [...rels.matchAll(/<(?:[\w.-]+:)?Relationship\b[^>]*>/g)]
+    [...rels.matchAll(/<(?:[\w.-]+:)?Relationship\b[^<>]*>/g)]
       .filter(([el]) => OFFICE_DOCUMENT.test(el))
       .map(([el]) => /\bTarget\s*=\s*["']\/?([^"']+)["']/.exec(el)?.[1])
       .find((target) => target && zip.file(target)) ?? "word/document.xml";

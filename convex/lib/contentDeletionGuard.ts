@@ -108,6 +108,12 @@ export function guardContentDeletes(
     const owner = doc.user_id;
     if (typeof owner !== "string") return;
     if (options.visibility === "public") await assertOwnerNotBanned(owner);
+    // Every file deletion path, including account deletion and the hourly
+    // purge, must release an unconfirmed reservation in this transaction.
+    if (table === "files") {
+      const reservation = (doc as Doc<"files">).upload_reservation_id;
+      if (reservation) await db.delete(reservation);
+    }
     const hold = NOT_COPIED.has(table) ? null : await holdFor(owner);
     const copy = hold
       ? { doc, preserveUntil: hold.preserveUntil }

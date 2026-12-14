@@ -108,14 +108,16 @@ describe("bounded goal continuation dispatch", () => {
       }),
     );
   });
-  it("does not let an automatic successor inherit a user resume", async () => {
+  it("does not inherit a user resume or a previous Max assignment", async () => {
     await run({
       ...payload,
+      proPlusMaxIncluded: { variant: "test" },
       resumeFromFinishReason: "local-connection-lost",
     } as AgentLongPayload);
     const successor = (tasks.trigger as jest.Mock).mock.calls[0][1];
     expect(successor.isAutomaticContinuation).toBe(true);
     expect(successor.resumeFromFinishReason).toBeUndefined();
+    expect(successor.proPlusMaxIncluded).toBeUndefined();
   });
   it.each(["desktop", "remote-connection-1", "desktop-environment:computer-1"])(
     "opens an approval session for a full_access Goal on %s so the host command guard can ask",
