@@ -9,7 +9,7 @@ import {
   persistenceCommandError,
 } from "../persistence-failure";
 import { createHash } from "node:crypto";
-import { SandboxError } from "e2b";
+import { NotEnoughSpaceError, SandboxError } from "e2b";
 import { describe, expect, it, jest } from "@jest/globals";
 import { phLogger } from "@/lib/posthog/server";
 import {
@@ -1031,6 +1031,70 @@ describe("terminal output cloud write diagnostics", () => {
       expectNoCloudFields(fields, log);
     },
   );
+
+  // E2B maps an envd 507 to NotEnoughSpaceError without setting statusCode,
+  // and its message is only the opaque response body.
+  it.each([
+    ["as envd raises it", undefined, "none"],
+    ["with an API status", 507, 507],
+  ] as const)(
+    "reports an opaque E2B NotEnoughSpaceError write %s as no_space with cloud context",
+    async (_shape, statusCode, cloudStatus) => {
+      const error = new NotEnoughSpaceError("PRIVATE opaque envd body");
+      if (statusCode !== undefined) error.statusCode = statusCode;
+      const sandbox = createSandbox();
+      sandbox.files.write.mockRejectedValue(error);
+      const { result, fields, log } = await runSave(sandbox);
+
+      expect(result).toBeNull();
+      expect(sandbox.files.write).toHaveBeenCalledTimes(1);
+      const { timestamp, level, event: name, ...logged } = log;
+      expect(name).toBe("terminal_output_persistence_failure");
+      expect(level).toBe("warn");
+      expect(typeof timestamp).toBe("string");
+      expect(logged).toEqual(fields);
+      expect(
+        Object.fromEntries(
+          CLOUD_KEYS.filter((key) => key in fields).map((key) => [
+            key,
+            fields[key],
+          ]),
+        ),
+      ).toStrictEqual({
+        cloud_error_kind: "no_space",
+        cloud_http_status: cloudStatus,
+      });
+      expect(fields).toMatchObject({
+        provider: "e2b",
+        sandbox_provider: "e2b",
+        result: "failed",
+        failure_category: "no_space",
+        failure_stage: "write_output",
+        retry_decision: "not_retryable",
+        attempt_count: 1,
+      });
+    },
+  );
+
+  it("keeps a near-match for the SDK disk-space signal unknown", async () => {
+    const sandbox = createSandbox();
+    sandbox.files.write.mockRejectedValue(
+      Object.assign(new Error("PRIVATE opaque body"), {
+        name: "NotEnoughSpaceErrorExtra",
+      }),
+    );
+    const { fields, log } = await runSave(sandbox);
+    expect(fields).toMatchObject({
+      provider: "e2b",
+      result: "failed",
+      failure_category: "unknown",
+      failure_stage: "write_output",
+      retry_decision: "not_retryable",
+      attempt_count: 1,
+      cloud_error_kind: "other_error",
+    });
+    expect(log).toMatchObject({ failure_category: "unknown" });
+  });
 
   it.each([
     ["Desktop", true],

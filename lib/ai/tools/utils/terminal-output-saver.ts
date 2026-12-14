@@ -117,6 +117,12 @@ const emitPersistenceFailure = (args: {
   failureStage?: "ensure_directory" | "write_output";
   desktopStopUnconfirmed?: true;
 }): void => {
+  const cloudContext =
+    args.provider === "e2b" &&
+    args.failureStage === "write_output" &&
+    args.failureCategory === "unknown"
+      ? checkpointCloudErrorContext(args.error)
+      : undefined;
   const fields = {
     ...getPersistenceSandboxFields(args.provider),
     ...getClientFields(args.sandbox),
@@ -132,12 +138,14 @@ const emitPersistenceFailure = (args: {
     provider: args.provider,
     attempt_count: args.attemptCount,
     result: args.result,
-    failure_category: args.failureCategory,
+    // The SDK can signal a full disk without ENOSPC in the message. Refine
+    // reporting only, keeping the original SDK fields and retry decision.
+    failure_category:
+      cloudContext?.cloud_error_kind === "no_space"
+        ? "no_space"
+        : args.failureCategory,
     failure_stage: args.failureStage,
-    ...(args.provider === "e2b" &&
-      args.failureStage === "write_output" &&
-      args.failureCategory === "unknown" &&
-      checkpointCloudErrorContext(args.error)),
+    ...cloudContext,
     retry_decision: args.retryDecision,
     ...(args.desktopStopUnconfirmed && { desktop_stop_unconfirmed: true }),
     service: args.telemetry?.service ?? "unknown",
