@@ -387,6 +387,110 @@ describe("bounded RPC failure diagnostics", () => {
     },
   );
 
+  describe("signed query HTTP 503 edge header presence", () => {
+    const keys = ["query_503_retry_after_v1", "query_503_cf_mitigated_v1"];
+    const both = {
+      "retry-after": "PRIVATE_RETRY_AFTER",
+      "cf-mitigated": "PRIVATE_MITIGATION",
+    };
+    let info: jest.SpyInstance;
+    let error: jest.SpyInstance;
+    beforeEach(() => {
+      info = jest.spyOn(console, "info").mockImplementation(() => undefined);
+      error = jest.spyOn(console, "error").mockImplementation(() => undefined);
+      mockEmitPostHogLog.mockReset();
+    });
+    /** One real wrapped RPC; asserts the unchanged outcome and single receipt. */
+    const receiptFor = async (
+      headers: Record<string, string>,
+      { status = 503, endpoint = "query", init = request() } = {},
+      prepare?: (upstream: Response) => void,
+    ) => {
+      const upstream = new Response("PRIVATE_BODY unavailable", {
+        status,
+        headers,
+      });
+      prepare?.(upstream);
+      const transport = jest.fn().mockResolvedValue(upstream);
+      const response = await createServiceFetch(deployment, transport)(
+        `${deployment}/api/${endpoint}`,
+        init,
+      );
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(status);
+      expect(await response.text()).toBe("PRIVATE_BODY unavailable");
+      expect(warning).toHaveBeenCalledTimes(1);
+      expect(info).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+      expect(mockEmitPostHogLog).not.toHaveBeenCalled();
+      expect(JSON.stringify(warning.mock.calls)).not.toMatch(
+        /PRIVATE|synthetic-credential/,
+      );
+      const [receipt] = diagnostics();
+      expect(receipt).toMatchObject({
+        stage: "request",
+        reason: "http_5xx",
+        status_code: status,
+      });
+      return receipt;
+    };
+
+    it.each([
+      [{}, false, false],
+      [{ "retry-after": "" }, true, false],
+      [{ "cf-mitigated": "" }, false, true],
+      [both, true, true],
+    ])(
+      "adds only header presence to a signed POST query 503 receipt (%j)",
+      async (headers, retryAfter, mitigated) => {
+        const receipt = await receiptFor(headers);
+        expect(receipt).toMatchObject({
+          rpc_kind: "query",
+          function_name: "fixture:accept",
+        });
+        expect(receipt.query_503_retry_after_v1).toBe(retryAfter);
+        expect(receipt.query_503_cf_mitigated_v1).toBe(mitigated);
+      },
+    );
+
+    const unsigned = {
+      ...request(),
+      body: JSON.stringify({
+        path: "fixture:accept",
+        format: "convex_encoded_json",
+        args: [{ target: "PRIVATE_TARGET" }],
+      }),
+    };
+    it.each([
+      ["HTTP 500 query", { status: 500 }],
+      ["HTTP 502 query", { status: 502 }],
+      ["HTTP 504 query", { status: 504 }],
+      ["HTTP 520 query", { status: 520 }],
+      ["mutation", { endpoint: "mutation" }],
+      ["action", { endpoint: "action" }],
+      ["query_at_ts", { endpoint: "query_at_ts" }],
+      ["unsigned query", { init: unsigned }],
+      ["non-POST query", { init: { ...request(), method: "PUT" } }],
+    ])("omits header presence from a %s receipt", async (_label, options) => {
+      const receipt = await receiptFor(both, options);
+      for (const key of keys) expect(receipt).not.toHaveProperty(key);
+    });
+
+    it("omits both fields and keeps the original outcome when header access throws", async () => {
+      const receipt = await receiptFor(both, {}, (upstream) => {
+        Object.defineProperty(upstream, "headers", {
+          value: new Proxy(upstream.headers, {
+            get: () => {
+              throw new Error("PRIVATE_HEADER_ACCESS");
+            },
+          }),
+        });
+      });
+      for (const key of keys) expect(receipt).not.toHaveProperty(key);
+      expect(receipt).not.toHaveProperty("cf_ray");
+    });
+  });
+
   describe("browser handoff safety-read rejections", () => {
     const safetyReads = [
       "browserHandoffs:getForBackend",

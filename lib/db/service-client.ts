@@ -39,6 +39,24 @@ export type ServiceQueryResponseObserver = (response: {
   hasRetryAfter: boolean;
 }) => void;
 
+// Record only the presence of guidance or mitigation. Omit both fields
+// when headers are unreadable so missing evidence never looks like "false".
+function query503Fields(response: Response) {
+  try {
+    const headers = response.headers;
+    const retryAfter = headers.has("retry-after");
+    const mitigated = headers.has("cf-mitigated");
+    if (typeof retryAfter !== "boolean" || typeof mitigated !== "boolean")
+      return {};
+    return {
+      query_503_retry_after_v1: retryAfter,
+      query_503_cf_mitigated_v1: mitigated,
+    };
+  } catch {
+    return {};
+  }
+}
+
 /** Wrap SDK RPCs with scoped service proofs, error redaction and bounded diagnostics. */
 export function createServiceFetch(
   deployment: string,
@@ -114,6 +132,7 @@ export function createServiceFetch(
     let stage: "request" | "response_body" = "request";
     let statusCode: number | undefined;
     let cfRay: string | undefined;
+    let query503: ReturnType<typeof query503Fields> | undefined;
     let reported = false;
     /** Emit one bounded failure receipt per RPC without replacing its result. */
     const reportFailure = (
@@ -155,6 +174,7 @@ export function createServiceFetch(
             stage,
             reason,
             ...observation.snapshot(),
+            ...query503,
             ...(cfRay ? { cf_ray: cfRay } : {}),
             ...(["connect", "read", "write", "shutdown"].includes(syscall ?? "")
               ? { transport_syscall: syscall }
@@ -255,6 +275,15 @@ export function createServiceFetch(
           cfRay = ray;
       } catch {
         /* Optional diagnostics must not interrupt body consumption. */
+      }
+      if (
+        !reported &&
+        statusCode === 503 &&
+        init.method === "POST" &&
+        url.pathname === "/api/query" &&
+        secret
+      ) {
+        query503 = query503Fields(response);
       }
       if (statusCode >= 500 && statusCode <= 599) reportFailure("http_5xx");
       else if (browserHandoffRead && statusCode >= 400 && statusCode <= 499)
