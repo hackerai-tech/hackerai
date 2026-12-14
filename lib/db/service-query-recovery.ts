@@ -11,14 +11,14 @@ export interface ServiceQueryRecoveryAttempt {
 
 /**
  * `unmeasured_suspension_read`: only inside the Agent worker's opted-in first
- * access check. `browser_handoff_edge_dns` and `browser_state_read_http_524`:
+ * access check. `browser_handoff_edge_dns` and `browser_state_read`:
  * only in an agent-long run scope, never its first check.
  * `suspension_read_http_520`: only in that check inside an agent-long run.
  */
 export type ServiceQueryRecoveryAdmission =
   | "unmeasured_suspension_read"
   | "browser_handoff_edge_dns"
-  | "browser_state_read_http_524"
+  | "browser_state_read"
   | "suspension_read_http_520";
 
 export const serviceQueryRecoveryRuntime = globalThis as typeof globalThis & {
@@ -60,7 +60,10 @@ export function reserveServiceQueryRecovery(
   error: unknown,
   statusCode: number | undefined,
   signed = false,
-): ServiceQueryRecoveryAttempt | undefined {
+  method?: string,
+):
+  | (ServiceQueryRecoveryAttempt & { reason?: "browser_state_connect_timeout" })
+  | undefined {
   // HTTP/application/auth errors and every mutation/action remain unchanged.
   // A body reset after HTTP 200 is eligible; a failed 4xx/5xx body is not.
   if (
@@ -73,8 +76,24 @@ export function reserveServiceQueryRecovery(
   )
     return;
   const code = (error.cause as { code?: unknown } | undefined)?.code;
-  // A request timeout before any response is admitted only for the signed goal
-  // read. Timed-out response bodies and "terminated" timeouts stay excluded.
+  // The client checks the deployment origin before signing. Only a failed
+  // connection before headers qualifies, never a response or an auth denial.
+  if (
+    code === "UND_ERR_CONNECT_TIMEOUT" &&
+    error.message === "fetch failed" &&
+    statusCode === undefined &&
+    signed &&
+    method === "POST" &&
+    url.origin === PRODUCTION_ORIGIN &&
+    functionName === "browserHandoffs:getForBackend"
+  ) {
+    const attempt =
+      serviceQueryRecoveryRuntime[serviceQueryRecoveryKey]?.(
+        "browser_state_read",
+      );
+    return attempt && { ...attempt, reason: "browser_state_connect_timeout" };
+  }
+  // ETIMEDOUT remains specific to the goal read.
   const goalRequestTimeout =
     code === "ETIMEDOUT" &&
     functionName === "agentGoals:getForBackend" &&
@@ -205,13 +224,16 @@ const isEdgeTimeout = (status: number, headers: Headers) => {
   );
 };
 
+export type ServiceQueryRecoveryReason =
+  EdgeResponseRecoveryReason | "browser_state_connect_timeout";
+
 export type EdgeResponseRecoveryReason =
   "cloudflare_1001_http_409" | "cloudflare_http_520" | "cloudflare_http_524";
 
 /**
  * A signed Production read that Cloudflare's edge answered with its own error
  * page instead of Convex's response: DNS resolution error 1001 on a Browser
- * handoff read, or HTTP 524 on the Browser state read, in an agent-long run;
+ * handoff read, or HTTP 520/524 on the Browser state read, in an agent-long run;
  * or HTTP 520 on the suspension read, only in that run's opted-in first access
  * check. Every other response is kept.
  */
@@ -249,11 +271,17 @@ export function reserveEdgeResponseRecovery(
     const attempt = reserve("browser_handoff_edge_dns");
     if (attempt) return { attempt, reason: "cloudflare_1001_http_409" };
   }
-  if (
-    functionName === "browserHandoffs:getForBackend" &&
-    isEdgeTimeout(response.status, response.headers)
-  ) {
-    const attempt = reserve("browser_state_read_http_524");
-    if (attempt) return { attempt, reason: "cloudflare_http_524" };
+  if (functionName === "browserHandoffs:getForBackend") {
+    if (isEdgeTimeout(response.status, response.headers)) {
+      const attempt = reserve("browser_state_read");
+      if (attempt) return { attempt, reason: "cloudflare_http_524" };
+    }
+    if (
+      !response.headers.has("cf-mitigated") &&
+      isOrigin520Page(response.status, response.headers, text)
+    ) {
+      const attempt = reserve("browser_state_read");
+      if (attempt) return { attempt, reason: "cloudflare_http_520" };
+    }
   }
 }
