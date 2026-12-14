@@ -1,6 +1,6 @@
 import { recordTerminalMaintenance } from "@/lib/centrifugo/terminal-maintenance-metrics";
 import type { AnySandbox } from "@/types";
-import { isCentrifugoSandbox } from "./sandbox-types";
+import { isCentrifugoSandbox, isE2BSandbox } from "./sandbox-types";
 
 // Execute the scan beside the records: downloading their saved output to decide
 // retention can transfer megabytes on every terminal start. The schema is sent
@@ -55,16 +55,28 @@ function privateDirectory(name) {
   const stat = fs.lstatSync(name);
   return stat.isDirectory() && owned(stat) && (stat.mode & 0o022) === 0;
 }
+function checkPrivateDirectory(name) {
+  try {
+    return privateDirectory(name) ? "ok" : "unsafe";
+  } catch (err) {
+    return err && err.code === "ENOENT" ? "missing" : "unsafe";
+  }
+}
 function unchanged(a, b) {
   return a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
     a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 function prune() {
   if (!supported(input.schema) || path.dirname(input.directory) !== input.root ||
-      !/^[a-f0-9]{64}$/.test(path.basename(input.directory)) ||
-      !privateDirectory(input.root) || !privateDirectory(input.directory)) {
+      !/^[a-f0-9]{64}$/.test(path.basename(input.directory))) {
     return { complete: false };
   }
+  const rootState = checkPrivateDirectory(input.root);
+  if (rootState === "missing") return { complete: true, scanned: 0, removed: 0 };
+  if (rootState !== "ok") return { complete: false };
+  const dirState = checkPrivateDirectory(input.directory);
+  if (dirState === "missing") return { complete: true, scanned: 0, removed: 0 };
+  if (dirState !== "ok") return { complete: false };
   const entries = fs.readdirSync(input.directory);
   if (entries.length > 4096) return { complete: false };
   const records = [];
@@ -128,27 +140,42 @@ export async function pruneLocalTerminalRecords(
     cutoff: number;
     maxRecords: number;
   },
+  signal?: AbortSignal,
 ): Promise<boolean> {
   // Windows file APIs and command shells can resolve /tmp on different drives.
   // Keep their established file path semantics until that mapping is explicit.
-  if (!isCentrifugoSandbox(sandbox)) return false;
-  if (sandbox.isWindows()) {
-    recordTerminalMaintenance(sandbox, {
-      operation: "prune_route",
-      outcome: "fallback",
-      reason: "windows",
-      transport: "native_file",
-    });
+  const isLocal = isCentrifugoSandbox(sandbox);
+  if (isLocal) {
+    if (sandbox.isWindows()) {
+      recordTerminalMaintenance(sandbox, {
+        operation: "prune_route",
+        outcome: "fallback",
+        reason: "windows",
+        transport: "native_file",
+      });
+      return false;
+    }
+  } else if (
+    !isE2BSandbox(sandbox) ||
+    typeof sandbox.commands?.run !== "function"
+  ) {
     return false;
   }
   let outcome: "success" | "failure" | "fallback" | "incomplete" = "failure";
   try {
     const script = Buffer.from(RETENTION_SCRIPT).toString("base64");
     const payload = Buffer.from(JSON.stringify(input)).toString("base64");
-    const result = await sandbox.commands.run(
-      `if command -v node >/dev/null 2>&1; then node -e "if (Number(process.versions.node.split('.')[0]) < 18) process.stdout.write(JSON.stringify({unavailable:true})); else eval(Buffer.from('${script}','base64').toString())" '${payload}'; else printf '%s' '{"unavailable":true}'; fi`,
-      { displayName: "", timeoutMs: 30_000 },
-    );
+    const command = `if command -v node >/dev/null 2>&1; then node -e "if (Number(process.versions.node.split('.')[0]) < 18) process.stdout.write(JSON.stringify({unavailable:true})); else eval(Buffer.from('${script}','base64').toString())" '${payload}'; else printf '%s' '{"unavailable":true}'; fi`;
+    const result = isLocal
+      ? await sandbox.commands.run(command, {
+          displayName: "",
+          timeoutMs: 30_000,
+        })
+      : await sandbox.commands.run(command, {
+          timeoutMs: 30_000,
+          requestTimeoutMs: 30_000,
+          ...(signal && { signal }),
+        });
     if (result.exitCode !== 0 || result.stdout.length > 1024)
       throw new Error("Terminal retention scan unavailable");
     const summary: unknown = JSON.parse(result.stdout);

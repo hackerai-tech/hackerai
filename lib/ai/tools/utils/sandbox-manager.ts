@@ -14,6 +14,7 @@ import {
   CloudWorkspaceUnavailableError,
 } from "./cloud-workspace-guard";
 import { refreshE2BSandboxLeaseBestEffort } from "./sandbox";
+import { invalidateSandboxReadiness } from "./sandbox-health";
 import { SANDBOX_ENVIRONMENT_TOOLS } from "./sandbox-tools";
 import {
   ensureCloudSandboxConnection,
@@ -120,7 +121,10 @@ export class DefaultSandboxManager implements SandboxManager {
   }> {
     if (this.acquisition) return this.acquisition;
     // A cooldown's re-probe must reconnect rather than reuse the unready client.
-    if (this.acquisitionBudget.blocksCachedSandbox()) this.sandbox = null;
+    if (this.acquisitionBudget.blocksCachedSandbox()) {
+      invalidateSandboxReadiness(this.sandbox);
+      this.sandbox = null;
+    }
     if (this.sandbox) {
       const cached = this.sandbox;
       let reacquire = false;
@@ -143,6 +147,7 @@ export class DefaultSandboxManager implements SandboxManager {
       )
         return this.getSandbox();
       if (!reacquire) return { sandbox: cached };
+      invalidateSandboxReadiness(cached);
       this.sandbox = null;
     }
 
@@ -208,6 +213,7 @@ export class DefaultSandboxManager implements SandboxManager {
     // Relay sandboxes own a websocket client, which is safe to close while the
     // underlying sandbox continues running.
     const sandbox = this.sandbox;
+    invalidateSandboxReadiness(sandbox);
     this.sandbox = null;
     if (sandbox && isCentrifugoSandbox(sandbox)) {
       await sandbox.close().catch((error) => {

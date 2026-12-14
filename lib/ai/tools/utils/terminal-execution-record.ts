@@ -387,14 +387,18 @@ export function createTerminalRecordStore(
         if (
           await withRetentionIo(
             () =>
-              pruneLocalTerminalRecords(sandbox, {
-                root,
-                directory,
-                sandboxInstance: terminalSandboxInstance(sandbox),
-                schema: z.toJSONSchema(recordSchema),
-                cutoff: Date.now() - TERMINAL_RECORD_RETENTION_MS,
-                maxRecords: MAX_RECORDS,
-              }),
+              pruneLocalTerminalRecords(
+                sandbox,
+                {
+                  root,
+                  directory,
+                  sandboxInstance: terminalSandboxInstance(sandbox),
+                  schema: z.toJSONSchema(recordSchema),
+                  cutoff: Date.now() - TERMINAL_RECORD_RETENTION_MS,
+                  maxRecords: MAX_RECORDS,
+                },
+                signal,
+              ),
             signal,
           )
         )

@@ -25,7 +25,11 @@ import type { AnySandbox } from "@/types";
 import { phLogger } from "@/lib/posthog/server";
 import { createE2BResourcePressureObserver } from "@/lib/analytics/sandbox-resource-pressure";
 import {
+  SANDBOX_METRICS_SAMPLE_INTERVAL_MS,
+  SANDBOX_READINESS_CACHE_TTL_MS,
   classifySandboxReadinessFailureReason,
+  invalidateSandboxReadiness,
+  markSandboxReady,
   observeSandboxResourceFailure,
   waitForSandboxReady,
 } from "../sandbox-health";
@@ -272,5 +276,58 @@ describe("sandbox health resource observations", () => {
         lifecycleState: "unknown",
       }),
     );
+  });
+
+  test("caches initial readiness within TTL, refreshes metrics in background, and probes on reconnect or invalidation", async () => {
+    let now = 1_700_000_000_000;
+    const clock = jest.spyOn(Date, "now").mockImplementation(() => now);
+    const sandbox = makeE2BSandbox();
+    const onResourceMetrics = jest.fn();
+
+    try {
+      await waitForSandboxReady(sandbox, 1, undefined, onResourceMetrics);
+      expect(sandbox.isRunning).toHaveBeenCalledTimes(1);
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+      expect(sandbox.getMetrics).toHaveBeenCalledTimes(1);
+
+      // Within TTL: skip isRunning + echo ready + metrics.
+      now += SANDBOX_READINESS_CACHE_TTL_MS / 2;
+      await waitForSandboxReady(sandbox, 1, undefined, onResourceMetrics);
+      expect(sandbox.isRunning).toHaveBeenCalledTimes(1);
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+      expect(sandbox.getMetrics).toHaveBeenCalledTimes(1);
+
+      // Sliding readiness via markSandboxReady past the metrics interval
+      // triggers a background metrics refresh without re-running echo ready.
+      markSandboxReady(sandbox);
+      now += SANDBOX_METRICS_SAMPLE_INTERVAL_MS / 2 + 1;
+      await waitForSandboxReady(sandbox, 1, undefined, onResourceMetrics);
+      await Promise.resolve();
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+      expect(sandbox.getMetrics).toHaveBeenCalledTimes(2);
+      expect(onResourceMetrics).toHaveBeenCalledTimes(2);
+
+      // Explicit invalidation forces a fresh probe immediately.
+      invalidateSandboxReadiness(sandbox);
+      await waitForSandboxReady(sandbox, 1, undefined, onResourceMetrics);
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(2);
+
+      // Reconnect stage always bypasses the cache.
+      await waitForSandboxReady(
+        sandbox,
+        1,
+        undefined,
+        onResourceMetrics,
+        "reconnect",
+      );
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(3);
+
+      // Expiry past TTL forces a fresh probe.
+      now += SANDBOX_READINESS_CACHE_TTL_MS + 1;
+      await waitForSandboxReady(sandbox, 1, undefined, onResourceMetrics);
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(4);
+    } finally {
+      clock.mockRestore();
+    }
   });
 });

@@ -491,6 +491,108 @@ describe("E2B sandbox lease lifecycle", () => {
     await Promise.all([firstRun, secondRun]);
   });
 
+  it("skips redundant foreground lease heartbeat when an active run heartbeat covers the same sandbox", async () => {
+    jest.useFakeTimers();
+    const sandbox = {
+      sandboxId: "sandbox-dedup",
+      setTimeout: jest.fn(async () => {}),
+    } as unknown as Sandbox;
+    const otherSandbox = {
+      sandboxId: "sandbox-other",
+      setTimeout: jest.fn(async () => {}),
+    } as unknown as Sandbox;
+
+    const runHeartbeat = startE2BSandboxLeaseHeartbeat(
+      () => sandbox,
+      "run_heartbeat",
+    );
+    try {
+      let finishForeground!: () => void;
+      const foreground = withE2BSandboxLeaseHeartbeat(
+        sandbox,
+        () =>
+          new Promise<void>((resolve) => {
+            finishForeground = resolve;
+          }),
+      );
+      await jest.advanceTimersByTimeAsync(
+        E2B_SANDBOX_LEASE_HEARTBEAT_INTERVAL_MS * 2,
+      );
+      // Only the run heartbeat refreshes — not a duplicate foreground timer.
+      expect(sandbox.setTimeout).toHaveBeenCalledTimes(2);
+      finishForeground();
+      await foreground;
+
+      // A different sandbox still gets its own foreground heartbeat.
+      let finishOther!: () => void;
+      const otherForeground = withE2BSandboxLeaseHeartbeat(
+        otherSandbox,
+        () =>
+          new Promise<void>((resolve) => {
+            finishOther = resolve;
+          }),
+      );
+      await jest.advanceTimersByTimeAsync(
+        E2B_SANDBOX_LEASE_HEARTBEAT_INTERVAL_MS,
+      );
+      expect(otherSandbox.setTimeout).toHaveBeenCalledTimes(1);
+      finishOther();
+      await otherForeground;
+    } finally {
+      await runHeartbeat.stop();
+    }
+
+    // Once the run heartbeat stops, foreground operations resume their own timer.
+    (sandbox.setTimeout as jest.Mock).mockClear();
+    let finishAfterStop!: () => void;
+    const afterStop = withE2BSandboxLeaseHeartbeat(
+      sandbox,
+      () =>
+        new Promise<void>((resolve) => {
+          finishAfterStop = resolve;
+        }),
+    );
+    await jest.advanceTimersByTimeAsync(
+      E2B_SANDBOX_LEASE_HEARTBEAT_INTERVAL_MS,
+    );
+    expect(sandbox.setTimeout).toHaveBeenCalledTimes(1);
+    finishAfterStop();
+    await afterStop;
+  });
+
+  it("debounces cached manager lease refreshes within 60s and refreshes again after TTL or idle release", async () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(1_700_000_000_000);
+    const manager = new DefaultSandboxManager("user-1", jest.fn());
+    const sandbox = {
+      sandboxId: "sandbox-debounce",
+      setTimeout: jest.fn(async () => {}),
+    } as unknown as Sandbox;
+    manager.setSandbox(sandbox);
+
+    await manager.getSandbox();
+    await manager.getSandbox();
+    await jest.advanceTimersByTimeAsync(
+      E2B_SANDBOX_LEASE_HEARTBEAT_INTERVAL_MS - 1_000,
+    );
+    await manager.getSandbox();
+    expect(sandbox.setTimeout).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(1_000);
+    await manager.getSandbox();
+    expect(sandbox.setTimeout).toHaveBeenCalledTimes(2);
+
+    // Releasing the idle lease invalidates freshness so the next access restores 7m.
+    await releaseE2BSandboxIdleLeaseBestEffort(sandbox);
+    expect(sandbox.setTimeout).toHaveBeenCalledTimes(3);
+    await manager.getSandbox();
+    expect(sandbox.setTimeout).toHaveBeenCalledTimes(4);
+    expect(sandbox.setTimeout).toHaveBeenLastCalledWith(
+      BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
+      { requestTimeoutMs: E2B_SANDBOX_LEASE_REQUEST_TIMEOUT_MS },
+    );
+  });
+
   it("uses the renewable cloud lease when reconnecting a paused sandbox", async () => {
     const connectedSandbox = { sandboxId: "sandbox-1" } as unknown as Sandbox;
     listSandbox({ state: "paused" });

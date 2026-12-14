@@ -289,6 +289,11 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     return !!this.handoffScope;
   }
 
+  /** True once this owner has prepared a browser namespace on this sandbox. */
+  hasPreparedSession(sandbox: AnySandbox): boolean {
+    return isE2BSandbox(sandbox) && this.sessions.has(sandbox.sandboxId);
+  }
+
   /** A completion repair may only wait on this owner's already-live browser. */
   async canRecoverHumanHandoff(signal?: AbortSignal): Promise<boolean> {
     if (!this.handoffScope || this.closed || Date.now() >= this.expiresAt)
