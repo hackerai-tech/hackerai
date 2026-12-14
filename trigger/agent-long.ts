@@ -1936,6 +1936,8 @@ export const agentLongTask = task({
       });
     }
     const memoryTelemetry = new AgentLongMemoryTelemetry({
+      readTerminalOutput: (scope) =>
+        ptySessionManager.terminalOutputStats(scope),
       runId: ctx.run.id,
       chatId,
       userId,

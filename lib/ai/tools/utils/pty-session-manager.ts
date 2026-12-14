@@ -140,6 +140,10 @@ interface InternalSession extends PtySession {
   recordWork: RecordWork;
   /** Total bytes dropped from the front of the ring since session start. */
   droppedBytes: number;
+  /** Cumulative owned-chunk bytes received through onData. */
+  receivedBytes: number;
+  /** Cumulative onData callbacks, including zero-length chunks. */
+  receivedChunks: number;
   /** idle-timeout timer — reset on every input/output byte. */
   idleTimer: ReturnType<typeof setTimeout> | null;
   /** hard cap timer — set at create, never reset. */
@@ -318,6 +322,8 @@ export class PtySessionManager {
           return this.recordPersistenceStatus === "failed";
         },
         droppedBytes: 0,
+        receivedBytes: 0,
+        receivedChunks: 0,
         idleTimer: null,
         lifetimeTimer: null,
         cleanupRetryTimer: null,
@@ -461,6 +467,38 @@ export class PtySessionManager {
     const chat = this.chats.get(chatId);
     if (!chat) return [];
     return Array.from(chat.values());
+  }
+
+  /**
+   * Aggregate output counters for sessions currently registered in this chat,
+   * including exited sessions still retained. Pending creations and removed
+   * sessions are excluded. Reads counters only; never touches buffer contents.
+   */
+  terminalOutputStats(chatId: string): {
+    command_sessions: number;
+    pty_sessions: number;
+    received_bytes: number;
+    received_chunks: number;
+    buffered_chunks: number;
+    dropped_bytes: number;
+  } {
+    const stats = {
+      command_sessions: 0,
+      pty_sessions: 0,
+      received_bytes: 0,
+      received_chunks: 0,
+      buffered_chunks: 0,
+      dropped_bytes: 0,
+    };
+    for (const session of this.chats.get(chatId)?.values() ?? []) {
+      if (session.kind === "command") stats.command_sessions += 1;
+      else stats.pty_sessions += 1;
+      stats.received_bytes += session.receivedBytes;
+      stats.received_chunks += session.receivedChunks;
+      stats.buffered_chunks += session.buffer.length;
+      stats.dropped_bytes += session.droppedBytes;
+    }
+    return stats;
   }
 
   /**
@@ -690,6 +728,8 @@ export class PtySessionManager {
   private onData(session: InternalSession, bytes: Uint8Array): void {
     // Copy into an owned Uint8Array so callers can recycle buffers
     const chunk = new Uint8Array(bytes);
+    session.receivedBytes += chunk.byteLength;
+    session.receivedChunks += 1;
     session.buffer.push(chunk);
     session.lastActivityAt = Date.now();
     this.enforceRing(session);

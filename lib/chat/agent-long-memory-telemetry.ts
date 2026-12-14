@@ -262,6 +262,19 @@ type MemoryCheckpointInput = {
   retention?: ProviderRequestRetentionDiagnostics;
 };
 
+const TERMINAL_OUTPUT_COUNTERS = [
+  "command_sessions",
+  "pty_sessions",
+  "received_bytes",
+  "received_chunks",
+  "buffered_chunks",
+  "dropped_bytes",
+] as const;
+type TerminalOutputCounters = Record<
+  (typeof TERMINAL_OUTPUT_COUNTERS)[number],
+  number
+>;
+
 type MemoryCheckpointEvent = V8MemoryFields &
   V8HeapSpaceFields &
   AgentCgroupMemoryFields &
@@ -279,6 +292,7 @@ type MemoryCheckpointEvent = V8MemoryFields &
     active_operation: "unobserved" | MemoryOperation;
     operation_age_ms?: number;
     last_tool_start_family_v1?: ToolStartFamily;
+    terminal_output_v1?: TerminalOutputCounters;
     stream_chunk_count: number;
     stream_text_utf16_units: number;
     stream_reasoning_utf16_units: number;
@@ -335,6 +349,7 @@ type AgentLongMemoryTelemetryOptions = {
   readHeapLimit?: () => number;
   readV8Memory?: () => V8MemorySnapshot;
   readV8HeapSpaces?: () => unknown;
+  readTerminalOutput?: (chatId: string) => TerminalOutputCounters;
   readCgroupMemory?: () => AgentCgroupMemoryFields;
 };
 
@@ -510,6 +525,38 @@ export class AgentLongMemoryTelemetry {
     this.readV8Memory = options.readV8Memory ?? getHeapStatistics;
     this.readV8HeapSpaces = options.readV8HeapSpaces ?? getHeapSpaceStatistics;
     this.readCgroupMemory = options.readCgroupMemory ?? readAgentCgroupMemory;
+  }
+
+  // Registered sessions in this chat, including retained exits. Totals may
+  // fall when a session leaves. They cannot attribute bytes to a specific
+  // tool call, measure retained heap or account for detached jobs.
+  private terminalOutputFields(): {
+    terminal_output_v1?: TerminalOutputCounters;
+  } {
+    if (
+      this.activeOperation !== "tool_execution" ||
+      this.lastToolStartFamily !== "terminal" ||
+      !this.options.readTerminalOutput
+    )
+      return {};
+    try {
+      const stats = this.options.readTerminalOutput(this.options.chatId);
+      const counters = {} as TerminalOutputCounters;
+      for (const key of TERMINAL_OUTPUT_COUNTERS) {
+        const value = ownDataValue(stats, key);
+        if (
+          typeof value !== "number" ||
+          !Number.isSafeInteger(value) ||
+          value < 0
+        )
+          return {};
+        counters[key] = value;
+      }
+      return { terminal_output_v1: counters };
+    } catch {
+      // A failed optional read must leave the original checkpoint intact.
+      return {};
+    }
   }
 
   startPeriodicCheckpoints(): void {
@@ -717,6 +764,7 @@ export class AgentLongMemoryTelemetry {
           this.lastToolStartFamily && {
             last_tool_start_family_v1: this.lastToolStartFamily,
           }),
+        ...this.terminalOutputFields(),
         stream_chunk_count: this.streamChunkCount,
         stream_text_utf16_units: this.streamTextUnits,
         stream_reasoning_utf16_units: this.streamReasoningUnits,
