@@ -19,9 +19,11 @@ import {
   browserSandboxIdentityFailureContext,
   browserSandboxLookupFailureContext,
   BROWSER_DAEMON_SCRIPT_HASH,
+  captureBrowserFrame,
   clearStagedBrowserScriptsForTesting,
 } from "@/lib/ai/browser-handoff/server";
 import { browserBridgeCommand } from "@/lib/ai/browser-handoff/bridge-program";
+import { BROWSER_DAEMON_SESSION_CLOSED } from "@/lib/ai/browser-handoff/daemon-program";
 import sharp from "sharp";
 
 jest.mock("server-only", () => ({}));
@@ -3106,6 +3108,511 @@ describe("GET status wait progress", () => {
         const { fields } = loggedEvent();
         expect(fields).toHaveProperty("capture_sdk_wait_progress_v1");
         expect(fields).not.toHaveProperty("capture_status_script_v1");
+      });
+    });
+  });
+
+  describe("sampled fresh status success control", () => {
+    // A valid platform request ID whose final digit selects the sample.
+    const SAMPLED_ID = "iad1::qa123-1794060000000-abcdef123450";
+    const EVENT = "agent_browser_status_success_sampled";
+    const PORT = JSON.stringify({ data: { port: 1 } });
+    type Chunk = { at: number; data: unknown; clock?: () => number };
+    const sampledRequest = () => {
+      const request = freshRequest();
+      request.headers.set("x-vercel-id", SAMPLED_ID);
+      return request;
+    };
+    const successEvents = () =>
+      jest
+        .mocked(phLogger.info)
+        .mock.calls.filter(([event]) => event === EVENT)
+        .map(([, fields]) => fields as Record<string, unknown>);
+
+    /**
+     * A fresh GET on a deterministic monotonic clock whose status run delivers
+     * pinned-SDK-shaped stderr chunks to its own onStderr (early: before the
+     * start call resolves; late: during wait) and then settles with the given
+     * result, whose stderr defaults to the buffered chunks. The frame bridge,
+     * screenshot, stat, read and cleanup succeed.
+     */
+    function prepareStatus({
+      early = [],
+      late = [],
+      result = {},
+      returnedStderr,
+      request = sampledRequest,
+      startAt = 1_000,
+      ackAt = 1_200,
+      settleAt = 2_600,
+      write,
+      stagedMiss = false,
+      settle,
+    }: {
+      early?: Chunk[];
+      late?: Chunk[];
+      result?: { exitCode?: number; stdout?: string };
+      returnedStderr?: () => unknown;
+      request?: () => NextRequest;
+      startAt?: number;
+      ackAt?: number;
+      settleAt?: number;
+      write?: (path: string) => Promise<unknown>;
+      stagedMiss?: boolean;
+      settle?: () => never;
+    } = {}) {
+      let now = startAt;
+      const clockReads = jest
+        .spyOn(performance, "now")
+        .mockImplementation(() => now);
+      let buffered = "";
+      const stderrReads = jest.fn(() =>
+        returnedStderr ? returnedStderr() : buffered,
+      );
+      const statusRuns: Array<[string, Record<string, unknown> | undefined]> =
+        [];
+      let misses = stagedMiss ? 1 : 0;
+      const frame = JSON.stringify({
+        data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64"),
+        width: 800,
+        height: 600,
+        capturedAt: 0,
+      });
+      const run = jest.fn(
+        async (command: string, options?: Record<string, unknown>) => {
+          if (!command.includes('"action":"stream_status"')) {
+            const done = { exitCode: 0, stdout: frame, stderr: "" };
+            // A non-fresh GET's frame bridge starts in the background.
+            return options?.background
+              ? { pid: 2, wait: async () => done }
+              : done;
+          }
+          statusRuns.push([command, options]);
+          const onStderr = options?.onStderr as
+            ((data: unknown) => unknown) | undefined;
+          const deliver = (chunk: Chunk) => {
+            now = chunk.at;
+            if (chunk.clock) clockReads.mockImplementationOnce(chunk.clock);
+            if (typeof chunk.data === "string") buffered += chunk.data;
+            onStderr?.(chunk.data);
+          };
+          for (const chunk of early) deliver(chunk);
+          now = ackAt;
+          const wait = async () => {
+            if (misses-- > 0) {
+              now = startAt;
+              return { exitCode: 86, stdout: "", stderr: "" };
+            }
+            for (const chunk of late) deliver(chunk);
+            now = settleAt;
+            if (settle) settle();
+            return {
+              exitCode: 0,
+              stdout: PORT,
+              ...result,
+              get stderr() {
+                return stderrReads();
+              },
+            };
+          };
+          // An unobserved status run is the SDK's foreground run.
+          if (!options?.background) return wait();
+          return {
+            pid: 1,
+            wait,
+            get stderr() {
+              return stderrReads();
+            },
+            kill: jest.fn(),
+            disconnect: jest.fn(),
+          };
+        },
+      );
+      jest.mocked(Sandbox.getInfo).mockResolvedValue({
+        state: "running",
+        metadata: VALID,
+      } as never);
+      const sandbox = {
+        files: {
+          read: async (_path: string, options?: { format?: string }) =>
+            options?.format === "bytes"
+              ? new Uint8Array([0xff, 0xd8, 0xff, 0xd9, 0, 0])
+              : "default\n",
+          getInfo: async () => ({ size: 6 }),
+          remove: async () => undefined,
+          ...(write && { write }),
+        },
+        commands: { run },
+      } as unknown as Sandbox;
+      jest.mocked(Sandbox.connect).mockResolvedValue(sandbox);
+      return { sandbox, request, statusRuns, clockReads, stderrReads };
+    }
+
+    async function statusGet(
+      input: NonNullable<Parameters<typeof prepareStatus>[0]>,
+    ) {
+      const { request, ...fixture } = prepareStatus(input);
+      const response = await get(request(), routeContext());
+      return { response, ...fixture };
+    }
+
+    it("reports one closed control for a sampled first-attempt success without changing the status run or frame", async () => {
+      const sampled = await statusGet({
+        // The entry frame splits and completes before the start resolves.
+        early: [
+          { at: 1_050, data: "hp1:" },
+          { at: 1_100, data: "e\nhp1:c\nhp" },
+        ],
+        late: [
+          { at: 4_500, data: "1:w\n" },
+          { at: 4_600, data: "hp1:s\n" },
+        ],
+        settleAt: 7_500,
+      });
+
+      expect(sampled.response.status).toBe(200);
+      const body = await sampled.response.json();
+      expect(body).toMatchObject({ state: "recovery", frame: { width: 800 } });
+      expect(successEvents()).toEqual([
+        {
+          diagnostic_version: 1,
+          script: "inline",
+          progress: "write_success",
+          ack: "lt1s",
+          elapsed: "lt7s",
+          entry_delivery: "lt1s",
+          write_delivery: "lt6s",
+        },
+      ]);
+      expect(phLogger.info).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(successEvents())).not.toMatch(
+        /PRIVATE|hp1|qa123|port|\/dev\/shm/,
+      );
+      // The returned stderr is read once, only for the marker.
+      expect(sampled.stderrReads).toHaveBeenCalledTimes(1);
+      // Start, entry completion, acknowledgement, prefix completion, settlement.
+      expect(sampled.clockReads).toHaveBeenCalledTimes(5);
+
+      // An unsampled fresh GET sends the same single status run and frame.
+      jest.mocked(phLogger.info).mockClear();
+      sampled.clockReads.mockClear();
+      const unsampled = await statusGet({
+        request: () => freshRequest(),
+        early: [{ at: 1_100, data: "hp1:e\nhp1:c\n" }],
+        late: [{ at: 4_500, data: "hp1:w\nhp1:s\n" }],
+      });
+      expect(unsampled.response.status).toBe(200);
+      // The same frame and state; only the wall-clock stamps differ.
+      const stable = ({
+        now: _now,
+        frame,
+        ...rest
+      }: Record<string, unknown>) => ({
+        ...rest,
+        frame: { ...(frame as object), capturedAt: undefined },
+      });
+      expect(stable(await unsampled.response.json())).toEqual(stable(body));
+      expect(unsampled.statusRuns).toHaveLength(1);
+      expect(sampled.statusRuns).toHaveLength(1);
+      const [[sampledCommand, sampledOptions]] = sampled.statusRuns;
+      const [[unsampledCommand, unsampledOptions]] = unsampled.statusRuns;
+      expect(sampledCommand).toBe(unsampledCommand);
+      expect(requestOf(sampledCommand)).toEqual({
+        action: "stream_status",
+        recognize_closed: true,
+        observe_progress: true,
+      });
+      expect(Object.keys(sampledOptions!)).toEqual(
+        Object.keys(unsampledOptions!),
+      );
+      expect(phLogger.info).not.toHaveBeenCalled();
+      // Unsampled: only the existing start, prefix and acknowledgement reads.
+      expect(unsampled.clockReads).toHaveBeenCalledTimes(3);
+      expect(unsampled.stderrReads).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, Parameters<typeof statusGet>[0], Record<string, unknown>]>(
+      [
+        ["no delivered frames", { late: [] }, { progress: "none_delivered" }],
+        [
+          "an entry-only success",
+          { late: [{ at: 1_400, data: frames("es") }] },
+          { progress: "entered_success", entry_delivery: "lt1s" },
+        ],
+        [
+          "a foreign chunk the returned stderr also holds",
+          {
+            late: [
+              { at: 1_300, data: "PRIVATE\n" },
+              { at: 1_400, data: frames("ecws") },
+            ],
+          },
+          { progress: "unrecognized" },
+        ],
+        [
+          "returned stderr lacking the disposition the callback received",
+          {
+            late: [{ at: 1_400, data: frames("ecws") }],
+            returnedStderr: () => frames("ecw"),
+          },
+          { progress: "write_attempted" },
+        ],
+        [
+          "a disposition frame the callback received only in part",
+          {
+            late: [{ at: 1_400, data: frames("ecw") + "hp1:s" }],
+            returnedStderr: () => frames("ecws"),
+          },
+          { progress: "write_success" },
+        ],
+        [
+          "a non-string callback chunk",
+          {
+            late: [
+              { at: 1_300, data: new TextEncoder().encode("hp1:e\n") },
+              { at: 1_400, data: frames("cws") },
+            ],
+            returnedStderr: () => frames("ecws"),
+          },
+          { progress: "write_success" },
+        ],
+        [
+          "an unreadable returned stderr",
+          {
+            late: [{ at: 1_400, data: frames("ecws") }],
+            returnedStderr: () => {
+              throw new Error("PRIVATE getter");
+            },
+          },
+          { progress: "unreadable" },
+        ],
+      ],
+    )(
+      "counts %s and times only frames matching the returned marker",
+      async (_case, input, expected) => {
+        const { response } = await statusGet(input);
+
+        expect(response.status).toBe(200);
+        expect(successEvents()).toEqual([
+          {
+            diagnostic_version: 1,
+            script: "inline",
+            ack: "lt1s",
+            elapsed: "lt3s",
+            ...expected,
+          },
+        ]);
+        expect(JSON.stringify(successEvents())).not.toMatch(/PRIVATE|hp1/);
+      },
+    );
+
+    it("omits only the entry time when its clock read fails", async () => {
+      await statusGet({
+        late: [
+          {
+            at: 1_300,
+            data: "hp1:e\n",
+            clock: () => {
+              throw new Error("PRIVATE clock");
+            },
+          },
+          { at: 4_100, data: frames("cws") },
+        ],
+      });
+
+      expect(successEvents()).toEqual([
+        {
+          diagnostic_version: 1,
+          script: "inline",
+          progress: "write_success",
+          ack: "lt1s",
+          elapsed: "lt3s",
+          write_delivery: "lt6s",
+        },
+      ]);
+    });
+
+    it("reports the staged script the first attempt ran", async () => {
+      clearStagedBrowserScriptsForTesting();
+      try {
+        const shm = `/dev/shm/hackerai-bh-daemon-${BROWSER_DAEMON_SCRIPT_HASH}.js`;
+        const { statusRuns } = await statusGet({
+          write: async (path) => {
+            if (path !== shm) throw new Error("PRIVATE");
+          },
+          late: [{ at: 1_400, data: frames("ecws") }],
+        });
+
+        expect(statusRuns[0][0]).toContain(shm);
+        expect(successEvents()).toEqual([
+          expect.objectContaining({ script: "staged_shm" }),
+        ]);
+        expect(JSON.stringify(successEvents())).not.toMatch(/\/dev\/shm/);
+      } finally {
+        clearStagedBrowserScriptsForTesting();
+      }
+    });
+
+    it.each<[string, Parameters<typeof statusGet>[0]]>([
+      [
+        "an unsampled request ID",
+        {
+          request: () => {
+            const request = freshRequest();
+            request.headers.set("x-vercel-id", SAMPLED_ID.replace(/0$/, "1"));
+            return request;
+          },
+        },
+      ],
+      [
+        "a sampled non-fresh GET",
+        {
+          request: () => {
+            const request = getRequest();
+            request.headers.set("x-vercel-id", SAMPLED_ID);
+            return request;
+          },
+        },
+      ],
+    ])("reports nothing for %s", async (_case, input) => {
+      const { response, stderrReads } = await statusGet({
+        ...input,
+        late: [{ at: 1_400, data: frames("ecws") }],
+      });
+
+      expect(response.status).toBe(200);
+      expect(successEvents()).toEqual([]);
+      expect(stderrReads).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, Parameters<typeof statusGet>[0], number]>([
+      ["a staged-miss retry", { stagedMiss: true }, 200],
+      ["a nonzero exit", { result: { exitCode: 1 } }, 410],
+      [
+        "the verified closed literal",
+        { result: { stdout: BROWSER_DAEMON_SESSION_CLOSED } },
+        410,
+      ],
+      ["unparsable stdout", { result: { stdout: "PRIVATE" } }, 503],
+      [
+        "a disconnected reply",
+        {
+          result: {
+            stdout: JSON.stringify({ data: { connected: false, port: 1 } }),
+          },
+        },
+        410,
+      ],
+      [
+        "an invalid port",
+        { result: { stdout: JSON.stringify({ data: { port: 0 } }) } },
+        503,
+      ],
+    ])("reports nothing after %s", async (_case, input, status) => {
+      const { response } = await statusGet({
+        ...input,
+        write: input.stagedMiss ? async () => undefined : undefined,
+        late: [{ at: 1_400, data: frames("ecws") }],
+      });
+
+      expect(response.status).toBe(status);
+      expect(successEvents()).toEqual([]);
+    });
+
+    it("returns the fresh frame when the control callback throws", async () => {
+      // Drive the server helper directly: the route's own callback never throws.
+      const onStatusSuccess = jest.fn(() => {
+        throw new Error("PRIVATE telemetry");
+      });
+      const onFailure = jest.fn();
+
+      const { sandbox } = prepareStatus({
+        late: [{ at: 1400, data: frames("ecws") }],
+      });
+      const value = await captureBrowserFrame(
+        sandbox,
+        sessionRow(),
+        "default",
+        true,
+        undefined,
+        onFailure,
+        { observeStatusProgress: true, onStatusSuccess },
+      );
+      expect(value).toMatchObject({ width: 800, height: 600 });
+      expect(onStatusSuccess).toHaveBeenCalledTimes(1);
+      expect(onStatusSuccess).toHaveBeenCalledWith({
+        script: "inline",
+        progress: "write_success",
+        ack: "lt1s",
+        elapsed: "lt3s",
+        entry_delivery: "lt1s",
+        write_delivery: "lt1s",
+      });
+      expect(onFailure).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, boolean, boolean, Record<string, boolean>]>([
+      ["a non-fresh owned-port lookup", false, true, {}],
+      ["a lookup without onFailure", true, false, {}],
+      ["an unobserved lookup", true, true, { observeStatusProgress: false }],
+    ])(
+      "never calls the server control for %s",
+      async (_case, fresh, withFailure, overrides) => {
+        const onStatusSuccess = jest.fn();
+
+        const { sandbox, stderrReads } = prepareStatus({
+          late: [{ at: 1400, data: frames("ecws") }],
+        });
+        const value = await captureBrowserFrame(
+          sandbox,
+          sessionRow(),
+          "default",
+          fresh,
+          undefined,
+          withFailure ? jest.fn() : undefined,
+          {
+            observeStatusProgress: true,
+            onStatusSuccess,
+            ...overrides,
+          },
+        );
+        expect(value).toMatchObject({ width: 800, height: 600 });
+        expect(onStatusSuccess).not.toHaveBeenCalled();
+        expect(stderrReads).not.toHaveBeenCalled();
+      },
+    );
+
+    it("keeps the unchanged failure group for a sampled wait rejection", async () => {
+      const prefix = [
+        { at: 1_100, data: "hp1:e\n" },
+        { at: 2_000, data: frames("cw") },
+      ];
+      const failed = async (request: () => NextRequest) => {
+        jest.mocked(phLogger.info).mockClear();
+        const { response } = await statusGet({
+          request,
+          late: prefix,
+          settleAt: 8_100,
+          settle: () => {
+            throw sdkTimeout("rpc_deadline");
+          },
+        });
+        expect(response.status).toBe(503);
+        expect(successEvents()).toEqual([]);
+        return loggedEvent();
+      };
+
+      const unsampled = await failed(() => freshRequest());
+      const sampled = await failed(sampledRequest);
+
+      expect(sampled.event).toBe("agent_browser_preview_get_unavailable");
+      expect(progressFields(sampled.fields)).toEqual(
+        progressFields(unsampled.fields),
+      );
+      expect(sampled.fields).toMatchObject({
+        capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+        capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+        capture_sdk_write_progress_delivery_v1: "lt3s",
       });
     });
   });

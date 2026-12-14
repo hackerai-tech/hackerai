@@ -13,6 +13,7 @@ import {
   PREVIEW_DEFER_WAIT_PARAM,
   withPreviewClientContext,
 } from "@/lib/ai/browser-handoff/preview-activation-diagnostics";
+import { BROWSER_DAEMON_PROGRESS_SEQUENCES } from "@/lib/ai/browser-handoff/daemon-program";
 import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
 import {
   normalizeBrowserInput,
@@ -22,6 +23,7 @@ import {
   BrowserPreviewRefreshDeferred,
   BrowserPreviewUnavailable,
   type BrowserCaptureFailureContext,
+  type BrowserStatusSuccess,
   type BrowserInputFailureContext,
   type BrowserViewportFailureContext,
   captureBrowserFrame,
@@ -401,6 +403,71 @@ const STATUS_SCRIPT_SELECTIONS = new Set<unknown>([
   "staged_tmp",
   "inline",
 ]);
+
+// Sample by the final hex digit of the platform request ID (about 1/16).
+// The ID never enters this log. A valid stream port says nothing about the
+// subsequent screenshot, frame delivery or recovery of an earlier request.
+const STATUS_PROGRESS = new Set<unknown>([
+  ...Object.values(BROWSER_DAEMON_PROGRESS_SEQUENCES),
+  "unrecognized",
+  "unreadable",
+]);
+const STATUS_TIMES = new Set<unknown>([
+  "lt1s",
+  "lt3s",
+  "lt6s",
+  "lt7s",
+  "gte7s",
+  "unmeasured",
+]);
+
+function sampleStatusSuccess(request: NextRequest) {
+  try {
+    const id = request.headers.get("x-vercel-id");
+    return id?.endsWith("0") && BROWSER_PREVIEW_REQUEST_ID.test(id);
+  } catch {
+    return false;
+  }
+}
+
+function recordStatusSuccess(control: BrowserStatusSuccess) {
+  try {
+    const { script, progress, ack, elapsed, entry_delivery, write_delivery } =
+      control;
+    if (
+      !STATUS_SCRIPT_SELECTIONS.has(script) ||
+      !STATUS_PROGRESS.has(progress) ||
+      !STATUS_TIMES.has(ack) ||
+      !STATUS_TIMES.has(elapsed) ||
+      (entry_delivery !== undefined && !STATUS_TIMES.has(entry_delivery)) ||
+      (write_delivery !== undefined && !STATUS_TIMES.has(write_delivery))
+    )
+      return;
+    const build = process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+    phLogger.info("agent_browser_status_success_sampled", {
+      diagnostic_version: 1,
+      ...(build &&
+        /^[a-f0-9]{40}$/i.test(build) && {
+          web_build_commit: build.toLowerCase(),
+        }),
+      script,
+      progress,
+      ack,
+      elapsed,
+      ...(entry_delivery && { entry_delivery }),
+      ...(write_delivery && { write_delivery }),
+    });
+    after(async () => {
+      try {
+        await phLogger.flush();
+      } catch {
+        /* Best-effort delivery. */
+      }
+    });
+  } catch {
+    /* A dropped sample cannot change the preview. */
+  }
+}
 
 type PreviewGetStage =
   | "resolve_session"
@@ -940,6 +1007,10 @@ export const GET = withServiceQueryRecovery(async function GET(
         {
           recognizeClosed: true,
           observeStatusProgress: true,
+          ...(fresh &&
+            sampleStatusSuccess(request) && {
+              onStatusSuccess: recordStatusSuccess,
+            }),
           observeFreshStat: true,
           observeFrameBridgeSdkPhase: true,
           ...(deferDuringWait && { deferDuringWait: true }),

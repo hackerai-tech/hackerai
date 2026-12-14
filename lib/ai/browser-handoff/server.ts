@@ -861,88 +861,128 @@ function statusElapsedLabel(
 
 type StatusDeliveryElapsedLabel = Exclude<StatusElapsedLabel, "unmeasured">;
 
-// The helper's exact frames for entry, socket path and its local write-attempt
-// boundary (sequence "ecw"), then at most one disposition frame.
-const STATUS_WRITE_PREFIX = "hp1:e\nhp1:c\nhp1:w\n";
-const STATUS_DISPOSITION_FRAME = "hp1:?\n";
+/**
+ * One sampled fresh status run that returned a validated port from its first
+ * attempt: the final command's script selection, the marker read once from
+ * the returned stderr (none_delivered, unrecognized and unreadable included),
+ * coarse start-acknowledgement and wait-settlement times, and the first
+ * callback delivery of the entry frame and of the write-attempt prefix, by the
+ * same monotonic clock from before the start request. Each delivery is present
+ * only when the callback received in full exactly the frames of that marker.
+ * Never IDs, lengths, stdout or stderr text.
+ */
+export type BrowserStatusSuccess = {
+  script: StatusScriptSelection;
+  progress: StatusProgressLabel;
+  ack: StatusElapsedLabel;
+  elapsed: StatusElapsedLabel;
+  entry_delivery?: StatusDeliveryElapsedLabel;
+  write_delivery?: StatusDeliveryElapsedLabel;
+};
+
+// At most four fixed progress frames, with one disposition letter per frame.
+const STATUS_FRAME = "hp1:?\n";
 
 /**
  * One opted-in status run's own SDK onStderr observer: when that callback first
  * received the complete write-attempt prefix, by this server's monotonic clock.
  * Not guest write, daemon receipt or transport latency. Frames may split across
- * chunks or arrive before the start call resolves. Keeps only a count, one
- * disposition letter and one time; never throws, awaits or retains content.
- * A non-string, foreign, invalid or oversized chunk, or a failed clock read,
- * closes it for this run.
+ * chunks or arrive before the start call resolves. Keeps only a count, at most
+ * four frame letters and two times; never throws, awaits or retains content.
+ * A non-string, foreign, invalid or oversized chunk, or a failed clock read for
+ * the prefix, closes it for this run. Only a sampled success run (timeEntry)
+ * also reads the clock when the entry frame first completes; a failed read
+ * there omits only that time.
  */
-function statusWriteDeliveryObserver() {
-  // Matched characters of the frames above, or -1 once closed.
-  let matched = 0;
-  let disposition = "";
+function statusWriteDeliveryObserver(timeEntry = false) {
+  // Received characters of at most four frames, or -1 once closed.
+  let received = 0;
+  let letters = "";
+  // null: the entry frame completed but its clock read failed.
+  let entryAt: number | null | undefined;
   let deliveredAt: number | undefined;
+  const sequenceLabel = (sequence: string) =>
+    received >= 0 &&
+    received === sequence.length * STATUS_FRAME.length &&
+    Object.hasOwn(BROWSER_DAEMON_PROGRESS_SEQUENCES, sequence)
+      ? BROWSER_DAEMON_PROGRESS_SEQUENCES[
+          sequence as keyof typeof BROWSER_DAEMON_PROGRESS_SEQUENCES
+        ]
+      : undefined;
+  const delivery = (
+    startedAt: number | undefined,
+    at: number | null | undefined,
+  ): StatusDeliveryElapsedLabel | undefined => {
+    if (typeof at !== "number") return undefined;
+    const bucket = statusElapsedLabel(startedAt, at);
+    return bucket === "unmeasured" ? undefined : bucket;
+  };
   return {
     onStderr(data: unknown): void {
       try {
-        if (matched < 0) return;
+        if (received < 0) return;
         if (
           typeof data !== "string" ||
-          data.length > STATUS_WRITE_PREFIX.length + 6 - matched
+          data.length > 4 * STATUS_FRAME.length - received
         ) {
-          matched = -1;
+          received = -1;
           return;
         }
-        for (let index = 0; index < data.length; index++, matched++) {
+        for (let index = 0; index < data.length; index++, received++) {
           const char = data[index];
-          const offset = matched - STATUS_WRITE_PREFIX.length;
+          const offset = received % STATUS_FRAME.length;
           const valid =
-            offset < 0
-              ? char === STATUS_WRITE_PREFIX[matched]
-              : offset === 4
-                ? char === "s" || char === "d" || char === "o"
-                : char === STATUS_DISPOSITION_FRAME[offset];
+            offset === 4
+              ? "ecwsdo".includes(char)
+              : char === STATUS_FRAME[offset];
           if (!valid) {
-            matched = -1;
+            received = -1;
             return;
           }
-          if (offset === 4) disposition = char;
+          if (offset === 4) letters += char;
         }
-        if (
-          deliveredAt === undefined &&
-          matched >= STATUS_WRITE_PREFIX.length
-        ) {
-          const at = monotonicNow();
-          if (typeof at === "number" && Number.isFinite(at)) deliveredAt = at;
-          else matched = -1;
+        const completed = letters.slice(
+          0,
+          Math.floor(received / STATUS_FRAME.length),
+        );
+        const entryComplete =
+          timeEntry && entryAt === undefined && completed.startsWith("e");
+        const writeComplete =
+          deliveredAt === undefined && completed.startsWith("ecw");
+        if (!entryComplete && !writeComplete) return;
+        // One read serves both frames when one chunk completes them.
+        const at = monotonicNow();
+        const valid = typeof at === "number" && Number.isFinite(at);
+        if (entryComplete) entryAt = valid ? at : null;
+        if (writeComplete) {
+          if (valid) deliveredAt = at;
+          else received = -1;
         }
       } catch {
-        matched = -1;
+        received = -1;
       }
     },
-    /**
-     * Only when this run's sampled marker is exactly the recognized sequence the
-     * callback received in full; read once, then closed.
-     */
-    elapsed(
+    // Read once, only when the callback received exactly the complete
+    // sequence in the SDK's stderr. Failures only use the write time.
+    delivered(
       label: StatusProgressLabel,
       startedAt: number | undefined,
-    ): StatusDeliveryElapsedLabel | undefined {
-      const letters = `ecw${disposition}` as const;
-      const complete =
-        matched ===
-        (disposition
-          ? STATUS_WRITE_PREFIX.length + 6
-          : STATUS_WRITE_PREFIX.length);
-      matched = -1;
-      if (
-        !complete ||
-        !Object.hasOwn(BROWSER_DAEMON_PROGRESS_SEQUENCES, letters) ||
-        BROWSER_DAEMON_PROGRESS_SEQUENCES[
-          letters as keyof typeof BROWSER_DAEMON_PROGRESS_SEQUENCES
-        ] !== label
-      )
-        return undefined;
-      const bucket = statusElapsedLabel(startedAt, deliveredAt);
-      return bucket === "unmeasured" ? undefined : bucket;
+    ): {
+      entry?: StatusDeliveryElapsedLabel;
+      write?: StatusDeliveryElapsedLabel;
+    } {
+      const sequence = letters;
+      const agreed = sequenceLabel(sequence) === label;
+      received = -1;
+      if (!agreed) return {};
+      return {
+        entry: sequence.startsWith("e")
+          ? delivery(startedAt, entryAt)
+          : undefined,
+        write: sequence.startsWith("ecw")
+          ? delivery(startedAt, deliveredAt)
+          : undefined,
+      };
     },
   };
 }
@@ -959,8 +999,12 @@ function statusWriteDeliveryObserver() {
  * Only that GET also passes observeProgress with onRejected: the helper then
  * writes fixed stderr progress frames. SDK-only wait rejections and delivered
  * helper deadline exits use separate bounded progress observations. That same
- * run alone passes the SDK an onStderr observer that only times the first
- * complete write-attempt prefix, for an rpc_deadline wait rejection.
+ * run alone passes the SDK an onStderr observer that times the first
+ * complete write-attempt prefix for an rpc_deadline wait rejection.
+ * With that same observed run and no owned_port, onSucceeded alone receives
+ * one BrowserStatusSuccess, after a first attempt (no staged-miss retry) that
+ * exited 0 and returned a validated port, never for a closed, deferred,
+ * invalid or rejected status. It changes no command, option or result.
  */
 export async function getPrivateStreamPort(
   sandbox: Sandbox,
@@ -972,8 +1016,20 @@ export async function getPrivateStreamPort(
   recognizeClosed = false,
   observeProgress = false,
   deferDuringOpen = false,
+  onSucceeded?: (success: BrowserStatusSuccess) => void,
 ) {
   const observed = observeProgress && onRejected !== undefined;
+  // Only a sampled fresh run reads the extra clocks and returned stderr.
+  const sampled = observed && !ownedListener && onSucceeded !== undefined;
+  let succeeded:
+    | {
+        stagedPath: string | null;
+        startedAt: number | undefined;
+        acknowledgedAt: number | undefined;
+        completedAt: number | undefined;
+        writeDelivery: ReturnType<typeof statusWriteDeliveryObserver>;
+      }
+    | undefined;
   const closed: { recognize_closed?: true; observe_progress?: true } = {
     ...(recognizeClosed && { recognize_closed: true }),
     ...(observed && { observe_progress: true }),
@@ -1031,7 +1087,7 @@ export async function getPrivateStreamPort(
       const command = buildCommand(stagedPath);
       // Only the opted-in GET's own run; nothing is observed otherwise.
       const writeDelivery = observed
-        ? statusWriteDeliveryObserver()
+        ? statusWriteDeliveryObserver(sampled)
         : undefined;
       const startedAt = monotonicNow();
       let handle: CommandHandle;
@@ -1048,8 +1104,18 @@ export async function getPrivateStreamPort(
       const acknowledgedAt = monotonicNow();
       try {
         result = await handle.wait();
+        // monotonicNow never throws; nothing here can reach the catch below.
+        const completedAt = sampled ? monotonicNow() : undefined;
         if (attempt === 0 && isStagedScriptMissingResult(result, stagedPath))
           continue;
+        if (sampled && attempt === 0 && writeDelivery)
+          succeeded = {
+            stagedPath,
+            startedAt,
+            acknowledgedAt,
+            completedAt,
+            writeDelivery,
+          };
         break;
       } catch (error) {
         if (attempt === 0 && isStagedScriptMissingError(error, stagedPath))
@@ -1089,10 +1155,10 @@ export async function getPrivateStreamPort(
         try {
           // Only the SDK's own command deadline, beside a sampled marker.
           if (timeoutOrigin === "rpc_deadline" && progressLabel !== undefined)
-            writeProgressDelivery = writeDelivery?.elapsed(
+            writeProgressDelivery = writeDelivery?.delivered(
               progressLabel,
               startedAt,
-            );
+            ).write;
         } catch {
           /* Optional timing cannot replace the SDK rejection. */
         }
@@ -1146,6 +1212,34 @@ export async function getPrivateStreamPort(
     (port as number) > 65535
   )
     throw new BrowserPreviewUnavailable("loading");
+  if (succeeded && onSucceeded) {
+    try {
+      const script = statusScriptSelection(succeeded.stagedPath);
+      if (script !== undefined) {
+        const progress = readStatusProgressLabel(() => result.stderr);
+        const { entry, write } = succeeded.writeDelivery.delivered(
+          progress,
+          succeeded.startedAt,
+        );
+        onSucceeded({
+          script,
+          progress,
+          ack: statusElapsedLabel(
+            succeeded.startedAt,
+            succeeded.acknowledgedAt,
+          ),
+          elapsed: statusElapsedLabel(
+            succeeded.startedAt,
+            succeeded.completedAt,
+          ),
+          ...(entry !== undefined && { entry_delivery: entry }),
+          ...(write !== undefined && { write_delivery: write }),
+        });
+      }
+    } catch {
+      /* Telemetry cannot change the returned port. */
+    }
+  }
   return port as number;
 }
 
@@ -1736,6 +1830,9 @@ function screenshotJpegSize(bytes: Buffer) {
  * plus a closed origin hint when that rejection is an SDK TimeoutError, and
  * for the rpc_deadline origin a coarse first-delivery time of the helper's
  * write-attempt prefix.
+ * With that same fresh observed lookup, onStatusSuccess alone receives one
+ * closed BrowserStatusSuccess control when the status returns a validated
+ * port from its first attempt; it changes no command, result or failure.
  * Only that GET's passive fresh Agent refresh opts into freshScreenshotOnly for
  * its own port lookup: after status validates the selected session it skips the
  * frame bridge, whose image the fresh screenshot would replace anyway, and
@@ -1763,6 +1860,7 @@ export async function captureBrowserFrame(
     freshScreenshotOnly?: boolean;
     observeFreshStat?: boolean;
     observeFrameBridgeSdkPhase?: boolean;
+    onStatusSuccess?: (control: BrowserStatusSuccess) => void;
   },
 ) {
   let stage: BrowserCaptureFailureContext["capture_stage"] = "stream_status";
@@ -1817,6 +1915,7 @@ export async function captureBrowserFrame(
         options?.recognizeClosed === true,
         options?.observeStatusProgress === true,
         deferDuringOpen,
+        statusObservesFresh ? options?.onStatusSuccess : undefined,
       ));
     // Assigned by the bridge frame, or only by the fresh screenshot below.
     let imageUrl = "";
