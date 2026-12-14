@@ -39,6 +39,26 @@ export type DownloadFileResult = {
   reason?: "unsupported_native";
 };
 
+/** Keep a title within both the display limit and a 255-byte filename. */
+export function titleToFileStem(title: string, kind: "zip" | "image"): string {
+  const zip = kind === "zip";
+  const sanitized = title
+    .replace(zip ? /[^\p{L}\p{M}\p{N}_ -]+/gu : /[^\p{L}\p{M}\p{N}_. -]+/gu, "")
+    .replace(/ +/g, "-");
+  const encoder = new TextEncoder();
+  let charsLeft = zip ? 50 : 80;
+  let bytesLeft = zip ? 255 - ".zip".length : 255;
+  let stem = "";
+  // Keep a letter and its combining marks together at either limit.
+  for (const [group] of sanitized.matchAll(/\P{M}\p{M}*/gu)) {
+    charsLeft -= [...group].length;
+    bytesLeft -= encoder.encode(group).length;
+    if (charsLeft < 0 || bytesLeft < 0) break;
+    stem += group;
+  }
+  return stem === "." || stem === ".." ? "" : stem;
+}
+
 /** Keep the object URL alive while the browser starts its asynchronous save. */
 export function startBlobDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);

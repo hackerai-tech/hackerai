@@ -97,6 +97,70 @@ describe("ImageViewer downloads", () => {
     },
   );
 
+  function showImage(imageAlt: string, fileName?: string) {
+    rerender(
+      <ImageViewer
+        isOpen
+        onClose={jest.fn()}
+        imageSrc={imageSrc}
+        imageAlt={imageAlt}
+        fileName={fileName}
+      />,
+    );
+    fetchMock.mockResolvedValue({
+      ok: true,
+      blob: async () => new Blob(["x"]),
+    });
+  }
+
+  it.each([
+    ["accented Latin", "  Café crème — résumé  ", "Café-crème-résumé"],
+    [
+      "Cyrillic, CJK and combining marks",
+      "Снимок экрана Cafe\u0301 東京 हिन्दी.png",
+      "Снимок-экрана-Cafe\u0301-東京-हिन्दी.png",
+    ],
+    [
+      "path, control and bidi characters",
+      "C:\\Users/Отчёт\u0000\u202Egnp.exe",
+      "CUsersОтчётgnp.exe",
+    ],
+    ["no usable letters", "🔥/\u202E🔥", "image"],
+    [
+      "a mark that would be split from its letter",
+      `x${"a\u0301".repeat(50)}`,
+      `x${"a\u0301".repeat(39)}`,
+    ],
+    [
+      "astral letters beyond the UTF-8 byte cap",
+      "\u{2000B}".repeat(100),
+      "\u{2000B}".repeat(63),
+    ],
+  ])(
+    "derives a download name from alt text with %s",
+    async (_case, imageAlt, expected) => {
+      showImage(imageAlt);
+
+      await download();
+
+      expect(downloaded).toEqual([
+        { href: "blob:image-fixture", name: expected },
+      ]);
+      expect(downloaded[0].name).toMatch(/^[^\\/\p{C}]+$/u);
+      expect(Buffer.byteLength(downloaded[0].name)).toBeLessThanOrEqual(255);
+    },
+  );
+
+  it("uses an explicit file name verbatim", async () => {
+    showImage("Ignored alt", "Отчёт — 東京 (1).png");
+
+    await download();
+
+    expect(downloaded).toEqual([
+      { href: "blob:image-fixture", name: "Отчёт — 東京 (1).png" },
+    ]);
+  });
+
   it("preserves the direct-open fallback for a rejected network request", async () => {
     fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
 
