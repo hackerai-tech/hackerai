@@ -14,6 +14,7 @@ type BaseTimelineRow = {
 };
 
 export type MessageTimelineRow = BaseTimelineRow & {
+  scheduledResultRunId?: string;
   kind: "message";
   workPresentation: "inline" | "timeline-shell";
 };
@@ -766,12 +767,32 @@ export function deriveChatTimelineRows({
       fileParts.length === 0 &&
       savedResults.length === 0 &&
       !cardMessage.fileDetails?.length;
+    // The dispatcher supplies the user message ID (scheduledRunMessageId).
+    // Only the immediately following saved Agent answer belongs to that run.
+    // Never derive analytics identifiers from message text or tool output.
+    const previous = messages[messageIndex - 1];
+    const scheduledResultRunId =
+      previous?.role === "user" &&
+      /^schedule-[a-z0-9]+-\d+$/.test(previous.id) &&
+      /^run_[a-z0-9]{20,64}$/.test(message.id) &&
+      typeof message.metadata?.generationTimeMs === "number" &&
+      !message.metadata.userStopped &&
+      trailingTextParts.some(
+        (part) =>
+          part.type === "text" &&
+          typeof part.text === "string" &&
+          part.text.trim().length > 0,
+      )
+        ? message.id
+        : undefined;
+
     if (projection.activities.length === 0) {
       if (omitCard) continue;
       rows.push({
         kind: "message",
         id: `message:${message.id}`,
         message: cardMessage,
+        ...(scheduledResultRunId && { scheduledResultRunId }),
         messageIndex,
         workPresentation: "inline",
       });
@@ -863,6 +884,7 @@ export function deriveChatTimelineRows({
       kind: "message",
       id: `message:${message.id}`,
       message: cardMessage,
+      ...(scheduledResultRunId && { scheduledResultRunId }),
       messageIndex,
       workPresentation: "timeline-shell",
     });
@@ -942,6 +964,7 @@ function isChatTimelineRowUnchanged(
   if (previous.kind === "message" && next.kind === "message") {
     if (
       previous.message !== next.message ||
+      previous.scheduledResultRunId !== next.scheduledResultRunId ||
       previous.workPresentation !== next.workPresentation
     ) {
       return false;

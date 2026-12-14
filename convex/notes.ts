@@ -1,3 +1,4 @@
+import { normalizeSearchText } from "./lib/searchText";
 import { mutation, query } from "./lib/serviceFunctions";
 import { v, ConvexError } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
@@ -526,7 +527,7 @@ export const listNoteSummariesForBackend = query({
       ),
     );
     const paginationOpts = { numItems, cursor: args.cursor ?? null };
-    const search = args.search?.trim().slice(0, 200);
+    const search = normalizeSearchText(args.search);
 
     try {
       const page = search

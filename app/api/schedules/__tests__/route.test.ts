@@ -83,6 +83,7 @@ jest.mock("@/lib/api/trigger-region", () => ({
   }),
 }));
 import { getFunctionName } from "convex/server";
+import { ConvexError } from "convex/values";
 import * as route from "../route";
 
 // Read when the real history gate loads; each Jest file has its own env.
@@ -97,8 +98,15 @@ const mockHistoryGuard = jest.fn(),
   mockAgentRuns = jest.fn(),
   mockEnqueue = jest.fn();
 
-const post = (body: unknown) =>
-  route.POST({ json: async () => body } as unknown as NextRequest);
+const post = (body: unknown, origin = "https://example.test") =>
+  route.POST({
+    url: "https://example.test/api/schedules",
+    headers: new Headers({
+      "content-type": "application/json",
+      origin,
+    }),
+    json: async () => body,
+  } as unknown as NextRequest);
 const once = { type: "once", at: Date.now() + 7 * 24 * 60 * 60 * 1000 };
 const saveReminder = {
   action: "save",
@@ -258,6 +266,112 @@ describe("POST /api/schedules Agent tasks", () => {
 
     expect(response.status).toBe(403);
     expect(mockMutation).not.toHaveBeenCalled();
+    expect(events("schedule_operation")[0][1]).toMatchObject({
+      outcome: "rejected",
+      rejection_reason: "agent_tasks_unavailable",
+    });
+  });
+
+  it.each([
+    [
+      "You can have 3 active Agent tasks. Pause or archive one first.",
+      "agent_capacity",
+      400,
+    ],
+    ["An Agent task can repeat at most every 6 hours.", "agent_interval", 400],
+    ["Schedule not found.", "not_found", 404],
+  ])(
+    "keeps the server's refusal %j and records it as %s",
+    async (message, reason, status) => {
+      mockMutation.mockRejectedValueOnce(new ConvexError(message));
+
+      const response = await post(saveTask);
+
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual({ message });
+      const [, properties] = events("schedule_operation")[0];
+      expect(properties).toMatchObject({
+        outcome: "rejected",
+        rejection_reason: reason,
+      });
+      expect(JSON.stringify(properties)).not.toContain(message);
+    },
+  );
+
+  it("records a server failure as failed, without a rejection reason", async () => {
+    mockMutation.mockRejectedValueOnce(new Error("connection reset"));
+
+    const response = await post(saveTask);
+
+    expect(response.status).toBe(500);
+    const [, properties] = events("schedule_operation")[0];
+    expect(properties).toMatchObject({ outcome: "failed" });
+    expect(properties).not.toHaveProperty("rejection_reason");
+  });
+
+  it("rejects cross-origin task activation before writing a schedule", async () => {
+    const response = await post(
+      { action: "resume", id: "task-1", revision: 0 },
+      "https://other.test",
+    );
+    expect(response.status).toBe(403);
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 0])(
+    "resumes a Findings report without Agent access (revision %s)",
+    async (revision) => {
+      mockQuery.mockResolvedValue([{ id: "report-1", state: "paused" }]);
+      mockAgentRuns.mockResolvedValue(false);
+
+      const response = await post({
+        action: "resume",
+        id: "report-1",
+        revision,
+      });
+
+      expect(response.status).toBe(200);
+      expect(mockAgentRuns).not.toHaveBeenCalled();
+      expect(mockMutation.mock.calls[0][1]).toMatchObject({
+        id: "report-1",
+        state: "active",
+      });
+      expect(mockMutation.mock.calls[0][1]).not.toHaveProperty(
+        "confirmedRevision",
+      );
+    },
+  );
+
+  it("binds activation to the revision submitted by an eligible owner", async () => {
+    const resume = { action: "resume", id: "task-1", revision: 4 };
+    mockAgentRuns.mockResolvedValue(false);
+    expect((await post(resume)).status).toBe(403);
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(events("schedule_operation")[0][1]).toMatchObject({
+      outcome: "rejected",
+      rejection_reason: "agent_tasks_unavailable",
+    });
+    mockAgentRuns.mockResolvedValue(true);
+    expect((await post(resume)).status).toBe(200);
+    expect(mockMutation.mock.calls[0][1]).toMatchObject({
+      id: "task-1",
+      state: "active",
+      confirmedRevision: 4,
+    });
+  });
+
+  it("reports a stale revision as requiring renewed owner confirmation", async () => {
+    mockAgentRuns.mockResolvedValue(true);
+    mockMutation.mockRejectedValueOnce(
+      new ConvexError("Review the latest task in Schedules before resuming."),
+    );
+    expect(
+      (await post({ action: "resume", id: "task-1", revision: 3 })).status,
+    ).toBe(400);
+    expect(events("schedule_operation")[0][1]).toMatchObject({
+      outcome: "rejected",
+      rejection_reason: "requires_user_confirmation",
+    });
   });
 
   it("saves the task with the request's placement for its runs", async () => {
@@ -267,6 +381,7 @@ describe("POST /api/schedules Agent tasks", () => {
 
     expect(mockMutation.mock.calls[0][1]).toMatchObject({
       prompt: "Re-run recon on example.com",
+      userConfirmed: true,
       agentRun: {
         region: "eu-central-1",
         region_class: "europe",
@@ -276,7 +391,11 @@ describe("POST /api/schedules Agent tasks", () => {
     // The prompt is user content and never reaches analytics.
     expect(events("schedule_operation")[0][1]).toMatchObject({
       kind: "agent",
+      outcome: "success",
     });
+    expect(events("schedule_operation")[0][1]).not.toHaveProperty(
+      "rejection_reason",
+    );
     expect(JSON.stringify(mockEvent.mock.calls)).not.toContain("example.com");
   });
 

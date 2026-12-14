@@ -592,6 +592,16 @@ describe("POST /api/subscribe", () => {
 
   it.each([
     {
+      plan: "pro-plus-monthly-plan",
+      savedCadence: "monthly",
+      expectedPath: "checkout",
+    },
+    {
+      plan: "pro-plus-yearly-plan",
+      savedCadence: "yearly",
+      expectedPath: "checkout",
+    },
+    {
       plan: "ultra-yearly-plan",
       savedCadence: "monthly",
       expectedPath: "checkout",

@@ -79,6 +79,7 @@ function makeMockCtx(
   const tokens = [...initialTokens];
   const tables: Record<string, any[]> = {
     user_suspensions: rows,
+    data_hold_releases: [],
     local_sandbox_tokens: tokens,
     processed_webhooks: initialWebhooks,
   };

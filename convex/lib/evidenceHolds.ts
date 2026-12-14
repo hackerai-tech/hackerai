@@ -27,7 +27,7 @@ import { CHAT_ACCESS_BLOCKING_SUSPENSION_CATEGORIES } from "./chatAccessSuspensi
  * A release (data_hold_releases) ends holds that began before it, for example
  * a ban issued by mistake; a suspension that is still active keeps holding.
  *
- * While an account is held, scheduled cleanups skip its rows, every content
+ * While an account is held, cleanups preserve its evidence. Every content
  * row it loses is copied to data_hold_archive first (contentDeletionGuard.ts),
  * and its stored files are kept (fileDeletion.ts). Deleting the account or its
  * cloud workspace cannot be copied, so it is refused with a neutral message
@@ -46,7 +46,18 @@ export const ARCHIVE_PART_BYTES = 512 * 1024;
 const BAN_CATEGORIES = new Set<string>(
   CHAT_ACCESS_BLOCKING_SUSPENSION_CATEGORIES,
 );
-const NOT_HELD_CATEGORIES = new Set<string>(["dispute_billing_hold"]);
+type SuspensionCategory = Doc<"user_suspensions">["category"];
+// Every category except dispute_billing_hold. Keyed by the category type so
+// a new category fails type checking until it is classified here.
+const HELD_SUSPENSION_CATEGORIES = Object.keys({
+  early_fraud_warning: true,
+  dispute_fraudulent: true,
+  support_confirmed_fraud: true,
+  security_abuse: true,
+} satisfies Record<
+  Exclude<SuspensionCategory, "dispute_billing_hold">,
+  true
+>) as Exclude<SuspensionCategory, "dispute_billing_hold">[];
 
 export type EvidenceHold = {
   /** Copies and files kept now are kept at least until this time. */
@@ -59,6 +70,34 @@ export function yearsAfter(from: number, years: number): number {
   end.setUTCFullYear(end.getUTCFullYear() + years);
   return end.getTime();
 }
+
+// A March 1 resolution may expire before a February 29 resolution in
+// the same year. Index the actual calendar deadline. A newer operator
+// release invalidates the entire previous group without rewriting its rows.
+export async function resolvedHoldFields(
+  db: DatabaseReader,
+  row: Doc<"user_suspensions">,
+  resolvedAt: number,
+) {
+  const releasedAt = await lastRelease(db, row.user_id);
+  const eligible =
+    row.category !== "dispute_billing_hold" &&
+    (releasedAt === 0 ||
+      (row.source_created_at ?? row.created_at) > releasedAt);
+  return {
+    hold_release_at: releasedAt,
+    hold_until: eligible
+      ? yearsAfter(
+          resolvedAt,
+          BAN_CATEGORIES.has(row.category) ? BAN_HOLD_YEARS : FLAG_HOLD_YEARS,
+        )
+      : 0,
+  };
+}
+
+// Leave room in the 100-document cleanup budget for the release, active
+// and indexed suspensions, reviews, operator holds and held file receipts.
+const LEGACY_RESOLUTION_LIMIT = 24;
 
 /** `countReads` receives the number of documents each lookup read. */
 export async function getEvidenceHold(
@@ -74,31 +113,76 @@ export async function getEvidenceHold(
     .first();
   countReads(release ? 1 : 0);
   const releasedAt = release?.released_at ?? Number.NEGATIVE_INFINITY;
-  let until = Number.NEGATIVE_INFINITY;
-
-  const suspensions = await db
+  const latest = await db
     .query("user_suspensions")
-    .withIndex("by_user_id", (q) => q.eq("user_id", userId))
+    .withIndex("by_status_release_user_deadline", (q) =>
+      q
+        .eq("status", "resolved")
+        .eq("hold_release_at", release?.released_at ?? 0)
+        .eq("user_id", userId)
+        .gt("hold_until", now),
+    )
     .order("desc")
-    .take(MAX_HOLD_SOURCES);
-  countReads(suspensions.length);
-  for (const suspension of suspensions) {
-    if (NOT_HELD_CATEGORIES.has(suspension.category)) continue;
-    const years = BAN_CATEGORIES.has(suspension.category)
+    .first();
+  countReads(latest ? 1 : 0);
+  let until = latest?.hold_until ?? Number.NEGATIVE_INFINITY;
+  let remaining = LEGACY_RESOLUTION_LIMIT;
+
+  for (const category of HELD_SUSPENSION_CATEGORIES) {
+    const years = BAN_CATEGORIES.has(category)
       ? BAN_HOLD_YEARS
       : FLAG_HOLD_YEARS;
-    const startedAt = suspension.source_created_at ?? suspension.created_at;
-    if (suspension.status === "active")
+    const active = await db
+      .query("user_suspensions")
+      .withIndex("by_user_status_category_source_created", (q) =>
+        q.eq("user_id", userId).eq("status", "active").eq("category", category),
+      )
+      .order("desc")
+      .first();
+    if (active) {
+      countReads(1);
       until = Math.max(
         until,
-        yearsAfter(startedAt, years),
+        yearsAfter(active.source_created_at ?? active.created_at, years),
         now + ACTIVE_RECHECK_MS,
       );
-    else if (startedAt > releasedAt)
-      until = Math.max(
-        until,
-        yearsAfter(suspension.resolved_at ?? suspension.updated_at, years),
-      );
+    }
+
+    if (remaining < 0) continue;
+    // Until maintenance has indexed older rows, exclude released incidents
+    // in the index itself, including rows from before source_created_at.
+    for (const useCreatedAt of release ? [false, true] : [false]) {
+      const rows = await db
+        .query("user_suspensions")
+        .withIndex("by_status_release_user_deadline", (q) => {
+          const range = q
+            .eq("status", "resolved")
+            .eq("hold_release_at", undefined)
+            .eq("user_id", userId)
+            .eq("hold_until", undefined)
+            .eq("category", category);
+          if (!release) return range;
+          return useCreatedAt
+            ? range
+                .eq("source_created_at", undefined)
+                .gt("created_at", releasedAt)
+            : range.gt("source_created_at", releasedAt);
+        })
+        .take(remaining + 1);
+      countReads(rows.length);
+      // Never infer that an account is clear from a partial history. The
+      // maintenance job moves these rows out of the legacy range in batches.
+      remaining -= rows.length;
+      for (const row of rows)
+        until = Math.max(
+          until,
+          yearsAfter(row.resolved_at ?? row.updated_at, years),
+        );
+      if (remaining < 0) {
+        until = Math.max(until, now + 24 * 60 * 60 * 1000);
+        break;
+      }
+    }
   }
 
   const reviews = await db

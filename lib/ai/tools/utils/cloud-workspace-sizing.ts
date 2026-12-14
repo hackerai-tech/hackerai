@@ -10,7 +10,6 @@ import {
   billedResources,
   CLOUD_WORKSPACE_RESIZING_FLAG,
   CLOUD_WORKSPACE_SIZES,
-  GROWN_MEMORY_MB,
   isCloudWorkspaceSize,
   rememberE2BSandboxBilledResources,
   resumeResources,
@@ -65,8 +64,6 @@ export function resolveCloudWorkspaceSize(
 type SizeState = {
   /** E2B refused a size because the workspace's build cannot be resized. */
   fixedSize?: boolean;
-  /** Resume with grown memory after Linux killed a process for lack of it. */
-  growMemory?: boolean;
   /** Last /proc/vmstat oom_kill count seen; it restarts on a cold boot. */
   oomKills?: number;
   /** When peak memory was last reported, in epoch milliseconds. */
@@ -94,7 +91,6 @@ async function readSizeState(sandboxId: string): Promise<SizeState> {
     );
     return {
       fixedSize: isSet(value?.fixed_size),
-      growMemory: isSet(value?.grow_memory),
       oomKills: count(value?.oom_kills),
       reportedAt: count(value?.reported_at),
     };
@@ -111,7 +107,6 @@ async function updateSizeState(
   if (!redis) return;
   const fields: Record<string, number> = {};
   if (patch.fixedSize !== undefined) fields.fixed_size = +patch.fixedSize;
-  if (patch.growMemory !== undefined) fields.grow_memory = +patch.growMemory;
   if (patch.oomKills !== undefined) fields.oom_kills = patch.oomKills;
   if (patch.reportedAt !== undefined) fields.reported_at = patch.reportedAt;
   if (!Object.keys(fields).length) return;
@@ -154,8 +149,6 @@ export type WorkspaceSizing = {
   current: WorkspaceResources | undefined;
   /** The size this connection asked E2B to resume the workspace with. */
   requested?: WorkspaceResources;
-  /** The requested memory exceeds the selected size after an OOM kill. */
-  memoryGrowth?: boolean;
   /**
    * Read the size the workspace resumed with: another request may have
    * resumed it first, at another size.
@@ -185,19 +178,17 @@ const sizeFields = (
   size: CloudWorkspaceSize,
   from: WorkspaceResources,
   to: WorkspaceResources,
-  memoryGrowth: boolean,
 ) => ({
   size_setting: size,
   from_cpu_count: from.cpuCount,
   from_memory_mb: from.memoryMB,
   to_cpu_count: to.cpuCount,
   to_memory_mb: to.memoryMB,
-  memory_growth: memoryGrowth,
 });
 
 /**
  * Connects to an existing workspace, resuming a paused one at the selected
- * size, and with grown memory after an out-of-memory kill. The size is only
+ * size. Out-of-memory observations never authorize an upgrade. The size is only
  * awaited before resuming a paused workspace: a running one keeps its size.
  */
 export async function connectAtWorkspaceSize<T>(options: {
@@ -227,13 +218,11 @@ export async function connectAtWorkspaceSize<T>(options: {
   const state = await readSizeState(options.sandboxId);
   const requested = state.fixedSize
     ? undefined
-    : resumeResources(current, size, state.growMemory === true);
+    : resumeResources(current, size);
   if (!requested) return { sandbox: await options.connect(), sizing };
-  const memoryGrowth =
-    requested.memoryMB > Math.max(current.memoryMB, sizeOf(size).memoryMB);
   try {
     const sandbox = await options.connect(requested);
-    return { sandbox, sizing: { ...sizing, requested, memoryGrowth } };
+    return { sandbox, sizing: { ...sizing, requested } };
   } catch (error) {
     if (!isWorkspaceSizeRefusal(error)) throw error;
     const fixedSize = isFixedSizeRefusal(error);
@@ -241,7 +230,7 @@ export async function connectAtWorkspaceSize<T>(options: {
       await updateSizeState(options.sandboxId, { fixedSize }).catch(() => {});
     phLogger.event("cloud_workspace_resize_refused", {
       userId: options.userId,
-      ...sizeFields(size, current, requested, memoryGrowth),
+      ...sizeFields(size, current, requested),
       refusal: fixedSize ? "fixed_size_template" : "other",
     });
   }
@@ -317,12 +306,7 @@ export function trackWorkspaceSize(
     if (sizing.requested && sizing.current)
       phLogger.event("cloud_workspace_resized", {
         userId,
-        ...sizeFields(
-          size,
-          sizing.current,
-          sizing.requested,
-          sizing.memoryGrowth === true,
-        ),
+        ...sizeFields(size, sizing.current, sizing.requested),
         applied:
           actual?.cpuCount === sizing.requested.cpuCount &&
           actual.memoryMB === sizing.requested.memoryMB,
@@ -337,8 +321,7 @@ const RUN_END_OBSERVE_WAIT_MS = 5_000;
 
 /**
  * Looks for out-of-memory kills from the run that is ending, before the
- * workspace pauses, so its next resume can already grow. Waits at most a few
- * seconds and never throws.
+ * workspace pauses. Waits at most a few seconds and never throws.
  */
 export async function observeWorkspaceMemoryAtRunEnd(
   userId: string,
@@ -378,8 +361,8 @@ const OOM_KILLS_COMMAND = "awk '/^oom_kill /{print $2}' /proc/vmstat";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Records out-of-memory kills so the next resume grows the workspace's memory,
- * and reports peak memory when a workspace had a kill, or daily while it runs
+ * Records out-of-memory kills for diagnostics and reports peak memory
+ * when a workspace had a kill, or daily while it runs
  * larger than standard. Never throws.
  */
 export async function observeWorkspaceMemory(
@@ -400,19 +383,12 @@ export async function observeWorkspaceMemory(
     const seen = state.oomKills ?? 0;
     // The counter survives pause and resume but restarts on a cold boot.
     const newKills = total >= seen ? total - seen : total;
-    const canGrow = resources.memoryMB < GROWN_MEMORY_MB;
-    const growMemory = canGrow && (state.growMemory === true || newKills > 0);
     const larger = resources.memoryMB > CLOUD_WORKSPACE_SIZES.standard.memoryMB;
     const report =
       newKills > 0 || (larger && now - (state.reportedAt ?? 0) >= DAY_MS);
-    if (
-      report ||
-      total !== state.oomKills ||
-      growMemory !== (state.growMemory === true)
-    )
+    if (report || total !== state.oomKills)
       await updateSizeState(sandbox.sandboxId, {
         oomKills: total,
-        growMemory,
         ...(report && { reportedAt: now }),
       });
     if (!report) return;
@@ -432,7 +408,6 @@ export async function observeWorkspaceMemory(
       memory_mb: resources.memoryMB,
       oom_kills_total: total,
       new_oom_kills: newKills,
-      memory_growth_pending: growMemory,
       peak_memory_used_mb: used.length
         ? Math.round(Math.max(...used) / 2 ** 20)
         : null,

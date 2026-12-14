@@ -50,7 +50,7 @@ interface CentrifugoServerApiConfig {
 /**
  * Error raised by Centrifugo HTTP Server API calls.
  * When delivery outcome is uncertain (request timeout, post-send transport
- * failure, or HTTP 200 body/JSON read failure), `code` is set to `1` so
+ * failure, HTTP 5xx, or HTTP 200 body/JSON read failure), `code` is set to `1` so
  * downstream publish-uncertainty guards (`isCentrifugoPublishTimeout`) treat
  * the publication as uncertain and never replay commands or file writes.
  */
@@ -239,9 +239,15 @@ async function postCentrifugoServerApi<TResponse>(
 
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
+    // A 5xx follows a request that was sent: Centrifugo or a proxy in front of
+    // it may have published before failing, so delivery is uncertain. A 4xx is
+    // a refusal before publication and stays definite.
     throw new CentrifugoServerApiError(
       `Centrifugo server API ${path} returned HTTP ${response.status}`,
-      { status: response.status },
+      {
+        status: response.status,
+        ...(response.status >= 500 ? { code: 1 } : {}),
+      },
     );
   }
 

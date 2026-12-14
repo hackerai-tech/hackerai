@@ -11,6 +11,7 @@ export const SCHEDULED_AGENT_RUNS_FLAG = "scheduled_agent_runs_v1";
 /** Each run is real Agent work; anything more often than this is a monitor. */
 export const MIN_AGENT_INTERVAL_MINUTES = 360;
 export const MAX_ACTIVE_AGENT_SCHEDULES = 3;
+export const AGENT_CAPACITY_MESSAGE = `You can have ${MAX_ACTIVE_AGENT_SCHEDULES} active Agent tasks. Pause or archive one first.`;
 export const MAX_AGENT_PROMPT_LENGTH = 4000;
 /** A scheduled run stops at this cost and waits for the user to continue it. */
 export const SCHEDULED_RUN_CAP_DOLLARS = 3;
@@ -46,9 +47,12 @@ export function validateAgentPrompt(prompt: unknown): string {
   return text;
 }
 
+export const AGENT_INTERVAL_MESSAGE =
+  "An Agent task can repeat at most every 6 hours.";
+
 export function validateAgentTiming(timing: ScheduleTiming): void {
   if (timing.type === "interval" && timing.minutes < MIN_AGENT_INTERVAL_MINUTES)
-    throw new Error("An Agent task can repeat at most every 6 hours.");
+    throw new Error(AGENT_INTERVAL_MESSAGE);
 }
 
 /** Max is the premium model; a scheduled run always uses the plan default. */

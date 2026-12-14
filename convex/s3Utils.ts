@@ -9,6 +9,7 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { v4 as uuidv4 } from "uuid";
 import {
   getS3UrlLifetimeSeconds,
+  checksumUploadPrefix,
   S3_REGIONAL_BUCKET_ENV_NAMES,
   S3_USER_FILES_PREFIX,
   type S3StorageLocation,
@@ -105,10 +106,14 @@ export function getS3Client(
 
 /**
  * Generate unique S3 key with user prefix
- * Format: users/{userId}/{timestamp}-{uuid}.{ext}
+ * Format: users/{userId}/[sha256-]{timestamp}-{uuid}.{ext}
  * Only uses file extension from fileName, UUID ensures uniqueness
  */
-export function generateS3Key(userId: string, fileName: string): string {
+export function generateS3Key(
+  userId: string,
+  fileName: string,
+  checksumBound = false,
+): string {
   const timestamp = Date.now();
   const uuid = uuidv4();
 
@@ -116,7 +121,10 @@ export function generateS3Key(userId: string, fileName: string): string {
   const lastDotIndex = fileName.lastIndexOf(".");
   const extension = lastDotIndex !== -1 ? fileName.substring(lastDotIndex) : "";
 
-  return `${S3_USER_FILES_PREFIX}/${userId}/${timestamp}-${uuid}${extension}`;
+  const prefix = checksumBound
+    ? checksumUploadPrefix(userId)
+    : `${S3_USER_FILES_PREFIX}/${userId}/`;
+  return `${prefix}${timestamp}-${uuid}${extension}`;
 }
 
 /**
@@ -128,6 +136,7 @@ export async function generateS3UploadUrl(
   userId: string,
   contentLength?: number,
   requestedRegion?: S3StorageRegion,
+  checksumSHA256?: string,
 ): Promise<{
   uploadUrl: string;
   s3Key: string;
@@ -136,18 +145,25 @@ export async function generateS3UploadUrl(
   try {
     const storageLocation = resolveS3UploadLocation(requestedRegion);
     const s3Client = getS3Client(storageLocation);
-    const s3Key = generateS3Key(userId, fileName);
+    const s3Key = generateS3Key(userId, fileName, !!checksumSHA256);
 
     const command = new PutObjectCommand({
       Bucket: storageLocation.bucket,
       Key: s3Key,
       ContentType: contentType,
       ContentLength: contentLength,
+      ...(checksumSHA256 && { ChecksumSHA256: checksumSHA256 }),
     });
 
     const uploadUrl = await getSignedUrl(s3Client, command, {
       expiresIn: getS3UrlLifetimeSeconds(),
     });
+    if (
+      checksumSHA256 &&
+      new URL(uploadUrl).searchParams.get("x-amz-checksum-sha256") !==
+        checksumSHA256
+    )
+      throw new Error("Upload checksum was not signed");
 
     return { uploadUrl, s3Key, storageLocation };
   } catch (error) {

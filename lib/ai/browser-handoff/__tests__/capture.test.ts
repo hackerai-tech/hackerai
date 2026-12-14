@@ -4563,6 +4563,35 @@ it.each<[unknown, (typeof BROWSER_DAEMON_SCREENSHOT_REFUSALS)[number]]>([
   ["Failed to save screenshot to /PRIVATE/preview.jpg: PRIVATE", "save_failed"],
   ["Browser not launched PRIVATE", "other_or_unavailable"],
   [{ message: "No active page" }, "other_or_unavailable"],
+  ["CDP error (Page.captureScreenshot): PRIVATE", "cdp_capture_error"],
+  ["CDP error (Page.captureScreenshot): ", "cdp_capture_error"],
+  ["CDP connection closed", "cdp_connection_closed"],
+  ["CDP response channel closed", "cdp_channel_closed"],
+  ["Failed to send CDP command: PRIVATE", "cdp_send_failed"],
+  [
+    "Failed to deserialize CDP response for Page.captureScreenshot: PRIVATE",
+    "cdp_decode_failed",
+  ],
+  // Another CDP method is not the screenshot capture failure.
+  ["CDP error (Page.navigate): PRIVATE", "other_or_unavailable"],
+  [
+    "Failed to deserialize CDP response for Page.navigate: PRIVATE",
+    "other_or_unavailable",
+  ],
+  // Near misses: missing separator space, suffixes, case and fragments.
+  ["CDP error (Page.captureScreenshot):PRIVATE", "other_or_unavailable"],
+  ["CDP error PRIVATE", "other_or_unavailable"],
+  ["CDP connection closed PRIVATE", "other_or_unavailable"],
+  ["cdp connection closed", "other_or_unavailable"],
+  ["CDP response channel closed.", "other_or_unavailable"],
+  [" CDP response channel closed", "other_or_unavailable"],
+  ["Failed to send CDP command:PRIVATE", "other_or_unavailable"],
+  ["Failed to send CDP command", "other_or_unavailable"],
+  [
+    "Failed to deserialize CDP response for Page.captureScreenshot:PRIVATE",
+    "other_or_unavailable",
+  ],
+  [{ message: "CDP connection closed" }, "other_or_unavailable"],
 ])(
   "classifies the real helper's fresh screenshot error %j as %s without changing the capture failure",
   async (reason, refusal) => {
@@ -4602,7 +4631,9 @@ it.each<[unknown, (typeof BROWSER_DAEMON_SCREENSHOT_REFUSALS)[number]]>([
       ],
     ]);
     const serialized = JSON.stringify(observed.mock.calls);
-    expect(serialized).not.toMatch(/PRIVATE|hackerai-preview|Failed|\//);
+    expect(serialized).not.toMatch(
+      /PRIVATE|hackerai-preview|Failed|CDP|Page\.|\//,
+    );
     if (typeof reason === "string") expect(serialized).not.toContain(reason);
     // No added request or retry; the screenshot file is still removed.
     expect(sandbox.commands.run).toHaveBeenCalledTimes(3);
@@ -4659,16 +4690,27 @@ it.each<
   ]
 >([
   [
-    "the last known code",
+    "the old fallback code",
     "fresh_screenshot",
     [1, 3],
     [1, 4],
     "other_or_unavailable",
   ],
+  ["code 5", "fresh_screenshot", [1, 3], [1, 5], "cdp_capture_error"],
+  ["code 6", "fresh_screenshot", [1, 3], [1, 6], "cdp_connection_closed"],
+  ["code 7", "fresh_screenshot", [1, 3], [1, 7], "cdp_channel_closed"],
+  ["code 8", "fresh_screenshot", [1, 3], [1, 8], "cdp_send_failed"],
+  [
+    "the last known code",
+    "fresh_screenshot",
+    [1, 3],
+    [1, 9],
+    "cdp_decode_failed",
+  ],
   ["an older writer", "fresh_screenshot", [1, 3], undefined, undefined],
   ["the status stage", "stream_status", [1, 3], [1, 0], undefined],
   ["another refusal", "fresh_screenshot", [1, 2], [1, 0], undefined],
-  ["an unknown code", "fresh_screenshot", [1, 3], [1, 5], undefined],
+  ["an unknown code", "fresh_screenshot", [1, 3], [1, 10], undefined],
   ["another version", "fresh_screenshot", [1, 3], [2, 0], undefined],
 ])(
   "accepts the screenshot refusal tuple only after a decoded success_false (%s)",

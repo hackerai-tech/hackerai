@@ -9,7 +9,12 @@ import { getActiveTriggerRunsForUser } from "@/lib/db/actions";
 import { cancelSubagentsForUserDeletion } from "@/lib/db/subagents";
 import { closeAndCancelAgentResources } from "@/lib/api/agent-deletion-cleanup";
 import { phLogger } from "@/lib/posthog/server";
-import { getEvidenceHoldRefusal } from "@/lib/evidence-holds";
+import {
+  claimEvidenceDeletion,
+  evidenceHoldResponse,
+  getEvidenceHoldRefusal,
+} from "@/lib/evidence-holds";
+import { isEvidenceHoldError } from "@/convex/lib/evidenceHolds";
 import { ChatSDKError } from "@/lib/errors";
 import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
 
@@ -107,7 +112,14 @@ export async function POST(req: NextRequest) {
     // A cleanup emits fewer events than PostHog's batch threshold. Flush on
     // success or failure without delaying the response for telemetry.
     after(() => phLogger.flush());
-    await terminateCloudSandboxesForUser(userId);
+    // Recheck holds atomically before the workspace is destroyed; an operator
+    // cannot place a hold until the claim is released.
+    const deletionClaim = await claimEvidenceDeletion(userId);
+    try {
+      await terminateCloudSandboxesForUser(userId);
+    } finally {
+      await deletionClaim.release();
+    }
 
     // Cleanup counts and provider details are operational telemetry. A 204 is
     // sufficient for the client to confirm that the requested deletion
@@ -115,6 +127,8 @@ export async function POST(req: NextRequest) {
     return new Response(null, { status: 204 });
   } catch (error) {
     if (error instanceof ChatSDKError) return error.toResponse();
+    // A hold placed after the early check is caught by the deletion claim.
+    if (isEvidenceHoldError(error)) return evidenceHoldResponse();
     const cleanupFailure =
       CloudWorkspaceUnavailableError.getCleanupClaimFailureReason(error);
     if (

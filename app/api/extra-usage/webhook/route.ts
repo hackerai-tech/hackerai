@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { handleTeamExtraUsageWebhook } from "@/lib/billing/team-extra-usage-webhook";
 import { stripe } from "@/app/api/stripe";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { api } from "@/convex/_generated/api";
@@ -138,7 +139,9 @@ export async function POST(req: NextRequest) {
     case "checkout.session.async_payment_succeeded":
     case "checkout.session.async_payment_failed": {
       const session = event.data.object as Stripe.Checkout.Session;
-      // Only process extra usage purchases
+      if (session.metadata?.type === "team_extra_usage_purchase") {
+        return handleTeamExtraUsageWebhook(event);
+      }
       if (session.metadata?.type !== "extra_usage_purchase") {
         return NextResponse.json({ received: true });
       }

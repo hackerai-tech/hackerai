@@ -410,6 +410,48 @@ describe("scheduled Agent tasks", () => {
     ).resolves.toBeNull();
   });
 
+  it("keeps a chat draft inert until the owner approves the reviewed revision", async () => {
+    const { ctx, schedules } = agentFixture();
+    jest.spyOn(Date, "now").mockReturnValue(100_000);
+    const draft = {
+      serviceKey: "test-key",
+      userId: "owner",
+      name: "Review",
+      timing: { type: "interval", minutes: 360 },
+      prompt: "Check example.com",
+      chatId: "chat-1",
+    };
+    const id = await save.handler(ctx, draft);
+    const row = schedules.get(id);
+    expect(row).toMatchObject({
+      state: "paused",
+      next_at: null,
+      revision: 0,
+      chat_id: "chat-1",
+    });
+    const resume = { ...service, id, state: "active" };
+    await expect(setState.handler(ctx, resume)).rejects.toThrow("Review");
+    await expect(
+      save.handler(ctx, { ...draft, id, prompt: "Changed" }),
+    ).rejects.toThrow("Schedules");
+    await save.handler(ctx, {
+      ...draft,
+      id,
+      prompt: "Reviewed",
+      userConfirmed: true,
+    });
+    await expect(
+      setState.handler(ctx, { ...resume, confirmedRevision: 0 }),
+    ).rejects.toThrow("Review");
+    expect(row?.state).toBe("paused");
+    await setState.handler(ctx, { ...resume, confirmedRevision: 1 });
+    expect(row).toMatchObject({
+      state: "active",
+      next_at: expect.any(Number),
+      prompt: "Reviewed",
+    });
+  });
+
   it("enforces the Agent interval, active limit and chat ownership on save", async () => {
     const { ctx, schedules } = agentFixture();
     jest.spyOn(Date, "now").mockReturnValue(100_000);
@@ -420,6 +462,7 @@ describe("scheduled Agent tasks", () => {
         name: "Recon",
         timing: { type: "interval", minutes: 360 },
         prompt: "Check example.com",
+        userConfirmed: true,
         ...overrides,
       });
 
@@ -449,6 +492,7 @@ describe("scheduled Agent tasks", () => {
       name: "Weekly recon",
       timing: { type: "interval", minutes: 720 },
       prompt: "Re-run recon on example.com and api.example.com",
+      userConfirmed: true,
       agentRun: { region: "eu-central-1", country: "DE" },
     });
 
@@ -483,7 +527,12 @@ describe("scheduled Agent tasks", () => {
     for (const id of ["b", "c", "d"]) schedules.set(id, { ...task, _id: id });
     task.state = "paused";
     await expect(
-      setState.handler(ctx, { ...service, id: "task", state: "active" }),
+      setState.handler(ctx, {
+        ...service,
+        id: "task",
+        state: "active",
+        confirmedRevision: 0,
+      }),
     ).rejects.toThrow("3 active Agent tasks");
   });
 });

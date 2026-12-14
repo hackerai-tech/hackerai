@@ -11,6 +11,7 @@ process.env.NEXT_PUBLIC_CONVEX_URL = "https://test.convex.cloud";
 process.env.STRIPE_SECRET_KEY = "sk_test_jest_billed_deployment";
 // Ignore a SELF_HOSTED_PLAN exported in the developer's shell.
 delete process.env.SELF_HOSTED_PLAN;
+delete process.env.SELF_HOSTED_MODE;
 
 // Polyfill TextEncoder/TextDecoder for gpt-tokenizer
 global.TextEncoder = TextEncoder;

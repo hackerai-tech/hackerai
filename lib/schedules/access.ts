@@ -101,12 +101,12 @@ const PLAN_LOOKUP_TIMEOUT_MS = 2_000;
 
 /**
  * For Agent tool calls, which check the user's current plan rather than the
- * tier the run started with. A slow or failed lookup counts as unavailable,
- * so an outage returns "unavailable" instead of delaying or failing the run.
+ * tier the run started with. Null denies access but lets the caller suggest
+ * retrying a failed or slow lookup without claiming the plan is ineligible.
  */
 export async function canAgentUseSchedules(
   currentPlan: Promise<SubscriptionTier | undefined>,
-): Promise<boolean> {
+): Promise<boolean | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const tier = await Promise.race([
@@ -115,9 +115,9 @@ export async function canAgentUseSchedules(
         timer = setTimeout(() => resolve(undefined), PLAN_LOOKUP_TIMEOUT_MS);
       }),
     ]);
-    return tier !== undefined && canUseSchedules(tier);
+    return tier === undefined ? null : canUseSchedules(tier);
   } catch {
-    return false;
+    return null;
   } finally {
     clearTimeout(timer);
   }

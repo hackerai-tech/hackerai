@@ -109,6 +109,7 @@ const NON_EXECUTABLE_SHELL_TOKENS = new Set([
 ]);
 
 const NON_REUSABLE_COMMAND_WRAPPERS = new Set([
+  "arch",
   "ash",
   "ash.exe",
   "bash",

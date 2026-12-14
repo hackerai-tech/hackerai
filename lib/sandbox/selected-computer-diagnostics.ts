@@ -6,6 +6,7 @@ export type SelectedComputerLookup = {
   registryMatch: boolean;
   quarantinedMatch: boolean;
   staleMatch: boolean;
+  staleIsDesktop?: boolean;
   otherAvailable: boolean;
   presence: "not_checked" | "reliable" | "unavailable";
 };
@@ -39,6 +40,19 @@ function diagnosticFields(
     selected_computer_stale_match: lookup?.staleMatch ?? null,
     selected_computer_other_available: lookup?.otherAvailable ?? null,
     selected_computer_presence: lookup?.presence ?? "unavailable",
+    ...(phase === "prompt_context" &&
+      lookup?.requestedKind === "legacy_session" &&
+      lookup.resolvedKind === "legacy_session" &&
+      lookup.registryMatch &&
+      !lookup.quarantinedMatch &&
+      lookup.staleMatch &&
+      lookup.presence === "reliable" &&
+      typeof lookup.staleIsDesktop === "boolean" && {
+        // Old rows can lack a registration origin. False does not prove CLI use.
+        selected_computer_stale_host_v1: lookup.staleIsDesktop
+          ? "desktop"
+          : "non_desktop",
+      }),
   };
 }
 

@@ -14,6 +14,8 @@ import { cancelSubagentsForUserDeletion } from "@/lib/db/subagents";
 import { terminateCloudSandboxesForUser } from "@/lib/ai/tools/utils/cloud-sandbox";
 import { ACCOUNT_CLEANUP_IN_PROGRESS_CODE } from "@/lib/account-deletion";
 import {
+  claimEvidenceDeletion,
+  type EvidenceDeletionClaim,
   evidenceHoldResponse,
   getEvidenceHoldRefusal,
 } from "@/lib/evidence-holds";
@@ -378,6 +380,7 @@ export const POST = async (req: NextRequest) => {
   const requestId = req.headers.get("x-vercel-id") ?? "unknown";
   const membershipLocks: TeamInvitationLock[] = [];
   const deletedOrganizationIds = new Set<string>();
+  let deletionClaim: EvidenceDeletionClaim | undefined;
 
   const assertMembershipLocksOwned = async () => {
     for (const lock of membershipLocks) {
@@ -504,6 +507,12 @@ export const POST = async (req: NextRequest) => {
       ],
       "account-deleted",
     );
+
+    // Every later step destroys data outside Convex or cannot be undone.
+    // Recheck holds atomically and keep operator holds out until the request
+    // ends; a retry claims and rechecks again.
+    stage = "claim_evidence_deletion";
+    deletionClaim = await claimEvidenceDeletion(userId);
 
     stage = "terminate_cloud_sandboxes";
     // Keep below-threshold lifecycle events on both success and failure paths.
@@ -642,6 +651,7 @@ export const POST = async (req: NextRequest) => {
     );
     return NextResponse.json({ error: message }, { status: 500 });
   } finally {
+    await deletionClaim?.release();
     for (const lock of membershipLocks.reverse()) {
       try {
         await lock.release();

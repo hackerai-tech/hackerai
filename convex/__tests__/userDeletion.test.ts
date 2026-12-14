@@ -95,6 +95,10 @@ function createQueryBuilder(
           return q;
         },
         // Like Convex, a missing field sorts before every number.
+        gt: (field: string, value: number) => {
+          filters.push((row) => row[field] !== undefined && row[field] > value);
+          return q;
+        },
         gte: (field: string, value: any) => {
           filters.push(
             (row) => row[field] !== undefined && row[field] >= value,
@@ -1415,18 +1419,30 @@ describe("userDeletion", () => {
     tables.data_hold_releases = [
       { _id: "release-user", user_id: "user_123", released_at: now - 1000 },
     ];
+    // Older incidents can also resolve after release. Neither history should
+    // consume the cleanup budget on each retry.
+    for (let i = 0; i < 120; i++)
+      tables.user_suspensions.push({
+        ...tables.user_suspensions[0],
+        _id: "released-" + i,
+        category: i % 2 ? "early_fraud_warning" : "security_abuse",
+        ...(i % 3 ? { source_created_at: now - 2000 } : {}),
+        resolved_at: now - i,
+      });
     // Enough usage to leave the suspension for a later pass.
     tables.usage_logs = Array.from({ length: 150 }, (_, i) => ({
       _id: `usage-${i}`,
       user_id: "user_123",
     }));
-    const { ctx } = createMockCtx(tables);
+    const { ctx, readCounter } = createMockCtx(tables);
     const args = { serviceKey: "service_key", userId: "user_123" };
 
     let passes = 0;
     let stats: { hasMore: boolean };
     do {
+      const before = readCounter.value;
       stats = await deleteAllUserDataByService.handler(ctx as any, args);
+      expect(readCounter.value - before).toBeLessThanOrEqual(100);
       passes++;
     } while (stats.hasMore && passes < 10);
 
@@ -1832,6 +1848,16 @@ describe("userDeletion", () => {
       feedback_id: `feedback-user-${index}`,
       update_time: index,
     }));
+    // A fraud warning lifted long ago: read by the hold check, holds nothing.
+    tables.user_suspensions[0] = {
+      _id: "suspension-user",
+      user_id: "user_123",
+      status: "resolved",
+      category: "early_fraud_warning",
+      created_at: 1,
+      updated_at: 1,
+      resolved_at: 1,
+    };
     const { ctx, readCounter } = createMockCtx(tables);
 
     const firstBatch = await deleteAllUserDataByService.handler(ctx as any, {
