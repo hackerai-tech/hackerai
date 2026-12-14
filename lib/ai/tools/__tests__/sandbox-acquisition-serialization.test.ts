@@ -828,7 +828,7 @@ describe("sandbox acquisition serialization", () => {
       .then(() => {
         runEndStopped = true;
       });
-    await Promise.resolve();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     expect(runEndStopped).toBe(false);
 
     resolveStop();
