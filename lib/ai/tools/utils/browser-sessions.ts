@@ -285,13 +285,17 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     }
   }
 
-  /**
-   * Handoffs end with ownership. Its lifetime is wall-clock time, while waits
-   * pause the run's active-time budget, so a run can outlive it. Shell guards
-   * must not then block ordinary commands; browser use still fails in prepare.
-   */
   hasHandoffScope(): boolean {
-    return !!this.handoffScope && Date.now() < this.expiresAt;
+    if (!this.handoffScope) return false;
+    if (this.closed || this.abandoned || Date.now() < this.expiresAt)
+      return true;
+
+    // Approval can outlast ownership after guardTools has admitted a command.
+    // Keep prepare's final stop for registered or still-registering sessions.
+    // Without either, no handoff can start and ordinary commands may continue.
+    return Array.from(this.sessions.values()).some(
+      (session) => session.registered || session.registration !== undefined,
+    );
   }
 
   /** A completion repair may only wait on this owner's already-live browser. */
@@ -362,7 +366,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     const sandboxId = sandbox.sandboxId;
     if (!sandboxId)
       throw new Error("Browser session sandbox identity is unavailable.");
-    const gate = this.hasHandoffScope();
+    const gate = !!this.handoffScope;
     let session = this.sessions.get(sandboxId);
     if (!session) {
       // Publish the preparation promise before awaiting sandbox I/O, so two

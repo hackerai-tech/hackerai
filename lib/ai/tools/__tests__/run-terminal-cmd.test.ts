@@ -38,6 +38,15 @@ jest.mock("@e2b/code-interpreter", () => {
   };
 });
 
+const mockRegisterBrowser = jest.fn();
+jest.mock("@/lib/db/convex-client", () => ({
+  ...jest.requireActual("@/lib/db/convex-client"),
+  getConvexClient: () => ({
+    mutation: mockRegisterBrowser,
+    query: async () => ({ runActive: true, state: "agent" }),
+  }),
+}));
+
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: {
     event: jest.fn(),
@@ -1477,70 +1486,103 @@ exit 7
     ).toBe(false);
   });
 
-  test("keeps ordinary Cloud commands working after browser ownership ends", async () => {
-    const e2b = makeFakeE2BSandbox();
-    e2b.commands.run = jest.fn(async (command: string) =>
-      command === "echo ready"
-        ? { stdout: "ready\n", stderr: "", exitCode: 0 }
-        : {
-            pid: 903,
-            stdout: "",
-            stderr: "",
-            wait: jest.fn(async () => ({
-              stdout: "done\n",
-              stderr: "",
-              exitCode: 0,
-            })),
-            kill: jest.fn(async () => true),
-          },
-    );
-    const { context } = makeContext({ sandbox: e2b });
-    context.browserSessions = new BrowserSessions({
-      userId: "user-1",
-      chatId: "chat-1",
-      runId: "run-1",
-      agentId: "agent-1",
-      serviceKey: "service-key",
-    });
-    // Waits pause the run's active-time budget, so its wall clock can pass the
-    // browser owner's lifetime while the run is still working.
-    const now = jest
-      .spyOn(Date, "now")
-      .mockReturnValue(Date.now() + BROWSER_SESSION_MAX_LIFETIME_MS + 1_000);
-    try {
-      const tool = createRunTerminalCmd(context);
-      const ordinary = await runTool(tool, {
-        command: "echo after-ownership",
-        brief: "print a status",
-        is_background: false,
-        timeout: 5,
-        interactive: false,
-      });
-      expect(ordinary).toMatchObject({ result: { exitCode: 0 } });
-      expect(
-        e2b.commands.run.mock.calls.some(
-          ([command]) => command === "echo after-ownership",
-        ),
-      ).toBe(true);
-
-      const browser = await runTool(tool, {
-        command: "agent-browser open https://example.com",
-        brief: "open a browser page",
-        is_background: false,
-        timeout: 5,
-        interactive: false,
-      });
-      expect(browser).toMatchObject({ result: { exitCode: 1 } });
-      expect(JSON.stringify(browser)).toContain("ownership has ended");
-      expect(
-        e2b.commands.run.mock.calls.some(([command]) =>
-          command.includes("agent-browser"),
-        ),
-      ).toBe(false);
-    } finally {
-      now.mockRestore();
-    }
-  });
+  test.each([
+    { registration: "none", dispatch: true },
+    { registration: "declined", dispatch: true },
+    { registration: "accepted", dispatch: false },
+  ])(
+    "rechecks browser expiry after command approval (registration=$registration)",
+    async ({ registration, dispatch }) => {
+      const e2b = { ...makeFakeE2BSandbox(), sandboxId: "sandbox-1" };
+      e2b.commands.run.mockImplementation(
+        async (command: string, opts?: { background?: boolean }) =>
+          opts?.background
+            ? {
+                pid: 904,
+                wait: async () => ({ stdout: "ok", stderr: "", exitCode: 0 }),
+                kill: async () => true,
+              }
+            : {
+                exitCode: 0,
+                stdout: command === "echo ready" ? "ready\n" : "/usr/bin",
+                stderr: "",
+              },
+      );
+      const start = Date.now();
+      const clock = jest.spyOn(Date, "now").mockReturnValue(start);
+      try {
+        const sessions = new BrowserSessions({
+          userId: "user-1",
+          chatId: "chat-1",
+          runId: "run-1",
+          agentId: "agent-1",
+          serviceKey: "service-key",
+        });
+        if (registration !== "none") {
+          mockRegisterBrowser.mockResolvedValueOnce(
+            registration === "accepted",
+          );
+          await sessions.prepare(
+            e2b as unknown as import("@/types").AnySandbox,
+            "gate_only",
+          );
+        }
+        const expiresAt = start + BROWSER_SESSION_MAX_LIFETIME_MS;
+        clock.mockReturnValue(expiresAt - 1000);
+        const requestToolApproval = jest.fn(async () => {
+          clock.mockReturnValue(expiresAt);
+          return {
+            approved: true as const,
+            approvalId: "approval-1",
+            sandboxIdentity: "e2b" as const,
+          };
+        });
+        const { context } = makeContext({ sandbox: e2b, requestToolApproval });
+        context.browserSessions = sessions;
+        const tool = createRunTerminalCmd(context);
+        const terminal = sessions.guardTools({ terminal: tool })
+          .terminal as typeof tool;
+        const command = "echo after-approval";
+        const result = await runTool(terminal, {
+          command,
+          brief: "print a status",
+          is_background: false,
+          timeout: 5,
+          interactive: false,
+        });
+        expect(requestToolApproval).toHaveBeenCalledTimes(1);
+        expect(
+          e2b.commands.run.mock.calls.some(([cmd]) => cmd.includes(command)),
+        ).toBe(dispatch);
+        expect(result).toMatchObject({
+          result: { exitCode: dispatch ? 0 : 1 },
+        });
+        if (!dispatch) {
+          expect(JSON.stringify(result)).toContain("ownership has ended");
+          return;
+        }
+        expect(e2b.commands.run.mock.calls.map(([cmd]) => cmd)).toContain(
+          command,
+        );
+        const browser = await runTool(terminal, {
+          command: "agent-browser open https://example.com",
+          brief: "open a browser page",
+          is_background: false,
+          timeout: 5,
+          interactive: false,
+        });
+        expect(browser).toMatchObject({ result: { exitCode: 1 } });
+        expect(JSON.stringify(browser)).toContain("ownership has ended");
+        expect(
+          e2b.commands.run.mock.calls.some(([cmd]) =>
+            cmd.includes("agent-browser open"),
+          ),
+        ).toBe(false);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
 
   test("gates ordinary Cloud commands before and after browser use in handoff scope", async () => {
     const e2b = makeFakeE2BSandbox();
