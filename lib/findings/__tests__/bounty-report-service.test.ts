@@ -31,6 +31,7 @@ import {
   type BountyStepAgentInput,
   type CaptureFileReader,
 } from "../bounty-report-service";
+import { MAX_CAPTURE_EXCHANGES } from "../bounty-capture-verification";
 import { parseCvss40Vector, type Cvss40Basis } from "../cvss40";
 
 type Row = { _id: string; [key: string]: any };
@@ -1119,6 +1120,82 @@ describe("per-step capture provenance", () => {
       SETUP_REF,
       expect.anything(),
     );
+  });
+
+  it("parses each evidence file once for all steps, so long reports over large captures stay captured", async () => {
+    // Four files of about 1.9 MB each. Re-parsing every file for each of 30
+    // steps would spend the report's verification budget before the last steps.
+    const refs = [0, 1, 2, 3].map(
+      (i) => `/workspace/evidence/session-${i}.http`,
+    );
+    finding.evidence_refs = refs;
+    const padding = "a".repeat(1_000);
+    const file = (fileIndex: number) =>
+      Array.from({ length: 1_850 }, (_, i) =>
+        [
+          `GET /api/items/${fileIndex}-${i} HTTP/1.1`,
+          "Host: app.example.test",
+          "",
+          "HTTP/1.1 200 OK",
+          `Content-Length: ${padding.length}`,
+          "",
+          padding,
+          "",
+        ].join("\n"),
+      ).join("\n");
+    const reader = filesReader(
+      Object.fromEntries(refs.map((ref, i) => [ref, file(i)])),
+    );
+    const steps: BountyStepAgentInput[] = Array.from(
+      { length: 30 },
+      (_, k) => ({
+        kind: k === 0 ? "exploit" : "verify",
+        action: `Read item ${k}.`,
+        request: {
+          method: "GET",
+          url: `https://app.example.test/api/items/${k % 4}-${k * 60}`,
+          headers: [],
+        },
+      }),
+    );
+
+    const result = await compose({ readCaptureFile: reader, steps });
+
+    expect(result).toMatchObject({ success: true });
+    expect(reader).toHaveBeenCalledTimes(4);
+    const stored = JSON.parse(
+      tables.finding_bounty_reports[0].report,
+    ) as BountyReport;
+    expect(stored.steps.map((step) => step.provenance)).toEqual(
+      steps.map(() => "captured"),
+    );
+  });
+
+  it("does not count a match as unique when another evidence file is past the capture limits", async () => {
+    const LARGE_REF = "/workspace/evidence/large.http";
+    finding.evidence_refs = [EXPLOIT_REF, LARGE_REF];
+    const filler = Array.from({ length: MAX_CAPTURE_EXCHANGES }, (_, i) =>
+      [`GET /api/v2/health/${i} HTTP/1.1`, "Host: app.example.test", ""].join(
+        "\n",
+      ),
+    );
+    // The large file holds the same exchange, but past the exchange limit.
+    const reader = filesReader({
+      [EXPLOIT_REF]: exploitCapture,
+      [LARGE_REF]: [...filler, exploitCapture].join("\n"),
+    });
+    const base = input();
+    await compose({ readCaptureFile: reader, steps: [base.steps[1]] });
+    await compose({
+      readCaptureFile: reader,
+      steps: [{ ...base.steps[1], capture_ref: EXPLOIT_REF }],
+    });
+
+    expect(
+      tables.finding_bounty_reports.map(
+        (row) => (JSON.parse(row.report) as BountyReport).steps[0].provenance,
+      ),
+    ).toEqual(["reconstructed", "captured"]);
   });
 
   it("stays reconstructed without capture_ref when no evidence file matches the step", async () => {

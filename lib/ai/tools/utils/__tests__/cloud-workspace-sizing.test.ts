@@ -203,7 +203,7 @@ describe("resuming an existing workspace", () => {
     expect(getE2BSandboxBilledResources(resumed)).toEqual(performance);
     expect(event).toHaveBeenCalledWith(
       "cloud_workspace_resized",
-      expect.objectContaining({ applied: true, memory_growth: false }),
+      expect.objectContaining({ applied: true }),
     );
   });
 
@@ -223,45 +223,34 @@ describe("resuming an existing workspace", () => {
     );
   });
 
-  it("grows memory after an out-of-memory kill without charging for it", async () => {
+  it("ignores legacy growth requests for a Standard workspace", async () => {
     hashes.set(cloudWorkspaceSizeStateKey("sandbox-1"), {
       grow_memory: 1,
       oom_kills: 2,
     });
     listed("paused");
-    const grown = { cpuCount: 4, memoryMB: 8192 };
-    const resumed = workspace(grown, { oomKills: 2 });
+    const resumed = workspace(standard, { oomKills: 2 });
     api.connect.mockResolvedValue(resumed);
 
     await acquire();
     await settled();
 
-    expect(api.connect.mock.calls[0][1]).toMatchObject({ onResume: grown });
+    expect(api.connect.mock.calls[0][1]).not.toHaveProperty("onResume");
     expect(getE2BSandboxBilledResources(resumed)).toEqual(standard);
-    expect(event).toHaveBeenCalledWith(
-      "cloud_workspace_resized",
-      expect.objectContaining({ memory_growth: true, applied: true }),
-    );
-    // Grown memory is final, so the request is not repeated.
-    expect(hashes.get(cloudWorkspaceSizeStateKey("sandbox-1"))).toMatchObject({
-      grow_memory: 0,
-    });
   });
 
   it.each([
-    ["performance", fixedSizeRefusal()],
+    ["fixed", fixedSizeRefusal()],
     [
-      "standard",
+      "memory",
       fixedSizeRefusal(
         "400: memoryMB 8192 is not available: the template's memory cannot grow and is 4096 MiB",
       ),
     ],
   ])(
     "resumes an older fixed-size workspace at its own size and stops asking (%s)",
-    async (selected, refusal) => {
-      convexQuery.mockResolvedValue({ size: selected });
-      if (selected === "standard")
-        hashes.set(cloudWorkspaceSizeStateKey("sandbox-1"), { grow_memory: 1 });
+    async (_reason, refusal) => {
+      convexQuery.mockResolvedValue({ size: "performance" });
       listed("paused");
       const resumed = workspace(standard);
       api.connect.mockRejectedValueOnce(refusal).mockResolvedValue(resumed);
@@ -299,7 +288,7 @@ describe("resuming an existing workspace", () => {
     );
   });
 
-  it("grows memory on the next resume after an out-of-memory kill in the run", async () => {
+  it("does not upgrade Standard after an out-of-memory kill in the run", async () => {
     api.list.mockReturnValue({ nextItems: jest.fn(async () => []) });
     const created = workspace(standard);
     api.create.mockResolvedValue(created);
@@ -311,11 +300,9 @@ describe("resuming an existing workspace", () => {
     await observeWorkspaceMemoryAtRunEnd("user-1", created);
 
     listed("paused");
-    api.connect.mockResolvedValue(workspace({ cpuCount: 4, memoryMB: 8192 }));
+    api.connect.mockResolvedValue(workspace(standard));
     await acquire();
-    expect(api.connect.mock.calls[0][1]).toMatchObject({
-      onResume: { cpuCount: 4, memoryMB: 8192 },
-    });
+    expect(api.connect.mock.calls[0][1]).not.toHaveProperty("onResume");
   });
 
   it("caps a running workspace's charge at the selected size", async () => {
@@ -443,7 +430,7 @@ describe("observing memory", () => {
   const key = cloudWorkspaceSizeStateKey("sandbox-1");
   const now = Date.UTC(2026, 11, 9);
 
-  it("asks to grow memory after a new out-of-memory kill and reports peak use", async () => {
+  it("reports peak use without scheduling automatic growth", async () => {
     hashes.set(key, { oom_kills: 1 });
     const sandbox = workspace(standard, {
       oomKills: 3,
@@ -452,12 +439,11 @@ describe("observing memory", () => {
 
     await observeWorkspaceMemory("user-1", sandbox, "standard", standard, now);
 
-    expect(hashes.get(key)).toMatchObject({ oom_kills: 3, grow_memory: 1 });
+    expect(hashes.get(key)).toMatchObject({ oom_kills: 3 });
     expect(event).toHaveBeenCalledWith(
       "cloud_workspace_memory_observed",
       expect.objectContaining({
         new_oom_kills: 2,
-        memory_growth_pending: true,
         peak_memory_used_mb: 4000,
       }),
     );
@@ -472,7 +458,7 @@ describe("observing memory", () => {
       standard,
       now,
     );
-    expect(hashes.get(key)).toMatchObject({ oom_kills: 1, grow_memory: 1 });
+    expect(hashes.get(key)).toMatchObject({ oom_kills: 1 });
   });
 
   it("stays quiet for a standard workspace without new kills", async () => {
@@ -509,7 +495,6 @@ describe("observing memory", () => {
       "cloud_workspace_memory_observed",
       expect.objectContaining({
         peak_memory_used_mb: 5120,
-        memory_growth_pending: false,
       }),
     );
     await observeWorkspaceMemory(

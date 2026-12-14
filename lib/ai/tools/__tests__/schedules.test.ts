@@ -244,16 +244,48 @@ describe("manage_schedules", () => {
     expect(JSON.stringify(properties)).not.toContain("Private target name");
   });
 
-  it("creates an Agent task that continues this chat with this run's settings", async () => {
+  it.each(["update", "resume"])(
+    "cannot %s an Agent task from a tool call",
+    async (action) => {
+      agentRuns.mockResolvedValue(true);
+      query.mockResolvedValue([
+        row({ prompt: agentTask.prompt, state: "paused" }),
+      ]);
+      await expect(
+        run({ action, schedule_id: "schedule-1" }, undefined, {
+          model: "auto",
+        }),
+      ).resolves.toMatchObject({
+        success: false,
+        error: "unavailable",
+        reason: "requires_user_confirmation",
+      });
+      expect(mutation).not.toHaveBeenCalled();
+      expect(logEvent.mock.calls[0][1]).toMatchObject({
+        outcome: "rejected",
+        rejection_reason: "requires_user_confirmation",
+      });
+    },
+  );
+
+  it("drafts a paused Agent task for the owner to review", async () => {
     agentRuns.mockResolvedValue(true);
-    query.mockResolvedValue([row({ prompt: agentTask.prompt })]);
+    query.mockResolvedValue([
+      row({ prompt: agentTask.prompt, state: "paused" }),
+    ]);
     const template = { model: "auto", region: "us-east-1" };
 
     await expect(run(agentTask, undefined, template)).resolves.toMatchObject({
       success: true,
-      schedule: { kind: "agent_task", prompt: agentTask.prompt },
+      schedule: {
+        kind: "agent_task",
+        prompt: agentTask.prompt,
+        state: "paused",
+      },
+      note: expect.stringContaining("/schedules"),
     });
     expect(agentRuns).toHaveBeenCalledWith("user-1", "pro");
+    expect(mutation.mock.calls[0][1]).not.toHaveProperty("userConfirmed");
     expect(mutation.mock.calls[0][1]).toMatchObject({
       prompt: agentTask.prompt,
       agentRun: template,

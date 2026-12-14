@@ -1,4 +1,5 @@
 import { geolocation } from "@vercel/functions";
+import { rejectUnsafeRequest } from "@/lib/security/same-origin-request";
 import { after, NextRequest, NextResponse } from "next/server";
 import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
@@ -305,6 +306,8 @@ const TRACKED_ACTIONS = new Set<string>([
 ]);
 
 export async function POST(req: NextRequest) {
+  const rejected = rejectUnsafeRequest(req, { jsonBody: true });
+  if (rejected) return rejected;
   let tracked: Tracked | undefined;
   let rejection: ScheduleRejectionReason | undefined;
   const response = await handlePost(
@@ -448,7 +451,7 @@ async function handlePost(
         ...(id ? { id } : {}),
         ...(organizationId ? { organizationId } : {}),
         ...(findingId !== undefined && { findingId }),
-        ...(prompt !== undefined && { prompt, agentRun }),
+        ...(prompt !== undefined && { prompt, agentRun, userConfirmed: true }),
       });
       if (findingId !== undefined && definition.timing.type !== "interval")
         captureRetestReminder(userId, RETEST_REMINDER_EVENTS.scheduleCreated, {
@@ -457,14 +460,21 @@ async function handlePost(
       return NextResponse.json({ id: saved });
     }
     if (!id) return refuse("Choose a schedule.", 400, "invalid");
+    // Only the stored schedule determines whether a revision confirms an
+    // Agent task. Convex rejects missing or stale confirmations on activation.
+    const hasRevision =
+      action === "resume" && Number.isSafeInteger(body.revision);
+    const schedule =
+      action === "run" || hasRevision
+        ? (await db.query(api.findingReports.list, owner)).find(
+            (row) => row.id === id,
+          )
+        : undefined;
+    const isAgent = schedule?.prompt !== undefined;
     if (action === "run") {
       // A reminder also needs its experiment arm, so the flag gates a manual
       // run as it gates a due one. Report runs keep the check above.
-      const schedule = (await db.query(api.findingReports.list, owner)).find(
-        (row) => row.id === id,
-      );
       const isReminder = schedule?.findingId !== undefined;
-      const isAgent = schedule?.prompt !== undefined;
       const reminderAccess =
         isReminder && (await canUseRetestReminders(userId, subscription));
       const agentAccess =
@@ -524,7 +534,19 @@ async function handlePost(
             ? "archived"
             : undefined;
     if (!state) return refuse("Choose an action.", 400, "invalid");
-    await db.mutation(api.findingReports.setState, { ...owner, id, state });
+    const confirming = hasRevision && isAgent;
+    if (confirming && !(await canUseScheduledAgentRuns(userId, subscription)))
+      return refuse(
+        "Agent tasks are unavailable for this account.",
+        403,
+        "agent_tasks_unavailable",
+      );
+    await db.mutation(api.findingReports.setState, {
+      ...owner,
+      id,
+      state,
+      ...(confirming && { confirmedRevision: body.revision }),
+    });
     return NextResponse.json({ ok: true });
   } catch (error) {
     if (error instanceof ConvexError && typeof error.data === "string")

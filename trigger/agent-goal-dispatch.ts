@@ -52,6 +52,7 @@ export const agentGoalDispatch = task({
         localDesktopAttachmentsPrepared: false,
         isAutoContinue: true,
         isAutomaticContinuation: true,
+        proPlusMaxIncluded: undefined,
         isNewChat: false,
         regenerate: false,
         limitRescue: undefined,

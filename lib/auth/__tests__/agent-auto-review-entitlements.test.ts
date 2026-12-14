@@ -52,6 +52,7 @@ describe("getCurrentAgentEntitlementContext on a deployment without Stripe", () 
   afterEach(() => {
     process.env.STRIPE_SECRET_KEY = billedKey;
     delete process.env.SELF_HOSTED_PLAN;
+    delete process.env.SELF_HOSTED_MODE;
   });
 
   // Admission gives Free tokens this plan, so a differing answer here cancels
@@ -59,6 +60,7 @@ describe("getCurrentAgentEntitlementContext on a deployment without Stripe", () 
   it("revalidates as the self-hosted plan without billing lookups", async () => {
     delete process.env.STRIPE_SECRET_KEY;
     process.env.SELF_HOSTED_PLAN = "pro";
+    process.env.SELF_HOSTED_MODE = "true";
     const clients = createClients();
 
     await expect(
@@ -78,6 +80,7 @@ describe("getCurrentAgentEntitlementContext on a deployment without Stripe", () 
     // Queued organization work must not dispatch for a removed member.
     delete process.env.STRIPE_SECRET_KEY;
     process.env.SELF_HOSTED_PLAN = "pro";
+    process.env.SELF_HOSTED_MODE = "true";
 
     await expect(
       resolveCurrentAgentEntitlementContext(

@@ -1129,10 +1129,17 @@ export default defineSchema({
     image_validated: v.optional(v.boolean()),
     validated_media_type: v.optional(v.string()),
     is_attached: v.boolean(),
+    upload_reservation_id: v.optional(v.id("file_upload_reservations")),
   })
     .index("by_user_id", ["user_id"])
     .index("by_is_attached", ["is_attached"])
     .index("by_s3_key", ["s3_key"]),
+
+  // Count only outstanding reservations without indexing historical files
+  // or loading their contents. Released on confirmation or file deletion.
+  file_upload_reservations: defineTable({
+    user_id: v.string(),
+  }).index("by_user_id", ["user_id"]),
 
   task_outcome_surveys: defineTable(taskOutcomeFields)
     .index("by_survey_kind_and_selected_at", ["survey_kind", "selected_at"])
@@ -1801,6 +1808,15 @@ export default defineSchema({
     .index("by_user_id", ["user_id"])
     .index("by_reference", ["reference"]),
 
+  // Short leases taken by account and Cloud workspace deletion in the same
+  // transaction as a final hold check, just before they destroy data outside
+  // Convex. An operator hold cannot be placed while a lease is live, so a hold
+  // either refuses the deletion or is placed after that step has finished.
+  evidence_deletion_claims: defineTable({
+    user_id: v.string(),
+    expires_at: v.number(),
+  }).index("by_user_and_expires_at", ["user_id", "expires_at"]),
+
   // An operator decision that holds starting before released_at no longer
   // apply, for example a ban issued by mistake. An active suspension still
   // holds until it is resolved.
@@ -1872,6 +1888,9 @@ export default defineSchema({
     source_created_at: v.optional(v.number()),
     resolved_at: v.optional(v.number()),
     resolved_reason: v.optional(v.string()),
+    // Resolution and the release in force at that point determine retention.
+    hold_release_at: v.optional(v.number()),
+    hold_until: v.optional(v.number()),
     // Ban notice email, at most one per suspension row. See suspensionNotices.ts.
     notice_status: v.optional(
       v.union(
@@ -1914,6 +1933,15 @@ export default defineSchema({
       "status",
       "category",
       "source_created_at",
+    ])
+    .index("by_status_release_user_deadline", [
+      "status",
+      "hold_release_at",
+      "user_id",
+      "hold_until",
+      "category",
+      "source_created_at",
+      "created_at",
     ])
     .index("by_user_and_source", ["user_id", "source_id"])
     .index("by_customer_and_status", ["stripe_customer_id", "status"]),

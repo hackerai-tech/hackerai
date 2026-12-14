@@ -23,6 +23,7 @@ import {
   queueSuspensionNotice,
 } from "./lib/suspensionNotices";
 import type { Doc, Id } from "./_generated/dataModel";
+import { resolvedHoldFields } from "./lib/evidenceHolds";
 import { MAX_SUBAGENTS_PER_PARENT_RUN } from "../lib/ai/subagents/contracts";
 
 const operatorArgs = { serviceKey: v.string(), actor: v.string() };
@@ -323,6 +324,8 @@ export const beginContainment = mutation({
       await ctx.db.patch(suspensionId, {
         ...restriction,
         resolved_at: undefined,
+        hold_release_at: undefined,
+        hold_until: undefined,
         resolved_reason: undefined,
       });
     }
@@ -488,11 +491,13 @@ export const resolve = mutation({
         suspension?.category === "security_abuse" &&
         suspension.source === "support"
       ) {
+        const now = Date.now();
         await ctx.db.patch(suspension._id, {
           status: "resolved",
-          resolved_at: Date.now(),
+          resolved_at: now,
+          ...(await resolvedHoldFields(ctx.db, suspension, now)),
           resolved_reason: "case_review_completed",
-          updated_at: Date.now(),
+          updated_at: now,
         });
         lifted.push(suspension._id);
       }
@@ -507,11 +512,13 @@ export const resolve = mutation({
         late.source === "support" &&
         late.status === "active"
       ) {
+        const now = Date.now();
         await ctx.db.patch(late._id, {
           status: "resolved",
-          resolved_at: Date.now(),
+          resolved_at: now,
+          ...(await resolvedHoldFields(ctx.db, late, now)),
           resolved_reason: "case_review_completed",
-          updated_at: Date.now(),
+          updated_at: now,
         });
         lifted.push(late._id);
       }

@@ -53,9 +53,9 @@ async function runCountedPurgeBatches(
 }
 
 /**
- * Delete unattached files older than a day, up to 10 batches per run. Batches
- * resume past files kept by an evidence hold, and a follow-up continues from
- * there so held files cannot stall the purge.
+ * Delete unattached files older than a day, up to 10 batches per run.
+ * Held files move to the evidence archive. Continue after the last row
+ * processed when the batch hits its row or archive budget.
  */
 export const runPurge = internalAction({
   args: { after: v.optional(v.number()) },
@@ -288,7 +288,11 @@ export const runEvidenceHoldMaintenance = internalAction({
         if (released + extended < 100) break;
       }
     };
-    const results = await Promise.allSettled([purgeCopies(), releaseFiles()]);
+    const results = await Promise.allSettled([
+      ctx.runMutation(internal.evidenceHolds.indexResolvedHolds, {}),
+      purgeCopies(),
+      releaseFiles(),
+    ]);
     for (const result of results)
       if (result.status === "rejected") throw result.reason;
     return null;

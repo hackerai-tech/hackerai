@@ -112,6 +112,7 @@ describe("s3Actions", () => {
         fileName: "test.pdf",
         contentType: "application/pdf",
         size: 1024,
+        checksumSHA256: "A".repeat(43) + "=",
       });
 
       expect(result).toEqual({
@@ -129,6 +130,8 @@ describe("s3Actions", () => {
         "application/pdf",
         "user123",
         1024,
+        undefined,
+        "A".repeat(43) + "=",
       );
       expect(mockCtx.runMutation).toHaveBeenCalledWith(
         "internal.fileStorage.createPendingS3File",
@@ -681,6 +684,8 @@ describe("s3Actions", () => {
           testCase.contentType,
           "user123",
           testCase.size,
+          undefined,
+          undefined,
         );
       }
     });
@@ -1922,47 +1927,55 @@ describe("s3Actions", () => {
       expect(result).toEqual([null]);
     });
 
-    it("forwards imageValidated and validatedMediaType in getFileUrlInfosByFileIdsAction", async () => {
-      const { generateS3DownloadUrl } = await import("../s3Utils");
-      (
-        generateS3DownloadUrl as jest.MockedFunction<
-          typeof generateS3DownloadUrl
-        >
-      ).mockResolvedValue("https://s3.amazonaws.com/signed-image");
+    it.each([
+      ["photo.jpg", false],
+      ["sha256-123-uuid.jpg", true],
+    ] as const)(
+      "only trusts cached image validation on checksum-bound uploads (%s)",
+      async (key, bound) => {
+        const { generateS3DownloadUrl } = await import("../s3Utils");
+        (
+          generateS3DownloadUrl as jest.MockedFunction<
+            typeof generateS3DownloadUrl
+          >
+        ).mockResolvedValue("https://s3.amazonaws.com/signed-image");
 
-      const { getFileUrlInfosByFileIdsAction } = await import("../s3Actions");
-      const mockCtx = {
-        runQuery: jest.fn().mockResolvedValue([
+        const { getFileUrlInfosByFileIdsAction } = await import("../s3Actions");
+        const mockCtx = {
+          runQuery: jest.fn().mockResolvedValue([
+            {
+              s3_key: `users/user123/${key}`,
+              user_id: "user123",
+              name: "photo.jpg",
+              media_type: "image/jpeg",
+              size: 4096,
+              image_validated: true,
+              validated_media_type: "image/png",
+            },
+          ]),
+        } as any;
+
+        const result = await getFileUrlInfosByFileIdsAction.handler(mockCtx, {
+          serviceKey: "test-service-key",
+          userId: "user123",
+          fileIds: ["file1" as any],
+        });
+
+        expect(result).toEqual([
           {
-            s3_key: "users/user123/photo.jpg",
-            user_id: "user123",
+            url: "https://s3.amazonaws.com/signed-image",
+            sizeBytes: 4096,
+            mediaType: "image/jpeg",
             name: "photo.jpg",
-            media_type: "image/jpeg",
-            size: 4096,
-            image_validated: true,
-            validated_media_type: "image/png",
+            auxiliaryVisionDescription: undefined,
+            auxiliaryVisionModel: undefined,
+            ...(bound && {
+              imageValidated: true,
+              validatedMediaType: "image/png",
+            }),
           },
-        ]),
-      } as any;
-
-      const result = await getFileUrlInfosByFileIdsAction.handler(mockCtx, {
-        serviceKey: "test-service-key",
-        userId: "user123",
-        fileIds: ["file1" as any],
-      });
-
-      expect(result).toEqual([
-        {
-          url: "https://s3.amazonaws.com/signed-image",
-          sizeBytes: 4096,
-          mediaType: "image/jpeg",
-          name: "photo.jpg",
-          auxiliaryVisionDescription: undefined,
-          auxiliaryVisionModel: undefined,
-          imageValidated: true,
-          validatedMediaType: "image/png",
-        },
-      ]);
-    });
+        ]);
+      },
+    );
   });
 });

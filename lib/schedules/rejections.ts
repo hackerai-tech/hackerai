@@ -19,6 +19,7 @@ export const SCHEDULE_REJECTION_REASONS = [
    * can't save an unattended Agent task.
    */
   "requires_cloud_full_access",
+  "requires_user_confirmation",
   "agent_interval",
   "agent_capacity",
   "schedule_limit",
@@ -43,6 +44,9 @@ export const isScheduleRejectionReason = (
 const KNOWN: Record<string, ScheduleRejectionReason> = {
   "Schedule not found.": "not_found",
   "This schedule is archived.": "archived",
+  "Edit Agent tasks in Schedules.": "requires_user_confirmation",
+  "Review the latest task in Schedules before resuming.":
+    "requires_user_confirmation",
   "Schedules are unavailable for this account.": "account_unavailable",
   "Delete an archived schedule to make room for a new one.": "schedule_limit",
   [AGENT_CAPACITY_MESSAGE]: "agent_capacity",

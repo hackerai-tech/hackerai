@@ -45,6 +45,7 @@ import { getPreferredFileStorageRegion } from "@/lib/storage/file-storage-region
 import {
   browserUploadTransfers,
   putBrowserFile,
+  imageUploadChecksum,
   queueUploadReservation,
   UploadTransportError,
   waitUnlessAborted,
@@ -495,8 +496,11 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
         if (!transfer.reservation) {
           preferredStorageRegionPromiseRef.current ??=
             getPreferredFileStorageRegion();
-          const storageRegion = await waitUnlessAborted(
-            preferredStorageRegionPromiseRef.current,
+          const [storageRegion, checksumSHA256] = await waitUnlessAborted(
+            Promise.all([
+              preferredStorageRegionPromiseRef.current,
+              imageUploadChecksum(file),
+            ]),
             stopSignals,
           );
           // Cancellation or a scope change stops this wait at once, even after
@@ -519,6 +523,7 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
                 contentType: file.type || "application/octet-stream",
                 size: file.size,
                 mode: uploadMode,
+                ...(checksumSHA256 && { checksumSHA256 }),
                 ...(storageRegion ? { storageRegion } : {}),
                 ...(expectedUploadScope ? { expectedUploadScope } : {}),
               });

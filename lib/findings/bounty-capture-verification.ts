@@ -9,6 +9,34 @@ import type {
 /** Bounded read limit for saved capture files during compose-time verification. */
 export const MAX_CAPTURE_FILE_BYTES = 2 * 1024 * 1024;
 export const CAPTURE_READ_TIMEOUT_MS = 10_000;
+/** Exchanges one capture file may hold; a longer capture cannot be verified. */
+export const MAX_CAPTURE_EXCHANGES = 2_000;
+/** Headers one captured request or response may carry. */
+export const MAX_CAPTURE_HEADERS_PER_MESSAGE = 256;
+/**
+ * Characters parsed and compared while verifying one report's steps, so a
+ * report's verification time stays bounded whatever its captures hold.
+ */
+export const MAX_CAPTURE_VERIFICATION_WORK = 256 * 1024 * 1024;
+
+/** Remaining verification work, shared by every capture and step of a report. */
+export type CaptureVerificationBudget = { remaining: number };
+
+export const createCaptureVerificationBudget = (
+  units = MAX_CAPTURE_VERIFICATION_WORK,
+): CaptureVerificationBudget => ({ remaining: units });
+
+/** A capture or step exceeded a structure or work limit. */
+class CaptureLimitExceeded extends Error {}
+
+const charge = (budget: CaptureVerificationBudget, units: number) => {
+  budget.remaining -= units;
+  if (budget.remaining < 0) throw new CaptureLimitExceeded();
+};
+
+const requireAtMost = (count: number, max: number) => {
+  if (count > max) throw new CaptureLimitExceeded();
+};
 
 const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 const TRAVERSAL_SEGMENT = /(?:^|[\\/])\.\.(?:$|[\\/])/;
@@ -95,18 +123,42 @@ export const resolveAllowedCapturePaths = (
 };
 
 /**
- * Matches `needle` inside `haystack`, allowing Agent placeholders such as
- * `<USER_A_SESSION>` to stand in for non-empty captured text while requiring
- * every literal segment to appear in order.
+ * An expected value compiled once per step: newlines normalized, optionally
+ * trimmed, and split around Agent placeholders such as `<USER_A_SESSION>`.
  */
-const matchesWithPlaceholders = (
-  haystackRaw: string,
-  needleRaw: string,
+type ExpectedPattern = {
+  text: string;
+  segments: readonly string[];
+  /** The last literal segment followed by `;`, for Content-Type parameters. */
+  lastWithSemicolon: string;
+  trimmed: boolean;
+};
+
+const compilePattern = (raw: string, trimmed: boolean): ExpectedPattern => {
+  const normalized = normalizeNewlines(raw);
+  const text = trimmed ? normalized.trim() : normalized;
+  const segments = text.split(PLACEHOLDER_TOKEN);
+  return {
+    text,
+    segments,
+    lastWithSemicolon: `${segments[segments.length - 1]};`,
+    trimmed,
+  };
+};
+
+/**
+ * Matches the pattern inside a normalized haystack, allowing placeholders to
+ * stand in for non-empty captured text while requiring every literal segment
+ * to appear in order.
+ */
+const containsPattern = (
+  haystack: string,
+  pattern: ExpectedPattern,
+  budget: CaptureVerificationBudget,
 ): boolean => {
-  const haystack = normalizeNewlines(haystackRaw);
-  const needle = normalizeNewlines(needleRaw).trim();
+  const { text: needle, segments } = pattern;
   if (!needle) return true;
-  const segments = needle.split(PLACEHOLDER_TOKEN);
+  charge(budget, haystack.length + 1);
   if (segments.length === 1) return haystack.includes(segments[0]);
   if (segments.every((segment) => segment.length === 0)) {
     return haystack.trim().length > 0;
@@ -161,23 +213,24 @@ const rawRequestTarget = (url: string): string => {
 const decodePlaceholderEscapes = (value: string) =>
   value.replace(/%3[Cc]([A-Z][A-Z0-9_]{0,63})%3[Ee]/g, "<$1>");
 
-const matchesAnchoredWithPlaceholders = (
-  haystackRaw: string,
-  needleRaw: string,
+/** Matches the whole normalized haystack against the pattern. */
+const matchesAnchored = (
+  haystackNorm: string,
+  pattern: ExpectedPattern,
+  budget: CaptureVerificationBudget,
   allowSemicolonParams = false,
-  trimValues = true,
 ): boolean => {
-  const haystackNorm = normalizeNewlines(haystackRaw);
-  const needleNorm = normalizeNewlines(needleRaw);
-  const haystack = trimValues ? haystackNorm.trim() : haystackNorm;
-  const needle = trimValues ? needleNorm.trim() : needleNorm;
-  const segments = needle.split(PLACEHOLDER_TOKEN);
+  charge(budget, haystackNorm.length + 1);
+  const haystack = pattern.trimmed ? haystackNorm.trim() : haystackNorm;
+  const { text: needle, segments } = pattern;
   if (segments.length === 1) {
     if (haystack === needle) return true;
     return (
       needle.length > 0 &&
       allowSemicolonParams &&
-      haystack.startsWith(`${needle};`)
+      haystack.length > needle.length &&
+      haystack.startsWith(needle) &&
+      haystack[needle.length] === ";"
     );
   }
   const first = segments[0];
@@ -200,14 +253,11 @@ const matchesAnchoredWithPlaceholders = (
     return true;
   }
   if (allowSemicolonParams) {
-    return haystack.indexOf(`${last};`, cursor + 1) >= cursor + 1;
+    return (
+      haystack.indexOf(pattern.lastWithSemicolon, cursor + 1) >= cursor + 1
+    );
   }
   return false;
-};
-
-const targetMatches = (capturedTarget: string, expectedTarget: string) => {
-  const decodedExpected = decodePlaceholderEscapes(expectedTarget);
-  return matchesAnchoredWithPlaceholders(capturedTarget, decodedExpected);
 };
 
 const hasPlaceholder = (value: string | undefined): boolean => {
@@ -218,35 +268,53 @@ const hasPlaceholder = (value: string | undefined): boolean => {
   return matched;
 };
 
+type ExpectedHeader = {
+  name: string;
+  value: ExpectedPattern;
+  allowSemicolonParams: boolean;
+  /**
+   * Content-Length changes when a secret in the body is replaced by a
+   * placeholder, but the header must still exist in the capture.
+   */
+  presenceOnly: boolean;
+};
+
+const compileHeaders = (
+  headers: readonly BountyHeader[],
+  bodyHasPlaceholders: boolean,
+): ExpectedHeader[] =>
+  headers.flatMap(([rawName, rawValue]) => {
+    const name = rawName.trim().toLowerCase();
+    if (!name) return [];
+    return [
+      {
+        name,
+        value: compilePattern(rawValue, true),
+        allowSemicolonParams: name === "content-type",
+        presenceOnly: name === "content-length" && bodyHasPlaceholders,
+      },
+    ];
+  });
+
 const headersMatch = (
   capturedHeaders: readonly CapturedHeader[],
-  expectedHeaders: readonly BountyHeader[],
-  bodyHasPlaceholders: boolean,
+  expectedHeaders: readonly ExpectedHeader[],
+  budget: CaptureVerificationBudget,
 ): boolean => {
   const used = new Set<number>();
-  for (const [rawName, rawValue] of expectedHeaders) {
-    const name = rawName.trim().toLowerCase();
-    if (!name) continue;
-    // Content-Length value changes when a secret in the body is replaced by a
-    // placeholder, but the header must still exist in the capture.
-    if (name === "content-length" && bodyHasPlaceholders) {
-      const index = capturedHeaders.findIndex(
-        ([capturedName], idx) => !used.has(idx) && capturedName === name,
-      );
-      if (index < 0) return false;
-      used.add(index);
-      continue;
-    }
-    const allowSemicolonParams = name === "content-type";
+  for (const expected of expectedHeaders) {
+    charge(budget, capturedHeaders.length);
     const index = capturedHeaders.findIndex(
       ([capturedName, capturedValue], idx) =>
         !used.has(idx) &&
-        capturedName === name &&
-        matchesAnchoredWithPlaceholders(
-          capturedValue,
-          rawValue,
-          allowSemicolonParams,
-        ),
+        capturedName === expected.name &&
+        (expected.presenceOnly ||
+          matchesAnchored(
+            capturedValue,
+            expected.value,
+            budget,
+            expected.allowSemicolonParams,
+          )),
     );
     if (index < 0) return false;
     used.add(index);
@@ -254,27 +322,96 @@ const headersMatch = (
   return true;
 };
 
+type ExpectedRequest = {
+  method: string;
+  url: URL;
+  target: ExpectedPattern;
+  headers: readonly ExpectedHeader[];
+  /** Absent when the step gives no body, which requires an empty capture body. */
+  body?: ExpectedPattern;
+};
+
+type ExpectedResponse = {
+  status: number;
+  httpVersion?: string;
+  /** Trimmed and lowercased; absent when the step gives no reason. */
+  reason?: string;
+  headers: readonly ExpectedHeader[];
+  /** Absent when the step gives no non-blank body. */
+  body?: ExpectedPattern;
+};
+
+/**
+ * A step's expected exchange, compiled once so checking it against many
+ * captured exchanges does not repeat work proportional to the step's size.
+ */
+export type CaptureStepExpectation = {
+  request: ExpectedRequest;
+  response?: ExpectedResponse;
+};
+
+/**
+ * Compiles the step's request and optional response for matching. Returns
+ * null when the step has no request or its request can never be captured
+ * (an empty method, or a URL that is not absolute HTTP(S)).
+ */
+export const compileCaptureStep = (step: {
+  request?: BountyRequest;
+  response?: BountyResponse;
+}): CaptureStepExpectation | null => {
+  const { request, response } = step;
+  if (!request) return null;
+  const method = request.method.trim();
+  if (!method) return null;
+  const trimmedUrl = request.url.trim();
+  let url: URL;
+  try {
+    url = new URL(trimmedUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+
+  const expectedRequest: ExpectedRequest = {
+    method,
+    url,
+    target: compilePattern(
+      decodePlaceholderEscapes(rawRequestTarget(trimmedUrl)),
+      true,
+    ),
+    headers: compileHeaders(request.headers, hasPlaceholder(request.body)),
+    ...(request.body !== undefined && {
+      body: compilePattern(request.body, false),
+    }),
+  };
+  if (!response) return { request: expectedRequest };
+
+  const reason = response.reason?.trim();
+  const body = response.body?.trim() ? response.body : undefined;
+  return {
+    request: expectedRequest,
+    response: {
+      status: response.status,
+      ...(response.http_version !== undefined && {
+        httpVersion: response.http_version,
+      }),
+      ...(reason && { reason: reason.toLowerCase() }),
+      headers: compileHeaders(response.headers, hasPlaceholder(response.body)),
+      ...(body !== undefined && { body: compilePattern(body, true) }),
+    },
+  };
+};
+
 const requestMatchesExchange = (
   exchange: CapturedExchange,
-  request: BountyRequest,
+  request: ExpectedRequest,
+  budget: CaptureVerificationBudget,
 ): boolean => {
-  const expectedMethod = request.method.trim();
-  if (!expectedMethod || exchange.method !== expectedMethod) {
-    return false;
-  }
-  const trimmedUrl = request.url.trim();
-  let expectedUrl: URL;
-  try {
-    expectedUrl = new URL(trimmedUrl);
-  } catch {
-    return false;
-  }
-  if (expectedUrl.protocol !== "http:" && expectedUrl.protocol !== "https:") {
-    return false;
-  }
-  const expectedTarget = rawRequestTarget(trimmedUrl);
+  charge(budget, 1);
+  if (exchange.method !== request.method) return false;
 
   if (/^https?:\/\//i.test(exchange.target)) {
+    charge(budget, exchange.target.length);
     let capturedUrl: URL;
     try {
       capturedUrl = new URL(exchange.target);
@@ -282,56 +419,54 @@ const requestMatchesExchange = (
       return false;
     }
     if (
-      capturedUrl.protocol !== expectedUrl.protocol ||
-      capturedUrl.host.toLowerCase() !== expectedUrl.host.toLowerCase() ||
-      !targetMatches(rawRequestTarget(exchange.target), expectedTarget)
-    ) {
-      return false;
-    }
-  } else {
-    if (!targetMatches(exchange.target, expectedTarget)) return false;
-    const hostHeader = exchange.headers.find(([name]) => name === "host")?.[1];
-    if (!hostHeader || !hostMatchesUrl(hostHeader, expectedUrl)) return false;
-  }
-
-  if (
-    !headersMatch(
-      exchange.headers,
-      request.headers,
-      hasPlaceholder(request.body),
-    )
-  ) {
-    return false;
-  }
-
-  if (request.body !== undefined) {
-    if (
-      exchange.body === null ||
-      !matchesAnchoredWithPlaceholders(
-        exchange.body,
-        request.body,
-        false,
-        false,
+      capturedUrl.protocol !== request.url.protocol ||
+      capturedUrl.host.toLowerCase() !== request.url.host.toLowerCase() ||
+      !matchesAnchored(
+        normalizeNewlines(rawRequestTarget(exchange.target)),
+        request.target,
+        budget,
       )
     ) {
       return false;
     }
-  } else if (exchange.body === null || exchange.body !== "") {
-    return false;
+  } else {
+    charge(budget, exchange.target.length);
+    if (
+      !matchesAnchored(
+        normalizeNewlines(exchange.target),
+        request.target,
+        budget,
+      )
+    ) {
+      return false;
+    }
+    charge(budget, exchange.headers.length);
+    const hostHeader = exchange.headers.find(([name]) => name === "host")?.[1];
+    if (!hostHeader || !hostMatchesUrl(hostHeader, request.url)) return false;
   }
-  return true;
+
+  if (!headersMatch(exchange.headers, request.headers, budget)) return false;
+
+  if (request.body) {
+    return (
+      exchange.body !== null &&
+      matchesAnchored(exchange.body, request.body, budget)
+    );
+  }
+  return exchange.body === "";
 };
 
 const responseMatchesExchange = (
   captured: CapturedResponse | undefined,
-  expected: BountyResponse,
+  expected: ExpectedResponse,
+  budget: CaptureVerificationBudget,
 ): boolean => {
   if (!captured) return false;
   if (captured.status !== expected.status) return false;
-  if (expected.http_version !== undefined) {
+  if (expected.httpVersion !== undefined) {
     if (
       !captured.httpVersion ||
-      captured.httpVersion.toUpperCase() !== expected.http_version
+      captured.httpVersion.toUpperCase() !== expected.httpVersion
     ) {
       return false;
     }
@@ -341,30 +476,22 @@ const responseMatchesExchange = (
   ) {
     return false;
   }
-  if (expected.reason?.trim()) {
+  if (expected.reason) {
+    charge(budget, captured.reason?.length ?? 0);
     if (
       !captured.reason?.trim() ||
-      captured.reason.trim().toLowerCase() !==
-        expected.reason.trim().toLowerCase()
+      captured.reason.trim().toLowerCase() !== expected.reason
     ) {
       return false;
     }
   }
 
-  if (
-    !headersMatch(
-      captured.headers,
-      expected.headers,
-      hasPlaceholder(expected.body),
-    )
-  ) {
-    return false;
-  }
+  if (!headersMatch(captured.headers, expected.headers, budget)) return false;
 
-  if (expected.body && expected.body.trim().length > 0) {
+  if (expected.body) {
     if (
       captured.body === null ||
-      !matchesWithPlaceholders(captured.body, expected.body)
+      !containsPattern(captured.body, expected.body, budget)
     ) {
       return false;
     }
@@ -569,6 +696,7 @@ const parseRawHttpExchanges = (content: Buffer): CapturedExchange[] => {
         const header = text.match(HEADER_LINE);
         if (!header) break;
         headers.push([header[1].toLowerCase(), header[2].trim()]);
+        requireAtMost(headers.length, MAX_CAPTURE_HEADERS_PER_MESSAGE);
         offset = current.nextOffset;
       } else {
         if (current.line.trim() === "") {
@@ -584,6 +712,7 @@ const parseRawHttpExchanges = (content: Buffer): CapturedExchange[] => {
         const header = current.line.match(HEADER_LINE);
         if (!header) break;
         headers.push([header[1].toLowerCase(), header[2].trim()]);
+        requireAtMost(headers.length, MAX_CAPTURE_HEADERS_PER_MESSAGE);
         offset = current.nextOffset;
       }
     }
@@ -695,6 +824,10 @@ const parseRawHttpExchanges = (content: Buffer): CapturedExchange[] => {
             const header = text.match(HEADER_LINE);
             if (!header) break;
             responseHeaders.push([header[1].toLowerCase(), header[2].trim()]);
+            requireAtMost(
+              responseHeaders.length,
+              MAX_CAPTURE_HEADERS_PER_MESSAGE,
+            );
             offset = current.nextOffset;
           } else {
             if (current.line.trim() === "") {
@@ -705,6 +838,10 @@ const parseRawHttpExchanges = (content: Buffer): CapturedExchange[] => {
             const header = current.line.match(HEADER_LINE);
             if (!header) break;
             responseHeaders.push([header[1].toLowerCase(), header[2].trim()]);
+            requireAtMost(
+              responseHeaders.length,
+              MAX_CAPTURE_HEADERS_PER_MESSAGE,
+            );
             offset = current.nextOffset;
           }
         }
@@ -801,6 +938,7 @@ const parseRawHttpExchanges = (content: Buffer): CapturedExchange[] => {
       body: requestBody,
       response,
     });
+    requireAtMost(exchanges.length, MAX_CAPTURE_EXCHANGES);
   }
 
   return exchanges;
@@ -808,6 +946,7 @@ const parseRawHttpExchanges = (content: Buffer): CapturedExchange[] => {
 
 const parseJsonHeaders = (value: unknown): CapturedHeader[] => {
   if (Array.isArray(value)) {
+    requireAtMost(value.length, MAX_CAPTURE_HEADERS_PER_MESSAGE);
     return value.flatMap((entry) => {
       if (
         Array.isArray(entry) &&
@@ -833,11 +972,12 @@ const parseJsonHeaders = (value: unknown): CapturedHeader[] => {
     });
   }
   if (value && typeof value === "object") {
-    return Object.entries(value as Record<string, unknown>).flatMap(
-      ([name, headerValue]) =>
-        typeof headerValue === "string"
-          ? [[name.toLowerCase(), headerValue] as const]
-          : [],
+    const entries = Object.entries(value as Record<string, unknown>);
+    requireAtMost(entries.length, MAX_CAPTURE_HEADERS_PER_MESSAGE);
+    return entries.flatMap(([name, headerValue]) =>
+      typeof headerValue === "string"
+        ? [[name.toLowerCase(), headerValue] as const]
+        : [],
     );
   }
   return [];
@@ -944,41 +1084,122 @@ const parseJsonExchanges = (content: string): CapturedExchange[] => {
       ? (((parsed as Record<string, unknown>).log as Record<string, unknown>)
           .entries as unknown[])
       : [parsed];
+  requireAtMost(candidates.length, MAX_CAPTURE_EXCHANGES);
   return candidates.flatMap((entry) => {
     const exchange = toJsonExchange(entry);
     return exchange ? [exchange] : [];
   });
 };
 
+const normalizeHeaders = (
+  headers: readonly CapturedHeader[],
+): CapturedHeader[] =>
+  headers.map(([name, value]) => [name, normalizeNewlines(value)] as const);
+
 /**
- * Verifies that a saved capture file actually contains the step's exchange:
- * its request method, raw URL target/authority, provided request headers,
- * request body (when given), and, whenever the step includes a response, a
- * matching response in the same captured exchange.
+ * Normalizes the newlines of every value a step compares by content, once per
+ * capture rather than once per comparison. Framing was already decided on the
+ * raw bytes.
+ */
+const normalizeExchange = (exchange: CapturedExchange): CapturedExchange => ({
+  ...exchange,
+  headers: normalizeHeaders(exchange.headers),
+  body: exchange.body === null ? null : normalizeNewlines(exchange.body),
+  ...(exchange.response && {
+    response: {
+      ...exchange.response,
+      headers: normalizeHeaders(exchange.response.headers),
+      body:
+        exchange.response.body === null
+          ? null
+          : normalizeNewlines(exchange.response.body),
+    },
+  }),
+});
+
+/**
+ * A capture file parsed once for every step of a report.
+ * - `exchanges`: the exchanges the file holds.
+ * - `unreadable`: empty, binary, or not text, so it cannot contain any step.
+ * - `unverifiable`: past a structure or work limit, so it might contain a
+ *   step but cannot show whether it does.
+ */
+export type ParsedCapture =
+  | { kind: "exchanges"; exchanges: readonly CapturedExchange[] }
+  | { kind: "unreadable" }
+  | { kind: "unverifiable" };
+
+export const UNREADABLE_CAPTURE: ParsedCapture = { kind: "unreadable" };
+const UNVERIFIABLE_CAPTURE: ParsedCapture = { kind: "unverifiable" };
+
+export const parseCapture = (
+  content: string | Uint8Array,
+  budget: CaptureVerificationBudget,
+): ParsedCapture => {
+  if (!content.length) return UNREADABLE_CAPTURE;
+  const bytes =
+    typeof content === "string"
+      ? Buffer.from(content)
+      : Buffer.from(content.buffer, content.byteOffset, content.byteLength);
+  if (bytes.includes(0)) return UNREADABLE_CAPTURE;
+  try {
+    // Parsing and newline normalization each read the capture about once.
+    charge(budget, 2 * bytes.length);
+    let exchanges = parseRawHttpExchanges(bytes);
+    if (exchanges.length === 0)
+      exchanges = parseJsonExchanges(utf8.decode(bytes));
+    return { kind: "exchanges", exchanges: exchanges.map(normalizeExchange) };
+  } catch (error) {
+    // A binary or malformed text capture cannot verify a step.
+    if (error instanceof TypeError) return UNREADABLE_CAPTURE;
+    if (error instanceof CaptureLimitExceeded) return UNVERIFIABLE_CAPTURE;
+    throw error;
+  }
+};
+
+/**
+ * Checks whether a parsed capture contains the step's exchange: its request
+ * method, raw URL target/authority, provided request headers, request body
+ * (when given), and, whenever the step includes a response, a matching
+ * response in the same captured exchange. Returns `unverifiable` when the
+ * capture or the report's work budget is past its limit.
+ */
+export const matchCaptureStep = (
+  capture: ParsedCapture,
+  step: CaptureStepExpectation,
+  budget: CaptureVerificationBudget,
+): "match" | "no_match" | "unverifiable" => {
+  if (capture.kind !== "exchanges") {
+    return capture.kind === "unreadable" ? "no_match" : "unverifiable";
+  }
+  try {
+    return capture.exchanges.some(
+      (exchange) =>
+        requestMatchesExchange(exchange, step.request, budget) &&
+        (!step.response ||
+          responseMatchesExchange(exchange.response, step.response, budget)),
+    )
+      ? "match"
+      : "no_match";
+  } catch (error) {
+    if (error instanceof CaptureLimitExceeded) return "unverifiable";
+    throw error;
+  }
+};
+
+/**
+ * Verifies one step against one saved capture file with a fresh work budget.
+ * Fails closed: a capture past a limit does not verify the step.
  */
 export const captureContainsStepExchange = (
   content: string | Uint8Array,
   step: { request?: BountyRequest; response?: BountyResponse },
 ): boolean => {
-  if (!step.request || !content.length) return false;
-  const bytes =
-    typeof content === "string"
-      ? Buffer.from(content)
-      : Buffer.from(content.buffer, content.byteOffset, content.byteLength);
-  if (bytes.includes(0)) return false;
-  try {
-    const exchanges = parseRawHttpExchanges(bytes);
-    if (exchanges.length === 0)
-      exchanges.push(...parseJsonExchanges(utf8.decode(bytes)));
-    return exchanges.some(
-      (exchange) =>
-        requestMatchesExchange(exchange, step.request!) &&
-        (!step.response ||
-          responseMatchesExchange(exchange.response, step.response)),
-    );
-  } catch (error) {
-    // A binary or malformed text capture cannot verify a step.
-    if (error instanceof TypeError) return false;
-    throw error;
-  }
+  const expected = compileCaptureStep(step);
+  if (!expected) return false;
+  const budget = createCaptureVerificationBudget();
+  return (
+    matchCaptureStep(parseCapture(content, budget), expected, budget) ===
+    "match"
+  );
 };

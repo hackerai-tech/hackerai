@@ -121,10 +121,12 @@ function isReusableCheckoutSession(
   },
 ): boolean {
   if (!session.url) return false;
-  // Open Pro sessions can still hold a historical Price after lookup transfer.
+  // A lookup key can move while an open Pro or Pro+ session keeps its old Price.
   if (
     requestedPlan === PRO_MONTHLY_PRICE_LOOKUP_KEY ||
-    requestedPlan === PRO_YEARLY_PRICE_LOOKUP_KEY
+    requestedPlan === PRO_YEARLY_PRICE_LOOKUP_KEY ||
+    requestedPlan === "pro-plus-monthly-plan" ||
+    requestedPlan === "pro-plus-yearly-plan"
   )
     return false;
   // Stripe doesn't let us update the submit text on an open session.

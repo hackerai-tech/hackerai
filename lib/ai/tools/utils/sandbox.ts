@@ -612,6 +612,9 @@ export const ensureSandboxConnection = async (
     reportBoot(createPath, 1);
     return { sandbox };
   } catch (error) {
+    // Resume failure evidence is ordered by when the provider failure was
+    // observed; read it before the recording's rollout checks can delay it.
+    const failureObservedAt = Date.now();
     // Snapshot before any await. Identity get_info/validate have their own
     // context; this covers the remaining connect phase (stage callbacks, SDK
     // connect and post-connect publication). The match is object identity with
@@ -650,6 +653,7 @@ export const ensureSandboxConnection = async (
         ...recordedTarget,
         region: options.triggerRegion,
         acquisitionId: options.acquisitionId,
+        observedAt: failureObservedAt,
         // A canceled connect never reaches here as the refusal: the retry
         // helper replaces its rejection with the abort reason.
         ...(memoryRestoreRefused

@@ -98,8 +98,15 @@ const mockHistoryGuard = jest.fn(),
   mockAgentRuns = jest.fn(),
   mockEnqueue = jest.fn();
 
-const post = (body: unknown) =>
-  route.POST({ json: async () => body } as unknown as NextRequest);
+const post = (body: unknown, origin = "https://example.test") =>
+  route.POST({
+    url: "https://example.test/api/schedules",
+    headers: new Headers({
+      "content-type": "application/json",
+      origin,
+    }),
+    json: async () => body,
+  } as unknown as NextRequest);
 const once = { type: "once", at: Date.now() + 7 * 24 * 60 * 60 * 1000 };
 const saveReminder = {
   action: "save",
@@ -276,7 +283,7 @@ describe("POST /api/schedules Agent tasks", () => {
   ])(
     "keeps the server's refusal %j and records it as %s",
     async (message, reason, status) => {
-      mockMutation.mockRejectedValue(new ConvexError(message));
+      mockMutation.mockRejectedValueOnce(new ConvexError(message));
 
       const response = await post(saveTask);
 
@@ -292,7 +299,7 @@ describe("POST /api/schedules Agent tasks", () => {
   );
 
   it("records a server failure as failed, without a rejection reason", async () => {
-    mockMutation.mockRejectedValue(new Error("connection reset"));
+    mockMutation.mockRejectedValueOnce(new Error("connection reset"));
 
     const response = await post(saveTask);
 
@@ -302,6 +309,71 @@ describe("POST /api/schedules Agent tasks", () => {
     expect(properties).not.toHaveProperty("rejection_reason");
   });
 
+  it("rejects cross-origin task activation before writing a schedule", async () => {
+    const response = await post(
+      { action: "resume", id: "task-1", revision: 0 },
+      "https://other.test",
+    );
+    expect(response.status).toBe(403);
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, 0])(
+    "resumes a Findings report without Agent access (revision %s)",
+    async (revision) => {
+      mockQuery.mockResolvedValue([{ id: "report-1", state: "paused" }]);
+      mockAgentRuns.mockResolvedValue(false);
+
+      const response = await post({
+        action: "resume",
+        id: "report-1",
+        revision,
+      });
+
+      expect(response.status).toBe(200);
+      expect(mockAgentRuns).not.toHaveBeenCalled();
+      expect(mockMutation.mock.calls[0][1]).toMatchObject({
+        id: "report-1",
+        state: "active",
+      });
+      expect(mockMutation.mock.calls[0][1]).not.toHaveProperty(
+        "confirmedRevision",
+      );
+    },
+  );
+
+  it("binds activation to the revision submitted by an eligible owner", async () => {
+    const resume = { action: "resume", id: "task-1", revision: 4 };
+    mockAgentRuns.mockResolvedValue(false);
+    expect((await post(resume)).status).toBe(403);
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(events("schedule_operation")[0][1]).toMatchObject({
+      outcome: "rejected",
+      rejection_reason: "agent_tasks_unavailable",
+    });
+    mockAgentRuns.mockResolvedValue(true);
+    expect((await post(resume)).status).toBe(200);
+    expect(mockMutation.mock.calls[0][1]).toMatchObject({
+      id: "task-1",
+      state: "active",
+      confirmedRevision: 4,
+    });
+  });
+
+  it("reports a stale revision as requiring renewed owner confirmation", async () => {
+    mockAgentRuns.mockResolvedValue(true);
+    mockMutation.mockRejectedValueOnce(
+      new ConvexError("Review the latest task in Schedules before resuming."),
+    );
+    expect(
+      (await post({ action: "resume", id: "task-1", revision: 3 })).status,
+    ).toBe(400);
+    expect(events("schedule_operation")[0][1]).toMatchObject({
+      outcome: "rejected",
+      rejection_reason: "requires_user_confirmation",
+    });
+  });
+
   it("saves the task with the request's placement for its runs", async () => {
     mockMutation.mockResolvedValue("task-1");
 
@@ -309,6 +381,7 @@ describe("POST /api/schedules Agent tasks", () => {
 
     expect(mockMutation.mock.calls[0][1]).toMatchObject({
       prompt: "Re-run recon on example.com",
+      userConfirmed: true,
       agentRun: {
         region: "eu-central-1",
         region_class: "europe",

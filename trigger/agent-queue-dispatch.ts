@@ -209,6 +209,8 @@ export const agentQueueDispatch = task({
         requestTiming: { routeStartedAt: now, triggerRequestedAt: now },
         agentPermissionMode: "full_access",
         autoReviewAssignment: undefined,
+        // This is a new run. Resolve any Max entitlement again in the worker.
+        proPlusMaxIncluded: undefined,
         selectedModel: normalizeSelectedModelOverrideForSubscription(
           coerceSelectedModel(settings.selectedModel ?? null),
           run.subscription,

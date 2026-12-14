@@ -482,6 +482,159 @@ describe("CentrifugoSandbox", () => {
     },
   );
 
+  describe("an HTTP Server API publish that returns an error status", () => {
+    const savedEnv = process.env;
+    const originalFetch = global.fetch;
+    const publishCalls = () =>
+      jest
+        .mocked(global.fetch)
+        .mock.calls.filter(([url]) => String(url).endsWith("/api/publish"));
+    let publishStatus: number;
+    const failPublish = (status: number) => {
+      publishStatus = status;
+    };
+    beforeEach(() => {
+      process.env = {
+        ...savedEnv,
+        CENTRIFUGO_SERVER_API_ENABLED: "true",
+        CENTRIFUGO_API_URL: "http://127.0.0.1:9000",
+        CENTRIFUGO_API_KEY: "test-api-key",
+      };
+      global.fetch = jest.fn(async (url: string | URL | Request) =>
+        String(url).endsWith("/api/presence")
+          ? ({
+              ok: true,
+              json: async () => ({
+                result: {
+                  presence: {
+                    "sandbox-client": { conn_info: { connectionId: "conn-1" } },
+                  },
+                },
+              }),
+            } as Response)
+          : ({
+              ok: false,
+              status: publishStatus,
+              body: { cancel: async () => {} },
+            } as unknown as Response),
+      ) as typeof fetch;
+    });
+    afterEach(() => {
+      process.env = savedEnv;
+      global.fetch = originalFetch;
+    });
+
+    it.each([502, 503])(
+      "keeps a command's receiver after HTTP %s and never executes it again",
+      async (status) => {
+        const sandbox = createSandbox({
+          capabilities: { commands: true, operationChannels: true },
+        });
+        failPublish(status);
+        const result = sandbox.commands
+          .run("one execution", { timeoutMs: 10_000 })
+          .catch((error) => error);
+        await jest.advanceTimersByTimeAsync(0);
+        const reply = mockSubscriptions[0];
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(6000);
+        expect(reply.unsubscribe).not.toHaveBeenCalled();
+        reply.emit("subscribed");
+        reply.emit("publication", {
+          data: { type: "stdout", commandId: FIXED_UUID, data: "late output" },
+        });
+        reply.emit("publication", {
+          data: { type: "exit", commandId: FIXED_UUID, exitCode: 0 },
+        });
+        await expect(result).resolves.toMatchObject({
+          stdout: "late output",
+          exitCode: 0,
+        });
+        expect(publishCalls()).toHaveLength(1);
+        expect(reply.publish).not.toHaveBeenCalled();
+        expect(reply.unsubscribe).toHaveBeenCalledTimes(1);
+        expect(jest.getTimerCount()).toBe(0);
+      },
+    );
+
+    it.each([502, 503])(
+      "keeps a file write's request ID after HTTP %s and never writes again",
+      async (status) => {
+        const sandbox = createSandbox({
+          isDesktop: true,
+          capabilities: {
+            commands: true,
+            files: true,
+            operationChannels: true,
+          },
+        });
+        failPublish(status);
+        const result = sandbox.files.write("/tmp/once", "one write");
+        const rejected = jest.fn();
+        void result.catch(rejected);
+        await jest.advanceTimersByTimeAsync(0);
+        const reply = mockSubscriptions[0];
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(6000);
+        expect(rejected).not.toHaveBeenCalled();
+        expect(reply.unsubscribe).not.toHaveBeenCalled();
+        reply.emit("subscribed");
+        reply.emit("publication", {
+          data: { type: "file_ok", requestId: FIXED_UUID },
+        });
+        await expect(result).resolves.toBeUndefined();
+        expect(publishCalls()).toHaveLength(1);
+        expect(
+          JSON.parse(String(publishCalls()[0][1]?.body)).data,
+        ).toMatchObject({ type: "file_write", requestId: FIXED_UUID });
+        expect(jest.getTimerCount()).toBe(0);
+      },
+    );
+
+    it("fails a command refused with HTTP 400 without keeping its receiver", async () => {
+      const sandbox = createSandbox({
+        capabilities: { commands: true, operationChannels: true },
+      });
+      failPublish(400);
+      const result = sandbox.commands
+        .run("one execution", { timeoutMs: 10_000 })
+        .catch((error) => error);
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions[0];
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      const error = await result;
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toMatchObject({ exitCode: 0 });
+      expect(publishCalls()).toHaveLength(1);
+      expect(reply.unsubscribe).toHaveBeenCalledTimes(1);
+      // Only the finished requests' own fetch deadlines remain.
+      await jest.advanceTimersByTimeAsync(5000);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("fails a file write refused with HTTP 400 as a dispatch error", async () => {
+      const sandbox = createSandbox({
+        isDesktop: true,
+        capabilities: { commands: true, files: true, operationChannels: true },
+      });
+      failPublish(400);
+      const result = sandbox.files
+        .write("/tmp/once", "one write")
+        .catch((error) => error);
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions[0];
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      expect(getLocalFileRequestFailure(await result)).toBe("dispatch_error");
+      expect(publishCalls()).toHaveLength(1);
+      expect(reply.unsubscribe).toHaveBeenCalledTimes(1);
+      // Only the finished requests' own fetch deadlines remain.
+      await jest.advanceTimersByTimeAsync(5000);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+  });
+
   describe("a readiness reply after the Desktop readiness wait timed out", () => {
     const LATE_FIELD = "late_operation_ready_v1";
     async function startUncertainCommand(

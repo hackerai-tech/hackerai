@@ -78,3 +78,20 @@ it("keeps nonbreaking hyphens and ignores extension attributes", async () => {
     "Body\n\nFootnotes:\n1. client-side\n2. &constructor;",
   );
 });
+
+it("reads notes past unclosed note and text tags in linear time", async () => {
+  // Each part compresses to a few kilobytes; quadratic matching took seconds.
+  const realNote = note(1, "<w:r><w:t>Real note</w:t></w:r>");
+  const malformedParts = [
+    realNote + "<w:footnote>".repeat(50_000),
+    realNote + "<w:footnote ".repeat(50_000),
+    `<w:footnote w:id="1"><w:p><w:r><w:t>Real note</w:t></w:r></w:p>${"<w:t ".repeat(50_000)}</w:footnote>`,
+  ];
+  for (const notes of malformedParts) {
+    const started = Date.now();
+    await expect(withDocxNotes("Body", footnotes(notes))).resolves.toBe(
+      "Body\n\nFootnotes:\n1. Real note",
+    );
+    expect(Date.now() - started).toBeLessThan(1000);
+  }
+});

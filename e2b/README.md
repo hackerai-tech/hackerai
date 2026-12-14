@@ -92,11 +92,11 @@ for life, and E2B refuses a new size with HTTP 400 before resuming anything.
 
 With the `cloud-workspace-resizing` flag on, a paid user can choose Standard
 (4 vCPU, 4 GB) or Performance (4 vCPU, 8 GB) in Settings → Agents. A paused
-workspace resumes at the chosen size, and a new one is created at it. After
-Linux kills a process for lack of memory (`oom_kill` in `/proc/vmstat`), the
-workspace's next resume grows its memory to 8192 MiB. Sandbox time is charged
-for what runs, capped at the chosen size, so grown memory is not charged. A
-refused size is remembered per workspace in Redis
+workspace resumes at the chosen size, and a new one is created at it. An
+out-of-memory kill is recorded for diagnostics. Increasing memory requires
+selecting Performance. Sandbox time is charged for what runs, capped at the
+chosen size because E2B retains memory after a downgrade. A refused size is
+remembered per workspace in Redis
 (`cloud_workspace_size:v1:<sandboxId>`) and not requested again. PostHog
 events: `cloud_workspace_resized`, `cloud_workspace_resize_refused` and
 `cloud_workspace_memory_observed` (peak memory after a kill, and daily for

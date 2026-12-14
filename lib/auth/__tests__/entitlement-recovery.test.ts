@@ -139,6 +139,7 @@ describe("resolveAuthorizedSubscription on a deployment without Stripe", () => {
   afterEach(() => {
     process.env.STRIPE_SECRET_KEY = billedKey;
     delete process.env.SELF_HOSTED_PLAN;
+    delete process.env.SELF_HOSTED_MODE;
   });
 
   it("keeps a Free token Free when only the Stripe key is missing", async () => {
@@ -159,8 +160,26 @@ describe("resolveAuthorizedSubscription on a deployment without Stripe", () => {
     ).resolves.toEqual({ tier: "free" });
   });
 
+  it.each([undefined, "false"])(
+    "does not elevate a Free token from a leftover plan when Stripe is missing (mode=%s)",
+    async (mode) => {
+      if (mode === undefined) delete process.env.SELF_HOSTED_MODE;
+      else process.env.SELF_HOSTED_MODE = mode;
+      delete process.env.STRIPE_SECRET_KEY;
+      process.env.SELF_HOSTED_PLAN = "pro";
+      const { deps } = setup();
+      await expect(
+        resolveAuthorizedSubscription(
+          { userId: "user_stale", tokenSubscription: "free" },
+          deps,
+        ),
+      ).resolves.toBe("free");
+    },
+  );
+
   it("gives a Free token Pro without billing or store access", async () => {
     delete process.env.STRIPE_SECRET_KEY;
+    process.env.SELF_HOSTED_MODE = "true";
     process.env.SELF_HOSTED_PLAN = "pro";
     const { deps, store, clients } = setup();
 
@@ -179,6 +198,7 @@ describe("resolveAuthorizedSubscription on a deployment without Stripe", () => {
 
   it("uses the tier SELF_HOSTED_PLAN names, including Free", async () => {
     delete process.env.STRIPE_SECRET_KEY;
+    process.env.SELF_HOSTED_MODE = "true";
     const { deps } = setup();
 
     process.env.SELF_HOSTED_PLAN = "ultra";
@@ -195,10 +215,11 @@ describe("resolveAuthorizedSubscription on a deployment without Stripe", () => {
     process.env.SELF_HOSTED_PLAN = "team";
     await expect(
       resolveAuthorizedSubscription(freeToken("user_team"), deps),
-    ).resolves.toBe("pro");
+    ).resolves.toBe("free");
   });
 
   it("never grants a plan once Stripe is configured", async () => {
+    process.env.SELF_HOSTED_MODE = "true";
     process.env.SELF_HOSTED_PLAN = "ultra";
     const { deps } = setup();
 

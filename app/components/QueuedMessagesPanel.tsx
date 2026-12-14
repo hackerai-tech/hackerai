@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/tooltip";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { detectTextDirection } from "@/lib/chat/markdown-direction";
+import { maskMarkdownCode } from "@/lib/chat/mask-markdown-code";
 
 interface QueuedMessagesPanelProps {
   messages: QueuedMessage[];
@@ -126,12 +127,7 @@ const QueuedMessageRow = ({
   // Lay out an Arabic or Hebrew prompt right to left, so truncation clips its
   // end and punctuation stays on the correct side. Code always reads left to
   // right, so, as in replies, it does not count toward the direction.
-  const dir =
-    detectTextDirection(
-      // A fence closes only on its own marker, so a shorter fence line
-      // inside a longer fence stays code.
-      message.text.replace(/(`{3,}|~{3,})[\s\S]*?(?:\1|$)|`[^`\n]*`/g, " "),
-    ) ?? undefined;
+  const dir = detectTextDirection(maskMarkdownCode(message.text)) ?? undefined;
 
   const startEditing = () => {
     setEditText(message.text);
