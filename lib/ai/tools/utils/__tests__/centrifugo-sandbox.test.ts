@@ -6186,6 +6186,14 @@ describe("CentrifugoSandbox", () => {
         "shell_path",
         "transfer_script",
       ] as const;
+      const FILE_REQUEST_TYPES = [
+        "file_stat",
+        "file_read",
+        "file_write",
+        "file_append",
+        "file_remove",
+        "file_list",
+      ] as const;
       const SETUP_PROBES = [
         "shell_detection",
         "path_conversion",
@@ -6201,6 +6209,8 @@ describe("CentrifugoSandbox", () => {
         [
           "desktop_setup_probe",
           "desktop_path_conversion_source",
+          "desktop_file_request_type",
+          "_request_path",
           ...SETUP_PROBES,
           ...PATH_SOURCES,
         ].join("|"),
@@ -6217,6 +6227,42 @@ describe("CentrifugoSandbox", () => {
               source,
             ] as const,
         ),
+        ...FILE_REQUEST_TYPES.map(
+          (type) =>
+            [
+              `the ${type} request path marker`,
+              true,
+              "sandbox_setup",
+              `path_conversion_${type}_request_path`,
+              "path_conversion",
+              "file_request_path",
+              type,
+            ] as const,
+        ),
+        [
+          "an unlisted request path marker",
+          true,
+          "sandbox_setup",
+          "path_conversion_file_copy_request_path",
+          undefined,
+          undefined,
+        ],
+        [
+          "a terminal tool's request path marker",
+          true,
+          "terminal_tool",
+          "path_conversion_file_read_request_path",
+          undefined,
+          undefined,
+        ],
+        [
+          "a non-Desktop runner's request path marker",
+          false,
+          "sandbox_setup",
+          "path_conversion_file_read_request_path",
+          undefined,
+          undefined,
+        ],
         [
           "a near-miss marker",
           true,
@@ -6336,7 +6382,7 @@ describe("CentrifugoSandbox", () => {
       ] as const)(
         "names a setup probe only for %s",
         async (_case, isDesktop, origin, probe, expected, ...extra) => {
-          const [source] = extra;
+          const [source, type] = extra as readonly unknown[];
           trap.mockClear();
           const sandbox = createSandbox(
             isDesktop === undefined ? {} : ({ isDesktop } as object),
@@ -6358,6 +6404,7 @@ describe("CentrifugoSandbox", () => {
             expect(record).not.toHaveProperty("desktop_setup_probe_v1");
           else expect(record.desktop_setup_probe_v1).toBe(expected);
           expect(record.desktop_path_conversion_source_v1).toBe(source);
+          expect(record.desktop_file_request_type_v1).toBe(type);
           // The origin label is unchanged by the probe.
           expect(record.desktop_command_origin_v1).toBe(
             isDesktop === true
@@ -6380,6 +6427,7 @@ describe("CentrifugoSandbox", () => {
               ...(source === undefined
                 ? []
                 : ["desktop_path_conversion_source_v1"]),
+              ...(type === undefined ? [] : ["desktop_file_request_type_v1"]),
             ].sort(),
           );
           expect(trap).not.toHaveBeenCalled();
@@ -6447,13 +6495,14 @@ describe("CentrifugoSandbox", () => {
       const windowsDesktop = (
         files: boolean,
         workingDirectory?: string,
+        operationChannels = false,
       ): CentrifugoSandbox => {
         const sandbox = new CentrifugoSandbox(
           "user-1",
           {
             ...defaultConnection,
             isDesktop: true,
-            capabilities: { commands: true, files },
+            capabilities: { commands: true, files, operationChannels },
             osInfo: {
               platform: "win32",
               arch: "x64",
@@ -6475,6 +6524,7 @@ describe("CentrifugoSandbox", () => {
           (sandbox: CentrifugoSandbox) => sandbox.confirmNativeFileRelay(),
           "/tmp/PRIVATE_PROJECT/.",
           "file_relay_probe",
+          undefined,
         ],
         [
           "a native file request path",
@@ -6483,6 +6533,7 @@ describe("CentrifugoSandbox", () => {
             sandbox.files.read("/tmp/PRIVATE_FILE.txt"),
           "/tmp/PRIVATE_FILE.txt",
           "file_request_path",
+          "file_read",
         ],
         [
           "a native write's project root",
@@ -6491,6 +6542,7 @@ describe("CentrifugoSandbox", () => {
             sandbox.files.write("C:\\PRIVATE\\a.txt", "PRIVATE_CONTENT"),
           "/tmp/PRIVATE_PROJECT",
           "file_write_root",
+          undefined,
         ],
         [
           "a local copy source",
@@ -6499,6 +6551,7 @@ describe("CentrifugoSandbox", () => {
             sandbox.files.copyLocal("/tmp/PRIVATE_SRC.pdf", "C:\\PRIVATE.pdf"),
           "/tmp/PRIVATE_SRC.pdf",
           "copy_source",
+          undefined,
         ],
         [
           "a local copy destination",
@@ -6507,6 +6560,7 @@ describe("CentrifugoSandbox", () => {
             sandbox.files.copyLocal("C:\\PRIVATE.pdf", "/tmp/PRIVATE_DST.pdf"),
           "/tmp/PRIVATE_DST.pdf",
           "copy_destination",
+          undefined,
         ],
         [
           "a shell file operation",
@@ -6515,6 +6569,7 @@ describe("CentrifugoSandbox", () => {
             sandbox.files.read("/tmp/PRIVATE_FILE.txt"),
           "/tmp/PRIVATE_FILE.txt",
           "shell_path",
+          undefined,
         ],
         [
           "a PowerShell transfer script",
@@ -6527,10 +6582,11 @@ describe("CentrifugoSandbox", () => {
             (sandbox as any).preparePowerShellCommand("PRIVATE_SCRIPT"),
           `/tmp/hackerai-transfer-${FIXED_UUID}.ps1`,
           "transfer_script",
+          undefined,
         ],
       ] as const)(
         "names %s when its path conversion receives an error frame",
-        async (_case, create, operate, path, source) => {
+        async (_case, create, operate, path, source, type) => {
           const sandbox = create();
           const outcome = Promise.resolve(operate(sandbox)).then(
             () => undefined,
@@ -6561,6 +6617,10 @@ describe("CentrifugoSandbox", () => {
               desktop_path_conversion_source_v1: source,
             }),
           ]);
+          const [record] = errorWarnings();
+          if (type === undefined)
+            expect(record).not.toHaveProperty("desktop_file_request_type_v1");
+          else expect(record.desktop_file_request_type_v1).toBe(type);
 
           // The next command on the same sandbox carries none of it.
           const next = sandbox.commands.run(
@@ -6583,6 +6643,82 @@ describe("CentrifugoSandbox", () => {
           expect(nextRecord).not.toHaveProperty(
             "desktop_path_conversion_source_v1",
           );
+          expect(nextRecord).not.toHaveProperty("desktop_file_request_type_v1");
+        },
+      );
+
+      it.each([
+        ...FILE_REQUEST_TYPES.map(
+          (type) => [type, { value: type }, type] as const,
+        ),
+        ["an unknown operation", { value: "file_copy" }, undefined],
+        ["an untrusted operation", { value: untrusted }, undefined],
+        ["an accessor operation", { get: trap }, undefined],
+      ] as const)(
+        "labels the request path conversion for %s, on its retry too",
+        async (_case, typeDescriptor, expected) => {
+          trap.mockClear();
+          // Operation channels retain output, so a native timeout is retried.
+          const sandbox = windowsDesktop(true, undefined, true);
+          const retryId = "22222222-2222-4222-8222-222222222222";
+          jest.mocked(crypto.randomUUID).mockReturnValueOnce(FIXED_UUID);
+          jest.mocked(crypto.randomUUID).mockReturnValueOnce(retryId);
+          const outcome = (sandbox as any)
+            .runFileRequest(
+              Object.defineProperty({ path: "/tmp/PRIVATE_FILE.txt" }, "type", {
+                ...typeDescriptor,
+                enumerable: true,
+              }),
+              new Set(["file_ok"]),
+            )
+            .then(
+              () => undefined,
+              (error: unknown) => error,
+            );
+          expect(trap).not.toHaveBeenCalled();
+          // Both conversion attempts end in an acknowledged native timeout.
+          for (const [index, commandId] of [FIXED_UUID, retryId].entries()) {
+            await jest.advanceTimersByTimeAsync(index * 1000);
+            const sub = mockSubscriptions.at(-1)!;
+            sub.emit("subscribed");
+            await jest.advanceTimersByTimeAsync(0);
+            sub.emit("publication", {
+              data: { type: "operation_ready", commandId },
+            });
+            await jest.advanceTimersByTimeAsync(0);
+            sub.emit("publication", {
+              data: {
+                commandId,
+                ...errorOf("Command timed out after 30000ms"),
+                sequence: 0,
+                outputProtocol: "ack-v1",
+              },
+            });
+            await jest.advanceTimersByTimeAsync(0);
+          }
+          await expect(outcome).resolves.toBeInstanceOf(
+            NativePathResolutionError,
+          );
+
+          const wire = JSON.stringify(
+            mockSubscriptions.map((sub) => sub.publish.mock.calls),
+          );
+          expect(wire).not.toMatch(probeLeak);
+          expect(wire).not.toContain('"type":"file_');
+          expect(wire.match(/"type":"command"/g)).toHaveLength(2);
+          const records = errorWarnings();
+          expect(records).toHaveLength(2);
+          for (const record of records) {
+            expect(record).toMatchObject({
+              desktop_command_origin_v1: "sandbox_setup",
+              desktop_setup_probe_v1: "path_conversion",
+              desktop_path_conversion_source_v1: "file_request_path",
+            });
+            if (expected === undefined)
+              expect(record).not.toHaveProperty("desktop_file_request_type_v1");
+            else expect(record.desktop_file_request_type_v1).toBe(expected);
+          }
+          expect(trap).not.toHaveBeenCalled();
         },
       );
     });
@@ -7437,7 +7573,7 @@ describe("CentrifugoSandbox", () => {
         await write;
         expect(Buffer.from(chunks.join(""), "base64").toString()).toBe(content);
         expect(run.mock.calls.map((call) => call[4])).toEqual([
-          "path_conversion_file_request_path",
+          "path_conversion_file_write_request_path",
           "path_conversion_file_write_root",
         ]);
         expect(run).toHaveBeenCalledTimes(2);
