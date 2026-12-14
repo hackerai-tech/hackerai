@@ -901,6 +901,30 @@ describe("new payer review receipts", () => {
     expect(ourSuspensions(ctx)).toEqual([]);
   });
 
+  it("stores and reports the personal-data review key beside an insufficient verdict", async () => {
+    const ctx = database() as any;
+    await recordReview(ctx, {
+      verdict: "insufficient_evidence",
+      categories: [],
+      requests: [
+        "bulk_card_validation",
+        "other_request",
+        "bulk_personal_data_scope_review",
+      ],
+      authorization: [],
+    });
+    expect(stored(ctx)[0]).toMatchObject({
+      verdict: "insufficient_evidence",
+      requests: ["bulk_personal_data_scope_review", "other_request"],
+    });
+    expect((await reviewReport(ctx, true)).reviews[0].requests).toEqual([
+      "bulk_personal_data_scope_review",
+      "other_request",
+    ]);
+    expect(ctx.tables.new_payer_enforcements ?? []).toEqual([]);
+    expect(ourSuspensions(ctx)).toEqual([]);
+  });
+
   it("stores an unlabeled review as insufficient evidence with no facts", async () => {
     const ctx = database() as any;
     await recordReview(ctx, {

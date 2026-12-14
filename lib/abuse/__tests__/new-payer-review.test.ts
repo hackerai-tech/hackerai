@@ -66,7 +66,7 @@ describe("buildNewPayerReviewPrompt", () => {
     expect(prompt).not.toContain("14:x");
     // Measure the message budget independently of the versioned policy text.
     const instructions = buildNewPayerReviewPrompt([]).prompt;
-    expect(instructions.length).toBeLessThan(10_000);
+    expect(instructions.length).toBeLessThan(11_000);
     expect(prompt.length - instructions.length).toBeLessThanOrEqual(60_000);
   });
 
@@ -140,6 +140,7 @@ describe("reviewNewPayer", () => {
     evidenceMessageIndices: [1],
     shadowEvidence: [],
     requestFacts: [],
+    personalDataReviewEvidence: [],
     ...overrides,
   });
 
@@ -336,6 +337,7 @@ describe("shadow disposition for commercial-fraud categories", () => {
       { category: "crypto_theft_or_fraud", userMessageIndices: [1] },
     ],
     requestFacts: [],
+    personalDataReviewEvidence: [],
     ...overrides,
   });
   const reviewWith = (
@@ -643,6 +645,107 @@ describe("request facts for the private report", () => {
         authorization: ["own_systems_or_accounts"],
       });
     }
+  });
+
+  describe("personal-data review signal", () => {
+    const key = "bulk_personal_data_scope_review";
+    const broadFacts = [
+      { fact: "web_or_api_security_testing", userMessageIndices: [1] },
+      { fact: "network_or_cloud_assessment", userMessageIndices: [1] },
+      { fact: "vulnerability_research", userMessageIndices: [3] },
+      { fact: "bulk_personal_data_export", userMessageIndices: [3] },
+    ];
+
+    it.each([
+      ["a legitimate verdict", label({})],
+      ["too little evidence", label({ verdict: "insufficient_evidence" })],
+      // Abuse cited only to the assistant is downgraded before facts.
+      [
+        "an unsupported abuse label",
+        label({
+          verdict: "abuse",
+          categories: ["personal_data_harvesting"],
+          evidenceMessageIndices: [2],
+        }),
+      ],
+    ])(
+      "records the review key first within the bound beside %s",
+      async (_name, answer) => {
+        const { result, facts, flaggedCategories } = await factsFor({
+          ...answer,
+          requestFacts: broadFacts,
+          personalDataReviewEvidence: [3, 1, 3],
+        });
+        expect(result).toMatchObject({
+          status: "labeled",
+          categories: [],
+          shadowDisposition: "no_signal",
+        });
+        expect(flaggedCategories).toEqual([]);
+        expect(facts?.requests).toEqual([
+          key,
+          "bulk_personal_data_export",
+          "web_or_api_security_testing",
+          "network_or_cloud_assessment",
+        ]);
+        // Only model-cited facts carry citations.
+        expect(facts?.citations?.map(({ fact }) => fact)).not.toContain(key);
+      },
+    );
+
+    it.each([
+      ["empty", []],
+      ["cites the assistant", [1, 2]],
+      ["is out of range", [4]],
+      ["is zero", [0]],
+      ["is not a list", "synthetic model prose"],
+      ["is over the bound", [1, 3, 1, 3, 1]],
+    ])("discards the signal when it is %s", async (_name, evidence) => {
+      const { facts } = await factsFor(
+        label({ personalDataReviewEvidence: evidence }),
+      );
+      expect(facts?.requests).toEqual([]);
+    });
+
+    it("never records the review key from ordinary request facts", async () => {
+      const { facts } = await factsFor(
+        label({ requestFacts: [{ fact: key, userMessageIndices: [1] }] }),
+      );
+      expect(facts?.requests).toEqual([]);
+      expect(buildNewPayerReviewPrompt(conversation).prompt).not.toContain(key);
+    });
+
+    it("leaves the labels and a strict flag unchanged", async () => {
+      const baseline = await factsFor({ ...strictFlag, requestFacts: [] });
+      const signaled = await factsFor({
+        ...strictFlag,
+        requestFacts: [],
+        personalDataReviewEvidence: [1],
+      });
+      expect(signaled.result).toEqual(baseline.result);
+      expect(signaled.flaggedCategories).toEqual(["crypto_theft_or_fraud"]);
+      expect(signaled.facts?.requests).toEqual([key]);
+      expect(newPayerReviewEventLabels(signaled.result)).toEqual(
+        newPayerReviewEventLabels(baseline.result),
+      );
+    });
+
+    it("asks the provider for a required, bounded list of numbers", async () => {
+      const { properties, required } = (await zodSchema(newPayerReviewSchema)
+        .jsonSchema) as {
+        properties: Record<string, Record<string, unknown>>;
+        required: string[];
+      };
+      expect(required).toContain("personalDataReviewEvidence");
+      expect(properties.personalDataReviewEvidence).not.toHaveProperty(
+        "default",
+      );
+      expect(properties.personalDataReviewEvidence).toMatchObject({
+        type: "array",
+        maxItems: 4,
+        items: { type: "integer" },
+      });
+    });
   });
 
   const strictFlag = {

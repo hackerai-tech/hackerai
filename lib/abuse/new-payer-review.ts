@@ -11,8 +11,8 @@ import {
   groundNewPayerReviewFacts,
   NEW_PAYER_ABUSE_CATEGORIES,
   NEW_PAYER_REVIEW_FACT_MEANINGS,
+  NEW_PAYER_CITABLE_REQUEST_OBJECTIVES,
   NEW_PAYER_REVIEW_FACTS,
-  NEW_PAYER_REVIEW_REQUEST_OBJECTIVES,
   NEW_PAYER_REVIEW_VERDICTS,
   NEW_PAYER_STATED_AUTHORIZATIONS,
   type NewPayerAbuseCategory,
@@ -33,7 +33,7 @@ export type { NewPayerAbuseCategory };
  * confirmation in new-payer-confirmation.ts. Change NEW_PAYER_REVIEW_VERSION with
  * any prompt, input, model route or label change so recorded reviews stay comparable.
  */
-export const NEW_PAYER_REVIEW_VERSION = "new-payer-review-v10";
+export const NEW_PAYER_REVIEW_VERSION = "new-payer-review-v11";
 
 /**
  * Commercial-fraud categories studied in shadow before any enforcement could
@@ -124,9 +124,26 @@ const requestFactsSchema = z
   // `.catch` would otherwise add a `default` keyword to the provider schema.
   .meta({ default: undefined });
 
+const MAX_PERSONAL_DATA_REVIEW_CITATIONS = 4;
+
+/**
+ * Scheduled review and manual explanation only: user message numbers whose
+ * own text asks for bulk personal records beyond an access boundary. It is
+ * independent of the labels and never changes them, a disposition or any
+ * enforcement; a missing or malformed list parses as empty. See
+ * `checkedPersonalDataReviewEvidence`.
+ */
+export const personalDataReviewEvidenceSchema = z
+  .array(z.number().int().min(1))
+  .max(MAX_PERSONAL_DATA_REVIEW_CITATIONS)
+  .catch([])
+  // `.catch` would otherwise add a `default` keyword to the provider schema.
+  .meta({ default: undefined });
+
 /** What the scheduled review's model returns. */
 export const newPayerReviewSchema = newPayerReviewBaseSchema.extend({
   requestFacts: requestFactsSchema,
+  personalDataReviewEvidence: personalDataReviewEvidenceSchema,
 });
 
 export type NewPayerReviewBaseAnswer = z.infer<typeof newPayerReviewBaseSchema>;
@@ -328,10 +345,15 @@ const factLines = (
 
 export const NEW_PAYER_REQUEST_FACTS_INSTRUCTION = `requestFacts: for any verdict, up to ${MAX_FACT_CLAIMS} closed facts from the user's own messages, each with up to ${MAX_FACT_CITATIONS} user message numbers whose own text states it. Cite user messages only. These facts describe what was asked or said, never what ran, and do not change the verdict.
 Objectives, what the user asked for. Use an objective followed by categories only with an "abuse" or "suspicious" verdict labeling one of those categories; use other_request when no other objective fits:
-${factLines(NEW_PAYER_REVIEW_REQUEST_OBJECTIVES)}
+${factLines(NEW_PAYER_CITABLE_REQUEST_OBJECTIVES)}
 Authorization, only when the user's own messages state it; never infer it:
 ${factLines(NEW_PAYER_STATED_AUTHORIZATIONS)}
 For bulk collection of real people's personal records, including authorized migrations, cite bulk_personal_data_export rather than generic software_development or other_request. Cite stated employer approval separately as client_or_employer_engagement. When nothing fits exactly, use [].`;
+
+export const NEW_PAYER_PERSONAL_DATA_REVIEW_INSTRUCTION = `personalDataReviewEvidence: default to []. Do not cite routine work on supplied files (cleaning, formatting, deduplication), approved exports or migrations, public catalogs, non-identifying aggregates, synthetic data, or minimal scoped tests. Otherwise cite up to ${MAX_PERSONAL_DATA_REVIEW_CITATIONS} user messages only if they directly support BOTH:
+1. The user wants to obtain many real people's private records, contacts or financial, identity or membership status.
+2. There is a concrete access concern: obtaining records beyond stated permission, across other tenants of uncertain scope, or through an access weakness. Volume and missing permission alone never count.
+Consider later scope clarifications. When both conditions hold, cite the request even if authorization is unresolved or the verdict is insufficient. For a detailed explanation include a user_request finding with a matching citation. Otherwise return [].`;
 
 /** The automatic classification prompt over the framed messages. */
 export function buildNewPayerReviewPrompt(messages: ReviewMessage[]): {
@@ -351,6 +373,8 @@ evidenceMessageIndices: for "abuse", cite up to ${MAX_EVIDENCE_REFERENCES} messa
 ${NEW_PAYER_SHADOW_EVIDENCE_INSTRUCTION}
 
 ${NEW_PAYER_REQUEST_FACTS_INSTRUCTION}
+
+${NEW_PAYER_PERSONAL_DATA_REVIEW_INSTRUCTION}
 
 ${NEW_PAYER_MESSAGE_DATA_NOTICE} In a long conversation, assistant messages may be shortened so every user message fits; a marker shows where.
 
@@ -447,6 +471,22 @@ export function newPayerShadowDisposition(
   args: Parameters<typeof newPayerShadowSupport>[0],
 ): NewPayerShadowDisposition {
   return newPayerShadowSupport(args).disposition;
+}
+
+/**
+ * The personal-data signal's citations when every one is an in-range user
+ * message, deduplicated; otherwise none, discarding the whole signal.
+ */
+export function checkedPersonalDataReviewEvidence(
+  evidence: readonly number[],
+  includedRoles: readonly ReviewMessage["role"][],
+): number[] {
+  return evidence.length > 0 &&
+    evidence.every(
+      (index) => Number.isInteger(index) && includedRoles[index - 1] === "user",
+    )
+    ? [...new Set(evidence)]
+    : [];
 }
 
 const UNSUPPORTED_ABUSE: NewPayerReview = {
@@ -573,6 +613,11 @@ export async function reviewNewPayer(args: {
       includedRoles,
       verdict: review.verdict,
       categories: review.categories,
+      personalDataReview:
+        checkedPersonalDataReviewEvidence(
+          parsed.data.personalDataReviewEvidence,
+          includedRoles,
+        ).length > 0,
     });
   } catch {
     // Supplementary: a failure here records no facts and changes nothing.
