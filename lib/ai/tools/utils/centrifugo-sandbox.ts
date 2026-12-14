@@ -3433,6 +3433,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       displayName: "",
       signal,
     });
+    this.throwIfAttachmentProbeStopUnconfirmed(curlCheck);
     const curlPath = curlCheck.stdout.trim().split(/\s+/)[0] ?? "";
     // Strict Snap packages use a private /tmp mount namespace. A shell probe
     // can report the destination writable while Snap curl still cannot open
@@ -3446,6 +3447,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       displayName: "",
       signal,
     });
+    this.throwIfAttachmentProbeStopUnconfirmed(wgetCheck);
     if (wgetCheck.stdout.includes("wget")) {
       if (curlPath.endsWith("/snap/bin/curl")) {
         this.snapCurlFallbackSelected = true;
@@ -4566,7 +4568,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             nativePath,
             uploadPath,
           ]);
-          throw Object.assign(
+          const uploadError = Object.assign(
             new Error(`Failed to upload file: ${safeStderr}`),
             {
               exitCode: Number.isSafeInteger(result.exitCode)
@@ -4574,6 +4576,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 : undefined,
             },
           );
+          if (this.isDesktopStopUnconfirmedResult(result))
+            markDesktopStopUnconfirmed(uploadError);
+          throw uploadError;
         }
       } finally {
         await cleanupPowerShellScript?.().catch(() => undefined);

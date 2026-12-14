@@ -22,7 +22,10 @@ import {
   type S3StorageRegion,
 } from "@/lib/constants/s3";
 import { logger } from "@/lib/logger";
-import { getLocalFileRequestFailure } from "./local-sandbox-errors";
+import {
+  getLocalFileRequestFailure,
+  isDesktopStopUnconfirmed,
+} from "./local-sandbox-errors";
 import { SandboxFileNotFoundError } from "./sandbox-file-errors";
 import {
   buildPosixCurlUploadCommand,
@@ -593,6 +596,10 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
         ...getUploadFailureDiagnostics(uploadUrl, error),
         error: errorToLog(error),
       });
+      // A second command cannot recover this transfer while Desktop blocks
+      // launches. Keep the receipt scoped to the failed attempt.
+      if (sandboxType === "desktop" && isDesktopStopUnconfirmed(error))
+        throw error;
       // The Windows adapter already selected its available HTTP client. The
       // fallback below requires a POSIX shell and cannot recover that failure.
       if (isCentrifugoSandbox(sandbox) && sandbox.isWindows()) throw error;
