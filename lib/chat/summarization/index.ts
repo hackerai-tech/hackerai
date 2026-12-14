@@ -598,6 +598,7 @@ const generateSummaryTextWithRetry = async ({
   persistence = "durable",
   nextStepModelName,
   cacheAlignedPrefix,
+  preparedPrimaryTimedOut,
 }: {
   messagesToSummarize: UIMessage[];
   modelMessages?: ModelMessage[];
@@ -620,6 +621,7 @@ const generateSummaryTextWithRetry = async ({
   nextStepModelName?: string;
   /** Exact cached prompt prefix from the preceding DeepSeek 1017 step. */
   cacheAlignedPrefix?: CacheAlignedCompactionPrefix;
+  preparedPrimaryTimedOut?: boolean;
 }): Promise<
   Awaited<ReturnType<typeof generateSummaryText>> & {
     languageModel: LanguageModel;
@@ -672,6 +674,15 @@ const generateSummaryTextWithRetry = async ({
         // The array iterator is live, so the one appended recovery model runs.
         for (const [index, modelName] of models.entries()) {
           abortSignal?.throwIfAborted();
+          // The predictive request already tried this primary. Go straight to
+          // its normal tool-less recovery chain without another full timeout.
+          if (
+            index === 0 &&
+            deepSeekPrimary &&
+            preparedPrimaryTimedOut &&
+            persistence === "run_scoped"
+          )
+            continue;
           const languageModel = myProvider.languageModel(modelName);
           const attemptStartedAt = Date.now();
           const isDeepSeek = modelName === DEEPSEEK_1017_MODEL_KEY;
@@ -1056,6 +1067,7 @@ export interface CompactModelMessagesInRunOptions {
   nextStepModelName?: string;
   /** Exact cached prefix from the preceding DeepSeek 1017 step for KV cache reuse. */
   cacheAlignedPrefix?: CacheAlignedCompactionPrefix;
+  preparedPrimaryTimedOut?: boolean;
 }
 
 export interface InRunModelCompactionResult {
@@ -1271,6 +1283,7 @@ export const compactModelMessagesInRun = async ({
   compactionPolicy,
   nextStepModelName,
   cacheAlignedPrefix,
+  preparedPrimaryTimedOut,
 }: CompactModelMessagesInRunOptions): Promise<InRunModelCompactionResult | null> => {
   const summarizationThreshold = getSummarizationThresholdTokens(maxTokens);
   const compactionReason = getCompactionLogReason({
@@ -1332,6 +1345,7 @@ export const compactModelMessagesInRun = async ({
       persistence: "run_scoped",
       nextStepModelName,
       cacheAlignedPrefix,
+      preparedPrimaryTimedOut,
     });
     const transcriptSave = startTranscriptSave({
       messages: [],

@@ -579,6 +579,49 @@ describe("default compaction policy pipeline", () => {
       await expect(interrupted).rejects.toMatchObject({ name: "AbortError" });
     });
   });
+  it("does not repeat a timed-out rolling primary before structured recovery", async () => {
+    resolve.mockResolvedValue({
+      model: DEEPSEEK_1017,
+      largeSummary: true,
+      policy: "paid_480k_deepseek_morph_cache_v1",
+    });
+    mockGenerateText.mockResolvedValueOnce({
+      text: JSON.stringify(
+        Object.fromEntries(
+          AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.map((h) => [
+            h.slice(3),
+            "Recovered context.",
+          ]),
+        ),
+      ),
+      finishReason: "stop",
+      usage: { inputTokens: 400, outputTokens: 80 },
+    });
+    const history: ModelMessage[] = [
+      { role: "user", content: "Review the example" },
+    ];
+    const result = await compactModelMessagesInRun({
+      compactionPolicy: experiment,
+      modelMessages: history,
+      transcriptModelMessages: history,
+      subscription: "pro",
+      languageModel: mockLanguageModel,
+      mode: "agent",
+      writer: createMockWriter(),
+      chatId: "slow-primary",
+      maxTokens: 500_000,
+      compactionIndex: 1,
+      hasExistingSummary: false,
+      preparedPrimaryTimedOut: true,
+    });
+    expect(result?.summaryText).toContain("Recovered context.");
+    expect(
+      mockGenerateText.mock.calls.map(([args]) => args.model.modelId),
+    ).toEqual(["model-glm-5.3-flash"]);
+    expect(
+      mockGenerateText.mock.calls[0][0].providerOptions.openrouter,
+    ).toHaveProperty("response_format");
+  });
   it("falls back from cache-aligned DeepSeek tool-call or refusal to tool-less Inference then structured GLM", async () => {
     resolve.mockResolvedValue({
       model: DEEPSEEK_1017,
