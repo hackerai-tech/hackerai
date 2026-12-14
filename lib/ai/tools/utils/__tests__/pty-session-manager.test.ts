@@ -6,11 +6,12 @@
 import {
   MAX_BUFFER_BYTES,
   MAX_CONCURRENT_PTYS_PER_CHAT,
-  PtyHandle,
   PtySessionManager,
   SESSION_IDLE_TIMEOUT_MS,
   SESSION_MAX_LIFETIME_MS,
 } from "../pty-session-manager";
+
+import type { PtyHandle } from "../e2b-pty-adapter";
 
 interface FakeHandle extends PtyHandle {
   /** Test helper to drive onData callbacks. */
@@ -570,6 +571,150 @@ describe("PtySessionManager", () => {
       expect(allValues.has(0x05) || allValues.has(0x06)).toBe(true);
       // readCursor should now equal the total buffer size
       expect(session.readCursor).toBe(totalNow);
+    });
+  });
+
+  describe("terminalOutputStats", () => {
+    const options = {
+      sandboxIdentity: "e2b",
+      originalCommand: "echo example",
+      cols: 80,
+      rows: 24,
+    } as const;
+    const zero = {
+      command_sessions: 0,
+      pty_sessions: 0,
+      received_bytes: 0,
+      received_chunks: 0,
+      buffered_chunks: 0,
+      dropped_bytes: 0,
+    };
+
+    it("returns all zeros for a chat with no registered sessions", () => {
+      expect(manager.terminalOutputStats("nope")).toEqual(zero);
+    });
+
+    it("sums mixed kinds in one chat, separates chats, and ignores pending creates", async () => {
+      const pty = makeFakeHandle();
+      const command = makeFakeHandle();
+      const other = makeFakeHandle();
+      await manager.create("chat-a", {
+        createHandle: makeCreateHandleFactory(pty),
+        ...options,
+      });
+      await manager.create("chat-a", {
+        createHandle: makeCreateHandleFactory(command),
+        ...options,
+        kind: "command",
+      });
+      await manager.create("chat-b", {
+        createHandle: makeCreateHandleFactory(other),
+        ...options,
+      });
+      // An admitted creation whose factory never settles is not registered.
+      void manager.create("chat-a", {
+        createHandle: () => new Promise<PtyHandle>(() => {}),
+        ...options,
+        kind: "command",
+      });
+      await Promise.resolve();
+
+      pty.__emit(new Uint8Array(3));
+      pty.__emit(new Uint8Array(0));
+      command.__emit(new Uint8Array(5));
+      other.__emit(new Uint8Array(7));
+
+      expect(manager.terminalOutputStats("chat-a")).toEqual({
+        command_sessions: 1,
+        pty_sessions: 1,
+        received_bytes: 8,
+        received_chunks: 3,
+        buffered_chunks: 3,
+        dropped_bytes: 0,
+      });
+      expect(manager.terminalOutputStats("chat-b")).toEqual({
+        ...zero,
+        pty_sessions: 1,
+        received_bytes: 7,
+        received_chunks: 1,
+        buffered_chunks: 1,
+      });
+    });
+
+    it("keeps cumulative ingress through ring eviction while reporting retained chunks and dropped bytes", async () => {
+      const handle = makeFakeHandle();
+      await manager.create("chat-1", {
+        createHandle: makeCreateHandleFactory(handle),
+        ...options,
+      });
+      const quarter = MAX_BUFFER_BYTES / 4;
+      for (let i = 0; i < 5; i++) handle.__emit(new Uint8Array(quarter));
+      // Partial front-chunk trim keeps the chunk count unchanged.
+      handle.__emit(new Uint8Array(quarter / 2));
+
+      expect(manager.terminalOutputStats("chat-1")).toEqual({
+        ...zero,
+        pty_sessions: 1,
+        received_bytes: quarter * 5 + quarter / 2,
+        received_chunks: 6,
+        buffered_chunks: 5,
+        dropped_bytes: quarter + quarter / 2,
+      });
+    });
+
+    it("is unaffected by consumeDelta, snapshot, and peekBufferSize", async () => {
+      const handle = makeFakeHandle();
+      const session = await manager.create("chat-1", {
+        createHandle: makeCreateHandleFactory(handle),
+        ...options,
+      });
+      handle.__emit(new Uint8Array([1, 2, 3]));
+      handle.__emit(new Uint8Array([4]));
+      const before = manager.terminalOutputStats("chat-1");
+
+      manager.consumeDelta(session);
+      manager.snapshot(session);
+      manager.peekBufferSize(session);
+
+      expect(manager.terminalOutputStats("chat-1")).toEqual(before);
+      expect(before).toEqual({
+        ...zero,
+        pty_sessions: 1,
+        received_bytes: 4,
+        received_chunks: 2,
+        buffered_chunks: 2,
+      });
+    });
+
+    it("counts exited sessions that are still retained and excludes removed ones", async () => {
+      const retained = makeFakeHandle();
+      const removed = makeFakeHandle();
+      await manager.create("chat-1", {
+        createHandle: makeCreateHandleFactory(retained),
+        ...options,
+        kind: "command",
+      });
+      const closing = await manager.create("chat-1", {
+        createHandle: makeCreateHandleFactory(removed),
+        ...options,
+      });
+      retained.__emit(new Uint8Array(2));
+      removed.__emit(new Uint8Array(9));
+
+      retained.__exit(0);
+      await Promise.resolve();
+      await Promise.resolve();
+      const closePromise = manager.close("chat-1", closing.sessionId);
+      removed.__exit(0);
+      await closePromise;
+
+      expect(manager.terminalOutputStats("chat-1")).toEqual({
+        ...zero,
+        command_sessions: 1,
+        received_bytes: 2,
+        received_chunks: 1,
+        buffered_chunks: 1,
+      });
     });
   });
 

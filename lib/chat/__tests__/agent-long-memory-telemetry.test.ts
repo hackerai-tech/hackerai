@@ -70,6 +70,112 @@ describe("AgentLongMemoryTelemetry", () => {
     Object.defineProperty(process, "platform", originalPlatform);
   });
 
+  it("samples registered terminal output only on selected terminal checkpoints", () => {
+    const emit = jest.fn();
+    const counts = {
+      command_sessions: 1,
+      pty_sessions: 0,
+      received_bytes: 900000,
+      received_chunks: 1234,
+      buffered_chunks: 27,
+      dropped_bytes: 637856,
+    };
+    const read = jest.fn(() => ({ ...counts, command: "private canary" }));
+    const telemetry = new AgentLongMemoryTelemetry({
+      runId: "run",
+      chatId: "selected",
+      userId: "user",
+      emit,
+      now: () => 1000,
+      readTerminalOutput: read,
+    });
+    telemetry.recordActivity({
+      operation: "tool_execution",
+      toolStartFamily: "file",
+    });
+    telemetry.checkpoint({ phase: "provider_request" });
+    expect(read).not.toHaveBeenCalled();
+    telemetry.recordActivity({
+      operation: "tool_execution",
+      toolStartFamily: "terminal",
+    });
+    expect(telemetry.checkpoint({ phase: "provider_request" })).toBe(false);
+    expect(read).not.toHaveBeenCalled();
+    const sample = () =>
+      telemetry.checkpoint({ phase: "provider_request", force: true });
+    sample();
+    expect(read).toHaveBeenCalledWith("selected");
+    expect(emit.mock.calls[1]?.[0]).toMatchObject({
+      last_tool_start_family_v1: "terminal",
+    });
+    expect(
+      (emit.mock.calls[1]?.[0] as Record<string, unknown>).terminal_output_v1,
+    ).toEqual(counts);
+    counts.received_chunks++;
+    sample();
+    expect(emit.mock.calls[2]?.[0]).toMatchObject({
+      terminal_output_v1: counts,
+    });
+    telemetry.recordActivity({ operation: "provider_stream" });
+    sample();
+    expect(emit.mock.calls[3]?.[0]).not.toHaveProperty("terminal_output_v1");
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(emit.mock.calls)).not.toContain("private canary");
+  });
+
+  it("keeps the checkpoint when terminal counters are invalid or unavailable", () => {
+    const emit = jest.fn();
+    const counts = {
+      command_sessions: 0,
+      pty_sessions: 0,
+      received_bytes: 0,
+      received_chunks: 0,
+      buffered_chunks: 0,
+      dropped_bytes: 0,
+    };
+    const getter = jest.fn(() => 1);
+    const read = jest
+      .fn(() => counts)
+      .mockImplementationOnce(() => {
+        throw new Error("private canary");
+      })
+      .mockReturnValueOnce({ ...counts, received_bytes: -1 })
+      .mockReturnValueOnce({
+        ...counts,
+        received_chunks: Number.MAX_SAFE_INTEGER + 1,
+      })
+      .mockReturnValueOnce(
+        Object.defineProperty({ ...counts }, "buffered_chunks", {
+          get: getter,
+        }),
+      );
+    const telemetry = new AgentLongMemoryTelemetry({
+      runId: "run",
+      chatId: "chat",
+      userId: "user",
+      emit,
+      readTerminalOutput: read,
+    });
+    telemetry.recordActivity({
+      operation: "tool_execution",
+      toolStartFamily: "terminal",
+    });
+    for (let i = 0; i < 5; i++) {
+      expect(
+        telemetry.checkpoint({ phase: "provider_request", force: true }),
+      ).toBe(true);
+    }
+    expect(emit).toHaveBeenCalledTimes(5);
+    for (const [event] of emit.mock.calls.slice(0, 4)) {
+      expect(event).not.toHaveProperty("terminal_output_v1");
+      expect(event).toMatchObject({ last_tool_start_family_v1: "terminal" });
+    }
+    expect(getter).not.toHaveBeenCalled();
+    expect(emit.mock.calls[4]?.[0]).toMatchObject({
+      terminal_output_v1: counts,
+    });
+  });
+
   it("adds kernel group scope only to an existing selected checkpoint", () => {
     const read = jest.fn<() => AgentCgroupMemoryFields>().mockReturnValue({
       cgroup_memory_version: 1,
