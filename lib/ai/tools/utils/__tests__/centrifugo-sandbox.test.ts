@@ -60,6 +60,7 @@ import {
   LocalCommandRelayUnsubscribedError,
   NativePathResolutionError,
   isLocalCommandRelayUnsubscribedError,
+  isDesktopStopUnconfirmed,
   getLocalFileRequestFailure,
 } from "../local-sandbox-errors";
 import {
@@ -10614,6 +10615,108 @@ describe("CentrifugoSandbox", () => {
         expect(getSandboxUploadFailureMetadata(result)).toMatchObject({
           upload_failure_reason: "desktop_stop_unconfirmed",
         });
+      },
+    );
+
+    const CURL_PROBE = "command -v curl || true";
+    const WGET_PROBE = "command -v wget || true";
+    const notFound = { type: "exit", exitCode: 0 };
+    /** Relays one terminal frame per discovery probe, in probe order. */
+    async function deliverProbes(frames: readonly Record<string, unknown>[]) {
+      for (const frame of frames) {
+        const seen = mockSubscriptions.length;
+        for (let i = 0; i < 20 && mockSubscriptions.length === seen; i++)
+          await jest.advanceTimersByTimeAsync(0);
+        await sendTerminal(frame);
+      }
+    }
+    /** Only the first `relayed` probes reach the receiver; later ones miss. */
+    const posixDesktop = (
+      platform: string,
+      relayed: number,
+      isDesktop = true,
+    ) => {
+      const { sandbox, commands } = sandboxFor(isDesktop, platform, (command) =>
+        [CURL_PROBE, WGET_PROBE].slice(0, relayed).includes(command),
+      );
+      Object.assign(sandbox, {
+        httpClient: null,
+        httpClientProbePositive: undefined,
+      });
+      return { sandbox, commands };
+    };
+
+    it.each([
+      ["linux curl", "linux", [errorFrame(STOP)], CURL_PROBE],
+      ["darwin wget", "darwin", [notFound, errorFrame(STOP)], WGET_PROBE],
+    ] as const)(
+      "stops a POSIX Desktop download at %s discovery",
+      async (_name, platform, frames, stoppedProbe) => {
+        const { sandbox, commands } = posixDesktop(platform, frames.length);
+        const pending = uploadSandboxFiles([urlFile], async () => sandbox);
+        await deliverProbes(frames);
+        const result = await pending;
+
+        expect(getSandboxUploadUserMessage(result)).toBe(STOP_GUIDANCE);
+        expect(getSandboxUploadFailureMetadata(result)).toMatchObject({
+          upload_failure_reason: "desktop_stop_unconfirmed",
+        });
+        expect(commands.at(-1)).toBe(stoppedProbe);
+        expect((sandbox as any).httpClient).toBeNull();
+      },
+    );
+
+    it.each([
+      ["Desktop", true, STOP, true],
+      ["wrapped text", true, STOP + " PRIVATE", false],
+      ["CLI", false, STOP, false],
+    ] as const)(
+      "marks a blocked POSIX upload command only for its own Desktop frame (%s)",
+      async (_case, desktop, message, marked) => {
+        const { sandbox } = sandboxFor(desktop, "linux", (cmd) =>
+          cmd.includes("curl -fsSL -X PUT"),
+        );
+        const pending = sandbox.files
+          .uploadToUrl(DEST, URL, "application/pdf")
+          .catch((error: unknown) => error);
+        await deliverProbes([errorFrame(message)]);
+        const error = await pending;
+        expect(error).toMatchObject({ exitCode: -1 });
+        expect(isDesktopStopUnconfirmed(error)).toBe(marked);
+      },
+    );
+
+    it("stops a POSIX Desktop upload at curl discovery", async () => {
+      const { sandbox, commands } = posixDesktop("linux", 1);
+      const pending = sandbox.files
+        .uploadToUrl(DEST, URL, "application/pdf")
+        .catch((error: unknown) => error);
+      await deliverProbes([errorFrame(STOP)]);
+
+      expect(isDesktopStopUnconfirmed(await pending)).toBe(true);
+      expect(commands.at(-1)).toBe(CURL_PROBE);
+      expect((sandbox as any).httpClient).toBeNull();
+    });
+
+    it.each([
+      ["negative lookups", true, [notFound, notFound]],
+      ["wrapped stop text", true, [errorFrame(`${STOP} PRIVATE`)]],
+      ["non-Desktop stop text", false, [errorFrame(STOP)]],
+    ] as const)(
+      "falls through POSIX client discovery for %s",
+      async (_name, isDesktop, frames) => {
+        const { sandbox, commands } = posixDesktop(
+          "linux",
+          frames.length,
+          isDesktop,
+        );
+        const pending = uploadSandboxFiles([urlFile], async () => sandbox);
+        await deliverProbes(frames);
+        const result = await pending;
+
+        expect(commands).toContain(WGET_PROBE);
+        expect(commands.some(isDownload)).toBe(true);
+        expect(getSandboxUploadUserMessage(result)).not.toBe(STOP_GUIDANCE);
       },
     );
 

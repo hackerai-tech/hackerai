@@ -11,7 +11,10 @@ jest.mock("@/lib/db/convex-client", () => ({
 import { ConvexError } from "convex/values";
 import { generateS3UploadUrl } from "@/convex/s3Utils";
 import { getConvexClient } from "@/lib/db/convex-client";
-import { LocalFileRequestError } from "../local-sandbox-errors";
+import {
+  LocalFileRequestError,
+  markDesktopStopUnconfirmed,
+} from "../local-sandbox-errors";
 import {
   MAX_FILE_SIZE_BYTES,
   MAX_GENERATED_FILE_SIZE_BYTES,
@@ -1518,6 +1521,31 @@ describe("uploadSandboxFileToConvex", () => {
       expect(event.sandbox_type).toBe("cloud");
       expect(event).not.toHaveProperty("desktop_upload_exit_route_v1");
     });
+
+    test.each([true, false])(
+      "POSIX upload skips the shell fallback only with a Desktop stop receipt (marked=%s)",
+      async (marked) => {
+        const sandbox = makeDesktopSandbox(null);
+        const error = new Error("Desktop stop");
+        if (marked) markDesktopStopUnconfirmed(error);
+        sandbox.files.uploadToUrl.mockRejectedValueOnce(error);
+        const pending = uploadSandboxFileToConvex({
+          sandbox: sandbox as any,
+          userId: "u1",
+          fullPath: "/tmp/report.txt",
+        });
+        if (marked) await expect(pending).rejects.toBe(error);
+        else await expect(pending).resolves.toBeDefined();
+        expect(sandbox.files.uploadToUrl).toHaveBeenCalledTimes(1);
+        expect(
+          sandbox.commands.run.mock.calls.filter(([cmd]) =>
+            cmd.includes("curl -fsSL -X PUT"),
+          ),
+        ).toHaveLength(marked ? 0 : 1);
+        expect(mockGenerateS3UploadUrl).toHaveBeenCalledTimes(1);
+        expect(mockConvexAction).toHaveBeenCalledTimes(marked ? 0 : 1);
+      },
+    );
 
     test("does not keep a route from a native attempt that then failed", async () => {
       const sandbox = makeDesktopSandbox(null);
