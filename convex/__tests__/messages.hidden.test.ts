@@ -1214,7 +1214,8 @@ describe("getMessagesByChatId — is_hidden filtering", () => {
     [{}, "run_next"],
     [{ user_id: "someone-else" }, undefined],
     [{ chat_id: "elsewhere" }, undefined],
-    [{ state: "cancelled" }, undefined],
+    [{ state: "cancelled" }, "run_next"],
+    [{ state: "cancelled", continued_run_id: undefined }, undefined],
     [{ stopped_run_id: "other" }, undefined],
   ] as const)(
     "scopes the recovered answer link to the started run in this history (%j)",

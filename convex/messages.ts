@@ -1447,8 +1447,10 @@ export const getMessagesByChatId = query({
       ]);
       const successorByRun = new Map<string, string>();
       for (const row of continuations) {
+        // Cancellation can race a successful start. settleStart retains the
+        // actual run ID even if the subsequent Stop never reached the worker.
         if (
-          row?.state === "started" &&
+          (row?.state === "started" || row?.state === "cancelled") &&
           row.user_id === user.subject &&
           row.chat_id === args.chatId &&
           row.continued_run_id
