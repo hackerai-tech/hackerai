@@ -599,6 +599,9 @@ export type MessageMetadata = {
   generationStartedAt?: number;
   generationTimeMs?: number;
   recoverySourceMessageId?: string;
+  /** SDK-generated message IDs can differ from the run that wrote them. */
+  triggerRunId?: string;
+  localContinuationRunId?: string;
   /** Saved after an explicit Stop ended this turn; never inferred locally. */
   userStopped?: boolean;
 };

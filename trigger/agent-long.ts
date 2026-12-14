@@ -5225,6 +5225,9 @@ export const agentLongTask = task({
                   generateMessageId: () => assistantMessageId,
                   sendReasoning: true,
                   messageMetadata: createStreamMessageMetadata({
+                    triggerRunId: payload.localAutoContinueOfRunId
+                      ? ctx.run.id
+                      : undefined,
                     mode,
                     startTime: streamStartTime,
                   }),
@@ -6317,6 +6320,10 @@ export const agentLongTask = task({
                                     sendReasoning: true,
                                     messageMetadata:
                                       createStreamMessageMetadata({
+                                        triggerRunId:
+                                          payload.localAutoContinueOfRunId
+                                            ? ctx.run.id
+                                            : undefined,
                                         mode,
                                         startTime: finalRetryStartTime,
                                       }),
@@ -6366,6 +6373,9 @@ export const agentLongTask = task({
                               generateMessageId: () => retryMessageId,
                               sendReasoning: true,
                               messageMetadata: createStreamMessageMetadata({
+                                triggerRunId: payload.localAutoContinueOfRunId
+                                  ? ctx.run.id
+                                  : undefined,
                                 mode,
                                 startTime: fallbackStartTime,
                                 recoverySourceMessageId:

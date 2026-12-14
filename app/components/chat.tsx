@@ -1893,8 +1893,15 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   });
 
   const messages = useMemo(
-    () => normalizeStreamedRecoveryMessages(streamedMessages),
-    [streamedMessages],
+    () =>
+      normalizeStreamedRecoveryMessages(
+        streamedMessages,
+        localAutoContinue?.state === "started" &&
+          localAutoContinue.continuedRunId === activeTriggerRunId
+          ? localAutoContinue
+          : undefined,
+      ),
+    [streamedMessages, localAutoContinue, activeTriggerRunId],
   );
 
   useEffect(() => {

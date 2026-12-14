@@ -63,12 +63,29 @@ const haveSameJsonValue = (current: unknown, next: unknown): boolean => {
 /** The SDK retains parts when a second start changes the response message ID. */
 export const normalizeStreamedRecoveryMessages = <T extends ReconciledMessage>(
   messages: readonly T[],
+  activeContinuation?: { stoppedRunId: string; continuedRunId?: string },
 ): T[] => {
   const sources = new Map<string, T>();
   return messages.map((message) => {
     if (message.role !== "assistant") {
       sources.clear();
       return message;
+    }
+    // Convex history sync pauses while streaming. Bridge the interval before
+    // it can apply the same link from the saved history.
+    if (
+      activeContinuation?.continuedRunId &&
+      (message.metadata?.triggerRunId ?? message.id) ===
+        activeContinuation.stoppedRunId &&
+      !message.metadata?.localContinuationRunId
+    ) {
+      message = {
+        ...message,
+        metadata: {
+          ...message.metadata,
+          localContinuationRunId: activeContinuation.continuedRunId,
+        },
+      };
     }
     const sourceId = message.metadata?.recoverySourceMessageId;
     const source =
@@ -183,6 +200,9 @@ export const areMessagesEquivalentForConvexSync = (
       message.id === next[index].id &&
       message.role === next[index].role &&
       haveSameJsonValue(message.metadata?.goal, next[index].metadata?.goal) &&
+      message.metadata?.localContinuationRunId ===
+        next[index].metadata?.localContinuationRunId &&
+      message.metadata?.triggerRunId === next[index].metadata?.triggerRunId &&
       // The saved Stop marker can arrive without any part changing.
       (message.metadata?.userStopped === true) ===
         (next[index].metadata?.userStopped === true) &&

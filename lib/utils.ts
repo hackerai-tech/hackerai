@@ -21,6 +21,8 @@ export interface MessageRecord {
   generation_time_ms?: number;
   goal?: { sent?: boolean; achievedElapsedMs?: number };
   user_stopped?: boolean;
+  trigger_run_id?: string;
+  local_continuation_run_id?: string;
   fileDetails?: Array<{
     fileId: Id<"files">;
     name: string;
@@ -121,10 +123,18 @@ export function convertToUIMessages(messages: MessageRecord[]): ChatMessage[] {
       message.goal ||
       message.feedback ||
       message.mode ||
+      message.trigger_run_id ||
+      message.local_continuation_run_id ||
       message.user_stopped === true ||
       typeof message.generation_started_at === "number" ||
       typeof message.generation_time_ms === "number"
         ? {
+            ...(message.trigger_run_id && {
+              triggerRunId: message.trigger_run_id,
+            }),
+            ...(message.local_continuation_run_id && {
+              localContinuationRunId: message.local_continuation_run_id,
+            }),
             ...(message.user_stopped === true ? { userStopped: true } : {}),
             ...(message.goal ? { goal: message.goal } : {}),
             ...(message.feedback
