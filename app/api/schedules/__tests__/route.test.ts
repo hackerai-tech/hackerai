@@ -83,6 +83,7 @@ jest.mock("@/lib/api/trigger-region", () => ({
   }),
 }));
 import { getFunctionName } from "convex/server";
+import { ConvexError } from "convex/values";
 import * as route from "../route";
 
 // Read when the real history gate loads; each Jest file has its own env.
@@ -258,6 +259,47 @@ describe("POST /api/schedules Agent tasks", () => {
 
     expect(response.status).toBe(403);
     expect(mockMutation).not.toHaveBeenCalled();
+    expect(events("schedule_operation")[0][1]).toMatchObject({
+      outcome: "rejected",
+      rejection_reason: "agent_tasks_unavailable",
+    });
+  });
+
+  it.each([
+    [
+      "You can have 3 active Agent tasks. Pause or archive one first.",
+      "agent_capacity",
+      400,
+    ],
+    ["An Agent task can repeat at most every 6 hours.", "agent_interval", 400],
+    ["Schedule not found.", "not_found", 404],
+  ])(
+    "keeps the server's refusal %j and records it as %s",
+    async (message, reason, status) => {
+      mockMutation.mockRejectedValue(new ConvexError(message));
+
+      const response = await post(saveTask);
+
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual({ message });
+      const [, properties] = events("schedule_operation")[0];
+      expect(properties).toMatchObject({
+        outcome: "rejected",
+        rejection_reason: reason,
+      });
+      expect(JSON.stringify(properties)).not.toContain(message);
+    },
+  );
+
+  it("records a server failure as failed, without a rejection reason", async () => {
+    mockMutation.mockRejectedValue(new Error("connection reset"));
+
+    const response = await post(saveTask);
+
+    expect(response.status).toBe(500);
+    const [, properties] = events("schedule_operation")[0];
+    expect(properties).toMatchObject({ outcome: "failed" });
+    expect(properties).not.toHaveProperty("rejection_reason");
   });
 
   it("saves the task with the request's placement for its runs", async () => {
@@ -276,7 +318,11 @@ describe("POST /api/schedules Agent tasks", () => {
     // The prompt is user content and never reaches analytics.
     expect(events("schedule_operation")[0][1]).toMatchObject({
       kind: "agent",
+      outcome: "success",
     });
+    expect(events("schedule_operation")[0][1]).not.toHaveProperty(
+      "rejection_reason",
+    );
     expect(JSON.stringify(mockEvent.mock.calls)).not.toContain("example.com");
   });
 

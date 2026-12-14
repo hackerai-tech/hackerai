@@ -23,6 +23,10 @@ import {
   type ScheduleTiming,
 } from "@/lib/schedules/recurrence";
 import {
+  rejectionReasonForMessage,
+  type ScheduleRejectionReason,
+} from "@/lib/schedules/rejections";
+import {
   SCHEDULE_EVENT,
   scheduleEventProperties,
   type ScheduleEvent,
@@ -126,13 +130,20 @@ Use it only when the user asks to see, create, change, pause or resume a schedul
 type Failure = {
   success: false;
   error: "unavailable" | "invalid" | "not_found" | "general";
+  /** Set on refusals; absent when the change failed with an error. */
+  reason?: ScheduleRejectionReason;
   message: string;
 };
-const failure = (error: Failure["error"], message: string): Failure => ({
-  success: false,
-  error,
-  message,
-});
+
+const ERROR_FOR: Partial<
+  Record<ScheduleRejectionReason, Exclude<Failure["error"], "general">>
+> = {
+  account_unavailable: "unavailable",
+  plan_check_failed: "unavailable",
+  agent_tasks_unavailable: "unavailable",
+  requires_cloud_full_access: "unavailable",
+  not_found: "not_found",
+};
 
 /**
  * The timing described by the input, or undefined when no cadence was given.
@@ -223,21 +234,38 @@ export const createManageSchedules = (
       };
       let outcome: ScheduleEvent["outcome"] = "failed";
       let cadence: ScheduleEvent["cadence"];
+      let rejection: ScheduleRejectionReason | undefined;
+      const reject = (
+        reason: ScheduleRejectionReason,
+        message: string,
+      ): Failure => {
+        outcome = "rejected";
+        rejection = reason;
+        return {
+          success: false,
+          error: ERROR_FOR[reason] ?? "invalid",
+          reason,
+          message,
+        };
+      };
       try {
         // Re-checked on every call against the current plan, not the tier
         // the run started with, so a downgrade during a long run can't
         // change schedules. Pausing stays available, as on the schedules
         // page.
-        const enabled = await canAgentUseSchedules(
-          getCurrentAgentEntitlementContext({
-            userId: context.userID,
-            organizationId,
-          }).then(({ subscription }) => subscription),
-        );
+        const currentPlan = getCurrentAgentEntitlementContext({
+          userId: context.userID,
+          organizationId,
+        }).then(({ subscription }) => subscription);
+        const enabled = await canAgentUseSchedules(currentPlan);
         if (!enabled && action !== "pause") {
-          outcome = "rejected";
-          return failure(
-            "unavailable",
+          if (enabled === null)
+            return reject(
+              "plan_check_failed",
+              "Couldn't verify your plan. Nothing was changed. Try again in a moment.",
+            );
+          return reject(
+            "account_unavailable",
             "Schedules aren't available for this account.",
           );
         }
@@ -256,19 +284,15 @@ export const createManageSchedules = (
               .map(describeSchedule),
           };
         }
-        if (!input.schedule_id && action !== "create") {
-          outcome = "rejected";
-          return failure("invalid", "Give the schedule_id from list.");
-        }
+        if (!input.schedule_id && action !== "create")
+          return reject("invalid", "Give the schedule_id from list.");
         // Resolving the id from the owner's list first turns a stale or
         // invented id into not_found instead of a malformed-id error.
         const existing = input.schedule_id
           ? (await list()).find((row) => row.id === input.schedule_id)
           : undefined;
-        if (action !== "create" && !existing) {
-          outcome = "rejected";
-          return failure("not_found", "Schedule not found.");
-        }
+        if (action !== "create" && !existing)
+          return reject("not_found", "Schedule not found.");
         let id = existing?.id as Id<"finding_report_schedules"> | undefined;
         const isAgent =
           action === "create"
@@ -276,30 +300,20 @@ export const createManageSchedules = (
             : existing?.prompt !== undefined;
         if (isAgent && action !== "pause") {
           // Resuming changes no run settings, so any run may do it.
-          if (action !== "resume" && !agentRun) {
-            outcome = "rejected";
-            return failure(
-              "unavailable",
+          // The run passes no template unless it uses the cloud sandbox with
+          // Full access; which setting differs is not known here.
+          if (action !== "resume" && !agentRun)
+            return reject(
+              "requires_cloud_full_access",
               "Agent tasks run unattended, so they need Agent mode with the cloud sandbox and Full access. Ask the user to switch, then try again.",
             );
-          }
           if (
-            !(await canUseScheduledAgentRuns(
-              context.userID,
-              (
-                await getCurrentAgentEntitlementContext({
-                  userId: context.userID,
-                  organizationId,
-                })
-              ).subscription,
-            ))
-          ) {
-            outcome = "rejected";
-            return failure(
-              "unavailable",
-              "Agent tasks aren't available for this account yet. A Findings report (no prompt) is.",
+            !(await canUseScheduledAgentRuns(context.userID, await currentPlan))
+          )
+            return reject(
+              "agent_tasks_unavailable",
+              "Scheduled Agent tasks are unavailable right now. Try again later or schedule a Findings report (no prompt).",
             );
-          }
         }
         if (action === "pause" || action === "resume") {
           await db.mutation(api.findingReports.setState, {
@@ -322,8 +336,7 @@ export const createManageSchedules = (
               );
             if (isAgent) validateAgentPrompt(input.prompt ?? existing?.prompt);
           } catch (error) {
-            outcome = "rejected";
-            return failure(
+            return reject(
               "invalid",
               error instanceof Error ? error.message : "Check the schedule.",
             );
@@ -366,17 +379,13 @@ export const createManageSchedules = (
         if (abortSignal?.aborted) throw error;
         // Convex rejects with fixed, user-facing strings (limits, archived,
         // not found); anything else stays generic.
-        if (error instanceof ConvexError && typeof error.data === "string") {
-          outcome = "rejected";
-          return failure(
-            error.data === "Schedule not found." ? "not_found" : "invalid",
-            error.data,
-          );
-        }
-        return failure(
-          "general",
-          "Schedules could not be updated. Try again later.",
-        );
+        if (error instanceof ConvexError && typeof error.data === "string")
+          return reject(rejectionReasonForMessage(error.data), error.data);
+        return {
+          success: false,
+          error: "general",
+          message: "Schedules could not be updated. Try again later.",
+        } satisfies Failure;
       } finally {
         try {
           phLogger.event(SCHEDULE_EVENT, {
@@ -388,6 +397,7 @@ export const createManageSchedules = (
               ...(input.prompt !== undefined && { kind: "agent" as const }),
               ...(action === "update" && { created: false }),
               ...(cadence && { cadence }),
+              rejection_reason: rejection,
             }),
             userId: context.userID,
           });
