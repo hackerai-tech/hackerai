@@ -1888,6 +1888,9 @@ export default defineSchema({
     source_created_at: v.optional(v.number()),
     resolved_at: v.optional(v.number()),
     resolved_reason: v.optional(v.string()),
+    // Resolution and the release in force at that point determine retention.
+    hold_release_at: v.optional(v.number()),
+    hold_until: v.optional(v.number()),
     // Ban notice email, at most one per suspension row. See suspensionNotices.ts.
     notice_status: v.optional(
       v.union(
@@ -1931,12 +1934,14 @@ export default defineSchema({
       "category",
       "source_created_at",
     ])
-    .index("by_user_status_category_resolved_updated", [
-      "user_id",
+    .index("by_status_release_user_deadline", [
       "status",
+      "hold_release_at",
+      "user_id",
+      "hold_until",
       "category",
-      "resolved_at",
-      "updated_at",
+      "source_created_at",
+      "created_at",
     ])
     .index("by_user_and_source", ["user_id", "source_id"])
     .index("by_customer_and_status", ["stripe_customer_id", "status"]),

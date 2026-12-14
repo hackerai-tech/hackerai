@@ -288,7 +288,11 @@ export const runEvidenceHoldMaintenance = internalAction({
         if (released + extended < 100) break;
       }
     };
-    const results = await Promise.allSettled([purgeCopies(), releaseFiles()]);
+    const results = await Promise.allSettled([
+      ctx.runMutation(internal.evidenceHolds.indexResolvedHolds, {}),
+      purgeCopies(),
+      releaseFiles(),
+    ]);
     for (const result of results)
       if (result.status === "rejected") throw result.reason;
     return null;

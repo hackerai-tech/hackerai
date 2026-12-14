@@ -1,6 +1,7 @@
 import { mutation, query } from "./lib/serviceFunctions";
 import { v } from "convex/values";
 import { validateServiceKey } from "./lib/utils";
+import { resolvedHoldFields } from "./lib/evidenceHolds";
 import { getActiveChatAccessBlockingSuspension } from "./lib/chatAccessSuspensions";
 import {
   assertNoLiveAbuseOperation,
@@ -122,6 +123,8 @@ export const upsertActive = mutation({
       updated_at: now,
       source_created_at: args.sourceCreatedAt ?? now,
       resolved_at: undefined,
+      hold_release_at: undefined,
+      hold_until: undefined,
       resolved_reason: undefined,
     };
 
@@ -224,6 +227,7 @@ export const resolveBySource = mutation({
     await ctx.db.patch(suspension._id, {
       status: "resolved",
       resolved_at: now,
+      ...(await resolvedHoldFields(ctx.db, suspension, now)),
       resolved_reason: args.resolvedReason,
       updated_at: now,
     });

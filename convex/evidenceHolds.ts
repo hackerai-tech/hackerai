@@ -9,6 +9,7 @@ import {
   assertNoEvidenceHold,
   evidenceHoldLookup,
   getEvidenceHold,
+  resolvedHoldFields,
   yearsAfter,
 } from "./lib/evidenceHolds";
 import { validateServiceKey } from "./lib/utils";
@@ -29,6 +30,37 @@ const RECEIPTS_PER_BATCH = 100;
 // on that account by at most this long.
 export const DELETION_CLAIM_MS = 15 * 60 * 1000;
 const MAX_DELETION_CLAIMS_PER_USER = 10;
+
+// The index prefix shrinks as each batch commits. No cursor or synchronous
+// deployment-time rewrite is needed, and a failed batch can safely retry.
+export const indexResolvedHolds = internalMutation({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    const limit = 50;
+    const rows = await ctx.db
+      .query("user_suspensions")
+      .withIndex("by_status_release_user_deadline", (q) =>
+        q.eq("status", "resolved").eq("hold_release_at", undefined),
+      )
+      .take(limit);
+    for (const row of rows) {
+      const fields = await resolvedHoldFields(
+        ctx.db,
+        row,
+        row.resolved_at ?? row.updated_at,
+      );
+      await ctx.db.patch(row._id, fields);
+    }
+    if (rows.length === limit)
+      await ctx.scheduler.runAfter(
+        0,
+        internal.evidenceHolds.indexResolvedHolds,
+        {},
+      );
+    return null;
+  },
+});
 
 function boundedReason(reason: string) {
   const trimmed = reason.trim();

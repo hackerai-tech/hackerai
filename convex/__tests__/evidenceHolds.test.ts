@@ -34,6 +34,7 @@ jest.mock("../fileAggregate", () => ({
 }));
 import * as crons from "../crons";
 import * as holds from "../evidenceHolds";
+import { resolveBySource } from "../userSuspensions";
 import { getStatusForUser } from "../deletions";
 import { purgeExpired } from "../newPayerReviews";
 import { purgeExpiredUnattachedFiles } from "../fileStorage";
@@ -236,7 +237,89 @@ describe("which accounts are held", () => {
     },
   );
 
-  it("skips a released incident when finding the latest eligible resolution", async () => {
+  it.each(["resolved_at", "updated_at"])(
+    "keeps the longer leap-day deadline even after the newer March resolution expires (%s)",
+    async (timestamp) => {
+      const fake = database();
+      for (const when of ["2024-02-29T12:00Z", "2024-03-01T00:00Z"])
+        await suspend(fake, "banned", "security_abuse", {
+          status: "resolved",
+          [timestamp]: Date.parse(when),
+        });
+      const end = Date.parse("2027-03-01T12:00Z");
+      for (const indexed of [false, true]) {
+        if (indexed) await run(holds.indexResolvedHolds, fake, {});
+        for (const when of ["2027-02-28T23:00Z", "2027-03-01T06:00Z"])
+          await expect(
+            getEvidenceHold(fake.db as any, "banned", Date.parse(when)),
+          ).resolves.toEqual({ preserveUntil: end });
+        await expect(
+          getEvidenceHold(fake.db as any, "banned", end),
+        ).resolves.toBeNull();
+      }
+    },
+  );
+
+  it("records new resolutions immediately and keeps earlier incidents released", async () => {
+    const fake = database();
+    await fake.db.insert("data_hold_releases", {
+      user_id: "warned",
+      released_at: NOW - DAY,
+    });
+    for (const [sourceId, startedAt] of [
+      ["old", NOW - DAY],
+      ["new", NOW - 1],
+    ] as const) {
+      await suspend(fake, "warned", "early_fraud_warning", {
+        source: "support",
+        source_id: sourceId,
+        status: "active",
+        source_created_at: startedAt,
+      });
+      await run(resolveBySource, fake, {
+        serviceKey: "service",
+        userId: "warned",
+        sourceId,
+      });
+      await expect(holdOf(fake, "warned")).resolves.toEqual(
+        sourceId === "old" ? null : { preserveUntil: yearsAfter(NOW, 1) },
+      );
+    }
+    expect(fake.tables.user_suspensions.map((row) => row.hold_until)).toEqual([
+      0,
+      yearsAfter(NOW, 1),
+    ]);
+  });
+
+  it("keeps evidence through a partial migration and clears expired history once indexed", async () => {
+    const fake = database();
+    for (let i = 0; i < 104; i++)
+      await suspend(fake, "warned", "early_fraud_warning", {
+        status: "resolved",
+        resolved_at: THIRTEEN_MONTHS_AGO,
+      });
+    const recent = await suspend(fake, "warned", "early_fraud_warning", {
+      status: "resolved",
+      resolved_at: NOW - DAY,
+    });
+    await expect(holdOf(fake, "warned")).resolves.not.toBeNull();
+    await run(holds.indexResolvedHolds, fake, {});
+    expect(fake.scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      "evidenceHolds.indexResolvedHolds",
+      {},
+    );
+    await expect(holdOf(fake, "warned")).resolves.not.toBeNull();
+    await run(holds.indexResolvedHolds, fake, {});
+    await run(holds.indexResolvedHolds, fake, {});
+    await expect(holdOf(fake, "warned")).resolves.toEqual({
+      preserveUntil: yearsAfter(NOW - DAY, 1),
+    });
+    await fake.db.delete(recent);
+    await expect(holdOf(fake, "warned")).resolves.toBeNull();
+  });
+
+  it("skips released incidents when finding the latest eligible resolution", async () => {
     const fake = database();
     await fake.db.insert("data_hold_releases", {
       user_id: "warned",
@@ -247,14 +330,32 @@ describe("which accounts are held", () => {
       source_created_at: NOW - 4 * DAY,
       resolved_at: NOW - 2 * DAY,
     });
-    await suspend(fake, "warned", "early_fraud_warning", {
-      status: "resolved",
-      source_created_at: NOW - 6 * DAY,
-      resolved_at: NOW - DAY,
+    for (let i = 0; i < 120; i++)
+      await suspend(fake, "warned", "early_fraud_warning", {
+        status: "resolved",
+        source_created_at: NOW - 6 * DAY,
+        resolved_at: NOW - DAY + i,
+      });
+    let reads = 0;
+    await expect(
+      getEvidenceHold(fake.db as any, "warned", NOW, (count) => {
+        reads += count;
+      }),
+    ).resolves.toEqual({
+      preserveUntil: yearsAfter(NOW - 2 * DAY, 1),
     });
+    expect(reads).toBeLessThan(10);
+    for (let i = 0; i < 3; i++) await run(holds.indexResolvedHolds, fake, {});
     await expect(holdOf(fake, "warned")).resolves.toEqual({
       preserveUntil: yearsAfter(NOW - 2 * DAY, 1),
     });
+    await expect(
+      run(holds.release, fake, {
+        ...operator,
+        userId: "warned",
+        reason: "Reviewed",
+      }),
+    ).resolves.toBeNull();
   });
 
   it("finds a ban or fraud warning behind many newer billing disputes", async () => {

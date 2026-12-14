@@ -71,6 +71,34 @@ export function yearsAfter(from: number, years: number): number {
   return end.getTime();
 }
 
+// A March 1 resolution may expire before a February 29 resolution in
+// the same year. Index the actual calendar deadline. A newer operator
+// release invalidates the entire previous group without rewriting its rows.
+export async function resolvedHoldFields(
+  db: DatabaseReader,
+  row: Doc<"user_suspensions">,
+  resolvedAt: number,
+) {
+  const releasedAt = await lastRelease(db, row.user_id);
+  const eligible =
+    row.category !== "dispute_billing_hold" &&
+    (releasedAt === 0 ||
+      (row.source_created_at ?? row.created_at) > releasedAt);
+  return {
+    hold_release_at: releasedAt,
+    hold_until: eligible
+      ? yearsAfter(
+          resolvedAt,
+          BAN_CATEGORIES.has(row.category) ? BAN_HOLD_YEARS : FLAG_HOLD_YEARS,
+        )
+      : 0,
+  };
+}
+
+// Leave room in the 100-document cleanup budget for the release, active
+// and indexed suspensions, reviews, operator holds and held file receipts.
+const LEGACY_RESOLUTION_LIMIT = 24;
+
 /** `countReads` receives the number of documents each lookup read. */
 export async function getEvidenceHold(
   db: DatabaseReader,
@@ -85,7 +113,20 @@ export async function getEvidenceHold(
     .first();
   countReads(release ? 1 : 0);
   const releasedAt = release?.released_at ?? Number.NEGATIVE_INFINITY;
-  let until = Number.NEGATIVE_INFINITY;
+  const latest = await db
+    .query("user_suspensions")
+    .withIndex("by_status_release_user_deadline", (q) =>
+      q
+        .eq("status", "resolved")
+        .eq("hold_release_at", release?.released_at ?? 0)
+        .eq("user_id", userId)
+        .gt("hold_until", now),
+    )
+    .order("desc")
+    .first();
+  countReads(latest ? 1 : 0);
+  let until = latest?.hold_until ?? Number.NEGATIVE_INFINITY;
+  let remaining = LEGACY_RESOLUTION_LIMIT;
 
   for (const category of HELD_SUSPENSION_CATEGORIES) {
     const years = BAN_CATEGORIES.has(category)
@@ -107,27 +148,38 @@ export async function getEvidenceHold(
       );
     }
 
-    // Retention starts at resolution, even for a much older incident. Legacy
-    // rows without resolved_at are ordered separately by updated_at.
-    for (const legacy of [false, true]) {
-      const resolved = db
+    if (remaining < 0) continue;
+    // Until maintenance has indexed older rows, exclude released incidents
+    // in the index itself, including rows from before source_created_at.
+    for (const useCreatedAt of release ? [false, true] : [false]) {
+      const rows = await db
         .query("user_suspensions")
-        .withIndex("by_user_status_category_resolved_updated", (q) => {
+        .withIndex("by_status_release_user_deadline", (q) => {
           const range = q
-            .eq("user_id", userId)
             .eq("status", "resolved")
+            .eq("hold_release_at", undefined)
+            .eq("user_id", userId)
+            .eq("hold_until", undefined)
             .eq("category", category);
-          return legacy
-            ? range.eq("resolved_at", undefined)
-            : range.gte("resolved_at", 0);
+          if (!release) return range;
+          return useCreatedAt
+            ? range
+                .eq("source_created_at", undefined)
+                .gt("created_at", releasedAt)
+            : range.gt("source_created_at", releasedAt);
         })
-        .order("desc");
-      for await (const row of resolved) {
-        countReads(1);
-        const expires = yearsAfter(row.resolved_at ?? row.updated_at, years);
-        if (expires <= now || expires <= until) break;
-        if ((row.source_created_at ?? row.created_at) <= releasedAt) continue;
-        until = expires;
+        .take(remaining + 1);
+      countReads(rows.length);
+      // Never infer that an account is clear from a partial history. The
+      // maintenance job moves these rows out of the legacy range in batches.
+      remaining -= rows.length;
+      for (const row of rows)
+        until = Math.max(
+          until,
+          yearsAfter(row.resolved_at ?? row.updated_at, years),
+        );
+      if (remaining < 0) {
+        until = Math.max(until, now + 24 * 60 * 60 * 1000);
         break;
       }
     }

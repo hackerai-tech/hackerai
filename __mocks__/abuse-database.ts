@@ -25,16 +25,10 @@ export function database() {
         withIndex(index: string, callback: (query: any) => unknown) {
           if (table === "chats" && index === "by_user_and_updated")
             orderField = "update_time";
-          if (index === "by_user_status_category_resolved_updated")
-            orderField = "resolved_at";
+          if (index === "by_status_release_user_deadline")
+            orderField = "hold_until";
           const query = {
             eq(field: string, value: unknown) {
-              if (
-                orderField === "resolved_at" &&
-                field === "resolved_at" &&
-                value === undefined
-              )
-                orderField = "updated_at";
               predicates.push((row) => row[field] === value);
               return query;
             },
