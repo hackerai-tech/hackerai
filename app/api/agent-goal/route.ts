@@ -60,6 +60,15 @@ async function handleGet(req: NextRequest) {
               diagnostic_version: 1,
               failed_check: failedCheck,
             }),
+          // A run read during worker startup may lack metadata; this status
+          // read alone re-reads it once, ending with the request.
+          {
+            signal: req.signal,
+            onRecovered: () =>
+              phLogger.info("agent_goal_status_identity_recovered", {
+                diagnostic_version: 1,
+              }),
+          },
         )
       : null;
     // A later failure did not happen inside a reconciliation step.
