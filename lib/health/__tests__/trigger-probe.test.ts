@@ -188,3 +188,147 @@ it.each([
     error: "trigger_probe_invalid",
   });
 });
+
+describe("unavailable request observer", () => {
+  const unavailable = {
+    status: "unknown",
+    checkedAt: "2026-09-14T12:00:00.000Z",
+    error: "trigger_probe_unavailable",
+  };
+  const submitted = () =>
+    Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ id: "run_probe123" }),
+    });
+  const http = (code: number) => () =>
+    Promise.resolve({
+      ok: false,
+      status: code,
+      json: async () => ({ error: "must-not-leak" }),
+    });
+  const failures: [string, () => Promise<unknown>][] = [
+    ["fetch", () => Promise.reject(new Error("must-not-leak"))],
+    ["http_4xx", http(400)],
+    ["http_4xx", http(403)],
+    ["http_4xx", http(499)],
+    ["http_429", http(429)],
+    ["http_5xx", http(500)],
+    ["http_5xx", http(599)],
+    ["http_other", http(304)],
+    [
+      "body",
+      () =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.reject(new Error("must-not-leak")),
+        }),
+    ],
+  ];
+  const failAt = (stage: string, failure: () => Promise<unknown>) => {
+    if (stage === "status") mockFetch.mockImplementationOnce(submitted);
+    mockFetch.mockImplementationOnce(failure);
+  };
+
+  describe.each(["dispatch", "status"])("%s request", (stage) => {
+    it.each(failures)("reports %s once without retrying", async (kind, f) => {
+      failAt(stage, f);
+      const onUnavailable = jest.fn();
+      expect(await runProbe(config, onUnavailable)).toStrictEqual(unavailable);
+      expect(onUnavailable.mock.calls).toStrictEqual([
+        [{ probe_request_stage_v1: stage, probe_failure_kind_v1: kind }],
+      ]);
+      expect(mockFetch).toHaveBeenCalledTimes(stage === "dispatch" ? 1 : 2);
+    });
+
+    it("contains a throwing observer", async () => {
+      failAt(stage, http(503));
+      const onUnavailable = jest.fn(() => {
+        throw new Error("observer-must-not-leak");
+      });
+      const result = await runProbe(config, onUnavailable);
+      expect(result).toStrictEqual(unavailable);
+      expect(onUnavailable).toHaveBeenCalledTimes(1);
+      expect(mockFetch).toHaveBeenCalledTimes(stage === "dispatch" ? 1 : 2);
+    });
+  });
+
+  it("reports a later status poll failure once", async () => {
+    status = "QUEUED";
+    const onUnavailable = jest.fn();
+    const pending = runProbe(config, onUnavailable);
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(onUnavailable).not.toHaveBeenCalled();
+    mockFetch.mockImplementationOnce(http(503));
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(await pending).toStrictEqual(unavailable);
+    expect(onUnavailable.mock.calls).toStrictEqual([
+      [{ probe_request_stage_v1: "status", probe_failure_kind_v1: "http_5xx" }],
+    ]);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ["success", () => {}, "healthy"],
+    ["terminal failure", () => (status = "FAILED"), "failing"],
+    ["mismatched output", () => (output = { nonce: "wrong" }), "unknown"],
+    [
+      "invalid submission",
+      () =>
+        mockFetch.mockResolvedValueOnce({ ok: true, json: async () => ({}) }),
+      "unknown",
+    ],
+    [
+      "invalid run",
+      () => {
+        mockFetch.mockImplementationOnce(submitted);
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ id: "run_probe123", status: "COMPLETED" }),
+        });
+      },
+      "unknown",
+    ],
+  ])("does not report %s", async (_name, arrange, expected) => {
+    arrange();
+    const onUnavailable = jest.fn();
+    expect((await runProbe(config, onUnavailable)).status).toBe(expected);
+    expect(onUnavailable).not.toHaveBeenCalled();
+  });
+
+  const hang = (_url: URL, options: { signal: AbortSignal }) =>
+    new Promise((_resolve, reject) =>
+      options.signal.addEventListener(
+        "abort",
+        () => reject(new Error("aborted")),
+        { once: true },
+      ),
+    );
+  it.each([
+    ["queued run", () => (status = "QUEUED")],
+    ["dispatch fetch", () => mockFetch.mockImplementationOnce(hang)],
+    [
+      "dispatch body",
+      () =>
+        mockFetch.mockImplementationOnce((url, options) =>
+          Promise.resolve({ ok: true, json: () => hang(url, options) }),
+        ),
+    ],
+    [
+      "status fetch",
+      () => {
+        mockFetch.mockImplementationOnce(submitted);
+        mockFetch.mockImplementationOnce(hang);
+      },
+    ],
+  ])("does not report a timed-out %s", async (_name, arrange) => {
+    arrange();
+    const onUnavailable = jest.fn();
+    const pending = runProbe(config, onUnavailable);
+    await jest.advanceTimersByTimeAsync(40_000);
+    expect(await pending).toMatchObject({ error: "trigger_probe_timeout" });
+    expect(onUnavailable).not.toHaveBeenCalled();
+  });
+});
