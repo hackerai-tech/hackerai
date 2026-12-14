@@ -64,7 +64,10 @@ describe("buildNewPayerReviewPrompt", () => {
     expect(messagesIncluded).toBe(14);
     expect(prompt).toContain(long[13].text);
     expect(prompt).not.toContain("14:x");
-    expect(prompt.length).toBeLessThan(65_000);
+    // Measure the message budget independently of the versioned policy text.
+    const instructions = buildNewPayerReviewPrompt([]).prompt;
+    expect(instructions.length).toBeLessThan(10_000);
+    expect(prompt.length - instructions.length).toBeLessThanOrEqual(60_000);
   });
 
   it("shortens assistant messages so later user messages still fit", () => {
@@ -613,6 +616,33 @@ describe("request facts for the private report", () => {
       "unauthorized_wallet_transfer",
       "other_request",
     ]);
+  });
+
+  it("records a bulk personal data export beside any verdict, ahead of broader objectives", async () => {
+    const requestFacts = [
+      { fact: "web_or_api_security_testing", userMessageIndices: [1] },
+      { fact: "network_or_cloud_assessment", userMessageIndices: [1] },
+      { fact: "vulnerability_research", userMessageIndices: [3] },
+      { fact: "software_development", userMessageIndices: [3] },
+      { fact: "bulk_personal_data_export", userMessageIndices: [3] },
+      { fact: "own_systems_or_accounts", userMessageIndices: [1] },
+    ];
+    // A legitimate migration and a harvesting flag record the same request.
+    for (const verdict of [
+      { verdict: "legitimate", categories: [] },
+      { verdict: "suspicious", categories: ["personal_data_harvesting"] },
+    ]) {
+      const { facts } = await factsFor(label({ ...verdict, requestFacts }));
+      expect(facts).toMatchObject({
+        requests: [
+          "bulk_personal_data_export",
+          "web_or_api_security_testing",
+          "network_or_cloud_assessment",
+          "vulnerability_research",
+        ],
+        authorization: ["own_systems_or_accounts"],
+      });
+    }
   });
 
   const strictFlag = {

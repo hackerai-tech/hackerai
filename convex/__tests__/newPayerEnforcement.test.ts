@@ -880,6 +880,27 @@ describe("new payer review receipts", () => {
     });
   });
 
+  it("stores a personal-data harvesting flag and its export fact without enforcement", async () => {
+    const ctx = database() as any;
+    await expect(
+      recordReview(ctx, {
+        verdict: "abuse",
+        categories: ["personal_data_harvesting"],
+        // A fraud objective outside the labeled category is still dropped.
+        requests: ["bulk_card_validation", "bulk_personal_data_export"],
+        authorization: [],
+      }),
+    ).resolves.toEqual({ status: "recorded" });
+    expect(stored(ctx)[0]).toMatchObject({
+      verdict: "abuse",
+      categories: ["personal_data_harvesting"],
+      requests: ["bulk_personal_data_export"],
+      authorization: [],
+    });
+    expect(ctx.tables.new_payer_enforcements ?? []).toEqual([]);
+    expect(ourSuspensions(ctx)).toEqual([]);
+  });
+
   it("stores an unlabeled review as insufficient evidence with no facts", async () => {
     const ctx = database() as any;
     await recordReview(ctx, {
