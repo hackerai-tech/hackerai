@@ -53,6 +53,7 @@ jest.mock("@/lib/api/agent-approval-session", () => ({
 jest.mock("@/lib/goals/analytics", () => ({
   captureGoalLifecycle: jest.fn(async () => undefined),
 }));
+jest.mock("@trigger.dev/sdk", () => ({ runs: { retrieve: jest.fn() } }));
 import { GET, POST } from "../route";
 const mockMutation = jest.fn(),
   mockChat = jest.fn(),
@@ -425,6 +426,154 @@ describe("goal status failure diagnostics", () => {
     expect(query).toHaveBeenCalledTimes(1);
     expect(mockMutation).not.toHaveBeenCalled();
     expect(mockCancel).not.toHaveBeenCalled();
+  });
+});
+
+describe("goal status run identity denial diagnostics", () => {
+  const warn = jest.mocked(phLogger.warn);
+  const reconcile = jest.mocked(require("@/lib/goals/server").reconcileGoal);
+  const retrieve = jest.mocked(require("@trigger.dev/sdk").runs.retrieve);
+  const { getConvexClient } = require("@/lib/db/convex-client");
+  const query = jest.fn();
+  const activeGoal = { state: "running", activeRunId: "PRIVATE_RUN" };
+  const originalKey = process.env.CONVEX_SERVICE_ROLE_KEY;
+  const statusRequest = () =>
+    ({
+      nextUrl: new URL(
+        "https://fixture.test/api/agent-goal?chatId=PRIVATE_CHAT",
+      ),
+    }) as unknown as NextRequest;
+  // A terminal run whose metadata reads are counted: if the guard passed, the
+  // real reconciliation would settle it.
+  const terminalRun = (fields: Record<string, unknown> | null | undefined) => {
+    const reads = { metadata: 0, chatId: 0, userId: 0 };
+    const metadata =
+      fields &&
+      Object.defineProperties(
+        {},
+        {
+          chatId: { get: () => (reads.chatId++, fields.chatId) },
+          userId: { get: () => (reads.userId++, fields.userId) },
+        },
+      );
+    const run = Object.defineProperty({ status: "FAILED" }, "metadata", {
+      get: () => (reads.metadata++, metadata),
+    });
+    return { run, reads };
+  };
+  const forbidden = () =>
+    new ChatSDKError(
+      "forbidden:chat",
+      "Goal run identity could not be verified.",
+    ).toResponse();
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    warn.mockReset();
+    retrieve.mockReset();
+    reconcile.mockReset();
+    reconcile.mockImplementation(
+      jest.requireActual("@/lib/goals/server").reconcileGoal,
+    );
+    query.mockResolvedValue(activeGoal);
+    getConvexClient.mockReturnValue({ query, mutation: mockMutation });
+    process.env.CONVEX_SERVICE_ROLE_KEY = "synthetic-goal-identity-key";
+  });
+  afterEach(() => {
+    if (originalKey === undefined) delete process.env.CONVEX_SERVICE_ROLE_KEY;
+    else process.env.CONVEX_SERVICE_ROLE_KEY = originalKey;
+    getConvexClient.mockImplementation(() => ({ mutation: mockMutation }));
+    reconcile.mockReset();
+  });
+
+  it.each([
+    ["absent metadata", undefined, "metadata_absent", 0, 0],
+    ["null metadata", null, "metadata_absent", 0, 0],
+    ["no chat", {}, "chat_id_missing_or_invalid", 1, 0],
+    ["empty chat", { chatId: "" }, "chat_id_missing_or_invalid", 1, 0],
+    [
+      "non-string chat",
+      { chatId: 42, userId: "owner" },
+      "chat_id_missing_or_invalid",
+      1,
+      0,
+    ],
+    [
+      "foreign chat and user",
+      { chatId: "PRIVATE_OTHER_CHAT", userId: "PRIVATE_OTHER_USER" },
+      "chat_id_mismatch",
+      1,
+      0,
+    ],
+    ["no user", { chatId: "PRIVATE_CHAT" }, "user_id_missing_or_invalid", 1, 1],
+    [
+      "foreign user",
+      { chatId: "PRIVATE_CHAT", userId: "PRIVATE_OTHER_USER" },
+      "user_id_mismatch",
+      1,
+      1,
+    ],
+  ])(
+    "records only the first failed run identity check for %s",
+    async (_case, fields, failedCheck, chatIdReads, userIdReads) => {
+      const { run, reads } = terminalRun(fields);
+      retrieve.mockResolvedValueOnce(run);
+      const response = await GET(statusRequest());
+      const expected = forbidden();
+      expect(response.status).toBe(expected.status);
+      expect(await response.json()).toEqual(await expected.json());
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith("agent_goal_status_denied", {
+        diagnostic_version: 1,
+        failed_check: failedCheck,
+      });
+      expect(JSON.stringify(warn.mock.calls)).not.toMatch(/PRIVATE|owner/);
+      // The guard's own reads only, and no settlement of the foreign run.
+      expect(reads).toEqual({
+        metadata: 1,
+        chatId: chatIdReads,
+        userId: userIdReads,
+      });
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(retrieve).toHaveBeenCalledTimes(1);
+      expect(mockMutation).not.toHaveBeenCalled();
+      expect(mockCancel).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the forbidden response when the denial logger throws", async () => {
+    retrieve.mockResolvedValueOnce(
+      terminalRun({ chatId: "PRIVATE_CHAT", userId: "PRIVATE_OTHER_USER" }).run,
+    );
+    warn.mockImplementationOnce(() => {
+      throw new Error("PRIVATE_LOGGER");
+    });
+    const response = await GET(statusRequest());
+    const expected = forbidden();
+    expect(response.status).toBe(expected.status);
+    expect(await response.json()).toEqual(await expected.json());
+    // Neither a second denial event nor the unavailable warning.
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
+  it("does not warn for a verified run or an unrelated typed rejection", async () => {
+    retrieve
+      .mockResolvedValueOnce({
+        status: "EXECUTING",
+        metadata: { chatId: "PRIVATE_CHAT", userId: "owner" },
+      })
+      .mockRejectedValueOnce(new ChatSDKError("forbidden:chat"));
+    const verified = await GET(statusRequest());
+    expect(verified.status).toBe(200);
+    expect(await verified.json()).toEqual({ enabled: true, goal: activeGoal });
+    const rejected = await GET(statusRequest());
+    const expected = new ChatSDKError("forbidden:chat").toResponse();
+    expect(rejected.status).toBe(expected.status);
+    expect(await rejected.json()).toEqual(await expected.json());
+    expect(retrieve).toHaveBeenCalledTimes(2);
+    expect(warn).not.toHaveBeenCalled();
+    expect(mockMutation).not.toHaveBeenCalled();
   });
 });
 

@@ -130,6 +130,19 @@ export async function finishGoalRun(
   return goal;
 }
 
+/** The first run identity check that failed; never the compared values. */
+type GoalRunIdentityDenial =
+  | "metadata_absent"
+  | "chat_id_missing_or_invalid"
+  | "chat_id_mismatch"
+  | "user_id_missing_or_invalid"
+  | "user_id_mismatch";
+
+const identityCheck = (value: unknown, expected: "chat_id" | "user_id") =>
+  typeof value === "string" && value !== ""
+    ? (`${expected}_mismatch` as const)
+    : (`${expected}_missing_or_invalid` as const);
+
 /** Reconcile only a recorded, owned run. Unknown/provider failures never authorize a restart. */
 export async function reconcileGoal(
   chatId: string,
@@ -138,6 +151,8 @@ export async function reconcileGoal(
   // Runs this reconciliation's Convex reads and writes on the caller's client;
   // omitted callers keep the shared one.
   scope?: ConvexCallScope,
+  // Observes only an identity refusal; it cannot alter the refusal.
+  onIdentityDenied?: (denial: GoalRunIdentityDenial) => void,
 ) {
   // Diagnostics name the step in progress; they cannot alter reconciliation.
   const enter = (step: GoalReconciliationStep) => {
@@ -157,11 +172,26 @@ export async function reconcileGoal(
     SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS,
   );
   const metadata = run.metadata as Record<string, unknown> | undefined;
-  if (metadata?.chatId !== chatId || metadata?.userId !== userId)
+  // Keep each metadata field to the guard's single, short-circuited read.
+  const runChatId = metadata?.chatId;
+  const runUserId = runChatId === chatId ? metadata?.userId : undefined;
+  if (runChatId !== chatId || runUserId !== userId) {
+    try {
+      onIdentityDenied?.(
+        metadata == null
+          ? "metadata_absent"
+          : runChatId !== chatId
+            ? identityCheck(runChatId, "chat_id")
+            : identityCheck(runUserId, "user_id"),
+      );
+    } catch {
+      // An observer failure must not replace the refusal.
+    }
     throw new ChatSDKError(
       "forbidden:chat",
       "Goal run identity could not be verified.",
     );
+  }
   if (
     ![
       "COMPLETED",

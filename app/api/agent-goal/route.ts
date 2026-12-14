@@ -47,9 +47,20 @@ async function handleGet(req: NextRequest) {
     failureStage = "goal_reconciliation";
     const chatId = req.nextUrl.searchParams.get("chatId");
     const goal = chatId
-      ? await reconcileGoal(chatId, userId, (step) => {
-          reconciliationStep = step;
-        })
+      ? await reconcileGoal(
+          chatId,
+          userId,
+          (step) => {
+            reconciliationStep = step;
+          },
+          undefined,
+          // reconcileGoal contains logger failures; the 403 stays unchanged.
+          (failedCheck) =>
+            phLogger.warn("agent_goal_status_denied", {
+              diagnostic_version: 1,
+              failed_check: failedCheck,
+            }),
+        )
       : null;
     // A later failure did not happen inside a reconciliation step.
     reconciliationStep = undefined;
