@@ -4870,6 +4870,320 @@ describe("useChatHandlers steer todo handoff", () => {
     });
   });
 
+  describe("edit save rejection diagnostics", () => {
+    const actualClient = jest.requireActual<
+      typeof import("@/lib/analytics/client")
+    >("@/lib/analytics/client");
+    const convexAuthDiagnostics =
+      require("@/lib/auth/convex-auth-diagnostics") as typeof import("@/lib/auth/convex-auth-diagnostics");
+    const { sanitizeChatEditSaveRejectedEvent } = jest.requireActual<
+      typeof import("@/lib/analytics/chat-persistence-check")
+    >("@/lib/analytics/chat-persistence-check");
+    // The SDK's exact redacted rejection of this mutation.
+    const SDK_REJECTION =
+      "[CONVEX M(messages:regenerateWithNewContent)] [Request ID: 0123456789abcdef] Server Error\n  Called by client";
+    const AUTHENTICATED = { isLoading: false, isAuthenticated: true };
+    const UNAUTHENTICATED = { isLoading: false, isAuthenticated: false };
+    let unpublishProvider: (() => void) | undefined;
+    const publishProvider = (
+      state: Parameters<
+        typeof convexAuthDiagnostics.publishConvexAuthProviderState
+      >[0],
+    ) => {
+      unpublishProvider?.();
+      unpublishProvider =
+        convexAuthDiagnostics.publishConvexAuthProviderState(state);
+    };
+
+    beforeEach(() => {
+      mockGetPermittedAnalyticsScope = actualClient.getPermittedAnalyticsScope;
+      actualClient.setAuthenticatedAnalyticsUserId("user-a");
+      publishProvider("ready");
+    });
+    afterEach(() => {
+      unpublishProvider?.();
+      unpublishProvider = undefined;
+      actualClient.setAuthenticatedAnalyticsUserId(null);
+      mockGetPermittedAnalyticsScope = () => mockStableAnalyticsScope;
+    });
+
+    const renderEdit = (regenerate = jest.fn()) =>
+      renderHook(
+        ({ auth }: { auth?: unknown }) =>
+          useChatHandlers({
+            chatId: "chat-1",
+            messages,
+            sendMessage: mockSendMessage,
+            stop: mockStop,
+            regenerate,
+            setMessages: mockSetMessages,
+            isExistingChat: true,
+            status: "ready",
+            isSendingNowRef: { current: false },
+            hasManuallyStoppedRef: { current: false },
+            activeTriggerRunRef: { current: undefined },
+            convexClientAuth: auth as never,
+          }),
+        { initialProps: { auth: AUTHENTICATED as unknown } },
+      );
+    const deferEdit = () => {
+      let reject!: (error: unknown) => void;
+      mockRegenerateWithNewContent.mockImplementationOnce(
+        () =>
+          new Promise<null>((_resolve, rejectEdit) => {
+            reject = rejectEdit;
+          }),
+      );
+      return (error: unknown) => reject(error);
+    };
+    /** Starts the edit, then settles its save after `between` runs. */
+    const rejectEdit = async (
+      hook: ReturnType<typeof renderEdit>,
+      error: unknown,
+      between: () => void = () => {},
+    ) => {
+      const reject = deferEdit();
+      const dispatched = mockRegenerateWithNewContent.mock.calls.length + 1;
+      let edit!: Promise<void>;
+      act(() => {
+        edit = hook.result.current.handleEditMessage(
+          "user-1",
+          "PRIVATE_EDIT_CANARY",
+        );
+      });
+      await waitFor(() =>
+        expect(mockRegenerateWithNewContent).toHaveBeenCalledTimes(dispatched),
+      );
+      between();
+      let settled: unknown;
+      await act(async () => {
+        reject(error);
+        settled = await edit.then(
+          () => "resolved",
+          (thrown) => thrown,
+        );
+      });
+      return settled;
+    };
+    const editEvents = () =>
+      mockCaptureCancellationEvent.mock.calls
+        .map(
+          ([input]) =>
+            input as {
+              event: string;
+              dedupeKey: string;
+              properties: Record<string, unknown>;
+            },
+        )
+        .filter((input) => input.event === "chat_edit_save_rejected");
+    // A rejected save leaves local history and the run untouched.
+    const expectNoLocalEdit = (regenerate: jest.Mock) => {
+      expect(mockRegenerateWithNewContent).toHaveBeenCalledTimes(1);
+      expect(mockSetMessages).not.toHaveBeenCalled();
+      expect(mockSetTodos).not.toHaveBeenCalled();
+      expect(regenerate).not.toHaveBeenCalled();
+      expect(mockSendMessage).not.toHaveBeenCalled();
+    };
+
+    it("records dispatch and rejection auth once for the exact SDK rejection across an auth flip", async () => {
+      const regenerate = jest.fn();
+      const hook = renderEdit(regenerate);
+      const error = new Error(SDK_REJECTION);
+      const settled = await rejectEdit(hook, error, () => {
+        hook.rerender({ auth: UNAUTHENTICATED });
+        publishProvider("token_recovery");
+      });
+      // The caller still receives the SDK's own rejection object.
+      expect(settled).toBe(error);
+      expectNoLocalEdit(regenerate);
+      const events = editEvents();
+      expect(events).toHaveLength(1);
+      const expected = {
+        chat_edit_save_rejected_version: 1,
+        convex_request_id: "0123456789abcdef",
+        request_convex_auth_state: "authenticated",
+        convex_auth_state: "unauthenticated",
+        request_provider_state: "ready",
+        provider_state: "token_recovery",
+      };
+      expect(events[0].properties).toEqual(expected);
+      // The same schema survives the before_send rebuild unchanged.
+      expect(
+        sanitizeChatEditSaveRejectedEvent(
+          {
+            event: events[0].event,
+            properties: { ...events[0].properties, distinct_id: "user-a" },
+          },
+          () => ({ owner: "user-a", token: undefined }),
+        )?.properties,
+      ).toEqual({ ...expected, distinct_id: "user-a" });
+      expect(
+        JSON.stringify(mockCaptureCancellationEvent.mock.calls),
+      ).not.toMatch(/Server Error|Called by|CANARY|chat-1|user-1|user-a|todo/);
+    });
+
+    it("records each repeated rejection with unchanged auth as its own event", async () => {
+      const hook = renderEdit();
+      const error = new Error(
+        "[CONVEX M(messages:regenerateWithNewContent)] [Request ID: 0123456789abcdef] Server Error",
+      );
+      expect(await rejectEdit(hook, error)).toBe(error);
+      expect(await rejectEdit(hook, error)).toBe(error);
+      const events = editEvents();
+      const unchanged = {
+        chat_edit_save_rejected_version: 1,
+        convex_request_id: "0123456789abcdef",
+        request_convex_auth_state: "authenticated",
+        convex_auth_state: "authenticated",
+        request_provider_state: "ready",
+        provider_state: "ready",
+      };
+      expect(events.map(({ properties }) => properties)).toEqual([
+        unchanged,
+        unchanged,
+      ]);
+      // Queue deduplication must not merge two separate rejections.
+      expect(events[0].dedupeKey).not.toBe(events[1].dedupeKey);
+    });
+
+    it.each<
+      [
+        string,
+        {
+          beforeEdit?: () => void;
+          afterDispatch: (unmount: () => void) => void;
+        },
+      ]
+    >([
+      [
+        "no analytics owner at dispatch",
+        {
+          beforeEdit: () => actualClient.setAuthenticatedAnalyticsUserId(null),
+          afterDispatch: () =>
+            actualClient.setAuthenticatedAnalyticsUserId("user-a"),
+        },
+      ],
+      [
+        "an owner change",
+        {
+          afterDispatch: () =>
+            actualClient.setAuthenticatedAnalyticsUserId("user-b"),
+        },
+      ],
+      [
+        "a switch back to the same owner",
+        {
+          afterDispatch: () => {
+            actualClient.setAuthenticatedAnalyticsUserId("user-b");
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          },
+        },
+      ],
+      [
+        "consent withdrawal and regrant",
+        {
+          afterDispatch: () => {
+            actualClient.setAuthenticatedAnalyticsUserId(null);
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          },
+        },
+      ],
+      ["unmount", { afterDispatch: (unmount) => unmount() }],
+      [
+        "a scope reader that throws at rejection",
+        {
+          afterDispatch: () => {
+            mockGetPermittedAnalyticsScope = () => {
+              throw new Error("private scope failure");
+            };
+          },
+        },
+      ],
+    ])(
+      "records nothing and keeps the rejection after %s",
+      async (_name, { beforeEdit, afterDispatch }) => {
+        const regenerate = jest.fn();
+        const hook = renderEdit(regenerate);
+        beforeEdit?.();
+        const error = new Error(SDK_REJECTION);
+        expect(
+          await rejectEdit(hook, error, () => afterDispatch(hook.unmount)),
+        ).toBe(error);
+        expect(editEvents()).toEqual([]);
+        expectNoLocalEdit(regenerate);
+      },
+    );
+
+    it.each([
+      [
+        "another function's rejection",
+        new Error(
+          SDK_REJECTION.replace(
+            "regenerateWithNewContent",
+            "saveAssistantMessage",
+          ),
+        ),
+      ],
+      [
+        "an uppercase request ID",
+        new Error(
+          SDK_REJECTION.replace("0123456789abcdef", "0123456789ABCDEF"),
+        ),
+      ],
+      [
+        "a private message after the prefix",
+        new Error(
+          SDK_REJECTION.replace("Server Error\n", "Server Error CANARY"),
+        ),
+      ],
+      ["a non-Error rejection", SDK_REJECTION],
+    ])("records nothing for %s", async (_name, error) => {
+      const regenerate = jest.fn();
+      const hook = renderEdit(regenerate);
+      expect(await rejectEdit(hook, error)).toBe(error);
+      expect(editEvents()).toEqual([]);
+      expectNoLocalEdit(regenerate);
+    });
+
+    it("keeps the not-editable toast without recording a structured rejection", async () => {
+      const error = new ConvexError({ code: "MESSAGE_NOT_EDITABLE" });
+      error.message = SDK_REJECTION;
+      const toastError = jest.spyOn(toast, "error");
+      const regenerate = jest.fn();
+      const hook = renderEdit(regenerate);
+      expect(await rejectEdit(hook, error)).toBe("resolved");
+      expect(toastError).toHaveBeenCalledWith(
+        "Only the latest user message can be edited.",
+      );
+      toastError.mockRestore();
+      expect(editEvents()).toEqual([]);
+      expectNoLocalEdit(regenerate);
+    });
+
+    it("keeps the SDK rejection when analytics capture throws", async () => {
+      mockCaptureCancellationEvent.mockImplementationOnce(() => {
+        throw new Error("analytics unavailable");
+      });
+      const regenerate = jest.fn();
+      const hook = renderEdit(regenerate);
+      const error = new Error(SDK_REJECTION);
+      expect(await rejectEdit(hook, error)).toBe(error);
+      expect(mockCaptureCancellationEvent).toHaveBeenCalledTimes(1);
+      expectNoLocalEdit(regenerate);
+    });
+
+    it("records nothing for a saved edit", async () => {
+      const regenerate = jest.fn();
+      const { result } = renderEdit(regenerate);
+      await act(async () => {
+        await result.current.handleEditMessage("user-1", "Edited task");
+      });
+      expect(mockRegenerateWithNewContent).toHaveBeenCalledTimes(1);
+      expect(regenerate).toHaveBeenCalledTimes(1);
+      expect(editEvents()).toEqual([]);
+    });
+  });
+
   it("reports failure to goal controls when the partial response could not be saved", async () => {
     mockSaveAssistantMessage.mockRejectedValueOnce(
       new Error("Synthetic save failure"),

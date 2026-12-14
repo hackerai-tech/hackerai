@@ -136,6 +136,7 @@ describe("client analytics", () => {
 
     it.each<[string, Record<string, unknown>]>([
       ["unrelated_event", properties],
+      ["chat_edit_save_rejected", { chat_edit_save_rejected_version: 2 }],
       ["sandbox_connection_terminated", { native_auth_diagnostic_version: 2 }],
       ["desktop_bridge_relay_state_changed", { reason: "connected" }],
     ])(
@@ -145,6 +146,17 @@ describe("client analytics", () => {
         expect(mockCapture).toHaveBeenCalledWith(event, diagnostic);
       },
     );
+
+    it("identifies the loaded build for a rejected edit save", () => {
+      const edit = { chat_edit_save_rejected_version: 1 };
+      expect(captureAuthenticatedEvent("chat_edit_save_rejected", edit)).toBe(
+        true,
+      );
+      expect(mockCapture).toHaveBeenCalledWith("chat_edit_save_rejected", {
+        ...edit,
+        hackerai_frontend_build_commit: "a".repeat(40),
+      });
+    });
 
     describe("React boundary failure context", () => {
       const context = {

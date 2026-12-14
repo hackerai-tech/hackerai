@@ -1,6 +1,8 @@
 import { describe, expect, it } from "@jest/globals";
 import { ConvexError } from "convex/values";
 import {
+  projectChatEditSaveRejected,
+  readChatEditSaveRequestId,
   projectChatPersistenceCheckRejected,
   readChatPersistenceCheckRequestId,
 } from "@/lib/analytics/chat-persistence-check";
@@ -97,5 +99,56 @@ describe("projectChatPersistenceCheckRejected", () => {
     ["a malformed build commit", { hackerai_frontend_build_commit: "main" }],
   ])("rejects %s", (_, override) => {
     expect(project({ ...valid, ...override })).toBeNull();
+  });
+});
+
+describe("edit save diagnostic", () => {
+  const failure = REDACTED.replace(
+    "Q(messages:isUserMessagePersisted)",
+    "M(messages:regenerateWithNewContent)",
+  );
+  it("binds only a plain mutation failure to the edit, never the admission query", () => {
+    const error = new Error(failure);
+    expect(readChatEditSaveRequestId(error)).toBe(ID);
+    expect(readChatPersistenceCheckRequestId(error)).toBeNull();
+    expect(readChatEditSaveRequestId(new Error(REDACTED))).toBeNull();
+    expect(readChatEditSaveRequestId(new ConvexError(failure))).toBeNull();
+    expect(
+      readChatEditSaveRequestId(
+        Object.assign(error, { data: { code: "MESSAGE_NOT_EDITABLE" } }),
+      ),
+    ).toBeNull();
+  });
+
+  it("strips draft and query fields and requires its own version and valid states", () => {
+    const fields = {
+      chat_edit_save_rejected_version: 1,
+      convex_request_id: ID,
+      request_convex_auth_state: "loading",
+      convex_auth_state: "unauthenticated",
+      request_provider_state: "token_recovery",
+      provider_state: "ready",
+    };
+    const project = (input: Record<string, unknown>) =>
+      projectChatEditSaveRejected((key) => input[key]);
+    expect(
+      project({
+        ...fields,
+        caller: "retry",
+        chat_id: "private",
+        newContent: "private",
+      }),
+    ).toEqual(fields);
+    expect(
+      project({
+        ...fields,
+        chat_edit_save_rejected_version: undefined,
+        chat_persistence_check_rejected_version: 1,
+      }),
+    ).toBeNull();
+    expect(project({ ...fields, provider_state: "private" })).toBeNull();
+    expect(
+      project({ ...fields, convex_request_id: ID.toUpperCase() }),
+    ).toBeNull();
   });
 });

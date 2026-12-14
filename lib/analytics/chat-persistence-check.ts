@@ -7,6 +7,8 @@ import {
 export const CHAT_PERSISTENCE_CHECK_REJECTED_EVENT =
   "chat_persistence_check_rejected";
 const VERSION_KEY = "chat_persistence_check_rejected_version";
+export const CHAT_EDIT_SAVE_REJECTED_EVENT = "chat_edit_save_rejected";
+const EDIT_VERSION_KEY = "chat_edit_save_rejected_version";
 const VERSION = 1;
 
 /**
@@ -25,16 +27,26 @@ const CONVEX_CLIENT_AUTH_STATES: readonly unknown[] = [
 const REQUEST_ID = /^[a-f0-9]{16}$/;
 const BUILD_COMMIT = /^[a-f0-9]{40}$/;
 
-// The Convex browser SDK's plain query failure. Production redacts the
+// The Convex browser SDK's plain server errors. Production redacts the
 // backend's guards, so this cannot say which guard rejected; the request ID
 // joins it to the backend's own record.
 const QUERY_FAILURE_PREFIX =
   /^\[CONVEX Q\(messages:isUserMessagePersisted\)\] \[Request ID: ([a-f0-9]{16})\] Server Error(?:\n|$)/;
 
-/** Only the SDK's plain Error for this query; nothing else is retained. */
+const EDIT_FAILURE_PREFIX =
+  /^\[CONVEX M\(messages:regenerateWithNewContent\)\] \[Request ID: ([a-f0-9]{16})\] Server Error(?:\n|$)/;
+
+export function readChatEditSaveRequestId(error: unknown): string | null {
+  return readServerRequestId(error, EDIT_FAILURE_PREFIX);
+}
+
 export function readChatPersistenceCheckRequestId(
   error: unknown,
 ): string | null {
+  return readServerRequestId(error, QUERY_FAILURE_PREFIX);
+}
+
+function readServerRequestId(error: unknown, prefix: RegExp): string | null {
   try {
     if (
       !(error instanceof Error) ||
@@ -47,22 +59,31 @@ export function readChatPersistenceCheckRequestId(
     const message =
       descriptor && "value" in descriptor ? descriptor.value : undefined;
     if (typeof message !== "string") return null;
-    return QUERY_FAILURE_PREFIX.exec(message)?.[1] ?? null;
+    return prefix.exec(message)?.[1] ?? null;
   } catch {
     // Proxies and exotic objects fail closed without affecting the caller.
     return null;
   }
 }
 
-/**
- * The single schema for this event, shared by capture and before_send. Any
- * missing, malformed or extra-valued field rejects the whole diagnostic.
- */
-export function projectChatPersistenceCheckRejected(
-  read: (key: string) => unknown,
+type ReadField = (key: string) => unknown;
+
+// Both capture and before_send project the same closed set of fields.
+export function projectChatEditSaveRejected(read: ReadField) {
+  return projectRejection(read, EDIT_VERSION_KEY);
+}
+
+export function projectChatPersistenceCheckRejected(read: ReadField) {
+  return projectRejection(read, VERSION_KEY);
+}
+
+function projectRejection(
+  read: ReadField,
+  versionKey: typeof VERSION_KEY | typeof EDIT_VERSION_KEY,
 ): Record<string, unknown> | null {
-  const version = read(VERSION_KEY);
-  const caller = read("caller");
+  const version = read(versionKey);
+  const isQuery = versionKey === VERSION_KEY;
+  const caller = isQuery ? read("caller") : undefined;
   const requestId = read("convex_request_id");
   const requestAuth = read("request_convex_auth_state");
   const auth = read("convex_auth_state");
@@ -71,7 +92,7 @@ export function projectChatPersistenceCheckRejected(
   const buildCommit = read("hackerai_frontend_build_commit");
 
   if (version !== VERSION) return null;
-  if (!CALLERS.includes(caller)) return null;
+  if (isQuery && !CALLERS.includes(caller)) return null;
   if (typeof requestId !== "string" || !REQUEST_ID.test(requestId)) return null;
   if (
     !CONVEX_CLIENT_AUTH_STATES.includes(requestAuth) ||
@@ -87,8 +108,8 @@ export function projectChatPersistenceCheckRejected(
     return null;
 
   return {
-    [VERSION_KEY]: VERSION,
-    caller,
+    [versionKey]: VERSION,
+    ...(isQuery && { caller }),
     convex_request_id: requestId,
     request_convex_auth_state: requestAuth,
     convex_auth_state: auth,
@@ -109,6 +130,18 @@ export function sanitizeChatPersistenceCheckRejectedEvent<T extends object>(
     event,
     CHAT_PERSISTENCE_CHECK_REJECTED_EVENT,
     projectChatPersistenceCheckRejected,
+    resolveExpected,
+  );
+}
+
+export function sanitizeChatEditSaveRejectedEvent<T extends object>(
+  event: T | null,
+  resolveExpected: () => FileActionAuthDiagnosticExpectation,
+): T | null {
+  return sanitizeOwnedAuthDiagnosticEvent(
+    event,
+    CHAT_EDIT_SAVE_REJECTED_EVENT,
+    projectChatEditSaveRejected,
     resolveExpected,
   );
 }
