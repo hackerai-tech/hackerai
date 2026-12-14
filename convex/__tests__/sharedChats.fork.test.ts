@@ -35,6 +35,21 @@ const {
   unshareAllChats,
 } = require("../sharedChats") as typeof import("../sharedChats");
 
+const agentSummary = {
+  success: true,
+  agents: [{ status: "running" }],
+};
+const legacyAgentList = {
+  success: true,
+  agents: [{ agent_id: "child", name: "private task", status: "running" }],
+  work_ledger: [
+    {
+      agent_id: "child",
+      objective_checkpoint: { observations: ["private child output"] },
+    },
+  ],
+};
+
 describe("getSharedSnapshot", () => {
   it("returns frozen, anonymous chat data with one shared-chat lookup", async () => {
     const sharedChat = {
@@ -86,6 +101,11 @@ describe("getSharedSnapshot", () => {
         user_id: sharedChat.user_id,
         role: "assistant",
         parts: [
+          {
+            type: "tool-list_agents",
+            state: "output-available",
+            output: legacyAgentList,
+          },
           {
             type: "tool-run_terminal_cmd",
             input: { command: "pwd" },
@@ -167,6 +187,11 @@ describe("getSharedSnapshot", () => {
           id: "visible-terminal",
           role: "assistant",
           parts: [
+            {
+              type: "tool-list_agents",
+              state: "output-available",
+              output: agentSummary,
+            },
             {
               type: "tool-run_terminal_cmd",
               input: { command: "pwd" },
@@ -553,6 +578,12 @@ describe("forkSharedChat", () => {
         role: "assistant",
         parts: [
           {
+            type: "dynamic-tool",
+            toolName: "list_agents",
+            state: "output-available",
+            output: { result: legacyAgentList },
+          },
+          {
             type: "tool-interact_terminal_session",
             input: { action: "wait" },
             output: {
@@ -611,6 +642,12 @@ describe("forkSharedChat", () => {
       "messages",
       expect.objectContaining({
         parts: [
+          {
+            type: "dynamic-tool",
+            toolName: "list_agents",
+            state: "output-available",
+            output: { result: agentSummary },
+          },
           {
             type: "tool-interact_terminal_session",
             input: { action: "wait" },

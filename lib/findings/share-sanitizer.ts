@@ -91,6 +91,27 @@ export const sanitizeFindingPartsForShare = (parts: any[]): any[] =>
   parts.flatMap((part) => {
     // A prepared retest request is the owner's private follow-up.
     if (part?.type === RETEST_REMINDER_PART_TYPE) return [];
+    // Old list_agents results embedded private child checkpoints in the
+    // ledger. Public snapshots and forks need only the agent status summary.
+    if (
+      part?.type === "tool-list_agents" ||
+      (part?.type === "dynamic-tool" && part.toolName === "list_agents")
+    ) {
+      const result = part.output?.result ?? part.output;
+      if (!Array.isArray(result?.agents)) return [];
+      const summary = {
+        success: result.success === true,
+        agents: result.agents.map((agent: { status?: unknown } | null) =>
+          typeof agent?.status === "string" ? { status: agent.status } : {},
+        ),
+      };
+      return [
+        {
+          ...part,
+          output: part.output?.result ? { result: summary } : summary,
+        },
+      ];
+    }
     if (
       (part?.type === "text" || part?.type === "reasoning") &&
       typeof part.text === "string"

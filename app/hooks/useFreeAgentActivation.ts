@@ -164,20 +164,20 @@ interface GateConnection {
 }
 
 /**
- * Picks an existing computer when the gated user has none selected. A
- * selected but disconnected computer stays selected so reconnect works.
+ * Picks the newest connected Desktop when the gated user has none selected.
+ * Other runners are never chosen automatically, even when they are the only
+ * connection; the user must select one. A selected but disconnected computer
+ * stays selected so reconnect works.
  */
 export function selectFreeAgentGateSandboxPreference(
   sandboxPreference: SandboxPreference,
   localConnections: readonly GateConnection[] | undefined,
 ): SandboxPreference | null {
-  if (sandboxPreference !== "e2b" || !localConnections?.length) return null;
-  const newestFirst = [...localConnections].sort(
-    (a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0),
-  );
-  const preferred =
-    newestFirst.find((connection) => connection.isDesktop) ?? newestFirst[0];
-  return environmentPreference(preferred);
+  if (sandboxPreference !== "e2b") return null;
+  const newestDesktop = localConnections
+    ?.filter((connection) => connection.isDesktop)
+    .sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0))[0];
+  return newestDesktop ? environmentPreference(newestDesktop) : null;
 }
 
 function baseProperties(status: FreeAgentActivationStatus) {
