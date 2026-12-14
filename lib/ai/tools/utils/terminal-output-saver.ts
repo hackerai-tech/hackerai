@@ -1,5 +1,6 @@
 import { getLocalFileRequestFailure } from "./local-sandbox-errors";
 import {
+  checkpointCloudErrorContext,
   classifyPersistenceFailure as classifyTerminalOutputPersistenceFailure,
   isDesktopTerminalWriteBlocked,
   persistenceCommandError,
@@ -133,6 +134,10 @@ const emitPersistenceFailure = (args: {
     result: args.result,
     failure_category: args.failureCategory,
     failure_stage: args.failureStage,
+    ...(args.provider === "e2b" &&
+      args.failureStage === "write_output" &&
+      args.failureCategory === "unknown" &&
+      checkpointCloudErrorContext(args.error)),
     retry_decision: args.retryDecision,
     ...(args.desktopStopUnconfirmed && { desktop_stop_unconfirmed: true }),
     service: args.telemetry?.service ?? "unknown",

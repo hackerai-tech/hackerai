@@ -9,6 +9,7 @@ import {
   persistenceCommandError,
 } from "../persistence-failure";
 import { createHash } from "node:crypto";
+import { SandboxError } from "e2b";
 import { describe, expect, it, jest } from "@jest/globals";
 import { phLogger } from "@/lib/posthog/server";
 import {
@@ -878,6 +879,191 @@ describe("saveFullOutputToFile", () => {
       warnSpy.mockRestore();
       eventSpy.mockRestore();
     }
+  });
+});
+
+describe("terminal output cloud write diagnostics", () => {
+  const CLOUD_KEYS = [
+    "cloud_error_kind",
+    "cloud_http_status",
+    "cloud_type_error_signal",
+    "cloud_transport_code",
+  ];
+  const LARGE_OUTPUT = "PRIVATE output line\n".repeat(100);
+
+  // Returns the PostHog result and the parsed console line for one save.
+  const runSave = async (
+    sandbox: ReturnType<typeof createSandbox>,
+    output = LARGE_OUTPUT,
+  ) => {
+    jest.useFakeTimers();
+    const event = jest.spyOn(phLogger, "event").mockImplementation(() => {});
+    const info = jest.spyOn(console, "info").mockImplementation(() => {});
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const saved = saveFullOutputToFile(sandbox as any, output, CHAT_ID);
+      await jest.advanceTimersByTimeAsync(250);
+      const result = await saved;
+      expect(event).toHaveBeenCalledTimes(1);
+      expect(event.mock.calls[0][0]).toBe("terminal_output_persistence_result");
+      const logs = [...info.mock.calls, ...warn.mock.calls].map(([line]) =>
+        JSON.parse(line as string),
+      );
+      expect(JSON.stringify([event.mock.calls, logs])).not.toMatch(
+        /PRIVATE|10\.0\.0\.5/,
+      );
+      return {
+        result,
+        fields: event.mock.calls[0][1] as Record<string, unknown>,
+        log: logs[0],
+      };
+    } finally {
+      event.mockRestore();
+      info.mockRestore();
+      warn.mockRestore();
+      jest.useRealTimers();
+    }
+  };
+
+  const expectNoCloudFields = (...records: Array<Record<string, unknown>>) => {
+    for (const record of records)
+      for (const key of CLOUD_KEYS) expect(record).not.toHaveProperty(key);
+  };
+
+  it.each([
+    [
+      "fetch transport",
+      () =>
+        new TypeError("fetch failed", {
+          cause: Object.assign(new Error("PRIVATE connect 10.0.0.5:49983"), {
+            code: "ECONNRESET",
+            host: "PRIVATE.e2b.app",
+            cause: { code: "PRIVATE_DEEP" },
+          }),
+        }),
+      {
+        cloud_error_kind: "other_error",
+        cloud_http_status: "none",
+        cloud_type_error_signal: "fetch_failed",
+        cloud_transport_code: "ECONNRESET",
+      },
+    ],
+    [
+      "SDK",
+      () =>
+        Object.assign(new SandboxError("502: PRIVATE upstream body"), {
+          statusCode: 502,
+        }),
+      { cloud_error_kind: "sandbox_error", cloud_http_status: 502 },
+    ],
+  ] as const)(
+    "adds cloud context to an unknown %s failure of a compressed E2B write",
+    async (_source, createError, expected) => {
+      const sandbox = createSandbox();
+      const error = createError();
+      sandbox.files.write.mockRejectedValue(error);
+      const { result, fields, log } = await runSave(sandbox);
+
+      expect(result).toBeNull();
+      expect(sandbox.files.write).toHaveBeenCalledTimes(1);
+      expect(sandbox.files.write).toHaveBeenCalledWith(
+        expect.any(String),
+        LARGE_OUTPUT,
+        expect.objectContaining({ gzip: true }),
+      );
+      const { timestamp, level, event: name, ...logged } = log;
+      expect(name).toBe("terminal_output_persistence_failure");
+      expect(logged).toEqual(fields);
+      // Keep the cloud fields bounded on both sinks.
+      expect(
+        Object.fromEntries(
+          CLOUD_KEYS.filter((key) => key in fields).map((key) => [
+            key,
+            fields[key],
+          ]),
+        ),
+      ).toStrictEqual(expected);
+      expect(fields).toMatchObject({
+        provider: "e2b",
+        sandbox_provider: "e2b",
+        result: "failed",
+        failure_category: "unknown",
+        failure_stage: "write_output",
+        retry_decision: "not_retryable",
+        attempt_count: 1,
+      });
+    },
+  );
+
+  it("omits cloud context for an unknown E2B mkdir failure", async () => {
+    const sandbox = createSandbox();
+    sandbox.commands.run.mockResolvedValue({
+      exitCode: 1,
+      stdout: "",
+      stderr: "PRIVATE opaque stderr",
+    });
+    const { fields, log } = await runSave(sandbox);
+    expect(fields).toMatchObject({
+      failure_category: "unknown",
+      failure_stage: "ensure_directory",
+    });
+    expect(sandbox.files.write).not.toHaveBeenCalled();
+    expectNoCloudFields(fields, log);
+  });
+
+  it.each([
+    [
+      "transport",
+      Object.assign(new TypeError("fetch failed"), { code: "ECONNRESET" }),
+    ],
+    ["no_space", new Error("ENOSPC: no space left on device")],
+  ])(
+    "omits cloud context for a classified %s E2B write failure",
+    async (category, error) => {
+      const sandbox = createSandbox();
+      sandbox.files.write.mockRejectedValue(error);
+      const { fields, log } = await runSave(sandbox);
+      expect(fields).toMatchObject({
+        provider: "e2b",
+        failure_category: category,
+        failure_stage: "write_output",
+      });
+      expectNoCloudFields(fields, log);
+    },
+  );
+
+  it.each([
+    ["Desktop", true],
+    ["local", false],
+  ])(
+    "omits cloud context for an unknown %s write failure",
+    async (_surface, nativeFileRelay) => {
+      const sandbox = createSandbox({
+        sandboxKind: "centrifugo",
+        nativeFileRelay,
+      });
+      const error = new TypeError("fetch failed", {
+        cause: { code: "ECONNRESET" },
+      });
+      sandbox.files.write.mockRejectedValue(error);
+      sandbox.commands.run.mockRejectedValue(error);
+      const { fields, log } = await runSave(sandbox);
+      expect(fields).toMatchObject({
+        provider: nativeFileRelay ? "desktop" : "centrifugo",
+        result: "failed",
+        failure_category: "unknown",
+        failure_stage: "write_output",
+      });
+      expectNoCloudFields(fields, log);
+    },
+  );
+
+  it("omits cloud context from a successful E2B save", async () => {
+    const { result, fields, log } = await runSave(createSandbox());
+    expect(result).not.toBeNull();
+    expect(fields).toMatchObject({ provider: "e2b", result: "saved" });
+    expect(log).toBeUndefined();
+    expectNoCloudFields(fields);
   });
 });
 
