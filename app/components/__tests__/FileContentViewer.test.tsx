@@ -258,6 +258,43 @@ describe("FileContentViewer", () => {
     }
   });
 
+  it("rejects a known oversized restored file before downloading it", async () => {
+    jest.mocked(isTauriEnvironment).mockReturnValue(true);
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn();
+    try {
+      render(
+        <FileUrlCacheProvider
+          getCachedUrl={() => "https://s3.example/a.zip"}
+          setCachedUrl={() => undefined}
+        >
+          <FileContentViewer
+            isOpen
+            onClose={() => undefined}
+            file={{
+              name: "a.zip",
+              type: "application/zip",
+              size: 19 * 1024 * 1024,
+              lastModified: 0,
+            }}
+            fileName="a.zip"
+            fileId="file-1"
+          />
+        </FileUrlCacheProvider>,
+      );
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Download file" }),
+      );
+      expect(toast.error).toHaveBeenCalledWith(
+        expect.stringContaining("18 MB"),
+      );
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(saveBinaryFileToLocal).not.toHaveBeenCalled();
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
   it("saves a restored remote file natively without opening a browser tab after a failed fetch", async () => {
     jest.mocked(isTauriEnvironment).mockReturnValue(true);
     jest.mocked(saveBinaryFileToLocal).mockResolvedValue("/Saved/a.zip");
@@ -269,7 +306,16 @@ describe("FileContentViewer", () => {
       .mockResolvedValueOnce({ ok: false, status: 403 })
       .mockResolvedValueOnce({
         ok: true,
-        arrayBuffer: async () => ORIGINAL_BYTES.slice().buffer,
+        headers: { get: () => null },
+        body: {
+          getReader: () => ({
+            read: jest
+              .fn()
+              .mockResolvedValueOnce({ value: ORIGINAL_BYTES, done: false })
+              .mockResolvedValue({ done: true }),
+            cancel: jest.fn(),
+          }),
+        },
       });
     global.fetch = fetchMock;
     try {

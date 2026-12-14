@@ -21,3 +21,48 @@ export class FileTooLargeError extends Error {
     this.name = "FileTooLargeError";
   }
 }
+
+// Cancelling the body aborts a rejected transfer. Cleanup failures must not
+// replace the error the user sees.
+function discard(stream: { cancel(): Promise<void> } | null | undefined) {
+  void Promise.resolve()
+    .then(() => stream?.cancel())
+    .catch(() => {});
+}
+
+export async function readBounded(
+  response: Response,
+  limit: number,
+  tooLargeMessage?: string,
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (!response.ok || !response.body) {
+    discard(response.body);
+    throw new Error("Saved file is unavailable.");
+  }
+  // A declared length can reject early; only counted bytes can accept.
+  if (Number(response.headers.get("content-length")) > limit) {
+    discard(response.body);
+    throw new FileTooLargeError(tooLargeMessage);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > limit) throw new FileTooLargeError(tooLargeMessage);
+      chunks.push(value);
+    }
+  } finally {
+    discard(reader);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes;
+}

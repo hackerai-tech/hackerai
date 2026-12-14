@@ -1,6 +1,12 @@
 import { useCallback, useRef, useState } from "react";
 import { useAction, useConvexAuth } from "convex/react";
 import { ConvexError } from "convex/values";
+import {
+  readBounded,
+  DESKTOP_BINARY_SAVE_LIMIT,
+  DESKTOP_SAVE_LIMIT_MESSAGE,
+  FileTooLargeError,
+} from "@/lib/utils/file-save-limits";
 import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
@@ -17,17 +23,12 @@ export type AttachmentDownloadOutcome =
   | "failed"
   | "busy";
 
-async function fetchBytes(url: string): Promise<Uint8Array<ArrayBuffer>> {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error("File download request failed");
-  return new Uint8Array(await response.arrayBuffer());
-}
-
 interface AttachmentDownloadRequest {
   fileId?: Id<"files">;
   /** Direct URL for transient attachments without a stored file ID. */
   url?: string;
   fileName: string;
+  sizeBytes?: number;
 }
 
 /**
@@ -56,7 +57,12 @@ export function useAttachmentDownload() {
         try {
           const { outcome } = await downloadFile({
             filename: fileName,
-            content: () => fetchBytes(url),
+            content: async () =>
+              readBounded(
+                await fetch(url),
+                DESKTOP_BINARY_SAVE_LIMIT,
+                DESKTOP_SAVE_LIMIT_MESSAGE,
+              ),
           });
           return outcome === "success"
             ? "downloaded"
@@ -65,7 +71,11 @@ export function useAttachmentDownload() {
               : "failed";
         } catch (error) {
           console.error("Error downloading file:", error);
-          toast.error("Failed to download file");
+          toast.error(
+            error instanceof FileTooLargeError
+              ? error.message
+              : "Failed to download file",
+          );
           return "failed";
         }
       }
@@ -90,9 +100,18 @@ export function useAttachmentDownload() {
     async ({
       fileId,
       url: directUrl,
+      sizeBytes,
       fileName,
     }: AttachmentDownloadRequest): Promise<AttachmentDownloadOutcome> => {
       if (inFlightRef.current) return "busy";
+      if (
+        sizeBytes !== undefined &&
+        sizeBytes > DESKTOP_BINARY_SAVE_LIMIT &&
+        isTauriEnvironment()
+      ) {
+        toast.error(DESKTOP_SAVE_LIMIT_MESSAGE);
+        return "failed";
+      }
       inFlightRef.current = true;
       setIsDownloading(true);
       try {

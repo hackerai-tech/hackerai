@@ -189,11 +189,12 @@ const FilePartRendererComponent = ({
       const outcome = await downloadAttachment({
         fileId: part.fileId,
         url: part.url,
+        sizeBytes: part.sizeBytes ?? part.size,
         fileName,
       });
       if (outcome === "unavailable") setUrlError("Failed to get download URL");
     },
-    [downloadAttachment, part.fileId, part.url],
+    [downloadAttachment, part.fileId, part.url, part.sizeBytes, part.size],
   );
 
   // Memoize file preview component to prevent unnecessary re-renders

@@ -1,6 +1,12 @@
 import { Download, FileText, Loader2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAction } from "convex/react";
+import {
+  readBounded,
+  DESKTOP_BINARY_SAVE_LIMIT,
+  DESKTOP_SAVE_LIMIT_MESSAGE,
+  FileTooLargeError,
+} from "@/lib/utils/file-save-limits";
 import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
@@ -295,6 +301,10 @@ export const FileContentViewer = ({
 
     // Desktop WebViews ignore anchor downloads; use the native save dialog.
     if ((!savedBytes && !remoteFileId) || downloadingRef.current) return;
+    if ((savedBytes ?? file).size > DESKTOP_BINARY_SAVE_LIMIT) {
+      toast.error(DESKTOP_SAVE_LIMIT_MESSAGE);
+      return;
+    }
     downloadingRef.current = true;
     try {
       await downloadFile({
@@ -303,18 +313,24 @@ export const FileContentViewer = ({
           if (savedBytes) return new Uint8Array(await savedBytes.arrayBuffer());
           const url = await resolveFileUrl(remoteFileId!);
           if (!url) throw new Error("Could not resolve file URL");
-          const response = await fetch(url);
-          if (!response.ok) throw new Error("File download request failed");
-          return new Uint8Array(await response.arrayBuffer());
+          return readBounded(
+            await fetch(url),
+            DESKTOP_BINARY_SAVE_LIMIT,
+            DESKTOP_SAVE_LIMIT_MESSAGE,
+          );
         },
       });
     } catch (error) {
       console.error("Error downloading file:", error);
-      toast.error("Failed to download file");
+      toast.error(
+        error instanceof FileTooLargeError
+          ? error.message
+          : "Failed to download file",
+      );
     } finally {
       downloadingRef.current = false;
     }
-  }, [savedBytes, remoteFileId, fileName, resolveFileUrl]);
+  }, [savedBytes, file, remoteFileId, fileName, resolveFileUrl]);
 
   // A drag that starts inside the dialog (e.g. selecting preview text) and
   // ends past its edge fires `click` on the backdrop; only close when the

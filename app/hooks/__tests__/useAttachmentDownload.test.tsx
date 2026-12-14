@@ -2,7 +2,11 @@ import { act, renderHook } from "@testing-library/react";
 import { useAction } from "convex/react";
 import { toast } from "sonner";
 import type { Id } from "@/convex/_generated/dataModel";
-import { FileTooLargeError } from "@/lib/utils/file-save-limits";
+import {
+  DESKTOP_BINARY_SAVE_LIMIT,
+  DESKTOP_SAVE_LIMIT_MESSAGE,
+  FileTooLargeError,
+} from "@/lib/utils/file-save-limits";
 import { useAttachmentDownload } from "../useAttachmentDownload";
 import { isTauriEnvironment, saveBinaryFileToLocal } from "../useTauri";
 
@@ -34,7 +38,16 @@ describe("useAttachmentDownload", () => {
     getFileUrlAction.mockResolvedValue(signedUrl);
     fetchMock = jest.fn().mockResolvedValue({
       ok: true,
-      arrayBuffer: async () => bytes.slice().buffer,
+      headers: { get: () => null },
+      body: {
+        getReader: () => ({
+          read: jest
+            .fn()
+            .mockResolvedValueOnce({ value: bytes, done: false })
+            .mockResolvedValue({ done: true }),
+          cancel: jest.fn(),
+        }),
+      },
       blob: async () => new Blob([bytes]),
     });
     global.fetch = fetchMock;
@@ -47,17 +60,45 @@ describe("useAttachmentDownload", () => {
     jest.restoreAllMocks();
   });
 
-  async function download() {
+  async function download(sizeBytes?: number) {
     const { result } = renderHook(() => useAttachmentDownload());
     let outcome: string | undefined;
     await act(async () => {
       outcome = await result.current.downloadAttachment({
         fileId: "file-1" as Id<"files">,
         fileName: "report.txt",
+        sizeBytes,
       });
     });
     return outcome;
   }
+
+  it("refuses a known oversized file before signing or downloading it", async () => {
+    expect(await download(DESKTOP_BINARY_SAVE_LIMIT + 1)).toBe("failed");
+    expect(getFileUrlAction).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(DESKTOP_SAVE_LIMIT_MESSAGE);
+  });
+
+  it("aborts an oversized transfer even when stored size and headers understate it", async () => {
+    const cancel = jest.fn();
+    const read = jest
+      .fn()
+      .mockResolvedValueOnce({
+        value: new Uint8Array(DESKTOP_BINARY_SAVE_LIMIT),
+        done: false,
+      })
+      .mockResolvedValueOnce({ value: Uint8Array.of(1), done: false });
+    fetchMock.mockResolvedValue({
+      ok: true,
+      headers: { get: () => "1" },
+      body: { getReader: () => ({ read, cancel }) },
+    });
+    expect(await download(1)).toBe("failed");
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(saveBinaryFileToLocal).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(DESKTOP_SAVE_LIMIT_MESSAGE);
+  });
 
   it("saves the signed file's exact bytes through the Desktop dialog", async () => {
     jest.mocked(saveBinaryFileToLocal).mockResolvedValue("/Saved/report.txt");
