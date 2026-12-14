@@ -9,6 +9,7 @@ import {
   getE2BErrorKind,
   type E2BErrorKind,
 } from "@/lib/ai/tools/utils/e2b-errors";
+import { isWorkspaceSizeRefusal } from "@/lib/ai/tools/utils/cloud-workspace-sizing";
 import { CURRENT_E2B_SANDBOX_VERSION } from "@/lib/ai/tools/utils/e2b-sandbox-version";
 import {
   isManagedEgressCluster,
@@ -207,24 +208,37 @@ function commandDiagnostic(error: unknown): CommandDiagnostic {
   return { commandFailure: getE2BErrorKind(error) };
 }
 
-/** One sandbox, one command, no retries. Cleanup is always awaited. */
+const PROBE_CPU_COUNT = 1;
+
+/** One sandbox, one command, no retries (only a template size refusal retries at default size). Cleanup is always awaited. */
 async function probeEgress(
   setup: ProbeSetup,
   budgets: ProbeBudgets,
 ): Promise<{ outcome: ProbeOutcome; cleanupFailed: boolean }> {
   let sandbox: Sandbox;
+  const baseCreateOptions = {
+    ...setup.connection,
+    network: setup.network,
+    retries: 0,
+    requestTimeoutMs: budgets.createRequestMs,
+    timeoutMs: budgets.sandboxTtlMs,
+    lifecycle: { onTimeout: "kill" as const },
+    secure: true,
+    metadata: { purpose: "egress-health" },
+  };
   try {
     // A failed create response can hide a created sandbox; its TTL kills it.
-    sandbox = await Sandbox.create(setup.template, {
-      ...setup.connection,
-      network: setup.network,
-      retries: 0,
-      requestTimeoutMs: budgets.createRequestMs,
-      timeoutMs: budgets.sandboxTtlMs,
-      lifecycle: { onTimeout: "kill" },
-      secure: true,
-      metadata: { purpose: "egress-health" },
-    });
+    // Request 1 vCPU on resizable templates so the 5-minute curl probe does
+    // not allocate 4 vCPUs; fall back to template defaults on a 400 size refusal.
+    try {
+      sandbox = await Sandbox.create(setup.template, {
+        ...baseCreateOptions,
+        cpuCount: PROBE_CPU_COUNT,
+      });
+    } catch (error) {
+      if (!isWorkspaceSizeRefusal(error)) throw error;
+      sandbox = await Sandbox.create(setup.template, baseCreateOptions);
+    }
   } catch {
     return {
       outcome: { kind: "unavailable", stage: "create" },

@@ -12,7 +12,12 @@ jest.mock("@e2b/code-interpreter", () => ({
 }));
 jest.mock("@/lib/rate-limit/redis", () => ({ createRedisClient: jest.fn() }));
 
-import { CommandExitError, Sandbox, TimeoutError } from "@e2b/code-interpreter";
+import {
+  CommandExitError,
+  Sandbox,
+  SandboxError,
+  TimeoutError,
+} from "@e2b/code-interpreter";
 import { logger } from "@trigger.dev/sdk";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import * as egressHealth from "../egress-health";
@@ -151,6 +156,7 @@ describe("egress health schedules", () => {
           egressProxy: EU_PROXY,
         },
         retries: 0,
+        cpuCount: 1,
         lifecycle: { onTimeout: "kill" },
         timeoutMs: PROBE_BUDGETS.sandboxTtlMs,
       }),
@@ -182,6 +188,35 @@ describe("egress health schedules", () => {
     expect(create.mock.calls[0][1].network.allowOut).toEqual([
       "convex.haiusercontent.com",
     ]);
+  });
+
+  it("falls back to template default size when the cluster refuses cpuCount=1", async () => {
+    const refusal = Object.assign(
+      new SandboxError("cpuCount: the template is not resizable"),
+      { statusCode: 400 },
+    );
+    create.mockRejectedValueOnce(refusal).mockResolvedValueOnce(sandbox);
+
+    await expect(runEgressHealthCheck("eu", T0)).resolves.toEqual({
+      region: "eu",
+      status: "healthy",
+    });
+
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[0][1]).toMatchObject({ cpuCount: 1 });
+    expect(create.mock.calls[1][1]).not.toHaveProperty("cpuCount");
+    expect(sandbox.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry create on non-size errors", async () => {
+    create.mockRejectedValueOnce(new TimeoutError("create timed out"));
+
+    await expect(runEgressHealthCheck("eu", T0)).resolves.toEqual({
+      region: "eu",
+      status: "unavailable",
+    });
+
+    expect(create).toHaveBeenCalledTimes(1);
   });
 });
 

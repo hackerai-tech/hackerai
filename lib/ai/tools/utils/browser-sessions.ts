@@ -43,9 +43,9 @@ type BrowserSession = {
   keepalive?: Promise<void>;
 };
 
-// The native daemon closes a browser after 15 idle minutes, well inside the
-// owner's lifetime. Only states where a human holds the page are kept alive.
-const HANDOFF_KEEPALIVE_INTERVAL_MS = 5 * 60 * 1000;
+// The native daemon closes an idle browser after AGENT_BROWSER_IDLE_TIMEOUT_MS
+// (6 minutes). Ping every 2 minutes while a human holds the page for a 3x margin.
+export const HANDOFF_KEEPALIVE_INTERVAL_MS = 2 * 60 * 1000;
 const HANDOFF_KEEPALIVE_STATES = new Set(["waiting", "human", "recovery"]);
 
 // The abandonment close is idempotent; retry only it, never browser/tool work.

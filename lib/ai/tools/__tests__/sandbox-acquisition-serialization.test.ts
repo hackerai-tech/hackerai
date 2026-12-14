@@ -719,4 +719,58 @@ describe("sandbox acquisition serialization", () => {
       setHandlerSpy.mockRestore();
     }
   });
+
+  it("pauses the run lease heartbeat and releases E2B idle lease during waits, then restarts after resume", async () => {
+    const stopFirst = jest.fn(async () => {});
+    const stopSecond = jest.fn(async () => {});
+    mockStartLeaseHeartbeat
+      .mockReturnValueOnce({ stop: stopFirst })
+      .mockReturnValueOnce({ stop: stopSecond });
+    const e2bSandbox = { provider: "e2b", sandboxId: "e2b-wait" };
+    mockIsE2BSandbox.mockImplementation((s: unknown) => s === e2bSandbox);
+
+    const created = createTools(
+      "user-1",
+      "chat-1",
+      {} as never,
+      "agent",
+      {} as never,
+      undefined,
+      true,
+      undefined,
+      "e2b",
+      "service-key",
+      undefined,
+      undefined,
+      "pro",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "run-wait",
+      undefined,
+      { keepE2BLeaseAliveForRun: true },
+    );
+
+    mockTrackSandboxUsage?.(e2bSandbox);
+    expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(1);
+
+    await created.suspendE2BSandboxLeaseForWait();
+    expect(stopFirst).toHaveBeenCalledTimes(1);
+    expect(mockReleaseIdleLease).toHaveBeenCalledWith(e2bSandbox);
+
+    // Nested wait does not restart the heartbeat prematurely when only one resumes.
+    await created.suspendE2BSandboxLeaseForWait();
+    created.resumeE2BSandboxLeaseAfterWait();
+    expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(1);
+
+    created.resumeE2BSandboxLeaseAfterWait();
+    expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(2);
+
+    await created.stopE2BSandboxRunLeaseHeartbeat();
+    expect(stopSecond).toHaveBeenCalledTimes(1);
+  });
 });

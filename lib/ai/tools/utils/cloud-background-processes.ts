@@ -37,6 +37,10 @@ export type CloudBackgroundProcess = {
   startedAt: number;
   label: string;
   logPath: string;
+  /** Total resident memory (KiB) across the process session, if observed. */
+  rssKb?: number;
+  /** Total CPU percentage across the process session, if observed. */
+  cpuPct?: number;
 };
 
 export type CloudBackgroundStartResult =
@@ -76,7 +80,8 @@ function registryPrelude(): string {
     `mkdir -p "$d" && chmod 700 "$d" || exit 70`,
     `exec 9>"$d/.lock"; flock -w 10 9 || exit 71`,
     `alive() { p=$(cat "$d/$1.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null && grep -qaF -- "$d/$1.sh" "/proc/$p/cmdline" 2>/dev/null; }`,
-    `list() { for f in "$d"/bg-*.pid; do [ -e "$f" ] || continue; i=$(basename "$f" .pid); if alive "$i"; then printf '${MARKER} running\\t%s\\t%s\\t%s\\t%s\\n' "$i" "$(cat "$d/$i.pid")" "$(cat "$d/$i.started" 2>/dev/null)" "$(head -c 400 "$d/$i.label" 2>/dev/null | tr -d '\\n\\t')"; elif [ -n "$(find "$f" -mtime +${RETENTION_DAYS} 2>/dev/null)" ]; then rm -f "$d/$i".*; fi; done; }`,
+    `usage() { LC_ALL=C ps -o rss=,pcpu= -s "$1" 2>/dev/null | LC_ALL=C awk 'NF>=2 {r+=$1; c+=$2; n++} END {if (n>0) printf "%d\\t%.1f", r, c}'; }`,
+    `list() { for f in "$d"/bg-*.pid; do [ -e "$f" ] || continue; i=$(basename "$f" .pid); if alive "$i"; then p=$(cat "$d/$i.pid"); u=$(usage "$p"); if [ -n "$u" ]; then printf '${MARKER} running\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$i" "$p" "$(cat "$d/$i.started" 2>/dev/null)" "$(head -c 400 "$d/$i.label" 2>/dev/null | tr -d '\\n\\t')" "$u"; else printf '${MARKER} running\\t%s\\t%s\\t%s\\t%s\\n' "$i" "$p" "$(cat "$d/$i.started" 2>/dev/null)" "$(head -c 400 "$d/$i.label" 2>/dev/null | tr -d '\\n\\t')"; fi; elif [ -n "$(find "$f" -mtime +${RETENTION_DAYS} 2>/dev/null)" ]; then rm -f "$d/$i".*; fi; done; }`,
   ].join("\n");
 }
 
@@ -123,17 +128,40 @@ export function parseCloudBackgroundRows(
 ): CloudBackgroundProcess[] {
   const processes: CloudBackgroundProcess[] = [];
   for (const line of stdout.split("\n")) {
-    const [marker, id, pid, startedAt, label = ""] = line.split("\t");
+    const [marker, id, pid, startedAt, label = "", rssRaw, cpuRaw] =
+      line.split("\t");
     if (marker !== `${MARKER} running` || !ID_PATTERN.test(id ?? "")) continue;
     const parsedPid = Number(pid);
     if (!Number.isSafeInteger(parsedPid) || parsedPid <= 0) continue;
     const parsedStartedAt = Number(startedAt);
+    const parsedRss =
+      rssRaw !== undefined && /^\d+$/.test(rssRaw) ? Number(rssRaw) : undefined;
+    const rssKb =
+      parsedRss !== undefined &&
+      Number.isSafeInteger(parsedRss) &&
+      parsedRss >= 0 &&
+      parsedRss <= 1_000_000_000
+        ? parsedRss
+        : undefined;
+    const parsedCpu =
+      cpuRaw !== undefined && /^\d+(?:\.\d+)?$/.test(cpuRaw)
+        ? Number(cpuRaw)
+        : undefined;
+    const cpuPct =
+      parsedCpu !== undefined &&
+      Number.isFinite(parsedCpu) &&
+      parsedCpu >= 0 &&
+      parsedCpu <= 10_000
+        ? Math.round(parsedCpu * 10) / 10
+        : undefined;
     processes.push({
       id,
       pid: parsedPid,
       startedAt: Number.isSafeInteger(parsedStartedAt) ? parsedStartedAt : 0,
       label: cloudBackgroundLabel(label),
       logPath: cloudBackgroundLogPath(id),
+      ...(rssKb !== undefined ? { rssKb } : {}),
+      ...(cpuPct !== undefined ? { cpuPct } : {}),
     });
     if (processes.length >= MAX_CLOUD_BACKGROUND_PROCESSES * 2) break;
   }
@@ -231,10 +259,21 @@ export async function listCloudBackgroundProcesses(
 const formatStartedAt = (startedAt: number) =>
   startedAt > 0 ? new Date(startedAt).toISOString() : "unknown";
 
+const formatMemory = (rssKb: number) =>
+  rssKb >= 1024 ? `${Math.round(rssKb / 1024)} MB RAM` : `${rssKb} KB RAM`;
+
 export function describeCloudBackgroundProcess(
   process: CloudBackgroundProcess,
 ): string {
-  return `- ${process.id} (PID ${process.pid}, started ${formatStartedAt(process.startedAt)}): ${process.label} — log ${process.logPath}`;
+  const details = [
+    `PID ${process.pid}`,
+    `started ${formatStartedAt(process.startedAt)}`,
+    ...(process.rssKb !== undefined ? [formatMemory(process.rssKb)] : []),
+    ...(process.cpuPct !== undefined
+      ? [`${process.cpuPct.toFixed(1)}% CPU`]
+      : []),
+  ];
+  return `- ${process.id} (${details.join(", ")}): ${process.label} — log ${process.logPath}`;
 }
 
 export function formatCloudBackgroundStarted(
@@ -266,7 +305,7 @@ export function formatCloudBackgroundInventory(
   const shown = processes.slice(0, MAX_CLOUD_BACKGROUND_PROCESSES);
   return [
     "<cloud_background_processes>",
-    "These background processes started earlier are still running in the cloud sandbox. Reuse them instead of starting duplicates; read output from each log file, and stop one with `kill -- -<PID>` when it is no longer needed.",
+    "These background processes started earlier are still running in the cloud sandbox. Reuse them instead of starting duplicates; read output from each log file, and stop unneeded or resource-heavy processes with `kill -- -<PID>` to free sandbox memory and CPU.",
     ...shown.map(describeCloudBackgroundProcess),
     ...(processes.length > shown.length
       ? [`- …and ${processes.length - shown.length} more`]

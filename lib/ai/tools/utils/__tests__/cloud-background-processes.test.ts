@@ -106,6 +106,32 @@ describe("cloud background inventory", () => {
     expect(onOutcome).toHaveBeenCalledWith("listed", 2);
   });
 
+  test("surfaces parsed RSS and CPU usage while ignoring malformed untrusted metrics", async () => {
+    const { manager } = makeManager({
+      stdout: [
+        `${row(1, "python3 server.py")}\t131072\t14.5`,
+        `${row(2, "sleep 60")}\t512\t0.0`,
+        `${row(3, "injected")}\tnot-a-number\t999999`,
+      ].join("\n"),
+    });
+
+    const reminder = await getCloudBackgroundInventoryReminder({
+      sandboxManager: manager,
+      messages: [backgroundStart("bg-00000001"), userTurn],
+      timeoutMs: 1_000,
+    });
+
+    expect(reminder).toContain(
+      "- bg-00000001 (PID 41, started 2023-11-14T22:13:21.000Z, 128 MB RAM, 14.5% CPU): python3 server.py — log /tmp/hackerai-background/bg-00000001.log",
+    );
+    expect(reminder).toContain(
+      "- bg-00000002 (PID 42, started 2023-11-14T22:13:22.000Z, 512 KB RAM, 0.0% CPU): sleep 60 — log /tmp/hackerai-background/bg-00000002.log",
+    );
+    expect(reminder).toContain(
+      "- bg-00000003 (PID 43, started 2023-11-14T22:13:23.000Z): injected — log /tmp/hackerai-background/bg-00000003.log",
+    );
+  });
+
   test("keeps the reminder bounded when the registry holds more than the cap", async () => {
     const { manager } = makeManager({
       stdout: Array.from({ length: 9 }, (_, i) =>

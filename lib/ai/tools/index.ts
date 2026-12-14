@@ -209,6 +209,7 @@ export const createTools = (
   // Set by run-end cleanup. A slow acquisition that publishes afterwards (for
   // example the turn-start background inventory) must not keep a lease alive.
   let runLeaseClosed = false;
+  let suspendedE2BLeaseWaitCount = 0;
   let currentModelName = modelName;
   let sandboxOperationQueue: Promise<void> = Promise.resolve();
   let pendingSandbox: Promise<AnySandbox> | null = null;
@@ -253,7 +254,11 @@ export const createTools = (
         // Let the late client's sandbox auto-pause instead of holding the
         // acquisition lease; the run has already released its own.
         void releaseE2BSandboxIdleLeaseBestEffort(newSandbox);
-      } else if (runtimePolicy.keepE2BLeaseAliveForRun && !runLeaseHeartbeat) {
+      } else if (
+        runtimePolicy.keepE2BLeaseAliveForRun &&
+        !runLeaseHeartbeat &&
+        suspendedE2BLeaseWaitCount === 0
+      ) {
         runLeaseHeartbeat = startE2BSandboxLeaseHeartbeat(
           () => lastE2BSandbox,
           "run_heartbeat",
@@ -645,9 +650,43 @@ export const createTools = (
 
   const stopE2BSandboxRunLeaseHeartbeat = async (): Promise<void> => {
     runLeaseClosed = true;
+    suspendedE2BLeaseWaitCount = 0;
     const heartbeat = runLeaseHeartbeat;
     runLeaseHeartbeat = null;
     await heartbeat?.stop();
+  };
+
+  /**
+   * Pause the run-level lease heartbeat and shorten E2B's remaining idle tail
+   * right before Trigger suspends for human input or tool approval.
+   */
+  const suspendE2BSandboxLeaseForWait = async (): Promise<void> => {
+    if (runLeaseClosed) return;
+    suspendedE2BLeaseWaitCount += 1;
+    const heartbeat = runLeaseHeartbeat;
+    runLeaseHeartbeat = null;
+    await heartbeat?.stop();
+    if (lastE2BSandbox && !runLeaseClosed) {
+      await releaseE2BSandboxIdleLeaseBestEffort(lastE2BSandbox);
+    }
+  };
+
+  const resumeE2BSandboxLeaseAfterWait = (): void => {
+    if (suspendedE2BLeaseWaitCount > 0) {
+      suspendedE2BLeaseWaitCount -= 1;
+    }
+    if (
+      suspendedE2BLeaseWaitCount === 0 &&
+      !runLeaseClosed &&
+      runtimePolicy.keepE2BLeaseAliveForRun &&
+      lastE2BSandbox &&
+      !runLeaseHeartbeat
+    ) {
+      runLeaseHeartbeat = startE2BSandboxLeaseHeartbeat(
+        () => lastE2BSandbox,
+        "run_heartbeat",
+      );
+    }
   };
 
   return {
@@ -685,6 +724,8 @@ export const createTools = (
     getSandboxSessionUsage,
     releaseE2BSandboxIdleLease,
     stopE2BSandboxRunLeaseHeartbeat,
+    suspendE2BSandboxLeaseForWait,
+    resumeE2BSandboxLeaseAfterWait,
     setCurrentModelName,
     getToolsForModel,
     renewFileViewPreviewImageUrls: fileViewPreviewUrls?.renewProviderMessages,

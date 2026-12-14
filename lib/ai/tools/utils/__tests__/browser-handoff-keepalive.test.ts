@@ -5,7 +5,9 @@ import { z } from "zod";
 import {
   BROWSER_SESSION_MAX_LIFETIME_MS,
   BrowserSessions,
+  HANDOFF_KEEPALIVE_INTERVAL_MS,
 } from "../browser-sessions";
+import { AGENT_BROWSER_IDLE_TIMEOUT_MS } from "../agent-browser-runtime";
 
 const mockQuery = jest.fn();
 const mockMutation = jest.fn();
@@ -14,8 +16,8 @@ jest.mock("@/lib/db/convex-client", () => ({
 }));
 jest.mock("@/lib/posthog/server", () => ({ phLogger: { info: jest.fn() } }));
 
-// The native daemon closes an idle browser after 15 minutes.
-const KEEPALIVE_MS = 5 * 60 * 1000;
+// Keepalive must run comfortably inside the native daemon idle timeout.
+const KEEPALIVE_MS = HANDOFF_KEEPALIVE_INTERVAL_MS;
 const scope = {
   userId: "owner",
   chatId: "chat",
@@ -68,8 +70,14 @@ beforeEach(() => {
 });
 afterEach(() => jest.useRealTimers());
 
+it("keeps handoff keepalive well inside the idle browser timeout", () => {
+  expect(HANDOFF_KEEPALIVE_INTERVAL_MS).toBeLessThan(
+    AGENT_BROWSER_IDLE_TIMEOUT_MS / 2,
+  );
+});
+
 it.each(["waiting", "human", "recovery"])(
-  "keeps the %s browser alive immediately, then every five minutes until resume",
+  "keeps the %s browser alive immediately, then every keepalive interval until resume",
   async (state) => {
     const { sessions, run } = await owner();
     mockQuery.mockResolvedValue(held(state));

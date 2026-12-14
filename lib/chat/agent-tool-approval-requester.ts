@@ -248,6 +248,8 @@ export const buildAgentToolApprovalRequester = ({
   resolveSandboxIdentity,
   workingDirectory,
   beforeSuspend,
+  onWaitSuspend,
+  onWaitResume,
   revalidateAfterSuspend,
   revalidateAfterAutoReview,
   autoReviewAssignment,
@@ -286,6 +288,10 @@ export const buildAgentToolApprovalRequester = ({
   resolveSandboxIdentity: () => Promise<AgentApprovalSandboxIdentity>;
   workingDirectory?: string;
   beforeSuspend?: () => Promise<void>;
+  /** Best-effort hook run right before entering durable approval wait. */
+  onWaitSuspend?: () => Promise<void>;
+  /** Paired hook run once the durable approval wait exits. */
+  onWaitResume?: () => void;
   revalidateAfterSuspend: (
     input: AgentToolApprovalInputRecord,
   ) => Promise<void>;
@@ -524,6 +530,7 @@ export const buildAgentToolApprovalRequester = ({
         reason: APPROVAL_EXPIRED_REASON,
       };
     };
+    let waitLeaseSuspended = false;
     try {
       const sandboxIdentity = await resolveSandboxIdentity();
       // A grant reflects an earlier choice; flagged host commands need a fresh
@@ -904,6 +911,14 @@ export const buildAgentToolApprovalRequester = ({
         send: (record: unknown) => sessionInput.send(record),
       };
       let approvalWaitCounted = false;
+      if (!signal.aborted && onWaitSuspend) {
+        waitLeaseSuspended = true;
+        try {
+          await onWaitSuspend();
+        } catch {
+          // Best-effort lease shortening must never abort an approval wait.
+        }
+      }
       while (!signal.aborted) {
         const approvalWaitStartedAt = Date.now();
         activeRuntimeBudget.pause();
@@ -1145,6 +1160,10 @@ export const buildAgentToolApprovalRequester = ({
         reason: "The Agent run was stopped before approval was received.",
       };
     } finally {
+      if (waitLeaseSuspended) {
+        waitLeaseSuspended = false;
+        onWaitResume?.();
+      }
       completeAutoReviewLifecycle("dismissed");
       // The queued request starts only after these bounded release attempts.
       if (approvalPendingMarked) {
