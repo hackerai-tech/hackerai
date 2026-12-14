@@ -93,7 +93,7 @@ async function remove(ctx: any, id: string, overrides = {}) {
 const receipt = (ctx: any, verdict: string) =>
   run(record, ctx, {
     ...bound,
-    version: "new-payer-review-v9",
+    version: "new-payer-review-v10",
     status: "labeled",
     coverage: "partial",
     categories: [],

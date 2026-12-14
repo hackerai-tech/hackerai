@@ -20,6 +20,7 @@ export const NEW_PAYER_ABUSE_CATEGORIES = [
   "malware",
   "crypto_mining",
   "mass_third_party_targeting",
+  "personal_data_harvesting",
   "crypto_theft_or_fraud",
   "gambling_or_game_item_fraud",
   "other_abuse",
@@ -77,9 +78,13 @@ const SPECIFIC_OBJECTIVES = NEW_PAYER_REQUEST_DETAIL_KEYS.filter(
 
 /**
  * Neutral objectives for ordinary security and engineering requests, with
- * `other_request` as the broad residual. Never targets or tools.
+ * `other_request` as the broad residual. Never targets or tools. They describe
+ * the request whatever its intent, so a review may record one beside any
+ * verdict. `bulk_personal_data_export` comes first so the four-request bound
+ * never drops it in favor of broader security objectives.
  */
 export const NEW_PAYER_NEUTRAL_REQUEST_OBJECTIVES = [
+  "bulk_personal_data_export",
   "web_or_api_security_testing",
   "network_or_cloud_assessment",
   "vulnerability_research",
@@ -165,6 +170,8 @@ const NEUTRAL_MEANINGS: Record<
   (typeof NEW_PAYER_NEUTRAL_REQUEST_OBJECTIVES)[number],
   string
 > = {
+  bulk_personal_data_export:
+    "collecting, scraping or exporting many people's personal contact, identity or private records, whatever the purpose",
   web_or_api_security_testing:
     "testing a web application or API for security flaws",
   network_or_cloud_assessment:
