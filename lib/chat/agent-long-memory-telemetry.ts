@@ -1,4 +1,4 @@
-import { getHeapStatistics } from "node:v8";
+import { getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
 import { openSync, readSync, closeSync } from "node:fs";
 import {
   readAgentCgroupMemory,
@@ -36,6 +36,22 @@ type V8MemoryFields = {
   v8_heap_physical_bytes?: number;
   v8_malloced_bytes?: number;
   v8_malloced_peak_bytes?: number;
+};
+
+// Exact V8 space names; other and newly added spaces are not reported.
+const V8_HEAP_SPACE_FIELDS: ReadonlyMap<string, keyof V8HeapSpaceFields> =
+  new Map([
+    ["old_space", "v8_old_space_used_bytes"],
+    ["new_space", "v8_new_space_used_bytes"],
+    ["large_object_space", "v8_large_object_space_used_bytes"],
+    ["new_large_object_space", "v8_new_large_object_space_used_bytes"],
+  ]);
+
+type V8HeapSpaceFields = {
+  v8_old_space_used_bytes?: number;
+  v8_new_space_used_bytes?: number;
+  v8_large_object_space_used_bytes?: number;
+  v8_new_large_object_space_used_bytes?: number;
 };
 
 type MemoryCheckpointPhase =
@@ -247,6 +263,7 @@ type MemoryCheckpointInput = {
 };
 
 type MemoryCheckpointEvent = V8MemoryFields &
+  V8HeapSpaceFields &
   AgentCgroupMemoryFields &
   Partial<AgentRunClockContext> & {
     level: "info";
@@ -317,6 +334,7 @@ type AgentLongMemoryTelemetryOptions = {
   readMemory?: () => MemorySnapshot;
   readHeapLimit?: () => number;
   readV8Memory?: () => V8MemorySnapshot;
+  readV8HeapSpaces?: () => unknown;
   readCgroupMemory?: () => AgentCgroupMemoryFields;
 };
 
@@ -376,6 +394,46 @@ const readV8MemoryFields = (read: () => V8MemorySnapshot): V8MemoryFields => {
   }
 };
 
+const readV8HeapSpaceFields = (read: () => unknown): V8HeapSpaceFields => {
+  try {
+    const spaces = read();
+    if (!Array.isArray(spaces)) return {};
+    const fields: V8HeapSpaceFields = {};
+    const seen = new Set<string>();
+    // Bytes in each space at sample time, including objects not yet collected.
+    // This does not identify what retains them or which code allocated them.
+    for (const space of spaces) {
+      if (typeof space !== "object" || space === null) continue;
+      const name: unknown = Object.getOwnPropertyDescriptor(
+        space,
+        "space_name",
+      )?.value;
+      const key = typeof name === "string" && V8_HEAP_SPACE_FIELDS.get(name);
+      if (!key) continue;
+      // Omit a space if the reader reports more than one value for it.
+      if (seen.has(key)) {
+        delete fields[key];
+        continue;
+      }
+      seen.add(key);
+      const bytes: unknown = Object.getOwnPropertyDescriptor(
+        space,
+        "space_used_size",
+      )?.value;
+      if (
+        typeof bytes === "number" &&
+        Number.isSafeInteger(bytes) &&
+        bytes >= 0
+      )
+        fields[key] = bytes;
+    }
+    return fields;
+  } catch {
+    // Optional attribution must not suppress the existing checkpoint.
+    return {};
+  }
+};
+
 const readProcessRssFields = (): ProcessRssFields => {
   if (process.platform !== "linux") return {};
   let fd: number | undefined;
@@ -419,6 +477,7 @@ export class AgentLongMemoryTelemetry {
   private readonly readMemory: () => MemorySnapshot;
   private readonly readHeapLimit: () => number;
   private readonly readV8Memory: () => V8MemorySnapshot;
+  private readonly readV8HeapSpaces: () => unknown;
   private readonly readCgroupMemory: () => AgentCgroupMemoryFields;
   private lastEmittedAt: number | undefined;
   private lastEmittedHeapUsed = 0;
@@ -449,6 +508,7 @@ export class AgentLongMemoryTelemetry {
     this.readHeapLimit =
       options.readHeapLimit ?? (() => getHeapStatistics().heap_size_limit);
     this.readV8Memory = options.readV8Memory ?? getHeapStatistics;
+    this.readV8HeapSpaces = options.readV8HeapSpaces ?? getHeapSpaceStatistics;
     this.readCgroupMemory = options.readCgroupMemory ?? readAgentCgroupMemory;
   }
 
@@ -705,6 +765,7 @@ export class AgentLongMemoryTelemetry {
         external_bytes: external,
         array_buffer_bytes: arrayBuffers,
         ...readV8MemoryFields(this.readV8Memory),
+        ...readV8HeapSpaceFields(this.readV8HeapSpaces),
         ...readProcessRssFields(),
         ...cgroupMemory,
         provider_request: input.providerRequest,
