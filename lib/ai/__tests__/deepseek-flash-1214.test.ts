@@ -6,7 +6,11 @@ jest.mock("@/lib/posthog/server", () => ({
 }));
 
 import { createOpenRouterPatchFetch } from "../providers";
-import { withFlashRoutingUser } from "@/lib/experiments/deepseek-flash-1214";
+import {
+  flashChatDispatch,
+  recordFlashExposure,
+  withFlashRoutingUser,
+} from "@/lib/experiments/deepseek-flash-1214";
 import {
   getPostHogFeatureFlagVariantForUser,
   phLogger,
@@ -18,13 +22,17 @@ const glm = "z-ai/glm-5.3-flash";
 const pro = "deepseek/deepseek-v4-pro-0813";
 const flag = jest.mocked(getPostHogFeatureFlagVariantForUser);
 const endpoint = "https://openrouter.ai/api/v1/chat/completions";
-async function dispatch(body: Record<string, unknown>) {
+async function dispatch(body: Record<string, unknown>, state = {}) {
   const send = jest.fn(
     async (_url: unknown, _init?: RequestInit) => new Response("{}"),
   );
-  await createOpenRouterPatchFetch(send)(endpoint, {
-    body: JSON.stringify(body),
-  });
+  await flashChatDispatch.run(
+    (variant) => recordFlashExposure(state, String(body.user), variant),
+    () =>
+      createOpenRouterPatchFetch(send)(endpoint, {
+        body: JSON.stringify(body),
+      }),
+  );
   return JSON.parse(String(send.mock.calls[0][1]?.body));
 }
 
@@ -52,10 +60,11 @@ it("sends the assigned snapshot first, then 1017 before other eligible fallbacks
     sendFeatureFlagEvents: false,
   });
   expect(phLogger.event).toHaveBeenCalledWith(
-    "deepseek_flash_request_sent",
+    "$experiment_exposure",
     expect.objectContaining({
       "$feature/deepseek_flash_1214": "test",
-      configured_model: next,
+      $feature_flag: "deepseek_flash_1214",
+      $feature_flag_response: "test",
     }),
   );
   expect(JSON.stringify(jest.mocked(phLogger.event).mock.calls)).not.toContain(
@@ -99,6 +108,15 @@ it("leaves control, disabled, and unavailable decisions on the established route
   expect(phLogger.event).toHaveBeenCalledTimes(1);
 });
 
+it("counts a multi-step chat once and gives another chat its own exposure", async () => {
+  const state = {};
+  const body = { model: baseline, user: "multi-step" };
+  await dispatch(body, state);
+  await dispatch(body, state);
+  expect(phLogger.event).toHaveBeenCalledTimes(1);
+  await dispatch(body, {});
+  expect(phLogger.event).toHaveBeenCalledTimes(2);
+});
 it("propagates the actual primary to the runner even when 1017 served the response", async () => {
   const send = jest.fn(async () => Response.json({ model: baseline }));
   const response = await createOpenRouterPatchFetch(send)(endpoint, {

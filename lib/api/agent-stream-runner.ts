@@ -1,4 +1,8 @@
 import {
+  recordFlashExposure,
+  type FlashExposure,
+} from "@/lib/experiments/deepseek-flash-1214";
+import {
   INFERENCE_MAX_IMAGES_PER_REQUEST,
   isInferenceCyberModel,
 } from "@/lib/ai/inference";
@@ -518,6 +522,7 @@ export const retryUsesDifferentModel = (
 // ---------------------------------------------------------------------------
 
 export type AgentStreamState = {
+  flashExposure?: FlashExposure;
   compactionPolicy?: CompactionModelPolicy;
   /** Prepared-compaction experiment decision, evaluated at most once per run. */
   preparedCompactionVariant?: Promise<PreparedCompactionVariant | undefined>;
@@ -1363,6 +1368,8 @@ export async function createAgentStream(
           ? withProviderModelHistory(attemptModel, {
               configured: activeStepModelName,
               generationStep: stepIndex + 1,
+              onFlashDispatch: (variant) =>
+                recordFlashExposure(state, ctx.userId, variant),
               onStart: (entry) => {
                 ctx.chatLogger?.recordProviderModelCall(entry);
                 if (countMaxAdapterCalls && !abortSignal.aborted) {
@@ -3960,6 +3967,15 @@ export async function createAgentStream(
             utf16Units: part.delta.length,
           });
         }
+      }
+      if (
+        state.flashExposure &&
+        state.flashExposure.firstChunkMs === undefined
+      ) {
+        state.flashExposure.firstChunkMs = Math.max(
+          0,
+          Date.now() - state.flashExposure.startedAt,
+        );
       }
       ctx.onModelChunk?.();
       if (chunk.chunk.type === "text-delta") {

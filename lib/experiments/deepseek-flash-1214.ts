@@ -18,6 +18,34 @@ export function withFlashRoutingUser<T>(userId: string, run: () => T): T {
   return privateUser.run(userId, run);
 }
 
+export type FlashExposure = {
+  variant: "control" | "test";
+  startedAt: number;
+  firstChunkMs?: number;
+};
+
+// Bind a provider dispatch to its own Ask or Agent request. The same request
+// may stream many steps, retry, or run alongside another chat for this user.
+export const flashChatDispatch = new AsyncLocalStorage<
+  (variant: FlashExposure["variant"]) => void
+>();
+
+export function recordFlashExposure(
+  state: { flashExposure?: FlashExposure },
+  userId: string,
+  variant: FlashExposure["variant"],
+) {
+  if (state.flashExposure) return;
+  state.flashExposure = { variant, startedAt: Date.now() };
+  phLogger.event("$experiment_exposure", {
+    userId,
+    $feature_flag: FLASH_SNAPSHOT_FLAG,
+    $feature_flag_response: variant,
+    [`$feature/${FLASH_SNAPSHOT_FLAG}`]: variant,
+    $process_person_profile: false,
+  });
+}
+
 const isBaseline = (slug: unknown) =>
   slug === DEEPSEEK_1017_SLUG || slug === DEEPSEEK_1017_CANONICAL_SLUG;
 
@@ -80,17 +108,10 @@ export async function routeFlashSnapshot(body: Record<string, unknown>) {
       routed = { ...body, models: chain };
     }
   }
-  const recordDispatch =
-    primary && !localUser
-      ? () => {
-          phLogger.event("deepseek_flash_request_sent", {
-            userId,
-            [`$feature/${FLASH_SNAPSHOT_FLAG}`]: variant,
-            configured_model: routed.model,
-            streaming: body.stream === true,
-            $process_person_profile: false,
-          });
-        }
-      : undefined;
-  return { body: routed, recordDispatch };
+  const observe =
+    primary && !localUser ? flashChatDispatch.getStore() : undefined;
+  return {
+    body: routed,
+    recordDispatch: observe ? () => observe(variant) : undefined,
+  };
 }

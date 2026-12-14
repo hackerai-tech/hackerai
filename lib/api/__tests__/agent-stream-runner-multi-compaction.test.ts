@@ -1507,12 +1507,14 @@ describe("createAgentStream repeated compaction", () => {
   });
 
   it.each([
-    ["deepseek/deepseek-v4.1-flash-1214", true],
-    ["deepseek/deepseek-v4.1-flash-20261214", true],
-    ["z-ai/glm-5.3-flash", false],
-  ])(
-    "keeps 1017 route history when %s serves the step: %s",
-    async (servedModelId, keepsHistory) => {
+    ["deepseek/deepseek-v4.1-flash-1214", true, true, false],
+    ["deepseek/deepseek-v4.1-flash-20261214", true, true, false],
+    ["deepseek/deepseek-v4.1-flash-20261017", true, true, true],
+    ["deepseek/deepseek-v4.1-flash-20261017", true, false, false],
+    ["z-ai/glm-5.3-flash", false, false, undefined],
+  ] as const)(
+    "attributes %s to Flash history=%s, requested 1214=%s and fallback=%s",
+    async (servedModelId, keepsHistory, treatment, recovered) => {
       mockHistoryFlag.mockResolvedValue(true);
       const route = "deepseek/deepseek-v4.1-flash-1017";
       const state = initAgentStreamState([uiMessage("initial", "Request")], {
@@ -1539,6 +1541,9 @@ describe("createAgentStream repeated compaction", () => {
       stream.experimental_onStepStart({ model: { modelId: route } });
       const response = {
         modelId: servedModelId,
+        headers: treatment
+          ? { "x-hackerai-flash-primary": "deepseek/deepseek-v4.1-flash-1214" }
+          : {},
         messages: [{ role: "assistant", content: "Done" }],
       };
       await stream.onStepFinish({ response });
@@ -1548,6 +1553,7 @@ describe("createAgentStream repeated compaction", () => {
         keepsHistory ? undefined : "response_model",
       );
       expect(mockSaveHistory).toHaveBeenCalledTimes(keepsHistory ? 1 : 0);
+      if (keepsHistory) expect(state.fallbackServed).toBe(recovered);
     },
   );
 
