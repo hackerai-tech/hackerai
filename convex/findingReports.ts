@@ -41,6 +41,7 @@ import {
 } from "../lib/schedules/report-chat";
 import { retestReminderMessage } from "../lib/schedules/retest-reminder";
 import {
+  AGENT_CAPACITY_MESSAGE,
   MAX_ACTIVE_AGENT_SCHEDULES,
   validateAgentPrompt,
   validateAgentTiming,
@@ -82,9 +83,7 @@ function assertAgentCapacity(
       row.prompt !== undefined && row.state === "active" && row._id !== except,
   ).length;
   if (active >= MAX_ACTIVE_AGENT_SCHEDULES)
-    throw new ConvexError(
-      `You can have ${MAX_ACTIVE_AGENT_SCHEDULES} active Agent tasks. Pause or archive one first.`,
-    );
+    throw new ConvexError(AGENT_CAPACITY_MESSAGE);
 }
 
 async function getOwnedSchedule(

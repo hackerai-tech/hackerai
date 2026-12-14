@@ -1,3 +1,4 @@
+import { MAX_SEARCH_LENGTH, normalizeSearchText } from "./lib/searchText";
 import {
   FINDING_DEDUPE_GROUP_LIMIT,
   FINDING_DEDUPE_GROUP_MAX_BYTES,
@@ -45,7 +46,6 @@ import {
 import { getFindingDisposition } from "../lib/findings/disposition";
 import type { Doc } from "./_generated/dataModel";
 
-const MAX_SEARCH_LENGTH = 200;
 const MAX_FINDING_SOURCE_CHATS = 500;
 // Count reads stay well inside one query's read budget. The row bound is also
 // below the search index's maximum result set.
@@ -887,7 +887,7 @@ export const listFindings = query({
           "Choose a project or source chat filter, not both",
         );
     }
-    const search = args.search?.trim().slice(0, MAX_SEARCH_LENGTH);
+    const search = normalizeSearchText(args.search);
     let result: PaginationResult<Doc<"findings">>;
 
     if (search) {
@@ -1015,7 +1015,7 @@ export const getFindingCounts = query({
       )
         return counts;
     }
-    const search = args.search?.trim().slice(0, MAX_SEARCH_LENGTH);
+    const search = normalizeSearchText(args.search);
     // The default list order (best matches for a search, otherwise newest
     // first), so a truncated count covers the findings that list shows first.
     const findings = search

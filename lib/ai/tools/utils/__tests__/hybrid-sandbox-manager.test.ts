@@ -1946,6 +1946,220 @@ describe("selected-computer failure diagnostics", () => {
       });
     },
   );
+
+  describe("stale legacy session host kind", () => {
+    const legacyId = "00000000-0000-4000-8000-000000000906";
+    const HOST_KEY = "selected_computer_stale_host_v1";
+
+    beforeEach(() => {
+      // Reliable presence with no online clients: only lastSeen decides.
+      process.env.CENTRIFUGO_WS_URL = "ws://relay.test";
+      process.env.CENTRIFUGO_TOKEN_SECRET = "test-secret";
+      const sub = Object.assign(new EventEmitter(), {
+        subscribe() {
+          queueMicrotask(() => sub.emit("subscribed"));
+        },
+        unsubscribe: jest.fn(),
+        presence: jest.fn(async () => ({ clients: {} })),
+      });
+      jest
+        .spyOn(Centrifuge.prototype, "newSubscription")
+        .mockReturnValue(sub as any);
+      jest.spyOn(Centrifuge.prototype, "connect").mockImplementation(() => {});
+      jest
+        .spyOn(Centrifuge.prototype, "disconnect")
+        .mockImplementation(() => {});
+    });
+
+    const staleLegacy = (overrides: Partial<ConnectionInfo> = {}) =>
+      makeConnection({ connectionId: legacyId, lastSeen: 1, ...overrides });
+
+    /** Drive the real manager's prompt-context lookup to its offline failure. */
+    async function promptContextFailure(
+      stored: ConnectionInfo[],
+      { preference = legacyId, resolvedTo = preference } = {},
+    ) {
+      mockConvexQuery.mockImplementation(
+        async (_ref: unknown, args: Record<string, unknown>) =>
+          "preference" in args ? resolvedTo : stored,
+      );
+      const manager = new HybridSandboxManager(
+        "user",
+        jest.fn(),
+        preference,
+        "key",
+      );
+      const error = await manager
+        .getSandboxContextForPrompt()
+        .catch((error) => error);
+      expect(error).toBeInstanceOf(ChatSDKError);
+      expect(error.metadata).toBeUndefined();
+      const wire = serializeChatSDKErrorForStream(error);
+      expect(wire).not.toContain("selected_computer_");
+      expect(wire).not.toContain("stale_host");
+      expect(JSON.stringify(error)).not.toContain("stale_host");
+      const diagnostics = selectedComputerFailureDiagnostics(error);
+      expect(diagnostics).toBeDefined();
+      return diagnostics!;
+    }
+
+    it.each([
+      [true, "desktop"],
+      [false, "non_desktop"],
+    ] as const)(
+      "records the exact stale legacy connection's isDesktop=%s as %s",
+      async (isDesktop, hostKind) => {
+        const diagnostics = await promptContextFailure([
+          staleLegacy({ isDesktop }),
+        ]);
+        expect(diagnostics).toEqual({
+          selected_computer_diagnostic_version: 1,
+          selected_computer_failure_phase: "prompt_context",
+          selected_computer_requested_kind: "legacy_session",
+          selected_computer_resolved_kind: "legacy_session",
+          selected_computer_registry_match: true,
+          selected_computer_quarantined_match: false,
+          selected_computer_stale_match: true,
+          selected_computer_other_available: false,
+          selected_computer_presence: "reliable",
+          [HOST_KEY]: hostKind,
+        });
+      },
+    );
+
+    it.each([
+      [true, "desktop"],
+      [false, "non_desktop"],
+    ] as const)(
+      "takes the kind from the selected host, not a different available host (selected isDesktop=%s)",
+      async (isDesktop, hostKind) => {
+        const diagnostics = await promptContextFailure([
+          staleLegacy({ isDesktop }),
+          makeConnection({
+            connectionId: "conn-other-available",
+            environmentId: "private-other",
+            isDesktop: !isDesktop,
+            lastSeen: Date.now(),
+          }),
+        ]);
+        expect(diagnostics).toMatchObject({
+          selected_computer_resolved_kind: "legacy_session",
+          selected_computer_registry_match: true,
+          selected_computer_stale_match: true,
+          selected_computer_other_available: true,
+          selected_computer_presence: "reliable",
+          [HOST_KEY]: hostKind,
+        });
+      },
+    );
+
+    it.each([
+      ["missing", undefined],
+      ["null", null],
+    ])(
+      "never infers a host kind when isDesktop is %s",
+      async (_label, isDesktop) => {
+        const connection = staleLegacy();
+        if (isDesktop === undefined) delete connection.isDesktop;
+        else (connection as { isDesktop: unknown }).isDesktop = isDesktop;
+        const diagnostics = await promptContextFailure([connection]);
+        expect(diagnostics).toMatchObject({
+          selected_computer_resolved_kind: "legacy_session",
+          selected_computer_registry_match: true,
+          selected_computer_stale_match: true,
+          selected_computer_presence: "reliable",
+        });
+        expect(diagnostics).not.toHaveProperty(HOST_KEY);
+      },
+    );
+
+    it.each([
+      [true, false],
+      [true, true],
+      [false, false],
+    ])(
+      "omits the host kind when several stored rows match (isDesktop %s and %s)",
+      async (first, second) => {
+        const diagnostics = await promptContextFailure([
+          staleLegacy({ isDesktop: first, createdAt: 1 }),
+          staleLegacy({ isDesktop: second, createdAt: 2 }),
+        ]);
+        expect(diagnostics).toMatchObject({
+          selected_computer_registry_match: true,
+          selected_computer_stale_match: true,
+          selected_computer_presence: "reliable",
+        });
+        expect(diagnostics).not.toHaveProperty(HOST_KEY);
+      },
+    );
+
+    it("omits the host kind when the legacy preference resolves to an environment", async () => {
+      const diagnostics = await promptContextFailure(
+        [
+          makeConnection({
+            connectionId: legacyId,
+            environmentId: "private-selected",
+            isDesktop: true,
+            lastSeen: 1,
+          }),
+        ],
+        { resolvedTo: "desktop-environment:private-selected" },
+      );
+      expect(diagnostics).toMatchObject({
+        selected_computer_requested_kind: "legacy_session",
+        selected_computer_resolved_kind: "desktop_environment",
+        selected_computer_registry_match: true,
+        selected_computer_stale_match: true,
+        selected_computer_presence: "reliable",
+      });
+      expect(diagnostics).not.toHaveProperty(HOST_KEY);
+    });
+
+    it("omits the host kind when no stored row matches the legacy session", async () => {
+      const diagnostics = await promptContextFailure([
+        makeConnection({
+          connectionId: "conn-unrelated-stale",
+          isDesktop: true,
+          lastSeen: 1,
+        }),
+      ]);
+      expect(diagnostics).toMatchObject({
+        selected_computer_resolved_kind: "legacy_session",
+        selected_computer_registry_match: false,
+        selected_computer_stale_match: false,
+        selected_computer_presence: "reliable",
+      });
+      expect(diagnostics).not.toHaveProperty(HOST_KEY);
+    });
+
+    it.each([
+      ["desktop-environment:private-selected", "desktop_environment"],
+      ["desktop", "desktop_alias"],
+    ])(
+      "omits the host kind for a stale non-legacy %s selection",
+      async (preference, kind) => {
+        const diagnostics = await promptContextFailure(
+          [
+            makeConnection({
+              connectionId: "conn-selected",
+              environmentId: "private-selected",
+              isDesktop: true,
+              lastSeen: 1,
+            }),
+          ],
+          { preference },
+        );
+        expect(diagnostics).toMatchObject({
+          selected_computer_requested_kind: kind,
+          selected_computer_resolved_kind: kind,
+          selected_computer_registry_match: true,
+          selected_computer_stale_match: true,
+          selected_computer_presence: "reliable",
+        });
+        expect(diagnostics).not.toHaveProperty(HOST_KEY);
+      },
+    );
+  });
 });
 
 describe("Agent connection interruption", () => {

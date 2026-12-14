@@ -1022,6 +1022,26 @@ export class HybridSandboxManager implements SandboxManager {
         );
       lookup.presence = "reliable";
       lookup.staleMatch = staleConnections.some(matchesSelection);
+      if (
+        lookup.staleMatch &&
+        lookup.requestedKind === "legacy_session" &&
+        lookup.resolvedKind === "legacy_session"
+      ) {
+        // A single stale session can identify its registration origin. Another
+        // available computer (or an ambiguous registry) cannot speak for it.
+        try {
+          const matches = storedConnections.filter(matchesSelection);
+          if (matches.length === 1) {
+            const flag = Object.getOwnPropertyDescriptor(
+              matches[0],
+              "isDesktop",
+            )?.value;
+            if (typeof flag === "boolean") lookup.staleIsDesktop = flag;
+          }
+        } catch {
+          // Missing diagnostic evidence must not change selection or retirement.
+        }
+      }
       lookup.otherAvailable = availableConnections.some(
         (connection) => !matchesSelection(connection),
       );

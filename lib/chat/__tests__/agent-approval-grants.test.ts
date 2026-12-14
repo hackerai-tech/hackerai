@@ -326,6 +326,8 @@ describe("agent approval grants", () => {
     ["privilege dispatcher", "sudo npm test"],
     ["timeout", "timeout 30 npm test"],
     ["GNU timeout", "gtimeout 30 npm test"],
+    ["macOS arch", "arch -arm64 npm test"],
+    ["absolute macOS arch", "/usr/bin/arch -arm64 npm test"],
     ["nohup", "nohup npm test"],
     ["nice", "nice -n 5 npm test"],
     ["setsid", "setsid npm test"],
@@ -363,6 +365,20 @@ describe("agent approval grants", () => {
           executable: "timeout",
           argv: ["timeout", "30"],
           targetPrefix: '["agent-command-prefix-v2",["timeout","30"]]',
+        },
+      ),
+    ).toBe(false);
+  });
+
+  it("does not reuse a stored arch prefix for a different command", () => {
+    expect(
+      matchesAgentApprovalTargetGrant(
+        request("terminal_execute", "arch -arm64 npm run build"),
+        {
+          kind: "terminal_command",
+          executable: "arch",
+          argv: ["arch", "-arm64"],
+          targetPrefix: '["agent-command-prefix-v2",["arch","-arm64"]]',
         },
       ),
     ).toBe(false);

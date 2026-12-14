@@ -64,6 +64,7 @@ describe("AllFilesDialog", () => {
 
   function cachedDialog(
     files: React.ComponentProps<typeof AllFilesDialog>["files"],
+    chatTitle = "Files",
   ) {
     return (
       <FileUrlCacheProvider
@@ -74,7 +75,7 @@ describe("AllFilesDialog", () => {
           open={true}
           onOpenChange={jest.fn()}
           files={files}
-          chatTitle="Files"
+          chatTitle={chatTitle}
         />
       </FileUrlCacheProvider>
     );
@@ -82,7 +83,8 @@ describe("AllFilesDialog", () => {
 
   const renderWithCache = (
     files: React.ComponentProps<typeof AllFilesDialog>["files"],
-  ) => render(cachedDialog(files));
+    chatTitle?: string,
+  ) => render(cachedDialog(files, chatTitle));
 
   describe("download integrity", () => {
     const originalFetch = global.fetch;
@@ -259,6 +261,69 @@ describe("AllFilesDialog", () => {
           Object.values(zip.files).map((file) => file.async("string")),
         ),
       ).toEqual(["alpha", "beta"]);
+    });
+
+    it.each([
+      ["accented Latin", "Café crème — résumé", "Café-crème-résumé.zip"],
+      [
+        "Cyrillic, CJK and combining marks",
+        "Отчёт по Café 東京 हिन्दी",
+        "Отчёт-по-Café-東京-हिन्दी.zip",
+      ],
+      [
+        "path, control and bidi characters",
+        "../..\\etc/passwd\u202E\u0000 <Отчёт>.exe",
+        "etcpasswd-Отчётexe.zip",
+      ],
+      [
+        "a mark that would be split from its letter",
+        `x${"á".repeat(30)}`,
+        `x${"á".repeat(24)}.zip`,
+      ],
+      [
+        "a surrogate pair at the cap",
+        "\u{2000B}".repeat(60),
+        `${"\u{2000B}".repeat(50)}.zip`,
+      ],
+    ])(
+      "names a batch archive from a title with %s",
+      async (_case, chatTitle, expected) => {
+        const names: string[] = [];
+        click.mockImplementation(function (this: HTMLAnchorElement) {
+          names.push(this.download);
+        });
+        (fetch as jest.Mock).mockResolvedValue(response("artifact"));
+        renderWithCache(files, chatTitle);
+        await screen.findAllByRole("button", { name: "Download file" });
+        fireEvent.click(screen.getByRole("button", { name: "Download files" }));
+        fireEvent.click(
+          screen.getByRole("button", { name: "Batch download (2)" }),
+        );
+        await waitFor(() => expect(names).toHaveLength(1));
+        expect(names[0]).toBe(expected);
+        expect(names[0]).toMatch(/^[^\\/\p{C}]+$/u);
+        expect(Buffer.byteLength(names[0])).toBeLessThanOrEqual(255);
+        expect(toast.success).toHaveBeenCalledWith(
+          `Download started: ${expected}`,
+          undefined,
+        );
+      },
+    );
+
+    it("falls back to a dated archive name when a title has no usable letters", async () => {
+      const names: string[] = [];
+      click.mockImplementation(function (this: HTMLAnchorElement) {
+        names.push(this.download);
+      });
+      (fetch as jest.Mock).mockResolvedValue(response("artifact"));
+      renderWithCache(files, "🔥/\u202E🔥");
+      await screen.findAllByRole("button", { name: "Download file" });
+      fireEvent.click(screen.getByRole("button", { name: "Download files" }));
+      fireEvent.click(
+        screen.getByRole("button", { name: "Batch download (2)" }),
+      );
+      await waitFor(() => expect(names).toHaveLength(1));
+      expect(names[0]).toMatch(/^task-files-\d{4}-\d{2}-\d{2}\.zip$/);
     });
 
     it("does not save a pending download after authentication is lost", async () => {

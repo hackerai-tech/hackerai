@@ -31,6 +31,10 @@ import {
 } from "@/lib/schedules/retest-reminder";
 import { validateSchedule } from "@/lib/schedules/recurrence";
 import {
+  rejectionReasonForMessage,
+  type ScheduleRejectionReason,
+} from "@/lib/schedules/rejections";
+import {
   SCHEDULE_EVENT,
   scheduleEventProperties,
   scheduleOutcome,
@@ -288,7 +292,10 @@ function captureRetestReminder(
   }
 }
 
-type Tracked = { userId: string } & Omit<ScheduleEvent, "outcome">;
+type Tracked = { userId: string } & Omit<
+  ScheduleEvent,
+  "outcome" | "rejection_reason"
+>;
 const TRACKED_ACTIONS = new Set<string>([
   "save",
   "pause",
@@ -302,9 +309,16 @@ export async function POST(req: NextRequest) {
   const rejected = rejectUnsafeRequest(req, { jsonBody: true });
   if (rejected) return rejected;
   let tracked: Tracked | undefined;
-  const response = await handlePost(req, (fields) => {
-    tracked = fields;
-  });
+  let rejection: ScheduleRejectionReason | undefined;
+  const response = await handlePost(
+    req,
+    (fields) => {
+      tracked = fields;
+    },
+    (reason) => {
+      rejection = reason;
+    },
+  );
   if (tracked) {
     // Observability must never change the response.
     try {
@@ -313,6 +327,7 @@ export async function POST(req: NextRequest) {
         ...scheduleEventProperties({
           ...event,
           outcome: scheduleOutcome(response.status),
+          rejection_reason: rejection ?? "other",
         }),
         userId,
       });
@@ -324,7 +339,20 @@ export async function POST(req: NextRequest) {
   return response;
 }
 
-async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
+async function handlePost(
+  req: NextRequest,
+  track: (fields: Tracked) => void,
+  reject: (reason: ScheduleRejectionReason) => void,
+) {
+  /** A refusal: the same response, plus its reason for the event. */
+  const refuse = (
+    message: string,
+    status: number,
+    reason: ScheduleRejectionReason,
+  ) => {
+    reject(reason);
+    return failure(message, status);
+  };
   try {
     const { enabled, owner, organizationId, subscription, userId } =
       await context(req);
@@ -349,9 +377,14 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
         }),
       });
     }
-    if (action !== "save" && !id) return failure("Choose a schedule.", 400);
+    if (action !== "save" && !id)
+      return refuse("Choose a schedule.", 400, "invalid");
     if (!enabled && !["pause", "archive", "delete"].includes(action)) {
-      return failure("Schedules are unavailable for this account.", 403);
+      return refuse(
+        "Schedules are unavailable for this account.",
+        403,
+        "account_unavailable",
+      );
     }
     const db = getConvexClient();
     if (action === "save") {
@@ -359,9 +392,10 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
       try {
         definition = validateSchedule(body.definition);
       } catch (error) {
-        return failure(
+        return refuse(
           error instanceof Error ? error.message : "Check your schedule.",
           400,
+          "invalid",
         );
       }
       // A schedule with a task is an Agent task: each run starts Agent work.
@@ -372,13 +406,18 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
         try {
           prompt = validateAgentPrompt(body.prompt);
         } catch (error) {
-          return failure(
+          return refuse(
             error instanceof Error ? error.message : "Check the task.",
             400,
+            "invalid",
           );
         }
         if (!(await canUseScheduledAgentRuns(userId, subscription)))
-          return failure("Agent tasks are unavailable for this account.", 403);
+          return refuse(
+            "Agent tasks are unavailable for this account.",
+            403,
+            "agent_tasks_unavailable",
+          );
         const userLocation = geolocation(req);
         const placement = getRegionalExecutionContextForVercelRequest(
           req,
@@ -394,17 +433,18 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
       // A new schedule for a finding is a retest reminder.
       const findingId =
         !id && typeof body.findingId === "string" ? body.findingId : undefined;
-      if (
-        findingId !== undefined &&
-        (!findingId ||
-          findingId.length > 128 ||
-          definition.timing.type === "interval" ||
-          !(await canUseRetestReminders(userId, subscription)))
-      )
-        return failure(
-          "Retest reminders are unavailable for this account.",
-          403,
-        );
+      if (findingId !== undefined) {
+        const valid =
+          !!findingId &&
+          findingId.length <= 128 &&
+          definition.timing.type !== "interval";
+        if (!valid || !(await canUseRetestReminders(userId, subscription)))
+          return refuse(
+            "Retest reminders are unavailable for this account.",
+            403,
+            valid ? "reminders_unavailable" : "invalid",
+          );
+      }
       const saved = await db.mutation(api.findingReports.save, {
         ...owner,
         ...definition,
@@ -419,7 +459,7 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
         });
       return NextResponse.json({ id: saved });
     }
-    if (!id) return failure("Choose a schedule.", 400);
+    if (!id) return refuse("Choose a schedule.", 400, "invalid");
     if (action === "run") {
       // A reminder also needs its experiment arm, so the flag gates a manual
       // run as it gates a due one. Report runs keep the check above.
@@ -443,7 +483,11 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
       if ("agentChatId" in result) {
         // The run was recorded as skipped and nothing started.
         if (result.agentChatId === null)
-          return failure("Agent tasks are unavailable for this account.", 403);
+          return refuse(
+            "Agent tasks are unavailable for this account.",
+            403,
+            "agent_tasks_unavailable",
+          );
         await enqueueScheduledAgentRun({
           scheduleId: id,
           userId,
@@ -457,9 +501,10 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
       }
       // The run was recorded as skipped and nothing was posted.
       if (!reminderAccess)
-        return failure(
+        return refuse(
           "Retest reminders are unavailable for this account.",
           403,
+          "reminders_unavailable",
         );
       // A retest reminder: the prepared request went to the finding's chat.
       if (result.posted)
@@ -481,11 +526,15 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
           : action === "archive"
             ? "archived"
             : undefined;
-    if (!state) return failure("Choose an action.", 400);
+    if (!state) return refuse("Choose an action.", 400, "invalid");
     const confirming =
       state === "active" && Number.isSafeInteger(body.revision);
     if (confirming && !(await canUseScheduledAgentRuns(userId, subscription)))
-      return failure("Agent tasks are unavailable for this account.", 403);
+      return refuse(
+        "Agent tasks are unavailable for this account.",
+        403,
+        "agent_tasks_unavailable",
+      );
     await db.mutation(api.findingReports.setState, {
       ...owner,
       id,
@@ -494,6 +543,8 @@ async function handlePost(req: NextRequest, track: (fields: Tracked) => void) {
     });
     return NextResponse.json({ ok: true });
   } catch (error) {
+    if (error instanceof ConvexError && typeof error.data === "string")
+      reject(rejectionReasonForMessage(error.data));
     return handleError(error);
   }
 }

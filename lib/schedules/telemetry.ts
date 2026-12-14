@@ -1,3 +1,8 @@
+import {
+  isScheduleRejectionReason,
+  type ScheduleRejectionReason,
+} from "./rejections";
+
 /**
  * Deliberately content-free: never pass schedule names, times, time zones,
  * report entries, Finding titles or error text here.
@@ -7,6 +12,7 @@ export const SCHEDULE_EVENT = "schedule_operation";
 export type ScheduleOperation =
   | "view"
   | "open_report"
+  | "open_agent_result"
   | "save"
   | "pause"
   | "resume"
@@ -41,6 +47,8 @@ export interface ScheduleEvent {
   trigger_run_id?: string;
   /** On `view`: whether this user can create Agent tasks. */
   agent_enabled?: boolean;
+  /** Why the change was refused; recorded only on rejected outcomes. */
+  rejection_reason?: ScheduleRejectionReason;
 }
 
 export function scheduleEventProperties(event: ScheduleEvent) {
@@ -64,6 +72,11 @@ export function scheduleEventProperties(event: ScheduleEvent) {
     ...(event.agent_enabled !== undefined && {
       agent_enabled: event.agent_enabled,
     }),
+    // Checked against the fixed list so error text can never pass as a reason.
+    ...(event.outcome === "rejected" &&
+      isScheduleRejectionReason(event.rejection_reason) && {
+        rejection_reason: event.rejection_reason,
+      }),
   };
 }
 

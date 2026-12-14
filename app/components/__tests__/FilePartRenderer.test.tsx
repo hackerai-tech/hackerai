@@ -44,7 +44,11 @@ describe("FilePartRenderer", () => {
   function renderWithCache(
     part: ComponentProps<typeof FilePartRenderer>["part"],
   ) {
-    return render(
+    return render(withCache(part));
+  }
+
+  function withCache(part: ComponentProps<typeof FilePartRenderer>["part"]) {
+    return (
       <FileUrlCacheProvider
         getCachedUrl={(fileId) => cache.get(fileId) ?? null}
         setCachedUrl={(fileId, url) => cache.set(fileId, url)}
@@ -55,7 +59,7 @@ describe("FilePartRenderer", () => {
           messageId="message-1"
           totalFileParts={1}
         />
-      </FileUrlCacheProvider>,
+      </FileUrlCacheProvider>
     );
   }
 
@@ -313,6 +317,53 @@ describe("FilePartRenderer", () => {
       expect(fetchMock).toHaveBeenCalledWith(freshUrl);
       expect(fetchMock).not.toHaveBeenCalledWith(oldUrl);
       expect(startBlobDownload).toHaveBeenCalledWith(blob, "report.txt");
+    });
+
+    it.each([
+      { source: "a stored", fileId: part.fileId, url: undefined },
+      { source: "a direct", fileId: undefined, url: oldUrl },
+    ])(
+      "keeps $source image downloadable through its file card when it fails to load",
+      async ({ fileId, url }) => {
+        if (fileId) cache.set(fileId, oldUrl);
+        renderWithCache({
+          fileId,
+          url,
+          name: "capture.png",
+          mediaType: "image/png",
+        });
+
+        fireEvent.error(await screen.findByAltText("capture.png"));
+
+        expect(screen.queryByRole("img")).not.toBeInTheDocument();
+        expect(screen.getByText("Document")).toBeInTheDocument();
+        await act(async () => {
+          fireEvent.click(
+            screen.getByRole("button", { name: "Download capture.png" }),
+          );
+        });
+        expect(fetchMock).toHaveBeenCalledWith(oldUrl);
+        expect(startBlobDownload).toHaveBeenCalledWith(blob, "capture.png");
+      },
+    );
+
+    it("shows a replacement URL inline again after an image failure", async () => {
+      const image = { name: "capture.png", mediaType: "image/png" };
+      const { rerender } = renderWithCache({ ...image, url: oldUrl });
+      fireEvent.error(screen.getByAltText("capture.png"));
+      expect(
+        screen.getByRole("button", { name: "Download capture.png" }),
+      ).toBeInTheDocument();
+
+      rerender(withCache({ ...image, url: freshUrl }));
+
+      expect(await screen.findByAltText("capture.png")).toHaveAttribute(
+        "src",
+        freshUrl,
+      );
+      expect(
+        screen.queryByRole("button", { name: "Download capture.png" }),
+      ).not.toBeInTheDocument();
     });
 
     it("does not spin a loader icon while an off-screen image placeholder is deferred", () => {

@@ -2,6 +2,7 @@ import type { LimitRescueRequest } from "@/types/chat";
 import { LOCAL_CONNECTION_LOST_FINISH_REASON } from "@/lib/chat/local-connection-stop";
 import { requiresManualAgentResume } from "@/lib/chat/manual-agent-resume";
 import { FinishReasonNotice } from "./FinishReasonNotice";
+import { observeScheduledResult } from "@/lib/schedules/result-visibility";
 import { TaskOutcomeFeedback } from "./TaskOutcomeFeedback";
 import {
   memo,
@@ -945,8 +946,15 @@ export const Messages = memo(function Messages({
         );
       }
 
+      const resultRunId = row.kind === "message" && row.scheduledResultRunId;
       return (
         <div
+          ref={
+            resultRunId
+              ? (node) =>
+                  node ? observeScheduledResult(node, resultRunId) : undefined
+              : undefined
+          }
           id={
             row.kind === "message"
               ? getChatMessageElementId(row.message.id)

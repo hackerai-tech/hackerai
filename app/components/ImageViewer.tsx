@@ -1,3 +1,4 @@
+import { titleToFileStem } from "@/lib/utils/file-download";
 import Image from "next/image";
 import { Download, ZoomIn, ZoomOut } from "lucide-react";
 import { useState, useEffect, useRef } from "react";
@@ -128,13 +129,7 @@ export const ImageViewer = ({
   const handleDownload = async () => {
     const attempt = ++downloadAttemptRef.current;
     const downloadName =
-      fileName ||
-      imageAlt
-        .trim()
-        .replace(/[^\w.\- ]+/g, "")
-        .replace(/\s+/g, "-")
-        .slice(0, 80) ||
-      "image";
+      fileName || titleToFileStem(imageAlt.trim(), "image") || "image";
 
     try {
       // Image display can cache a response without the CORS headers fetch needs.

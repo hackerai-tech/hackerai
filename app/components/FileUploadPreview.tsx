@@ -79,6 +79,17 @@ export const FileUploadPreview = ({
   const objectUrlCache = useRef<Map<File, string>>(new Map());
   // Fallback base64 cache for environments without URL.createObjectURL (e.g. jsdom).
   const fallbackPreviewCache = useRef<Map<File, string>>(new Map());
+  // A replacement URL gets another chance to load.
+  const [failedPreviewUrls, setFailedPreviewUrls] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+
+  const handlePreviewError = useCallback((url: string) => {
+    setFailedPreviewUrls((current) =>
+      current.has(url) ? current : new Set(current).add(url),
+    );
+    setSelectedImage((current) => (current?.src === url ? null : current));
+  }, []);
 
   const activeTextFile =
     uploadedFiles.find(
@@ -221,6 +232,17 @@ export const FileUploadPreview = ({
 
   useEffect(() => {
     let cancelled = false;
+    function showPreviews(previews: FilePreview[]) {
+      setFilePreviews(previews);
+      setFailedPreviewUrls((current) => {
+        if (!current.size) return current;
+        const retained = new Set<string>();
+        for (const { preview } of previews) {
+          if (preview && current.has(preview)) retained.add(preview);
+        }
+        return retained.size === current.size ? current : retained;
+      });
+    }
     const activeImageFiles = new Set<File>();
 
     if (uploadedFiles && uploadedFiles.length > 0) {
@@ -263,7 +285,7 @@ export const FileUploadPreview = ({
     }
 
     if (!uploadedFiles || uploadedFiles.length === 0) {
-      setFilePreviews([]);
+      showPreviews([]);
       return;
     }
 
@@ -291,7 +313,7 @@ export const FileUploadPreview = ({
 
         return preview;
       });
-      setFilePreviews(previews);
+      showPreviews(previews);
       return;
     }
 
@@ -338,7 +360,7 @@ export const FileUploadPreview = ({
         previews.push(preview);
       }
 
-      if (!cancelled) setFilePreviews(previews);
+      if (!cancelled) showPreviews(previews);
     };
 
     void loadPreviews();
@@ -435,10 +457,15 @@ export const FileUploadPreview = ({
               const canEditGeneratedText = Boolean(
                 generatedText && onUpdateGeneratedTextFile,
               );
-              const showsInlineImage = canPreviewImageInline(
-                filePreview.file.type,
-                filePreview.file.name,
-              );
+              const previewFailed =
+                filePreview.preview &&
+                failedPreviewUrls.has(filePreview.preview);
+              const showsInlineImage =
+                !previewFailed &&
+                canPreviewImageInline(
+                  filePreview.file.type,
+                  filePreview.file.name,
+                );
               const canShowGeneratedTextInField = Boolean(
                 generatedText &&
                 onShowGeneratedTextInField &&
@@ -604,7 +631,7 @@ export const FileUploadPreview = ({
                             </div>
                           </div>
                         )
-                      ) : filePreview.preview ? (
+                      ) : filePreview.preview && !previewFailed ? (
                         <button
                           className="h-full w-full overflow-hidden relative"
                           onClick={() =>
@@ -620,6 +647,9 @@ export const FileUploadPreview = ({
                             className="h-full w-full object-cover"
                             fill
                             unoptimized
+                            onError={() =>
+                              handlePreviewError(filePreview.preview!)
+                            }
                           />
                           {/* Upload overlay - show spinner overlay on top of image while uploading */}
                           {filePreview.uploading && (
