@@ -650,6 +650,24 @@ describe("omitPdfFilePartsFromModelMessages", () => {
 });
 
 describe("resolveFallbackServedTelemetry", () => {
+  it("distinguishes 1214 success from 1017 recovery using canonical responses", () => {
+    const request = {
+      requestedModel: "deepseek/deepseek-v4.1-flash-1214",
+      fallbackModels: [],
+    };
+    expect(
+      resolveFallbackServedTelemetry({
+        ...request,
+        responseModel: "deepseek/deepseek-v4.1-flash-20261214",
+      }),
+    ).toBe(false);
+    expect(
+      resolveFallbackServedTelemetry({
+        ...request,
+        responseModel: "deepseek/deepseek-v4.1-flash-20261017",
+      }),
+    ).toBe(true);
+  });
   it("returns false for the requested primary model", () => {
     expect(
       resolveFallbackServedTelemetry({
@@ -1487,6 +1505,51 @@ describe("createAgentStream repeated compaction", () => {
       "<agent_runtime_checkpoint>",
     );
   });
+
+  it.each([
+    ["deepseek/deepseek-v4.1-flash-1214", true],
+    ["deepseek/deepseek-v4.1-flash-20261214", true],
+    ["z-ai/glm-5.3-flash", false],
+  ])(
+    "keeps 1017 route history when %s serves the step: %s",
+    async (servedModelId, keepsHistory) => {
+      mockHistoryFlag.mockResolvedValue(true);
+      const route = "deepseek/deepseek-v4.1-flash-1017";
+      const state = initAgentStreamState([uiMessage("initial", "Request")], {
+        usedTokens: 100,
+        maxTokens: 128_000,
+      });
+      const stream = (await createAgentStream(
+        "model-deepseek-v4.1-flash-1017-pro",
+        createTestStreamContext({
+          trackedProvider: { languageModel: () => ({ modelId: route }) },
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+          usageTracker: {
+            setAuthoritativeModelCostForStep: jest.fn(),
+            computeCostDollars: () => 0,
+          },
+        }) as any,
+        state,
+      )) as any;
+      await stream.prepareStep({
+        stepNumber: 0,
+        steps: [],
+        messages: stream.messages,
+      });
+      stream.experimental_onStepStart({ model: { modelId: route } });
+      const response = {
+        modelId: servedModelId,
+        messages: [{ role: "assistant", content: "Done" }],
+      };
+      await stream.onStepFinish({ response });
+      await stream.onFinish({ finishReason: "stop", usage: {}, response });
+
+      expect(state.cacheHistoryTelemetry?.fallback).toBe(
+        keepsHistory ? undefined : "response_model",
+      );
+      expect(mockSaveHistory).toHaveBeenCalledTimes(keepsHistory ? 1 : 0);
+    },
+  );
 
   it.each(["ask", "aborted"])(
     "does not prepare a runtime notice or limit wrap-up for %s",

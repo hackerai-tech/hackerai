@@ -1,3 +1,4 @@
+import { withFlashRoutingUser } from "@/lib/experiments/deepseek-flash-1214";
 import { logger, schemaTask } from "@trigger.dev/sdk";
 import { api } from "@/convex/_generated/api";
 import { createServiceConvexClient } from "@/lib/db/service-client";
@@ -49,7 +50,13 @@ export const newPayerReviewAutoExplainTask = schemaTask({
           read: "explanation",
         }),
       explain: (args) =>
-        explainNewPayer({ ...args, classify: classifyNewPayerExplanation }),
+        explainNewPayer({
+          ...args,
+          classify: (prompt) =>
+            withFlashRoutingUser(payload.userId, () =>
+              classifyNewPayerExplanation(prompt),
+            ),
+        }),
       record: (explanation) =>
         convex.mutation(api.newPayerReviews.recordExplanation, {
           ...identity,

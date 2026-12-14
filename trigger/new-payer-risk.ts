@@ -1,3 +1,4 @@
+import { withFlashRoutingUser } from "@/lib/experiments/deepseek-flash-1214";
 import { idempotencyKeys, logger, schemaTask, tasks } from "@trigger.dev/sdk";
 import { v5 as uuidv5 } from "uuid";
 import { z } from "zod";
@@ -168,7 +169,11 @@ export const newPayerRiskScoreTask = schemaTask({
           : {}),
       },
     );
-    const incumbent = observeNewPayerReviewClassifier(classifyNewPayerReview);
+    const incumbent = observeNewPayerReviewClassifier((prompt) =>
+      withFlashRoutingUser(payload.userId, () =>
+        classifyNewPayerReview(prompt),
+      ),
+    );
     const review = await reviewNewPayer({
       messages: excerpt.messages,
       readLimitReached: excerpt.truncated,
@@ -242,7 +247,10 @@ export const newPayerRiskScoreTask = schemaTask({
                   messages: excerpt.messages,
                   readLimitReached: excerpt.truncated,
                   flaggedCategories,
-                  classify: classifyNewPayerConfirmation,
+                  classify: (prompt) =>
+                    withFlashRoutingUser(payload.userId, () =>
+                      classifyNewPayerConfirmation(prompt),
+                    ),
                 }),
               decide: ({ outcome, modelCost, requestDetails }) =>
                 convex.mutation(api.newPayerEnforcement.recordDecision, {
@@ -296,7 +304,10 @@ export const newPayerRiskScoreTask = schemaTask({
           readLimitReached: excerpt.truncated,
           incumbent: { result, observed: incumbent.observed() },
           remainingMs,
-          createClassifier: createNewPayerShadowReviewClassifier,
+          createClassifier: (signal) => (prompt) =>
+            withFlashRoutingUser(payload.userId, () =>
+              createNewPayerShadowReviewClassifier(signal)(prompt),
+            ),
         }),
       record: async (comparison) => {
         const recorded = await getConvexClient().mutation(
