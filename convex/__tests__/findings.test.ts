@@ -2447,6 +2447,28 @@ describe("finding totals, severity sort and rank backfill", () => {
   const noSeverity = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   const ids = (result: any) => result.page.map((item: any) => item.finding_id);
 
+  it.each(["a".repeat(199), "b".repeat(198) + "😀", "c".repeat(200)])(
+    "uses the same whole-character search prefix for rows and counts (%#)",
+    async (prefix) => {
+      const { getFindingCounts, listFindings } = await import("../findings");
+      const tables = seedTables();
+      tables.findings = [
+        finding("match", { search_text: prefix }),
+        finding("short", { search_text: prefix.slice(0, -1) }),
+      ];
+      const { ctx } = createMockCtx(tables, "user-1");
+      const search = "  " + prefix + "😀tail";
+      const result = await (listFindings as any).handler(ctx, {
+        search,
+        paginationOpts: { cursor: null, numItems: 25 },
+      });
+      expect(ids(result)).toEqual(["match"]);
+      expect(
+        await (getFindingCounts as any).handler(ctx, { search }),
+      ).toMatchObject({ active: 1 });
+    },
+  );
+
   it("counts every matching finding for the filters, not one loaded page", async () => {
     const { getFindingCounts, listFindings } = await import("../findings");
     const tables = seedTables();
