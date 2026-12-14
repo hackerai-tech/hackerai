@@ -1,7 +1,7 @@
 import {
   reserveEdgeResponseRecovery,
   reserveServiceQueryRecovery,
-  type EdgeResponseRecoveryReason,
+  type ServiceQueryRecoveryReason,
   type ServiceQueryRecoveryAttempt,
 } from "./service-query-recovery";
 import { abortableDelay } from "../utils/abortable-delay";
@@ -270,7 +270,7 @@ export function createServiceFetch(
         | "exhausted"
         | "canceled_or_deadline",
       remaining: number,
-      reason?: EdgeResponseRecoveryReason,
+      reason?: ServiceQueryRecoveryReason,
     ) => {
       try {
         console.info(
@@ -291,7 +291,7 @@ export function createServiceFetch(
     /** The RPC's one extra physical attempt, from a reserved scope retry. */
     const retry = async (
       recovery: ServiceQueryRecoveryAttempt,
-      reason?: EdgeResponseRecoveryReason,
+      reason?: ServiceQueryRecoveryReason,
     ) => {
       const retrySignal = AbortSignal.any([
         recovery.signal,
@@ -345,9 +345,10 @@ export function createServiceFetch(
           error,
           statusCode,
           "serviceKey" in args,
+          init.method,
         );
         if (!recovery) throw error;
-        received = await retry(recovery);
+        received = await retry(recovery, recovery.reason);
       }
       if (
         firstResponse &&
