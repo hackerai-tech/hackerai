@@ -1934,6 +1934,31 @@ const uploadSandboxFilesOnce = async (
   options?: UploadSandboxFilesOptions,
   stagingAttempt: "initial" | "reconnect_retry" = "initial",
 ): Promise<SandboxUploadResult> => {
+  // Unconfirmed cleanup must escape before normal staging diagnostics or
+  // retries. Only the Cloud adapter records a cancellation receipt. For a
+  // concurrent batch report the one error we propagate, once.
+  const reportCleanup = (error: unknown, phase: "readiness" | "transfer") => {
+    const receipt = getAttachmentCommandFailureContext(error);
+    const outcome = receipt?.attachment_command_cleanup_outcome;
+    if (
+      receipt?.attachment_command_stage !== "cancel" ||
+      (outcome !== "failed" && outcome !== "invalid_receipt")
+    )
+      return;
+    logSandboxUploadEvent(
+      "sandbox_attachment_cleanup_unconfirmed",
+      sandbox,
+      options,
+      {
+        staging_attempt: stagingAttempt,
+        cleanup_phase: phase,
+        attachment_command_cleanup_outcome: outcome,
+        cancellation_requested: options?.signal?.aborted === true,
+      },
+      "warn",
+    );
+  };
+
   // Concurrent attachments share a cap; diagnostics must not amplify a failure.
   const probeBudget = { remaining: 3 };
   let readinessFailure: unknown;
@@ -1941,6 +1966,8 @@ const uploadSandboxFilesOnce = async (
   try {
     await checkAttachmentReadiness(sandbox, options?.signal);
   } catch (error) {
+    if (error instanceof AttachmentCommandCleanupError)
+      reportCleanup(error, "readiness");
     throwIfAttachmentAborted(options?.signal, error);
     readinessFailure = error;
     readinessFailed = true;
@@ -1968,7 +1995,10 @@ const uploadSandboxFilesOnce = async (
       result.status === "rejected" &&
       result.reason instanceof AttachmentCommandCleanupError,
   );
-  if (cleanupFailure?.status === "rejected") throw cleanupFailure.reason;
+  if (cleanupFailure?.status === "rejected") {
+    reportCleanup(cleanupFailure.reason, "transfer");
+    throw cleanupFailure.reason;
+  }
   options?.signal?.throwIfAborted();
   // The caller's budget ends this admission; it is not a per-file failure to
   // report, fall back from or retry after reconnecting.
