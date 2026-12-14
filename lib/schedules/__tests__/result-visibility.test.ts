@@ -17,7 +17,11 @@ const originalObserver = global.IntersectionObserver;
 let intersect: (ratio: number) => void;
 let notify: () => void;
 let hidden: boolean;
+const disconnect = jest.fn();
+const unsubscribe = jest.fn();
 beforeEach(() => {
+  disconnect.mockClear();
+  unsubscribe.mockClear();
   hidden = false;
   jest
     .spyOn(document, "visibilityState", "get")
@@ -27,14 +31,14 @@ beforeEach(() => {
     .mocked(subscribeAuthenticatedAnalytics)
     .mockImplementation((listener) => {
       notify = listener;
-      return jest.fn();
+      return unsubscribe;
     });
   capture.mockClear().mockReturnValue(true);
   global.IntersectionObserver = jest.fn(
     (callback: (entries: Partial<IntersectionObserverEntry>[]) => void) => {
       intersect = (ratio) =>
         callback([{ isIntersecting: ratio > 0, intersectionRatio: ratio }]);
-      return { observe: jest.fn(), disconnect: jest.fn() };
+      return { observe: jest.fn(), disconnect };
     },
   ) as unknown as typeof IntersectionObserver;
 });
@@ -91,4 +95,18 @@ it("waits for consent and never attributes a pending result to a switched accoun
   stop?.();
   notify();
   expect(capture).toHaveBeenCalledTimes(1);
+});
+
+it("retries while analytics is unavailable and releases listeners once queued", () => {
+  const remove = jest.spyOn(document, "removeEventListener");
+  capture.mockReturnValueOnce(false);
+  observeScheduledResult(document.createElement("div"), runId);
+  intersect(1);
+  expect(disconnect).not.toHaveBeenCalled();
+  expect(unsubscribe).not.toHaveBeenCalled();
+  notify();
+  expect(capture).toHaveBeenCalledTimes(2);
+  expect(disconnect).toHaveBeenCalledTimes(1);
+  expect(unsubscribe).toHaveBeenCalledTimes(1);
+  expect(remove).toHaveBeenCalledWith("visibilitychange", notify);
 });

@@ -85,7 +85,8 @@ describe("ScheduleToolHandler refusals", () => {
   });
 
   it.each([
-    ["agent_tasks_unavailable", "Agent tasks aren't on this account yet"],
+    ["agent_tasks_unavailable", "Scheduled Agent tasks are unavailable"],
+    ["plan_check_failed", "Couldn't verify your plan"],
     ["account_unavailable", "Schedules aren't available"],
     ["agent_capacity", "3 Agent tasks are already active"],
     ["agent_interval", "Agent tasks repeat at most every 6 hours"],

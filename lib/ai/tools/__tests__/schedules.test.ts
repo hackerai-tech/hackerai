@@ -282,11 +282,19 @@ describe("manage_schedules", () => {
     await expect(
       run(agentTask, undefined, { region: "us-east-1" }),
     ).resolves.toMatchObject({ reason: "account_unavailable" });
+    enabled.mockResolvedValue(null);
+    await expect(
+      run(agentTask, undefined, { region: "us-east-1" }),
+    ).resolves.toMatchObject({
+      error: "unavailable",
+      reason: "plan_check_failed",
+    });
     expect(mutation).not.toHaveBeenCalled();
     expect(reasons()).toEqual([
       "requires_cloud_full_access",
       "agent_tasks_unavailable",
       "account_unavailable",
+      "plan_check_failed",
     ]);
     // The task's targets are user content and never reach analytics.
     expect(JSON.stringify(logEvent.mock.calls)).not.toContain("example.com");

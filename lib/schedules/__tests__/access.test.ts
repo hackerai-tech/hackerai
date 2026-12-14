@@ -31,15 +31,18 @@ describe("schedule access", () => {
     );
   });
 
-  it("fails closed when the plan lookup fails or hangs", async () => {
+  it("distinguishes an unverified plan from an ineligible one", async () => {
+    await expect(
+      canAgentUseSchedules(Promise.resolve(undefined)),
+    ).resolves.toBeNull();
     await expect(
       canAgentUseSchedules(Promise.reject(new Error("down"))),
-    ).resolves.toBe(false);
+    ).resolves.toBeNull();
     jest.useFakeTimers();
     try {
       const pending = canAgentUseSchedules(new Promise(() => {}));
       await jest.advanceTimersByTimeAsync(2_000);
-      await expect(pending).resolves.toBe(false);
+      await expect(pending).resolves.toBeNull();
     } finally {
       jest.useRealTimers();
     }

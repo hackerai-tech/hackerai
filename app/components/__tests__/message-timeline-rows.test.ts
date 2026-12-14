@@ -72,6 +72,48 @@ describe("deriveChatTimelineRows", () => {
     ).toEqual([]);
   });
 
+  it("tracks a tool-using result when the preceding request is restored", () => {
+    const answer = {
+      ...agentMessage([
+        {
+          type: "tool-shell",
+          toolCallId: "tool-1",
+          input: { command: "pwd" },
+          state: "output-available",
+        },
+        { type: "text", text: "Done" },
+      ] as ChatMessage["parts"]),
+      id: "run_123456789012345678901234",
+    };
+    const derive = (id: string) =>
+      deriveChatTimelineRows({
+        messages: [
+          {
+            id,
+            role: "user",
+            parts: [{ type: "text", text: "Report" }],
+          } as ChatMessage,
+          answer,
+        ],
+        status: "ready",
+        lastAssistantMessageIndex: 1,
+        expandedAgentMessageIds: new Set(),
+      });
+    const initial = stabilizeChatTimelineRows(
+      derive("ordinary"),
+      createStableChatTimelineRowsState(),
+    );
+    const restored = stabilizeChatTimelineRows(
+      derive("schedule-abc123-1234567890000"),
+      initial,
+    );
+    expect(restored.result.at(-1)).toMatchObject({
+      kind: "message",
+      workPresentation: "timeline-shell",
+      scheduledResultRunId: answer.id,
+    });
+  });
+
   it("keeps hidden auto-continue prompts from replacing the visible turn anchor", () => {
     const messages = [
       {

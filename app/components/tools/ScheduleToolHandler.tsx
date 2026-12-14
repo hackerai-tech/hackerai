@@ -47,10 +47,16 @@ const REJECTION_COPY: Partial<
     nextStep: `Switch the sandbox to Cloud, then choose Full access and ask again. Or ${action === "update" ? "edit" : "create"} the task on Schedules.`,
   }),
   agent_tasks_unavailable: () => ({
-    title: "Agent tasks aren't on this account yet",
+    title: "Scheduled Agent tasks are unavailable",
     summary:
-      "Scheduled Agent tasks aren't available on this account yet. Findings report schedules are, and they run no Agent work. Nothing was changed.",
-    nextStep: "Ask for a Findings report instead, or create one on Schedules.",
+      "Scheduled Agent tasks aren't available right now. Nothing was changed.",
+    nextStep:
+      "Try again later or schedule a Findings report without Agent work.",
+  }),
+  plan_check_failed: () => ({
+    title: "Couldn't verify your plan",
+    summary: "The plan check didn't finish. Nothing was changed.",
+    nextStep: "Ask again in a moment.",
   }),
   account_unavailable: () => ({
     title: "Schedules aren't available",

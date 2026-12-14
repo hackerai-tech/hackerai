@@ -9,6 +9,7 @@ import { AGENT_INTERVAL_MESSAGE, AGENT_CAPACITY_MESSAGE } from "./agent-run";
 export const SCHEDULE_REJECTION_REASONS = [
   /** The plan or account has no Schedules. */
   "account_unavailable",
+  "plan_check_failed",
   /** Scheduled Agent tasks aren't enabled for this user. */
   "agent_tasks_unavailable",
   /** Retest reminders aren't enabled for this user. */

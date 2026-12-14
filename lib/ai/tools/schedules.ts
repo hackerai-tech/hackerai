@@ -139,6 +139,7 @@ const ERROR_FOR: Partial<
   Record<ScheduleRejectionReason, Exclude<Failure["error"], "general">>
 > = {
   account_unavailable: "unavailable",
+  plan_check_failed: "unavailable",
   agent_tasks_unavailable: "unavailable",
   requires_cloud_full_access: "unavailable",
   not_found: "not_found",
@@ -252,17 +253,22 @@ export const createManageSchedules = (
         // the run started with, so a downgrade during a long run can't
         // change schedules. Pausing stays available, as on the schedules
         // page.
-        const enabled = await canAgentUseSchedules(
-          getCurrentAgentEntitlementContext({
-            userId: context.userID,
-            organizationId,
-          }).then(({ subscription }) => subscription),
-        );
-        if (!enabled && action !== "pause")
+        const currentPlan = getCurrentAgentEntitlementContext({
+          userId: context.userID,
+          organizationId,
+        }).then(({ subscription }) => subscription);
+        const enabled = await canAgentUseSchedules(currentPlan);
+        if (!enabled && action !== "pause") {
+          if (enabled === null)
+            return reject(
+              "plan_check_failed",
+              "Couldn't verify your plan. Nothing was changed. Try again in a moment.",
+            );
           return reject(
             "account_unavailable",
             "Schedules aren't available for this account.",
           );
+        }
         abortSignal?.throwIfAborted();
         const db = getConvexClient(abortSignal);
         const list = () =>
@@ -302,19 +308,11 @@ export const createManageSchedules = (
               "Agent tasks run unattended, so they need Agent mode with the cloud sandbox and Full access. Ask the user to switch, then try again.",
             );
           if (
-            !(await canUseScheduledAgentRuns(
-              context.userID,
-              (
-                await getCurrentAgentEntitlementContext({
-                  userId: context.userID,
-                  organizationId,
-                })
-              ).subscription,
-            ))
+            !(await canUseScheduledAgentRuns(context.userID, await currentPlan))
           )
             return reject(
               "agent_tasks_unavailable",
-              "Agent tasks aren't available for this account yet. A Findings report (no prompt) is.",
+              "Scheduled Agent tasks are unavailable right now. Try again later or schedule a Findings report (no prompt).",
             );
         }
         if (action === "pause" || action === "resume") {
