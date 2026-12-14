@@ -210,6 +210,7 @@ import {
   type PreparedCompactionOutcome,
   type PreparedCompactionVariant,
 } from "@/lib/chat/summarization/prepared-compaction";
+import { reservePreparedCompactionOpportunity } from "@/lib/rate-limit/prepared-compaction";
 import {
   exposePreparedCompaction,
   getPreparedCompactionVariant,
@@ -3029,7 +3030,14 @@ export async function createAgentStream(
             (await compactionPolicy.resolve()).model !== DEEPSEEK_1017_MODEL_KEY
           )
             return;
-          if (abortSignal.aborted) return;
+          if (
+            !(await reservePreparedCompactionOpportunity(
+              ctx.userId,
+              abortSignal,
+            )) ||
+            abortSignal.aborted
+          )
+            return;
           const summaryExists = hasExistingSummary();
           const opportunity = PreparedRollingCompaction.start({
             variant,

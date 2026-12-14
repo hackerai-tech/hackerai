@@ -127,6 +127,12 @@ jest.mock("@/lib/experiments/prepared-compaction", () => ({
   reportPreparedCompaction: (...args: unknown[]) =>
     mockReportPreparedCompaction(...args),
 }));
+// The Redis reservation is tested on its own; the runner sees only admission.
+const mockReservePreparedCompactionOpportunity = jest.fn();
+jest.mock("@/lib/rate-limit/prepared-compaction", () => ({
+  reservePreparedCompactionOpportunity: (...args: unknown[]) =>
+    mockReservePreparedCompactionOpportunity(...args),
+}));
 jest.mock("@/lib/chat/summarization/provider-pressure", () => ({
   getProviderPromptPressure: mockGetProviderPromptPressure,
 }));
@@ -10000,6 +10006,7 @@ describe("prepared rolling compaction", () => {
     }));
     mockAppendAssistantDelta.mockReturnValue({ detected: false });
     mockGetPreparedCompactionVariant.mockResolvedValue("prepared");
+    mockReservePreparedCompactionOpportunity.mockResolvedValue(true);
   });
   afterEach(() => {
     mockCompactModelMessagesInRun.mockReset();
@@ -10089,6 +10096,13 @@ describe("prepared rolling compaction", () => {
     };
   };
   const warm = (input: number) => ({ input, cacheRead: input - 10_000 });
+  const foregroundCompaction = (usage = { inputTokens: 1, outputTokens: 1 }) =>
+    mockCompactModelMessagesInRun.mockResolvedValueOnce({
+      summaryMessage: uiMessage("s", "<context_summary>FG</context_summary>"),
+      summaryText: "FG",
+      summarizationUsage: usage,
+      userMessageContextTokens: 0,
+    });
 
   it("adopts a prepared checkpoint at demand and appends new tool tails exactly once", async () => {
     const run = await setup();
@@ -10179,12 +10193,7 @@ describe("prepared rolling compaction", () => {
   it("records the control arm's foreground blocking without preparing", async () => {
     mockGetPreparedCompactionVariant.mockResolvedValue("control");
     const foregroundUsage = { inputTokens: 470_000, outputTokens: 800 };
-    mockCompactModelMessagesInRun.mockResolvedValueOnce({
-      summaryMessage: uiMessage("s", "<context_summary>FG</context_summary>"),
-      summaryText: "FG",
-      summarizationUsage: foregroundUsage,
-      userMessageContextTokens: 0,
-    });
+    foregroundCompaction(foregroundUsage);
     const run = await setup();
     await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
     await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
@@ -10229,12 +10238,7 @@ describe("prepared rolling compaction", () => {
           return { text: "PREPARED SUMMARY", usage: discardedUsage };
         },
       );
-      mockCompactModelMessagesInRun.mockResolvedValueOnce({
-        summaryMessage: uiMessage("s", "<context_summary>FG</context_summary>"),
-        summaryText: "FG",
-        summarizationUsage: { inputTokens: 1, outputTokens: 1 },
-        userMessageContextTokens: 0,
-      });
+      foregroundCompaction();
       const run = await setup();
       await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
       await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
@@ -10346,6 +10350,111 @@ describe("prepared rolling compaction", () => {
     expect(run.transcriptWrite).not.toHaveBeenCalled();
   });
 
+  it("denies a new same-user run after an unused opportunity and compacts at ordinary demand", async () => {
+    mockGeneratePreparedRollingSummary.mockResolvedValueOnce({
+      text: "unused",
+      usage: summaryUsage,
+    });
+    const first = await setup();
+    await first.step(first.stream, toolTurn("old", OLD_OUTPUT));
+    await first.step(first.stream, toolTurn("a", "A"), warm(450_000));
+    await first.stream.onFinish({
+      steps: [],
+      finishReason: "stop",
+      text: "Done",
+      usage: {},
+      totalUsage: {},
+    });
+    await Promise.all(first.background);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({ outcome: "unused" }),
+    );
+
+    mockReservePreparedCompactionOpportunity.mockResolvedValueOnce(false);
+    const foregroundUsage = { inputTokens: 470_000, outputTokens: 800 };
+    foregroundCompaction(foregroundUsage);
+    const second = await setup();
+    await second.step(second.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await second.step(second.stream, toolTurn("b", "B"), warm(450_000));
+    // A denied cycle is not re-admitted on later in-window steps.
+    await second.step(second.stream, toolTurn("c", "C"), warm(455_000));
+    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+    expect(mockExposePreparedCompaction).toHaveBeenCalledTimes(1);
+    expect(
+      mockReservePreparedCompactionOpportunity.mock.calls.map(
+        ([userId]) => userId,
+      ),
+    ).toEqual(["user", "user"]);
+    expect(second.state.preparedCompaction).toBeUndefined();
+
+    const demanded = await second.step(
+      second.stream,
+      toolTurn("d", "D"),
+      warm(490_000),
+    );
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    expect(second.tracker.recordSummarization).toHaveBeenCalledWith(
+      expect.any(Number),
+      foregroundUsage,
+      second.usageTracker,
+    );
+    expect(JSON.stringify(demanded.messages)).not.toContain(OLD_OUTPUT);
+    await second.stream.onFinish({
+      steps: [],
+      finishReason: "stop",
+      text: "Done",
+      usage: {},
+      totalUsage: {},
+    });
+    await Promise.all(second.background);
+    // The denied request has no receipt of its own.
+    expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("exposes and reports nothing for a denied control opportunity", async () => {
+    mockGetPreparedCompactionVariant.mockResolvedValue("control");
+    mockReservePreparedCompactionOpportunity.mockResolvedValueOnce(false);
+    foregroundCompaction();
+    const run = await setup();
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    expect(mockReservePreparedCompactionOpportunity).toHaveBeenCalledTimes(1);
+    expect(mockExposePreparedCompaction).not.toHaveBeenCalled();
+    await run.step(run.stream, toolTurn("b", "B"), warm(490_000));
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    await Promise.all(run.background);
+    expect(mockReportPreparedCompaction).not.toHaveBeenCalled();
+  });
+
+  it("starts and exposes nothing when Stop arrives during admission", async () => {
+    const admission = deferred<boolean>();
+    const reserving = deferred<void>();
+    mockReservePreparedCompactionOpportunity.mockImplementationOnce(() => {
+      reserving.resolve();
+      return admission.promise;
+    });
+    const run = await setup();
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    const stepping = run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    // Fails fast rather than timing out if the step never reserves.
+    await Promise.race([reserving.promise, stepping]);
+    expect(mockReservePreparedCompactionOpportunity).toHaveBeenCalledTimes(1);
+    run.abortController.abort();
+    const [userId, signal] =
+      mockReservePreparedCompactionOpportunity.mock.calls[0];
+    expect(userId).toBe("user");
+    expect(signal.aborted).toBe(true);
+    admission.resolve(true);
+    await stepping;
+    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+    expect(mockExposePreparedCompaction).not.toHaveBeenCalled();
+    expect(run.state.preparedCompaction).toBeUndefined();
+    await run.stream.onAbort({ steps: [] });
+    await Promise.all(run.background);
+    expect(mockReportPreparedCompaction).not.toHaveBeenCalled();
+  });
+
   it("cancels on a replacement stream and never relaunches the same cycle", async () => {
     mockGeneratePreparedRollingSummary.mockImplementation(
       ({ abortSignal }) =>
@@ -10390,6 +10499,7 @@ describe("prepared rolling compaction", () => {
     expect(mockGetPreparedCompactionVariant).not.toHaveBeenCalled();
     expect(mockExposePreparedCompaction).not.toHaveBeenCalled();
     expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+    expect(mockReservePreparedCompactionOpportunity).not.toHaveBeenCalled();
   });
 
   it("does not prepare at a text-only boundary or during a wrap-up", async () => {
@@ -10407,5 +10517,6 @@ describe("prepared rolling compaction", () => {
     );
     expect(mockGetPreparedCompactionVariant).not.toHaveBeenCalled();
     expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+    expect(mockReservePreparedCompactionOpportunity).not.toHaveBeenCalled();
   });
 });
