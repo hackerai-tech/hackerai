@@ -285,8 +285,13 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     }
   }
 
+  /**
+   * Handoffs end with ownership. Its lifetime is wall-clock time, while waits
+   * pause the run's active-time budget, so a run can outlive it. Shell guards
+   * must not then block ordinary commands; browser use still fails in prepare.
+   */
   hasHandoffScope(): boolean {
-    return !!this.handoffScope;
+    return !!this.handoffScope && Date.now() < this.expiresAt;
   }
 
   /** A completion repair may only wait on this owner's already-live browser. */

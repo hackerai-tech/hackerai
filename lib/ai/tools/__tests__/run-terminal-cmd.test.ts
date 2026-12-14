@@ -68,6 +68,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers";
 import { detectAgentBrowserUsage } from "../utils/agent-browser-usage";
+import {
+  BROWSER_SESSION_MAX_LIFETIME_MS,
+  BrowserSessions,
+} from "../utils/browser-sessions";
 import type { PtyHandle } from "../utils/e2b-pty-adapter";
 import {
   PtySessionManager,
@@ -1471,6 +1475,71 @@ exit 7
     expect(
       e2b.commands.run.mock.calls.some(([cmd]) => cmd.includes("echo blocked")),
     ).toBe(false);
+  });
+
+  test("keeps ordinary Cloud commands working after browser ownership ends", async () => {
+    const e2b = makeFakeE2BSandbox();
+    e2b.commands.run = jest.fn(async (command: string) =>
+      command === "echo ready"
+        ? { stdout: "ready\n", stderr: "", exitCode: 0 }
+        : {
+            pid: 903,
+            stdout: "",
+            stderr: "",
+            wait: jest.fn(async () => ({
+              stdout: "done\n",
+              stderr: "",
+              exitCode: 0,
+            })),
+            kill: jest.fn(async () => true),
+          },
+    );
+    const { context } = makeContext({ sandbox: e2b });
+    context.browserSessions = new BrowserSessions({
+      userId: "user-1",
+      chatId: "chat-1",
+      runId: "run-1",
+      agentId: "agent-1",
+      serviceKey: "service-key",
+    });
+    // Waits pause the run's active-time budget, so its wall clock can pass the
+    // browser owner's lifetime while the run is still working.
+    const now = jest
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.now() + BROWSER_SESSION_MAX_LIFETIME_MS + 1_000);
+    try {
+      const tool = createRunTerminalCmd(context);
+      const ordinary = await runTool(tool, {
+        command: "echo after-ownership",
+        brief: "print a status",
+        is_background: false,
+        timeout: 5,
+        interactive: false,
+      });
+      expect(ordinary).toMatchObject({ result: { exitCode: 0 } });
+      expect(
+        e2b.commands.run.mock.calls.some(
+          ([command]) => command === "echo after-ownership",
+        ),
+      ).toBe(true);
+
+      const browser = await runTool(tool, {
+        command: "agent-browser open https://example.com",
+        brief: "open a browser page",
+        is_background: false,
+        timeout: 5,
+        interactive: false,
+      });
+      expect(browser).toMatchObject({ result: { exitCode: 1 } });
+      expect(JSON.stringify(browser)).toContain("ownership has ended");
+      expect(
+        e2b.commands.run.mock.calls.some(([command]) =>
+          command.includes("agent-browser"),
+        ),
+      ).toBe(false);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   test("gates ordinary Cloud commands before and after browser use in handoff scope", async () => {
