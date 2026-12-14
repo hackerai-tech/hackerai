@@ -56,7 +56,10 @@ import { sanitizeFileActionAuthDiagnosticEvent } from "@/lib/analytics/file-auth
 import { sanitizeProjectCreateAuthDiagnosticEvent } from "@/lib/analytics/project-create-auth-diagnostics";
 import { sanitizeFeedbackCreateAuthDiagnosticEvent } from "@/lib/analytics/feedback-create-auth-diagnostics";
 import { sanitizeRemoteControlGetTokenAuthDiagnosticEvent } from "@/lib/analytics/remote-control-get-token-auth-diagnostics";
-import { sanitizeChatPersistenceCheckRejectedEvent } from "@/lib/analytics/chat-persistence-check";
+import {
+  sanitizeChatEditSaveRejectedEvent,
+  sanitizeChatPersistenceCheckRejectedEvent,
+} from "@/lib/analytics/chat-persistence-check";
 import { sanitizeAgentHttp413DiagnosticEvent } from "@/lib/analytics/agent-start-privacy";
 import { sanitizeDesktopOperationReadinessEvent } from "@/lib/analytics/desktop-operation-readiness";
 import {
@@ -289,7 +292,7 @@ export function PostHogProvider({
               owner: committedDiagnosticOwner(),
               token: posthogKey,
             });
-            const sanitizedEvent = sanitizeChatPersistenceCheckRejectedEvent(
+            const checkedEvent = sanitizeChatPersistenceCheckRejectedEvent(
               sanitizeDesktopStreamCancelEvent(
                 sanitizeDesktopOperationReadinessEvent(
                   sanitizeAgentHttp413DiagnosticEvent(
@@ -328,6 +331,10 @@ export function PostHogProvider({
                 ),
                 committedDiagnosticExpectation,
               ),
+              committedDiagnosticExpectation,
+            );
+            const sanitizedEvent = sanitizeChatEditSaveRejectedEvent(
+              checkedEvent,
               committedDiagnosticExpectation,
             );
             if (

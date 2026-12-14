@@ -101,6 +101,11 @@ import {
   type ConvexAuthProviderState,
 } from "@/lib/auth/convex-auth-diagnostics";
 import {
+  CHAT_EDIT_SAVE_REJECTED_EVENT,
+  projectChatEditSaveRejected,
+  readChatEditSaveRequestId,
+} from "@/lib/analytics/chat-persistence-check";
+import {
   prepareAgentCancellationTelemetry,
   type AgentCancellationAction,
 } from "@/lib/analytics/agent-cancellation";
@@ -131,8 +136,8 @@ type StopSnapshot = {
   };
 };
 
-/** One Stop save's dispatch-time auth context, bound to its analytics scope. */
-type StopSaveAuthDispatch = {
+/** One Stop or edit save's dispatch-time auth, bound to its analytics scope. */
+type SaveAuthDispatch = {
   scope: symbol;
   mount: symbol;
   convexAuth: ConvexClientAuthState;
@@ -372,21 +377,21 @@ export const useChatHandlers = ({
       stopGenerationRef.current += 1;
     };
   }, [chatId, currentChatIdRef]);
-  // Committed Convex client auth and this hook's mount, for Stop save
+  // Committed Convex client auth and this hook's mount, for Stop and edit save
   // diagnostics only (see useMutationAuthDiagnostic).
   const committedConvexClientAuthRef = useCommittedRef(
     readClosedConvexClientAuthState(() => convexClientAuth),
   );
-  const stopSaveAuthMountRef = useRef<symbol | null>(null);
+  const saveAuthMountRef = useRef<symbol | null>(null);
   useLayoutEffect(() => {
-    stopSaveAuthMountRef.current = Symbol();
+    saveAuthMountRef.current = Symbol();
     return () => {
-      stopSaveAuthMountRef.current = null;
+      saveAuthMountRef.current = null;
     };
   }, []);
-  const beginStopSaveAuth = (): StopSaveAuthDispatch | null => {
+  const beginSaveAuth = (): SaveAuthDispatch | null => {
     try {
-      const mount = stopSaveAuthMountRef.current;
+      const mount = saveAuthMountRef.current;
       const scope = getPermittedAnalyticsScope();
       if (!mount || !scope) return null;
       return {
@@ -406,13 +411,13 @@ export const useChatHandlers = ({
    * analytics scope (owner and consent lifetime) are still current; otherwise
    * nothing, so the baseline event is unchanged.
    */
-  const settleStopSaveAuth = (
-    dispatch: StopSaveAuthDispatch | null,
+  const settleSaveAuth = (
+    dispatch: SaveAuthDispatch | null,
   ): Record<string, string> | undefined => {
     try {
       if (
         !dispatch ||
-        stopSaveAuthMountRef.current !== dispatch.mount ||
+        saveAuthMountRef.current !== dispatch.mount ||
         getPermittedAnalyticsScope() !== dispatch.scope
       )
         return undefined;
@@ -426,6 +431,37 @@ export const useChatHandlers = ({
       };
     } catch {
       return undefined;
+    }
+  };
+  /**
+   * One event for the SDK's exact edit-save rejection, observed while its
+   * dispatch's mount and analytics scope are still current.
+   */
+  const recordEditSaveRejected = (
+    error: unknown,
+    dispatch: SaveAuthDispatch | null,
+  ) => {
+    try {
+      const requestId = readChatEditSaveRequestId(error);
+      const group = requestId ? settleSaveAuth(dispatch) : undefined;
+      if (!group) return;
+      const raw: Record<string, unknown> = {
+        chat_edit_save_rejected_version: 1,
+        convex_request_id: requestId,
+        request_convex_auth_state: group.save_auth_v1_request_convex_auth_state,
+        convex_auth_state: group.save_auth_v1_convex_auth_state,
+        request_provider_state: group.save_auth_v1_request_provider_state,
+        provider_state: group.save_auth_v1_provider_state,
+      };
+      const properties = projectChatEditSaveRejected((key) => raw[key]);
+      if (!properties) return;
+      captureQueuedAuthenticatedEvent({
+        event: CHAT_EDIT_SAVE_REJECTED_EVENT,
+        dedupeKey: uuidv4(),
+        properties,
+      });
+    } catch {
+      // Diagnostic delivery cannot change an edit's outcome.
     }
   };
   const todosRef = useLatestRef(todos);
@@ -770,7 +806,7 @@ export const useChatHandlers = ({
     const recordSaveOutcome = (
       outcome: "acknowledged" | "rejected",
       error?: unknown,
-      saveAuth: StopSaveAuthDispatch | null = null,
+      saveAuth: SaveAuthDispatch | null = null,
     ) => {
       if (!snapshot || (outcome === "acknowledged" && !snapshot.diagnostics))
         return;
@@ -785,9 +821,7 @@ export const useChatHandlers = ({
                   /^\[CONVEX M\(messages:saveAssistantMessage\)\] \[Request ID: ([a-f0-9]{16})\]/,
                 )?.[1]
             : undefined;
-        const saveAuthGroup = requestId
-          ? settleStopSaveAuth(saveAuth)
-          : undefined;
+        const saveAuthGroup = requestId ? settleSaveAuth(saveAuth) : undefined;
         // One event per oversized or rejected Stop attempt. SDK acknowledgment may be an
         // idempotent no-op; it does not prove these exact parts were inserted.
         captureQueuedAuthenticatedEvent({
@@ -819,7 +853,7 @@ export const useChatHandlers = ({
     };
     // Preserve insert-before-cancel ordering: the backend's abort save can be
     // update-only and needs the client snapshot to exist before it patches it.
-    const saveAuth = snapshot ? beginStopSaveAuth() : null;
+    const saveAuth = snapshot ? beginSaveAuth() : null;
     const savePromise =
       snapshot !== undefined && lastMessage?.role === "assistant"
         ? saveAssistantMessage({
@@ -2364,6 +2398,7 @@ export const useChatHandlers = ({
       discardedMessageIds,
     );
 
+    const editSaveAuth = beginSaveAuth();
     try {
       const edited = await regenerateWithNewContent({
         messageId: messageId as Id<"messages">,
@@ -2379,6 +2414,7 @@ export const useChatHandlers = ({
         );
       }
     } catch (error) {
+      recordEditSaveRejected(error, editSaveAuth);
       if (getConvexErrorCode(error) === "MESSAGE_NOT_EDITABLE") {
         toast.error("Only the latest user message can be edited.");
         return;

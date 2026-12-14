@@ -816,6 +816,13 @@ describe("PostHogProvider", () => {
       },
     ],
     [
+      "chat_edit_save_rejected",
+      {
+        chat_edit_save_rejected_version: 1,
+        convex_request_id: "0123456789abcdef",
+      },
+    ],
+    [
       "chat_persistence_check_rejected",
       {
         chat_persistence_check_rejected_version: 1,
