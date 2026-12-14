@@ -554,6 +554,7 @@ function StreamEffects({
   selectedModel,
   resetRef,
   hasActiveStream,
+  activeTriggerRunId,
   sendDisabledReason,
   finishReason,
 }: {
@@ -577,6 +578,7 @@ function StreamEffects({
   selectedModel: string;
   resetRef: RefObject<(() => void) | null>;
   hasActiveStream: boolean | undefined;
+  activeTriggerRunId?: string;
 }) {
   useAutoResume({
     chatId,
@@ -586,6 +588,7 @@ function StreamEffects({
     setMessages,
     status,
     hasActiveStream,
+    activeTriggerRunId,
   });
 
   const { resetAutoContinueCount } = useAutoContinue({
@@ -1344,7 +1347,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           subscription: subscriptionRef.current,
           isTauri,
         });
-        if (useTriggerAgent) {
+        if (
+          useTriggerAgent ||
+          (init?.method === "GET" && activeTriggerRunRef.current)
+        ) {
           // useChat reuses this fetch for both POST sendMessages and GET
           // reconnectToStream — dispatch on method.
           if (init?.method === "GET") {
@@ -4006,8 +4012,21 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         agentPermissionMode={agentPermissionMode}
         selectedModel={requestSelectedModel}
         resetRef={resetAutoContinueRef}
+        activeTriggerRunId={
+          activeTriggerRunId !== autoContinuedRunId &&
+          !serverDispatch &&
+          !agentLongRunId
+            ? activeTriggerRunId
+            : undefined
+        }
         hasActiveStream={
-          chatData === undefined || (chatData && !chatDataForCurrentChat)
+          chatData === undefined ||
+          (chatData && !chatDataForCurrentChat) ||
+          // Wait for the local return query before choosing the owner of an
+          // assistant-tail reconnect. Its successor uses useAttachAutoContinuedRun.
+          (activeTriggerRunId &&
+            serverMessages.at(-1)?.role === "assistant" &&
+            localAutoContinue === undefined)
             ? undefined
             : !!chatDataForCurrentChat?.active_stream_id ||
               !!chatDataForCurrentChat?.active_trigger_run_id
