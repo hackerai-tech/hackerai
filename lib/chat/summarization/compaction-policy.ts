@@ -17,6 +17,7 @@ import type { ChatMode, SelectedModel, SubscriptionTier } from "@/types";
 import { extractOpenRouterMetadataFromError } from "@/lib/api/openrouter-metadata";
 import type { AgentContextPolicy } from "@/lib/ai/agent-context-budget";
 import { getSafeProviderErrorCode } from "@/lib/ai/inference-request-recovery";
+import { describeBedrockToolPairing } from "@/lib/ai/openrouter-tool-pairing-diagnostic";
 
 export const COMPACTION_POLICY_VERSION = "deepseek_morph_cache_v1";
 export const COMPACTION_FALLBACK_MODEL = "model-glm-5.3-flash";
@@ -51,6 +52,36 @@ export type CompactionSelection = {
     | typeof PAID_480K_CONTEXT_COMPACTION_POLICY_VERSION;
   flagEnabled: boolean | null;
 };
+
+// Both adapters send OpenAI chat messages. Only use the shared pairing
+// counts, never Bedrock-specific ID or name restrictions. An unmatched
+// call is evidence about the request, not a diagnosis of the rejection.
+function rejectedSummaryShape(error: unknown) {
+  let current = error;
+  for (let depth = 0; depth <= 4; depth++) {
+    if (!current || typeof current !== "object") break;
+    const record = current as Record<string, unknown>;
+    current = record.cause;
+    if (record.statusCode === 400) {
+      const body = Object.getOwnPropertyDescriptor(
+        record,
+        "requestBodyValues",
+      )?.value;
+      const counts = describeBedrockToolPairing(body);
+      if (counts.evidence === "unavailable") continue;
+      return {
+        summary_pairing_evidence: counts.evidence,
+        summary_message_count: counts.message_count,
+        summary_tool_call_count: counts.assistant_tool_call_count,
+        summary_unmatched_calls: counts.unmatched_tool_call_count,
+        summary_unmatched_results: counts.unmatched_tool_result_count,
+        summary_duplicate_calls_in_turn:
+          counts.duplicate_tool_call_id_in_turn_count,
+        summary_duplicate_results: counts.duplicate_tool_result_id_count,
+      };
+    }
+  }
+}
 
 /** Capture provider classifications without storing response bodies or user content. */
 function compactionProviderFailure(
@@ -197,6 +228,7 @@ export class CompactionModelPolicy {
       ) => {
         attempts++;
         const errorMetadata = extractOpenRouterMetadataFromError(error);
+        const failure = compactionProviderFailure(error);
         phLogger.event("compaction_model_attempt_finished", {
           ...properties,
           attempt_index: attempts,
@@ -210,7 +242,11 @@ export class CompactionModelPolicy {
               structured_summary_diagnostic_version: 1,
               structured_summary_failure_kind: error.structuredFailureKind,
             }),
-          ...compactionProviderFailure(error),
+          ...failure,
+          ...(failure.provider_status_code === 400 &&
+            !failure.provider_error_code &&
+            isInferenceCyberModel(model) &&
+            rejectedSummaryShape(error)),
           duration_ms: durationMs,
           input_tokens: usage?.inputTokens ?? null,
           output_tokens: usage?.outputTokens ?? null,
