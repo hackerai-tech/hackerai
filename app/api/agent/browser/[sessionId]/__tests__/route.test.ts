@@ -255,6 +255,79 @@ const preview = (
     { params: Promise.resolve({ sessionId: mockSessionId }) },
   );
 
+describe("status success sample", () => {
+  const sampleId = "iad1::qa123-1794060000000-abcdef123450";
+  const control = {
+    script: "staged_shm",
+    progress: "write_success",
+    ack: "lt1s",
+    elapsed: "lt3s",
+    entry_delivery: "lt1s",
+    write_delivery: "lt3s",
+  };
+  function deliver(fields: Record<string, unknown>) {
+    mockCapture.mockImplementationOnce(async (...args) => {
+      const options = args[6] as {
+        onStatusSuccess?: (fields: unknown) => void;
+      };
+      options.onStatusSuccess?.(fields);
+      return { image: "fresh" };
+    });
+  }
+  it("logs only fixed fields for a sampled fresh status without disclosing the selector", async () => {
+    const prior = process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+    process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = "A".repeat(40);
+    try {
+      deliver({ ...control, extra: "PRIVATE" });
+      const result = await preview(true, sampleId);
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({ frame: { image: "fresh" } });
+      expect(phLogger.info).toHaveBeenCalledTimes(1);
+      expect(phLogger.info).toHaveBeenCalledWith(
+        "agent_browser_status_success_sampled",
+        { diagnostic_version: 1, web_build_commit: "a".repeat(40), ...control },
+      );
+      expect(after).toHaveBeenCalledTimes(1);
+    } finally {
+      if (prior === undefined)
+        delete process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+      else process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = prior;
+    }
+  });
+  it.each([
+    [false, sampleId],
+    [true, previewRequestId],
+    [true, "malformed0"],
+    [true, ""],
+  ] as const)(
+    "does not request a control outside the sample (fresh %s, id %s)",
+    async (fresh, id) => {
+      deliver(control);
+      expect((await preview(fresh, id)).status).toBe(200);
+      expect(mockCapture.mock.calls[0][6]).not.toHaveProperty(
+        "onStatusSuccess",
+      );
+      expect(phLogger.info).not.toHaveBeenCalled();
+    },
+  );
+  it.each(Object.keys(control))(
+    "drops an invalid %s without affecting the frame",
+    async (key) => {
+      deliver({ ...control, [key]: "PRIVATE" });
+      expect((await preview(true, sampleId)).status).toBe(200);
+      expect(phLogger.info).not.toHaveBeenCalled();
+    },
+  );
+  it("keeps the frame when telemetry throws", async () => {
+    deliver(control);
+    jest.mocked(phLogger.info).mockImplementationOnce(() => {
+      throw new Error("offline");
+    });
+    expect((await preview(true, sampleId)).status).toBe(200);
+    expect(phLogger.info).toHaveBeenCalledTimes(1);
+  });
+});
+
 it.each([false, true])(
   "honors an authenticated fresh screenshot request (fresh: %s)",
   async (fresh) => {
