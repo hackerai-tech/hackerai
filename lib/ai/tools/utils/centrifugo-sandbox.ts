@@ -795,6 +795,8 @@ export class CentrifugoSandbox extends EventEmitter {
   >();
   private readonly reportedNativePathFailures =
     new Set<NativePathResolutionFailure>();
+  // Per sandbox, keyed only by the closed caller and probe labels below.
+  private readonly authorizationErrorCounts = new Map<string, number>();
   /** The owning run's live host readiness, checked before each publication. */
   private dispatchGate?: DesktopDispatchGate;
   /** Commands whose execution publication began and that have not settled. */
@@ -2264,6 +2266,15 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 else resolveCanceled();
                 break;
               }
+              const desktopFields =
+                this.connectionInfo.isDesktop === true
+                  ? {
+                      desktop_command_origin_v1:
+                        desktopCommandOriginLabel(commandOrigin),
+                      ...(commandOrigin === "sandbox_setup" &&
+                        desktopSetupProbeFields(setupProbe)),
+                    }
+                  : undefined;
               console.warn(
                 "[local-command]",
                 JSON.stringify({
@@ -2274,17 +2285,42 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   stdout_length: stdout.length,
                   stderr_length: stderr.length,
                   message: message.message,
-                  ...(this.connectionInfo.isDesktop === true && {
-                    desktop_command_origin_v1:
-                      desktopCommandOriginLabel(commandOrigin),
-                    ...(commandOrigin === "sandbox_setup" &&
-                      desktopSetupProbeFields(setupProbe)),
-                  }),
+                  ...desktopFields,
                 }),
               );
               if (terminalReceived) break;
               terminalReceived = true;
               diagnostics.terminal(message.type);
+              // Long runs can exhaust the worker trace before a burst starts.
+              // Sample the first failure and repeats per caller for exact joins
+              // to Desktop settlements, without forwarding the error text.
+              if (
+                desktopFields &&
+                NATIVE_RECEIVER_ERROR_CLASSES.get(message.message) ===
+                  "authorization_send_unavailable"
+              ) {
+                try {
+                  const key = JSON.stringify(desktopFields);
+                  const occurrence =
+                    (this.authorizationErrorCounts.get(key) ?? 0) + 1;
+                  if (occurrence <= 32)
+                    this.authorizationErrorCounts.set(key, occurrence);
+                  if (
+                    occurrence === 1 ||
+                    occurrence === 8 ||
+                    occurrence === 32
+                  ) {
+                    phLogger.info("desktop_authorization_error_origin", {
+                      diagnostic_version: 1,
+                      command_id: commandId,
+                      occurrence,
+                      ...desktopFields,
+                    });
+                  }
+                } catch {
+                  // A diagnostic failure must not prevent delivery or the terminal ACK.
+                }
+              }
               completeTerminal = () => {
                 if (settled) return;
                 settled = true;

@@ -6809,6 +6809,353 @@ describe("CentrifugoSandbox", () => {
           expect(trap).not.toHaveBeenCalled();
         },
       );
+
+      describe("sampled Desktop authorization error origin", () => {
+        const AUTH_UNAVAILABLE = "Desktop operation authorization unavailable";
+        const EVENT = "desktop_authorization_error_origin";
+        const originLogs = () =>
+          guardLog.mock.calls.filter(([event]) => event === EVENT);
+        // Distinct generated IDs, so every sample names its own command.
+        let generated = 0;
+        beforeEach(() => {
+          generated = 0;
+          crypto.randomUUID = jest.fn(
+            () =>
+              `00000000-0000-4000-8000-${String(++generated).padStart(12, "0")}`,
+          ) as any;
+        });
+
+        const desktop = () => createSandbox({ isDesktop: true } as object);
+        // One relayed command answered with the given frames; the frames
+        // carry the command ID the sandbox generated and published.
+        const runWith = async (
+          sandbox: CentrifugoSandbox,
+          origin: unknown,
+          probe: unknown,
+          frames: readonly object[],
+        ) => {
+          const promise = sandbox.commands.run(
+            "PRIVATE_COMMAND --token secret",
+            { timeoutMs: 5000 },
+            undefined,
+            origin as never,
+            probe as never,
+          );
+          await jest.advanceTimersByTimeAsync(0);
+          const sub = mockSubscriptions.at(-1)!;
+          sub.emit("subscribed");
+          await jest.advanceTimersByTimeAsync(0);
+          const { commandId } = sub.publish.mock.calls.find(
+            ([message]) => message.type === "command",
+          )![0];
+          for (const frame of frames)
+            sub.emit("publication", { data: { commandId, ...frame } });
+          const result = await promise;
+          return { result, commandId: commandId as string, sub };
+        };
+        const fail = (
+          sandbox: CentrifugoSandbox,
+          origin?: unknown,
+          probe?: unknown,
+          message = AUTH_UNAVAILABLE,
+        ) => runWith(sandbox, origin, probe, [errorOf(message)]);
+
+        it.each([
+          ["a terminal tool", "terminal_tool", undefined, {}],
+          ["a file tool helper", "file_tool_helper", undefined, {}],
+          ["an unmarked caller", undefined, undefined, {}],
+          ["a near-miss origin", "Terminal_Tool", undefined, {}],
+          [
+            "a terminal tool with a setup probe marker",
+            "terminal_tool",
+            "shell_detection",
+            {},
+          ],
+          [
+            "a setup probe",
+            "sandbox_setup",
+            "shell_detection",
+            { desktop_setup_probe_v1: "shell_detection" },
+          ],
+          [
+            "a setup path conversion",
+            "sandbox_setup",
+            "path_conversion_copy_source",
+            {
+              desktop_setup_probe_v1: "path_conversion",
+              desktop_path_conversion_source_v1: "copy_source",
+            },
+          ],
+          [
+            "a setup request path conversion",
+            "sandbox_setup",
+            "path_conversion_file_read_request_path",
+            {
+              desktop_setup_probe_v1: "path_conversion",
+              desktop_path_conversion_source_v1: "file_request_path",
+              desktop_file_request_type_v1: "file_read",
+            },
+          ],
+          ["an unlabeled setup command", "sandbox_setup", undefined, {}],
+          ["an unlisted setup probe", "sandbox_setup", "Shell_Detection", {}],
+        ] as const)(
+          "records only fixed labels for %s",
+          async (_case, origin, probe, probeFields) => {
+            const sandbox = desktop();
+            const { result, commandId, sub } = await fail(
+              sandbox,
+              origin,
+              probe,
+            );
+
+            const label =
+              origin === "terminal_tool" ||
+              origin === "file_tool_helper" ||
+              origin === "sandbox_setup"
+                ? origin
+                : "unattributed";
+            const expected = {
+              diagnostic_version: 1,
+              command_id: commandId,
+              occurrence: 1,
+              desktop_command_origin_v1: label,
+              ...probeFields,
+            };
+            expect(originLogs()).toEqual([[EVENT, expected]]);
+            expect(result).toEqual({
+              stdout: "",
+              stderr: AUTH_UNAVAILABLE,
+              exitCode: -1,
+            });
+            expect(JSON.stringify(sub.publish.mock.calls)).not.toMatch(
+              /desktop_|occurrence|diagnostic_version/,
+            );
+            expect(errorWarnings()).toEqual([
+              {
+                event: "local_command_error_received",
+                service: "web",
+                command_id: commandId,
+                connection_id: defaultConnection.connectionId,
+                stdout_length: 0,
+                stderr_length: 0,
+                message: AUTH_UNAVAILABLE,
+                desktop_command_origin_v1: label,
+                ...probeFields,
+              },
+            ]);
+          },
+        );
+
+        it("samples only failures 1, 8 and 32 per sanitized caller in each sandbox", async () => {
+          const sandbox = desktop();
+          const expected: unknown[] = [];
+          for (let n = 1; n <= 34; n++) {
+            // Unlisted and absent origins must share a counter. File operations
+            // belong to separate counters even though both are path conversions.
+            for (const op of [undefined, "file_read", "file_write"]) {
+              const origin = op
+                ? "sandbox_setup"
+                : n % 2
+                  ? "PRIVATE_ORIGIN"
+                  : undefined;
+              const { commandId } = await runWith(
+                sandbox,
+                origin,
+                op && `path_conversion_${op}_request_path`,
+                n === 1
+                  ? [errorOf(AUTH_UNAVAILABLE), errorOf(AUTH_UNAVAILABLE)]
+                  : [errorOf(AUTH_UNAVAILABLE)],
+              );
+              if ([1, 8, 32].includes(n))
+                expected.push([
+                  EVENT,
+                  {
+                    command_id: commandId,
+                    diagnostic_version: 1,
+                    occurrence: n,
+                    desktop_command_origin_v1: op
+                      ? "sandbox_setup"
+                      : "unattributed",
+                    ...(op && {
+                      desktop_setup_probe_v1: "path_conversion",
+                      desktop_path_conversion_source_v1: "file_request_path",
+                      desktop_file_request_type_v1: op,
+                    }),
+                  },
+                ]);
+            }
+            await fail(sandbox, undefined, undefined, AUTH_UNAVAILABLE + ".");
+          }
+          expect(originLogs()).toEqual(expected);
+          guardLog.mockClear();
+          const { commandId } = await fail(desktop());
+          await fail(sandbox);
+          expect(originLogs()).toEqual([
+            [
+              EVENT,
+              {
+                command_id: commandId,
+                diagnostic_version: 1,
+                occurrence: 1,
+                desktop_command_origin_v1: "unattributed",
+              },
+            ],
+          ]);
+        });
+
+        it.each([
+          ["a trailing period", true, `${AUTH_UNAVAILABLE}.`],
+          ["a leading space", true, ` ${AUTH_UNAVAILABLE}`],
+          ["a lowercase copy", true, AUTH_UNAVAILABLE.toLowerCase()],
+          ["a wrapped copy", true, `Error: ${AUTH_UNAVAILABLE}`],
+          [
+            "another authorization error",
+            true,
+            "Invalid Desktop operation authorization",
+          ],
+          [
+            "the client authorization error",
+            true,
+            "Desktop authorization client unavailable",
+          ],
+          ["an unrelated error", true, "spawn failed"],
+          ["a non-Desktop runner", false, AUTH_UNAVAILABLE],
+          ["an unknown host", undefined, AUTH_UNAVAILABLE],
+        ] as const)("does not record %s", async (_case, isDesktop, message) => {
+          const sandbox = createSandbox(
+            isDesktop === undefined ? {} : ({ isDesktop } as object),
+          );
+          const { result } = await fail(
+            sandbox,
+            "terminal_tool",
+            undefined,
+            message,
+          );
+          expect(result).toEqual({
+            stdout: "",
+            stderr: message,
+            exitCode: -1,
+          });
+          expect(errorWarnings()).toHaveLength(1);
+          expect(originLogs()).toEqual([]);
+        });
+
+        it("does not record the message relayed as output", async () => {
+          const { result } = await runWith(
+            desktop(),
+            "terminal_tool",
+            undefined,
+            [
+              { type: "stderr", data: AUTH_UNAVAILABLE },
+              { type: "exit", exitCode: 1 },
+            ],
+          );
+          expect(result).toMatchObject({
+            exitCode: 1,
+            stderr: AUTH_UNAVAILABLE,
+          });
+          expect(originLogs()).toEqual([]);
+        });
+
+        it("does not record a frame that raced cancellation", async () => {
+          const sandbox = desktop();
+          const abortController = new AbortController();
+          const promise = sandbox.commands.run(
+            "PRIVATE_COMMAND",
+            { timeoutMs: 5000, signal: abortController.signal },
+            undefined,
+            "terminal_tool",
+          );
+          await jest.advanceTimersByTimeAsync(0);
+          const sub = mockSubscriptions[0];
+          sub.emit("subscribed");
+          await jest.advanceTimersByTimeAsync(0);
+          const { commandId } = sub.publish.mock.calls[0][0];
+          abortController.abort();
+          await jest.advanceTimersByTimeAsync(0);
+          sub.emit("publication", {
+            data: { commandId, ...errorOf(AUTH_UNAVAILABLE) },
+          });
+          await expect(promise).resolves.toMatchObject({ exitCode: 130 });
+          expect(originLogs()).toEqual([]);
+          // A later failure on the same sandbox is still the first sample.
+          const later = await fail(sandbox, "terminal_tool");
+          expect(originLogs()).toEqual([
+            [
+              EVENT,
+              expect.objectContaining({
+                command_id: later.commandId,
+                occurrence: 1,
+              }),
+            ],
+          ]);
+        });
+
+        // An acknowledged terminal settles only after its ACK publishes.
+        const failAcknowledged = async (sandbox: CentrifugoSandbox) => {
+          const promise = sandbox.commands.run(
+            "PRIVATE_COMMAND",
+            { timeoutMs: 5000 },
+            undefined,
+            "terminal_tool",
+          );
+          await jest.advanceTimersByTimeAsync(0);
+          const sub = mockSubscriptions.at(-1)!;
+          sub.emit("subscribed");
+          await jest.advanceTimersByTimeAsync(0);
+          const { commandId: id } =
+            mockSubscriptions.at(-1)!.publish.mock.calls[0][0];
+          sub.emit("publication", {
+            data: { type: "operation_ready", commandId: id },
+          });
+          await jest.advanceTimersByTimeAsync(0);
+          sub.emit("publication", {
+            data: {
+              commandId: id,
+              ...errorOf(AUTH_UNAVAILABLE),
+              sequence: 0,
+              outputProtocol: "ack-v1",
+            },
+          });
+          const result = await promise;
+          return {
+            result,
+            published: sub.publish.mock.calls.map(([message]) => message.type),
+          };
+        };
+        it.each([
+          ["an unacknowledged", () => fail(desktop(), "terminal_tool")],
+          [
+            "an acknowledged",
+            () => failAcknowledged(windowsDesktop(true, undefined, true)),
+          ],
+        ] as const)(
+          "keeps %s terminal's outcome when the logger throws",
+          async (_case, run) => {
+            const baseline = await run();
+            expect(originLogs()).toHaveLength(1);
+            guardLog.mockClear();
+            guardLog.mockImplementation((event) => {
+              if (event === EVENT) throw new Error("PostHog unavailable");
+            });
+            const outcome = await run();
+
+            expect(originLogs()).toHaveLength(1);
+            expect(outcome.result).toEqual(baseline.result);
+            expect(outcome.result).toEqual({
+              stdout: "",
+              stderr: AUTH_UNAVAILABLE,
+              exitCode: -1,
+            });
+            if ("published" in baseline) {
+              expect(baseline.published).toContain("command_output_ack");
+              expect((outcome as typeof baseline).published).toEqual(
+                baseline.published,
+              );
+            }
+          },
+        );
+      });
     });
 
     const exitOf = (exitCode: number) => ({ type: "exit", exitCode });
