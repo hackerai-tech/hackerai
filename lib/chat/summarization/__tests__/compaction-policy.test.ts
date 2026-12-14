@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 const mockInferenceConfigured = jest.fn(() => false);
-const mockFlag = jest.fn<() => Promise<boolean | null>>();
+const mockFlag =
+  jest.fn<
+    typeof import("@/lib/posthog/server").getPostHogBooleanFlagDecisionForUser
+  >();
 const mockEvent =
   jest.fn<(event: string, properties: Record<string, any>) => void>();
 jest.mock("@/lib/posthog/server", () => ({
@@ -137,6 +140,55 @@ describe("compaction model assignment and telemetry", () => {
       mockEvent.mockClear();
     }
     expect(mockFlag).not.toHaveBeenCalled();
+  });
+  it("only counts tool pairing on otherwise unclassified Inference 400s", async () => {
+    const policy = new CompactionModelPolicy(context);
+    const attempt = policy.start(await policy.resolve(), "run_scoped");
+    const requestBodyValues = {
+      messages: [
+        {
+          role: "assistant",
+          tool_calls: [
+            {
+              id: "private-call",
+              function: { name: "private-name", arguments: "private-input" },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          tool_call_id: "private-other",
+          content: "private-result",
+        },
+      ],
+    };
+    const error = { statusCode: 400, requestBodyValues };
+    for (const [model, cause] of [
+      ["model-inference-cyber", error],
+      [DEEPSEEK_1017, error],
+      ["model-inference-cyber", { ...error, statusCode: 502 }],
+      [
+        "model-inference-cyber",
+        { ...error, data: { error: { code: "context_length_exceeded" } } },
+      ],
+    ] as const) {
+      attempt.attempt(model, "error", 100, undefined, "provider_error", {
+        cause,
+      });
+    }
+    const [first, ...rest] = mockEvent.mock.calls
+      .filter(([name]) => name === "compaction_model_attempt_finished")
+      .map(([, props]) => props);
+    expect(first).toMatchObject({
+      summary_pairing_evidence: "complete",
+      summary_message_count: 2,
+      summary_tool_call_count: 1,
+      summary_unmatched_calls: 1,
+      summary_unmatched_results: 1,
+    });
+    for (const event of rest)
+      expect(event).not.toHaveProperty("summary_pairing_evidence");
+    expect(JSON.stringify(mockEvent.mock.calls)).not.toContain("private-");
   });
   it("records safe provider rejection facts without response content", async () => {
     const policy = new CompactionModelPolicy(context);
