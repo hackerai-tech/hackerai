@@ -1,4 +1,7 @@
-import { getLocalFileRequestFailure } from "./local-sandbox-errors";
+import {
+  getLocalFileRequestFailure,
+  isDesktopStopUnconfirmed,
+} from "./local-sandbox-errors";
 import {
   classifyPersistenceFailure as classifyTerminalOutputPersistenceFailure,
   persistenceCommandError,
@@ -113,6 +116,7 @@ const emitPersistenceFailure = (args: {
     "retried" | "verified_after_timeout" | "skipped_timeout" | "not_retryable";
   telemetry?: TerminalOutputPersistenceTelemetry;
   failureStage?: "ensure_directory" | "write_output";
+  desktopStopUnconfirmed?: true;
 }): void => {
   const fields = {
     ...getPersistenceSandboxFields(args.provider),
@@ -132,6 +136,7 @@ const emitPersistenceFailure = (args: {
     failure_category: args.failureCategory,
     failure_stage: args.failureStage,
     retry_decision: args.retryDecision,
+    ...(args.desktopStopUnconfirmed && { desktop_stop_unconfirmed: true }),
     service: args.telemetry?.service ?? "unknown",
     environment: args.telemetry?.environment ?? "unknown",
     request_id: args.telemetry?.requestId ?? null,
@@ -336,7 +341,14 @@ export async function saveFullOutputToFile(
         return null;
       }
     }
-    if (!canRetryPersistenceFailure(provider, firstCategory)) {
+    // The native process blocks further streamed commands after this receipt.
+    // Retrying the same save would repeat the blocked setup command.
+    const stopUnconfirmed =
+      provider === "desktop" && isDesktopStopUnconfirmed(firstError);
+    if (
+      stopUnconfirmed ||
+      !canRetryPersistenceFailure(provider, firstCategory)
+    ) {
       emitPersistenceFailure({
         sandbox,
         error: firstError,
@@ -352,6 +364,7 @@ export async function saveFullOutputToFile(
           firstCategory === "timeout" ? "skipped_timeout" : "not_retryable",
         telemetry,
         failureStage: firstStage,
+        ...(stopUnconfirmed && { desktopStopUnconfirmed: true }),
       });
       return null;
     }
