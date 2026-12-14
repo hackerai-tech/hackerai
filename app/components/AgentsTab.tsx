@@ -1,5 +1,6 @@
 "use client";
 
+import { useId } from "react";
 import { CloudNetworkSettings } from "./CloudNetworkSettings";
 import { CloudWorkspaceSizeSetting } from "./CloudWorkspaceSizeSetting";
 
@@ -27,6 +28,8 @@ const AgentsTab = () => {
     sandboxPreference,
     setSandboxPreference,
   } = useGlobalState();
+  const queueTitleId = useId();
+  const queueDescriptionId = useId();
 
   const queueBehaviorOptions: Array<{
     value: QueueBehavior;
@@ -96,10 +99,13 @@ const AgentsTab = () => {
         <div className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between py-3 border-b gap-3">
             <div className="flex-1">
-              <div className="font-medium">
+              <div id={queueTitleId} className="font-medium">
                 {agentSteeringEnabled ? "Follow-up Messages" : "Queue Messages"}
               </div>
-              <div className="text-sm text-muted-foreground">
+              <div
+                id={queueDescriptionId}
+                className="text-sm text-muted-foreground"
+              >
                 {agentSteeringEnabled
                   ? "What sending does while Agent is working. Steering adds your message before its next step. Press ⌘/Ctrl+Enter to queue instead of steer, or steer instead of queue."
                   : "Adjust the default behavior of sending a message while Agent is streaming"}
@@ -111,7 +117,11 @@ const AgentsTab = () => {
                 setQueueBehavior(value as QueueBehavior)
               }
             >
-              <SelectTrigger className="w-full sm:w-auto">
+              <SelectTrigger
+                className="w-full sm:w-auto"
+                aria-labelledby={queueTitleId}
+                aria-describedby={queueDescriptionId}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
