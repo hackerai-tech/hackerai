@@ -144,12 +144,13 @@ const DESKTOP_LOCAL_COPY_SETUP_BUDGET_MS = 45_000;
 /** agentGoals.control uses this refusal for both active and achieved goals. */
 const GOAL_RESUME_UNSETTLED =
   "Wait for the current run to settle before resuming";
-const isGoalResumeUnsettledRejection = (error: unknown) => {
+/** agentGoals.start uses this refusal while a run or goal is active. */
+const GOAL_START_ACTIVE = "Pause or stop the active run first";
+const isGoalRefusal = (error: unknown, refusal: string) => {
   try {
     return (
       error instanceof ConvexError &&
-      Object.getOwnPropertyDescriptor(error, "data")?.value ===
-        GOAL_RESUME_UNSETTLED
+      Object.getOwnPropertyDescriptor(error, "data")?.value === refusal
     );
   } catch {
     return false;
@@ -1021,25 +1022,41 @@ export const createAgentTriggerPost = ({
       const reserveGoal = async () => {
         if (!goalRequest) return;
         const goalClient = getGoalConvex().client;
+        // Only existing chats reserve before persistence. A later failure
+        // cannot tell the composer its send was refused.
+        const conflictOn =
+          (refusal: string, cause: string) => (error: unknown) => {
+            if (!existingChat || !isGoalRefusal(error, refusal)) throw error;
+            const conflict = new ChatSDKError("bad_request:api", cause);
+            conflict.statusCode = 409;
+            throw conflict;
+          };
         const savedGoal =
           goalRequest.action === "start"
-            ? await goalClient.mutation(goalApi.agentGoals.start, {
-                serviceKey: goalServiceKey(),
-                chatId,
-                userId,
-                ...(goalRequest.expectedGeneration !== undefined
-                  ? { expectedGeneration: goalRequest.expectedGeneration }
-                  : {}),
-                objective: goalRequest.objective,
-                criteria: goalRequest.criteria,
-                verificationCommand: goalRequest.verificationCommand,
-                constraints: goalRequest.constraints,
-                boundaries: goalRequest.boundaries,
-                stopWhen: goalRequest.stopWhen,
-                sandboxPreference: sandboxPreference ?? "e2b",
-                permissionMode: agentPermissionMode,
-                selectedModel: selectedModelOverride ?? "auto",
-              })
+            ? await goalClient
+                .mutation(goalApi.agentGoals.start, {
+                  serviceKey: goalServiceKey(),
+                  chatId,
+                  userId,
+                  ...(goalRequest.expectedGeneration !== undefined
+                    ? { expectedGeneration: goalRequest.expectedGeneration }
+                    : {}),
+                  objective: goalRequest.objective,
+                  criteria: goalRequest.criteria,
+                  verificationCommand: goalRequest.verificationCommand,
+                  constraints: goalRequest.constraints,
+                  boundaries: goalRequest.boundaries,
+                  stopWhen: goalRequest.stopWhen,
+                  sandboxPreference: sandboxPreference ?? "e2b",
+                  permissionMode: agentPermissionMode,
+                  selectedModel: selectedModelOverride ?? "auto",
+                })
+                .catch(
+                  conflictOn(
+                    GOAL_START_ACTIVE,
+                    "Check /goal status. Pause or stop the active run before starting another goal.",
+                  ),
+                )
             : await goalClient
                 .mutation(goalApi.agentGoals.control, {
                   serviceKey: goalServiceKey(),
@@ -1051,18 +1068,12 @@ export const createAgentTriggerPost = ({
                     ? { generation: goalRequest.expectedGeneration }
                     : {}),
                 })
-                .catch((error: unknown) => {
-                  // Only existing chats reserve before persistence. A later
-                  // failure cannot tell the composer its send was refused.
-                  if (!existingChat || !isGoalResumeUnsettledRejection(error))
-                    throw error;
-                  const conflict = new ChatSDKError(
-                    "bad_request:api",
+                .catch(
+                  conflictOn(
+                    GOAL_RESUME_UNSETTLED,
                     "Check /goal status. If a run is active, wait for it to finish before resuming.",
-                  );
-                  conflict.statusCode = 409;
-                  throw conflict;
-                });
+                  ),
+                );
         reservedGoal = { chatId, userId, generation: savedGoal.generation };
         await captureGoalLifecycle(
           goalRequest.action === "start" ? "admitted" : "resumed",

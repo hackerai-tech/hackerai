@@ -4402,10 +4402,18 @@ describe("goal reservations on oversized dispatch", () => {
     },
   );
 
-  describe("goal resume before the current run settles", () => {
+  describe("goal reservations refused while a run is active", () => {
     const { sessions } = require("@trigger.dev/sdk");
     const UNSETTLED = "Wait for the current run to settle before resuming";
+    const ACTIVE = "Pause or stop the active run first";
     const resume = { action: "resume", expectedGeneration: 5 };
+    const start = {
+      action: "start",
+      expectedGeneration: 7,
+      objective: "Create marker",
+      criteria: ["Marker exists"],
+      maxRuns: 1,
+    };
     const send = (
       endpoint: "/api/agent" | "/api/agent-long",
       goal: Record<string, unknown> = resume,
@@ -4432,24 +4440,48 @@ describe("goal reservations on oversized dispatch", () => {
     });
     afterEach(() => jest.restoreAllMocks());
 
-    it.each(["/api/agent", "/api/agent-long"] as const)(
-      "returns 409 from %s before saving, releasing or dispatching",
-      async (endpoint) => {
-        mockGoalMutation.mockRejectedValueOnce(new ConvexError(UNSETTLED));
-        const response = await send(endpoint);
+    const refusals = [
+      {
+        action: "resume",
+        goal: resume,
+        data: UNSETTLED,
+        call: { action: "resume", generation: 5 },
+        cause:
+          "Check /goal status. If a run is active, wait for it to finish before resuming.",
+      },
+      {
+        action: "start",
+        goal: start,
+        data: ACTIVE,
+        call: { expectedGeneration: 7, objective: "Create marker" },
+        cause:
+          "Check /goal status. Pause or stop the active run before starting another goal.",
+      },
+    ];
+
+    it.each(
+      refusals.flatMap((refusal) =>
+        (["/api/agent", "/api/agent-long"] as const).map(
+          (endpoint) => [refusal.action, endpoint, refusal] as const,
+        ),
+      ),
+    )(
+      "returns 409 for a refused goal %s from %s before saving, releasing or dispatching",
+      async (_, endpoint, { goal, data, call, cause }) => {
+        mockGoalMutation.mockRejectedValueOnce(new ConvexError(data));
+        const response = await send(endpoint, goal);
         expect(response.status).toBe(409);
         expect(await response.json()).toEqual({
           code: "bad_request:api",
           message:
             "The request couldn't be processed. Please check your input and try again.",
-          cause:
-            "Check /goal status. If a run is active, wait for it to finish before resuming.",
+          cause,
         });
-        // The refused resume is the only goal write: nothing to release.
+        // The refused reservation is the only goal write: nothing to release.
         expect(mockGoalMutation).toHaveBeenCalledTimes(1);
         expect(mockGoalMutation).toHaveBeenCalledWith(
           expect.anything(),
-          expect.objectContaining({ action: "resume", generation: 5 }),
+          expect.objectContaining(call),
         );
         expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
         expect(mockTriggerTask).not.toHaveBeenCalled();
@@ -4460,46 +4492,58 @@ describe("goal reservations on oversized dispatch", () => {
 
     it.each<[string, unknown, Record<string, unknown>, boolean]>([
       [
-        "a goal start refused with the same data",
+        "a goal start refused with the resume data",
         new ConvexError(UNSETTLED),
-        {
-          action: "start",
-          expectedGeneration: 7,
-          objective: "Create marker",
-          criteria: ["Marker exists"],
-          maxRuns: 1,
-        },
+        start,
         false,
       ],
       [
-        "a new chat's resume refused after its message is saved",
-        new ConvexError(UNSETTLED),
+        "a goal resume refused with the start data",
+        new ConvexError(ACTIVE),
         resume,
-        true,
+        false,
       ],
+      [
+        "another start ConvexError",
+        new ConvexError(
+          "The goal changed. Reopen it before sending your edit.",
+        ),
+        start,
+        false,
+      ],
+      ...refusals.flatMap(
+        ({ action, goal, data }): [string, unknown, typeof goal, boolean][] => [
+          [
+            `a new chat's ${action} refused after its message is saved`,
+            new ConvexError(data),
+            goal,
+            true,
+          ],
+          [
+            `a plain Error carrying the ${action} data`,
+            Object.assign(new Error(data), { data }),
+            goal,
+            false,
+          ],
+          [
+            `a ${action} ConvexError with an accessor instead of server data`,
+            Object.defineProperty(new ConvexError("Other"), "data", {
+              get: () => data,
+            }),
+            goal,
+            false,
+          ],
+          [
+            `a ${action} ConvexError whose data only contains the message`,
+            new ConvexError({ message: data }),
+            goal,
+            false,
+          ],
+        ],
+      ),
       [
         "another resume ConvexError",
         new ConvexError("Goal changed. Reload before changing it."),
-        resume,
-        false,
-      ],
-      [
-        "a plain Error carrying the same data",
-        Object.assign(new Error(UNSETTLED), { data: UNSETTLED }),
-        resume,
-        false,
-      ],
-      [
-        "a ConvexError with an accessor instead of server data",
-        Object.defineProperty(new ConvexError("Other"), "data", {
-          get: () => UNSETTLED,
-        }),
-        resume,
-        false,
-      ],
-      [
-        "a ConvexError whose data only contains the message",
-        new ConvexError({ message: UNSETTLED }),
         resume,
         false,
       ],
@@ -4520,20 +4564,34 @@ describe("goal reservations on oversized dispatch", () => {
       expect(mockTriggerTask).not.toHaveBeenCalled();
     });
 
-    it("releases the reservation and keeps the 500 for the same error during persistence", async () => {
-      mockHandleInitialChatAndUserMessage.mockRejectedValueOnce(
-        new ConvexError(UNSETTLED),
-      );
-      expect((await send("/api/agent")).status).toBe(500);
-      expect(mockGoalMutation).toHaveBeenCalledTimes(2);
-      expect(mockGoalMutation).toHaveBeenLastCalledWith(expect.anything(), {
-        serviceKey: "synthetic",
-        chatId: "goal-chat",
-        userId: "owner",
-        generation: 1,
-      });
-      expect(mockTriggerTask).not.toHaveBeenCalled();
-    });
+    it.each([
+      ["resume", "persisting its message", resume, UNSETTLED],
+      ["start", "persisting its message", start, ACTIVE],
+      ["start", "marking its message", start, ACTIVE],
+    ] as const)(
+      "releases the %s reservation and keeps the 500 when %s fails with the refusal data",
+      async (_, step, goal, data) => {
+        if (step === "marking its message")
+          mockGoalMutation
+            .mockResolvedValueOnce({ generation: 1 })
+            .mockRejectedValueOnce(new ConvexError(data));
+        else
+          mockHandleInitialChatAndUserMessage.mockRejectedValueOnce(
+            new ConvexError(data),
+          );
+        expect((await send("/api/agent", goal)).status).toBe(500);
+        expect(mockGoalMutation).toHaveBeenCalledTimes(
+          step === "marking its message" ? 3 : 2,
+        );
+        expect(mockGoalMutation).toHaveBeenLastCalledWith(expect.anything(), {
+          serviceKey: "synthetic",
+          chatId: "goal-chat",
+          userId: "owner",
+          generation: 1,
+        });
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+      },
+    );
   });
 });
 
