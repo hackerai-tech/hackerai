@@ -21,6 +21,8 @@ export interface UseAutoResumeParams {
   // the user message went unanswered, but resuming would just GET an empty
   // SSE and waste a round-trip).
   hasActiveStream: boolean | undefined;
+  /** A persisted Agent run whose initial attachment belongs to this hook. */
+  activeTriggerRunId?: string;
 }
 
 export function mergeResumedMessage(
@@ -46,6 +48,7 @@ export function useAutoResume({
   setMessages,
   status,
   hasActiveStream,
+  activeTriggerRunId,
 }: UseAutoResumeParams) {
   const { dataStream } = useDataStreamState();
   const { setIsAutoResuming } = useDataStreamDispatch();
@@ -87,13 +90,24 @@ export function useAutoResume({
 
     const mostRecentMessage = initialMessages.at(-1);
 
-    if (mostRecentMessage?.role === "user") {
+    // Continue and Goal can persist an Agent run without a visible user row.
+    // A completed Ask answer alone must never cause a reconnect.
+    if (
+      mostRecentMessage?.role === "user" ||
+      (mostRecentMessage?.role === "assistant" && activeTriggerRunId)
+    ) {
       hasAutoResumedRef.current = true;
       setIsAutoResuming(true);
       resumeStream();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoResume, initialMessages.length > 0, hasActiveStream, status]);
+  }, [
+    autoResume,
+    initialMessages.length > 0,
+    hasActiveStream,
+    activeTriggerRunId,
+    status,
+  ]);
 
   useEffect(() => {
     if (!autoResume || !hasAutoResumedRef.current) return;

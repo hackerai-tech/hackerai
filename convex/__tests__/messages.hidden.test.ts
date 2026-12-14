@@ -1173,29 +1173,87 @@ describe("getMessagesByChatId — is_hidden filtering", () => {
     };
   });
 
-  function setupPaginatedMessages(messages: Record<string, any>[]) {
+  function setupPaginatedMessages(
+    messages: Record<string, any>[],
+    continuation?: Record<string, unknown>,
+  ) {
     const paginateMock = jest.fn<any>().mockResolvedValue({
       page: messages,
       isDone: true,
       continueCursor: "",
     });
     mockCtx.db.query.mockImplementation((table: string) =>
-      table === "chat_history_access"
+      table === "agent_local_auto_continues"
         ? {
-            withIndex: () => ({
-              unique: async () => ({ chat_id: CHAT_ID, user_id: USER_ID }),
-            }),
+            withIndex: (_: string, select: (q: unknown) => unknown) => {
+              const matched = select({
+                eq: (key: string, value: string) =>
+                  continuation?.[key] === value,
+              });
+              return { unique: async () => (matched ? continuation : null) };
+            },
           }
-        : {
-            withIndex: jest.fn().mockReturnValue({
-              order: jest.fn().mockReturnValue({
-                paginate: paginateMock,
+        : table === "chat_history_access"
+          ? {
+              withIndex: () => ({
+                unique: async () => ({ chat_id: CHAT_ID, user_id: USER_ID }),
               }),
-            }),
-          },
+            }
+          : {
+              withIndex: jest.fn().mockReturnValue({
+                order: jest.fn().mockReturnValue({
+                  paginate: paginateMock,
+                }),
+              }),
+            },
     );
     return paginateMock;
   }
+
+  it.each([
+    [{}, "run_next"],
+    [{ user_id: "someone-else" }, undefined],
+    [{ chat_id: "elsewhere" }, undefined],
+    [{ state: "cancelled" }, "run_next"],
+    [{ state: "cancelled", continued_run_id: undefined }, undefined],
+    [{ stopped_run_id: "other" }, undefined],
+  ] as const)(
+    "scopes the recovered answer link to the started run in this history (%j)",
+    async (overrides, expected) => {
+      setupPaginatedMessages(
+        [
+          makeMessage({
+            id: "sdk-id",
+            role: "assistant",
+            mode: "agent",
+            trigger_run_id: "run_next",
+          }),
+          makeMessage({
+            id: "run_old",
+            role: "assistant",
+            mode: "agent",
+            trigger_run_id: "run_old",
+            finish_reason: "local-connection-lost",
+          }),
+        ],
+        {
+          user_id: USER_ID,
+          chat_id: CHAT_ID,
+          stopped_run_id: "run_old",
+          continued_run_id: "run_next",
+          state: "started",
+          ...overrides,
+        },
+      );
+      const { getMessagesByChatId } = await import("../messages");
+      const { page } = await getMessagesByChatId.handler(mockCtx, {
+        chatId: CHAT_ID,
+        paginationOpts: { numItems: 10, cursor: null },
+      });
+      expect(page[0].trigger_run_id).toBe("run_next");
+      expect(page[1].local_continuation_run_id).toBe(expected);
+    },
+  );
 
   it.each([undefined, true])(
     "excludes hidden messages including takeover context (%s)",

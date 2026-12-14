@@ -10,6 +10,7 @@ import {
   type ChatTimelineRow,
   type MessageTimelineRow,
 } from "../message-timeline-rows";
+import { splitWorkedForParts } from "../worked-for-parts";
 import type { ChatMessage } from "@/types";
 
 const agentMessage = (
@@ -1257,6 +1258,188 @@ describe("deriveChatTimelineRows", () => {
         first,
       );
       expect(second).toBe(first);
+    });
+  });
+
+  describe("answer repeated by a Desktop recovery continuation", () => {
+    const answer = "QA_RETURNED";
+    const report = {
+      fileId: "file-report",
+      name: "report.txt",
+      mediaType: "text/plain",
+    };
+    const user = (id: string): ChatMessage => ({
+      id,
+      role: "user",
+      parts: [{ type: "text", text: "Check the fixture" }],
+    });
+    const stopped = (extra: Record<string, unknown> = {}): ChatMessage => ({
+      ...agentMessage(
+        [
+          {
+            type: "tool-run_terminal_cmd",
+            toolCallId: "check",
+            state: "output-available",
+            input: { command: "printf QA_OK" },
+            output: { result: { stdout: "QA_OK", exitCode: 0 } },
+          },
+          { type: "text", text: answer },
+        ] as ChatMessage["parts"],
+        { localContinuationRunId: "run-continuation", ...extra },
+      ),
+      id: "msg-stopped",
+      fileDetails: [report],
+    });
+    const continuation = (
+      text = answer,
+      runId: string | undefined = "run-continuation",
+    ): ChatMessage => ({
+      ...agentMessage([{ type: "text", text }], { triggerRunId: runId }),
+      id: "msg-continuation",
+    });
+
+    const derive = (
+      messages: ChatMessage[],
+      status: "ready" | "streaming" = "ready",
+    ) =>
+      deriveChatTimelineRows({
+        messages,
+        status,
+        lastAssistantMessageIndex: messages.length - 1,
+        expandedAgentMessageIds: new Set(messages.map((message) => message.id)),
+      });
+    // Mirrors MessageItem: message rows render only their trailing answer.
+    const renderedAnswers = (rows: ChatTimelineRow[]) =>
+      rows.flatMap((row) => {
+        if (row.kind !== "message" || row.message.role !== "assistant") {
+          return [];
+        }
+        const text = splitWorkedForParts(row.message.parts)
+          .trailingTextParts.map((part) => (part as { text: string }).text)
+          .join("");
+        return text ? [`${row.message.id}: ${text}`] : [];
+      });
+    const cardFor = (rows: ChatTimelineRow[], id: string) =>
+      rows.find(
+        (row): row is MessageTimelineRow =>
+          row.kind === "message" && row.message.id === id,
+      );
+    const workFor = (rows: ChatTimelineRow[], id: string) =>
+      rows.filter((row) => row.kind !== "message" && row.message.id === id);
+
+    it("shows the answer once while keeping the stopped run's work and file card", () => {
+      const original = stopped();
+      const messages = [
+        user("user-1"),
+        original,
+        { ...continuation(), fileDetails: [report] },
+      ];
+      const stored = JSON.parse(JSON.stringify(messages));
+      const hydrated = JSON.parse(JSON.stringify(messages)) as ChatMessage[];
+
+      for (const rows of [
+        derive(messages, "streaming"),
+        derive(messages, "ready"),
+        derive(hydrated, "ready"),
+      ]) {
+        expect(renderedAnswers(rows)).toEqual([`msg-continuation: ${answer}`]);
+
+        // The stopped run keeps its header and tool work, backed by the
+        // stored message so tool links and outputs still resolve.
+        const stoppedWork = workFor(rows, "msg-stopped");
+        expect(stoppedWork.map((row) => row.kind)).toEqual([
+          "agent-work-header",
+          "agent-tool-group",
+        ]);
+        expect(
+          (stoppedWork[1] as AgentToolGroupTimelineRow).message.parts,
+        ).toContainEqual({ type: "text", text: answer });
+
+        // The generated file is shown once, on the stopped run's card.
+        expect(
+          cardFor(rows, "msg-stopped")?.message.fileDetails?.map(
+            (file) => file.fileId,
+          ),
+        ).toEqual(["file-report"]);
+        expect(cardFor(rows, "msg-continuation")?.message.fileDetails).toEqual(
+          [],
+        );
+      }
+      expect(messages).toEqual(stored);
+    });
+
+    it("keeps distinct answers, partial matches and replies across user boundaries", () => {
+      for (const messages of [
+        [stopped(), continuation("Different")],
+        [stopped(), continuation("QA_")],
+        [stopped(), user("new-turn"), continuation()],
+        [stopped(), continuation(answer, "unrelated")],
+        [
+          stopped({ localContinuationRunId: "msg-continuation" }),
+          continuation(),
+        ],
+        [stopped({ localContinuationRunId: undefined }), continuation()],
+      ])
+        expect(renderedAnswers(derive(messages, "streaming"))).toHaveLength(2);
+    });
+
+    it("keeps only the work header and tools when a matching successor uses its run ID", () => {
+      const original = { ...stopped(), fileDetails: [] };
+      const successor = {
+        ...agentMessage([{ type: "text", text: answer }]),
+        id: "run-continuation",
+      };
+      const rows = derive([original, successor]);
+      expect(cardFor(rows, original.id)).toBeUndefined();
+      expect(workFor(rows, original.id)).toHaveLength(2);
+      expect(renderedAnswers(rows)).toEqual([`run-continuation: ${answer}`]);
+      const plain = { ...original, parts: original.parts.slice(-1) };
+      expect(derive([plain, successor])).toHaveLength(1);
+      expect(
+        cardFor(
+          derive([{ ...plain, fileDetails: [report] }, successor]),
+          original.id,
+        )?.message.fileDetails,
+      ).toEqual([report]);
+    });
+
+    it("keeps rows stable through streaming and metadata-only updates", () => {
+      const question = user("u");
+      const original = stopped();
+      const step = (
+        successor: ChatMessage,
+        previous: ReturnType<typeof stabilizeChatTimelineRows>,
+        stoppedMessage: ChatMessage = original,
+      ) =>
+        stabilizeChatTimelineRows(
+          derive([question, stoppedMessage, successor], "streaming"),
+          previous,
+        );
+      const stoppedCard = (state: ReturnType<typeof step>) =>
+        state.byId.get("message:msg-stopped");
+
+      const partial = step(
+        continuation("QA"),
+        createStableChatTimelineRowsState(),
+      );
+      const longer = step(continuation("QA_RE"), partial);
+      expect(stoppedCard(longer)).toBe(stoppedCard(partial));
+
+      const complete = continuation();
+      const repeated = step(complete, longer);
+      expect(renderedAnswers(repeated.result)).toEqual([
+        `msg-continuation: ${answer}`,
+      ]);
+      expect(step(complete, repeated)).toBe(repeated);
+
+      const rated = stopped({ feedbackType: "positive" });
+      const ratedState = step(complete, repeated, rated);
+      const ratedCard = stoppedCard(ratedState) as MessageTimelineRow;
+      expect(ratedCard).not.toBe(stoppedCard(repeated));
+      expect(ratedCard.message.metadata?.feedbackType).toBe("positive");
+      expect(renderedAnswers(ratedState.result)).toEqual([
+        `msg-continuation: ${answer}`,
+      ]);
     });
   });
 

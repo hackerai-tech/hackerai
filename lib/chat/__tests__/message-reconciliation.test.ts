@@ -188,6 +188,27 @@ describe("areMessagesEquivalentForConvexSync", () => {
       areMessagesEquivalentForConvexSync([persisted], [{ ...persisted }]),
     ).toBe(true);
   });
+  it("reconciles a newly claimed Desktop successor without waiting for another part", () => {
+    const original = {
+      ...createAssistantMessage("Done"),
+      mode: "agent" as const,
+    };
+    const next = { ...original, id: "sdk-id", trigger_run_id: "run_next" };
+    const before = convertToUIMessages([original, next]);
+    const after = convertToUIMessages([
+      { ...original, local_continuation_run_id: "run_next" },
+      next,
+    ]);
+    expect(after[1].metadata?.triggerRunId).toBe("run_next");
+    expect(after[0].metadata?.localContinuationRunId).toBe("run_next");
+    expect(areMessagesEquivalentForConvexSync(before, after)).toBe(false);
+    const live = normalizeStreamedRecoveryMessages(before, {
+      stoppedRunId: original.id,
+      continuedRunId: "run_next",
+    });
+    expect(live).toEqual(after);
+    expect(before[0].metadata?.localContinuationRunId).toBeUndefined();
+  });
   it("applies a saved Stop marker from history when no part changed", () => {
     const current = createAssistantMessage("Partial");
     const [persisted] = convertToUIMessages([

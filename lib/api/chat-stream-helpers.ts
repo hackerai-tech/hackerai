@@ -1960,10 +1960,12 @@ export function createStreamMessageMetadata({
   mode,
   startTime,
   recoverySourceMessageId,
+  triggerRunId,
 }: {
   mode: ChatMode;
   startTime: number;
   recoverySourceMessageId?: string;
+  triggerRunId?: string;
 }) {
   return ({ part }: { part: { type: string } }) => {
     if (part.type === "start") {
@@ -1971,6 +1973,7 @@ export function createStreamMessageMetadata({
         mode,
         createdAt: startTime,
         generationStartedAt: startTime,
+        ...(triggerRunId && { triggerRunId }),
         ...(recoverySourceMessageId && {
           recoverySourceMessageId,
         }),

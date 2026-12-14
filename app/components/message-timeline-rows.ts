@@ -600,6 +600,59 @@ function projectGeneratedFileCards(
   return projected;
 }
 
+type MessageParts = ChatMessage["parts"];
+
+function joinText(parts: MessageParts): string {
+  return parts
+    .map((part) => (part.type === "text" ? (part.text ?? "") : ""))
+    .join("");
+}
+
+/**
+ * A stopped Agent run continued on Desktop can repeat its final answer in the
+ * continuation's message. Only the continuation it names, directly after it,
+ * with exactly the same nonempty answer counts as a repeat.
+ */
+function isAnswerRepeatedByContinuation(
+  message: ChatMessage,
+  trailingTextParts: MessageParts,
+  successor: ChatMessage | undefined,
+): boolean {
+  const continuationRunId = message.metadata?.localContinuationRunId;
+  if (
+    !continuationRunId ||
+    successor?.role !== "assistant" ||
+    successor.metadata?.mode !== "agent" ||
+    (successor.metadata?.triggerRunId ?? successor.id) !== continuationRunId
+  ) {
+    return false;
+  }
+  const answer = joinText(trailingTextParts);
+  return (
+    answer.trim().length > 0 &&
+    answer === joinText(splitWorkedForParts(successor.parts).trailingTextParts)
+  );
+}
+
+// Cached per stored message so the projected card keeps its row identity.
+const answerlessCards = new WeakMap<ChatMessage, ChatMessage>();
+
+/** The card without its final answer; the stored message is unchanged. */
+function withoutTrailingAnswer(
+  message: ChatMessage,
+  trailingTextParts: MessageParts,
+): ChatMessage {
+  const cached = answerlessCards.get(message);
+  if (cached) return cached;
+  const answerParts = new Set(trailingTextParts);
+  const projected: ChatMessage = {
+    ...message,
+    parts: message.parts.filter((part) => !answerParts.has(part)),
+  };
+  answerlessCards.set(message, projected);
+  return projected;
+}
+
 export function findLatestTimelineAnchorMessageId(
   messages: readonly ChatMessage[],
 ): string | null {
@@ -674,7 +727,7 @@ export function deriveChatTimelineRows({
       continue;
     }
 
-    const { fileParts, trailingTextParts, workPartIndexes } =
+    const { fileParts, trailingTextParts, workPartIndexes, savedResults } =
       splitWorkedForParts(message.parts);
     const projection = projectAgentWorkParts(message.parts, workPartIndexes);
     const isPendingEmptyAgentMessage =
@@ -694,10 +747,26 @@ export function deriveChatTimelineRows({
     // spacing before any Trigger activity arrives, visibly moving the loader.
     if (isPendingEmptyAgentMessage) continue;
 
-    // Only the message card renders generated file cards. Activity rows keep
-    // the stored message so in-place tool file links still resolve.
-    const cardMessage = projectGeneratedFileCards(message, shownFileIds);
+    // Only the message card renders generated file cards and the answer.
+    // Activity rows and the header keep the stored message, so work, in-place
+    // file links and the collapsed state are the same as before the repeat.
+    const answerRepeated = isAnswerRepeatedByContinuation(
+      message,
+      trailingTextParts,
+      messages[messageIndex + 1],
+    );
+    const cardMessage = projectGeneratedFileCards(
+      answerRepeated
+        ? withoutTrailingAnswer(message, trailingTextParts)
+        : message,
+      shownFileIds,
+    );
 
+    const omitCard =
+      answerRepeated &&
+      fileParts.length === 0 &&
+      savedResults.length === 0 &&
+      !cardMessage.fileDetails?.length;
     // The dispatcher supplies the user message ID (scheduledRunMessageId).
     // Only the immediately following saved Agent answer belongs to that run.
     // Never derive analytics identifiers from message text or tool output.
@@ -718,6 +787,7 @@ export function deriveChatTimelineRows({
         : undefined;
 
     if (projection.activities.length === 0) {
+      if (omitCard) continue;
       rows.push({
         kind: "message",
         id: `message:${message.id}`,
@@ -809,6 +879,7 @@ export function deriveChatTimelineRows({
       });
     }
 
+    if (omitCard) continue;
     rows.push({
       kind: "message",
       id: `message:${message.id}`,

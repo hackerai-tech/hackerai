@@ -113,6 +113,31 @@ describe("useAutoResume", () => {
     expect(result.current.isAutoResuming).toBe(true);
   });
 
+  it("reattaches once after a hidden Continue even with the previous answer last", () => {
+    const resumeStream = jest.fn(async () => {});
+    const params = buildParams({
+      initialMessages: [
+        message("question", "user"),
+        message("answer", "assistant"),
+      ],
+      hasActiveStream: undefined,
+      resumeStream,
+    });
+    const { rerender } = renderHook(useTestHarness, {
+      initialProps: params,
+      wrapper: createWrapper(),
+    });
+    expect(resumeStream).not.toHaveBeenCalled();
+    const loaded = {
+      ...params,
+      hasActiveStream: true,
+      activeTriggerRunId: "run_2",
+    };
+    rerender(loaded);
+    rerender({ ...loaded });
+    expect(resumeStream).toHaveBeenCalledTimes(1);
+  });
+
   it("does not resume a stream that becomes active after initial load", () => {
     const resumeStream = jest.fn();
     let params = buildParams({
