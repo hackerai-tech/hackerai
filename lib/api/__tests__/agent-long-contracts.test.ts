@@ -580,57 +580,6 @@ describe("agent-long free-run lock after an approval decision", () => {
   });
 });
 
-describe("agent stream runner — empty tool-input recovery", () => {
-  test("temporarily excludes tools when the doom-loop detector requests it", () => {
-    expect(agentStreamRunnerSrc).toMatch(/activeToolExclusions/);
-    expect(agentStreamRunnerSrc).toMatch(/getActiveToolsWithExclusions/);
-    expect(agentStreamRunnerSrc).toMatch(/getActiveToolsForRecovery/);
-    expect(agentStreamRunnerSrc).toMatch(
-      /event:\s*"doom_loop_tool_exclusion_recovery"/,
-    );
-
-    // Delivery must consult the exclusions before preparing even the fallback.
-    const recoveryIdx = agentStreamRunnerSrc.search(
-      /const loopRecovery =\s*deliveryRecovery \?\? getDoomLoopRecovery\(steps, steps\.length\)/,
-    );
-    expect(agentStreamRunnerSrc.slice(0, recoveryIdx)).toMatch(
-      /const deliveryRecovery =\s*budgetFinishDecision\?\.phase === "delivery"\s*\? getDoomLoopRecovery\(steps, steps\.length\)/,
-    );
-    const summarizationIdx = agentStreamRunnerSrc.indexOf(
-      "runSummarizationStep({",
-    );
-    const summarizedActiveToolsIdx = agentStreamRunnerSrc.indexOf(
-      "const activeTools = resolveStepActiveTools(",
-      summarizationIdx,
-    );
-    const normalContinuationIdx = agentStreamRunnerSrc.indexOf(
-      "let currentMessages = rollingModelMessages",
-      summarizedActiveToolsIdx,
-    );
-    const normalActiveToolsIdx = agentStreamRunnerSrc.indexOf(
-      "const activeTools = resolveStepActiveTools(",
-      normalContinuationIdx,
-    );
-    const summarizedNudgeIdx = agentStreamRunnerSrc.indexOf(
-      "loopRecovery.nudge",
-      summarizationIdx,
-    );
-
-    expect(recoveryIdx).toBeGreaterThan(-1);
-    expect(summarizationIdx).toBeGreaterThan(recoveryIdx);
-    expect(summarizedActiveToolsIdx).toBeGreaterThan(summarizationIdx);
-    expect(normalContinuationIdx).toBeGreaterThan(summarizedActiveToolsIdx);
-    expect(normalActiveToolsIdx).toBeGreaterThan(normalContinuationIdx);
-    expect(summarizedNudgeIdx).toBeGreaterThan(summarizationIdx);
-    expect(agentStreamRunnerSrc).toMatch(
-      /getActiveToolsWithExclusions\(recovery\.excludedTools\)/,
-    );
-    expect(agentStreamRunnerSrc).toMatch(
-      /resolveStepActiveTools\(\s*await getActiveToolsForRecovery\(loopRecovery\)/,
-    );
-  });
-});
-
 describe("agent-long chat UI — completion reconciliation", () => {
   test("polls status without minting tokens and clears useChat state after backend completion", () => {
     const reconciliationStart = chatComponentSrc.indexOf(

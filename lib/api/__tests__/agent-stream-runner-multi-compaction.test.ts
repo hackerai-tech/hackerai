@@ -34,6 +34,10 @@ import { INFERENCE_MAX_IMAGES_PER_REQUEST } from "@/lib/ai/inference";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { createFileViewPreviewUrlResolver } from "@/lib/ai/tools/utils/file-view-preview-urls";
 
+jest.mock("@/lib/chat/doom-loop-detection", () => ({
+  ...jest.requireActual("@/lib/chat/doom-loop-detection"),
+}));
+
 const mockStreamText = jest.fn();
 const mockLimitModelImageToolResults = jest.fn();
 const mockSummaryGenerateText = jest.fn();
@@ -1863,6 +1867,82 @@ describe("createAgentStream repeated compaction", () => {
       expect(budget.budgetMonitor.getStopHeadroom().remainingPoints).toBe(410);
     });
 
+    it.each([
+      ["ordinary work", 0.0005, undefined, undefined],
+      ["file delivery", 0.0025, "delivery", 8000],
+      ["a tool-free report", 0.0275, "final", 1400],
+      ["a local handoff", 0.03, "pause", 0],
+    ] as const)(
+      "switches to %s after a charge during ordinary preparation",
+      async (_case, cost, phase, cap) => {
+        // At 410 points the forecast admits ordinary work (400 required).
+        const budget = compactionBudget(410);
+        const checkpoint = {
+          takeNotice: () => "Keep doing useful work.",
+          recordExposure: jest.fn(),
+        };
+        const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: MAX_TOKENS_PAID,
+        });
+        const stream = (await createAgentStream(
+          "test-model",
+          createTestStreamContext({
+            ...budget,
+            tools: finishTools,
+            runtimeCheckpoint: checkpoint,
+            getBrowserHandoffNotes: async () => {
+              budget.usageTracker.addTitleGenerationCost(cost);
+              return [];
+            },
+          }) as any,
+          state,
+        )) as any;
+        const preparation = stream.prepareStep({
+          steps: [],
+          stepNumber: 1,
+          messages: stream.messages,
+        });
+        if (phase === "pause") {
+          await expect(preparation).rejects.toMatchObject({
+            name: "AbortError",
+          });
+          expect(state.budgetFinishReason).toBe("usage");
+          expect(budget.budgetFinish.onExposed).not.toHaveBeenCalled();
+          return;
+        }
+        const step = await preparation;
+        expect(step.maxOutputTokens).toBe(cap);
+        expect(step.toolChoice).toBe(phase === "final" ? "none" : undefined);
+        expect(budget.budgetFinish.onExposed).not.toHaveBeenCalled();
+        stream.experimental_onStepStart({ model: { modelId: "test-model" } });
+        if (!phase) {
+          expect(step.activeTools ?? Object.keys(finishTools)).toContain(
+            "run_terminal_cmd",
+          );
+          expect(step.messages.at(-1).content).toBe(checkpoint.takeNotice());
+          expect(checkpoint.recordExposure).toHaveBeenCalledTimes(1);
+          expect(budget.budgetFinish.onExposed).not.toHaveBeenCalled();
+          return;
+        }
+        expect(step.activeTools).toEqual(
+          phase === "final" ? [] : ["get_terminal_files"],
+        );
+        expect(step.messages.at(-1).content).toContain(
+          `<agent_budget_finish phase="${phase}">`,
+        );
+        expect(JSON.stringify(step.messages)).not.toContain(
+          checkpoint.takeNotice(),
+        );
+        expect(checkpoint.recordExposure).not.toHaveBeenCalled();
+        expect(budget.budgetFinish.onExposed).toHaveBeenCalledWith({
+          phase,
+          reason: "usage",
+        });
+        expect(await anyStopFires(stream)).toBe(phase === "final");
+      },
+    );
+
     it("counts title and runtime costs accrued during preparation without compaction", async () => {
       const budget = compactionBudget(140);
       let runtimeStarted = false;
@@ -1895,6 +1975,8 @@ describe("createAgentStream repeated compaction", () => {
     });
 
     it.each([
+      ["switches from work to delivery", 410, 0.0025, 8000, "delivery"],
+      ["switches from work to a short final", 410, 0.0275, 1400, "final"],
       ["shrinks the report", 110, 0.0025, 1400, "final"],
       ["pauses before dispatch", 110, 0.005, 0, "final"],
       [
@@ -2009,37 +2091,162 @@ describe("createAgentStream repeated compaction", () => {
       expect(step).toMatchObject({ activeTools: [], toolChoice: "none" });
     });
 
-    it("keeps a repeatedly malformed tool excluded until the next healthy working step", async () => {
-      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
-        usedTokens: 1000,
-        maxTokens: 128000,
-      });
-      const stream = (await createAgentStream(
-        "test-model",
-        createFinishContext({ budgetFinish: { onExposed: jest.fn() } }, () =>
-          headroom(10_000),
-        ),
-        state,
-      )) as any;
-      const empty = {
-        toolCalls: [{ toolName: "run_terminal_cmd", input: {} }],
-      };
-      const restricted = await stream.prepareStep({
-        steps: [empty, empty],
-        stepNumber: 2,
-        messages: stream.messages,
-      });
-      expect(restricted.activeTools).toContain("get_terminal_files");
-      expect(restricted.activeTools).not.toContain("run_terminal_cmd");
-      const recovered = await stream.prepareStep({
-        steps: [empty, empty, { toolCalls: [] }],
-        stepNumber: 3,
-        messages: stream.messages,
-      });
-      expect(recovered.activeTools ?? Object.keys(finishTools)).toContain(
-        "run_terminal_cmd",
-      );
-    });
+    it.each(["ordinary", "compacted"])(
+      "keeps a repeatedly malformed tool excluded for one %s request",
+      async (kind) => {
+        const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: MAX_TOKENS_PAID,
+        });
+        const compact = kind === "compacted";
+        if (compact) {
+          state.lastStepInputTokens = MAX_TOKENS_PAID;
+          mockCompactModelMessagesInRun.mockResolvedValueOnce({
+            summaryMessage: uiMessage("summary", "Retain this progress"),
+            summaryText: "Retain this progress",
+            summarizationUsage: {
+              inputTokens: 100,
+              outputTokens: 20,
+              cost: 0.0025,
+            },
+            userMessageContextTokens: 0,
+          });
+        }
+        const onAgentGuardrail = jest.fn();
+        const stream = (await createAgentStream(
+          "test-model",
+          createTestStreamContext({
+            ...compactionBudget(10_000),
+            tools: finishTools,
+            onAgentGuardrail,
+          }) as any,
+          state,
+        )) as any;
+        const empty = {
+          toolCalls: [{ toolName: "run_terminal_cmd", input: {} }],
+        };
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+          const restricted = await stream.prepareStep({
+            steps: [empty, empty],
+            stepNumber: 2,
+            messages: compact
+              ? [{ role: "user", content: "Earlier content ".repeat(12000) }]
+              : stream.messages,
+          });
+          const text = JSON.stringify(restricted.messages);
+          if (compact) expect(text).toContain("Retain this progress");
+          expect(text).toContain("[COMMAND SKIPPED]");
+          expect(restricted.activeTools).toContain("get_terminal_files");
+          expect(restricted.activeTools).not.toContain("run_terminal_cmd");
+          expect(onAgentGuardrail).toHaveBeenCalledWith(
+            expect.objectContaining({
+              action: "exclude",
+              tool_names: ["run_terminal_cmd"],
+            }),
+          );
+          expect(warn).toHaveBeenCalledWith(
+            expect.any(String),
+            expect.objectContaining({
+              event: "doom_loop_tool_exclusion_recovery",
+              excludedTools: ["run_terminal_cmd"],
+            }),
+          );
+        } finally {
+          warn.mockRestore();
+        }
+        const recovered = await stream.prepareStep({
+          steps: [empty, empty, { toolCalls: [] }],
+          stepNumber: 3,
+          messages: stream.messages,
+        });
+        expect(recovered.activeTools ?? Object.keys(finishTools)).toContain(
+          "run_terminal_cmd",
+        );
+      },
+    );
+
+    it.each(["durable summary", "preparation fallback"])(
+      "never restores an excluded delivery tool on a late finish during %s",
+      async (path) => {
+        const budget = compactionBudget(410);
+        const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: MAX_TOKENS_PAID,
+        });
+        const stream = (await createAgentStream(
+          "test-model",
+          createTestStreamContext({
+            ...budget,
+            tools: finishTools,
+            getBrowserHandoffNotes: async () => {
+              budget.usageTracker.addTitleGenerationCost(0.0025);
+              return [];
+            },
+          }) as any,
+          state,
+        )) as any;
+        // Inject a delivery exclusion at the detector boundary. The live
+        // malformed-input rules currently target other tools.
+        const detector = jest
+          .spyOn(
+            jest.requireMock<typeof import("@/lib/chat/doom-loop-detection")>(
+              "@/lib/chat/doom-loop-detection",
+            ),
+            "detectDoomLoop",
+          )
+          .mockReturnValueOnce({
+            severity: "warning",
+            reason: "repeated_tool_call",
+            toolNames: ["get_terminal_files"],
+            consecutiveCount: 3,
+            activeToolExclusions: ["get_terminal_files"],
+          });
+        const error = jest.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          const failure = new Error("injected preparation failure");
+          if (path === "preparation fallback") {
+            mockPruneToolOutputs.mockImplementationOnce(() => {
+              throw failure;
+            });
+          } else {
+            mockRunSummarizationStep.mockResolvedValueOnce({
+              summarizationAttempted: true,
+              needsSummarization: true,
+              summarizedMessages: [uiMessage("summary", "Preserve progress")],
+              summarizationUsage: {
+                inputTokens: 10,
+                outputTokens: 2,
+                cost: 0.0001,
+              },
+            });
+          }
+          const step = await stream.prepareStep({
+            steps: [],
+            stepNumber: 0,
+            messages: stream.messages,
+          });
+          if (path === "preparation fallback") {
+            expect(error).toHaveBeenCalledWith(expect.any(String), failure);
+          } else {
+            expect(JSON.stringify(step.messages)).toContain(
+              "Preserve progress",
+            );
+          }
+          expect(step).toMatchObject({
+            activeTools: [],
+            toolChoice: "none",
+            maxOutputTokens: 8000,
+          });
+          expect(step.messages.at(-1).content).toContain(
+            '<agent_budget_finish phase="final">',
+          );
+        } finally {
+          error.mockRestore();
+          detector.mockRestore();
+        }
+      },
+    );
 
     it("delivers files, then ends with a tool-free usage report that reads as neither exhausted nor complete", async () => {
       const onExposed = jest.fn();
