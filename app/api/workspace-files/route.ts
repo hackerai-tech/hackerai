@@ -223,12 +223,15 @@ const TARGET_FINGERPRINT = /^[a-f0-9]{64}$/;
 
 /** Hash of the validated, fenced sandbox the adapter passed to connect. A
  * reader failure or unexpected value drops only this field. */
-function describeConnectTarget(access: WorkspaceAccess): Diagnostics {
+function describeCloudTarget(
+  field: "connect_target_fingerprint" | "cloud_reader_target_fingerprint_v1",
+  read: () => string | null | undefined,
+): Diagnostics {
   try {
-    const fingerprint = access.connectTargetFingerprint?.();
+    const fingerprint = read();
     return typeof fingerprint === "string" &&
       TARGET_FINGERPRINT.test(fingerprint)
-      ? { connect_target_fingerprint: fingerprint }
+      ? { [field]: fingerprint }
       : {};
   } catch {
     return {};
@@ -259,7 +262,9 @@ function describeCloudConnect(
           }),
       ...(conflict ? { connect_conflict_message_signal: conflict } : {}),
       ...(conflict === "guest_agent_unresponsive"
-        ? describeConnectTarget(access)
+        ? describeCloudTarget("connect_target_fingerprint", () =>
+            access.connectTargetFingerprint?.(),
+          )
         : {}),
     };
   } catch {
@@ -286,6 +291,13 @@ function describeCloudReaderTimeout(
       ? {
           cloud_reader_sdk_phase_v1: phase,
           cloud_reader_timeout_origin_v1: timeoutOrigin,
+          // Correlate repeated start cancellations without treating them as
+          // proof of a missing workspace or a command that never ran.
+          ...(phase === "start" && timeoutOrigin === "rpc_canceled"
+            ? describeCloudTarget("cloud_reader_target_fingerprint_v1", () =>
+                timeout.targetFingerprint(),
+              )
+            : {}),
         }
       : {};
   } catch {

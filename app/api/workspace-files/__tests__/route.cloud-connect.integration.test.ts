@@ -169,6 +169,14 @@ describe("Cloud list/resume reader SDK timeout", () => {
       text: async () => JSON.stringify({ chatId: "chat", ...body }),
     }) as unknown as NextRequest;
   const listing = { entries: [], total: 0, nextOffset: null };
+  // SHA-256 of "e2b-connect:v1:us:<id>", the same domain as
+  // connect_target_fingerprint above.
+  const TARGET_HASH: Record<string, string> = {
+    [SANDBOX]:
+      "cd5637f9eb224d72ecfeeabf9807cf56cf9e0782787e302d89bd5fe84e714a05",
+    "sbx-d4e5f6":
+      "cb775d512b226f3979ca39cd1cc913d76d417dd65588374e1749cfedeb5816e8",
+  };
   const READER_OPTIONS = {
     user: "root",
     cwd: "/home/user",
@@ -295,7 +303,132 @@ describe("Cloud list/resume reader SDK timeout", () => {
       ...unexpected("resume"),
       cloud_reader_sdk_phase_v1: "start",
       cloud_reader_timeout_origin_v1: "rpc_canceled",
+      cloud_reader_target_fingerprint_v1: TARGET_HASH[SANDBOX],
     });
+  });
+
+  describe("start rpc_canceled target fingerprint", () => {
+    const OTHER = "sbx-d4e5f6";
+    const startCanceled = (action: "list" | "resume", sandboxId: string) => ({
+      ...unexpected(action),
+      cloud_reader_sdk_phase_v1: "start",
+      cloud_reader_timeout_origin_v1: "rpc_canceled",
+      cloud_reader_target_fingerprint_v1: TARGET_HASH[sandboxId],
+    });
+    const expectOneStart = (sandboxId: string) => {
+      // One connect, one background start, no wait and no retry.
+      expect(Sandbox.connect).toHaveBeenCalledTimes(1);
+      expect(jest.mocked(Sandbox.connect).mock.calls[0][0]).toBe(sandboxId);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(start).toHaveBeenCalledWith(
+        workspaceReaderCommand(
+          workspaceRequest.parse({ chatId: "chat", action: "list", sandboxId }),
+        ),
+        { ...READER_OPTIONS, background: true },
+      );
+      expect(wait).not.toHaveBeenCalled();
+    };
+
+    it.each([
+      ["list", SANDBOX],
+      ["list", OTHER],
+      ["resume", SANDBOX],
+      ["resume", OTHER],
+    ] as const)(
+      "hashes the %s target %s that was connected and started",
+      async (action, sandboxId) => {
+        start.mockRejectedValueOnce(sdkTimeout("rpc_canceled"));
+
+        const response = await POST(post({ action, sandboxId }));
+
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({
+          error: "workspace_unavailable",
+        });
+        expectOneStart(sandboxId);
+        const line = loggedRejection();
+        expectNoLeak(line);
+        expect(line).not.toContain("d4e5f6");
+        expect(JSON.parse(line)).toEqual(startCanceled(action, sandboxId));
+      },
+    );
+
+    it("hashes the list target selected from the owner's sandboxes", async () => {
+      start.mockRejectedValueOnce(sdkTimeout("rpc_canceled"));
+
+      const response = await POST(post({ action: "list" }));
+
+      expect(response.status).toBe(503);
+      expectOneStart(SANDBOX);
+      const line = loggedRejection();
+      expectNoLeak(line);
+      expect(JSON.parse(line)).toEqual(startCanceled("list", SANDBOX));
+    });
+
+    it.each([
+      ["wait", "rpc_canceled"],
+      ["start", "rpc_deadline"],
+    ] as const)(
+      "omits the fingerprint for a %s %s timeout",
+      async (phase, origin) => {
+        for (const action of ["list", "resume"] as const) {
+          warn.mockClear();
+          start.mockClear();
+          wait.mockClear();
+          (phase === "start" ? start : wait).mockRejectedValueOnce(
+            sdkTimeout(origin),
+          );
+
+          const response = await POST(post({ action, sandboxId: SANDBOX }));
+
+          expect(response.status).toBe(503);
+          expect(await response.json()).toEqual({
+            error: "workspace_unavailable",
+          });
+          expect(start).toHaveBeenCalledTimes(1);
+          expect(wait).toHaveBeenCalledTimes(phase === "wait" ? 1 : 0);
+          const line = loggedRejection();
+          expectNoLeak(line);
+          const fields = JSON.parse(line);
+          expect(fields).not.toHaveProperty(
+            "cloud_reader_target_fingerprint_v1",
+          );
+          expect(fields).toEqual({
+            ...unexpected(action),
+            cloud_reader_sdk_phase_v1: phase,
+            cloud_reader_timeout_origin_v1: origin,
+          });
+        }
+      },
+    );
+
+    it.each(["list", "resume"] as const)(
+      "keeps the %s timeout labels but omits the fingerprint for an ID outside the hash domain",
+      async (action) => {
+        // The request schema accepts underscores; the shared hash input does not.
+        start.mockRejectedValueOnce(sdkTimeout("rpc_canceled"));
+
+        const response = await POST(post({ action, sandboxId: "sbx_a1b2c3" }));
+
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({
+          error: "workspace_unavailable",
+        });
+        expect(jest.mocked(Sandbox.connect).mock.calls[0][0]).toBe(
+          "sbx_a1b2c3",
+        );
+        expect(start).toHaveBeenCalledTimes(1);
+        expect(wait).not.toHaveBeenCalled();
+        const line = loggedRejection();
+        expectNoLeak(line);
+        expect(JSON.parse(line)).toEqual({
+          ...unexpected(action),
+          cloud_reader_sdk_phase_v1: "start",
+          cloud_reader_timeout_origin_v1: "rpc_canceled",
+        });
+      },
+    );
   });
 
   it.each([

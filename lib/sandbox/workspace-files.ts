@@ -137,11 +137,15 @@ export type WorkspaceAccessProgress = {
    * only for a qualifying connect failure; the raw ID never leaves the adapter. */
   connectTargetFingerprint?: () => string | null;
   /** Cloud list/resume only: set by the reader run when the pinned SDK's start
-   * or wait rejected with an SDK TimeoutError. Returns closed labels only for
-   * that exact rejection instance. Only the labels are returned to the log. */
-  cloudReaderTimeout?: (
-    rejection: unknown,
-  ) => { phase: "start" | "wait"; timeoutOrigin: E2BTimeoutOrigin } | undefined;
+   * or wait rejected with an SDK TimeoutError. Only the exact rejection can
+   * expose the phase, origin and lazy hash of the validated connect target. */
+  cloudReaderTimeout?: (rejection: unknown) =>
+    | {
+        phase: "start" | "wait";
+        timeoutOrigin: E2BTimeoutOrigin;
+        targetFingerprint: () => string | null;
+      }
+    | undefined;
 };
 
 /** Local list only: the failed reader result's own delivered exit label. */
