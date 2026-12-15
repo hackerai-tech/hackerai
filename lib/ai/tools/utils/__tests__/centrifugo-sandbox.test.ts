@@ -6967,8 +6967,11 @@ describe("CentrifugoSandbox", () => {
       describe("sampled Desktop authorization error origin", () => {
         const AUTH_UNAVAILABLE = "Desktop operation authorization unavailable";
         const EVENT = "desktop_authorization_error_origin";
+        const STOP_EVENT = "desktop_stop_unconfirmed_origin";
         const originLogs = () =>
           guardLog.mock.calls.filter(([event]) => event === EVENT);
+        const stopLogs = () =>
+          guardLog.mock.calls.filter(([event]) => event === STOP_EVENT);
         // Distinct generated IDs, so every sample names its own command.
         let generated = 0;
         beforeEach(() => {
@@ -7245,8 +7248,156 @@ describe("CentrifugoSandbox", () => {
           ]);
         });
 
+        describe("stop-unconfirmed frames", () => {
+          it("records the exact frame with the same sanitized caller labels", async () => {
+            const sandbox = desktop();
+            const expected: unknown[] = [];
+            for (const [origin, probe, fields] of [
+              [
+                "terminal_tool",
+                undefined,
+                { desktop_command_origin_v1: "terminal_tool" },
+              ],
+              [
+                "PRIVATE_ORIGIN",
+                undefined,
+                { desktop_command_origin_v1: "unattributed" },
+              ],
+              [
+                "sandbox_setup",
+                "path_conversion_file_read_request_path",
+                {
+                  desktop_command_origin_v1: "sandbox_setup",
+                  desktop_setup_probe_v1: "path_conversion",
+                  desktop_path_conversion_source_v1: "file_request_path",
+                  desktop_file_request_type_v1: "file_read",
+                },
+              ],
+            ] as const) {
+              const { result, commandId, sub } = await runWith(
+                sandbox,
+                origin,
+                probe,
+                [errorOf(STOP)],
+              );
+              expected.push([
+                STOP_EVENT,
+                {
+                  diagnostic_version: 1,
+                  command_id: commandId,
+                  occurrence: 1,
+                  ...fields,
+                },
+              ]);
+              expect(result).toEqual({
+                stdout: "",
+                stderr: STOP,
+                exitCode: -1,
+              });
+              expect(sandbox.isDesktopStopUnconfirmedResult(result)).toBe(true);
+              expect(JSON.stringify(sub.publish.mock.calls)).not.toMatch(
+                /desktop_|occurrence|diagnostic_version/,
+              );
+            }
+            expect(stopLogs()).toEqual(expected);
+            expect(originLogs()).toEqual([]);
+          });
+
+          it("samples only failures 1, 8 and 32 per caller apart from authorization failures", async () => {
+            const sandbox = desktop();
+            // An authorization failure and a near miss for the same caller
+            // precede each stop failure; neither may advance its counter.
+            const runs = [
+              [EVENT, AUTH_UNAVAILABLE, "terminal_tool"],
+              [undefined, `${STOP}.`, "terminal_tool"],
+              [STOP_EVENT, STOP, "terminal_tool"],
+              [STOP_EVENT, STOP, "PRIVATE_ORIGIN"],
+            ] as const;
+            const expected: unknown[] = [];
+            for (let n = 1; n <= 33; n++) {
+              for (const [event, message, origin] of runs) {
+                const { commandId } = await fail(
+                  sandbox,
+                  origin,
+                  undefined,
+                  message,
+                );
+                if (event && [1, 8, 32].includes(n))
+                  expected.push([
+                    event,
+                    {
+                      diagnostic_version: 1,
+                      command_id: commandId,
+                      occurrence: n,
+                      desktop_command_origin_v1:
+                        origin === "terminal_tool" ? origin : "unattributed",
+                    },
+                  ]);
+              }
+            }
+            expect(
+              guardLog.mock.calls.filter(
+                ([event]) => event === EVENT || event === STOP_EVENT,
+              ),
+            ).toEqual(expected);
+            guardLog.mockClear();
+            const { commandId } = await fail(
+              desktop(),
+              "terminal_tool",
+              undefined,
+              STOP,
+            );
+            expect(stopLogs()).toEqual([
+              [
+                STOP_EVENT,
+                {
+                  diagnostic_version: 1,
+                  command_id: commandId,
+                  occurrence: 1,
+                  desktop_command_origin_v1: "terminal_tool",
+                },
+              ],
+            ]);
+          });
+
+          it.each([
+            ["a prefixed copy", true, [errorOf(`Error: ${STOP}`)]],
+            ["a non-Desktop runner", false, [errorOf(STOP)]],
+            ["an unknown host", undefined, [errorOf(STOP)]],
+            [
+              "the message relayed as output",
+              true,
+              [
+                { type: "stderr", data: STOP },
+                { type: "exit", exitCode: 1 },
+              ],
+            ],
+          ] as const)(
+            "does not record %s",
+            async (_case, isDesktop, frames) => {
+              const sandbox = createSandbox(
+                isDesktop === undefined ? {} : ({ isDesktop } as object),
+              );
+              const { result } = await runWith(
+                sandbox,
+                "terminal_tool",
+                undefined,
+                frames,
+              );
+              expect(result.stderr).toContain(STOP);
+              expect(sandbox.isDesktopStopUnconfirmedResult(result)).toBe(
+                false,
+              );
+              expect(stopLogs()).toEqual([]);
+            },
+          );
+        });
+
         // An acknowledged terminal settles only after its ACK publishes.
-        const failAcknowledged = async (sandbox: CentrifugoSandbox) => {
+        const failAcknowledged = async (
+          sandbox: CentrifugoSandbox,
+          message: string,
+        ) => {
           const promise = sandbox.commands.run(
             "PRIVATE_COMMAND",
             { timeoutMs: 5000 },
@@ -7266,7 +7417,7 @@ describe("CentrifugoSandbox", () => {
           sub.emit("publication", {
             data: {
               commandId: id,
-              ...errorOf(AUTH_UNAVAILABLE),
+              ...errorOf(message),
               sequence: 0,
               outputProtocol: "ack-v1",
             },
@@ -7277,30 +7428,48 @@ describe("CentrifugoSandbox", () => {
             published: sub.publish.mock.calls.map(([message]) => message.type),
           };
         };
-        it.each([
-          ["an unacknowledged", () => fail(desktop(), "terminal_tool")],
+        const terminals = [
           [
-            "an acknowledged",
-            () => failAcknowledged(windowsDesktop(true, undefined, true)),
+            "unacknowledged",
+            desktop,
+            (sandbox: CentrifugoSandbox, message: string) =>
+              fail(sandbox, "terminal_tool", undefined, message),
           ],
-        ] as const)(
+          [
+            "acknowledged",
+            () => windowsDesktop(true, undefined, true),
+            failAcknowledged,
+          ],
+        ] as const;
+        it.each(
+          terminals.flatMap(([ack, make, run]) => [
+            [`an ${ack} authorization`, EVENT, AUTH_UNAVAILABLE, make, run],
+            [`an ${ack} stop-unconfirmed`, STOP_EVENT, STOP, make, run],
+          ]),
+        )(
           "keeps %s terminal's outcome when the logger throws",
-          async (_case, run) => {
-            const baseline = await run();
-            expect(originLogs()).toHaveLength(1);
+          async (_case, event, message, make, run) => {
+            const logs = () =>
+              guardLog.mock.calls.filter(([name]) => name === event);
+            const baseline = await run(make(), message);
+            expect(logs()).toHaveLength(1);
             guardLog.mockClear();
-            guardLog.mockImplementation((event) => {
-              if (event === EVENT) throw new Error("PostHog unavailable");
+            guardLog.mockImplementation((name) => {
+              if (name === event) throw new Error("PostHog unavailable");
             });
-            const outcome = await run();
+            const sandbox = make();
+            const outcome = await run(sandbox, message);
 
-            expect(originLogs()).toHaveLength(1);
+            expect(logs()).toHaveLength(1);
             expect(outcome.result).toEqual(baseline.result);
             expect(outcome.result).toEqual({
               stdout: "",
-              stderr: AUTH_UNAVAILABLE,
+              stderr: message,
               exitCode: -1,
             });
+            expect(sandbox.isDesktopStopUnconfirmedResult(outcome.result)).toBe(
+              message === STOP,
+            );
             if ("published" in baseline) {
               expect(baseline.published).toContain("command_output_ack");
               expect((outcome as typeof baseline).published).toEqual(

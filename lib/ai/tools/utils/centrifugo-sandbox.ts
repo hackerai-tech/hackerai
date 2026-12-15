@@ -623,6 +623,16 @@ function desktopCommandOriginLabel(
     : "unattributed";
 }
 
+function desktopErrorOriginEvent(message: string) {
+  if (message === STOP_UNCONFIRMED_MESSAGE)
+    return "desktop_stop_unconfirmed_origin";
+  if (
+    NATIVE_RECEIVER_ERROR_CLASSES.get(message) ===
+    "authorization_send_unavailable"
+  )
+    return "desktop_authorization_error_origin";
+}
+
 /** Worker-only markers for calls to toNativePath. Never sent to the host. */
 const PATH_CONVERSION_SOURCES = {
   path_conversion_file_relay_probe: "file_relay_probe",
@@ -822,8 +832,8 @@ export class CentrifugoSandbox extends EventEmitter {
   >();
   private readonly reportedNativePathFailures =
     new Set<NativePathResolutionFailure>();
-  // Per sandbox, keyed only by the closed caller and probe labels below.
-  private readonly authorizationErrorCounts = new Map<string, number>();
+  // Per sandbox, keyed by event and fixed caller and probe labels.
+  private readonly desktopErrorOriginCounts = new Map<string, number>();
   /** The owning run's live host readiness, checked before each publication. */
   private dispatchGate?: DesktopDispatchGate;
   /** Commands whose execution publication began and that have not settled. */
@@ -2321,23 +2331,21 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               // Long runs can exhaust the worker trace before a burst starts.
               // Sample the first failure and repeats per caller for exact joins
               // to Desktop settlements, without forwarding the error text.
-              if (
-                desktopFields &&
-                NATIVE_RECEIVER_ERROR_CLASSES.get(message.message) ===
-                  "authorization_send_unavailable"
-              ) {
+              const originEvent =
+                desktopFields && desktopErrorOriginEvent(message.message);
+              if (originEvent) {
                 try {
-                  const key = JSON.stringify(desktopFields);
+                  const key = JSON.stringify([originEvent, desktopFields]);
                   const occurrence =
-                    (this.authorizationErrorCounts.get(key) ?? 0) + 1;
+                    (this.desktopErrorOriginCounts.get(key) ?? 0) + 1;
                   if (occurrence <= 32)
-                    this.authorizationErrorCounts.set(key, occurrence);
+                    this.desktopErrorOriginCounts.set(key, occurrence);
                   if (
                     occurrence === 1 ||
                     occurrence === 8 ||
                     occurrence === 32
                   ) {
-                    phLogger.info("desktop_authorization_error_origin", {
+                    phLogger.info(originEvent, {
                       diagnostic_version: 1,
                       command_id: commandId,
                       occurrence,
