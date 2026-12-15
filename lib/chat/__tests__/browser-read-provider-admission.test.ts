@@ -1419,6 +1419,56 @@ describe.each(Object.keys(synthesisSites) as SynthesisSite[])(
   },
 );
 
+describe("Agent finish continuation terminal reporting", () => {
+  const retry = declaration(agent, "finalizeRetryStream");
+  const classify = compile(
+    agent,
+    declaration(agent, "finalization").initializer!,
+  );
+  const report = compile(
+    agent,
+    only(
+      collect(
+        retry,
+        (node): node is ts.PropertyAssignment =>
+          ts.isPropertyAssignment(node) &&
+          node.name.getText(agent) === "finishContinuationTerminalEmpty",
+      ),
+      "retry completion diagnostic",
+    ).initializer,
+  );
+
+  it.each([
+    ["stop", true, "error", true],
+    ["error", true, "error", false],
+    ["stop", false, "error", undefined],
+    ["stop", true, "aborted", undefined],
+    ["stop", true, "success", undefined],
+  ] as const)(
+    "reports the final leg only for a failed continuation (%s, attempted %s, %s)",
+    (streamFinishReason, finishContinuationAttempted, outcome, expected) => {
+      const finalization = classify({
+        state: { streamFinishReason },
+        isTrustedBrowserHandoffReadFailure,
+        classifyAgentRetryFinalization,
+        stripAgentLongHeartbeatParts,
+        retryMessages: [
+          {
+            role: "assistant",
+            parts: [{ type: "reasoning", text: "PRIVATE" }],
+          },
+        ],
+        finishContinuationAttempted,
+        retryAborted: outcome === "aborted",
+        userStopSignal: running,
+      });
+      expect(
+        report({ finalization, finishContinuationAttempted, outcome }),
+      ).toBe(expected);
+    },
+  );
+});
+
 // --- Agent goal completion judging during final usage settlement ----------
 
 describe("Agent final usage settlement with an active goal", () => {

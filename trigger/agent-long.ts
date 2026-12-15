@@ -4927,6 +4927,12 @@ export const agentLongTask = task({
               runReporting.captureTerminal(captureAgentCompletionAnalytics, {
                 flashExposure: state.flashExposure,
                 responseMessageId: retryMessageId,
+                // The synthesized empty answer and other failures can both
+                // finish as "error". Preserve the final leg's distinction.
+                finishContinuationTerminalEmpty:
+                  finishContinuationAttempted && outcome === "error"
+                    ? finalization === "terminal_empty"
+                    : undefined,
                 cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                 usageMeasurement:
                   usageTracker.measurementProperties(selectedModel),
