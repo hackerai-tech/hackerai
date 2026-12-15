@@ -11,13 +11,13 @@ export interface ServiceQueryRecoveryAttempt {
 
 /**
  * `unmeasured_suspension_read`: only inside the Agent worker's opted-in first
- * access check. `browser_handoff_edge_dns` and `browser_state_read`:
+ * access check. `browser_handoff_edge` and `browser_state_read`:
  * only in an agent-long run scope, never its first check.
  * `suspension_read_http_520`: only in that check inside an agent-long run.
  */
 export type ServiceQueryRecoveryAdmission =
   | "unmeasured_suspension_read"
-  | "browser_handoff_edge_dns"
+  | "browser_handoff_edge"
   | "browser_state_read"
   | "suspension_read_http_520";
 
@@ -232,8 +232,8 @@ export type EdgeResponseRecoveryReason =
 
 /**
  * A signed Production read that Cloudflare's edge answered with its own error
- * page instead of Convex's response: DNS resolution error 1001 on a Browser
- * handoff read, or HTTP 520/524 on the Browser state read, in an agent-long run;
+ * page instead of Convex's response: DNS resolution error 1001 or HTTP 520 on
+ * a Browser handoff read, or 524 on the state read only, in an agent-long run;
  * or HTTP 520 on the suspension read, only in that run's opted-in first access
  * check. Every other response is kept.
  */
@@ -263,24 +263,22 @@ export function reserveEdgeResponseRecovery(
     const attempt = reserve("suspension_read_http_520");
     if (attempt) return { attempt, reason: "cloudflare_http_520" };
   }
-  if (
-    (functionName === "browserHandoffs:getForBackend" ||
-      functionName === "browserHandoffs:getExitNotesForBackend") &&
-    isEdgeDnsErrorPage(response.status, response.headers, text)
-  ) {
-    const attempt = reserve("browser_handoff_edge_dns");
-    if (attempt) return { attempt, reason: "cloudflare_1001_http_409" };
-  }
-  if (functionName === "browserHandoffs:getForBackend") {
-    if (isEdgeTimeout(response.status, response.headers)) {
+  const stateRead = functionName === "browserHandoffs:getForBackend";
+  if (stateRead || functionName === "browserHandoffs:getExitNotesForBackend") {
+    if (isEdgeDnsErrorPage(response.status, response.headers, text)) {
+      const attempt = reserve("browser_handoff_edge");
+      if (attempt) return { attempt, reason: "cloudflare_1001_http_409" };
+    }
+    if (stateRead && isEdgeTimeout(response.status, response.headers)) {
       const attempt = reserve("browser_state_read");
       if (attempt) return { attempt, reason: "cloudflare_http_524" };
     }
     if (
+      response.status === 520 &&
       !response.headers.has("cf-mitigated") &&
       isOrigin520Page(response.status, response.headers, text)
     ) {
-      const attempt = reserve("browser_state_read");
+      const attempt = reserve("browser_handoff_edge");
       if (attempt) return { attempt, reason: "cloudflare_http_520" };
     }
   }

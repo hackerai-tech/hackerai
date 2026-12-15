@@ -2894,7 +2894,7 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
     expect(sends(fetch, STATE)).toHaveLength(1);
   });
 
-  describe("on a Cloudflare 520 during the Browser state read", () => {
+  describe("on a Cloudflare 520 during a Browser handoff read", () => {
     const title =
       "haiusercontent.com | 520: Web server is returning an unknown error";
     const page = (headers: Record<string, string> = {}, heading = title) =>
@@ -2927,6 +2927,12 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
     });
 
     it.each([
+      ["a mismatched status header", () => page({ "cf-error-type": "524" })],
+      [
+        "a non-HTML response",
+        () => page({ "content-type": "application/json" }),
+      ],
+      ["a second title", () => page({}, title + "</title><title>" + title)],
       ["a challenge", () => page({ "cf-mitigated": "challenge" })],
       ["retry guidance", () => page({ "retry-after": "2" })],
       [
@@ -2934,19 +2940,117 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
         () => page({}, "Other | 520: Web server is returning an unknown error"),
       ],
     ] as const)("does not retry %s", async (_label, failure) => {
-      const fetch = transport(failure, [STATE]);
+      const fetch = transport(failure, [STATE, NOTES]);
       await agentLong(async () => {
         await expect(stateQuery()).rejects.toThrow();
+        const sessions = await owner();
+        await expect(sessions.getExitNotes()).rejects.toThrow();
+        await sessions.cleanup();
       });
       expect(sends(fetch, STATE)).toHaveLength(1);
+      expect(sends(fetch, NOTES)).toHaveLength(1);
       expect(recoveries()).toEqual([]);
     });
 
-    it("does not stack a transport retry on a 520 recovery or retry notes", async () => {
+    it("returns saved instructions after one freshly signed exit-notes retry", async () => {
+      const fetch = transport(() => page(), [NOTES]);
+      await agentLong(async () => {
+        const sessions = await owner();
+        await expect(sessions.getExitNotes()).resolves.toEqual([
+          { id: "note", text: "Use the staging login" },
+        ]);
+        await sessions.cleanup();
+      });
+      const proofs = sends(fetch, NOTES).map(
+        ([, init]) => JSON.parse(String(init.body)).args[0],
+      );
+      expect(
+        JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
+      ).not.toContain(secret);
+      expect(proofs).toHaveLength(2);
+      for (const proof of proofs) {
+        expect(
+          await verifyServiceArgs(
+            { deployment: production, name: NOTES, type: "query" },
+            proof,
+            secret,
+          ),
+        ).toBe(true);
+      }
+      expect(proofs[0].serviceKey).not.toEqual(proofs[1].serviceKey);
+      expect(recoveries()).toEqual([
+        expect.objectContaining({
+          function_name: NOTES,
+          reason: "cloudflare_http_520",
+          outcome: "scheduled",
+          remaining_scope_retries: 1,
+        }),
+        expect.objectContaining({ outcome: "response_received" }),
+      ]);
+    });
+
+    it("cancels the exit-notes retry during backoff", async () => {
+      const platform = new AbortController();
+      const fetch = transport(() => {
+        setTimeout(() => platform.abort(new Error("run cancelled")), 20);
+        return page();
+      }, [NOTES]);
+      await agentLong(async () => {
+        const sessions = await owner();
+        await expect(sessions.getExitNotes()).rejects.toThrow("run cancelled");
+        await sessions.cleanup();
+      }, platform.signal);
+      expect(sends(fetch, NOTES)).toHaveLength(1);
+      expect(recoveries().map((r) => r.outcome)).toEqual([
+        "scheduled",
+        "canceled_or_deadline",
+      ]);
+    });
+
+    it.each(outsideAgentLong)(
+      "does not retry exit notes in %s",
+      async (_label, scope) => {
+        const fetch = transport(() => page(), [NOTES]);
+        const sessions = await owner();
+        await expect(scope(() => sessions.getExitNotes())).rejects.toThrow();
+        await sessions.cleanup();
+        expect(sends(fetch, NOTES)).toHaveLength(1);
+        expect(recoveries()).toEqual([]);
+      },
+    );
+
+    it("fails closed on repeated 520s and shares the two retries across concurrent reads", async () => {
+      const fetch = transport(
+        () => page(),
+        [],
+        (path) => (path === NOTES ? page() : rpcValue(true)),
+      );
+      await agentLong(async () => {
+        const sessions = await owner();
+        const results = await Promise.allSettled([
+          sessions.getExitNotes(),
+          sessions.getExitNotes(),
+          sessions.getExitNotes(),
+        ]);
+        expect(results.map((r) => r.status)).toEqual([
+          "rejected",
+          "rejected",
+          "rejected",
+        ]);
+        await sessions.cleanup();
+      });
+      expect(sends(fetch, NOTES)).toHaveLength(5);
+      expect(
+        recoveries().filter((r) => r.outcome === "scheduled"),
+      ).toHaveLength(2);
+    });
+
+    it("does not stack transport retries after the shared state and notes recoveries", async () => {
       const fetch = transport(
         () => page(),
         [STATE, NOTES],
         (path) => {
+          if (path === NOTES) throw reset();
           if (path === STATE)
             throw new TypeError("fetch failed", {
               cause: withTimeoutCause("UND_ERR_CONNECT_TIMEOUT"),
@@ -2963,11 +3067,18 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
         await sessions.cleanup();
       });
       expect(sends(fetch, STATE)).toHaveLength(2);
-      expect(sends(fetch, NOTES)).toHaveLength(1);
+      expect(sends(fetch, NOTES)).toHaveLength(2);
       expect(recoveries().map((x) => x.outcome)).toEqual([
         "scheduled",
         "exhausted",
+        "scheduled",
+        "exhausted",
       ]);
+      expect(
+        recoveries()
+          .filter((r) => r.outcome === "scheduled")
+          .map((r) => r.remaining_scope_retries),
+      ).toEqual([1, 0]);
     });
   });
 
