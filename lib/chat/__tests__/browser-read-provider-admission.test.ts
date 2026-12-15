@@ -152,16 +152,17 @@ describe.each([
   );
   const shouldContinue = compile(source, gate.expression);
   const context = {
-    activeGoal: undefined,
-    budgetTerminal: () => false,
+    // Only expose names available to this handler. A copied guard from the
+    // other path must fail here instead of silently reading a permissive stub.
+    ...(source === agent
+      ? { activeGoal: undefined, budgetTerminal: () => false }
+      : { mode: "agent", isAgentMode }),
     autoContinueStopSource: getAgentAutoContinueStopSource({
       finishReason: "context-limit",
       stoppedDueToTokenExhaustion: false,
       stoppedDueToPostSummarizationIncomplete: false,
     }),
     isAutomaticContinuation: false,
-    mode: "agent",
-    isAgentMode,
   };
   it("only continues a context-limit finish once", () => {
     expect(shouldContinue(context)).toBe(true);
