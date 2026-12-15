@@ -6990,6 +6990,7 @@ describe("CentrifugoSandbox", () => {
           origin: unknown,
           probe: unknown,
           frames: readonly object[],
+          caller?: unknown,
         ) => {
           const promise = sandbox.commands.run(
             "PRIVATE_COMMAND --token secret",
@@ -6997,6 +6998,7 @@ describe("CentrifugoSandbox", () => {
             undefined,
             origin as never,
             probe as never,
+            caller as never,
           );
           await jest.advanceTimersByTimeAsync(0);
           const sub = mockSubscriptions.at(-1)!;
@@ -7438,6 +7440,201 @@ describe("CentrifugoSandbox", () => {
               expect(stopLogs()).toEqual([]);
             },
           );
+
+          it.each([
+            ["sandbox_setup", "shell_detection", "__proto__"],
+            ["sandbox_setup", "shell_detection", "PRIVATE_CALLER"],
+            ["sandbox_setup", "shell_detection", { toString: () => "direct" }],
+            ["sandbox_setup", "wget_version", "direct"],
+            ["terminal_tool", "shell_detection", "direct"],
+          ] as const)(
+            "omits an invalid or misplaced shell caller (case %#)",
+            async (origin, probe, caller) => {
+              const sandbox = desktop();
+              const { result } = await runWith(
+                sandbox,
+                origin,
+                probe,
+                [errorOf(STOP)],
+                caller,
+              );
+              expect(sandbox.isDesktopStopUnconfirmedResult(result)).toBe(true);
+              expect(stopLogs()).toHaveLength(1);
+              expect(stopLogs()[0][1]).not.toHaveProperty(
+                "desktop_shell_caller_v1",
+              );
+            },
+          );
+
+          describe("shell detection for a native file operation", () => {
+            const FILE_OPS = {
+              file_read: (sandbox: CentrifugoSandbox) =>
+                sandbox.files.read("/tmp/PRIVATE_PATH_CANARY.txt"),
+              file_write: (sandbox: CentrifugoSandbox) =>
+                sandbox.files.write(
+                  "/tmp/PRIVATE_PATH_CANARY.txt",
+                  "PRIVATE_CONTENT_CANARY",
+                ),
+              file_list: (sandbox: CentrifugoSandbox) =>
+                sandbox.files.list("/tmp/PRIVATE_PATH_CANARY"),
+            } as const;
+            type FileOp = keyof typeof FILE_OPS;
+            const privateText = /PRIVATE|\/tmp|BASH_VERSION|echo|cygpath|C:\\/;
+
+            // A real Windows Desktop file operation whose first command, the
+            // shell probe, receives the given terminal frame.
+            const refuseProbe = async (
+              sandbox: CentrifugoSandbox,
+              op: FileOp,
+              message = STOP,
+            ) => {
+              const before = mockSubscriptions.length;
+              const pending = FILE_OPS[op](sandbox).then(
+                () => {
+                  throw new Error("file operation resolved");
+                },
+                (error: unknown) => error,
+              );
+              await jest.advanceTimersByTimeAsync(0);
+              expect(mockSubscriptions).toHaveLength(before + 1);
+              const sub = mockSubscriptions.at(-1)!;
+              sub.emit("subscribed");
+              await jest.advanceTimersByTimeAsync(0);
+              const commands = sub.publish.mock.calls
+                .map(([sent]) => sent)
+                .filter((sent) => sent.type === "command");
+              expect(commands).toEqual([
+                expect.objectContaining({ command: "echo $BASH_VERSION" }),
+              ]);
+              const { commandId } = commands[0];
+              sub.emit("publication", {
+                data: { commandId, ...errorOf(message) },
+              });
+              const error = await pending;
+              await jest.advanceTimersByTimeAsync(1000);
+              // No retry, conversion or native file request follows.
+              expect(mockSubscriptions).toHaveLength(before + 1);
+              expect(
+                sub.publish.mock.calls.filter(
+                  ([sent]) => sent.type === "command",
+                ),
+              ).toHaveLength(1);
+              expect(JSON.stringify(sub.publish.mock.calls)).not.toMatch(
+                /desktop_|occurrence|diagnostic_version|shell_caller|file_(read|write|list)/,
+              );
+              return { error, commandId: commandId as string };
+            };
+            const probeFields = {
+              desktop_command_origin_v1: "sandbox_setup",
+              desktop_setup_probe_v1: "shell_detection",
+            };
+
+            it.each(Object.keys(FILE_OPS) as FileOp[])(
+              "names %s on the sampled stop refusal only",
+              async (op) => {
+                const sandbox = createDesktopSandbox();
+                const { error, commandId } = await refuseProbe(sandbox, op);
+
+                expect(error).toBeInstanceOf(Error);
+                expect((error as Error).message).toContain(
+                  "Failed to detect local shell",
+                );
+                expect(isDesktopStopUnconfirmed(error)).toBe(true);
+                expect(stopLogs()).toEqual([
+                  [
+                    STOP_EVENT,
+                    {
+                      diagnostic_version: 1,
+                      command_id: commandId,
+                      occurrence: 1,
+                      started_after_stop_refusal_v1: false,
+                      ...probeFields,
+                      desktop_shell_caller_v1: op,
+                    },
+                  ],
+                ]);
+                expect(JSON.stringify(stopLogs())).not.toMatch(privateText);
+                // The existing warning keeps its fields.
+                expect(errorWarnings()).toEqual([
+                  {
+                    event: "local_command_error_received",
+                    service: "web",
+                    command_id: commandId,
+                    connection_id: defaultConnection.connectionId,
+                    stdout_length: 0,
+                    stderr_length: 0,
+                    message: STOP,
+                    ...probeFields,
+                  },
+                ]);
+                expect(originLogs()).toEqual([]);
+              },
+            );
+
+            it("shares one sample counter across file operations", async () => {
+              const sandbox = createDesktopSandbox();
+              const ops = Object.keys(FILE_OPS) as FileOp[];
+              const expected: unknown[] = [];
+              for (let n = 1; n <= 33; n++) {
+                // Every operation takes turns; each sample names its own.
+                const op =
+                  n === 1
+                    ? "file_read"
+                    : n === 8
+                      ? "file_write"
+                      : n === 32
+                        ? "file_list"
+                        : ops[n % 3];
+                const { error, commandId } = await refuseProbe(sandbox, op);
+                expect(isDesktopStopUnconfirmed(error)).toBe(true);
+                if ([1, 8, 32].includes(n))
+                  expected.push([
+                    STOP_EVENT,
+                    {
+                      diagnostic_version: 1,
+                      command_id: commandId,
+                      occurrence: n,
+                      started_after_stop_refusal_v1: n > 1,
+                      ...probeFields,
+                      desktop_shell_caller_v1: op,
+                    },
+                  ]);
+              }
+              expect(stopLogs()).toEqual(expected);
+              expect(JSON.stringify(stopLogs())).not.toMatch(privateText);
+              expect(errorWarnings()).toHaveLength(33);
+              for (const warning of errorWarnings())
+                expect(warning).not.toHaveProperty("desktop_shell_caller_v1");
+            });
+
+            it.each(Object.keys(FILE_OPS) as FileOp[])(
+              "does not name %s on an authorization sample",
+              async (op) => {
+                const { commandId } = await refuseProbe(
+                  createDesktopSandbox(),
+                  op,
+                  AUTH_UNAVAILABLE,
+                );
+                expect(originLogs()).toEqual([
+                  [
+                    EVENT,
+                    {
+                      diagnostic_version: 1,
+                      command_id: commandId,
+                      occurrence: 1,
+                      ...probeFields,
+                    },
+                  ],
+                ]);
+                expect(stopLogs()).toEqual([]);
+                expect(errorWarnings()).toEqual([
+                  expect.not.objectContaining({
+                    desktop_shell_caller_v1: expect.anything(),
+                  }),
+                ]);
+              },
+            );
+          });
         });
 
         // An acknowledged terminal settles only after its ACK publishes.

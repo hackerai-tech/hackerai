@@ -702,6 +702,19 @@ function fileRequestPathProbe(
   return "path_conversion_file_request_path";
 }
 
+// The operation that needed a shell, before any path conversion could run.
+// These labels are not part of the per-probe sampling key.
+const SHELL_CALLERS = {
+  ...PATH_CONVERSION_SOURCES,
+  ...FILE_REQUEST_PATH_TYPES,
+  shell_context: "shell_context",
+  http_client: "http_client",
+  powershell: "powershell",
+  direct: "direct",
+} as const;
+
+export type DesktopShellCaller = keyof typeof SHELL_CALLERS;
+
 export type DesktopSetupProbe =
   | DesktopPathConversionProbe
   | "shell_detection"
@@ -1614,6 +1627,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       commandOrigin?: DesktopCommandOrigin,
       /** Server-internal setup call site; labeled only with `sandbox_setup`. */
       setupProbe?: DesktopSetupProbe,
+      shellCaller?: DesktopShellCaller,
     ): Promise<{
       stdout: string;
       stderr: string;
@@ -2350,6 +2364,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                       occurrence,
                       ...(stopRefusal && {
                         started_after_stop_refusal_v1: startedAfterStopRefusal,
+                        ...(commandOrigin === "sandbox_setup" &&
+                          setupProbe === "shell_detection" &&
+                          typeof shellCaller === "string" &&
+                          Object.hasOwn(SHELL_CALLERS, shellCaller) && {
+                            desktop_shell_caller_v1: SHELL_CALLERS[shellCaller],
+                          }),
                       }),
                       ...desktopFields,
                     });
@@ -2824,7 +2844,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     if (
       path.startsWith("/") &&
       !path.startsWith("//") &&
-      (await this.detectShell(signal, copyRole)) === "bash"
+      (await this.detectShell(signal, copyRole, undefined, setupProbe)) ===
+        "bash"
     ) {
       const cached = nativePaths?.get(path);
       if (cached !== undefined) return cached;
@@ -2987,6 +3008,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     copyRole?: LocalCopyRole,
     /** Caller-owned; receives only this call's own probe failure outcome. */
     observation?: AttachmentDownloadShellContextObservation,
+    caller: DesktopShellCaller = "direct",
   ): Promise<"bash" | "cmd"> {
     signal?.throwIfAborted();
     if (this.shellKind) return this.shellKind;
@@ -3002,6 +3024,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     try {
       probe = await this.runSetupCommand("echo $BASH_VERSION", {
         setupProbe: "shell_detection",
+        shellCaller: caller,
         signal,
         displayName: "",
         copyOwnerStage: copyRole && "shell_detection",
@@ -3064,6 +3087,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     options: {
       /** Required: names this call site on a Desktop error-frame warning. */
       setupProbe: DesktopSetupProbe;
+      shellCaller?: DesktopShellCaller;
       displayName?: string;
       timeoutMs?: number;
       signal?: AbortSignal;
@@ -3086,6 +3110,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           options.copyOwnerStage,
           "sandbox_setup",
           options.setupProbe,
+          options.shellCaller,
         );
         options.signal?.throwIfAborted();
         if (
@@ -3142,7 +3167,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     escapeValue: (value: string) => string;
   }> {
     if (observation) observation.stage = "detect_shell";
-    const shell = await this.detectShell(signal, copyRole, observation);
+    const shell = await this.detectShell(
+      signal,
+      copyRole,
+      observation,
+      "shell_context",
+    );
     signal?.throwIfAborted();
     const useBash = shell === "bash";
     if (observation) observation.stage = "native_path_conversion";
@@ -3310,7 +3340,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     if (this.powerShellExecutable) return this.powerShellExecutable;
     // Cache only verified results: an in-flight probe belongs to its caller,
     // so Stop cannot cancel another transfer sharing this sandbox.
-    const shell = await this.detectShell(signal);
+    const shell = await this.detectShell(
+      signal,
+      undefined,
+      undefined,
+      "powershell",
+    );
     // Resolve on the selected computer, never against the worker's PATH.
     const candidates =
       shell === "bash"
@@ -3481,7 +3516,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     // installations can omit it. Probe with syntax matching the selected
     // shell, then fall back to Windows PowerShell's HTTP client.
     if (this.isWindows()) {
-      const shell = await this.detectShell(signal);
+      const shell = await this.detectShell(
+        signal,
+        undefined,
+        undefined,
+        "http_client",
+      );
       const curlCheck = await this.runSetupCommand(
         shell === "bash" ? "command -v curl || true" : "where curl 2>nul",
         { setupProbe: "curl_detection", displayName: "", signal },
