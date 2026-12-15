@@ -1010,10 +1010,9 @@ describe("terminal execution records", () => {
       expect(data.size).toBe(3);
     });
 
-    it("counts reads begun after the first Desktop stop-refused path failure", async () => {
-      const { sandbox, data, store, reads, events, save } = retentionFixture(
-        "path-failure-stop-refusal",
-      );
+    it("defers only this prune after the first Desktop stop-refused path failure", async () => {
+      const { sandbox, data, store, reads, info, events, save } =
+        retentionFixture("path-failure-stop-refusal");
       const refused = (commandId: string) =>
         markDesktopStopUnconfirmed(pathFailure(commandId));
       // Listing order fixes the batches of four: [0-3] [4-7] [8-11] [12].
@@ -1030,37 +1029,67 @@ describe("terminal execution records", () => {
       // Peers already in flight when 5 is refused finish after it.
       for (const i of [4, 6, 7]) reads.set(sessionId(i), "late");
       reads.set(sessionId(5), refused(LATER_UUID));
-      reads.set(sessionId(10), refused(LATER_UUID)); // Must not restart.
+      reads.set(sessionId(10), refused(LATER_UUID)); // Never read.
+      const paths = (from: number, to: number) =>
+        Array.from({ length: to - from + 1 }, (_, i) => [
+          store.pathFor(sessionId(from + i)),
+        ]);
 
       await store.prune();
 
-      expect(sandbox.files.read).toHaveBeenCalledTimes(13);
+      // No read starts after the refusal, but begun peers settle before the
+      // summary: 4, 6 and 7 finish after 5 and still count as valid.
+      expect(sandbox.files.read.mock.calls).toEqual(paths(0, 7));
       expect(events()).toEqual([
         [
           PATH_FAILURE_EVENT,
           {
             diagnostic_version: 1,
             first_command_id: VALID_UUID,
-            path_failures: 3, // 1, 5, 10
-            later_reads: 9, // 4-12
-            later_valid_records: 6, // 4, 6, 7, 8, 11, 12
-            reads_after_stop_refusal_v1: 5, // 8-12
-            valid_records_after_stop_refusal_v1: 3, // 8, 11, 12
+            path_failures: 2, // 1, 5
+            later_reads: 4, // 4-7
+            later_valid_records: 3, // 4, 6, 7
+            reads_after_stop_refusal_v1: 0,
+            valid_records_after_stop_refusal_v1: 0,
           },
         ],
       ]);
+      // Even the readable expired record 3 waits for a later pass.
+      expect(sandbox.files.remove).not.toHaveBeenCalled();
+      expect(data.size).toBe(13);
+
+      // Recovery reads are not deferred, including a refused one.
+      await expect(store.read(sessionId(8))).resolves.toMatchObject({
+        session: sessionId(8),
+      });
+      await expect(store.read(sessionId(5))).resolves.toBeNull();
+      await store.prune(); // Throttled: the deferral does not retry at once.
+      expect(sandbox.files.list).toHaveBeenCalledTimes(1);
+
+      // The next pass after the throttle is not latched by the deferral.
+      jest.useFakeTimers();
+      jest.setSystemTime(Date.now() + 61_000);
+      reads.clear();
+      sandbox.files.read.mockClear();
+      await store.prune();
+      expect(sandbox.files.read.mock.calls).toEqual(paths(0, 12));
       expect(sandbox.files.remove.mock.calls).toEqual([
         [store.pathFor(sessionId(3))],
+        [store.pathFor(sessionId(5))],
         [store.pathFor(sessionId(11))],
       ]);
-      expect(data.has(store.pathFor(sessionId(5)))).toBe(true);
+      expect(data.size).toBe(10);
+      expect(info.mock.calls.map(([message]) => message)).toEqual([
+        PATH_FAILURE_EVENT,
+      ]);
     });
 
-    it("reports zero reads after a stop refusal in the final batch", async () => {
-      const { data, store, reads, events, save } = retentionFixture(
+    it("reports zero reads and skips removal after a stop refusal in the final batch", async () => {
+      const { sandbox, data, store, reads, events, save } = retentionFixture(
         "path-failure-stop-refusal-final",
       );
-      for (let i = 0; i < 3; i++) await save(i);
+      for (let i = 0; i < 3; i++)
+        await save(i, i === 2 ? { updatedAt: 0 } : {});
       reads.set(sessionId(1), markDesktopStopUnconfirmed(pathFailure()));
       for (const i of [0, 2]) reads.set(sessionId(i), "late");
       await store.prune();
@@ -1078,6 +1107,9 @@ describe("terminal execution records", () => {
           },
         ],
       ]);
+      // The readable expired record 2 settled after the refusal; keep it.
+      expect(sandbox.files.read).toHaveBeenCalledTimes(3);
+      expect(sandbox.files.remove).not.toHaveBeenCalled();
       expect(data.size).toBe(3);
     });
 
@@ -1089,9 +1121,14 @@ describe("terminal execution records", () => {
         connectionId: "windows-path-retention",
         isDesktop: false,
       });
-      for (let i = 0; i < 6; i++) await save(i);
+      for (let i = 0; i < 6; i++)
+        await save(i, i === 5 ? { updatedAt: 0 } : {});
       reads.set(sessionId(0), markDesktopStopUnconfirmed(pathFailure()));
       await store.prune();
+      // Without a Desktop connection the marker does not defer retention.
+      expect(sandbox.files.remove.mock.calls).toEqual([
+        [store.pathFor(sessionId(5))],
+      ]);
       expect(events()).toEqual([
         [
           PATH_FAILURE_EVENT,
@@ -1155,17 +1192,42 @@ describe("terminal execution records", () => {
         () =>
           new Error("Failed to resolve the Windows file path through Git Bash"),
       ],
+      // Stop-refusal markers on non-qualifying failures must not defer.
+      [
+        "a marked failure without a command ID",
+        () =>
+          markDesktopStopUnconfirmed(
+            new NativePathResolutionError("command_failed", {
+              receiverMode: "desktop_isolated",
+            }),
+          ),
+      ],
+      [
+        "a marked invalid command ID",
+        () => markDesktopStopUnconfirmed(pathFailure("not-a-command-id")),
+      ],
+      [
+        "a marked other conversion failure",
+        () =>
+          markDesktopStopUnconfirmed(
+            pathFailure(VALID_UUID, "desktop_isolated", "empty_output"),
+          ),
+      ],
     ])("does not report %s", async (label, failure) => {
       const { sandbox, data, store, reads, events, save } = retentionFixture(
         `path-failure-ignored-${label}`,
       );
       for (let i = 0; i < 6; i++)
-        await save(i, i === 0 ? { updatedAt: 0 } : {});
+        await save(i, i === 0 || i === 5 ? { updatedAt: 0 } : {});
       reads.set(sessionId(0), failure());
       await store.prune();
       expect(sandbox.files.read).toHaveBeenCalledTimes(6);
       expect(events()).toEqual([]);
-      expect(data.size).toBe(6);
+      // The failed read is not expiry evidence; the readable expired one goes.
+      expect(sandbox.files.remove.mock.calls).toEqual([
+        [store.pathFor(sessionId(5))],
+      ]);
+      expect(data.size).toBe(5);
     });
 
     it("does not report a cloud failure", async () => {

@@ -77,6 +77,7 @@ type RetentionScan = {
   pathFailures: number;
   laterReads: number;
   laterValidRecords: number;
+  stopReads: AbortController;
   afterStopRefusal?: { reads: number; validRecords: number };
 };
 
@@ -322,8 +323,11 @@ export function createTerminalRecordStore(
           if (
             !scan.afterStopRefusal &&
             desktopStopUnconfirmedFailure(sandbox, error)
-          )
+          ) {
             scan.afterStopRefusal = { reads: 0, validRecords: 0 };
+            // Only cancel admission to this scan. Sent reads settle normally.
+            scan.stopReads.abort();
+          }
         }
       }
       return null;
@@ -501,12 +505,13 @@ export function createTerminalRecordStore(
         lastPrunedAt.delete(lastPrunedAt.keys().next().value!);
       pruningDirectories.add(directory);
       const scan: RetentionScan = {
+        stopReads: new AbortController(),
         pathFailures: 0,
         laterReads: 0,
         laterValidRecords: 0,
       };
       let fallbackStarted = false;
-      let fallbackOutcome: "success" | "failure" = "failure";
+      let fallbackOutcome: "success" | "failure" | "incomplete" = "failure";
       try {
         if (
           await withRetentionIo(
@@ -535,6 +540,9 @@ export function createTerminalRecordStore(
               : files.list(directory),
           signal,
         );
+        const readSignal = signal
+          ? AbortSignal.any([signal, scan.stopReads.signal])
+          : scan.stopReads.signal;
         const records = await mapRetentionIo(
           entries,
           async ({ name }) => {
@@ -549,8 +557,11 @@ export function createTerminalRecordStore(
               ? { session: match[1], updatedAt: record.updatedAt }
               : null;
           },
-          signal,
+          readSignal,
         );
+        // A refusal in the last batch leaves no next batch to check the signal.
+        // Never remove records using an incomplete scan.
+        readSignal.throwIfAborted();
         const sorted = records
           .filter((r) => r !== null)
           .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -573,7 +584,8 @@ export function createTerminalRecordStore(
         );
         fallbackOutcome = "success";
       } catch {
-        /* Retention is best effort when the sandbox disconnects. */
+        // Retention is best effort when the sandbox disconnects.
+        if (scan.stopReads.signal.aborted) fallbackOutcome = "incomplete";
       } finally {
         pruningDirectories.delete(directory);
         if (scan.firstCommandId) {
