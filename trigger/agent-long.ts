@@ -5730,6 +5730,8 @@ export const agentLongTask = task({
                             state.requestSizeRecovery,
                             failure.statusCode,
                           ),
+                          // The shared signal also fires for budget and platform stops.
+                          stop_source: stopSignal.source,
                           user_cancelled: userStopSignal.signal.aborted,
                           stream_aborted: isAborted,
                           terminal_empty_response: terminalEmptyResponse,

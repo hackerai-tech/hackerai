@@ -29,6 +29,7 @@ const declares = (statement: ts.Statement, name: string) =>
 let stopSetup: ts.Statement[] | undefined;
 let abandonCallback: ts.Expression | undefined;
 let goalCanceled: ts.Expression | undefined;
+let recoveryDecisionLog: ts.CallExpression | undefined;
 const finalizations: Record<string, ts.Statement[]> = {};
 function visit(node: ts.Node) {
   if (ts.isBlock(node)) {
@@ -65,6 +66,14 @@ function visit(node: ts.Node) {
     if (canceled && ts.isPropertyAssignment(canceled))
       goalCanceled = canceled.initializer;
   }
+  if (
+    ts.isCallExpression(node) &&
+    text(node.expression) === "triggerLogger.info" &&
+    node.arguments.length > 0 &&
+    ts.isStringLiteral(node.arguments[0]) &&
+    node.arguments[0].text === "Provider recovery decision"
+  )
+    recoveryDecisionLog = node;
   ts.forEachChild(node, visit);
 }
 visit(source);
@@ -187,6 +196,44 @@ const goalCanceledFor = (
   ) as boolean;
 };
 
+/** Emit the worker's actual provider recovery log for a terminal failure. */
+function logRecoveryDecision(run: ReturnType<typeof startRun>) {
+  if (!recoveryDecisionLog) throw new Error("Recovery decision log not found");
+  const info = jest.fn();
+  const scope = {
+    triggerLogger: { info },
+    ctx: { environment: { type: "PRODUCTION" }, run: { id: "run-test" } },
+    chatId: "chat-test",
+    stopSignal: run.stopSignal,
+    userStopSignal: run.userStopSignal,
+    // The provider failure itself is eligible for an automatic retry.
+    shouldAttemptProviderRetry: true,
+    providerRecoveryDecision: { attempt: true, reason: "eligible" },
+    visionSummaryRecoveryFailure: undefined,
+    failure: { category: "provider_unavailable", statusCode: 503 },
+    selectedModel: "model-test",
+    state: {},
+    isRetryWithFallback: false,
+    isAborted: false,
+    terminalEmptyResponse: false,
+    shouldContinueAfterProviderDisconnect: false,
+    providerDisconnectContinuation: undefined,
+    continuationRejection: undefined,
+    plannedGrokContextRecovery: undefined,
+    grokContextWire: undefined,
+    deepSeekImageDownloadPriorParts: undefined,
+    lastAssistantMessageParts: [],
+    getProviderRequestSizeRecoveryDiagnostics: () => ({}),
+    getProviderOutputDiagnostics: () => ({}),
+  };
+  compile(
+    `${text(recoveryDecisionLog)};`,
+    Object.keys(scope),
+  )(...Object.values(scope));
+  expect(info).toHaveBeenCalledTimes(1);
+  return info.mock.calls[0][1] as Record<string, unknown>;
+}
+
 describe("a committed parent handoff abandonment in the worker", () => {
   it.each(["finalManualResume", "manualResume"] as const)(
     "saves %s progress as an aborted, resumable stop after billing settles",
@@ -260,5 +307,58 @@ describe("a committed parent handoff abandonment in the worker", () => {
     expect(section).toMatch(/inspect the current state/i);
     expect(section).toMatch(/without repeating completed work/i);
     expect(section).toMatch(/request a new handoff and wait for the user/i);
+  });
+});
+
+describe("the provider recovery decision for a stopped run", () => {
+  const privateReason = "private customer reason";
+  it.each([
+    [
+      "usage_settlement_uncovered",
+      (run: ReturnType<typeof startRun>) =>
+        run.stopSignal.abort(
+          "usage_settlement_uncovered",
+          new Error(privateReason),
+        ),
+    ],
+    [
+      "trigger_platform",
+      (run: ReturnType<typeof startRun>) => run.trigger.abort(privateReason),
+    ],
+  ])(
+    "attributes the skip to the first stop, %s",
+    (expectedSource, stopFirst) => {
+      const run = startRun();
+      stopFirst(run);
+      // Later, different stops carry their own private reasons.
+      run.trigger.abort(`${privateReason} later`);
+      run.stopSignal.abort(
+        "approval_timeout",
+        new Error(`${privateReason} later`),
+      );
+      run.onAbandoned();
+
+      const log = logRecoveryDecision(run);
+      expect(log).toMatchObject({
+        decision: "skip",
+        reason: "user_cancelled",
+        user_cancelled: true,
+        stop_source: expectedSource,
+      });
+      expect(JSON.stringify(log)).not.toContain(privateReason);
+      run.stopSignal.dispose();
+    },
+  );
+
+  it("does not invent a stop source when recovery proceeds", () => {
+    const run = startRun();
+    const log = logRecoveryDecision(run);
+    expect(log).toMatchObject({
+      decision: "attempt",
+      reason: "eligible",
+      user_cancelled: false,
+    });
+    expect(log.stop_source).toBeUndefined();
+    run.stopSignal.dispose();
   });
 });
