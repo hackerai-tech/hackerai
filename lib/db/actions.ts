@@ -650,7 +650,9 @@ const databaseError = (
   error: unknown,
   metadata: Record<string, unknown> = {},
   deadline?: AbortSignal,
-  finish?: { context: ChatFinishUpdateContext; attempts: number },
+  logContext?:
+    | { context: ChatFinishUpdateContext; attempts: number }
+    | { userTextLoneSurrogate: boolean },
 ) => {
   const dbErrorName = error instanceof Error ? error.name : typeof error;
   const { message: redactedMessage, upstreamHttpError } =
@@ -739,13 +741,20 @@ const databaseError = (
     service: "chat-handler",
     timestamp: new Date().toISOString(),
     ...diagnosticMetadata,
-    // Keep finish diagnostics out of PostHog and the returned error metadata.
-    ...(finish &&
+    // Keep these diagnostics out of PostHog and the returned error metadata.
+    ...(logContext &&
+      "userTextLoneSurrogate" in logContext &&
+      operation === "messages.saveMessage" &&
+      event === "database_operation_failed" && {
+        user_text_lone_surrogate_v1: logContext.userTextLoneSurrogate,
+      }),
+    ...(logContext &&
+      "context" in logContext &&
       operation === "chats.updateChat" &&
       event === "database_operation_failed" &&
       (CONVEX_WRITE_LIMIT.test(redactedMessage) ||
         hasStructuredWriteLimit(rawErrorData)) &&
-      chatFinishLogFields(finish.context, finish.attempts)),
+      chatFinishLogFields(logContext.context, logContext.attempts)),
   };
 
   const logLine = JSON.stringify(logPayload);
@@ -1516,6 +1525,7 @@ export async function saveMessage({
   userInitiatedAbort?: boolean;
   abliterationRouting?: AbliterationRoutingMarker;
 }) {
+  let userTextLoneSurrogate: boolean | undefined;
   let fixedParts = message.parts;
   let partsForSave = message.parts;
   let persistenceDiagnostics = getMessagePersistenceDiagnostics(partsForSave);
@@ -1672,6 +1682,22 @@ export async function saveMessage({
         const retryReason = getRetryableSaveMessageErrorReason(error);
         const retryDelayMs = SAVE_MESSAGE_RETRY_DELAYS_MS[attemptIndex];
         if (!retryReason || retryDelayMs === undefined) {
+          // Convex can hide invalid arguments behind a generic server error.
+          // Inspect only the final failed payload and never change its text.
+          if (
+            retryReason === "convex_server_error" &&
+            mutationArgs.role === "user" &&
+            partsForSave.length === 1
+          ) {
+            try {
+              const part = partsForSave[0];
+              if (part?.type === "text" && typeof part.text === "string") {
+                userTextLoneSurrogate = !part.text.isWellFormed();
+              }
+            } catch {
+              // Preserve the database failure if the diagnostic is unavailable.
+            }
+          }
           throw error;
         }
 
@@ -1726,6 +1752,9 @@ export async function saveMessage({
         ...persistenceDiagnostics,
       },
       signal,
+      userTextLoneSurrogate === undefined
+        ? undefined
+        : { userTextLoneSurrogate },
     );
   }
 }
