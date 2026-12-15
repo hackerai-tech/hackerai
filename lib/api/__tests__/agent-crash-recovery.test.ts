@@ -242,6 +242,83 @@ it("stops at the coalesced chunk cap with a typed, payload-free limit error", as
     replay_bytes: serializedBytes(records),
     replay_discarded_prefix_bytes: serializedBytes([records[0]]),
     replay_message_count: 1,
+    // The crossing text delta is not accepted: 4,095 deltas plus `start`.
+    replay_accepted_tool_chunks_v1: 0,
+    replay_accepted_step_boundaries_v1: 0,
+    replay_accepted_content_deltas_v1: 4095,
+  });
+  expect(JSON.stringify(error.context)).not.toContain("private");
+  expect(mockSave).not.toHaveBeenCalled();
+});
+
+it("attributes the accepted chunk-cap prefix to tools, steps and content deltas across messages", async () => {
+  // Coalesced runs count once, discarded records and the crossing tool chunk
+  // not at all, and both message groups contribute.
+  const first = [
+    { type: "start", messageId: "private-first" },
+    { type: "start-step" }, // step 1
+    { type: "reasoning-start", id: "private-reasoning" },
+    { type: "reasoning-delta", id: "private-reasoning", delta: "private" }, // delta 1
+    { type: "reasoning-delta", id: "private-reasoning", delta: "private" },
+    { type: "text-start", id: "private-text" },
+    { type: "text-delta", id: "private-text", delta: "private" }, // delta 2
+    { type: "text-delta", id: "private-text", delta: "private" },
+    {
+      type: "tool-input-start",
+      toolCallId: "private-call",
+      toolName: "private-tool",
+    }, // tool 1
+    ...Array.from({ length: 3 }, () => ({
+      type: "tool-input-delta",
+      toolCallId: "private-call",
+      inputTextDelta: "private",
+    })), // tool 2
+    {
+      type: "tool-input-available",
+      toolCallId: "private-call",
+      toolName: "private-tool",
+      input: { command: "private" },
+    }, // tool 3
+    {
+      type: "tool-output-available",
+      toolCallId: "private-call",
+      output: "private",
+    }, // tool 4
+    { type: "finish-step" }, // step 2
+    { type: "finish" },
+  ];
+  const discarded = { type: "data-agent-heartbeat", data: { timestamp: 1 } };
+  const secondStart = [
+    { type: "start", messageId: "private-second" },
+    { type: "start-step" }, // step 3
+  ];
+  // Accepted so far: 12 coalesced chunks in the first message, 2 in the second.
+  const filler = Array.from({ length: 4096 - 14 }, (_, n) => ({
+    type: "text-delta",
+    id: `private-filler-${n % 2}`,
+    delta: "private",
+  }));
+  const crossing = {
+    type: "tool-input-available",
+    toolCallId: "private-crossing",
+    toolName: "private-tool",
+    input: { command: "private" },
+  };
+  const records = [...first, discarded, ...secondStart, ...filler, crossing];
+  mockRead.mockResolvedValue(stream(records));
+  const error = await recoverCrashedAgentRun(input).catch((e) => e);
+  expect(error).toBeInstanceOf(AgentCrashRecoveryReplayLimitError);
+  expect(error.reason).toBe("replay_chunk_limit");
+  expect(error.context).toEqual({
+    replay_limit_diagnostic_version: 1,
+    replay_accepted_chunk_count: 4096,
+    replay_record_count: records.length,
+    replay_bytes: serializedBytes(records),
+    replay_discarded_prefix_bytes: serializedBytes([discarded]),
+    replay_message_count: 2,
+    replay_accepted_tool_chunks_v1: 4,
+    replay_accepted_step_boundaries_v1: 3,
+    replay_accepted_content_deltas_v1: 2 + filler.length,
   });
   expect(JSON.stringify(error.context)).not.toContain("private");
   expect(mockSave).not.toHaveBeenCalled();

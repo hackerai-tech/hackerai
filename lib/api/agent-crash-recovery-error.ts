@@ -22,6 +22,10 @@ export type AgentCrashRecoveryReplayChunkLimitContext = {
   replay_limit_diagnostic_version: 1;
   /** Coalesced chunks accepted before the crossing chunk (= chunk limit). */
   replay_accepted_chunk_count: number;
+  /** Disjoint subsets of that prefix. Tool chunks include tool input deltas. */
+  replay_accepted_tool_chunks_v1: number;
+  replay_accepted_step_boundaries_v1: number;
+  replay_accepted_content_deltas_v1: number;
   /** Records read, including the crossing record (<= record limit). */
   replay_record_count: number;
   /** Serialized bytes read, including the crossing record (<= byte limit). */
