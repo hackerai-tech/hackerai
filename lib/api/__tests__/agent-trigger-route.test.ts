@@ -4656,61 +4656,138 @@ describe("goal reconciliation failures at Agent start", () => {
       }),
     } as any);
 
-  it.each([
-    ["/api/agent", "get_goal", "goal_chat_unavailable"],
-    ["/api/agent-long", "finish_goal", "chat_access_suspended"],
-  ] as const)(
-    "adds the finite %s %s failure to the existing 500 without admitting the run",
-    async (endpoint, step, kind) => {
-      const failure = Object.assign(
-        new ConvexError("[Request ID: ABCDEF0123456789] Server Error"),
-        {
-          data:
-            step === "get_goal"
-              ? "Goal chat unavailable"
-              : {
-                  code: "CHAT_ACCESS_SUSPENDED",
-                  message: "suspension-data-canary",
-                },
-        },
-      );
-      if (step === "get_goal") mockGoalQuery.mockRejectedValueOnce(failure);
-      else mockGoalMutation.mockRejectedValueOnce(failure);
-      const response = await start(endpoint);
-      expect(response.status).toBe(500);
-      expect(await response.json()).toEqual({
-        code: "bad_request:api",
-        message: "Something went wrong. Please try again later.",
-        cause: "Failed to start agent run",
+  const expectNothingAdmitted = () => {
+    expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+    expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+    expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+    expect(mockTriggerTask).not.toHaveBeenCalled();
+    expect(sessions.start).not.toHaveBeenCalled();
+    expect(JSON.stringify(mockPhEvent.mock.calls)).not.toContain(
+      "agent_run_admitted",
+    );
+  };
+
+  it.each(["/api/agent", "/api/agent-long"])(
+    "returns %s 404 for the owner's deleting chat before reconciling its goal",
+    async (endpoint) => {
+      getChatById.mockResolvedValue({
+        id: "chat-1",
+        user_id: "user-1",
+        deletion_started_at: 1,
       });
-      expect(error).toHaveBeenCalledTimes(1);
-      const diagnostic = JSON.parse(error.mock.calls[0][0] as string);
-      expect(diagnostic).toMatchObject({
-        event: "agent_route_failed",
+      const response = await start(endpoint);
+      expect(response.status).toBe(404);
+      expect(await response.json()).toMatchObject({ code: "not_found:chat" });
+      expect(mockReconcileGoal).not.toHaveBeenCalled();
+      expect(mockGoalQuery).not.toHaveBeenCalled();
+      expect(mockGoalMutation).not.toHaveBeenCalled();
+      expect(mockRetrieveRun).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+      expectNothingAdmitted();
+    },
+  );
+
+  it.each(["/api/agent", "/api/agent-long"])(
+    "keeps %s 403 for another user's chat, even while it is deleting",
+    async (endpoint) => {
+      getChatById.mockResolvedValue({
+        id: "chat-1",
+        user_id: "other-user",
+        deletion_started_at: 1,
+      });
+      const response = await start(endpoint);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ code: "forbidden:chat" });
+      expect(mockReconcileGoal).not.toHaveBeenCalled();
+      expect(mockGoalQuery).not.toHaveBeenCalled();
+      expectNothingAdmitted();
+    },
+  );
+
+  it.each(["/api/agent", "/api/agent-long"])(
+    "returns %s 404 when the goal read says the owner's chat is unavailable",
+    async (endpoint) => {
+      // The deployed rejection: a real ConvexError whose data is exactly this.
+      mockGoalQuery.mockRejectedValueOnce(
+        Object.assign(
+          new ConvexError(
+            "[Request ID: ABCDEF0123456789] Server Error message-canary",
+          ),
+          { data: "Goal chat unavailable" },
+        ),
+      );
+      const response = await start(endpoint);
+      expect(response.status).toBe(404);
+      const body = await response.json();
+      expect(body).toEqual({
+        code: "not_found:chat",
+        message:
+          "The requested chat was not found. Please check the chat ID and try again.",
+        cause: "This chat is unavailable. Start a new chat to continue.",
+      });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(warn.mock.calls[0][0] as string)).toMatchObject({
+        event: "agent_start_goal_chat_unavailable",
         endpoint,
         action: "start",
         stage: "reconcile_goal",
         goal_reconciliation_diagnostic_version: 1,
-        goal_reconciliation_step: step,
-        goal_reconciliation_failure_kind: kind,
+        goal_reconciliation_step: "get_goal",
+        goal_reconciliation_failure_kind: "goal_chat_unavailable",
         goal_reconciliation_convex_request_id: "abcdef0123456789",
       });
-      expect(JSON.stringify(error.mock.calls)).not.toContain("canary");
-      expect(warn).not.toHaveBeenCalled();
-      // The failed read or settlement is not retried or followed by recovery.
+      expect(error).not.toHaveBeenCalled();
+      const surfaced = JSON.stringify([warn.mock.calls, body]);
+      expect(surfaced).not.toContain("canary");
+      expect(surfaced).not.toContain("Server Error");
+      // The unavailable read is not retried or followed by recovery.
+      expect(mockReconcileGoal).toHaveBeenCalledTimes(1);
       expect(mockGoalQuery).toHaveBeenCalledTimes(1);
-      expect(mockRetrieveRun).toHaveBeenCalledTimes(
-        step === "get_goal" ? 0 : 1,
-      );
-      expect(mockGoalMutation).toHaveBeenCalledTimes(
-        step === "get_goal" ? 0 : 1,
-      );
-      expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
-      expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
-      expect(mockTriggerTask).not.toHaveBeenCalled();
-      expect(sessions.start).not.toHaveBeenCalled();
+      expect(mockRetrieveRun).not.toHaveBeenCalled();
+      expect(mockGoalMutation).not.toHaveBeenCalled();
+      expectNothingAdmitted();
     },
   );
+
+  it("adds the finite /api/agent-long finish_goal suspension to the existing 500 without admitting the run", async () => {
+    mockGoalMutation.mockRejectedValueOnce(
+      Object.assign(
+        new ConvexError("[Request ID: ABCDEF0123456789] Server Error"),
+        {
+          data: {
+            code: "CHAT_ACCESS_SUSPENDED",
+            message: "suspension-data-canary",
+          },
+        },
+      ),
+    );
+    const response = await start("/api/agent-long");
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({
+      code: "bad_request:api",
+      message: "Something went wrong. Please try again later.",
+      cause: "Failed to start agent run",
+    });
+    expect(error).toHaveBeenCalledTimes(1);
+    const diagnostic = JSON.parse(error.mock.calls[0][0] as string);
+    expect(diagnostic).toMatchObject({
+      event: "agent_route_failed",
+      endpoint: "/api/agent-long",
+      action: "start",
+      stage: "reconcile_goal",
+      goal_reconciliation_diagnostic_version: 1,
+      goal_reconciliation_step: "finish_goal",
+      goal_reconciliation_failure_kind: "chat_access_suspended",
+      goal_reconciliation_convex_request_id: "abcdef0123456789",
+    });
+    expect(JSON.stringify(error.mock.calls)).not.toContain("canary");
+    expect(warn).not.toHaveBeenCalled();
+    // The failed settlement is not retried or followed by recovery.
+    expect(mockGoalQuery).toHaveBeenCalledTimes(1);
+    expect(mockRetrieveRun).toHaveBeenCalledTimes(1);
+    expect(mockGoalMutation).toHaveBeenCalledTimes(1);
+    expectNothingAdmitted();
+  });
 
   it("does not attribute a later dispatch failure to completed reconciliation", async () => {
     mockGoalQuery.mockResolvedValueOnce({ state: "paused" });

@@ -54,6 +54,7 @@ import {
 } from "@/lib/api/agent-endpoints";
 import {
   handleAgentRouteError,
+  unavailableAgentChat,
   type AgentStartGuardBoundary,
 } from "@/lib/api/agent-route-errors";
 import { getRegionalExecutionContextForVercelRequest } from "@/lib/api/trigger-region";
@@ -814,6 +815,9 @@ export const createAgentTriggerPost = ({
         guardBoundary = "chat_owner_gate";
         throw new ChatSDKError("forbidden:chat");
       }
+      if (existingChat?.deletion_started_at !== undefined)
+        throw unavailableAgentChat();
+
       stage = "reconcile_goal";
       const existingGoal = existingChat
         ? await reconcileGoal(

@@ -1,3 +1,4 @@
+import { ConvexError } from "convex/values";
 import { NextResponse } from "next/server";
 
 import {
@@ -116,7 +117,7 @@ const getGuardBoundary = (context: AgentRouteErrorContext) => {
   }
 };
 
-/** Finite reconcile_goal attribution for the existing 500; never error contents. */
+/** Finite reconcile_goal attribution for a failed Agent start; never error contents. */
 const getGoalReconciliationFields = (
   error: unknown,
   context: AgentRouteErrorContext,
@@ -299,7 +300,13 @@ const serializeRouteError = (error: unknown) => {
   };
 };
 
-/** Preserve typed responses; optional 503/403/409 receipts must never change delivery. */
+export const unavailableAgentChat = () =>
+  new ChatSDKError(
+    "not_found:chat",
+    "This chat is unavailable. Start a new chat to continue.",
+  );
+
+/** Preserve typed responses; optional receipts must never change delivery. */
 export function handleAgentRouteError({
   error,
   endpoint,
@@ -379,6 +386,40 @@ export function handleAgentRouteError({
     );
   }
 
+  const goalFields =
+    action === "start" &&
+    (endpoint === AGENT_API_ENDPOINT ||
+      endpoint === LEGACY_AGENT_API_ENDPOINT) &&
+    context.stage === "reconcile_goal"
+      ? getGoalReconciliationFields(error, context)
+      : undefined;
+
+  // The chat can disappear between the ownership check and the first
+  // goal read. Never infer deletion or apply this to later settlement errors.
+  if (
+    goalFields?.goal_reconciliation_step === "get_goal" &&
+    goalFields.goal_reconciliation_failure_kind === "goal_chat_unavailable" &&
+    error instanceof ConvexError
+  ) {
+    try {
+      console.warn(
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level: "warn",
+          event: "agent_start_goal_chat_unavailable",
+          service: "hackerai-web",
+          endpoint,
+          action,
+          stage: context.stage,
+          ...goalFields,
+        }),
+      );
+    } catch {
+      // The rejected start must still return its 404.
+    }
+    return unavailableAgentChat().toResponse();
+  }
+
   const logSuffix =
     action === "start" ? "failed to trigger task" : `${action} failed`;
   console.error(
@@ -401,12 +442,7 @@ export function handleAgentRouteError({
       context.initialPersistenceStep
         ? { initial_persistence_step: context.initialPersistenceStep }
         : {}),
-      ...(action === "start" &&
-      (endpoint === AGENT_API_ENDPOINT ||
-        endpoint === LEGACY_AGENT_API_ENDPOINT) &&
-      context.stage === "reconcile_goal"
-        ? getGoalReconciliationFields(error, context)
-        : {}),
+      ...goalFields,
       ...serializeRouteError(error),
     }),
   );
