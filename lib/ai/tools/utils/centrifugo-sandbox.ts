@@ -647,6 +647,27 @@ const FILE_REQUEST_PATH_TYPES = {
 type DesktopPathConversionProbe =
   keyof typeof PATH_CONVERSION_SOURCES | keyof typeof FILE_REQUEST_PATH_TYPES;
 
+// Lexical hints for the Windows /tmp fallback in getSandboxArtifactDirectory.
+// Neither proof of the caller nor a filesystem or authorization decision.
+function desktopArtifactPath(path: string) {
+  if (
+    path === "/tmp/terminal_execution_records" ||
+    path.startsWith("/tmp/terminal_execution_records/")
+  )
+    return "execution_records";
+  if (
+    path === "/tmp/terminal_full_output" ||
+    path.startsWith("/tmp/terminal_full_output/")
+  )
+    return "full_output";
+  if (
+    path === "/tmp/agent-transcripts" ||
+    path.startsWith("/tmp/agent-transcripts/")
+  )
+    return "agent_transcripts";
+  return "other";
+}
+
 /** A diagnostic must not evaluate an accessor before path resolution. */
 function fileRequestPathProbe(
   input: FileRequestInput,
@@ -2837,6 +2858,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             phLogger.info("windows_native_path_resolution_failed", {
               diagnostic_version: 1,
               diagnostic_scope: "first_reason_per_sandbox",
+              ...((receiverMode === "desktop_isolated" ||
+                receiverMode === "desktop_shared") &&
+                receipt?.terminal.type === "error" &&
+                Object.hasOwn(FILE_REQUEST_PATH_TYPES, setupProbe) && {
+                  desktop_artifact_path_v1: desktopArtifactPath(path),
+                }),
               receiver_mode: receiverMode,
               reason: failure,
               trigger_run_id: this.triggerRunId,
