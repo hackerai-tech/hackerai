@@ -14,7 +14,10 @@ import {
   DesktopFileBridgeError,
   type DesktopFileFailure,
 } from "@/lib/centrifugo/desktop-file-errors";
-import { LocalFileRequestError } from "./local-sandbox-errors";
+import {
+  LocalFileRequestError,
+  NativePathResolutionError,
+} from "./local-sandbox-errors";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { AnySandbox } from "@/types";
@@ -64,6 +67,35 @@ function desktopStopUnconfirmedFailure(
     );
   } catch {
     return false;
+  }
+}
+
+// Local to one fallback scan. Join the first failed conversion to the relay
+// receipt without recording a file path, session, or error message.
+type RetentionScan = {
+  firstCommandId?: string;
+  pathFailures: number;
+  laterReads: number;
+  laterValidRecords: number;
+};
+
+function desktopPathFailureId(sandbox: AnySandbox, error: unknown) {
+  try {
+    if (
+      !(error instanceof NativePathResolutionError) ||
+      Object.getOwnPropertyDescriptor(error, "failure")?.value !==
+        "command_failed" ||
+      !isCentrifugoSandbox(sandbox)
+    )
+      return;
+    const context = checkpointCommandContext(error);
+    if (
+      context.native_path_receiver_mode === "desktop_isolated" ||
+      context.native_path_receiver_mode === "desktop_shared"
+    )
+      return context.native_path_command_id;
+  } catch {
+    // Unreadable diagnostic context is not evidence of a path failure.
   }
 }
 
@@ -244,8 +276,12 @@ export function createTerminalRecordStore(
   };
   const readRecord = async (
     session: string,
-    operation: "recovery_read" | "retention_read" = "recovery_read",
+    scan?: RetentionScan,
   ): Promise<TerminalExecutionRecord | null> => {
+    // Other reads in the same batch may already be in flight when a path
+    // fails. Count only reads started after observing the first failure.
+    const later = scan?.firstCommandId !== undefined;
+    if (later) scan.laterReads++;
     let payloadBytes = 0;
     let outcome: "success" | "failure" | "rejected" = "failure";
     try {
@@ -269,12 +305,20 @@ export function createTerminalRecordStore(
       )
         return null;
       outcome = "success";
+      if (later) scan.laterValidRecords++;
       return record;
-    } catch {
+    } catch (error) {
+      if (scan && !ownerOnlyPosix && outcome === "failure") {
+        const id = desktopPathFailureId(sandbox, error);
+        if (id) {
+          scan.firstCommandId ??= id;
+          scan.pathFailures++;
+        }
+      }
       return null;
     } finally {
       recordTerminalMaintenance(sandbox, {
-        operation,
+        operation: scan ? "retention_read" : "recovery_read",
         outcome,
         payloadBytes,
         transport: ownerOnlyPosix ? "posix_command" : "native_file",
@@ -445,6 +489,11 @@ export function createTerminalRecordStore(
       if (lastPrunedAt.size > 256)
         lastPrunedAt.delete(lastPrunedAt.keys().next().value!);
       pruningDirectories.add(directory);
+      const scan: RetentionScan = {
+        pathFailures: 0,
+        laterReads: 0,
+        laterValidRecords: 0,
+      };
       let fallbackStarted = false;
       let fallbackOutcome: "success" | "failure" = "failure";
       try {
@@ -483,7 +532,7 @@ export function createTerminalRecordStore(
               name.split(/[\\/]/).pop() ?? "",
             );
             if (!match) return null;
-            const record = await readRecord(match[1], "retention_read");
+            const record = await readRecord(match[1], scan);
             // A concurrent write or transport error is not proof of expiry.
             return record
               ? { session: match[1], updatedAt: record.updatedAt }
@@ -516,6 +565,19 @@ export function createTerminalRecordStore(
         /* Retention is best effort when the sandbox disconnects. */
       } finally {
         pruningDirectories.delete(directory);
+        if (scan.firstCommandId) {
+          try {
+            phLogger.info("terminal_retention_path_failures", {
+              diagnostic_version: 1,
+              first_command_id: scan.firstCommandId,
+              path_failures: scan.pathFailures,
+              later_reads: scan.laterReads,
+              later_valid_records: scan.laterValidRecords,
+            });
+          } catch {
+            // Optional summary must not affect cleanup or its existing metrics.
+          }
+        }
         if (fallbackStarted)
           recordTerminalMaintenance(sandbox, {
             operation: "prune_fallback",
