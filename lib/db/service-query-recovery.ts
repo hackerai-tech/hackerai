@@ -228,14 +228,16 @@ export type ServiceQueryRecoveryReason =
   EdgeResponseRecoveryReason | "browser_state_connect_timeout";
 
 export type EdgeResponseRecoveryReason =
-  "cloudflare_1001_http_409" | "cloudflare_http_520" | "cloudflare_http_524";
+  | "cloudflare_1001_http_409"
+  | "cloudflare_http_520"
+  | "cloudflare_http_524"
+  | "convex_internal_http_503";
 
 /**
- * A signed Production read that Cloudflare's edge answered with its own error
- * page instead of Convex's response: DNS resolution error 1001 or HTTP 520 on
- * a Browser handoff read, or 524 on the state read only, in an agent-long run;
- * or HTTP 520 on the suspension read, only in that run's opted-in first access
- * check. Every other response is kept.
+ * Signed Production reads in an agent-long run only. Browser handoff reads
+ * admit Cloudflare DNS error 1001, HTTP 520 and the specific Convex 503 below.
+ * Only state reads admit 524. The opted-in first suspension check admits
+ * only the Cloudflare 520 page.
  */
 export function reserveEdgeResponseRecovery(
   url: URL,
@@ -265,6 +267,26 @@ export function reserveEdgeResponseRecovery(
   }
   const stateRead = functionName === "browserHandoffs:getForBackend";
   if (stateRead || functionName === "browserHandoffs:getExitNotesForBackend") {
+    // Compare the entire reply so other 503s and richer error bodies pass through.
+    if (
+      response.status === 503 &&
+      text ===
+        `{"code":"InternalServerError","message":"Your request couldn't be completed. Try again later."}`
+    ) {
+      try {
+        if (
+          response.headers.has("retry-after") ||
+          response.headers.has("cf-mitigated")
+        )
+          return;
+      } catch {
+        // Unreadable retry guidance must not authorize another request.
+        return;
+      }
+      const attempt = reserve("browser_handoff_edge");
+      if (attempt) return { attempt, reason: "convex_internal_http_503" };
+      return;
+    }
     if (isEdgeDnsErrorPage(response.status, response.headers, text)) {
       const attempt = reserve("browser_handoff_edge");
       if (attempt) return { attempt, reason: "cloudflare_1001_http_409" };
