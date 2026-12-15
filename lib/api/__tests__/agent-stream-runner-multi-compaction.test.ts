@@ -1838,6 +1838,102 @@ describe("createAgentStream repeated compaction", () => {
     expect(state.lastStepHasText).toBe(false);
   });
 
+  it.each([[["c"]], [["c", "d"]]])(
+    "keeps browser guidance after tool results %j when an exit note moves a steer",
+    async (ids: string[]) => {
+      let version: string | undefined;
+      let notes: Array<{ id: string; text: string }> = [];
+      const claim = jest
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: "turn", text: "Adjust the plan" }])
+        .mockResolvedValue([]);
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          sandboxManager: {
+            getSandboxType: () => "cloud",
+            getSandboxInfo: () => ({
+              type: "cloud",
+              provider: "e2b",
+              sandboxVersion: version,
+            }),
+            supportsInteractivePty: async () => true,
+          },
+          steerInbox: createAgentSteerInbox({ claim }),
+          getBrowserHandoffNotes: async () => notes,
+          writer: { write: jest.fn() },
+          usageTracker: {},
+          summarizationTracker: {
+            hasSummarized: false,
+            summarizationCount: 0,
+            recordSteer: jest.fn(),
+          },
+        }) as any,
+        state,
+      )) as any;
+      const messages: ModelMessage[] = [{ role: "user", content: "Inspect" }];
+      const steps: any[] = [];
+      const prepare = () =>
+        stream.prepareStep({
+          steps: [...steps],
+          stepNumber: steps.length,
+          messages: [...messages],
+        });
+      const append = (...ids: string[]) => {
+        const toolCalls = ids.map((toolCallId) => ({
+          type: "tool-call" as const,
+          toolCallId,
+          toolName: "inspect",
+          input: {},
+        }));
+        messages.push({ role: "assistant", content: toolCalls });
+        for (const { toolCallId, toolName } of toolCalls) {
+          messages.push({
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId,
+                toolName,
+                output: { type: "text", value: "done" },
+              },
+            ],
+          });
+        }
+        steps.push({ toolCalls });
+      };
+      await prepare();
+      append("a");
+      expect((await prepare()).messages.at(-1).content).toBe("Adjust the plan");
+      append("b");
+      version = "v13";
+      const attached = await prepare();
+      expect(attached.messages.at(-1).content).toContain(
+        "agent-browser 0.39.3",
+      );
+      append(...ids);
+      notes = [{ id: "exit", text: "Finished handoff" }];
+      const next = await prepare();
+      expect(next.messages).toEqual([
+        ...messages,
+        attached.messages.at(-1),
+        { role: "user", content: "Finished handoff" },
+        { role: "user", content: "Adjust the plan" },
+      ]);
+      const priorLength = messages.length;
+      append("later");
+      expect((await prepare()).messages).toEqual([
+        ...next.messages,
+        ...messages.slice(priorLength),
+      ]);
+    },
+  );
+
   it("refreshes browser guidance after lazy attachment and when the workspace changes", async () => {
     let version: string | undefined;
     const manager = {

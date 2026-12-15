@@ -2774,10 +2774,13 @@ export async function createAgentStream(
             text: browserGuidance,
           };
         }
-        const index = Math.min(
+        let index = Math.min(
           browserGuidanceAnchor.messageCount,
           messages.length,
         );
+        // A new handoff note can move an earlier steer past this anchor.
+        // Keep the result batch together without moving the saved anchor.
+        while (messages[index]?.role === "tool") index++;
         return [
           ...messages.slice(0, index),
           { role: "user", content: browserGuidanceAnchor.text },
