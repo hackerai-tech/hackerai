@@ -384,7 +384,8 @@ describe("startup compaction through the real AI SDK", () => {
       expect(result?.summarizationUsage?.cacheReadTokens).toBe(45_000);
       expect(payloads).toHaveLength(1);
       expect(payloads[0]).toMatchObject({
-        model: "deepseek/deepseek-v4.1-flash-1017",
+        model: "deepseek/deepseek-v4.1-flash-1214",
+        models: ["deepseek/deepseek-v4.1-flash-1017"],
         max_tokens: 16384,
         user: "user-morph",
         session_id: "sess-morph-123",
