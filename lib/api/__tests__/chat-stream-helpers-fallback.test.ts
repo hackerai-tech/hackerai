@@ -1732,14 +1732,17 @@ it.each([
   },
 );
 
-it("prices the Inference Cyber served identity", () => {
-  expect(
-    resolveServedModelForCostAccounting({
-      modelName: "model-inference-cyber",
-      responseModel: "deepseek-v4.1-flash-1017-cyber",
-    }),
-  ).toBe("model-inference-cyber");
-});
+it.each(["deepseek-v4.1-flash-1214-cyber", "deepseek-v4.1-flash-1017-cyber"])(
+  "prices the Inference Cyber served identity %s",
+  (responseModel) => {
+    expect(
+      resolveServedModelForCostAccounting({
+        modelName: "model-inference-cyber",
+        responseModel,
+      }),
+    ).toBe("model-inference-cyber");
+  },
+);
 
 describe("Max Agent Grok recovery on Amazon Bedrock", () => {
   it("sends the registered Bedrock route to OpenRouter's US endpoint with a Bedrock-only pin", async () => {

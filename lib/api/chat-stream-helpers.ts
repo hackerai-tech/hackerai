@@ -1243,6 +1243,9 @@ export function resolveServedModelForCostAccounting({
   options?: FallbackOptions;
 }): string {
   if (!responseModel) return modelName;
+  // Both Cyber revisions share a billing key. Keep the wire ID in response metadata.
+  if (isInferenceCyberModel(modelName) && isInferenceCyberModel(responseModel))
+    return modelName;
 
   const candidateKeys = [
     modelName as ModelName,

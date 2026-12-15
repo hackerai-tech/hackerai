@@ -698,6 +698,20 @@ describe("token-bucket", () => {
       }
     });
 
+    it.each([
+      "deepseek-v4.1-flash-1214-cyber",
+      "deepseek-v4.1-flash-1017-cyber",
+    ])("prices uncached, cached and output tokens on %s", (modelName) => {
+      expect(
+        calculateRawModelUsageCostDollars({
+          inputTokens: 2_000_000,
+          cacheReadTokens: 1_000_000,
+          outputTokens: 1_000_000,
+          modelName,
+        }),
+      ).toBeCloseTo(1.307, 6);
+    });
+
     it("preserves historical experimental vision pricing", () => {
       const modelName = "deepseek/deepseek-v4-flash-vision-exp";
       expect(calculateTokenCost(1_000_000, "input", modelName)).toBe(5280);
