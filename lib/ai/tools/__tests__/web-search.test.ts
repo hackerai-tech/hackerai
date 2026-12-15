@@ -33,6 +33,7 @@ function makeContext(
 async function runTool(
   tool: ReturnType<typeof createWebSearch>,
   input: Record<string, unknown>,
+  abortSignal?: AbortSignal,
 ) {
   const execute = (
     tool as unknown as {
@@ -42,7 +43,7 @@ async function runTool(
 
   return execute(input, {
     toolCallId: "call-1",
-    abortSignal: undefined,
+    abortSignal,
     messages: [],
   });
 }
@@ -74,6 +75,43 @@ function response(
   } as unknown as Response;
 }
 
+const STATUS_RESULT = {
+  title: "Perplexity status",
+  url: "https://status.perplexity.ai",
+  snippet: "Service status page",
+};
+
+const FORMATTED_STATUS_RESULT = {
+  title: "Perplexity status",
+  url: "https://status.perplexity.ai",
+  content: "Service status page",
+  date: null,
+  lastUpdated: null,
+};
+
+const RETRY_SUCCEEDED_EVENT = "web_search_retry_succeeded";
+
+function searchOk(results: unknown[]): Response {
+  return response(JSON.stringify({ id: "search-sensitive-id", results }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function providerError(status: number): Response {
+  return response(HTML_504, {
+    status,
+    statusText: "Provider Error",
+    headers: { "content-type": "text/html" },
+  });
+}
+
+function retrySucceededLogs(): unknown[][] {
+  return (console.info as jest.Mock).mock.calls.filter(
+    ([event]) => event === RETRY_SUCCEEDED_EVENT,
+  );
+}
+
 describe("web_search", () => {
   const originalFetch = global.fetch;
 
@@ -81,6 +119,7 @@ describe("web_search", () => {
     process.env.PERPLEXITY_API_KEY = "test-key";
     jest.spyOn(console, "warn").mockImplementation(() => undefined);
     jest.spyOn(console, "error").mockImplementation(() => undefined);
+    jest.spyOn(console, "info").mockImplementation(() => undefined);
   });
 
   afterEach(() => {
@@ -163,6 +202,7 @@ describe("web_search", () => {
       },
     ]);
     expect(console.error).not.toHaveBeenCalled();
+    expect(retrySucceededLogs()).toEqual([]);
   });
 
   it("rejects overlong queries without calling Perplexity or logging", async () => {
@@ -236,7 +276,14 @@ describe("web_search", () => {
         lastUpdated: null,
       },
     ]);
+    expect(onToolCost).toHaveBeenCalledTimes(1);
     expect(onToolCost).toHaveBeenCalledWith(0.005);
+    expect(retrySucceededLogs()).toEqual([
+      [
+        RETRY_SUCCEEDED_EVENT,
+        { attempt: 2, first_failure_v1: "http_504", has_results: true },
+      ],
+    ]);
     expect(console.warn).toHaveBeenCalledWith(
       "Web search provider error; retrying",
       expect.objectContaining({
@@ -250,6 +297,7 @@ describe("web_search", () => {
 
   it("returns a compact fallback message after repeated 504s", async () => {
     jest.useFakeTimers();
+    const onToolCost = jest.fn();
     const onToolFailure = jest.fn();
 
     global.fetch = jest.fn().mockResolvedValue(
@@ -261,7 +309,7 @@ describe("web_search", () => {
     );
 
     const resultPromise = runTool(
-      createWebSearch(makeContext(jest.fn(), { onToolFailure })),
+      createWebSearch(makeContext(onToolCost, { onToolFailure })),
       {
         queries: ["perplexity status"],
         brief: "check provider status",
@@ -271,6 +319,8 @@ describe("web_search", () => {
     const result = await resultPromise;
 
     expect(global.fetch).toHaveBeenCalledTimes(3);
+    expect(onToolCost).not.toHaveBeenCalled();
+    expect(retrySucceededLogs()).toEqual([]);
     expect(result).toBe(
       "Error performing web search: Perplexity search is temporarily unavailable (HTTP 504 Gateway Timeout after 3 attempts). Please retry shortly or continue without live web results if the task can proceed.",
     );
@@ -303,6 +353,164 @@ describe("web_search", () => {
     };
     expect(loggedPayload.bodySummary).not.toContain("<html");
     expect(loggedPayload.bodySummary).not.toContain("54.81.73.203");
+  });
+
+  it.each([
+    {
+      name: "a 503 followed by a network failure",
+      failures: [
+        () => Promise.resolve(providerError(503)),
+        () =>
+          Promise.reject(
+            new TypeError("fetch failed: connect https://api.perplexity.ai"),
+          ),
+      ],
+      results: [],
+      expected: {
+        attempt: 3,
+        first_failure_v1: "http_503",
+        has_results: false,
+      },
+    },
+    {
+      name: "a network failure followed by a 504",
+      failures: [
+        () => Promise.reject(new TypeError("fetch failed: socket hang up")),
+        () => Promise.resolve(providerError(504)),
+      ],
+      results: [STATUS_RESULT],
+      expected: {
+        attempt: 3,
+        first_failure_v1: "request_error",
+        has_results: true,
+      },
+    },
+    {
+      name: "another retryable HTTP status",
+      failures: [() => Promise.resolve(providerError(429))],
+      results: [STATUS_RESULT],
+      expected: {
+        attempt: 2,
+        first_failure_v1: "other_http",
+        has_results: true,
+      },
+    },
+  ])(
+    "reports only the first failure category when recovering after $name",
+    async ({ failures, results, expected }) => {
+      jest.useFakeTimers();
+      const onToolCost = jest.fn();
+      const onToolFailure = jest.fn();
+      const fetchMock = jest.fn();
+      for (const failure of failures) {
+        fetchMock.mockImplementationOnce(failure);
+      }
+      fetchMock.mockResolvedValueOnce(searchOk(results));
+      global.fetch = fetchMock;
+
+      const resultPromise = runTool(
+        createWebSearch(makeContext(onToolCost, { onToolFailure })),
+        {
+          queries: ["private research query"],
+          brief: "check provider status",
+        },
+      );
+      await jest.runAllTimersAsync();
+      const result = await resultPromise;
+
+      expect(fetchMock).toHaveBeenCalledTimes(expected.attempt);
+      expect(result).toEqual(
+        expected.has_results ? [FORMATTED_STATUS_RESULT] : [],
+      );
+      expect(onToolCost).toHaveBeenCalledTimes(1);
+      expect(onToolCost).toHaveBeenCalledWith(0.005);
+      expect(onToolFailure).not.toHaveBeenCalled();
+      expect(retrySucceededLogs()).toEqual([[RETRY_SUCCEEDED_EVENT, expected]]);
+    },
+  );
+
+  it("does not report retry success when a recovered 200 cannot be formatted", async () => {
+    jest.useFakeTimers();
+    const onToolCost = jest.fn();
+    const onToolFailure = jest.fn();
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce(providerError(504))
+      .mockResolvedValueOnce(
+        response(JSON.stringify({ id: "search-sensitive-id" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+
+    const resultPromise = runTool(
+      createWebSearch(makeContext(onToolCost, { onToolFailure })),
+      {
+        queries: ["perplexity status"],
+        brief: "check provider status",
+      },
+    );
+    await jest.runAllTimersAsync();
+    const result = await resultPromise;
+
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    expect(result).toEqual(
+      expect.stringMatching(/^Error performing web search: /),
+    );
+    expect(onToolCost).toHaveBeenCalledTimes(1);
+    expect(onToolFailure).toHaveBeenCalledTimes(1);
+    expect(onToolFailure).toHaveBeenCalledWith(
+      expect.objectContaining({ event: "web_search_tool_failed" }),
+    );
+    expect(retrySucceededLogs()).toEqual([]);
+  });
+
+  it("returns recovered results when the retry-success diagnostic throws", async () => {
+    jest.useFakeTimers();
+    const onToolCost = jest.fn();
+    const onToolFailure = jest.fn();
+    (console.info as jest.Mock).mockImplementation(() => {
+      throw new Error("log sink unavailable");
+    });
+    global.fetch = jest
+      .fn()
+      .mockResolvedValueOnce(providerError(503))
+      .mockResolvedValueOnce(searchOk([STATUS_RESULT]));
+
+    const resultPromise = runTool(
+      createWebSearch(makeContext(onToolCost, { onToolFailure })),
+      {
+        queries: ["perplexity status"],
+        brief: "check provider status",
+      },
+    );
+    await jest.runAllTimersAsync();
+    const result = await resultPromise;
+
+    expect(retrySucceededLogs()).toHaveLength(1);
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    expect(result).toEqual([FORMATTED_STATUS_RESULT]);
+    expect(onToolCost).toHaveBeenCalledTimes(1);
+    expect(onToolFailure).not.toHaveBeenCalled();
+  });
+
+  it("does not count cancellation during backoff as a successful retry", async () => {
+    jest.useFakeTimers();
+    const stop = new AbortController();
+    const onToolCost = jest.fn();
+    global.fetch = jest.fn().mockResolvedValueOnce(providerError(503));
+    const pending = runTool(
+      createWebSearch(makeContext(onToolCost)),
+      { queries: ["status"] },
+      stop.signal,
+    );
+    await jest.advanceTimersByTimeAsync(1);
+    expect(console.warn).toHaveBeenCalledTimes(1);
+    stop.abort();
+    await expect(pending).resolves.toBe("Error: Operation aborted");
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(onToolCost).not.toHaveBeenCalled();
+    expect(retrySucceededLogs()).toEqual([]);
   });
 
   it("does not retry authorization failures", async () => {
