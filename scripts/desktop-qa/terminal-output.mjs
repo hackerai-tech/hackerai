@@ -15,7 +15,7 @@ function phrase(job) {
   if (typeof job !== "string" || !/^[a-f0-9]{24}$/.test(job)) {
     throw new Error("Expected a 24-character hexadecimal QA job ID");
   }
-  return "blue sky " + job.slice(-8);
+  return "blue sky " + job;
 }
 
 // Emit stdout only. The Desktop terminal saver must create the file itself.

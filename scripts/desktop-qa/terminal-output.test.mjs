@@ -47,9 +47,11 @@ test(
   posix,
   (t) => {
     const { file, stdout, check } = fixture(t);
-    assert.equal(stdout.length, 81000);
-    assert.ok(stdout.startsWith("QA-00001 blue sky 12345678\n"));
-    assert.ok(stdout.endsWith("QA-03000 blue sky 12345678\n"));
+    assert.equal(stdout.length, 129000);
+    assert.ok(
+      stdout.startsWith("QA-00001 blue sky 1234567890abcdef12345678\n"),
+    );
+    assert.ok(stdout.endsWith("QA-03000 blue sky 1234567890abcdef12345678\n"));
     assert.equal(check().status, "no-file");
     for (const eol of ["LF", "CRLF"]) {
       const bytes = eol === "LF" ? stdout : stdout.replaceAll("\n", "\r\n");
@@ -71,7 +73,7 @@ test(
   (t) => {
     const { file, stdout, check } = fixture(t);
     for (const content of [
-      stdout.slice(0, -27),
+      stdout.slice(0, -43),
       stdout.replace("QA-01501", "QA-01500"),
       stdout + "extra\n",
     ]) {
@@ -79,8 +81,8 @@ test(
       assert.equal(check({ count: content.length }).status, "mismatch");
     }
     writeFileSync(file, stdout);
-    assert.equal(check({ count: 81001 }).status, "mismatch");
-    assert.equal(check({ job: "a".repeat(24) }).status, "mismatch");
+    assert.equal(check({ count: 129001 }).status, "mismatch");
+    assert.equal(check({ job: "fedcba098765432112345678" }).status, "mismatch");
     assert.throws(() => outputCommand("not a job"), /job ID/);
   },
 );
