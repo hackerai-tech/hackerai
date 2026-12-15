@@ -3123,10 +3123,16 @@ describe("GET status wait progress", () => {
       request.headers.set("x-vercel-id", SAMPLED_ID);
       return request;
     };
+    const OWNED_EVENT = "agent_browser_owned_status_success_sampled";
     const successEvents = () =>
       jest
         .mocked(phLogger.info)
         .mock.calls.filter(([event]) => event === EVENT)
+        .map(([, fields]) => fields as Record<string, unknown>);
+    const ownedSuccessEvents = () =>
+      jest
+        .mocked(phLogger.info)
+        .mock.calls.filter(([event]) => event === OWNED_EVENT)
         .map(([, fields]) => fields as Record<string, unknown>);
 
     /**
@@ -3465,11 +3471,11 @@ describe("GET status wait progress", () => {
         },
       ],
       [
-        "a sampled non-fresh GET",
+        "an unsampled non-fresh GET",
         {
           request: () => {
             const request = getRequest();
-            request.headers.set("x-vercel-id", SAMPLED_ID);
+            request.headers.set("x-vercel-id", SAMPLED_ID.replace(/0$/, "1"));
             return request;
           },
         },
@@ -3482,6 +3488,7 @@ describe("GET status wait progress", () => {
 
       expect(response.status).toBe(200);
       expect(successEvents()).toEqual([]);
+      expect(ownedSuccessEvents()).toEqual([]);
       expect(stderrReads).not.toHaveBeenCalled();
     });
 
@@ -3614,6 +3621,241 @@ describe("GET status wait progress", () => {
         capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
         capture_sdk_write_progress_delivery_v1: "lt3s",
       });
+    });
+
+    describe("sampled non-fresh owned status", () => {
+      const nonFreshRequest = (id: string) => () => {
+        const request = getRequest();
+        request.headers.set("x-vercel-id", id);
+        return request;
+      };
+      const sampledNonFresh = nonFreshRequest(SAMPLED_ID);
+      const unsampledNonFresh = nonFreshRequest(SAMPLED_ID.replace(/0$/, "1"));
+      const runCalls = (sandbox: Sandbox) =>
+        jest
+          .mocked(sandbox.commands.run)
+          .mock.calls.map(([command, options]) => [
+            command,
+            Object.keys(options ?? {}),
+          ]);
+
+      it("reports one owned control with the fresh fields without changing the status run or frame", async () => {
+        const chunks = {
+          // The entry frame splits and completes before the start resolves.
+          early: [
+            { at: 1_050, data: "hp1:" },
+            { at: 1_100, data: "e\nhp1:c\nhp" },
+          ],
+          late: [
+            { at: 4_500, data: "1:w\n" },
+            { at: 4_600, data: "hp1:s\n" },
+          ],
+          settleAt: 7_500,
+        };
+        const sampled = await statusGet({
+          request: sampledNonFresh,
+          ...chunks,
+        });
+
+        expect(sampled.response.status).toBe(200);
+        const body = await sampled.response.json();
+        expect(body).toMatchObject({
+          state: "recovery",
+          frame: { width: 800 },
+        });
+        expect(ownedSuccessEvents()).toEqual([
+          {
+            diagnostic_version: 1,
+            script: "inline",
+            progress: "write_success",
+            ack: "lt1s",
+            elapsed: "lt7s",
+            entry_delivery: "lt1s",
+            write_delivery: "lt6s",
+          },
+        ]);
+        // The fresh control stays fresh only.
+        expect(successEvents()).toEqual([]);
+        expect(phLogger.info).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(ownedSuccessEvents())).not.toMatch(
+          /PRIVATE|hp1|qa123|port|\/dev\/shm/,
+        );
+        // The returned stderr is read once, only for the marker.
+        expect(sampled.stderrReads).toHaveBeenCalledTimes(1);
+        // Start, entry completion, acknowledgement, prefix completion, settlement.
+        expect(sampled.clockReads).toHaveBeenCalledTimes(5);
+        const sampledCalls = runCalls(sampled.sandbox);
+
+        // An unsampled non-fresh GET sends the same status run, bridge and frame.
+        jest.mocked(phLogger.info).mockClear();
+        sampled.clockReads.mockClear();
+        const unsampled = await statusGet({
+          request: unsampledNonFresh,
+          ...chunks,
+        });
+        expect(unsampled.response.status).toBe(200);
+        const stable = ({
+          now: _now,
+          frame,
+          ...rest
+        }: Record<string, unknown>) => ({
+          ...rest,
+          frame: { ...(frame as object), capturedAt: undefined },
+        });
+        expect(stable(await unsampled.response.json())).toEqual(stable(body));
+        expect(sampled.statusRuns).toHaveLength(1);
+        expect(unsampled.statusRuns).toHaveLength(1);
+        const [[sampledCommand]] = sampled.statusRuns;
+        expect(sampledCommand).toBe(unsampled.statusRuns[0][0]);
+        expect(requestOf(sampledCommand)).toEqual({
+          action: "stream_status",
+          owned_port: true,
+          recognize_closed: true,
+          observe_progress: true,
+        });
+        // No extra SDK call: identical commands and option keys, in order.
+        expect(runCalls(unsampled.sandbox)).toEqual(sampledCalls);
+        expect(sampledCalls).toHaveLength(2);
+        expect(phLogger.info).not.toHaveBeenCalled();
+        // Unsampled: only the existing start, prefix and acknowledgement reads.
+        expect(unsampled.clockReads).toHaveBeenCalledTimes(3);
+        expect(unsampled.stderrReads).not.toHaveBeenCalled();
+      });
+
+      it.each<
+        [string, Parameters<typeof statusGet>[0], Record<string, unknown>]
+      >([
+        [
+          "the owned-port shortcut's entry and success",
+          { late: [{ at: 1_400, data: frames("es") }] },
+          {
+            progress: "entered_success",
+            elapsed: "lt3s",
+            entry_delivery: "lt1s",
+          },
+        ],
+        [
+          "a slow entry-only frame",
+          {
+            late: [{ at: 4_200, data: frames("e") }],
+            settleAt: 4_400,
+          },
+          { progress: "entered", elapsed: "lt6s", entry_delivery: "lt6s" },
+        ],
+        [
+          "a daemon fallback's write prefix and success",
+          {
+            late: [
+              { at: 1_300, data: frames("e") },
+              { at: 3_500, data: frames("cws") },
+            ],
+            settleAt: 3_700,
+          },
+          {
+            progress: "write_success",
+            elapsed: "lt3s",
+            entry_delivery: "lt1s",
+            write_delivery: "lt3s",
+          },
+        ],
+      ])(
+        "counts %s with the fresh field set",
+        async (_case, input, expected) => {
+          const { response } = await statusGet({
+            request: sampledNonFresh,
+            ...input,
+          });
+
+          expect(response.status).toBe(200);
+          expect(ownedSuccessEvents()).toEqual([
+            {
+              diagnostic_version: 1,
+              script: "inline",
+              ack: "lt1s",
+              ...expected,
+            },
+          ]);
+          expect(successEvents()).toEqual([]);
+          expect(JSON.stringify(ownedSuccessEvents())).not.toMatch(
+            /PRIVATE|hp1|qa123|port|\/dev\/shm/,
+          );
+        },
+      );
+
+      it.each<[string, Parameters<typeof statusGet>[0], number, number]>([
+        [
+          "an invalid port",
+          { result: { stdout: JSON.stringify({ data: { port: 0 } }) } },
+          503,
+          1,
+        ],
+        [
+          "a staged-miss retry",
+          { stagedMiss: true, write: async () => undefined },
+          200,
+          2,
+        ],
+      ])(
+        "reports nothing after %s",
+        async (_case, input, status, statusRunCount) => {
+          const { response, statusRuns, stderrReads } = await statusGet({
+            request: sampledNonFresh,
+            ...input,
+            late: [{ at: 1_400, data: frames("ecws") }],
+          });
+
+          expect(response.status).toBe(status);
+          expect(statusRuns).toHaveLength(statusRunCount);
+          expect(ownedSuccessEvents()).toEqual([]);
+          expect(successEvents()).toEqual([]);
+          expect(stderrReads).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each<[string, boolean, boolean, boolean, "owned" | "fresh" | null]>([
+        ["a non-fresh owned-port lookup", false, true, true, "owned"],
+        ["a fresh lookup", true, true, true, "fresh"],
+        ["a non-fresh lookup without onFailure", false, false, true, null],
+        ["an unobserved non-fresh lookup", false, true, false, null],
+      ])(
+        "routes the server control by lookup for %s",
+        async (_case, fresh, withFailure, observe, called) => {
+          const onStatusSuccess = jest.fn();
+          const onOwnedStatusSuccess = jest.fn();
+
+          const { sandbox } = prepareStatus({
+            late: [{ at: 1_400, data: frames("ecws") }],
+          });
+          const value = await captureBrowserFrame(
+            sandbox,
+            sessionRow(),
+            "default",
+            fresh,
+            undefined,
+            withFailure ? jest.fn() : undefined,
+            {
+              observeStatusProgress: observe,
+              onStatusSuccess,
+              onOwnedStatusSuccess,
+            },
+          );
+          expect(value).toMatchObject({ width: 800, height: 600 });
+          const control = {
+            script: "inline",
+            progress: "write_success",
+            ack: "lt1s",
+            elapsed: "lt3s",
+            entry_delivery: "lt1s",
+            write_delivery: "lt1s",
+          };
+          expect(onOwnedStatusSuccess.mock.calls).toEqual(
+            called === "owned" ? [[control]] : [],
+          );
+          expect(onStatusSuccess.mock.calls).toEqual(
+            called === "fresh" ? [[control]] : [],
+          );
+        },
+      );
     });
   });
 

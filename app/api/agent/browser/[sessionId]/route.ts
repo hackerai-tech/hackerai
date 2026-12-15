@@ -430,7 +430,9 @@ function sampleStatusSuccess(request: NextRequest) {
   }
 }
 
-function recordStatusSuccess(control: BrowserStatusSuccess) {
+// Keep owned-port requests separate. The helper can satisfy one from a
+// verified listener without sending the daemon a status request.
+function recordStatusSuccess(control: BrowserStatusSuccess, owned: boolean) {
   try {
     const { script, progress, ack, elapsed, entry_delivery, write_delivery } =
       control;
@@ -444,19 +446,24 @@ function recordStatusSuccess(control: BrowserStatusSuccess) {
     )
       return;
     const build = process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
-    phLogger.info("agent_browser_status_success_sampled", {
-      diagnostic_version: 1,
-      ...(build &&
-        /^[a-f0-9]{40}$/i.test(build) && {
-          web_build_commit: build.toLowerCase(),
-        }),
-      script,
-      progress,
-      ack,
-      elapsed,
-      ...(entry_delivery && { entry_delivery }),
-      ...(write_delivery && { write_delivery }),
-    });
+    phLogger.info(
+      owned
+        ? "agent_browser_owned_status_success_sampled"
+        : "agent_browser_status_success_sampled",
+      {
+        diagnostic_version: 1,
+        ...(build &&
+          /^[a-f0-9]{40}$/i.test(build) && {
+            web_build_commit: build.toLowerCase(),
+          }),
+        script,
+        progress,
+        ack,
+        elapsed,
+        ...(entry_delivery && { entry_delivery }),
+        ...(write_delivery && { write_delivery }),
+      },
+    );
     after(async () => {
       try {
         await phLogger.flush();
@@ -1007,10 +1014,16 @@ export const GET = withServiceQueryRecovery(async function GET(
         {
           recognizeClosed: true,
           observeStatusProgress: true,
-          ...(fresh &&
-            sampleStatusSuccess(request) && {
-              onStatusSuccess: recordStatusSuccess,
-            }),
+          ...(sampleStatusSuccess(request) &&
+            (fresh
+              ? {
+                  onStatusSuccess: (control) =>
+                    recordStatusSuccess(control, false),
+                }
+              : {
+                  onOwnedStatusSuccess: (control) =>
+                    recordStatusSuccess(control, true),
+                })),
           observeFreshStat: true,
           observeFrameBridgeSdkPhase: true,
           ...(deferDuringWait && { deferDuringWait: true }),
