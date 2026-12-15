@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  protobufjs@<=7.6.4: 7.6.5
+  protobufjs@<7.6.6: 7.6.6
   ws@>=8.0.0 <8.23.0: ^8.23.1
 
 importers:
@@ -26,8 +26,8 @@ importers:
         specifier: ^8.18.1
         version: 8.18.1
       convex:
-        specifier: 1.42.0
-        version: 1.42.0
+        specifier: 1.51.2
+        version: 1.51.2
       esbuild:
         specifier: 0.27.0
         version: 0.27.0
@@ -233,9 +233,9 @@ packages:
   centrifuge@5.7.0:
     resolution: {integrity: sha512-Ptx7ELyVc7/KgzpadVlISTtdTWsuzumze5/vo9sH4RsvtFulJJMhmKr/cNDg6se1eKKbS6ZywIBl4eSZxqY3fw==}
 
-  convex@1.42.0:
-    resolution: {integrity: sha512-KS1U+YkE7N7jDfucPW28iNehnb9/N5n9RJmdAFNdPIHTeNpbLKNqk1pJHp4ajHyMBAhGmri8Z4S1lc1LjliZWQ==}
-    engines: {node: '>=18.0.0', npm: '>=7.0.0'}
+  convex@1.51.2:
+    resolution: {integrity: sha512-FHTW+yxQ8NLTMmEup04gx1tQ+RXizHGmXETTT4w5zSAbrYixBIb3mw7rEFokTQSE/xp9JJbzNjJaAisGC9oxNw==}
+    engines: {node: '>=22.0.0', npm: '>=7.0.0'}
     hasBin: true
     peerDependencies:
       '@auth0/auth0-react': ^2.0.1
@@ -275,8 +275,8 @@ packages:
     engines: {node: '>=14'}
     hasBin: true
 
-  protobufjs@7.6.5:
-    resolution: {integrity: sha512-/FPD0nUc9jH6rfFjji9IBqOz4pcSE3CsT1m7Ep6Mdb0LxSUMj8hgl6GomOvZzpNpAqqGaXA0P3VSrZLFzIhQrw==}
+  protobufjs@7.6.6:
+    resolution: {integrity: sha512-dYDWdjSl5RNb7SgPxGQcRU+GtvP7s2fpkrY0r432PcOIaZ0/rBcxEZnQN67iJhFuQiVw754JDoPruPCNdGsbjg==}
     engines: {node: '>=12.0.0'}
 
   typescript@6.0.3:
@@ -410,9 +410,9 @@ snapshots:
   centrifuge@5.7.0:
     dependencies:
       events: 3.3.0
-      protobufjs: 7.6.5
+      protobufjs: 7.6.6
 
-  convex@1.42.0:
+  convex@1.51.2:
     dependencies:
       esbuild: 0.27.0
       prettier: 3.6.2
@@ -464,7 +464,7 @@ snapshots:
 
   prettier@3.6.2: {}
 
-  protobufjs@7.6.5:
+  protobufjs@7.6.6:
     dependencies:
       '@protobufjs/aspromise': 1.1.2
       '@protobufjs/base64': 1.1.2
