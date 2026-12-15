@@ -2775,6 +2775,18 @@ export async function createAgentStream(
           : steps.length;
       const generationStepIndex =
         generationStepOffset + localGenerationStepIndex;
+      // Pin vision before pricing the first request that needs it.
+      const lastStep = Array.isArray(steps) ? steps.at(-1) : undefined;
+      const toolResults =
+        (lastStep && (lastStep as { toolResults?: unknown[] }).toolResults) ||
+        [];
+      if (
+        !ctx.auxiliaryVisionEnabled &&
+        toolResultsContainImageViewResult(toolResults)
+      ) {
+        streamHasImageViewResults = true;
+        pinMaxVisionRoute();
+      }
       // Near a step or usage stop, the wrap-up joins the private notes below.
       // It stays where it first appeared, so the model keeps seeing it and later
       // requests reuse the provider's cached prompt prefix.
@@ -2923,10 +2935,6 @@ export async function createAgentStream(
           undefined,
           modelPruneCheckpoint,
         ).messages as ModelMessage[];
-      const lastStep = Array.isArray(steps) ? steps.at(-1) : undefined;
-      const toolResults =
-        (lastStep && (lastStep as { toolResults?: unknown[] }).toolResults) ||
-        [];
       const parentGate = await resolveParentGate(toolResults);
       // A blocked parent must still call wait_for_agents; finish afterwards.
       if (parentGate.blocked) budgetFinishDecision = undefined;
@@ -3029,13 +3037,6 @@ export async function createAgentStream(
           }
         }
 
-        if (
-          !ctx.auxiliaryVisionEnabled &&
-          toolResultsContainImageViewResult(toolResults)
-        ) {
-          streamHasImageViewResults = true;
-          pinMaxVisionRoute();
-        }
         const effectiveModelInfo = getEffectiveModelInfo(generationStepIndex);
 
         const loopRecovery =

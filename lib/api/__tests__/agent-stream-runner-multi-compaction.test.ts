@@ -1803,6 +1803,58 @@ describe("createAgentStream repeated compaction", () => {
         )
       ).includes(true);
 
+    it("reserves the first Max image step at the price of the vision model it dispatches", async () => {
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      const visionModel = "model-grok-4.6-bedrock";
+      // Another working step and two finish steps fit only at text rates.
+      const ctx = createFinishContext(
+        {
+          trackedProvider: {
+            languageModel: (modelId: string) => ({ modelId }),
+          },
+          selectedModelOverride: "hackerai-max",
+          budgetFinish: { onExposed: jest.fn() },
+        },
+        () => headroom(250),
+      );
+      const price = jest.fn(({ modelName }: { modelName: string }) => ({
+        inputPoints: modelName === visionModel ? 90 : 10,
+        outputPointsPerToken: 0.01,
+      }));
+      ctx.budgetMonitor.estimateModelRequestPoints = price;
+      const stream = (await createAgentStream(
+        "model-ergo-1.0-bedrock",
+        ctx,
+        state,
+      )) as any;
+      const step = await stream.prepareStep({
+        steps: [
+          {
+            toolResults: [
+              {
+                toolName: "file",
+                output: {
+                  action: "view",
+                  kind: "image",
+                  mediaType: "image/png",
+                },
+              },
+            ],
+          },
+        ],
+        stepNumber: 1,
+        messages: stream.messages,
+      });
+      expect(step.model.modelId).toBe(visionModel);
+      expect(price).toHaveBeenCalledWith(
+        expect.objectContaining({ modelName: step.model.modelId }),
+      );
+      expect(step).toMatchObject({ activeTools: [], toolChoice: "none" });
+    });
+
     it("keeps a repeatedly malformed tool excluded until the next healthy working step", async () => {
       const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
         usedTokens: 1000,

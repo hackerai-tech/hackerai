@@ -1669,19 +1669,49 @@ describe("Agent final usage settlement with an active goal", () => {
     },
   );
 
+  // Exercise the caller too. The primary leg still has a "stop" reason until
+  // reconciliation decides whether an empty answer or a budget stop wins.
+  const primaryBlock = ts.findAncestor(
+    declaration(agent, "finalManualResume"),
+    ts.isBlock,
+  )!;
+  const primarySettlement = compile(
+    agent,
+    only(
+      collect(
+        primaryBlock,
+        (node): node is ts.CallExpression =>
+          ts.isCallExpression(node) &&
+          node.expression.getText(agent) === "deductAccumulatedUsage" &&
+          ts.findAncestor(node, ts.isBlock) === primaryBlock,
+      ),
+      "primary final settlement",
+    ),
+  );
+
   it.each([
-    ["an ordinary answer", "success"],
-    ["an ordinary empty answer after tools", "empty_after_tool_stop"],
-  ] as const)("still judges %s once and settles once", async (_kind, mode) => {
-    const { state } = await runThroughUi(mode);
-    expect(state.streamFinishReason).toBe("stop");
-    const settlement = settle(state);
-    await settlement.run();
-    await settlement.run();
-    expect(settlement.getGoal).toHaveBeenCalledTimes(1);
-    expect(settlement.judgeGoalCompletion).toHaveBeenCalledTimes(1);
-    expect(settlement.recordFreeMonthlyCost).toHaveBeenCalledTimes(1);
-  });
+    ["an ordinary answer", "success", 1],
+    ["an empty answer after tools", "empty_after_tool_stop", 0],
+  ] as const)(
+    "settles %s once and judges only usable responses",
+    async (_kind, mode, judgments) => {
+      const { state, messages } = await runThroughUi(mode);
+      expect(state.streamFinishReason).toBe("stop");
+      const settlement = settle(state);
+      const scope = {
+        deductAccumulatedUsage: settlement.run,
+        terminalEmptyResponse: isTerminalEmptyAssistantResponse(
+          messages.findLast((m) => m.role === "assistant")?.parts ?? [],
+          state.streamFinishReason,
+        ),
+      };
+      await primarySettlement(scope);
+      await primarySettlement(scope);
+      expect(settlement.getGoal).toHaveBeenCalledTimes(judgments);
+      expect(settlement.judgeGoalCompletion).toHaveBeenCalledTimes(judgments);
+      expect(settlement.recordFreeMonthlyCost).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("still judges an unmarked provider error under the same stale stop", async () => {
     // Stale-state fixture: a genuine SDK-delivered provider failure left with

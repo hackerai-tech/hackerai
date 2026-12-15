@@ -4090,13 +4090,16 @@ export const agentLongTask = task({
                 stopSignal.abort("usage_settlement_uncovered"),
             });
 
-            const deductAccumulatedUsage = async () => {
+            const deductAccumulatedUsage = async (
+              terminalEmptyResponse = false,
+            ) => {
               try {
                 if (hasRecordedUsage) return;
-                // A failed local safety read ended this leg; a stale step
-                // finish reason must not admit it to completion judging.
+                // An empty answer or a failed local safety read can still have
+                // a stale "stop" until settlement resolves the final reason.
                 if (
                   activeGoal &&
+                  !terminalEmptyResponse &&
                   !userStopSignal.signal.aborted &&
                   !isTrustedBrowserHandoffReadFailure(state.providerError) &&
                   ["stop", "tool-calls"].includes(
@@ -6568,7 +6571,7 @@ export const agentLongTask = task({
                       // Final reconciliation can change the finish reason to
                       // budget-exhausted; do it before analytics and
                       // persistence consume state.
-                      await deductAccumulatedUsage();
+                      await deductAccumulatedUsage(terminalEmptyResponse);
                       // Billing settled above; the manual-resume boundary
                       // still wins over a concurrent usage-limit reason.
                       if (finalManualResume)
