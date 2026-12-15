@@ -43,6 +43,8 @@ const terminalFailures = new Set([
 
 export type ProbeRequestFailure = {
   probe_request_stage_v1: "dispatch" | "status";
+  probe_status_poll_v1?: "first" | "later";
+  probe_status_4xx_v1?: "not_found" | "access_denied" | "other";
   probe_failure_kind_v1:
     "fetch" | "http_429" | "http_4xx" | "http_5xx" | "http_other" | "body";
 };
@@ -69,6 +71,7 @@ export async function runProbe(
   };
   if (config.branch) headers["x-trigger-branch"] = config.branch;
   let pending: ProbeRequestFailure | undefined;
+  let statusPoll: "first" | "later" = "first";
   const request = async (path: string, body?: unknown) => {
     pending = {
       probe_request_stage_v1: body ? "dispatch" : "status",
@@ -83,7 +86,20 @@ export async function runProbe(
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
     if (!response.ok) {
-      pending.probe_failure_kind_v1 = httpFailure(response.status);
+      const { status } = response;
+      pending.probe_failure_kind_v1 = httpFailure(status);
+      if (
+        pending.probe_request_stage_v1 === "status" &&
+        pending.probe_failure_kind_v1 === "http_4xx"
+      ) {
+        pending.probe_status_poll_v1 = statusPoll;
+        pending.probe_status_4xx_v1 =
+          status === 404
+            ? "not_found"
+            : status === 401 || status === 403
+              ? "access_denied"
+              : "other";
+      }
       throw new Error("probe_api_unavailable");
     }
     pending.probe_failure_kind_v1 = "body";
@@ -125,6 +141,7 @@ export async function runProbe(
       if (terminalFailures.has(run.status)) {
         return { status: "failing", checkedAt, error: "trigger_probe_failed" };
       }
+      statusPoll = "later";
       await sleep(2_000, undefined, { signal });
     }
   } catch {
