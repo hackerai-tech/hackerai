@@ -1043,7 +1043,7 @@ describe("bounded RPC failure diagnostics", () => {
     );
   });
 
-  describe("subagent proof timing receipt", () => {
+  describe("service query proof timing receipt", () => {
     const name = "subagents:listForParentBackend";
     const reference = makeFunctionReference<"query">(name);
     const receipt = "[Request ID: 0123456789abcdef] Server Error";
@@ -1073,7 +1073,12 @@ describe("bounded RPC failure diagnostics", () => {
         .mockImplementation(() => clock);
     });
 
-    it.each([
+    const timedPostQueries = [
+      "projects:getProjectForBackend",
+      "browserHandoffs:getForBackend",
+      "browserHandoffs:getExitNotesForBackend",
+    ];
+    const errors = [
       ["a production redacted", receipt, []],
       [
         "a guard rejection with a proof marker",
@@ -1082,9 +1087,14 @@ describe("bounded RPC failure diagnostics", () => {
           `[WARN] '{"level":"warn","event":"service_proof_rejected","timestamp":"2026-11-16T16:04:34.714Z","diagnostic_version":1,"public_input_observation":"proof_expired"}'`,
         ],
       ],
-    ])(
-      "times %s real SDK error once, joined by its receipt",
-      async (_name, errorMessage, logLines) => {
+    ] as const;
+    it.each(
+      [name, ...timedPostQueries].flatMap((path) =>
+        errors.map((error) => [path, ...error] as const),
+      ),
+    )(
+      "times a %s %s real SDK error once, joined by its receipt",
+      async (path, _name, errorMessage, logLines) => {
         let wire: Record<string, unknown> | undefined;
         const transport = jest.fn(async (_input, init?: RequestInit) => {
           wire = JSON.parse(String(init?.body)).args[0];
@@ -1092,7 +1102,7 @@ describe("bounded RPC failure diagnostics", () => {
         });
         globalThis.fetch = transport as typeof fetch;
         const failure = await createServiceConvexClient(deployment)
-          .query(reference, {
+          .query(makeFunctionReference<"query">(path), {
             serviceKey: secret,
             parentTriggerRunId: "PRIVATE_RUN",
           } as never)
@@ -1105,7 +1115,7 @@ describe("bounded RPC failure diagnostics", () => {
         expect(String(wire?.serviceKey)).toMatch(/^hmac1\.1800000000000\./);
         expect(
           await verifyServiceArgs(
-            { deployment, name, type: "query" },
+            { deployment, name: path, type: "query" },
             wire!,
             secret,
             issuedAt,
@@ -1118,7 +1128,7 @@ describe("bounded RPC failure diagnostics", () => {
               event: "convex_service_query_proof_timing",
               body: "convex_service_query_proof_timing",
               attributes: {
-                function_name: name,
+                function_name: path,
                 backend_request_id: "0123456789abcdef",
                 timestamp_to_dispatch_ms: 250,
                 dispatch_to_headers_ms: 61_000,
@@ -1129,7 +1139,7 @@ describe("bounded RPC failure diagnostics", () => {
         // The existing console receipt is unchanged and carries the join key.
         expect(diagnostics()).toEqual([
           expect.objectContaining({
-            function_name: name,
+            function_name: path,
             reason: "application_error",
             backend_request_id: "0123456789abcdef",
           }),
@@ -1152,19 +1162,19 @@ describe("bounded RPC failure diagnostics", () => {
       });
     });
 
-    const unsigned = {
+    const unsigned = (path = name) => ({
       method: "POST",
       body: JSON.stringify({
-        path: name,
+        path,
         format: "convex_encoded_json",
         args: [{ parentTriggerRunId: "PRIVATE_RUN" }],
       }),
-    };
+    });
     it.each([
       ["a success", "query", request(name), { status: "success", value: [] }],
       ["another function", "query", request(), errorBody()],
       ["the same name as a mutation", "mutation", request(name), errorBody()],
-      ["an unsigned call", "query", unsigned, errorBody()],
+      ["an unsigned call", "query", unsigned(), errorBody()],
       [
         "a receipt containing the configured credential",
         "query",
@@ -1203,6 +1213,47 @@ describe("bounded RPC failure diagnostics", () => {
           errorMessage: `${receipt}\nUncaught Error: Too many bytes read in a single function execution`,
         }),
       ],
+      ...timedPostQueries.flatMap(
+        (path) =>
+          [
+            [
+              `a ${path} success`,
+              "query",
+              request(path),
+              { status: "success", value: null },
+            ],
+            [`a ${path} mutation`, "mutation", request(path), errorBody()],
+            [
+              `a ${path} query_at_ts`,
+              "query_at_ts",
+              request(path),
+              errorBody(),
+            ],
+            [
+              `a non-POST ${path}`,
+              "query",
+              { ...request(path), method: "PUT" },
+              errorBody(),
+            ],
+            [`an unsigned ${path}`, "query", unsigned(path), errorBody()],
+            [
+              `a typed ${path} ConvexError`,
+              "query",
+              request(path),
+              errorBody({ errorData: { reason: "PRIVATE_DATA" } }),
+            ],
+          ] as const,
+      ),
+      ...[
+        "browserHandoffs:getForBackendExtra",
+        "browserHandoffs:getExitNotesForBackend_v2",
+        "projects:getProjectForBackendExtra",
+        "xbrowserHandoffs:getForBackend",
+        "BrowserHandoffs:getExitNotesForBackend",
+      ].map(
+        (path) =>
+          [`lookalike ${path}`, "query", request(path), errorBody()] as const,
+      ),
     ])("stays quiet for %s", async (_name, kind, init, payload) => {
       const response = await createServiceFetch(
         deployment,
