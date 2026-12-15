@@ -5503,6 +5503,130 @@ describe("createAgentStream repeated compaction", () => {
     );
   });
 
+  describe("tool pairing gap diagnostics", () => {
+    const call = (id: string) => ({
+      role: "assistant" as const,
+      content: [
+        {
+          type: "tool-call" as const,
+          toolCallId: id,
+          toolName: "file",
+          input: {},
+        },
+      ],
+    });
+    const result = (id: string) => ({
+      role: "tool" as const,
+      content: [
+        {
+          type: "tool-result" as const,
+          toolCallId: id,
+          toolName: "file",
+          output: { type: "text" as const, value: "secret-output" },
+        },
+      ],
+    });
+    const user = (content: string) => ({ role: "user" as const, content });
+    const shape = (messages: ModelMessage[]) =>
+      messages.map((m) => [
+        m.role,
+        Array.isArray(m.content)
+          ? m.content.flatMap((p: any) => (p.toolCallId ? [p.toolCallId] : []))
+          : [],
+      ]);
+
+    async function prepare(
+      history: ModelMessage[],
+      mode: "agent" | "ask" = "agent",
+    ) {
+      const raw = [...history, user("continue")];
+      const original = shape(raw);
+      jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce(raw);
+      const recordProviderRequestDiagnostics = jest.fn();
+      const stream = (await createAgentStream(
+        "model-deepseek-v4.1-flash-1017-pro",
+        createTestStreamContext({
+          mode,
+          trackedProvider: {
+            languageModel: (name: string) => ({ modelId: name }),
+          },
+          chatLogger: { recordProviderRequestDiagnostics },
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+          usageTracker: {},
+        }) as any,
+        initAgentStreamState([uiMessage("initial", "continue")], {
+          usedTokens: 1000,
+          maxTokens: 128000,
+        }),
+      )) as any;
+      const step = await stream.prepareStep({
+        stepNumber: 0,
+        steps: [],
+        messages: raw,
+      });
+
+      expect(shape(stream.messages)).toEqual(original);
+      expect(shape(step.messages)).toEqual(original);
+      expect(recordProviderRequestDiagnostics).toHaveBeenCalledTimes(2);
+      expect(
+        JSON.stringify(recordProviderRequestDiagnostics.mock.calls),
+      ).not.toMatch(/call-secret|secret user text|secret-output/);
+      const [[initial], [prepared]] =
+        recordProviderRequestDiagnostics.mock.calls;
+      expect(initial).not.toHaveProperty("tool_pairing_input_v1");
+      expect(initial).not.toHaveProperty("tool_pairing_gap_v1");
+      return prepared;
+    }
+
+    it.each([
+      [
+        "user_between",
+        [
+          call("call-secret-a"),
+          user("secret user text"),
+          result("call-secret-a"),
+        ],
+      ],
+      [
+        "other",
+        [
+          call("call-secret-a"),
+          user("secret user text"),
+          result("call-secret-b"),
+        ],
+      ],
+    ] as const)(
+      "records %s without changing the prepared transcript",
+      async (gap, history) => {
+        expect(await prepare([...history])).toMatchObject({
+          source: "prepare_step",
+          unmatched_tool_call_count: 1,
+          unmatched_tool_result_count: 1,
+          duplicate_tool_call_count: 0,
+          tool_pairing_input_v1: "raw_unmatched",
+          tool_pairing_gap_v1: gap,
+        });
+      },
+    );
+
+    it.each([
+      ["agent", [call("a"), result("a")], 0, 0],
+      ["agent", [call("a")], 1, 0],
+      ["ask", [call("a"), user("secret user text"), result("a")], 1, 1],
+    ] as const)(
+      "omits the fields in %s control %#",
+      async (mode, history, calls, results) => {
+        const diagnostics = await prepare([...history], mode);
+        expect(diagnostics).toMatchObject({
+          unmatched_tool_call_count: calls,
+          unmatched_tool_result_count: results,
+        });
+        expect(diagnostics).not.toHaveProperty("tool_pairing_input_v1");
+        expect(diagnostics).not.toHaveProperty("tool_pairing_gap_v1");
+      },
+    );
+  });
+
   it.each([
     ["agent", 0, true],
     ["agent", 1, false],

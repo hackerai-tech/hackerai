@@ -871,6 +871,7 @@ const buildProviderRequestDiagnostics = (args: {
   stepIndex: number;
   source: ProviderRequestDiagnostics["source"];
   messages: ModelMessage[];
+  pairingInputs?: { raw: ModelMessage[]; rolling: ModelMessage[] };
   sourceUiMessages: readonly UIMessage[];
   providerOptions: unknown;
   activeTools: readonly unknown[] | undefined;
@@ -947,7 +948,7 @@ const buildProviderRequestDiagnostics = (args: {
                 part.text.includes(PLATFORM_AUTHORIZATION_ANNOTATION),
             )),
     ),
-    ...getProviderToolCallDiagnostics(args.messages),
+    ...getProviderToolCallDiagnostics(args.messages, args.pairingInputs),
   };
 };
 
@@ -2253,6 +2254,13 @@ export async function createAgentStream(
       stepIndex: args.stepIndex,
       source: args.source,
       messages: args.messages,
+      pairingInputs:
+        ctx.mode === "agent" &&
+        args.source === "prepare_step" &&
+        args.rawMessages &&
+        args.rollingMessages
+          ? { raw: args.rawMessages, rolling: args.rollingMessages }
+          : undefined,
       sourceUiMessages: state.finalMessages,
       providerOptions: args.providerOptions,
       activeTools: args.activeTools,

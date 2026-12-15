@@ -53,6 +53,9 @@ export interface ProviderRequestDiagnostics {
   invalid_tool_call_name_count?: number;
   invalid_tool_result_name_count?: number;
   tool_call_batches_split?: number;
+  tool_pairing_input_v1?:
+    "raw_unmatched" | "rolling_unmatched" | "prepared_only";
+  tool_pairing_gap_v1?: "user_between" | "other";
 }
 
 export interface ProviderRequestRetentionDiagnostics {
