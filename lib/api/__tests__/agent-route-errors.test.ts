@@ -216,6 +216,59 @@ describe("Agent start goal reconciliation failures", () => {
     return JSON.parse(String(error.mock.calls[0][0]));
   };
 
+  const unavailable = "Goal chat unavailable";
+  const initialRead = {
+    stage: "reconcile_goal",
+    goalReconciliationStep: "get_goal",
+  };
+  test.each([
+    ["a plain object", { data: unavailable }, initialRead],
+    ["an error message", new Error(unavailable), initialRead],
+    ["a near miss", new ConvexError(unavailable + "."), initialRead],
+    ["suspension", suspended(), initialRead],
+    [
+      "a later read",
+      new ConvexError(unavailable),
+      { ...initialRead, goalReconciliationStep: "reload_goal" },
+    ],
+    [
+      "settlement",
+      new ConvexError(unavailable),
+      { ...initialRead, goalReconciliationStep: "finish_goal" },
+    ],
+    [
+      "another stage",
+      new ConvexError(unavailable),
+      { ...initialRead, stage: "sessions.start" },
+    ],
+  ] as const)("keeps the original 500 for %s", async (_, failure, context) => {
+    await fail(failure, { context });
+  });
+
+  test("a throwing warning sink cannot change an unavailable chat response", async () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {
+      throw new Error("logger unavailable");
+    });
+    try {
+      const response = handleAgentRouteError({
+        error: new ConvexError(unavailable),
+        endpoint: "/api/agent",
+        action: "start",
+        fallbackMessage: "Failed to start agent run",
+        context: {
+          stage: "reconcile_goal",
+          goalReconciliationStep: "get_goal",
+        },
+      });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(404);
+      expect((await response.json()).code).toBe("not_found:chat");
+      expect(error).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   test.each(["/api/agent", "/api/agent-long"])(
     "adds the finite reconcile step, kind and backend join on %s",
     async (endpoint) => {
