@@ -885,6 +885,143 @@ describe("saveMessage retry backend request receipts", () => {
   );
 });
 
+describe("saveMessage lone-surrogate failure diagnostic", () => {
+  const FIELD = "user_text_lone_surrogate_v1";
+  const CANARY = "synthetic private prompt";
+  const genericServerError = () =>
+    new Error("[Request ID: 0123456789abcdef] Server Error");
+  const userText = (text: string) => ({
+    id: "message-1",
+    role: "user" as "user" | "assistant",
+    parts: [{ type: "text", text: `${CANARY} ${text}` }] as UIMessage["parts"],
+  });
+
+  const failSave = async (
+    message: ReturnType<typeof userText>,
+    failure: () => Error = genericServerError,
+  ) => {
+    const { saveMessage, mockMutation, mockPhEvent } =
+      await loadSaveMessageWithMocks();
+    mockMutation.mockImplementation(async () => {
+      throw failure();
+    });
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const error = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const thrown = await saveMessage({
+        chatId: "chat-1",
+        userId: "user-1",
+        message,
+      }).catch((caught: unknown) => caught);
+      return {
+        thrown: thrown as { metadata: Record<string, unknown> },
+        sentParts: mockMutation.mock.calls.map(
+          ([, args]) => (args as { parts: unknown }).parts,
+        ),
+        failureLines: error.mock.calls
+          .filter(([event]) => event === "database_operation_failed")
+          .map(([, line]) => JSON.parse(String(line))),
+        errorCount: error.mock.calls.length,
+        warnLines: warn.mock.calls.map(([line]) => JSON.parse(String(line))),
+        phEvents: mockPhEvent.mock.calls,
+        consoleOutput: JSON.stringify([error.mock.calls, warn.mock.calls]),
+      };
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+    }
+  };
+
+  it.each([
+    ["lone high surrogate", "\uD800", true],
+    ["lone low surrogate", "\uDC00", true],
+    ["valid supplementary pair", "😀", false],
+  ])(
+    "adds only a boolean to the final log line for a %s",
+    async (_case, text, expected) => {
+      const message = userText(text);
+      const result = await failSave(message);
+
+      expect(result.thrown).toMatchObject({
+        type: "offline",
+        surface: "database",
+      });
+      // Every send carries the original text; the diagnostic never repairs it.
+      expect(result.sentParts).toEqual([
+        message.parts,
+        message.parts,
+        message.parts,
+      ]);
+      expect(result.thrown.metadata).not.toHaveProperty(FIELD);
+      expect(result.errorCount).toBe(1);
+      expect(result.failureLines).toEqual([
+        {
+          ...JSON.parse(JSON.stringify(result.thrown.metadata)),
+          level: "error",
+          event: "database_operation_failed",
+          service: "chat-handler",
+          timestamp: expect.any(String),
+          [FIELD]: expected,
+        },
+      ]);
+      expect(result.warnLines.map((line) => line.event)).toEqual([
+        "message_save_retry_scheduled",
+        "message_save_retry_scheduled",
+      ]);
+      for (const line of result.warnLines) {
+        expect(line).not.toHaveProperty(FIELD);
+      }
+      expect(result.phEvents.map(([event]) => event)).toEqual([
+        "database_operation_failed",
+      ]);
+      expect(result.phEvents[0][1]).not.toHaveProperty(FIELD);
+      expect(result.consoleOutput).not.toContain(CANARY);
+    },
+  );
+
+  it.each([
+    [
+      "an assistant message",
+      { ...userText("\uD800"), role: "assistant" as const },
+      genericServerError,
+      3,
+    ],
+    [
+      "a user message with mixed parts",
+      {
+        ...userText("\uD800"),
+        parts: [
+          ...userText("\uD800").parts,
+          { type: "file", mediaType: "text/plain", url: "https://x.test/a" },
+        ] as UIMessage["parts"],
+      },
+      genericServerError,
+      3,
+    ],
+    [
+      "an exhausted non-generic retry",
+      userText("\uD800"),
+      () => new Error("fetch failed"),
+      3,
+    ],
+    [
+      "a structured non-retryable failure",
+      userText("\uD800"),
+      () =>
+        Object.assign(genericServerError(), {
+          data: { code: "MESSAGE_SAVE_FAILED", failureStage: "insert_message" },
+        }),
+      1,
+    ],
+  ])("omits the field for %s", async (_case, message, failure, sends) => {
+    const result = await failSave(message, failure);
+
+    expect(result.sentParts).toHaveLength(sends);
+    expect(result.failureLines).toHaveLength(1);
+    expect(result.failureLines[0]).not.toHaveProperty(FIELD);
+  });
+});
+
 describe("fenceAndGetActiveAgentResourcesForUser", () => {
   it("distinguishes unavailable notes from a successful empty snapshot for strict callers", async () => {
     const { getNotes, mockQuery } = await loadSaveMessageWithMocks();
