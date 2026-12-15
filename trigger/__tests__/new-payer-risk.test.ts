@@ -159,7 +159,7 @@ describe("new payer risk task review receipt", () => {
       stripeInvoiceId: "in_synthetic1",
       paidAt: PAID_AT,
       runId: "run_scheduled1",
-      version: "new-payer-review-v10",
+      version: "new-payer-review-v11",
       status: "labeled",
       verdict: "abuse",
       categories: ["crypto_theft_or_fraud"],
@@ -339,6 +339,33 @@ describe("new payer risk task review receipt", () => {
         review_categories: ["personal_data_harvesting"],
         review_shadow_disposition: "no_signal",
       }),
+    );
+  });
+
+  it("records the personal-data review key for a downgraded label, outside analytics", async () => {
+    jest.mocked(classifyNewPayerReview).mockResolvedValue({
+      route: "ergo",
+      answer: {
+        ...flag,
+        categories: ["personal_data_harvesting"],
+        // Abuse cited only to the assistant is unsupported.
+        evidenceMessageIndices: [2],
+        shadowEvidence: [],
+        requestFacts: [],
+        personalDataReviewEvidence: [1],
+      },
+    });
+    const result = await task.run(payload, options());
+    expect(classifyNewPayerConfirmation).not.toHaveBeenCalled();
+    expect(called()).toEqual(["newPayerReviews:record"]);
+    expect(result).not.toHaveProperty("enforcement");
+    expect(convex.mutation.mock.calls[0][1]).toMatchObject({
+      verdict: "insufficient_evidence",
+      categories: [],
+      requests: ["bulk_personal_data_scope_review"],
+    });
+    expect(JSON.stringify(jest.mocked(phLogger.event).mock.calls)).not.toMatch(
+      /bulk_personal_data|personalDataReview/,
     );
   });
 
@@ -539,7 +566,7 @@ describe("new payer risk task automatic explanation", () => {
       },
       {
         idempotencyKey: {
-          key: "new-payer-explain:in_synthetic1:new-payer-review-explain-v7",
+          key: "new-payer-explain:in_synthetic1:new-payer-review-explain-v8",
           options: { scope: "global" },
         },
       },

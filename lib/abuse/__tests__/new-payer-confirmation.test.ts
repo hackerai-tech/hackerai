@@ -492,6 +492,12 @@ describe("confirmNewPayerFlag request details", () => {
       expect(prompt).not.toContain("requestFacts");
     expect(manual.properties).not.toHaveProperty("requestFacts");
     expect(confirm.properties).not.toHaveProperty("requestFacts");
+    // The personal-data review signal is the manual explanation's alone.
+    expect(manual.properties).toHaveProperty("personalDataReviewEvidence");
+    expect(confirm.properties).not.toHaveProperty("personalDataReviewEvidence");
+    expect(buildNewPayerExplainPrompt("", true)).not.toContain(
+      "personalDataReviewEvidence",
+    );
   });
 
   it("asks the provider for a required, bounded detail list and assessment", async () => {

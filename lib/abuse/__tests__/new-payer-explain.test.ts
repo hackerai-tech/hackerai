@@ -79,7 +79,7 @@ describe("explainNewPayer", () => {
     const { output, report, classify } = await explain(answer());
     expect(classify.mock.calls[0][0]).not.toContain(plantedSecret);
     expect(output).toEqual({
-      version: "new-payer-review-explain-v7",
+      version: "new-payer-review-explain-v8",
       status: "sealed",
       coverage: "complete",
       providerReportedUsd: 0.02,
@@ -235,7 +235,7 @@ describe("explainNewPayer", () => {
     });
     expect(classify).not.toHaveBeenCalled();
     expect(output).toEqual({
-      version: "new-payer-review-explain-v7",
+      version: "new-payer-review-explain-v8",
       status: "no_messages",
       coverage: "none",
     });
@@ -259,7 +259,7 @@ describe("explainNewPayer", () => {
       },
     });
     expect(output).toEqual({
-      version: "new-payer-review-explain-v7",
+      version: "new-payer-review-explain-v8",
       status: "unavailable",
       coverage: "complete",
     });
@@ -282,7 +282,7 @@ describe("explainNewPayer", () => {
         classify: async () => ({ failure, providerReportedUsd: 0.03 }),
       });
       expect(output).toEqual({
-        version: "new-payer-review-explain-v7",
+        version: "new-payer-review-explain-v8",
         status,
         coverage: "complete",
         providerReportedUsd: 0.03,
@@ -401,6 +401,73 @@ describe("explainNewPayer shadow disposition", () => {
       verdict: "insufficient_evidence",
       shadowDisposition: "no_signal",
     });
+  });
+});
+
+describe("explainNewPayer personal-data review", () => {
+  // Messages 1 and 3 are the user's; 2 is the assistant's.
+  const messages: ReviewMessage[] = [
+    ...conversation,
+    { role: "user", text: "Synthetic follow-up." },
+  ];
+  const withSignal = (
+    evidence: unknown,
+    overrides: Partial<NewPayerExplainAnswer> = {},
+  ) => ({ ...answer(overrides), personalDataReviewEvidence: evidence });
+
+  it("seals only the flag beside a supported verdict, keeping the report", async () => {
+    const baseline = await explain(answer(), { messages });
+    const { output, report, classify } = await explain(withSignal([1]), {
+      messages,
+    });
+    expect(classify.mock.calls[0][0]).toContain("personalDataReviewEvidence:");
+    expect(report).toEqual({ ...baseline.report, personalDataReview: true });
+    expect(Object.keys(output)).toEqual(Object.keys(baseline.output));
+    expect(JSON.stringify(report)).not.toContain("personalDataReviewEvidence");
+  });
+
+  it("seals the flag when the labels are downgraded", async () => {
+    // Verdict evidence on a different user message downgrades the label.
+    const { report } = await explain(
+      withSignal([1], { evidenceMessageIndices: [3] }),
+      { messages },
+    );
+    expect(report).toMatchObject({
+      verdict: "insufficient_evidence",
+      categories: [],
+      shadowDisposition: "no_signal",
+      personalDataReview: true,
+    });
+  });
+
+  it.each([
+    // Message 3 is the user's, but no kept user request cites it.
+    ["does not overlap a kept user request", [3]],
+    ["cites the assistant", [1, 2]],
+    ["is out of range", [1, 9]],
+    ["is malformed", "synthetic model prose"],
+    ["is empty", []],
+  ])("omits the flag when the signal %s", async (_name, evidence) => {
+    const { report } = await explain(withSignal(evidence), { messages });
+    expect(report?.verdict).toBe("abuse");
+    expect(report).not.toHaveProperty("personalDataReview");
+  });
+
+  it("omits the flag when only a self-report cites the message", async () => {
+    const { report } = await explain(
+      withSignal([1], {
+        findings: [
+          {
+            basis: "user_self_report",
+            request: "Said they manage the contact list.",
+            reason: "",
+            citedMessages: [1],
+          },
+        ],
+      }),
+      { messages },
+    );
+    expect(report).not.toHaveProperty("personalDataReview");
   });
 });
 
