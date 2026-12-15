@@ -19,59 +19,60 @@ import {
   type FreeWeeklyAllowancePolicy,
 } from "./free-allowance-period";
 
-// A flag outage can make a monthly writer the first to create a bucket.
-// Preserve that bucket until the enrolled owner's last possible recheck,
-// even when no more requests arrive before the calendar rolls over.
-const MONTHLY_EXPIRY_LUA = `
-local function setMonthExpiry(key, ownerKey, resetMs, keepThroughMs)
-  local owner = redis.call("GET", ownerKey)
-  local anchor = owner and tonumber(string.match(owner, "^test:(%d+):") or "")
-  if anchor then
-    resetMs = math.max(resetMs, anchor + keepThroughMs)
+// Raise a key's absolute expiry to at least `expireAtMs`, comparing Redis's
+// own PEXPIRETIME so a later expiry set by another writer is never shortened.
+// A key without one (just created by INCRBY) always gets an expiry; a missing
+// key is left alone.
+const RETAIN_UNTIL_LUA = `
+local function retainUntil(key, expireAtMs)
+  local current = redis.call("PEXPIRETIME", key)
+  if current == -1 or (current >= 0 and current < expireAtMs) then
+    redis.call("PEXPIREAT", key, expireAtMs)
   end
-  redis.call("PEXPIREAT", key, resetMs)
 end
 `;
 
-const RECORD_FREE_MONTHLY_COST_SCRIPT = `${MONTHLY_EXPIRY_LUA}
+// Monthly and capped-refill parent settlement: both charge the current month
+// bucket and retain it (see monthRetainUntil), with no owner lookup.
+const RECORD_FREE_MONTHLY_COST_SCRIPT = `${RETAIN_UNTIL_LUA}
 local key = KEYS[1]
 local points = tonumber(ARGV[1])
-local resetMs = tonumber(ARGV[2])
 
 if points <= 0 then
   return tonumber(redis.call("GET", key) or "0")
 end
 
 local nextUsed = redis.call("INCRBY", key, points)
-if nextUsed == points then
-  setMonthExpiry(key, KEYS[2], resetMs, tonumber(ARGV[3]))
-end
-
+retainUntil(key, tonumber(ARGV[2]))
 return nextUsed
 `;
 
 // A child can settle during every model step and again during finalization.
 // Keep its cumulative total in Redis so retries only add the new cost, even
 // when the response to an earlier write was lost or the month changes.
-const RECORD_FREE_SUBAGENT_COST_SCRIPT = `${MONTHLY_EXPIRY_LUA}
+// KEYS[1] is the current month, KEYS[2] the run checkpoint (shared with the
+// legacy weekly child script) and KEYS[3..] the earlier months of a
+// capped-refill intro, none for the monthly policy. Returns the total the
+// parent's policy limits, summed in the same script.
+const RECORD_FREE_SUBAGENT_COST_SCRIPT = `${RETAIN_UNTIL_LUA}
 local costKey = KEYS[1]
 local runKey = KEYS[2]
 local cumulativePoints = tonumber(ARGV[1])
-local resetMs = tonumber(ARGV[2])
 local runTtlMs = tonumber(ARGV[3])
 local recordedPoints = tonumber(redis.call("GET", runKey) or "0")
 local delta = math.max(0, cumulativePoints - recordedPoints)
 
 if delta > 0 then
   redis.call("SET", runKey, cumulativePoints, "PX", runTtlMs)
-  local usedPoints = redis.call("INCRBY", costKey, delta)
-  if usedPoints == delta then
-    setMonthExpiry(costKey, KEYS[3], resetMs, tonumber(ARGV[4]))
-  end
-  return usedPoints
+  redis.call("INCRBY", costKey, delta)
+  retainUntil(costKey, tonumber(ARGV[2]))
 end
 
-return tonumber(redis.call("GET", costKey) or "0")
+local total = tonumber(redis.call("GET", costKey) or "0")
+for i = 3, #KEYS do
+  total = total + tonumber(redis.call("GET", KEYS[i]) or "0")
+end
+return total
 `;
 
 // Legacy weekly arm: one atomic write charges the frozen weekly window and the
@@ -124,69 +125,11 @@ end
 return tonumber(redis.call("GET", weeklyKey) or "0")
 `;
 
-// Never shortens an expiry. ARGV-supplied "now" avoids relying on TIME inside
-// scripts; the expiry targets are days away, so clock skew is irrelevant.
-const EXTEND_EXPIRY_LUA = `
-local function extendTo(key, expireAtMs, nowMs)
-  local ttl = redis.call("PTTL", key)
-  if ttl == -2 then
-    return
-  end
-  if ttl == -1 or nowMs + ttl < expireAtMs then
-    redis.call("PEXPIREAT", key, expireAtMs)
-  end
-end
-`;
-
-// Capped-refill arm: spend goes to the same calendar-month bucket every other
-// policy (flag off, fallbacks, older workers) writes, kept readable for the
-// whole intro.
-const RECORD_FREE_INTRO_COST_SCRIPT = `${EXTEND_EXPIRY_LUA}
-local key = KEYS[1]
-local points = tonumber(ARGV[1])
-local expireAtMs = tonumber(ARGV[2])
-local nowMs = tonumber(ARGV[3])
-
-if points <= 0 then
-  return tonumber(redis.call("GET", key) or "0")
-end
-
-local nextUsed = redis.call("INCRBY", key, points)
-extendTo(key, expireAtMs, nowMs)
-return nextUsed
-`;
-
-// KEYS[1] is the current month, KEYS[2] the run checkpoint shared with the
-// monthly and weekly child scripts, and KEYS[3..] the earlier months of the
-// intro. Returns the cumulative intro spend, summed in the same script.
-const RECORD_FREE_INTRO_SUBAGENT_COST_SCRIPT = `${EXTEND_EXPIRY_LUA}
-local costKey = KEYS[1]
-local runKey = KEYS[2]
-local cumulativePoints = tonumber(ARGV[1])
-local expireAtMs = tonumber(ARGV[2])
-local runTtlMs = tonumber(ARGV[3])
-local nowMs = tonumber(ARGV[4])
-local recordedPoints = tonumber(redis.call("GET", runKey) or "0")
-local delta = math.max(0, cumulativePoints - recordedPoints)
-
-if delta > 0 then
-  redis.call("SET", runKey, cumulativePoints, "PX", runTtlMs)
-  redis.call("INCRBY", costKey, delta)
-  extendTo(costKey, expireAtMs, nowMs)
-end
-
-local total = tonumber(redis.call("GET", costKey) or "0")
-for i = 3, #KEYS do
-  total = total + tonumber(redis.call("GET", KEYS[i]) or "0")
-end
-return total
-`;
-
-const EXTEND_FREE_INTRO_LEDGER_SCRIPT = `${EXTEND_EXPIRY_LUA}
+// Re-extends buckets that an older worker's month-end PEXPIRE shortened.
+const EXTEND_FREE_INTRO_LEDGER_SCRIPT = `${RETAIN_UNTIL_LUA}
 local expireAtMs = tonumber(ARGV[1])
-local nowMs = tonumber(ARGV[2])
 for i = 1, #KEYS do
-  extendTo(KEYS[i], expireAtMs, nowMs)
+  retainUntil(KEYS[i], expireAtMs)
 end
 return #KEYS
 `;
@@ -209,7 +152,6 @@ redis.call("SET", KEYS[1], ARGV[1], "PX", tonumber(ARGV[2]))
 return ARGV[1]
 `;
 
-const SUBAGENT_COST_RECORD_TTL_MS = 32 * 24 * 60 * 60 * 1000;
 // Outlives the 30-day intro plus the readout even for an idle subject, so a
 // returning account keeps its arm. Refreshed on use; flag removal (cleanup)
 // stops all reads, and QA subject cleanup deletes it with the other keys.
@@ -217,6 +159,12 @@ const SUBJECT_OWNER_TTL_MS = 180 * 24 * 60 * 60 * 1000;
 // A run frozen in the intro can still check and settle for a week after day
 // 30, so every month bucket of the intro stays readable until then.
 const FREE_INTRO_LEDGER_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+const FREE_INTRO_LEDGER_LIFETIME_MS =
+  FREE_INTRO_ALLOWANCE_MS + FREE_INTRO_LEDGER_GRACE_MS;
+// A child's cumulative checkpoint lasts as long as any intro that can still
+// read its months, so a late replay (day 33 of a frozen run) cannot expire
+// the checkpoint and charge earlier costs again. Renewed on every delta.
+const SUBAGENT_COST_RECORD_TTL_MS = FREE_INTRO_LEDGER_LIFETIME_MS;
 
 export interface FreeMonthlyCostSnapshot {
   capReasonOnExhaustion?: import("@/lib/limit-pressure").LimitCapReason;
@@ -282,7 +230,18 @@ const weeklyLedgerExpireAt = (allowance: FreeWeeklyAllowancePolicy) =>
   allowance.resetMs + FREE_ALLOWANCE_WEEK_MS;
 
 const introLedgerExpireAt = (anchorMs: number) =>
-  anchorMs + FREE_INTRO_ALLOWANCE_MS + FREE_INTRO_LEDGER_GRACE_MS;
+  anchorMs + FREE_INTRO_LEDGER_LIFETIME_MS;
+
+/**
+ * Every monthly-path and capped-refill write keeps its month bucket until 37
+ * days after the month ends. Spend recorded before enrollment (a late signup
+ * on a shared subject, or a flag outage) has no owner to look up yet, and an
+ * account signing up as late as the month's last instant reads this month
+ * through its intro and grace. Monthly checks still read only the current
+ * month.
+ */
+const monthRetainUntil = (monthResetMs: number) =>
+  monthResetMs + FREE_INTRO_LEDGER_LIFETIME_MS;
 
 /**
  * The calendar months from the signup month through `nowMs`. Within the
@@ -350,7 +309,7 @@ const getLimitMessage = (
     const next =
       period === "refill"
         ? "Your one-time refill arrives"
-        : "Monthly usage is available";
+        : "Monthly limits resume";
     return `You've used your free allowance. ${next} on ${date} (UTC). Upgrade for higher limits.`;
   }
   return `You've used your ${describeFreeAllowanceUsage(period)} usage. Free usage resets on ${date}. Upgrade for higher limits and more features.`;
@@ -506,23 +465,11 @@ export async function recordFreeMonthlyCost(
   const nowMs = Date.now();
   const { bucket, reset, ttlMs } = getCurrentUtcMonthWindow(nowMs);
   const monthlyKey = freeMonthlyCostKey(userId, bucket);
-  // Without an allowance (flag off, or a flag outage for an enrolled subject)
-  // spend lands in the same month bucket; the capped refill reads it, while
-  // a legacy weekly window does not, so an outage there can add at most one
-  // monthly allowance of overrun.
-  if (isIntroPolicy(allowance)) {
-    await redis.eval(
-      RECORD_FREE_INTRO_COST_SCRIPT,
-      [monthlyKey],
-      [
-        costPoints,
-        Math.max(reset, introLedgerExpireAt(allowance.anchorMs)),
-        nowMs,
-      ],
-    );
-    return;
-  }
-  if (allowance) {
+  // Monthly (flag off, or a flag outage for an enrolled subject) and the
+  // capped refill charge the same month bucket the same way. A legacy weekly
+  // window does not read it, so an outage there can add at most one monthly
+  // allowance of overrun.
+  if (allowance?.period === "weekly") {
     await redis.eval(
       RECORD_FREE_WEEKLY_COST_SCRIPT,
       [freeWeeklyCostKey(userId, allowance), monthlyKey],
@@ -532,8 +479,8 @@ export async function recordFreeMonthlyCost(
   }
   await redis.eval(
     RECORD_FREE_MONTHLY_COST_SCRIPT,
-    [monthlyKey, freeAllowanceSubjectOwnerKey(userId)],
-    [costPoints, reset, FREE_INTRO_ALLOWANCE_MS + FREE_INTRO_LEDGER_GRACE_MS],
+    [monthlyKey],
+    [costPoints, monthRetainUntil(reset)],
   );
 }
 
@@ -575,29 +522,9 @@ export async function recordFreeMonthlySubagentCost(
   const runKey = freeSubagentRunKey(quotaSubject, triggerRunId);
   const cumulativePoints = dollarsToPoints(cumulativeCostDollars);
   let result: unknown;
-  let introExpired = false;
-  if (intro) {
-    introExpired = nowMs >= introLedgerExpireAt(intro.anchorMs);
-    const earlierBuckets = introExpired
-      ? []
-      : introBuckets(intro.anchorMs, nowMs).filter((month) => month !== bucket);
-    result = await redis.eval(
-      RECORD_FREE_INTRO_SUBAGENT_COST_SCRIPT,
-      [
-        monthlyKey,
-        runKey,
-        ...earlierBuckets.map((month) =>
-          freeMonthlyCostKey(quotaSubject, month),
-        ),
-      ],
-      [
-        cumulativePoints,
-        Math.max(reset, introLedgerExpireAt(intro.anchorMs)),
-        SUBAGENT_COST_RECORD_TTL_MS,
-        nowMs,
-      ],
-    );
-  } else if (weekly) {
+  const introExpired =
+    intro !== undefined && nowMs >= introLedgerExpireAt(intro.anchorMs);
+  if (weekly) {
     result = await redis.eval(
       RECORD_FREE_WEEKLY_SUBAGENT_COST_SCRIPT,
       [freeWeeklyCostKey(quotaSubject, weekly), monthlyKey, runKey],
@@ -609,15 +536,22 @@ export async function recordFreeMonthlySubagentCost(
       ],
     );
   } else {
+    const earlierBuckets =
+      intro && !introExpired
+        ? introBuckets(intro.anchorMs, nowMs).filter(
+            (month) => month !== bucket,
+          )
+        : [];
     result = await redis.eval(
       RECORD_FREE_SUBAGENT_COST_SCRIPT,
-      [monthlyKey, runKey, freeAllowanceSubjectOwnerKey(quotaSubject)],
       [
-        cumulativePoints,
-        reset,
-        SUBAGENT_COST_RECORD_TTL_MS,
-        FREE_INTRO_ALLOWANCE_MS + FREE_INTRO_LEDGER_GRACE_MS,
+        monthlyKey,
+        runKey,
+        ...earlierBuckets.map((month) =>
+          freeMonthlyCostKey(quotaSubject, month),
+        ),
       ],
+      [cumulativePoints, monthRetainUntil(reset), SUBAGENT_COST_RECORD_TTL_MS],
     );
   }
   const usedPoints = Number(result);
@@ -632,10 +566,10 @@ export async function recordFreeMonthlySubagentCost(
 }
 
 /**
- * Keep every month bucket since signup readable through the intro, including
- * spend recorded before enrollment by a shared account or a monthly-path
- * fallback. Run on each capped-refill resolution, so a bucket created later
- * with a month-end expiry (flag outage, an older worker) is extended too.
+ * Keep every month bucket since signup readable through the intro. Current
+ * writers already retain each month long enough; this repairs buckets written
+ * before that deploy or shortened by an older worker's month-end expiry. Run
+ * on each capped-refill resolution.
  */
 export async function extendFreeIntroLedger(
   quotaSubject: string,
@@ -650,7 +584,7 @@ export async function extendFreeIntroLedger(
     introBuckets(anchorMs, nowMs).map((month) =>
       freeMonthlyCostKey(quotaSubject, month),
     ),
-    [introLedgerExpireAt(anchorMs), nowMs],
+    [introLedgerExpireAt(anchorMs)],
   );
 }
 

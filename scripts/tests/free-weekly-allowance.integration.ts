@@ -89,36 +89,61 @@ beforeEach(() => {
 });
 afterEach(() => {
   jest.useRealTimers();
+  jest.restoreAllMocks();
 });
 
 const SUBJECT = `free_quota:v2:${"c".repeat(64)}`;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const RETENTION_MS = 37 * DAY_MS; // 30-day intro plus 7-day grace
 const monthKey = (ms: number) => {
   const date = new Date(ms);
   const month = String(date.getUTCMonth() + 1).padStart(2, "0");
   return `free_monthly_cost:${SUBJECT}:${date.getUTCFullYear()}-${month}`;
 };
+const nextMonthStart = (ms: number) => {
+  const date = new Date(ms);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1);
+};
 const points = (key: string) => Number(mockCommand("GET", key) ?? 0);
+// Absolute expiries from Redis itself, which keeps its real clock while the
+// application clock is pinned.
+const expiresAt = (key: string) => Number(mockCommand("PEXPIRETIME", key));
+const redisNowMs = () => {
+  const [seconds, micros] = mockCommand("TIME") as [string, string];
+  return Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
+};
+const realNow = new Date();
+// The 15th at noon two months ahead: no same-month case crosses a month
+// boundary, and every absolute expiry is in Redis's real future.
+const MID_MONTH = Date.UTC(
+  realNow.getUTCFullYear(),
+  realNow.getUTCMonth() + 2,
+  15,
+  12,
+);
+const pinNow = (ms: number) => jest.spyOn(Date, "now").mockReturnValue(ms);
 
 describe("capped refill", () => {
   it("keeps prior shared spend and monthly-path writes in one intro ledger", async () => {
-    const signup = Date.now() - 2 * DAY_MS;
+    pinNow(MID_MONTH);
+    const signup = MID_MONTH - 2 * DAY_MS;
     const refill = getFreeIntroAllowancePolicy(signup, Date.now())!;
-    const bucket = monthKey(Date.now());
+    const bucket = monthKey(MID_MONTH);
+    const retainedUntil = nextMonthStart(MID_MONTH) + RETENTION_MS;
 
     // Another account on the subject spent before this signup enrolled.
     await recordFreeMonthlyCost(SUBJECT, 0.05);
+    expect(expiresAt(bucket)).toBe(retainedUntil);
+    // Already longer than this signup's intro and grace: not shortened.
     await extendFreeIntroLedger(SUBJECT, signup);
-    // Longer than any calendar month: readable through day 30 plus a week.
-    expect(mockCommand("PTTL", bucket)).toBeGreaterThan(32 * DAY_MS);
+    expect(expiresAt(bucket)).toBe(retainedUntil);
 
     await recordFreeMonthlyCost(SUBJECT, 0.1, refill);
     // A flag outage and an older child worker charge the monthly path.
     await recordFreeMonthlyCost(SUBJECT, 0.02);
     await recordFreeMonthlySubagentCost(SUBJECT, "child_old", 0.03);
     expect(points(bucket)).toBe(2000);
-    // Neither monthly writer shortens the extended bucket.
-    expect(mockCommand("PTTL", bucket)).toBeGreaterThan(32 * DAY_MS);
+    expect(expiresAt(bucket)).toBe(retainedUntil);
 
     await expect(
       checkFreeMonthlyCostLimit(SUBJECT, undefined, refill),
@@ -233,6 +258,9 @@ describe("capped refill subject ownership", () => {
 });
 
 describe("legacy weekly runs", () => {
+  beforeEach(() => {
+    pinNow(MID_MONTH);
+  });
   // A week that started yesterday, so its ledger is live for this run.
   const week = () =>
     getFreeWeeklyAllowanceWindow(
@@ -304,26 +332,87 @@ describe("legacy weekly runs", () => {
     });
   });
 });
-it.each(["parent", "child"])(
-  "retains a first %s charge from a flag outage across month-end",
-  async (writer) => {
-    const now = new Date();
-    const signup =
-      Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1) - 1_800_000;
-    const clock = jest.spyOn(Date, "now").mockReturnValue(signup + 1_000);
-    try {
-      await claimFreeAllowanceSubjectOwner(SUBJECT, {
-        userId: "owner",
-        variant: "test",
-        anchorMs: signup,
-      });
-      // The last write before midnight has no assignment attached.
+
+describe("month bucket and checkpoint retention", () => {
+  it.each(["parent", "child"])(
+    "retains a pre-enrollment %s charge through a last-minute signup's intro",
+    async (writer) => {
+      // Thirty minutes before a month ends, with no owner recorded yet (a late
+      // enrollment or a flag outage). An older worker left a short expiry.
+      const monthEnd = nextMonthStart(MID_MONTH);
+      pinNow(monthEnd - 30 * 60 * 1000);
+      const bucket = monthKey(Date.now());
+      mockCommand("SET", bucket, "100", "PX", "60000");
+
       if (writer === "parent") await recordFreeMonthlyCost(SUBJECT, 0.25);
       else await recordFreeMonthlySubagentCost(SUBJECT, "child", 0.25);
-      const [key] = mockCommand("KEYS", "free_monthly_cost:*");
-      expect(mockCommand("PTTL", key)).toBeGreaterThan(30 * 86_400_000);
-    } finally {
-      clock.mockRestore();
-    }
-  },
-);
+
+      expect(points(bucket)).toBe(2600);
+      // Readable until a signup in this month's last instant ends its grace.
+      expect(expiresAt(bucket)).toBe(monthEnd + RETENTION_MS);
+      expect(mockCommand("KEYS", "free_capped_refill_owner:*")).toEqual([]);
+    },
+  );
+
+  it("never shortens a later bucket expiry", async () => {
+    pinNow(MID_MONTH);
+    const signup = MID_MONTH - DAY_MS;
+    const intro = { period: "intro" as const, anchorMs: signup };
+    const bucket = monthKey(MID_MONTH);
+    const later = nextMonthStart(MID_MONTH) + 90 * DAY_MS;
+    mockCommand("SET", bucket, "100");
+    mockCommand("PEXPIREAT", bucket, String(later));
+
+    await recordFreeMonthlyCost(SUBJECT, 0.01);
+    await recordFreeMonthlyCost(SUBJECT, 0.01, intro);
+    await recordFreeMonthlySubagentCost(SUBJECT, "child", 0.01);
+    await recordFreeMonthlySubagentCost(
+      SUBJECT,
+      "child",
+      0.02,
+      undefined,
+      intro,
+    );
+    await extendFreeIntroLedger(SUBJECT, signup);
+
+    expect(points(bucket)).toBe(500);
+    expect(expiresAt(bucket)).toBe(later);
+  });
+
+  it("does not shorten a prior expiry when the application clock lags Redis", async () => {
+    const now = redisNowMs() - 60_000;
+    pinNow(now);
+    const bucket = monthKey(now);
+    const later = now + RETENTION_MS + 1000;
+    mockCommand("SET", bucket, "100", "PXAT", later);
+    await extendFreeIntroLedger(SUBJECT, now);
+    expect(expiresAt(bucket)).toBe(later);
+  });
+
+  it("keeps a child checkpoint long enough that a day-33 replay cannot recharge", async () => {
+    const signup = MID_MONTH;
+    const intro = { period: "refill" as const, anchorMs: signup };
+    pinNow(signup + DAY_MS);
+    await recordFreeMonthlySubagentCost(
+      SUBJECT,
+      "child",
+      0.1,
+      undefined,
+      intro,
+    );
+    const checkpoint = `free_monthly_subagent_cost:${SUBJECT}:child`;
+    // Redis's own clock: the checkpoint outlives the whole intro and grace
+    // from its last delta, not just a calendar month.
+    expect(expiresAt(checkpoint) - redisNowMs()).toBeGreaterThanOrEqual(
+      RETENTION_MS - 5_000,
+    );
+
+    // The frozen run replays the same cumulative total on day 33.
+    pinNow(signup + 33 * DAY_MS);
+    await expect(
+      recordFreeMonthlySubagentCost(SUBJECT, "child", 0.1, undefined, intro),
+    ).resolves.toEqual({ usedPoints: 1000, limitPoints: 2500 });
+    expect(points(monthKey(signup + DAY_MS))).toBe(1000);
+    expect(points(monthKey(signup + 33 * DAY_MS))).toBe(0);
+  });
+});

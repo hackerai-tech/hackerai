@@ -74,19 +74,22 @@ describe("free monthly cost limit", () => {
     });
   });
 
-  it("records actual free usage cost as monthly points", async () => {
+  it("records actual free usage cost as monthly points retained for a possible late intro", async () => {
     mockCreateRedisClient.mockReturnValue({ get: mockGet, eval: mockEval });
     const { recordFreeMonthlyCost } = getIsolatedModule();
 
-    await recordFreeMonthlyCost("user-123", 0.0123);
+    jest.useFakeTimers().setSystemTime(new Date("2026-12-22T00:00:00Z"));
+    try {
+      await recordFreeMonthlyCost("user-123", 0.0123);
+    } finally {
+      jest.useRealTimers();
+    }
 
+    // No owner lookup: month end plus the 30-day intro and 7-day grace.
     expect(mockEval).toHaveBeenCalledWith(
       expect.any(String),
-      [
-        expect.stringMatching(/^free_monthly_cost:user-123:\d{4}-\d{2}$/),
-        "free_capped_refill_owner:v1:user-123",
-      ],
-      [123, expect.any(Number), expect.any(Number)],
+      ["free_monthly_cost:user-123:2026-12"],
+      [123, Date.parse("2027-01-01T00:00:00Z") + 37 * 24 * 60 * 60 * 1000],
     );
   });
 
@@ -105,16 +108,21 @@ describe("free monthly cost limit", () => {
 
       const first = mockEval.mock.calls[0] as [string, string[], number[]];
       const second = mockEval.mock.calls[1] as [string, string[], number[]];
+      const DAYS_37 = 37 * 24 * 60 * 60 * 1000;
       expect(first[1]).toEqual([
         "free_monthly_cost:quota-subject:2026-10",
         "free_monthly_subagent_cost:quota-subject:run-123",
-        "free_capped_refill_owner:v1:quota-subject",
       ]);
-      expect(first[2][0]).toBe(100);
+      // Cumulative points, the month's retention, and a checkpoint that
+      // outlives any intro grace so a late replay cannot recharge.
+      expect(first[2]).toEqual([
+        100,
+        Date.parse("2026-11-01T00:00:00Z") + DAYS_37,
+        DAYS_37,
+      ]);
       expect(second[1]).toEqual([
         "free_monthly_cost:quota-subject:2026-11",
         first[1][1],
-        first[1][2],
       ]);
       expect(second[2][0]).toBe(150);
     } finally {
@@ -153,9 +161,8 @@ describe("free monthly cost limit", () => {
         expect.stringMatching(
           /^free_monthly_cost:free_quota:v1:[a-f0-9]+:\d{4}-\d{2}$/,
         ),
-        `free_capped_refill_owner:v1:${subject}`,
       ],
-      [100, expect.any(Number), expect.any(Number)],
+      [100, expect.any(Number)],
     );
   });
 
@@ -291,6 +298,7 @@ describe("free monthly cost limit", () => {
         await expect(
           checkFreeMonthlyCostLimit("quota-subject", undefined, intro),
         ).rejects.toMatchObject({
+          cause: expect.stringContaining("Monthly limits resume on"),
           metadata: expect.objectContaining({
             resetTimestamp: expectedReset,
             allowancePeriod: "intro",
@@ -348,18 +356,20 @@ describe("free monthly cost limit", () => {
       });
     });
 
-    it("charges the month bucket every policy reads and keeps it for the intro", async () => {
-      const now = Date.parse("2026-12-22T00:00:00Z");
-      jest.useFakeTimers().setSystemTime(now);
+    it("charges the month bucket exactly as the monthly path does", async () => {
+      jest.useFakeTimers().setSystemTime(Date.parse("2026-12-22T00:00:00Z"));
       const { recordFreeMonthlyCost } = getIsolatedModule();
 
       await recordFreeMonthlyCost("quota-subject", 0.0123, intro);
+      await recordFreeMonthlyCost("quota-subject", 0.0123);
 
-      expect(mockEval).toHaveBeenCalledWith(
-        expect.any(String),
+      // One ledger: same script, key and retention, which outlasts this
+      // signup's intro plus grace.
+      expect(mockEval.mock.calls[0]).toEqual(mockEval.mock.calls[1]);
+      expect(mockEval.mock.calls[0].slice(1)).toEqual([
         [key("2026-12")],
-        [123, signup + 37 * DAY_MS, now],
-      );
+        [123, Date.parse("2027-01-01T00:00:00Z") + 37 * DAY_MS],
+      ]);
     });
 
     it("sums a child's checkpoint with the earlier intro months", async () => {
@@ -387,7 +397,11 @@ describe("free monthly cost limit", () => {
         "free_monthly_subagent_cost:quota-subject:child-run",
         key("2026-12"),
       ]);
-      expect(args[0]).toBe(200);
+      expect(args).toEqual([
+        200,
+        Date.parse("2027-02-01T00:00:00Z") + 37 * DAY_MS,
+        37 * DAY_MS,
+      ]);
     });
   });
 
