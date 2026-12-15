@@ -277,9 +277,14 @@ it.each([
   expect(before).not.toContain("test-trigger-key");
 });
 
-it.each([true, false])(
-  "logs unavailable probe details only on the collector (cached report %s)",
-  async (cached) => {
+it.each([
+  { cached: true, status: 502 },
+  { cached: false, status: 502 },
+  { cached: true, status: 404 },
+  { cached: false, status: 404 },
+])(
+  "logs HTTP $status probe details only on the collector (cached report $cached)",
+  async ({ cached, status }) => {
     const { runProbe: realProbe } =
       jest.requireActual<typeof import("../trigger-probe")>("../trigger-probe");
     probeFetch.mockImplementationOnce(realProbe);
@@ -291,7 +296,7 @@ it.each([true, false])(
         ok: true,
         json: async () => ({ id: "run_PRIVATE" }),
       })
-      .mockResolvedValueOnce({ ok: false, status: 502, statusText: "PRIVATE" });
+      .mockResolvedValueOnce({ ok: false, status, statusText: "PRIVATE" });
     global.fetch = fetch;
     try {
       expect(await refreshTriggerHealth()).toEqual({ ok: true });
@@ -302,7 +307,11 @@ it.each([true, false])(
         probe_status: "unknown",
         probe_error: "trigger_probe_unavailable",
         probe_request_stage_v1: "status",
-        probe_failure_kind_v1: "http_5xx",
+        probe_failure_kind_v1: status === 404 ? "http_4xx" : "http_5xx",
+        ...(status === 404 && {
+          probe_status_poll_v1: "first",
+          probe_status_4xx_v1: "not_found",
+        }),
         report_status: "healthy",
         report_reused: cached,
         published: true,

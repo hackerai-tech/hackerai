@@ -201,21 +201,22 @@ describe("unavailable request observer", () => {
       status: 200,
       json: async () => ({ id: "run_probe123" }),
     });
+  const errorBody = jest.fn(async () => ({ error: "must-not-leak" }));
+  beforeEach(() => errorBody.mockClear());
   const http = (code: number) => () =>
-    Promise.resolve({
-      ok: false,
-      status: code,
-      json: async () => ({ error: "must-not-leak" }),
-    });
-  const failures: [string, () => Promise<unknown>][] = [
-    ["fetch", () => Promise.reject(new Error("must-not-leak"))],
-    ["http_4xx", http(400)],
-    ["http_4xx", http(403)],
-    ["http_4xx", http(499)],
-    ["http_429", http(429)],
-    ["http_5xx", http(500)],
-    ["http_5xx", http(599)],
-    ["http_other", http(304)],
+    Promise.resolve({ ok: false, status: code, json: errorBody });
+  // The third entry is the status-poll 4xx reason; dispatch failures never carry it.
+  const failures: [string, () => Promise<unknown>, string | null][] = [
+    ["fetch", () => Promise.reject(new Error("must-not-leak")), null],
+    ["http_4xx", http(400), "other"],
+    ["http_4xx", http(401), "access_denied"],
+    ["http_4xx", http(403), "access_denied"],
+    ["http_4xx", http(404), "not_found"],
+    ["http_4xx", http(499), "other"],
+    ["http_429", http(429), null],
+    ["http_5xx", http(500), null],
+    ["http_5xx", http(599), null],
+    ["http_other", http(304), null],
     [
       "body",
       () =>
@@ -224,6 +225,7 @@ describe("unavailable request observer", () => {
           status: 200,
           json: () => Promise.reject(new Error("must-not-leak")),
         }),
+      null,
     ],
   ];
   const failAt = (stage: string, failure: () => Promise<unknown>) => {
@@ -232,15 +234,29 @@ describe("unavailable request observer", () => {
   };
 
   describe.each(["dispatch", "status"])("%s request", (stage) => {
-    it.each(failures)("reports %s once without retrying", async (kind, f) => {
-      failAt(stage, f);
-      const onUnavailable = jest.fn();
-      expect(await runProbe(config, onUnavailable)).toStrictEqual(unavailable);
-      expect(onUnavailable.mock.calls).toStrictEqual([
-        [{ probe_request_stage_v1: stage, probe_failure_kind_v1: kind }],
-      ]);
-      expect(mockFetch).toHaveBeenCalledTimes(stage === "dispatch" ? 1 : 2);
-    });
+    it.each(failures)(
+      "reports %s once without retrying (%#)",
+      async (kind, f, reason) => {
+        failAt(stage, f);
+        const onUnavailable = jest.fn();
+        expect(await runProbe(config, onUnavailable)).toStrictEqual(
+          unavailable,
+        );
+        expect(onUnavailable.mock.calls).toStrictEqual([
+          [
+            {
+              probe_request_stage_v1: stage,
+              probe_failure_kind_v1: kind,
+              ...(stage === "status" && reason
+                ? { probe_status_poll_v1: "first", probe_status_4xx_v1: reason }
+                : {}),
+            },
+          ],
+        ]);
+        expect(mockFetch).toHaveBeenCalledTimes(stage === "dispatch" ? 1 : 2);
+        expect(errorBody).not.toHaveBeenCalled();
+      },
+    );
 
     it("contains a throwing observer", async () => {
       failAt(stage, http(503));
@@ -254,20 +270,31 @@ describe("unavailable request observer", () => {
     });
   });
 
-  it("reports a later status poll failure once", async () => {
+  it.each([
+    [503, { probe_failure_kind_v1: "http_5xx" }],
+    [
+      404,
+      {
+        probe_failure_kind_v1: "http_4xx",
+        probe_status_poll_v1: "later",
+        probe_status_4xx_v1: "not_found",
+      },
+    ],
+  ])("reports a later status poll HTTP %s once", async (code, failure) => {
     status = "QUEUED";
     const onUnavailable = jest.fn();
     const pending = runProbe(config, onUnavailable);
     await jest.advanceTimersByTimeAsync(1_000);
     expect(mockFetch).toHaveBeenCalledTimes(2);
     expect(onUnavailable).not.toHaveBeenCalled();
-    mockFetch.mockImplementationOnce(http(503));
+    mockFetch.mockImplementationOnce(http(code));
     await jest.advanceTimersByTimeAsync(1_000);
     expect(await pending).toStrictEqual(unavailable);
     expect(onUnavailable.mock.calls).toStrictEqual([
-      [{ probe_request_stage_v1: "status", probe_failure_kind_v1: "http_5xx" }],
+      [{ probe_request_stage_v1: "status", ...failure }],
     ]);
     expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(errorBody).not.toHaveBeenCalled();
   });
 
   it.each([
