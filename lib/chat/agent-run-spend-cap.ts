@@ -53,7 +53,6 @@ export function resolveAgentRunSpendCapContinuationModel(args: {
   subscription: SubscriptionTier;
   selectedModelOverride: SelectedModel | undefined;
   extraUsageConfig: ExtraUsageConfig | undefined;
-  maxIncluded?: boolean;
 }): SelectedModel | undefined {
   return (
     normalizeMaxModelForSubscription(
@@ -63,7 +62,6 @@ export function resolveAgentRunSpendCapContinuationModel(args: {
         extraUsageAvailable: canContinueProAgentRunWithPremium(
           args.extraUsageConfig,
         ),
-        maxIncluded: args.maxIncluded,
       },
     ) ?? undefined
   );

@@ -32,10 +32,12 @@ export const proFeatures: Array<PricingFeature> = [
 
 export const proPlusFeatures: Array<PricingFeature> = [
   { icon: Check, text: "2.4x more monthly usage than Pro" },
+  { icon: Check, text: "HackerAI Max included" },
 ];
 
 export const ultraFeatures: Array<PricingFeature> = [
   { icon: Check, text: "8x more monthly usage than Pro" },
+  { icon: Check, text: "HackerAI Max included" },
   { icon: Check, text: "Priority access to new features" },
 ];
 
