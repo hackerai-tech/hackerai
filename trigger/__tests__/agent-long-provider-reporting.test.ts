@@ -101,7 +101,14 @@ function startMaxRun({ failFirstCapture = false } = {}) {
     capture.mock.calls
       .map(([event]: any) => event)
       .filter((event: any) => event.event === "hackerai-agent_run");
-  return { reporting, metadata, retryModel, finishRecoveryLeg, runEvents };
+  return {
+    reporting,
+    metadata,
+    retryModel,
+    finishRecoveryLeg,
+    runEvents,
+    capture,
+  };
 }
 
 const refusalCause = {
@@ -252,5 +259,46 @@ it("keeps executed refusal-leg tools in the transcript without billing the refus
   expect(usage.measurementProperties("model-grok-4.6")).toMatchObject({
     usage_retry_resets: 1,
     usage_discarded_retry_cost_dollars: 0.03,
+  });
+});
+
+describe("finish-continuation terminal-empty error classification", () => {
+  const KEY = "finish_continuation_terminal_empty_v1";
+  const finish = (leg: Record<string, unknown>) => {
+    const { reporting, finishRecoveryLeg, runEvents, capture } = startMaxRun();
+    finishRecoveryLeg({ outcome: "error", finishReason: "error", ...leg });
+    reporting.finalize({ canceled: false });
+    expect(runEvents()).toHaveLength(1);
+    return {
+      properties: runEvents()[0].properties,
+      count: capture.mock.calls.length,
+    };
+  };
+
+  it.each([true, false])("adds only the %s flag to the failed run", (value) => {
+    const original = finish({});
+    const result = finish({ finishContinuationTerminalEmpty: value });
+    expect(original.properties).not.toHaveProperty(KEY);
+    expect(result.count).toBe(original.count);
+    expect(result.properties).toMatchObject({
+      ...refusalCause,
+      outcome: "error",
+      finish_reason: "error",
+      model_recovery_succeeded: false,
+      [KEY]: value,
+    });
+  });
+
+  it.each([
+    { outcome: "success", finishContinuationTerminalEmpty: true },
+    { outcome: "aborted", finishContinuationTerminalEmpty: false },
+    { finishContinuationTerminalEmpty: "PRIVATE" },
+    { finishContinuationTerminalEmpty: 1 },
+    { finishContinuationTerminalEmpty: { private: true } },
+    { [KEY]: true },
+  ])("omits the flag outside classified failures (%j)", (leg) => {
+    const { properties } = finish(leg);
+    expect(properties).not.toHaveProperty(KEY);
+    expect(JSON.stringify(properties)).not.toContain("PRIVATE");
   });
 });

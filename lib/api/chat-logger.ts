@@ -1573,6 +1573,8 @@ type AgentCompletionAnalyticsArgs = {
   localConnectionLostError?: unknown;
   /** Added by run reporting; only its own history contributes closed fields. */
   modelRecoveryHistory?: unknown;
+  /** Final retry synthesized an empty-answer error after a finish continuation. */
+  finishContinuationTerminalEmpty?: boolean;
   /** Added by run reporting: outages the watched local host recovered from. */
   localRecoverySummary?: LocalRunRecoverySummary;
   /** Added by run reporting: the manual-resume stop this run resumed. */
@@ -1648,6 +1650,7 @@ export function captureAgentRun({
   providerRecoveryServedModel,
   localConnectionLostError,
   modelRecoveryHistory,
+  finishContinuationTerminalEmpty,
   localRecoverySummary,
   resumeFromFinishReason,
   resumeTrigger,
@@ -1985,6 +1988,11 @@ export function captureAgentRun({
       ),
       ...resumeAnalyticsProperties(resumeFromFinishReason, resumeTrigger),
       ...modelRecoveryAnalyticsProperties(modelRecoveryHistory, outcome),
+      ...(outcome === "error" &&
+        typeof finishContinuationTerminalEmpty === "boolean" && {
+          finish_continuation_terminal_empty_v1:
+            finishContinuationTerminalEmpty,
+        }),
       ...getExperimentAnalyticsProperties(experiment),
     },
   });
@@ -2275,6 +2283,7 @@ export function captureAgentCompletionAnalytics(
     providerRecoveryServedModel: args.providerRecoveryServedModel,
     localConnectionLostError: args.localConnectionLostError,
     modelRecoveryHistory: args.modelRecoveryHistory,
+    finishContinuationTerminalEmpty: args.finishContinuationTerminalEmpty,
     localRecoverySummary: args.localRecoverySummary,
     resumeFromFinishReason: args.resumeFromFinishReason,
     resumeTrigger: args.resumeTrigger,
