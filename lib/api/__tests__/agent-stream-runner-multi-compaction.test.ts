@@ -1781,8 +1781,8 @@ describe("createAgentStream repeated compaction", () => {
       { write: jest.fn() },
       "pro",
     );
-    // A previous step already cost 60 points. Only the new summary
-    // charge should reduce the reserve again during preparation.
+    // A previous step already cost 60 points. Do not charge it again
+    // when projecting spend that arrived after the check.
     usageTracker.nonModelCost = 0.005;
     monitor.checkAfterStep(usageTracker.computeCostDollars("test-model"));
     // Hold request pricing fixed to isolate compaction spend from prompt shrinkage.
@@ -1840,6 +1840,58 @@ describe("createAgentStream repeated compaction", () => {
           stream.stopWhen.map((condition: any) => condition({ steps: [] })),
         )
       ).includes(true);
+
+    it("includes a late title charge before choosing more work or delivery", async () => {
+      // Work + delivery + report need 400 points. A title costs 30 of 410.
+      const budget = compactionBudget(410);
+      budget.usageTracker.addTitleGenerationCost(0.0025);
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({ tools: finishTools, ...budget }) as any,
+        initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: MAX_TOKENS_PAID,
+        }),
+      )) as any;
+      const step = await stream.prepareStep({
+        steps: [],
+        stepNumber: 1,
+        messages: stream.messages,
+      });
+      expect(step.activeTools).toEqual(["get_terminal_files"]);
+      expect(budget.budgetMonitor.getStopHeadroom().remainingPoints).toBe(410);
+    });
+
+    it("counts title and runtime costs accrued during preparation without compaction", async () => {
+      const budget = compactionBudget(140);
+      let runtimeStarted = false;
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          ...budget,
+          tools: finishTools,
+          getBrowserHandoffNotes: async () => {
+            budget.usageTracker.addTitleGenerationCost(0.0025);
+            runtimeStarted = true;
+            return [];
+          },
+          getSandboxCostDollars: async () => (runtimeStarted ? 0.001 : 0),
+          getTriggerRunCostDollars: () => (runtimeStarted ? 0.0015 : 0),
+        }) as any,
+        initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: MAX_TOKENS_PAID,
+        }),
+      )) as any;
+      const step = await stream.prepareStep({
+        steps: [],
+        stepNumber: 1,
+        messages: stream.messages,
+      });
+      // 140 less 30 for the title and 30 for runtime leaves 80.
+      expect(step).toMatchObject({ toolChoice: "none", maxOutputTokens: 1400 });
+      expect(budget.budgetMonitor.getStopHeadroom().remainingPoints).toBe(140);
+    });
 
     it.each([
       ["shrinks the report", 110, 0.0025, 1400, "final"],
@@ -3042,7 +3094,9 @@ describe("createAgentStream repeated compaction", () => {
           cost: 0.0025,
         },
       });
-      await start(compactionBudget(110));
+      const budget = compactionBudget(140);
+      budget.usageTracker.addTitleGenerationCost(0.0025);
+      await start(budget);
       expect(
         doStream.mock.calls.map(([request]) => request.maxOutputTokens),
       ).toEqual([3800, 1400]);

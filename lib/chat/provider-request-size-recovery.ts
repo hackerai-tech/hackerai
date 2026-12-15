@@ -403,7 +403,10 @@ export function withProviderRequestSizeRecovery(
     /** Configured model key for this wrapped attempt; opts Agent GLM Flash into image recovery. */
     configuredModelName?: string;
     compact: () => Promise<string | undefined>;
-    commit: (summary: string, retryParams: ProviderRequestRetryParams) => void;
+    commit: (
+      summary: string,
+      retryParams: ProviderRequestRetryParams,
+    ) => void | Promise<void>;
     /** Diagnostics: each prompt sent to doStream, then undefined if it rejects. */
     observePrompt?: (prompt: Prompt | undefined) => void;
   },
@@ -557,10 +560,13 @@ export function withProviderRequestSizeRecovery(
             state.firstAttemptStage = "compaction_rejected";
             throw compactionError;
           }
-          if (options.abortSignal.aborted || params.abortSignal?.aborted)
-            state.firstAttemptStage = "cancelled_before_retry";
-          options.abortSignal.throwIfAborted();
-          params.abortSignal?.throwIfAborted();
+          const checkRetryCancellation = () => {
+            if (options.abortSignal.aborted || params.abortSignal?.aborted)
+              state.firstAttemptStage = "cancelled_before_retry";
+            options.abortSignal.throwIfAborted();
+            params.abortSignal?.throwIfAborted();
+          };
+          checkRetryCancellation();
           if (!summary) {
             state.firstAttemptStage = "no_summary";
             throw error;
@@ -575,7 +581,10 @@ export function withProviderRequestSizeRecovery(
           }
           const retryParams = { ...params, prompt };
           state.firstAttemptStage = "committing_replacement";
-          options.commit(summary, retryParams);
+          // The replacement can lower its output cap after checking live
+          // runtime costs. Do not dispatch until that check has settled.
+          await options.commit(summary, retryParams);
+          checkRetryCancellation();
           // Same model, system, tools, tool choice and provider options. A second
           // rejection (including a lower upstream limit) propagates normally.
           try {

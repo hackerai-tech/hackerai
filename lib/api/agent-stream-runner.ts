@@ -1814,24 +1814,32 @@ export async function createAgentStream(
     forecastPause.abort();
     abortSignal.throwIfAborted();
   };
-  // Keep the same baseline through a request-size retry. The summary is
-  // already in the tracker, but the next billing check hasn't run yet.
+  // Use the same cumulative cost for settlement and forecasting. A title or
+  // discarded summary can finish while the previous step is settling.
+  const readRunCosts = async () => {
+    const sandboxCostDollars = (await ctx.getSandboxCostDollars?.()) ?? 0;
+    const triggerRunCostDollars = ctx.getTriggerRunCostDollars?.() ?? 0;
+    const currentCostDollars =
+      ctx.usageTracker.computeCostDollars(activeStepModelName) +
+      sandboxCostDollars +
+      triggerRunCostDollars;
+    return { currentCostDollars, sandboxCostDollars, triggerRunCostDollars };
+  };
+  // Keep the decision through a request-size retry. Preparation can cost
+  // points even when the prompt itself did not need compaction.
   let finishReserve:
     | {
         decision: BudgetFinishDecision;
-        modelName: string;
-        costBefore: number;
+        inputTokens: number;
       }
     | undefined;
-  const repriceCompactedFinish = (modelName: string, inputTokens: number) => {
+  const repriceFinish = async (modelName: string, inputTokens: number) => {
     if (!finishReserve) return;
-    const { decision, modelName: originalModel, costBefore } = finishReserve;
-    const addedCost =
-      ctx.usageTracker.computeCostDollars(originalModel) - costBefore;
+    const { decision } = finishReserve;
     const usage = getBudgetFinishUsage(
       ctx.budgetMonitor,
       { modelName, inputTokens },
-      addedCost,
+      (await readRunCosts()).currentCostDollars,
     );
     if (usage) {
       decision.maxOutputTokens = Math.min(
@@ -1985,15 +1993,16 @@ export async function createAgentStream(
         "Conversation could not be compacted to fit the selected model. Please retry.",
       );
     }
-    if (finishReserve && compactionAttempts.pendingVerdict)
-      repriceCompactedFinish(
-        effectiveModelName,
-        // The normal guard includes every tool schema. The final report
-        // sends none, so reserving all of them can suppress a usable report.
-        finishReserve.decision.phase === "final"
+    if (finishReserve) {
+      // The normal guard includes every tool schema. The final report
+      // sends none, so reserving all of them can suppress a usable report.
+      const inputTokens = !compactionAttempts.pendingVerdict
+        ? finishReserve.inputTokens
+        : finishReserve.decision.phase === "final"
           ? lastPreparedInputEstimate
-          : compactionAttempts.pendingInputEstimate,
-      );
+          : compactionAttempts.pendingInputEstimate;
+      await repriceFinish(effectiveModelName, inputTokens);
+    }
     if (historyEnabled) trustedHistoryPrefix = structuredClone(prepared);
     return prepared;
   };
@@ -2212,7 +2221,7 @@ export async function createAgentStream(
         );
     }
   };
-  const commitRejectedRequestSummary = (
+  const commitRejectedRequestSummary = async (
     summary: string,
     retryParams: ProviderRequestRetryParams,
   ) => {
@@ -2253,7 +2262,7 @@ export async function createAgentStream(
         }),
       );
     compactionAttempts.pendingInputEstimate = lastPreparedInputEstimate;
-    const retryLimit = repriceCompactedFinish(
+    const retryLimit = await repriceFinish(
       activeStepModelName,
       lastPreparedInputEstimate,
     );
@@ -2843,6 +2852,10 @@ export async function createAgentStream(
         streamHasImageViewResults = true;
         pinMaxVisionRoute();
       }
+      const forecastCost =
+        budgetFinishEnabled && ctx.budgetMonitor && !abortSignal.aborted
+          ? (await readRunCosts()).currentCostDollars
+          : undefined;
       // Near a step or usage stop, the wrap-up joins the private notes below.
       // It stays where it first appeared, so the model keeps seeing it and later
       // requests reuse the provider's cached prompt prefix.
@@ -2851,11 +2864,20 @@ export async function createAgentStream(
           ? ctx.limitWrapUp?.prepare({
               completedSteps: generationStepIndex,
               maxSteps: configuredMaxSteps,
-              budget: ctx.budgetMonitor?.getStopHeadroom(),
+              budget: ctx.budgetMonitor?.getStopHeadroom(forecastCost),
               phaseGuided: budgetFinishEnabled,
             })
           : undefined;
       preparedLimitWrapUp = limitWrapUpNotice !== undefined;
+      // Last billed input excludes newly returned tool output. Only
+      // price the new suffix here, never tokenize the whole history.
+      const finishInputTokens =
+        forecastCost === undefined
+          ? 0
+          : Math.max(state.lastStepInputTokens, state.ctxUsage.usedTokens) +
+            (steps.length && messages.at(-1)?.role === "tool"
+              ? estimateSummaryInputTokens(messages.slice(-2) as ModelMessage[])
+              : 0);
       // Decide before taking the runtime checkpoint, which asks the model to
       // keep working. A blocked parent gate below cancels the decision.
       let budgetFinishDecision =
@@ -2868,21 +2890,14 @@ export async function createAgentStream(
                   initialActiveTools.includes(BUDGET_FINISH_DELIVERY_TOOL)),
               completedSteps: generationStepIndex,
               maxSteps: configuredMaxSteps,
-              usage: getBudgetFinishUsage(ctx.budgetMonitor, {
-                modelName: getEffectiveModelName(generationStepIndex),
-                // Last billed input excludes newly returned tool output. Only
-                // price the new suffix here, never tokenize the whole history.
-                inputTokens:
-                  Math.max(
-                    state.lastStepInputTokens,
-                    state.ctxUsage.usedTokens,
-                  ) +
-                  (steps.length && messages.at(-1)?.role === "tool"
-                    ? estimateSummaryInputTokens(
-                        messages.slice(-2) as ModelMessage[],
-                      )
-                    : 0),
-              }),
+              usage: getBudgetFinishUsage(
+                ctx.budgetMonitor,
+                {
+                  modelName: getEffectiveModelName(generationStepIndex),
+                  inputTokens: finishInputTokens,
+                },
+                forecastCost,
+              ),
             })
           : undefined;
       // Saved handoff notes can change the user's instructions. If the read
@@ -3026,14 +3041,12 @@ export async function createAgentStream(
             : undefined);
       preparedFinalReport =
         toolChoice === "none" && budgetFinishDecision?.reason !== "usage";
-      // Compaction during preparation can lower the cap. Read it only when
+      // Costs during preparation can lower the cap. Read it only when
       // returning the finished request, including preparation error recovery.
       if (budgetFinishDecision && ctx.budgetMonitor) {
-        const modelName = getEffectiveModelName(generationStepIndex);
         finishReserve = {
           decision: budgetFinishDecision,
-          modelName,
-          costBefore: ctx.usageTracker.computeCostDollars(modelName),
+          inputTokens: finishInputTokens,
         };
       }
       const finishCallSettings = () =>
@@ -4461,12 +4474,8 @@ export async function createAgentStream(
         },
       );
 
-      const sandboxCostDollars = (await ctx.getSandboxCostDollars?.()) ?? 0;
-      const triggerRunCostDollars = ctx.getTriggerRunCostDollars?.() ?? 0;
-      const currentCostDollars =
-        ctx.usageTracker.computeCostDollars(activeStepModelName) +
-        sandboxCostDollars +
-        triggerRunCostDollars;
+      const { currentCostDollars, sandboxCostDollars, triggerRunCostDollars } =
+        await readRunCosts();
       if (isAgentMode(ctx.mode)) {
         try {
           const observation = state.toolLoopObserver.observe(

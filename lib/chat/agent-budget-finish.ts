@@ -64,9 +64,9 @@ export function getBudgetFinishUsage(
     | null
     | undefined,
   request: { modelName: string; inputTokens: number },
-  additionalCostDollars = 0,
+  currentCostDollars?: number,
 ): BudgetFinishUsage | undefined {
-  const headroom = monitor?.getStopHeadroom(additionalCostDollars);
+  const headroom = monitor?.getStopHeadroom(currentCostDollars);
   if (!monitor || !headroom) return undefined;
   const priced = monitor.estimateModelRequestPoints(request);
   return {

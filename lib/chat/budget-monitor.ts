@@ -397,15 +397,22 @@ export class BudgetMonitor {
   }
 
   /**
-   * Project costs incurred since the latest check without recording another
+   * Pass the same cumulative run cost as checkAfterStep. Project only the
+   * increase in billed points since that check, without recording another
    * step, advancing the trend, or emitting a billing warning. Undefined before
    * the first step, or when extra usage has no cap or balance that stops it.
    */
-  getStopHeadroom(additionalCostDollars = 0): BudgetStopHeadroom | undefined {
+  getStopHeadroom(currentCostDollars?: number): BudgetStopHeadroom | undefined {
     if (this.lastProjectedUsedPoints === undefined) return undefined;
-    const used =
-      this.lastProjectedUsedPoints +
-      this.costDollarsToBudgetPoints(additionalCostDollars);
+    const additionalPoints =
+      currentCostDollars === undefined
+        ? 0
+        : Math.max(
+            0,
+            this.costDollarsToBudgetPoints(currentCostDollars) -
+              this.lastUsedSinceStartPoints,
+          );
+    const used = this.lastProjectedUsedPoints + additionalPoints;
     const overflowCapPoints = this.extraUsageOverflowCapPoints() ?? 0;
     if (!Number.isFinite(overflowCapPoints)) return undefined;
     if (this.snapshot.chargeAllUsage) {

@@ -617,6 +617,21 @@ describe("BudgetMonitor stop headroom", () => {
     });
   });
 
+  it("projects cumulative spend with the same rounding as settlement, without consuming a step", () => {
+    const monitor = new BudgetMonitor(noExtraUsage, makeWriter(), "pro");
+    // Both 6.6 and 6.72 points round up to 7. Only the later jump to
+    // 7.32 points should cost another point.
+    monitor.checkAfterStep(0.00055);
+    const before = monitor.getStopHeadroom();
+    const current = 0.00061;
+    expect(monitor.getStopHeadroom(0.00056)).toEqual(before);
+    const projected = monitor.getStopHeadroom(current);
+    expect(projected?.remainingPoints).toBe(12);
+    expect(monitor.getStopHeadroom()).toEqual(before);
+    monitor.checkAfterStep(current);
+    expect(monitor.getStopHeadroom()).toEqual(projected);
+  });
+
   it("projects the next step from growth, not only the largest recent step", () => {
     const monitor = new BudgetMonitor(
       {
