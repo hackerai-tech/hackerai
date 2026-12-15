@@ -64,8 +64,9 @@ export function getBudgetFinishUsage(
     | null
     | undefined,
   request: { modelName: string; inputTokens: number },
+  additionalCostDollars = 0,
 ): BudgetFinishUsage | undefined {
-  const headroom = monitor?.getStopHeadroom();
+  const headroom = monitor?.getStopHeadroom(additionalCostDollars);
   if (!monitor || !headroom) return undefined;
   const priced = monitor.estimateModelRequestPoints(request);
   return {
@@ -92,8 +93,12 @@ const restrictedStepPoints = (usage: BudgetFinishUsage, outputTokens: number) =>
       outputTokens * Math.max(0, finite(usage.outputPointsPerToken)),
   );
 
-/** Output tokens affordable from `points` after the step's input. */
-const affordableOutputTokens = (usage: BudgetFinishUsage, points: number) => {
+/** A delivery must still leave room for a report after any compaction. */
+export function affordableFinishTokens(
+  usage: BudgetFinishUsage,
+  phase: AgentBudgetFinishPhase,
+) {
+  const points = finite(usage.remainingPoints) / (phase === "delivery" ? 2 : 1);
   const perToken = finite(usage.outputPointsPerToken);
   const available =
     points / USAGE_SAFETY_FACTOR - finite(usage.restrictedInputPoints);
@@ -103,7 +108,7 @@ const affordableOutputTokens = (usage: BudgetFinishUsage, points: number) => {
   return tokens < MIN_REPORT_TOKENS
     ? 0
     : Math.min(BUDGET_FINISH_MAX_OUTPUT_TOKENS, tokens);
-};
+}
 
 const usagePhase = (
   usage: BudgetFinishUsage,
@@ -153,7 +158,7 @@ export function decideBudgetFinish(args: {
   const { usage } = args;
   const finalOutputTokens = () =>
     usage
-      ? affordableOutputTokens(usage, finite(usage.remainingPoints))
+      ? affordableFinishTokens(usage, "final")
       : BUDGET_FINISH_MAX_OUTPUT_TOKENS;
   if (args.latchedReason) {
     return {

@@ -397,12 +397,15 @@ export class BudgetMonitor {
   }
 
   /**
-   * Distance to the usage stop after the latest checked step. Undefined before
+   * Project costs incurred since the latest check without recording another
+   * step, advancing the trend, or emitting a billing warning. Undefined before
    * the first step, or when extra usage has no cap or balance that stops it.
    */
-  getStopHeadroom(): BudgetStopHeadroom | undefined {
-    const used = this.lastProjectedUsedPoints;
-    if (used === undefined) return undefined;
+  getStopHeadroom(additionalCostDollars = 0): BudgetStopHeadroom | undefined {
+    if (this.lastProjectedUsedPoints === undefined) return undefined;
+    const used =
+      this.lastProjectedUsedPoints +
+      this.costDollarsToBudgetPoints(additionalCostDollars);
     const overflowCapPoints = this.extraUsageOverflowCapPoints() ?? 0;
     if (!Number.isFinite(overflowCapPoints)) return undefined;
     if (this.snapshot.chargeAllUsage) {

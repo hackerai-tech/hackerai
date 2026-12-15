@@ -14,6 +14,7 @@ import {
 import {
   BUDGET_FINISH_DELIVERY_TOOL,
   USAGE_BUDGET_FINISH_REASON,
+  affordableFinishTokens,
   budgetFinishActiveTools,
   budgetFinishNotice as formatBudgetFinishNotice,
   decideBudgetFinish,
@@ -1805,6 +1806,42 @@ export async function createAgentStream(
   let toolSchemaInputEstimate: Promise<number> | undefined;
   const getToolSchemaInputEstimate = () =>
     (toolSchemaInputEstimate ??= estimateToolSchemaTokens(ctx.tools));
+  const pauseIfUnaffordable = (limit: number) => {
+    if (limit !== 0 || !forecastPause) return;
+    abortSignal.throwIfAborted();
+    state.budgetFinishReason = "usage";
+    state.budgetStepFinish = undefined;
+    forecastPause.abort();
+    abortSignal.throwIfAborted();
+  };
+  // Keep the same baseline through a request-size retry. The summary is
+  // already in the tracker, but the next billing check hasn't run yet.
+  let finishReserve:
+    | {
+        decision: BudgetFinishDecision;
+        modelName: string;
+        costBefore: number;
+      }
+    | undefined;
+  const repriceCompactedFinish = (modelName: string, inputTokens: number) => {
+    if (!finishReserve) return;
+    const { decision, modelName: originalModel, costBefore } = finishReserve;
+    const addedCost =
+      ctx.usageTracker.computeCostDollars(originalModel) - costBefore;
+    const usage = getBudgetFinishUsage(
+      ctx.budgetMonitor,
+      { modelName, inputTokens },
+      addedCost,
+    );
+    if (usage) {
+      decision.maxOutputTokens = Math.min(
+        decision.maxOutputTokens,
+        affordableFinishTokens(usage, decision.phase),
+      );
+      pauseIfUnaffordable(decision.maxOutputTokens);
+    }
+    return decision.maxOutputTokens;
+  };
   const prepareProviderMessages = async (
     messages: ModelMessage[],
     effectiveModelName = getEffectiveModelName(),
@@ -1948,6 +1985,15 @@ export async function createAgentStream(
         "Conversation could not be compacted to fit the selected model. Please retry.",
       );
     }
+    if (finishReserve && compactionAttempts.pendingVerdict)
+      repriceCompactedFinish(
+        effectiveModelName,
+        // The normal guard includes every tool schema. The final report
+        // sends none, so reserving all of them can suppress a usable report.
+        finishReserve.decision.phase === "final"
+          ? lastPreparedInputEstimate
+          : compactionAttempts.pendingInputEstimate,
+      );
     if (historyEnabled) trustedHistoryPrefix = structuredClone(prepared);
     return prepared;
   };
@@ -2145,7 +2191,7 @@ export async function createAgentStream(
         handoffNotes,
         1,
       );
-      // The retry keeps this step's tools and output bound. Repeat the finish
+      // The retry keeps this step's tools. Repeat the finish
       // instruction for this request only; the checkpoint above omits it.
       return [
         ...preparePlatformAuthorizationForModel(
@@ -2207,6 +2253,15 @@ export async function createAgentStream(
         }),
       );
     compactionAttempts.pendingInputEstimate = lastPreparedInputEstimate;
+    const retryLimit = repriceCompactedFinish(
+      activeStepModelName,
+      lastPreparedInputEstimate,
+    );
+    if (retryLimit !== undefined)
+      retryParams.maxOutputTokens = Math.min(
+        retryParams.maxOutputTokens ?? retryLimit,
+        retryLimit,
+      );
     lastCompletedResponseMessages = [];
     state.ctxUsage = {
       usedTokens: lastPreparedInputEstimate,
@@ -2763,6 +2818,7 @@ export async function createAgentStream(
       contextBudgetStepIndex = undefined;
       preparedFinalReport = false;
       preparedBudgetFinish = undefined;
+      finishReserve = undefined;
       budgetFinishNotice = undefined;
       reportMemoryActivity({ operation: "prepare_step" });
       await ctx.waitForBrowserHandoff?.(abortSignal);
@@ -2938,16 +2994,8 @@ export async function createAgentStream(
       const parentGate = await resolveParentGate(toolResults);
       // A blocked parent must still call wait_for_agents; finish afterwards.
       if (parentGate.blocked) budgetFinishDecision = undefined;
-      if (
-        budgetFinishDecision?.maxOutputTokens === 0 &&
-        forecastPause &&
-        !abortSignal.aborted
-      ) {
-        state.budgetFinishReason = "usage";
-        state.budgetStepFinish = undefined;
-        forecastPause.abort();
-        abortSignal.throwIfAborted();
-      }
+      if (budgetFinishDecision)
+        pauseIfUnaffordable(budgetFinishDecision.maxOutputTokens);
       // Compute exclusions before even the fallback preparation can offer a
       // delivery. A previous repeated failure must never re-grant that tool.
       const deliveryRecovery =
@@ -2978,11 +3026,22 @@ export async function createAgentStream(
             : undefined);
       preparedFinalReport =
         toolChoice === "none" && budgetFinishDecision?.reason !== "usage";
+      // Compaction during preparation can lower the cap. Read it only when
+      // returning the finished request, including preparation error recovery.
+      if (budgetFinishDecision && ctx.budgetMonitor) {
+        const modelName = getEffectiveModelName(generationStepIndex);
+        finishReserve = {
+          decision: budgetFinishDecision,
+          modelName,
+          costBefore: ctx.usageTracker.computeCostDollars(modelName),
+        };
+      }
+      const finishCallSettings = () =>
+        budgetFinishDecision
+          ? { maxOutputTokens: budgetFinishDecision.maxOutputTokens }
+          : {};
       // Without tools the SDK cannot execute a call even if a provider
       // ignores toolChoice "none"; stopWhen also ends the loop after it.
-      const finishCallSettings = budgetFinishDecision
-        ? { maxOutputTokens: budgetFinishDecision.maxOutputTokens }
-        : {};
       const resolveStepActiveTools = (
         activeTools: Array<keyof typeof ctx.tools> | undefined,
       ): Array<keyof typeof ctx.tools> | undefined => {
@@ -3513,7 +3572,7 @@ export async function createAgentStream(
                 messages: preparedMessages,
                 system: continuationSystemPrompt,
                 ...(toolChoice ? { toolChoice } : {}),
-                ...finishCallSettings,
+                ...finishCallSettings(),
               };
             }
           } else if (
@@ -3806,7 +3865,7 @@ export async function createAgentStream(
                   messages: preparedMessages,
                   system: continuationSystemPrompt,
                   ...(toolChoice ? { toolChoice } : {}),
-                  ...finishCallSettings,
+                  ...finishCallSettings(),
                 };
               }
             }
@@ -3936,7 +3995,7 @@ export async function createAgentStream(
           messages: preparedMessages,
           system: stepSystemPrompt,
           ...(toolChoice ? { toolChoice } : {}),
-          ...finishCallSettings,
+          ...finishCallSettings(),
         };
       } catch (error) {
         // Do not persist a request assembled through the recovery path as an exact replay.
@@ -3987,7 +4046,7 @@ export async function createAgentStream(
           providerOptions,
           messages: fallbackMessages,
           ...(toolChoice ? { toolChoice } : {}),
-          ...finishCallSettings,
+          ...finishCallSettings(),
           system: buildSystemPrompt(
             ctx.currentSystemPrompt + cloudNetworkSection,
             fallbackModelInfo.modelName,

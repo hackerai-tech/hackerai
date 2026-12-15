@@ -1761,6 +1761,44 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
+  const compactionBudget = (remainingPoints: number) => {
+    const { BudgetMonitor } = jest.requireActual("@/lib/chat/budget-monitor");
+    const { SummarizationTracker } = jest.requireActual(
+      "@/lib/api/chat-stream-helpers",
+    );
+    const { UsageTracker } = jest.requireActual("@/lib/usage-tracker");
+    const usageTracker = new UsageTracker();
+    const monitor = new BudgetMonitor(
+      {
+        monthlyLimitPoints: remainingPoints + 60,
+        monthlyRemainingAtStart: remainingPoints + 60,
+        monthlyResetTime: new Date("2026-12-31T00:00:00Z"),
+        extraUsageEnabledAtStart: false,
+        extraUsageHasBalanceAtStart: false,
+        extraUsageBalanceAtStart: 0,
+        extraUsageAutoReload: false,
+      },
+      { write: jest.fn() },
+      "pro",
+    );
+    // A previous step already cost 60 points. Only the new summary
+    // charge should reduce the reserve again during preparation.
+    usageTracker.nonModelCost = 0.005;
+    monitor.checkAfterStep(usageTracker.computeCostDollars("test-model"));
+    // Hold request pricing fixed to isolate compaction spend from prompt shrinkage.
+    monitor.estimateModelRequestPoints = () => ({
+      inputPoints: 50,
+      outputPointsPerToken: 0.01,
+    });
+    return {
+      budgetMonitor: monitor,
+      usageTracker,
+      summarizationTracker: new SummarizationTracker(),
+      budgetFinish: { onExposed: jest.fn() },
+      limitWrapUp: createAgentLimitWrapUp({ onExposed: jest.fn() }),
+    };
+  };
+
   describe("planned budget finish", () => {
     const finishTools = {
       run_terminal_cmd: {},
@@ -1802,6 +1840,69 @@ describe("createAgentStream repeated compaction", () => {
           stream.stopWhen.map((condition: any) => condition({ steps: [] })),
         )
       ).includes(true);
+
+    it.each([
+      ["shrinks the report", 110, 0.0025, 1400, "final"],
+      ["pauses before dispatch", 110, 0.005, 0, "final"],
+      [
+        "keeps a report in reserve during delivery",
+        330,
+        0.005,
+        5800,
+        "delivery",
+      ],
+    ] as const)(
+      "%s when same-step compaction spends the reserve",
+      async (_case, remainingPoints, cost, limit, phase) => {
+        const budget = compactionBudget(remainingPoints);
+        const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: MAX_TOKENS_PAID,
+        });
+        state.lastStepInputTokens = MAX_TOKENS_PAID;
+        mockCompactModelMessagesInRun.mockResolvedValueOnce({
+          summaryMessage: uiMessage("summary", "Retain this progress"),
+          summaryText: "Retain this progress",
+          summarizationUsage: { inputTokens: 100, outputTokens: 20, cost },
+          userMessageContextTokens: 0,
+        });
+        const stream = (await createAgentStream(
+          "test-model",
+          createTestStreamContext({ tools: finishTools, ...budget }) as any,
+          state,
+        )) as any;
+        const step = stream.prepareStep({
+          steps: [{ toolResults: [] }],
+          stepNumber: 1,
+          messages: [
+            { role: "user", content: "Earlier content ".repeat(12000) },
+          ],
+        });
+        if (limit === 0) {
+          await expect(step).rejects.toMatchObject({ name: "AbortError" });
+          expect(stream.abortSignal.aborted).toBe(true);
+          expect(state.budgetFinishReason).toBe("usage");
+          expect(state.stoppedDueToBudgetExhaustion).toBe(false);
+        } else {
+          const prepared = await step;
+          expect(JSON.stringify(prepared.messages)).toContain(
+            "Retain this progress",
+          );
+          expect(prepared.maxOutputTokens).toBe(limit);
+          expect(prepared.activeTools).toEqual(
+            phase === "delivery" ? ["get_terminal_files"] : [],
+          );
+          if (phase === "final") expect(prepared.toolChoice).toBe("none");
+        }
+        expect(
+          budget.usageTracker.computeCostDollars("test-model"),
+        ).toBeCloseTo(0.005 + cost, 8);
+        expect(budget.budgetMonitor.getStopHeadroom().remainingPoints).toBe(
+          remainingPoints,
+        );
+        expect(budget.budgetFinish.onExposed).not.toHaveBeenCalled();
+      },
+    );
 
     it("reserves the first Max image step at the price of the vision model it dispatches", async () => {
       const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
@@ -2879,7 +2980,7 @@ describe("createAgentStream repeated compaction", () => {
         usedTokens: 4000,
         maxTokens: 128000,
       });
-      const start = async () => {
+      const start = async (overrides: Record<string, unknown> = {}) => {
         const stream = (await createAgentStream(
           modelName,
           createTestStreamContext({
@@ -2901,6 +3002,7 @@ describe("createAgentStream repeated compaction", () => {
               recordSummarization: jest.fn(),
               recordSummarizationUsage: jest.fn(),
             },
+            ...overrides,
           }) as any,
           state,
         )) as any;
@@ -2914,19 +3016,36 @@ describe("createAgentStream repeated compaction", () => {
           model: prepared.model ?? stream.model,
         });
         return (prepared.model ?? stream.model).doStream({
+          maxOutputTokens: prepared.maxOutputTokens,
           prompt: [
             { role: "system", content: "system" },
             { role: "user", content: [{ type: "text", text: raw[0].content }] },
           ],
         });
       };
-      return { sample, samples, start, rejected };
+      return { sample, samples, start, rejected, doStream };
     };
 
     afterEach(() => {
       jest
         .mocked(require("ai").wrapLanguageModel)
         .mockImplementation(({ model }: any) => model);
+    });
+
+    it("prices the shorter provider retry after paying for its summary", async () => {
+      const { start, doStream } = setup("test-model");
+      mockCompactModelMessagesInRun.mockResolvedValueOnce({
+        summaryMessage: uiMessage("summary", "Saved progress"),
+        summarizationUsage: {
+          inputTokens: 100,
+          outputTokens: 20,
+          cost: 0.0025,
+        },
+      });
+      await start(compactionBudget(110));
+      expect(
+        doStream.mock.calls.map(([request]) => request.maxOutputTokens),
+      ).toEqual([3800, 1400]);
     });
 
     it("distinguishes pending stages and receipts, then ignores a late transcript completion", async () => {
