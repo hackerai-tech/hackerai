@@ -3,6 +3,7 @@ import type { AttachmentLocalCopyOwnerStage } from "@/lib/centrifugo/receiver-di
 import type {
   DesktopCommandOrigin,
   DesktopSetupProbe,
+  DesktopShellCaller,
 } from "./centrifugo-sandbox";
 import { isCentrifugoSandbox, isE2BSandbox } from "./sandbox-types";
 
@@ -123,13 +124,16 @@ export async function runAttachmentCommand(
   copyOwnerStage?: AttachmentLocalCopyOwnerStage,
   commandOrigin?: DesktopCommandOrigin,
   setupProbe?: DesktopSetupProbe,
+  shellCaller?: DesktopShellCaller,
 ) {
   signal?.throwIfAborted();
   // A tuple keeps every unaffected call at its exact arity.
-  const setupMarker: [] | [DesktopSetupProbe] =
-    commandOrigin === "sandbox_setup" && setupProbe !== undefined
-      ? [setupProbe]
-      : [];
+  const setupMarker: [DesktopSetupProbe?, DesktopShellCaller?] =
+    commandOrigin !== "sandbox_setup" || setupProbe === undefined
+      ? []
+      : setupProbe === "shell_detection" && shellCaller !== undefined
+        ? [setupProbe, shellCaller]
+        : [setupProbe];
   if (!signal) {
     try {
       if (commandOrigin && isCentrifugoSandbox(sandbox)) {
