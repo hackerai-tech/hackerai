@@ -120,7 +120,11 @@ import {
   isLocalCommandRelayUnsubscribedError,
   markDesktopStopUnconfirmed,
 } from "./local-sandbox-errors";
-import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
+import {
+  STOP_UNCONFIRMED_MESSAGE,
+  classifyNativeInvocationRejectionMessage,
+  type DesktopInvocationSpawnOsCodeHint,
+} from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 import { classifyNativeTerminalError } from "@/lib/analytics/desktop-terminal-error-diagnostics";
 
 const VALID_MESSAGE_TYPES = new Set([
@@ -791,6 +795,8 @@ export class CentrifugoSandbox extends EventEmitter {
        * stop-unconfirmed message. Never set from output or other hosts. */
       desktopStopUnconfirmed?: true;
       desktopNativeCommandTimedOut?: true;
+      /** Closed hint from this Desktop probe's error frame only, never stderr. */
+      desktopShellSpawnHint?: DesktopInvocationSpawnOsCodeHint | null;
     }
   >();
   private readonly reportedNativePathFailures =
@@ -2351,6 +2357,14 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                       ),
                     }),
                   },
+                  ...(desktopFields &&
+                    commandOrigin === "sandbox_setup" &&
+                    setupProbe === "shell_detection" && {
+                      desktopShellSpawnHint:
+                        classifyNativeInvocationRejectionMessage(
+                          message.message,
+                        ).spawnOsCodeHint,
+                    }),
                   ...(this.connectionInfo.isDesktop === true &&
                     terminalCursorPublished &&
                     classifyNativeTerminalError(message.message) ===
@@ -2974,6 +2988,15 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               service: this.getRelayTrafficSource(),
               trigger_run_id: this.triggerRunId,
               command_id: receipt.commandId,
+              // Shell detection uses the default cwd. An OS code alone
+              // cannot tell us if a project folder was supplied or exists.
+              ...(receipt.desktopShellSpawnHint && {
+                shell_spawn_os_code_v1: receipt.desktopShellSpawnHint,
+                shell_spawn_cwd_supplied_v1:
+                  typeof this.workingDirectory === "string",
+                shell_spawn_windows_reported_v1:
+                  normalizeSandboxPlatform(declaredPlatform ?? "") === "win32",
+              }),
             });
           } catch {
             // Correlation logging must not change the attachment failure.
