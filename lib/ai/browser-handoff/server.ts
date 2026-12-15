@@ -862,7 +862,7 @@ function statusElapsedLabel(
 type StatusDeliveryElapsedLabel = Exclude<StatusElapsedLabel, "unmeasured">;
 
 /**
- * One sampled fresh status run that returned a validated port from its first
+ * One sampled status run that returned a validated port from its first
  * attempt: the final command's script selection, the marker read once from
  * the returned stderr (none_delivered, unrecognized and unreadable included),
  * coarse start-acknowledgement and wait-settlement times, and the first
@@ -1001,7 +1001,7 @@ function statusWriteDeliveryObserver(timeEntry = false) {
  * helper deadline exits use separate bounded progress observations. That same
  * run alone passes the SDK an onStderr observer that times the first
  * complete write-attempt prefix for an rpc_deadline wait rejection.
- * With that same observed run and no owned_port, onSucceeded alone receives
+ * With that same observed run, onSucceeded receives
  * one BrowserStatusSuccess, after a first attempt (no staged-miss retry) that
  * exited 0 and returned a validated port, never for a closed, deferred,
  * invalid or rejected status. It changes no command, option or result.
@@ -1019,8 +1019,8 @@ export async function getPrivateStreamPort(
   onSucceeded?: (success: BrowserStatusSuccess) => void,
 ) {
   const observed = observeProgress && onRejected !== undefined;
-  // Only a sampled fresh run reads the extra clocks and returned stderr.
-  const sampled = observed && !ownedListener && onSucceeded !== undefined;
+  // Only a sampled run reads the extra clocks and returned stderr.
+  const sampled = observed && onSucceeded !== undefined;
   let succeeded:
     | {
         stagedPath: string | null;
@@ -1830,7 +1830,7 @@ function screenshotJpegSize(bytes: Buffer) {
  * plus a closed origin hint when that rejection is an SDK TimeoutError, and
  * for the rpc_deadline origin a coarse first-delivery time of the helper's
  * write-attempt prefix.
- * With that same fresh observed lookup, onStatusSuccess alone receives one
+ * For an observed lookup, the matching fresh or owned-port callback receives one
  * closed BrowserStatusSuccess control when the status returns a validated
  * port from its first attempt; it changes no command, result or failure.
  * Only that GET's passive fresh Agent refresh opts into freshScreenshotOnly for
@@ -1861,6 +1861,7 @@ export async function captureBrowserFrame(
     observeFreshStat?: boolean;
     observeFrameBridgeSdkPhase?: boolean;
     onStatusSuccess?: (control: BrowserStatusSuccess) => void;
+    onOwnedStatusSuccess?: (control: BrowserStatusSuccess) => void;
   },
 ) {
   let stage: BrowserCaptureFailureContext["capture_stage"] = "stream_status";
@@ -1887,12 +1888,11 @@ export async function captureBrowserFrame(
     requireFresh &&
     streamPort === undefined &&
     options?.deferDuringOpen === true;
-  // This request's own fresh status lookup that observes its progress (never owned_port).
-  const statusObservesFresh =
+  const statusObservesProgress =
     onFailure !== undefined &&
-    requireFresh &&
     streamPort === undefined &&
     options?.observeStatusProgress === true;
+  const statusObservesFresh = statusObservesProgress && requireFresh;
   // This request's own status lookup that opts in, with or without owned_port.
   const statusRecognizesClosed =
     streamPort === undefined && options?.recognizeClosed === true;
@@ -1915,7 +1915,11 @@ export async function captureBrowserFrame(
         options?.recognizeClosed === true,
         options?.observeStatusProgress === true,
         deferDuringOpen,
-        statusObservesFresh ? options?.onStatusSuccess : undefined,
+        statusObservesProgress
+          ? requireFresh
+            ? options?.onStatusSuccess
+            : options?.onOwnedStatusSuccess
+          : undefined,
       ));
     // Assigned by the bridge frame, or only by the fresh screenshot below.
     let imageUrl = "";
