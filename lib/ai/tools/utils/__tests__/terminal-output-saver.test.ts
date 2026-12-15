@@ -9,7 +9,7 @@ import {
   persistenceCommandError,
 } from "../persistence-failure";
 import { createHash } from "node:crypto";
-import { NotEnoughSpaceError, SandboxError } from "e2b";
+import { CommandExitError, NotEnoughSpaceError, SandboxError } from "e2b";
 import { describe, expect, it, jest } from "@jest/globals";
 import { phLogger } from "@/lib/posthog/server";
 import {
@@ -1010,6 +1010,172 @@ describe("terminal output cloud write diagnostics", () => {
     expect(sandbox.files.write).not.toHaveBeenCalled();
     expectNoCloudFields(fields, log);
   });
+
+  const DIRECTORY_KEYS = [
+    "directory_error_kind_v1",
+    "directory_exit_category_v1",
+  ];
+
+  // E2B rejects a nonzero foreground command with CommandExitError, whose
+  // message is only the SDK's exit status. The stderr cause stays private.
+  it.each([
+    [
+      "permission-denied command exit",
+      () =>
+        new CommandExitError({
+          exitCode: 1,
+          error: "exit status 1",
+          stdout: "",
+          stderr: "mkdir: cannot create directory 'PRIVATE': Permission denied",
+        }),
+      {
+        directory_error_kind_v1: "command_exit",
+        directory_exit_category_v1: "permission",
+      },
+    ],
+    [
+      "opaque command exit",
+      () =>
+        new CommandExitError({
+          exitCode: 1,
+          error: "exit status 1",
+          stdout: "",
+          stderr: "PRIVATE opaque stderr",
+        }),
+      {
+        directory_error_kind_v1: "command_exit",
+        directory_exit_category_v1: "unknown",
+      },
+    ],
+    [
+      "unreachable sandbox",
+      () =>
+        Object.assign(new Error("PRIVATE"), {
+          name: "SandboxUnreachableError",
+        }),
+      { directory_error_kind_v1: "sandbox_unreachable" },
+    ],
+    [
+      "sandbox stopped",
+      () =>
+        Object.assign(new Error("PRIVATE"), { name: "SandboxNotRunningError" }),
+      { directory_error_kind_v1: "sandbox_not_running" },
+    ],
+    [
+      "fetch failure",
+      () => new TypeError("fetch failed"),
+      { directory_error_kind_v1: "fetch_failed" },
+    ],
+    [
+      "command with an accessor instead of data",
+      () =>
+        Object.assign(new Error("PRIVATE"), {
+          name: "CommandExitError",
+          result: {
+            get stderr() {
+              throw new Error("PRIVATE");
+            },
+          },
+        }),
+      { directory_error_kind_v1: "command_exit" },
+    ],
+    [
+      "opaque SDK",
+      () => new SandboxError("PRIVATE opaque envd body"),
+      { directory_error_kind_v1: "sandbox_error" },
+    ],
+  ] as const)(
+    "reports a bounded kind for an unknown rejected E2B mkdir %s failure",
+    async (_source, createError, expected) => {
+      const sandbox = createSandbox();
+      sandbox.commands.run.mockRejectedValue(createError());
+      const { result, fields, log } = await runSave(sandbox);
+
+      expect(result).toBeNull();
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+      expect(sandbox.files.write).not.toHaveBeenCalled();
+      const { timestamp, level, event: name, ...logged } = log;
+      expect(name).toBe("terminal_output_persistence_failure");
+      expect(level).toBe("warn");
+      expect(typeof timestamp).toBe("string");
+      expect(logged).toEqual(fields);
+      expect(
+        Object.fromEntries(
+          DIRECTORY_KEYS.filter((key) => key in fields).map((key) => [
+            key,
+            fields[key],
+          ]),
+        ),
+      ).toStrictEqual(expected);
+      expectNoCloudFields(fields, log);
+      // The exit category refines the diagnostic only, not the category.
+      expect(fields).toMatchObject({
+        provider: "e2b",
+        sandbox_provider: "e2b",
+        result: "failed",
+        failure_category: "unknown",
+        failure_stage: "ensure_directory",
+        retry_decision: "not_retryable",
+        attempt_count: 1,
+      });
+      expect(JSON.stringify([fields, log])).not.toMatch(
+        /exit status|denied|cannot create|stderr|envd/i,
+      );
+    },
+  );
+
+  it.each([
+    [
+      "resolved nonzero mkdir",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.commands.run.mockResolvedValue({
+          exitCode: 1,
+          stdout: "",
+          stderr: "PRIVATE opaque stderr",
+        }),
+      { failure_category: "unknown", failure_stage: "ensure_directory" },
+    ],
+    [
+      "classified rejected mkdir",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.commands.run.mockRejectedValue(
+          new CommandExitError({
+            exitCode: 1,
+            error: "PRIVATE Permission denied",
+            stdout: "",
+            stderr: "PRIVATE opaque stderr",
+          }),
+        ),
+      { failure_category: "permission", failure_stage: "ensure_directory" },
+    ],
+    [
+      "unknown write",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.files.write.mockRejectedValue(
+          new SandboxError("PRIVATE opaque envd body"),
+        ),
+      { failure_category: "unknown", failure_stage: "write_output" },
+    ],
+  ] as const)(
+    "omits the directory diagnostic for an E2B %s failure",
+    async (_source, arrange, expected) => {
+      const sandbox = createSandbox();
+      arrange(sandbox);
+      const { result, fields, log } = await runSave(sandbox);
+      expect(result).toBeNull();
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+      expect(fields).toMatchObject({
+        provider: "e2b",
+        result: "failed",
+        attempt_count: 1,
+        ...expected,
+      });
+      expect(log).toMatchObject(expected);
+      for (const record of [fields, log])
+        for (const key of DIRECTORY_KEYS)
+          expect(record).not.toHaveProperty(key);
+    },
+  );
 
   it.each([
     [

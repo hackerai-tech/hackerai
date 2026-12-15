@@ -102,6 +102,43 @@ const getClientFields = (sandbox: AnySandbox) => {
 type TimeoutVerification =
   "matched_size" | "size_mismatch" | "probe_failed" | "unavailable";
 
+// E2B rejects on nonzero exit. Resolved failures already have a
+// PersistenceError with an exit code. Keep both paths' retry decisions intact.
+function directoryFailureContext(error: unknown) {
+  if (error instanceof PersistenceError) return;
+  try {
+    if (error && typeof error === "object") {
+      const name = Object.getOwnPropertyDescriptor(error, "name")?.value;
+      if (name === "CommandExitError") {
+        // The SDK exposes stderr via a getter over its own result object.
+        const result = Object.getOwnPropertyDescriptor(error, "result")?.value;
+        const stderr =
+          result && typeof result === "object"
+            ? Object.getOwnPropertyDescriptor(result, "stderr")?.value
+            : undefined;
+        return {
+          directory_error_kind_v1: "command_exit",
+          ...(typeof stderr === "string" && {
+            directory_exit_category_v1:
+              classifyTerminalOutputPersistenceFailure(stderr),
+          }),
+        };
+      }
+      if (name === "SandboxNotRunningError")
+        return { directory_error_kind_v1: "sandbox_not_running" };
+      if (name === "SandboxUnreachableError")
+        return { directory_error_kind_v1: "sandbox_unreachable" };
+    }
+    const context = checkpointCloudErrorContext(error);
+    return {
+      directory_error_kind_v1:
+        context.cloud_type_error_signal ?? context.cloud_error_kind,
+    };
+  } catch {
+    return { directory_error_kind_v1: "unreadable_error" };
+  }
+}
+
 const emitPersistenceFailure = (args: {
   sandbox: AnySandbox;
   error?: unknown;
@@ -146,6 +183,10 @@ const emitPersistenceFailure = (args: {
         : args.failureCategory,
     failure_stage: args.failureStage,
     ...cloudContext,
+    ...(args.provider === "e2b" &&
+      args.failureStage === "ensure_directory" &&
+      args.failureCategory === "unknown" &&
+      directoryFailureContext(args.error)),
     retry_decision: args.retryDecision,
     ...(args.desktopStopUnconfirmed && { desktop_stop_unconfirmed: true }),
     service: args.telemetry?.service ?? "unknown",
