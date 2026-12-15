@@ -67,6 +67,21 @@ describe("SidebarProjectItem", () => {
     mockProjectIsOver = false;
   });
 
+  it("lets the project name determine its own direction within the row", () => {
+    const name = "مراجعة المشروع 2026";
+    render(
+      <SidebarProjectItem
+        project={{ ...project, name }}
+        open={false}
+        onOpenChange={jest.fn()}
+        onNewThread={jest.fn()}
+        onDropChat={jest.fn<() => Promise<void>>()}
+      />,
+    );
+
+    expect(screen.getByText(name)).toHaveAttribute("dir", "auto");
+  });
+
   it("unmounts the thread list when collapsed so pagination resets", () => {
     const props = {
       project,

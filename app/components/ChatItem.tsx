@@ -810,7 +810,9 @@ const ChatItem: React.FC<ChatItemProps> = ({
                           className={CHAT_OPTION_ICON_CLASS}
                           aria-hidden="true"
                         />
-                        <span className="min-w-0 truncate">{project.name}</span>
+                        <span className="min-w-0 truncate" dir="auto">
+                          {project.name}
+                        </span>
                       </DropdownMenuItem>
                     ))}
                     {projectPaginationStatus === "LoadingMore" ? (
