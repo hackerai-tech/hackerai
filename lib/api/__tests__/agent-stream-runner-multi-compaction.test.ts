@@ -1838,6 +1838,102 @@ describe("createAgentStream repeated compaction", () => {
     expect(state.lastStepHasText).toBe(false);
   });
 
+  it.each([[["c"]], [["c", "d"]]])(
+    "keeps browser guidance after tool results %j when an exit note moves a steer",
+    async (ids: string[]) => {
+      let version: string | undefined;
+      let notes: Array<{ id: string; text: string }> = [];
+      const claim = jest
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: "turn", text: "Adjust the plan" }])
+        .mockResolvedValue([]);
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          sandboxManager: {
+            getSandboxType: () => "cloud",
+            getSandboxInfo: () => ({
+              type: "cloud",
+              provider: "e2b",
+              sandboxVersion: version,
+            }),
+            supportsInteractivePty: async () => true,
+          },
+          steerInbox: createAgentSteerInbox({ claim }),
+          getBrowserHandoffNotes: async () => notes,
+          writer: { write: jest.fn() },
+          usageTracker: {},
+          summarizationTracker: {
+            hasSummarized: false,
+            summarizationCount: 0,
+            recordSteer: jest.fn(),
+          },
+        }) as any,
+        state,
+      )) as any;
+      const messages: ModelMessage[] = [{ role: "user", content: "Inspect" }];
+      const steps: any[] = [];
+      const prepare = () =>
+        stream.prepareStep({
+          steps: [...steps],
+          stepNumber: steps.length,
+          messages: [...messages],
+        });
+      const append = (...ids: string[]) => {
+        const toolCalls = ids.map((toolCallId) => ({
+          type: "tool-call" as const,
+          toolCallId,
+          toolName: "inspect",
+          input: {},
+        }));
+        messages.push({ role: "assistant", content: toolCalls });
+        for (const { toolCallId, toolName } of toolCalls) {
+          messages.push({
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId,
+                toolName,
+                output: { type: "text", value: "done" },
+              },
+            ],
+          });
+        }
+        steps.push({ toolCalls });
+      };
+      await prepare();
+      append("a");
+      expect((await prepare()).messages.at(-1).content).toBe("Adjust the plan");
+      append("b");
+      version = "v13";
+      const attached = await prepare();
+      expect(attached.messages.at(-1).content).toContain(
+        "agent-browser 0.39.3",
+      );
+      append(...ids);
+      notes = [{ id: "exit", text: "Finished handoff" }];
+      const next = await prepare();
+      expect(next.messages).toEqual([
+        ...messages,
+        attached.messages.at(-1),
+        { role: "user", content: "Finished handoff" },
+        { role: "user", content: "Adjust the plan" },
+      ]);
+      const priorLength = messages.length;
+      append("later");
+      expect((await prepare()).messages).toEqual([
+        ...next.messages,
+        ...messages.slice(priorLength),
+      ]);
+    },
+  );
+
   it("refreshes browser guidance after lazy attachment and when the workspace changes", async () => {
     let version: string | undefined;
     const manager = {
@@ -5500,6 +5596,130 @@ describe("createAgentStream repeated compaction", () => {
         max_tool_calls_per_assistant: 128,
         tool_call_batches_split: 1,
       }),
+    );
+  });
+
+  describe("tool pairing gap diagnostics", () => {
+    const call = (id: string) => ({
+      role: "assistant" as const,
+      content: [
+        {
+          type: "tool-call" as const,
+          toolCallId: id,
+          toolName: "file",
+          input: {},
+        },
+      ],
+    });
+    const result = (id: string) => ({
+      role: "tool" as const,
+      content: [
+        {
+          type: "tool-result" as const,
+          toolCallId: id,
+          toolName: "file",
+          output: { type: "text" as const, value: "secret-output" },
+        },
+      ],
+    });
+    const user = (content: string) => ({ role: "user" as const, content });
+    const shape = (messages: ModelMessage[]) =>
+      messages.map((m) => [
+        m.role,
+        Array.isArray(m.content)
+          ? m.content.flatMap((p: any) => (p.toolCallId ? [p.toolCallId] : []))
+          : [],
+      ]);
+
+    async function prepare(
+      history: ModelMessage[],
+      mode: "agent" | "ask" = "agent",
+    ) {
+      const raw = [...history, user("continue")];
+      const original = shape(raw);
+      jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce(raw);
+      const recordProviderRequestDiagnostics = jest.fn();
+      const stream = (await createAgentStream(
+        "model-deepseek-v4.1-flash-1017-pro",
+        createTestStreamContext({
+          mode,
+          trackedProvider: {
+            languageModel: (name: string) => ({ modelId: name }),
+          },
+          chatLogger: { recordProviderRequestDiagnostics },
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+          usageTracker: {},
+        }) as any,
+        initAgentStreamState([uiMessage("initial", "continue")], {
+          usedTokens: 1000,
+          maxTokens: 128000,
+        }),
+      )) as any;
+      const step = await stream.prepareStep({
+        stepNumber: 0,
+        steps: [],
+        messages: raw,
+      });
+
+      expect(shape(stream.messages)).toEqual(original);
+      expect(shape(step.messages)).toEqual(original);
+      expect(recordProviderRequestDiagnostics).toHaveBeenCalledTimes(2);
+      expect(
+        JSON.stringify(recordProviderRequestDiagnostics.mock.calls),
+      ).not.toMatch(/call-secret|secret user text|secret-output/);
+      const [[initial], [prepared]] =
+        recordProviderRequestDiagnostics.mock.calls;
+      expect(initial).not.toHaveProperty("tool_pairing_input_v1");
+      expect(initial).not.toHaveProperty("tool_pairing_gap_v1");
+      return prepared;
+    }
+
+    it.each([
+      [
+        "user_between",
+        [
+          call("call-secret-a"),
+          user("secret user text"),
+          result("call-secret-a"),
+        ],
+      ],
+      [
+        "other",
+        [
+          call("call-secret-a"),
+          user("secret user text"),
+          result("call-secret-b"),
+        ],
+      ],
+    ] as const)(
+      "records %s without changing the prepared transcript",
+      async (gap, history) => {
+        expect(await prepare([...history])).toMatchObject({
+          source: "prepare_step",
+          unmatched_tool_call_count: 1,
+          unmatched_tool_result_count: 1,
+          duplicate_tool_call_count: 0,
+          tool_pairing_input_v1: "raw_unmatched",
+          tool_pairing_gap_v1: gap,
+        });
+      },
+    );
+
+    it.each([
+      ["agent", [call("a"), result("a")], 0, 0],
+      ["agent", [call("a")], 1, 0],
+      ["ask", [call("a"), user("secret user text"), result("a")], 1, 1],
+    ] as const)(
+      "omits the fields in %s control %#",
+      async (mode, history, calls, results) => {
+        const diagnostics = await prepare([...history], mode);
+        expect(diagnostics).toMatchObject({
+          unmatched_tool_call_count: calls,
+          unmatched_tool_result_count: results,
+        });
+        expect(diagnostics).not.toHaveProperty("tool_pairing_input_v1");
+        expect(diagnostics).not.toHaveProperty("tool_pairing_gap_v1");
+      },
     );
   });
 

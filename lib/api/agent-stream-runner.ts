@@ -871,6 +871,7 @@ const buildProviderRequestDiagnostics = (args: {
   stepIndex: number;
   source: ProviderRequestDiagnostics["source"];
   messages: ModelMessage[];
+  pairingInputs?: { raw: ModelMessage[]; rolling: ModelMessage[] };
   sourceUiMessages: readonly UIMessage[];
   providerOptions: unknown;
   activeTools: readonly unknown[] | undefined;
@@ -947,7 +948,7 @@ const buildProviderRequestDiagnostics = (args: {
                 part.text.includes(PLATFORM_AUTHORIZATION_ANNOTATION),
             )),
     ),
-    ...getProviderToolCallDiagnostics(args.messages),
+    ...getProviderToolCallDiagnostics(args.messages, args.pairingInputs),
   };
 };
 
@@ -2253,6 +2254,13 @@ export async function createAgentStream(
       stepIndex: args.stepIndex,
       source: args.source,
       messages: args.messages,
+      pairingInputs:
+        ctx.mode === "agent" &&
+        args.source === "prepare_step" &&
+        args.rawMessages &&
+        args.rollingMessages
+          ? { raw: args.rawMessages, rolling: args.rollingMessages }
+          : undefined,
       sourceUiMessages: state.finalMessages,
       providerOptions: args.providerOptions,
       activeTools: args.activeTools,
@@ -2766,10 +2774,13 @@ export async function createAgentStream(
             text: browserGuidance,
           };
         }
-        const index = Math.min(
+        let index = Math.min(
           browserGuidanceAnchor.messageCount,
           messages.length,
         );
+        // A new handoff note can move an earlier steer past this anchor.
+        // Keep the result batch together without moving the saved anchor.
+        while (messages[index]?.role === "tool") index++;
         return [
           ...messages.slice(0, index),
           { role: "user", content: browserGuidanceAnchor.text },
