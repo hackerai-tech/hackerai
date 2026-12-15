@@ -603,6 +603,7 @@ describe("BudgetMonitor stop headroom", () => {
     expect(monitor.getStopHeadroom()).toEqual({
       remainingPoints: 14,
       recentStepCostPoints: 6,
+      nextStepCostPoints: 6,
       usedPercent: 86,
     });
     monitor.checkAfterStep(0.001); // 12 total billed points (a 6-point step)
@@ -611,8 +612,29 @@ describe("BudgetMonitor stop headroom", () => {
     expect(monitor.getStopHeadroom()).toEqual({
       remainingPoints: 4,
       recentStepCostPoints: 2,
+      nextStepCostPoints: 2,
       usedPercent: 96,
     });
+  });
+
+  it("projects the next step from growth, not only the largest recent step", () => {
+    const monitor = new BudgetMonitor(
+      {
+        ...noExtraUsage,
+        monthlyLimitPoints: 1_000,
+        monthlyRemainingAtStart: 1_000,
+      },
+      makeWriter(),
+      "pro",
+    );
+    // Billed steps of 6, 12 and 18 points: context growth adds 6 per step.
+    for (const cost of [0.0005, 0.0015, 0.003]) monitor.checkAfterStep(cost);
+    expect(monitor.getStopHeadroom()).toEqual(
+      expect.objectContaining({
+        recentStepCostPoints: 18,
+        nextStepCostPoints: 24,
+      }),
+    );
   });
 
   it.each([

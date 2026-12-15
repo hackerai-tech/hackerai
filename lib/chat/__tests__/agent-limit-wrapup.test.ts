@@ -111,6 +111,18 @@ describe("Agent limit wrap-up", () => {
     );
   });
 
+  it("states no step count when later steps carry finish instructions", () => {
+    const wrapUp = createAgentLimitWrapUp({ onExposed: jest.fn() });
+    const notice = wrapUp.prepare({
+      completedSteps: 490,
+      maxSteps: 500,
+      phaseGuided: true,
+    });
+    // The note is kept verbatim for the rest of the run, so a count goes stale.
+    expect(notice).toContain("close to its step limit");
+    expect(notice).not.toMatch(/about \d+ more model/);
+  });
+
   it("re-evaluates a prepared note that never reached the model", () => {
     const onExposed = jest.fn();
     const wrapUp = createAgentLimitWrapUp({ onExposed });

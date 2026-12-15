@@ -128,6 +128,7 @@ const knownAmount = (value: number | undefined) =>
     : null;
 
 const TERMINAL_FINISH_REASONS = [
+  "budget-wrapup",
   "stop",
   "length",
   "content-filter",
@@ -139,6 +140,7 @@ const TERMINAL_FINISH_REASONS = [
   BROWSER_HANDOFF_ABANDONED_FINISH_REASON,
 ];
 const TERMINAL_ABORT_SOURCES = [
+  "budget_wrapup",
   "budget_exhausted",
   "agent_spend_cap",
   "elapsed_timeout",

@@ -318,7 +318,7 @@ const stopped = (() => {
 
 describe.each([
   ["Ask", ask, {}],
-  ["Agent", agent, { isInvalidImageInputError }],
+  ["Agent", agent, { isInvalidImageInputError, budgetTerminal: () => false }],
 ] as const)("%s pre-stream fallback admission", (_name, source, extra) => {
   const admits = prestreamAdmission(source);
   const scope = (error: unknown, overrides: Record<string, unknown>) => ({
@@ -538,6 +538,7 @@ describe("Agent onFinish provider recovery admission", () => {
     overrides: Record<string, unknown> = {},
   ) => ({
     decideProviderRecovery,
+    budgetTerminal: () => false,
     isTrustedBrowserHandoffReadFailure,
     AbliterationVisionError,
     userStopSignal: running,
@@ -637,6 +638,18 @@ describe("Agent onFinish provider recovery admission", () => {
       decide({ streamError: genuine, providerError: genuine }, overrides)
         .attempt,
     ).toBe(true);
+  });
+
+  it("does not replay the protected final request after a provider disconnect", () => {
+    expect(
+      decide(
+        { providerError: providerFailures.provider_disconnect },
+        {
+          shouldContinueAfterProviderDisconnect: true,
+          budgetTerminal: () => true,
+        },
+      ).attempt,
+    ).toBe(false);
   });
 
   it("keeps Stop, used retry and uncertain-tool reasons unchanged", () => {
@@ -780,6 +793,7 @@ describe("Agent final Pro/Max disconnect continuation", () => {
       ...overrides,
     });
     return agentFinalContinuation({
+      budgetTerminal: () => false,
       isTrustedBrowserHandoffReadFailure,
       isTerminalProviderStreamError,
       isRetriableProviderStreamDisconnectError,
@@ -806,6 +820,12 @@ describe("Agent final Pro/Max disconnect continuation", () => {
         { selectedModelOverride },
       );
       expect(genuine?.preservedCompletedToolCount).toBe(1);
+      expect(
+        continuation(
+          { providerError: providerFailures.provider_disconnect },
+          { selectedModelOverride, budgetTerminal: () => true },
+        ),
+      ).toBeUndefined();
       for (const failure of [local, wrappedLocal])
         expect(
           continuation({ providerError: failure }, { selectedModelOverride }),
@@ -1283,6 +1303,7 @@ const synthesize = (
     run.state.streamFinishReason,
   );
   synthesisSites[site]({
+    budgetTerminal: () => false,
     isTrustedBrowserHandoffReadFailure,
     isTerminalEmptyAssistantResponse,
     appendProviderEmptyResponseFailure,
@@ -1448,6 +1469,7 @@ describe("Agent finish continuation terminal reporting", () => {
     "reports the final leg only for a failed continuation (%s, attempted %s, %s)",
     (streamFinishReason, finishContinuationAttempted, outcome, expected) => {
       const finalization = classify({
+        budgetTerminal: () => false,
         state: { streamFinishReason },
         isTrustedBrowserHandoffReadFailure,
         classifyAgentRetryFinalization,

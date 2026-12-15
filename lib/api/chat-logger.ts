@@ -1444,6 +1444,7 @@ export function captureToolCalls({
 export type AgentRunOutcome = "success" | "aborted" | "error";
 
 export type AgentAbortSource =
+  | "budget_wrapup"
   | "budget_exhausted"
   | "agent_spend_cap"
   | "elapsed_timeout"
@@ -1461,6 +1462,7 @@ export function resolveAgentAbortSource({
   stoppedDueToAgentRunSpendCap = false,
   stoppedDueToElapsedTimeout = false,
   userStopRequested = false,
+  budgetWrapUp = false,
   requestCancelled = false,
   stopSource,
 }: {
@@ -1469,6 +1471,7 @@ export function resolveAgentAbortSource({
   stoppedDueToAgentRunSpendCap?: boolean;
   stoppedDueToElapsedTimeout?: boolean;
   userStopRequested?: boolean;
+  budgetWrapUp?: boolean;
   requestCancelled?: boolean;
   stopSource?: import("@/lib/chat/agent-stop-signal").AgentStopSignalSource;
 }): AgentAbortSource | undefined {
@@ -1483,6 +1486,7 @@ export function resolveAgentAbortSource({
   if (stopSource === "approval_timeout") return "approval_timeout";
   if (userStopRequested) return "user_stop";
   if (requestCancelled) return "request_cancel";
+  if (budgetWrapUp) return "budget_wrapup";
   return "unknown";
 }
 
@@ -1545,6 +1549,8 @@ type AgentCompletionAnalyticsArgs = {
   hadSummarization?: boolean;
   isAutoContinue?: boolean;
   stepLimitTelemetry?: AgentStepLimitTelemetry;
+  budgetFinishAssignment?: boolean | null;
+  budgetFinishResult?: "model" | "fallback";
   experiment?: ExperimentAnalyticsContext;
   upstreamProvider?: string;
   providerErrorProvider?: string;
@@ -1627,6 +1633,8 @@ export function captureAgentRun({
   hadSummarization,
   isAutoContinue,
   stepLimitTelemetry,
+  budgetFinishAssignment,
+  budgetFinishResult,
   experiment,
   upstreamProvider,
   providerErrorProvider,
@@ -1946,6 +1954,10 @@ export function captureAgentRun({
       ...(providerRecoveryServedModel && {
         provider_recovery_served_model: providerRecoveryServedModel,
       }),
+      ...(budgetFinishAssignment !== undefined && {
+        budget_finish_assignment: budgetFinishAssignment ?? "unknown",
+        budget_finish_result: budgetFinishResult,
+      }),
       ...(stepLimitTelemetry && {
         step_limit_telemetry_version: stepLimitTelemetry.version,
         configured_max_steps: stepLimitTelemetry.configuredMaxSteps,
@@ -2215,6 +2227,8 @@ export function captureAgentCompletionAnalytics(
     hadSummarization: args.hadSummarization,
     isAutoContinue: args.isAutoContinue,
     stepLimitTelemetry: args.stepLimitTelemetry,
+    budgetFinishAssignment: args.budgetFinishAssignment,
+    budgetFinishResult: args.budgetFinishResult,
     experiment: args.experiment,
     upstreamProvider: args.upstreamProvider,
     providerErrorProvider: args.providerErrorProvider,
