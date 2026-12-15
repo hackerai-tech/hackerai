@@ -623,6 +623,19 @@ function desktopCommandOriginLabel(
     : "unattributed";
 }
 
+function desktopErrorOriginEvent(message: string, cancelRequested: boolean) {
+  if (message === STOP_UNCONFIRMED_MESSAGE)
+    return "desktop_stop_unconfirmed_origin";
+  // Cancellation still wins settlement. Only the stop refusal is evidence
+  // about subsequent calls on this sandbox.
+  if (cancelRequested) return;
+  if (
+    NATIVE_RECEIVER_ERROR_CLASSES.get(message) ===
+    "authorization_send_unavailable"
+  )
+    return "desktop_authorization_error_origin";
+}
+
 /** Worker-only markers for calls to toNativePath. Never sent to the host. */
 const PATH_CONVERSION_SOURCES = {
   path_conversion_file_relay_probe: "file_relay_probe",
@@ -822,8 +835,10 @@ export class CentrifugoSandbox extends EventEmitter {
   >();
   private readonly reportedNativePathFailures =
     new Set<NativePathResolutionFailure>();
-  // Per sandbox, keyed only by the closed caller and probe labels below.
-  private readonly authorizationErrorCounts = new Map<string, number>();
+  // Per sandbox, keyed by event and fixed caller and probe labels.
+  private readonly desktopErrorOriginCounts = new Map<string, number>();
+  // Diagnostic history only. This never controls admission or retries.
+  private observedDesktopStopRefusal = false;
   /** The owning run's live host readiness, checked before each publication. */
   private dispatchGate?: DesktopDispatchGate;
   /** Commands whose execution publication began and that have not settled. */
@@ -1611,6 +1626,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           false,
         );
       }
+      // Concurrent commands can finish after a refusal even if they started before it.
+      const startedAfterStopRefusal = this.observedDesktopStopRefusal;
       const commandId = crypto.randomUUID();
       const timeout = opts?.timeoutMs ?? 30000;
       const isolated = this.supportsOperationChannels();
@@ -2279,20 +2296,6 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               }
               break;
             case "error":
-              if (cancelRequested) {
-                // A terminal can race the cancel result (including native Stop).
-                // Retain the receiver for its sequenced ACK just as on completion.
-                if (!terminalReceived) {
-                  terminalReceived = true;
-                  diagnostics.terminal(message.type);
-                }
-                terminalReceivedDuringCancellation = true;
-                completeTerminal = resolveCanceled;
-                if (acknowledgedOutput && sequence !== undefined)
-                  void sendOutputCursor("command_output_ack");
-                else resolveCanceled();
-                break;
-              }
               const desktopFields =
                 this.connectionInfo.isDesktop === true
                   ? {
@@ -2302,51 +2305,68 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                         desktopSetupProbeFields(setupProbe)),
                     }
                   : undefined;
-              console.warn(
-                "[local-command]",
-                JSON.stringify({
-                  event: "local_command_error_received",
-                  service: "web",
-                  command_id: commandId,
-                  connection_id: this.connectionInfo.connectionId,
-                  stdout_length: stdout.length,
-                  stderr_length: stderr.length,
-                  message: message.message,
-                  ...desktopFields,
-                }),
-              );
+              if (!cancelRequested) {
+                console.warn(
+                  "[local-command]",
+                  JSON.stringify({
+                    event: "local_command_error_received",
+                    service: "web",
+                    command_id: commandId,
+                    connection_id: this.connectionInfo.connectionId,
+                    stdout_length: stdout.length,
+                    stderr_length: stderr.length,
+                    message: message.message,
+                    ...desktopFields,
+                  }),
+                );
+              }
               if (terminalReceived) break;
               terminalReceived = true;
               diagnostics.terminal(message.type);
               // Long runs can exhaust the worker trace before a burst starts.
               // Sample the first failure and repeats per caller for exact joins
               // to Desktop settlements, without forwarding the error text.
-              if (
+              const originEvent =
                 desktopFields &&
-                NATIVE_RECEIVER_ERROR_CLASSES.get(message.message) ===
-                  "authorization_send_unavailable"
-              ) {
+                desktopErrorOriginEvent(message.message, cancelRequested);
+              if (originEvent) {
+                const stopRefusal =
+                  originEvent === "desktop_stop_unconfirmed_origin";
+                if (stopRefusal) this.observedDesktopStopRefusal = true;
                 try {
-                  const key = JSON.stringify(desktopFields);
+                  const key = JSON.stringify([originEvent, desktopFields]);
                   const occurrence =
-                    (this.authorizationErrorCounts.get(key) ?? 0) + 1;
+                    (this.desktopErrorOriginCounts.get(key) ?? 0) + 1;
                   if (occurrence <= 32)
-                    this.authorizationErrorCounts.set(key, occurrence);
+                    this.desktopErrorOriginCounts.set(key, occurrence);
                   if (
                     occurrence === 1 ||
                     occurrence === 8 ||
                     occurrence === 32
                   ) {
-                    phLogger.info("desktop_authorization_error_origin", {
+                    phLogger.info(originEvent, {
                       diagnostic_version: 1,
                       command_id: commandId,
                       occurrence,
+                      ...(stopRefusal && {
+                        started_after_stop_refusal_v1: startedAfterStopRefusal,
+                      }),
                       ...desktopFields,
                     });
                   }
                 } catch {
                   // A diagnostic failure must not prevent delivery or the terminal ACK.
                 }
+              }
+              if (cancelRequested) {
+                // A terminal can race the cancel result (including native Stop).
+                // Retain the receiver for its sequenced ACK just as on completion.
+                terminalReceivedDuringCancellation = true;
+                completeTerminal = resolveCanceled;
+                if (acknowledgedOutput && sequence !== undefined)
+                  void sendOutputCursor("command_output_ack");
+                else resolveCanceled();
+                break;
               }
               completeTerminal = () => {
                 if (settled) return;
