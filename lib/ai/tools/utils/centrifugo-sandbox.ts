@@ -623,9 +623,12 @@ function desktopCommandOriginLabel(
     : "unattributed";
 }
 
-function desktopErrorOriginEvent(message: string) {
+function desktopErrorOriginEvent(message: string, cancelRequested: boolean) {
   if (message === STOP_UNCONFIRMED_MESSAGE)
     return "desktop_stop_unconfirmed_origin";
+  // Cancellation still wins settlement. Only the stop refusal is evidence
+  // about subsequent calls on this sandbox.
+  if (cancelRequested) return;
   if (
     NATIVE_RECEIVER_ERROR_CLASSES.get(message) ===
     "authorization_send_unavailable"
@@ -2293,20 +2296,6 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               }
               break;
             case "error":
-              if (cancelRequested) {
-                // A terminal can race the cancel result (including native Stop).
-                // Retain the receiver for its sequenced ACK just as on completion.
-                if (!terminalReceived) {
-                  terminalReceived = true;
-                  diagnostics.terminal(message.type);
-                }
-                terminalReceivedDuringCancellation = true;
-                completeTerminal = resolveCanceled;
-                if (acknowledgedOutput && sequence !== undefined)
-                  void sendOutputCursor("command_output_ack");
-                else resolveCanceled();
-                break;
-              }
               const desktopFields =
                 this.connectionInfo.isDesktop === true
                   ? {
@@ -2316,19 +2305,21 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                         desktopSetupProbeFields(setupProbe)),
                     }
                   : undefined;
-              console.warn(
-                "[local-command]",
-                JSON.stringify({
-                  event: "local_command_error_received",
-                  service: "web",
-                  command_id: commandId,
-                  connection_id: this.connectionInfo.connectionId,
-                  stdout_length: stdout.length,
-                  stderr_length: stderr.length,
-                  message: message.message,
-                  ...desktopFields,
-                }),
-              );
+              if (!cancelRequested) {
+                console.warn(
+                  "[local-command]",
+                  JSON.stringify({
+                    event: "local_command_error_received",
+                    service: "web",
+                    command_id: commandId,
+                    connection_id: this.connectionInfo.connectionId,
+                    stdout_length: stdout.length,
+                    stderr_length: stderr.length,
+                    message: message.message,
+                    ...desktopFields,
+                  }),
+                );
+              }
               if (terminalReceived) break;
               terminalReceived = true;
               diagnostics.terminal(message.type);
@@ -2336,7 +2327,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               // Sample the first failure and repeats per caller for exact joins
               // to Desktop settlements, without forwarding the error text.
               const originEvent =
-                desktopFields && desktopErrorOriginEvent(message.message);
+                desktopFields &&
+                desktopErrorOriginEvent(message.message, cancelRequested);
               if (originEvent) {
                 const stopRefusal =
                   originEvent === "desktop_stop_unconfirmed_origin";
@@ -2365,6 +2357,16 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 } catch {
                   // A diagnostic failure must not prevent delivery or the terminal ACK.
                 }
+              }
+              if (cancelRequested) {
+                // A terminal can race the cancel result (including native Stop).
+                // Retain the receiver for its sequenced ACK just as on completion.
+                terminalReceivedDuringCancellation = true;
+                completeTerminal = resolveCanceled;
+                if (acknowledgedOutput && sequence !== undefined)
+                  void sendOutputCursor("command_output_ack");
+                else resolveCanceled();
+                break;
               }
               completeTerminal = () => {
                 if (settled) return;

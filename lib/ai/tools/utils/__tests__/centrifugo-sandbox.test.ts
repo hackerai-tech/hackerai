@@ -7214,7 +7214,7 @@ describe("CentrifugoSandbox", () => {
           expect(originLogs()).toEqual([]);
         });
 
-        it("does not record a frame that raced cancellation", async () => {
+        it("does not sample an authorization failure that raced cancellation", async () => {
           const sandbox = desktop();
           const abortController = new AbortController();
           const promise = sandbox.commands.run(
@@ -7444,12 +7444,14 @@ describe("CentrifugoSandbox", () => {
         const failAcknowledged = async (
           sandbox: CentrifugoSandbox,
           message: string,
+          cancel?: AbortController,
+          origin: "terminal_tool" | "file_tool_helper" = "terminal_tool",
         ) => {
           const promise = sandbox.commands.run(
             "PRIVATE_COMMAND",
-            { timeoutMs: 5000 },
+            { timeoutMs: 5000, signal: cancel?.signal },
             undefined,
-            "terminal_tool",
+            origin,
           );
           await jest.advanceTimersByTimeAsync(0);
           const sub = mockSubscriptions.at(-1)!;
@@ -7461,6 +7463,10 @@ describe("CentrifugoSandbox", () => {
             data: { type: "operation_ready", commandId: id },
           });
           await jest.advanceTimersByTimeAsync(0);
+          if (cancel) {
+            cancel.abort();
+            await jest.advanceTimersByTimeAsync(0);
+          }
           sub.emit("publication", {
             data: {
               commandId: id,
@@ -7472,9 +7478,51 @@ describe("CentrifugoSandbox", () => {
           const result = await promise;
           return {
             result,
+            commandId: id,
             published: sub.publish.mock.calls.map(([message]) => message.type),
           };
         };
+
+        it("remembers a stop refusal during cancellation and still acknowledges it", async () => {
+          const sandbox = windowsDesktop(true, undefined, true);
+          const canceled = await failAcknowledged(
+            sandbox,
+            STOP,
+            new AbortController(),
+          );
+          expect(canceled.published).toContain("command_cancel");
+          expect(canceled.published).toContain("command_output_ack");
+          expect(canceled.result).toEqual({
+            exitCode: 130,
+            stdout: "",
+            stderr: "",
+          });
+          expect(sandbox.isDesktopStopUnconfirmedResult(canceled.result)).toBe(
+            false,
+          );
+
+          const later = await failAcknowledged(
+            sandbox,
+            STOP,
+            undefined,
+            "file_tool_helper",
+          );
+          expect(sandbox.isDesktopStopUnconfirmedResult(later.result)).toBe(
+            true,
+          );
+          expect(
+            stopLogs().map(([, fields]) => [
+              fields.command_id,
+              fields.occurrence,
+              fields.started_after_stop_refusal_v1,
+            ]),
+          ).toEqual([
+            [canceled.commandId, 1, false],
+            [later.commandId, 1, true],
+          ]);
+          expect(originLogs()).toEqual([]);
+        });
+
         const terminals = [
           [
             "unacknowledged",
