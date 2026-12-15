@@ -1,6 +1,12 @@
-import { getLocalFileRequestFailure } from "./local-sandbox-errors";
+import { parseDesktopFileFailure } from "@/lib/centrifugo/desktop-file-errors";
+import { IncompleteFileWriteError } from "./incomplete-file-write";
+import {
+  getLocalFileRequestFailure,
+  LocalFileRequestError,
+} from "./local-sandbox-errors";
 import {
   checkpointCloudErrorContext,
+  checkpointFailureOrigin,
   classifyPersistenceFailure as classifyTerminalOutputPersistenceFailure,
   isDesktopTerminalWriteBlocked,
   persistenceCommandError,
@@ -139,6 +145,32 @@ function directoryFailureContext(error: unknown) {
   }
 }
 
+// A chunked write wraps the relay error once. Its cause can explain the
+// failure, but cannot tell us how much of the file reached disk.
+function desktopWriteFailureContext(error: unknown) {
+  try {
+    const chunked = error instanceof IncompleteFileWriteError;
+    let source = error;
+    if (chunked) {
+      const cause = Object.getOwnPropertyDescriptor(error, "cause");
+      if (!cause || !("value" in cause)) return;
+      source = cause.value;
+    }
+    const fileFailure =
+      source instanceof LocalFileRequestError &&
+      source.failure === "native_error"
+        ? parseDesktopFileFailure(source.fileFailure)
+        : undefined;
+    return {
+      desktop_output_chunked_v1: chunked,
+      desktop_output_write_origin_v1: checkpointFailureOrigin(source),
+      ...(fileFailure && { desktop_output_file_failure_v1: fileFailure }),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 const emitPersistenceFailure = (args: {
   sandbox: AnySandbox;
   error?: unknown;
@@ -183,6 +215,12 @@ const emitPersistenceFailure = (args: {
         : args.failureCategory,
     failure_stage: args.failureStage,
     ...cloudContext,
+    ...(args.provider === "desktop" &&
+      args.result === "failed" &&
+      args.retryDecision === "retried" &&
+      args.failureStage === "write_output" &&
+      args.failureCategory === "unknown" &&
+      desktopWriteFailureContext(args.error)),
     ...(args.provider === "e2b" &&
       args.failureStage === "ensure_directory" &&
       args.failureCategory === "unknown" &&
