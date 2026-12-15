@@ -7468,15 +7468,18 @@ describe("CentrifugoSandbox", () => {
 
           describe("shell detection for a native file operation", () => {
             const FILE_OPS = {
-              file_read: (sandbox: CentrifugoSandbox) =>
-                sandbox.files.read("/tmp/PRIVATE_PATH_CANARY.txt"),
-              file_write: (sandbox: CentrifugoSandbox) =>
-                sandbox.files.write(
-                  "/tmp/PRIVATE_PATH_CANARY.txt",
-                  "PRIVATE_CONTENT_CANARY",
-                ),
-              file_list: (sandbox: CentrifugoSandbox) =>
-                sandbox.files.list("/tmp/PRIVATE_PATH_CANARY"),
+              file_read: (
+                sandbox: CentrifugoSandbox,
+                path = "/tmp/PRIVATE_PATH_CANARY.txt",
+              ) => sandbox.files.read(path),
+              file_write: (
+                sandbox: CentrifugoSandbox,
+                path = "/tmp/PRIVATE_PATH_CANARY.txt",
+              ) => sandbox.files.write(path, "PRIVATE_CONTENT_CANARY"),
+              file_list: (
+                sandbox: CentrifugoSandbox,
+                path = "/tmp/PRIVATE_PATH_CANARY",
+              ) => sandbox.files.list(path),
             } as const;
             type FileOp = keyof typeof FILE_OPS;
             const privateText = /PRIVATE|\/tmp|BASH_VERSION|echo|cygpath|C:\\/;
@@ -7487,9 +7490,10 @@ describe("CentrifugoSandbox", () => {
               sandbox: CentrifugoSandbox,
               op: FileOp,
               message = STOP,
+              path?: string,
             ) => {
               const before = mockSubscriptions.length;
-              const pending = FILE_OPS[op](sandbox).then(
+              const pending = FILE_OPS[op](sandbox, path).then(
                 () => {
                   throw new Error("file operation resolved");
                 },
@@ -7520,7 +7524,7 @@ describe("CentrifugoSandbox", () => {
                 ),
               ).toHaveLength(1);
               expect(JSON.stringify(sub.publish.mock.calls)).not.toMatch(
-                /desktop_|occurrence|diagnostic_version|shell_caller|file_(read|write|list)/,
+                /desktop_|occurrence|diagnostic_version|shell_caller|file_(read|write|list)|artifact|write_|"(execution_records|full_output|agent_transcripts|other)"/,
               );
               return { error, commandId: commandId as string };
             };
@@ -7528,6 +7532,13 @@ describe("CentrifugoSandbox", () => {
               desktop_command_origin_v1: "sandbox_setup",
               desktop_setup_probe_v1: "shell_detection",
             };
+            // Only a write's own request path adds its lexical artifact hint.
+            const callerFields = (op: FileOp, artifact = "other") => ({
+              desktop_shell_caller_v1: op,
+              ...(op === "file_write" && {
+                desktop_artifact_path_v1: artifact,
+              }),
+            });
 
             it.each(Object.keys(FILE_OPS) as FileOp[])(
               "names %s on the sampled stop refusal only",
@@ -7549,7 +7560,7 @@ describe("CentrifugoSandbox", () => {
                       occurrence: 1,
                       started_after_stop_refusal_v1: false,
                       ...probeFields,
-                      desktop_shell_caller_v1: op,
+                      ...callerFields(op),
                     },
                   ],
                 ]);
@@ -7596,7 +7607,7 @@ describe("CentrifugoSandbox", () => {
                       occurrence: n,
                       started_after_stop_refusal_v1: n > 1,
                       ...probeFields,
-                      desktop_shell_caller_v1: op,
+                      ...callerFields(op),
                     },
                   ]);
               }
@@ -7605,6 +7616,148 @@ describe("CentrifugoSandbox", () => {
               expect(errorWarnings()).toHaveLength(33);
               for (const warning of errorWarnings())
                 expect(warning).not.toHaveProperty("desktop_shell_caller_v1");
+            });
+
+            const ARTIFACT_PATHS = [
+              ["/tmp/terminal_execution_records", "execution_records"],
+              [
+                "/tmp/terminal_execution_records/PRIVATE_RUN/a.json",
+                "execution_records",
+              ],
+              ["/tmp/terminal_full_output/PRIVATE.txt", "full_output"],
+              ["/tmp/agent-transcripts/PRIVATE.jsonl", "agent_transcripts"],
+              // Prefix lookalikes keep only the generic value.
+              ["/tmp/terminal_execution_records_PRIVATE/a.json", "other"],
+              ["/tmp/terminal_full_output.PRIVATE", "other"],
+              ["/tmp/agent-transcripts-PRIVATE/a.jsonl", "other"],
+              ["/tmp/PRIVATE/terminal_full_output/a.txt", "other"],
+            ] as const;
+
+            it.each(ARTIFACT_PATHS)(
+              "adds the artifact hint for a write to %s as %s",
+              async (path, artifact) => {
+                const { error, commandId } = await refuseProbe(
+                  createDesktopSandbox(),
+                  "file_write",
+                  STOP,
+                  path,
+                );
+                expect(isDesktopStopUnconfirmed(error)).toBe(true);
+                expect(stopLogs()).toEqual([
+                  [
+                    STOP_EVENT,
+                    {
+                      diagnostic_version: 1,
+                      command_id: commandId,
+                      occurrence: 1,
+                      started_after_stop_refusal_v1: false,
+                      ...probeFields,
+                      desktop_shell_caller_v1: "file_write",
+                      desktop_artifact_path_v1: artifact,
+                    },
+                  ],
+                ]);
+                expect(JSON.stringify(stopLogs())).not.toMatch(privateText);
+                expect(errorWarnings()).toEqual([
+                  expect.objectContaining(probeFields),
+                ]);
+                expect(JSON.stringify(errorWarnings())).not.toMatch(
+                  /artifact|shell_caller|PRIVATE|\/tmp/,
+                );
+                expect(originLogs()).toEqual([]);
+              },
+            );
+
+            it.each(["file_read", "file_list"] as const)(
+              "never adds the artifact hint to %s",
+              async (op) => {
+                for (const [path] of ARTIFACT_PATHS)
+                  await refuseProbe(createDesktopSandbox(), op, STOP, path);
+                expect(stopLogs()).toHaveLength(ARTIFACT_PATHS.length);
+                for (const [, fields] of stopLogs())
+                  expect(fields).toMatchObject(callerFields(op));
+                expect(JSON.stringify(stopLogs())).not.toMatch(
+                  /artifact|PRIVATE|\/tmp/,
+                );
+              },
+            );
+
+            it("does not label a write root's shell probe", async () => {
+              // A native request path skips conversion; the project root
+              // under an artifact directory then needs the shell.
+              const { commandId } = await refuseProbe(
+                createDesktopSandbox("/tmp/terminal_execution_records"),
+                "file_write",
+                STOP,
+                "C:\\PRIVATE\\a.txt",
+              );
+              expect(stopLogs()).toEqual([
+                [
+                  STOP_EVENT,
+                  expect.objectContaining({
+                    command_id: commandId,
+                    desktop_shell_caller_v1: "file_write_root",
+                  }),
+                ],
+              ]);
+              expect(stopLogs()[0][1]).not.toHaveProperty(
+                "desktop_artifact_path_v1",
+              );
+            });
+
+            it("keeps one 1/8/32 sample counter across artifacts", async () => {
+              const sandbox = createDesktopSandbox();
+              const expected: unknown[] = [];
+              for (let n = 1; n <= 33; n++) {
+                // Each sample names a different artifact than the last.
+                const [path, artifact] =
+                  ARTIFACT_PATHS[
+                    n === 1 ? 0 : n === 8 ? 2 : n === 32 ? 4 : n % 8
+                  ];
+                const { commandId } = await refuseProbe(
+                  sandbox,
+                  "file_write",
+                  STOP,
+                  path,
+                );
+                if ([1, 8, 32].includes(n))
+                  expected.push([
+                    STOP_EVENT,
+                    {
+                      diagnostic_version: 1,
+                      command_id: commandId,
+                      occurrence: n,
+                      started_after_stop_refusal_v1: n > 1,
+                      ...probeFields,
+                      ...callerFields("file_write", artifact),
+                    },
+                  ]);
+              }
+              expect(stopLogs()).toEqual(expected);
+              expect(errorWarnings()).toHaveLength(33);
+              for (const warning of errorWarnings())
+                expect(warning).not.toHaveProperty("desktop_artifact_path_v1");
+            });
+
+            it("does not add the artifact hint to an authorization sample", async () => {
+              const { commandId } = await refuseProbe(
+                createDesktopSandbox(),
+                "file_write",
+                AUTH_UNAVAILABLE,
+                "/tmp/terminal_full_output/PRIVATE.txt",
+              );
+              expect(originLogs()).toEqual([
+                [
+                  EVENT,
+                  {
+                    diagnostic_version: 1,
+                    command_id: commandId,
+                    occurrence: 1,
+                    ...probeFields,
+                  },
+                ],
+              ]);
+              expect(stopLogs()).toEqual([]);
             });
 
             it.each(Object.keys(FILE_OPS) as FileOp[])(

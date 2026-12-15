@@ -713,7 +713,34 @@ const SHELL_CALLERS = {
   direct: "direct",
 } as const;
 
-export type DesktopShellCaller = keyof typeof SHELL_CALLERS;
+// Keep the path local to toNativePath. The shell probe can fail before
+// cygpath runs, so carry only the same lexical hint as the conversion guard.
+const WRITE_SHELL_ARTIFACTS = {
+  write_execution_records: "execution_records",
+  write_full_output: "full_output",
+  write_agent_transcripts: "agent_transcripts",
+  write_other: "other",
+} as const;
+
+export type DesktopShellCaller =
+  keyof typeof SHELL_CALLERS | keyof typeof WRITE_SHELL_ARTIFACTS;
+
+function desktopShellCallerFields(caller: unknown) {
+  if (typeof caller !== "string") return;
+  if (Object.hasOwn(WRITE_SHELL_ARTIFACTS, caller)) {
+    return {
+      desktop_shell_caller_v1: "file_write",
+      desktop_artifact_path_v1:
+        WRITE_SHELL_ARTIFACTS[caller as keyof typeof WRITE_SHELL_ARTIFACTS],
+    };
+  }
+  if (Object.hasOwn(SHELL_CALLERS, caller)) {
+    return {
+      desktop_shell_caller_v1:
+        SHELL_CALLERS[caller as keyof typeof SHELL_CALLERS],
+    };
+  }
+}
 
 export type DesktopSetupProbe =
   | DesktopPathConversionProbe
@@ -2366,10 +2393,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                         started_after_stop_refusal_v1: startedAfterStopRefusal,
                         ...(commandOrigin === "sandbox_setup" &&
                           setupProbe === "shell_detection" &&
-                          typeof shellCaller === "string" &&
-                          Object.hasOwn(SHELL_CALLERS, shellCaller) && {
-                            desktop_shell_caller_v1: SHELL_CALLERS[shellCaller],
-                          }),
+                          desktopShellCallerFields(shellCaller)),
                       }),
                       ...desktopFields,
                     });
@@ -2844,8 +2868,14 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     if (
       path.startsWith("/") &&
       !path.startsWith("//") &&
-      (await this.detectShell(signal, copyRole, undefined, setupProbe)) ===
-        "bash"
+      (await this.detectShell(
+        signal,
+        copyRole,
+        undefined,
+        setupProbe === "path_conversion_file_write_request_path"
+          ? `write_${desktopArtifactPath(path)}`
+          : setupProbe,
+      )) === "bash"
     ) {
       const cached = nativePaths?.get(path);
       if (cached !== undefined) return cached;
