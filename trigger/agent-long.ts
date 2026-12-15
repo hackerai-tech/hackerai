@@ -114,7 +114,7 @@ import {
 import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert";
 
 import { systemPrompt } from "@/lib/system-prompt";
-import { getResumeSection } from "@/lib/system-prompt/resume";
+import { prepareAgentResumeMessages } from "./agent-resume-messages";
 import { createTools } from "@/lib/ai/tools";
 import { createWaitForUserTool } from "@/lib/ai/tools/wait-for-user";
 
@@ -3815,15 +3815,11 @@ export const agentLongTask = task({
               );
             }
 
-            const resumeContext = regenerate
-              ? ""
-              : getResumeSection(chat?.finish_reason, resumeTrigger);
-            if (resumeContext) {
-              finalMessages = appendSystemReminderToLastUserMessage(
-                finalMessages,
-                resumeContext,
-              );
-            }
+            finalMessages = prepareAgentResumeMessages(
+              finalMessages,
+              payload,
+              chat?.finish_reason,
+            );
 
             const noteInjectionOpts = {
               userId,

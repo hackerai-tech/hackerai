@@ -19,7 +19,9 @@ export const getResumeSection = (
     return `<resume_context>
 The previous Agent run stopped because its local computer connection was lost.
 ${resumedBy} Do not restart completed work.
-A command that was running when the connection disappeared may have completed or may still be running.
+A command that was running when the connection disappeared may have completed or may still be running. It also may have been terminated during a reload.
+A missing process, lost tracking, partial output or an earlier completion claim cannot establish success. Only report success with a confirmed successful exit or a verified intended effect.
+Follow the user's explicit instructions for interruption or reconnection, including any limits on further commands.
 Inspect its saved output and current state before taking further action. Never replay an uncertain mutation automatically.
 </resume_context>`;
   }
