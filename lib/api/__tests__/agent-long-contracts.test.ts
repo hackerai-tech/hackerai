@@ -2239,54 +2239,6 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(multimodalFallbackIdx).toBeGreaterThan(fallbackTelemetryIdx);
   });
 
-  test("agent stream applies per-step OpenRouter metadata cost before budget checks", () => {
-    const onStepFinishIdx = agentStreamRunnerSrc.indexOf(
-      "onStepFinish: async (",
-    );
-    const accumulateIdx = agentStreamRunnerSrc.indexOf(
-      "stepUsageCostIndex = ctx.usageTracker.accumulateStep",
-      onStepFinishIdx,
-    );
-    const extractIdx = agentStreamRunnerSrc.indexOf(
-      "const stepOpenRouterMetadata = extractOpenRouterMetadata",
-      accumulateIdx,
-    );
-    const setCostIdx = agentStreamRunnerSrc.indexOf(
-      "ctx.usageTracker.setAuthoritativeModelCostForStep(",
-      extractIdx,
-    );
-    const stepIndexArgIdx = agentStreamRunnerSrc.indexOf(
-      "stepUsageCostIndex",
-      setCostIdx,
-    );
-    const upstreamCostArgIdx = agentStreamRunnerSrc.indexOf(
-      "stepOpenRouterMetadata.openrouter_upstream_inference_cost",
-      stepIndexArgIdx,
-    );
-    const sandboxCostIdx = agentStreamRunnerSrc.indexOf(
-      "await ctx.getSandboxCostDollars?.()",
-      upstreamCostArgIdx,
-    );
-    const triggerRunCostIdx = agentStreamRunnerSrc.indexOf(
-      "ctx.getTriggerRunCostDollars?.() ?? 0",
-      sandboxCostIdx,
-    );
-    const budgetCostIdx = agentStreamRunnerSrc.indexOf(
-      "ctx.usageTracker.computeCostDollars(activeStepModelName) +",
-      triggerRunCostIdx,
-    );
-
-    expect(onStepFinishIdx).toBeGreaterThan(-1);
-    expect(accumulateIdx).toBeGreaterThan(onStepFinishIdx);
-    expect(extractIdx).toBeGreaterThan(accumulateIdx);
-    expect(setCostIdx).toBeGreaterThan(extractIdx);
-    expect(stepIndexArgIdx).toBeGreaterThan(setCostIdx);
-    expect(upstreamCostArgIdx).toBeGreaterThan(stepIndexArgIdx);
-    expect(sandboxCostIdx).toBeGreaterThan(upstreamCostArgIdx);
-    expect(triggerRunCostIdx).toBeGreaterThan(sandboxCostIdx);
-    expect(budgetCostIdx).toBeGreaterThan(triggerRunCostIdx);
-  });
-
   test("agent stream uses finish-step raw usage as OpenRouter metadata cost fallback", () => {
     const finishStepsIdx = agentStreamRunnerSrc.indexOf(
       "const stepOpenRouterMetadatas = Array.isArray(finishMetadata.steps)",

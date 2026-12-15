@@ -189,7 +189,8 @@ jest.mock("@/lib/ai/tools/prompt-serialization", () => ({
   createPromptSerializationTools: () => ({}),
 }));
 jest.mock("@/lib/api/openrouter-metadata", () => ({
-  extractOpenRouterMetadata: () => ({}),
+  extractOpenRouterMetadata: jest.requireActual("@/lib/api/openrouter-metadata")
+    .extractOpenRouterMetadata,
   extractOpenRouterMetadataFromError: () => ({}),
   fetchOpenRouterGenerationMetadata: async () => ({}),
   mergeOpenRouterMetadata: () => ({}),
@@ -8863,17 +8864,21 @@ describe("createAgentStream repeated compaction", () => {
   });
 
   it.each([undefined, "abort", "abort-agent-run-spend-cap"] as const)(
-    "settles all runtime costs and attributes the shared budget stop (%s)",
+    "checks and settles per-step OpenRouter and runtime costs before the shared budget stop (%s)",
     async (decision) => {
       const checkAfterStep = jest.fn(() =>
         decision ? { type: decision, details: {} } : undefined,
       );
       const settleUsageAfterStep = jest.fn(async () => undefined);
-      const usageTracker = {
-        accumulateStep: jest.fn(() => 0),
-        setAuthoritativeModelCostForStep: jest.fn(),
-        computeCostDollars: jest.fn(() => 0.2),
-      };
+      const { UsageTracker } = jest.requireActual<
+        typeof import("@/lib/usage-tracker")
+      >("@/lib/usage-tracker");
+      const usageTracker = new UsageTracker();
+      // The new receipt must apply to this step, not overwrite the prior one.
+      usageTracker.accumulateStep(
+        { raw: { cost_details: { upstream_inference_cost: 0.075 } } },
+        "test-model",
+      );
       const state = initAgentStreamState([uiMessage("initial", "Run a scan")], {
         usedTokens: 1_000,
         maxTokens: 128_000,
@@ -8888,7 +8893,7 @@ describe("createAgentStream repeated compaction", () => {
         createTestStreamContext({
           budgetMonitor: { checkAfterStep },
           abortController: stop.controller,
-          getSandboxCostDollars: () => 0.05,
+          getSandboxCostDollars: async () => 0.05,
           getTriggerRunCostDollars: () => 0.03,
           settleUsageAfterStep,
           summarizationTracker: {
@@ -8902,12 +8907,16 @@ describe("createAgentStream repeated compaction", () => {
       )) as any;
 
       await stream.onStepFinish({
-        usage: { inputTokens: 10, outputTokens: 5 },
+        usage: { inputTokens: 10, outputTokens: 5, raw: { cost: 0.025 } },
         response: { modelId: "test-model" },
-        providerMetadata: undefined,
+        providerMetadata: {
+          openrouter: { is_byok: true, upstream_inference_cost: 0.1 },
+        },
       });
 
-      expect(checkAfterStep).toHaveBeenCalledWith(0.28);
+      // Prior step + BYOK fee + inference + sandbox + Trigger.
+      expect(checkAfterStep.mock.calls).toEqual([[0.28]]);
+      expect(settleUsageAfterStep).toHaveBeenCalledTimes(1);
       expect(settleUsageAfterStep).toHaveBeenCalledWith({
         currentCostDollars: 0.28,
         sandboxCostDollars: 0.05,
