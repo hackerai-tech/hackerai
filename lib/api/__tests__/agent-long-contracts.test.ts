@@ -580,53 +580,6 @@ describe("agent-long free-run lock after an approval decision", () => {
   });
 });
 
-describe("agent stream runner — empty tool-input recovery", () => {
-  test("temporarily excludes tools when the doom-loop detector requests it", () => {
-    expect(agentStreamRunnerSrc).toMatch(/activeToolExclusions/);
-    expect(agentStreamRunnerSrc).toMatch(/getActiveToolsWithExclusions/);
-    expect(agentStreamRunnerSrc).toMatch(/getActiveToolsForRecovery/);
-    expect(agentStreamRunnerSrc).toMatch(
-      /event:\s*"doom_loop_tool_exclusion_recovery"/,
-    );
-
-    const recoveryIdx = agentStreamRunnerSrc.indexOf(
-      "const loopRecovery = getDoomLoopRecovery(steps, steps.length)",
-    );
-    const summarizationIdx = agentStreamRunnerSrc.indexOf(
-      "runSummarizationStep({",
-    );
-    const summarizedActiveToolsIdx = agentStreamRunnerSrc.indexOf(
-      "const activeTools = enforceParentGateTool(",
-      summarizationIdx,
-    );
-    const normalContinuationIdx = agentStreamRunnerSrc.indexOf(
-      "let currentMessages = rollingModelMessages",
-      summarizedActiveToolsIdx,
-    );
-    const normalActiveToolsIdx = agentStreamRunnerSrc.indexOf(
-      "const activeTools = enforceParentGateTool(",
-      normalContinuationIdx,
-    );
-    const summarizedNudgeIdx = agentStreamRunnerSrc.indexOf(
-      "loopRecovery.nudge",
-      summarizationIdx,
-    );
-
-    expect(recoveryIdx).toBeGreaterThan(-1);
-    expect(summarizationIdx).toBeGreaterThan(recoveryIdx);
-    expect(summarizedActiveToolsIdx).toBeGreaterThan(summarizationIdx);
-    expect(normalContinuationIdx).toBeGreaterThan(summarizedActiveToolsIdx);
-    expect(normalActiveToolsIdx).toBeGreaterThan(normalContinuationIdx);
-    expect(summarizedNudgeIdx).toBeGreaterThan(summarizationIdx);
-    expect(agentStreamRunnerSrc).toMatch(
-      /getActiveToolsWithExclusions\(recovery\.excludedTools\)/,
-    );
-    expect(agentStreamRunnerSrc).toMatch(
-      /enforceParentGateTool\([\s\S]*?getActiveToolsForRecovery\(loopRecovery\)/,
-    );
-  });
-});
-
 describe("agent-long chat UI — completion reconciliation", () => {
   test("polls status without minting tokens and clears useChat state after backend completion", () => {
     const reconciliationStart = chatComponentSrc.indexOf(
@@ -1657,10 +1610,9 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     for (const source of [chatHandlerSrc, taskSrc]) {
       expect(source).toMatch(/getAgentAutoContinueStopSource\(\{/);
       expect(source).toMatch(/finishReason:\s*state\.streamFinishReason/);
-      expect(source).toMatch(
-        /if \(\s*(?:!activeGoal\s*&&\s*)?autoContinueStopSource[\s\S]{0,100}!isAutomaticContinuation\s*\) \{\s*writeAutoContinue/,
-      );
+      // The caller gates themselves run in browser-read-provider-admission.test.ts.
       expect(source).toMatch(/writeAutoContinue\(writer\)/);
+      expect(source).toMatch(/agent_auto_continue_signaled/);
       expect(source).toMatch(/agent_auto_continue_suppressed/);
     }
   });
@@ -1907,7 +1859,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     // Only a retriable disconnect, a failed Bedrock leg, or a failed first
     // paid provider-skip leg continues.
     expect(taskSrc).toMatch(
-      /const nextContinuation\s*=\s*!isTrustedBrowserHandoffReadFailure\(\s*streamError,\s*state\.providerError,\s*\) &&\s*\(\(isTerminalProviderStreamError\(state\) &&[\s\S]{0,200}\|\|\s*bedrockRecoveryFailed \|\|\s*paidProviderSkipFailed\) &&\s*!hasUncertainProviderToolOutcome\(\s*retryAssistantParts/,
+      /const nextContinuation\s*=\s*!budgetTerminal\(\) &&\s*!isTrustedBrowserHandoffReadFailure\(\s*streamError,\s*state\.providerError,\s*\) &&\s*\(\(isTerminalProviderStreamError\(state\) &&[\s\S]{0,200}\|\|\s*bedrockRecoveryFailed \|\|\s*paidProviderSkipFailed\) &&\s*!hasUncertainProviderToolOutcome\(\s*retryAssistantParts/,
     );
     expect(taskSrc).toMatch(
       /const paidProviderSkipFailed\s*=\s*paidProviderSkip &&\s*recoveryLeg === 1 &&\s*isTerminalProviderStreamError\(state\);/,
@@ -2036,12 +1988,6 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(taskSrc.slice(hiddenMessage, history)).toMatch(/isHidden: true/);
   });
 
-  test("persistent goals suppress the separate client auto-continue loop", () => {
-    expect(taskSrc).toMatch(
-      /if \(\s*!activeGoal\s*&&\s*autoContinueStopSource[\s\S]{0,100}!isAutomaticContinuation\s*\) \{\s*writeAutoContinue/,
-    );
-  });
-
   test("persistent goals keep the system prompt immutable and pass saved goal state once at the latest user turn", () => {
     expect(taskSrc).toContain("const currentSystemPrompt = baseSystemPrompt;");
     const goalDeliveryIdx = taskSrc.indexOf(
@@ -2054,17 +2000,6 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       "verificationCommand: activeGoal.verificationCommand",
     );
     expect(slice).toContain("verifiedCriteria: activeGoal.evidence");
-  });
-
-  test("direct context-limit finish reasons trigger auto-continue in both agent paths", () => {
-    for (const source of [taskSrc, chatHandlerSrc]) {
-      expect(source).toMatch(/getAgentAutoContinueStopSource\(\{/);
-      expect(source).toMatch(/autoContinueStopSource/);
-      expect(source).toMatch(
-        /if \(\s*(?:!activeGoal\s*&&\s*)?autoContinueStopSource[\s\S]{0,100}!isAutomaticContinuation\s*\) \{\s*writeAutoContinue/,
-      );
-      expect(source).toMatch(/agent_auto_continue_signaled/);
-    }
   });
 
   test("provider stream errors with reasoning-only output can retry on fallback", () => {
@@ -2251,54 +2186,6 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(abortStateIdx).toBeGreaterThan(-1);
     expect(fallbackTelemetryIdx).toBeGreaterThan(abortStateIdx);
     expect(multimodalFallbackIdx).toBeGreaterThan(fallbackTelemetryIdx);
-  });
-
-  test("agent stream applies per-step OpenRouter metadata cost before budget checks", () => {
-    const onStepFinishIdx = agentStreamRunnerSrc.indexOf(
-      "onStepFinish: async (",
-    );
-    const accumulateIdx = agentStreamRunnerSrc.indexOf(
-      "stepUsageCostIndex = ctx.usageTracker.accumulateStep",
-      onStepFinishIdx,
-    );
-    const extractIdx = agentStreamRunnerSrc.indexOf(
-      "const stepOpenRouterMetadata = extractOpenRouterMetadata",
-      accumulateIdx,
-    );
-    const setCostIdx = agentStreamRunnerSrc.indexOf(
-      "ctx.usageTracker.setAuthoritativeModelCostForStep(",
-      extractIdx,
-    );
-    const stepIndexArgIdx = agentStreamRunnerSrc.indexOf(
-      "stepUsageCostIndex",
-      setCostIdx,
-    );
-    const upstreamCostArgIdx = agentStreamRunnerSrc.indexOf(
-      "stepOpenRouterMetadata.openrouter_upstream_inference_cost",
-      stepIndexArgIdx,
-    );
-    const sandboxCostIdx = agentStreamRunnerSrc.indexOf(
-      "await ctx.getSandboxCostDollars?.()",
-      upstreamCostArgIdx,
-    );
-    const triggerRunCostIdx = agentStreamRunnerSrc.indexOf(
-      "ctx.getTriggerRunCostDollars?.() ?? 0",
-      sandboxCostIdx,
-    );
-    const budgetCostIdx = agentStreamRunnerSrc.indexOf(
-      "ctx.usageTracker.computeCostDollars(activeStepModelName) +",
-      triggerRunCostIdx,
-    );
-
-    expect(onStepFinishIdx).toBeGreaterThan(-1);
-    expect(accumulateIdx).toBeGreaterThan(onStepFinishIdx);
-    expect(extractIdx).toBeGreaterThan(accumulateIdx);
-    expect(setCostIdx).toBeGreaterThan(extractIdx);
-    expect(stepIndexArgIdx).toBeGreaterThan(setCostIdx);
-    expect(upstreamCostArgIdx).toBeGreaterThan(stepIndexArgIdx);
-    expect(sandboxCostIdx).toBeGreaterThan(upstreamCostArgIdx);
-    expect(triggerRunCostIdx).toBeGreaterThan(sandboxCostIdx);
-    expect(budgetCostIdx).toBeGreaterThan(triggerRunCostIdx);
   });
 
   test("agent stream uses finish-step raw usage as OpenRouter metadata cost fallback", () => {
@@ -2558,7 +2445,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
 
   test("the final Trigger recovery finalizes cancellation after linking its message", () => {
     expect(taskSrc).toMatch(
-      /await taskOutcomeSurvey\?\.linkMessage\(\s*finalRetryMessageId,?\s*\);\s*if \(userStopSignal\.signal\.aborted\) \{\s*await finalizeRetryStream\(\{\s*retryMessages,\s*retryAborted: true,\s*retryMessageId,\s*retryStartTime: fallbackStartTime,?\s*\}\);\s*return;\s*\}\s*const finalRetryResult =\s*await createStream\(finalRetryModel\)/,
+      /await taskOutcomeSurvey\?\.linkMessage\(\s*finalRetryMessageId,?\s*\);\s*if \(userStopSignal\.signal\.aborted\) \{\s*await finalizeRetryStream\(\{\s*retryProviderErrors,\s*retryMessages,\s*retryAborted: true,\s*retryMessageId,\s*retryStartTime: fallbackStartTime,?\s*\}\);\s*return;\s*\}\s*const finalRetryResult =\s*await createStream\(finalRetryModel\)/,
     );
   });
 

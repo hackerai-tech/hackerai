@@ -837,12 +837,26 @@ export const appendProviderEmptyResponseFailure = (
   messageId: string,
   writer: UIMessageStreamWriter,
 ): void => {
+  appendAgentInterruption(messages, messageId, writer, {
+    text: PROVIDER_EMPTY_RESPONSE_MESSAGE,
+    kind: "provider-empty",
+  });
+};
+
+export const appendAgentInterruption = (
+  messages: UIMessage[],
+  messageId: string,
+  writer: UIMessageStreamWriter,
+  { text, kind }: { text: string; kind: "provider-empty" | "budget" },
+): void => {
   const assistant = messages.findLast(
-    (message) => message.role === "assistant",
+    (message) =>
+      message.role === "assistant" &&
+      (kind === "provider-empty" || message.id === messageId),
   );
   const failurePart = {
     type: "text" as const,
-    text: PROVIDER_EMPTY_RESPONSE_MESSAGE,
+    text,
     state: "done" as const,
   };
   if (assistant) {
@@ -867,7 +881,7 @@ export const appendProviderEmptyResponseFailure = (
   } else {
     messages.push({ id: messageId, role: "assistant", parts: [failurePart] });
   }
-  const textId = `provider-empty-${messageId}`;
+  const textId = `${kind}-${messageId}`;
   writer.write({ type: "text-start", id: textId });
   writer.write({ type: "text-delta", id: textId, delta: failurePart.text });
   writer.write({ type: "text-end", id: textId });

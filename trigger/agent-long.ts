@@ -256,7 +256,12 @@ import {
   AGENT_RUNTIME_CHECKPOINT_FLAG,
   createAgentRuntimeCheckpoint,
   resolveAgentRuntimeCheckpointEnabled,
+  resolveAgentRunFlag,
 } from "@/lib/chat/agent-runtime-checkpoint";
+import {
+  AGENT_BUDGET_FINISH_FLAG,
+  finishAgentBudgetTurn,
+} from "@/lib/chat/agent-budget-handoff";
 import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
 import {
   evaluateFlashRouting,
@@ -2683,6 +2688,21 @@ export const agentLongTask = task({
       // Claimed goals checkpoint progress and continue across runs, including
       // past step limits. Do not add time- or limit-pressure prompts to
       // initial, resumed, or automatic goal runs.
+      // Start alongside the independent runtime check. A missing flag or slow
+      // decision must preserve the old loop and remain distinct from control.
+      const budgetFinishDecision =
+        activeGoal || payload.scheduledRun
+          ? undefined
+          : resolveAgentRunFlag({
+              signal: userStopSignal.signal,
+              loadDecision: () =>
+                getPostHogBooleanFlagDecisionForUser(
+                  AGENT_BUDGET_FINISH_FLAG,
+                  userId,
+                  undefined,
+                  { sendFeatureFlagEvents: false },
+                ),
+            });
       const runtimeCheckpoint = createAgentRuntimeCheckpoint({
         enabled:
           !activeGoal &&
@@ -3616,12 +3636,13 @@ export const agentLongTask = task({
                 s3Key?: string;
                 sizeBytes?: number;
               }>,
+              messageId = assistantMessageId,
             ) => {
               if (!fileMetadata || fileMetadata.length === 0) return;
               writer.write({
                 type: "data-file-metadata",
                 data: {
-                  messageId: assistantMessageId,
+                  messageId,
                   fileDetails: fileMetadata,
                 },
               });
@@ -4008,13 +4029,16 @@ export const agentLongTask = task({
                 stopSignal.abort("usage_settlement_uncovered"),
             });
 
-            const deductAccumulatedUsage = async () => {
+            const deductAccumulatedUsage = async (
+              terminalEmptyResponse = false,
+            ) => {
               try {
                 if (hasRecordedUsage) return;
-                // A failed local safety read ended this leg; a stale step
-                // finish reason must not admit it to completion judging.
+                // An empty answer or a failed local safety read can still have
+                // a stale "stop" until settlement resolves the final reason.
                 if (
                   activeGoal &&
+                  !terminalEmptyResponse &&
                   !userStopSignal.signal.aborted &&
                   !isTrustedBrowserHandoffReadFailure(state.providerError) &&
                   ["stop", "tool-calls"].includes(
@@ -4336,10 +4360,79 @@ export const agentLongTask = task({
                   followUpIds: steers.map((steer) => steer.id),
                 }),
             });
+            const budgetFinishAssignment = await budgetFinishDecision;
+            let budgetExposed = false;
+            const exposeBudgetFinish = (event: {
+              phase: "delivery" | "final" | "fallback";
+              reason: "step" | "usage";
+            }) => {
+              if (budgetExposed) return;
+              budgetExposed = true;
+              phLogger.event("agent_budget_finish_exposed", {
+                userId,
+                trigger_run_id: ctx.run.id,
+                chat_id: chatId,
+                subscription_tier: subscription,
+                flag_key: AGENT_BUDGET_FINISH_FLAG,
+                ...event,
+                $process_person_profile: false,
+              });
+            };
+            const budgetFinish =
+              budgetFinishAssignment === true
+                ? { onExposed: exposeBudgetFinish }
+                : undefined;
+            const budgetTerminal = () =>
+              !!budgetFinish &&
+              !!(
+                state.budgetFinishReason ||
+                state.stoppedDueToBudgetExhaustion ||
+                state.stoppedDueToStepLimit
+              );
+            // Both primary and recovery streams reconcile usage before publishing
+            // their terminal chunks. A late uncovered debit can also stop the run.
+            const publishBudgetHandoff = (
+              messages: UIMessage[],
+              messageId: string,
+            ) => {
+              if (
+                !budgetTerminal() ||
+                isTrustedBrowserHandoffReadFailure(
+                  streamError,
+                  state.providerError,
+                ) ||
+                isProviderContentFilterFinishReason(state.streamFinishReason) ||
+                isProviderContentFilterFinishReason(state.budgetStepFinish)
+              )
+                return;
+              const result = finishAgentBudgetTurn({
+                state,
+                messages,
+                messageId,
+                writer,
+                stopSource: stopSignal.source,
+                canceled: triggerSignal.aborted || !!manualResumeFinishReason(),
+                providerFailed: isTerminalProviderStreamError(state),
+                savedFiles: getFileAccumulator().getAll().length,
+                unfinishedTodos:
+                  getTodoManager().getRunMetrics()
+                    .currentRunUnfinishedTodoCount,
+              });
+              if (result === "fallback")
+                exposeBudgetFinish({
+                  phase: "fallback",
+                  reason: state.stoppedDueToBudgetExhaustion
+                    ? "usage"
+                    : (state.budgetFinishReason ?? "step"),
+                });
+              return result;
+            };
+
             // Shared runner context — immutable deps + platform hook.
             const streamCtx: AgentStreamContext = {
               runtimeCheckpoint,
               limitWrapUp,
+              budgetFinish,
               canRecoverBrowserHandoff,
               browserHandoffGoalObjective: activeGoal?.objective,
               getBrowserHandoffNotes,
@@ -4778,11 +4871,15 @@ export const agentLongTask = task({
               retryAborted,
               retryMessageId,
               retryStartTime,
+              retryProviderErrors,
             }: {
               retryMessages: UIMessage[];
               retryAborted: boolean;
               retryMessageId: string;
               retryStartTime: number;
+              retryProviderErrors: ReturnType<
+                typeof createProviderErrorDeferral
+              >;
             }) => {
               goalFinalMessages = retainGoalRunMessages(
                 goalFinalMessages,
@@ -4798,20 +4895,21 @@ export const agentLongTask = task({
               }
               // A failed local safety read already ended this leg; it is
               // neither a provider empty answer nor a finished continuation.
-              const finalization = isTrustedBrowserHandoffReadFailure(
-                state.providerError,
-              )
-                ? undefined
-                : classifyAgentRetryFinalization({
-                    messages: retryMessages.map((message) =>
-                      message.role === "assistant"
-                        ? stripAgentLongHeartbeatParts(message)
-                        : message,
-                    ),
-                    finishReason: state.streamFinishReason,
-                    finishContinuationAttempted,
-                    aborted: retryAborted || userStopSignal.signal.aborted,
-                  });
+              if (!budgetFinish) retryProviderErrors.release();
+              const finalization =
+                budgetTerminal() ||
+                isTrustedBrowserHandoffReadFailure(state.providerError)
+                  ? undefined
+                  : classifyAgentRetryFinalization({
+                      messages: retryMessages.map((message) =>
+                        message.role === "assistant"
+                          ? stripAgentLongHeartbeatParts(message)
+                          : message,
+                      ),
+                      finishReason: state.streamFinishReason,
+                      finishContinuationAttempted,
+                      aborted: retryAborted || userStopSignal.signal.aborted,
+                    });
               if (finalization === "finish_continuation_limit") {
                 appendAgentFinishContinuationLimit(
                   retryMessages,
@@ -4858,6 +4956,10 @@ export const agentLongTask = task({
               await deductAccumulatedUsage();
               // Billing settled above; the manual-resume boundary still wins.
               if (manualResume) state.streamFinishReason = manualResume;
+              const budgetFinishResult = !finalization
+                ? publishBudgetHandoff(retryMessages, retryMessageId)
+                : undefined;
+              if (!budgetFinishResult) retryProviderErrors.release();
               const outcome = retryAborted
                 ? "aborted"
                 : isTerminalProviderStreamError(state)
@@ -4865,6 +4967,8 @@ export const agentLongTask = task({
                   : "success";
               runReporting.captureTerminal(captureAgentCompletionAnalytics, {
                 responseMessageId: retryMessageId,
+                budgetFinishAssignment,
+                budgetFinishResult,
                 // The synthesized empty answer and other failures can both
                 // finish as "error". Preserve the final leg's distinction.
                 finishContinuationTerminalEmpty:
@@ -4876,6 +4980,7 @@ export const agentLongTask = task({
                   usageTracker.measurementProperties(selectedModel),
                 hasResponseContent:
                   outcome === "success" &&
+                  budgetFinishResult !== "fallback" &&
                   hasCompletedAssistantText(retryMessages, retryMessageId),
                 handledToolFailureCount,
                 abliteratedProviderSummary: abliteratedTelemetry?.getSummary(),
@@ -4896,6 +5001,9 @@ export const agentLongTask = task({
                     state.stoppedDueToAgentRunSpendCap,
                   stoppedDueToElapsedTimeout: state.stoppedDueToElapsedTimeout,
                   requestCancelled: triggerSignal.aborted,
+                  budgetWrapUp:
+                    budgetFinishResult === "fallback" &&
+                    state.budgetFinishReason === "usage",
                 }),
                 chatLogger,
                 selectedModel,
@@ -5005,7 +5113,11 @@ export const agentLongTask = task({
                   generationTimeMs: fallbackGenerationTimeMs,
                 },
               });
-              sendFileMetadataToStream(accumulatedFiles);
+              sendFileMetadataToStream(
+                accumulatedFiles,
+                budgetFinishResult ? retryMessageId : undefined,
+              );
+              retryProviderErrors.release();
               if (providerRecoveryAttempts > 0) {
                 const recoveryFields = {
                   userId,
@@ -5048,6 +5160,7 @@ export const agentLongTask = task({
                 );
               if (
                 !isRetryWithFallback &&
+                !budgetTerminal() &&
                 !userStopSignal.signal.aborted &&
                 !isTrustedBrowserHandoffReadFailure(error) &&
                 (shouldRecoverAbliterationApiError ||
@@ -5154,6 +5267,7 @@ export const agentLongTask = task({
             // once its retry is merged; otherwise they are published unchanged.
             // A failed local safety read is never recovered: publish it at once.
             const primaryProviderErrors = createProviderErrorDeferral({
+              deferAbort: budgetTerminal,
               publishImmediately: () =>
                 isTrustedBrowserHandoffReadFailure(state.providerError),
             });
@@ -5383,6 +5497,7 @@ export const agentLongTask = task({
                         !isRetryWithFallback &&
                         !hasTerminalProviderStreamError &&
                         !agentLongDurationExceeded &&
+                        !state.budgetFinishReason &&
                         !state.stoppedDueToStepLimit &&
                         !state.stoppedDueToTokenExhaustion &&
                         !state.stoppedDueToElapsedTimeout &&
@@ -5535,6 +5650,7 @@ export const agentLongTask = task({
                         // Provider recovery cannot repair a failed local
                         // browser safety read, whichever error recorded it.
                         hasCandidate:
+                          !budgetTerminal() &&
                           // A rejected context plan cannot fall through to the
                           // ordinary replay path for an empty provider response.
                           (!plannedGrokContextRecovery ||
@@ -6008,6 +6124,7 @@ export const agentLongTask = task({
                         // dropped only when the final retry is merged.
                         const retryProviderErrors = createProviderErrorDeferral(
                           {
+                            deferAbort: budgetTerminal,
                             publishImmediately: () =>
                               isTrustedBrowserHandoffReadFailure(
                                 state.providerError,
@@ -6085,6 +6202,7 @@ export const agentLongTask = task({
                               recoveryLeg === 1 &&
                               isTerminalProviderStreamError(state);
                             const nextContinuation =
+                              !budgetTerminal() &&
                               !isTrustedBrowserHandoffReadFailure(
                                 streamError,
                                 state.providerError,
@@ -6242,6 +6360,7 @@ export const agentLongTask = task({
                               );
                               if (userStopSignal.signal.aborted) {
                                 await finalizeRetryStream({
+                                  retryProviderErrors,
                                   retryMessages,
                                   retryAborted: true,
                                   retryMessageId,
@@ -6253,6 +6372,7 @@ export const agentLongTask = task({
                                 await createStream(finalRetryModel);
                               const finalRetryProviderErrors =
                                 createProviderErrorDeferral({
+                                  deferAbort: budgetTerminal,
                                   publishImmediately: () =>
                                     isTrustedBrowserHandoffReadFailure(
                                       state.providerError,
@@ -6299,8 +6419,8 @@ export const agentLongTask = task({
                               return;
                             }
 
-                            retryProviderErrors.release();
                             await finalizeRetryStream({
+                              retryProviderErrors,
                               retryMessages,
                               retryAborted,
                               retryMessageId,
@@ -6350,34 +6470,14 @@ export const agentLongTask = task({
                         return;
                       }
 
-                      // No recovery (success, declined or Stop): publish the
-                      // held terminal chunks before any trailing writes.
-                      primaryProviderErrors.release();
+                      // A budget handoff must reach the live stream before its terminal chunk.
+                      if (!budgetFinish) primaryProviderErrors.release();
                       stopLocalConnectionWatch?.();
                       const finalManualResume = manualResumeFinishReason();
                       if (finalManualResume) {
                         isAborted = true;
                         state.streamFinishReason = finalManualResume;
                       }
-                      // A failed local safety read is the terminal error; a
-                      // stale "stop" must not replace it with a provider empty answer.
-                      if (
-                        terminalEmptyResponse &&
-                        !isAborted &&
-                        !userStopSignal.signal.aborted &&
-                        !isTrustedBrowserHandoffReadFailure(state.providerError)
-                      ) {
-                        state.streamFinishReason = "error";
-                        state.providerError = new Error(
-                          "Provider completed without a usable answer",
-                        );
-                        appendProviderEmptyResponseFailure(
-                          finishedMessages,
-                          assistantMessageId,
-                          writer,
-                        );
-                      }
-
                       // User-initiated cancel via trigger.dev: clear finish reason
                       // so the client doesn't show spurious "going off course" messages.
                       if (
@@ -6410,11 +6510,36 @@ export const agentLongTask = task({
                       // Final reconciliation can change the finish reason to
                       // budget-exhausted; do it before analytics and
                       // persistence consume state.
-                      await deductAccumulatedUsage();
+                      await deductAccumulatedUsage(terminalEmptyResponse);
                       // Billing settled above; the manual-resume boundary
                       // still wins over a concurrent usage-limit reason.
                       if (finalManualResume)
                         state.streamFinishReason = finalManualResume;
+                      // A failed local safety read is the terminal error; a
+                      // stale "stop" must not replace it with a provider empty answer.
+                      if (
+                        terminalEmptyResponse &&
+                        !budgetTerminal() &&
+                        !isAborted &&
+                        !userStopSignal.signal.aborted &&
+                        !isTrustedBrowserHandoffReadFailure(state.providerError)
+                      ) {
+                        state.streamFinishReason = "error";
+                        state.providerError = new Error(
+                          "Provider completed without a usable answer",
+                        );
+                        appendProviderEmptyResponseFailure(
+                          finishedMessages,
+                          assistantMessageId,
+                          writer,
+                        );
+                      }
+
+                      const budgetFinishResult = publishBudgetHandoff(
+                        finishedMessages,
+                        assistantMessageId,
+                      );
+                      if (!budgetFinishResult) primaryProviderErrors.release();
                       const outcome = isAborted
                         ? "aborted"
                         : isTerminalProviderStreamError(state)
@@ -6424,11 +6549,14 @@ export const agentLongTask = task({
                         captureAgentCompletionAnalytics,
                         {
                           responseMessageId: assistantMessageId,
+                          budgetFinishAssignment,
+                          budgetFinishResult,
                           cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                           usageMeasurement:
                             usageTracker.measurementProperties(selectedModel),
                           hasResponseContent:
                             outcome === "success" &&
+                            budgetFinishResult !== "fallback" &&
                             hasCompletedAssistantText(
                               finishedMessages,
                               assistantMessageId,
@@ -6454,6 +6582,9 @@ export const agentLongTask = task({
                             stoppedDueToElapsedTimeout:
                               state.stoppedDueToElapsedTimeout,
                             requestCancelled: triggerSignal.aborted,
+                            budgetWrapUp:
+                              budgetFinishResult === "fallback" &&
+                              state.budgetFinishReason === "usage",
                           }),
                           chatLogger,
                           selectedModel,
@@ -6699,6 +6830,7 @@ export const agentLongTask = task({
 
                         sendFileMetadataToStream(accumulatedFiles);
                       }
+                      primaryProviderErrors.release();
 
                       // Don't auto-continue on elapsed timeout. Runs that hit
                       // their plan cap are large enough that the user should
@@ -6715,6 +6847,7 @@ export const agentLongTask = task({
                       goalFinishReason = state.streamFinishReason;
                       if (
                         !activeGoal &&
+                        !budgetTerminal() &&
                         autoContinueStopSource &&
                         !isAutomaticContinuation
                       ) {

@@ -31,7 +31,11 @@ const isAttemptTerminal = (chunk: UIMessageChunk) =>
  * for an arriving `error`, the attempt is released then and there.
  */
 export function createProviderErrorDeferral(
-  options: { publishImmediately?: () => boolean } = {},
+  options: {
+    publishImmediately?: () => boolean;
+    /** Hold the budget abort until the worker publishes the saved handoff. */
+    deferAbort?: () => boolean;
+  } = {},
 ) {
   let settlement: "pending" | "released" | "discarded" = "pending";
   let held: UIMessageChunk[] | undefined;
@@ -74,7 +78,11 @@ export function createProviderErrorDeferral(
             settle("released");
             controller.enqueue(chunk);
           } else if (held) held.push(chunk);
-          else if (settlement === "pending" && isAttemptTerminal(chunk))
+          else if (
+            settlement === "pending" &&
+            (isAttemptTerminal(chunk) ||
+              (chunk.type === "abort" && options.deferAbort?.()))
+          )
             held = [chunk];
           else if (settlement === "discarded" && isAttemptTerminal(chunk))
             return;

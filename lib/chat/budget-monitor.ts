@@ -9,6 +9,7 @@ import type {
 } from "@/types";
 import {
   billableCostDollarsToPoints,
+  calculateRawModelUsageCostDollars,
   POINTS_PER_DOLLAR,
 } from "@/lib/rate-limit";
 import { includedPointsToExtraUsagePoints } from "@/lib/rate-limit/usage-pricing";
@@ -94,6 +95,9 @@ export interface BudgetStopHeadroom {
   remainingPoints: number;
   /** Largest of the latest checked step costs, in points. */
   recentStepCostPoints: number;
+  /** Conservative next-step cost from the same window: the largest recent
+   * step, or the latest step plus its growth over the one before. */
+  nextStepCostPoints?: number;
   /** Projected included-usage percent after the latest checked step. */
   usedPercent: number;
 }
@@ -348,19 +352,74 @@ export class BudgetMonitor {
       : { type: "continue" };
   }
 
+  private nextStepCostPoints(): number {
+    const costs = this.recentStepCostsPoints;
+    const latest = costs.at(-1) ?? 0;
+    const growth = costs.length > 1 ? Math.max(0, latest - costs.at(-2)!) : 0;
+    return Math.max(0, ...costs, latest + growth);
+  }
+
   /**
-   * Distance to the usage stop after the latest checked step. Undefined before
+   * Prices a model request at the model's uncached input and output rates, in
+   * the points `checkAfterStep` charges. Unknown models use the conservative
+   * default rate card.
+   */
+  estimateModelRequestPoints({
+    modelName,
+    inputTokens,
+  }: {
+    modelName: string;
+    inputTokens: number;
+  }): { inputPoints: number; outputPointsPerToken: number } {
+    const PER_MILLION = 1_000_000;
+    return {
+      inputPoints: this.costDollarsToBudgetPoints(
+        calculateRawModelUsageCostDollars({
+          inputTokens,
+          outputTokens: 0,
+          modelName,
+        }),
+      ),
+      outputPointsPerToken:
+        this.costDollarsToBudgetPoints(
+          calculateRawModelUsageCostDollars({
+            inputTokens,
+            outputTokens: PER_MILLION,
+            modelName,
+          }) -
+            calculateRawModelUsageCostDollars({
+              inputTokens,
+              outputTokens: 0,
+              modelName,
+            }),
+        ) / PER_MILLION,
+    };
+  }
+
+  /**
+   * Pass the same cumulative run cost as checkAfterStep. Project only the
+   * increase in billed points since that check, without recording another
+   * step, advancing the trend, or emitting a billing warning. Undefined before
    * the first step, or when extra usage has no cap or balance that stops it.
    */
-  getStopHeadroom(): BudgetStopHeadroom | undefined {
-    const used = this.lastProjectedUsedPoints;
-    if (used === undefined) return undefined;
+  getStopHeadroom(currentCostDollars?: number): BudgetStopHeadroom | undefined {
+    if (this.lastProjectedUsedPoints === undefined) return undefined;
+    const additionalPoints =
+      currentCostDollars === undefined
+        ? 0
+        : Math.max(
+            0,
+            this.costDollarsToBudgetPoints(currentCostDollars) -
+              this.lastUsedSinceStartPoints,
+          );
+    const used = this.lastProjectedUsedPoints + additionalPoints;
     const overflowCapPoints = this.extraUsageOverflowCapPoints() ?? 0;
     if (!Number.isFinite(overflowCapPoints)) return undefined;
     if (this.snapshot.chargeAllUsage) {
       return {
         remainingPoints: overflowCapPoints - used,
         recentStepCostPoints: Math.max(0, ...this.recentStepCostsPoints),
+        nextStepCostPoints: this.nextStepCostPoints(),
         usedPercent:
           overflowCapPoints > 0 ? (used / overflowCapPoints) * 100 : 100,
       };
@@ -369,6 +428,7 @@ export class BudgetMonitor {
       remainingPoints:
         this.snapshot.monthlyLimitPoints + overflowCapPoints - used,
       recentStepCostPoints: Math.max(0, ...this.recentStepCostsPoints),
+      nextStepCostPoints: this.nextStepCostPoints(),
       usedPercent: (used / this.snapshot.monthlyLimitPoints) * 100,
     };
   }

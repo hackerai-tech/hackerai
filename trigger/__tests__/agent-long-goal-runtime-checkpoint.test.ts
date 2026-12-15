@@ -5,6 +5,7 @@ import { createActiveRuntimeBudget } from "@/lib/chat/active-runtime-budget";
 import {
   createAgentRuntimeCheckpoint,
   resolveAgentRuntimeCheckpointEnabled,
+  resolveAgentRunFlag,
 } from "@/lib/chat/agent-runtime-checkpoint";
 import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
 
@@ -29,6 +30,7 @@ function visit(node: ts.Node) {
           "agentLongMaxDurationMs",
           "activeGoal",
           "runtimeBudget",
+          "budgetFinishDecision",
           "runtimeCheckpoint",
           "limitWrapUp",
         ].includes(name)
@@ -46,7 +48,7 @@ function visit(node: ts.Node) {
   ts.forEachChild(node, visit);
 }
 visit(source);
-if (!claim || statements.size !== 7)
+if (!claim || statements.size !== 8)
   throw new Error("Worker goal/runtime setup not found");
 const body = ts.transpileModule(
   `return (async () => {
@@ -56,12 +58,14 @@ const body = ts.transpileModule(
     ${statements.get("activeGoal")}
     ${claim}
     ${statements.get("runtimeBudget")}
+    ${statements.get("budgetFinishDecision")}
     ${statements.get("runtimeCheckpoint")}
     ${statements.get("limitWrapUp")}
     return {
       agentLongMaxDurationMs,
       runtimeBudget,
       runtimeCheckpoint,
+      budgetFinishAssignment: await budgetFinishDecision,
       limitWrapUp,
     };
   })();`,
@@ -70,6 +74,7 @@ const body = ts.transpileModule(
 
 async function setup({
   goal = false,
+  scheduled = false,
   isAutoContinue = false,
   isAutomaticContinuation = false,
   claimed = true,
@@ -81,6 +86,7 @@ async function setup({
   const abort = jest.fn();
   const flags: Record<string, boolean | null> = {
     "agent-runtime-checkpoint-v1": enabled,
+    "agent-budget-finish-v1": enabled,
   };
   const decision = jest.fn(async (flagKey: string) => flags[flagKey] ?? null);
   const mutation = jest.fn(async () => {
@@ -88,7 +94,11 @@ async function setup({
     return claimed ? { generation: 2, state: "running" } : null;
   });
   const deps = {
-    payload: goal ? { goalGeneration: 2 } : {},
+    payload: goal
+      ? { goalGeneration: 2 }
+      : scheduled
+        ? { scheduledRun: {} }
+        : {},
     isAutoContinue,
     isAutomaticContinuation,
     goalConvex: () => ({ mutation }),
@@ -102,6 +112,8 @@ async function setup({
     createAgentRuntimeCheckpoint,
     createAgentLimitWrapUp,
     resolveAgentRuntimeCheckpointEnabled,
+    resolveAgentRunFlag,
+    AGENT_BUDGET_FINISH_FLAG: "agent-budget-finish-v1",
     getPostHogBooleanFlagDecisionForUser: decision,
     AGENT_RUNTIME_CHECKPOINT_FLAG: "agent-runtime-checkpoint-v1",
     getAgentLongMaxDurationMs: () => maxDurationMs,
@@ -213,6 +225,7 @@ it.each([false, true])(
     try {
       expect(run.mutation).not.toHaveBeenCalled();
       expect(run.decision.mock.calls.map(([flagKey]) => flagKey)).toEqual([
+        "agent-budget-finish-v1",
         "agent-runtime-checkpoint-v1",
       ]);
       jest.advanceTimersByTime(899);
@@ -274,8 +287,9 @@ it.each([null, false])(
         budget_pct_bucket: "95-99",
         $process_person_profile: false,
       });
-      // No assignment is looked up for the wrap-up.
+      expect(run.budgetFinishAssignment).toBe(enabled);
       expect(run.decision.mock.calls.map(([flagKey]) => flagKey)).toEqual([
+        "agent-budget-finish-v1",
         "agent-runtime-checkpoint-v1",
       ]);
       expect(run.runtimeCheckpoint.takeNotice()).toBeUndefined();
@@ -284,3 +298,15 @@ it.each([null, false])(
     }
   },
 );
+
+it("skips budget finishing in scheduled jobs even when the flag is enabled", async () => {
+  const run = await setup({ scheduled: true });
+  try {
+    expect(run.budgetFinishAssignment).toBeUndefined();
+    expect(run.decision.mock.calls.map(([key]) => key)).toEqual([
+      "agent-runtime-checkpoint-v1",
+    ]);
+  } finally {
+    run.runtimeBudget.dispose();
+  }
+});

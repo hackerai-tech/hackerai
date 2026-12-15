@@ -23,7 +23,7 @@ function visit(node: ts.Node) {
 visit(source);
 if (!guard) throw new Error("End-of-turn goal evaluation guard not found");
 const body = ts.transpileModule(
-  `let goalJudgePromise; let goalJudgment; return async () => { ${guard} return goalJudgment; };`,
+  `let goalJudgePromise; let goalJudgment; return async (terminalEmptyResponse = false) => { ${guard} return goalJudgment; };`,
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
 ).outputText;
 function setup({

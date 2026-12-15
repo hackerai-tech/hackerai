@@ -20,6 +20,8 @@ import {
   type UIMessageChunk,
 } from "ai";
 import { z } from "zod";
+import { isAgentMode } from "@/lib/utils/mode-helpers";
+import { getAgentAutoContinueStopSource } from "@/lib/chat/stop-conditions";
 import {
   isTrustedBrowserHandoffReadFailure,
   rethrowBrowserHandoffReadError,
@@ -125,6 +127,70 @@ const compile =
         compilerOptions: { target: ts.ScriptTarget.ES2022 },
       }).outputText,
     )(...Object.values(scope));
+
+// Exercise the actual auto-continue branches. A budget finish or persistent
+// Goal must never start another run, even with a valid context-limit signal.
+describe.each([
+  ["Trigger", agent],
+  ["chat handler", ask],
+] as const)("%s client auto-continuation", (_label, source) => {
+  const gate = only(
+    collect(
+      source,
+      (node): node is ts.IfStatement =>
+        ts.isIfStatement(node) &&
+        ts.isBlock(node.thenStatement) &&
+        node.thenStatement.statements.some(
+          (statement) =>
+            ts.isExpressionStatement(statement) &&
+            ts.isCallExpression(statement.expression) &&
+            statement.expression.expression.getText(source) ===
+              "writeAutoContinue",
+        ),
+    ),
+    "auto-continuation guard",
+  );
+  const shouldContinue = compile(source, gate.expression);
+  const context = {
+    // Only expose names available to this handler. A copied guard from the
+    // other path must fail here instead of silently reading a permissive stub.
+    ...(source === agent
+      ? { activeGoal: undefined, budgetTerminal: () => false }
+      : { mode: "agent", isAgentMode }),
+    autoContinueStopSource: getAgentAutoContinueStopSource({
+      finishReason: "context-limit",
+      stoppedDueToTokenExhaustion: false,
+      stoppedDueToPostSummarizationIncomplete: false,
+    }),
+    isAutomaticContinuation: false,
+  };
+  it("only continues a context-limit finish once", () => {
+    expect(shouldContinue(context)).toBe(true);
+    expect(
+      shouldContinue({ ...context, autoContinueStopSource: null }),
+    ).toBeFalsy();
+    expect(shouldContinue({ ...context, isAutomaticContinuation: true })).toBe(
+      false,
+    );
+    if (source === agent) {
+      expect(shouldContinue({ ...context, activeGoal: {} })).toBe(false);
+      const terminal = compile(
+        agent,
+        declaration(agent, "budgetTerminal").initializer!,
+      );
+      for (const state of [
+        { budgetFinishReason: "usage" },
+        { stoppedDueToStepLimit: true },
+        { stoppedDueToBudgetExhaustion: true },
+      ]) {
+        const budgetTerminal = terminal({ state, budgetFinish: {} });
+        expect(shouldContinue({ ...context, budgetTerminal })).toBe(false);
+      }
+    } else {
+      expect(shouldContinue({ ...context, mode: "ask" })).toBe(false);
+    }
+  });
+});
 
 const prestreamAdmission = (source: ts.SourceFile) => {
   const attempt = only(
@@ -318,7 +384,7 @@ const stopped = (() => {
 
 describe.each([
   ["Ask", ask, {}],
-  ["Agent", agent, { isInvalidImageInputError }],
+  ["Agent", agent, { isInvalidImageInputError, budgetTerminal: () => false }],
 ] as const)("%s pre-stream fallback admission", (_name, source, extra) => {
   const admits = prestreamAdmission(source);
   const scope = (error: unknown, overrides: Record<string, unknown>) => ({
@@ -538,6 +604,7 @@ describe("Agent onFinish provider recovery admission", () => {
     overrides: Record<string, unknown> = {},
   ) => ({
     decideProviderRecovery,
+    budgetTerminal: () => false,
     isTrustedBrowserHandoffReadFailure,
     AbliterationVisionError,
     userStopSignal: running,
@@ -637,6 +704,18 @@ describe("Agent onFinish provider recovery admission", () => {
       decide({ streamError: genuine, providerError: genuine }, overrides)
         .attempt,
     ).toBe(true);
+  });
+
+  it("does not replay the protected final request after a provider disconnect", () => {
+    expect(
+      decide(
+        { providerError: providerFailures.provider_disconnect },
+        {
+          shouldContinueAfterProviderDisconnect: true,
+          budgetTerminal: () => true,
+        },
+      ).attempt,
+    ).toBe(false);
   });
 
   it("keeps Stop, used retry and uncertain-tool reasons unchanged", () => {
@@ -780,6 +859,7 @@ describe("Agent final Pro/Max disconnect continuation", () => {
       ...overrides,
     });
     return agentFinalContinuation({
+      budgetTerminal: () => false,
       isTrustedBrowserHandoffReadFailure,
       isTerminalProviderStreamError,
       isRetriableProviderStreamDisconnectError,
@@ -806,6 +886,12 @@ describe("Agent final Pro/Max disconnect continuation", () => {
         { selectedModelOverride },
       );
       expect(genuine?.preservedCompletedToolCount).toBe(1);
+      expect(
+        continuation(
+          { providerError: providerFailures.provider_disconnect },
+          { selectedModelOverride, budgetTerminal: () => true },
+        ),
+      ).toBeUndefined();
       for (const failure of [local, wrappedLocal])
         expect(
           continuation({ providerError: failure }, { selectedModelOverride }),
@@ -1283,6 +1369,7 @@ const synthesize = (
     run.state.streamFinishReason,
   );
   synthesisSites[site]({
+    budgetTerminal: () => false,
     isTrustedBrowserHandoffReadFailure,
     isTerminalEmptyAssistantResponse,
     appendProviderEmptyResponseFailure,
@@ -1448,6 +1535,7 @@ describe("Agent finish continuation terminal reporting", () => {
     "reports the final leg only for a failed continuation (%s, attempted %s, %s)",
     (streamFinishReason, finishContinuationAttempted, outcome, expected) => {
       const finalization = classify({
+        budgetTerminal: () => false,
         state: { streamFinishReason },
         isTrustedBrowserHandoffReadFailure,
         classifyAgentRetryFinalization,
@@ -1582,19 +1670,49 @@ describe("Agent final usage settlement with an active goal", () => {
     },
   );
 
+  // Exercise the caller too. The primary leg still has a "stop" reason until
+  // reconciliation decides whether an empty answer or a budget stop wins.
+  const primaryBlock = ts.findAncestor(
+    declaration(agent, "finalManualResume"),
+    ts.isBlock,
+  )!;
+  const primarySettlement = compile(
+    agent,
+    only(
+      collect(
+        primaryBlock,
+        (node): node is ts.CallExpression =>
+          ts.isCallExpression(node) &&
+          node.expression.getText(agent) === "deductAccumulatedUsage" &&
+          ts.findAncestor(node, ts.isBlock) === primaryBlock,
+      ),
+      "primary final settlement",
+    ),
+  );
+
   it.each([
-    ["an ordinary answer", "success"],
-    ["an ordinary empty answer after tools", "empty_after_tool_stop"],
-  ] as const)("still judges %s once and settles once", async (_kind, mode) => {
-    const { state } = await runThroughUi(mode);
-    expect(state.streamFinishReason).toBe("stop");
-    const settlement = settle(state);
-    await settlement.run();
-    await settlement.run();
-    expect(settlement.getGoal).toHaveBeenCalledTimes(1);
-    expect(settlement.judgeGoalCompletion).toHaveBeenCalledTimes(1);
-    expect(settlement.recordFreeMonthlyCost).toHaveBeenCalledTimes(1);
-  });
+    ["an ordinary answer", "success", 1],
+    ["an empty answer after tools", "empty_after_tool_stop", 0],
+  ] as const)(
+    "settles %s once and judges only usable responses",
+    async (_kind, mode, judgments) => {
+      const { state, messages } = await runThroughUi(mode);
+      expect(state.streamFinishReason).toBe("stop");
+      const settlement = settle(state);
+      const scope = {
+        deductAccumulatedUsage: settlement.run,
+        terminalEmptyResponse: isTerminalEmptyAssistantResponse(
+          messages.findLast((m) => m.role === "assistant")?.parts ?? [],
+          state.streamFinishReason,
+        ),
+      };
+      await primarySettlement(scope);
+      await primarySettlement(scope);
+      expect(settlement.getGoal).toHaveBeenCalledTimes(judgments);
+      expect(settlement.judgeGoalCompletion).toHaveBeenCalledTimes(judgments);
+      expect(settlement.recordFreeMonthlyCost).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("still judges an unmarked provider error under the same stale stop", async () => {
     // Stale-state fixture: a genuine SDK-delivered provider failure left with

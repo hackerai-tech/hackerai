@@ -638,6 +638,8 @@ describe("captureAgentRun", () => {
       configuredModelId: "deepseek/deepseek-v4-pro",
       finishReason: "tool-calls",
       isAutoContinue: true,
+      budgetFinishAssignment: true,
+      budgetFinishResult: "fallback",
       stepLimitTelemetry: {
         version: 2,
         configuredMaxSteps: 300,
@@ -662,6 +664,8 @@ describe("captureAgentRun", () => {
         chat_id: "chat_123",
         finish_reason: "tool-calls",
         is_auto_continue: true,
+        budget_finish_assignment: true,
+        budget_finish_result: "fallback",
         step_limit_telemetry_version: 2,
         configured_max_steps: 300,
         agent_step_count: 300,
@@ -1099,7 +1103,8 @@ describe("resolveAgentAbortSource", () => {
     ["user_wait_failed", { stopSource: "wait_for_user" }],
     ["approval_timeout", { stopSource: "approval_timeout" }],
     ["user_stop", { userStopRequested: true }],
-    ["request_cancel", { requestCancelled: true }],
+    ["request_cancel", { requestCancelled: true, budgetWrapUp: true }],
+    ["budget_wrapup", { budgetWrapUp: true }],
     ["unknown", {}],
   ])("resolves %s without user-content fields", (expected, flags) => {
     expect(resolveAgentAbortSource({ outcome: "aborted", ...flags })).toBe(

@@ -21,6 +21,9 @@ export type AgentRunLimitProgress = {
   maxSteps: number;
   /** Present only when a usage stop applies to this run. */
   budget?: BudgetStopHeadroom;
+  /** The runner sends per-step finish instructions, so the kept note must not
+   * state a step count that would go stale. */
+  phaseGuided?: boolean;
 };
 
 export type AgentLimitWrapUpExposure = {
@@ -52,6 +55,7 @@ function prepareLimitWrapUp({
   completedSteps,
   maxSteps,
   budget,
+  phaseGuided,
 }: AgentRunLimitProgress):
   { notice: string; exposure: AgentLimitWrapUpExposure } | undefined {
   const stepsLeft =
@@ -89,7 +93,7 @@ function prepareLimitWrapUp({
     },
     notice: `<system-reminder>
 <agent_limit_wrapup>
-This run is close to its ${kind} limit and will stop in about ${left} more model ${left === 1 ? "step" : "steps"}. Do not start new long-running scans, installs, or other extended work. Use get_terminal_files to deliver produced files the user needs, then write a short final report that separates done, blocked, and unverified items and lists next steps. Claim only what the tool results support.
+This run is close to its ${kind} limit${phaseGuided ? "; later steps will say when to deliver files and when to write the final report" : ` and will stop in about ${left} more model ${left === 1 ? "step" : "steps"}`}. Do not start new long-running scans, installs, or other extended work. Use get_terminal_files to deliver produced files the user needs, then write a short final report that separates done, blocked, and unverified items and lists next steps. Claim only what the tool results support.
 </agent_limit_wrapup>
 </system-reminder>`,
   };
