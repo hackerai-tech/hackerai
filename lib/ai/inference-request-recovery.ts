@@ -16,6 +16,7 @@ type Model = Parameters<
 const SAFE_PROVIDER_ERROR_CODES = [
   "capacity_exceeded",
   "context_length_exceeded",
+  "model_not_found",
   "rate_limit_exceeded",
   "too_many_tool_calls",
 ] as const;
@@ -63,6 +64,19 @@ export function classifyInferenceRejection(
   if (error.statusCode === 429 && code === "capacity_exceeded") return code;
 }
 
+/** Failures of the requested revision that the fallback revision may serve. */
+function isAvailabilityFailure(error: APICallError): boolean {
+  const status = error.statusCode;
+  // The SDK reports connection failures as retryable errors without a status.
+  if (status === undefined) return error.isRetryable;
+  return (
+    status >= 500 ||
+    status === 404 ||
+    classifyInferenceRejection(error) === "capacity_exceeded" ||
+    getSafeProviderErrorCode(error) === "model_not_found"
+  );
+}
+
 export const RETRY_AFTER_CEILING_MS = 2_000;
 
 /** Retry-After as delta-seconds or an HTTP-date, in milliseconds from `now`. */
@@ -94,7 +108,7 @@ export type InferenceAttemptDiagnostic = {
   event: "inference_request_attempt";
   diagnostic_version: 1;
   operation: "stream" | "generate";
-  /** 1 is the caller's request; 2 is this module's single owned retry. */
+  /** 1 is the requested revision; 2 is the single fallback-revision attempt. */
   attempt: 1 | 2;
   outcome: "rejected" | "accepted" | "cancelled";
   retry?:
@@ -145,29 +159,42 @@ const logAttempt = (diagnostic: InferenceAttemptDiagnostic) => {
   else console.warn(line);
 };
 
-/** Keep these classifications usable by outer recovery and safe to log. */
-function terminalRejection(
-  error: APICallError,
-  code: NonNullable<ReturnType<typeof classifyInferenceRejection>>,
-) {
+/**
+ * Exact rejections and exhausted availability failures become non-retryable,
+ * content-free errors: SDK retries would repeat both revisions, so the
+ * caller's own recovery runs next. Other failures pass through unchanged.
+ */
+function terminal(error: unknown, attempt: 1 | 2): unknown {
+  if (!APICallError.isInstance(error)) return error;
+  const code = classifyInferenceRejection(error);
+  // A retryable fallback error (including a shared rate limit) must not
+  // restart the entire pair. A first-attempt rate limit keeps SDK policy.
+  if (
+    !code &&
+    !isAvailabilityFailure(error) &&
+    !(attempt === 2 && error.isRetryable)
+  )
+    return error;
   return new APICallError({
-    message: code,
+    message: code ?? "provider_unavailable",
     url: error.url,
     requestBodyValues: undefined,
     statusCode: error.statusCode,
-    data: { error: { code } },
+    ...(code && { data: { error: { code } } }),
     isRetryable: false,
   });
 }
 
 /**
- * Inference-only: one cancellation-aware, jittered retry when the provider
- * rejects a request for capacity before dispatch. Applies only before a result
- * exists, so a published stream part is never replayed. Streamed errors and
- * all other failures keep their existing handling.
+ * Inference-only: when the requested revision is unavailable before a result
+ * exists (capacity, 5xx, network, unknown model), make one cancellation-aware,
+ * jittered attempt on the fallback revision. A returned stream is never
+ * replayed. Other failures keep their existing handling, and the reported
+ * response model stays the one that actually served the request.
  */
 export function withInferenceRequestRecovery(
   model: Model,
+  fallback: Model,
   options: {
     random?: () => number;
     observe?: (diagnostic: InferenceAttemptDiagnostic) => void;
@@ -186,6 +213,7 @@ export function withInferenceRequestRecovery(
     operation: InferenceAttemptDiagnostic["operation"],
     signal: AbortSignal | undefined,
     request: () => PromiseLike<T>,
+    recover: () => PromiseLike<T>,
   ): Promise<T> {
     const base = {
       event: "inference_request_attempt",
@@ -196,12 +224,12 @@ export function withInferenceRequestRecovery(
       return await request();
     } catch (error) {
       if (signal?.aborted) throw error;
-      const rejection = classifyInferenceRejection(error);
-      const capacity = rejection === "capacity_exceeded";
+      const canRecover =
+        APICallError.isInstance(error) && isAvailabilityFailure(error);
       let delay: number | undefined;
-      if (capacity) {
+      if (canRecover) {
         const retryAfter = parseRetryAfterMs(
-          getHeader((error as APICallError).responseHeaders, "retry-after"),
+          getHeader(error.responseHeaders, "retry-after"),
           Date.now(),
         );
         delay =
@@ -213,7 +241,7 @@ export function withInferenceRequestRecovery(
         ...base,
         attempt: 1,
         outcome: "rejected",
-        retry: !capacity
+        retry: !canRecover
           ? "not_retryable"
           : delay === undefined
             ? "retry_after_exceeds_ceiling"
@@ -221,9 +249,7 @@ export function withInferenceRequestRecovery(
         ...(delay !== undefined && { retry_delay_ms: delay }),
         ...describeFailure(error),
       });
-      if (!rejection) throw error;
-      if (delay === undefined)
-        throw terminalRejection(error as APICallError, rejection);
+      if (delay === undefined) throw terminal(error, 1);
       try {
         await abortableDelay(delay, signal);
         signal?.throwIfAborted();
@@ -232,7 +258,7 @@ export function withInferenceRequestRecovery(
         throw abortError;
       }
       try {
-        const result = await request();
+        const result = await recover();
         report({
           ...base,
           attempt: 2,
@@ -250,10 +276,7 @@ export function withInferenceRequestRecovery(
           retry: "exhausted",
           ...describeFailure(retryError),
         });
-        const terminal = classifyInferenceRejection(retryError);
-        throw terminal
-          ? terminalRejection(retryError as APICallError, terminal)
-          : retryError;
+        throw terminal(retryError, 2);
       }
     }
   }
@@ -262,9 +285,13 @@ export function withInferenceRequestRecovery(
     middleware: {
       specificationVersion: "v3",
       wrapStream: ({ doStream, params }) =>
-        call("stream", params.abortSignal, doStream),
+        call("stream", params.abortSignal, doStream, () =>
+          fallback.doStream(params),
+        ),
       wrapGenerate: ({ doGenerate, params }) =>
-        call("generate", params.abortSignal, doGenerate),
+        call("generate", params.abortSignal, doGenerate, () =>
+          fallback.doGenerate(params),
+        ),
     },
   });
 }

@@ -84,14 +84,19 @@ it.each(["free", "pro"] as const)(
   },
 );
 
-it("uses the exact Inference capacity rather than the OpenRouter DeepSeek limit", () => {
-  const inference = { ...route, modelId: "deepseek-v4.1-flash-1017-cyber" };
-  const budget = getAgentContextBudget(inference);
-  expect(budget).toBe(504_000);
-  expect(getSummarizationThresholdTokens(budget)).toBe(484_000);
-  expect(getAgentContextBudget({ ...inference, enabled: false })).toBe(276_000);
-  expect(getAgentContextBudget({ ...inference, mode: "ask" })).toBe(276_000);
-});
+it.each(["deepseek-v4.1-flash-1214-cyber", "deepseek-v4.1-flash-1017-cyber"])(
+  "uses the exact Inference capacity for %s",
+  (modelId) => {
+    const inference = { ...route, modelId };
+    const budget = getAgentContextBudget(inference);
+    expect(budget).toBe(504_000);
+    expect(getSummarizationThresholdTokens(budget)).toBe(484_000);
+    expect(getAgentContextBudget({ ...inference, enabled: false })).toBe(
+      276_000,
+    );
+    expect(getAgentContextBudget({ ...inference, mode: "ask" })).toBe(276_000);
+  },
+);
 
 it.each(["free", "pro", "pro-plus", "ultra", "team"] as const)(
   "loads the %s baseline history and reserves 20k tokens before compaction",
