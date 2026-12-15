@@ -111,25 +111,33 @@ describe("resolveAgentRunSpendCapContinuationModel", () => {
     ).toBe("hackerai-pro");
   });
 
-  it("keeps Max for Ultra continuations", () => {
-    expect(
-      resolveAgentRunSpendCapContinuationModel({
-        finishReason: "agent-run-spend-cap",
-        isAutoContinue: true,
-        mode: "agent",
-        subscription: "ultra",
-        selectedModelOverride: "hackerai-max",
-        extraUsageConfig: {
+  it.each(["ultra", "pro-plus"] as const)(
+    "keeps Max for %s continuations without usable extra usage",
+    (subscription) => {
+      for (const extraUsageConfig of [
+        undefined,
+        {
           enabled: true,
           hasBalance: false,
           balanceDollars: 0,
-          autoReloadEnabled: true,
+          autoReloadEnabled: false,
         },
-      }),
-    ).toBe("hackerai-max");
-  });
+      ]) {
+        expect(
+          resolveAgentRunSpendCapContinuationModel({
+            finishReason: "agent-run-spend-cap",
+            isAutoContinue: true,
+            mode: "agent",
+            subscription,
+            selectedModelOverride: "hackerai-max",
+            extraUsageConfig,
+          }),
+        ).toBe("hackerai-max");
+      }
+    },
+  );
 
-  it("keeps Max outside Ultra when extra usage is available", () => {
+  it("keeps Max on Pro when extra usage is available", () => {
     expect(
       resolveAgentRunSpendCapContinuationModel({
         finishReason: "agent-run-spend-cap",
@@ -147,7 +155,7 @@ describe("resolveAgentRunSpendCapContinuationModel", () => {
     ).toBe("hackerai-max");
   });
 
-  it("downgrades Max outside Ultra when extra usage is unavailable", () => {
+  it("downgrades Max on Pro when extra usage is unavailable", () => {
     expect(
       resolveAgentRunSpendCapContinuationModel({
         finishReason: "agent-run-spend-cap",

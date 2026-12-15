@@ -265,11 +265,6 @@ import {
 } from "@/lib/experiments/flash-routing";
 import { isEligibleForDirectGlmVision } from "@/lib/chat/auxiliary-vision-eligibility";
 import type { AgentAutoReviewAssignment } from "@/lib/experiments/agent-auto-review";
-import {
-  evaluateProPlusMaxIncluded,
-  includesMaxForProPlus,
-  type ProPlusMaxIncludedAssignment,
-} from "@/lib/experiments/pro-plus-max-included";
 import type { ExperimentAnalyticsContext } from "@/lib/analytics/experiment-context";
 import type { AnalyticsRequestContext } from "@/lib/analytics/request-context";
 import { buildAgentStepLimitTelemetry } from "@/lib/analytics/agent-step-limit-telemetry";
@@ -1640,8 +1635,6 @@ export type AgentLongPayload = {
   approvalSessionId?: string;
   approvalProtocolVersion?: number;
   selectedModel?: SelectedModel;
-  /** Route-evaluated `pro_plus_max_included_v1` assignment, when Max was requested. */
-  proPlusMaxIncluded?: ProPlusMaxIncludedAssignment;
   autoReviewAssignment?: AgentAutoReviewAssignment;
   userLocation: Geo;
   /** Actual Trigger.dev execution and generated-file storage region. */
@@ -1850,7 +1843,6 @@ export const agentLongTask = task({
       approvalSessionId,
       approvalProtocolVersion,
       selectedModel: rawSelectedModelOverride,
-      proPlusMaxIncluded: payloadProPlusMaxIncluded,
       autoReviewAssignment,
       userLocation,
       isAutoContinue,
@@ -2249,16 +2241,6 @@ export const agentLongTask = task({
           isHidden: true,
         });
       }
-      // Goal and queue dispatches start runs without the route's assignment.
-      const proPlusMaxIncluded =
-        payloadProPlusMaxIncluded ??
-        (selectedModelOverride === "hackerai-max"
-          ? await evaluateProPlusMaxIncluded({ posthog, userId, subscription })
-          : undefined);
-      const maxIncluded = includesMaxForProPlus(
-        proPlusMaxIncluded,
-        subscription,
-      );
       const userCustomizationPromise = getUserCustomization({ userId });
       const maxExtraUsageConfig =
         selectedModelOverride === "hackerai-max"
@@ -2277,7 +2259,6 @@ export const agentLongTask = task({
             subscription,
             {
               extraUsageAvailable: canUseExtraUsage(maxExtraUsageConfig!),
-              maxIncluded,
             },
           ) ?? undefined;
       }
@@ -2417,13 +2398,11 @@ export const agentLongTask = task({
       selectedModelOverride =
         normalizeMaxModelForSubscription(selectedModelOverride, subscription, {
           extraUsageAvailable,
-          maxIncluded,
         }) ?? undefined;
       const extraUsageConfig = withExtraUsageBillingForModel(
         baseExtraUsageConfig,
         selectedModelOverride,
         subscription,
-        { maxIncluded },
       );
       const directGlmVisionEnabled = isEligibleForDirectGlmVision({
         subscription,
@@ -2487,7 +2466,6 @@ export const agentLongTask = task({
         uploadBasePath,
         modelOverride: selectedModelOverride,
         extraUsageAvailable,
-        maxIncluded,
         allowLocalDesktopFiles: isDesktopPreference(sandboxPreference ?? "e2b"),
         directGlmVisionEnabled,
         chatId,
@@ -3073,14 +3051,7 @@ export const agentLongTask = task({
               const currentlyAllowedModel = normalizeMaxModelForSubscription(
                 selectedModelOverride,
                 authorization.subscription,
-                {
-                  extraUsageConfig: currentExtraUsageConfig,
-                  // Re-checked against the current plan: a downgrade ends it.
-                  maxIncluded: includesMaxForProPlus(
-                    proPlusMaxIncluded,
-                    authorization.subscription,
-                  ),
-                },
+                { extraUsageConfig: currentExtraUsageConfig },
               );
               if (currentlyAllowedModel !== selectedModelOverride) {
                 throw new AgentApprovalAuthorizationError(
@@ -3093,12 +3064,6 @@ export const agentLongTask = task({
                   currentExtraUsageConfig,
                   currentlyAllowedModel,
                   authorization.subscription,
-                  {
-                    maxIncluded: includesMaxForProPlus(
-                      proPlusMaxIncluded,
-                      authorization.subscription,
-                    ),
-                  },
                 );
 
               await assertResumedAgentRunCapacity({
@@ -3171,14 +3136,7 @@ export const agentLongTask = task({
               const currentlyAllowedModel = normalizeMaxModelForSubscription(
                 selectedModelOverride,
                 currentEntitlement.subscription,
-                {
-                  extraUsageConfig: currentExtraUsageConfig,
-                  // Re-checked against the current plan: a downgrade ends it.
-                  maxIncluded: includesMaxForProPlus(
-                    proPlusMaxIncluded,
-                    currentEntitlement.subscription,
-                  ),
-                },
+                { extraUsageConfig: currentExtraUsageConfig },
               );
               if (currentlyAllowedModel !== selectedModelOverride) {
                 throw new AgentApprovalAuthorizationError(
@@ -3191,12 +3149,6 @@ export const agentLongTask = task({
                   currentExtraUsageConfig,
                   currentlyAllowedModel,
                   currentEntitlement.subscription,
-                  {
-                    maxIncluded: includesMaxForProPlus(
-                      proPlusMaxIncluded,
-                      currentEntitlement.subscription,
-                    ),
-                  },
                 );
               await assertResumedAgentRunCapacity({
                 userId,
@@ -3281,14 +3233,7 @@ export const agentLongTask = task({
               const currentlyAllowedModel = normalizeMaxModelForSubscription(
                 selectedModelOverride,
                 currentEntitlement.subscription,
-                {
-                  extraUsageConfig: currentExtraUsageConfig,
-                  // Re-checked against the current plan: a downgrade ends it.
-                  maxIncluded: includesMaxForProPlus(
-                    proPlusMaxIncluded,
-                    currentEntitlement.subscription,
-                  ),
-                },
+                { extraUsageConfig: currentExtraUsageConfig },
               );
               if (currentlyAllowedModel !== selectedModelOverride) {
                 throw new AgentApprovalAuthorizationError(
@@ -3301,12 +3246,6 @@ export const agentLongTask = task({
                   currentExtraUsageConfig,
                   currentlyAllowedModel,
                   currentEntitlement.subscription,
-                  {
-                    maxIncluded: includesMaxForProPlus(
-                      proPlusMaxIncluded,
-                      currentEntitlement.subscription,
-                    ),
-                  },
                 );
               await assertResumedAgentRunCapacity({
                 userId,
@@ -5126,7 +5065,7 @@ export const agentLongTask = task({
                         selectedModelOverride,
                         false,
                         false,
-                        { extraUsageAvailable, maxIncluded },
+                        { extraUsageAvailable },
                       )
                     : fallbackModel;
                 phLogger.error(
@@ -5827,7 +5766,7 @@ export const agentLongTask = task({
                                       selectedModelOverride,
                                       false,
                                       false,
-                                      { extraUsageAvailable, maxIncluded },
+                                      { extraUsageAvailable },
                                     )
                                   : shouldRetryWithoutImageToolResults
                                     ? selectedModel

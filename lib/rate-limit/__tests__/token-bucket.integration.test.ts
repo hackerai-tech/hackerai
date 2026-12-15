@@ -13,6 +13,7 @@ import {
   afterEach,
   jest,
 } from "@jest/globals";
+import { withExtraUsageBillingForModel } from "@/types/chat";
 
 describe("token-bucket async functions", () => {
   // Mock functions we can control
@@ -1952,6 +1953,57 @@ describe("token-bucket async functions", () => {
   });
 
   describe("deductUsage - split deduction (peek-then-deduct)", () => {
+    it("charges only the Pro+ Max overflow to a funded Extra Usage wallet", async () => {
+      const { checkTokenBucketLimit, deductUsage } = getIsolatedModule();
+      const billing = withExtraUsageBillingForModel(
+        { enabled: true, hasBalance: true, autoReloadEnabled: false },
+        "hackerai-max",
+        "pro-plus",
+      );
+      const admission = await checkTokenBucketLimit(
+        "user-123",
+        "pro-plus",
+        1000,
+        billing,
+      );
+      const admitted = admission.pointsDeducted ?? 0;
+      expect(admitted).toBeGreaterThan(0);
+      expect(mockDeductFromBalance).not.toHaveBeenCalled();
+
+      // Ten points remain by the time the provider cost is known.
+      mockLimitFn.mockResolvedValueOnce({
+        success: true,
+        remaining: 10,
+        reset: Date.now() + 3600000,
+      });
+      const settled = await deductUsage(
+        "user-123",
+        "pro-plus",
+        1000,
+        5000,
+        1000,
+        billing,
+        0.005,
+        undefined,
+        0,
+        undefined,
+        admission,
+      );
+      expect(settled).toMatchObject({
+        includedPointsDeducted: admitted + 10,
+        extraUsagePointsDeducted: 60 - admitted - 10,
+        uncoveredPoints: 0,
+        usageDeductionFailed: false,
+      });
+      expect(mockDeductFromBalance).toHaveBeenCalledTimes(1);
+      expect(mockDeductFromBalance).toHaveBeenCalledWith(
+        "user-123",
+        settled.extraUsagePointsDeducted,
+        undefined,
+        expect.any(String),
+      );
+    });
+
     it("keeps final reconciliation entirely on extra usage when required", async () => {
       const { deductUsage } = getIsolatedModule();
 

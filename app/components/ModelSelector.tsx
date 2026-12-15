@@ -33,7 +33,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import {
@@ -71,11 +71,12 @@ const AUTO_MODEL_DESCRIPTION =
 const isMaxModel = (model: SelectedModel): boolean => model === "hackerai-max";
 
 const canUnlockMaxWithExtraUsage = (subscription: SubscriptionTier): boolean =>
-  subscription !== "free" && subscription !== "ultra";
+  subscription === "pro" || subscription === "team";
 
+// Pro+ and Ultra include Max, so only Pro chooses between Extra Usage and a plan.
 const canChoosePersonalMaxAccessPath = (
   subscription: SubscriptionTier,
-): boolean => subscription === "pro" || subscription === "pro-plus";
+): boolean => subscription === "pro";
 
 const isModelLockedForSubscription = (
   subscription: SubscriptionTier,
@@ -92,7 +93,7 @@ const getLockedModelCta = (
   if (isMaxModel(model) && canUnlockMaxWithExtraUsage(subscription)) {
     return "Set up Extra Usage";
   }
-  return isMaxModel(model) ? "Upgrade to Ultra" : "Upgrade your plan";
+  return isMaxModel(model) ? "Upgrade to Pro+ or Ultra" : "Upgrade your plan";
 };
 
 const getLockedModelAnnouncement = (
@@ -100,7 +101,7 @@ const getLockedModelAnnouncement = (
   subscription: SubscriptionTier,
 ): string => {
   if (isMaxModel(model) && canChoosePersonalMaxAccessPath(subscription)) {
-    return "Use Extra Usage or upgrade to Ultra for Max mode";
+    return "Use Extra Usage or upgrade to Pro+ or Ultra for Max mode";
   }
 
   return `${getLockedModelCta(model, subscription)}${
@@ -108,7 +109,9 @@ const getLockedModelAnnouncement = (
   }`;
 };
 
-const openMaxUltraUpgrade = ({
+const MAX_PLAN_UPGRADE_CTA = "Upgrade plan";
+
+const openMaxPlanUpgrade = ({
   mobile,
   subscription,
 }: {
@@ -119,7 +122,7 @@ const openMaxUltraUpgrade = ({
     surface: mobile ? "model_selector_mobile" : "model_selector",
     source: "max_model_gate",
     from_tier: subscription,
-    cta_text: "Upgrade to Ultra",
+    cta_text: MAX_PLAN_UPGRADE_CTA,
   });
 };
 
@@ -282,7 +285,7 @@ const ModelOptionList = ({
   isAuto,
   isFreeUser,
   subscription,
-  maxModelAvailable,
+  maxModelExtraUsageAvailable,
   maxModelEntitlementLoading,
   onAutoSelect,
   onSelect,
@@ -294,8 +297,8 @@ const ModelOptionList = ({
   isAuto: boolean;
   isFreeUser: boolean;
   subscription: SubscriptionTier;
-  /** Extra Usage or the Pro Plus included-Max experiment unlocks Max. */
-  maxModelAvailable: boolean;
+  /** Usable Extra Usage unlocks Max on plans that do not include it. */
+  maxModelExtraUsageAvailable: boolean;
   maxModelEntitlementLoading: boolean;
   onAutoSelect: () => void;
   onSelect: (option: ModelOption) => void;
@@ -342,7 +345,7 @@ const ModelOptionList = ({
       const isLocked = isModelLockedForSubscription(
         subscription,
         option.id,
-        maxModelAvailable,
+        maxModelExtraUsageAvailable,
       );
       const isPending = isMaxModel(option.id) && maxModelEntitlementLoading;
       const showUpgradeTooltip =
@@ -432,37 +435,6 @@ const ModelOptionList = ({
   </div>
 );
 
-// ── Pro Plus included-Max experiment ───────────────────────────────
-
-/**
- * One lookup per mounted selector. The lookup records experiment exposure, so
- * it runs only once the selector shows Max access to a Pro Plus user.
- * `undefined` while pending or not yet needed; a failure keeps Max locked.
- */
-const useProPlusMaxIncluded = (enabled: boolean): boolean | undefined => {
-  const [maxIncluded, setMaxIncluded] = useState<boolean>();
-  const shouldFetch = enabled && maxIncluded === undefined;
-  useEffect(() => {
-    if (!shouldFetch) return;
-    const controller = new AbortController();
-    void fetch("/api/experiments/pro-plus-max-included", {
-      cache: "no-store",
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        if (!response.ok) return false;
-        const body = (await response.json()) as { maxIncluded?: unknown };
-        return body.maxIncluded === true;
-      })
-      .catch(() => false)
-      .then((value) => {
-        if (!controller.signal.aborted) setMaxIncluded(value);
-      });
-    return () => controller.abort();
-  }, [shouldFetch]);
-  return maxIncluded;
-};
-
 // ── Main component ─────────────────────────────────────────────────
 
 export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
@@ -474,26 +446,15 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
 
   const isFreeUser = subscription === "free";
   const shouldCheckPersonalMaxExtraUsage =
-    (subscription === "pro" || subscription === "pro-plus") &&
-    (open || value === "hackerai-max");
+    subscription === "pro" && (open || value === "hackerai-max");
   const maxModelEntitlement = useQuery(
     api.extraUsage.getMaxModelExtraUsageEntitlement,
     shouldCheckPersonalMaxExtraUsage ? {} : "skip",
   );
-  const proPlusMaxIncluded = useProPlusMaxIncluded(
-    subscription === "pro-plus" && shouldCheckPersonalMaxExtraUsage,
-  );
   const maxModelExtraUsageAvailable =
     maxModelEntitlement?.extraUsageAvailable ?? false;
-  // Extra Usage already unlocks Max, so only wait on the experiment otherwise.
   const maxModelEntitlementLoading =
-    shouldCheckPersonalMaxExtraUsage &&
-    (maxModelEntitlement === undefined ||
-      (subscription === "pro-plus" &&
-        !maxModelExtraUsageAvailable &&
-        proPlusMaxIncluded === undefined));
-  const maxModelAvailable =
-    maxModelExtraUsageAvailable || proPlusMaxIncluded === true;
+    shouldCheckPersonalMaxExtraUsage && maxModelEntitlement === undefined;
   const subscriptionValue = normalizeSelectedModelForSubscription(
     value,
     subscription,
@@ -502,7 +463,7 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
     value === "hackerai-max" && maxModelEntitlementLoading
       ? subscriptionValue
       : (normalizeMaxModelForSubscription(subscriptionValue, subscription, {
-          extraUsageAvailable: maxModelAvailable,
+          extraUsageAvailable: maxModelExtraUsageAvailable,
         }) ?? "auto");
   const isAuto = displayValue === "auto";
 
@@ -516,7 +477,7 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
           !isModelLockedForSubscription(
             subscription,
             option.id,
-            maxModelAvailable,
+            maxModelExtraUsageAvailable,
           ),
       );
   const showPaidModelsUpsell = isFreeUser && billingEnabled;
@@ -551,7 +512,11 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
     }
 
     if (
-      isModelLockedForSubscription(subscription, option.id, maxModelAvailable)
+      isModelLockedForSubscription(
+        subscription,
+        option.id,
+        maxModelExtraUsageAvailable,
+      )
     ) {
       setOpen(false);
       if (
@@ -596,8 +561,8 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
         <DialogHeader>
           <DialogTitle>Unlock HackerAI Max</DialogTitle>
           <DialogDescription className="leading-relaxed">
-            On Pro and Pro+, use Extra Usage to pay for Max as you go, or
-            upgrade to Ultra to have Max included.
+            Use Extra Usage to pay for Max as you go, or upgrade to Pro+ or
+            Ultra to have Max included.
           </DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-2 pt-2">
@@ -615,13 +580,13 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
             variant="outline"
             onClick={() => {
               setMaxAccessDialogOpen(false);
-              openMaxUltraUpgrade({
+              openMaxPlanUpgrade({
                 mobile: isMobile,
                 subscription,
               });
             }}
           >
-            Upgrade to Ultra
+            {MAX_PLAN_UPGRADE_CTA}
           </Button>
         </div>
       </DialogContent>
@@ -649,7 +614,7 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
               isAuto={isAuto}
               isFreeUser={showPaidModelsUpsell}
               subscription={subscription}
-              maxModelAvailable={maxModelAvailable}
+              maxModelExtraUsageAvailable={maxModelExtraUsageAvailable}
               maxModelEntitlementLoading={maxModelEntitlementLoading}
               onAutoSelect={handleAutoSelect}
               onSelect={handleModelSelect}
@@ -674,7 +639,7 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
             isAuto={isAuto}
             isFreeUser={showPaidModelsUpsell}
             subscription={subscription}
-            maxModelAvailable={maxModelAvailable}
+            maxModelExtraUsageAvailable={maxModelExtraUsageAvailable}
             maxModelEntitlementLoading={maxModelEntitlementLoading}
             onAutoSelect={handleAutoSelect}
             onSelect={handleModelSelect}
