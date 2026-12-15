@@ -9889,10 +9889,12 @@ describe("CentrifugoSandbox", () => {
     /** Only `relayed` commands reach the real receiver and its receipts. */
     function sandboxFor(
       isDesktop: boolean | undefined,
-      platform: string,
+      /** `undefined` is an older client that published no osInfo. */
+      platform: string | undefined,
       relayed: (command: string) => boolean,
       operationChannels = false,
       triggerRunId = "run-probe-test",
+      workingDirectory?: string,
     ) {
       const sandbox = new CentrifugoSandbox(
         "user-1",
@@ -9900,15 +9902,17 @@ describe("CentrifugoSandbox", () => {
           ...defaultConnection,
           ...(isDesktop !== undefined && { isDesktop }),
           ...(operationChannels && { capabilities: { operationChannels } }),
-          osInfo: {
-            platform,
-            arch: "x64",
-            release: "PRIVATE_RELEASE",
-            hostname: "PRIVATE_HOST",
-          },
+          ...(platform !== undefined && {
+            osInfo: {
+              platform,
+              arch: "x64",
+              release: "PRIVATE_RELEASE",
+              hostname: "PRIVATE_HOST",
+            },
+          }),
         },
         defaultConfig,
-        undefined,
+        workingDirectory,
         triggerRunId,
       );
       (sandbox as any).httpClient = "curl";
@@ -9922,9 +9926,10 @@ describe("CentrifugoSandbox", () => {
       const commands: string[] = [];
       jest
         .spyOn(sandbox.commands, "run")
-        .mockImplementation(async (command, opts) => {
+        .mockImplementation(async (command, ...rest) => {
           commands.push(command);
-          if (relayed(command)) return relay(command, opts);
+          // Forward the origin and setup probe the receiver attributes.
+          if (relayed(command)) return relay(command, ...rest);
           const mount = gitBashMountResult(command);
           return (
             mount ?? {
@@ -10420,6 +10425,107 @@ describe("CentrifugoSandbox", () => {
                 ],
               ]
             : [],
+        );
+      },
+    );
+
+    const PRIVATE_DIR = "C:\\Users\\PRIVATE_USER\\project";
+    const spawnFailed = (code: number) =>
+      `Failed to spawn: C:\\PRIVATE\\bash.exe (os error ${code})`;
+    it.each([
+      // Desktop's own spawn error frame gains only closed spawn hints.
+      [
+        true,
+        "win32",
+        PRIVATE_DIR,
+        errorFrame(spawnFailed(267)),
+        ["code_267", true, true],
+      ],
+      [
+        true,
+        "win32",
+        undefined,
+        errorFrame(spawnFailed(267)),
+        ["code_267", false, true],
+      ],
+      [
+        true,
+        "win32",
+        PRIVATE_DIR,
+        errorFrame(spawnFailed(4242)),
+        ["unrecognized", true, true],
+      ],
+      // An older client that published no platform still probes.
+      [
+        true,
+        undefined,
+        PRIVATE_DIR,
+        errorFrame(spawnFailed(267)),
+        ["code_267", true, false],
+      ],
+      // A runner or a non-error frame never logs the Desktop probe event.
+      [false, "win32", PRIVATE_DIR, errorFrame(spawnFailed(267)), null],
+      [
+        true,
+        "win32",
+        PRIVATE_DIR,
+        { type: "exit", exitCode: -1, message: spawnFailed(267) },
+        null,
+      ],
+    ] as const)(
+      "adds closed spawn hints only to the Desktop shell probe's own error (isDesktop=%s, %s, cwd=%s, %j)",
+      async (isDesktop, platform, workingDirectory, frame, hints) => {
+        const { sandbox, commands } = sandboxFor(
+          isDesktop,
+          platform,
+          (c) => c === SHELL_PROBE,
+          false,
+          "run-probe-test",
+          workingDirectory,
+        );
+        const pending = sandbox.files
+          .downloadFromUrl(URL, DEST)
+          .catch((error: unknown) => error);
+        await sendTerminal(frame);
+        const failure = await pending;
+        expect(failure).toBeInstanceOf(Error);
+        const context = getAttachmentDownloadFailureContext(failure);
+        expect(context).toMatchObject({
+          attachment_download_phase: "shell_context",
+          attachment_download_shell_context_stage: "detect_shell",
+          attachment_download_shell_context_detect_result:
+            "nonzero_exit_minus_one",
+        });
+        expect(terminalFields(context)).toEqual(
+          probe(frame.type, isDesktop ? undefined : "other"),
+        );
+        // The hints stay on the correlation event, never the failure.
+        const surfaced = JSON.stringify([context, (failure as Error).message]);
+        expect(surfaced).not.toMatch(/shell_spawn_|code_267|unrecognized/);
+        expect(surfaced).not.toMatch(
+          /PRIVATE|private\.example|bash\.exe|os error|cmd-test-uuid/,
+        );
+        expect(commands).toEqual([SHELL_PROBE]);
+        expect(shellProbeReceipts()).toEqual(
+          hints
+            ? [
+                [
+                  "attachment_download_desktop_shell_probe_error",
+                  {
+                    diagnostic_version: 1,
+                    service: "agent-long",
+                    trigger_run_id: "run-probe-test",
+                    command_id: FIXED_UUID,
+                    shell_spawn_os_code_v1: hints[0],
+                    shell_spawn_cwd_supplied_v1: hints[1],
+                    shell_spawn_windows_reported_v1: hints[2],
+                  },
+                ],
+              ]
+            : [],
+        );
+        expect(JSON.stringify(shellProbeReceipts())).not.toMatch(
+          /PRIVATE|project|bash\.exe|os error|4242/,
         );
       },
     );
