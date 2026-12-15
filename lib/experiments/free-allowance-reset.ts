@@ -2,20 +2,26 @@ import type { PostHog } from "posthog-node";
 import { v5 as uuidv5 } from "uuid";
 import { ChatSDKError } from "@/lib/errors";
 import type { AnalyticsAccountCohort } from "@/lib/analytics/account-cohort";
-import type { FreeLimitPolicy } from "@/lib/rate-limit/free-config";
 import {
+  FREE_MONTHLY_COST_LIMIT_USD_DEFAULT,
+  getFreeMonthlyCostLimitDollars,
+  type FreeLimitPolicy,
+} from "@/lib/rate-limit/free-config";
+import {
+  getFreeIntroAllowancePolicy,
   getFreeWeeklyAllowanceWindow,
+  isWithinFreeIntroAllowance,
   type FreeAllowancePolicy,
 } from "@/lib/rate-limit/free-allowance-period";
 import {
   claimFreeAllowanceSubjectOwner,
+  extendFreeIntroLedger,
   type FreeAllowanceSubjectOwner,
 } from "@/lib/rate-limit/free-monthly-cost";
 import type { ChatMode, SubscriptionTier } from "@/types";
 
-export const FREE_ALLOWANCE_RESET_KEY = "free_weekly_allowance_reset_v1";
-export const FREE_ALLOWANCE_RESET_EXPOSURE_EVENT =
-  "free_allowance_reset_experiment_exposed";
+export const FREE_CAPPED_REFILL_KEY = "free_capped_refill_v1";
+export const FREE_CAPPED_REFILL_EXPOSURE_EVENT = "free_capped_refill_exposed";
 
 export type FreeAllowanceResetVariant = "control" | "test";
 
@@ -24,15 +30,21 @@ export type FreeAllowanceResetVariant = "control" | "test";
  * unchanged in the Agent payload, so retries and every gate in a run use the
  * same arm. Absent (including old payloads) means the monthly allowance and no
  * exposure.
+ *
+ * Version 2 is the capped-refill experiment. Version 1 is the replaced weekly
+ * experiment: nothing produces it any more, but an Agent run queued with it
+ * keeps its weekly window and records no exposure. Workers deployed before
+ * version 2 reject it and run the monthly allowance, which reads the same
+ * month buckets the capped refill charges.
  */
 export type FreeAllowanceResetAssignment = {
-  version: 1;
+  version: 1 | 2;
   variant: FreeAllowanceResetVariant;
-  /** The quota subject owner's WorkOS creation instant; anchors weekly windows. */
+  /** The quota subject owner's WorkOS creation instant. */
   anchorMs: number;
   /**
    * Set when another account owns the shared quota subject: this account
-   * follows the owner's arm and window and is not a randomized unit, so it
+   * follows the owner's arm and signup and is not a randomized unit, so it
    * records no exposure.
    */
   followsSubjectOwner?: true;
@@ -50,7 +62,7 @@ export function parseFreeAllowanceResetAssignment(
     unknown
   >;
   if (
-    version !== 1 ||
+    (version !== 1 && version !== 2) ||
     !isVariant(variant) ||
     !Number.isSafeInteger(anchorMs) ||
     (anchorMs as number) <= 0 ||
@@ -66,14 +78,18 @@ export function parseFreeAllowanceResetAssignment(
   };
 }
 
-/** The test arm's weekly window at `nowMs`; control keeps the monthly policy. */
+/**
+ * The test arm's policy at `nowMs`: the capped-refill stage through day 30,
+ * then the monthly allowance. Control and absent assignments stay monthly.
+ */
 export function freeAllowancePolicyForAssignment(
   assignment: FreeAllowanceResetAssignment | undefined,
   nowMs = Date.now(),
 ): FreeAllowancePolicy | undefined {
-  return assignment?.variant === "test"
+  if (assignment?.variant !== "test") return undefined;
+  return assignment.version === 1
     ? getFreeWeeklyAllowanceWindow(assignment.anchorMs, nowMs)
-    : undefined;
+    : getFreeIntroAllowancePolicy(assignment.anchorMs, nowMs);
 }
 
 const STRICT_UTC_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/;
@@ -134,11 +150,18 @@ export type FreeAllowanceResetInput = {
   freeLimits?: FreeLimitPolicy;
 };
 
+/** "off" is PostHog's conclusive result for an account outside the rollout. */
+type FlagEvaluation =
+  | { state: "on"; variant: FreeAllowanceResetVariant; cutoffMs: number }
+  | { state: "off" }
+  | { state: "unavailable" };
+
 type ResolveDependencies = {
   claimSubject: (
     subject: string,
     candidate: FreeAllowanceSubjectOwner | null,
   ) => Promise<FreeAllowanceSubjectOwner | null>;
+  extendLedger: (subject: string, anchorMs: number) => Promise<void>;
   isProduction: () => boolean;
 };
 
@@ -146,27 +169,34 @@ type ResolveDependencies = {
  * Assign an eligible Free account without recording exposure. The arm belongs
  * to the quota subject: the first account created on or after the cutoff that
  * uses it claims it with its own variant and signup time, and every account
- * sharing the subject follows that record while the flag is on. Ineligible
- * accounts, flag or payload failures, unknown variants, unenrolled subjects and
- * unconfirmed ownership all return undefined: the unchanged monthly allowance.
+ * sharing the subject follows that record. The owner's own flag evaluation
+ * decides whether the subject is in the experiment, so aliases outside the
+ * rollout follow it and turning the flag off returns everyone to monthly.
+ * Ineligible accounts, flag or payload failures, unknown variants, unenrolled
+ * subjects (including weekly-experiment subjects) and unconfirmed ownership
+ * all return undefined: the unchanged monthly allowance.
  */
 export async function resolveFreeAllowanceResetAssignment(
   input: FreeAllowanceResetInput,
   dependencies: ResolveDependencies = {
     claimSubject: claimFreeAllowanceSubjectOwner,
+    extendLedger: extendFreeIntroLedger,
     isProduction: isProductionRuntime,
   },
 ): Promise<FreeAllowanceResetAssignment | undefined> {
   try {
+    const { posthog } = input;
     const createdMs =
       typeof input.accountCreatedAt === "string"
         ? Date.parse(input.accountCreatedAt)
         : NaN;
     if (
-      !input.posthog ||
+      !posthog ||
       !input.userId ||
       input.subscription !== "free" ||
       input.freeLimits ||
+      getFreeMonthlyCostLimitDollars() !==
+        FREE_MONTHLY_COST_LIMIT_USD_DEFAULT ||
       !Number.isSafeInteger(createdMs) ||
       createdMs <= 0 ||
       (dependencies.isProduction() &&
@@ -175,43 +205,64 @@ export async function resolveFreeAllowanceResetAssignment(
       return undefined;
     }
 
-    const result = await input.posthog.getFeatureFlagResult(
-      FREE_ALLOWANCE_RESET_KEY,
-      input.userId,
-      {
-        sendFeatureFlagEvents: false,
-        personProperties: { subscription: "free", subscription_tier: "free" },
-      },
-    );
-    if (!result || result.enabled === false || !isVariant(result.variant)) {
-      return undefined;
-    }
-    // A missing or invalid cutoff turns the experiment off for everyone.
-    const cutoffMs = parseSignupCutoffMs(result.payload);
-    if (cutoffMs === undefined) return undefined;
+    const evaluate = async (distinctId: string): Promise<FlagEvaluation> => {
+      const result = await posthog.getFeatureFlagResult(
+        FREE_CAPPED_REFILL_KEY,
+        distinctId,
+        {
+          sendFeatureFlagEvents: false,
+          personProperties: { subscription: "free", subscription_tier: "free" },
+        },
+      );
+      if (!result) return { state: "unavailable" };
+      if (result.enabled === false) return { state: "off" };
+      if (!isVariant(result.variant)) return { state: "unavailable" };
+      // A missing or invalid cutoff turns the experiment off for everyone.
+      const cutoffMs = parseSignupCutoffMs(result.payload);
+      return cutoffMs === undefined
+        ? { state: "unavailable" }
+        : { state: "on", variant: result.variant, cutoffMs };
+    };
 
-    const candidate =
-      createdMs >= cutoffMs
-        ? { userId: input.userId, variant: result.variant, anchorMs: createdMs }
-        : null;
-    if (
-      !candidate &&
-      !input.freeUsageSubject.startsWith(SHAREABLE_GMAIL_SUBJECT_PREFIX)
-    ) {
+    const own = await evaluate(input.userId);
+    let owner: FreeAllowanceSubjectOwner | null;
+    if (own.state === "on") {
+      const candidate =
+        createdMs >= own.cutoffMs
+          ? { userId: input.userId, variant: own.variant, anchorMs: createdMs }
+          : null;
+      if (
+        !candidate &&
+        !input.freeUsageSubject.startsWith(SHAREABLE_GMAIL_SUBJECT_PREFIX)
+      ) {
+        return undefined;
+      }
+      owner = await dependencies.claimSubject(
+        input.freeUsageSubject,
+        candidate,
+      );
+    } else if (own.state === "off") {
+      // Outside the rollout: never claims, but follows an enrolled owner so
+      // one ledger keeps one policy.
+      owner = await dependencies.claimSubject(input.freeUsageSubject, null);
+      if (owner?.userId === input.userId) return undefined;
+    } else {
       return undefined;
     }
-    const owner = await dependencies.claimSubject(
-      input.freeUsageSubject,
-      candidate,
-    );
     if (!owner) return undefined;
+
+    const followsSubjectOwner = owner.userId !== input.userId;
+    if (followsSubjectOwner && (await evaluate(owner.userId)).state !== "on") {
+      return undefined;
+    }
+    if (owner.variant === "test") {
+      await dependencies.extendLedger(input.freeUsageSubject, owner.anchorMs);
+    }
     return {
-      version: 1,
+      version: 2,
       variant: owner.variant,
       anchorMs: owner.anchorMs,
-      ...(owner.userId === input.userId
-        ? {}
-        : { followsSubjectOwner: true as const }),
+      ...(followsSubjectOwner ? { followsSubjectOwner: true as const } : {}),
     };
   } catch {
     // Assignment availability must never change the baseline allowance.
@@ -235,29 +286,28 @@ function captureExposure(
   exposure: FreeAllowanceResetExposure,
   assignment: FreeAllowanceResetAssignment,
   blocked: boolean,
+  nowMs: number,
 ) {
   if (!exposure.posthog) return;
   try {
     exposure.posthog.capture({
       distinctId: exposure.userId,
-      event: FREE_ALLOWANCE_RESET_EXPOSURE_EVENT,
+      event: FREE_CAPPED_REFILL_EXPOSURE_EVENT,
       uuid: uuidv5(
-        `${FREE_ALLOWANCE_RESET_KEY}:${exposure.dedupeId}`,
+        `${FREE_CAPPED_REFILL_KEY}:${exposure.dedupeId}`,
         uuidv5.URL,
       ),
       properties: {
-        experiment_key: FREE_ALLOWANCE_RESET_KEY,
+        experiment_key: FREE_CAPPED_REFILL_KEY,
         variant: assignment.variant,
-        experiment_variant: assignment.variant,
-        [`$feature/${FREE_ALLOWANCE_RESET_KEY}`]: assignment.variant,
-        allowance_period: assignment.variant === "test" ? "weekly" : "monthly",
+        [`$feature/${FREE_CAPPED_REFILL_KEY}`]: assignment.variant,
         exposure_surface: exposure.surface,
         mode: exposure.mode,
         subscription_tier: "free",
         blocked,
         account_age_days: Math.max(
           0,
-          Math.floor((Date.now() - assignment.anchorMs) / DAY_MS),
+          Math.floor((nowMs - assignment.anchorMs) / DAY_MS),
         ),
         $process_person_profile: false,
       },
@@ -274,21 +324,32 @@ const isFreeCostCapBlock = (error: unknown): boolean =>
 
 /**
  * Run the first cost-cap check of a request or run and record exposure for
- * either arm, including a blocked check. Skipped checks (no limiter outside
- * production) and infrastructure failures are not exposures.
+ * either arm, including a blocked check, while the arms differ: the first 30
+ * days after the owner's signup. Skipped checks (no limiter outside
+ * production), infrastructure failures, following accounts and legacy weekly
+ * assignments are not exposures.
  */
 export async function checkFreeCostCapWithExposure<
   T extends { rateLimitSkipped?: boolean },
 >(check: () => Promise<T>, exposure: FreeAllowanceResetExposure): Promise<T> {
   const { assignment } = exposure;
-  if (!assignment || assignment.followsSubjectOwner) return check();
+  const nowMs = Date.now();
+  if (
+    assignment?.version !== 2 ||
+    assignment.followsSubjectOwner ||
+    !isWithinFreeIntroAllowance(assignment.anchorMs, nowMs)
+  ) {
+    return check();
+  }
   let snapshot: T;
   try {
     snapshot = await check();
   } catch (error) {
-    if (isFreeCostCapBlock(error)) captureExposure(exposure, assignment, true);
+    if (isFreeCostCapBlock(error))
+      captureExposure(exposure, assignment, true, nowMs);
     throw error;
   }
-  if (!snapshot.rateLimitSkipped) captureExposure(exposure, assignment, false);
+  if (!snapshot.rateLimitSkipped)
+    captureExposure(exposure, assignment, false, nowMs);
   return snapshot;
 }

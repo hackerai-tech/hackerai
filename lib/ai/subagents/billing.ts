@@ -43,7 +43,7 @@ type SubagentBillingCapacityInput = {
   subscription: SubscriptionTier;
   freeQuotaSubject?: string;
   freeLimits?: FreeLimitPolicy;
-  /** The parent run's frozen weekly window, when it is in the weekly arm. */
+  /** The parent run's frozen Free experiment policy, when it has one. */
   freeAllowance?: FreeAllowancePolicy;
   extraUsageConfig?: ExtraUsageConfig;
   modelName: string;
@@ -62,7 +62,7 @@ const defaultDependencies: SubagentBillingCapacityDependencies = {
 /**
  * Revalidate the cost capacity for a child without charging another user
  * request. A free child is part of the already-authorized parent Agent request,
- * so only its shared cost budget (the parent's month or frozen week) needs
+ * so only its shared cost budget (the parent's frozen Free policy) needs
  * another preflight check.
  */
 export const checkSubagentBillingCapacity = async (

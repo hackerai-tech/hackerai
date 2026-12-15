@@ -13,6 +13,7 @@ jest.mock("../BlockedChatBillingRecovery", () => ({
 import "@testing-library/jest-dom";
 import { describe, expect, it, jest, beforeEach } from "@jest/globals";
 import { render, screen } from "@testing-library/react";
+import { parseRateLimitWarning } from "@/lib/utils/parse-rate-limit-warning";
 import { setMockQueryResult } from "@/__mocks__/convex-react";
 
 const monthlyWarning = {
@@ -225,6 +226,43 @@ describe("RateLimitWarning", () => {
     expect(paidLimit).toHaveTextContent(/Resets in/);
     expect(paidLimit).not.toHaveTextContent(/credits|upgrade/i);
   });
+
+  it.each([
+    ["refill", 0, /one.time refill/i],
+    ["refill", 20, /one.time refill/i],
+    ["intro", 0, /monthly/i],
+    ["intro", 20, /monthly/i],
+  ] as const)(
+    "explains the %s allowance at %d%% remaining",
+    (period, left, expected) => {
+      const limitDollars = period === "refill" ? 0.25 : 0.5;
+      const data = parseRateLimitWarning(
+        {
+          ...monthlyWarning,
+          resetTime: monthlyWarning.resetTime.toISOString(),
+          allowancePeriod: period,
+          subscription: "free",
+          capReason: "free_monthly_exhausted",
+          remainingPercent: left,
+          cutOff: left === 0,
+          usedDollars: limitDollars * (1 - left / 100),
+          limitDollars,
+          midStream: true,
+        },
+        { hasUserDismissed: false },
+      );
+      expect(data).not.toBeNull();
+      render(<RateLimitWarning data={data!} onDismiss={jest.fn()} />);
+      const warning = screen.getByTestId("rate-limit-warning");
+      expect(warning).toHaveTextContent(expected);
+      expect(warning).not.toHaveTextContent(/weekly|resets in/i);
+      if (left === 0) expect(warning).toHaveTextContent(/cut off|stopped/i);
+      else
+        expect(warning).toHaveTextContent(
+          period === "refill" ? "$0.20" : "$0.40",
+        );
+    },
+  );
 
   it("names the weekly Free allowance when that week is exhausted", () => {
     render(

@@ -612,7 +612,9 @@ export const createAgentTriggerPost = ({
       });
       const freeQuotaSubject = freeUsageQuotaSubject ?? legacyQuotaSubject;
       // Resolved once from this authenticated session; the worker records
-      // exposure at its first cost-cap check. Never rejects.
+      // exposure at its first cost-cap check. Never rejects. Workers deployed
+      // before the capped refill reject its version-2 assignment and run the
+      // monthly allowance on the same month buckets.
       const freeAllowanceResetPromise =
         subscription === "free"
           ? resolveFreeAllowanceResetAssignment({

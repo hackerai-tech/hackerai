@@ -93,7 +93,7 @@ export type SubagentToolsRuntimeConfig = {
   /** Immutable billing classification resolved by the parent at admission. */
   billingPolicy: SubagentBillingPolicy;
   freeQuotaSubject?: string;
-  /** The parent run's frozen weekly window; children charge the same week. */
+  /** The parent run's frozen Free policy; children charge under the same one. */
   freeAllowance?: FreeAllowancePolicy;
   triggerRegion?: TriggerRunRegion;
   approvalSessionId?: string;

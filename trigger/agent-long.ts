@@ -1624,7 +1624,10 @@ export type AgentLongPayload = {
   subscription: SubscriptionTier;
   organizationId?: string;
   freeQuotaSubject?: string;
-  /** Free allowance reset experiment arm. Absent (old payloads): monthly. */
+  /**
+   * Free capped-refill experiment arm (version 2), or a legacy weekly arm
+   * (version 1) from a run queued before it. Absent (old payloads): monthly.
+   */
   freeAllowanceReset?: FreeAllowanceResetAssignment;
   regionalSubscriptionCountry?: string;
   messages: UIMessage[];
@@ -1883,8 +1886,9 @@ export const agentLongTask = task({
     // Count setup toward the runtime cap using the same clock as the active budget.
     const taskStartMonotonicMs = performance.now();
     const taskStartTime = Date.now();
-    // Frozen for this run: every gate, settlement and delegated child uses the
-    // week in which the run started.
+    // Frozen for this run attempt: every gate, settlement and delegated child
+    // uses the capped-refill stage (or a legacy payload's week) in which it
+    // started.
     const freeAllowance = freeAllowancePolicyForAssignment(
       freeAllowanceReset,
       taskStartTime,

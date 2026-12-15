@@ -82,8 +82,11 @@ describe("free monthly cost limit", () => {
 
     expect(mockEval).toHaveBeenCalledWith(
       expect.any(String),
-      [expect.stringMatching(/^free_monthly_cost:user-123:\d{4}-\d{2}$/)],
-      [123, expect.any(Number)],
+      [
+        expect.stringMatching(/^free_monthly_cost:user-123:\d{4}-\d{2}$/),
+        "free_capped_refill_owner:v1:user-123",
+      ],
+      [123, expect.any(Number), expect.any(Number)],
     );
   });
 
@@ -105,11 +108,13 @@ describe("free monthly cost limit", () => {
       expect(first[1]).toEqual([
         "free_monthly_cost:quota-subject:2026-10",
         "free_monthly_subagent_cost:quota-subject:run-123",
+        "free_capped_refill_owner:v1:quota-subject",
       ]);
       expect(first[2][0]).toBe(100);
       expect(second[1]).toEqual([
         "free_monthly_cost:quota-subject:2026-11",
         first[1][1],
+        first[1][2],
       ]);
       expect(second[2][0]).toBe(150);
     } finally {
@@ -148,8 +153,9 @@ describe("free monthly cost limit", () => {
         expect.stringMatching(
           /^free_monthly_cost:free_quota:v1:[a-f0-9]+:\d{4}-\d{2}$/,
         ),
+        `free_capped_refill_owner:v1:${subject}`,
       ],
-      [100, expect.any(Number)],
+      [100, expect.any(Number), expect.any(Number)],
     );
   });
 
@@ -166,7 +172,226 @@ describe("free monthly cost limit", () => {
     ).resolves.toBeUndefined();
   });
 
-  describe("weekly experiment arm", () => {
+  describe("capped-refill arm", () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const signup = Date.parse("2026-12-20T15:30:00.000Z");
+    const refill = { period: "refill" as const, anchorMs: signup };
+    const intro = { period: "intro" as const, anchorMs: signup };
+    const key = (month: string) => `free_monthly_cost:quota-subject:${month}`;
+    const ledger = (points: Record<string, number>) =>
+      mockGet.mockImplementation(async (k) => points[k as string] ?? null);
+
+    beforeEach(() => {
+      mockCreateRedisClient.mockReturnValue({ get: mockGet, eval: mockEval });
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("leaves $0.30 at the day-seven refill after $0.20 of spend", async () => {
+      jest.useFakeTimers().setSystemTime(signup + 2 * DAY_MS);
+      ledger({ [key("2026-12")]: 2000 });
+      const { checkFreeMonthlyCostLimit } = getIsolatedModule();
+
+      await expect(
+        checkFreeMonthlyCostLimit("quota-subject", undefined, refill),
+      ).resolves.toMatchObject({
+        allowancePeriod: "refill",
+        monthlyLimitPoints: 2500,
+        monthlyRemainingAtStart: 500,
+        monthlyResetTime: new Date(signup + 7 * DAY_MS),
+      });
+
+      jest.setSystemTime(signup + 7 * DAY_MS);
+      await expect(
+        checkFreeMonthlyCostLimit("quota-subject", undefined, intro),
+      ).resolves.toMatchObject({
+        allowancePeriod: "intro",
+        monthlyLimitPoints: 5000,
+        monthlyRemainingAtStart: 3000,
+      });
+    });
+
+    it("keeps counting the signup month after the UTC month changes", async () => {
+      jest.useFakeTimers().setSystemTime(Date.parse("2027-01-05T00:00:00Z"));
+      // The December spend includes another account's before signup.
+      ledger({ [key("2026-12")]: 3000, [key("2027-01")]: 1000 });
+      const { checkFreeMonthlyCostLimit } = getIsolatedModule();
+
+      await expect(
+        checkFreeMonthlyCostLimit("quota-subject", undefined, intro),
+      ).resolves.toMatchObject({
+        monthlyRemainingAtStart: 1000,
+        // Day 30, when January's $0.10 still leaves monthly room.
+        monthlyResetTime: new Date(signup + 30 * DAY_MS),
+      });
+      expect(mockGet.mock.calls.map(([k]) => k)).toEqual([
+        key("2026-12"),
+        key("2027-01"),
+      ]);
+      // A preflight check must not modify recorded spend.
+      expect(mockEval).not.toHaveBeenCalled();
+    });
+
+    it("reads all three months of an intro that spans February", async () => {
+      const lateJanuary = Date.parse("2027-01-31T12:00:00.000Z");
+      jest.useFakeTimers().setSystemTime(Date.parse("2027-03-01T08:00:00Z"));
+      ledger({
+        [key("2027-01")]: 1000,
+        [key("2027-02")]: 2000,
+        [key("2027-03")]: 1500,
+      });
+      const { checkFreeMonthlyCostLimit } = getIsolatedModule();
+
+      await expect(
+        checkFreeMonthlyCostLimit("quota-subject", undefined, {
+          period: "intro",
+          anchorMs: lateJanuary,
+        }),
+      ).resolves.toMatchObject({ monthlyRemainingAtStart: 500 });
+    });
+
+    it("blocks the first $0.25 until the refill without calling it monthly", async () => {
+      jest.useFakeTimers().setSystemTime(signup + DAY_MS);
+      ledger({ [key("2026-12")]: 2500 });
+      const { checkFreeMonthlyCostLimit } = getIsolatedModule();
+
+      await expect(
+        checkFreeMonthlyCostLimit("quota-subject", undefined, refill),
+      ).rejects.toMatchObject({
+        type: "rate_limit",
+        cause:
+          "You've used your free allowance. Your one-time refill arrives on Dec 27 (UTC). Upgrade for higher limits.",
+        metadata: expect.objectContaining({
+          resetTimestamp: signup + 7 * DAY_MS,
+          capReason: "free_monthly_exhausted",
+          allowancePeriod: "refill",
+        }),
+      });
+    });
+
+    it.each([
+      [
+        "day 30 when that month still has monthly room",
+        { [key("2026-12")]: 4000, [key("2027-01")]: 1000 },
+        Date.parse("2027-01-19T15:30:00.000Z"),
+      ],
+      [
+        "the next month when day 30's month is already exhausted",
+        { [key("2026-12")]: 2000, [key("2027-01")]: 3000 },
+        Date.parse("2027-02-01T00:00:00.000Z"),
+      ],
+    ])(
+      "points an exhausted intro to %s",
+      async (_label, points, expectedReset) => {
+        jest.useFakeTimers().setSystemTime(Date.parse("2027-01-10T00:00:00Z"));
+        ledger(points);
+        const { checkFreeMonthlyCostLimit } = getIsolatedModule();
+
+        await expect(
+          checkFreeMonthlyCostLimit("quota-subject", undefined, intro),
+        ).rejects.toMatchObject({
+          metadata: expect.objectContaining({
+            resetTimestamp: expectedReset,
+            allowancePeriod: "intro",
+          }),
+        });
+      },
+    );
+
+    it("skips a refill that an overrun already consumed", async () => {
+      jest.useFakeTimers().setSystemTime(signup + DAY_MS);
+      ledger({ [key("2026-12")]: 5200 });
+      const { checkFreeMonthlyCostLimit } = getIsolatedModule();
+
+      await expect(
+        checkFreeMonthlyCostLimit("quota-subject", undefined, refill),
+      ).rejects.toMatchObject({
+        // Day 30, in a month with no spend yet.
+        metadata: expect.objectContaining({
+          allowancePeriod: "intro",
+          resetTimestamp: Date.parse("2027-01-19T15:30:00.000Z"),
+        }),
+      });
+    });
+
+    it("keeps a restricted policy on the monthly allowance", async () => {
+      jest.useFakeTimers().setSystemTime(signup + DAY_MS);
+      ledger({ [key("2026-12")]: 500 });
+      const { checkFreeMonthlyCostLimit } = getIsolatedModule();
+
+      const snapshot = await checkFreeMonthlyCostLimit(
+        "quota-subject",
+        { dailyRequests: 5, monthlyCostDollars: 0.1 },
+        intro,
+      );
+
+      expect(snapshot).toMatchObject({
+        monthlyLimitPoints: 1000,
+        monthlyRemainingAtStart: 500,
+        monthlyResetTime: new Date(Date.parse("2027-01-01T00:00:00Z")),
+      });
+      expect(snapshot.allowancePeriod).toBeUndefined();
+    });
+
+    it("blocks a frozen run once its intro ledger may have expired", async () => {
+      jest.useFakeTimers().setSystemTime(signup + 37 * DAY_MS);
+      ledger({});
+      const { checkFreeMonthlyCostLimit } = getIsolatedModule();
+
+      await expect(
+        checkFreeMonthlyCostLimit("quota-subject", undefined, intro),
+      ).rejects.toMatchObject({
+        metadata: expect.objectContaining({
+          capReason: "free_monthly_exhausted",
+        }),
+      });
+    });
+
+    it("charges the month bucket every policy reads and keeps it for the intro", async () => {
+      const now = Date.parse("2026-12-22T00:00:00Z");
+      jest.useFakeTimers().setSystemTime(now);
+      const { recordFreeMonthlyCost } = getIsolatedModule();
+
+      await recordFreeMonthlyCost("quota-subject", 0.0123, intro);
+
+      expect(mockEval).toHaveBeenCalledWith(
+        expect.any(String),
+        [key("2026-12")],
+        [123, signup + 37 * DAY_MS, now],
+      );
+    });
+
+    it("sums a child's checkpoint with the earlier intro months", async () => {
+      jest.useFakeTimers().setSystemTime(Date.parse("2027-01-05T00:00:00Z"));
+      mockEval.mockResolvedValue(5100);
+      const { recordFreeMonthlySubagentCost } = getIsolatedModule();
+
+      await expect(
+        recordFreeMonthlySubagentCost(
+          "quota-subject",
+          "child-run",
+          0.02,
+          undefined,
+          intro,
+        ),
+      ).resolves.toEqual({ usedPoints: 5100, limitPoints: 5000 });
+      const [, keys, args] = mockEval.mock.calls[0] as [
+        string,
+        string[],
+        number[],
+      ];
+      expect(keys).toEqual([
+        key("2027-01"),
+        // Shared with the monthly and weekly child paths.
+        "free_monthly_subagent_cost:quota-subject:child-run",
+        key("2026-12"),
+      ]);
+      expect(args[0]).toBe(200);
+    });
+  });
+
+  describe("legacy weekly experiment arm", () => {
     const week = {
       period: "weekly" as const,
       windowStartMs: Date.parse("2026-12-03T15:30:00.000Z"),

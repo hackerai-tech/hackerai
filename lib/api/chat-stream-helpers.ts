@@ -38,6 +38,7 @@ import type {
   Todo,
   UserCustomization,
 } from "@/types";
+import type { FreeAllowancePeriod } from "@/lib/rate-limit/free-allowance-period";
 import {
   GLM_5_3_FLASH_SLUG,
   GLM_5_3_SLUG,
@@ -274,8 +275,8 @@ export function sendRateLimitWarnings(
  */
 export interface TokenBucketEmitContext {
   bucketType?: "daily" | "monthly";
-  /** Free weekly experiment arm. bucketType stays "monthly" for old clients. */
-  allowancePeriod?: "weekly";
+  /** Free experiment policy. bucketType stays "monthly" for old clients. */
+  allowancePeriod?: FreeAllowancePeriod;
   /** Used percentage (0–100+), pre-rounding. */
   usedPercent: number;
   /** Points consumed against the monthly bucket so far. */
