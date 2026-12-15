@@ -77,6 +77,7 @@ type RetentionScan = {
   pathFailures: number;
   laterReads: number;
   laterValidRecords: number;
+  afterStopRefusal?: { reads: number; validRecords: number };
 };
 
 function desktopPathFailureId(sandbox: AnySandbox, error: unknown) {
@@ -282,6 +283,10 @@ export function createTerminalRecordStore(
     // fails. Count only reads started after observing the first failure.
     const later = scan?.firstCommandId !== undefined;
     if (later) scan.laterReads++;
+    // The first failed conversion can precede the first marked refusal.
+    // Snapshot at read start so an in-flight peer cannot count as later work.
+    const afterStop = scan?.afterStopRefusal;
+    if (afterStop) afterStop.reads++;
     let payloadBytes = 0;
     let outcome: "success" | "failure" | "rejected" = "failure";
     try {
@@ -306,6 +311,7 @@ export function createTerminalRecordStore(
         return null;
       outcome = "success";
       if (later) scan.laterValidRecords++;
+      if (afterStop) afterStop.validRecords++;
       return record;
     } catch (error) {
       if (scan && !ownerOnlyPosix && outcome === "failure") {
@@ -313,6 +319,11 @@ export function createTerminalRecordStore(
         if (id) {
           scan.firstCommandId ??= id;
           scan.pathFailures++;
+          if (
+            !scan.afterStopRefusal &&
+            desktopStopUnconfirmedFailure(sandbox, error)
+          )
+            scan.afterStopRefusal = { reads: 0, validRecords: 0 };
         }
       }
       return null;
@@ -573,6 +584,11 @@ export function createTerminalRecordStore(
               path_failures: scan.pathFailures,
               later_reads: scan.laterReads,
               later_valid_records: scan.laterValidRecords,
+              ...(scan.afterStopRefusal && {
+                reads_after_stop_refusal_v1: scan.afterStopRefusal.reads,
+                valid_records_after_stop_refusal_v1:
+                  scan.afterStopRefusal.validRecords,
+              }),
             });
           } catch {
             // Optional summary must not affect cleanup or its existing metrics.

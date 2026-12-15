@@ -1010,6 +1010,102 @@ describe("terminal execution records", () => {
       expect(data.size).toBe(3);
     });
 
+    it("counts reads begun after the first Desktop stop-refused path failure", async () => {
+      const { sandbox, data, store, reads, events, save } = retentionFixture(
+        "path-failure-stop-refusal",
+      );
+      const refused = (commandId: string) =>
+        markDesktopStopUnconfirmed(pathFailure(commandId));
+      // Listing order fixes the batches of four: [0-3] [4-7] [8-11] [12].
+      for (let i = 0; i < 13; i++)
+        await save(i, [3, 5, 11].includes(i) ? { updatedAt: 0 } : {});
+      data.set(store.pathFor(sessionId(9)), "{");
+      // Marked errors that are not path failures do not start the count.
+      reads.set(sessionId(0), markDesktopStopUnconfirmed(new Error("offline")));
+      reads.set(sessionId(1), pathFailure(VALID_UUID));
+      reads.set(
+        sessionId(2),
+        markDesktopStopUnconfirmed(pathFailure(VALID_UUID, "local_shared")),
+      );
+      // Peers already in flight when 5 is refused finish after it.
+      for (const i of [4, 6, 7]) reads.set(sessionId(i), "late");
+      reads.set(sessionId(5), refused(LATER_UUID));
+      reads.set(sessionId(10), refused(LATER_UUID)); // Must not restart.
+
+      await store.prune();
+
+      expect(sandbox.files.read).toHaveBeenCalledTimes(13);
+      expect(events()).toEqual([
+        [
+          PATH_FAILURE_EVENT,
+          {
+            diagnostic_version: 1,
+            first_command_id: VALID_UUID,
+            path_failures: 3, // 1, 5, 10
+            later_reads: 9, // 4-12
+            later_valid_records: 6, // 4, 6, 7, 8, 11, 12
+            reads_after_stop_refusal_v1: 5, // 8-12
+            valid_records_after_stop_refusal_v1: 3, // 8, 11, 12
+          },
+        ],
+      ]);
+      expect(sandbox.files.remove.mock.calls).toEqual([
+        [store.pathFor(sessionId(3))],
+        [store.pathFor(sessionId(11))],
+      ]);
+      expect(data.has(store.pathFor(sessionId(5)))).toBe(true);
+    });
+
+    it("reports zero reads after a stop refusal in the final batch", async () => {
+      const { data, store, reads, events, save } = retentionFixture(
+        "path-failure-stop-refusal-final",
+      );
+      for (let i = 0; i < 3; i++) await save(i);
+      reads.set(sessionId(1), markDesktopStopUnconfirmed(pathFailure()));
+      for (const i of [0, 2]) reads.set(sessionId(i), "late");
+      await store.prune();
+      expect(events()).toEqual([
+        [
+          PATH_FAILURE_EVENT,
+          {
+            diagnostic_version: 1,
+            first_command_id: VALID_UUID,
+            path_failures: 1,
+            later_reads: 0,
+            later_valid_records: 0,
+            reads_after_stop_refusal_v1: 0,
+            valid_records_after_stop_refusal_v1: 0,
+          },
+        ],
+      ]);
+      expect(data.size).toBe(3);
+    });
+
+    it("omits stop-refusal counts outside a Desktop connection", async () => {
+      const { sandbox, store, reads, events, save } = retentionFixture(
+        "path-failure-stop-refusal-relay",
+      );
+      sandbox.getConnectionInfo = () => ({
+        connectionId: "windows-path-retention",
+        isDesktop: false,
+      });
+      for (let i = 0; i < 6; i++) await save(i);
+      reads.set(sessionId(0), markDesktopStopUnconfirmed(pathFailure()));
+      await store.prune();
+      expect(events()).toEqual([
+        [
+          PATH_FAILURE_EVENT,
+          {
+            diagnostic_version: 1,
+            first_command_id: VALID_UUID,
+            path_failures: 1,
+            later_reads: 2,
+            later_valid_records: 2,
+          },
+        ],
+      ]);
+    });
+
     it("reports only observed failures when cancellation cuts the scan short", async () => {
       const { sandbox, store, events, save } =
         retentionFixture("path-failure-abort");
