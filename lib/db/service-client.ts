@@ -25,9 +25,7 @@ const safeFunctionName = (name: unknown, secrets: string[]) =>
     ? name
     : undefined;
 
-// One Trigger-only read whose proof Convex judged >60s old after a single
-// send. Times the client's share of that age on a monotonic clock.
-const PROOF_TIMING_FUNCTION = "subagents:listForParentBackend";
+const SUBAGENT_LIST_QUERY = "subagents:listForParentBackend";
 const PROOF_TIMING_CAP_MS = 300_000;
 const BACKEND_REQUEST_ID = /^\[Request ID: ([a-f0-9]{16})\]/;
 const elapsedMs = (from: number, to: number) =>
@@ -96,6 +94,13 @@ export function createServiceFetch(
     const args = jsonToConvex(body.args[0]) as Record<string, unknown>;
     const secret =
       typeof args.serviceKey === "string" ? args.serviceKey : undefined;
+    const functionName = safeFunctionName(body.path, secret ? [secret] : []);
+    // Browser safety reads also report rejections the SDK only surfaces as a
+    // generic Error, including errors without the native receipt used below.
+    const browserHandoffRead =
+      type === "query" &&
+      (functionName === "browserHandoffs:getForBackend" ||
+        functionName === "browserHandoffs:getExitNotesForBackend");
     // Monotonic marks only; the proof keeps its wall-clock Date.now timestamp.
     let proofTiming:
       | { capturedAt: number; dispatchedAt?: number; headersAt?: number }
@@ -107,26 +112,27 @@ export function createServiceFetch(
         type: type as ServiceScope["type"],
       };
       let signed;
-      if (type === "query" && body.path === PROOF_TIMING_FUNCTION) {
+      // Distinguish time spent before dispatch from the wait for headers
+      // when Convex rejects a proof. Keep retries out of this measurement.
+      if (
+        (type === "query" && functionName === SUBAGENT_LIST_QUERY) ||
+        (init.method === "POST" &&
+          url.pathname === "/api/query" &&
+          (browserHandoffRead ||
+            functionName === "projects:getProjectForBackend"))
+      ) {
         const issuedAt = Date.now();
         proofTiming = { capturedAt: performance.now() };
         signed = await signServiceArgs(scope, args, issuedAt);
       } else signed = await signServiceArgs(scope, args);
       body.args = [convexToJson(signed as Value)];
     }
-    const functionName = safeFunctionName(body.path, secret ? [secret] : []);
     const clientId =
       clientInstanceId &&
       /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(clientInstanceId) &&
       (!secret || !clientInstanceId.includes(secret))
         ? clientInstanceId
         : undefined;
-    // Browser safety reads also report rejections the SDK only surfaces as a
-    // generic Error, including errors without the native receipt used below.
-    const browserHandoffRead =
-      type === "query" &&
-      (functionName === "browserHandoffs:getForBackend" ||
-        functionName === "browserHandoffs:getExitNotesForBackend");
     const startedAt = Date.now();
     const observation = observeServiceTransport(url);
     let stage: "request" | "response_body" = "request";
@@ -465,7 +471,7 @@ export function createServiceFetch(
               event: "convex_service_query_proof_timing",
               body: "convex_service_query_proof_timing",
               attributes: {
-                function_name: PROOF_TIMING_FUNCTION,
+                function_name: functionName,
                 backend_request_id: requestId,
                 timestamp_to_dispatch_ms: elapsedMs(
                   timing.capturedAt,
