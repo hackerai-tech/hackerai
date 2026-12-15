@@ -44,13 +44,16 @@ async function runCloudListReader(
   command: string,
   options: { user: "root"; cwd: string; timeoutMs: number },
   progress: WorkspaceAccessProgress,
+  targetFingerprint: () => string | null,
 ) {
   const mark = (error: unknown, phase: "start" | "wait") => {
     try {
       const timeoutOrigin = e2bTimeoutOrigin(error);
       if (timeoutOrigin !== undefined)
         progress.cloudReaderTimeout = (rejection) =>
-          rejection === error ? { phase, timeoutOrigin } : undefined;
+          rejection === error
+            ? { phase, timeoutOrigin, targetFingerprint }
+            : undefined;
     } catch {
       /* An uninspectable rejection omits only this hint. */
     }
@@ -251,7 +254,13 @@ export async function accessCloudWorkspaceFiles(
   };
   const result =
     request.action === "list"
-      ? await runCloudListReader(sandbox, command, commandOptions, progress)
+      ? await runCloudListReader(
+          sandbox,
+          command,
+          commandOptions,
+          progress,
+          () => fingerprintE2BTarget(cluster.cluster, connectId),
+        )
       : await sandbox.commands.run(command, commandOptions);
   if (result.exitCode !== 0)
     throw new WorkspaceFileError("workspace_unavailable", 503);
