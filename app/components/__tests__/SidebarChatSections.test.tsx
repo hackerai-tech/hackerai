@@ -369,13 +369,14 @@ describe("SidebarChatSections", () => {
             current: {
               type: "sidebar-chat",
               chatId: "task-chat",
-              title: "Task",
+              title: "مراجعة المشروع",
               isPinned: false,
             },
           },
         },
       }),
     );
+    expect(screen.getByText("مراجعة المشروع")).toHaveAttribute("dir", "auto");
     const dragEscape = new KeyboardEvent("keydown", {
       key: "Escape",
       bubbles: true,

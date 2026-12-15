@@ -229,6 +229,10 @@ describe("ChatItem project actions", () => {
     const destinationItem = await screen.findByRole("menuitem", {
       name: "Acme target",
     });
+    expect(within(destinationItem).getByText("Acme target")).toHaveAttribute(
+      "dir",
+      "auto",
+    );
     expect(destinationItem.closest('[role="menu"]')).toHaveClass("z-[60]");
     expect(destinationItem).toHaveClass(
       "h-9",

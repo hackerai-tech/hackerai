@@ -369,7 +369,10 @@ export function SidebarChatSections({
       </div>
       <DragOverlay>
         {activeTask ? (
-          <div className="max-w-64 truncate rounded-lg border border-sidebar-border bg-sidebar-accent px-3 py-2 text-sm font-medium text-sidebar-foreground shadow-lg">
+          <div
+            className="max-w-64 truncate rounded-lg border border-sidebar-border bg-sidebar-accent px-3 py-2 text-sm font-medium text-sidebar-foreground shadow-lg"
+            dir="auto"
+          >
             {activeTask.title}
           </div>
         ) : null}
