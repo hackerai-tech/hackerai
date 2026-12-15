@@ -16,7 +16,6 @@ import {
   ERGO_1_SLUG,
   MAX_ERGO_MODEL_KEY,
 } from "@/lib/experiments/max-ergo-keys";
-import { routeFlashSnapshot } from "@/lib/experiments/deepseek-flash-1214";
 import { customProvider } from "ai";
 import { withOpenRouterStreamErrorContext } from "./openrouter-stream-error-context";
 import {
@@ -1055,6 +1054,33 @@ export const attachOpenRouterStreamErrorMetadata = (
   });
 };
 
+// Keep existing registry keys and persisted histories compatible. Expand
+// Flash only after plan, media and recovery rules select the eligible models.
+function routeFlashSnapshot(
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const isFlash = (slug: unknown) =>
+    typeof slug === "string" && isDeepSeek1017RouteServedModelId(slug);
+  const primary = isFlash(body.model);
+  const models = Array.isArray(body.models) ? body.models : [];
+  const index = models.findIndex(isFlash);
+  if (!primary && index < 0) return body;
+
+  // OpenRouter allows three fallback slots. Reserve adjacent slots for
+  // 1214 and 1017, keeping the remaining alternatives in their original order.
+  const others = models.filter((slug) => !isFlash(slug));
+  if (primary) {
+    return {
+      ...body,
+      model: DEEPSEEK_1214_SLUG,
+      models: [DEEPSEEK_1017_SLUG, ...others.slice(0, 2)],
+    };
+  }
+  const chain = others.slice(0, 1);
+  chain.splice(index, 0, DEEPSEEK_1214_SLUG, DEEPSEEK_1017_SLUG);
+  return { ...body, models: chain };
+}
+
 // Custom fetch for OpenRouter provider-specific request-body repairs.
 //
 // - OpenRouter pins encrypted reasoning blobs to the endpoint that created
@@ -1076,7 +1102,6 @@ export const createOpenRouterPatchFetch =
     };
 
     let parsedRequestBody: unknown;
-    let recordDispatch: (() => void) | undefined;
 
     if (nextInit.body && typeof nextInit.body === "string") {
       try {
@@ -1091,11 +1116,9 @@ export const createOpenRouterPatchFetch =
         const zdrRequired = requireOpenRouterZeroDataRetention(
           xaiCompatible.body,
         );
-        const snapshot = isRecord(zdrRequired.body)
-          ? await routeFlashSnapshot(zdrRequired.body).catch(() => undefined)
-          : undefined;
-        parsedRequestBody = snapshot?.body ?? zdrRequired.body;
-        recordDispatch = snapshot?.recordDispatch;
+        parsedRequestBody = isRecord(zdrRequired.body)
+          ? routeFlashSnapshot(zdrRequired.body)
+          : zdrRequired.body;
         if (
           reasoningPatched.changed ||
           xaiCompatible.changed ||
@@ -1138,10 +1161,6 @@ export const createOpenRouterPatchFetch =
         sentBody,
         guarded.bodyBytes,
       );
-      if (recordDispatch && !guarded.init.signal?.aborted) {
-        recordDispatch();
-        recordDispatch = undefined;
-      }
       return {
         response: await fetchImplementation(url, guarded.init),
         shape,

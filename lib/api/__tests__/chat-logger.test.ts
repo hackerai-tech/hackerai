@@ -1407,63 +1407,6 @@ describe("captureAgentCompletionAnalytics", () => {
       events.filter((event) => event.event === name);
 
     it.each(["ask", "agent"] as const)(
-      "records one %s Flash outcome after 1214 recovers to 1017, without including chat content",
-      (mode) => {
-        const events = complete({
-          mode,
-          flashExposure: {
-            variant: "test",
-            startedAt: 10,
-            firstChunkMs: 10200,
-          },
-          responseModel: "deepseek/deepseek-v4.1-flash-20261017",
-          fallbackServed: true,
-          finishReason: "stop",
-          usageMeasurement: {
-            usage_observed_model_cost_dollars: 0.02,
-            usage_model_calls_started: 2,
-            usage_model_records: 2,
-            usage_unreported_model_records: 0,
-          } as any,
-        });
-        const receipts = named(events, "deepseek_flash_response_outcome");
-        expect(receipts).toHaveLength(1);
-        expect(receipts[0].properties).toMatchObject({
-          "$feature/deepseek_flash_1214": "test",
-          natural_completion: true,
-          served_snapshot: "1017",
-          fallback_served: true,
-          slow_start: true,
-          cost_recorded: true,
-          model_cost_usd: 0.02,
-        });
-        expect(JSON.stringify(receipts)).not.toContain("private-chat-id");
-      },
-    );
-
-    it("keeps stops and missing cost out of the completion and coverage numerators", () => {
-      const [receipt] = named(
-        complete({
-          flashExposure: { variant: "control", startedAt: 10 },
-          outcome: "aborted",
-          abortSource: "user_stop",
-          finishReason: "stop",
-        }),
-        "deepseek_flash_response_outcome",
-      );
-      expect(receipt.properties).toMatchObject({
-        user_stopped: true,
-        natural_completion: false,
-        cost_recorded: false,
-        timing_recorded: false,
-        served_snapshot: "unknown",
-      });
-      expect(named(complete({}), "deepseek_flash_response_outcome")).toEqual(
-        [],
-      );
-    });
-
-    it.each(["ask", "agent"] as const)(
       "a free %s completion emits the canonical event and the legacy event",
       (mode) => {
         const events = complete({ mode });

@@ -1,4 +1,3 @@
-import { withFlashRoutingUser } from "@/lib/experiments/deepseek-flash-1214";
 import { after, NextRequest, NextResponse } from "next/server";
 import { v5 as uuidv5 } from "uuid";
 import { api } from "@/convex/_generated/api";
@@ -302,9 +301,7 @@ async function handlePost(req: NextRequest, progress: { stage: PostStage }) {
     let result;
     progress.stage = "generate";
     try {
-      result = await withFlashRoutingUser(userId, () =>
-        generateNextActions(sources, signal),
-      );
+      result = await generateNextActions(sources, signal);
     } catch {
       posthog.capture({
         distinctId: userId,

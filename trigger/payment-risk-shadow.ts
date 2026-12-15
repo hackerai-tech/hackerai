@@ -1,4 +1,3 @@
-import { withFlashRoutingUser } from "@/lib/experiments/deepseek-flash-1214";
 import { matchesPaymentRiskPreview } from "@/lib/billing/payment-risk-shadow-preview";
 import { logger, retry, schemaTask } from "@trigger.dev/sdk";
 import { v5 as uuidv5 } from "uuid";
@@ -114,9 +113,7 @@ export const paymentRiskShadowReviewTask = schemaTask({
     );
     if (!excerpt) return { status: "ineligible" };
     const { messages, truncated: readTruncated } = excerpt;
-    const metered = meterClassifier((prompt) =>
-      withFlashRoutingUser(claim.userId, () => classifyNewPayerReview(prompt)),
-    );
+    const metered = meterClassifier((prompt) => classifyNewPayerReview(prompt));
     const snapshot = { ...identity, triggerAt: excerpt.triggerAt };
     const reserve = () =>
       getConvexClient().mutation(api.paymentRiskShadow.reserveModel, snapshot);
