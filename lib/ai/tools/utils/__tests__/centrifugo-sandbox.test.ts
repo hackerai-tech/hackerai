@@ -8577,6 +8577,7 @@ describe("CentrifugoSandbox", () => {
             last_received_sequence: sequenced ? 0 : -1,
             exit_success: terminal === "exit",
             ...(terminal === "error" && {
+              desktop_artifact_path_v1: "other",
               exit_observation_version: 1,
               exit_code: "other",
               stderr_family: "unknown",
@@ -8596,6 +8597,160 @@ describe("CentrifugoSandbox", () => {
         expect(mockSubscriptions[1].publish).toHaveBeenCalledTimes(1);
       },
     );
+
+    describe("Desktop artifact hints on file request conversions", () => {
+      const windowsSandbox = (
+        isDesktop: boolean,
+        files: boolean,
+        workingDirectory?: string,
+      ) => {
+        const sandbox = new CentrifugoSandbox(
+          "user-1",
+          {
+            ...defaultConnection,
+            isDesktop,
+            capabilities: { commands: true, pty: true, files },
+            osInfo: {
+              platform: "win32",
+              arch: "x64",
+              release: "10.0.22631",
+              hostname: "PRIVATE_HOST_CANARY",
+            },
+          },
+          defaultConfig,
+          workingDirectory,
+        );
+        (sandbox as any).shellKind = "bash";
+        return sandbox;
+      };
+
+      // Fails the one cygpath conversion with a real relay terminal frame and
+      // returns the single guard record after checking the guard is unchanged.
+      async function guardRecord(
+        sandbox: CentrifugoSandbox,
+        request: (sandbox: CentrifugoSandbox) => Promise<unknown>,
+        terminal: Record<string, unknown>,
+      ) {
+        const command = jest.spyOn(sandbox.commands, "run");
+        const pending = request(sandbox).catch((error: unknown) => error);
+        await jest.advanceTimersByTimeAsync(0);
+        const reply = mockSubscriptions[0];
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        reply.emit("publication", {
+          data: { commandId: FIXED_UUID, ...terminal },
+        });
+        const error = await pending;
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toBe(
+          "Failed to resolve the Windows file path through Git Bash",
+        );
+        expect(checkpointFailureOrigin(error)).toBe(
+          "windows_path_command_failed",
+        );
+        expect(command).toHaveBeenCalledTimes(1);
+        expect(mockSubscriptions).toHaveLength(1);
+        const records = guardLog.mock.calls
+          .filter(
+            ([event]) => event === "windows_native_path_resolution_failed",
+          )
+          .map(([, fields]) => fields);
+        expect(records).toHaveLength(1);
+        expect(records[0]).toMatchObject({
+          reason: "command_failed",
+          command_id: FIXED_UUID,
+          receipt_available: true,
+          exit_success: false,
+        });
+        expect(JSON.stringify(records)).not.toMatch(
+          /PRIVATE|\/tmp|terminal_execution|terminal_full|agent-transcripts|cygpath/,
+        );
+        return records[0];
+      }
+
+      const read = (path: string) => (sandbox: CentrifugoSandbox) =>
+        sandbox.files.read(path);
+      const write = (path: string) => (sandbox: CentrifugoSandbox) =>
+        sandbox.files.write(path, "PRIVATE_CONTENT_CANARY");
+
+      const list = (path: string) => (sandbox: CentrifugoSandbox) =>
+        sandbox.files.list(path);
+      const remove = (path: string) => (sandbox: CentrifugoSandbox) =>
+        sandbox.files.remove(path);
+
+      it.each([
+        ["/tmp/terminal_execution_records", "list", "execution_records"],
+        [
+          "/tmp/terminal_execution_records/PRIVATE_RUN/record.json",
+          "write",
+          "execution_records",
+        ],
+        ["/tmp/terminal_full_output/PRIVATE.txt", "remove", "full_output"],
+        ["/tmp/terminal_full_output", "write", "full_output"],
+        ["/tmp/agent-transcripts/PRIVATE.jsonl", "read", "agent_transcripts"],
+        ["/tmp/agent-transcripts", "write", "agent_transcripts"],
+        // Prefix lookalikes and other paths keep only one generic value.
+        ["/tmp/terminal_execution_records_PRIVATE/a.json", "read", "other"],
+        ["/tmp/terminal_full_output.PRIVATE", "write", "other"],
+        ["/tmp/agent-transcripts-PRIVATE/a.jsonl", "read", "other"],
+        ["/tmp/agent_transcripts/PRIVATE.jsonl", "write", "other"],
+        ["/tmp/PRIVATE/terminal_full_output/a.txt", "read", "other"],
+        ["/tmp/PRIVATE.txt", "write", "other"],
+      ] as const)(
+        "labels %s after an error terminal (files.%s) as %s",
+        async (path, operation, label) => {
+          const record = await guardRecord(
+            windowsSandbox(true, true),
+            { read, write, list, remove }[operation](path),
+            { type: "error", message: "PRIVATE_ERROR_CANARY" },
+          );
+          expect(record).toMatchObject({
+            desktop_artifact_path_v1: label,
+            exit_code: "other",
+          });
+        },
+      );
+
+      it.each([
+        [
+          "a returned exit status",
+          () => windowsSandbox(true, true),
+          read("/tmp/terminal_full_output/PRIVATE.txt"),
+          { type: "exit", exitCode: 1 },
+        ],
+        [
+          "a returned exit -1",
+          () => windowsSandbox(true, true),
+          write("/tmp/agent-transcripts/PRIVATE.jsonl"),
+          { type: "exit", exitCode: -1 },
+        ],
+        [
+          "a non-Desktop host",
+          () => windowsSandbox(false, true),
+          read("/tmp/terminal_execution_records/PRIVATE.json"),
+          { type: "error", message: "PRIVATE_ERROR_CANARY" },
+        ],
+        [
+          "a Desktop shell file operation",
+          () => windowsSandbox(true, false),
+          read("/tmp/terminal_full_output/PRIVATE.txt"),
+          { type: "error", message: "PRIVATE_ERROR_CANARY" },
+        ],
+        [
+          "a native write's project root",
+          () => windowsSandbox(true, true, "/tmp/terminal_execution_records"),
+          (sandbox: CentrifugoSandbox) =>
+            sandbox.files.write("C:\\PRIVATE\\a.txt", "PRIVATE_CONTENT"),
+          { type: "error", message: "PRIVATE_ERROR_CANARY" },
+        ],
+      ] as const)(
+        "omits the label after %s",
+        async (_, sandbox, request, terminal) => {
+          const record = await guardRecord(sandbox(), request, terminal);
+          expect(record).not.toHaveProperty("desktop_artifact_path_v1");
+        },
+      );
+    });
 
     it.each([
       ["\uFEFFC:\\PRIVATE_PATH_CANARY", "leading_bom"],
