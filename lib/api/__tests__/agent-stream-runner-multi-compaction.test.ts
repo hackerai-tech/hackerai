@@ -1803,6 +1803,38 @@ describe("createAgentStream repeated compaction", () => {
         )
       ).includes(true);
 
+    it("keeps a repeatedly malformed tool excluded until the next healthy working step", async () => {
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      const stream = (await createAgentStream(
+        "test-model",
+        createFinishContext({ budgetFinish: { onExposed: jest.fn() } }, () =>
+          headroom(10_000),
+        ),
+        state,
+      )) as any;
+      const empty = {
+        toolCalls: [{ toolName: "run_terminal_cmd", input: {} }],
+      };
+      const restricted = await stream.prepareStep({
+        steps: [empty, empty],
+        stepNumber: 2,
+        messages: stream.messages,
+      });
+      expect(restricted.activeTools).toContain("get_terminal_files");
+      expect(restricted.activeTools).not.toContain("run_terminal_cmd");
+      const recovered = await stream.prepareStep({
+        steps: [empty, empty, { toolCalls: [] }],
+        stepNumber: 3,
+        messages: stream.messages,
+      });
+      expect(recovered.activeTools ?? Object.keys(finishTools)).toContain(
+        "run_terminal_cmd",
+      );
+    });
+
     it("delivers files, then ends with a tool-free usage report that reads as neither exhausted nor complete", async () => {
       const onExposed = jest.fn();
       let budget: unknown;

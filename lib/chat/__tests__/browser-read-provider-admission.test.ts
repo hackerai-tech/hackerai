@@ -20,6 +20,8 @@ import {
   type UIMessageChunk,
 } from "ai";
 import { z } from "zod";
+import { isAgentMode } from "@/lib/utils/mode-helpers";
+import { getAgentAutoContinueStopSource } from "@/lib/chat/stop-conditions";
 import {
   isTrustedBrowserHandoffReadFailure,
   rethrowBrowserHandoffReadError,
@@ -125,6 +127,69 @@ const compile =
         compilerOptions: { target: ts.ScriptTarget.ES2022 },
       }).outputText,
     )(...Object.values(scope));
+
+// Exercise the actual auto-continue branches. A budget finish or persistent
+// Goal must never start another run, even with a valid context-limit signal.
+describe.each([
+  ["Trigger", agent],
+  ["chat handler", ask],
+] as const)("%s client auto-continuation", (_label, source) => {
+  const gate = only(
+    collect(
+      source,
+      (node): node is ts.IfStatement =>
+        ts.isIfStatement(node) &&
+        ts.isBlock(node.thenStatement) &&
+        node.thenStatement.statements.some(
+          (statement) =>
+            ts.isExpressionStatement(statement) &&
+            ts.isCallExpression(statement.expression) &&
+            statement.expression.expression.getText(source) ===
+              "writeAutoContinue",
+        ),
+    ),
+    "auto-continuation guard",
+  );
+  const shouldContinue = compile(source, gate.expression);
+  const context = {
+    activeGoal: undefined,
+    budgetTerminal: () => false,
+    autoContinueStopSource: getAgentAutoContinueStopSource({
+      finishReason: "context-limit",
+      stoppedDueToTokenExhaustion: false,
+      stoppedDueToPostSummarizationIncomplete: false,
+    }),
+    isAutomaticContinuation: false,
+    mode: "agent",
+    isAgentMode,
+  };
+  it("only continues a context-limit finish once", () => {
+    expect(shouldContinue(context)).toBe(true);
+    expect(
+      shouldContinue({ ...context, autoContinueStopSource: null }),
+    ).toBeFalsy();
+    expect(shouldContinue({ ...context, isAutomaticContinuation: true })).toBe(
+      false,
+    );
+    if (source === agent) {
+      expect(shouldContinue({ ...context, activeGoal: {} })).toBe(false);
+      const terminal = compile(
+        agent,
+        declaration(agent, "budgetTerminal").initializer!,
+      );
+      for (const state of [
+        { budgetFinishReason: "usage" },
+        { stoppedDueToStepLimit: true },
+        { stoppedDueToBudgetExhaustion: true },
+      ]) {
+        const budgetTerminal = terminal({ state, budgetFinish: {} });
+        expect(shouldContinue({ ...context, budgetTerminal })).toBe(false);
+      }
+    } else {
+      expect(shouldContinue({ ...context, mode: "ask" })).toBe(false);
+    }
+  });
+});
 
 const prestreamAdmission = (source: ts.SourceFile) => {
   const attempt = only(
