@@ -834,6 +834,8 @@ export class CentrifugoSandbox extends EventEmitter {
     new Set<NativePathResolutionFailure>();
   // Per sandbox, keyed by event and fixed caller and probe labels.
   private readonly desktopErrorOriginCounts = new Map<string, number>();
+  // Diagnostic history only. This never controls admission or retries.
+  private observedDesktopStopRefusal = false;
   /** The owning run's live host readiness, checked before each publication. */
   private dispatchGate?: DesktopDispatchGate;
   /** Commands whose execution publication began and that have not settled. */
@@ -1621,6 +1623,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           false,
         );
       }
+      // Concurrent commands can finish after a refusal even if they started before it.
+      const startedAfterStopRefusal = this.observedDesktopStopRefusal;
       const commandId = crypto.randomUUID();
       const timeout = opts?.timeoutMs ?? 30000;
       const isolated = this.supportsOperationChannels();
@@ -2334,6 +2338,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               const originEvent =
                 desktopFields && desktopErrorOriginEvent(message.message);
               if (originEvent) {
+                const stopRefusal =
+                  originEvent === "desktop_stop_unconfirmed_origin";
+                if (stopRefusal) this.observedDesktopStopRefusal = true;
                 try {
                   const key = JSON.stringify([originEvent, desktopFields]);
                   const occurrence =
@@ -2349,6 +2356,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                       diagnostic_version: 1,
                       command_id: commandId,
                       occurrence,
+                      ...(stopRefusal && {
+                        started_after_stop_refusal_v1: startedAfterStopRefusal,
+                      }),
                       ...desktopFields,
                     });
                   }

@@ -6964,7 +6964,7 @@ describe("CentrifugoSandbox", () => {
         },
       );
 
-      describe("sampled Desktop authorization error origin", () => {
+      describe("sampled Desktop error origins", () => {
         const AUTH_UNAVAILABLE = "Desktop operation authorization unavailable";
         const EVENT = "desktop_authorization_error_origin";
         const STOP_EVENT = "desktop_stop_unconfirmed_origin";
@@ -7286,6 +7286,7 @@ describe("CentrifugoSandbox", () => {
                   diagnostic_version: 1,
                   command_id: commandId,
                   occurrence: 1,
+                  started_after_stop_refusal_v1: origin !== "terminal_tool",
                   ...fields,
                 },
               ]);
@@ -7301,6 +7302,47 @@ describe("CentrifugoSandbox", () => {
             }
             expect(stopLogs()).toEqual(expected);
             expect(originLogs()).toEqual([]);
+          });
+
+          it("distinguishes in-flight commands from new calls after a refusal", async () => {
+            const sandbox = desktop();
+            const pending = sandbox.commands.run(
+              "PRIVATE_PENDING",
+              { timeoutMs: 5000 },
+              undefined,
+              "terminal_tool",
+            );
+            await jest.advanceTimersByTimeAsync(0);
+            const sub = mockSubscriptions.at(-1)!;
+            sub.emit("subscribed");
+            await jest.advanceTimersByTimeAsync(0);
+            const { commandId } = sub.publish.mock.calls[0][0];
+            const first = await fail(
+              sandbox,
+              "file_tool_helper",
+              undefined,
+              STOP,
+            );
+            sub.emit("publication", { data: { commandId, ...errorOf(STOP) } });
+            expect(sandbox.isDesktopStopUnconfirmedResult(await pending)).toBe(
+              true,
+            );
+            const later = await fail(
+              sandbox,
+              "sandbox_setup",
+              "shell_detection",
+              STOP,
+            );
+            expect(
+              stopLogs().map(([, fields]) => [
+                fields.command_id,
+                fields.started_after_stop_refusal_v1,
+              ]),
+            ).toEqual([
+              [first.commandId, false],
+              [commandId, false],
+              [later.commandId, true],
+            ]);
           });
 
           it("samples only failures 1, 8 and 32 per caller apart from authorization failures", async () => {
@@ -7329,6 +7371,10 @@ describe("CentrifugoSandbox", () => {
                       diagnostic_version: 1,
                       command_id: commandId,
                       occurrence: n,
+                      ...(event === STOP_EVENT && {
+                        started_after_stop_refusal_v1:
+                          n > 1 || origin !== "terminal_tool",
+                      }),
                       desktop_command_origin_v1:
                         origin === "terminal_tool" ? origin : "unattributed",
                     },
@@ -7355,6 +7401,7 @@ describe("CentrifugoSandbox", () => {
                   command_id: commandId,
                   occurrence: 1,
                   desktop_command_origin_v1: "terminal_tool",
+                  started_after_stop_refusal_v1: false,
                 },
               ],
             ]);
