@@ -1,4 +1,11 @@
-import { describe, it, expect, jest, beforeEach } from "@jest/globals";
+import {
+  describe,
+  it,
+  expect,
+  jest,
+  beforeEach,
+  afterEach,
+} from "@jest/globals";
 import type { Id } from "../_generated/dataModel";
 
 jest.mock("../lib/serviceFunctions", () => ({
@@ -1166,29 +1173,87 @@ describe("getMessagesByChatId — is_hidden filtering", () => {
     };
   });
 
-  function setupPaginatedMessages(messages: Record<string, any>[]) {
+  function setupPaginatedMessages(
+    messages: Record<string, any>[],
+    continuation?: Record<string, unknown>,
+  ) {
     const paginateMock = jest.fn<any>().mockResolvedValue({
       page: messages,
       isDone: true,
       continueCursor: "",
     });
     mockCtx.db.query.mockImplementation((table: string) =>
-      table === "chat_history_access"
+      table === "agent_local_auto_continues"
         ? {
-            withIndex: () => ({
-              unique: async () => ({ chat_id: CHAT_ID, user_id: USER_ID }),
-            }),
+            withIndex: (_: string, select: (q: unknown) => unknown) => {
+              const matched = select({
+                eq: (key: string, value: string) =>
+                  continuation?.[key] === value,
+              });
+              return { unique: async () => (matched ? continuation : null) };
+            },
           }
-        : {
-            withIndex: jest.fn().mockReturnValue({
-              order: jest.fn().mockReturnValue({
-                paginate: paginateMock,
+        : table === "chat_history_access"
+          ? {
+              withIndex: () => ({
+                unique: async () => ({ chat_id: CHAT_ID, user_id: USER_ID }),
               }),
-            }),
-          },
+            }
+          : {
+              withIndex: jest.fn().mockReturnValue({
+                order: jest.fn().mockReturnValue({
+                  paginate: paginateMock,
+                }),
+              }),
+            },
     );
     return paginateMock;
   }
+
+  it.each([
+    [{}, "run_next"],
+    [{ user_id: "someone-else" }, undefined],
+    [{ chat_id: "elsewhere" }, undefined],
+    [{ state: "cancelled" }, "run_next"],
+    [{ state: "cancelled", continued_run_id: undefined }, undefined],
+    [{ stopped_run_id: "other" }, undefined],
+  ] as const)(
+    "scopes the recovered answer link to the started run in this history (%j)",
+    async (overrides, expected) => {
+      setupPaginatedMessages(
+        [
+          makeMessage({
+            id: "sdk-id",
+            role: "assistant",
+            mode: "agent",
+            trigger_run_id: "run_next",
+          }),
+          makeMessage({
+            id: "run_old",
+            role: "assistant",
+            mode: "agent",
+            trigger_run_id: "run_old",
+            finish_reason: "local-connection-lost",
+          }),
+        ],
+        {
+          user_id: USER_ID,
+          chat_id: CHAT_ID,
+          stopped_run_id: "run_old",
+          continued_run_id: "run_next",
+          state: "started",
+          ...overrides,
+        },
+      );
+      const { getMessagesByChatId } = await import("../messages");
+      const { page } = await getMessagesByChatId.handler(mockCtx, {
+        chatId: CHAT_ID,
+        paginationOpts: { numItems: 10, cursor: null },
+      });
+      expect(page[0].trigger_run_id).toBe("run_next");
+      expect(page[1].local_continuation_run_id).toBe(expected);
+    },
+  );
 
   it.each([undefined, true])(
     "excludes hidden messages including takeover context (%s)",
@@ -1852,7 +1917,13 @@ describe("getSavedFilesByChatId — workspace-independent saved downloads", () =
     content: "must not reach client",
     s3_key: "private-key",
   };
-  function context(owner = USER_ID) {
+  // Owners for the real assertChatHistoryOwner guard: the access row first,
+  // then the legacy chat row. Null means that row does not exist (deleted).
+  function context(
+    owner: string | null = USER_ID,
+    legacyOwner: string | null = null,
+  ) {
+    const chatOwners = { access: owner, legacy: legacyOwner };
     const paginate = jest
       .fn<any>()
       .mockImplementation(async ({ cursor }: { cursor: string | null }) =>
@@ -1900,16 +1971,38 @@ describe("getSavedFilesByChatId — workspace-independent saved downloads", () =
           table === "chat_history_access"
             ? {
                 withIndex: () => ({
-                  unique: async () => ({ chat_id: CHAT_ID, user_id: owner }),
+                  unique: async () =>
+                    chatOwners.access === null
+                      ? null
+                      : { chat_id: CHAT_ID, user_id: chatOwners.access },
                 }),
               }
-            : { withIndex: () => ({ order: () => ({ paginate }) }) },
+            : table === "chats"
+              ? {
+                  withIndex: () => ({
+                    first: async () =>
+                      chatOwners.legacy === null
+                        ? null
+                        : { id: CHAT_ID, user_id: chatOwners.legacy },
+                  }),
+                }
+              : { withIndex: () => ({ order: () => ({ paginate }) }) },
         ),
         get,
       },
     };
-    return { ctx, paginate, get };
+    return { ctx, paginate, get, chatOwners };
   }
+  const exhausted = { page: [], isDone: true, continueCursor: "" };
+  let consoleLog: jest.SpiedFunction<typeof console.log>;
+  beforeEach(() => {
+    consoleLog = jest.spyOn(console, "log").mockImplementation(() => {});
+  });
+  afterEach(() => consoleLog.mockRestore());
+  const missingChatLogs = () =>
+    consoleLog.mock.calls
+      .map(([line]) => String(line))
+      .filter((line) => line.includes("saved_files_chat_missing"));
 
   it("retains the cursor across empty recent pages and finds old saved IDs even with no tool history", async () => {
     const { getSavedFilesByChatId } = await import("../messages");
@@ -1969,5 +2062,126 @@ describe("getSavedFilesByChatId — workspace-independent saved downloads", () =
       continueCursor: "",
     });
     expect(paginate).not.toHaveBeenCalled();
+    expect(missingChatLogs()).toEqual([]);
+  });
+
+  it("ends paging without reading messages or files when the chat is deleted mid-scroll", async () => {
+    const { getSavedFilesByChatId } = await import("../messages");
+    const { ctx, paginate, get, chatOwners } = context();
+    const recent = await getSavedFilesByChatId.handler(ctx, {
+      chatId: CHAT_ID,
+      paginationOpts: { numItems: 14, cursor: null },
+    });
+    expect(recent.continueCursor).toBe("older");
+    paginate.mockClear();
+    // Deletion removes the access row and chat in one transaction.
+    chatOwners.access = null;
+    await expect(
+      getSavedFilesByChatId.handler(ctx, {
+        chatId: CHAT_ID,
+        paginationOpts: { numItems: 14, cursor: recent.continueCursor },
+      }),
+    ).resolves.toEqual(exhausted);
+    expect(paginate).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+    expect(missingChatLogs().map((line) => JSON.parse(line))).toEqual([
+      {
+        level: "info",
+        event: "saved_files_chat_missing",
+        timestamp: expect.any(String),
+        page_kind: "continuation",
+      },
+    ]);
+  });
+
+  it("returns the signed-out page for an initial request on a missing chat", async () => {
+    const { getSavedFilesByChatId } = await import("../messages");
+    const { ctx, paginate, get } = context(null);
+    await expect(
+      getSavedFilesByChatId.handler(ctx, {
+        chatId: CHAT_ID,
+        paginationOpts: { numItems: 14, cursor: null },
+      }),
+    ).resolves.toEqual(exhausted);
+    expect(paginate).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+    const logs = missingChatLogs();
+    expect(logs.map((line) => JSON.parse(line).page_kind)).toEqual(["initial"]);
+    expect(logs[0]).not.toContain(CHAT_ID);
+    expect(logs[0]).not.toContain(USER_ID);
+  });
+
+  it("keeps the legacy chat-row owner check before the access row is backfilled", async () => {
+    const { getSavedFilesByChatId } = await import("../messages");
+    const args = {
+      chatId: CHAT_ID,
+      paginationOpts: { numItems: 14, cursor: "older" },
+    };
+    const owned = context(null, USER_ID);
+    const result = await getSavedFilesByChatId.handler(owned.ctx, args);
+    expect(result.page.map((message) => message.id)).toEqual(["older-message"]);
+    const foreign = context(null, "other-user");
+    await expect(
+      getSavedFilesByChatId.handler(foreign.ctx, args),
+    ).rejects.toMatchObject({ data: { code: "CHAT_UNAUTHORIZED" } });
+    expect(foreign.paginate).not.toHaveBeenCalled();
+    expect(foreign.get).not.toHaveBeenCalled();
+    expect(missingChatLogs()).toEqual([]);
+  });
+
+  it("checks suspension before looking for a missing chat", async () => {
+    const { getSavedFilesByChatId } = await import("../messages");
+    const { assertUserCanAccessChatHistory } =
+      await import("../lib/suspensionGuards");
+    const { ConvexError } = await import("convex/values");
+    const failure = new ConvexError({
+      code: "CHAT_ACCESS_SUSPENDED",
+      message: "suspended",
+    });
+    jest.mocked(assertUserCanAccessChatHistory).mockRejectedValueOnce(failure);
+    const { ctx, get } = context(null);
+    await expect(
+      getSavedFilesByChatId.handler(ctx, {
+        chatId: CHAT_ID,
+        paginationOpts: { numItems: 14, cursor: null },
+      }),
+    ).rejects.toBe(failure);
+    expect(ctx.db.query).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+    expect(missingChatLogs()).toEqual([]);
+  });
+
+  it.each([
+    [
+      "a non-Convex error carrying the CHAT_NOT_FOUND code from the guard",
+      "guard",
+      Object.assign(new Error("read failed"), {
+        data: { code: "CHAT_NOT_FOUND" },
+      }),
+    ],
+    [
+      "a CHAT_NOT_FOUND ConvexError raised after the guard passed",
+      "paginate",
+      new (jest.requireMock<typeof import("convex/values")>(
+        "convex/values",
+      ).ConvexError)({ code: "CHAT_NOT_FOUND", message: "not the guard" }),
+    ],
+  ])("propagates %s", async (_name, source, failure) => {
+    const { getSavedFilesByChatId } = await import("../messages");
+    const { ctx, paginate } = context();
+    if (source === "guard") {
+      ctx.db.query = jest.fn(() => ({
+        withIndex: () => ({ unique: async () => Promise.reject(failure) }),
+      }));
+    } else {
+      paginate.mockRejectedValue(failure);
+    }
+    await expect(
+      getSavedFilesByChatId.handler(ctx, {
+        chatId: CHAT_ID,
+        paginationOpts: { numItems: 14, cursor: null },
+      }),
+    ).rejects.toBe(failure);
+    expect(missingChatLogs()).toEqual([]);
   });
 });

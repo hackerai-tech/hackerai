@@ -4402,10 +4402,18 @@ describe("goal reservations on oversized dispatch", () => {
     },
   );
 
-  describe("goal resume before the current run settles", () => {
+  describe("goal reservations refused while a run is active", () => {
     const { sessions } = require("@trigger.dev/sdk");
     const UNSETTLED = "Wait for the current run to settle before resuming";
+    const ACTIVE = "Pause or stop the active run first";
     const resume = { action: "resume", expectedGeneration: 5 };
+    const start = {
+      action: "start",
+      expectedGeneration: 7,
+      objective: "Create marker",
+      criteria: ["Marker exists"],
+      maxRuns: 1,
+    };
     const send = (
       endpoint: "/api/agent" | "/api/agent-long",
       goal: Record<string, unknown> = resume,
@@ -4432,24 +4440,48 @@ describe("goal reservations on oversized dispatch", () => {
     });
     afterEach(() => jest.restoreAllMocks());
 
-    it.each(["/api/agent", "/api/agent-long"] as const)(
-      "returns 409 from %s before saving, releasing or dispatching",
-      async (endpoint) => {
-        mockGoalMutation.mockRejectedValueOnce(new ConvexError(UNSETTLED));
-        const response = await send(endpoint);
+    const refusals = [
+      {
+        action: "resume",
+        goal: resume,
+        data: UNSETTLED,
+        call: { action: "resume", generation: 5 },
+        cause:
+          "Check /goal status. If a run is active, wait for it to finish before resuming.",
+      },
+      {
+        action: "start",
+        goal: start,
+        data: ACTIVE,
+        call: { expectedGeneration: 7, objective: "Create marker" },
+        cause:
+          "Check /goal status. Pause or stop the active run before starting another goal.",
+      },
+    ];
+
+    it.each(
+      refusals.flatMap((refusal) =>
+        (["/api/agent", "/api/agent-long"] as const).map(
+          (endpoint) => [refusal.action, endpoint, refusal] as const,
+        ),
+      ),
+    )(
+      "returns 409 for a refused goal %s from %s before saving, releasing or dispatching",
+      async (_, endpoint, { goal, data, call, cause }) => {
+        mockGoalMutation.mockRejectedValueOnce(new ConvexError(data));
+        const response = await send(endpoint, goal);
         expect(response.status).toBe(409);
         expect(await response.json()).toEqual({
           code: "bad_request:api",
           message:
             "The request couldn't be processed. Please check your input and try again.",
-          cause:
-            "Check /goal status. If a run is active, wait for it to finish before resuming.",
+          cause,
         });
-        // The refused resume is the only goal write: nothing to release.
+        // The refused reservation is the only goal write: nothing to release.
         expect(mockGoalMutation).toHaveBeenCalledTimes(1);
         expect(mockGoalMutation).toHaveBeenCalledWith(
           expect.anything(),
-          expect.objectContaining({ action: "resume", generation: 5 }),
+          expect.objectContaining(call),
         );
         expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
         expect(mockTriggerTask).not.toHaveBeenCalled();
@@ -4460,46 +4492,58 @@ describe("goal reservations on oversized dispatch", () => {
 
     it.each<[string, unknown, Record<string, unknown>, boolean]>([
       [
-        "a goal start refused with the same data",
+        "a goal start refused with the resume data",
         new ConvexError(UNSETTLED),
-        {
-          action: "start",
-          expectedGeneration: 7,
-          objective: "Create marker",
-          criteria: ["Marker exists"],
-          maxRuns: 1,
-        },
+        start,
         false,
       ],
       [
-        "a new chat's resume refused after its message is saved",
-        new ConvexError(UNSETTLED),
+        "a goal resume refused with the start data",
+        new ConvexError(ACTIVE),
         resume,
-        true,
+        false,
       ],
+      [
+        "another start ConvexError",
+        new ConvexError(
+          "The goal changed. Reopen it before sending your edit.",
+        ),
+        start,
+        false,
+      ],
+      ...refusals.flatMap(
+        ({ action, goal, data }): [string, unknown, typeof goal, boolean][] => [
+          [
+            `a new chat's ${action} refused after its message is saved`,
+            new ConvexError(data),
+            goal,
+            true,
+          ],
+          [
+            `a plain Error carrying the ${action} data`,
+            Object.assign(new Error(data), { data }),
+            goal,
+            false,
+          ],
+          [
+            `a ${action} ConvexError with an accessor instead of server data`,
+            Object.defineProperty(new ConvexError("Other"), "data", {
+              get: () => data,
+            }),
+            goal,
+            false,
+          ],
+          [
+            `a ${action} ConvexError whose data only contains the message`,
+            new ConvexError({ message: data }),
+            goal,
+            false,
+          ],
+        ],
+      ),
       [
         "another resume ConvexError",
         new ConvexError("Goal changed. Reload before changing it."),
-        resume,
-        false,
-      ],
-      [
-        "a plain Error carrying the same data",
-        Object.assign(new Error(UNSETTLED), { data: UNSETTLED }),
-        resume,
-        false,
-      ],
-      [
-        "a ConvexError with an accessor instead of server data",
-        Object.defineProperty(new ConvexError("Other"), "data", {
-          get: () => UNSETTLED,
-        }),
-        resume,
-        false,
-      ],
-      [
-        "a ConvexError whose data only contains the message",
-        new ConvexError({ message: UNSETTLED }),
         resume,
         false,
       ],
@@ -4520,20 +4564,34 @@ describe("goal reservations on oversized dispatch", () => {
       expect(mockTriggerTask).not.toHaveBeenCalled();
     });
 
-    it("releases the reservation and keeps the 500 for the same error during persistence", async () => {
-      mockHandleInitialChatAndUserMessage.mockRejectedValueOnce(
-        new ConvexError(UNSETTLED),
-      );
-      expect((await send("/api/agent")).status).toBe(500);
-      expect(mockGoalMutation).toHaveBeenCalledTimes(2);
-      expect(mockGoalMutation).toHaveBeenLastCalledWith(expect.anything(), {
-        serviceKey: "synthetic",
-        chatId: "goal-chat",
-        userId: "owner",
-        generation: 1,
-      });
-      expect(mockTriggerTask).not.toHaveBeenCalled();
-    });
+    it.each([
+      ["resume", "persisting its message", resume, UNSETTLED],
+      ["start", "persisting its message", start, ACTIVE],
+      ["start", "marking its message", start, ACTIVE],
+    ] as const)(
+      "releases the %s reservation and keeps the 500 when %s fails with the refusal data",
+      async (_, step, goal, data) => {
+        if (step === "marking its message")
+          mockGoalMutation
+            .mockResolvedValueOnce({ generation: 1 })
+            .mockRejectedValueOnce(new ConvexError(data));
+        else
+          mockHandleInitialChatAndUserMessage.mockRejectedValueOnce(
+            new ConvexError(data),
+          );
+        expect((await send("/api/agent", goal)).status).toBe(500);
+        expect(mockGoalMutation).toHaveBeenCalledTimes(
+          step === "marking its message" ? 3 : 2,
+        );
+        expect(mockGoalMutation).toHaveBeenLastCalledWith(expect.anything(), {
+          serviceKey: "synthetic",
+          chatId: "goal-chat",
+          userId: "owner",
+          generation: 1,
+        });
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+      },
+    );
   });
 });
 
@@ -4598,61 +4656,138 @@ describe("goal reconciliation failures at Agent start", () => {
       }),
     } as any);
 
-  it.each([
-    ["/api/agent", "get_goal", "goal_chat_unavailable"],
-    ["/api/agent-long", "finish_goal", "chat_access_suspended"],
-  ] as const)(
-    "adds the finite %s %s failure to the existing 500 without admitting the run",
-    async (endpoint, step, kind) => {
-      const failure = Object.assign(
-        new ConvexError("[Request ID: ABCDEF0123456789] Server Error"),
-        {
-          data:
-            step === "get_goal"
-              ? "Goal chat unavailable"
-              : {
-                  code: "CHAT_ACCESS_SUSPENDED",
-                  message: "suspension-data-canary",
-                },
-        },
-      );
-      if (step === "get_goal") mockGoalQuery.mockRejectedValueOnce(failure);
-      else mockGoalMutation.mockRejectedValueOnce(failure);
-      const response = await start(endpoint);
-      expect(response.status).toBe(500);
-      expect(await response.json()).toEqual({
-        code: "bad_request:api",
-        message: "Something went wrong. Please try again later.",
-        cause: "Failed to start agent run",
+  const expectNothingAdmitted = () => {
+    expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+    expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+    expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+    expect(mockTriggerTask).not.toHaveBeenCalled();
+    expect(sessions.start).not.toHaveBeenCalled();
+    expect(JSON.stringify(mockPhEvent.mock.calls)).not.toContain(
+      "agent_run_admitted",
+    );
+  };
+
+  it.each(["/api/agent", "/api/agent-long"])(
+    "returns %s 404 for the owner's deleting chat before reconciling its goal",
+    async (endpoint) => {
+      getChatById.mockResolvedValue({
+        id: "chat-1",
+        user_id: "user-1",
+        deletion_started_at: 1,
       });
-      expect(error).toHaveBeenCalledTimes(1);
-      const diagnostic = JSON.parse(error.mock.calls[0][0] as string);
-      expect(diagnostic).toMatchObject({
-        event: "agent_route_failed",
+      const response = await start(endpoint);
+      expect(response.status).toBe(404);
+      expect(await response.json()).toMatchObject({ code: "not_found:chat" });
+      expect(mockReconcileGoal).not.toHaveBeenCalled();
+      expect(mockGoalQuery).not.toHaveBeenCalled();
+      expect(mockGoalMutation).not.toHaveBeenCalled();
+      expect(mockRetrieveRun).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+      expectNothingAdmitted();
+    },
+  );
+
+  it.each(["/api/agent", "/api/agent-long"])(
+    "keeps %s 403 for another user's chat, even while it is deleting",
+    async (endpoint) => {
+      getChatById.mockResolvedValue({
+        id: "chat-1",
+        user_id: "other-user",
+        deletion_started_at: 1,
+      });
+      const response = await start(endpoint);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ code: "forbidden:chat" });
+      expect(mockReconcileGoal).not.toHaveBeenCalled();
+      expect(mockGoalQuery).not.toHaveBeenCalled();
+      expectNothingAdmitted();
+    },
+  );
+
+  it.each(["/api/agent", "/api/agent-long"])(
+    "returns %s 404 when the goal read says the owner's chat is unavailable",
+    async (endpoint) => {
+      // The deployed rejection: a real ConvexError whose data is exactly this.
+      mockGoalQuery.mockRejectedValueOnce(
+        Object.assign(
+          new ConvexError(
+            "[Request ID: ABCDEF0123456789] Server Error message-canary",
+          ),
+          { data: "Goal chat unavailable" },
+        ),
+      );
+      const response = await start(endpoint);
+      expect(response.status).toBe(404);
+      const body = await response.json();
+      expect(body).toEqual({
+        code: "not_found:chat",
+        message:
+          "The requested chat was not found. Please check the chat ID and try again.",
+        cause: "This chat is unavailable. Start a new chat to continue.",
+      });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(warn.mock.calls[0][0] as string)).toMatchObject({
+        event: "agent_start_goal_chat_unavailable",
         endpoint,
         action: "start",
         stage: "reconcile_goal",
         goal_reconciliation_diagnostic_version: 1,
-        goal_reconciliation_step: step,
-        goal_reconciliation_failure_kind: kind,
+        goal_reconciliation_step: "get_goal",
+        goal_reconciliation_failure_kind: "goal_chat_unavailable",
         goal_reconciliation_convex_request_id: "abcdef0123456789",
       });
-      expect(JSON.stringify(error.mock.calls)).not.toContain("canary");
-      expect(warn).not.toHaveBeenCalled();
-      // The failed read or settlement is not retried or followed by recovery.
+      expect(error).not.toHaveBeenCalled();
+      const surfaced = JSON.stringify([warn.mock.calls, body]);
+      expect(surfaced).not.toContain("canary");
+      expect(surfaced).not.toContain("Server Error");
+      // The unavailable read is not retried or followed by recovery.
+      expect(mockReconcileGoal).toHaveBeenCalledTimes(1);
       expect(mockGoalQuery).toHaveBeenCalledTimes(1);
-      expect(mockRetrieveRun).toHaveBeenCalledTimes(
-        step === "get_goal" ? 0 : 1,
-      );
-      expect(mockGoalMutation).toHaveBeenCalledTimes(
-        step === "get_goal" ? 0 : 1,
-      );
-      expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
-      expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
-      expect(mockTriggerTask).not.toHaveBeenCalled();
-      expect(sessions.start).not.toHaveBeenCalled();
+      expect(mockRetrieveRun).not.toHaveBeenCalled();
+      expect(mockGoalMutation).not.toHaveBeenCalled();
+      expectNothingAdmitted();
     },
   );
+
+  it("adds the finite /api/agent-long finish_goal suspension to the existing 500 without admitting the run", async () => {
+    mockGoalMutation.mockRejectedValueOnce(
+      Object.assign(
+        new ConvexError("[Request ID: ABCDEF0123456789] Server Error"),
+        {
+          data: {
+            code: "CHAT_ACCESS_SUSPENDED",
+            message: "suspension-data-canary",
+          },
+        },
+      ),
+    );
+    const response = await start("/api/agent-long");
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({
+      code: "bad_request:api",
+      message: "Something went wrong. Please try again later.",
+      cause: "Failed to start agent run",
+    });
+    expect(error).toHaveBeenCalledTimes(1);
+    const diagnostic = JSON.parse(error.mock.calls[0][0] as string);
+    expect(diagnostic).toMatchObject({
+      event: "agent_route_failed",
+      endpoint: "/api/agent-long",
+      action: "start",
+      stage: "reconcile_goal",
+      goal_reconciliation_diagnostic_version: 1,
+      goal_reconciliation_step: "finish_goal",
+      goal_reconciliation_failure_kind: "chat_access_suspended",
+      goal_reconciliation_convex_request_id: "abcdef0123456789",
+    });
+    expect(JSON.stringify(error.mock.calls)).not.toContain("canary");
+    expect(warn).not.toHaveBeenCalled();
+    // The failed settlement is not retried or followed by recovery.
+    expect(mockGoalQuery).toHaveBeenCalledTimes(1);
+    expect(mockRetrieveRun).toHaveBeenCalledTimes(1);
+    expect(mockGoalMutation).toHaveBeenCalledTimes(1);
+    expectNothingAdmitted();
+  });
 
   it("does not attribute a later dispatch failure to completed reconciliation", async () => {
     mockGoalQuery.mockResolvedValueOnce({ state: "paused" });

@@ -117,6 +117,16 @@ export function createReceiverDiagnostics(
           dispatch_uncertain_reason: uncertainReason,
         }
       : {};
+  // Set only by a matching readiness reply after a readiness timeout.
+  let lateReadyObserved = false;
+  const lateReady = () =>
+    uncertainReason === "operation_ready_timeout"
+      ? {
+          late_operation_ready_v1: lateReadyObserved
+            ? "observed"
+            : "not_observed",
+        }
+      : {};
   let waitTimer: ReturnType<typeof setTimeout> | undefined;
   const emit = (
     phase: string,
@@ -199,6 +209,28 @@ export function createReceiverDiagnostics(
       uncertainReason = reason;
       emit("dispatch_uncertain", uncertainty());
     },
+    /** An `operation_ready` reply on this command's own receiver. Records
+     * only that one arrived after the readiness wait timed out; it implies
+     * nothing about execution or cancellation. Reads only an own data
+     * property, so a getter or throwing value is never observed. */
+    operationReady(data: unknown) {
+      if (
+        !context.enabled ||
+        closed ||
+        lateReadyObserved ||
+        uncertainReason !== "operation_ready_timeout" ||
+        typeof data !== "object" ||
+        data === null
+      )
+        return;
+      try {
+        const id = Object.getOwnPropertyDescriptor(data, "commandId");
+        lateReadyObserved =
+          id !== undefined && "value" in id && id.value === context.commandId;
+      } catch {
+        // Fail closed: an unreadable reply is not evidence of readiness.
+      }
+    },
     cursorAttempt(resume: boolean) {
       if (resume) resumeAttempts++;
       else ackAttempts++;
@@ -231,7 +263,7 @@ export function createReceiverDiagnostics(
     },
     finish(reason: ReceiverCleanupReason) {
       clearTimeout(waitTimer);
-      emit("cleanup", { reason, ...uncertainty() }, true);
+      emit("cleanup", { reason, ...uncertainty(), ...lateReady() }, true);
       closed = true;
     },
   };

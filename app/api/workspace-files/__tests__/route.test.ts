@@ -768,6 +768,48 @@ describe("POST rejection diagnostics", () => {
     });
   });
 
+  it.each([
+    ["raw target", () => MARKER],
+    ["invalid digest", () => "a".repeat(63)],
+    [
+      "throwing reader",
+      () => {
+        throw new Error(MARKER);
+      },
+    ],
+  ] as const)(
+    "keeps the Cloud reader timeout labels without a usable hash (%s)",
+    async (_name, targetFingerprint) => {
+      const failure = new Error(MARKER);
+      jest
+        .mocked(accessCloudWorkspaceFiles)
+        .mockImplementationOnce(
+          async (_userId, _region, _input, progress = {}) => {
+            progress.step = "run_reader";
+            progress.cloudReaderTimeout = (error) =>
+              error === failure
+                ? {
+                    phase: "start",
+                    timeoutOrigin: "rpc_canceled",
+                    targetFingerprint,
+                  }
+                : undefined;
+            throw failure;
+          },
+        );
+      await expectRejection(POST(sensitive()), 503, "workspace_unavailable", {
+        reason: "unexpected_error",
+        stage: "workspace",
+        action: "list",
+        reader: "cloud",
+        error_name: "other",
+        failed_step: "run_reader",
+        cloud_reader_sdk_phase_v1: "start",
+        cloud_reader_timeout_origin_v1: "rpc_canceled",
+      });
+    },
+  );
+
   it("keeps Local resume warnings scoped to the existing fields", async () => {
     jest
       .mocked(accessLocalWorkspaceFiles)

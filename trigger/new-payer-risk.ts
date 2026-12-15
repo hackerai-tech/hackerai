@@ -1,3 +1,4 @@
+import { withFlashRoutingUser } from "@/lib/experiments/deepseek-flash-1214";
 import { idempotencyKeys, logger, schemaTask, tasks } from "@trigger.dev/sdk";
 import { v5 as uuidv5 } from "uuid";
 import { z } from "zod";
@@ -31,7 +32,10 @@ import {
   newPayerEnforcementContext,
   runNewPayerEnforcement,
 } from "@/lib/abuse/new-payer-confirmation";
-import { recordNewPayerReviewReceipt } from "@/lib/abuse/new-payer-review-receipt";
+import {
+  newPayerReviewWriteSkip,
+  recordNewPayerReviewReceipt,
+} from "@/lib/abuse/new-payer-review-receipt";
 import {
   compareNewPayerShadowReview,
   observeNewPayerReviewClassifier,
@@ -146,15 +150,30 @@ export const newPayerRiskScoreTask = schemaTask({
     if (!score.wouldReview)
       return { version: NEW_PAYER_RISK_VERSION, ...score };
 
+    const reviewIdentity = {
+      payloadConvexUrl: payload.convexUrl,
+      workerConvexUrl: process.env.NEXT_PUBLIC_CONVEX_URL,
+      run: ctx.run,
+      environmentType: ctx.environment.type,
+      userId: payload.userId,
+      stripeInvoiceId: payload.stripeInvoiceId,
+    };
     const excerpt = await getConvexClient().query(
       api.newPayerRisk.reviewMessages,
       {
         serviceKey,
         userId: payload.userId,
         paidAt: payload.payment.paidAt,
+        ...(usage.supportsEvidence && !newPayerReviewWriteSkip(reviewIdentity)
+          ? { scheduledRunId: ctx.run.id }
+          : {}),
       },
     );
-    const incumbent = observeNewPayerReviewClassifier(classifyNewPayerReview);
+    const incumbent = observeNewPayerReviewClassifier((prompt) =>
+      withFlashRoutingUser(payload.userId, () =>
+        classifyNewPayerReview(prompt),
+      ),
+    );
     const review = await reviewNewPayer({
       messages: excerpt.messages,
       readLimitReached: excerpt.truncated,
@@ -183,7 +202,12 @@ export const newPayerRiskScoreTask = schemaTask({
     });
     await phLogger.flush();
 
-    logger.info("New payer reviewed", { status: result.status });
+    logger.info("New payer reviewed", {
+      status: result.status,
+      ...(excerpt.recoveredCount
+        ? { recoveredMessages: excerpt.recoveredCount }
+        : {}),
+    });
 
     let enforcement: string | undefined;
     if (
@@ -223,7 +247,10 @@ export const newPayerRiskScoreTask = schemaTask({
                   messages: excerpt.messages,
                   readLimitReached: excerpt.truncated,
                   flaggedCategories,
-                  classify: classifyNewPayerConfirmation,
+                  classify: (prompt) =>
+                    withFlashRoutingUser(payload.userId, () =>
+                      classifyNewPayerConfirmation(prompt),
+                    ),
                 }),
               decide: ({ outcome, modelCost, requestDetails }) =>
                 convex.mutation(api.newPayerEnforcement.recordDecision, {
@@ -247,12 +274,7 @@ export const newPayerRiskScoreTask = schemaTask({
     }
 
     const receipt = await recordNewPayerReviewReceipt({
-      payloadConvexUrl: payload.convexUrl,
-      workerConvexUrl: process.env.NEXT_PUBLIC_CONVEX_URL,
-      run: ctx.run,
-      environmentType: ctx.environment.type,
-      userId: payload.userId,
-      stripeInvoiceId: payload.stripeInvoiceId,
+      ...reviewIdentity,
       paidAt: payload.payment.paidAt,
       version: NEW_PAYER_REVIEW_VERSION,
       review,
@@ -282,7 +304,10 @@ export const newPayerRiskScoreTask = schemaTask({
           readLimitReached: excerpt.truncated,
           incumbent: { result, observed: incumbent.observed() },
           remainingMs,
-          createClassifier: createNewPayerShadowReviewClassifier,
+          createClassifier: (signal) => (prompt) =>
+            withFlashRoutingUser(payload.userId, () =>
+              createNewPayerShadowReviewClassifier(signal)(prompt),
+            ),
         }),
       record: async (comparison) => {
         const recorded = await getConvexClient().mutation(

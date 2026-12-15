@@ -1936,6 +1936,8 @@ export const agentLongTask = task({
       });
     }
     const memoryTelemetry = new AgentLongMemoryTelemetry({
+      readTerminalOutput: (scope) =>
+        ptySessionManager.terminalOutputStats(scope),
       runId: ctx.run.id,
       chatId,
       userId,
@@ -3330,6 +3332,8 @@ export const agentLongTask = task({
               }
             };
             let approvalSandboxManager: SandboxManager | undefined;
+            let suspendE2BLeaseForWait: (() => Promise<void>) | undefined;
+            let resumeE2BLeaseAfterWait: (() => void) | undefined;
             const resolveApprovalSandboxIdentity = async () => {
               if (!approvalSandboxManager) {
                 throw new Error("Sandbox manager is unavailable for approval");
@@ -3368,6 +3372,12 @@ export const agentLongTask = task({
                       await releaseFreeRunLockOnce();
                     }
                   : undefined,
+              onWaitSuspend: async () => {
+                await suspendE2BLeaseForWait?.();
+              },
+              onWaitResume: () => {
+                resumeE2BLeaseAfterWait?.();
+              },
               revalidateAfterSuspend: revalidateAfterApprovalSuspend,
               revalidateAfterAutoReview,
               autoReviewAssignment,
@@ -3434,6 +3444,8 @@ export const agentLongTask = task({
               getSandboxSessionUsage,
               releaseE2BSandboxIdleLease,
               stopE2BSandboxRunLeaseHeartbeat,
+              suspendE2BSandboxLeaseForWait,
+              resumeE2BSandboxLeaseAfterWait,
               cleanupBrowserSessions: cleanupToolBrowsers,
               loadSavedLogins,
               setCurrentModelName,
@@ -3534,6 +3546,12 @@ export const agentLongTask = task({
                       subscription === "free"
                         ? releaseFreeRunLockOnce
                         : undefined,
+                    onWaitSuspend: async () => {
+                      await suspendE2BLeaseForWait?.();
+                    },
+                    onWaitResume: () => {
+                      resumeE2BLeaseAfterWait?.();
+                    },
                     pauseActiveTime: runtimeBudget.pause,
                     resumeActiveTime: runtimeBudget.resume,
                     abortRun: (outcome) =>
@@ -3545,56 +3563,70 @@ export const agentLongTask = task({
                     revalidateAfterSuspend: revalidateAfterUserWait,
                   }),
                   ...(subagentsEnabled
-                    ? {
-                        delegate_task: createDelegateTaskTool(toolContext, {
-                          organizationId,
-                          sandboxPreference,
-                          localConnectionPin,
-                          localConnectionWorkerVersion: localConnectionPin
-                            ? ctx.deployment?.version
-                            : undefined,
-                          permissionMode: agentPermissionMode,
-                          subscription,
-                          parentModel: selectedModel,
-                          billingPolicy:
-                            subagentBillingPolicyFromParent(extraUsageConfig),
-                          freeQuotaSubject,
-                          freeAllowance,
-                          triggerRegion,
-                          approvalSessionId,
-                          autoReviewAssignment,
-                          autoReviewAuthorizationContext:
-                            extractAgentAutoReviewAuthorizationContext(
-                              messagesForProcessing,
-                            ),
-                          autoReviewConversationContext:
-                            extractAgentAutoReviewConversationContext(
-                              messagesForProcessing,
-                            ),
-                        }),
-                        continue_agent: createContinueAgentTool(toolContext, {
-                          organizationId,
-                          sandboxPreference,
-                          localConnectionPin,
-                          localConnectionWorkerVersion: localConnectionPin
-                            ? ctx.deployment?.version
-                            : undefined,
-                          permissionMode: agentPermissionMode,
-                          subscription,
-                          billingPolicy:
-                            subagentBillingPolicyFromParent(extraUsageConfig),
-                          freeQuotaSubject,
-                          freeAllowance,
-                          triggerRegion,
-                        }),
-                        list_agents: createListAgentsTool(toolContext),
-                        send_message_to_agent:
-                          createSendMessageToAgentTool(toolContext),
-                        wait_for_agents: createWaitForAgentsTool(toolContext),
-                        cancel_agent: createCancelAgentTool(toolContext),
-                        search_skills: createSearchSkillsTool(),
-                        load_skill: createLoadSkillTool(),
-                      }
+                    ? (() => {
+                        const parentSubagentModel = activeAbliteratedExperiment
+                          ? activeAbliteratedExperiment.baselineModel
+                          : selectedModel;
+                        const parentSubagentSelectedModel:
+                          SelectedModel | undefined =
+                          subscription === "free" ||
+                          paidDailyFreeAllowanceReservation
+                            ? undefined
+                            : (selectedModelOverride ?? "auto");
+                        return {
+                          delegate_task: createDelegateTaskTool(toolContext, {
+                            organizationId,
+                            sandboxPreference,
+                            localConnectionPin,
+                            localConnectionWorkerVersion: localConnectionPin
+                              ? ctx.deployment?.version
+                              : undefined,
+                            permissionMode: agentPermissionMode,
+                            subscription,
+                            parentModel: parentSubagentModel,
+                            parentSelectedModel: parentSubagentSelectedModel,
+                            billingPolicy:
+                              subagentBillingPolicyFromParent(extraUsageConfig),
+                            freeQuotaSubject,
+                            freeAllowance,
+                            triggerRegion,
+                            approvalSessionId,
+                            autoReviewAssignment,
+                            autoReviewAuthorizationContext:
+                              extractAgentAutoReviewAuthorizationContext(
+                                messagesForProcessing,
+                              ),
+                            autoReviewConversationContext:
+                              extractAgentAutoReviewConversationContext(
+                                messagesForProcessing,
+                              ),
+                          }),
+                          continue_agent: createContinueAgentTool(toolContext, {
+                            organizationId,
+                            sandboxPreference,
+                            localConnectionPin,
+                            localConnectionWorkerVersion: localConnectionPin
+                              ? ctx.deployment?.version
+                              : undefined,
+                            permissionMode: agentPermissionMode,
+                            subscription,
+                            parentModel: parentSubagentModel,
+                            parentSelectedModel: parentSubagentSelectedModel,
+                            billingPolicy:
+                              subagentBillingPolicyFromParent(extraUsageConfig),
+                            freeQuotaSubject,
+                            freeAllowance,
+                            triggerRegion,
+                          }),
+                          list_agents: createListAgentsTool(toolContext),
+                          send_message_to_agent:
+                            createSendMessageToAgentTool(toolContext),
+                          wait_for_agents: createWaitForAgentsTool(toolContext),
+                          cancel_agent: createCancelAgentTool(toolContext),
+                          search_skills: createSearchSkillsTool(),
+                          load_skill: createLoadSkillTool(),
+                        };
+                      })()
                     : {}),
                 }),
               },
@@ -3619,6 +3651,8 @@ export const agentLongTask = task({
               runReporting.setGeneralDelegationAvailable();
             cleanupBrowserSessions = cleanupToolBrowsers;
             approvalSandboxManager = sandboxManager;
+            suspendE2BLeaseForWait = suspendE2BSandboxLeaseForWait;
+            resumeE2BLeaseAfterWait = resumeE2BSandboxLeaseAfterWait;
             stopLocalConnectionWatch = sandboxManager.stopOnLocalDisconnect?.(
               (error) => {
                 // A side-table lookup proves construction without invoking
@@ -4891,7 +4925,14 @@ export const agentLongTask = task({
                   ? "error"
                   : "success";
               runReporting.captureTerminal(captureAgentCompletionAnalytics, {
+                flashExposure: state.flashExposure,
                 responseMessageId: retryMessageId,
+                // The synthesized empty answer and other failures can both
+                // finish as "error". Preserve the final leg's distinction.
+                finishContinuationTerminalEmpty:
+                  finishContinuationAttempted && outcome === "error"
+                    ? finalization === "terminal_empty"
+                    : undefined,
                 cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                 usageMeasurement:
                   usageTracker.measurementProperties(selectedModel),
@@ -5191,6 +5232,9 @@ export const agentLongTask = task({
                   generateMessageId: () => assistantMessageId,
                   sendReasoning: true,
                   messageMetadata: createStreamMessageMetadata({
+                    triggerRunId: payload.localAutoContinueOfRunId
+                      ? ctx.run.id
+                      : undefined,
                     mode,
                     startTime: streamStartTime,
                   }),
@@ -5692,6 +5736,8 @@ export const agentLongTask = task({
                             state.requestSizeRecovery,
                             failure.statusCode,
                           ),
+                          // The shared signal also fires for budget and platform stops.
+                          stop_source: stopSignal.source,
                           user_cancelled: userStopSignal.signal.aborted,
                           stream_aborted: isAborted,
                           terminal_empty_response: terminalEmptyResponse,
@@ -6283,6 +6329,10 @@ export const agentLongTask = task({
                                     sendReasoning: true,
                                     messageMetadata:
                                       createStreamMessageMetadata({
+                                        triggerRunId:
+                                          payload.localAutoContinueOfRunId
+                                            ? ctx.run.id
+                                            : undefined,
                                         mode,
                                         startTime: finalRetryStartTime,
                                       }),
@@ -6332,6 +6382,9 @@ export const agentLongTask = task({
                               generateMessageId: () => retryMessageId,
                               sendReasoning: true,
                               messageMetadata: createStreamMessageMetadata({
+                                triggerRunId: payload.localAutoContinueOfRunId
+                                  ? ctx.run.id
+                                  : undefined,
                                 mode,
                                 startTime: fallbackStartTime,
                                 recoverySourceMessageId:
@@ -6432,6 +6485,7 @@ export const agentLongTask = task({
                       runReporting.captureTerminal(
                         captureAgentCompletionAnalytics,
                         {
+                          flashExposure: state.flashExposure,
                           responseMessageId: assistantMessageId,
                           cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                           usageMeasurement:

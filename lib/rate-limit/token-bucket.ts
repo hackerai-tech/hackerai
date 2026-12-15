@@ -7,6 +7,8 @@ import {
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
+  DEEPSEEK_1214_SLUG,
+  DEEPSEEK_1214_CANONICAL_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
 import { randomUUID } from "node:crypto";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
@@ -15,12 +17,14 @@ import {
   ERGO_1_SLUG,
   MAX_ERGO_MODEL_KEY,
 } from "@/lib/experiments/max-ergo-keys";
+import { mergeIncludedDebits } from "./included-debit";
 import { limitPaidBucket } from "./paid-bucket";
 import { ChatSDKError } from "@/lib/errors";
 import type {
   SubscriptionTier,
   RateLimitInfo,
   ExtraUsageConfig,
+  IncludedUsageDebit,
   ExtraUsageDebit,
   ExtraUsageRefundAllocation,
 } from "@/types";
@@ -53,6 +57,7 @@ export {
   EXTRA_USAGE_REQUEST_MULTIPLIER,
   includedPointsToExtraUsagePoints,
   extraUsagePointsToIncludedPoints,
+  usesCanonicalTokenBilling,
 } from "./usage-pricing";
 
 // =============================================================================
@@ -85,9 +90,9 @@ const GROK_4_6_LONG_CONTEXT_PRICING: ModelPricing = {
   cacheWrite: 4.0,
 };
 const GROK_4_6_LONG_CONTEXT_PROMPT_TOKENS = 200_000;
-// Amazon Bedrock US rate, the highest input and output rate among Ergo's
-// OpenRouter providers; a few charge more for cache reads. Provider-reported
-// actual costs remain authoritative.
+// Amazon Bedrock US rate, used as Ergo 1.0's canonical billing rate card and
+// fallback estimate. Observed COGS measurement still records actual upstream
+// provider invoices separately.
 const ERGO_1_PRICING: ModelPricing = {
   input: 1.1,
   output: 3.3,
@@ -155,10 +160,13 @@ const DEEPSEEK_V4_1_FLASH_PRICING: ModelPricing = {
 /** Model pricing: $/1M tokens per model, including provider cache rates. */
 const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
   default: DEFAULT_PRICING,
-  // Snapshot peak ceiling; provider-reported actual costs remain authoritative.
+  // Canonical billing rate card for multi-provider DeepSeek V4.1 Flash routes;
+  // observed COGS measurement still records actual provider invoices separately.
   [DEEPSEEK_1017_MODEL_KEY]: DEEPSEEK_V4_1_FLASH_PRICING,
   [DEEPSEEK_1017_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
   [DEEPSEEK_1017_CANONICAL_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
+  [DEEPSEEK_1214_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
+  [DEEPSEEK_1214_CANONICAL_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
   [INFERENCE_CYBER_MODEL_ID]: INFERENCE_CYBER_PRICING,
   [INFERENCE_CYBER_MODEL_KEY]: INFERENCE_CYBER_PRICING,
   // Grok 4.6 shares the $2/$6 base rate, with a 2x tier from 200k prompt
@@ -287,6 +295,7 @@ export interface UsageDeductionResult {
   usageDeductionOutcomeUnknown?: boolean;
   /** Points deducted from the paid plan's included-usage bucket. */
   includedPointsDeducted: number;
+  includedUsageDebit?: IncludedUsageDebit;
   /** Stored points deducted from the prepaid Extra Usage balance. */
   extraUsagePointsDeducted: number;
   extraUsageDebits?: readonly ExtraUsageDebit[];
@@ -353,6 +362,7 @@ type MonthlyLimiter = {
       reset: number;
       success?: boolean;
       deducted?: number;
+      includedUsageDebit?: IncludedUsageDebit;
     }>;
   };
   key: string;
@@ -413,6 +423,7 @@ const deductAdditionalUsagePoints = async ({
       );
   const fromBucket = Math.min(normalizedAdditionalCost, available);
   let includedDeducted = 0;
+  let includedUsageDebit: IncludedUsageDebit | undefined;
 
   if (fromBucket > 0) {
     const bucketResult = await monthly.limiter.limit(monthly.key, {
@@ -421,6 +432,7 @@ const deductAdditionalUsagePoints = async ({
     });
     // A concurrent request may have spent part of the peeked balance. Consume
     // what remains atomically before charging the uncovered cost to Extra Usage.
+    includedUsageDebit = bucketResult.includedUsageDebit;
     includedDeducted =
       bucketResult.deducted ??
       (bucketResult.success !== false ? fromBucket : 0);
@@ -484,6 +496,7 @@ const deductAdditionalUsagePoints = async ({
       failureReason,
       outcomeUnknown,
     ),
+    ...(includedUsageDebit && { includedUsageDebit }),
     ...(extraUsageDeducted > 0 && {
       extraUsageDebits: [
         {
@@ -1142,7 +1155,11 @@ export const checkTokenBucketLimit = async (
 
     // Helper to build RateLimitInfo from a limiter result
     const buildResult = (
-      result: { remaining: number; reset: number },
+      result: {
+        remaining: number;
+        reset: number;
+        includedUsageDebit?: IncludedUsageDebit;
+      },
       pointsDeducted: number,
       extraUsagePointsDeducted?: number,
       extraUsageAdmissionOperationId?: string,
@@ -1156,6 +1173,9 @@ export const checkTokenBucketLimit = async (
         resetTime: new Date(result.reset),
       },
       pointsDeducted,
+      ...(result.includedUsageDebit && {
+        includedUsageDebit: result.includedUsageDebit,
+      }),
       ...(extraUsageAdmissionOperationId && { extraUsageAdmissionOperationId }),
       ...(extraUsagePointsDeducted !== undefined && {
         extraUsagePointsDeducted,
@@ -1483,7 +1503,10 @@ export const deductUsage = async (
   organizationId?: string,
   initialDeduction?: Pick<
     RateLimitInfo,
-    "pointsDeducted" | "extraUsagePointsDeducted" | "extraUsageDebits"
+    | "pointsDeducted"
+    | "includedUsageDebit"
+    | "extraUsagePointsDeducted"
+    | "extraUsageDebits"
   > & { usageDeductionOutcomeUnknown?: boolean },
   actualModelName?: string,
   usageSettlementId?: string,
@@ -1538,6 +1561,7 @@ export const deductUsage = async (
     const initialExtraUsagePoints = nonNegativePoints(
       initialDeduction?.extraUsagePointsDeducted,
     );
+    let includedUsageDebit = initialDeduction?.includedUsageDebit;
     let extraUsageDebits = initialDeduction?.extraUsageDebits;
     const buildDeductionResult = (
       includedDeltaPoints: number = 0,
@@ -1557,6 +1581,7 @@ export const deductUsage = async (
           nonNegativePoints(extraUsageDeltaPoints) -
           nonNegativePoints(extraUsageRefundPoints),
       ),
+      ...(includedUsageDebit && { includedUsageDebit }),
       ...(extraUsageDebits?.length && { extraUsageDebits }),
       uncoveredPoints: 0,
       usageDeductionFailed: false,
@@ -1655,12 +1680,21 @@ export const deductUsage = async (
           usageSettlementId
             ? `${usageSettlementId}:settlement-refund`
             : randomUUID(),
+          includedUsageDebit,
         );
-        if (!refunded) {
+        if (refunded === null) {
           return withFinalCoverage(
             lastKnownDeductionResult,
             "deduction_failed",
           );
+        }
+        if (includedUsageDebit) {
+          const remainingPoints =
+            includedUsageDebit.remainingPoints - includedRefundPoints;
+          includedUsageDebit =
+            remainingPoints > 0
+              ? { ...includedUsageDebit, remainingPoints }
+              : undefined;
         }
         lastKnownDeductionResult = buildDeductionResult(
           0,
@@ -1690,6 +1724,10 @@ export const deductUsage = async (
         ? `wallet-v1:${usageSettlementId}:final`
         : undefined,
     });
+    includedUsageDebit = mergeIncludedDebits(
+      includedUsageDebit,
+      deltaResult.includedUsageDebit,
+    );
     if (deltaResult.extraUsageDebits) {
       extraUsageDebits = [
         ...(extraUsageDebits ?? []),
@@ -1725,6 +1763,11 @@ local pointsToRefund = tonumber(ARGV[2])
 local defaultLimit = tonumber(ARGV[3])
 
 local currentTokens = tonumber(redis.call("HGET", bucketKey, "tokens") or "0")
+-- A closed allowance is settled without crediting the replacement bucket.
+-- A missing owner cannot authorize a refund or recreate a removed bucket.
+if not ARGV[4] or redis.call("HGET", bucketKey, "debitCycleId") ~= ARGV[4] then
+  return {2, currentTokens}
+end
 if redis.call("HEXISTS", bucketKey, refundField) == 1 then
   return {0, currentTokens}
 end
@@ -1741,25 +1784,28 @@ const refundBucketTokens = async (
   subscription: SubscriptionTier,
   pointsToRefund: number,
   refundId: string,
-): Promise<boolean> => {
-  if (pointsToRefund <= 0) return true;
+  debit?: IncludedUsageDebit,
+): Promise<number | null> => {
+  if (!debit) return 0;
+  const refundable = Math.min(pointsToRefund, debit.remainingPoints);
+  if (refundable <= 0) return 0;
 
   const redis = createRedisClient();
-  if (!redis) return false;
+  if (!redis) return null;
 
   const { monthly: monthlyLimit } = getBudgetLimits(subscription);
   const monthlyKey = getMonthlyBucketKey(userId, subscription);
 
   try {
-    await redis.eval(
+    const [outcome] = await redis.eval<(string | number)[], [number, number]>(
       REFUND_BUCKET_TOKENS_SCRIPT,
       [monthlyKey],
-      [`usage-refund:${refundId}`, pointsToRefund, monthlyLimit],
+      [`usage-refund:${refundId}`, refundable, monthlyLimit, debit.cycleId],
     );
-    return true;
+    return outcome === 2 ? 0 : refundable;
   } catch (error) {
     console.error("Failed to refund bucket tokens:", error);
-    return false;
+    return null;
   }
 };
 
@@ -2915,6 +2961,7 @@ export const refundUsage = async (
   organizationId?: string,
   includedRefundId: string = randomUUID(),
   extraUsageDebits?: readonly ExtraUsageDebit[],
+  includedUsageDebit?: IncludedUsageDebit,
 ): Promise<UsageRefundResult> => {
   const includedRefundPromise =
     pointsDeducted > 0
@@ -2923,8 +2970,9 @@ export const refundUsage = async (
           subscription,
           pointsDeducted,
           includedRefundId,
+          includedUsageDebit,
         )
-      : Promise.resolve(true);
+      : Promise.resolve(0);
   const extraUsageRefundPromise = (async () => {
     if (extraUsagePointsDeducted <= 0) return true;
     const result = await refundExtraUsage(
@@ -2943,9 +2991,9 @@ export const refundUsage = async (
   ]);
 
   return {
-    includedPointsRefunded: includedRefunded ? pointsDeducted : 0,
+    includedPointsRefunded: includedRefunded ?? 0,
     extraUsagePointsRefunded: extraUsageRefunded ? extraUsagePointsDeducted : 0,
-    includedRefundFailed: pointsDeducted > 0 && !includedRefunded,
+    includedRefundFailed: includedRefunded === null,
     extraUsageRefundFailed: extraUsagePointsDeducted > 0 && !extraUsageRefunded,
   };
 };

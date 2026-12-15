@@ -100,6 +100,7 @@ import {
   type DesktopStreamFenceCleanupFailure,
   type DesktopStreamFenceOrigin,
   type DesktopStreamFenceProcessErrorSource,
+  type DesktopStreamFenceUnprovenLaunchPath,
   type DesktopStreamFenceStopRequestSource,
   type DesktopStreamFenceWindowsLeaderState,
   type NativeStreamFenceDarwinStop,
@@ -800,6 +801,19 @@ function nativeAuthDiagnostics(
   return diagnostics;
 }
 
+// A closed boolean only while the reader's own fence holds; anything else,
+// including a throwing reader, is unavailable.
+function readRegistrationAuthRefreshing(
+  read: (() => unknown) | undefined,
+): boolean | undefined {
+  try {
+    const refreshing = read?.();
+    return typeof refreshing === "boolean" ? refreshing : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 interface DesktopBridgeConfig {
   // The recovery owner keeps one telemetry window across replacement bridges.
   relayTelemetry?: DesktopRelayTelemetry;
@@ -887,6 +901,13 @@ interface DesktopBridgeConfig {
    */
   readHeartbeatAuthHoldFrontendState?: () =>
     NativeAuthFrontendState | undefined;
+  /**
+   * Diagnostics only. Read synchronously immediately before registration and
+   * again at its authentication rejection: the committed Convex `isRefreshing`
+   * flag while it still belongs to the gate's bridge generation and session
+   * owner, otherwise undefined. Must not start, wake or stop anything.
+   */
+  readRegistrationAuthRefreshing?: () => boolean | undefined;
 }
 
 type HeartbeatAuthGate = NonNullable<DesktopBridgeConfig["heartbeatAuthGate"]>;
@@ -2248,6 +2269,9 @@ export class DesktopSandboxBridge {
     const registration = this.nativeAuthInvocation(
       "localSandbox:connectDesktop",
     );
+    const registrationRefreshing = readRegistrationAuthRefreshing(
+      this.config.readRegistrationAuthRefreshing,
+    );
     let registered: Awaited<ReturnType<DesktopBridgeConfig["connectDesktop"]>>;
     const registrationStartedAt = Date.now();
     try {
@@ -2276,6 +2300,16 @@ export class DesktopSandboxBridge {
             native_app_version: this.nativeAppVersion,
             native_platform: this.nativePlatform,
             ...nativeAuthDiagnostics(error, registration, this.config),
+            // The invocation's flag, only if the same owner and generation
+            // still hold at the rejection.
+            ...(registrationRefreshing !== undefined &&
+              readRegistrationAuthRefreshing(
+                this.config.readRegistrationAuthRefreshing,
+              ) !== undefined && {
+                native_auth_request_refreshing_v1: registrationRefreshing
+                  ? "yes"
+                  : "no",
+              }),
           });
         }
       } catch {
@@ -3378,6 +3412,7 @@ export class DesktopSandboxBridge {
     let streamFenceDarwinStop: NativeStreamFenceDarwinStop | null = null;
     let windowsLeaderState: DesktopStreamFenceWindowsLeaderState | null = null;
     let processErrorSource: DesktopStreamFenceProcessErrorSource | null = null;
+    let unprovenLaunchPath: DesktopStreamFenceUnprovenLaunchPath | undefined;
     let sendReceipt: NativeAuthorizationSendReceipt | null = null;
     let sendCause: NativeAuthorizationSendCause | null = null;
     let sendTransport: NativeAuthorizationSendTransport | null = null;
@@ -3484,6 +3519,7 @@ export class DesktopSandboxBridge {
           desktopStreamFenceProcessErrorSourceDiagnostic(
             streamFence,
             processErrorSource,
+            unprovenLaunchPath,
           );
         const rendererCancel =
           cancelAttempts &&
@@ -3869,6 +3905,7 @@ export class DesktopSandboxBridge {
                 includeStreamFenceCancelWaitOwnerPhase: true,
                 includeStreamFenceStopRequestSource: true,
                 includeStreamFenceWindowsLeaderWait: true,
+                includeStreamFenceUnprovenLaunch: true,
               }),
               // Only with the origin and cleanup opt-ins, and only to Darwin
               // Desktop. An older native app ignores it and keeps the cleanup.
@@ -3910,6 +3947,9 @@ export class DesktopSandboxBridge {
             ? (fenceRejection?.windowsLeaderState ?? null)
             : null;
           processErrorSource = fenceRejection?.processErrorSource ?? null;
+          unprovenLaunchPath = streamFenceWindowsOffered
+            ? fenceRejection?.unprovenLaunchPath
+            : undefined;
           if (invocationTrace.adapter) {
             // One read of the message yields every class.
             const rejection = classifyNativeInvocationRejectionMessage(error);

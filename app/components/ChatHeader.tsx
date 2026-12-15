@@ -213,7 +213,9 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
                         </TooltipProvider>
                       )}
                       {/* A flex container cannot ellipsize bare text; this span can. */}
-                      <span className="min-w-0 truncate">{displayTitle}</span>
+                      <span className="min-w-0 truncate" dir="auto">
+                        {displayTitle}
+                      </span>
                     </>
                   )}
                 </span>

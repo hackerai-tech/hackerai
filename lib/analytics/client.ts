@@ -122,6 +122,12 @@ function captureWithPostHogClient(
           properties.project_create_auth_diagnostic_version === 1) ||
         (event === "feedback_create_auth_diagnostic" &&
           properties.feedback_create_auth_diagnostic_version === 1) ||
+        (event === "remote_control_get_token_auth_diagnostic" &&
+          properties.remote_control_get_token_auth_diagnostic_version === 1) ||
+        (event === "chat_edit_save_rejected" &&
+          properties.chat_edit_save_rejected_version === 1) ||
+        (event === "chat_persistence_check_rejected" &&
+          properties.chat_persistence_check_rejected_version === 1) ||
         (event === DESKTOP_STREAM_CANCEL_NONCONFIRMATION_EVENT &&
           properties.version ===
             DESKTOP_STREAM_CANCEL_NONCONFIRMATION_VERSION)) &&

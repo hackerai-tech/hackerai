@@ -41,6 +41,7 @@ import {
 } from "../lib/schedules/report-chat";
 import { retestReminderMessage } from "../lib/schedules/retest-reminder";
 import {
+  AGENT_CAPACITY_MESSAGE,
   MAX_ACTIVE_AGENT_SCHEDULES,
   validateAgentPrompt,
   validateAgentTiming,
@@ -82,9 +83,7 @@ function assertAgentCapacity(
       row.prompt !== undefined && row.state === "active" && row._id !== except,
   ).length;
   if (active >= MAX_ACTIVE_AGENT_SCHEDULES)
-    throw new ConvexError(
-      `You can have ${MAX_ACTIVE_AGENT_SCHEDULES} active Agent tasks. Pause or archive one first.`,
-    );
+    throw new ConvexError(AGENT_CAPACITY_MESSAGE);
 }
 
 async function getOwnedSchedule(
@@ -112,6 +111,7 @@ export const list = query({
       chatId: v.optional(v.string()),
       findingId: v.optional(v.string()),
       prompt: v.optional(v.string()),
+      revision: v.optional(v.number()),
     }),
   ),
   handler: async (ctx, args) => {
@@ -130,7 +130,10 @@ export const list = query({
         state: row.state,
         ...(row.chat_id && { chatId: row.chat_id }),
         ...(row.finding_id !== undefined && { findingId: row.finding_id }),
-        ...(row.prompt !== undefined && { prompt: row.prompt }),
+        ...(row.prompt !== undefined && {
+          prompt: row.prompt,
+          revision: row.revision,
+        }),
         runs: row.runs.map(({ at, entries, clipped, status }) => {
           const repeatCount = entries.filter((entry) => entry.repeated).length;
           return {
@@ -196,6 +199,8 @@ export const save = mutation({
      */
     prompt: v.optional(v.string()),
     agentRun: v.optional(agentRunTemplate),
+    /** Only the authenticated Schedules page can confirm an Agent task. */
+    userConfirmed: v.optional(v.boolean()),
     /** For a new Agent task: the chat its runs continue. */
     chatId: v.optional(v.string()),
   },
@@ -219,6 +224,9 @@ export const save = mutation({
     )
       throw new ConvexError("Create a new schedule for an Agent task.");
     let prompt: string | undefined;
+    const draft = isAgent && !args.userConfirmed;
+    if (draft && existing)
+      throw new ConvexError("Edit Agent tasks in Schedules.");
     if (isAgent) {
       try {
         prompt = validateAgentPrompt(args.prompt ?? existing?.prompt);
@@ -293,7 +301,7 @@ export const save = mutation({
     }
     let chatId: string | undefined;
     if (isAgent) {
-      assertAgentCapacity(rows);
+      if (!draft) assertAgentCapacity(rows);
       if (args.chatId !== undefined) {
         const chat = await ctx.db
           .query("chats")
@@ -311,8 +319,8 @@ export const save = mutation({
     return ctx.db.insert("finding_report_schedules", {
       ...changes,
       user_id: args.userId,
-      state: "active",
-      next_at: next,
+      state: draft ? "paused" : "active",
+      next_at: draft ? null : next,
       revision: 0,
       runs: [],
       ...(args.findingId !== undefined && { finding_id: args.findingId }),
@@ -322,7 +330,12 @@ export const save = mutation({
 });
 
 export const setState = mutation({
-  args: { ...ownerArgs, ...idField, state: scheduleState },
+  args: {
+    ...ownerArgs,
+    ...idField,
+    state: scheduleState,
+    confirmedRevision: v.optional(v.number()),
+  },
   returns: v.null(),
   handler: async (ctx, args) => {
     await requireOwnerAccess(ctx, args);
@@ -339,7 +352,11 @@ export const setState = mutation({
         "Edit the schedule to choose a future date and time.",
       );
     }
-    if (args.state === "active" && row.prompt !== undefined)
+    if (args.state === "active" && row.prompt !== undefined) {
+      if (args.confirmedRevision !== row.revision)
+        throw new ConvexError(
+          "Review the latest task in Schedules before resuming.",
+        );
       assertAgentCapacity(
         await ctx.db
           .query("finding_report_schedules")
@@ -349,6 +366,7 @@ export const setState = mutation({
           .take(MAX_SCHEDULES),
         row._id,
       );
+    }
     await ctx.db.patch(row._id, {
       state: args.state,
       next_at: next,

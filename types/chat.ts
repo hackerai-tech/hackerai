@@ -599,6 +599,9 @@ export type MessageMetadata = {
   generationStartedAt?: number;
   generationTimeMs?: number;
   recoverySourceMessageId?: string;
+  /** SDK-generated message IDs can differ from the run that wrote them. */
+  triggerRunId?: string;
+  localContinuationRunId?: string;
   /** Saved after an explicit Stop ended this turn; never inferred locally. */
   userStopped?: boolean;
 };
@@ -607,6 +610,12 @@ export type ChatMessage = UIMessage<MessageMetadata> & {
   createdAt?: number;
   fileDetails?: FileDetails[];
   sourceMessageId?: string;
+};
+
+/** Portion of an included deduction still held in its latest allowance cycle. */
+export type IncludedUsageDebit = {
+  cycleId: string;
+  remainingPoints: number;
 };
 
 /** Unrefunded points held against an applied wallet debit. */
@@ -627,6 +636,7 @@ export type RateLimitInfo = {
   monthly?: { remaining: number; limit: number; resetTime: Date };
   // Included-bucket points deducted for potential refund on error
   pointsDeducted?: number;
+  includedUsageDebit?: IncludedUsageDebit;
   // Extra usage points deducted (only set when extra usage balance was used)
   extraUsagePointsDeducted?: number;
   extraUsageDebits?: readonly ExtraUsageDebit[];

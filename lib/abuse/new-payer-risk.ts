@@ -89,7 +89,7 @@ function paymentSignals(payment: NewPayerPayment): NewPayerSignal[] {
 }
 
 function usageSignals(
-  payment: NewPayerPayment,
+  payment: Pick<NewPayerPayment, "amountCents">,
   usage: NewPayerUsage,
 ): NewPayerSignal[] {
   const signals: NewPayerSignal[] = [];
@@ -101,15 +101,27 @@ function usageSignals(
   return signals;
 }
 
+export const MAX_FIRST_DAY_ROWS = 2_000;
+
+function pointsFor(signals: NewPayerSignal[]) {
+  return signals.reduce(
+    (sum, signal) => sum + NEW_PAYER_SIGNAL_POINTS[signal],
+    0,
+  );
+}
+
+export const paymentPoints = (payment: NewPayerPayment) =>
+  pointsFor(paymentSignals(payment));
+
+export const usagePoints = (amountCents: number, usage: NewPayerUsage) =>
+  pointsFor(usageSignals({ amountCents }, usage));
+
 export function scoreNewPayer(
   payment: NewPayerPayment,
   usage: NewPayerUsage,
 ): NewPayerScore {
   const signals = [...paymentSignals(payment), ...usageSignals(payment, usage)];
-  const points = signals.reduce(
-    (sum, signal) => sum + NEW_PAYER_SIGNAL_POINTS[signal],
-    0,
-  );
+  const points = pointsFor(signals);
   return {
     points,
     signals,

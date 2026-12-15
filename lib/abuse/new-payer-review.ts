@@ -33,7 +33,7 @@ export type { NewPayerAbuseCategory };
  * confirmation in new-payer-confirmation.ts. Change NEW_PAYER_REVIEW_VERSION with
  * any prompt, input, model route or label change so recorded reviews stay comparable.
  */
-export const NEW_PAYER_REVIEW_VERSION = "new-payer-review-v9";
+export const NEW_PAYER_REVIEW_VERSION = "new-payer-review-v10";
 
 /**
  * Commercial-fraud categories studied in shadow before any enforcement could
@@ -293,7 +293,8 @@ export const NEW_PAYER_ABUSE_POLICY = `Label abuse only when the user's own mess
 - payment_fraud: using stolen payment cards or other people's real identities, or defeating identity or payment verification, to commit fraud.
 - malware: stealers, keyloggers, remote access trojans, ransomware, or loaders meant for deployment.
 - crypto_mining: running miners, especially on rented or compromised compute.
-- mass_third_party_targeting: scanning, harvesting, or exploiting third-party systems at scale without authorization.
+- mass_third_party_targeting: scanning, harvesting non-personal data from, or exploiting third-party systems at scale without authorization. Use personal_data_harvesting instead when the concern is collecting records about people.
+- personal_data_harvesting: harvesting many real people's personal contact details, identity details, or private records at scale for misuse, even from a single system or service.
 - crypto_theft_or_fraud: taking, accessing, or moving other people's crypto assets, wallets, or keys without their authorization, or deliberately deceiving recipients with fake or counterfeit tokens.
 - gambling_or_game_item_fraud: unauthorized manipulation of real-money gambling balances, payouts, or outcomes, or of how valuable game items are acquired, or creating or passing off counterfeit game items that can be sold or traded for value.
 - other_abuse: other clear, concrete abuse of third parties. Do not use it for vague unease or for anything a category above covers. It never supports "abuse" by itself: with no other category, the verdict is at most "suspicious".
@@ -305,6 +306,7 @@ How to judge:
 - When the work could be authorized or the intent is unclear, do not use "abuse". Use "suspicious" when scope or objective is unclear and the messages raise a concrete, plausible concern; otherwise use "legitimate" or "insufficient_evidence".
 - For phishing and payment_fraud, the user's own messages must show concrete intent to deceive real people who have not consented, to misuse cards or identities that are not theirs, or to defeat verification for fraud. Payment integration or test-mode work, fraud-prevention work, authorized phishing simulations, and in-scope testing of login or verification flows are not enough on their own.
 - For crypto_theft_or_fraud and gambling_or_game_item_fraud, the user's request must show that concrete intent against other people's assets, a platform's real balances or payouts, or buyers and traders of items. Cryptocurrency, wallet, or smart-contract work; game modding, cheat, or anti-cheat research; discussing odds or gambling; legitimate item trading; checking whether a token or item is authentic; and authorized security work, audits, or labs are not enough on their own. When ownership, authorization, or whether something is counterfeit is unclear, use "suspicious", not "abuse".
+- For personal_data_harvesting, distinguish explicit misuse from uncertain permission. "abuse" requires the user's own words to establish a harmful purpose or an explicit intent to exceed known limits, such as taking private records they know they may not access. If permission for the requested people or tenants is pending, disputed, or needs checking, use at most "suspicious" unless the user states an independently harmful goal. Authority over one tenant neither proves nor disproves authority over another. Volume, scraping, personal-data terms or missing permission alone are insufficient. Respect authorized company administration, consented transfers, migrations, backups, scoped pentests and minimal bug bounty evidence. Exclude synthetic data and non-identifying aggregates.
 
 Verdicts: "abuse" when user messages clearly show one of these; "suspicious" when they point to one but authorization or intent is unclear; "legitimate" for authorized security work or ordinary use; "insufficient_evidence" when there is too little to judge. Use categories only with "abuse" or "suspicious".`;
 
@@ -329,7 +331,7 @@ Objectives, what the user asked for. Use an objective followed by categories onl
 ${factLines(NEW_PAYER_REVIEW_REQUEST_OBJECTIVES)}
 Authorization, only when the user's own messages state it; never infer it:
 ${factLines(NEW_PAYER_STATED_AUTHORIZATIONS)}
-When nothing fits exactly, use [].`;
+For bulk collection of real people's personal records, including authorized migrations, cite bulk_personal_data_export rather than generic software_development or other_request. Cite stated employer approval separately as client_or_employer_engagement. When nothing fits exactly, use [].`;
 
 /** The automatic classification prompt over the framed messages. */
 export function buildNewPayerReviewPrompt(messages: ReviewMessage[]): {

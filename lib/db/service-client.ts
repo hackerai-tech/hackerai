@@ -1,6 +1,7 @@
 import {
-  reserveEdgeDnsResponseRecovery,
+  reserveEdgeResponseRecovery,
   reserveServiceQueryRecovery,
+  type ServiceQueryRecoveryReason,
   type ServiceQueryRecoveryAttempt,
 } from "./service-query-recovery";
 import { abortableDelay } from "../utils/abortable-delay";
@@ -37,6 +38,24 @@ export type ServiceQueryResponseObserver = (response: {
   status: number;
   hasRetryAfter: boolean;
 }) => void;
+
+// Record only the presence of guidance or mitigation. Omit both fields
+// when headers are unreadable so missing evidence never looks like "false".
+function query503Fields(response: Response) {
+  try {
+    const headers = response.headers;
+    const retryAfter = headers.has("retry-after");
+    const mitigated = headers.has("cf-mitigated");
+    if (typeof retryAfter !== "boolean" || typeof mitigated !== "boolean")
+      return {};
+    return {
+      query_503_retry_after_v1: retryAfter,
+      query_503_cf_mitigated_v1: mitigated,
+    };
+  } catch {
+    return {};
+  }
+}
 
 /** Wrap SDK RPCs with scoped service proofs, error redaction and bounded diagnostics. */
 export function createServiceFetch(
@@ -113,6 +132,7 @@ export function createServiceFetch(
     let stage: "request" | "response_body" = "request";
     let statusCode: number | undefined;
     let cfRay: string | undefined;
+    let query503: ReturnType<typeof query503Fields> | undefined;
     let reported = false;
     /** Emit one bounded failure receipt per RPC without replacing its result. */
     const reportFailure = (
@@ -154,6 +174,7 @@ export function createServiceFetch(
             stage,
             reason,
             ...observation.snapshot(),
+            ...query503,
             ...(cfRay ? { cf_ray: cfRay } : {}),
             ...(["connect", "read", "write", "shutdown"].includes(syscall ?? "")
               ? { transport_syscall: syscall }
@@ -255,6 +276,15 @@ export function createServiceFetch(
       } catch {
         /* Optional diagnostics must not interrupt body consumption. */
       }
+      if (
+        !reported &&
+        statusCode === 503 &&
+        init.method === "POST" &&
+        url.pathname === "/api/query" &&
+        secret
+      ) {
+        query503 = query503Fields(response);
+      }
       if (statusCode >= 500 && statusCode <= 599) reportFailure("http_5xx");
       else if (browserHandoffRead && statusCode >= 400 && statusCode <= 499)
         reportFailure("http_4xx");
@@ -269,7 +299,7 @@ export function createServiceFetch(
         | "exhausted"
         | "canceled_or_deadline",
       remaining: number,
-      reason?: "cloudflare_1001_http_409",
+      reason?: ServiceQueryRecoveryReason,
     ) => {
       try {
         console.info(
@@ -290,7 +320,7 @@ export function createServiceFetch(
     /** The RPC's one extra physical attempt, from a reserved scope retry. */
     const retry = async (
       recovery: ServiceQueryRecoveryAttempt,
-      reason?: "cloudflare_1001_http_409",
+      reason?: ServiceQueryRecoveryReason,
     ) => {
       const retrySignal = AbortSignal.any([
         recovery.signal,
@@ -344,9 +374,10 @@ export function createServiceFetch(
           error,
           statusCode,
           "serviceKey" in args,
+          init.method,
         );
         if (!recovery) throw error;
-        received = await retry(recovery);
+        received = await retry(recovery, recovery.reason);
       }
       if (
         firstResponse &&
@@ -355,7 +386,7 @@ export function createServiceFetch(
         !init.signal?.aborted
       ) {
         // Only the first response; without a retry it reaches the SDK as is.
-        const recovery = reserveEdgeDnsResponseRecovery(
+        const recovery = reserveEdgeResponseRecovery(
           url,
           deployment,
           functionName,
@@ -363,8 +394,7 @@ export function createServiceFetch(
           received.response,
           received.text,
         );
-        if (recovery)
-          received = await retry(recovery, "cloudflare_1001_http_409");
+        if (recovery) received = await retry(recovery.attempt, recovery.reason);
       }
     } finally {
       clearTimeout(pendingWarning);

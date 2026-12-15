@@ -35,9 +35,13 @@ function ResolvedSandboxAttachmentLink({
     (event: MouseEvent<HTMLAnchorElement>) => {
       // The fragment is only an inert token; never navigate to it.
       event.preventDefault();
-      void downloadAttachment({ fileId: file.fileId, fileName: file.name });
+      void downloadAttachment({
+        fileId: file.fileId,
+        fileName: file.name,
+        sizeBytes: file.sizeBytes,
+      });
     },
-    [downloadAttachment, file.fileId, file.name],
+    [downloadAttachment, file.fileId, file.name, file.sizeBytes],
   );
 
   return (

@@ -40,6 +40,7 @@ const FAILED_COMMAND_CLEANUP_RETRY_MAX_MS = 30_000;
 const MAX_FAILED_COMMAND_CLEANUP_ATTEMPTS = 6;
 const RECORD_CHECKPOINT_INTERVAL_MS = 10_000;
 const RECORD_CHECKPOINT_WAIT_MS = 2_000;
+export const START_CHECKPOINT_DELAY_MS = 3_000;
 
 type RecordCheckpointIssueReason =
   "save_unacknowledged" | "checkpoint_threw" | "wait_deadline";
@@ -120,6 +121,8 @@ export interface CreateSessionOpts {
     reportCheckpointIssue?: (issue: RecordCheckpointIssue) => void;
     /** High-overhead transports may persist only at lifecycle boundaries. */
     checkpointOnStart?: boolean;
+    /** Defer initial start checkpoint so fast commands only write once on exit. */
+    checkpointOnStartDelayMs?: number;
     checkpointOnOutput?: boolean;
     pruneOnStart?: boolean;
   };
@@ -137,6 +140,10 @@ interface InternalSession extends PtySession {
   recordWork: RecordWork;
   /** Total bytes dropped from the front of the ring since session start. */
   droppedBytes: number;
+  /** Cumulative owned-chunk bytes received through onData. */
+  receivedBytes: number;
+  /** Cumulative onData callbacks, including zero-length chunks. */
+  receivedChunks: number;
   /** idle-timeout timer — reset on every input/output byte. */
   idleTimer: ReturnType<typeof setTimeout> | null;
   /** hard cap timer — set at create, never reset. */
@@ -164,6 +171,7 @@ interface InternalSession extends PtySession {
   reportedRecordCheckpointIssues: Set<RecordCheckpointIssueReason>;
   persistedRecordFingerprint?: string;
   persistedRecordAt?: number;
+  startRecordTimer: ReturnType<typeof setTimeout> | null;
   recordTimer: ReturnType<typeof setTimeout> | null;
   exitReason: string | null;
 }
@@ -314,6 +322,8 @@ export class PtySessionManager {
           return this.recordPersistenceStatus === "failed";
         },
         droppedBytes: 0,
+        receivedBytes: 0,
+        receivedChunks: 0,
         idleTimer: null,
         lifetimeTimer: null,
         cleanupRetryTimer: null,
@@ -334,6 +344,7 @@ export class PtySessionManager {
         recordWriting: false,
         recordDirty: false,
         reportedRecordCheckpointIssues: new Set(),
+        startRecordTimer: null,
         recordTimer: null,
         exitReason: null,
       };
@@ -355,6 +366,7 @@ export class PtySessionManager {
       handle.exited
         .then(
           (info) => {
+            if (!this.chats.get(chatId)?.has(sessionId)) return;
             session.exitedNaturally = {
               exitCode: info.exitCode,
               ...(info.outputIncomplete && { outputIncomplete: true }),
@@ -369,6 +381,7 @@ export class PtySessionManager {
             );
           },
           () => {
+            if (!this.chats.get(chatId)?.has(sessionId)) return;
             session.exitedNaturally = { exitCode: null };
             session.exitReason ??= "transport_error";
             void this.checkpoint(session);
@@ -385,8 +398,26 @@ export class PtySessionManager {
         this.chats.set(chatId, chatMap);
       }
       chatMap.set(sessionId, session);
-      if (opts.executionRecord?.checkpointOnStart !== false)
-        void this.checkpoint(session);
+      if (opts.executionRecord?.checkpointOnStart !== false) {
+        const delayMs =
+          opts.executionRecord?.checkpointOnStartDelayMs ??
+          (session.kind === "command" ? START_CHECKPOINT_DELAY_MS : 0);
+        if (delayMs > 0) {
+          session.startRecordTimer = setTimeout(() => {
+            session.startRecordTimer = null;
+            if (!session.closing && !session.exitedNaturally) {
+              void this.checkpoint(session);
+            }
+          }, delayMs);
+          (
+            session.startRecordTimer as ReturnType<typeof setTimeout> & {
+              unref?: () => void;
+            }
+          ).unref?.();
+        } else {
+          void this.checkpoint(session);
+        }
+      }
       // Keep retention outside the critical command launch path. Some file
       // transports expand one scan into many remote exec/file requests, so
       // they defer retention instead of doing it for every command.
@@ -436,6 +467,38 @@ export class PtySessionManager {
     const chat = this.chats.get(chatId);
     if (!chat) return [];
     return Array.from(chat.values());
+  }
+
+  /**
+   * Aggregate output counters for sessions currently registered in this chat,
+   * including exited sessions still retained. Pending creations and removed
+   * sessions are excluded. Reads counters only; never touches buffer contents.
+   */
+  terminalOutputStats(chatId: string): {
+    command_sessions: number;
+    pty_sessions: number;
+    received_bytes: number;
+    received_chunks: number;
+    buffered_chunks: number;
+    dropped_bytes: number;
+  } {
+    const stats = {
+      command_sessions: 0,
+      pty_sessions: 0,
+      received_bytes: 0,
+      received_chunks: 0,
+      buffered_chunks: 0,
+      dropped_bytes: 0,
+    };
+    for (const session of this.chats.get(chatId)?.values() ?? []) {
+      if (session.kind === "command") stats.command_sessions += 1;
+      else stats.pty_sessions += 1;
+      stats.received_bytes += session.receivedBytes;
+      stats.received_chunks += session.receivedChunks;
+      stats.buffered_chunks += session.buffer.length;
+      stats.dropped_bytes += session.droppedBytes;
+    }
+    return stats;
   }
 
   /**
@@ -530,6 +593,10 @@ export class PtySessionManager {
   /** Persist bounded evidence before a tool yields or live handles are removed. */
   async checkpoint(session: PtySession, reason?: string): Promise<void> {
     const internal = session as InternalSession;
+    if (internal.startRecordTimer) {
+      clearTimeout(internal.startRecordTimer);
+      internal.startRecordTimer = null;
+    }
     if (reason) internal.exitReason = reason;
     if (!internal.executionRecord) return;
     internal.recordDirty = true;
@@ -634,10 +701,14 @@ export class PtySessionManager {
    * Used for ordinary non-interactive commands that finish inside the initial
    * run_terminal_cmd wait window.
    */
-  async forget(chatId: string, sessionId: string): Promise<void> {
+  async forget(
+    chatId: string,
+    sessionId: string,
+    options?: { skipCheckpoint?: boolean },
+  ): Promise<void> {
     const session = this.chats.get(chatId)?.get(sessionId);
     if (!session) return;
-    await this.checkpoint(session);
+    if (!options?.skipCheckpoint) await this.checkpoint(session);
     this.removeSession(session);
   }
 
@@ -657,6 +728,8 @@ export class PtySessionManager {
   private onData(session: InternalSession, bytes: Uint8Array): void {
     // Copy into an owned Uint8Array so callers can recycle buffers
     const chunk = new Uint8Array(bytes);
+    session.receivedBytes += chunk.byteLength;
+    session.receivedChunks += 1;
     session.buffer.push(chunk);
     session.lastActivityAt = Date.now();
     this.enforceRing(session);
@@ -763,6 +836,10 @@ export class PtySessionManager {
     }
 
     // Stop timers before kicking kill — avoids the timer re-entering kill.
+    if (session.startRecordTimer) {
+      clearTimeout(session.startRecordTimer);
+      session.startRecordTimer = null;
+    }
     if (session.idleTimer) {
       clearTimeout(session.idleTimer);
       session.idleTimer = null;
@@ -842,6 +919,10 @@ export class PtySessionManager {
   }
 
   private removeSession(session: InternalSession): void {
+    if (session.startRecordTimer) {
+      clearTimeout(session.startRecordTimer);
+      session.startRecordTimer = null;
+    }
     if (session.recordTimer) clearTimeout(session.recordTimer);
     if (session.unsubscribe) {
       try {

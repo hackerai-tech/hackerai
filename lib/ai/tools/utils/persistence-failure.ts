@@ -1,10 +1,28 @@
 import {
   getLocalFileRequestFailure,
+  isDesktopStopUnconfirmed,
   LocalFileRequestError,
   NativePathResolutionError,
 } from "./local-sandbox-errors";
 import { DesktopFileBridgeError } from "@/lib/centrifugo/desktop-file-errors";
+import { IncompleteFileWriteError } from "./incomplete-file-write";
 import { ZodError } from "zod";
+
+/** Chunked relay writes wrap their failure once. Keep the unknown write
+ * outcome intact and only recognize the relay's own stop receipt. */
+export function isDesktopTerminalWriteBlocked(error: unknown): boolean {
+  if (isDesktopStopUnconfirmed(error)) return true;
+  try {
+    return (
+      error instanceof IncompleteFileWriteError &&
+      isDesktopStopUnconfirmed(
+        Object.getOwnPropertyDescriptor(error, "cause")?.value,
+      )
+    );
+  } catch {
+    return false;
+  }
+}
 
 const CHECKPOINT_FAILURE_ORIGINS = [
   "local_file_request",

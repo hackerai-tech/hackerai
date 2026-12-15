@@ -205,6 +205,13 @@ export const BROWSER_DAEMON_SCREENSHOT_REFUSALS = [
   "decode_failed",
   "save_failed",
   "other_or_unavailable",
+  // Append only. Older readers ignore unknown codes. One digit keeps the
+  // optional tuple the same size within the 544-byte diagnostic budget.
+  "cdp_capture_error",
+  "cdp_connection_closed",
+  "cdp_channel_closed",
+  "cdp_send_failed",
+  "cdp_decode_failed",
 ] as const;
 
 /**
@@ -1195,7 +1202,12 @@ try {
           return finish(5, { r1: [1, 3], s1: [1, typeof error !== 'string' ? 4 :
             error === 'Browser not launched' ? 0 : error === 'No active page' ? 1 :
             error.startsWith('Failed to decode screenshot:') ? 2 :
-            error.startsWith('Failed to save screenshot to ') ? 3 : 4] });
+            error.startsWith('Failed to save screenshot to ') ? 3 :
+            error.startsWith('CDP error (Page.captureScreenshot): ') ? 5 :
+            error === 'CDP connection closed' ? 6 :
+            error === 'CDP response channel closed' ? 7 :
+            error.startsWith('Failed to send CDP command: ') ? 8 :
+            error.startsWith('Failed to deserialize CDP response for Page.captureScreenshot: ') ? 9 : 4] });
         }
         if (refused >= 0) return finish(5, { r1: [1, refused] });
         finish(0, response);

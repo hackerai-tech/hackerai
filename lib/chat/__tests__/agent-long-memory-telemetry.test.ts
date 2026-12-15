@@ -9,7 +9,11 @@ import {
 import fs from "node:fs";
 import type { AgentCgroupMemoryFields } from "../agent-cgroup-memory";
 
-import { AgentLongMemoryTelemetry } from "../agent-long-memory-telemetry";
+import {
+  AgentLongMemoryTelemetry,
+  getAgentToolStartFamily,
+  getInferenceUserImageBytesBucket,
+} from "../agent-long-memory-telemetry";
 import type {
   ProviderRequestDiagnostics,
   ProviderRequestRetentionDiagnostics,
@@ -64,6 +68,112 @@ describe("AgentLongMemoryTelemetry", () => {
   afterEach(() => {
     jest.restoreAllMocks();
     Object.defineProperty(process, "platform", originalPlatform);
+  });
+
+  it("samples registered terminal output only on selected terminal checkpoints", () => {
+    const emit = jest.fn();
+    const counts = {
+      command_sessions: 1,
+      pty_sessions: 0,
+      received_bytes: 900000,
+      received_chunks: 1234,
+      buffered_chunks: 27,
+      dropped_bytes: 637856,
+    };
+    const read = jest.fn(() => ({ ...counts, command: "private canary" }));
+    const telemetry = new AgentLongMemoryTelemetry({
+      runId: "run",
+      chatId: "selected",
+      userId: "user",
+      emit,
+      now: () => 1000,
+      readTerminalOutput: read,
+    });
+    telemetry.recordActivity({
+      operation: "tool_execution",
+      toolStartFamily: "file",
+    });
+    telemetry.checkpoint({ phase: "provider_request" });
+    expect(read).not.toHaveBeenCalled();
+    telemetry.recordActivity({
+      operation: "tool_execution",
+      toolStartFamily: "terminal",
+    });
+    expect(telemetry.checkpoint({ phase: "provider_request" })).toBe(false);
+    expect(read).not.toHaveBeenCalled();
+    const sample = () =>
+      telemetry.checkpoint({ phase: "provider_request", force: true });
+    sample();
+    expect(read).toHaveBeenCalledWith("selected");
+    expect(emit.mock.calls[1]?.[0]).toMatchObject({
+      last_tool_start_family_v1: "terminal",
+    });
+    expect(
+      (emit.mock.calls[1]?.[0] as Record<string, unknown>).terminal_output_v1,
+    ).toEqual(counts);
+    counts.received_chunks++;
+    sample();
+    expect(emit.mock.calls[2]?.[0]).toMatchObject({
+      terminal_output_v1: counts,
+    });
+    telemetry.recordActivity({ operation: "provider_stream" });
+    sample();
+    expect(emit.mock.calls[3]?.[0]).not.toHaveProperty("terminal_output_v1");
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(emit.mock.calls)).not.toContain("private canary");
+  });
+
+  it("keeps the checkpoint when terminal counters are invalid or unavailable", () => {
+    const emit = jest.fn();
+    const counts = {
+      command_sessions: 0,
+      pty_sessions: 0,
+      received_bytes: 0,
+      received_chunks: 0,
+      buffered_chunks: 0,
+      dropped_bytes: 0,
+    };
+    const getter = jest.fn(() => 1);
+    const read = jest
+      .fn(() => counts)
+      .mockImplementationOnce(() => {
+        throw new Error("private canary");
+      })
+      .mockReturnValueOnce({ ...counts, received_bytes: -1 })
+      .mockReturnValueOnce({
+        ...counts,
+        received_chunks: Number.MAX_SAFE_INTEGER + 1,
+      })
+      .mockReturnValueOnce(
+        Object.defineProperty({ ...counts }, "buffered_chunks", {
+          get: getter,
+        }),
+      );
+    const telemetry = new AgentLongMemoryTelemetry({
+      runId: "run",
+      chatId: "chat",
+      userId: "user",
+      emit,
+      readTerminalOutput: read,
+    });
+    telemetry.recordActivity({
+      operation: "tool_execution",
+      toolStartFamily: "terminal",
+    });
+    for (let i = 0; i < 5; i++) {
+      expect(
+        telemetry.checkpoint({ phase: "provider_request", force: true }),
+      ).toBe(true);
+    }
+    expect(emit).toHaveBeenCalledTimes(5);
+    for (const [event] of emit.mock.calls.slice(0, 4)) {
+      expect(event).not.toHaveProperty("terminal_output_v1");
+      expect(event).toMatchObject({ last_tool_start_family_v1: "terminal" });
+    }
+    expect(getter).not.toHaveBeenCalled();
+    expect(emit.mock.calls[4]?.[0]).toMatchObject({
+      terminal_output_v1: counts,
+    });
   });
 
   it("adds kernel group scope only to an existing selected checkpoint", () => {
@@ -252,6 +362,319 @@ describe("AgentLongMemoryTelemetry", () => {
     expect(JSON.stringify(emit.mock.calls)).not.toMatch(
       /never-retain|private-stage/,
     );
+  });
+
+  describe("Inference user inline image bytes", () => {
+    // Views share one lazily backed buffer; contents are never read.
+    const buffer = new ArrayBuffer(64 * MIB);
+    const image = (bytes: number, mediaType = "image/png") => ({
+      type: "file",
+      mediaType,
+      data: new Uint8Array(buffer, 0, bytes),
+    });
+    const userPrompt = (...parts: unknown[]) => [
+      { role: "system", content: "system" },
+      { role: "user", content: [{ type: "text", text: "look" }, ...parts] },
+    ];
+
+    it.each([
+      [1, "under_8_mib"],
+      [8 * MIB - 1, "under_8_mib"],
+      [8 * MIB, "8_to_32_mib"],
+      [32 * MIB - 1, "8_to_32_mib"],
+      [32 * MIB, "32_to_64_mib"],
+      [64 * MIB - 1, "32_to_64_mib"],
+      [64 * MIB, "64_mib_or_more"],
+    ])("buckets %i bytes as %s", (bytes, bucket) => {
+      expect(getInferenceUserImageBytesBucket(userPrompt(image(bytes)))).toBe(
+        bucket,
+      );
+    });
+
+    it("sums only user image views across messages, excluding PDFs and other roles", () => {
+      const omitted = 8 * MIB;
+      const prompt = [
+        ...userPrompt(image(3 * MIB, "IMAGE/JPEG")),
+        {
+          role: "user",
+          content: [
+            image(4 * MIB, "image/*"),
+            image(omitted, "application/pdf"),
+          ],
+        },
+        { role: "assistant", content: [image(omitted)] },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "t",
+              toolName: "file",
+              output: {
+                type: "content",
+                value: [
+                  { type: "image-data", data: "AA", mediaType: "image/png" },
+                ],
+              },
+            },
+          ],
+        },
+      ];
+      // 7 MiB counted; any one omitted part would cross 8 MiB.
+      expect(getInferenceUserImageBytesBucket(prompt)).toBe("under_8_mib");
+
+      expect(
+        getInferenceUserImageBytesBucket([
+          ...prompt,
+          { role: "user", content: [image(MIB)] },
+        ]),
+      ).toBe("8_to_32_mib");
+    });
+
+    it.each([
+      [
+        "URL",
+        { ...image(1), data: new URL("https://files.example.test/a.png") },
+      ],
+      ["base64", { ...image(1), data: "AAAA" }],
+      ["ArrayBuffer", { ...image(1), data: buffer }],
+      ["missing type", { type: "file", data: new Uint8Array(buffer) }],
+      ["empty", image(0)],
+      ["unconverted part", { type: "image", data: new Uint8Array(buffer) }],
+    ])("omits an ambiguous total when a user image is %s", (_name, part) => {
+      expect(
+        getInferenceUserImageBytesBucket(userPrompt(image(MIB), part)),
+      ).toBeUndefined();
+    });
+
+    it("never invokes accessors while measuring a converted prompt", () => {
+      const get = jest.fn(() => 0);
+      const bad = Object.defineProperty(image(1), "data", { get });
+      const list = userPrompt(image(MIB));
+      Object.defineProperty(list, 0, { get });
+      const view = image(1);
+      Object.defineProperty(view.data, "byteLength", { get });
+      for (const prompt of [
+        userPrompt(image(MIB), bad),
+        list,
+        userPrompt(view),
+      ]) {
+        expect(getInferenceUserImageBytesBucket(prompt)).toBeUndefined();
+      }
+      expect(get).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["text only", userPrompt()],
+      ["only a PDF", userPrompt(image(MIB, "application/pdf"))],
+      ["missing content", [{ role: "user" }]],
+      ["invalid part", userPrompt(image(MIB), null)],
+      ["no prompt", undefined],
+      ["non-array prompt", { role: "user" }],
+      [
+        "throwing prompt",
+        new Proxy([{ role: "user", content: [] }], {
+          get: () => {
+            throw new Error("trap");
+          },
+        }),
+      ],
+    ])("is unknown for %s", (_name, prompt) => {
+      expect(getInferenceUserImageBytesBucket(prompt)).toBeUndefined();
+    });
+
+    it("keeps a bucket only within the current provider stream without resetting its timing", () => {
+      let now = 1_000;
+      const emit = jest.fn();
+      const telemetry = new AgentLongMemoryTelemetry({
+        runId: "run_images",
+        chatId: "chat_images",
+        userId: "user_images",
+        now: () => now,
+        emit,
+        readCgroupMemory: () => ({}),
+      });
+      const sample = () => {
+        telemetry.checkpoint({ phase: "provider_request", force: true });
+        return emit.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+      };
+      const field = "inference_user_inline_image_bytes_v1";
+
+      telemetry.recordActivity({ operation: "prepare_step" });
+      telemetry.recordActivity({ inferenceUserImageBytes: "8_to_32_mib" });
+      expect(sample()).not.toHaveProperty(field);
+
+      telemetry.recordActivity({ operation: "provider_stream" });
+      now = 5_000;
+      telemetry.recordActivity({ inferenceUserImageBytes: "32_to_64_mib" });
+      expect(sample()).toMatchObject({
+        active_operation: "provider_stream",
+        operation_age_ms: 4_000,
+        stream_chunk_count: 0,
+        [field]: "32_to_64_mib",
+      });
+
+      // A replacement request reports its own bucket.
+      telemetry.recordActivity({ inferenceUserImageBytes: "under_8_mib" });
+      expect(sample()).toMatchObject({ [field]: "under_8_mib" });
+
+      for (const clear of [null, "private-canary", undefined]) {
+        telemetry.recordActivity({ inferenceUserImageBytes: "8_to_32_mib" });
+        telemetry.recordActivity({ inferenceUserImageBytes: clear as never });
+        expect(sample()).not.toHaveProperty(field);
+      }
+
+      // Any later boundary drops it, including a new provider stream.
+      telemetry.recordActivity({ inferenceUserImageBytes: "64_mib_or_more" });
+      telemetry.recordActivity({ operation: "tool_execution" });
+      expect(sample()).not.toHaveProperty(field);
+      telemetry.recordActivity({ operation: "provider_stream" });
+      expect(sample()).not.toHaveProperty(field);
+      expect(JSON.stringify(emit.mock.calls)).not.toContain("private-canary");
+    });
+  });
+
+  it("labels only the last observed built-in tool start on existing tool checkpoints", () => {
+    const emit = jest.fn();
+    const telemetry = new AgentLongMemoryTelemetry({
+      runId: "run_tool_family",
+      chatId: "chat_tool_family",
+      userId: "user_tool_family",
+      emit,
+    });
+    const start = (toolName: string, extra: Record<string, unknown> = {}) => {
+      const toolStartFamily = getAgentToolStartFamily({
+        toolCall: {
+          type: "tool-call",
+          toolCallId: "call_private_id",
+          toolName,
+          input: { command: "cat /private/secret" },
+          ...extra,
+        },
+        messages: [{ role: "user", content: "private message" }],
+      });
+      telemetry.recordActivity({
+        operation: "tool_execution",
+        ...(toolStartFamily && { toolStartFamily }),
+      });
+    };
+    let forcedSnapshots = 0;
+    const snapshotAt = () => {
+      forcedSnapshots++;
+      telemetry.checkpoint({ phase: "provider_request", force: true });
+      return emit.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    };
+
+    start("run_terminal_cmd");
+    expect(emit).not.toHaveBeenCalled();
+    expect(snapshotAt()).toMatchObject({
+      active_operation: "tool_execution",
+      last_tool_start_family_v1: "terminal",
+    });
+    // Overlapping starts report the latest one, not every running call.
+    start("file_write");
+    expect(snapshotAt()).toMatchObject({ last_tool_start_family_v1: "file" });
+    // An unknown start must not inherit the earlier label.
+    start("mcp__private_server__private_tool");
+    const unknown = snapshotAt();
+    expect(unknown.active_operation).toBe("tool_execution");
+    expect(unknown).not.toHaveProperty("last_tool_start_family_v1");
+
+    start("delegate_task");
+    expect(snapshotAt()).toMatchObject({
+      last_tool_start_family_v1: "subagent",
+    });
+    telemetry.recordActivity({ operation: "step_finalize" });
+    expect(snapshotAt()).not.toHaveProperty("last_tool_start_family_v1");
+    // A later unlabeled start does not resurrect a discarded label.
+    telemetry.recordActivity({ operation: "tool_execution" });
+    expect(snapshotAt()).not.toHaveProperty("last_tool_start_family_v1");
+
+    start("browser_handoff");
+    expect(snapshotAt()).toMatchObject({
+      last_tool_start_family_v1: "browser",
+    });
+    start("web_search");
+    expect(snapshotAt()).toMatchObject({
+      last_tool_start_family_v1: "other_built_in",
+    });
+    telemetry.recordActivity({ operation: "provider_stream" });
+    expect(snapshotAt()).not.toHaveProperty("last_tool_start_family_v1");
+    // The sink validates labels and honors them only for tool execution.
+    telemetry.recordActivity({
+      operation: "provider_stream",
+      toolStartFamily: "terminal",
+    });
+    expect(snapshotAt()).not.toHaveProperty("last_tool_start_family_v1");
+    start("file");
+    telemetry.recordActivity({
+      operation: "tool_execution",
+      toolStartFamily: "private-family-canary" as never,
+    });
+    expect(snapshotAt()).not.toHaveProperty("last_tool_start_family_v1");
+
+    start("file");
+    const getter = jest.fn(() => "terminal");
+    telemetry.recordActivity(
+      Object.defineProperty(
+        { operation: "tool_execution" as const },
+        "toolStartFamily",
+        {
+          get: getter,
+        },
+      ),
+    );
+    expect(snapshotAt()).not.toHaveProperty("last_tool_start_family_v1");
+    expect(getter).not.toHaveBeenCalled();
+
+    // Forced snapshots are the only emissions. Activity never adds one.
+    expect(emit).toHaveBeenCalledTimes(forcedSnapshots);
+    expect(JSON.stringify(emit.mock.calls)).not.toMatch(
+      /private|mcp__|run_terminal_cmd|file_write|call_|canary/,
+    );
+  });
+
+  it("classifies only exact static built-in tool starts without invoking accessors", () => {
+    const toolNameGetter = jest.fn(() => "run_terminal_cmd");
+    const toolCallGetter = jest.fn(() => ({ toolName: "run_terminal_cmd" }));
+    const call = (toolCall: unknown) => getAgentToolStartFamily({ toolCall });
+    expect(call({ toolName: "get_terminal_files" })).toBe("file");
+    for (const unclassified of [
+      undefined,
+      null,
+      "run_terminal_cmd",
+      {},
+      { toolName: 7 },
+      { toolName: "RUN_TERMINAL_CMD" },
+      { toolName: "custom_tool" },
+      { toolName: "constructor" },
+      { toolName: "__proto__" },
+      { toolName: "run_terminal_cmd", dynamic: true },
+      { toolName: "run_terminal_cmd", dynamic: "false" },
+      { toolName: "run_terminal_cmd", invalid: true },
+      { toolName: "run_terminal_cmd", providerExecuted: true },
+      Object.defineProperty({}, "toolName", { get: toolNameGetter }),
+      Object.defineProperty({ toolName: "file" }, "dynamic", {
+        get: toolNameGetter,
+      }),
+      new Proxy(
+        {},
+        {
+          getOwnPropertyDescriptor: () => {
+            throw new Error("trap");
+          },
+        },
+      ),
+    ])
+      expect(call(unclassified)).toBeUndefined();
+    expect(getAgentToolStartFamily(undefined)).toBeUndefined();
+    expect(
+      getAgentToolStartFamily(
+        Object.defineProperty({}, "toolCall", { get: toolCallGetter }),
+      ),
+    ).toBeUndefined();
+    expect(toolNameGetter).not.toHaveBeenCalled();
+    expect(toolCallGetter).not.toHaveBeenCalled();
   });
 
   it("keeps width counters finite without retaining supplied diagnostic objects", () => {
@@ -514,6 +937,187 @@ describe("AgentLongMemoryTelemetry", () => {
     expect(JSON.stringify(emit.mock.calls)).not.toContain("private V8");
   });
 
+  describe("V8 heap space usage", () => {
+    const HEAP_SPACE_KEYS = [
+      "v8_old_space_used_bytes",
+      "v8_new_space_used_bytes",
+      "v8_large_object_space_used_bytes",
+      "v8_new_large_object_space_used_bytes",
+    ];
+    const space = (space_name: unknown, space_used_size: unknown) => ({
+      space_name,
+      space_size: 999 * MIB,
+      space_used_size,
+      space_available_size: 998 * MIB,
+      physical_space_size: 997 * MIB,
+    });
+    const validSpaces = () => [
+      space("old_space", 120 * MIB),
+      space("new_space", 4 * MIB),
+      space("large_object_space", 30 * MIB),
+      space("new_large_object_space", 0),
+    ];
+    const heapSpaceFields = (event: unknown) =>
+      Object.fromEntries(
+        Object.entries(event as Record<string, unknown>).filter(([key]) =>
+          /^v8_.*space/.test(key),
+        ),
+      );
+    const checkpointWith = (readV8HeapSpaces: () => unknown) => {
+      const emit = jest.fn();
+      const telemetry = new AgentLongMemoryTelemetry({
+        runId: "run_spaces",
+        chatId: "chat_spaces",
+        userId: "user_spaces",
+        emit,
+        readHeapLimit: () => 416 * MIB,
+        readV8Memory: () => ({
+          total_physical_size: 160 * MIB,
+          malloced_memory: 3 * MIB,
+          peak_malloced_memory: 9 * MIB,
+        }),
+        readV8HeapSpaces,
+      });
+      expect(telemetry.checkpoint({ phase: "run_failed", force: true })).toBe(
+        true,
+      );
+      expect(emit.mock.calls[0]?.[0]).toMatchObject({
+        event: "agent_long_memory_checkpoint",
+        heap_limit_bytes: 416 * MIB,
+        v8_heap_physical_bytes: 160 * MIB,
+      });
+      return emit.mock.calls[0]?.[0];
+    };
+
+    it("reports used bytes of four exact spaces only on emitted checkpoints", () => {
+      const readV8HeapSpaces = jest.fn((): unknown => [
+        space("code_space", 50 * MIB),
+        space("new_large_object_space", 0),
+        space("OLD_SPACE", 70 * MIB),
+        space("large_object_space", 30 * MIB),
+        space("old_space ", 80 * MIB),
+        space("trusted_large_object_space", 90 * MIB),
+        space("new_space", 4 * MIB),
+        space("old_space", 120 * MIB),
+      ]);
+      const emit = jest.fn();
+      const telemetry = new AgentLongMemoryTelemetry({
+        runId: "run_spaces",
+        chatId: "chat_spaces",
+        userId: "user_spaces",
+        emit,
+        now: () => 1_000,
+        readHeapLimit: () => 416 * MIB,
+        readV8HeapSpaces,
+        readMemory: () => ({
+          rss: 300 * MIB,
+          heapTotal: 180 * MIB,
+          heapUsed: 100 * MIB,
+          external: 10 * MIB,
+          arrayBuffers: 0,
+        }),
+      });
+
+      expect(telemetry.checkpoint({ phase: "provider_request" })).toBe(true);
+      expect(heapSpaceFields(emit.mock.calls[0]?.[0])).toEqual({
+        v8_old_space_used_bytes: 120 * MIB,
+        v8_new_space_used_bytes: 4 * MIB,
+        v8_large_object_space_used_bytes: 30 * MIB,
+        v8_new_large_object_space_used_bytes: 0,
+      });
+      expect(telemetry.checkpoint({ phase: "provider_request" })).toBe(false);
+      expect(readV8HeapSpaces).toHaveBeenCalledTimes(1);
+
+      readV8HeapSpaces.mockReturnValue([
+        space("old_space", 64 * MIB),
+        space("new_space", 0),
+        space("large_object_space", 8 * MIB),
+        space("new_large_object_space", 1 * MIB),
+      ]);
+      expect(telemetry.checkpoint({ phase: "run_failed", force: true })).toBe(
+        true,
+      );
+      expect(readV8HeapSpaces).toHaveBeenCalledTimes(2);
+      expect(heapSpaceFields(emit.mock.calls[1]?.[0])).toEqual({
+        v8_old_space_used_bytes: 64 * MIB,
+        v8_new_space_used_bytes: 0,
+        v8_large_object_space_used_bytes: 8 * MIB,
+        v8_new_large_object_space_used_bytes: 1 * MIB,
+      });
+    });
+
+    it.each([
+      NaN,
+      Infinity,
+      -1,
+      0.5,
+      Number.MAX_SAFE_INTEGER + 1,
+      "1024",
+      1024n,
+      null,
+      undefined,
+    ])("omits only a space whose used bytes are invalid (%s)", (invalid) => {
+      const spaces = validSpaces();
+      spaces[0] = space("old_space", invalid);
+      expect(heapSpaceFields(checkpointWith(() => spaces))).toEqual({
+        v8_new_space_used_bytes: 4 * MIB,
+        v8_large_object_space_used_bytes: 30 * MIB,
+        v8_new_large_object_space_used_bytes: 0,
+      });
+    });
+
+    it("omits missing, malformed and ambiguous spaces independently", () => {
+      expect(
+        heapSpaceFields(
+          checkpointWith(() => [
+            null,
+            "old_space",
+            { space_used_size: 7 * MIB },
+            space(new String("old_space"), 7 * MIB),
+            space("new_space", 4 * MIB),
+            space("new_space", 5 * MIB),
+            space("large_object_space", 30 * MIB),
+          ]),
+        ),
+      ).toEqual({ v8_large_object_space_used_bytes: 30 * MIB });
+    });
+
+    it.each([
+      ["a non-array result", () => ({ old_space: 120 * MIB })],
+      ["an empty result", () => []],
+      [
+        "a throwing reader",
+        () => {
+          throw new Error("private heap space failure");
+        },
+      ],
+    ])("keeps the checkpoint without space fields for %s", (_, read) => {
+      const event = checkpointWith(read);
+      for (const key of HEAP_SPACE_KEYS) expect(event).not.toHaveProperty(key);
+      expect(JSON.stringify(event)).not.toContain("private heap space");
+    });
+
+    it("skips an accessor without invoking it or dropping other spaces", () => {
+      const getter = jest.fn(() => 7 * MIB);
+      const spaces: unknown[] = validSpaces();
+      spaces[0] = Object.defineProperty(
+        { space_name: "old_space" },
+        "space_used_size",
+        {
+          get: getter,
+          enumerable: true,
+        },
+      );
+      const event = checkpointWith(() => spaces);
+      expect(heapSpaceFields(event)).toEqual({
+        v8_new_space_used_bytes: 4 * MIB,
+        v8_large_object_space_used_bytes: 30 * MIB,
+        v8_new_large_object_space_used_bytes: 0,
+      });
+      expect(getter).not.toHaveBeenCalled();
+    });
+  });
+
   it("emits an initial privacy-safe provider checkpoint", () => {
     jest.spyOn(process, "constrainedMemory").mockReturnValue(1024 * MIB);
     jest.spyOn(process, "resourceUsage").mockReturnValue({
@@ -541,6 +1145,12 @@ describe("AgentLongMemoryTelemetry", () => {
         peak_malloced_memory: 4 * MIB,
         unrelated_private_field: "never copy the complete statistics object",
       }),
+      readV8HeapSpaces: () => [
+        { space_name: "old_space", space_used_size: 150 * MIB },
+        { space_name: "new_space", space_used_size: 8 * MIB },
+        { space_name: "large_object_space", space_used_size: 40 * MIB },
+        { space_name: "new_large_object_space", space_used_size: 0 },
+      ],
     });
 
     expect(
@@ -585,6 +1195,10 @@ describe("AgentLongMemoryTelemetry", () => {
       v8_heap_physical_bytes: 240 * MIB,
       v8_malloced_bytes: 2 * MIB,
       v8_malloced_peak_bytes: 4 * MIB,
+      v8_old_space_used_bytes: 150 * MIB,
+      v8_new_space_used_bytes: 8 * MIB,
+      v8_large_object_space_used_bytes: 40 * MIB,
+      v8_new_large_object_space_used_bytes: 0,
       provider_request: providerRequest,
       retention,
     });

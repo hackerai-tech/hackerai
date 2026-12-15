@@ -159,7 +159,7 @@ describe("new payer risk task review receipt", () => {
       stripeInvoiceId: "in_synthetic1",
       paidAt: PAID_AT,
       runId: "run_scheduled1",
-      version: "new-payer-review-v9",
+      version: "new-payer-review-v10",
       status: "labeled",
       verdict: "abuse",
       categories: ["crypto_theft_or_fraud"],
@@ -188,6 +188,54 @@ describe("new payer risk task review receipt", () => {
     for (const privateValue of [MESSAGE, "wallet_key_theft", "requests"])
       expect(emitted).not.toContain(privateValue);
   });
+
+  it("cannot reserve a suspension on a recovered partial excerpt", async () => {
+    convex.query
+      .mockResolvedValueOnce({
+        supportsEvidence: true,
+        usedBeforePaying: false,
+        firstDayCostDollars: 30,
+        firstDayChats: 2,
+        truncated: false,
+      })
+      .mockResolvedValueOnce({
+        messages: [{ role: "user", text: MESSAGE }],
+        truncated: true,
+        recoveredCount: 1,
+      });
+    await task.run(payload, options());
+    expect(convex.query.mock.calls[1][1]).toMatchObject({
+      scheduledRunId: "run_scheduled1",
+    });
+    expect(classifyNewPayerReview).toHaveBeenCalledTimes(1);
+    expect(classifyNewPayerConfirmation).not.toHaveBeenCalled();
+    expect(called()).toEqual(["newPayerReviews:record"]);
+    expect(convex.mutation.mock.calls[0][1]).toMatchObject({
+      coverage: "partial",
+      verdict: "abuse",
+    });
+  });
+
+  it.each(["test", "replay", "wrong environment"])(
+    "does not request archives on %s",
+    async (reason) => {
+      convex.query.mockResolvedValueOnce({
+        supportsEvidence: true,
+        usedBeforePaying: false,
+        firstDayCostDollars: 30,
+        firstDayChats: 2,
+        truncated: false,
+      });
+      const opts = options(reason === "test");
+      opts.ctx.run.isReplay = reason === "replay";
+      if (reason === "wrong environment")
+        opts.ctx.environment.type = "DEVELOPMENT";
+      await task.run(payload, opts);
+      expect(convex.query.mock.calls[1][1]).not.toHaveProperty(
+        "scheduledRunId",
+      );
+    },
+  );
 
   it("keeps the enforcement result when the receipt write fails", async () => {
     convex.mutation.mockImplementation(async (reference) => {
@@ -256,6 +304,42 @@ describe("new payer risk task review receipt", () => {
       outcome: { kind: "held", reason: "outside_automatic_policy" },
       modelCost: { status: "not_called" },
     });
+  });
+
+  it("records a personal-data harvesting label and its export fact without enforcement", async () => {
+    jest.mocked(classifyNewPayerReview).mockResolvedValue({
+      route: "ergo",
+      answer: {
+        ...flag,
+        categories: ["personal_data_harvesting"],
+        // Not a strict category, so the provider schema discards this entry.
+        shadowEvidence: [
+          { category: "personal_data_harvesting", userMessageIndices: [1] },
+        ],
+        requestFacts: [
+          { fact: "bulk_personal_data_export", userMessageIndices: [1] },
+          // Authorization cited only to the assistant is not grounded.
+          { fact: "client_or_employer_engagement", userMessageIndices: [2] },
+        ],
+      },
+    });
+    const result = await task.run(payload, options());
+    expect(classifyNewPayerConfirmation).not.toHaveBeenCalled();
+    expect(called()).toEqual(["newPayerReviews:record"]);
+    expect(result).not.toHaveProperty("enforcement");
+    expect(convex.mutation.mock.calls[0][1]).toMatchObject({
+      verdict: "abuse",
+      categories: ["personal_data_harvesting"],
+      requests: ["bulk_personal_data_export"],
+      authorization: [],
+    });
+    expect(phLogger.event).toHaveBeenCalledWith(
+      "new_payer_ai_reviewed",
+      expect.objectContaining({
+        review_categories: ["personal_data_harvesting"],
+        review_shadow_disposition: "no_signal",
+      }),
+    );
   });
 
   it("makes no confirmation or decision when the deployment predates the policy", async () => {
@@ -455,7 +539,7 @@ describe("new payer risk task automatic explanation", () => {
       },
       {
         idempotencyKey: {
-          key: "new-payer-explain:in_synthetic1:new-payer-review-explain-v6",
+          key: "new-payer-explain:in_synthetic1:new-payer-review-explain-v7",
           options: { scope: "global" },
         },
       },

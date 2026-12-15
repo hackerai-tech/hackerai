@@ -188,6 +188,7 @@ windowsDescribe("Windows generated-file metadata command", () => {
         expect.anything(),
         undefined,
         "sandbox_setup",
+        "shell_detection",
       );
     },
   );

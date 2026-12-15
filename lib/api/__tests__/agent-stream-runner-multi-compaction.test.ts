@@ -2,12 +2,12 @@ import { LocalConnectionLostError } from "@/lib/chat/local-connection-stop";
 import { createAgentSteerInbox } from "@/lib/chat/agent-steer";
 import type { ModelMessage, UIMessage } from "ai";
 import { deserialize, serialize } from "node:v8";
-import { setImmediate as nextTurn } from "node:timers/promises";
 import { historyDigest, sourceMessageDigests } from "@/lib/chat/model-history";
 import { sampleCacheHistoryStart } from "@/lib/analytics/cache-history";
 import { phLogger } from "@/lib/posthog/server";
 import { ModelHistoryTimeoutError } from "@/lib/db/model-history";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
+import { createProviderContentBlockedFinishReasonError } from "@/lib/utils/error-utils";
 import { createAgentRuntimeCheckpoint } from "@/lib/chat/agent-runtime-checkpoint";
 import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
 import {
@@ -124,9 +124,36 @@ jest.mock("@/lib/api/chat-stream-helpers", () => ({
   }) => responseModel ?? modelName,
   runSummarizationStep: mockRunSummarizationStep,
 }));
+const mockGeneratePreparedRollingSummary = jest.fn();
+const mockGetPreparationPolicy = jest.fn();
+const mockGetPreparedCompactionVariant = jest.fn();
+const mockExposePreparedCompaction = jest.fn();
+const mockReportPreparedCompaction = jest.fn();
 jest.mock("@/lib/chat/summarization", () => ({
   compactModelMessagesInRun: mockCompactModelMessagesInRun,
-  startRollingTranscriptSave: () => () => "",
+  // The provider request is the external boundary; adoption runs for real.
+  generatePreparedRollingSummary: (...args: unknown[]) =>
+    mockGeneratePreparedRollingSummary(...args),
+  finishPreparedInRunCompaction: (...args: [any]) =>
+    jest
+      .requireActual("@/lib/chat/summarization")
+      .finishPreparedInRunCompaction(...args),
+}));
+jest.mock("@/lib/experiments/prepared-compaction", () => ({
+  getPreparationPolicy: (...args: unknown[]) =>
+    mockGetPreparationPolicy(...args),
+  getPreparedCompactionVariant: (...args: unknown[]) =>
+    mockGetPreparedCompactionVariant(...args),
+  exposePreparedCompaction: (...args: unknown[]) =>
+    mockExposePreparedCompaction(...args),
+  reportPreparedCompaction: (...args: unknown[]) =>
+    mockReportPreparedCompaction(...args),
+}));
+// The Redis reservation is tested on its own; the runner sees only admission.
+const mockReservePreparedCompactionOpportunity = jest.fn();
+jest.mock("@/lib/rate-limit/prepared-compaction", () => ({
+  reservePreparedCompactionOpportunity: (...args: unknown[]) =>
+    mockReservePreparedCompactionOpportunity(...args),
 }));
 jest.mock("@/lib/chat/summarization/provider-pressure", () => ({
   getProviderPromptPressure: mockGetProviderPromptPressure,
@@ -192,7 +219,6 @@ jest.mock("@/lib/provider-usage-cost", () => ({
 jest.mock("@/lib/utils/error-utils", () => ({
   ...jest.requireActual("@/lib/utils/error-utils"),
   classifyProviderOverflowError: () => null,
-  isProviderContentBlockedFinishReasonError: () => false,
 }));
 
 const {
@@ -643,6 +669,24 @@ describe("omitPdfFilePartsFromModelMessages", () => {
 });
 
 describe("resolveFallbackServedTelemetry", () => {
+  it("distinguishes 1214 success from 1017 recovery using canonical responses", () => {
+    const request = {
+      requestedModel: "deepseek/deepseek-v4.1-flash-1214",
+      fallbackModels: [],
+    };
+    expect(
+      resolveFallbackServedTelemetry({
+        ...request,
+        responseModel: "deepseek/deepseek-v4.1-flash-20261214",
+      }),
+    ).toBe(false);
+    expect(
+      resolveFallbackServedTelemetry({
+        ...request,
+        responseModel: "deepseek/deepseek-v4.1-flash-20261017",
+      }),
+    ).toBe(true);
+  });
   it("returns false for the requested primary model", () => {
     expect(
       resolveFallbackServedTelemetry({
@@ -1481,6 +1525,57 @@ describe("createAgentStream repeated compaction", () => {
     );
   });
 
+  it.each([
+    ["deepseek/deepseek-v4.1-flash-1214", true, true, false],
+    ["deepseek/deepseek-v4.1-flash-20261214", true, true, false],
+    ["deepseek/deepseek-v4.1-flash-20261017", true, true, true],
+    ["deepseek/deepseek-v4.1-flash-20261017", true, false, false],
+    ["z-ai/glm-5.3-flash", false, false, undefined],
+  ] as const)(
+    "attributes %s to Flash history=%s, requested 1214=%s and fallback=%s",
+    async (servedModelId, keepsHistory, treatment, recovered) => {
+      mockHistoryFlag.mockResolvedValue(true);
+      const route = "deepseek/deepseek-v4.1-flash-1017";
+      const state = initAgentStreamState([uiMessage("initial", "Request")], {
+        usedTokens: 100,
+        maxTokens: 128_000,
+      });
+      const stream = (await createAgentStream(
+        "model-deepseek-v4.1-flash-1017-pro",
+        createTestStreamContext({
+          trackedProvider: { languageModel: () => ({ modelId: route }) },
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+          usageTracker: {
+            setAuthoritativeModelCostForStep: jest.fn(),
+            computeCostDollars: () => 0,
+          },
+        }) as any,
+        state,
+      )) as any;
+      await stream.prepareStep({
+        stepNumber: 0,
+        steps: [],
+        messages: stream.messages,
+      });
+      stream.experimental_onStepStart({ model: { modelId: route } });
+      const response = {
+        modelId: servedModelId,
+        headers: treatment
+          ? { "x-hackerai-flash-primary": "deepseek/deepseek-v4.1-flash-1214" }
+          : {},
+        messages: [{ role: "assistant", content: "Done" }],
+      };
+      await stream.onStepFinish({ response });
+      await stream.onFinish({ finishReason: "stop", usage: {}, response });
+
+      expect(state.cacheHistoryTelemetry?.fallback).toBe(
+        keepsHistory ? undefined : "response_model",
+      );
+      expect(mockSaveHistory).toHaveBeenCalledTimes(keepsHistory ? 1 : 0);
+      if (keepsHistory) expect(state.fallbackServed).toBe(recovered);
+    },
+  );
+
   it.each(["ask", "aborted"])(
     "does not prepare a runtime notice or limit wrap-up for %s",
     async (scenario) => {
@@ -1761,6 +1856,102 @@ describe("createAgentStream repeated compaction", () => {
     });
     expect(state.lastStepHasText).toBe(false);
   });
+
+  it.each([[["c"]], [["c", "d"]]])(
+    "keeps browser guidance after tool results %j when an exit note moves a steer",
+    async (ids: string[]) => {
+      let version: string | undefined;
+      let notes: Array<{ id: string; text: string }> = [];
+      const claim = jest
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: "turn", text: "Adjust the plan" }])
+        .mockResolvedValue([]);
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          sandboxManager: {
+            getSandboxType: () => "cloud",
+            getSandboxInfo: () => ({
+              type: "cloud",
+              provider: "e2b",
+              sandboxVersion: version,
+            }),
+            supportsInteractivePty: async () => true,
+          },
+          steerInbox: createAgentSteerInbox({ claim }),
+          getBrowserHandoffNotes: async () => notes,
+          writer: { write: jest.fn() },
+          usageTracker: {},
+          summarizationTracker: {
+            hasSummarized: false,
+            summarizationCount: 0,
+            recordSteer: jest.fn(),
+          },
+        }) as any,
+        state,
+      )) as any;
+      const messages: ModelMessage[] = [{ role: "user", content: "Inspect" }];
+      const steps: any[] = [];
+      const prepare = () =>
+        stream.prepareStep({
+          steps: [...steps],
+          stepNumber: steps.length,
+          messages: [...messages],
+        });
+      const append = (...ids: string[]) => {
+        const toolCalls = ids.map((toolCallId) => ({
+          type: "tool-call" as const,
+          toolCallId,
+          toolName: "inspect",
+          input: {},
+        }));
+        messages.push({ role: "assistant", content: toolCalls });
+        for (const { toolCallId, toolName } of toolCalls) {
+          messages.push({
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId,
+                toolName,
+                output: { type: "text", value: "done" },
+              },
+            ],
+          });
+        }
+        steps.push({ toolCalls });
+      };
+      await prepare();
+      append("a");
+      expect((await prepare()).messages.at(-1).content).toBe("Adjust the plan");
+      append("b");
+      version = "v13";
+      const attached = await prepare();
+      expect(attached.messages.at(-1).content).toContain(
+        "agent-browser 0.39.3",
+      );
+      append(...ids);
+      notes = [{ id: "exit", text: "Finished handoff" }];
+      const next = await prepare();
+      expect(next.messages).toEqual([
+        ...messages,
+        attached.messages.at(-1),
+        { role: "user", content: "Finished handoff" },
+        { role: "user", content: "Adjust the plan" },
+      ]);
+      const priorLength = messages.length;
+      append("later");
+      expect((await prepare()).messages).toEqual([
+        ...next.messages,
+        ...messages.slice(priorLength),
+      ]);
+    },
+  );
 
   it("refreshes browser guidance after lazy attachment and when the workspace changes", async () => {
     let version: string | undefined;
@@ -2477,6 +2668,135 @@ describe("createAgentStream repeated compaction", () => {
       });
     });
   });
+
+  it.each([
+    { modelName: "model-inference-cyber", expected: true },
+    { modelName: "test-model", expected: false },
+  ])(
+    "buckets the actual Inference request's inline user images: $modelName",
+    async ({ modelName, expected }) => {
+      const sdk = jest.requireActual("ai");
+      const wrap = jest.mocked(require("ai").wrapLanguageModel);
+      wrap.mockImplementation(sdk.wrapLanguageModel);
+      try {
+        mockGetProviderPromptPressure.mockReturnValue(null);
+        const emit = jest.fn();
+        const telemetry = new AgentLongMemoryTelemetry({
+          runId: "run_images",
+          chatId: "chat",
+          userId: "user",
+          emit,
+          readCgroupMemory: () => ({}),
+        });
+        const sample = () => {
+          telemetry.checkpoint({ phase: "provider_request", force: true });
+          return (emit.mock.calls.at(-1)?.[0]
+            ?.inference_user_inline_image_bytes_v1 ?? "absent") as string;
+        };
+        const samples: string[] = [];
+        mockCompactModelMessagesInRun.mockImplementationOnce(async () => {
+          samples.push(sample());
+          return {
+            summaryMessage: uiMessage(
+              "summary",
+              "<context_summary>Compacted</context_summary>",
+            ),
+            summarizationUsage: {},
+          };
+        });
+        const doStream = jest
+          .fn()
+          .mockImplementationOnce(async () => {
+            samples.push(sample());
+            throw Object.assign(
+              new Error("Content-Length exceeds 5242880 byte limit"),
+              { statusCode: 413 },
+            );
+          })
+          .mockImplementation(async () => {
+            samples.push(sample());
+            return {
+              stream: new ReadableStream({
+                start(controller) {
+                  controller.close();
+                },
+              }),
+            };
+          });
+        const model = {
+          specificationVersion: "v3",
+          provider: "test",
+          modelId: "test-model",
+          supportedUrls: {},
+          doGenerate: jest.fn(),
+          doStream,
+        };
+        const state = initAgentStreamState(
+          [uiMessage("original", "old evidence ".repeat(1000))],
+          { usedTokens: 4000, maxTokens: 128000 },
+        );
+        const stream = (await createAgentStream(
+          modelName,
+          createTestStreamContext({
+            selectedModelOverride: "hackerai-max",
+            onMemoryActivity: (activity: AgentMemoryActivity) =>
+              telemetry.recordActivity(activity),
+            trackedProvider: { languageModel: () => model },
+            usageTracker: { recordModelCall: jest.fn() },
+            summarizationTracker: {
+              hasSummarized: false,
+              summarizationCount: 0,
+              recordSummarization: jest.fn(),
+              recordSummarizationUsage: jest.fn(),
+            },
+          }) as any,
+          state,
+        )) as any;
+        const raw: ModelMessage[] = [
+          { role: "user", content: "old evidence ".repeat(1000) },
+        ];
+        const prepared = await stream.prepareStep({ steps: [], messages: raw });
+        stream.experimental_onStepStart({
+          model: prepared.model ?? stream.model,
+        });
+        // Converted shape: the SDK already downloaded these URL images.
+
+        await (prepared.model ?? stream.model).doStream({
+          prompt: [
+            { role: "system", content: "system" },
+            {
+              role: "user",
+              content: [
+                { type: "text", text: raw[0].content },
+                ...[128, 256].map((size) => ({
+                  type: "file",
+                  mediaType: "image/png",
+                  data: new Uint8Array(size),
+                })),
+              ],
+            },
+          ],
+        });
+        samples.push(sample());
+        await stream.prepareStep({
+          steps: [{ toolResults: [], response: { messages: [] } }],
+          messages: raw,
+        });
+        samples.push(sample());
+
+        expect(samples).toEqual(
+          expected
+            ? // Rejected original, compaction, text-only replacement, after
+              // return, next step.
+              ["under_8_mib", "absent", "absent", "absent", "absent"]
+            : Array(5).fill("absent"),
+        );
+        expect(doStream).toHaveBeenCalledTimes(2);
+      } finally {
+        wrap.mockImplementation(({ model }: any) => model);
+      }
+    },
+  );
 
   it.each(
     [
@@ -3480,19 +3800,22 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
-  describe("background rolling checkpoints", () => {
+  it("waits for the rolling threshold, then compacts once on demand and keeps the recent tool pair", async () => {
+    // A non-eligible route must continue to summarize only on demand.
+    mockHistoryFlag.mockResolvedValue(true);
+    mockGetProviderPromptPressure.mockReturnValue(null);
     const threshold = getSummarizationThresholdTokens(MAX_TOKENS_PAID);
     const prefix: ModelMessage[] = [
       { role: "user", content: "Old request " + " earlier".repeat(12_000) },
     ];
-    const tail: ModelMessage[] = [
+    const recentPair: ModelMessage[] = [
       {
         role: "assistant",
         content: [
           {
             type: "tool-call",
             toolName: "read_file",
-            toolCallId: "call-after-cut",
+            toolCallId: "call-recent",
             input: {},
           },
         ],
@@ -3503,183 +3826,83 @@ describe("createAgentStream repeated compaction", () => {
           {
             type: "tool-result",
             toolName: "read_file",
-            toolCallId: "call-after-cut",
-            output: { type: "text", value: "late result" },
+            toolCallId: "call-recent",
+            output: { type: "text", value: "recent result" },
           },
         ],
       },
     ];
-    const summary = (text: string) => ({
-      summaryMessage: uiMessage("summary", text),
-      summaryText: text,
-      summarizationUsage: { inputTokens: 100, outputTokens: 20 },
+    const tracker = {
+      hasSummarized: false,
+      summarizationCount: 0,
+      recordSummarization: jest.fn(),
+      recordSummarizationUsage: jest.fn(),
+    };
+    const original = [uiMessage("initial", "Continue")];
+    const state = initAgentStreamState(original, {
+      usedTokens: 1000,
+      maxTokens: MAX_TOKENS_PAID,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        usageTracker: {},
+        summarizationTracker: tracker,
+      }) as any,
+      state,
+    )) as any;
+    let step = 0;
+    const prepare = (ratio: number, messages: ModelMessage[]) => {
+      state.lastStepInputTokens = Math.ceil(threshold * ratio);
+      step += 1;
+      return stream.prepareStep({
+        stepNumber: step,
+        steps: Array.from({ length: step }, () => ({ toolResults: [] })),
+        messages,
+      });
+    };
+
+    for (const ratio of [0.7, 0.95]) {
+      const below = await prepare(ratio, prefix);
+      expect(JSON.stringify(below.messages)).toContain("Old request");
+    }
+    expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+    expect(tracker.recordSummarization).not.toHaveBeenCalled();
+    expect(tracker.recordSummarizationUsage).not.toHaveBeenCalled();
+
+    const usage = { inputTokens: 100, outputTokens: 20 };
+    mockCompactModelMessagesInRun.mockResolvedValueOnce({
+      summaryMessage: uiMessage("summary", "on-demand summary"),
+      summaryText: "on-demand summary",
+      summarizationUsage: usage,
       userMessageContextTokens: 0,
     });
-    async function setup(enabled = true) {
-      mockHistoryFlag.mockResolvedValue(enabled);
-      mockGetProviderPromptPressure.mockReturnValue(null);
-      const tracker = {
-        hasSummarized: false,
-        summarizationCount: 0,
-        recordSummarization: jest.fn(),
-        recordSummarizationUsage: jest.fn(),
-      };
-      const state = initAgentStreamState([uiMessage("initial", "Continue")], {
-        usedTokens: 1000,
-        maxTokens: MAX_TOKENS_PAID,
-      });
-      const stream = (await createAgentStream(
-        "test-model",
-        createTestStreamContext({
-          usageTracker: {},
-          summarizationTracker: tracker,
-        }) as any,
-        state,
-      )) as any;
-      let step = 0;
-      const prepare = async (
-        ratio: number,
-        messages: ModelMessage[] = prefix,
-      ) => {
-        state.lastStepInputTokens = Math.ceil(threshold * ratio);
-        return stream.prepareStep({
-          stepNumber: ++step,
-          steps: Array.from({ length: step }, () => ({ toolResults: [] })),
-          messages,
-        });
-      };
-      return { prepare, tracker, stream };
+    const live = [...prefix, ...recentPair];
+    const crossed = await prepare(1.1, live);
+    const next = await prepare(0.1, [
+      ...live,
+      { role: "assistant", content: "after compaction" },
+    ]);
+
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    expect(
+      mockCompactModelMessagesInRun.mock.calls[0][0].modelMessages,
+    ).toEqual(live);
+    for (const request of [crossed, next]) {
+      const text = JSON.stringify(request.messages);
+      expect(text).toContain("on-demand summary");
+      expect(text).not.toContain("Old request");
+      expect(text.match(/recent result/g)).toHaveLength(1);
     }
-
-    it("keeps generating while a single summary runs and replays the later tool pair once on every continuation", async () => {
-      const { prepare, tracker } = await setup();
-      let complete!: (value: ReturnType<typeof summary>) => void;
-      mockCompactModelMessagesInRun.mockReturnValueOnce(
-        new Promise((resolve) => {
-          complete = resolve;
-        }),
-      );
-      await prepare(0.6);
-      expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
-      const first = await prepare(0.65);
-      expect(JSON.stringify(first.messages)).toContain("Old request");
-      await prepare(0.9, [...prefix, ...tail]);
-      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
-      expect(mockCompactModelMessagesInRun.mock.calls[0][0]).toMatchObject({
-        background: true,
-        modelMessages: prefix,
-      });
-      expect(tracker.recordSummarization).not.toHaveBeenCalled();
-      const prepared = summary("prepared summary");
-      complete(prepared);
-      const atLimit = await prepare(1.01, [...prefix, ...tail]);
-      const next = await prepare(0.1, [
-        ...prefix,
-        ...tail,
-        { role: "assistant", content: "after adoption" },
-      ]);
-      for (const request of [atLimit, next]) {
-        const text = JSON.stringify(request.messages);
-        expect(text).toContain("prepared summary");
-        expect(text).not.toContain("Old request");
-        expect(text.match(/late result/g)).toHaveLength(1);
-        expect(text.match(/call-after-cut/g)).toHaveLength(2);
-      }
-      expect(JSON.stringify(next.messages)).toContain("after adoption");
-      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
-      expect(tracker.recordSummarizationUsage).toHaveBeenCalledTimes(1);
-      expect(tracker.recordSummarizationUsage).toHaveBeenCalledWith(
-        prepared.summarizationUsage,
-        expect.anything(),
-      );
-      expect(tracker.recordSummarization).toHaveBeenCalledWith(
-        4,
-        undefined,
-        expect.anything(),
-      );
-    });
-    it.each(["failed", "stale", "oversized"])(
-      "uses the full current history when early work is %s",
-      async (reason) => {
-        const { prepare } = await setup();
-        mockCompactModelMessagesInRun
-          .mockResolvedValueOnce(
-            reason === "failed" ? null : summary("discard"),
-          )
-          .mockResolvedValueOnce(summary("fresh summary"));
-        await prepare(0.7);
-        const live: ModelMessage[] = [
-          ...(reason === "stale"
-            ? [
-                {
-                  role: "user" as const,
-                  content: "edited " + "previous ".repeat(12000),
-                },
-              ]
-            : prefix),
-          ...tail,
-        ];
-        if (reason === "oversized")
-          live.push({ role: "user", content: "new ".repeat(30000) });
-        const request = await prepare(1.1, live);
-        expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(2);
-        expect(
-          mockCompactModelMessagesInRun.mock.calls[1][0].modelMessages,
-        ).toEqual(live);
-        expect(JSON.stringify(request.messages)).toContain("fresh summary");
-      },
+    expect(JSON.stringify(next.messages)).toContain("after compaction");
+    expect(tracker.recordSummarization).toHaveBeenCalledTimes(1);
+    expect(tracker.recordSummarization).toHaveBeenCalledWith(
+      3,
+      usage,
+      expect.anything(),
     );
-    it("aborts speculation when the stream ends without taking the checkpoint", async () => {
-      const { prepare, stream, tracker } = await setup();
-      let aborted = false;
-      mockCompactModelMessagesInRun.mockImplementationOnce(
-        ({ abortSignal }) =>
-          new Promise((resolve) => {
-            abortSignal.addEventListener("abort", () => {
-              aborted = true;
-              resolve(null);
-            });
-          }),
-      );
-      await prepare(0.75);
-      await stream.onAbort({ steps: [] });
-      expect(aborted).toBe(true);
-      expect(tracker.recordSummarization).not.toHaveBeenCalled();
-    });
-    it("waits for late summary usage before completing cancellation without adopting the result", async () => {
-      const { prepare, stream, tracker } = await setup();
-      const generation = Promise.withResolvers<ReturnType<typeof summary>>();
-      mockCompactModelMessagesInRun.mockReturnValueOnce(generation.promise);
-      await prepare(0.75);
-
-      const { abortSignal } = mockCompactModelMessagesInRun.mock.calls[0][0];
-      const finished = jest.fn();
-      const cancellation = stream.onAbort({ steps: [] }).then(finished);
-      // Let the rest of the abort handler run if it failed to await generation.
-      await nextTurn();
-      expect(abortSignal.aborted).toBe(true);
-      expect(finished).not.toHaveBeenCalled();
-
-      const late = summary("completed after Stop");
-      generation.resolve(late);
-      await cancellation;
-      expect(tracker.recordSummarizationUsage).toHaveBeenCalledTimes(1);
-      expect(tracker.recordSummarizationUsage).toHaveBeenCalledWith(
-        late.summarizationUsage,
-        expect.anything(),
-      );
-      expect(tracker.recordSummarization).not.toHaveBeenCalled();
-    });
-    it("keeps foreground-only behavior when disabled", async () => {
-      const { prepare } = await setup(false);
-      await prepare(0.9);
-      expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
-      mockCompactModelMessagesInRun.mockResolvedValueOnce(
-        summary("foreground"),
-      );
-      await prepare(1.1);
-      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
-    });
+    expect(tracker.recordSummarizationUsage).not.toHaveBeenCalled();
+    expect(state.finalMessages).toEqual(original);
   });
 
   it("passes the effective Grok Bedrock key to rolling compaction and sends its checkpoint", async () => {
@@ -4075,7 +4298,9 @@ describe("createAgentStream repeated compaction", () => {
             state,
           );
           const assignment = await state.compactionPolicy!.resolve();
-          expect(assignment).toMatchObject({ model: "model-glm-5.3-flash" });
+          expect(assignment).toMatchObject({
+            model: "model-deepseek-v4.1-flash-1017-pro",
+          });
           expect(phLogger.event).not.toHaveBeenCalledWith(
             "compaction_model_started",
             expect.anything(),
@@ -4730,6 +4955,36 @@ describe("createAgentStream repeated compaction", () => {
       expect(refund).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("refunds a zero-usage content block reported after Stop only when the stream aborts", async () => {
+    const controller = new AbortController();
+    const refund = jest.fn(async () => {});
+    const state = initAgentStreamState([], {
+      usedTokens: 0,
+      maxTokens: 128_000,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        abortController: controller,
+        usageTracker: { hasUsage: false },
+        usageRefundTracker: { refund },
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+      }) as any,
+      state,
+    )) as any;
+
+    controller.abort();
+    await stream.onError({
+      error: createProviderContentBlockedFinishReasonError(),
+    });
+    expect(refund).not.toHaveBeenCalled();
+
+    // Stop suppresses late provider errors, so onAbort cannot replay the block.
+    expect(state.providerError).toBeUndefined();
+    await stream.onAbort({ steps: [] });
+    expect(refund).toHaveBeenCalledTimes(1);
+  });
 
   it.each([true, false])(
     "resolves a terminal finish around cancellation (finish first: %s)",
@@ -5505,6 +5760,130 @@ describe("createAgentStream repeated compaction", () => {
         max_tool_calls_per_assistant: 128,
         tool_call_batches_split: 1,
       }),
+    );
+  });
+
+  describe("tool pairing gap diagnostics", () => {
+    const call = (id: string) => ({
+      role: "assistant" as const,
+      content: [
+        {
+          type: "tool-call" as const,
+          toolCallId: id,
+          toolName: "file",
+          input: {},
+        },
+      ],
+    });
+    const result = (id: string) => ({
+      role: "tool" as const,
+      content: [
+        {
+          type: "tool-result" as const,
+          toolCallId: id,
+          toolName: "file",
+          output: { type: "text" as const, value: "secret-output" },
+        },
+      ],
+    });
+    const user = (content: string) => ({ role: "user" as const, content });
+    const shape = (messages: ModelMessage[]) =>
+      messages.map((m) => [
+        m.role,
+        Array.isArray(m.content)
+          ? m.content.flatMap((p: any) => (p.toolCallId ? [p.toolCallId] : []))
+          : [],
+      ]);
+
+    async function prepare(
+      history: ModelMessage[],
+      mode: "agent" | "ask" = "agent",
+    ) {
+      const raw = [...history, user("continue")];
+      const original = shape(raw);
+      jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce(raw);
+      const recordProviderRequestDiagnostics = jest.fn();
+      const stream = (await createAgentStream(
+        "model-deepseek-v4.1-flash-1017-pro",
+        createTestStreamContext({
+          mode,
+          trackedProvider: {
+            languageModel: (name: string) => ({ modelId: name }),
+          },
+          chatLogger: { recordProviderRequestDiagnostics },
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+          usageTracker: {},
+        }) as any,
+        initAgentStreamState([uiMessage("initial", "continue")], {
+          usedTokens: 1000,
+          maxTokens: 128000,
+        }),
+      )) as any;
+      const step = await stream.prepareStep({
+        stepNumber: 0,
+        steps: [],
+        messages: raw,
+      });
+
+      expect(shape(stream.messages)).toEqual(original);
+      expect(shape(step.messages)).toEqual(original);
+      expect(recordProviderRequestDiagnostics).toHaveBeenCalledTimes(2);
+      expect(
+        JSON.stringify(recordProviderRequestDiagnostics.mock.calls),
+      ).not.toMatch(/call-secret|secret user text|secret-output/);
+      const [[initial], [prepared]] =
+        recordProviderRequestDiagnostics.mock.calls;
+      expect(initial).not.toHaveProperty("tool_pairing_input_v1");
+      expect(initial).not.toHaveProperty("tool_pairing_gap_v1");
+      return prepared;
+    }
+
+    it.each([
+      [
+        "user_between",
+        [
+          call("call-secret-a"),
+          user("secret user text"),
+          result("call-secret-a"),
+        ],
+      ],
+      [
+        "other",
+        [
+          call("call-secret-a"),
+          user("secret user text"),
+          result("call-secret-b"),
+        ],
+      ],
+    ] as const)(
+      "records %s without changing the prepared transcript",
+      async (gap, history) => {
+        expect(await prepare([...history])).toMatchObject({
+          source: "prepare_step",
+          unmatched_tool_call_count: 1,
+          unmatched_tool_result_count: 1,
+          duplicate_tool_call_count: 0,
+          tool_pairing_input_v1: "raw_unmatched",
+          tool_pairing_gap_v1: gap,
+        });
+      },
+    );
+
+    it.each([
+      ["agent", [call("a"), result("a")], 0, 0],
+      ["agent", [call("a")], 1, 0],
+      ["ask", [call("a"), user("secret user text"), result("a")], 1, 1],
+    ] as const)(
+      "omits the fields in %s control %#",
+      async (mode, history, calls, results) => {
+        const diagnostics = await prepare([...history], mode);
+        expect(diagnostics).toMatchObject({
+          unmatched_tool_call_count: calls,
+          unmatched_tool_result_count: results,
+        });
+        expect(diagnostics).not.toHaveProperty("tool_pairing_input_v1");
+        expect(diagnostics).not.toHaveProperty("tool_pairing_gap_v1");
+      },
     );
   });
 
@@ -7886,6 +8265,17 @@ describe("createAgentStream repeated compaction", () => {
       chunk: { type: "tool-input-delta", delta: "private-command" },
     });
     stream.experimental_onToolCallStart();
+    const toolStart = (toolName: string) => ({
+      toolCall: {
+        type: "tool-call",
+        toolCallId: "call_private",
+        toolName,
+        input: { command: "private-command" },
+      },
+      messages: [{ role: "user", content: "private-message" }],
+    });
+    stream.experimental_onToolCallStart(toolStart("run_terminal_cmd"));
+    stream.experimental_onToolCallStart(toolStart("private_custom_tool"));
     await stream.onStepFinish({
       response: { modelId: "test-provider", messages: [] },
       content: [],
@@ -7901,10 +8291,16 @@ describe("createAgentStream repeated compaction", () => {
       { delta: "reasoning", utf16Units: 14 },
       { delta: "tool_input", utf16Units: 15 },
       { operation: "tool_execution" },
+      { operation: "tool_execution", toolStartFamily: "terminal" },
+      { operation: "tool_execution" },
       { operation: "step_finalize" },
     ]);
+    // Unclassified starts omit the key rather than forwarding a raw value.
+    expect(onMemoryActivity.mock.calls[7]?.[0]).not.toHaveProperty(
+      "toolStartFamily",
+    );
     expect(JSON.stringify(onMemoryActivity.mock.calls)).not.toMatch(
-      /secret|private/,
+      /secret|private|run_terminal_cmd|call_/,
     );
     onMemoryActivity.mockImplementation(() => {
       throw new Error("sink failed");
@@ -7913,6 +8309,9 @@ describe("createAgentStream repeated compaction", () => {
       stream.experimental_onStepStart({ model: { modelId: "test-provider" } }),
     ).not.toThrow();
     expect(() => stream.experimental_onToolCallStart()).not.toThrow();
+    expect(() =>
+      stream.experimental_onToolCallStart(toolStart("run_terminal_cmd")),
+    ).not.toThrow();
     await expect(
       stream.onChunk({ chunk: { type: "reasoning-delta", text: "safe" } }),
     ).resolves.toBeUndefined();
@@ -9791,5 +10190,984 @@ describe("context pressure snapshot", () => {
     await expect(agent.finishStep(stream, 120_000)).resolves.toBeUndefined();
     expect(agent.snapshotWrites()).toEqual([]);
     expect(agent.context.abortController.signal.aborted).toBe(false);
+  });
+});
+
+describe("cache-aligned rolling compaction prefix capture", () => {
+  const { z } = require("zod") as typeof import("zod");
+  beforeEach(() => {
+    mockGetProviderPromptPressure.mockReturnValue(null);
+    mockCompactModelMessagesInRun.mockClear();
+  });
+  afterEach(() => {
+    mockBuildProviderOptions.mockReturnValue({});
+  });
+
+  it("passes the exact DeepSeek 1017 prefix (with cloudNetworkSection, active tools, trailing step output, and new steers) to compactModelMessagesInRun", async () => {
+    mockBuildProviderOptions.mockReturnValue({
+      openrouter: {
+        user: "user-1",
+        session_id: "sess-ds-1",
+        provider: { order: ["morph/fp8"], allow_fallbacks: true },
+      },
+    });
+    mockCompactModelMessagesInRun.mockResolvedValueOnce({
+      summaryMessage: uiMessage(
+        "sum-1",
+        "<context_summary>\nOK\n</context_summary>",
+      ),
+      summaryText: "OK",
+      summarizationUsage: { inputTokens: 100, outputTokens: 20 },
+    });
+
+    const claim = jest
+      .fn<Promise<Array<{ id: string; text: string }>>, []>()
+      .mockResolvedValueOnce([
+        { id: "steer-1", text: "Also check /api/admin" },
+      ]);
+    const steerInbox = createAgentSteerInbox({ claim });
+    const state = initAgentStreamState(
+      [uiMessage("u1", `Inspect target ${"evidence ".repeat(500)}`)],
+      {
+        usedTokens: 1_000,
+        maxTokens: MAX_TOKENS_PAID,
+      },
+    );
+    const tools = {
+      run_terminal_cmd: {
+        description: "term",
+        inputSchema: z.object({ command: z.string() }),
+      },
+      read_file: {
+        description: "read",
+        inputSchema: z.object({ path: z.string() }),
+      },
+    };
+    const stream = (await createAgentStream(
+      "model-deepseek-v4.1-flash-1017-pro",
+      createTestStreamContext({
+        mode: "agent",
+        currentSystemPrompt: "BASE_SYSTEM_PROMPT",
+        cloudNetworkPrompt: async () => "\nCLOUD_NETWORK_SECTION",
+        tools,
+        steerInbox,
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+          recordSteer: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    const initialMessages: ModelMessage[] = stream.messages;
+    state.lastStepInputTokens = MAX_TOKENS_PAID;
+
+    const step1Assistant: ModelMessage = {
+      role: "assistant",
+      content: "Ran initial scan",
+    };
+    await stream.prepareStep({
+      steps: [{ toolResults: [] }],
+      messages: [...initialMessages, step1Assistant],
+      stepNumber: 1,
+    });
+
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    const args = mockCompactModelMessagesInRun.mock.calls[0][0];
+    expect(args.chatSystemPrompt).toBe(
+      "BASE_SYSTEM_PROMPT\nCLOUD_NETWORK_SECTION",
+    );
+    expect(args.cacheAlignedPrefix).toEqual({
+      systemPrompt: "BASE_SYSTEM_PROMPT\nCLOUD_NETWORK_SECTION",
+      messages: [
+        ...initialMessages,
+        step1Assistant,
+        { role: "user", content: "Also check /api/admin" },
+      ],
+      tools,
+      providerOptions: {
+        openrouter: {
+          user: "user-1",
+          session_id: "sess-ds-1",
+          provider: { order: ["morph/fp8"], allow_fallbacks: true },
+        },
+      },
+    });
+  });
+
+  it("omits cacheAlignedPrefix when the preceding step ran on a non-DeepSeek route", async () => {
+    mockCompactModelMessagesInRun.mockResolvedValueOnce({
+      summaryMessage: uiMessage(
+        "sum-1",
+        "<context_summary>\nOK\n</context_summary>",
+      ),
+      summaryText: "OK",
+      summarizationUsage: { inputTokens: 100, outputTokens: 20 },
+    });
+
+    const state = initAgentStreamState(
+      [uiMessage("u1", `Inspect target ${"evidence ".repeat(500)}`)],
+      {
+        usedTokens: 1_000,
+        maxTokens: MAX_TOKENS_PAID,
+      },
+    );
+    const stream = (await createAgentStream(
+      GROK_4_6_BEDROCK_MODEL_KEY,
+      createTestStreamContext({
+        mode: "agent",
+        currentSystemPrompt: "BASE_SYSTEM_PROMPT",
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    state.lastStepInputTokens = MAX_TOKENS_PAID;
+    await stream.prepareStep({
+      steps: [{ toolResults: [] }],
+      messages: [
+        ...stream.messages,
+        { role: "assistant", content: "Grok step" },
+      ],
+      stepNumber: 1,
+    });
+
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    expect(
+      mockCompactModelMessagesInRun.mock.calls[0][0].cacheAlignedPrefix,
+    ).toBeUndefined();
+  });
+
+  it("captures cacheAlignedPrefix after an Inference-to-DeepSeek step switch within the same run", async () => {
+    mockBuildProviderOptions.mockReturnValue({
+      openrouter: {
+        user: "user-ablit",
+        session_id: "sess-ablit-1",
+        provider: { order: ["morph/fp8"], allow_fallbacks: true },
+      },
+    });
+    mockCompactModelMessagesInRun.mockResolvedValueOnce({
+      summaryMessage: uiMessage(
+        "sum-2",
+        "<context_summary>\nOK\n</context_summary>",
+      ),
+      summaryText: "OK",
+      summarizationUsage: { inputTokens: 100, outputTokens: 20 },
+    });
+
+    const state = initAgentStreamState(
+      [uiMessage("u1", `Scan target ${"evidence ".repeat(500)}`)],
+      {
+        usedTokens: 1_000,
+        maxTokens: MAX_TOKENS_PAID,
+      },
+    );
+    const tools = {
+      run_terminal_cmd: {
+        description: "term",
+        inputSchema: z.object({ command: z.string() }),
+      },
+    };
+    const stream = (await createAgentStream(
+      "model-inference-cyber",
+      createTestStreamContext({
+        mode: "agent",
+        currentSystemPrompt: "ABLIT_SYSTEM_PROMPT",
+        tools,
+        abliteratedStepRouting: {
+          baselineModel: "model-deepseek-v4.1-flash-1017-pro",
+          generationStepLimit: 1,
+        },
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    const step0Assistant: ModelMessage = {
+      role: "assistant",
+      content: "Inference step 0",
+    };
+    const step1Messages = [...stream.messages, step0Assistant];
+    // Step 1 transitions off model-inference-cyber onto model-deepseek-v4.1-flash-1017-pro.
+    await stream.prepareStep({
+      steps: [{ toolResults: [] }],
+      messages: step1Messages,
+      stepNumber: 1,
+    });
+    expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+
+    // Step 2 now hits the compaction threshold while hot on DeepSeek 1017.
+    state.lastStepInputTokens = MAX_TOKENS_PAID;
+    const step1Assistant: ModelMessage = {
+      role: "assistant",
+      content: "DeepSeek step 1",
+    };
+    await stream.prepareStep({
+      steps: [{ toolResults: [] }, { toolResults: [] }],
+      messages: [...step1Messages, step1Assistant],
+      stepNumber: 2,
+    });
+
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    expect(
+      mockCompactModelMessagesInRun.mock.calls[0][0].cacheAlignedPrefix,
+    ).toMatchObject({
+      systemPrompt: "ABLIT_SYSTEM_PROMPT",
+      messages: [...step1Messages, step1Assistant],
+      tools,
+      providerOptions: {
+        openrouter: {
+          user: "user-ablit",
+          session_id: "sess-ablit-1",
+        },
+      },
+    });
+  });
+});
+
+describe("prepared rolling compaction", () => {
+  const DS = "model-deepseek-v4.1-flash-1017-pro";
+  const summaryUsage = { inputTokens: 452_000, outputTokens: 900 };
+  const toolTurn = (id: string, output: string): ModelMessage[] => [
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "tool-call",
+          toolCallId: id,
+          toolName: "run_terminal_cmd",
+          input: { command: `scan ${id}` },
+        },
+      ],
+    },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: id,
+          toolName: "run_terminal_cmd",
+          output: { type: "text", value: output },
+        },
+      ],
+    },
+  ];
+  const deferred = <T>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const OLD_OUTPUT = "evidence ".repeat(20_000);
+  const count = (value: unknown, needle: string) =>
+    JSON.stringify(value).split(needle).length - 1;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockStreamText.mockImplementation((options) => options);
+    mockGetProviderPromptPressure.mockReturnValue(null);
+    mockHistoryFlag.mockResolvedValue(false);
+    mockBuildProviderOptions.mockReturnValue({
+      openrouter: { user: "user", session_id: "sess" },
+    });
+    mockLimitModelImageToolResults.mockImplementation(
+      (messages: ModelMessage[]) => ({
+        messages,
+        totalImageCount: 0,
+        elidedImageCount: 0,
+      }),
+    );
+    mockPruneToolOutputs.mockImplementation((messages) => ({
+      messages,
+      prunedCount: 0,
+    }));
+    mockAppendAssistantDelta.mockReturnValue({ detected: false });
+    mockGetPreparationPolicy.mockReset().mockResolvedValue(undefined);
+    mockGetPreparedCompactionVariant.mockResolvedValue("prepared");
+    mockReservePreparedCompactionOpportunity.mockResolvedValue(true);
+  });
+  afterEach(() => {
+    mockCompactModelMessagesInRun.mockReset();
+    mockGeneratePreparedRollingSummary.mockReset();
+    jest.restoreAllMocks();
+    mockBuildProviderOptions.mockReturnValue({});
+  });
+
+  /** Drives provider steps: usage for the previous request, then the next boundary. */
+  const setup = async (overrides: Record<string, unknown> = {}) => {
+    const { SummarizationTracker } = jest.requireActual(
+      "@/lib/api/chat-stream-helpers",
+    );
+    const { UsageTracker } = jest.requireActual("@/lib/usage-tracker");
+    const tracker = new SummarizationTracker();
+    const usageTracker = new UsageTracker();
+    jest.spyOn(tracker, "recordSummarization");
+    jest.spyOn(tracker, "recordSummarizationUsage");
+    jest.spyOn(usageTracker, "accumulateStep");
+    const background: Promise<void>[] = [];
+    const abortController = new AbortController();
+    const transcriptWrite = jest.fn(async () => undefined);
+    const context = createTestStreamContext({
+      trackedProvider: {
+        languageModel: (name: string) => ({
+          modelId: name === DS ? DEEPSEEK_1017_SLUG : name,
+        }),
+      },
+      summarizationTracker: tracker,
+      usageTracker,
+      abortController,
+      registerBackgroundWork: (work: Promise<void>) => background.push(work),
+      ensureSandbox: jest.fn(async () => ({
+        commands: { run: jest.fn(async () => ({ exitCode: 0 })) },
+        files: { write: transcriptWrite },
+      })),
+      ...overrides,
+    }) as any;
+    const state = initAgentStreamState(
+      [uiMessage("u1", "Audit api.example.test")],
+      { usedTokens: 1_000, maxTokens: 500_000 },
+    );
+    const start = async () =>
+      (await createAgentStream(DS, context, state)) as any;
+    const stream = await start();
+    let raw: ModelMessage[] = [...stream.messages];
+    let steps: Array<{ toolResults: unknown[] }> = [];
+    const finish = (target: any, usage: { input: number; cacheRead: number }) =>
+      target.onStepFinish({
+        usage: {
+          inputTokens: usage.input,
+          outputTokens: 10,
+          inputTokenDetails: { cacheReadTokens: usage.cacheRead },
+        },
+        response: { modelId: DEEPSEEK_1017_SLUG, messages: [] },
+        toolCalls: [],
+        toolResults: [],
+      });
+    const step = async (
+      target: any,
+      turn: ModelMessage[],
+      usage?: { input: number; cacheRead: number },
+      { replaceHistory = false } = {},
+    ) => {
+      if (usage) await finish(target, usage);
+      raw = replaceHistory ? turn : [...raw, ...turn];
+      const toolResults = turn
+        .filter((message) => message.role === "tool")
+        .flatMap((message) => message.content as unknown[]);
+      steps = [...steps, { toolResults }];
+      return target.prepareStep({
+        steps,
+        messages: raw,
+        stepNumber: steps.length,
+      });
+    };
+    return {
+      tracker,
+      usageTracker,
+      background,
+      transcriptWrite,
+      abortController,
+      history: () => raw,
+      state,
+      stream,
+      start,
+      step,
+    };
+  };
+  const warm = (input: number) => ({ input, cacheRead: input - 10_000 });
+  const foregroundCompaction = (usage = { inputTokens: 1, outputTokens: 1 }) =>
+    mockCompactModelMessagesInRun.mockResolvedValueOnce({
+      summaryMessage: uiMessage("s", "<context_summary>FG</context_summary>"),
+      summaryText: "FG",
+      summarizationUsage: usage,
+      userMessageContextTokens: 0,
+    });
+
+  const forecastRun = async (overrides = {}) => {
+    mockGetPreparationPolicy.mockResolvedValue("predictive");
+    const run = await setup(overrides);
+    let now = Date.now();
+    jest.spyOn(Date, "now").mockImplementation(() => now);
+    await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
+    const advance = async (name: string, input: number, elapsed = 8000) => {
+      now += elapsed;
+      return run.step(
+        run.stream,
+        toolTurn(name, name + "_RESULT"),
+        warm(input),
+      );
+    };
+    await advance("first", 441_000);
+    await advance("second", 452_000);
+    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+    expect(mockExposePreparedCompaction).toHaveBeenCalledWith(
+      "user",
+      "prepared",
+      expect.any(String),
+      "predictive",
+    );
+    return { run, advance };
+  };
+
+  it("defers within a single reservation, then covers the fresh prefix and replays only the remaining tail", async () => {
+    const { run, advance } = await forecastRun();
+    mockGeneratePreparedRollingSummary.mockResolvedValueOnce({
+      text: "FORECAST SUMMARY",
+      usage: summaryUsage,
+    });
+    await advance("third", 463_000);
+    expect(
+      mockGeneratePreparedRollingSummary.mock.calls[0][0].prefix.messages.slice(
+        -2,
+      ),
+    ).toEqual(toolTurn("third", "third_RESULT"));
+    await advance("fourth", 474_000);
+    const next = await advance("fifth", 485_000);
+    await Promise.all(run.background);
+    expect(mockReservePreparedCompactionOpportunity).toHaveBeenCalledTimes(1);
+    expect(mockGetPreparationPolicy).toHaveBeenCalledTimes(1);
+    expect(mockExposePreparedCompaction).toHaveBeenCalledTimes(1);
+    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+    expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+    for (const marker of ["FORECAST SUMMARY", "fourth_RESULT", "fifth_RESULT"])
+      expect(count(next.messages, marker)).toBe(1);
+    expect(
+      run.usageTracker.measurementProperties(DS).usage_summary_records,
+    ).toBe(1);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        policy: "predictive",
+        outcome: "adopted",
+        required: true,
+      }),
+    );
+  });
+
+  it("skips speculative work on a completed plan and still accounts for a demand jump", async () => {
+    const { run, advance } = await forecastRun({
+      getTodoManager: () => ({
+        getAllTodos: () => [
+          { id: "done", content: "Done", status: "completed" },
+        ],
+      }),
+    });
+    await advance("third", 463_000);
+    foregroundCompaction();
+    await advance("jump", 495_000);
+    await Promise.all(run.background);
+    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        outcome: "skipped",
+        required: true,
+        policy: "predictive",
+      }),
+    );
+  });
+
+  it("keeps zero-cost skipped opportunities in the comparison when a slow session ends", async () => {
+    const { run, advance } = await forecastRun();
+    await advance("slow", 453_000, 60000);
+    await run.stream.onFinish({
+      steps: [],
+      finishReason: "stop",
+      text: "Done",
+      usage: {},
+      totalUsage: {},
+    });
+    await Promise.all(run.background);
+    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        outcome: "skipped",
+        required: false,
+        blockingMs: 0,
+      }),
+    );
+    expect(
+      run.usageTracker.measurementProperties(DS).usage_summary_records,
+    ).toBe(0);
+  });
+
+  it("takes the recovery chain after a predictive timeout and bills only the recovery", async () => {
+    const { run, advance } = await forecastRun();
+    mockGeneratePreparedRollingSummary.mockRejectedValueOnce(
+      new DOMException("deadline", "TimeoutError"),
+    );
+    await advance("third", 463_000);
+    foregroundCompaction();
+    await advance("jump", 495_000);
+    await Promise.all(run.background);
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledWith(
+      expect.objectContaining({ preparedPrimaryTimedOut: true }),
+    );
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        outcome: "timeout",
+        timeoutSource: "provider",
+        required: true,
+      }),
+    );
+    expect(
+      run.usageTracker.measurementProperties(DS).usage_summary_records,
+    ).toBe(1);
+  });
+
+  it("preserves immediate V2 preparation in the nested control", async () => {
+    mockGetPreparationPolicy.mockResolvedValue("control");
+    mockGeneratePreparedRollingSummary.mockResolvedValueOnce({
+      text: "PREPARED",
+      usage: summaryUsage,
+    });
+    const run = await setup();
+    await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
+    await run.step(run.stream, toolTurn("eligible", "A"), warm(450_000));
+    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+    await run.step(run.stream, toolTurn("demand", "B"), warm(490_000));
+    await Promise.all(run.background);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({ policy: "control", outcome: "adopted" }),
+    );
+  });
+
+  it("adopts a prepared checkpoint at demand and appends new tool tails exactly once", async () => {
+    const run = await setup();
+    const pending = deferred<{ text: string; usage: typeof summaryUsage }>();
+    mockGeneratePreparedRollingSummary.mockReturnValue(pending.promise);
+
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    // Below the window: nothing is prepared or exposed.
+    await run.step(run.stream, toolTurn("a", "A_RESULT"), warm(430_000));
+    expect(mockGetPreparedCompactionVariant).not.toHaveBeenCalled();
+    const launched = await run.step(
+      run.stream,
+      toolTurn("b", "NEW_B_RESULT"),
+      warm(450_000),
+    );
+    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+    const [{ prefix, hasExistingSummary }] =
+      mockGeneratePreparedRollingSummary.mock.calls[0];
+    expect(hasExistingSummary).toBe(false);
+    expect(prefix.messages.slice(-2)).toEqual(toolTurn("b", "NEW_B_RESULT"));
+    expect(prefix.providerOptions).toEqual({
+      openrouter: { user: "user", session_id: "sess" },
+    });
+    // The ordinary request is unchanged and nothing user-visible happened.
+    expect(JSON.stringify(launched.messages)).toContain(OLD_OUTPUT);
+    expect(mockExposePreparedCompaction).toHaveBeenCalledWith(
+      "user",
+      "prepared",
+      expect.any(String),
+      undefined,
+    );
+    expect(run.tracker.recordSummarization).not.toHaveBeenCalled();
+
+    // Further in-window steps never start a second request.
+    await run.step(run.stream, toolTurn("c", "NEW_C_RESULT"), warm(465_000));
+    pending.resolve({ text: "PREPARED SUMMARY", usage: summaryUsage });
+    await pending.promise;
+    // Completion alone has no checkpoint, UI or transcript effect.
+    expect(run.transcriptWrite).not.toHaveBeenCalled();
+    const demanded = await run.step(
+      run.stream,
+      toolTurn("d", "NEW_D_RESULT"),
+      warm(490_000),
+    );
+    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+    expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+    expect(run.transcriptWrite).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(demanded.messages)).toContain("Transcript location:");
+
+    const next = await run.step(
+      run.stream,
+      toolTurn("e", "NEW_E_RESULT"),
+      warm(60_000),
+    );
+    for (const request of [demanded, next]) {
+      expect(count(request.messages, "PREPARED SUMMARY")).toBe(1);
+      expect(JSON.stringify(request.messages)).not.toContain(OLD_OUTPUT);
+      // Work after the covered boundary appears verbatim exactly once.
+      for (const marker of ["NEW_C_RESULT", "NEW_D_RESULT"])
+        expect(count(request.messages, marker)).toBe(1);
+    }
+    expect(count(next.messages, "NEW_E_RESULT")).toBe(1);
+    expect(run.tracker.recordSummarization).toHaveBeenCalledTimes(1);
+    expect(run.tracker.recordSummarization).toHaveBeenCalledWith(
+      expect.any(Number),
+      summaryUsage,
+      run.usageTracker,
+    );
+    expect(
+      run.usageTracker.measurementProperties(DS).usage_summary_records,
+    ).toBe(1);
+    expect(run.usageTracker.summarizationInputTokens).toBe(
+      summaryUsage.inputTokens,
+    );
+    await Promise.all(run.background);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: "user",
+        variant: "prepared",
+        outcome: "adopted",
+        required: true,
+        blockingMs: expect.any(Number),
+        usage: summaryUsage,
+      }),
+    );
+  });
+
+  it("records the control arm's foreground blocking without preparing", async () => {
+    mockGetPreparedCompactionVariant.mockResolvedValue("control");
+    const foregroundUsage = { inputTokens: 470_000, outputTokens: 800 };
+    foregroundCompaction(foregroundUsage);
+    const run = await setup();
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    expect(mockExposePreparedCompaction).toHaveBeenCalledWith(
+      "user",
+      "control",
+      expect.any(String),
+      undefined,
+    );
+    await run.step(run.stream, toolTurn("b", "B"), warm(490_000));
+    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    expect(run.tracker.recordSummarization).toHaveBeenCalledWith(
+      expect.any(Number),
+      foregroundUsage,
+      run.usageTracker,
+    );
+    await Promise.all(run.background);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
+    expect(mockReportPreparedCompaction.mock.calls[0][0]).toEqual({
+      userId: "user",
+      runId: expect.any(String),
+      variant: "control",
+      outcome: "control",
+      required: true,
+      blockingMs: expect.any(Number),
+    });
+  });
+
+  it.each([
+    ["stale boundary", "stale"],
+    ["failed preparation", "failed"],
+  ] as const)(
+    "falls back to the foreground once after a %s and keeps its usage out of user usage",
+    async (_label, outcome) => {
+      const discardedUsage = { inputTokens: 451_000, outputTokens: 40 };
+      mockGeneratePreparedRollingSummary.mockImplementation(
+        async ({ onDiscardedUsage }: any) => {
+          if (outcome === "failed") {
+            onDiscardedUsage(discardedUsage);
+            throw new Error("missing_sections");
+          }
+          return { text: "PREPARED SUMMARY", usage: discardedUsage };
+        },
+      );
+      foregroundCompaction();
+      const run = await setup();
+      await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+      await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+      // A failed cycle is never relaunched on later in-window steps.
+      await run.step(run.stream, toolTurn("b", "B"), warm(455_000));
+      await run.step(
+        run.stream,
+        outcome === "stale"
+          ? // An earlier message changed, so the longer live history no
+            // longer begins with the covered boundary.
+            [
+              { role: "user", content: `rewritten ${OLD_OUTPUT}` },
+              ...run.history().slice(1),
+              ...toolTurn("c", "C"),
+            ]
+          : toolTurn("c", "C"),
+        warm(490_000),
+        { replaceHistory: outcome === "stale" },
+      );
+      expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+      expect(
+        run.usageTracker.measurementProperties(DS).usage_summary_records,
+      ).toBe(1);
+      expect(run.usageTracker.summarizationInputTokens).toBe(1);
+      expect(run.tracker.recordSummarization).not.toHaveBeenCalledWith(
+        expect.anything(),
+        discardedUsage,
+        expect.anything(),
+      );
+      await Promise.all(run.background);
+      expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
+      expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+        expect.objectContaining({
+          outcome,
+          required: true,
+          usage: discardedUsage,
+        }),
+      );
+    },
+  );
+
+  it("aborts and drains on Stop, reporting late usage only to the experiment", async () => {
+    const lateUsage = { inputTokens: 448_000, outputTokens: 300 };
+    let signal!: AbortSignal;
+    mockGeneratePreparedRollingSummary.mockImplementation(
+      ({ abortSignal, onDiscardedUsage }: any) =>
+        new Promise((_resolve, reject) => {
+          signal = abortSignal;
+          abortSignal.addEventListener("abort", () => {
+            onDiscardedUsage(lateUsage);
+            reject(new Error("aborted"));
+          });
+        }),
+    );
+    const run = await setup();
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    run.abortController.abort();
+    await run.stream.onAbort({ steps: [] });
+    expect(signal.aborted).toBe(true);
+    await Promise.all(run.background);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        outcome: "cancelled",
+        required: false,
+        blockingMs: 0,
+        usage: lateUsage,
+      }),
+    );
+    expect(run.tracker.recordSummarizationUsage).not.toHaveBeenCalled();
+    expect(run.tracker.recordSummarization).not.toHaveBeenCalled();
+    expect(run.usageTracker.accumulateStep).toHaveBeenCalledTimes(1);
+    expect(
+      run.usageTracker.measurementProperties(DS).usage_summary_records,
+    ).toBe(0);
+  });
+
+  it("keeps a completed but unused summary off the user ledger on a normal finish", async () => {
+    mockGeneratePreparedRollingSummary.mockResolvedValueOnce({
+      text: "unused",
+      usage: summaryUsage,
+    });
+    const run = await setup();
+    await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
+    await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    const before = run.usageTracker.computeCostDollars(DS);
+    await run.stream.onFinish({
+      steps: [],
+      finishReason: "stop",
+      text: "Done",
+      usage: {},
+      totalUsage: {},
+    });
+    await Promise.all(run.background);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        outcome: "unused",
+        required: false,
+        blockingMs: 0,
+        usage: summaryUsage,
+      }),
+    );
+    expect(run.usageTracker.computeCostDollars(DS)).toBe(before);
+    expect(
+      run.usageTracker.measurementProperties(DS).usage_summary_records,
+    ).toBe(0);
+    expect(run.transcriptWrite).not.toHaveBeenCalled();
+  });
+
+  it("denies a new same-user run after an unused opportunity and compacts at ordinary demand", async () => {
+    mockGeneratePreparedRollingSummary.mockResolvedValueOnce({
+      text: "unused",
+      usage: summaryUsage,
+    });
+    const first = await setup();
+    await first.step(first.stream, toolTurn("old", OLD_OUTPUT));
+    await first.step(first.stream, toolTurn("a", "A"), warm(450_000));
+    await first.stream.onFinish({
+      steps: [],
+      finishReason: "stop",
+      text: "Done",
+      usage: {},
+      totalUsage: {},
+    });
+    await Promise.all(first.background);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({ outcome: "unused" }),
+    );
+
+    mockReservePreparedCompactionOpportunity.mockResolvedValueOnce(false);
+    const foregroundUsage = { inputTokens: 470_000, outputTokens: 800 };
+    foregroundCompaction(foregroundUsage);
+    const second = await setup();
+    await second.step(second.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await second.step(second.stream, toolTurn("b", "B"), warm(450_000));
+    // A denied cycle is not re-admitted on later in-window steps.
+    await second.step(second.stream, toolTurn("c", "C"), warm(455_000));
+    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+    expect(mockExposePreparedCompaction).toHaveBeenCalledTimes(1);
+    expect(
+      mockReservePreparedCompactionOpportunity.mock.calls.map(
+        ([userId]) => userId,
+      ),
+    ).toEqual(["user", "user"]);
+    expect(second.state.preparedCompaction).toBeUndefined();
+
+    const demanded = await second.step(
+      second.stream,
+      toolTurn("d", "D"),
+      warm(490_000),
+    );
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    expect(second.tracker.recordSummarization).toHaveBeenCalledWith(
+      expect.any(Number),
+      foregroundUsage,
+      second.usageTracker,
+    );
+    expect(JSON.stringify(demanded.messages)).not.toContain(OLD_OUTPUT);
+    await second.stream.onFinish({
+      steps: [],
+      finishReason: "stop",
+      text: "Done",
+      usage: {},
+      totalUsage: {},
+    });
+    await Promise.all(second.background);
+    // The denied request has no receipt of its own.
+    expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("exposes and reports nothing for a denied control opportunity", async () => {
+    mockGetPreparedCompactionVariant.mockResolvedValue("control");
+    mockReservePreparedCompactionOpportunity.mockResolvedValueOnce(false);
+    foregroundCompaction();
+    const run = await setup();
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    expect(mockReservePreparedCompactionOpportunity).toHaveBeenCalledTimes(1);
+    expect(mockExposePreparedCompaction).not.toHaveBeenCalled();
+    expect(mockGetPreparationPolicy).not.toHaveBeenCalled();
+    await run.step(run.stream, toolTurn("b", "B"), warm(490_000));
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    await Promise.all(run.background);
+    expect(mockReportPreparedCompaction).not.toHaveBeenCalled();
+  });
+
+  it("starts and exposes nothing when Stop arrives during admission", async () => {
+    const admission = deferred<boolean>();
+    const reserving = deferred<void>();
+    mockReservePreparedCompactionOpportunity.mockImplementationOnce(() => {
+      reserving.resolve();
+      return admission.promise;
+    });
+    const run = await setup();
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    const stepping = run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    // Fails fast rather than timing out if the step never reserves.
+    await Promise.race([reserving.promise, stepping]);
+    expect(mockReservePreparedCompactionOpportunity).toHaveBeenCalledTimes(1);
+    run.abortController.abort();
+    const [userId, signal] =
+      mockReservePreparedCompactionOpportunity.mock.calls[0];
+    expect(userId).toBe("user");
+    expect(signal.aborted).toBe(true);
+    admission.resolve(true);
+    await stepping;
+    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+    expect(mockExposePreparedCompaction).not.toHaveBeenCalled();
+    expect(mockGetPreparationPolicy).not.toHaveBeenCalled();
+    expect(run.state.preparedCompaction).toBeUndefined();
+    await run.stream.onAbort({ steps: [] });
+    await Promise.all(run.background);
+    expect(mockReportPreparedCompaction).not.toHaveBeenCalled();
+  });
+
+  it("cancels on a replacement stream and never relaunches the same cycle", async () => {
+    mockGeneratePreparedRollingSummary.mockImplementation(
+      ({ abortSignal }) =>
+        new Promise((_, reject) =>
+          abortSignal.addEventListener(
+            "abort",
+            () => reject(abortSignal.reason),
+            { once: true },
+          ),
+        ),
+    );
+    const run = await setup();
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+    const replacement = await run.start();
+    await run.step(replacement, toolTurn("b", "B"));
+    await run.step(replacement, toolTurn("c", "C"), warm(455_000));
+    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+    const [{ abortSignal }] = mockGeneratePreparedRollingSummary.mock.calls[0];
+    expect(abortSignal.aborted).toBe(true);
+    expect(run.state.preparedCompaction).toBeUndefined();
+    expect(mockGetPreparedCompactionVariant).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<
+    [string, Record<string, unknown>, { input: number; cacheRead: number }]
+  >([
+    ["a cold prompt cache", {}, { input: 450_000, cacheRead: 300_000 }],
+    ["the threshold already crossed", {}, warm(480_000)],
+    ["free Agent", { subscription: "free" }, warm(450_000)],
+    [
+      "an explicit Max selection",
+      { selectedModelOverride: "hackerai-max" },
+      warm(450_000),
+    ],
+    ["Ask", { mode: "ask" }, warm(450_000)],
+  ])("does not prepare with %s", async (_label, overrides, usage) => {
+    const run = await setup(overrides);
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await run.step(run.stream, toolTurn("a", "A"), usage);
+    expect(mockGetPreparedCompactionVariant).not.toHaveBeenCalled();
+    expect(mockExposePreparedCompaction).not.toHaveBeenCalled();
+    expect(mockGetPreparationPolicy).not.toHaveBeenCalled();
+    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+    expect(mockReservePreparedCompactionOpportunity).not.toHaveBeenCalled();
+  });
+
+  it("does not prepare at a text-only boundary or during a wrap-up", async () => {
+    const run = await setup({
+      limitWrapUp: { prepare: () => "Wrap up now." },
+    });
+    await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
+    const plain = await setup();
+    await plain.step(plain.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
+    await plain.step(
+      plain.stream,
+      [{ role: "assistant", content: "thinking" }],
+      warm(450_000),
+    );
+    expect(mockGetPreparedCompactionVariant).not.toHaveBeenCalled();
+    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+    expect(mockReservePreparedCompactionOpportunity).not.toHaveBeenCalled();
   });
 });

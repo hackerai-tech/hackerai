@@ -277,6 +277,111 @@ const preview = (
     { params: Promise.resolve({ sessionId: mockSessionId }) },
   );
 
+describe("status success sample", () => {
+  const sampleId = "iad1::qa123-1794060000000-abcdef123450";
+  const control = {
+    script: "staged_shm",
+    progress: "write_success",
+    ack: "lt1s",
+    elapsed: "lt3s",
+    entry_delivery: "lt1s",
+    write_delivery: "lt3s",
+  };
+  function deliver(fields: Record<string, unknown>) {
+    mockCapture.mockImplementationOnce(async (...args) => {
+      const options = args[6] as {
+        onStatusSuccess?: (fields: unknown) => void;
+        onOwnedStatusSuccess?: (fields: unknown) => void;
+      };
+      options.onStatusSuccess?.(fields);
+      options.onOwnedStatusSuccess?.(fields);
+      return { image: "fresh" };
+    });
+  }
+  it("logs only fixed fields for a sampled fresh status without disclosing the selector", async () => {
+    const prior = process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+    process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = "A".repeat(40);
+    try {
+      deliver({ ...control, extra: "PRIVATE" });
+      const result = await preview(true, sampleId);
+      expect(result.status).toBe(200);
+      expect(await result.json()).toMatchObject({ frame: { image: "fresh" } });
+      expect(phLogger.info).toHaveBeenCalledTimes(1);
+      expect(phLogger.info).toHaveBeenCalledWith(
+        "agent_browser_status_success_sampled",
+        { diagnostic_version: 1, web_build_commit: "a".repeat(40), ...control },
+      );
+      expect(after).toHaveBeenCalledTimes(1);
+    } finally {
+      if (prior === undefined)
+        delete process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+      else process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = prior;
+    }
+  });
+  it("isolates a sampled owned-port control and omits request and extra fields", async () => {
+    deliver({ ...control, extra: "PRIVATE" });
+    expect((await preview(false, sampleId)).status).toBe(200);
+    expect(mockCapture.mock.calls[0][6]).not.toHaveProperty("onStatusSuccess");
+    expect(phLogger.info).toHaveBeenCalledTimes(1);
+    expect(phLogger.info).toHaveBeenCalledWith(
+      "agent_browser_owned_status_success_sampled",
+      expect.objectContaining(control),
+    );
+    expect(JSON.stringify(jest.mocked(phLogger.info).mock.calls)).not.toMatch(
+      /PRIVATE|qa123/,
+    );
+    expect(after).toHaveBeenCalledTimes(1);
+  });
+  it.each(Object.keys(control))(
+    "drops invalid owned status %s without affecting the frame",
+    async (key) => {
+      deliver({ ...control, [key]: "PRIVATE" });
+      expect((await preview(false, sampleId)).status).toBe(200);
+      expect(phLogger.info).not.toHaveBeenCalled();
+    },
+  );
+  it.each([
+    [false, previewRequestId],
+    [false, "malformed0"],
+    [false, ""],
+    [true, previewRequestId],
+    [true, "malformed0"],
+    [true, ""],
+  ] as const)(
+    "does not request a control outside the sample (fresh %s, id %s)",
+    async (fresh, id) => {
+      deliver(control);
+      expect((await preview(fresh, id)).status).toBe(200);
+      expect(mockCapture.mock.calls[0][6]).not.toHaveProperty(
+        "onStatusSuccess",
+      );
+      expect(mockCapture.mock.calls[0][6]).not.toHaveProperty(
+        "onOwnedStatusSuccess",
+      );
+      expect(phLogger.info).not.toHaveBeenCalled();
+    },
+  );
+  it.each(Object.keys(control))(
+    "drops an invalid %s without affecting the frame",
+    async (key) => {
+      deliver({ ...control, [key]: "PRIVATE" });
+      expect((await preview(true, sampleId)).status).toBe(200);
+      expect(phLogger.info).not.toHaveBeenCalled();
+    },
+  );
+  it.each([true, false])(
+    "keeps the frame when telemetry throws (fresh %s)",
+    async (fresh) => {
+      deliver(control);
+      jest.mocked(phLogger.info).mockImplementationOnce(() => {
+        throw new Error("offline");
+      });
+      expect((await preview(fresh, sampleId)).status).toBe(200);
+      expect(phLogger.info).toHaveBeenCalledTimes(1);
+    },
+  );
+});
+
 it.each([false, true])(
   "honors an authenticated fresh screenshot request (fresh: %s)",
   async (fresh) => {
@@ -899,6 +1004,66 @@ it("logs the failed-OPEN queue state in the final spare slot only, displacing no
         "capture_failed_open_listener_queue_v1",
       );
     }
+  }
+});
+
+/** An SDK rpc_deadline status wait rejection beside its sampled marker. */
+const statusScriptContext: Partial<BrowserCaptureFailureContext> = {
+  capture_stage: "stream_status",
+  capture_error_kind: "timeout",
+  capture_command_exit_code: "none",
+  capture_sdk_command_diagnostic_version: 1,
+  capture_sdk_command_phase: "wait",
+  capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+  capture_sdk_wait_timeout_origin_v1: "rpc_deadline",
+  capture_status_script_v1: "staged_tmp",
+};
+
+it.each<[string, Record<string, unknown>]>([
+  ["a different error", { capture_error_kind: "other_error" }],
+  ["an unknown selection", { capture_status_script_v1: "PRIVATE_PATH" }],
+  ["no logged marker", { capture_sdk_wait_progress_v1: undefined }],
+  ["a start rejection", { capture_sdk_command_phase: "start" }],
+  ["another origin", { capture_sdk_wait_timeout_origin_v1: "rpc_canceled" }],
+  ["another stage", { capture_stage: "frame_bridge" }],
+])("omits the status script selection for %s", async (_case, overrides) => {
+  const fields = await failedOpenGet(
+    { ...statusScriptContext, ...overrides },
+    "",
+    false,
+  );
+  expect(fields).toHaveProperty("failure_stage", "capture_frame");
+  expect(fields).not.toHaveProperty("capture_status_script_v1");
+});
+
+it("logs the status script selection in the final spare slot only", async () => {
+  const filler = (count: number) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+    );
+  const base = await failedOpenGet(statusScriptContext, "", false);
+  expect(Object.entries(base).at(-1)).toEqual([
+    "capture_status_script_v1",
+    "staged_tmp",
+  ]);
+  const others = Object.keys(base).length - 1;
+  for (const [count, keeps] of [
+    [71 - others, true],
+    [72 - others, false],
+  ] as const) {
+    jest.mocked(phLogger.info).mockClear();
+    const fields = await failedOpenGet(
+      { ...filler(count), ...statusScriptContext },
+      "",
+      false,
+    );
+    expect(Object.keys(fields)).toHaveLength(72);
+    expect(fields).toMatchObject({
+      ...filler(count),
+      capture_sdk_wait_progress_v1: "write_attempted:gte7s",
+      request_id: previewRequestId,
+    });
+    expect("capture_status_script_v1" in fields).toBe(keeps);
   }
 });
 

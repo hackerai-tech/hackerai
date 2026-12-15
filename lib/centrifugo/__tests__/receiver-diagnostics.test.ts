@@ -150,6 +150,103 @@ describe("receiver diagnostics", () => {
     });
   });
 
+  describe("late operation readiness", () => {
+    const LATE_FIELD = "late_operation_ready_v1";
+    const records = (log: jest.SpyInstance) =>
+      log.mock.calls.map(([value]) => JSON.parse(value));
+    const create = () =>
+      createReceiverDiagnostics({ enabled: true, commandId: "id" }, () => ({
+        sequence: -1,
+        terminalReceived: false,
+        cancelRequested: false,
+        dispatched: true,
+      }));
+
+    it("records a matching reply only when it follows the readiness timeout", () => {
+      const log = jest.spyOn(console, "info").mockImplementation(() => {});
+      const early = create();
+      early.start();
+      early.operationReady({ type: "operation_ready", commandId: "id" });
+      early.dispatchUncertain("operation_ready_timeout");
+      early.finish("deadline");
+      const late = create();
+      late.start();
+      late.dispatchUncertain("operation_ready_timeout");
+      late.operationReady({ type: "operation_ready", commandId: "id" });
+      late.operationReady({ type: "operation_ready", commandId: "other" });
+      late.finish("deadline");
+      const cleanups = records(log).filter((r) => r.phase === "cleanup");
+      expect(cleanups.map((record) => record[LATE_FIELD])).toEqual([
+        "not_observed",
+        "observed",
+      ]);
+      for (const record of records(log).filter((r) => r.phase !== "cleanup"))
+        expect(record).not.toHaveProperty(LATE_FIELD);
+    });
+
+    it("fails closed without invoking getters or throwing on hostile replies", () => {
+      const log = jest.spyOn(console, "info").mockImplementation(() => {});
+      const getter = jest.fn(() => "id");
+      const diagnostics = create();
+      diagnostics.start();
+      diagnostics.dispatchUncertain("operation_ready_timeout");
+      for (const reply of [
+        Object.defineProperty({ type: "operation_ready" }, "commandId", {
+          get: getter,
+          enumerable: true,
+        }),
+        new Proxy(
+          {},
+          {
+            getOwnPropertyDescriptor() {
+              throw new Error("PRIVATE_TRAP");
+            },
+          },
+        ),
+        Object.create({ commandId: "id" }),
+        { commandId: new String("id") },
+        "id",
+        null,
+        undefined,
+      ])
+        expect(() => diagnostics.operationReady(reply)).not.toThrow();
+      diagnostics.finish("deadline");
+      expect(getter).not.toHaveBeenCalled();
+      expect(records(log).at(-1)).toMatchObject({
+        phase: "cleanup",
+        [LATE_FIELD]: "not_observed",
+      });
+      expect(JSON.stringify(records(log))).not.toContain("PRIVATE_TRAP");
+    });
+
+    it.each([
+      ["a publish timeout", "publish_timeout"],
+      ["certain dispatch", undefined],
+    ] as const)("is omitted for %s", (_label, reason) => {
+      const log = jest.spyOn(console, "info").mockImplementation(() => {});
+      const diagnostics = create();
+      diagnostics.start();
+      if (reason) diagnostics.dispatchUncertain(reason);
+      diagnostics.operationReady({ type: "operation_ready", commandId: "id" });
+      diagnostics.finish("deadline");
+      for (const record of records(log))
+        expect(record).not.toHaveProperty(LATE_FIELD);
+    });
+
+    it("ignores a reply after cleanup", () => {
+      const log = jest.spyOn(console, "info").mockImplementation(() => {});
+      const diagnostics = create();
+      diagnostics.start();
+      diagnostics.dispatchUncertain("operation_ready_timeout");
+      diagnostics.finish("deadline");
+      diagnostics.operationReady({ type: "operation_ready", commandId: "id" });
+      diagnostics.finish("canceled");
+      expect(records(log).filter((r) => r.phase === "cleanup")).toEqual([
+        expect.objectContaining({ [LATE_FIELD]: "not_observed" }),
+      ]);
+    });
+  });
+
   const idleState = () => ({
     sequence: -1,
     terminalReceived: false,

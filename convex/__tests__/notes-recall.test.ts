@@ -343,6 +343,17 @@ describe("notes recall backend", () => {
     });
   });
 
+  it("keeps a searchable prefix when the next character crosses the limit", async () => {
+    const prefix = "a".repeat(199);
+    const { note_id } = await create({ title: "Match", content: prefix });
+    await create({ title: "Other", content: "unrelated" });
+    const page = await run(notes.listNoteSummariesForBackend, db.ctx, {
+      userId: "user-1",
+      search: prefix + "😀tail",
+    });
+    expect(page.notes).toEqual([expect.objectContaining({ note_id })]);
+  });
+
   it("paginates compact summaries without losing or repeating notes", async () => {
     for (let i = 0; i < 7; i++) {
       await create({ title: `n${i}`, content: "x".repeat(400) });

@@ -17,6 +17,7 @@ import {
   extraUsagePointsToIncludedPoints,
   isUserRateLimitKey,
   POINTS_PER_DOLLAR,
+  usesCanonicalTokenBilling,
 } from "../token-bucket";
 
 /**
@@ -663,6 +664,39 @@ describe("token-bucket", () => {
         ).toBeCloseTo(1.353);
       },
     );
+
+    it("enables canonical token billing only for multi-provider DeepSeek V4.1 Flash and Ergo 1.0 models", () => {
+      for (const canonicalModel of [
+        "model-deepseek-v4.1-flash-1017-pro",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "deepseek/deepseek-v4.1-flash-20261017",
+        "model-deepseek-v4-flash-vision",
+        "model-deepseek-v4-flash-vision-pro",
+        "agent-model-free",
+        "ask-model-free",
+        "ask-model-free-deepseek-v41",
+        "deepseek/deepseek-v4.1-flash",
+        "deepseek/deepseek-v4.1-flash-20260910",
+        "model-ergo-1.0-bedrock",
+        "amazon/ergo-1.0",
+        "amazon/ergo-1.0-20261201",
+      ]) {
+        expect(usesCanonicalTokenBilling(canonicalModel)).toBe(true);
+      }
+
+      for (const providerBilledModel of [
+        undefined,
+        "model-grok-4.6-bedrock",
+        "x-ai/grok-4.6",
+        "model-inference-cyber",
+        "deepseek-v4.1-flash-1017-cyber",
+        "model-glm-5.3-flash",
+        "z-ai/glm-5.3-flash",
+        "anthropic/claude-opus-4.6",
+      ]) {
+        expect(usesCanonicalTokenBilling(providerBilledModel)).toBe(false);
+      }
+    });
 
     it("preserves historical experimental vision pricing", () => {
       const modelName = "deepseek/deepseek-v4-flash-vision-exp";

@@ -1,4 +1,8 @@
 import {
+  flashChatDispatch,
+  type FlashExposure,
+} from "@/lib/experiments/deepseek-flash-1214";
+import {
   wrapLanguageModel,
   type LanguageModel,
   type LanguageModelMiddleware,
@@ -52,6 +56,7 @@ export function withProviderModelHistory(
     configured: string;
     generationStep: number;
     onStart: (entry: ProviderModelHistoryEntry) => void;
+    onFlashDispatch?: (variant: FlashExposure["variant"]) => void;
   },
 ): LanguageModel {
   if (typeof model === "string" || model.specificationVersion !== "v3") {
@@ -114,7 +119,9 @@ export function withProviderModelHistory(
 
         let result: StreamResult;
         try {
-          result = await doStream();
+          result = await (isOpenRouter && options.onFlashDispatch
+            ? flashChatDispatch.run(options.onFlashDispatch, doStream)
+            : doStream());
         } catch (error) {
           onError(error);
           throw error;

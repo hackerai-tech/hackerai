@@ -356,11 +356,14 @@ describe("useSandboxPreference", () => {
   describe("registration auth wait during token recovery", () => {
     type GateConfig = BridgeConfig & {
       registrationAuthGate?: (signal: AbortSignal) => true | Promise<void>;
+      readRegistrationAuthRefreshing?: () => unknown;
     };
     let configs: GateConfig[];
     let beforeGate: Promise<void> | undefined;
     // The committed frontend state each registration was sent under.
     let registrations: unknown[];
+    // The diagnostics refreshing flag read at each registration.
+    let refreshingAtRegistration: unknown[];
     let clearProviderState: (() => void) | undefined;
     const setProviderState = (state: ConvexAuthProviderState) => {
       clearProviderState?.();
@@ -392,12 +395,14 @@ describe("useSandboxPreference", () => {
         if (signal.aborted) throw new Error("stopped during startup");
       }
       registrations.push(config.readNativeAuthFrontendState?.());
+      refreshingAtRegistration.push(config.readRegistrationAuthRefreshing?.());
     };
 
     beforeEach(() => {
       configs = [];
       beforeGate = undefined;
       registrations = [];
+      refreshingAtRegistration = [];
       setConvexAuth(true, false);
       mockConvexAuth = () => convexAuth;
       setProviderState("token_recovery");
@@ -720,6 +725,107 @@ describe("useSandboxPreference", () => {
       } finally {
         await signOut(view);
       }
+    });
+
+    describe("registration refreshing diagnostics", () => {
+      const commitConvex = (
+        view: ReturnType<typeof mountConsumer>,
+        isRefreshing: boolean,
+        props: Props = { authenticated: true, ownerId: "user-a" },
+      ) => {
+        convexAuth = { isLoading: false, isAuthenticated: true, isRefreshing };
+        act(() => view.rerender(props));
+      };
+      const connected = async (view: ReturnType<typeof mountConsumer>) =>
+        waitFor(() =>
+          expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+        );
+
+      beforeEach(() => {
+        setProviderState("ready");
+        convexAuth = {
+          isLoading: false,
+          isAuthenticated: true,
+          isRefreshing: true,
+        };
+      });
+
+      it("reads the start owner's committed flag at registration and after a flip", async () => {
+        const view = mountConsumer();
+        try {
+          await connected(view);
+          // A committed refresh alone does not hold registration.
+          expect(registrations).toEqual(["owner_present_convex_authenticated"]);
+          expect(refreshingAtRegistration).toEqual([true]);
+          commitConvex(view, false);
+          expect(configs[0].readRegistrationAuthRefreshing?.()).toBe(false);
+          commitConvex(view, true);
+          expect(configs[0].readRegistrationAuthRefreshing?.()).toBe(true);
+          expect(DesktopSandboxBridge).toHaveBeenCalledTimes(1);
+          expect(view.result.current.desktopBridgeStatus).toBe("connected");
+        } finally {
+          await signOut(view);
+        }
+      });
+
+      it.each<[string, (view: ReturnType<typeof mountConsumer>) => unknown]>([
+        [
+          "the account is replaced while signed in",
+          async (view) => {
+            commitConvex(view, false, {
+              authenticated: true,
+              ownerId: "user-b",
+            });
+            await waitFor(() => expect(configs).toHaveLength(2));
+          },
+        ],
+        [
+          "the owner signs out",
+          async (view) => {
+            await act(async () => view.rerender({ authenticated: false }));
+          },
+        ],
+        [
+          "the same owner's bridge generation is replaced",
+          async (view) => {
+            await act(async () => view.rerender({ authenticated: false }));
+            commitConvex(view, false);
+            await waitFor(() => expect(configs).toHaveLength(2));
+            await connected(view);
+          },
+        ],
+      ])("omits the flag once %s", async (_label, invalidate) => {
+        const view = mountConsumer();
+        try {
+          await connected(view);
+          const staleRead = configs[0].readRegistrationAuthRefreshing;
+          expect(staleRead?.()).toBe(true);
+          await invalidate(view);
+          expect(staleRead?.()).toBeUndefined();
+          if (configs[1]) {
+            expect(configs[1].readRegistrationAuthRefreshing?.()).toBe(false);
+          }
+        } finally {
+          await signOut(view);
+        }
+      });
+
+      it("omits the flag for a consumer without a session owner", async () => {
+        const view = renderHook(
+          ({ authenticated }) => useSandboxPreference(authenticated),
+          { initialProps: { authenticated: true } },
+        );
+        try {
+          await waitFor(() =>
+            expect(view.result.current.desktopBridgeStatus).toBe("connected"),
+          );
+          expect(refreshingAtRegistration).toEqual([undefined]);
+          expect(configs[0].readRegistrationAuthRefreshing?.()).toBeUndefined();
+        } finally {
+          await act(async () => view.rerender({ authenticated: false }));
+          view.unmount();
+        }
+      });
     });
 
     describe("explicit Retry after a stale token Server Action", () => {

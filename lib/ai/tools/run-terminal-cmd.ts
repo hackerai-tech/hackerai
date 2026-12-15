@@ -24,10 +24,14 @@ import { retryWithBackoff } from "./utils/retry-with-backoff";
 import {
   waitForSandboxReady,
   classifySandboxReadinessFailureReason,
+  invalidateSandboxReadiness,
+  isSandboxRecentlyReady,
+  markSandboxReady,
   observeSandboxResourceFailure,
   observeSandboxRecovery,
   observeTerminalTimeoutRecovery,
 } from "./utils/sandbox-health";
+import { isE2BSandboxUnavailableError } from "./utils/e2b-errors";
 import {
   isCloudSandbox,
   isE2BSandbox,
@@ -155,18 +159,19 @@ type RunTerminalCmdInput = {
   interactive: boolean;
 };
 
-type E2BCommandHandle = {
-  readonly pid: number;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly exitCode?: number;
-  wait(): Promise<{
-    stdout: string;
-    stderr: string;
-    exitCode: number;
-  }>;
-  kill(): Promise<boolean>;
-};
+const isPreDispatchSandboxUnavailableError = (error: unknown): boolean =>
+  isE2BSandboxUnavailableError(error) ||
+  (error instanceof Error &&
+    (error.name === "NotFoundError" ||
+      error.message.includes("not running anymore") ||
+      error.message.includes("Sandbox not found")));
+
+class CachedReadinessPreDispatchError extends Error {
+  constructor(readonly causeError: unknown) {
+    super("Cached sandbox became unavailable before command dispatch");
+    this.name = "CachedReadinessPreDispatchError";
+  }
+}
 
 export const createRunTerminalCmd = (context: ToolContext) => {
   const {
@@ -288,27 +293,21 @@ export const createRunTerminalCmd = (context: ToolContext) => {
     interactiveShell = false,
   ): Promise<Record<string, string> | undefined> => {
     const env = getAgentBrowserRuntimeEnv(command);
-    const required = !!context.browserSessions && (interactiveShell || !!env);
-    const gateOnly =
-      !!context.browserSessions &&
-      !required &&
-      context.browserSessions.hasHandoffScope();
-    if (!env && !required && !gateOnly) return undefined;
-    let sessionEnv: Record<string, string> | undefined;
-    try {
-      sessionEnv = await context.browserSessions?.prepare(
-        sandbox,
-        gateOnly
-          ? "gate_only"
-          : interactiveShell
-            ? "interactive_shell"
-            : "recognized_browser_command",
-      );
-    } catch (error) {
-      if (!gateOnly) throw error;
-      console.warn("[run-terminal-cmd] browser gate unavailable");
+    // An ordinary script can outlive this step and run during a later
+    // takeover. Install the guard before dispatch, even on the first command.
+    const scoped = context.browserSessions?.hasHandoffScope();
+    if (!env && !scoped && !(interactiveShell && context.browserSessions))
       return undefined;
-    }
+    const sessionEnv = await context.browserSessions?.prepare(
+      sandbox,
+      interactiveShell
+        ? "interactive_shell"
+        : env
+          ? "recognized_browser_command"
+          : "gate_only",
+    );
+    if (scoped && !sessionEnv?.PATH)
+      throw new Error("Browser command gate path is missing.");
     return {
       AGENT_BROWSER_IDLE_TIMEOUT_MS: String(AGENT_BROWSER_IDLE_TIMEOUT_MS),
       ...env,
@@ -591,6 +590,16 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             ? await prepareBrowserEnv(sandbox, command, true)
             : undefined;
 
+          // Validate the guard before creating a persistent Cloud shell.
+          const initialInput = isE2B
+            ? withBrowserGatePath(
+                context.browserSessions && agentBrowserEnv
+                  ? `umask 077; unset AGENT_BROWSER_SESSION_NAME AGENT_BROWSER_PROFILE AGENT_BROWSER_STATE; ${command}`
+                  : command,
+                agentBrowserEnv,
+              )
+            : undefined;
+
           // Factory is invoked BY `ptySessionManager.create` — this ensures
           // that if the concurrency cap is hit, the factory is never called
           // and no PTY is spawned (see FIX 4).
@@ -632,16 +641,9 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           // For E2B, the PTY starts a bare shell — fire the command + Enter
           // so the shell actually runs it. For Centrifugo, the command is
           // passed in pty_create and the local runner spawns it directly.
-          if (!isCentrifugo) {
+          if (initialInput !== undefined) {
             await session.handle.sendInput(
-              new TextEncoder().encode(
-                withBrowserGatePath(
-                  context.browserSessions && agentBrowserEnv
-                    ? `umask 077; unset AGENT_BROWSER_SESSION_NAME AGENT_BROWSER_PROFILE AGENT_BROWSER_STATE; ${command}`
-                    : command,
-                  agentBrowserEnv,
-                ) + "\n",
-              ),
+              new TextEncoder().encode(initialInput + "\n"),
             );
           }
           session.lastActivityAt = Date.now();
@@ -720,9 +722,13 @@ export const createRunTerminalCmd = (context: ToolContext) => {
         const { sandbox } = await getApprovedExecutionSandbox();
         const executeWithLocalRelayRecovery = async (
           sandboxInstance: typeof sandbox,
+          allowCachedReadinessRecovery = false,
         ) => {
           try {
-            return await executeCommand(sandboxInstance);
+            return await executeCommand(
+              sandboxInstance,
+              allowCachedReadinessRecovery,
+            );
           } catch (error) {
             if (
               !isCentrifugoSandbox(sandboxInstance) ||
@@ -808,7 +814,141 @@ export const createRunTerminalCmd = (context: ToolContext) => {
 
         // Health-check cloud sandboxes; local sandboxes have relay-specific checks.
         // (they relay commands through Convex and have their own connectivity)
+        const recoverCloudSandbox = async (
+          failedSandbox: typeof sandbox,
+          healthError: unknown,
+        ): Promise<TerminalCommandResult> => {
+          // If aborted, don't retry - propagate the abort
+          if (
+            healthError instanceof DOMException &&
+            healthError.name === "AbortError"
+          ) {
+            throw healthError;
+          }
+
+          const initialFailureReason =
+            classifySandboxReadinessFailureReason(healthError);
+          const exceeded = sandboxManager.recordHealthFailure();
+          if (exceeded) {
+            observeSandboxRecovery(context.onSandboxResourceMetrics, {
+              outcome: "skipped_unavailable",
+              initialFailureReason,
+            });
+            logSandboxReadinessRecovery({
+              level: "error",
+              outcome: "skipped_unavailable",
+              sandboxId: isE2BSandbox(failedSandbox)
+                ? failedSandbox.sandboxId
+                : undefined,
+              initialFailureReason,
+            });
+            return {
+              result: {
+                output: "",
+                exitCode: 1,
+                error: READINESS_RECONNECT_FAILED + cloudUnavailableError(),
+              },
+            };
+          }
+
+          const recovery = await measureSandboxRecovery(async () => {
+            // Discard this worker's connection and reconnect the shared
+            // sandbox. Never kill it: another Agent run may own commands.
+            logSandboxReadinessRecovery({
+              level: "warn",
+              outcome: "started",
+              sandboxId: isE2BSandbox(failedSandbox)
+                ? failedSandbox.sandboxId
+                : undefined,
+              initialFailureReason,
+            });
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+
+            // Reset only the cached SDK instance.
+            await sandboxManager.resetSandbox?.("terminal_health_check_failed");
+            const { sandbox: reconnectedSandbox } =
+              await getApprovedExecutionSandbox();
+
+            // Verify the reconnected sandbox is ready
+            const reconnectHealthCheck = sandboxManager.beginHealthCheck?.();
+            try {
+              await waitForSandboxReady(
+                reconnectedSandbox,
+                5,
+                abortSignal,
+                context.onSandboxResourceMetrics,
+                "reconnect",
+              );
+              sandboxManager.resetHealthFailures(reconnectHealthCheck);
+            } catch (reconnectedHealthError) {
+              if (
+                reconnectedHealthError instanceof DOMException &&
+                reconnectedHealthError.name === "AbortError"
+              ) {
+                throw reconnectedHealthError;
+              }
+              const finalFailureReason = classifySandboxReadinessFailureReason(
+                reconnectedHealthError,
+              );
+              const unavailable = sandboxManager.recordHealthFailure();
+              observeSandboxRecovery(context.onSandboxResourceMetrics, {
+                outcome: unavailable
+                  ? "failed_unavailable"
+                  : "failed_retryable",
+                initialFailureReason,
+                finalFailureReason,
+              });
+              logSandboxReadinessRecovery({
+                level: "error",
+                outcome: "failed",
+                sandboxId: isE2BSandbox(reconnectedSandbox)
+                  ? reconnectedSandbox.sandboxId
+                  : undefined,
+                initialFailureReason,
+                finalFailureReason,
+              });
+              return {
+                ok: false as const,
+                response: {
+                  result: {
+                    output: "",
+                    exitCode: 1,
+                    error: unavailable
+                      ? READINESS_RECONNECT_FAILED + cloudUnavailableError()
+                      : "Sandbox reconnection failed. The sandbox environment is not responding.",
+                  },
+                },
+              };
+            }
+
+            observeSandboxRecovery(context.onSandboxResourceMetrics, {
+              outcome: "reconnected",
+              initialFailureReason,
+            });
+            logSandboxReadinessRecovery({
+              level: "info",
+              outcome: "reconnected",
+              sandboxId: isE2BSandbox(reconnectedSandbox)
+                ? reconnectedSandbox.sandboxId
+                : undefined,
+              initialFailureReason,
+            });
+            return { ok: true as const, sandbox: reconnectedSandbox };
+          });
+
+          if (!recovery.ok) return recovery.response;
+          const blockedAfterReconnect = unavailableResult();
+          if (blockedAfterReconnect) return blockedAfterReconnect;
+          return await (isE2BSandbox(recovery.sandbox) && !is_background
+            ? withE2BSandboxLeaseHeartbeat(recovery.sandbox, () =>
+                executeWithLocalRelayRecovery(recovery.sandbox, false),
+              )
+            : executeWithLocalRelayRecovery(recovery.sandbox, false));
+        };
+
+        let usedCachedReadiness = false;
         if (isCloudSandbox(sandbox)) {
+          usedCachedReadiness = isSandboxRecentlyReady(sandbox);
           const initialHealthCheck = sandboxManager.beginHealthCheck?.();
           try {
             await waitForSandboxReady(
@@ -820,139 +960,24 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             );
             sandboxManager.resetHealthFailures(initialHealthCheck);
           } catch (healthError) {
-            // If aborted, don't retry - propagate the abort
-            if (
-              healthError instanceof DOMException &&
-              healthError.name === "AbortError"
-            ) {
-              throw healthError;
-            }
-
-            const initialFailureReason =
-              classifySandboxReadinessFailureReason(healthError);
-            const exceeded = sandboxManager.recordHealthFailure();
-            if (exceeded) {
-              observeSandboxRecovery(context.onSandboxResourceMetrics, {
-                outcome: "skipped_unavailable",
-                initialFailureReason,
-              });
-              logSandboxReadinessRecovery({
-                level: "error",
-                outcome: "skipped_unavailable",
-                sandboxId: sandbox.sandboxId,
-                initialFailureReason,
-              });
-              return {
-                result: {
-                  output: "",
-                  exitCode: 1,
-                  error: READINESS_RECONNECT_FAILED + cloudUnavailableError(),
-                },
-              };
-            }
-
-            const recovery = await measureSandboxRecovery(async () => {
-              // Discard this worker's connection and reconnect the shared
-              // sandbox. Never kill it: another Agent run may own commands.
-              logSandboxReadinessRecovery({
-                level: "warn",
-                outcome: "started",
-                sandboxId: sandbox.sandboxId,
-                initialFailureReason,
-              });
-              await new Promise((resolve) => setTimeout(resolve, 2000));
-
-              // Reset only the cached SDK instance.
-              await sandboxManager.resetSandbox?.(
-                "terminal_health_check_failed",
-              );
-              const { sandbox: reconnectedSandbox } =
-                await getApprovedExecutionSandbox();
-
-              // Verify the reconnected sandbox is ready
-              const reconnectHealthCheck = sandboxManager.beginHealthCheck?.();
-              try {
-                await waitForSandboxReady(
-                  reconnectedSandbox,
-                  5,
-                  abortSignal,
-                  context.onSandboxResourceMetrics,
-                  "reconnect",
-                );
-                sandboxManager.resetHealthFailures(reconnectHealthCheck);
-              } catch (reconnectedHealthError) {
-                if (
-                  reconnectedHealthError instanceof DOMException &&
-                  reconnectedHealthError.name === "AbortError"
-                ) {
-                  throw reconnectedHealthError;
-                }
-                const finalFailureReason =
-                  classifySandboxReadinessFailureReason(reconnectedHealthError);
-                const unavailable = sandboxManager.recordHealthFailure();
-                observeSandboxRecovery(context.onSandboxResourceMetrics, {
-                  outcome: unavailable
-                    ? "failed_unavailable"
-                    : "failed_retryable",
-                  initialFailureReason,
-                  finalFailureReason,
-                });
-                logSandboxReadinessRecovery({
-                  level: "error",
-                  outcome: "failed",
-                  sandboxId: isE2BSandbox(reconnectedSandbox)
-                    ? reconnectedSandbox.sandboxId
-                    : undefined,
-                  initialFailureReason,
-                  finalFailureReason,
-                });
-                return {
-                  ok: false as const,
-                  response: {
-                    result: {
-                      output: "",
-                      exitCode: 1,
-                      error: unavailable
-                        ? READINESS_RECONNECT_FAILED + cloudUnavailableError()
-                        : "Sandbox reconnection failed. The sandbox environment is not responding.",
-                    },
-                  },
-                };
-              }
-
-              observeSandboxRecovery(context.onSandboxResourceMetrics, {
-                outcome: "reconnected",
-                initialFailureReason,
-              });
-              logSandboxReadinessRecovery({
-                level: "info",
-                outcome: "reconnected",
-                sandboxId: isE2BSandbox(reconnectedSandbox)
-                  ? reconnectedSandbox.sandboxId
-                  : undefined,
-                initialFailureReason,
-              });
-              return { ok: true as const, sandbox: reconnectedSandbox };
-            });
-
-            if (!recovery.ok) return recovery.response;
-            const blockedAfterReconnect = unavailableResult();
-            if (blockedAfterReconnect) return blockedAfterReconnect;
-            return await (isE2BSandbox(recovery.sandbox) && !is_background
-              ? withE2BSandboxLeaseHeartbeat(recovery.sandbox, () =>
-                  executeWithLocalRelayRecovery(recovery.sandbox),
-                )
-              : executeWithLocalRelayRecovery(recovery.sandbox));
+            return await recoverCloudSandbox(sandbox, healthError);
           }
           const blockedAfterReadiness = unavailableResult();
           if (blockedAfterReadiness) return blockedAfterReadiness;
         }
 
-        return await (isE2BSandbox(sandbox) && !is_background
-          ? withE2BSandboxLeaseHeartbeat(sandbox, () =>
-              executeWithLocalRelayRecovery(sandbox),
-            )
-          : executeWithLocalRelayRecovery(sandbox));
+        try {
+          return await (isE2BSandbox(sandbox) && !is_background
+            ? withE2BSandboxLeaseHeartbeat(sandbox, () =>
+                executeWithLocalRelayRecovery(sandbox, usedCachedReadiness),
+              )
+            : executeWithLocalRelayRecovery(sandbox, usedCachedReadiness));
+        } catch (error) {
+          if (error instanceof CachedReadinessPreDispatchError) {
+            return await recoverCloudSandbox(sandbox, error.causeError);
+          }
+          throw error;
+        }
 
         /**
          * Cloud services must outlive E2B's per-command deadline, which kills
@@ -963,6 +988,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           effectiveCommand: string,
           envs: Record<string, string> | undefined,
           writeTerminal: (output: string) => Promise<void>,
+          allowCachedReadinessRecovery: boolean,
         ): Promise<TerminalCommandResult> {
           if (abortSignal?.aborted) {
             return {
@@ -1001,6 +1027,14 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               { maxRetries: 3, signal: abortSignal, logger: () => {} },
             );
           } catch (error) {
+            invalidateSandboxReadiness(sandboxInstance);
+            if (
+              allowCachedReadinessRecovery &&
+              !abortSignal?.aborted &&
+              isPreDispatchSandboxUnavailableError(error)
+            ) {
+              throw new CachedReadinessPreDispatchError(error);
+            }
             capture("failed", null);
             const message = error instanceof Error ? error.message : "unknown";
             return {
@@ -1011,6 +1045,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               },
             };
           }
+          markSandboxReady(sandboxInstance);
           capture(
             started.kind,
             started.kind === "cap_reached" ? started.running.length : null,
@@ -1041,10 +1076,29 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           };
         }
 
-        async function executeCommand(sandboxInstance: typeof sandbox) {
-          const agentBrowserEnv = isE2BSandbox(sandboxInstance)
-            ? await prepareBrowserEnv(sandboxInstance, command)
-            : undefined;
+        async function executeCommand(
+          sandboxInstance: typeof sandbox,
+          allowCachedReadinessRecovery = false,
+        ) {
+          let agentBrowserEnv: Record<string, string> | undefined;
+          if (isE2BSandbox(sandboxInstance)) {
+            try {
+              agentBrowserEnv = await prepareBrowserEnv(
+                sandboxInstance,
+                command,
+              );
+            } catch (error) {
+              if (
+                allowCachedReadinessRecovery &&
+                !abortSignal?.aborted &&
+                isPreDispatchSandboxUnavailableError(error)
+              ) {
+                invalidateSandboxReadiness(sandboxInstance);
+                throw new CachedReadinessPreDispatchError(error);
+              }
+              throw error;
+            }
+          }
           captureAgentBrowserUsage({
             context,
             command,
@@ -1096,6 +1150,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               buildEffectiveCommand(),
               agentBrowserEnv,
               createTerminalWriter,
+              allowCachedReadinessRecovery,
             );
             return {
               ...detached,
@@ -1113,8 +1168,8 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             const commandAbortController = new AbortController();
             let cancelCentrifugoCommand: (() => Promise<boolean>) | null = null;
             let runPromise: Promise<{
-              stdout: string;
-              stderr: string;
+              stdout: string | undefined;
+              stderr: string | undefined;
               exitCode: number;
               pid?: number;
             }> | null = null;
@@ -1551,15 +1606,19 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                 // cannot provide identity while a command is still running.
                 // Start it through the SDK's background handle, retain that
                 // exact handle/PID for lifecycle operations, then wait here
-                // to preserve foreground behavior for the caller.
-                const started = (await retryWithBackoff(
+                // to preserve foreground behavior for the caller. The
+                // terminal handler already receives every chunk through the
+                // callbacks and bounds it; the SDK's default copy would grow
+                // without limit, including after a timeout returns.
+                const started = await retryWithBackoff(
                   () =>
                     sandboxInstance.commands.run(effectiveCommand, {
                       ...runOptions,
                       background: true,
+                      retainOutput: false,
                     }),
                   retryOptions,
-                )) as unknown as E2BCommandHandle;
+                );
                 execution = started;
                 processId = started.pid;
                 commandHandle?.setPid(started.pid);
@@ -1585,6 +1644,9 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               .then(async (exec) => {
                 abortSignal?.removeEventListener("abort", onAbort);
                 execution = exec;
+                if (isE2BSandbox(sandboxInstance)) {
+                  markSandboxReady(sandboxInstance);
+                }
 
                 if (exec?.pid) {
                   processId = exec.pid;
@@ -1681,6 +1743,28 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               })
               .catch(async (error) => {
                 abortSignal?.removeEventListener("abort", onAbort);
+                const recoverCachedReadiness =
+                  !resolved &&
+                  isE2BSandbox(sandboxInstance) &&
+                  allowCachedReadinessRecovery &&
+                  execution === null &&
+                  !abortSignal?.aborted &&
+                  !(error instanceof CommandExitError) &&
+                  isPreDispatchSandboxUnavailableError(error);
+                if (recoverCachedReadiness) {
+                  resolved = true;
+                  invalidateSandboxReadiness(sandboxInstance);
+                  if (handler) handler.cleanup();
+                  if (commandSession && !commandSessionExposed) {
+                    await ptySessionManager.forget(
+                      ptyScopeId,
+                      commandSession.sessionId,
+                      { skipCheckpoint: true },
+                    );
+                  }
+                  reject(new CachedReadinessPreDispatchError(error));
+                  return;
+                }
                 if (resumableTimeoutObserved && isE2BSandbox(sandboxInstance)) {
                   observeTerminalTimeoutRecovery(
                     context.onSandboxResourceMetrics,
@@ -1706,6 +1790,9 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                   await forgetUnexposedCommandSession();
                   // Handle CommandExitError as a valid result (non-zero exit code)
                   if (error instanceof CommandExitError) {
+                    if (isE2BSandbox(sandboxInstance)) {
+                      markSandboxReady(sandboxInstance);
+                    }
                     const finalResult = handler
                       ? handler.getResult(processId ?? undefined)
                       : { output: "" };
@@ -1778,6 +1865,9 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                       },
                     });
                   } else {
+                    if (isE2BSandbox(sandboxInstance)) {
+                      invalidateSandboxReadiness(sandboxInstance);
+                    }
                     reject(error);
                   }
                 } else {

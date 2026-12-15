@@ -30,6 +30,82 @@ const sandboxHealthLogger = createRetryLogger("sandbox-health");
 const CPU_WARNING_THRESHOLD = 95; // percentage
 const MEM_WARNING_THRESHOLD = 90; // percentage
 const FAILURE_METRICS_TIMEOUT_MS = 1000;
+export const SANDBOX_READINESS_CACHE_TTL_MS = 60_000;
+export const SANDBOX_METRICS_SAMPLE_INTERVAL_MS = 60_000;
+
+const lastReadyAt = new WeakMap<object, number>();
+const lastMetricsSampledAt = new WeakMap<object, number>();
+const metricsRefreshInFlight = new WeakMap<object, Promise<void>>();
+
+/** Record that an E2B sandbox just proved responsive to command execution. */
+export function markSandboxReady(sandbox: AnySandbox): void {
+  if (!isE2BSandbox(sandbox)) return;
+  lastReadyAt.set(sandbox, Date.now());
+}
+
+/** Clear cached readiness and metrics timestamps after failure or client reset. */
+export function invalidateSandboxReadiness(
+  sandbox: AnySandbox | null | undefined,
+): void {
+  if (!sandbox || typeof sandbox !== "object") return;
+  lastReadyAt.delete(sandbox);
+  lastMetricsSampledAt.delete(sandbox);
+}
+
+/** True when this E2B SDK instance verified command readiness within the cache TTL. */
+export function isSandboxRecentlyReady(sandbox: AnySandbox): boolean {
+  if (!isE2BSandbox(sandbox)) return false;
+  return (
+    Date.now() - (lastReadyAt.get(sandbox) ?? -Infinity) <
+    SANDBOX_READINESS_CACHE_TTL_MS
+  );
+}
+
+function reportMetricsSample(
+  metrics: (SandboxResourceMetrics & { warning: string | null }) | null,
+  onResourceMetrics?: SandboxResourceMetricsObserver,
+): void {
+  if (metrics) {
+    notifyResourceObserver(onResourceMetrics, {
+      kind: "health_sample",
+      source: "pre_command_health_check",
+      metrics: stripWarning(metrics)!,
+    });
+  }
+  if (metrics?.warning) {
+    console.warn(
+      `[Sandbox Health] Resource pressure detected: ${metrics.warning}`,
+    );
+  }
+}
+
+function sampleMetricsInBackground(
+  sandbox: AnySandbox,
+  onResourceMetrics?: SandboxResourceMetricsObserver,
+): void {
+  if (!onResourceMetrics || !isE2BSandbox(sandbox)) return;
+  if (
+    Date.now() - (lastMetricsSampledAt.get(sandbox) ?? -Infinity) <
+    SANDBOX_METRICS_SAMPLE_INTERVAL_MS
+  ) {
+    return;
+  }
+  if (metricsRefreshInFlight.has(sandbox)) return;
+  lastMetricsSampledAt.set(sandbox, Date.now());
+  const sample = checkSandboxMetrics(sandbox)
+    .then((metrics) => {
+      reportMetricsSample(metrics, onResourceMetrics);
+    })
+    .catch(() => {
+      // Background metrics sampling must never disrupt command execution.
+    })
+    .finally(() => {
+      if (metricsRefreshInFlight.get(sandbox) === sample) {
+        metricsRefreshInFlight.delete(sandbox);
+      }
+    });
+  metricsRefreshInFlight.set(sandbox, sample);
+}
 
 /**
  * Check sandbox resource metrics and return a diagnostic summary.
@@ -244,6 +320,14 @@ export async function waitForSandboxReady(
   onResourceMetrics?: SandboxResourceMetricsObserver,
   readinessStage: SandboxReadinessStage = "initial",
 ): Promise<void> {
+  if (readinessStage === "reconnect") {
+    invalidateSandboxReadiness(sandbox);
+  } else if (isSandboxRecentlyReady(sandbox)) {
+    signal?.throwIfAborted();
+    sampleMetricsInBackground(sandbox, onResourceMetrics);
+    return;
+  }
+
   try {
     await retryWithBackoff(
       async () => {
@@ -264,19 +348,9 @@ export async function waitForSandboxReady(
             // Check resource metrics for early warning without making metrics
             // availability part of the readiness decision.
             const metrics = await checkSandboxMetrics(sandbox);
-            if (metrics) {
-              observedMetrics = true;
-              notifyResourceObserver(onResourceMetrics, {
-                kind: "health_sample",
-                source: "pre_command_health_check",
-                metrics: stripWarning(metrics)!,
-              });
-            }
-            if (metrics?.warning) {
-              console.warn(
-                `[Sandbox Health] Resource pressure detected: ${metrics.warning}`,
-              );
-            }
+            lastMetricsSampledAt.set(sandbox, Date.now());
+            if (metrics) observedMetrics = true;
+            reportMetricsSample(metrics, onResourceMetrics);
           }
         }
 
@@ -293,18 +367,8 @@ export async function waitForSandboxReady(
           // after that succeeds so a paused state is not treated as a failure.
           if (isE2BSandbox(sandbox) && !observedMetrics) {
             const metrics = await checkSandboxMetrics(sandbox);
-            if (metrics) {
-              notifyResourceObserver(onResourceMetrics, {
-                kind: "health_sample",
-                source: "pre_command_health_check",
-                metrics: stripWarning(metrics)!,
-              });
-            }
-            if (metrics?.warning) {
-              console.warn(
-                `[Sandbox Health] Resource pressure detected: ${metrics.warning}`,
-              );
-            }
+            lastMetricsSampledAt.set(sandbox, Date.now());
+            reportMetricsSample(metrics, onResourceMetrics);
           }
         } catch (error) {
           // Enrich error with metrics context for debugging
@@ -346,7 +410,9 @@ export async function waitForSandboxReady(
         signal,
       },
     );
+    markSandboxReady(sandbox);
   } catch (error) {
+    invalidateSandboxReadiness(sandbox);
     const wasAborted =
       signal?.aborted ||
       (error instanceof DOMException && error.name === "AbortError");

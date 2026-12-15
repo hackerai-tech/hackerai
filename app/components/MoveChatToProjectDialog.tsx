@@ -114,7 +114,9 @@ export function MoveChatToProjectDialog({
                 ) : (
                   <Folder className="size-4 shrink-0" />
                 )}
-                <span className="truncate">{project.name}</span>
+                <span className="truncate" dir="auto">
+                  {project.name}
+                </span>
               </Button>
             ))
           )}

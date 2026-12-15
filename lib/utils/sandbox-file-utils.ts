@@ -189,6 +189,9 @@ type SandboxUploadFailureDetail = {
   acquisitionStage?: CloudAcquisitionStage;
   /** Retrying cannot connect this workspace; it needs the recovery flow. */
   workspaceRecoveryRequired?: true;
+  /** User guidance only: E2B could not open the null device to start the
+   * readiness probe, so retrying the same workspace does not help. */
+  readinessStartNullDeviceMissing?: true;
   errorCode?: string;
   errorHttpStatus?: number;
   errorRequestId?: string;
@@ -1931,6 +1934,31 @@ const uploadSandboxFilesOnce = async (
   options?: UploadSandboxFilesOptions,
   stagingAttempt: "initial" | "reconnect_retry" = "initial",
 ): Promise<SandboxUploadResult> => {
+  // Unconfirmed cleanup must escape before normal staging diagnostics or
+  // retries. Only the Cloud adapter records a cancellation receipt. For a
+  // concurrent batch report the one error we propagate, once.
+  const reportCleanup = (error: unknown, phase: "readiness" | "transfer") => {
+    const receipt = getAttachmentCommandFailureContext(error);
+    const outcome = receipt?.attachment_command_cleanup_outcome;
+    if (
+      receipt?.attachment_command_stage !== "cancel" ||
+      (outcome !== "failed" && outcome !== "invalid_receipt")
+    )
+      return;
+    logSandboxUploadEvent(
+      "sandbox_attachment_cleanup_unconfirmed",
+      sandbox,
+      options,
+      {
+        staging_attempt: stagingAttempt,
+        cleanup_phase: phase,
+        attachment_command_cleanup_outcome: outcome,
+        cancellation_requested: options?.signal?.aborted === true,
+      },
+      "warn",
+    );
+  };
+
   // Concurrent attachments share a cap; diagnostics must not amplify a failure.
   const probeBudget = { remaining: 3 };
   let readinessFailure: unknown;
@@ -1938,6 +1966,8 @@ const uploadSandboxFilesOnce = async (
   try {
     await checkAttachmentReadiness(sandbox, options?.signal);
   } catch (error) {
+    if (error instanceof AttachmentCommandCleanupError)
+      reportCleanup(error, "readiness");
     throwIfAttachmentAborted(options?.signal, error);
     readinessFailure = error;
     readinessFailed = true;
@@ -1965,7 +1995,10 @@ const uploadSandboxFilesOnce = async (
       result.status === "rejected" &&
       result.reason instanceof AttachmentCommandCleanupError,
   );
-  if (cleanupFailure?.status === "rejected") throw cleanupFailure.reason;
+  if (cleanupFailure?.status === "rejected") {
+    reportCleanup(cleanupFailure.reason, "transfer");
+    throw cleanupFailure.reason;
+  }
   options?.signal?.throwIfAborted();
   // The caller's budget ends this admission; it is not a per-file failure to
   // report, fall back from or retry after reconnecting.
@@ -2029,6 +2062,11 @@ const uploadSandboxFilesOnce = async (
       commandFailure.attachment_command_error_kind === "other"
         ? classifyE2BReadinessMissingPath(readinessFailure)
         : undefined;
+    if (
+      readinessMissingPath === "dev_null" &&
+      commandFailure?.attachment_command_handle_acquired === false
+    )
+      primaryFailure.readinessStartNullDeviceMissing = true;
     // Only the readiness probe's own SDK start timeout: no PID, so no exit.
     const readinessStartTimeoutOrigin =
       readinessFailed &&
@@ -2346,6 +2384,8 @@ export const getSandboxUploadUserMessage = (
     case "attachment_write_failed":
       return "The computer could not save the attachment. Check available disk space and filesystem permissions, then try again.";
     default: {
+      if (primaryFailure?.readinessStartNullDeviceMissing)
+        return "Your Cloud workspace couldn’t start the attachment check. Contact HackerAI support and include the chat link.";
       if (
         result.failureDetails?.[0]?.phase === "acquisition" &&
         result.failureDetails[0].sandboxReadinessReason === "connection_error"

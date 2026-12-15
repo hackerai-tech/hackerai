@@ -2,6 +2,7 @@ jest.mock("server-only", () => ({}), { virtual: true });
 
 import { uploadSandboxFiles, type SandboxFile } from "../sandbox-file-utils";
 import { AttachmentCommandCleanupError } from "@/lib/ai/tools/utils/attachment-command";
+import { phLogger } from "@/lib/posthog/server";
 
 const file: SandboxFile = {
   kind: "url",
@@ -9,6 +10,13 @@ const file: SandboxFile = {
   localPath: "/home/user/upload/input.txt",
 };
 const ok = { stdout: "", stderr: "", exitCode: 0 };
+
+const logContext = {
+  service: "agent-long",
+  requestId: "test-run",
+  userId: "test-user",
+  chatId: "test-chat",
+} as const;
 
 it("does not retry or reconnect after failed-wait cleanup cannot be confirmed", async () => {
   const waitFailure = Object.assign(
@@ -45,11 +53,25 @@ it("does not retry or reconnect after failed-wait cleanup cannot be confirmed", 
   };
   const acquire = jest.fn(async () => sandbox);
   const error = await uploadSandboxFiles([file], acquire, {
+    logContext,
     signal: new AbortController().signal,
     retryAfterReconnectOnTransientFailure: true,
   }).catch((error) => error);
   expect(error).toBeInstanceOf(AttachmentCommandCleanupError);
   expect(error.cause).toBe(killFailure);
+  expect(phLogger.event).toHaveBeenCalledWith(
+    "sandbox_attachment_cleanup_unconfirmed",
+    expect.objectContaining({
+      trigger_run_id: "test-run",
+      staging_attempt: "initial",
+      cleanup_phase: "transfer",
+      attachment_command_cleanup_outcome: "failed",
+      cancellation_requested: false,
+    }),
+  );
+  expect(JSON.stringify(jest.mocked(phLogger.event).mock.calls)).not.toMatch(
+    /cleanup request failed|input\.txt|deadline_exceeded/,
+  );
   expect(acquire).toHaveBeenCalledTimes(1);
   expect(sandbox.commands.run).toHaveBeenCalledTimes(2);
   expect(sandbox.commands.kill).toHaveBeenCalledWith(42, {
@@ -69,6 +91,7 @@ function deferred<T>() {
 }
 
 beforeEach(() => {
+  jest.spyOn(phLogger, "event").mockImplementation(() => {});
   jest.spyOn(console, "warn").mockImplementation(() => {});
   jest.spyOn(console, "error").mockImplementation(() => {});
 });
@@ -251,6 +274,30 @@ it.each(["url", "localPath"] as const)(
   },
 );
 
+it("does not attribute a failed local cancellation to Cloud cleanup", async () => {
+  const controller = new AbortController();
+  const failure = new Error("local relay unavailable");
+  const sandbox = {
+    sandboxKind: "centrifugo",
+    commands: {
+      run: jest.fn(async () => {
+        controller.abort();
+        throw failure;
+      }),
+    },
+  };
+  await expect(
+    uploadSandboxFiles([file], async () => sandbox, {
+      signal: controller.signal,
+      logContext,
+    }),
+  ).rejects.toMatchObject({
+    name: "AttachmentCommandCleanupError",
+    cause: failure,
+  });
+  expect(phLogger.event).not.toHaveBeenCalled();
+});
+
 it("preserves a failed E2B kill instead of claiming confirmed cancellation", async () => {
   const controller = new AbortController();
   const started = deferred<void>();
@@ -272,10 +319,18 @@ it("preserves a failed E2B kill instead of claiming confirmed cancellation", asy
   };
   const pending = uploadSandboxFiles([file], async () => sandbox, {
     signal: controller.signal,
+    logContext,
   });
   await started.promise;
   controller.abort();
   await expect(pending).rejects.toBeInstanceOf(AttachmentCommandCleanupError);
+  expect(phLogger.event).toHaveBeenCalledWith(
+    "sandbox_attachment_cleanup_unconfirmed",
+    expect.objectContaining({
+      cleanup_phase: "readiness",
+      cancellation_requested: true,
+    }),
+  );
   expect(sandbox.commands.kill).toHaveBeenCalledWith(42, {
     requestTimeoutMs: 5000,
   });

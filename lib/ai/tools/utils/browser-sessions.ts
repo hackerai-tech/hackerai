@@ -106,9 +106,9 @@ export type ProtectedBrowserActionResult = {
   error?: string;
 };
 
-// The native daemon closes a browser after 15 idle minutes, well inside the
-// owner's lifetime. Only states where a human holds the page are kept alive.
-const HANDOFF_KEEPALIVE_INTERVAL_MS = 5 * 60 * 1000;
+// The native daemon closes an idle browser after AGENT_BROWSER_IDLE_TIMEOUT_MS
+// (6 minutes). Ping every 2 minutes while a human holds the page for a 3x margin.
+export const HANDOFF_KEEPALIVE_INTERVAL_MS = 2 * 60 * 1000;
 const HANDOFF_KEEPALIVE_STATES = new Set(["waiting", "human", "recovery"]);
 
 // The abandonment close is idempotent; retry only it, never browser/tool work.
@@ -371,7 +371,16 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   }
 
   hasHandoffScope(): boolean {
-    return !!this.handoffScope;
+    if (!this.handoffScope) return false;
+    if (this.closed || this.abandoned || Date.now() < this.expiresAt)
+      return true;
+
+    // Approval can outlast ownership after guardTools has admitted a command.
+    // Keep prepare's final stop for registered or still-registering sessions.
+    // Without either, no handoff can start and ordinary commands may continue.
+    return Array.from(this.sessions.values()).some(
+      (session) => session.registered || session.registration !== undefined,
+    );
   }
 
   /** A completion repair may only wait on this owner's already-live browser. */
@@ -569,7 +578,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     const sandboxId = sandbox.sandboxId;
     if (!sandboxId)
       throw new Error("Browser session sandbox identity is unavailable.");
-    const gate = this.hasHandoffScope();
+    const gate = !!this.handoffScope;
     let session = this.sessions.get(sandboxId);
     if (!session) {
       // Publish the preparation promise before awaiting sandbox I/O, so two

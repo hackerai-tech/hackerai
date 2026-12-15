@@ -319,7 +319,7 @@ export function SchedulesPage() {
   ) {
     setPending(schedule.id);
     try {
-      const result = await updateFindingReport(kind, schedule.id);
+      const result = await updateFindingReport(kind, schedule);
       await mutate();
       if (result.at) setOpenReport({ id: schedule.id, at: result.at });
       const chatId = result.chatId;

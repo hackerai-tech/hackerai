@@ -50,7 +50,7 @@ export function useFindingReportRun(id: string, at: number) {
 
 export async function updateFindingReport(
   action: "save" | "pause" | "resume" | "run" | "archive" | "delete",
-  id?: string,
+  target?: string | Pick<ReportSchedule, "id" | "revision">,
   definition?: ScheduleDraft,
   /** Saves a retest reminder for this finding instead of a report. */
   findingId?: string,
@@ -63,7 +63,11 @@ export async function updateFindingReport(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         action,
-        id,
+        id: typeof target === "string" ? target : target?.id,
+        revision:
+          action === "resume" && typeof target === "object"
+            ? target.revision
+            : undefined,
         definition: definition && schedule,
         findingId,
         ...(prompt !== undefined && { prompt }),

@@ -198,19 +198,31 @@ describe("security validation subagent runtime contracts", () => {
     );
   });
 
-  it("inherits the parent's model and promotes one-way for image results", () => {
+  it("routes subagent models with complexity and tier forwarding and promotes one-way for image results", () => {
     const tools = read("lib/ai/tools/subagent-tools.ts");
     const child = read("trigger/subagent.ts");
-    expect(tools).toContain("selectedModel: resolveInitialSubagentModel");
+    const parent = read("trigger/agent-long.ts");
+    expect(tools).toContain("resolveInitialSubagentModel({");
+    expect(tools).toContain("resolveInitialSubagentModelOverride(");
     expect(tools).toContain("parentModel: config.parentModel");
-    expect(read("trigger/agent-long.ts")).toContain(
-      "parentModel: selectedModel,",
+    expect(tools).toContain("parentSelectedModel: config.parentSelectedModel");
+    expect(tools).toContain("complexity: parsed.complexity");
+    expect(tools).toContain(
+      "selectedModelOverride: resolvedSubagentModelOverride",
     );
+    expect(parent).toContain("parentModel: parentSubagentModel,");
+    expect(parent).toContain(
+      "parentSelectedModel: parentSubagentSelectedModel,",
+    );
+    expect(parent).toContain("activeAbliteratedExperiment.baselineModel");
     expect(tools).toContain("billingPolicy: config.billingPolicy");
-    expect(read("trigger/agent-long.ts")).toMatch(
+    expect(parent).toMatch(
       /billingPolicy:\s*subagentBillingPolicyFromParent\(extraUsageConfig\)/,
     );
     expect(child).toMatch(/applySubagentBillingPolicy\(\s*billingPolicy,/);
+    expect(child).toContain("row.selected_model_override");
+    expect(child).toContain("selectedModelOverride,");
+    expect(child).toContain("selectedModel: selectedModelOverride,");
     expect(child).toContain("toolResultsContainImageViewResult");
     expect(child).toContain("resolveSubagentModelForImageToolResults");
     expect(child).toContain("getGuardedLanguageModel(");

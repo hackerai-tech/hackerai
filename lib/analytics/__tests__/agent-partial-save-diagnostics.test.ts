@@ -584,7 +584,7 @@ describe("partial-save writer source", () => {
     // The queued write is gated (skipped once Convex holds the saved reply), but
     // its only network path is still the diagnostic wrapper.
     expect(chatSource).toMatch(
-      /agentLongPartialSavesRef\.current\.save\(\s*chatId,\s*saveKey,\s*createGatedAgentPartialSaveWrite\(\{\s*isPersisted: isAlreadyPersisted,\s*write: async \(\) =>\s*fetchAgentPartialSaveWithDiagnostic\(\s*AGENT_PARTIAL_SAVE_ENDPOINT,\s*\{\s*method: "POST",\s*headers: \{ "Content-Type": "application\/json" \},\s*body: requestBody,\s*\}\s*\),\s*\}\),\s*\);/,
+      /agentLongPartialSavesRef\.current\.save\(\s*chatId,\s*saveKey,\s*createGatedAgentPartialSaveWrite\(\{\s*isPersisted: isAlreadyPersisted,\s*write: async \(\) =>\s*fetchAgentPartialSaveWithDiagnostic\(\s*AGENT_PARTIAL_SAVE_ENDPOINT,\s*\{\s*method: "POST",\s*headers: \{\s*"Content-Type": "application\/json",\s*\[AGENT_PARTIAL_SAVE_ORIGIN_HEADER\]: finishOrigin,\s*\.\.\.\(finishOrigin === "persisted_run_detached" &&\s*detachedChatState && \{\s*\[AGENT_DETACHED_CHAT_STATE_HEADER\]: detachedChatState,\s*\}\),\s*\},\s*body: requestBody,\s*\}\s*\),\s*\}\),\s*\);/,
     );
     expect(
       chatSource.match(/fetchAgentPartialSaveWithDiagnostic\(/g),

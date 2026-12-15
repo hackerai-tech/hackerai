@@ -3,6 +3,7 @@ const mockMutation = jest.fn();
 jest.mock("../convex-client", () => ({
   getConvexClient: () => ({ mutation: mockMutation }),
 }));
+import { randomBytes } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import {
   decodeModelHistoryPayload,
@@ -14,6 +15,7 @@ import {
 } from "../model-history";
 import {
   MODEL_HISTORY_MAX_BYTES,
+  MODEL_HISTORY_MAX_DECOMPRESSED_BYTES,
   parseModelHistory,
   type ModelHistorySnapshot,
 } from "@/lib/chat/model-history";
@@ -78,14 +80,73 @@ it.each([
   ).resolves.toBe(expected);
 });
 
-it("reports the local size limit without calling storage", async () => {
+it("checks the 700KB storage cap after gzip, allowing compressible >700KB snapshots while rejecting incompressible or >4MB ones", async () => {
+  // 1. Compressible snapshot >700KB raw JSON that gzips well below 700KB wire limit.
+  const largeCompressible: ModelHistorySnapshot = {
+    version: 1,
+    identity: "sha256:large-compressible",
+    source: ["d1"],
+    system: "system",
+    messages: [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "text",
+            text: 'HTTP/1.1 200 OK\nContent-Type: application/json\n{"endpoint":"/api/v1/items","status":"ok"}\n'.repeat(
+              12_000,
+            ),
+          },
+        ],
+      },
+    ],
+  };
+  const largeRawBytes = Buffer.byteLength(
+    JSON.stringify(largeCompressible),
+    "utf8",
+  );
+  expect(largeRawBytes).toBeGreaterThan(MODEL_HISTORY_MAX_BYTES);
+  expect(largeRawBytes).toBeLessThan(MODEL_HISTORY_MAX_DECOMPRESSED_BYTES);
+
+  let storedPayload: string | null = null;
+  mockMutation.mockImplementationOnce(async (_ref, args) => {
+    storedPayload = args.payload;
+    return true;
+  });
+
+  await expect(
+    saveModelHistory("chat", "user", 1, 1, largeCompressible),
+  ).resolves.toBe("saved");
+  expect(storedPayload).toBeTruthy();
+  expect(Buffer.byteLength(storedPayload!, "utf8")).toBeLessThan(
+    MODEL_HISTORY_MAX_BYTES,
+  );
+  mockMutation.mockResolvedValueOnce({ revision: 2, payload: storedPayload });
+  const loaded = await loadModelHistory("chat", "user");
+  expect(parseModelHistory(loaded?.payload ?? null)).toEqual(largeCompressible);
+
+  // 2. High-entropy snapshot whose post-gzip wire payload still exceeds 700KB.
+  mockMutation.mockReset();
+  const incompressible = randomBytes(600_000).toString("base64");
   await expect(
     saveModelHistory("chat", "user", 1, 1, {
       version: 1,
       identity: "test",
       source: [],
       messages: [],
-      system: "x".repeat(MODEL_HISTORY_MAX_BYTES),
+      system: incompressible,
+    }),
+  ).resolves.toBe("too_large");
+  expect(mockMutation).not.toHaveBeenCalled();
+
+  // 3. Compressible snapshot exceeding the 4MB decompressed cap is rejected locally.
+  await expect(
+    saveModelHistory("chat", "user", 1, 1, {
+      version: 1,
+      identity: "test",
+      source: [],
+      messages: [],
+      system: "x".repeat(MODEL_HISTORY_MAX_DECOMPRESSED_BYTES),
     }),
   ).resolves.toBe("too_large");
   expect(mockMutation).not.toHaveBeenCalled();
@@ -171,16 +232,16 @@ it("reads legacy uncompressed string rows transparently", async () => {
   expect(parseModelHistory(loaded?.payload ?? null)).toEqual(legacy);
 });
 
-it("fails closed on corrupt gz1 strings or gzip payloads expanding past MODEL_HISTORY_MAX_BYTES", () => {
+it("fails closed on corrupt gz1 strings or gzip payloads expanding past MODEL_HISTORY_MAX_DECOMPRESSED_BYTES", () => {
   expect(
     decodeModelHistoryPayload(`${MODEL_HISTORY_GZIP_PREFIX}H4sI/wDe/w==`),
   ).toBeNull();
 
-  // Highly compressible payload exceeding MODEL_HISTORY_MAX_BYTES uncompressed
+  // Highly compressible payload exceeding MODEL_HISTORY_MAX_DECOMPRESSED_BYTES uncompressed
   const bombBuf = gzipSync(
-    Buffer.alloc(MODEL_HISTORY_MAX_BYTES + 10_000, 0x41),
+    Buffer.alloc(MODEL_HISTORY_MAX_DECOMPRESSED_BYTES + 10_000, 0x41),
   );
   const bombEncoded = `${MODEL_HISTORY_GZIP_PREFIX}${bombBuf.toString("base64")}`;
-  expect(bombEncoded.length).toBeLessThan(15_000);
+  expect(bombEncoded.length).toBeLessThan(20_000);
   expect(decodeModelHistoryPayload(bombEncoded)).toBeNull();
 });

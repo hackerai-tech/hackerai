@@ -49,6 +49,7 @@ describe("resolveSignedIdentityEntitlements on a deployment without Stripe", () 
   afterEach(() => {
     process.env.STRIPE_SECRET_KEY = billedKey;
     delete process.env.SELF_HOSTED_PLAN;
+    delete process.env.SELF_HOSTED_MODE;
   });
 
   it("keeps a Free token Free when only the Stripe key is missing", async () => {
@@ -60,6 +61,7 @@ describe("resolveSignedIdentityEntitlements on a deployment without Stripe", () 
   it("lets a Free token use Pro features without reading billing records", async () => {
     delete process.env.STRIPE_SECRET_KEY;
     process.env.SELF_HOSTED_PLAN = "pro";
+    process.env.SELF_HOSTED_MODE = "true";
     const reader = readerWith({});
 
     await expect(resolve(freeIdentity(), reader)).resolves.toEqual([
@@ -71,6 +73,7 @@ describe("resolveSignedIdentityEntitlements on a deployment without Stripe", () 
   it("keeps a Free token Free when SELF_HOSTED_PLAN is free", async () => {
     delete process.env.STRIPE_SECRET_KEY;
     process.env.SELF_HOSTED_PLAN = "free";
+    process.env.SELF_HOSTED_MODE = "true";
 
     await expect(resolve(freeIdentity(), readerWith({}))).resolves.toEqual([]);
   });

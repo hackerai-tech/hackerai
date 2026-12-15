@@ -2518,6 +2518,7 @@ export const createChatHandler = () => {
                                     ? "error"
                                     : "success";
                                 captureAgentCompletionAnalytics({
+                                  flashExposure: state.flashExposure,
                                   responseMessageId: retryMessageId,
                                   cacheHistoryTelemetry:
                                     state.cacheHistoryTelemetry,
@@ -2617,17 +2618,21 @@ export const createChatHandler = () => {
                                     await observeFinish(
                                       "update_chat",
                                       () =>
-                                        updateChat({
-                                          chatId,
-                                          title: generatedTitle,
-                                          finishReason:
-                                            state.streamFinishReason,
-                                          todos: mergedTodos,
-                                          defaultModelSlug: mode,
-                                          sandboxType:
-                                            sandboxManager.getEffectivePreference(),
-                                          selectedModel: selectedModelOverride,
-                                        }),
+                                        updateChat(
+                                          {
+                                            chatId,
+                                            title: generatedTitle,
+                                            finishReason:
+                                              state.streamFinishReason,
+                                            todos: mergedTodos,
+                                            defaultModelSlug: mode,
+                                            sandboxType:
+                                              sandboxManager.getEffectivePreference(),
+                                            selectedModel:
+                                              selectedModelOverride,
+                                          },
+                                          { phase: "provider_retry", outcome },
+                                        ),
                                       "provider_retry",
                                     );
                                   } else {
@@ -2970,6 +2975,7 @@ export const createChatHandler = () => {
                         ? "error"
                         : "success";
                     captureAgentCompletionAnalytics({
+                      flashExposure: state.flashExposure,
                       responseMessageId: assistantMessageId,
                       cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                       usageMeasurement:
@@ -3076,16 +3082,19 @@ export const createChatHandler = () => {
                         await observeFinish(
                           "update_chat",
                           () =>
-                            updateChat({
-                              chatId,
-                              title: generatedTitle,
-                              finishReason: state.streamFinishReason,
-                              todos: mergedTodos,
-                              defaultModelSlug: mode,
-                              sandboxType:
-                                sandboxManager.getEffectivePreference(),
-                              selectedModel: selectedModelOverride,
-                            }),
+                            updateChat(
+                              {
+                                chatId,
+                                title: generatedTitle,
+                                finishReason: state.streamFinishReason,
+                                todos: mergedTodos,
+                                defaultModelSlug: mode,
+                                sandboxType:
+                                  sandboxManager.getEffectivePreference(),
+                                selectedModel: selectedModelOverride,
+                              },
+                              { phase: "primary", outcome },
+                            ),
                           "primary",
                         );
                         logStep("update_chat", stepStart);

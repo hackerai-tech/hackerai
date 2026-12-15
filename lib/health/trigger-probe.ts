@@ -41,8 +41,26 @@ const terminalFailures = new Set([
   "TIMED_OUT",
 ]);
 
+export type ProbeRequestFailure = {
+  probe_request_stage_v1: "dispatch" | "status";
+  probe_status_poll_v1?: "first" | "later";
+  probe_status_4xx_v1?: "not_found" | "access_denied" | "other";
+  probe_failure_kind_v1:
+    "fetch" | "http_429" | "http_4xx" | "http_5xx" | "http_other" | "body";
+};
+
+function httpFailure(
+  status: number,
+): ProbeRequestFailure["probe_failure_kind_v1"] {
+  if (status === 429) return "http_429";
+  if (status >= 400 && status < 500) return "http_4xx";
+  if (status >= 500 && status < 600) return "http_5xx";
+  return "http_other";
+}
+
 export async function runProbe(
   config: TriggerHealthConfig,
+  onUnavailable?: (failure: ProbeRequestFailure) => void,
 ): Promise<ProbeResult> {
   const checkedAt = new Date().toISOString();
   const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
@@ -52,7 +70,13 @@ export async function runProbe(
     "content-type": "application/json",
   };
   if (config.branch) headers["x-trigger-branch"] = config.branch;
+  let pending: ProbeRequestFailure | undefined;
+  let statusPoll: "first" | "later" = "first";
   const request = async (path: string, body?: unknown) => {
+    pending = {
+      probe_request_stage_v1: body ? "dispatch" : "status",
+      probe_failure_kind_v1: "fetch",
+    };
     const response = await fetch(new URL(path, config.baseURL), {
       method: body ? "POST" : "GET",
       headers,
@@ -61,8 +85,27 @@ export async function runProbe(
       redirect: "error",
       ...(body ? { body: JSON.stringify(body) } : {}),
     });
-    if (!response.ok) throw new Error("probe_api_unavailable");
-    return response.json();
+    if (!response.ok) {
+      const { status } = response;
+      pending.probe_failure_kind_v1 = httpFailure(status);
+      if (
+        pending.probe_request_stage_v1 === "status" &&
+        pending.probe_failure_kind_v1 === "http_4xx"
+      ) {
+        pending.probe_status_poll_v1 = statusPoll;
+        pending.probe_status_4xx_v1 =
+          status === 404
+            ? "not_found"
+            : status === 401 || status === 403
+              ? "access_denied"
+              : "other";
+      }
+      throw new Error("probe_api_unavailable");
+    }
+    pending.probe_failure_kind_v1 = "body";
+    const data = await response.json();
+    pending = undefined;
+    return data;
   };
   try {
     const triggered = z
@@ -98,10 +141,18 @@ export async function runProbe(
       if (terminalFailures.has(run.status)) {
         return { status: "failing", checkedAt, error: "trigger_probe_failed" };
       }
+      statusPoll = "later";
       await sleep(2_000, undefined, { signal });
     }
   } catch {
-    // Never expose upstream messages, payloads, tokens, or run output.
+    // Only request failures have a pending stage. Keep it out of public health data.
+    if (!signal.aborted && pending) {
+      try {
+        onUnavailable?.(pending);
+      } catch {
+        // Diagnostics cannot change the probe outcome.
+      }
+    }
   }
   return {
     status: "unknown",

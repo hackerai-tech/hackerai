@@ -1,0 +1,302 @@
+jest.mock("server-only", () => ({}));
+
+const mockIdempotencyCreate = jest.fn(async () => "idem-key");
+const mockTasksTrigger = jest.fn(async () => ({ id: "run_child" }));
+jest.mock("@trigger.dev/sdk", () => ({
+  idempotencyKeys: {
+    create: (...args: unknown[]) => mockIdempotencyCreate(...args),
+  },
+  tasks: { trigger: (...args: unknown[]) => mockTasksTrigger(...args) },
+  logger: { error: jest.fn(), warn: jest.fn(), info: jest.fn() },
+  wait: { for: jest.fn() },
+}));
+
+const mockConvexMutation = jest.fn();
+const mockConvexQuery = jest.fn();
+jest.mock("@/lib/db/convex-client", () => ({
+  getConvexClient: () => ({
+    mutation: (...args: unknown[]) => mockConvexMutation(...args),
+    query: (...args: unknown[]) => mockConvexQuery(...args),
+  }),
+  getConvexUrl: () => "https://convex.test",
+}));
+
+const mockGetSandboxWithFallbackGuard = jest.fn(async () => ({
+  sandbox: { sandboxId: "sbx_123" },
+}));
+jest.mock("@/lib/ai/tools/utils/sandbox-fallback", () => ({
+  getSandboxWithFallbackGuard: (...args: unknown[]) =>
+    mockGetSandboxWithFallbackGuard(...args),
+}));
+
+jest.mock("@/lib/ai/subagents/sandbox-identity", () => ({
+  getSubagentSandboxIdentity: () => "e2b:sbx_123",
+}));
+
+jest.mock("@/lib/posthog/server", () => ({
+  phLogger: { event: jest.fn(), info: jest.fn(), warn: jest.fn() },
+}));
+
+jest.mock("@/lib/analytics/subagents", () => ({
+  captureSubagentLifecycleEvent: jest.fn(),
+  captureSubagentTerminalOutcome: jest.fn(),
+  subagentCancelRequestedEventUuid: () => "uuid-cancel",
+  subagentCreateAttemptEventUuid: () => "uuid-attempt",
+  subagentCreateFailureEventUuid: () => "uuid-fail",
+  subagentOperationEventUuid: () => "uuid-op",
+  subagentResultClaimedEventUuid: () => "uuid-claim",
+}));
+
+import {
+  createContinueAgentTool,
+  createDelegateTaskTool,
+} from "../subagent-tools";
+import { SUBAGENT_PAID_TEXT_MODEL } from "@/lib/ai/subagents/model-routing";
+import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import type { ToolContext } from "@/types";
+
+const makeToolContext = (): ToolContext =>
+  ({
+    userID: "user-1",
+    chatId: "chat-1",
+    triggerRunId: "run_parent_1",
+    assistantMessageId: "msg_parent_1",
+    userLocation: { country: "US" },
+    writer: { write: jest.fn() },
+    sandboxManager: {},
+  }) as unknown as ToolContext;
+
+describe("delegate_task and continue_agent model and override forwarding", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  it("downgrades a low-complexity Max child to paid DeepSeek and omits hackerai-max override", async () => {
+    mockConvexMutation.mockResolvedValueOnce({
+      outcome: "created",
+      subagentId: "sa_low_max",
+      status: "queued",
+    });
+    mockConvexQuery.mockResolvedValueOnce({
+      subagent_id: "sa_low_max",
+      parent_message_id: "msg_parent_1",
+      name: "Recon helper",
+      status: "queued",
+      selected_model: SUBAGENT_PAID_TEXT_MODEL,
+    });
+
+    const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      organizationId: "org_1",
+      sandboxPreference: "e2b",
+      permissionMode: "auto_review",
+      subscription: "ultra",
+      parentModel: "model-grok-4.6-bedrock",
+      parentSelectedModel: "hackerai-max",
+      billingPolicy: "extra_only",
+      triggerRegion: "us-east-1",
+      approvalSessionId: "approval_1",
+    });
+
+    const result = await delegateTool.execute!(
+      {
+        name: "Recon helper",
+        task: "Check robots.txt and sitemap endpoints",
+        success_criteria: ["List discovered endpoints"],
+        inherit_context: false,
+        context_refs: [{ kind: "sandbox_file", path: "/tmp/scope.txt" }],
+        skills: null,
+        capabilities: ["terminal"],
+        complexity: "low",
+        expected_duration_minutes: 3,
+        output_kind: "research_notes",
+      },
+      { toolCallId: "tc_1", messages: [] },
+    );
+
+    expect(result).toMatchObject({ success: true });
+    expect(mockConvexMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        selectedModel: SUBAGENT_PAID_TEXT_MODEL,
+        taskComplexity: "low",
+        capabilityBundles: ["terminal"],
+        expectedDurationMinutes: 3,
+        outputKind: "research_notes",
+        billingPolicy: "extra_only",
+        approvalSessionId: "approval_1",
+      }),
+    );
+    const reserveArgs = mockConvexMutation.mock.calls[0]?.[1] as Record<
+      string,
+      unknown
+    >;
+    expect(reserveArgs).not.toHaveProperty("selectedModelOverride");
+
+    const triggerPayload = mockTasksTrigger.mock.calls[0]?.[1] as Record<
+      string,
+      unknown
+    >;
+    expect(triggerPayload).not.toHaveProperty("selectedModelOverride");
+  });
+
+  it("does not apply a duplicate call's Max override onto a reused queued low-complexity DeepSeek child", async () => {
+    mockConvexMutation.mockResolvedValueOnce({
+      outcome: "existing",
+      subagentId: "sa_low_max",
+      status: "queued",
+    });
+    mockConvexQuery.mockResolvedValueOnce({
+      subagent_id: "sa_low_max",
+      parent_message_id: "msg_parent_1",
+      name: "Recon helper",
+      status: "queued",
+      selected_model: SUBAGENT_PAID_TEXT_MODEL,
+    });
+
+    const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      sandboxPreference: "e2b",
+      permissionMode: "auto_review",
+      subscription: "ultra",
+      parentModel: "model-grok-4.6-bedrock",
+      parentSelectedModel: "hackerai-max",
+      billingPolicy: "extra_only",
+      triggerRegion: "us-east-1",
+    });
+
+    const result = await delegateTool.execute!(
+      {
+        name: "Recon helper",
+        task: "Check robots.txt and sitemap endpoints",
+        success_criteria: ["List discovered endpoints"],
+        inherit_context: false,
+        context_refs: null,
+        skills: null,
+        capabilities: ["terminal"],
+        complexity: "medium",
+        expected_duration_minutes: 5,
+        output_kind: "research_notes",
+      },
+      { toolCallId: "tc_dup_1", messages: [] },
+    );
+
+    expect(result).toMatchObject({ success: true });
+    const triggerPayload = mockTasksTrigger.mock.calls[0]?.[1] as Record<
+      string,
+      unknown
+    >;
+    expect(triggerPayload).not.toHaveProperty("selectedModelOverride");
+  });
+
+  it("forwards hackerai-fast override on reservation and trigger payload, retrying cleanly on Convex deploy skew", async () => {
+    mockConvexMutation
+      .mockRejectedValueOnce(
+        new Error(
+          "ArgumentValidationError: Object contains extra field `selectedModelOverride`.",
+        ),
+      )
+      .mockResolvedValueOnce({
+        outcome: "created",
+        subagentId: "sa_fast_1",
+        status: "queued",
+      });
+    mockConvexQuery.mockResolvedValueOnce({
+      subagent_id: "sa_fast_1",
+      parent_message_id: "msg_parent_1",
+      name: "Fast check",
+      status: "queued",
+      selected_model: DEEPSEEK_1017_MODEL_KEY,
+    });
+
+    const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      sandboxPreference: "e2b",
+      permissionMode: "full_access",
+      subscription: "pro",
+      parentModel: DEEPSEEK_1017_MODEL_KEY,
+      parentSelectedModel: "hackerai-fast",
+      billingPolicy: "included_or_extra",
+      triggerRegion: "us-east-1",
+    });
+
+    const result = await delegateTool.execute!(
+      {
+        name: "Fast check",
+        task: "Verify header values",
+        success_criteria: [],
+        inherit_context: true,
+        context_refs: null,
+        skills: null,
+        capabilities: ["code_read"],
+        complexity: "medium",
+        expected_duration_minutes: 5,
+        output_kind: "answer",
+      },
+      { toolCallId: "tc_2", messages: [] },
+    );
+
+    expect(result).toMatchObject({ success: true });
+    expect(mockConvexMutation).toHaveBeenCalledTimes(2);
+    expect(mockConvexMutation.mock.calls[0]?.[1]).toEqual(
+      expect.objectContaining({
+        selectedModel: DEEPSEEK_1017_MODEL_KEY,
+        selectedModelOverride: "hackerai-fast",
+      }),
+    );
+    expect(mockConvexMutation.mock.calls[1]?.[1]).not.toHaveProperty(
+      "selectedModelOverride",
+    );
+    expect(mockTasksTrigger).toHaveBeenCalledWith(
+      "hackerai-subagent",
+      expect.objectContaining({
+        subagentId: "sa_fast_1",
+        selectedModelOverride: "hackerai-fast",
+      }),
+      expect.anything(),
+    );
+  });
+
+  it("preserves stored selected_model_override on continue_agent", async () => {
+    mockConvexMutation.mockResolvedValueOnce({
+      outcome: "resumed",
+      subagentId: "sa_pro_1",
+    });
+    mockConvexQuery.mockResolvedValueOnce({
+      subagent_id: "sa_pro_1",
+      parent_message_id: "msg_parent_1",
+      name: "Pro worker",
+      status: "queued",
+      subscription: "pro",
+      selected_model: DEEPSEEK_1017_MODEL_KEY,
+      selected_model_override: "hackerai-pro",
+      task_complexity: "high",
+      continuation_count: 1,
+    });
+
+    const continueTool = createContinueAgentTool(makeToolContext(), {
+      sandboxPreference: "e2b",
+      permissionMode: "full_access",
+      subscription: "pro",
+      parentModel: DEEPSEEK_1017_MODEL_KEY,
+      parentSelectedModel: "hackerai-pro",
+      billingPolicy: "included_or_extra",
+      triggerRegion: "us-east-1",
+    });
+
+    const result = await continueTool.execute!(
+      {
+        target_agent_id: "sa_pro_1",
+        follow_up: "Re-test with the refreshed cookie",
+      },
+      { toolCallId: "tc_3", messages: [] },
+    );
+
+    expect(result).toMatchObject({ success: true });
+    expect(mockTasksTrigger).toHaveBeenCalledWith(
+      "hackerai-subagent",
+      expect.objectContaining({
+        subagentId: "sa_pro_1",
+        selectedModelOverride: "hackerai-pro",
+      }),
+      expect.anything(),
+    );
+  });
+});

@@ -1841,6 +1841,33 @@ describe("native auth frontend state on authentication stops", () => {
       },
     );
 
+    it("never adds the registration refreshing flag to this stop", async () => {
+      jest.useFakeTimers();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const readRegistrationAuthRefreshing = jest.fn(() => true);
+      const config = buildConfig({ readRegistrationAuthRefreshing });
+      const bridge = new DesktopSandboxBridge(config);
+      try {
+        await bridge.start();
+        const rejectCallback = await invokePendingCallback(path, config);
+        await rejectCallback(UNAUTHORIZED);
+
+        expect(authStopCapture(path)).toMatchObject({
+          native_auth_diagnostic_version: 1,
+        });
+        expect(
+          JSON.stringify([
+            jest.mocked(captureAuthenticatedEvent).mock.calls,
+            warn.mock.calls,
+          ]),
+        ).not.toContain("native_auth_request_refreshing_v1");
+      } finally {
+        await bridge.stop();
+        jest.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+
     it.each([
       ["missing", undefined],
       [
@@ -2822,14 +2849,22 @@ describe("native auth frontend state on authentication stops", () => {
         context: "same",
         attempt: requestAttempt,
       };
+      let refreshing = false;
       const onTerminated = jest.fn();
       const config = buildConfig({
         onTerminated,
         readNativeAuthFrontendState: () => frontend,
         readNativeAuthProviderState: () => provider,
         readNativeAuthTokenDecision: () => decision,
+        // The refresh flag changes as the gate releases registration.
+        registrationAuthGate: () => {
+          refreshing = true;
+          return true;
+        },
+        readRegistrationAuthRefreshing: () => refreshing,
         connectDesktop: jest.fn(async () => {
           // State changes while registration is pending.
+          refreshing = false;
           frontend = "owner_present_convex_loading";
           provider = "token_recovery";
           decision = {
@@ -2898,6 +2933,7 @@ describe("native auth frontend state on authentication stops", () => {
               native_auth_token_age: "lt_1s",
               native_auth_token_context: "same",
               native_auth_token_attempt: "changed",
+              native_auth_request_refreshing_v1: "yes",
               telemetry_version: 2,
               telemetry_occurrences: 1,
               telemetry_summary: false,
@@ -2906,6 +2942,25 @@ describe("native auth frontend state on authentication stops", () => {
             },
           ],
         ]);
+        const [, properties] = registrationCaptures()[0];
+        const {
+          telemetry_version: _version,
+          telemetry_occurrences: _occurrences,
+          telemetry_summary: _summary,
+          telemetry_window_started_at: _windowStartedAt,
+          telemetry_last_seen_at: _lastSeenAt,
+          ...logged
+        } = properties as Record<string, unknown>;
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith(
+          "[desktop-bridge]",
+          expect.any(String),
+        );
+        expect(JSON.parse(warn.mock.calls[0][1] as string)).toEqual({
+          timestamp: expect.any(String),
+          event: "desktop_bridge_relay_state_changed",
+          ...logged,
+        });
         // Observation only: no stop, retry, relay or second registration.
         expect(onTerminated).not.toHaveBeenCalled();
         expect(config.disconnectDesktop).not.toHaveBeenCalled();
@@ -2954,9 +3009,108 @@ describe("native auth frontend state on authentication stops", () => {
       }
     });
 
+    it.each<[string, () => unknown, string | undefined]>([
+      ["not refreshing", () => false, "no"],
+      ["refreshing", () => true, "yes"],
+      ["unknown owner or generation", () => undefined, undefined],
+      ["near-miss value", () => "true", undefined],
+      ["boxed value", () => new Boolean(true), undefined],
+      [
+        "throwing",
+        () => {
+          throw new Error("private-reader-canary");
+        },
+        undefined,
+      ],
+    ])(
+      "reports a %s registration reader without changing registration",
+      async (_label, readRegistrationAuthRefreshing, expected) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const config = buildConfig({
+          readRegistrationAuthRefreshing,
+          connectDesktop: jest.fn().mockRejectedValue(UNAUTHORIZED),
+        });
+        const bridge = new DesktopSandboxBridge(config);
+        try {
+          await expect(bridge.start()).rejects.toBe(UNAUTHORIZED);
+          expect(config.connectDesktop).toHaveBeenCalledTimes(1);
+          const [[, properties]] = registrationCaptures();
+          expect(properties).toMatchObject({
+            source: "registration",
+            errorType: "unauthenticated",
+            convex_function: "localSandbox:connectDesktop",
+          });
+          if (expected === undefined) {
+            expect(properties).not.toHaveProperty(
+              "native_auth_request_refreshing_v1",
+            );
+          } else {
+            expect(properties).toHaveProperty(
+              "native_auth_request_refreshing_v1",
+              expected,
+            );
+          }
+          expect(
+            JSON.stringify([
+              jest.mocked(captureAuthenticatedEvent).mock.calls,
+              warn.mock.calls,
+            ]),
+          ).not.toContain("canary");
+        } finally {
+          await bridge.stop();
+          warn.mockRestore();
+        }
+      },
+    );
+
+    it.each<[string, () => unknown]>([
+      ["the owner or generation is replaced", () => undefined],
+      [
+        "the reader throws",
+        () => {
+          throw new Error("private-reader-canary");
+        },
+      ],
+    ])(
+      "omits the invocation's refreshing flag when %s before the rejection",
+      async (_label, atRejection) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        let read: () => unknown = () => true;
+        const config = buildConfig({
+          readRegistrationAuthRefreshing: () => read(),
+          connectDesktop: jest.fn(async () => {
+            read = atRejection;
+            throw UNAUTHORIZED;
+          }),
+        });
+        const bridge = new DesktopSandboxBridge(config);
+        try {
+          await expect(bridge.start()).rejects.toBe(UNAUTHORIZED);
+          const [[, properties]] = registrationCaptures();
+          expect(properties).toMatchObject({
+            source: "registration",
+            native_auth_request_state_version: 1,
+          });
+          expect(properties).not.toHaveProperty(
+            "native_auth_request_refreshing_v1",
+          );
+          expect(
+            JSON.stringify([
+              jest.mocked(captureAuthenticatedEvent).mock.calls,
+              warn.mock.calls,
+            ]),
+          ).not.toContain("canary");
+        } finally {
+          await bridge.stop();
+          warn.mockRestore();
+        }
+      },
+    );
+
     it("records nothing for a successful registration", async () => {
       const config = buildConfig({
         readNativeAuthFrontendState: () => "owner_present_convex_authenticated",
+        readRegistrationAuthRefreshing: () => true,
       });
       const bridge = new DesktopSandboxBridge(config);
       try {
@@ -2972,6 +3126,7 @@ describe("native auth frontend state on authentication stops", () => {
     it("records nothing for a non-authentication registration failure", async () => {
       const error = new Error("offline");
       const config = buildConfig({
+        readRegistrationAuthRefreshing: () => true,
         connectDesktop: jest.fn().mockRejectedValue(error),
       });
       const bridge = new DesktopSandboxBridge(config);
@@ -2994,6 +3149,7 @@ describe("native auth frontend state on authentication stops", () => {
           enteredConnect = resolve;
         });
         const config = buildConfig({
+          readRegistrationAuthRefreshing: () => true,
           connectDesktop: jest
             .fn()
             .mockImplementationOnce(
@@ -15494,6 +15650,71 @@ describe("native authorization send receipt", () => {
         desktop_stream_fence_origin: "owner_process_error",
       };
       const sourceKey = "desktop_stream_fence_process_error_source_v1";
+      const launchKey = "desktop_stream_fence_unproven_launch_path_v1";
+
+      it.each([
+        ["windows", "unexpected_resume"],
+        ["windows", "cleanup_unconfirmed"],
+        ["darwin", "unexpected_resume"],
+        ["windows", "PRIVATE"],
+      ] as const)(
+        "limits the launch path to acknowledged Windows receipts (%s, %s)",
+        async (nativeOs, path) => {
+          const { calls, replies } = await run(
+            () =>
+              Promise.reject({
+                ...fenced(processError),
+                streamFenceProcessErrorSource: {
+                  version: 1,
+                  source: "unproven_launch",
+                },
+                streamFenceUnprovenLaunch: { version: 1, path },
+              }),
+            { version: "0.0.110", nativeOs },
+          );
+          expect(calls[0].includeStreamFenceUnprovenLaunch).toBe(
+            nativeOs === "windows" ? true : undefined,
+          );
+          expect(calls[0].message).not.toHaveProperty(
+            "includeStreamFenceUnprovenLaunch",
+          );
+          expect(sequencedFrames(replies[0])).toEqual([
+            expect.objectContaining({
+              type: "error",
+              message: stopUnconfirmed,
+            }),
+          ]);
+          expect(JSON.stringify(replies)).not.toContain(path);
+          const [final] = finals();
+          expect(final.properties).toMatchObject({
+            ...processErrorGroup,
+            [sourceKey]: "unproven_launch",
+          });
+          const sanitize = (override: Record<string, unknown>) =>
+            sanitizeDesktopAckEvent({
+              ...final,
+              properties: { ...final.properties, ...override },
+            }).properties;
+          const kept = sanitize({});
+          if (nativeOs === "windows" && path !== "PRIVATE") {
+            expect(final.properties?.[launchKey]).toBe(path);
+            expect(kept?.[launchKey]).toBe(path);
+            for (const override of [
+              { terminalAcknowledged: false },
+              { [sourceKey]: "process_error_cleanup" },
+              { [sourceKey]: undefined },
+              { desktop_stream_fence_origin: "owner_timeout" },
+              { [launchKey]: "PRIVATE" },
+            ])
+              expect(sanitize(override)).not.toHaveProperty(launchKey);
+          } else {
+            expect(final.properties).not.toHaveProperty(launchKey);
+            expect(kept).not.toHaveProperty(launchKey);
+          }
+          expect(JSON.stringify([final, kept])).not.toContain("PRIVATE");
+        },
+      );
+
       const sourceGetter = () => {
         const hostile = { ...fenced(processError) } as Record<string, unknown>;
         Object.defineProperty(hostile, "streamFenceProcessErrorSource", {

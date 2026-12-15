@@ -504,8 +504,52 @@ it.each([
   },
 );
 
+it.each([
+  ["foreground", undefined],
+  ["signaled", new AbortController().signal],
+] as const)(
+  "forwards a setup probe only with the setup origin to a Centrifugo %s command",
+  async (_mode, signal) => {
+    const result = { stdout: "", stderr: "", exitCode: 0 };
+    const sandbox = {
+      sandboxKind: "centrifugo",
+      commands: { run: jest.fn(async () => result) },
+    };
+    const options = { displayName: "", timeoutMs: 30_000 };
+    const runOptions = signal ? { ...options, signal } : options;
+    const run = (origin?: string, probe?: string) =>
+      runAttachmentCommand(
+        sandbox as any,
+        "private command",
+        signal,
+        options,
+        undefined,
+        origin as never,
+        probe as never,
+      );
+    await expect(run("sandbox_setup", "wget_version")).resolves.toBe(result);
+    await run("sandbox_setup");
+    await run("terminal_tool", "wget_version");
+    await run(undefined, "wget_version");
+    expect(sandbox.commands.run.mock.calls).toEqual([
+      // Its own trailing argument; the SDK-facing options stay unchanged.
+      [
+        "private command",
+        runOptions,
+        undefined,
+        "sandbox_setup",
+        "wget_version",
+      ],
+      // Unaffected calls keep their exact existing arity.
+      ["private command", runOptions, undefined, "sandbox_setup"],
+      ["private command", runOptions, undefined, "terminal_tool"],
+      ["private command", runOptions],
+    ]);
+  },
+);
+
 it.each([false, true])(
-  "keeps the exact E2B command options when a local-copy owner and origin are supplied (signal=%s)",
+  "keeps the exact E2B command options when a local-copy owner, origin and setup probe are supplied (signal=%s)",
   async (withSignal) => {
     const result = { stdout: "", stderr: "", exitCode: 0 };
     const handle = {
@@ -528,6 +572,7 @@ it.each([false, true])(
         options,
         copyOwner,
         "sandbox_setup",
+        "shell_detection",
       ),
     ).resolves.toEqual(result);
     expect(sandbox.commands.run.mock.calls).toEqual([

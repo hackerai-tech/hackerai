@@ -15,14 +15,14 @@ export const AGENT_MODEL_OPTIONS: ModelOption[] = [
     id: "hackerai-fast",
     label: "HackerAI Fast",
     description: "Quick answers and everyday tasks",
-    poweredBy: "DeepSeek V4.1 Flash 1017 · Low reasoning",
+    poweredBy: "DeepSeek V4.1 Flash · Low reasoning",
     thinking: true,
   },
   {
     id: "hackerai-pro",
     label: "HackerAI Pro",
     description: "Superior performance for most assignments",
-    poweredBy: "DeepSeek V4.1 Flash 1017 · Max reasoning",
+    poweredBy: "DeepSeek V4.1 Flash · Max reasoning",
     thinking: true,
   },
   {

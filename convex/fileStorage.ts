@@ -4,18 +4,26 @@ import {
   mutation,
   query,
 } from "./lib/serviceFunctions";
-import { v, ConvexError } from "convex/values";
+import { v, ConvexError, getDocumentSize } from "convex/values";
 import { validateServiceKey } from "./lib/utils";
-import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import { isSupportedImageMediaType } from "../lib/utils/file-utils";
 import { fileCountAggregate } from "./fileAggregate";
 import { convexLogger } from "./lib/logger";
-import { scheduleFileDeletion } from "./lib/fileDeletion";
-import { evidenceHoldLookup } from "./lib/evidenceHolds";
+import {
+  scheduleFileDeletion,
+  scheduleUntrackedFileObjectDeletion,
+} from "./lib/fileDeletion";
+import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
+import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
 
 // Maximum storage per user: 10 GB
 const MAX_STORAGE_BYTES = 10 * 1024 * 1024 * 1024; // 10737418240 bytes
+// Unconfirmed upload reservations per account: five full Agent messages of
+// attachments. Abandoned reservations are purged after a day.
+export const MAX_PENDING_UPLOAD_RESERVATIONS = 100;
+// Leave room for deletion reads, hold lookups and copies to the archive.
+const MAX_UPLOAD_BYTES_PER_PURGE = 4 * 1024 * 1024;
 const MAX_AUXILIARY_VISION_DESCRIPTION_CHARS = 12_000;
 
 /** Cache an owned image description so later turns do not rebill vision. */
@@ -287,9 +295,11 @@ export const getTextFileContentForCurrentUser = query({
 });
 
 /**
- * Purge unattached files older than the cutoff, except those of accounts under
- * an evidence hold. Held files stay in the index range, so a full batch returns
- * `resumeAfter` for the next batch to start past them.
+ * Purge unattached files older than the cutoff. A held account's file leaves
+ * the scan too: its row is copied to data_hold_archive as it is deleted (see
+ * contentDeletionGuard.ts) and its stored object is kept by a held receipt,
+ * so later runs do not read it again and both are deleted once the hold ends.
+ * A full batch, or one that reached the copy budget, returns `resumeAfter`.
  */
 export const purgeExpiredUnattachedFiles = internalMutation({
   args: {
@@ -305,7 +315,7 @@ export const purgeExpiredUnattachedFiles = internalMutation({
     const limit = args.limit ?? 100;
     const after = args.after;
 
-    const candidates = await ctx.db
+    const candidates = ctx.db
       .query("files")
       .withIndex("by_is_attached", (q) =>
         after === undefined
@@ -315,47 +325,22 @@ export const purgeExpiredUnattachedFiles = internalMutation({
               .gt("_creationTime", after)
               .lt("_creationTime", args.cutoffTimeMs),
       )
-      .order("asc")
-      .take(limit);
+      .order("asc");
 
-    const held = evidenceHoldLookup(ctx.db);
     let deletedCount = 0;
-    for (const file of candidates) {
-      if (await held(file.user_id)) continue;
-      try {
-        if (file.s3_key) {
-          await ctx.scheduler.runAfter(
-            0,
-            internal.s3Cleanup.deleteS3ObjectAction,
-            {
-              s3Key: file.s3_key,
-              ...(file.s3_region ? { s3Region: file.s3_region } : {}),
-              ...(file.s3_bucket ? { s3Bucket: file.s3_bucket } : {}),
-            },
-          );
-        } else {
-          console.warn(
-            `File ${file._id} has no s3_key, skipping storage deletion`,
-          );
-        }
-      } catch (e) {
-        console.error(`Failed to delete storage for file ${file._id}:`, e);
-      }
-
+    let bytes = 0;
+    // Stream rows so large file contents cannot exhaust the read budget
+    // before the first deletion. Only advance after preservation succeeds.
+    for await (const file of candidates) {
+      bytes += getDocumentSize(file);
+      await scheduleUntrackedFileObjectDeletion(ctx, file);
       await fileCountAggregate.deleteIfExists(ctx, file);
-
-      // Delete database record regardless of storage deletion result
-      await ctx.db.delete(file._id);
+      await deleteLoadedDocument(ctx.db, "files", file);
       deletedCount++;
+      if (deletedCount >= limit || bytes >= MAX_UPLOAD_BYTES_PER_PURGE)
+        return { deletedCount, resumeAfter: file._creationTime };
     }
-
-    return {
-      deletedCount,
-      resumeAfter:
-        candidates.length === limit
-          ? candidates[candidates.length - 1]._creationTime
-          : null,
-    };
+    return { deletedCount, resumeAfter: null };
   },
 });
 
@@ -464,6 +449,23 @@ export const createPendingS3File = internalMutation({
   },
   returns: v.id("files"),
   handler: async (ctx, args) => {
+    // Checked in the reserving transaction, so a ban or a burst of requests
+    // racing the upload action's earlier checks cannot add reservations.
+    // A hold does not refuse uploads, which would reveal it; the cap bounds
+    // a held account's reservations, which purges keep until the hold ends.
+    await assertUserCanAccessChatHistory(ctx, args.userId);
+    const pending = await ctx.db
+      .query("file_upload_reservations")
+      .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
+      .take(MAX_PENDING_UPLOAD_RESERVATIONS);
+    if (pending.length >= MAX_PENDING_UPLOAD_RESERVATIONS) {
+      throw new ConvexError({
+        code: "TOO_MANY_PENDING_UPLOADS",
+        message:
+          "Too many uploads are still in progress. Wait for them to finish or try again later.",
+      });
+    }
+
     const existing = await ctx.db
       .query("files")
       .withIndex("by_s3_key", (q) => q.eq("s3_key", args.s3Key))
@@ -496,6 +498,9 @@ export const createPendingS3File = internalMutation({
       size: args.size,
       file_token_size: 0,
       is_attached: false,
+      upload_reservation_id: await ctx.db.insert("file_upload_reservations", {
+        user_id: args.userId,
+      }),
     });
 
     const doc = await ctx.db.get(fileId);
@@ -553,12 +558,15 @@ export const saveFileToDb = internalMutation({
         });
       }
 
+      if (existing.upload_reservation_id)
+        await ctx.db.delete(existing.upload_reservation_id);
       await ctx.db.patch(existing._id, {
         name: args.name,
         media_type: args.mediaType,
         file_token_size: args.fileTokenSize,
         content: args.content,
         is_attached: false,
+        upload_reservation_id: undefined,
         ...(args.imageValidated !== undefined
           ? { image_validated: args.imageValidated }
           : {}),

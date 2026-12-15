@@ -4,8 +4,115 @@ import {
   TERMINAL_RECORD_RETENTION_MS,
   type TerminalExecutionRecord,
 } from "../terminal-execution-record";
-import { PtySessionManager, MAX_BUFFER_BYTES } from "../pty-session-manager";
+import {
+  PtySessionManager,
+  MAX_BUFFER_BYTES,
+  START_CHECKPOINT_DELAY_MS,
+} from "../pty-session-manager";
 import { createCommandSessionHandle } from "../command-session-handle";
+import {
+  markDesktopStopUnconfirmed,
+  NativePathResolutionError,
+  type NativePathReceiverMode,
+  type NativePathResolutionFailure,
+} from "../local-sandbox-errors";
+import { phLogger } from "@/lib/posthog/server";
+
+const FOLLOW_UP_EVENT = "terminal_record_after_desktop_stop";
+const PATH_FAILURE_EVENT = "terminal_retention_path_failures";
+const VALID_UUID = "3f2b8c1d-9a4e-4f6b-8c2d-1e5a7b9c0d4f";
+const LATER_UUID = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+
+const pathFailure = (
+  commandId: string = VALID_UUID,
+  receiverMode: NativePathReceiverMode = "desktop_isolated",
+  failure: NativePathResolutionFailure = "command_failed",
+) => new NativePathResolutionError(failure, { commandId, receiverMode });
+
+const sessionId = (i: number) => i.toString(16).padStart(8, "0");
+
+/** Fallback retention store whose per-record reads the test scripts by session. */
+function retentionFixture(scope: string, windowsDesktop = true) {
+  const { sandbox, data } = sandboxFixture();
+  if (windowsDesktop)
+    Object.assign(sandbox, {
+      sandboxKind: "centrifugo",
+      getConnectionId: () => "windows-path-retention",
+      isWindows: () => true,
+      getConnectionInfo: () => ({
+        connectionId: "windows-path-retention",
+        environmentId: "windows-installation",
+        isDesktop: true,
+      }),
+    });
+  const store = createTerminalRecordStore(sandbox, "u", scope);
+  // "late" settles only after a macrotask, after any immediate rejection.
+  const reads = new Map<string, unknown>();
+  sandbox.files.read.mockImplementation(async (path: string) => {
+    const plan = reads.get(path.split("/").pop()!.slice(0, 8));
+    if (plan === "late") await new Promise((resolve) => setTimeout(resolve, 0));
+    else if (plan !== undefined) throw plan;
+    if (!data.has(path)) throw new Error("missing");
+    return data.get(path)!;
+  });
+  const info = jest.spyOn(phLogger, "info").mockImplementation(() => {});
+  const events = () =>
+    info.mock.calls.filter(([message]) => message === PATH_FAILURE_EVENT);
+  const save = (i: number, overrides: Partial<TerminalExecutionRecord> = {}) =>
+    store.save(
+      record({
+        session: sessionId(i),
+        sandboxInstance: terminalSandboxInstance(sandbox),
+        ...overrides,
+      }),
+    );
+  return { sandbox, data, store, reads, info, events, save };
+}
+
+/** Native-file Desktop store whose writes the test settles one at a time. */
+function desktopStoreFixture(
+  connectionInfo: () => unknown = () => ({
+    connectionId: "desktop-relay",
+    environmentId: "desktop-installation",
+    isDesktop: true,
+  }),
+) {
+  const { sandbox } = sandboxFixture();
+  const writes: Array<{
+    resolve: () => void;
+    reject: (error: unknown) => void;
+  }> = [];
+  sandbox.files.write.mockImplementation(
+    () =>
+      new Promise<void>((resolve, reject) => writes.push({ resolve, reject })),
+  );
+  const local = {
+    ...sandbox,
+    sandboxKind: "centrifugo" as const,
+    getConnectionId: () => "desktop-relay",
+    getWorkingDirectory: () => "/Users/test/project",
+    isWindows: () => false,
+    supportsNativeFileRelay: () => true,
+    getConnectionInfo: connectionInfo,
+  };
+  const store = createTerminalRecordStore(local as any, "u", "stop-follow-up");
+  const info = jest.spyOn(phLogger, "info").mockImplementation(() => {});
+  const followUps = () =>
+    info.mock.calls.filter(([message]) => message === FOLLOW_UP_EVENT);
+  const reportedFailure = (session: string) => {
+    info.mockClear();
+    store.reportCheckpointIssue({
+      terminalSessionId: session,
+      sessionKind: "command",
+      reason: "save_unacknowledged",
+    });
+    return info.mock.calls[0]?.[1];
+  };
+  return { store, writes, info, followUps, reportedFailure };
+}
+
+const stopUnconfirmed = () =>
+  markDesktopStopUnconfirmed(new Error("Failed to write file"));
 
 function sandboxFixture() {
   const data = new Map<string, string>();
@@ -677,6 +784,442 @@ describe("terminal execution records", () => {
     ).toBeNull();
   });
 
+  describe("after a Desktop stop-unconfirmed checkpoint", () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    it("marks the failure and reports each later outcome of that session once", async () => {
+      const { store, writes, followUps, reportedFailure } =
+        desktopStoreFixture();
+      const first = store.save(record());
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await first).toBeNull();
+      expect(reportedFailure("abcdef12")).toMatchObject({
+        desktop_stop_unconfirmed: true,
+      });
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const blocked = store.save(record());
+        writes.shift()!.reject(stopUnconfirmed());
+        expect(await blocked).toBeNull();
+      }
+      // Another session's success is not evidence about the marked one.
+      const other = store.save(record({ session: "12345678" }));
+      writes.shift()!.resolve();
+      expect(await other).toMatch(/\/12345678\.json$/);
+      expect(followUps()).toEqual([
+        [FOLLOW_UP_EVENT, { diagnostic_version: 1, outcome: "blocked_again" }],
+      ]);
+
+      const saved = store.save(record());
+      writes.shift()!.resolve();
+      expect(await saved).toMatch(/\/abcdef12\.json$/);
+      // Measurement ends at the first success; later outcomes add nothing.
+      const blockedLater = store.save(record());
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await blockedLater).toBeNull();
+      const savedLater = store.save(record());
+      writes.shift()!.resolve();
+      expect(await savedLater).toMatch(/\/abcdef12\.json$/);
+      expect(followUps()).toEqual([
+        [FOLLOW_UP_EVENT, { diagnostic_version: 1, outcome: "blocked_again" }],
+        [FOLLOW_UP_EVENT, { diagnostic_version: 1, outcome: "saved" }],
+      ]);
+    });
+
+    it.each([
+      [
+        "an unmarked error with the same text",
+        () => ({ isDesktop: true }),
+        () =>
+          Object.assign(new Error("desktop_stop_unconfirmed"), {
+            desktopStopUnconfirmed: true,
+          }),
+      ],
+      [
+        "a non-Desktop local host",
+        () => ({ isDesktop: false }),
+        stopUnconfirmed,
+      ],
+      ["an unknown host kind", () => ({}), stopUnconfirmed],
+      [
+        "connection metadata that becomes unreadable",
+        (() => {
+          let reads = 0;
+          // The store reads identity once at creation, then disconnects.
+          return () => {
+            if (reads++ > 0) throw new Error("disconnected");
+            return { isDesktop: true };
+          };
+        })(),
+        stopUnconfirmed,
+      ],
+    ])("ignores %s", async (_label, connectionInfo, failure) => {
+      const { store, writes, followUps, reportedFailure } =
+        desktopStoreFixture(connectionInfo);
+      const first = store.save(record());
+      writes.shift()!.reject(failure());
+      expect(await first).toBeNull();
+      expect(reportedFailure("abcdef12")).not.toHaveProperty(
+        "desktop_stop_unconfirmed",
+      );
+      const saved = store.save(record());
+      writes.shift()!.resolve();
+      expect(await saved).toMatch(/\/abcdef12\.json$/);
+      expect(followUps()).toEqual([]);
+    });
+
+    it("ignores a cloud failure carrying the marker", async () => {
+      const { sandbox } = sandboxFixture();
+      const info = jest.spyOn(phLogger, "info").mockImplementation(() => {});
+      const store = createTerminalRecordStore(sandbox, "u", "cloud");
+      sandbox.files.write.mockRejectedValueOnce(stopUnconfirmed());
+      expect(await store.save(record())).toBeNull();
+      store.reportCheckpointIssue({
+        terminalSessionId: "abcdef12",
+        sessionKind: "command",
+        reason: "save_unacknowledged",
+      });
+      expect(info.mock.calls[0][1]).not.toHaveProperty(
+        "desktop_stop_unconfirmed",
+      );
+      expect(await store.save(record())).toMatch(/\/abcdef12\.json$/);
+      expect(
+        info.mock.calls.filter(([message]) => message === FOLLOW_UP_EVENT),
+      ).toEqual([]);
+    });
+
+    it("counts only saves begun after the mark, for the first marked session", async () => {
+      const { store, writes, followUps } = desktopStoreFixture();
+      const marking = store.save(record());
+      const overlappingBlocked = store.save(record());
+      const overlappingSaved = store.save(record());
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await marking).toBeNull();
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await overlappingBlocked).toBeNull();
+      writes.shift()!.resolve();
+      expect(await overlappingSaved).toMatch(/\/abcdef12\.json$/);
+      expect(followUps()).toEqual([]);
+
+      // A second marked session does not take over the slot.
+      const otherMarked = store.save(record({ session: "12345678" }));
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await otherMarked).toBeNull();
+      const otherSaved = store.save(record({ session: "12345678" }));
+      writes.shift()!.resolve();
+      expect(await otherSaved).toMatch(/\/12345678\.json$/);
+      expect(followUps()).toEqual([]);
+
+      const saved = store.save(record());
+      writes.shift()!.resolve();
+      expect(await saved).toMatch(/\/abcdef12\.json$/);
+      expect(followUps()).toEqual([
+        [FOLLOW_UP_EVENT, { diagnostic_version: 1, outcome: "saved" }],
+      ]);
+    });
+
+    it("keeps save results when the logger throws", async () => {
+      const { store, writes, info } = desktopStoreFixture();
+      info.mockImplementation(() => {
+        throw new Error("logger offline");
+      });
+      const first = store.save(record());
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await first).toBeNull();
+      const blocked = store.save(record());
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await blocked).toBeNull();
+      const saved = store.save(record());
+      writes.shift()!.resolve();
+      expect(await saved).toMatch(/\/abcdef12\.json$/);
+      expect(
+        info.mock.calls.filter(([message]) => message === FOLLOW_UP_EVENT),
+      ).toHaveLength(2);
+    });
+  });
+
+  describe("retention path-conversion failures", () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    it("reports once, counting only reads begun after the first failure was observed", async () => {
+      const { sandbox, data, store, reads, events, save } =
+        retentionFixture("path-failure-mixed");
+      const expired = { updatedAt: 0 };
+      // Listing order fixes the batches of four: [0-3] [4-7] [notes,9-11] [12].
+      await save(0);
+      await save(1, expired);
+      await save(2);
+      await save(3, expired);
+      for (const i of [4, 5, 6, 7]) await save(i, i === 4 ? {} : expired);
+      const notes = store.pathFor(sessionId(0)).replace(/[^/]+$/, "notes.txt");
+      data.set(notes, "user file");
+      await save(9);
+      await save(10, { sandboxInstance: "e2b:another" });
+      await save(11);
+      await save(12);
+      data.set(store.pathFor(sessionId(6)), "{");
+      // First batch: reads already begun when 1 fails must not count later.
+      for (const i of [0, 2, 3]) reads.set(sessionId(i), "late");
+      reads.set(sessionId(1), pathFailure(VALID_UUID));
+      reads.set(sessionId(5), pathFailure(LATER_UUID, "desktop_shared"));
+      reads.set(sessionId(7), pathFailure(VALID_UUID, "local_shared"));
+      reads.set(sessionId(11), new Error("offline"));
+
+      await store.prune();
+
+      expect(events()).toEqual([
+        [
+          PATH_FAILURE_EVENT,
+          {
+            diagnostic_version: 1,
+            first_command_id: VALID_UUID,
+            path_failures: 2,
+            later_reads: 8, // 4-7, 9-12; never the foreign file.
+            later_valid_records: 3, // 4, 9, 12
+          },
+        ],
+      ]);
+      // Failed reads are not expiry evidence; the readable expired record goes.
+      expect(sandbox.files.remove.mock.calls).toEqual([
+        [store.pathFor(sessionId(3))],
+      ]);
+      expect(data.has(store.pathFor(sessionId(1)))).toBe(true);
+      expect(data.has(store.pathFor(sessionId(5)))).toBe(true);
+      expect(data.get(notes)).toBe("user file");
+    });
+
+    it("reports zero later reads when the failure is in the final batch", async () => {
+      const { data, store, reads, events, save } =
+        retentionFixture("path-failure-final");
+      for (let i = 0; i < 3; i++) await save(i);
+      reads.set(sessionId(1), pathFailure());
+      for (const i of [0, 2]) reads.set(sessionId(i), "late");
+      await store.prune();
+      expect(events()).toEqual([
+        [
+          PATH_FAILURE_EVENT,
+          {
+            diagnostic_version: 1,
+            first_command_id: VALID_UUID,
+            path_failures: 1,
+            later_reads: 0,
+            later_valid_records: 0,
+          },
+        ],
+      ]);
+      expect(data.size).toBe(3);
+    });
+
+    it("counts reads begun after the first Desktop stop-refused path failure", async () => {
+      const { sandbox, data, store, reads, events, save } = retentionFixture(
+        "path-failure-stop-refusal",
+      );
+      const refused = (commandId: string) =>
+        markDesktopStopUnconfirmed(pathFailure(commandId));
+      // Listing order fixes the batches of four: [0-3] [4-7] [8-11] [12].
+      for (let i = 0; i < 13; i++)
+        await save(i, [3, 5, 11].includes(i) ? { updatedAt: 0 } : {});
+      data.set(store.pathFor(sessionId(9)), "{");
+      // Marked errors that are not path failures do not start the count.
+      reads.set(sessionId(0), markDesktopStopUnconfirmed(new Error("offline")));
+      reads.set(sessionId(1), pathFailure(VALID_UUID));
+      reads.set(
+        sessionId(2),
+        markDesktopStopUnconfirmed(pathFailure(VALID_UUID, "local_shared")),
+      );
+      // Peers already in flight when 5 is refused finish after it.
+      for (const i of [4, 6, 7]) reads.set(sessionId(i), "late");
+      reads.set(sessionId(5), refused(LATER_UUID));
+      reads.set(sessionId(10), refused(LATER_UUID)); // Must not restart.
+
+      await store.prune();
+
+      expect(sandbox.files.read).toHaveBeenCalledTimes(13);
+      expect(events()).toEqual([
+        [
+          PATH_FAILURE_EVENT,
+          {
+            diagnostic_version: 1,
+            first_command_id: VALID_UUID,
+            path_failures: 3, // 1, 5, 10
+            later_reads: 9, // 4-12
+            later_valid_records: 6, // 4, 6, 7, 8, 11, 12
+            reads_after_stop_refusal_v1: 5, // 8-12
+            valid_records_after_stop_refusal_v1: 3, // 8, 11, 12
+          },
+        ],
+      ]);
+      expect(sandbox.files.remove.mock.calls).toEqual([
+        [store.pathFor(sessionId(3))],
+        [store.pathFor(sessionId(11))],
+      ]);
+      expect(data.has(store.pathFor(sessionId(5)))).toBe(true);
+    });
+
+    it("reports zero reads after a stop refusal in the final batch", async () => {
+      const { data, store, reads, events, save } = retentionFixture(
+        "path-failure-stop-refusal-final",
+      );
+      for (let i = 0; i < 3; i++) await save(i);
+      reads.set(sessionId(1), markDesktopStopUnconfirmed(pathFailure()));
+      for (const i of [0, 2]) reads.set(sessionId(i), "late");
+      await store.prune();
+      expect(events()).toEqual([
+        [
+          PATH_FAILURE_EVENT,
+          {
+            diagnostic_version: 1,
+            first_command_id: VALID_UUID,
+            path_failures: 1,
+            later_reads: 0,
+            later_valid_records: 0,
+            reads_after_stop_refusal_v1: 0,
+            valid_records_after_stop_refusal_v1: 0,
+          },
+        ],
+      ]);
+      expect(data.size).toBe(3);
+    });
+
+    it("omits stop-refusal counts outside a Desktop connection", async () => {
+      const { sandbox, store, reads, events, save } = retentionFixture(
+        "path-failure-stop-refusal-relay",
+      );
+      sandbox.getConnectionInfo = () => ({
+        connectionId: "windows-path-retention",
+        isDesktop: false,
+      });
+      for (let i = 0; i < 6; i++) await save(i);
+      reads.set(sessionId(0), markDesktopStopUnconfirmed(pathFailure()));
+      await store.prune();
+      expect(events()).toEqual([
+        [
+          PATH_FAILURE_EVENT,
+          {
+            diagnostic_version: 1,
+            first_command_id: VALID_UUID,
+            path_failures: 1,
+            later_reads: 2,
+            later_valid_records: 2,
+          },
+        ],
+      ]);
+    });
+
+    it("reports only observed failures when cancellation cuts the scan short", async () => {
+      const { sandbox, store, events, save } =
+        retentionFixture("path-failure-abort");
+      for (let i = 0; i < 9; i++) await save(i, { updatedAt: 0 });
+      const controller = new AbortController();
+      sandbox.files.read.mockImplementationOnce(async () => {
+        await Promise.resolve();
+        controller.abort();
+        throw pathFailure();
+      });
+      await store.prune(controller.signal);
+      expect(sandbox.files.read).toHaveBeenCalledTimes(4);
+      expect(sandbox.files.remove).not.toHaveBeenCalled();
+      expect(events()).toEqual([
+        [
+          PATH_FAILURE_EVENT,
+          {
+            diagnostic_version: 1,
+            first_command_id: VALID_UUID,
+            path_failures: 1,
+            later_reads: 0,
+            later_valid_records: 0,
+          },
+        ],
+      ]);
+    });
+
+    it.each<[string, () => Error]>([
+      [
+        "a missing command ID",
+        () =>
+          new NativePathResolutionError("command_failed", {
+            receiverMode: "desktop_isolated",
+          }),
+      ],
+      ["an invalid command ID", () => pathFailure("not-a-command-id")],
+      [
+        "a local shared receiver",
+        () => pathFailure(VALID_UUID, "local_shared"),
+      ],
+      [
+        "another conversion failure",
+        () => pathFailure(VALID_UUID, "desktop_isolated", "empty_output"),
+      ],
+      [
+        "an ordinary error with the same message",
+        () =>
+          new Error("Failed to resolve the Windows file path through Git Bash"),
+      ],
+    ])("does not report %s", async (label, failure) => {
+      const { sandbox, data, store, reads, events, save } = retentionFixture(
+        `path-failure-ignored-${label}`,
+      );
+      for (let i = 0; i < 6; i++)
+        await save(i, i === 0 ? { updatedAt: 0 } : {});
+      reads.set(sessionId(0), failure());
+      await store.prune();
+      expect(sandbox.files.read).toHaveBeenCalledTimes(6);
+      expect(events()).toEqual([]);
+      expect(data.size).toBe(6);
+    });
+
+    it("does not report a cloud failure", async () => {
+      const { sandbox, store, reads, events, save } = retentionFixture(
+        "path-failure-cloud",
+        false,
+      );
+      for (let i = 0; i < 6; i++) await save(i);
+      reads.set(sessionId(0), pathFailure());
+      await store.prune();
+      expect(sandbox.files.read).toHaveBeenCalledTimes(6);
+      expect(events()).toEqual([]);
+    });
+
+    it("does not report a recovery read or carry it into retention", async () => {
+      const { sandbox, store, reads, events, save } = retentionFixture(
+        "path-failure-recovery",
+      );
+      for (let i = 0; i < 6; i++) await save(i);
+      reads.set(sessionId(0), pathFailure());
+      expect(await store.read(sessionId(0))).toBeNull();
+      reads.clear();
+      await store.prune();
+      expect(sandbox.files.read).toHaveBeenCalledTimes(7);
+      expect(events()).toEqual([]);
+    });
+
+    it("keeps cleanup when the logger throws", async () => {
+      jest.useFakeTimers();
+      const { sandbox, data, store, reads, info, events, save } =
+        retentionFixture("path-failure-logger");
+      info.mockImplementation(() => {
+        throw new Error("logger offline");
+      });
+      for (let i = 0; i < 6; i++)
+        await save(i, i === 5 ? { updatedAt: 0 } : {});
+      reads.set(sessionId(0), pathFailure());
+      await expect(store.prune()).resolves.toBeUndefined();
+      expect(events()).toHaveLength(1);
+      expect(sandbox.files.remove.mock.calls).toEqual([
+        [store.pathFor(sessionId(5))],
+      ]);
+      expect(data.size).toBe(5);
+      // The directory guard was released: a later pass runs again.
+      jest.setSystemTime(Date.now() + 61_000);
+      await createTerminalRecordStore(
+        sandbox,
+        "u",
+        "path-failure-logger",
+      ).prune();
+      expect(sandbox.files.list).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it("does not delay cancellation on slow persistence and coalesces the final state", async () => {
     jest.useFakeTimers();
     let release!: () => void;
@@ -724,6 +1267,79 @@ describe("terminal execution records", () => {
       expect(save.mock.calls.length).toBeLessThanOrEqual(2);
     } finally {
       release();
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  it("defers the start checkpoint for fast commands and persists running state after the delay", async () => {
+    jest.useFakeTimers();
+    const { sandbox } = sandboxFixture();
+    const store = createTerminalRecordStore(sandbox, "u", "deferred-start");
+    const manager = new PtySessionManager();
+    try {
+      // Fast command completes before START_CHECKPOINT_DELAY_MS: only one write.
+      const fastHandle = createCommandSessionHandle({ kill: async () => true });
+      const fastSession = await manager.create("deferred-start", {
+        createHandle: async () => fastHandle,
+        cols: 120,
+        rows: 30,
+        kind: "command",
+        sandboxIdentity: "e2b",
+        originalCommand: "echo fast",
+        executionRecord: {
+          ...store,
+          pruneOnStart: false,
+          sandboxInstance: "e2b:sandbox-one",
+          artifactPaths: [],
+        },
+      });
+      await jest.advanceTimersByTimeAsync(100);
+      expect(sandbox.files.write).not.toHaveBeenCalled();
+      fastHandle.emitText("fast\n");
+      fastHandle.resolveExit(0);
+      await jest.advanceTimersByTimeAsync(0);
+      await manager.forget("deferred-start", fastSession.sessionId);
+      expect(sandbox.files.write).toHaveBeenCalledTimes(1);
+      expect(await store.read(fastSession.sessionId)).toMatchObject({
+        status: "completed",
+        exitCode: 0,
+        output: "fast\n",
+      });
+
+      // Slow command persists a running checkpoint once the delay elapses.
+      sandbox.files.write.mockClear();
+      const slowHandle = createCommandSessionHandle({ kill: async () => true });
+      const slowSession = await manager.create("deferred-start", {
+        createHandle: async () => slowHandle,
+        cols: 120,
+        rows: 30,
+        kind: "command",
+        sandboxIdentity: "e2b",
+        originalCommand: "sleep 10",
+        executionRecord: {
+          ...store,
+          pruneOnStart: false,
+          sandboxInstance: "e2b:sandbox-one",
+          artifactPaths: [],
+        },
+      });
+      await jest.advanceTimersByTimeAsync(START_CHECKPOINT_DELAY_MS);
+      expect(sandbox.files.write).toHaveBeenCalledTimes(1);
+      expect(await store.read(slowSession.sessionId)).toMatchObject({
+        status: "running",
+        exitCode: null,
+      });
+      slowHandle.resolveExit(0);
+      await jest.advanceTimersByTimeAsync(0);
+      await manager.forget("deferred-start", slowSession.sessionId);
+      expect(sandbox.files.write).toHaveBeenCalledTimes(2);
+      expect(await store.read(slowSession.sessionId)).toMatchObject({
+        status: "completed",
+        exitCode: 0,
+      });
+    } finally {
+      await manager.closeAll("deferred-start");
       jest.clearAllTimers();
       jest.useRealTimers();
     }

@@ -831,6 +831,21 @@ describe("automatic continuation after a Desktop comes back", () => {
     });
   });
 
+  it("does not retry an unavailable chat after a second reconnect report", async () => {
+    startAgent
+      .mockReset()
+      .mockResolvedValue(new NextResponse("unavailable", { status: 404 }));
+    stoppedChat();
+    await recordStop("run_unavailable");
+    await report();
+    await report();
+    expect(startAgent).toHaveBeenCalledTimes(1);
+    expect(events("agent_local_auto_continue_outcome").at(-1)).toMatchObject({
+      outcome: "start_failed",
+      reason: "admission_refused",
+    });
+  });
+
   it("cancels the run it started when the user stopped while it was starting", async () => {
     startAgent.mockImplementation(async () => {
       await cancelLocalAutoContinuesForChat({

@@ -276,3 +276,59 @@ it.each([
   expect(healthCacheKey(getTriggerHealthConfig()!)).not.toBe(before);
   expect(before).not.toContain("test-trigger-key");
 });
+
+it.each([
+  { cached: true, status: 502 },
+  { cached: false, status: 502 },
+  { cached: true, status: 404 },
+  { cached: false, status: 404 },
+])(
+  "logs HTTP $status probe details only on the collector (cached report $cached)",
+  async ({ cached, status }) => {
+    const { runProbe: realProbe } =
+      jest.requireActual<typeof import("../trigger-probe")>("../trigger-probe");
+    probeFetch.mockImplementationOnce(realProbe);
+    if (cached) mockGet.mockResolvedValueOnce(snapshot());
+    const originalFetch = global.fetch;
+    const fetch = jest
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: "run_PRIVATE" }),
+      })
+      .mockResolvedValueOnce({ ok: false, status, statusText: "PRIVATE" });
+    global.fetch = fetch;
+    try {
+      expect(await refreshTriggerHealth()).toEqual({ ok: true });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(console.info).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(jest.mocked(console.info).mock.calls[0][0])).toEqual({
+        event: "trigger_health_collected",
+        probe_status: "unknown",
+        probe_error: "trigger_probe_unavailable",
+        probe_request_stage_v1: "status",
+        probe_failure_kind_v1: status === 404 ? "http_4xx" : "http_5xx",
+        ...(status === 404 && {
+          probe_status_poll_v1: "first",
+          probe_status_4xx_v1: "not_found",
+        }),
+        report_status: "healthy",
+        report_reused: cached,
+        published: true,
+      });
+      const expected = {
+        ...snapshot(),
+        probe: {
+          status: "unknown",
+          checkedAt: NOW.toISOString(),
+          error: "trigger_probe_unavailable",
+        },
+      };
+      expect(published()).toEqual(expected);
+      mockGet.mockResolvedValueOnce(published());
+      expect(await readTriggerHealth()).toEqual(expected);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  },
+);

@@ -3,7 +3,11 @@ import { Redis } from "@upstash/redis";
 import { z } from "zod";
 import { getTriggerHealthConfig, healthCacheKey } from "./config";
 import { freshReport, getReport, type HealthResult } from "./trigger-report";
-import { runProbe, type ProbeResult } from "./trigger-probe";
+import {
+  runProbe,
+  type ProbeRequestFailure,
+  type ProbeResult,
+} from "./trigger-probe";
 
 /**
  * Covers one lease-skipped tick (60s), one 2-minute cron interval (120s),
@@ -141,9 +145,13 @@ export async function refreshTriggerHealth(): Promise<{
     const reportAttemptAt = reuseCachedReport
       ? previousSnapshot!.reportAttemptAt
       : new Date().toISOString();
+    let requestFailure: ProbeRequestFailure | undefined;
+    const probePromise = runProbe(config, (failure) => {
+      requestFailure = failure;
+    });
     const [probe, report] = reuseCachedReport
-      ? [await runProbe(config), previousSnapshot!.report]
-      : await Promise.all([runProbe(config), getReport(config)]);
+      ? [await probePromise, previousSnapshot!.report]
+      : await Promise.all([probePromise, getReport(config)]);
     // Only a transient retrieval failure may reuse prior evidence. An explicit
     // failing/unknown report or denied credentials takes effect immediately.
     const transient =
@@ -172,6 +180,7 @@ export async function refreshTriggerHealth(): Promise<{
         event: "trigger_health_collected",
         probe_status: probe.status,
         probe_error: probe.error,
+        ...requestFailure,
         report_status: snapshot.report.status,
         report_error: reuseCachedReport ? undefined : report.error,
         report_reused: reuseCachedReport,

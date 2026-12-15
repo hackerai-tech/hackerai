@@ -27,6 +27,10 @@ export const createWaitForUserTool = (
      */
     signal?: AbortSignal;
     beforeSuspend?: () => Promise<void>;
+    /** Best-effort hook run right before Trigger suspends (e.g. shorten idle cloud lease). */
+    onWaitSuspend?: () => Promise<void>;
+    /** Paired cleanup hook run as soon as the wait settles or aborts. */
+    onWaitResume?: () => void;
     pauseActiveTime?: () => void;
     resumeActiveTime?: () => void;
     abortRun?: (outcome: "timed_out" | "failed") => void;
@@ -83,6 +87,7 @@ export const createWaitForUserTool = (
       }
 
       let activeTimePaused = false;
+      let waitLeaseSuspended = false;
       let waitFailed = false;
       // Timeout and mismatch results abort the run themselves; only a reply
       // can still be overtaken by a product stop during the release below.
@@ -100,6 +105,15 @@ export const createWaitForUserTool = (
         options.pauseActiveTime?.();
         activeTimePaused = true;
         options.signal?.throwIfAborted();
+        if (options.onWaitSuspend) {
+          waitLeaseSuspended = true;
+          try {
+            await options.onWaitSuspend();
+          } catch {
+            // Best-effort lease shortening must never block waiting for the user.
+          }
+          options.signal?.throwIfAborted();
+        }
         // Always await this original waiter: the SDK releases its wait guard
         // and usage pause only when it settles. A stop completes this token so
         // the waiter can settle, then the first stop reason wins over any
@@ -134,6 +148,10 @@ export const createWaitForUserTool = (
         }
         options.resumeActiveTime?.();
         activeTimePaused = false;
+        if (waitLeaseSuspended) {
+          waitLeaseSuspended = false;
+          options.onWaitResume?.();
+        }
         options.signal?.throwIfAborted();
         if (!result.ok) {
           options.abortRun?.("timed_out");
@@ -179,6 +197,10 @@ export const createWaitForUserTool = (
         options.abortRun?.("failed");
         throw thrown;
       } finally {
+        if (waitLeaseSuspended) {
+          waitLeaseSuspended = false;
+          options.onWaitResume?.();
+        }
         if (activeTimePaused) options.resumeActiveTime?.();
         // A delivered reply must release its slot before another question can
         // acquire it. Every retry retains the run/tool fence; "stale" is safe

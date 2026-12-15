@@ -56,3 +56,8 @@ export const MAX_GENERATED_FILE_SIZE_BYTES = 250 * 1024 * 1024;
 
 // S3 key prefix for user files
 export const S3_USER_FILES_PREFIX = "users";
+
+// Only the server generates keys in this namespace, and only for PUTs
+// whose signature binds S3's SHA-256 check to the original bytes.
+export const checksumUploadPrefix = (userId: string) =>
+  `${S3_USER_FILES_PREFIX}/${userId}/sha256-`;

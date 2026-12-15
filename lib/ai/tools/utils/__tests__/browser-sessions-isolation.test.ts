@@ -62,7 +62,10 @@ import {
   connectBrowserSandbox,
   BrowserPreviewUnavailable,
 } from "@/lib/ai/browser-handoff/server";
-import { BrowserSessions } from "../browser-sessions";
+import {
+  BrowserSessions,
+  HANDOFF_KEEPALIVE_INTERVAL_MS,
+} from "../browser-sessions";
 import {
   ISOLATED_BROWSER_SANDBOX_PURPOSE,
   IsolatedBrowserSandboxManager,
@@ -1011,13 +1014,18 @@ describe("lazy isolated browser sandbox runtime", () => {
     const owner = isolatedOwner(vm, { handoff: true });
     await owner.prepareIsolated();
     vm.setTimeout.mockClear();
+    const renewalTimes: number[] = [];
+    const start = Date.now();
+    vm.setTimeout.mockImplementation(async () => {
+      renewalTimes.push(Date.now() - start);
+    });
     const waiting = owner.waitForAgentControl();
-    await jest.advanceTimersByTimeAsync(6 * 60_000);
+    const interval = HANDOFF_KEEPALIVE_INTERVAL_MS;
+    await jest.advanceTimersByTimeAsync(3 * interval);
     held = false;
     await jest.advanceTimersByTimeAsync(1000);
     expect(await waiting).toBe(true);
-    expect(vm.setTimeout.mock.calls.length).toBeGreaterThan(0);
-    expect(vm.setTimeout.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(renewalTimes).toEqual([0, interval, 2 * interval, 3 * interval]);
     await owner.cleanup();
   });
 

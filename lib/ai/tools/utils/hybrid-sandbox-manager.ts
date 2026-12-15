@@ -40,6 +40,7 @@ import {
   type ConnectionInfo,
 } from "./sandbox-types";
 import { refreshE2BSandboxLeaseBestEffort } from "./sandbox";
+import { invalidateSandboxReadiness } from "./sandbox-health";
 import {
   assertCloudWorkspaceAvailable,
   registerE2BWorkspaceLease,
@@ -1021,6 +1022,26 @@ export class HybridSandboxManager implements SandboxManager {
         );
       lookup.presence = "reliable";
       lookup.staleMatch = staleConnections.some(matchesSelection);
+      if (
+        lookup.staleMatch &&
+        lookup.requestedKind === "legacy_session" &&
+        lookup.resolvedKind === "legacy_session"
+      ) {
+        // A single stale session can identify its registration origin. Another
+        // available computer (or an ambiguous registry) cannot speak for it.
+        try {
+          const matches = storedConnections.filter(matchesSelection);
+          if (matches.length === 1) {
+            const flag = Object.getOwnPropertyDescriptor(
+              matches[0],
+              "isDesktop",
+            )?.value;
+            if (typeof flag === "boolean") lookup.staleIsDesktop = flag;
+          }
+        } catch {
+          // Missing diagnostic evidence must not change selection or retirement.
+        }
+      }
       lookup.otherAvailable = availableConnections.some(
         (connection) => !matchesSelection(connection),
       );
@@ -1278,8 +1299,10 @@ export class HybridSandboxManager implements SandboxManager {
       !this.isLocal &&
       this.sandbox &&
       this.acquisitionBudget.blocksCachedSandbox()
-    )
+    ) {
+      invalidateSandboxReadiness(this.sandbox);
       this.sandbox = null;
+    }
     if (!this.isLocal && this.sandbox) {
       const cached = this.sandbox;
       let reacquire = false;
@@ -1306,6 +1329,7 @@ export class HybridSandboxManager implements SandboxManager {
       )
         return this.getCloudSandbox();
       if (!reacquire) return { sandbox: cached };
+      invalidateSandboxReadiness(cached);
       this.sandbox = null;
     }
 
@@ -1391,6 +1415,7 @@ export class HybridSandboxManager implements SandboxManager {
     await this.localAcquisition?.catch(() => undefined);
     if (generation !== this.localAcquisitionGeneration) return;
     const sandbox = this.sandbox;
+    invalidateSandboxReadiness(sandbox);
     this.sandbox = null;
     this.isLocal = false;
     this.currentConnectionId = null;

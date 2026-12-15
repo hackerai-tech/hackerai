@@ -22,17 +22,19 @@ const roots: string[] = [];
 
 async function fixture(
   options: {
+    cloud?: boolean;
     windows?: boolean;
     unavailable?: boolean;
     oldNode?: boolean;
     hook?: string;
+    skipCreateDir?: boolean;
   } = {},
 ) {
   const root = `/tmp/hackerai-retention-${randomUUID()}`;
   roots.push(root);
   await mkdir(root, { mode: 0o700 });
   const localPath = (name: string) =>
-    name.replace("/tmp/terminal_execution_records", root);
+    name.replace(/^\/(?:tmp|home\/user)\/terminal_execution_records/, root);
   const responses: string[] = [];
   const commands = {
     run: jest.fn(async (command: string) => {
@@ -80,24 +82,30 @@ async function fixture(
     ),
     remove: jest.fn(async (name: string) => rm(localPath(name))),
   };
-  const sandbox = {
-    sandboxKind: "centrifugo",
-    isWindows: () => options.windows ?? false,
-    supportsNativeFileRelay: () => true,
-    getConnectionInfo: () => ({
-      connectionId: "test-relay",
-      environmentId: "test-installation",
-      isDesktop: true,
-    }),
-    commands,
-    files,
-  } as any;
+  const sandbox = options.cloud
+    ? ({
+        sandboxId: "e2b-retention-test",
+        commands,
+        files,
+      } as any)
+    : ({
+        sandboxKind: "centrifugo",
+        isWindows: () => options.windows ?? false,
+        supportsNativeFileRelay: () => true,
+        getConnectionInfo: () => ({
+          connectionId: "test-relay",
+          environmentId: "test-installation",
+          isDesktop: true,
+        }),
+        commands,
+        files,
+      } as any);
   const store = createTerminalRecordStore(sandbox, "test-user", randomUUID());
   const directory = localPath(store.pathFor("00000000")).replace(
     /\/[^/]+$/,
     "",
   );
-  await mkdir(directory, { mode: 0o700 });
+  if (!options.skipCreateDir) await mkdir(directory, { mode: 0o700 });
   const record = (
     session: string,
     overrides: Partial<TerminalExecutionRecord> = {},
@@ -332,5 +340,47 @@ describe("local terminal retention", () => {
     await expect(f.store.prune()).resolves.toBeUndefined();
     expect(await readdir(f.directory)).toEqual(["abcdef12.json"]);
     expect(f.files.list).not.toHaveBeenCalled();
+  });
+
+  it("prunes E2B cloud records in-sandbox without downloading them over the file API", async () => {
+    const f = await fixture({ cloud: true });
+    const now = Date.now();
+    for (let i = 0; i < 68; i++) {
+      await f.put(i.toString(16).padStart(8, "0"), {
+        updatedAt: now - i * 1000,
+      });
+    }
+    await f.put("ffffffff", {
+      updatedAt: now - TERMINAL_RECORD_RETENTION_MS - 1000,
+    });
+    const controller = new AbortController();
+    await f.store.prune(controller.signal);
+
+    expect(f.commands.run).toHaveBeenCalledTimes(1);
+    expect(f.commands.run.mock.calls[0][1]).toMatchObject({
+      timeoutMs: 30_000,
+      requestTimeoutMs: 30_000,
+      signal: controller.signal,
+    });
+    expect(f.files.list).not.toHaveBeenCalled();
+    expect(f.files.read).not.toHaveBeenCalled();
+    expect(await readdir(f.directory)).toHaveLength(64);
+    expect(JSON.parse(f.responses[0])).toEqual({
+      complete: true,
+      scanned: 69,
+      removed: 5,
+    });
+  });
+
+  it("treats a missing record directory as an empty complete prune without fallback", async () => {
+    const f = await fixture({ cloud: true, skipCreateDir: true });
+    await f.store.prune();
+    expect(f.commands.run).toHaveBeenCalledTimes(1);
+    expect(f.files.list).not.toHaveBeenCalled();
+    expect(JSON.parse(f.responses[0])).toEqual({
+      complete: true,
+      scanned: 0,
+      removed: 0,
+    });
   });
 });

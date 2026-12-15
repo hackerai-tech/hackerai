@@ -1140,10 +1140,17 @@ export default defineSchema({
     image_validated: v.optional(v.boolean()),
     validated_media_type: v.optional(v.string()),
     is_attached: v.boolean(),
+    upload_reservation_id: v.optional(v.id("file_upload_reservations")),
   })
     .index("by_user_id", ["user_id"])
     .index("by_is_attached", ["is_attached"])
     .index("by_s3_key", ["s3_key"]),
+
+  // Count only outstanding reservations without indexing historical files
+  // or loading their contents. Released on confirmation or file deletion.
+  file_upload_reservations: defineTable({
+    user_id: v.string(),
+  }).index("by_user_id", ["user_id"]),
 
   task_outcome_surveys: defineTable(taskOutcomeFields)
     .index("by_survey_kind_and_selected_at", ["survey_kind", "selected_at"])
@@ -1812,6 +1819,15 @@ export default defineSchema({
     .index("by_user_id", ["user_id"])
     .index("by_reference", ["reference"]),
 
+  // Short leases taken by account and Cloud workspace deletion in the same
+  // transaction as a final hold check, just before they destroy data outside
+  // Convex. An operator hold cannot be placed while a lease is live, so a hold
+  // either refuses the deletion or is placed after that step has finished.
+  evidence_deletion_claims: defineTable({
+    user_id: v.string(),
+    expires_at: v.number(),
+  }).index("by_user_and_expires_at", ["user_id", "expires_at"]),
+
   // An operator decision that holds starting before released_at no longer
   // apply, for example a ban issued by mistake. An active suspension still
   // holds until it is resolved.
@@ -1832,6 +1848,7 @@ export default defineSchema({
     change: v.union(v.literal("deleted"), v.literal("overwritten")),
     archived_at: v.number(),
     archived_by: v.string(),
+    temporary: v.optional(v.literal(true)),
     preserve_until: v.number(),
     part: v.number(),
     parts: v.number(),
@@ -1841,6 +1858,12 @@ export default defineSchema({
     data: v.bytes(),
   })
     .index("by_user_and_archived_at", ["user_id", "archived_at"])
+    .index("by_user_table_change_archived_at", [
+      "user_id",
+      "table",
+      "change",
+      "archived_at",
+    ])
     .index("by_first_part", ["first_part", "part"])
     .index("by_preserve_until", ["preserve_until"]),
 
@@ -1876,6 +1899,9 @@ export default defineSchema({
     source_created_at: v.optional(v.number()),
     resolved_at: v.optional(v.number()),
     resolved_reason: v.optional(v.string()),
+    // Resolution and the release in force at that point determine retention.
+    hold_release_at: v.optional(v.number()),
+    hold_until: v.optional(v.number()),
     // Ban notice email, at most one per suspension row. See suspensionNotices.ts.
     notice_status: v.optional(
       v.union(
@@ -1918,6 +1944,15 @@ export default defineSchema({
       "status",
       "category",
       "source_created_at",
+    ])
+    .index("by_status_release_user_deadline", [
+      "status",
+      "hold_release_at",
+      "user_id",
+      "hold_until",
+      "category",
+      "source_created_at",
+      "created_at",
     ])
     .index("by_user_and_source", ["user_id", "source_id"])
     .index("by_customer_and_status", ["stripe_customer_id", "status"]),
@@ -1980,6 +2015,16 @@ export default defineSchema({
       v.literal("applied"),
     ),
     enrolled_at: v.number(),
+    // Short-lived scoring inputs, never a suspension or a general hold.
+    evidence_window: v.optional(
+      v.object({
+        run_id: v.string(),
+        started_at: v.number(),
+        amount_cents: v.number(),
+        payment_points: v.number(),
+        used_before: v.boolean(),
+      }),
+    ),
     trigger_run_id: v.optional(v.string()),
     nominated_categories: v.optional(
       v.array(newPayerEnforcementCategoryValidator),
@@ -2687,6 +2732,7 @@ export default defineSchema({
       agentAutoReviewConversationContextValidator,
     ),
     selected_model: v.optional(v.string()),
+    selected_model_override: v.optional(v.string()),
     // Optional only for rows queued before billing classification was stored.
     // The worker fails those legacy rows closed before any provider request.
     billing_policy: v.optional(

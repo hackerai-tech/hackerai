@@ -6,13 +6,17 @@ import {
 import {
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
-  DEEPSEEK_1017_CANONICAL_SLUG,
+  DEEPSEEK_1214_SLUG,
+  FLASH_PRIMARY_HEADER,
+  isDeepSeek1017RouteServedModelId,
+  DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
 } from "@/lib/experiments/paid-deepseek-1017";
 import {
   ERGO_1_CANONICAL_SLUG,
   ERGO_1_SLUG,
   MAX_ERGO_MODEL_KEY,
 } from "@/lib/experiments/max-ergo-keys";
+import { routeFlashSnapshot } from "@/lib/experiments/deepseek-flash-1214";
 import { customProvider } from "ai";
 import { withOpenRouterStreamErrorContext } from "./openrouter-stream-error-context";
 import {
@@ -1072,6 +1076,7 @@ export const createOpenRouterPatchFetch =
     };
 
     let parsedRequestBody: unknown;
+    let recordDispatch: (() => void) | undefined;
 
     if (nextInit.body && typeof nextInit.body === "string") {
       try {
@@ -1086,15 +1091,20 @@ export const createOpenRouterPatchFetch =
         const zdrRequired = requireOpenRouterZeroDataRetention(
           xaiCompatible.body,
         );
-        parsedRequestBody = zdrRequired.body;
+        const snapshot = isRecord(zdrRequired.body)
+          ? await routeFlashSnapshot(zdrRequired.body).catch(() => undefined)
+          : undefined;
+        parsedRequestBody = snapshot?.body ?? zdrRequired.body;
+        recordDispatch = snapshot?.recordDispatch;
         if (
           reasoningPatched.changed ||
           xaiCompatible.changed ||
-          zdrRequired.changed
+          zdrRequired.changed ||
+          parsedRequestBody !== zdrRequired.body
         ) {
           nextInit = {
             ...nextInit,
-            body: JSON.stringify(zdrRequired.body),
+            body: JSON.stringify(parsedRequestBody),
           };
         }
       } catch {
@@ -1128,6 +1138,10 @@ export const createOpenRouterPatchFetch =
         sentBody,
         guarded.bodyBytes,
       );
+      if (recordDispatch && !guarded.init.signal?.aborted) {
+        recordDispatch();
+        recordDispatch = undefined;
+      }
       return {
         response: await fetchImplementation(url, guarded.init),
         shape,
@@ -1151,14 +1165,24 @@ export const createOpenRouterPatchFetch =
 
     /** Only the selected attempt is observed and bound to the claimed call. */
     const wrapResponse = ({ response, request, shape }: Attempt) =>
-      attachOpenRouterStreamErrorMetadata(response, {
-        expectChatCompletion:
-          requestUrl.pathname.endsWith("/chat/completions") &&
-          isRecord(parsedRequestBody) &&
-          parsedRequestBody.stream === true,
-        signal: nextInit.signal,
-        ...grokBedrockWireHooks(wireAttempt, request, shape),
-      });
+      attachOpenRouterStreamErrorMetadata(
+        isRecord(parsedRequestBody) &&
+          parsedRequestBody.model === DEEPSEEK_1214_SLUG
+          ? withPrivateResponseHeader(
+              response,
+              FLASH_PRIMARY_HEADER,
+              DEEPSEEK_1214_SLUG,
+            )
+          : response,
+        {
+          expectChatCompletion:
+            requestUrl.pathname.endsWith("/chat/completions") &&
+            isRecord(parsedRequestBody) &&
+            parsedRequestBody.stream === true,
+          signal: nextInit.signal,
+          ...grokBedrockWireHooks(wireAttempt, request, shape),
+        },
+      );
 
     const initialResponse = await fetchWithinRequestLimit(
       nextInit,
@@ -1315,31 +1339,7 @@ export const DEEPSEEK_V4_PRO_0813_SLUG = "deepseek/deepseek-v4-pro-0813";
 export const AMAZON_ERGO_1_SLUG = "amazon/ergo-1.0";
 export const ABUSE_REVIEW_MODEL_KEY = "abuse-review-model";
 
-/**
- * Preferred OpenRouter endpoint order for DeepSeek V4.1 Flash within the
- * account's Allowed Providers. Uses exact variant slugs where providers also
- * expose higher-cost `/fast` tiers, keeping `allow_fallbacks: true` for
- * resilience and cross-model fallbacks.
- */
-export const DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING: {
-  order: string[];
-  allow_fallbacks: true;
-} = {
-  order: [
-    "morph/fp8",
-    "inference-net/fp8",
-    "inference-net/us",
-    "reka",
-    "fireworks/spot",
-    "together/spot",
-    "modal",
-    "fireworks",
-    "baseten",
-    "together",
-    "google-vertex/global",
-  ],
-  allow_fallbacks: true,
-};
+export { DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING };
 
 /**
  * Preferred OpenRouter endpoint order for Amazon Ergo 1.0 within the account's
@@ -1376,10 +1376,7 @@ export const getOpenRouterProviderRoutingForModel = (
   if (modelName === GROK_4_6_BEDROCK_MODEL_KEY) {
     return AMAZON_BEDROCK_ONLY_ROUTING;
   }
-  if (
-    modelSlug === DEEPSEEK_1017_SLUG ||
-    modelSlug === DEEPSEEK_1017_CANONICAL_SLUG
-  ) {
+  if (isDeepSeek1017RouteServedModelId(modelSlug)) {
     return DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING;
   }
   if (modelSlug === ERGO_1_SLUG || modelSlug === ERGO_1_CANONICAL_SLUG) {
@@ -1482,7 +1479,7 @@ export const modelDisplayNames: Record<ModelName, string> &
   "model-glm-5.3-flash-agent": "Z.ai GLM 5.3 Flash",
   "model-deepseek-v4-flash-vision": "DeepSeek V4.1 Flash",
   "model-deepseek-v4-flash-vision-pro": "DeepSeek V4.1 Flash",
-  [DEEPSEEK_1017_MODEL_KEY]: "DeepSeek V4.1 Flash 1017",
+  [DEEPSEEK_1017_MODEL_KEY]: "DeepSeek V4.1 Flash",
   [MAX_ERGO_MODEL_KEY]: "Amazon Ergo",
   "fallback-agent-model": "Auto, an intelligent model router built by HackerAI",
   "fallback-ask-model": "Auto, an intelligent model router built by HackerAI",
@@ -1541,8 +1538,7 @@ export function supportsMultimodalToolResults(modelName?: string): boolean {
 
   return (
     normalized === DEEPSEEK_1017_MODEL_KEY ||
-    normalized === DEEPSEEK_1017_SLUG ||
-    normalized === DEEPSEEK_1017_CANONICAL_SLUG ||
+    isDeepSeek1017RouteServedModelId(normalized) ||
     normalized === "model-glm-5.3-flash" ||
     normalized === "ask-model-free-glm" ||
     normalized === "ask-model-free" ||

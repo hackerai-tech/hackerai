@@ -14,8 +14,10 @@ const decodeXml = (text: string) =>
 // Separator and continuation notes are page furniture, not note content.
 const FURNITURE = /(?:^|\s)w:type\s*=\s*["'](?:separator|continuation)/;
 const MARKS: Record<string, string> = { tab: "\t", noBreakHyphen: "-" };
+// Tags and attributes never span a "<", so an unclosed tag stops scanning at
+// the next one and a part full of them stays linear.
 const TEXT_PART =
-  /<w:t(?:\s[^>]*)?>([^<]*)|<w:(tab|noBreakHyphen)\s*\/>|<w:(?:br|cr)\b|<\/w:p>/g;
+  /<w:t(?:\s[^<>]*)?>([^<]*)|<w:(tab|noBreakHyphen)\s*\/>|<w:(?:br|cr)\b|<\/w:p>/g;
 const noteText = (body = "") =>
   [...body.matchAll(TEXT_PART)]
     .map((m) => (m[1] !== undefined ? decodeXml(m[1]) : (MARKS[m[2]] ?? "\n")))
@@ -32,8 +34,9 @@ export async function withDocxNotes(text: string, zip: JSZip): Promise<string> {
     const part = zip.file(`word/${title.toLowerCase()}.xml`);
     const xml = (await part?.async("string")) ?? "";
     const tag = `w:${title.slice(0, -1).toLowerCase()}`;
+    // Notes cannot nest, so a note's body never scans past the next note.
     const noteRe = new RegExp(
-      `<${tag}\\b([^>]*?)(?:/>|>([\\s\\S]*?)</${tag}>)`,
+      `<${tag}\\b([^<>]*?)(?:/>|>((?:(?!<${tag}\\b)[\\s\\S])*?)</${tag}>)`,
       "g",
     );
     const notes = [...xml.matchAll(noteRe)]

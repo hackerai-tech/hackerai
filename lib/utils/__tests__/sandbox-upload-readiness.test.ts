@@ -12,6 +12,7 @@ import {
   sampleAttachmentFailureMetrics,
 } from "../sandbox-upload-readiness";
 import { phLogger } from "@/lib/posthog/server";
+import { AttachmentCommandCleanupError } from "@/lib/ai/tools/utils/attachment-command";
 import { realpathSync } from "node:fs";
 import {
   InvalidArgumentError,
@@ -316,6 +317,8 @@ describe("E2B readiness missing-path operand", () => {
   const devNull = startRejection("/dev/null");
   const PRIVACY_CANARY =
     /\/dev\/null|canary|\[invalid_argument\]|error starting process|no such file|private-[0-9]|token=secret/;
+  const GENERIC_GUIDANCE =
+    "Failed to upload 3 attachments to the computer. Please try again.";
 
   // A caller signal selects the adapter's background start stage.
   const stageWithStartRejection = async (
@@ -383,13 +386,15 @@ describe("E2B readiness missing-path operand", () => {
       upload_failure_phase: "readiness",
       upload_failure_readiness_probe_reason: "process_start_missing_path",
       attachment_command_stage: "start",
+      attachment_command_handle_acquired: false,
       attachment_command_error_kind: "other",
     });
     expect(getSandboxUploadFailureMetadata(result)).not.toHaveProperty(
       "e2b_readiness_missing_path_v1",
     );
+    // Retrying cannot start this workspace's probe, so do not suggest it.
     expect(getSandboxUploadUserMessage(result)).toBe(
-      "Failed to upload 3 attachments to the computer. Please try again.",
+      "Your Cloud workspace couldn’t start the attachment check. Contact HackerAI support and include the chat link.",
     );
     const [diagnostics] = events("sandbox_attachment_failure_diagnostics");
     expect(diagnostics).toMatchObject({
@@ -447,6 +452,7 @@ describe("E2B readiness missing-path operand", () => {
     } else {
       expect(diagnostics).not.toHaveProperty("e2b_readiness_missing_path_v1");
     }
+    expect(getSandboxUploadUserMessage(result)).toBe(GENERIC_GUIDANCE);
     expect(
       JSON.stringify([logs, jest.mocked(phLogger.event).mock.calls]),
     ).not.toMatch(PRIVACY_CANARY);
@@ -501,6 +507,7 @@ describe("E2B readiness missing-path operand", () => {
     });
     const [diagnostics] = events("sandbox_attachment_failure_diagnostics");
     expect(diagnostics).not.toHaveProperty("e2b_readiness_missing_path_v1");
+    expect(getSandboxUploadUserMessage(result)).toBe(GENERIC_GUIDANCE);
     expect(
       JSON.stringify([logs, jest.mocked(phLogger.event).mock.calls]),
     ).not.toMatch(PRIVACY_CANARY);
@@ -540,13 +547,14 @@ describe("E2B readiness missing-path operand", () => {
     "omits the operand for %s",
     async (_case, foreground, createError, existing) => {
       const run = jest.fn().mockRejectedValue(createError());
-      const { events, logs } = await stageWithStartRejection(
+      const { events, logs, result } = await stageWithStartRejection(
         { commands: { run } },
         foreground,
       );
       const [diagnostics] = events("sandbox_attachment_failure_diagnostics");
       expect(diagnostics).toMatchObject(existing);
       expect(diagnostics).not.toHaveProperty("e2b_readiness_missing_path_v1");
+      expect(getSandboxUploadUserMessage(result)).toBe(GENERIC_GUIDANCE);
       expect(
         JSON.stringify([logs, jest.mocked(phLogger.event).mock.calls]),
       ).not.toMatch(PRIVACY_CANARY);
@@ -1209,4 +1217,142 @@ it("does not probe a sandbox that is not an E2B workspace", async () => {
     } as any),
   ).resolves.toBeUndefined();
   expect(run).not.toHaveBeenCalled();
+});
+
+describe("unconfirmed Cloud attachment cleanup", () => {
+  const EVENT = "sandbox_attachment_cleanup_unconfirmed";
+  const PRIVATE =
+    /private-|secret|canary|\/home\/user|timed out|could not be confirmed|Invalid attachment/;
+  // Only the E2B SDK surface is mocked; the real adapter owns cleanup.
+  const cloudSandbox = (
+    kill: () => Promise<unknown>,
+    wait: () => Promise<unknown> = async () => {
+      throw new TimeoutError("[deadline_exceeded] the operation timed out");
+    },
+  ) => ({
+    sandboxId: "workspace-test",
+    commands: {
+      run: jest.fn(async (_command: string) => ({
+        pid: 7,
+        exitCode: undefined,
+        stdout: "",
+        stderr: "",
+        wait,
+        disconnect: async () => {},
+      })),
+      kill: jest.fn(kill),
+    },
+    getMetrics: jest.fn().mockResolvedValue([]),
+  });
+  const cleanupEvents = () =>
+    jest
+      .mocked(phLogger.event)
+      .mock.calls.filter(([event]) => event === EVENT)
+      .map(([, fields]) => fields);
+  const stopDuringReadiness = async (receipt: unknown) => {
+    const controller = new AbortController();
+    const stop = new Error("user stopped");
+    const sandbox = cloudSandbox(
+      async () => receipt,
+      () => new Promise(() => controller.abort(stop)),
+    );
+    const ensure = jest.fn(async () => sandbox);
+    const error = await uploadSandboxFiles(files, ensure, {
+      signal: controller.signal,
+      retryAfterReconnectOnTransientFailure: true,
+      logContext: context,
+    }).catch((rejection: unknown) => rejection);
+    expect(ensure).toHaveBeenCalledTimes(1);
+    expect(sandbox.commands.run.mock.calls.map(([command]) => command)).toEqual(
+      ["true"],
+    );
+    expect(sandbox.commands.kill).toHaveBeenCalledTimes(1);
+    return { error, stop };
+  };
+
+  it("reports only the reconnect retry's failed readiness cleanup and does not replay", async () => {
+    const killError = new Error("private-kill canary /home/user/upload");
+    const first = cloudSandbox(async () => false);
+    const second = cloudSandbox(async () => {
+      throw killError;
+    });
+    const ensure = jest
+      .fn()
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(second);
+
+    const error = await uploadSandboxFiles(files, ensure, {
+      signal: new AbortController().signal,
+      retryAfterReconnectOnTransientFailure: true,
+      logContext: context,
+    }).catch((rejection: unknown) => rejection);
+
+    expect(error).toBeInstanceOf(AttachmentCommandCleanupError);
+    expect((error as Error).cause).toBe(killError);
+    expect(ensure).toHaveBeenCalledTimes(2);
+    expect(ensure).toHaveBeenLastCalledWith(
+      expect.objectContaining({ refresh: true }),
+    );
+    expect(phLogger.event).toHaveBeenCalledWith(
+      "sandbox_attachment_reconnect",
+      expect.objectContaining({ same_sandbox: true }),
+    );
+    for (const sandbox of [first, second]) {
+      expect(
+        sandbox.commands.run.mock.calls.map(([command]) => command),
+      ).toEqual(["true"]);
+      expect(sandbox.commands.kill).toHaveBeenCalledTimes(1);
+      expect(sandbox.commands.kill).toHaveBeenCalledWith(7, {
+        requestTimeoutMs: 5_000,
+      });
+    }
+    expect(cleanupEvents()).toEqual([
+      expect.objectContaining({
+        userId: context.userId,
+        service: context.service,
+        request_id: context.requestId,
+        chat_id: context.chatId,
+        trigger_run_id: context.requestId,
+        staging_attempt: "reconnect_retry",
+        cleanup_phase: "readiness",
+        attachment_command_cleanup_outcome: "failed",
+        cancellation_requested: false,
+      }),
+    ]);
+    expect(JSON.stringify(cleanupEvents())).not.toMatch(PRIVATE);
+  });
+
+  it("reports an initial invalid Stop receipt once without reconnecting", async () => {
+    const { error } = await stopDuringReadiness("yes");
+
+    expect(error).toBeInstanceOf(AttachmentCommandCleanupError);
+    expect(cleanupEvents()).toEqual([
+      expect.objectContaining({
+        request_id: context.requestId,
+        staging_attempt: "initial",
+        cleanup_phase: "readiness",
+        attachment_command_cleanup_outcome: "invalid_receipt",
+        cancellation_requested: true,
+      }),
+    ]);
+    expect(JSON.stringify(cleanupEvents())).not.toMatch(PRIVATE);
+  });
+
+  it.each([true, false])(
+    "does not report a confirmed Stop cleanup receipt (%s)",
+    async (receipt) => {
+      const { error, stop } = await stopDuringReadiness(receipt);
+      expect(error).toBe(stop);
+      expect(cleanupEvents()).toEqual([]);
+    },
+  );
+
+  it("keeps the cleanup refusal when the event logger throws", async () => {
+    jest.mocked(phLogger.event).mockImplementation(() => {
+      throw new Error("logger unavailable");
+    });
+    const { error } = await stopDuringReadiness(undefined);
+    expect(error).toBeInstanceOf(AttachmentCommandCleanupError);
+    expect(phLogger.event).toHaveBeenCalledWith(EVENT, expect.anything());
+  });
 });

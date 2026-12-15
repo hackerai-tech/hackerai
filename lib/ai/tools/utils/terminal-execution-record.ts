@@ -1,4 +1,5 @@
 import {
+  isDesktopTerminalWriteBlocked,
   classifyPersistenceFailure,
   checkpointFailureOrigin,
   checkpointCommandContext,
@@ -13,7 +14,10 @@ import {
   DesktopFileBridgeError,
   type DesktopFileFailure,
 } from "@/lib/centrifugo/desktop-file-errors";
-import { LocalFileRequestError } from "./local-sandbox-errors";
+import {
+  LocalFileRequestError,
+  NativePathResolutionError,
+} from "./local-sandbox-errors";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { AnySandbox } from "@/types";
@@ -44,6 +48,55 @@ function nativeFilesystemReportedPlatform(sandbox: AnySandbox): unknown {
     return Object.getOwnPropertyDescriptor(osInfo, "platform")?.value;
   } catch {
     return undefined;
+  }
+}
+
+/** Only a relay-marked error from a host that identifies itself as Desktop. */
+function desktopStopUnconfirmedFailure(
+  sandbox: AnySandbox,
+  error: unknown,
+): boolean {
+  try {
+    if (!isDesktopTerminalWriteBlocked(error) || !isCentrifugoSandbox(sandbox))
+      return false;
+    const connection = sandbox.getConnectionInfo();
+    return (
+      !!connection &&
+      typeof connection === "object" &&
+      Object.getOwnPropertyDescriptor(connection, "isDesktop")?.value === true
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Local to one fallback scan. Join the first failed conversion to the relay
+// receipt without recording a file path, session, or error message.
+type RetentionScan = {
+  firstCommandId?: string;
+  pathFailures: number;
+  laterReads: number;
+  laterValidRecords: number;
+  afterStopRefusal?: { reads: number; validRecords: number };
+};
+
+function desktopPathFailureId(sandbox: AnySandbox, error: unknown) {
+  try {
+    if (
+      !(error instanceof NativePathResolutionError) ||
+      Object.getOwnPropertyDescriptor(error, "failure")?.value !==
+        "command_failed" ||
+      !isCentrifugoSandbox(sandbox)
+    )
+      return;
+    const context = checkpointCommandContext(error);
+    if (
+      context.native_path_receiver_mode === "desktop_isolated" ||
+      context.native_path_receiver_mode === "desktop_shared"
+    )
+      return context.native_path_command_id;
+  } catch {
+    // Unreadable diagnostic context is not evidence of a path failure.
   }
 }
 
@@ -187,9 +240,36 @@ export function createTerminalRecordStore(
   let lastSaveFailure:
     | {
         session: string;
-        fields: Record<string, string | number>;
+        fields: Record<string, string | number | boolean>;
       }
     | undefined;
+  // One fixed slot: the first session whose failed save carried Desktop's
+  // stop-unconfirmed receipt. Only saves begun after that failure settled
+  // count, and measuring ends at its first success. Never reset or reassigned.
+  type StopObservation = {
+    session: string;
+    blockedReported: boolean;
+    finished: boolean;
+  };
+  let afterDesktopStop: StopObservation | undefined;
+  const reportAfterDesktopStop = (
+    prior: StopObservation | undefined,
+    session: string,
+    outcome: "blocked_again" | "saved",
+  ) => {
+    if (!prior || prior.finished || prior.session !== session) return;
+    if (outcome === "saved") prior.finished = true;
+    else if (prior.blockedReported) return;
+    else prior.blockedReported = true;
+    try {
+      phLogger.info("terminal_record_after_desktop_stop", {
+        diagnostic_version: 1,
+        outcome,
+      });
+    } catch {
+      // Optional diagnostics must not change a best-effort save result.
+    }
+  };
   const pathFor = (session: string) => {
     if (!/^[a-f0-9]{8}$/.test(session))
       throw new Error("Invalid terminal session ID");
@@ -197,8 +277,16 @@ export function createTerminalRecordStore(
   };
   const readRecord = async (
     session: string,
-    operation: "recovery_read" | "retention_read" = "recovery_read",
+    scan?: RetentionScan,
   ): Promise<TerminalExecutionRecord | null> => {
+    // Other reads in the same batch may already be in flight when a path
+    // fails. Count only reads started after observing the first failure.
+    const later = scan?.firstCommandId !== undefined;
+    if (later) scan.laterReads++;
+    // The first failed conversion can precede the first marked refusal.
+    // Snapshot at read start so an in-flight peer cannot count as later work.
+    const afterStop = scan?.afterStopRefusal;
+    if (afterStop) afterStop.reads++;
     let payloadBytes = 0;
     let outcome: "success" | "failure" | "rejected" = "failure";
     try {
@@ -222,12 +310,26 @@ export function createTerminalRecordStore(
       )
         return null;
       outcome = "success";
+      if (later) scan.laterValidRecords++;
+      if (afterStop) afterStop.validRecords++;
       return record;
-    } catch {
+    } catch (error) {
+      if (scan && !ownerOnlyPosix && outcome === "failure") {
+        const id = desktopPathFailureId(sandbox, error);
+        if (id) {
+          scan.firstCommandId ??= id;
+          scan.pathFailures++;
+          if (
+            !scan.afterStopRefusal &&
+            desktopStopUnconfirmedFailure(sandbox, error)
+          )
+            scan.afterStopRefusal = { reads: 0, validRecords: 0 };
+        }
+      }
       return null;
     } finally {
       recordTerminalMaintenance(sandbox, {
-        operation,
+        operation: scan ? "retention_read" : "recovery_read",
         outcome,
         payloadBytes,
         transport: ownerOnlyPosix ? "posix_command" : "native_file",
@@ -263,9 +365,12 @@ export function createTerminalRecordStore(
       let failureCategory: PersistenceFailureCategory | undefined;
       let fileFailure: DesktopFileFailure | undefined;
       let failureOrigin: CheckpointFailureOrigin | undefined;
+      const priorStop = afterDesktopStop;
+      let writeSession: string | undefined;
       try {
         const validated = recordSchema.parse(record);
         const path = pathFor(record.session);
+        writeSession = validated.session;
         const content = JSON.stringify(validated);
         payloadBytes = Buffer.byteLength(content, "utf8");
         if (ownerOnlyPosix) {
@@ -284,6 +389,7 @@ export function createTerminalRecordStore(
         outcome = "success";
         if (lastSaveFailure?.session === record.session)
           lastSaveFailure = undefined;
+        reportAfterDesktopStop(priorStop, validated.session, "saved");
         return path;
       } catch (error) {
         failureOrigin = checkpointFailureOrigin(error);
@@ -296,6 +402,15 @@ export function createTerminalRecordStore(
             fileFailure = parseDesktopFileFailure(error.fileFailure);
         } catch {
           // Optional adapter context must not change a best-effort save result.
+        }
+        const stopUnconfirmed = desktopStopUnconfirmedFailure(sandbox, error);
+        if (stopUnconfirmed && writeSession) {
+          afterDesktopStop ??= {
+            session: writeSession,
+            blockedReported: false,
+            finished: false,
+          };
+          reportAfterDesktopStop(priorStop, writeSession, "blocked_again");
         }
         try {
           const local = isCentrifugoSandbox(sandbox);
@@ -336,6 +451,10 @@ export function createTerminalRecordStore(
                     cloudContext?.cloud_error_kind === "no_space"
                       ? ownerContext
                       : {}),
+                    ...(stopUnconfirmed &&
+                      session === writeSession && {
+                        desktop_stop_unconfirmed: true,
+                      }),
                   },
                 }
               : undefined;
@@ -381,20 +500,29 @@ export function createTerminalRecordStore(
       if (lastPrunedAt.size > 256)
         lastPrunedAt.delete(lastPrunedAt.keys().next().value!);
       pruningDirectories.add(directory);
+      const scan: RetentionScan = {
+        pathFailures: 0,
+        laterReads: 0,
+        laterValidRecords: 0,
+      };
       let fallbackStarted = false;
       let fallbackOutcome: "success" | "failure" = "failure";
       try {
         if (
           await withRetentionIo(
             () =>
-              pruneLocalTerminalRecords(sandbox, {
-                root,
-                directory,
-                sandboxInstance: terminalSandboxInstance(sandbox),
-                schema: z.toJSONSchema(recordSchema),
-                cutoff: Date.now() - TERMINAL_RECORD_RETENTION_MS,
-                maxRecords: MAX_RECORDS,
-              }),
+              pruneLocalTerminalRecords(
+                sandbox,
+                {
+                  root,
+                  directory,
+                  sandboxInstance: terminalSandboxInstance(sandbox),
+                  schema: z.toJSONSchema(recordSchema),
+                  cutoff: Date.now() - TERMINAL_RECORD_RETENTION_MS,
+                  maxRecords: MAX_RECORDS,
+                },
+                signal,
+              ),
             signal,
           )
         )
@@ -415,7 +543,7 @@ export function createTerminalRecordStore(
               name.split(/[\\/]/).pop() ?? "",
             );
             if (!match) return null;
-            const record = await readRecord(match[1], "retention_read");
+            const record = await readRecord(match[1], scan);
             // A concurrent write or transport error is not proof of expiry.
             return record
               ? { session: match[1], updatedAt: record.updatedAt }
@@ -448,6 +576,24 @@ export function createTerminalRecordStore(
         /* Retention is best effort when the sandbox disconnects. */
       } finally {
         pruningDirectories.delete(directory);
+        if (scan.firstCommandId) {
+          try {
+            phLogger.info("terminal_retention_path_failures", {
+              diagnostic_version: 1,
+              first_command_id: scan.firstCommandId,
+              path_failures: scan.pathFailures,
+              later_reads: scan.laterReads,
+              later_valid_records: scan.laterValidRecords,
+              ...(scan.afterStopRefusal && {
+                reads_after_stop_refusal_v1: scan.afterStopRefusal.reads,
+                valid_records_after_stop_refusal_v1:
+                  scan.afterStopRefusal.validRecords,
+              }),
+            });
+          } catch {
+            // Optional summary must not affect cleanup or its existing metrics.
+          }
+        }
         if (fallbackStarted)
           recordTerminalMaintenance(sandbox, {
             operation: "prune_fallback",

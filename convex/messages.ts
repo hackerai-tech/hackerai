@@ -5,6 +5,7 @@ import {
 } from "./lib/chatHistoryAccess";
 import { retireSavedSteers, withoutWithdrawnSteers } from "./lib/agentSteers";
 import { retireQueuedMessage } from "./lib/queuedMessages";
+import { LOCAL_CONNECTION_LOST_FINISH_REASON } from "../lib/chat/local-connection-stop";
 import { defaultGoalCriterion, validGoalStart } from "../lib/goals/contracts";
 import { extractPreviewFileIdsFromParts } from "../lib/utils/file-preview-ids";
 import {
@@ -125,7 +126,23 @@ export const getSavedFilesByChatId = query({
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return { page: [], isDone: true, continueCursor: "" };
     await assertUserCanAccessChatHistory(ctx, identity.subject);
-    await assertChatHistoryOwner(ctx, args.chatId, identity.subject);
+    try {
+      await assertChatHistoryOwner(ctx, args.chatId, identity.subject);
+    } catch (error) {
+      if (
+        !(error instanceof ConvexError) ||
+        error.data?.code !== "CHAT_NOT_FOUND"
+      ) {
+        throw error;
+      }
+      // A live Files subscription can outlast its chat. Finish pagination
+      // without reading messages or files if neither owner record exists.
+      convexLogger.info("saved_files_chat_missing", {
+        page_kind:
+          args.paginationOpts.cursor === null ? "initial" : "continuation",
+      });
+      return { page: [], isDone: true, continueCursor: "" };
+    }
     const result = await ctx.db
       .query("messages")
       .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
@@ -1329,6 +1346,8 @@ export const getMessagesByChatId = query({
         generation_started_at: v.optional(v.number()),
         mode: v.optional(v.union(v.literal("agent"), v.literal("ask"))),
         user_stopped: v.optional(v.boolean()),
+        trigger_run_id: v.optional(v.string()),
+        local_continuation_run_id: v.optional(v.string()),
         fileDetails: v.optional(
           v.array(
             v.object({
@@ -1401,12 +1420,44 @@ export const getMessagesByChatId = query({
       // user messages, so reading those potentially large file rows is waste.
       const fileIdArray = Array.from(allFileIds);
       const feedbackIdArray = Array.from(allFeedbackIds);
-      const [files, feedbackDocs] = await Promise.all([
+      // Keep the relationship after the active run detaches. Only connection
+      // stops need an indexed read, including those at a page boundary.
+      const stoppedRunIds = new Set(
+        visiblePage.flatMap((message) =>
+          message.role === "assistant" &&
+          message.finish_reason === LOCAL_CONNECTION_LOST_FINISH_REASON &&
+          message.trigger_run_id
+            ? [message.trigger_run_id]
+            : [],
+        ),
+      );
+      const [files, feedbackDocs, continuations] = await Promise.all([
         Promise.all(fileIdArray.map((fileId) => ctx.db.get(fileId))),
         Promise.all(
           feedbackIdArray.map((feedbackId) => ctx.db.get(feedbackId)),
         ),
+        Promise.all(
+          Array.from(stoppedRunIds, (id) =>
+            ctx.db
+              .query("agent_local_auto_continues")
+              .withIndex("by_stopped_run_id", (q) => q.eq("stopped_run_id", id))
+              .unique(),
+          ),
+        ),
       ]);
+      const successorByRun = new Map<string, string>();
+      for (const row of continuations) {
+        // Cancellation can race a successful start. settleStart retains the
+        // actual run ID even if the subsequent Stop never reached the worker.
+        if (
+          (row?.state === "started" || row?.state === "cancelled") &&
+          row.user_id === user.subject &&
+          row.chat_id === args.chatId &&
+          row.continued_run_id
+        ) {
+          successorByRun.set(row.stopped_run_id, row.continued_run_id);
+        }
+      }
 
       // Step 3: Build file details lookup map for O(1) access
       // DON'T generate URLs here - they expire and get cached with the query!
@@ -1457,7 +1508,15 @@ export const getMessagesByChatId = query({
             .filter((detail) => detail !== undefined);
         }
 
+        const runId =
+          message.role === "assistant" ? message.trigger_run_id : undefined;
+        const successor =
+          runId && message.finish_reason === LOCAL_CONNECTION_LOST_FINISH_REASON
+            ? successorByRun.get(runId)
+            : undefined;
         enhancedMessages.push({
+          ...(runId && runId !== message.id ? { trigger_run_id: runId } : {}),
+          ...(successor ? { local_continuation_run_id: successor } : {}),
           id: message.id,
           chat_id: message.chat_id,
           role: message.role,

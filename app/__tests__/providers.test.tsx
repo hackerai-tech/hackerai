@@ -371,6 +371,28 @@ describe("PostHogProvider", () => {
     });
     expect(stopSnapshot?.properties).toEqual(stopSnapshotProperties);
     expect(JSON.stringify(stopSnapshot)).not.toContain("private");
+    const auth = {
+      save_auth_v1_request_convex_auth_state: "authenticated",
+      save_auth_v1_convex_auth_state: "loading",
+      save_auth_v1_request_provider_state: "ready",
+      save_auth_v1_provider_state: "token_recovery",
+    };
+    jest.mocked(getPermittedAnalyticsUserId).mockReturnValue("user-123");
+    jest.mocked(getIdentifiedAnalyticsUserId).mockReturnValue("user-123");
+    for (const distinct_id of ["user-123", "other"]) {
+      const base = {
+        ...stopSnapshotProperties,
+        distinct_id,
+        save_outcome: "rejected",
+      };
+      const event = config.before_send({
+        event: "chat_stop_snapshot_save_outcome",
+        properties: { ...base, ...auth, $current_url: "private" },
+      });
+      expect(event?.properties).toEqual(
+        distinct_id === "user-123" ? { ...base, ...auth } : base,
+      );
+    }
     const diffProperties = {
       token: "test-ingestion-token",
       distinct_id: "user-123",
@@ -773,7 +795,42 @@ describe("PostHogProvider", () => {
     view.unmount();
   });
 
-  it("exports only the committed owner's strict feedback create auth diagnostic", async () => {
+  const mutationAuthFields = {
+    request_token_mode: "ordinary",
+    request_token_outcome: "token",
+    request_token_result: "token",
+    request_token_age: "lt_1m",
+    request_token_context: "same",
+    token_attempt: "same",
+  };
+  it.each<[string, Record<string, unknown>]>([
+    [
+      "feedback_create_auth_diagnostic",
+      { feedback_create_auth_diagnostic_version: 1, ...mutationAuthFields },
+    ],
+    [
+      "remote_control_get_token_auth_diagnostic",
+      {
+        remote_control_get_token_auth_diagnostic_version: 1,
+        ...mutationAuthFields,
+      },
+    ],
+    [
+      "chat_edit_save_rejected",
+      {
+        chat_edit_save_rejected_version: 1,
+        convex_request_id: "0123456789abcdef",
+      },
+    ],
+    [
+      "chat_persistence_check_rejected",
+      {
+        chat_persistence_check_rejected_version: 1,
+        caller: "retry",
+        convex_request_id: "0123456789abcdef",
+      },
+    ],
+  ])("exports only the committed owner's strict %s", async (event, fields) => {
     const posthog = {
       __loaded: false,
       init: jest.fn(),
@@ -801,32 +858,24 @@ describe("PostHogProvider", () => {
     const retained = {
       token: "phc_test",
       distinct_id: "user-123",
-      feedback_create_auth_diagnostic_version: 1,
       request_convex_auth_state: "authenticated",
       convex_auth_state: "authenticated",
       request_provider_state: "ready",
       provider_state: "ready",
-      request_token_mode: "ordinary",
-      request_token_outcome: "token",
-      request_token_result: "token",
-      request_token_age: "lt_1m",
-      request_token_context: "same",
-      token_attempt: "same",
+      ...fields,
     };
     const enriched = (properties: Record<string, unknown>) => ({
-      event: "feedback_create_auth_diagnostic",
+      event,
       properties: {
         ...properties,
         $current_url: "https://hackerai.co/c/private",
         $pathname: "/c/private",
+        chat_id: "private-chat",
       },
     });
 
     const sanitized = beforeSend(enriched(retained));
-    expect(sanitized).toEqual({
-      event: "feedback_create_auth_diagnostic",
-      properties: retained,
-    });
+    expect(sanitized).toEqual({ event, properties: retained });
     expect(JSON.stringify(sanitized)).not.toContain("private");
     expect(
       beforeSend(enriched({ ...retained, distinct_id: "user-other" })),

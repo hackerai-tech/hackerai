@@ -478,7 +478,7 @@ describe("claimed review", () => {
   });
 
   const outcome = {
-    version: "new-payer-review-v9",
+    version: "new-payer-review-v10",
     status: "labeled",
     verdict: "legitimate",
     categories: ["payment_fraud"],

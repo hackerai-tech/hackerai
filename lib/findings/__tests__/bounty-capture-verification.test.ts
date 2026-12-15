@@ -2,6 +2,12 @@
 import { describe, expect, it } from "@jest/globals";
 import {
   captureContainsStepExchange,
+  compileCaptureStep,
+  createCaptureVerificationBudget,
+  matchCaptureStep,
+  MAX_CAPTURE_EXCHANGES,
+  MAX_CAPTURE_HEADERS_PER_MESSAGE,
+  parseCapture,
   resolveAllowedCapturePath,
   resolveAllowedCapturePaths,
 } from "../bounty-capture-verification";
@@ -1000,5 +1006,137 @@ describe("captureContainsStepExchange", () => {
         response: { status: 200, headers: [], body: "ok" },
       }),
     ).toBe(false);
+  });
+});
+
+describe("capture verification limits", () => {
+  const exchange = (path: string, extraHeaders: string[] = []) =>
+    [
+      `GET ${path} HTTP/1.1`,
+      "Host: app.example.test",
+      ...extraHeaders,
+      "",
+      "HTTP/1.1 200 OK",
+      "Content-Length: 2",
+      "",
+      "ok",
+      "",
+    ].join("\n");
+  const step = (path: string) => ({
+    request: {
+      method: "GET",
+      url: `https://app.example.test${path}`,
+      headers: [] as [string, string][],
+    },
+    response: { status: 200, headers: [] as [string, string][], body: "ok" },
+  });
+
+  it("verifies captures at the exchange and header limits and fails closed past them", () => {
+    // The step's exchange comes last, so a capture cut short at the limit
+    // could not have found it.
+    const filler = (count: number) =>
+      Array.from({ length: count }, (_, i) => exchange(`/filler/${i}`));
+    const atExchangeLimit = [
+      ...filler(MAX_CAPTURE_EXCHANGES - 1),
+      exchange("/target"),
+    ].join("\n");
+    expect(captureContainsStepExchange(atExchangeLimit, step("/target"))).toBe(
+      true,
+    );
+    const pastExchangeLimit = [
+      ...filler(MAX_CAPTURE_EXCHANGES),
+      exchange("/target"),
+    ].join("\n");
+    expect(
+      captureContainsStepExchange(pastExchangeLimit, step("/target")),
+    ).toBe(false);
+
+    const harEntries = (count: number) => ({
+      log: {
+        entries: Array.from({ length: count }, (_, i) => ({
+          request: {
+            method: "GET",
+            url: `https://app.example.test/${i === count - 1 ? "target" : i}`,
+            headers: [{ name: "Host", value: "app.example.test" }],
+          },
+          response: { status: 200, headers: [], content: { text: "ok" } },
+        })),
+      },
+    });
+    expect(
+      captureContainsStepExchange(
+        JSON.stringify(harEntries(MAX_CAPTURE_EXCHANGES)),
+        step("/target"),
+      ),
+    ).toBe(true);
+    expect(
+      captureContainsStepExchange(
+        JSON.stringify(harEntries(MAX_CAPTURE_EXCHANGES + 1)),
+        step("/target"),
+      ),
+    ).toBe(false);
+
+    // Host is the first header, so these bring a request to the limit or one past it.
+    const headerLines = (count: number) =>
+      Array.from({ length: count }, (_, i) => `X-Trace-${i}: ${i}`);
+    expect(
+      captureContainsStepExchange(
+        exchange("/target", headerLines(MAX_CAPTURE_HEADERS_PER_MESSAGE - 1)),
+        step("/target"),
+      ),
+    ).toBe(true);
+    expect(
+      captureContainsStepExchange(
+        exchange("/target", headerLines(MAX_CAPTURE_HEADERS_PER_MESSAGE)),
+        step("/target"),
+      ),
+    ).toBe(false);
+  });
+
+  it("reports a capture unverifiable, not unmatched, once the report's work budget is spent", () => {
+    // Every captured request repeats the header name each expected header
+    // asks for, so each expected header is compared against all of them.
+    const repeated = Array.from(
+      { length: MAX_CAPTURE_HEADERS_PER_MESSAGE - 1 },
+      () => "X-Token: a",
+    );
+    const costly = Array.from({ length: 200 }, () =>
+      exchange("/target", repeated),
+    ).join("\n");
+    const costlyStep = compileCaptureStep({
+      request: {
+        method: "GET",
+        url: "https://app.example.test/target",
+        // Each placeholder matches a captured value; the last header never does.
+        headers: [
+          ...Array.from(
+            { length: 99 },
+            () => ["X-Token", "<TOKEN>"] as [string, string],
+          ),
+          ["X-Token", "never"],
+        ],
+      },
+    })!;
+
+    const budget = createCaptureVerificationBudget(5_000_000);
+    expect(
+      matchCaptureStep(parseCapture(costly, budget), costlyStep, budget),
+    ).toBe("unverifiable");
+    expect(budget.remaining).toBeLessThan(0);
+
+    // A later capture that holds the step cannot verify it once the budget is spent.
+    const legitimate = exchange("/target");
+    const legitimateStep = compileCaptureStep(step("/target"))!;
+    expect(
+      matchCaptureStep(
+        parseCapture(legitimate, createCaptureVerificationBudget()),
+        legitimateStep,
+        budget,
+      ),
+    ).toBe("unverifiable");
+    const fresh = createCaptureVerificationBudget();
+    expect(
+      matchCaptureStep(parseCapture(legitimate, fresh), legitimateStep, fresh),
+    ).toBe("match");
   });
 });

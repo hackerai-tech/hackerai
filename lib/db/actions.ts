@@ -138,11 +138,13 @@ const stringifyError = (error: unknown): string => {
   return stringifyRedactedError(error);
 };
 
-const getErrorData = (error: unknown): unknown => {
+const getRawErrorData = (error: unknown): unknown => {
   if (!error || typeof error !== "object") return undefined;
-  const data = (error as { data?: unknown }).data;
-  return data === undefined ? undefined : sanitizeErrorData(data);
+  return (error as { data?: unknown }).data;
 };
+
+const getErrorData = (error: unknown): unknown =>
+  sanitizeErrorData(getRawErrorData(error));
 
 const getJsonByteLength = (value: unknown): number => {
   try {
@@ -223,6 +225,7 @@ const sanitizeErrorDataValue = (
 };
 
 const sanitizeErrorData = (data: unknown): unknown => {
+  if (data === undefined) return undefined;
   const sanitized = sanitizeErrorDataValue(data, 0, new WeakSet<object>());
   const sizeBytes = getJsonByteLength(sanitized);
   if (sizeBytes <= MAX_DATABASE_ERROR_DATA_BYTES) return sanitized;
@@ -281,7 +284,7 @@ const getDatabaseErrorDiagnostic = (error: unknown) => {
   const upstreamHttpError = getUpstreamHttpError(rawMessage);
   if (!upstreamHttpError) {
     return {
-      message: truncateDiagnosticString(rawMessage),
+      message: rawMessage,
       upstreamHttpError: undefined,
     };
   }
@@ -406,6 +409,43 @@ const getRetryableReadErrorReason = (error: unknown): string | undefined => {
   return getRetryableDatabaseErrorReason(error);
 };
 
+const CONVEX_WRITE_LIMIT = /Too many writes per second/i;
+
+// Finish diagnostics can inspect the full redacted cause. Only the boolean
+// escapes this check. Retry policy and metadata still use bounded error data.
+function hasStructuredWriteLimit(data: unknown): boolean {
+  try {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+    for (const key of ["causeName", "causeMessage", "message"]) {
+      const field = Object.getOwnPropertyDescriptor(data, key);
+      if (
+        field?.enumerable &&
+        typeof field.value === "string" &&
+        CONVEX_WRITE_LIMIT.test(stringifyError(field.value))
+      )
+        return true;
+    }
+  } catch {
+    // An unreadable diagnostic must not replace the database failure.
+  }
+  return false;
+}
+
+const isConvexWriteRateLimitError = (
+  message: string,
+  dbErrorData: unknown,
+): boolean => {
+  const errorText = [
+    message,
+    getObjectString(dbErrorData, "causeName"),
+    getObjectString(dbErrorData, "causeMessage"),
+    getObjectString(dbErrorData, "message"),
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return CONVEX_WRITE_LIMIT.test(errorText);
+};
+
 const getRetryableSaveMessageErrorReason = (
   error: unknown,
 ): string | undefined => {
@@ -413,15 +453,7 @@ const getRetryableSaveMessageErrorReason = (
   if (retryReason) return retryReason;
 
   const dbErrorData = getErrorData(error);
-  const errorText = [
-    stringifyError(error),
-    getObjectString(dbErrorData, "causeName"),
-    getObjectString(dbErrorData, "causeMessage"),
-    getObjectString(dbErrorData, "message"),
-  ]
-    .filter(Boolean)
-    .join(" ");
-  if (/Too many writes per second/i.test(errorText)) {
+  if (isConvexWriteRateLimitError(stringifyError(error), dbErrorData)) {
     return "convex_write_rate_limited";
   }
 
@@ -585,16 +617,49 @@ const logChatMessagePreparationFailure = (
   }
 };
 
+type ChatFinishUpdateContext = {
+  phase: "primary" | "provider_retry";
+  // Observed before persistence. This does not describe the save result.
+  outcome: "success" | "error" | "aborted";
+};
+
+function chatFinishLogFields(
+  context: ChatFinishUpdateContext,
+  attempts: number,
+) {
+  try {
+    const { phase, outcome } = context;
+    if (
+      (phase === "primary" || phase === "provider_retry") &&
+      (outcome === "success" || outcome === "error" || outcome === "aborted")
+    ) {
+      return {
+        finish_phase: phase,
+        finish_outcome: outcome,
+        db_attempt_count: attempts,
+      };
+    }
+  } catch {
+    // Diagnostics must never replace the original failure.
+  }
+  return undefined;
+}
+
 const databaseError = (
   operation: string,
   error: unknown,
   metadata: Record<string, unknown> = {},
   deadline?: AbortSignal,
+  logContext?:
+    | { context: ChatFinishUpdateContext; attempts: number }
+    | { userTextLoneSurrogate: boolean },
 ) => {
   const dbErrorName = error instanceof Error ? error.name : typeof error;
-  const { message: dbErrorMessage, upstreamHttpError } =
+  const { message: redactedMessage, upstreamHttpError } =
     getDatabaseErrorDiagnostic(error);
-  const dbErrorData = getErrorData(error);
+  const dbErrorMessage = truncateDiagnosticString(redactedMessage);
+  const rawErrorData = getRawErrorData(error);
+  const dbErrorData = sanitizeErrorData(rawErrorData);
   const isChatNotFound = isChatNotFoundMessageSaveError(operation, dbErrorData);
   const isChatCanceled = isChatCanceledMessageSaveError(operation, dbErrorData);
   const isChatUnauthorized = isChatUnauthorizedError(dbErrorData);
@@ -676,6 +741,20 @@ const databaseError = (
     service: "chat-handler",
     timestamp: new Date().toISOString(),
     ...diagnosticMetadata,
+    // Keep these diagnostics out of PostHog and the returned error metadata.
+    ...(logContext &&
+      "userTextLoneSurrogate" in logContext &&
+      operation === "messages.saveMessage" &&
+      event === "database_operation_failed" && {
+        user_text_lone_surrogate_v1: logContext.userTextLoneSurrogate,
+      }),
+    ...(logContext &&
+      "context" in logContext &&
+      operation === "chats.updateChat" &&
+      event === "database_operation_failed" &&
+      (CONVEX_WRITE_LIMIT.test(redactedMessage) ||
+        hasStructuredWriteLimit(rawErrorData)) &&
+      chatFinishLogFields(logContext.context, logContext.attempts)),
   };
 
   const logLine = JSON.stringify(logPayload);
@@ -1446,6 +1525,7 @@ export async function saveMessage({
   userInitiatedAbort?: boolean;
   abliterationRouting?: AbliterationRoutingMarker;
 }) {
+  let userTextLoneSurrogate: boolean | undefined;
   let fixedParts = message.parts;
   let partsForSave = message.parts;
   let persistenceDiagnostics = getMessagePersistenceDiagnostics(partsForSave);
@@ -1602,6 +1682,22 @@ export async function saveMessage({
         const retryReason = getRetryableSaveMessageErrorReason(error);
         const retryDelayMs = SAVE_MESSAGE_RETRY_DELAYS_MS[attemptIndex];
         if (!retryReason || retryDelayMs === undefined) {
+          // Convex can hide invalid arguments behind a generic server error.
+          // Inspect only the final failed payload and never change its text.
+          if (
+            retryReason === "convex_server_error" &&
+            mutationArgs.role === "user" &&
+            partsForSave.length === 1
+          ) {
+            try {
+              const part = partsForSave[0];
+              if (part?.type === "text" && typeof part.text === "string") {
+                userTextLoneSurrogate = !part.text.isWellFormed();
+              }
+            } catch {
+              // Preserve the database failure if the diagnostic is unavailable.
+            }
+          }
           throw error;
         }
 
@@ -1656,6 +1752,9 @@ export async function saveMessage({
         ...persistenceDiagnostics,
       },
       signal,
+      userTextLoneSurrogate === undefined
+        ? undefined
+        : { userTextLoneSurrogate },
     );
   }
 }
@@ -1768,30 +1867,34 @@ export async function handleInitialChatAndUserMessage(
   }
 }
 
-export async function updateChat({
-  chatId,
-  title,
-  finishReason,
-  todos,
-  defaultModelSlug,
-  sandboxType,
-  selectedModel,
-  expectedActiveTriggerRunId,
-}: {
-  chatId: string;
-  title?: string;
-  finishReason?: string;
-  todos?: Array<{
-    id: string;
-    content: string;
-    status: "pending" | "in_progress" | "completed" | "cancelled";
-    sourceMessageId?: string;
-  }>;
-  defaultModelSlug?: "ask" | "agent";
-  sandboxType?: string;
-  selectedModel?: string;
-  expectedActiveTriggerRunId?: string;
-}) {
+export async function updateChat(
+  {
+    chatId,
+    title,
+    finishReason,
+    todos,
+    defaultModelSlug,
+    sandboxType,
+    selectedModel,
+    expectedActiveTriggerRunId,
+  }: {
+    chatId: string;
+    title?: string;
+    finishReason?: string;
+    todos?: Array<{
+      id: string;
+      content: string;
+      status: "pending" | "in_progress" | "completed" | "cancelled";
+      sourceMessageId?: string;
+    }>;
+    defaultModelSlug?: "ask" | "agent";
+    sandboxType?: string;
+    selectedModel?: string;
+    expectedActiveTriggerRunId?: string;
+  },
+  // Never sent to Convex; only labels a terminal write-limit failure.
+  finishContext?: ChatFinishUpdateContext,
+) {
   const mutationArgs = {
     serviceKey,
     chatId,
@@ -1816,9 +1919,15 @@ export async function updateChat({
       const retryReason = getRetryableDatabaseErrorReason(error);
       const retryDelayMs = UPDATE_CHAT_RETRY_DELAYS_MS[attemptIndex];
       if (!retryReason || retryDelayMs === undefined) {
-        throw databaseError("chats.updateChat", error, {
-          chat_id: chatId,
-        });
+        throw databaseError(
+          "chats.updateChat",
+          error,
+          { chat_id: chatId },
+          undefined,
+          finishContext
+            ? { context: finishContext, attempts: attemptIndex + 1 }
+            : undefined,
+        );
       }
 
       console.warn(

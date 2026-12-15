@@ -16,6 +16,7 @@ import {
   isReplayableTextHistory,
   prepareReplayAuthorization,
   MODEL_HISTORY_MAX_BYTES,
+  MODEL_HISTORY_MAX_DECOMPRESSED_BYTES,
   type ModelHistorySnapshot,
 } from "../model-history";
 import { PLATFORM_AUTHORIZATION_ANNOTATION } from "../platform-authorization";
@@ -217,13 +218,21 @@ describe("model-facing history", () => {
     );
   });
 
-  it("rejects corrupt/oversized snapshots and multimodal replay", () => {
+  it("accepts decompressed snapshots above 700KB up to the 4MB cap and rejects oversized or corrupt ones", () => {
+    const largeSnapshot: ModelHistorySnapshot = {
+      ...snapshot,
+      system: "s".repeat(MODEL_HISTORY_MAX_BYTES + 50_000),
+    };
+    expect(parseModelHistory(JSON.stringify(largeSnapshot))).toEqual(
+      largeSnapshot,
+    );
+
     for (const value of [
       "null",
       "{}",
       "bad json",
       JSON.stringify({ ...snapshot, messages: [null] }),
-      "x".repeat(MODEL_HISTORY_MAX_BYTES + 1),
+      "x".repeat(MODEL_HISTORY_MAX_DECOMPRESSED_BYTES + 1),
     ]) {
       expect(parseModelHistory(value)).toBeUndefined();
     }

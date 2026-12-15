@@ -2,8 +2,9 @@ import type { AssistantModelMessage, ModelMessage, ToolModelMessage } from "ai";
 
 export const MAX_ASSISTANT_TOOL_CALLS = 128;
 
-/** Counts only: never put tool IDs, arguments, results, or user text in logs. */
-export function getProviderToolCallDiagnostics(messages: ModelMessage[]) {
+function scanToolCalls(messages: ModelMessage[]) {
+  let interrupted: string | undefined;
+  let userBetween = false;
   let maxCalls = 0;
   let unmatchedResults = 0;
   let unmatchedCalls = 0;
@@ -13,6 +14,9 @@ export function getProviderToolCallDiagnostics(messages: ModelMessage[]) {
   const pending = new Set<string>();
   for (const message of messages) {
     if (message.role !== "tool") {
+      if (message.role === "user" && pending.size === 1) {
+        interrupted = pending.values().next().value;
+      }
       unmatchedCalls += pending.size;
       pending.clear();
     }
@@ -30,19 +34,65 @@ export function getProviderToolCallDiagnostics(messages: ModelMessage[]) {
         if (typeof part.toolName !== "string" || !part.toolName.trim()) {
           invalidResultNames++;
         }
-        if (!pending.delete(part.toolCallId)) unmatchedResults++;
+        const id = part.toolCallId;
+        if (!pending.delete(id)) {
+          unmatchedResults++;
+          userBetween = !!interrupted && interrupted === id;
+        }
       }
     }
     maxCalls = Math.max(maxCalls, count);
   }
   return {
-    max_tool_calls_per_assistant: maxCalls,
-    unmatched_tool_call_count: unmatchedCalls + pending.size,
-    unmatched_tool_result_count: unmatchedResults,
-    duplicate_tool_call_count: duplicateCalls,
-    invalid_tool_call_name_count: invalidCallNames,
-    invalid_tool_result_name_count: invalidResultNames,
+    userBetween,
+    counts: {
+      max_tool_calls_per_assistant: maxCalls,
+      unmatched_tool_call_count: unmatchedCalls + pending.size,
+      unmatched_tool_result_count: unmatchedResults,
+      duplicate_tool_call_count: duplicateCalls,
+      invalid_tool_call_name_count: invalidCallNames,
+      invalid_tool_result_name_count: invalidResultNames,
+    },
   };
+}
+
+/** Never put tool IDs, arguments, results, or user text in logs. */
+export function getProviderToolCallDiagnostics(
+  messages: ModelMessage[],
+  inputs?: { raw: ModelMessage[]; rolling: ModelMessage[] },
+) {
+  const { counts, userBetween } = scanToolCalls(messages);
+  if (
+    !inputs ||
+    counts.unmatched_tool_call_count !== 1 ||
+    counts.unmatched_tool_result_count !== 1 ||
+    counts.duplicate_tool_call_count !== 0
+  ) {
+    return counts;
+  }
+  // Earlier snapshots show where a mismatch was already visible. They
+  // cannot establish that the same ID was unmatched throughout preparation.
+  const unmatched = (snapshot: ModelMessage[]) => {
+    const { counts: earlier } = scanToolCalls(snapshot);
+    return (
+      earlier.unmatched_tool_call_count > 0 ||
+      earlier.unmatched_tool_result_count > 0
+    );
+  };
+  try {
+    return {
+      ...counts,
+      tool_pairing_input_v1: unmatched(inputs.raw)
+        ? "raw_unmatched"
+        : unmatched(inputs.rolling)
+          ? "rolling_unmatched"
+          : "prepared_only",
+      tool_pairing_gap_v1: userBetween ? "user_between" : "other",
+    } as const;
+  } catch {
+    // An unreadable earlier snapshot must not affect the prepared request.
+    return counts;
+  }
 }
 
 /**

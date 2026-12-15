@@ -64,6 +64,8 @@ const MODEL_CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
   "deepseek/deepseek-v4.1-flash": 1_048_576,
   "deepseek/deepseek-v4.1-flash-1017": 1_048_576,
   "deepseek/deepseek-v4.1-flash-20261017": 1_048_576,
+  "deepseek/deepseek-v4.1-flash-1214": 1_048_576,
+  "deepseek/deepseek-v4.1-flash-20261214": 1_048_576,
   "deepseek/deepseek-v4-flash": 1_048_575,
   "deepseek/deepseek-v4-pro-0813": 1_024_000,
   "z-ai/glm-5.3": 1_048_576,

@@ -45,6 +45,7 @@ import { getPreferredFileStorageRegion } from "@/lib/storage/file-storage-region
 import {
   browserUploadTransfers,
   putBrowserFile,
+  imageUploadChecksum,
   queueUploadReservation,
   UploadTransportError,
   waitUnlessAborted,
@@ -336,31 +337,29 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
   const validateAndFilterFiles = useCallback(
     async (files: File[]): Promise<FileProcessingResult> => {
       const existingUploadedCount = uploadedFiles.length;
-      const totalFiles = existingUploadedCount + files.length;
+      const remainingSlots = maxFilesLimit - existingUploadedCount;
 
-      // Check file limits
-      let filesToProcess = files;
-      let truncated = false;
-
-      if (totalFiles > maxFilesLimit) {
-        const remainingSlots = maxFilesLimit - existingUploadedCount;
-        if (remainingSlots <= 0) {
-          return {
-            validFiles: [],
-            invalidFiles: [],
-            truncated: false,
-            processedCount: 0,
-          };
-        }
-        filesToProcess = files.slice(0, remainingSlots);
-        truncated = true;
+      if (remainingSlots <= 0) {
+        return {
+          validFiles: [],
+          invalidFiles: [],
+          truncated: false,
+          processedCount: 0,
+        };
       }
 
-      // Validate each file (including image validation)
+      // Validate each file (including image validation). Only admitted files
+      // consume slots, so a rejected file never displaces a later valid one.
       const validFiles: File[] = [];
       const invalidFiles: string[] = [];
+      let truncated = false;
 
-      for (const file of filesToProcess) {
+      for (const file of files) {
+        if (validFiles.length >= remainingSlots) {
+          truncated = true;
+          break;
+        }
+
         // Basic validation (size, etc.)
         const basicValidation = validateFile(file, { mode });
         if (!basicValidation.valid) {
@@ -388,7 +387,7 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
         validFiles,
         invalidFiles,
         truncated,
-        processedCount: filesToProcess.length,
+        processedCount: validFiles.length,
       };
     },
     [uploadedFiles.length, maxFilesLimit, mode],
@@ -497,8 +496,11 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
         if (!transfer.reservation) {
           preferredStorageRegionPromiseRef.current ??=
             getPreferredFileStorageRegion();
-          const storageRegion = await waitUnlessAborted(
-            preferredStorageRegionPromiseRef.current,
+          const [storageRegion, checksumSHA256] = await waitUnlessAborted(
+            Promise.all([
+              preferredStorageRegionPromiseRef.current,
+              imageUploadChecksum(file),
+            ]),
             stopSignals,
           );
           // Cancellation or a scope change stops this wait at once, even after
@@ -521,6 +523,7 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
                 contentType: file.type || "application/octet-stream",
                 size: file.size,
                 mode: uploadMode,
+                ...(checksumSHA256 && { checksumSHA256 }),
                 ...(storageRegion ? { storageRegion } : {}),
                 ...(expectedUploadScope ? { expectedUploadScope } : {}),
               });

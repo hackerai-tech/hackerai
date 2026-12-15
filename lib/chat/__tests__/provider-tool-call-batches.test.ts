@@ -33,6 +33,45 @@ function history(count: number): ModelMessage[] {
 }
 
 describe("provider tool-call batches", () => {
+  it("locates the first snapshot with a mismatch without identifying a tool", () => {
+    const raw = history(149);
+    const [calls, results, user] = raw;
+    const split = [calls, user, results];
+    const single = history(1);
+    const gap = [single[0], user, single[1]];
+    expect(
+      getProviderToolCallDiagnostics(gap, { raw, rolling: gap }),
+    ).toMatchObject({
+      tool_pairing_input_v1: "rolling_unmatched",
+      tool_pairing_gap_v1: "user_between",
+    });
+    expect(
+      getProviderToolCallDiagnostics(gap, { raw, rolling: raw }),
+    ).toMatchObject({
+      tool_pairing_input_v1: "prepared_only",
+      tool_pairing_gap_v1: "user_between",
+    });
+    expect(
+      getProviderToolCallDiagnostics(split, { raw, rolling: raw }),
+    ).toEqual(getProviderToolCallDiagnostics(split));
+  });
+
+  it("keeps the original counts when an earlier snapshot cannot be inspected", () => {
+    const [calls, results, user] = history(1);
+    const split = [calls, user, results];
+    const unreadable = new Proxy<ModelMessage[]>([], {
+      get() {
+        throw new Error("private");
+      },
+    });
+    expect(
+      getProviderToolCallDiagnostics(split, {
+        raw: unreadable,
+        rolling: split,
+      }),
+    ).toEqual(getProviderToolCallDiagnostics(split));
+  });
+
   it("repairs a legacy 148-call turn without dropping or repeating any calls/results", () => {
     const input = history(148);
     const original = JSON.parse(JSON.stringify(input));

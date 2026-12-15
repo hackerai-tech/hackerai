@@ -2,6 +2,7 @@ import { Sandbox, type CommandHandle } from "@e2b/code-interpreter";
 import { NotFoundError } from "e2b";
 import { z } from "zod";
 import { getE2BClusterRouting } from "@/lib/ai/tools/utils/e2b-cluster";
+import { E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS } from "@/lib/ai/tools/utils/e2b-lease";
 import { fingerprintE2BTarget } from "@/lib/ai/tools/utils/e2b-target-fingerprint";
 import { e2bTimeoutOrigin } from "@/lib/ai/tools/utils/e2b-timeout-origin";
 import {
@@ -43,13 +44,16 @@ async function runCloudListReader(
   command: string,
   options: { user: "root"; cwd: string; timeoutMs: number },
   progress: WorkspaceAccessProgress,
+  targetFingerprint: () => string | null,
 ) {
   const mark = (error: unknown, phase: "start" | "wait") => {
     try {
       const timeoutOrigin = e2bTimeoutOrigin(error);
       if (timeoutOrigin !== undefined)
         progress.cloudReaderTimeout = (rejection) =>
-          rejection === error ? { phase, timeoutOrigin } : undefined;
+          rejection === error
+            ? { phase, timeoutOrigin, targetFingerprint }
+            : undefined;
     } catch {
       /* An uninspectable rejection omits only this hint. */
     }
@@ -204,11 +208,17 @@ export async function accessCloudWorkspaceFiles(
   if (!["running", "paused"].includes(info.state))
     return { state: "missing" as const };
   // Reading files must not shorten a concurrently running Agent's sandbox lease.
+  // When resuming a paused workspace solely for Workspace Files, apply the short
+  // idle-release timeout instead of E2B's 5-minute default.
   progress.step = "connect";
   const connectId = sandboxId;
+  const connectOptions =
+    info.state === "paused"
+      ? { ...options, timeoutMs: E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS }
+      : options;
   let sandbox: Sandbox;
   try {
-    sandbox = await Sandbox.connect(connectId, options);
+    sandbox = await Sandbox.connect(connectId, connectOptions);
   } catch (error) {
     if (input.action === "resume") {
       // The route reads this only for its qualifying connect failure.
@@ -244,7 +254,13 @@ export async function accessCloudWorkspaceFiles(
   };
   const result =
     request.action === "list"
-      ? await runCloudListReader(sandbox, command, commandOptions, progress)
+      ? await runCloudListReader(
+          sandbox,
+          command,
+          commandOptions,
+          progress,
+          () => fingerprintE2BTarget(cluster.cluster, connectId),
+        )
       : await sandbox.commands.run(command, commandOptions);
   if (result.exitCode !== 0)
     throw new WorkspaceFileError("workspace_unavailable", 503);

@@ -440,13 +440,14 @@ async function main() {
 
   // Convex must use the plan .env.local got, so uploads, model choices and
   // Agent plan checks agree with the app.
-  const { SELF_HOSTED_PLAN } = dotenv.parse(
+  const { SELF_HOSTED_MODE, SELF_HOSTED_PLAN } = dotenv.parse(
     await fs.readFile(path.join(process.cwd(), ".env.local"), "utf8"),
   );
   const convexEnv: Record<string, string> = {
     WORKOS_CLIENT_ID,
     WORKOS_AUTH_DOMAIN,
     CONVEX_SERVICE_ROLE_KEY,
+    SELF_HOSTED_MODE: SELF_HOSTED_MODE === "true" ? "true" : "false",
     ...(SELF_HOSTED_PLAN ? { SELF_HOSTED_PLAN } : {}),
     ...s3Config,
   };
@@ -499,7 +500,7 @@ async function main() {
   console.log(`2. Start the development server: ${chalk.bold(devCommand)}`);
   console.log(`3. Visit: ${chalk.bold("http://localhost:3000")}`);
   console.log(
-    `\nEvery account gets the ${SELF_HOSTED_PLAN || "Free"} plan (SELF_HOSTED_PLAN; change it in .env.local and on Convex).`,
+    "\nFor an unbilled plan, set SELF_HOSTED_MODE=true and SELF_HOSTED_PLAN in .env.local and on Convex.",
   );
   console.log(
     `Ask mode works now. To add Agent mode, file uploads or search, fill in section 3 of ${chalk.bold(".env.local")}.`,

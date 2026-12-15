@@ -247,6 +247,22 @@ const ChatItem: React.FC<ChatItemProps> = ({
       tabIndex: 0,
     },
   });
+  // React bubbles events from portaled task dialogs through this row, so only
+  // presses that start inside the row's own DOM may activate a drag.
+  const forwardRowDragEvent =
+    (listener: NonNullable<typeof dragListeners>[string] | undefined) =>
+    (event: React.MouseEvent | React.TouchEvent) => {
+      if (event.currentTarget.contains(event.target as Node)) {
+        listener?.(event);
+      }
+    };
+  const rowDragListeners = isMobile
+    ? {}
+    : {
+        ...dragListeners,
+        onMouseDown: forwardRowDragEvent(dragListeners?.onMouseDown),
+        onTouchStart: forwardRowDragEvent(dragListeners?.onTouchStart),
+      };
 
   useEffect(() => {
     if (
@@ -563,7 +579,7 @@ const ChatItem: React.FC<ChatItemProps> = ({
           : ""
       } ${isDragging ? "opacity-50" : ""}`}
       {...(!isMobile ? dragAttributes : {})}
-      {...(!isMobile ? dragListeners : {})}
+      {...rowDragListeners}
       onMouseEnter={() => {
         setIsHovered(true);
         schedulePrefetch();
@@ -794,7 +810,9 @@ const ChatItem: React.FC<ChatItemProps> = ({
                           className={CHAT_OPTION_ICON_CLASS}
                           aria-hidden="true"
                         />
-                        <span className="min-w-0 truncate">{project.name}</span>
+                        <span className="min-w-0 truncate" dir="auto">
+                          {project.name}
+                        </span>
                       </DropdownMenuItem>
                     ))}
                     {projectPaginationStatus === "LoadingMore" ? (

@@ -107,7 +107,11 @@ import {
   shouldUseAgentLongForAgent,
 } from "@/lib/chat/agent-routing";
 import {
+  AGENT_DETACHED_CHAT_STATE_HEADER,
+  type AgentDetachedChatState,
   AGENT_PARTIAL_SAVE_ENDPOINT,
+  AGENT_PARTIAL_SAVE_ORIGIN_HEADER,
+  type AgentPartialSaveOrigin,
   AGENT_RESUME_ENDPOINT,
   AGENT_STATUS_ENDPOINT,
   LEGACY_AGENT_RESUME_ENDPOINT,
@@ -182,6 +186,7 @@ import { finalizeNewChatRoute, getRouteChatIdFromPathname } from "./chat-route";
 import { ChatPerformanceTracker } from "@/lib/analytics/chat-performance";
 import { useChatPerformance } from "@/app/hooks/useChatPerformance";
 import { useBrowserResponsiveness } from "@/app/hooks/useBrowserResponsiveness";
+import { useChatPersistenceCheck } from "@/app/hooks/useChatPersistenceCheck";
 import {
   adoptPendingSavedLoginReauthChatId,
   disarmPendingSavedLoginReauthHandoff,
@@ -549,6 +554,7 @@ function StreamEffects({
   selectedModel,
   resetRef,
   hasActiveStream,
+  activeTriggerRunId,
   sendDisabledReason,
   finishReason,
 }: {
@@ -572,6 +578,7 @@ function StreamEffects({
   selectedModel: string;
   resetRef: RefObject<(() => void) | null>;
   hasActiveStream: boolean | undefined;
+  activeTriggerRunId?: string;
 }) {
   useAutoResume({
     chatId,
@@ -581,6 +588,7 @@ function StreamEffects({
     setMessages,
     status,
     hasActiveStream,
+    activeTriggerRunId,
   });
 
   const { resetAutoContinueCount } = useAutoContinue({
@@ -727,6 +735,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     isLoading: isConvexAuthLoading,
     isAuthenticated: isConvexAuthenticated,
   } = useConvexAuth();
+  // Attributes a messages:isUserMessagePersisted server failure to its caller.
+  const observePersistenceCheck = useChatPersistenceCheck({
+    isLoading: isConvexAuthLoading,
+    isAuthenticated: isConvexAuthenticated,
+  });
   const [streamingState, dispatchStreaming] = useReducer(
     streamingReducer,
     initialStreamingState,
@@ -1129,6 +1142,19 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     chatDataForCurrentChat,
   );
   const activeTriggerRunRef = useLatestRef(activeTriggerRunId);
+  // Read only when a detached persisted run schedules its save; another
+  // chat's record is left unlabelled.
+  const detachedChatStateRef = useCommittedRef<
+    AgentDetachedChatState | undefined
+  >(
+    chatData === null
+      ? "chat_null"
+      : chatData === undefined
+        ? "chat_unloaded"
+        : chatDataForCurrentChat && !activeTriggerRunId
+          ? "run_cleared"
+          : undefined,
+  );
   const hasLoadedCurrentChat = chatDataForCurrentChat !== undefined;
 
   useEffect(() => {
@@ -1321,7 +1347,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           subscription: subscriptionRef.current,
           isTauri,
         });
-        if (useTriggerAgent) {
+        if (
+          useTriggerAgent ||
+          (init?.method === "GET" && activeTriggerRunRef.current)
+        ) {
           // useChat reuses this fetch for both POST sendMessages and GET
           // reconnectToStream — dispatch on method.
           if (init?.method === "GET") {
@@ -1864,8 +1893,15 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   });
 
   const messages = useMemo(
-    () => normalizeStreamedRecoveryMessages(streamedMessages),
-    [streamedMessages],
+    () =>
+      normalizeStreamedRecoveryMessages(
+        streamedMessages,
+        localAutoContinue?.state === "started" &&
+          localAutoContinue.continuedRunId === activeTriggerRunId
+          ? localAutoContinue
+          : undefined,
+      ),
+    [streamedMessages, localAutoContinue, activeTriggerRunId],
   );
 
   useEffect(() => {
@@ -1991,12 +2027,12 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           let persistenceTimeout: ReturnType<typeof setTimeout> | undefined;
           try {
             persisted = await Promise.race([
-              convex
-                .query(api.messages.isUserMessagePersisted, {
+              observePersistenceCheck("failed_admission", () =>
+                convex.query(api.messages.isUserMessagePersisted, {
                   chatId,
                   messageId: id,
-                })
-                .catch(() => undefined),
+                }),
+              ).catch(() => undefined),
               new Promise<undefined>((resolve) => {
                 persistenceTimeout = setTimeout(
                   () => resolve(undefined),
@@ -2037,6 +2073,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       chatId,
       sendMessage,
       convex,
+      observePersistenceCheck,
       setMessages,
       clearError,
       computerSendDisabledReasonRef,
@@ -2409,7 +2446,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   }, [setChatNavigationHandler, stopActiveBrowserStream]);
 
   const saveAgentLongPartialSnapshot = useCallback(
-    (clientReason: string) => {
+    (
+      clientReason: string,
+      finishOrigin: AgentPartialSaveOrigin,
+      detachedChatState?: AgentDetachedChatState,
+    ) => {
       const runCorrelation = agentLongRunCorrelationRef.current;
       if (!runCorrelation) return;
       const partialMessage = getLatestAgentLongAssistantMessageForPartialSave(
@@ -2445,7 +2486,14 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           write: async () =>
             fetchAgentPartialSaveWithDiagnostic(AGENT_PARTIAL_SAVE_ENDPOINT, {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: {
+                "Content-Type": "application/json",
+                [AGENT_PARTIAL_SAVE_ORIGIN_HEADER]: finishOrigin,
+                ...(finishOrigin === "persisted_run_detached" &&
+                  detachedChatState && {
+                    [AGENT_DETACHED_CHAT_STATE_HEADER]: detachedChatState,
+                  }),
+              },
               body: requestBody,
             }),
         }),
@@ -2636,13 +2684,20 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       }
     };
 
-    const scheduleFinishLocally = () => {
+    const scheduleFinishLocally = (
+      finishOrigin: AgentPartialSaveOrigin,
+      detachedChatState?: AgentDetachedChatState,
+    ) => {
       if (stopped || finishTimeout !== undefined) return;
       markAgentRunUiTerminal(
         trackedAgentLongRunId ?? undefined,
         requestGeneration,
       );
-      void saveAgentLongPartialSnapshot("resume_terminal_204")?.catch(() => {
+      void saveAgentLongPartialSnapshot(
+        "resume_terminal_204",
+        finishOrigin,
+        detachedChatState,
+      )?.catch(() => {
         // Retain the failed request so an explicit recovery can retry the save.
       });
 
@@ -2693,14 +2748,14 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           signal: requestAbortController.signal,
         });
         if (response.status === 404) {
-          scheduleFinishLocally();
+          scheduleFinishLocally("status_404");
           return;
         }
         if (!response.ok) return;
 
         const payload = (await response.json()) as { terminal?: unknown };
         if (payload.terminal === true) {
-          scheduleFinishLocally();
+          scheduleFinishLocally("status_terminal");
         }
       } catch (error) {
         if ((error as Error).name !== "AbortError") {
@@ -2730,7 +2785,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       lastPersistedAgentRunRef.current.chatId === chatId &&
       lastPersistedAgentRunRef.current.runId === trackedAgentLongRunId;
     if (persistedRunDetached) {
-      scheduleFinishLocally();
+      scheduleFinishLocally(
+        "persisted_run_detached",
+        detachedChatStateRef.current,
+      );
     } else {
       scheduleCompletionCheck(AGENT_LONG_SILENT_COMPLETION_POLL_DELAY_MS);
     }
@@ -2749,6 +2807,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     activeTriggerRunRef,
     activeTriggerRunId,
     agentLongSubmissionGeneration,
+    detachedChatStateRef,
     agentLongRunId,
     chatId,
     isExistingChatRef,
@@ -3232,7 +3291,12 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     setMessages,
     isExistingChat,
     isUserMessagePersisted: (messageId) =>
-      convex.query(api.messages.isUserMessagePersisted, { chatId, messageId }),
+      observePersistenceCheck("retry", () =>
+        convex.query(api.messages.isUserMessagePersisted, {
+          chatId,
+          messageId,
+        }),
+      ),
     status,
     isSummarizing: summarizationStatus?.status === "started",
     goalState: persistedGoal?.state,
@@ -3256,6 +3320,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     agentComputerSendDisabledReason: agentConnectionSendDisabledReason,
     pendingUserWait,
     computerTabsEnabled,
+    convexClientAuth: {
+      isLoading: isConvexAuthLoading,
+      isAuthenticated: isConvexAuthenticated,
+    },
   });
 
   // Entering the free Agent activation gate fences automatic queue delivery,
@@ -3951,8 +4019,21 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         agentPermissionMode={agentPermissionMode}
         selectedModel={requestSelectedModel}
         resetRef={resetAutoContinueRef}
+        activeTriggerRunId={
+          activeTriggerRunId !== autoContinuedRunId &&
+          !serverDispatch &&
+          !agentLongRunId
+            ? activeTriggerRunId
+            : undefined
+        }
         hasActiveStream={
-          chatData === undefined || (chatData && !chatDataForCurrentChat)
+          chatData === undefined ||
+          (chatData && !chatDataForCurrentChat) ||
+          // Wait for the local return query before choosing the owner of an
+          // assistant-tail reconnect. Its successor uses useAttachAutoContinuedRun.
+          (activeTriggerRunId &&
+            serverMessages.at(-1)?.role === "assistant" &&
+            localAutoContinue === undefined)
             ? undefined
             : !!chatDataForCurrentChat?.active_stream_id ||
               !!chatDataForCurrentChat?.active_trigger_run_id

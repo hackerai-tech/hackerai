@@ -27,6 +27,7 @@ const script = (source, name) => {
 };
 const limitLua = script(limitSource, "PAID_BUCKET_LIMIT_SCRIPT");
 const paidLua = script(bucketSource, "APPLY_PAID_BUCKET_RESET_SCRIPT");
+const refundLua = script(bucketSource, "REFUND_BUCKET_TOKENS_SCRIPT");
 const holdLua = script(bucketSource, "FREEZE_DELINQUENT_BUCKET_SCRIPT");
 const initLua = script(bucketSource, "SET_MONTHLY_BUCKET_STATE_SCRIPT");
 const stashTierChangeLua = script(
@@ -209,6 +210,55 @@ try {
       );
       assert.equal(limit(key, start + 90 * day)[1], 3000);
       assert.equal(command("TTL", key), -1);
+    },
+  );
+  for (const monthly of [true, false]) {
+    await check(
+      `refunds cannot cross a ${monthly ? "paid renewal" : "timer refill"}`,
+      () => {
+        const key = monthly ? "paid-refund" : "annual-refund";
+        const debit = (at, candidate) =>
+          evalLua(limitLua, key, [250000, 30 * day, at, 1, 0, candidate])[5];
+        const refund = (cycle, id) =>
+          evalLua(refundLua, key, ["usage-refund:" + id, 1, 250000, cycle]);
+        paid(key, start, monthly ? start + 30 * day : 0);
+        const first = debit(start, "old");
+        refund(first, "retry");
+        assert.equal(limit(key, start)[1], 250000);
+        const delayed = debit(start, "old-again");
+        const next = start + 30 * day;
+        if (monthly) paid(key, next, next + 31 * day, "in_next");
+        const current = debit(next, "current");
+        refund(delayed, "delayed");
+        refund(first, "retry");
+        assert.equal(limit(key, next)[1], 249999);
+        refund(current, "current");
+        assert.equal(limit(key, next)[1], 250000);
+        debit(next, "another");
+        refund(current, "current");
+        assert.equal(limit(key, next)[1], 249999);
+      },
+    );
+  }
+  await check(
+    "refunds respect both a prorated allocation and the default plan ceiling",
+    () => {
+      const key = "refund-ceiling";
+      for (const allocation of [100, 250000]) {
+        command("DEL", key);
+        if (allocation === 100)
+          paid(key, start, start + 30 * day, "pro-rated", allocation);
+        const cycle = evalLua(limitLua, key, [
+          250000,
+          30 * day,
+          start,
+          1,
+          0,
+          "cycle",
+        ])[5];
+        evalLua(refundLua, key, ["usage-refund:cap", 500000, 250000, cycle]);
+        assert.equal(Number(command("HGET", key, "tokens")), allocation);
+      }
     },
   );
   await check("rejected debit leaves included credits intact", () => {

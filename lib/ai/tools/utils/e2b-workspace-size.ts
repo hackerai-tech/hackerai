@@ -6,7 +6,7 @@
  */
 export type CloudWorkspaceSize = "standard" | "performance";
 
-/** Gates the size setting and memory growth after out-of-memory kills. */
+/** Gates explicit workspace size selection. */
 export const CLOUD_WORKSPACE_RESIZING_FLAG = "cloud-workspace-resizing";
 export type WorkspaceResources = { cpuCount: number; memoryMB: number };
 
@@ -33,9 +33,6 @@ export const CLOUD_WORKSPACE_TEMPLATE_RESOURCES = {
   maxMemoryMB: CLOUD_WORKSPACE_MAX_RESOURCES.memoryMB,
 } as const;
 
-/** Memory a workspace resumes with after Linux killed a process for lack of it. */
-export const GROWN_MEMORY_MB = CLOUD_WORKSPACE_MAX_RESOURCES.memoryMB;
-
 export function isCloudWorkspaceSize(
   value: unknown,
 ): value is CloudWorkspaceSize {
@@ -49,16 +46,11 @@ export function isCloudWorkspaceSize(
 export function resumeResources(
   current: WorkspaceResources,
   selected: CloudWorkspaceSize,
-  growMemory: boolean,
 ): WorkspaceResources | undefined {
   const target = CLOUD_WORKSPACE_SIZES[selected];
   const next = {
     cpuCount: target.cpuCount,
-    memoryMB: Math.max(
-      current.memoryMB,
-      target.memoryMB,
-      growMemory ? GROWN_MEMORY_MB : 0,
-    ),
+    memoryMB: Math.max(current.memoryMB, target.memoryMB),
   };
   return next.cpuCount === current.cpuCount &&
     next.memoryMB === current.memoryMB
@@ -67,9 +59,8 @@ export function resumeResources(
 }
 
 /**
- * Sandbox time is charged for what runs, capped at the selected size, so
- * memory added after an out-of-memory kill and the larger size of a workspace
- * switched back to standard are not charged.
+ * Do not charge for memory retained after a downgrade. E2B cannot shrink
+ * memory in place, and only an explicit Performance choice can increase it.
  */
 export function billedResources(
   actual: WorkspaceResources,

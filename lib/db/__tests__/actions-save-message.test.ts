@@ -885,6 +885,143 @@ describe("saveMessage retry backend request receipts", () => {
   );
 });
 
+describe("saveMessage lone-surrogate failure diagnostic", () => {
+  const FIELD = "user_text_lone_surrogate_v1";
+  const CANARY = "synthetic private prompt";
+  const genericServerError = () =>
+    new Error("[Request ID: 0123456789abcdef] Server Error");
+  const userText = (text: string) => ({
+    id: "message-1",
+    role: "user" as "user" | "assistant",
+    parts: [{ type: "text", text: `${CANARY} ${text}` }] as UIMessage["parts"],
+  });
+
+  const failSave = async (
+    message: ReturnType<typeof userText>,
+    failure: () => Error = genericServerError,
+  ) => {
+    const { saveMessage, mockMutation, mockPhEvent } =
+      await loadSaveMessageWithMocks();
+    mockMutation.mockImplementation(async () => {
+      throw failure();
+    });
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const error = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const thrown = await saveMessage({
+        chatId: "chat-1",
+        userId: "user-1",
+        message,
+      }).catch((caught: unknown) => caught);
+      return {
+        thrown: thrown as { metadata: Record<string, unknown> },
+        sentParts: mockMutation.mock.calls.map(
+          ([, args]) => (args as { parts: unknown }).parts,
+        ),
+        failureLines: error.mock.calls
+          .filter(([event]) => event === "database_operation_failed")
+          .map(([, line]) => JSON.parse(String(line))),
+        errorCount: error.mock.calls.length,
+        warnLines: warn.mock.calls.map(([line]) => JSON.parse(String(line))),
+        phEvents: mockPhEvent.mock.calls,
+        consoleOutput: JSON.stringify([error.mock.calls, warn.mock.calls]),
+      };
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+    }
+  };
+
+  it.each([
+    ["lone high surrogate", "\uD800", true],
+    ["lone low surrogate", "\uDC00", true],
+    ["valid supplementary pair", "😀", false],
+  ])(
+    "adds only a boolean to the final log line for a %s",
+    async (_case, text, expected) => {
+      const message = userText(text);
+      const result = await failSave(message);
+
+      expect(result.thrown).toMatchObject({
+        type: "offline",
+        surface: "database",
+      });
+      // Every send carries the original text; the diagnostic never repairs it.
+      expect(result.sentParts).toEqual([
+        message.parts,
+        message.parts,
+        message.parts,
+      ]);
+      expect(result.thrown.metadata).not.toHaveProperty(FIELD);
+      expect(result.errorCount).toBe(1);
+      expect(result.failureLines).toEqual([
+        {
+          ...JSON.parse(JSON.stringify(result.thrown.metadata)),
+          level: "error",
+          event: "database_operation_failed",
+          service: "chat-handler",
+          timestamp: expect.any(String),
+          [FIELD]: expected,
+        },
+      ]);
+      expect(result.warnLines.map((line) => line.event)).toEqual([
+        "message_save_retry_scheduled",
+        "message_save_retry_scheduled",
+      ]);
+      for (const line of result.warnLines) {
+        expect(line).not.toHaveProperty(FIELD);
+      }
+      expect(result.phEvents.map(([event]) => event)).toEqual([
+        "database_operation_failed",
+      ]);
+      expect(result.phEvents[0][1]).not.toHaveProperty(FIELD);
+      expect(result.consoleOutput).not.toContain(CANARY);
+    },
+  );
+
+  it.each([
+    [
+      "an assistant message",
+      { ...userText("\uD800"), role: "assistant" as const },
+      genericServerError,
+      3,
+    ],
+    [
+      "a user message with mixed parts",
+      {
+        ...userText("\uD800"),
+        parts: [
+          ...userText("\uD800").parts,
+          { type: "file", mediaType: "text/plain", url: "https://x.test/a" },
+        ] as UIMessage["parts"],
+      },
+      genericServerError,
+      3,
+    ],
+    [
+      "an exhausted non-generic retry",
+      userText("\uD800"),
+      () => new Error("fetch failed"),
+      3,
+    ],
+    [
+      "a structured non-retryable failure",
+      userText("\uD800"),
+      () =>
+        Object.assign(genericServerError(), {
+          data: { code: "MESSAGE_SAVE_FAILED", failureStage: "insert_message" },
+        }),
+      1,
+    ],
+  ])("omits the field for %s", async (_case, message, failure, sends) => {
+    const result = await failSave(message, failure);
+
+    expect(result.sentParts).toHaveLength(sends);
+    expect(result.failureLines).toHaveLength(1);
+    expect(result.failureLines[0]).not.toHaveProperty(FIELD);
+  });
+});
+
 describe("fenceAndGetActiveAgentResourcesForUser", () => {
   it("distinguishes unavailable notes from a successful empty snapshot for strict callers", async () => {
     const { getNotes, mockQuery } = await loadSaveMessageWithMocks();
@@ -1552,6 +1689,230 @@ describe("updateChat", () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+
+  // A failed finish-time update ends the save loop before it starts, so the
+  // terminal log must say which finish leg it was, how that leg ended, and how
+  // many mutations actually ran. It must not change the write or the error.
+  const writeLimitMessage =
+    "Too many writes per second. Your deployment is limited to 8 MiB bytes written per 1 second.";
+  // Without a Server Error prefix the existing classifier does not retry it.
+  const writeLimitError = (prefix = "Uncaught Error:") =>
+    new Error(`${prefix} ${writeLimitMessage}`);
+  const finishFieldNames = [
+    "finish_phase",
+    "finish_outcome",
+    "db_attempt_count",
+  ];
+
+  const runUpdateChat = async (failures: Error[], finishContext?: unknown) => {
+    const { mockMutation, mockPhEvent, updateChat } =
+      await loadSaveMessageWithMocks();
+    for (const failure of failures) {
+      mockMutation.mockRejectedValueOnce(failure as never);
+    }
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const args = { chatId: "chat-1", finishReason: "stop" };
+      const thrown = await (
+        finishContext === undefined
+          ? updateChat(args)
+          : updateChat(args, finishContext as never)
+      ).catch((error) => error);
+      const terminalLogs = errorSpy.mock.calls
+        .filter(([event]) => event === "database_operation_failed")
+        .map(([, line]) => JSON.parse(String(line)));
+      return {
+        thrown,
+        terminalLogs,
+        mutationCalls: mockMutation.mock.calls,
+        phEvents: mockPhEvent.mock.calls,
+      };
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  };
+
+  it("recognizes a write limit beyond the log cutoff without exposing the suffix", async () => {
+    const prefix = "x".repeat(500);
+    const { terminalLogs, thrown, phEvents } = await runUpdateChat(
+      [writeLimitError(prefix)],
+      { phase: "primary", outcome: "success" },
+    );
+
+    expect(terminalLogs[0]).toMatchObject({
+      db_error_message: `${prefix}...`,
+      finish_phase: "primary",
+      finish_outcome: "success",
+      db_attempt_count: 1,
+    });
+    expect(
+      JSON.stringify({
+        terminalLogs,
+        phEvents,
+        metadata: thrown.metadata,
+        cause: thrown.cause,
+      }),
+    ).not.toContain("Too many writes per second");
+  });
+
+  it.each(["causeMessage", "message", "causeName"])(
+    "recognizes a write limit beyond the structured %s cutoff without exposing the cause",
+    async (key) => {
+      const failure = Object.assign(new Error("Convex error"), {
+        data: {
+          [key]: "x".repeat(500) + " PRIVATE_SUFFIX " + writeLimitMessage,
+        },
+      });
+      const { terminalLogs, thrown, phEvents } = await runUpdateChat(
+        [failure],
+        { phase: "provider_retry", outcome: "error" },
+      );
+
+      expect(terminalLogs[0]).toMatchObject({
+        db_error_message: "Convex error",
+        finish_phase: "provider_retry",
+        finish_outcome: "error",
+        db_attempt_count: 1,
+      });
+      expect(
+        JSON.stringify({
+          terminalLogs,
+          phEvents,
+          metadata: thrown.metadata,
+          cause: thrown.cause,
+        }),
+      ).not.toMatch(/PRIVATE_SUFFIX|Too many writes per second/);
+    },
+  );
+
+  it.each([
+    {
+      name: "a first-attempt write limit",
+      failures: () => [writeLimitError()],
+      context: { phase: "provider_retry", outcome: "aborted" },
+      attempts: 1,
+    },
+    {
+      name: "a write limit in the structured Convex cause",
+      failures: () => [
+        Object.assign(new Error("Convex error"), {
+          data: { causeMessage: writeLimitMessage },
+        }),
+      ],
+      context: { phase: "primary", outcome: "error" },
+      attempts: 1,
+    },
+    {
+      name: "a write limit after a retried transient failure",
+      failures: () => [new TypeError("fetch failed"), writeLimitError()],
+      context: { phase: "primary", outcome: "success" },
+      attempts: 2,
+    },
+    {
+      name: "an exhausted retryable write limit",
+      failures: () =>
+        [1, 2, 3].map(() =>
+          writeLimitError("[Request ID: 0123456789abcdef] Server Error"),
+        ),
+      context: { phase: "provider_retry", outcome: "error" },
+      attempts: 3,
+    },
+  ])(
+    "logs the finish leg, outcome and actual attempts for $name",
+    async ({ failures, context, attempts }) => {
+      const marked = await runUpdateChat(failures(), context);
+      const unmarked = await runUpdateChat(failures());
+
+      expect(marked.terminalLogs).toHaveLength(1);
+      expect(marked.terminalLogs[0]).toMatchObject({
+        db_operation: "chats.updateChat",
+        chat_id: "chat-1",
+        finish_phase: context.phase,
+        finish_outcome: context.outcome,
+        db_attempt_count: attempts,
+      });
+      expect(marked.mutationCalls).toHaveLength(attempts);
+
+      // Mutation input, attempts, rejection and PostHog event are unchanged.
+      expect(marked.mutationCalls).toEqual(unmarked.mutationCalls);
+      expect(marked.thrown).toMatchObject({
+        type: unmarked.thrown.type,
+        surface: unmarked.thrown.surface,
+        message: unmarked.thrown.message,
+        cause: unmarked.thrown.cause,
+      });
+      expect(marked.thrown.metadata).toEqual(unmarked.thrown.metadata);
+      expect(marked.phEvents).toEqual(unmarked.phEvents);
+      for (const field of finishFieldNames) {
+        expect(unmarked.terminalLogs[0]).not.toHaveProperty(field);
+        expect(marked.thrown.metadata).not.toHaveProperty(field);
+      }
+    },
+  );
+
+  it.each([
+    {
+      name: "a non-write-limit failure",
+      failures: () => [new Error("Invalid todos")],
+      context: { phase: "primary", outcome: "error" },
+    },
+    {
+      name: "a write-limit phrase only inside a redacted credential or unrelated field",
+      failures: () => [
+        Object.assign(new Error("Convex error"), {
+          data: {
+            causeMessage: `password="${writeLimitMessage}"`,
+            prompt: writeLimitMessage,
+          },
+        }),
+      ],
+      context: { phase: "primary", outcome: "error" },
+      leaked: [writeLimitMessage],
+    },
+    {
+      name: "an unrecognized phase",
+      failures: () => [writeLimitError()],
+      context: { phase: "prompt text", outcome: "success" },
+      leaked: ["prompt text"],
+    },
+    {
+      name: "an unrecognized outcome",
+      failures: () => [writeLimitError()],
+      context: { phase: "primary", outcome: "secret output" },
+      leaked: ["secret output"],
+    },
+  ])("adds no unverified finish facts for $name", async (testCase) => {
+    const { terminalLogs, mutationCalls } = await runUpdateChat(
+      testCase.failures(),
+      testCase.context,
+    );
+
+    expect(terminalLogs).toHaveLength(1);
+    expect(terminalLogs[0]).not.toHaveProperty("finish_phase");
+    expect(terminalLogs[0]).not.toHaveProperty("finish_outcome");
+    if (testCase.leaked) {
+      const serialized = JSON.stringify({ terminalLogs, mutationCalls });
+      for (const value of testCase.leaked) {
+        expect(serialized).not.toContain(value);
+      }
+    }
+    expect(terminalLogs[0]).not.toHaveProperty("db_attempt_count");
+  });
+
+  it("preserves the write failure if the finish context cannot be read", async () => {
+    const { thrown, terminalLogs } = await runUpdateChat([writeLimitError()], {
+      get phase() {
+        throw new Error("unreadable");
+      },
+      outcome: "error",
+    });
+    expect(thrown.cause).toContain(writeLimitMessage);
+    expect(terminalLogs).toHaveLength(1);
+    for (const field of finishFieldNames)
+      expect(terminalLogs[0]).not.toHaveProperty(field);
   });
 });
 

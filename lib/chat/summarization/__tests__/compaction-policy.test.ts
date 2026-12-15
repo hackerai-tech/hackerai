@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 const mockInferenceConfigured = jest.fn(() => false);
-const mockFlag = jest.fn<() => Promise<boolean | null>>();
+const mockFlag =
+  jest.fn<
+    typeof import("@/lib/posthog/server").getPostHogBooleanFlagDecisionForUser
+  >();
 const mockEvent =
   jest.fn<(event: string, properties: Record<string, any>) => void>();
 jest.mock("@/lib/posthog/server", () => ({
@@ -40,7 +43,7 @@ describe("compaction model assignment and telemetry", () => {
     mockEvent.mockClear();
   });
   it.each(["free", "pro", "pro-plus", "ultra", "team"] as const)(
-    "uses Inference first with DeepSeek recovery for %s compaction in Ask and Agent",
+    "uses DeepSeek primary with Inference recovery for %s compaction in Ask and Agent",
     async (subscription) => {
       enableInference();
       for (const mode of ["ask", "agent"] as const) {
@@ -51,9 +54,10 @@ describe("compaction model assignment and telemetry", () => {
         });
         const assignment = await policy.resolve();
         expect(assignment).toMatchObject({
-          model: "model-inference-cyber",
-          fallbackModel: DEEPSEEK_1017,
-          policy: "inference_abliteration_fallback_v1",
+          model: DEEPSEEK_1017,
+          fallbackModel: "model-inference-cyber",
+          largeSummary: true,
+          policy: "deepseek_morph_cache_v1",
           flagEnabled: true,
         });
         expect(await policy.resolve()).toBe(assignment);
@@ -61,19 +65,20 @@ describe("compaction model assignment and telemetry", () => {
         expect(mockEvent).toHaveBeenLastCalledWith(
           "compaction_model_started",
           expect.objectContaining({
-            assigned_model: "model-inference-cyber",
+            assigned_model: DEEPSEEK_1017,
             compaction_flag_key: "inference_cyber_v1",
             compaction_flag_enabled: true,
+            summary_output_16k: true,
           }),
         );
       }
     },
   );
   it.each([
-    ["hackerai-pro", "pro_inference_context_v1"],
-    ["hackerai-max", "max_inference_context_v1"],
+    ["hackerai-pro", "pro_deepseek_morph_cache_v1"],
+    ["hackerai-max", "max_deepseek_morph_cache_v1"],
   ] as const)(
-    "retains %s expanded context and DeepSeek recovery",
+    "retains %s expanded context and Inference recovery",
     async (selectedModel, policy) => {
       enableInference();
       expect(
@@ -83,28 +88,30 @@ describe("compaction model assignment and telemetry", () => {
           expandedAgentContext: true,
         }).resolve(),
       ).toMatchObject({
-        model: "model-inference-cyber",
-        fallbackModel: DEEPSEEK_1017,
+        model: DEEPSEEK_1017,
+        fallbackModel: "model-inference-cyber",
+        largeSummary: true,
         expandedAgentContext: true,
         policy,
       });
     },
   );
   it.each([false, null])(
-    "uses GLM without a fallback when the Inference flag is %s",
+    "uses DeepSeek without an Inference fallback when the Inference flag is %s",
     async (flag) => {
       mockInferenceConfigured.mockReturnValue(true);
       mockFlag.mockResolvedValue(flag);
       const assignment = await new CompactionModelPolicy(context).resolve();
       expect(assignment).toMatchObject({
-        model: "model-glm-5.3-flash",
+        model: DEEPSEEK_1017,
+        largeSummary: true,
         policy: COMPACTION_POLICY_VERSION,
         flagEnabled: false,
       });
       expect(assignment.fallbackModel).toBeUndefined();
     },
   );
-  it("uses GLM for every authorization context without an Inference flag lookup when Inference is not configured", async () => {
+  it("uses DeepSeek for every authorization context without an Inference flag lookup when Inference is not configured", async () => {
     for (const platformAuthorized of [false, true]) {
       const policy = new CompactionModelPolicy({
         ...context,
@@ -112,7 +119,8 @@ describe("compaction model assignment and telemetry", () => {
       });
       const assignment = await policy.resolve();
       expect(assignment).toMatchObject({
-        model: "model-glm-5.3-flash",
+        model: DEEPSEEK_1017,
+        largeSummary: true,
         policy: COMPACTION_POLICY_VERSION,
         flagEnabled: false,
       });
@@ -122,20 +130,79 @@ describe("compaction model assignment and telemetry", () => {
       expect(mockEvent).toHaveBeenLastCalledWith(
         "compaction_model_started",
         expect.objectContaining({
-          assigned_model: "model-glm-5.3-flash",
+          assigned_model: DEEPSEEK_1017,
           compaction_flag_key: null,
           compaction_flag_enabled: false,
           compaction_moderation_selected: platformAuthorized,
+          summary_output_16k: true,
         }),
       );
       mockEvent.mockClear();
     }
-    expect(mockFlag).not.toHaveBeenCalledWith(
-      "inference_cyber_v1",
-      expect.anything(),
-      expect.anything(),
-      expect.anything(),
+    expect(mockFlag).not.toHaveBeenCalled();
+  });
+  it("counts direct recovery after a prepared timeout as fallback without inventing a foreground attempt", async () => {
+    const policy = new CompactionModelPolicy(context);
+    const telemetry = policy.start(await policy.resolve(), "run_scoped");
+    telemetry.attempt("model-glm-5.3-flash", "completed", 1000);
+    telemetry.finish("completed", "model-glm-5.3-flash");
+    expect(mockEvent).toHaveBeenLastCalledWith(
+      "compaction_model_finished",
+      expect.objectContaining({
+        attempt_count: 1,
+        primary_success: false,
+        fallback_used: true,
+      }),
     );
+  });
+  it("only counts tool pairing on otherwise unclassified Inference 400s", async () => {
+    const policy = new CompactionModelPolicy(context);
+    const attempt = policy.start(await policy.resolve(), "run_scoped");
+    const requestBodyValues = {
+      messages: [
+        {
+          role: "assistant",
+          tool_calls: [
+            {
+              id: "private-call",
+              function: { name: "private-name", arguments: "private-input" },
+            },
+          ],
+        },
+        {
+          role: "tool",
+          tool_call_id: "private-other",
+          content: "private-result",
+        },
+      ],
+    };
+    const error = { statusCode: 400, requestBodyValues };
+    for (const [model, cause] of [
+      ["model-inference-cyber", error],
+      [DEEPSEEK_1017, error],
+      ["model-inference-cyber", { ...error, statusCode: 502 }],
+      [
+        "model-inference-cyber",
+        { ...error, data: { error: { code: "context_length_exceeded" } } },
+      ],
+    ] as const) {
+      attempt.attempt(model, "error", 100, undefined, "provider_error", {
+        cause,
+      });
+    }
+    const [first, ...rest] = mockEvent.mock.calls
+      .filter(([name]) => name === "compaction_model_attempt_finished")
+      .map(([, props]) => props);
+    expect(first).toMatchObject({
+      summary_pairing_evidence: "complete",
+      summary_message_count: 2,
+      summary_tool_call_count: 1,
+      summary_unmatched_calls: 1,
+      summary_unmatched_results: 1,
+    });
+    for (const event of rest)
+      expect(event).not.toHaveProperty("summary_pairing_evidence");
+    expect(JSON.stringify(mockEvent.mock.calls)).not.toContain("private-");
   });
   it("records safe provider rejection facts without response content", async () => {
     const policy = new CompactionModelPolicy(context);
@@ -168,7 +235,7 @@ describe("compaction model assignment and telemetry", () => {
     );
   });
   it.each(["free", "pro", "pro-plus", "ultra", "team"] as const)(
-    "records Inference recovery for %s and emits policy telemetry only at compaction",
+    "records DeepSeek-to-Inference recovery for %s and emits policy telemetry only at compaction",
     async (subscription) => {
       enableInference();
       const experiment = new CompactionModelPolicy({
@@ -177,17 +244,27 @@ describe("compaction model assignment and telemetry", () => {
       });
       const assignment = await experiment.resolve();
       expect(await experiment.resolve()).toBe(assignment);
-      expect(assignment).toMatchObject({ model: "model-inference-cyber" });
+      expect(assignment).toMatchObject({ model: DEEPSEEK_1017 });
       expect(mockEvent).not.toHaveBeenCalled();
       const first = experiment.start(assignment!, "durable");
-      first.attempt(assignment!.model, "error", 3);
-      first.attempt(DEEPSEEK_1017, "completed", 4, {
+      first.attempt(
+        assignment!.model,
+        "error",
+        3,
+        undefined,
+        undefined,
+        undefined,
+        {
+          cacheAlignedPrefix: true,
+        },
+      );
+      first.attempt("model-inference-cyber", "completed", 4, {
         inputTokens: 0,
         inputTokensReported: true,
         outputTokens: 0,
         cost: 0,
       });
-      first.finish("completed", DEEPSEEK_1017);
+      first.finish("completed", "model-inference-cyber");
       const second = experiment.start(assignment!, "run_scoped");
       second.attempt(assignment!.model, "aborted", 2);
       second.finish("aborted");
@@ -200,11 +277,12 @@ describe("compaction model assignment and telemetry", () => {
         ([event]) => event === "compaction_model_finished",
       );
       expect(outcomes[0][1]).toMatchObject({
-        compaction_policy: "inference_abliteration_fallback_v1",
+        compaction_policy: "deepseek_morph_cache_v1",
         subscription_tier: subscription,
         primary_success: false,
         fallback_used: true,
         attempt_count: 2,
+        summary_output_16k: true,
       });
       expect(outcomes[1][1]).toMatchObject({
         outcome: "aborted",
@@ -220,11 +298,13 @@ describe("compaction model assignment and telemetry", () => {
         cost_dollars: null,
         usage_reported: false,
         input_tokens: null,
+        cache_aligned_prefix: true,
       });
       expect(attempts[1][1]).toMatchObject({
         cost_dollars: 0,
         usage_reported: true,
         input_tokens: 0,
+        cache_aligned_prefix: false,
       });
       const serializedEvents = JSON.stringify(mockEvent.mock.calls);
       expect(serializedEvents).not.toContain("experiment_key");
@@ -233,8 +313,8 @@ describe("compaction model assignment and telemetry", () => {
     },
   );
   it.each([
-    ["hackerai-max", "max_large_v2_context_v1"],
-    ["hackerai-pro", "pro_large_v2_context_v1"],
+    ["hackerai-max", "max_deepseek_morph_cache_v1"],
+    ["hackerai-pro", "pro_deepseek_morph_cache_v1"],
   ] as const)(
     "keeps %s summary outcomes in their own cohort",
     async (selectedModel, expectedPolicy) => {
@@ -244,9 +324,9 @@ describe("compaction model assignment and telemetry", () => {
         expandedAgentContext: true,
       });
       const assignment = await policy.resolve();
-      expect(assignment.model).toBe("model-glm-5.3-flash");
+      expect(assignment.model).toBe(DEEPSEEK_1017);
       const telemetry = policy.start(assignment, "run_scoped");
-      telemetry.finish("completed", "model-glm-5.3-flash");
+      telemetry.finish("completed", DEEPSEEK_1017);
       expect(mockEvent).toHaveBeenCalledWith(
         "compaction_model_finished",
         expect.objectContaining({
@@ -257,11 +337,11 @@ describe("compaction model assignment and telemetry", () => {
     },
   );
   it.each([
-    [false, "model-glm-5.3-flash", "paid_480k_large_v2_context_v1"],
-    [true, "model-inference-cyber", "paid_480k_inference_context_v1"],
+    [false, undefined, "paid_480k_deepseek_morph_cache_v1"],
+    [true, "model-inference-cyber", "paid_480k_deepseek_morph_cache_v1"],
   ] as const)(
     "gives paid 480K runs expanded summaries in their own cohort (inference=%s)",
-    async (inference, model, expectedPolicy) => {
+    async (inference, fallbackModel, expectedPolicy) => {
       mockInferenceConfigured.mockReturnValue(inference);
       mockFlag.mockResolvedValue(inference);
       for (const selectedModel of [
@@ -276,11 +356,16 @@ describe("compaction model assignment and telemetry", () => {
         });
         const assignment = await policy.resolve();
         expect(assignment).toMatchObject({
-          model,
+          model: DEEPSEEK_1017,
+          ...(fallbackModel ? { fallbackModel } : {}),
           expandedAgentContext: true,
+          largeSummary: true,
           policy: expectedPolicy,
         });
-        policy.start(assignment, "run_scoped").finish("completed", model);
+        expect(assignment.fallbackModel).toBe(fallbackModel);
+        policy
+          .start(assignment, "run_scoped")
+          .finish("completed", DEEPSEEK_1017);
         expect(mockEvent).toHaveBeenLastCalledWith(
           "compaction_model_finished",
           expect.objectContaining({ compaction_policy: expectedPolicy }),
@@ -297,7 +382,7 @@ describe("compaction model assignment and telemetry", () => {
       agentContextPolicy: "baseline",
     }).resolve();
     expect(baseline).toMatchObject({
-      model: "model-glm-5.3-flash",
+      model: DEEPSEEK_1017,
       policy: COMPACTION_POLICY_VERSION,
     });
     expect(baseline.expandedAgentContext).toBeUndefined();
@@ -314,7 +399,7 @@ describe("compaction model assignment and telemetry", () => {
         selectedModel: "hackerai-pro",
         agentContextPolicy: "expanded",
       }).resolve(),
-    ).toMatchObject({ policy: "pro_large_v2_context_v1" });
+    ).toMatchObject({ policy: "pro_deepseek_morph_cache_v1" });
   });
   it.each(["agent", "ask"] as const)(
     "expands only Agent Max compaction, mode=%s",
@@ -329,20 +414,14 @@ describe("compaction model assignment and telemetry", () => {
       );
     },
   );
-  it("evaluates once across repeated compactions even if the remote flag changes", async () => {
+  it("evaluates once across repeated compactions without querying the retired 16k flag", async () => {
     enableInference();
     const policy = new CompactionModelPolicy(context);
     const first = await policy.resolve();
     mockFlag.mockResolvedValue(false);
     expect(await policy.resolve()).toBe(first);
     expect(first.largeSummary).toBe(true);
-    expect(mockFlag).toHaveBeenCalledTimes(2);
-    expect(mockFlag).toHaveBeenCalledWith(
-      "summary-output-16k-v1",
-      "test-user",
-      undefined,
-      { sendFeatureFlagEvents: false },
-    );
+    expect(mockFlag).toHaveBeenCalledTimes(1);
     expect(mockFlag).toHaveBeenCalledWith(
       "inference_cyber_v1",
       "test-user",

@@ -95,6 +95,10 @@ function createQueryBuilder(
           return q;
         },
         // Like Convex, a missing field sorts before every number.
+        gt: (field: string, value: number) => {
+          filters.push((row) => row[field] !== undefined && row[field] > value);
+          return q;
+        },
         gte: (field: string, value: any) => {
           filters.push(
             (row) => row[field] !== undefined && row[field] >= value,
@@ -1415,18 +1419,30 @@ describe("userDeletion", () => {
     tables.data_hold_releases = [
       { _id: "release-user", user_id: "user_123", released_at: now - 1000 },
     ];
+    // Older incidents can also resolve after release. Neither history should
+    // consume the cleanup budget on each retry.
+    for (let i = 0; i < 120; i++)
+      tables.user_suspensions.push({
+        ...tables.user_suspensions[0],
+        _id: "released-" + i,
+        category: i % 2 ? "early_fraud_warning" : "security_abuse",
+        ...(i % 3 ? { source_created_at: now - 2000 } : {}),
+        resolved_at: now - i,
+      });
     // Enough usage to leave the suspension for a later pass.
     tables.usage_logs = Array.from({ length: 150 }, (_, i) => ({
       _id: `usage-${i}`,
       user_id: "user_123",
     }));
-    const { ctx } = createMockCtx(tables);
+    const { ctx, readCounter } = createMockCtx(tables);
     const args = { serviceKey: "service_key", userId: "user_123" };
 
     let passes = 0;
     let stats: { hasMore: boolean };
     do {
+      const before = readCounter.value;
       stats = await deleteAllUserDataByService.handler(ctx as any, args);
+      expect(readCounter.value - before).toBeLessThanOrEqual(100);
       passes++;
     } while (stats.hasMore && passes < 10);
 
@@ -1832,6 +1848,16 @@ describe("userDeletion", () => {
       feedback_id: `feedback-user-${index}`,
       update_time: index,
     }));
+    // A fraud warning lifted long ago: read by the hold check, holds nothing.
+    tables.user_suspensions[0] = {
+      _id: "suspension-user",
+      user_id: "user_123",
+      status: "resolved",
+      category: "early_fraud_warning",
+      created_at: 1,
+      updated_at: 1,
+      resolved_at: 1,
+    };
     const { ctx, readCounter } = createMockCtx(tables);
 
     const firstBatch = await deleteAllUserDataByService.handler(ctx as any, {
@@ -1935,6 +1961,64 @@ describe("userDeletion", () => {
     expect(row(tables, "finding_variant_hunts", "hunt-other")).toMatchObject({
       user_id: "user_other",
     });
+  });
+
+  it("drains large legacy scope records before dropping the only chat pointer", async () => {
+    const { deleteAllUserDataByService, cleanupDeletedUserResidue } =
+      await import("../userDeletion");
+    const tables: Tables = {
+      chats: [{ _id: "owner", id: "chat", user_id: "user_123" }],
+      engagement_scope_events: [
+        ...Array.from({ length: 10 }, (_, i) => ({
+          _id: `event-${i}`,
+          chat_id: "chat",
+          source_text: "x".repeat(900 * 1024),
+        })),
+        { _id: "other-event", chat_id: "other" },
+      ],
+      engagement_scopes: [
+        { _id: "scope", chat_id: "chat", user_id: "user_123" },
+        { _id: "other-scope", chat_id: "other", user_id: "other-user" },
+      ],
+    };
+    const { ctx, readCounter, deletedIds } = createMockCtx(tables);
+    const serviceKey = "service_key";
+    const preview = await cleanupDeletedUserResidue.handler(ctx as any, {
+      serviceKey,
+      userIds: ["user_123"],
+      dryRun: true,
+    });
+    expect(preview.deleted.engagement_scope_events).toBeGreaterThan(0);
+    expect(preview.hasMore).toBe(true);
+    expect(readCounter.bytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+    expect(deletedIds).toHaveLength(0);
+    let done = false;
+    for (let pass = 0; pass < 10 && !done; pass++) {
+      readCounter.bytes = 0;
+      const result = await deleteAllUserDataByService.handler(ctx as any, {
+        serviceKey,
+        userId: "user_123",
+      });
+      // The fake charges a second read for each delete, on top of the
+      // 4 MiB scan budget checked by the dry run above.
+      expect(readCounter.bytes).toBeLessThanOrEqual(8 * 1024 * 1024);
+      if (tables.engagement_scope_events.length > 1) {
+        expect(tables.chats).toHaveLength(1);
+        expect(result.hasMore).toBe(true);
+      }
+      done = !result.hasMore;
+    }
+    expect(done).toBe(true);
+    expect(tables.chats).toHaveLength(0);
+    expect(tables.engagement_scope_events.map((row) => row._id)).toEqual([
+      "other-event",
+    ]);
+    expect(tables.engagement_scopes.map((row) => row._id)).toEqual([
+      "other-scope",
+    ]);
+    expect(deletedIds.indexOf("scope")).toBeLessThan(
+      deletedIds.indexOf("owner"),
+    );
   });
 
   it("makes progress deleting near-limit chats with stable ownership records", async () => {

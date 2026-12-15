@@ -56,7 +56,10 @@ import {
   type E2BClusterConfig,
 } from "./e2b-cluster";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
-import { BASH_SANDBOX_AUTOPAUSE_TIMEOUT } from "./e2b-lease";
+import {
+  BASH_SANDBOX_AUTOPAUSE_TIMEOUT,
+  markE2BSandboxLeaseFresh,
+} from "./e2b-lease";
 import { guardWorkspaceTempStorage } from "./e2b-temp-storage-guard";
 import {
   connectAtWorkspaceSize,
@@ -70,6 +73,7 @@ export {
   E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS,
   E2B_SANDBOX_LEASE_HEARTBEAT_INTERVAL_MS,
   E2B_SANDBOX_LEASE_REQUEST_TIMEOUT_MS,
+  markE2BSandboxLeaseFresh,
   refreshE2BSandboxLease,
   refreshE2BSandboxLeaseBestEffort,
   releaseE2BSandboxIdleLeaseBestEffort,
@@ -336,6 +340,7 @@ export const ensureSandboxConnection = async (
       await clearResumeFailures(userID, sandbox.sandboxId).catch(() => {});
       signal?.throwIfAborted();
       rememberE2BSandboxVersion(sandbox, info.metadata?.sandboxVersion);
+      markE2BSandboxLeaseFresh(sandbox);
       trackWorkspaceSize(userID, sandbox, sizing);
       void guardWorkspaceTempStorage(userID, sandbox);
       setSandbox(sandbox);
@@ -498,6 +503,7 @@ export const ensureSandboxConnection = async (
           sandbox,
           existingSandboxInfo.metadata?.sandboxVersion,
         );
+        markE2BSandboxLeaseFresh(sandbox);
         trackWorkspaceSize(userID, sandbox, sizing);
         // Existing workspaces may predate the image's disk-backed /tmp.
         void guardWorkspaceTempStorage(userID, sandbox);
@@ -586,11 +592,15 @@ export const ensureSandboxConnection = async (
     reportCreateStep("binding_persisted");
     signal?.throwIfAborted();
     rememberE2BSandboxVersion(sandbox, createVersion);
+    markE2BSandboxLeaseFresh(sandbox);
     trackWorkspaceSize(userID, sandbox, sizing);
     setSandbox(sandbox);
     reportBoot(createPath, 1);
     return { sandbox };
   } catch (error) {
+    // Resume failure evidence is ordered by when the provider failure was
+    // observed; read it before the recording's rollout checks can delay it.
+    const failureObservedAt = Date.now();
     // Snapshot before any await. Identity get_info/validate have their own
     // context; this covers the remaining connect phase (stage callbacks, SDK
     // connect and post-connect publication). The match is object identity with
@@ -629,6 +639,7 @@ export const ensureSandboxConnection = async (
         ...recordedTarget,
         region: options.triggerRegion,
         acquisitionId: options.acquisitionId,
+        observedAt: failureObservedAt,
         // A canceled connect never reaches here as the refusal: the retry
         // helper replaces its rejection with the abort reason.
         ...(memoryRestoreRefused

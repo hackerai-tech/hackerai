@@ -123,6 +123,11 @@ export async function recordResumeFailure(args: {
   uncertain: boolean;
   timeoutOnly?: boolean;
   reason?: ResumeFailureReason;
+  /**
+   * When the provider failure was observed, read before any await. Rollout
+   * checks below can delay this write past a newer failure's write.
+   */
+  observedAt: number;
 }) {
   // No new runtime writes until the environment has an explicit recovery target.
   if (!process.env.CLOUD_DISK_RECOVERY_TARGETS) return;
@@ -143,11 +148,12 @@ export async function recordResumeFailure(args: {
       : (await guestUnresponsiveRecoveryEnabled(args.userId))
         ? { uncertain: false, timeoutOnly: undefined }
         : { reason: undefined, uncertain: true, timeoutOnly: false };
+  const { observedAt, ...failure } = args;
   const next = failureSchema.parse({
-    ...args,
+    ...failure,
     ...classification,
     attempts: [args.acquisitionId],
-    lastFailedAt: Date.now(),
+    lastFailedAt: observedAt,
   });
   await recoveryRedis().eval(
     `local next = cjson.decode(ARGV[1])
@@ -158,8 +164,23 @@ export async function recordResumeFailure(args: {
      local raw = redis.call('GET', KEYS[1])
      if raw then
        local prior = cjson.decode(raw)
+       -- Evidence is ordered by provider observation, not by write: rollout
+       -- checks can delay an older failure's write past a newer one. A failure
+       -- observed no later than the stored one cannot be ordered after it, so
+       -- it may add uncertainty but never remove it or move lastFailedAt back.
+       local stale = type(prior.lastFailedAt) == 'number' and next.lastFailedAt <= prior.lastFailedAt
        if prior.sandboxId == next.sandboxId and prior.region == next.region and prior.template == next.template and prior.sandboxVersion == next.sandboxVersion then
          next.attempts = prior.attempts
+         if stale then
+           next.lastFailedAt = prior.lastFailedAt
+           -- An older refusal is not the latest evidence; unless the stored,
+           -- newer evidence is that same refusal, merge it as uncertain.
+           if next.reason ~= nil and (prior.reason ~= next.reason or prior.uncertain ~= false) then
+             next.reason = nil
+             next.uncertain = true
+             next.timeoutOnly = false
+           end
+         end
          -- A provider refusal recorded with a reason is definite and replaces
          -- earlier uncertainty: it answers for the paused snapshot itself.
          -- It stays definite only while it is the latest evidence. Any other
@@ -173,11 +194,18 @@ export async function recordResumeFailure(args: {
            if id == ARGV[2] then
              if next.reason ~= prior.reason or next.uncertain ~= prior.uncertain or (next.uncertain and next.timeoutOnly ~= prior.timeoutOnly) then
                redis.call('SET', KEYS[1], cjson.encode(next), 'EX', 86400)
+             elseif next.lastFailedAt ~= prior.lastFailedAt then
+               -- Same acquisition and classification: advance the idle window
+               -- without renewing the evidence record's lifetime.
+               redis.call('SET', KEYS[1], cjson.encode(next), 'KEEPTTL')
              end
              return 0
            end
          end
          if #next.attempts < 2 then table.insert(next.attempts, ARGV[2]) end
+       elseif stale then
+         -- Never replace newer evidence for another target with older evidence.
+         return 0
        end
      end
      redis.call('SET', KEYS[1], cjson.encode(next), 'EX', 86400); return 1`,

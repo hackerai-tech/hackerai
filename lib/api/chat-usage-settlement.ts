@@ -217,6 +217,7 @@ export async function settleFinalChatUsage({
       usageRefundTracker.recordDeductions({
         ...rateLimitInfo,
         pointsDeducted: deductionResult.includedPointsDeducted,
+        includedUsageDebit: deductionResult.includedUsageDebit,
         extraUsagePointsDeducted: deductionResult.extraUsagePointsDeducted,
         extraUsageDebits: deductionResult.extraUsageDebits,
       });

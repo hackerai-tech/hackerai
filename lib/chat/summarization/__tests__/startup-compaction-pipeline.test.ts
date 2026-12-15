@@ -58,8 +58,11 @@ const { CompactionModelPolicy } =
   require("../compaction-policy") as typeof import("../compaction-policy");
 const { AGENT_SUMMARIZATION_PROMPT, ASK_SUMMARIZATION_PROMPT } =
   require("../prompts") as typeof import("../prompts");
-const { checkAndSummarizeIfNeeded, compactModelMessagesInRun } =
-  require("../index") as typeof import("../index");
+const {
+  checkAndSummarizeIfNeeded,
+  compactModelMessagesInRun,
+  generatePreparedRollingSummary,
+} = require("../index") as typeof import("../index");
 
 const DEEPSEEK_1017 = "model-deepseek-v4.1-flash-1017-pro";
 const INFERENCE = "model-inference-cyber";
@@ -173,18 +176,18 @@ describe("startup compaction through the real AI SDK", () => {
     ["free", "ask"],
     ["pro", "ask"],
   ] as const)(
-    "persists a DeepSeek checkpoint after an Inference error for %s %s",
+    "persists an Inference recovery checkpoint after a DeepSeek error for %s %s",
     async (subscription, mode) => {
       enableInference();
-      const inference = new MockLanguageModelV3({
-        modelId: "synthetic-inference",
-        doGenerate: async () => {
-          throw new Error("Synthetic provider failure");
-        },
-      });
-      models.set(INFERENCE, inference);
       const deepSeek = new MockLanguageModelV3({
         modelId: "synthetic-deepseek",
+        doGenerate: async () => {
+          throw new Error("Synthetic DeepSeek provider failure");
+        },
+      });
+      models.set(DEEPSEEK_1017, deepSeek);
+      const inference = new MockLanguageModelV3({
+        modelId: "synthetic-inference",
         doGenerate: async () => ({
           ...summary(),
           content: [
@@ -200,7 +203,7 @@ describe("startup compaction through the real AI SDK", () => {
           ],
         }),
       });
-      models.set(DEEPSEEK_1017, deepSeek);
+      models.set(INFERENCE, inference);
       const result = await checkAndSummarizeIfNeeded({
         uiMessages: messages,
         subscription,
@@ -228,26 +231,216 @@ describe("startup compaction through the real AI SDK", () => {
         },
       });
       expect(result.needsSummarization).toBe(true);
+      expect(deepSeek.doGenerateCalls).toHaveLength(1);
+      expect(deepSeek.doGenerateCalls[0].maxOutputTokens).toBe(16_384);
+      const deepSeekProvider =
+        deepSeek.doGenerateCalls[0].providerOptions?.openrouter?.provider;
+      expect(deepSeekProvider).toMatchObject({
+        order: expect.arrayContaining(["morph/fp8", "inference-net/fp8"]),
+        allow_fallbacks: true,
+        data_collection: "deny",
+      });
+      expect((deepSeekProvider as { order?: string[] })?.order?.[0]).toBe(
+        "morph/fp8",
+      );
+      expect(deepSeekProvider).not.toHaveProperty("sort");
+      expect(deepSeekProvider).not.toHaveProperty("require_parameters");
+      expect(
+        deepSeek.doGenerateCalls[0].providerOptions?.openrouter,
+      ).not.toHaveProperty("response_format");
       expect(inference.doGenerateCalls).toHaveLength(1);
       expect(inference.doGenerateCalls[0].maxOutputTokens).toBe(16_384);
-      expect(deepSeek.doGenerateCalls[0].maxOutputTokens).toBe(8_192);
       expect(inference.doGenerateCalls[0].providerOptions).toEqual({
         inference: { reasoningEffort: "low" },
       });
-      expect(deepSeek.doGenerateCalls).toHaveLength(1);
       expect(primary.doGenerateCalls).toHaveLength(0);
       expect(fallback.doGenerateCalls).toHaveLength(0);
-      const recoveryProvider =
-        deepSeek.doGenerateCalls[0].providerOptions?.openrouter?.provider;
-      expect(recoveryProvider).toMatchObject({
-        sort: "throughput",
-        data_collection: "deny",
-      });
-      expect(recoveryProvider).not.toHaveProperty("ignore");
-      expect(recoveryProvider).not.toHaveProperty("order");
       expect(saveSummary).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("sends cache-aligned morph/fp8 wire payload with session_id, no-op tools, and untouched prefix over OpenRouter", async () => {
+    const EdgeResponse: typeof Response =
+      require("next/dist/compiled/@edge-runtime/primitives/fetch").Response;
+    const originalResponse = globalThis.Response;
+    globalThis.Response = EdgeResponse;
+    try {
+      const payloads: Record<string, any>[] = [];
+      const markdownCheckpoint = AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!
+        .map((h) => `${h}\nScope fixture.test; PID 73142 running.`)
+        .join("\n\n");
+      const deepSeekWire = createOpenRouter({
+        apiKey: "synthetic-not-a-credential",
+        fetch: createOpenRouterPatchFetch((async (_url, init) => {
+          payloads.push(JSON.parse(String(init?.body)));
+          return new EdgeResponse(
+            JSON.stringify({
+              id: "gen-morph-cache-fixture",
+              created: 0,
+              model: "deepseek/deepseek-v4.1-flash-1017",
+              provider: "Morph",
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: "assistant",
+                    content: markdownCheckpoint,
+                  },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: {
+                prompt_tokens: 48_000,
+                completion_tokens: 900,
+                total_tokens: 48_900,
+                prompt_tokens_details: { cached_tokens: 45_000 },
+              },
+            }),
+            { headers: { "content-type": "application/json" } },
+          );
+        }) as typeof fetch),
+      }).chat("deepseek/deepseek-v4.1-flash-1017");
+      models.set(DEEPSEEK_1017, deepSeekWire);
+
+      const { tool } = require("ai") as typeof import("ai");
+      const { z } = require("zod") as typeof import("zod");
+      const longOutput = `LONG_START_${"a".repeat(6_000)}_LONG_END`;
+      const prefixMessages = [
+        { role: "user" as const, content: "Inspect fixture.test" },
+        {
+          role: "assistant" as const,
+          content: [
+            {
+              type: "tool-call" as const,
+              toolCallId: "t1",
+              toolName: "run_terminal_cmd",
+              input: { command: "id" },
+            },
+          ],
+        },
+        {
+          role: "tool" as const,
+          content: [
+            {
+              type: "tool-result" as const,
+              toolCallId: "t1",
+              toolName: "run_terminal_cmd",
+              output: { type: "text" as const, value: longOutput },
+            },
+          ],
+        },
+      ];
+      const tools = {
+        run_terminal_cmd: tool({
+          description: "Run shell command",
+          inputSchema: z.object({ command: z.string() }),
+          execute: async () => "should-not-run",
+        }),
+      };
+
+      const cacheAlignedPrefix = {
+        systemPrompt: "exact cached agent system prompt",
+        messages: prefixMessages,
+        tools,
+        providerOptions: {
+          openrouter: {
+            user: "user-morph",
+            session_id: "sess-morph-123",
+            provider: {
+              order: ["morph/fp8", "inference-net/fp8"],
+              allow_fallbacks: true,
+              data_collection: "deny",
+            },
+          },
+        },
+      };
+      const result = await compactModelMessagesInRun({
+        modelMessages: prefixMessages,
+        transcriptModelMessages: prefixMessages,
+        subscription: "pro",
+        languageModel: deepSeekWire,
+        mode: "agent",
+        writer,
+        chatId: "synthetic-morph-wire",
+        maxTokens: 484_000,
+        compactionIndex: 1,
+        hasExistingSummary: false,
+        chatSystemPrompt: "fallback system",
+        cacheAlignedPrefix,
+        compactionPolicy: new CompactionModelPolicy({
+          userId: "user-morph",
+          runId: "run-morph",
+          chatId: "synthetic-morph-wire",
+          mode: "agent",
+          subscription: "pro",
+          baselineModel: DEEPSEEK_1017,
+          platformAuthorized: false,
+          expandedAgentContext: true,
+          onDiscardedUsage: jest.fn(),
+        }),
+      });
+
+      expect(result?.summaryText).toContain("PID 73142 running.");
+      expect(result?.summarizationUsage?.cacheReadTokens).toBe(45_000);
+      expect(payloads).toHaveLength(1);
+      expect(payloads[0]).toMatchObject({
+        model: "deepseek/deepseek-v4.1-flash-1017",
+        max_tokens: 16384,
+        user: "user-morph",
+        session_id: "sess-morph-123",
+        reasoning: { enabled: true, effort: "low" },
+        provider: {
+          order: ["morph/fp8", "inference-net/fp8"],
+          allow_fallbacks: true,
+          data_collection: "deny",
+          zdr: true,
+        },
+      });
+      // Guard against the 10x morph/fast pricing regression and tool_choice=none cache busts.
+      expect(payloads[0]).not.toHaveProperty("response_format");
+      expect(payloads[0].provider).not.toHaveProperty("sort");
+      expect(payloads[0].provider).not.toHaveProperty("require_parameters");
+      expect(payloads[0].tool_choice).not.toBe("none");
+      expect(payloads[0].tools).toEqual([
+        expect.objectContaining({
+          type: "function",
+          function: expect.objectContaining({ name: "run_terminal_cmd" }),
+        }),
+      ]);
+      expect(payloads[0].messages[0]).toMatchObject({
+        role: "system",
+        content: [{ type: "text", text: "exact cached agent system prompt" }],
+      });
+      expect(JSON.stringify(payloads[0].messages)).toContain(longOutput);
+      expect(recordEvent).toHaveBeenCalledWith(
+        "compaction_model_attempt_finished",
+        expect.objectContaining({
+          served_model: DEEPSEEK_1017,
+          cache_aligned_prefix: true,
+          summary_output_16k: true,
+          cache_read_tokens: 45_000,
+          upstream_provider: "Morph",
+        }),
+      );
+
+      // A different provider, request shape or prompt would forfeit reuse of
+      // the foreground prefix. Preparation itself is not a billed checkpoint.
+      recordEvent.mockClear();
+      const prepared = await generatePreparedRollingSummary({
+        prefix: cacheAlignedPrefix,
+        mode: "agent",
+        hasExistingSummary: false,
+        abortSignal: new AbortController().signal,
+        onDiscardedUsage: jest.fn(),
+      });
+      expect(prepared.usage.cacheReadTokens).toBe(45_000);
+      expect(payloads).toHaveLength(2);
+      expect(payloads[1]).toEqual(payloads[0]);
+      expect(recordEvent).not.toHaveBeenCalled();
+    } finally {
+      globalThis.Response = originalResponse;
+    }
+  });
 
   it("persists one fallback after a recoverable primary failure", async () => {
     let primarySignal: AbortSignal | undefined;
@@ -299,7 +492,7 @@ describe("startup compaction through the real AI SDK", () => {
       timeout: false,
     },
   ] as const)(
-    "sends enforced JSON and a reasoning-plus-text budget over the $mode adapter (expanded=$expandedAgentContext, inference=$inference, timeout=$timeout)",
+    "sends enforced JSON and a 16K reasoning-plus-text budget on GLM fallback over the $mode adapter (expanded=$expandedAgentContext, inference=$inference, timeout=$timeout)",
     async ({ mode, expandedAgentContext, inference, timeout }) => {
       if (inference) enableInference();
       const large = new MockLanguageModelV3({
@@ -310,16 +503,10 @@ describe("startup compaction through the real AI SDK", () => {
         },
       });
       models.set(INFERENCE, large);
-      // Inference recovers on DeepSeek first; the beforeEach DeepSeek times out,
-      // so ordinary Inference summaries reach structured GLM. Without Inference,
-      // expanded summaries start on structured GLM.
-      const deepSeekRecovery = inference && expandedAgentContext;
-      const recoveryKey = deepSeekRecovery
-        ? DEEPSEEK_1017
-        : "model-glm-5.3-flash";
-      const recoverySlug = deepSeekRecovery
-        ? "deepseek/deepseek-v4.1-flash-1017"
-        : "z-ai/glm-5.3-flash";
+      // Primary DeepSeek (shared timeout mock in beforeEach) and optional
+      // Inference fail, so the chain reaches structured GLM Flash last.
+      const recoveryKey = "model-glm-5.3-flash";
+      const recoverySlug = "z-ai/glm-5.3-flash";
       const EdgeResponse =
         require("next/dist/compiled/@edge-runtime/primitives/fetch").Response;
       const payloads: Record<string, any>[] = [];
@@ -401,10 +588,8 @@ describe("startup compaction through the real AI SDK", () => {
         reasoning: { enabled: true, effort: "low" },
         provider: {
           require_parameters: true,
-          ...(!deepSeekRecovery && {
-            order: ["baseten"],
-            ignore: ["modal"],
-          }),
+          order: ["baseten"],
+          ignore: ["modal"],
           sort: "latency",
           data_collection: "deny",
         },
@@ -422,15 +607,11 @@ describe("startup compaction through the real AI SDK", () => {
           },
         },
       });
-      if (deepSeekRecovery) {
-        expect(payloads[0].provider).not.toHaveProperty("order");
-        expect(payloads[0]).not.toHaveProperty("models");
-      }
       expect(recordEvent).toHaveBeenCalledWith(
         "compaction_model_finished",
         expect.objectContaining({
           served_model: recoveryKey,
-          attempt_count: deepSeekRecovery ? 2 : inference ? 3 : 1,
+          attempt_count: inference ? 3 : 2,
         }),
       );
       expect(
@@ -439,7 +620,7 @@ describe("startup compaction through the real AI SDK", () => {
       expect(payloads[0].messages.at(-1).content).toContain(
         "Return only a JSON object",
       );
-      if (deepSeekRecovery) {
+      if (inference && expandedAgentContext && !timeout) {
         large.doGenerate = async () => ({
           ...summary(),
           content: [{ type: "reasoning", text: "Synthetic private reasoning" }],
@@ -506,16 +687,16 @@ describe("startup compaction through the real AI SDK", () => {
 
   it.each([
     {
-      modelKey: "model-glm-5.3-flash",
+      modelKey: DEEPSEEK_1017,
       expandedAgentContext: true,
-      deadline: 75_000,
-      completionMs: 74_000,
+      deadline: 60_000,
+      completionMs: 59_000,
     },
     {
-      modelKey: "model-glm-5.3-flash",
+      modelKey: DEEPSEEK_1017,
       expandedAgentContext: true,
-      deadline: 75_000,
-      completionMs: 76_000,
+      deadline: 60_000,
+      completionMs: 61_000,
     },
     {
       modelKey: INFERENCE,
@@ -541,9 +722,17 @@ describe("startup compaction through the real AI SDK", () => {
       deadline: 120_000,
       completionMs: 121_000,
     },
+    {
+      modelKey: "model-glm-5.3-flash",
+      expandedAgentContext: true,
+      deadline: 75_000,
+      completionMs: 74_000,
+    },
   ])(
     "lets $modelKey finish within $deadline ms and recovers beyond it (expanded=$expandedAgentContext, completion=$completionMs)",
     async ({ modelKey, expandedAgentContext, deadline, completionMs }) => {
+      const isDeepSeek = modelKey === DEEPSEEK_1017;
+      const isInference = modelKey === INFERENCE;
       const isGlm = modelKey === "model-glm-5.3-flash";
       jest.useFakeTimers();
       // Node's native AbortSignal.timeout bypasses Jest's clock. Preserve its
@@ -560,7 +749,7 @@ describe("startup compaction through the real AI SDK", () => {
           return controller.signal;
         });
       try {
-        if (!isGlm) enableInference();
+        if (isInference) enableInference();
         const checkpoint = AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.join(
           "\nScope fixture.test only; PID 73142 still running.\n",
         );
@@ -596,11 +785,20 @@ describe("startup compaction through the real AI SDK", () => {
             }),
         });
         const recovery = new MockLanguageModelV3({
-          doGenerate: async () => valid(expandedAgentContext),
+          doGenerate: async () => valid(true),
         });
+        if (!isDeepSeek) {
+          models.set(
+            DEEPSEEK_1017,
+            new MockLanguageModelV3({
+              doGenerate: async () => {
+                throw new Error("Synthetic primary DeepSeek error");
+              },
+            }),
+          );
+        }
         models.set(modelKey, timedModel);
-        // Both expanded GLM and Inference recover on DeepSeek V4.1 Flash.
-        models.set(DEEPSEEK_1017, recovery);
+        if (!isGlm) models.set("model-glm-5.3-flash", recovery);
         const pending = checkAndSummarizeIfNeeded({
           uiMessages: messages,
           subscription: "pro",
@@ -631,9 +829,11 @@ describe("startup compaction through the real AI SDK", () => {
         expect((await pending).summaryText).toContain("73142 still running");
         expect(saveSummary).toHaveBeenCalledTimes(1);
         expect(timedModel.doGenerateCalls).toHaveLength(1);
-        expect(recovery.doGenerateCalls).toHaveLength(
-          completionMs > deadline ? 1 : 0,
-        );
+        if (!isGlm) {
+          expect(recovery.doGenerateCalls).toHaveLength(
+            completionMs > deadline ? 1 : 0,
+          );
+        }
         if (completionMs > deadline) {
           expect(recordEvent).toHaveBeenCalledWith(
             "compaction_model_attempt_finished",
@@ -674,8 +874,8 @@ describe("startup compaction through the real AI SDK", () => {
   )(
     "rejects $kind output without saving it or losing usage (expanded=$expandedAgentContext)",
     async ({ kind, expandedAgentContext }) => {
-      // Structured GLM is the expanded primary without Inference, and the final
-      // recovery after Inference and DeepSeek for ordinary Inference summaries.
+      // Primary DeepSeek (and optional Inference) fail so structured GLM Flash
+      // executes as the final structured fallback.
       const inference = !expandedAgentContext;
       if (inference) enableInference();
       const large = new MockLanguageModelV3({
@@ -725,21 +925,6 @@ describe("startup compaction through the real AI SDK", () => {
         }),
       });
       models.set("model-glm-5.3-flash", glm);
-      if (!inference)
-        models.set(
-          DEEPSEEK_1017,
-          new MockLanguageModelV3({
-            doGenerate: async () => ({
-              ...summary(),
-              content: [
-                {
-                  type: "text",
-                  text: jsonCheckpoint("agent", "Scope fixture.test."),
-                },
-              ],
-            }),
-          }),
-        );
       const discarded = jest.fn();
       const result = await checkAndSummarizeIfNeeded({
         uiMessages: messages,
@@ -767,7 +952,7 @@ describe("startup compaction through the real AI SDK", () => {
           summarizationMaxTokensOverride: 128000,
         },
       });
-      expect(result.needsSummarization).toBe(!inference);
+      expect(result.needsSummarization).toBe(false);
       expect(discarded).toHaveBeenCalledTimes(1);
       expect(recordEvent).toHaveBeenCalledWith(
         "compaction_model_attempt_finished",
@@ -803,27 +988,20 @@ describe("startup compaction through the real AI SDK", () => {
           properties.structured_summary_failure_kind,
         ]),
       ).toEqual([
-        ...(inference
-          ? [
-              [INFERENCE, undefined, undefined],
-              [DEEPSEEK_1017, undefined, undefined],
-            ]
-          : []),
+        [DEEPSEEK_1017, undefined, undefined],
+        ...(inference ? [[INFERENCE, undefined, undefined]] : []),
         ["model-glm-5.3-flash", subtype && 1, subtype],
-        ...(inference ? [] : [[DEEPSEEK_1017, undefined, undefined]]),
       ]);
       expect(JSON.stringify(recordEvent.mock.calls)).not.toMatch(
         /Synthetic private reasoning|Never send to analytics|Current State/,
       );
-      expect(saveSummary).toHaveBeenCalledTimes(inference ? 0 : 1);
+      expect(saveSummary).toHaveBeenCalledTimes(0);
       expect(JSON.stringify(messages)).toBe(original);
       expect(large.doGenerateCalls).toHaveLength(inference ? 1 : 0);
       expect(glm.doGenerateCalls).toHaveLength(1);
       expect(JSON.stringify(saveSummary.mock.calls)).not.toContain(
         "Synthetic private",
       );
-      if (!inference)
-        expect(result.summaryText).toContain("Scope fixture.test.");
     },
   );
 
@@ -1125,8 +1303,8 @@ describe("startup compaction through the real AI SDK", () => {
         expect(payloads[0]).not.toHaveProperty("tools");
         expect(deadlines.at(-1)).toBe(60_000);
         expect(servedAttempts()).toEqual([
-          [INFERENCE, "error", "provider_error"],
           [DEEPSEEK_1017, "error", "timeout"],
+          [INFERENCE, "error", "provider_error"],
           ["model-glm-5.3-flash", "error", "timeout"],
           [GLM_53, "completed", null],
         ]);
@@ -1134,17 +1312,20 @@ describe("startup compaction through the real AI SDK", () => {
       },
     );
 
+    it("also recovers rolling Grok Bedrock after a GLM Flash timeout when Inference is unconfigured", async () => {
+      mockInferenceConfigured.mockReturnValue(false);
+      const result = await compact(GROK_BEDROCK);
+      expect(result?.summaryText).toContain(`## Current State\n${finding}`);
+      expect(servedAttempts()).toEqual([
+        [DEEPSEEK_1017, "error", "timeout"],
+        ["model-glm-5.3-flash", "error", "timeout"],
+        [GLM_53, "completed", null],
+      ]);
+    });
+
     it.each([
       { case: "another route", next: "model-grok-4.6", fail: timeoutError },
       { case: "no explicit route", next: undefined, fail: timeoutError },
-      {
-        // Without Inference, expanded GLM Flash is first and DeepSeek V4.1
-        // Flash (shared timeout mock) is the last planned attempt.
-        case: "a chain not ending in GLM Flash",
-        next: GROK_BEDROCK,
-        fail: timeoutError,
-        inference: false,
-      },
       {
         case: "a non-timeout failure",
         next: GROK_BEDROCK,
@@ -1159,8 +1340,6 @@ describe("startup compaction through the real AI SDK", () => {
       },
     ])("keeps the existing stop path for $case", async (scenario) => {
       const { next, fail } = scenario;
-      if ("inference" in scenario)
-        mockInferenceConfigured.mockReturnValue(false);
       glm.doGenerate = async () => {
         throw fail();
       };

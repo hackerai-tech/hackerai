@@ -55,6 +55,8 @@ const FilePartRendererComponent = ({
     return part.url || null;
   });
   const [urlError, setUrlError] = useState<string | null>(null);
+  // The browser could not display this URL; a replacement URL is tried again.
+  const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null);
   const [isNearViewport, setIsNearViewport] = useState(
     () => typeof IntersectionObserver === "undefined",
   );
@@ -189,11 +191,12 @@ const FilePartRendererComponent = ({
       const outcome = await downloadAttachment({
         fileId: part.fileId,
         url: part.url,
+        sizeBytes: part.sizeBytes ?? part.size,
         fileName,
       });
       if (outcome === "unavailable") setUrlError("Failed to get download URL");
     },
-    [downloadAttachment, part.fileId, part.url],
+    [downloadAttachment, part.fileId, part.url, part.sizeBytes, part.size],
   );
 
   // Memoize file preview component to prevent unnecessary re-renders
@@ -307,8 +310,11 @@ const FilePartRendererComponent = ({
         );
       }
 
+      // An image the browser could not display falls back to its file card.
+      const imageFailed = Boolean(actualUrl) && actualUrl === failedImageUrl;
+
       // Handle image files - resolve fetchable URLs before showing a real error
-      if (showsInlineImage) {
+      if (showsInlineImage && !imageFailed) {
         if (!actualUrl) {
           if (part.fileId) {
             const isMultipleImages = totalFileParts > 1;
@@ -387,6 +393,12 @@ const FilePartRendererComponent = ({
                   decoding="async"
                   className={imageClass}
                   style={{ maxWidth: "100%", height: "auto" }}
+                  onError={() => {
+                    setFailedImageUrl(actualUrl);
+                    setSelectedImage((current) =>
+                      current?.src === actualUrl ? null : current,
+                    );
+                  }}
                 />
               </button>
             </div>
@@ -443,6 +455,7 @@ const FilePartRendererComponent = ({
     part.fileId,
     fileUrl,
     urlError,
+    failedImageUrl,
     showsInlineImage,
     canLoadImage,
     FilePreviewCard,

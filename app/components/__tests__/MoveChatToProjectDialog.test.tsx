@@ -57,6 +57,20 @@ describe("MoveChatToProjectDialog", () => {
     mockUseMoveChatToProject.mockReturnValue(moveChatToProject);
   });
 
+  it("isolates the project name direction from the move button", () => {
+    const name = "פרויקט הדגמה 2026";
+    mockUseProjects.mockReturnValue({
+      results: [{ _id: "project-1", name }],
+      status: "Exhausted",
+      isLoading: false,
+    });
+    render(
+      <MoveChatToProjectDialog chatId="chat-1" open onOpenChange={jest.fn()} />,
+    );
+
+    expect(screen.getByText(name)).toHaveAttribute("dir", "auto");
+  });
+
   it("moves a chat with a keyboard-accessible project button", async () => {
     const onOpenChange = jest.fn();
 

@@ -525,10 +525,14 @@ describe("buildProviderOptions fallback chain", () => {
     });
   });
 
-  it("excludes the 1017 snapshot after its canonical ID returned content-filter", () => {
+  it.each([
+    "deepseek/deepseek-v4.1-flash-20261017",
+    "deepseek/deepseek-v4.1-flash-1214",
+    "deepseek/deepseek-v4.1-flash-20261214",
+  ])("excludes the Flash route after %s returned content-filter", (served) => {
     expect(
       getFallbackSlugs("ask-model-free-glm", "ask", {
-        excludedModelSlugs: ["deepseek/deepseek-v4.1-flash-20261017"],
+        excludedModelSlugs: [served],
       }),
     ).toEqual([DEEPSEEK_V4_PRO_0813_SLUG, GLM_SLUG]);
   });

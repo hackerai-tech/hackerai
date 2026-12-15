@@ -21,6 +21,8 @@ export const USER_DELETION_TABLE_POLICY = {
     "chats",
     "chat_history_access",
     "chat_summaries",
+    "engagement_scope_events",
+    "engagement_scopes",
     "messages",
     "files",
     "feedback",
@@ -434,8 +436,8 @@ async function cleanupUserDataForUser(
       stats.hasMore = true;
   }
   const budget: ReadBudget = {
-    // The hold check reads at most a few dozen small records, leaving most
-    // of the budget for cleanup.
+    // At most 1 release + 5 indexed suspensions + 24 legacy resolutions +
+    // 40 review/hold rows + 11 file receipts. A partial check refuses deletion.
     remaining: MAX_CLEANUP_DOCS_PER_MUTATION - preflightReads,
     remainingBytes: MAX_CLEANUP_READ_BYTES,
   };
@@ -481,6 +483,25 @@ async function cleanupUserDataForUser(
   const chats = chatsBatch.docs;
   const { summaries: chatSummaries, incompleteChatIds } =
     await collectChatSummariesForChats(ctx, budget, chats, stats);
+
+  // Legacy events have no user ID. Keep the owning chat as the lookup key
+  // until both indexes are drained within this mutation's shared read budget.
+  for (const chat of chats) {
+    if (incompleteChatIds.has(chat.id)) continue;
+    for (const [table, index] of [
+      ["engagement_scope_events", "by_chat_source"],
+      ["engagement_scopes", "by_chat_id"],
+    ] as const) {
+      const batch = await collectByIndexBatch(ctx, budget, table, index, (q) =>
+        q.eq("chat_id", chat.id),
+      );
+      await deleteDocs(ctx, stats, table, batch.docs, mode);
+      if (batch.hasMore) {
+        incompleteChatIds.add(chat.id);
+        break;
+      }
+    }
+  }
 
   const projectsBatch = await collectByIndexBatch<Doc<"projects">>(
     ctx,

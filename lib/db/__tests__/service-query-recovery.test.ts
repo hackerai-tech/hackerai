@@ -1525,6 +1525,7 @@ describe("the Agent worker's first access check", () => {
       attempt: number,
       init?: RequestInit,
     ) => Promise<Response>,
+    url = deployment,
   ) => {
     const attempts: Record<string, number> = {};
     globalThis.fetch = jest.fn(async (_url, init) => {
@@ -1532,7 +1533,7 @@ describe("the Agent worker's first access check", () => {
       attempts[path] = (attempts[path] ?? 0) + 1;
       return respond(path, attempts[path], init);
     });
-    convexClient.setConvexUrl(deployment);
+    convexClient.setConvexUrl(url);
     return globalThis.fetch as jest.Mock;
   };
   const sends = (fetch: jest.Mock, name = SUSPENSION_READ) =>
@@ -1979,35 +1980,403 @@ describe("the Agent worker's first access check", () => {
     expect(recoveryOutcomes()).toEqual([]);
   });
 
-  it("ends a stalled retry at the existing deadline as a plain failure", async () => {
-    const fetch = transport(async (_path, attempt, init) => {
-      if (attempt === 1) throw unmeasured();
-      const signal = init!.signal!;
-      return new Promise<Response>((_resolve, reject) =>
-        signal.addEventListener("abort", () => reject(signal.reason), {
-          once: true,
-        }),
+  // The native timeout and Date.now() can round the same interval differently.
+  // Drive only the retry deadline once the second request has started.
+  const expectRetryDeadline = async (
+    firstResponse: () => Response,
+    url = deployment,
+  ) => {
+    const deadline = new AbortController();
+    const timeout = jest
+      .spyOn(AbortSignal, "timeout")
+      .mockReturnValueOnce(deadline.signal);
+    try {
+      const fetch = transport(async (_path, attempt, init) => {
+        if (attempt === 1) return firstResponse();
+        const signal = init!.signal!;
+        return new Promise<Response>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+          deadline.abort(new DOMException("Timeout", "TimeoutError"));
+        });
+      }, url);
+      await inRun(async (stop) => {
+        const outcome = await settle(firstCheck(stop.controller.signal));
+        expect(timeout).toHaveBeenCalledWith(1_500);
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(stop.controller.signal.aborted).toBe(false);
+        expect(outcome).toMatchObject({
+          status: "rejected",
+          reason: { message: expect.stringMatching(/timeout/i) },
+        });
+      });
+      expect(recoveryOutcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
+    } finally {
+      timeout.mockRestore();
+    }
+  };
+
+  it("ends a stalled retry at the existing deadline as a plain failure", () =>
+    expectRetryDeadline(() => {
+      throw unmeasured();
+    }));
+
+  describe("on Cloudflare's HTTP 520 page from Production", () => {
+    const production = "https://convex.haiusercontent.com";
+    const TITLE =
+      "haiusercontent.com | 520: Web server is returning an unknown error";
+    /** Synthetic page with the measured doctype and title. */
+    const originPage = ({
+      title = TITLE,
+      status = 520,
+      headers = {} as Record<string, string>,
+      body = "",
+    } = {}) => {
+      const response = new Response(
+        `<!DOCTYPE html>\n<html lang="en-US"><head><title>${title}</title></head>` +
+          `<body><div id="cf-wrapper"><h1><span>Web server is returning an unknown error</span>` +
+          `<span>Error code 520</span></h1><p>Visit cloudflare.com for more information.</p>` +
+          `${body}</div></body></html>`,
+        { status, headers },
       );
+      // Edge headers were not retained; keep only those a case supplies.
+      if (!("content-type" in headers)) response.headers.delete("content-type");
+      return response;
+    };
+    const edge = (
+      respond: (
+        path: string,
+        attempt: number,
+        init?: RequestInit,
+      ) => Promise<Response>,
+    ) => transport(respond, production);
+    const firstThenValue =
+      (value: unknown, first: () => Response = () => originPage()) =>
+      async (_path: string, attempt: number) =>
+        attempt === 1 ? first() : rpcValue(value);
+    const recoveries = () =>
+      jsonEvents().filter(
+        (entry) => entry.event === "convex_service_query_recovery",
+      );
+
+    it("recovers the first check once with a fresh proof and allows startup", async () => {
+      const fetch = edge(firstThenValue(null));
+      let outcome: unknown;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(outcome).toEqual({ status: "fulfilled" });
+      const bodies = fetch.mock.calls.map(
+        ([, init]) => JSON.parse(String(init.body)).args[0],
+      );
+      expect(bodies).toHaveLength(2);
+      for (const body of bodies) {
+        expect(body).toMatchObject({ userId: "owner" });
+        expect(
+          await verifyServiceArgs(
+            { deployment: production, name: SUSPENSION_READ, type: "query" },
+            body,
+            secret,
+          ),
+        ).toBe(true);
+      }
+      expect(bodies[0].serviceKey).not.toEqual(bodies[1].serviceKey);
+      expect(recoveries()).toEqual([
+        expect.objectContaining({
+          function_name: SUSPENSION_READ,
+          outcome: "scheduled",
+          reason: "cloudflare_http_520",
+          remaining_scope_retries: 1,
+        }),
+        expect.objectContaining({
+          outcome: "response_received",
+          reason: "cloudflare_http_520",
+        }),
+      ]);
+      expect(
+        JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
+      ).not.toContain(secret);
     });
-    let outcome: Awaited<ReturnType<typeof settle>> | undefined;
-    let stopped: boolean | undefined;
-    const startedAt = Date.now();
-    await inRun(async (stop) => {
-      outcome = await settle(firstCheck(stop.controller.signal));
-      stopped = stop.controller.signal.aborted;
+
+    it("keeps a suspension returned by the recovered read blocked", async () => {
+      const fetch = edge(firstThenValue(suspended));
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(
+        outcome?.status === "rejected" &&
+          outcome.reason instanceof ChatSDKError,
+      ).toBe(true);
+      expect(outcome).toMatchObject({
+        reason: {
+          type: "forbidden",
+          metadata: { suspensionCategory: "policy" },
+        },
+      });
     });
-    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1_500);
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(stopped).toBe(false);
-    expect(outcome).toMatchObject({
-      status: "rejected",
-      reason: { message: expect.stringMatching(/timeout/i) },
+
+    it("fails closed without stacking when the retry also gets the page", async () => {
+      const fetch = edge(async () => originPage());
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(outcome).toMatchObject({
+        status: "rejected",
+        reason: { message: expect.stringContaining("520") },
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(recoveries().map((entry) => entry.outcome)).toEqual([
+        "scheduled",
+        "response_received",
+      ]);
     });
-    expect(recoveryOutcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
+
+    it("does not retry a 520 that answered a transport recovery", async () => {
+      const fetch = edge(async (_path, attempt) => {
+        if (attempt === 1) throw unmeasured();
+        return originPage();
+      });
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(outcome?.status).toBe("rejected");
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(recoveries().map((entry) => entry.reason)).toEqual([
+        undefined,
+        undefined,
+      ]);
+    });
+
+    it.each([
+      [
+        "HTML without the observed doctype",
+        () =>
+          new Response(`<html><head><title>${TITLE}</title></head></html>`, {
+            status: 520,
+            headers: { "content-type": "text/html" },
+          }),
+      ],
+      ["HTTP 502", () => originPage({ status: 502 })],
+      ["HTTP 530", () => originPage({ status: 530 })],
+      [
+        "a Retry-After header",
+        () => originPage({ headers: { "retry-after": "1" } }),
+      ],
+      [
+        "another title",
+        () =>
+          originPage({
+            title: "haiusercontent.com | 521: Web server is down",
+          }),
+      ],
+      ["extra title text", () => originPage({ title: `${TITLE} (cached)` })],
+      ["a second title", () => originPage({ body: `<title>${TITLE}</title>` })],
+      [
+        "the title outside an HTML document",
+        () => {
+          const response = new Response(`error: <title>${TITLE}</title>`, {
+            status: 520,
+          });
+          response.headers.delete("content-type");
+          return response;
+        },
+      ],
+      [
+        "a JSON content type",
+        () => originPage({ headers: { "content-type": "application/json" } }),
+      ],
+      [
+        "another server",
+        () => originPage({ headers: { server: "convex-backend" } }),
+      ],
+      [
+        "a Cloudflare error type header",
+        () => originPage({ headers: { "cf-error-type": "1001" } }),
+      ],
+      [
+        "an oversized body",
+        () => originPage({ body: `<!--${"x".repeat(70_000)}-->` }),
+      ],
+      [
+        "Cloudflare's 1001 page on HTTP 409",
+        () =>
+          originPage({
+            status: 409,
+            title:
+              "DNS resolution error | convex.haiusercontent.com | Cloudflare",
+            body: "<h1>Error 1001</h1>",
+          }),
+      ],
+    ])("sends the first check once after %s", async (_label, page) => {
+      const fetch = edge(firstThenValue(null, page));
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(outcome?.status).toBe("rejected");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(recoveries()).toEqual([]);
+    });
+
+    it("still accepts the page with Cloudflare's HTML headers", async () => {
+      const fetch = edge(
+        firstThenValue(null, () =>
+          originPage({
+            headers: {
+              "content-type": "text/html; charset=UTF-8",
+              server: "cloudflare",
+              "cf-error-type": "520",
+            },
+          }),
+        ),
+      );
+      let outcome: unknown;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(outcome).toEqual({ status: "fulfilled" });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      [
+        "a subagent run's check",
+        (read: () => Promise<unknown>) =>
+          registeredMiddleware({
+            task: "hackerai-subagent",
+            signal: new AbortController().signal,
+            next: () =>
+              runWithStartupSuspensionReadRecovery(
+                read,
+                new AbortController().signal,
+              ),
+          }),
+      ],
+      [
+        "a web request's check",
+        (read: () => Promise<unknown>) =>
+          runWithServiceQueryRecovery(() =>
+            runWithStartupSuspensionReadRecovery(
+              read,
+              new AbortController().signal,
+            ),
+          ),
+      ],
+      [
+        "a later check in the agent-long run",
+        (read: () => Promise<unknown>) =>
+          inRun(async () => void (await read())),
+      ],
+      ["no scope", (read: () => Promise<unknown>) => read()],
+    ])("does not retry in %s", async (_label, scope) => {
+      const fetch = edge(firstThenValue(null));
+      await expect(scope(() => assertAccess("owner"))).rejects.toThrow("520");
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      [
+        "another signed read",
+        "chats:getChatById",
+        { serviceKey: secret, id: "chat" },
+      ],
+      ["an unsigned suspension read", SUSPENSION_READ, { userId: "owner" }],
+    ])("does not retry %s", async (_label, name, args) => {
+      const fetch = edge(firstThenValue(null));
+      await inRun(async (stop) => {
+        await expect(
+          runWithStartupSuspensionReadRecovery(
+            () =>
+              convexClient
+                .getConvexClient()
+                .query(makeFunctionReference<"query">(name), args),
+            stop.controller.signal,
+          ),
+        ).rejects.toThrow("520");
+      });
+      expect(sends(fetch, name)).toBe(1);
+    });
+
+    it("does not retry a non-Production deployment", async () => {
+      const fetch = transport(firstThenValue(null));
+      await inRun(async (stop) => {
+        await expect(firstCheck(stop.controller.signal)).rejects.toThrow("520");
+      });
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not recover after earlier reads spent the run's budget", async () => {
+      const fetch = edge(async (path, attempt) =>
+        path === SUSPENSION_READ
+          ? attempt === 1
+            ? originPage()
+            : rpcValue(null)
+          : Promise.reject(reset()),
+      );
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        await Promise.allSettled([
+          convexClient
+            .getConvexClient()
+            .query(reference, { serviceKey: secret }),
+          convexClient
+            .getConvexClient()
+            .query(reference, { serviceKey: secret }),
+        ]);
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(sends(fetch, "localSandbox:listConnectionsForBackend")).toBe(4);
+      expect(sends(fetch)).toBe(1);
+      expect(outcome).toMatchObject({
+        status: "rejected",
+        reason: { message: expect.stringContaining("520") },
+      });
+    });
+
+    it("ends a platform stop during backoff with the platform's own reason", async () => {
+      const platform = new AbortController();
+      const fetch = edge(async () => {
+        setTimeout(() => platform.abort("run cancelled"), 10);
+        return originPage();
+      });
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      }, platform);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(outcome).toEqual({ status: "rejected", reason: "run cancelled" });
+      expect(recoveries().map((entry) => entry.outcome)).toEqual([
+        "scheduled",
+        "canceled_or_deadline",
+      ]);
+    });
+
+    it("does not continue startup when the retry resolves alongside a platform stop", async () => {
+      const platform = new AbortController();
+      const fetch = edge(async (_path, attempt) => {
+        if (attempt === 1) return originPage();
+        platform.abort("run cancelled");
+        return rpcValue(null);
+      });
+      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      }, platform);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(outcome).toEqual({ status: "rejected", reason: "run cancelled" });
+    });
+
+    it("ends a stalled retry at the existing deadline as a plain failure", () =>
+      expectRetryDeadline(originPage, production));
   });
 });
 
-describe("Cloudflare's DNS error on Browser handoff reads in an Agent run", () => {
+describe("Transient failures on Browser handoff reads in an Agent run", () => {
   const production = "https://convex.haiusercontent.com";
   const STATE = "browserHandoffs:getForBackend";
   const NOTES = "browserHandoffs:getExitNotesForBackend";
@@ -2153,6 +2522,37 @@ describe("Cloudflare's DNS error on Browser handoff reads in an Agent run", () =
     expect(
       JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
     ).not.toContain(secret);
+  });
+
+  it("keeps a 503 Browser read closed without spending a retry or dispatching the tool", async () => {
+    const fetch = transport(
+      () =>
+        new Response("PRIVATE upstream", {
+          status: 503,
+          headers: { "Retry-After": "120" },
+        }),
+    );
+    await agentLong(async () => {
+      const sessions = await owner();
+      const tool = guardedTool(sessions);
+      expect(await settle(tool.run())).toMatchObject({ status: "rejected" });
+      expect(tool.execute).not.toHaveBeenCalled();
+      await sessions.cleanup();
+    });
+    expect(sends(fetch, STATE)).toHaveLength(1);
+    expect(recoveries()).toEqual([]);
+    const receipts = jsonEvents().filter(
+      (x) =>
+        x.event === "convex_service_rpc_failed" && x.function_name === STATE,
+    );
+    expect(receipts).toEqual([
+      expect.objectContaining({
+        status_code: 503,
+        query_503_retry_after_v1: true,
+        query_503_cf_mitigated_v1: false,
+      }),
+    ]);
+    expect(JSON.stringify(receipts)).not.toContain("PRIVATE");
   });
 
   it("recovers the exit-notes read and returns the saved notes", async () => {
@@ -2492,5 +2892,1249 @@ describe("Cloudflare's DNS error on Browser handoff reads in an Agent run", () =
     release();
     await expect(detached).resolves.toMatchObject({ status: "rejected" });
     expect(sends(fetch, STATE)).toHaveLength(1);
+  });
+
+  describe("on a Cloudflare 520 during a Browser handoff read", () => {
+    const title =
+      "haiusercontent.com | 520: Web server is returning an unknown error";
+    const page = (headers: Record<string, string> = {}, heading = title) =>
+      new Response(`<!DOCTYPE html><html><title>${heading}</title></html>`, {
+        status: 520,
+        headers: { "content-type": "text/html", ...headers },
+      });
+
+    it("rechecks state before dispatch, charging the shared budget", async () => {
+      const fetch = transport(() => page(), [STATE]);
+      await agentLong(async () => {
+        const sessions = await owner();
+        const tool = guardedTool(sessions);
+        await expect(tool.run()).resolves.toBe("dispatched");
+        expect(tool.execute).toHaveBeenCalledTimes(1);
+        await sessions.cleanup();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(recoveries()).toEqual([
+        expect.objectContaining({
+          reason: "cloudflare_http_520",
+          outcome: "scheduled",
+          remaining_scope_retries: 1,
+        }),
+        expect.objectContaining({
+          reason: "cloudflare_http_520",
+          outcome: "response_received",
+        }),
+      ]);
+    });
+
+    it.each([
+      ["a mismatched status header", () => page({ "cf-error-type": "524" })],
+      [
+        "a non-HTML response",
+        () => page({ "content-type": "application/json" }),
+      ],
+      ["a second title", () => page({}, title + "</title><title>" + title)],
+      ["a challenge", () => page({ "cf-mitigated": "challenge" })],
+      ["retry guidance", () => page({ "retry-after": "2" })],
+      [
+        "another origin",
+        () => page({}, "Other | 520: Web server is returning an unknown error"),
+      ],
+    ] as const)("does not retry %s", async (_label, failure) => {
+      const fetch = transport(failure, [STATE, NOTES]);
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow();
+        const sessions = await owner();
+        await expect(sessions.getExitNotes()).rejects.toThrow();
+        await sessions.cleanup();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(1);
+      expect(sends(fetch, NOTES)).toHaveLength(1);
+      expect(recoveries()).toEqual([]);
+    });
+
+    it("returns saved instructions after one freshly signed exit-notes retry", async () => {
+      const fetch = transport(() => page(), [NOTES]);
+      await agentLong(async () => {
+        const sessions = await owner();
+        await expect(sessions.getExitNotes()).resolves.toEqual([
+          { id: "note", text: "Use the staging login" },
+        ]);
+        await sessions.cleanup();
+      });
+      const proofs = sends(fetch, NOTES).map(
+        ([, init]) => JSON.parse(String(init.body)).args[0],
+      );
+      expect(
+        JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
+      ).not.toContain(secret);
+      expect(proofs).toHaveLength(2);
+      for (const proof of proofs) {
+        expect(
+          await verifyServiceArgs(
+            { deployment: production, name: NOTES, type: "query" },
+            proof,
+            secret,
+          ),
+        ).toBe(true);
+      }
+      expect(proofs[0].serviceKey).not.toEqual(proofs[1].serviceKey);
+      expect(recoveries()).toEqual([
+        expect.objectContaining({
+          function_name: NOTES,
+          reason: "cloudflare_http_520",
+          outcome: "scheduled",
+          remaining_scope_retries: 1,
+        }),
+        expect.objectContaining({ outcome: "response_received" }),
+      ]);
+    });
+
+    it("cancels the exit-notes retry during backoff", async () => {
+      const platform = new AbortController();
+      const fetch = transport(() => {
+        setTimeout(() => platform.abort(new Error("run cancelled")), 20);
+        return page();
+      }, [NOTES]);
+      await agentLong(async () => {
+        const sessions = await owner();
+        await expect(sessions.getExitNotes()).rejects.toThrow("run cancelled");
+        await sessions.cleanup();
+      }, platform.signal);
+      expect(sends(fetch, NOTES)).toHaveLength(1);
+      expect(recoveries().map((r) => r.outcome)).toEqual([
+        "scheduled",
+        "canceled_or_deadline",
+      ]);
+    });
+
+    it.each(outsideAgentLong)(
+      "does not retry exit notes in %s",
+      async (_label, scope) => {
+        const fetch = transport(() => page(), [NOTES]);
+        const sessions = await owner();
+        await expect(scope(() => sessions.getExitNotes())).rejects.toThrow();
+        await sessions.cleanup();
+        expect(sends(fetch, NOTES)).toHaveLength(1);
+        expect(recoveries()).toEqual([]);
+      },
+    );
+
+    it("fails closed on repeated 520s and shares the two retries across concurrent reads", async () => {
+      const fetch = transport(
+        () => page(),
+        [],
+        (path) => (path === NOTES ? page() : rpcValue(true)),
+      );
+      await agentLong(async () => {
+        const sessions = await owner();
+        const results = await Promise.allSettled([
+          sessions.getExitNotes(),
+          sessions.getExitNotes(),
+          sessions.getExitNotes(),
+        ]);
+        expect(results.map((r) => r.status)).toEqual([
+          "rejected",
+          "rejected",
+          "rejected",
+        ]);
+        await sessions.cleanup();
+      });
+      expect(sends(fetch, NOTES)).toHaveLength(5);
+      expect(
+        recoveries().filter((r) => r.outcome === "scheduled"),
+      ).toHaveLength(2);
+    });
+
+    it("does not stack transport retries after the shared state and notes recoveries", async () => {
+      const fetch = transport(
+        () => page(),
+        [STATE, NOTES],
+        (path) => {
+          if (path === NOTES) throw reset();
+          if (path === STATE)
+            throw new TypeError("fetch failed", {
+              cause: withTimeoutCause("UND_ERR_CONNECT_TIMEOUT"),
+            });
+          return rpcValue(true);
+        },
+      );
+      await agentLong(async () => {
+        const sessions = await owner();
+        const tool = guardedTool(sessions);
+        await expect(tool.run()).rejects.toThrow();
+        expect(tool.execute).not.toHaveBeenCalled();
+        await expect(sessions.getExitNotes()).rejects.toThrow();
+        await sessions.cleanup();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(sends(fetch, NOTES)).toHaveLength(2);
+      expect(recoveries().map((x) => x.outcome)).toEqual([
+        "scheduled",
+        "exhausted",
+        "scheduled",
+        "exhausted",
+      ]);
+      expect(
+        recoveries()
+          .filter((r) => r.outcome === "scheduled")
+          .map((r) => r.remaining_scope_retries),
+      ).toEqual([1, 0]);
+    });
+  });
+
+  describe("on Cloudflare's HTTP 524 for the Browser state read", () => {
+    const RAY = "8f3a1b2c4d5e6f70-IAD";
+    /**
+     * The measured receipt: status 524 and a valid edge ray. The incident
+     * retained no body or other headers, so the body is opaque here.
+     */
+    const timeout524 = ({
+      status = 524,
+      headers = { "cf-ray": RAY } as Record<string, string>,
+      body = "opaque edge body",
+    } = {}) => {
+      const response = new Response(body, { status, headers });
+      if (!("content-type" in headers)) response.headers.delete("content-type");
+      return response;
+    };
+    const reasons = () => recoveries().map((entry) => entry.reason);
+    const outcomes = () => recoveries().map((entry) => entry.outcome);
+
+    it("recovers once with a fresh proof before dispatching the guarded tool once", async () => {
+      const fetch = transport(() => timeout524(), [STATE]);
+      let result: unknown;
+      let tool!: ReturnType<typeof guardedTool>;
+      await agentLong(async () => {
+        const sessions = await owner();
+        tool = guardedTool(sessions);
+        result = await tool.run();
+        await sessions.cleanup();
+      });
+      expect(result).toBe("dispatched");
+      expect(tool.execute).toHaveBeenCalledTimes(1);
+      const bodies = sends(fetch, STATE).map(
+        ([, init]) => JSON.parse(String(init.body)).args[0],
+      );
+      expect(bodies).toHaveLength(2);
+      for (const body of bodies) {
+        expect(
+          await verifyServiceArgs(
+            { deployment: production, name: STATE, type: "query" },
+            body,
+            secret,
+          ),
+        ).toBe(true);
+      }
+      expect(bodies[0].serviceKey).not.toEqual(bodies[1].serviceKey);
+      expect(recoveries()).toEqual([
+        expect.objectContaining({
+          function_name: STATE,
+          outcome: "scheduled",
+          reason: "cloudflare_http_524",
+          remaining_scope_retries: 1,
+        }),
+        expect.objectContaining({
+          outcome: "response_received",
+          reason: "cloudflare_http_524",
+        }),
+      ]);
+      const logs = JSON.stringify([...warn.mock.calls, ...info.mock.calls]);
+      expect(logs).not.toContain(secret);
+      expect(logs).not.toContain("opaque edge body");
+    });
+
+    it.each([
+      ["no body", { body: "" }],
+      [
+        "Cloudflare's own headers and an HTML page",
+        {
+          headers: {
+            "cf-ray": RAY,
+            server: "cloudflare",
+            "cf-error-type": "524",
+            "content-type": "text/html; charset=UTF-8",
+          },
+          body: "<!DOCTYPE html><title>A timeout occurred</title>",
+        },
+      ],
+    ])("accepts the receipt with %s", async (_label, page) => {
+      const fetch = transport(() => timeout524(page), [STATE]);
+      await agentLong(async () => {
+        await expect(stateQuery()).resolves.toMatchObject({ state: "agent" });
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(reasons()).toEqual(["cloudflare_http_524", "cloudflare_http_524"]);
+    });
+
+    const rayed = (ray: string) => () =>
+      timeout524({ headers: { "cf-ray": ray } });
+    it.each([
+      ["HTTP 522", () => timeout524({ status: 522 })],
+      ["HTTP 504", () => timeout524({ status: 504 })],
+      ["HTTP 502", () => timeout524({ status: 502 })],
+      [
+        "an application error on HTTP 200",
+        () =>
+          new Response(
+            JSON.stringify({ status: "error", errorMessage: "Not found" }),
+            { status: 200, headers: { "cf-ray": RAY } },
+          ),
+      ],
+      ["an auth error on HTTP 401", () => timeout524({ status: 401 })],
+      ["no cf-ray", () => timeout524({ headers: {} })],
+      ["a 15-digit ray", rayed("8f3a1b2c4d5e6f7-IAD")],
+      ["a non-hex ray", rayed("8f3a1b2c4d5e6fzz-IAD")],
+      ["an uppercase-hex ray", rayed("8F3A1B2C4D5E6F70-IAD")],
+      ["a four-letter colo", rayed("8f3a1b2c4d5e6f70-IADX")],
+      ["a digit in the colo", rayed("8f3a1b2c4d5e6f70-IA1")],
+      ["a ray without a colo", rayed("8f3a1b2c4d5e6f70")],
+      ["two joined rays", rayed(`${RAY}, 8f3a1b2c4d5e6f71-IAD`)],
+      [
+        "a Retry-After header",
+        () => timeout524({ headers: { "cf-ray": RAY, "retry-after": "1" } }),
+      ],
+      [
+        "another server",
+        () => timeout524({ headers: { "cf-ray": RAY, server: "convex" } }),
+      ],
+      [
+        "a contrary Cloudflare error type",
+        () =>
+          timeout524({ headers: { "cf-ray": RAY, "cf-error-type": "520" } }),
+      ],
+      [
+        "a challenge",
+        () =>
+          timeout524({
+            headers: { "cf-ray": RAY, "cf-mitigated": "challenge" },
+          }),
+      ],
+    ])("does not retry %s", async (_label, page) => {
+      const fetch = transport(page, [STATE]);
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(1);
+      expect(recoveries()).toEqual([]);
+    });
+
+    it.each(outsideAgentLong)("does not retry in %s", async (_label, scope) => {
+      const fetch = transport(() => timeout524(), [STATE]);
+      await expect(scope(() => stateQuery())).rejects.toThrow();
+      expect(sends(fetch, STATE)).toHaveLength(1);
+    });
+
+    it.each([
+      [
+        "the exit-notes read",
+        () =>
+          convexClient
+            .getConvexClient()
+            .query(makeFunctionReference<"query">(NOTES), {
+              serviceKey: secret,
+              userId: "owner",
+              sessionId: "session",
+            }),
+        NOTES,
+      ],
+      [
+        "an unsigned state read",
+        () =>
+          convexClient
+            .getConvexClient()
+            .query(makeFunctionReference<"query">(STATE), { sessionId: "s" }),
+        STATE,
+      ],
+      [
+        "another recoverable read",
+        () =>
+          convexClient
+            .getConvexClient()
+            .query(makeFunctionReference<"query">("chats:getChatById"), {
+              serviceKey: secret,
+              id: "chat",
+            }),
+        "chats:getChatById",
+      ],
+    ])("does not retry %s", async (_label, read, name) => {
+      const fetch = transport(() => timeout524(), [name]);
+      await agentLong(async () => {
+        await expect(read()).rejects.toThrow();
+      });
+      expect(sends(fetch, name)).toHaveLength(1);
+      expect(recoveries()).toEqual([]);
+    });
+
+    it("does not retry a non-Production deployment", async () => {
+      const fetch = transport(() => timeout524(), [STATE]);
+      convexClient.setConvexUrl(deployment);
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(1);
+    });
+
+    it("blocks the tool if ownership ended during the timed-out read", async () => {
+      const fetch = transport(
+        () => timeout524(),
+        [STATE],
+        (path) =>
+          rpcValue(
+            path === STATE ? { state: "agent", runActive: false } : true,
+          ),
+      );
+      await agentLong(async () => {
+        const sessions = await owner();
+        const tool = guardedTool(sessions);
+        await expect(tool.run()).rejects.toThrow(
+          "Browser session ownership has ended.",
+        );
+        expect(tool.execute).not.toHaveBeenCalled();
+        await sessions.cleanup();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+    });
+
+    it("fails closed without stacking when the retry also gets a 524", async () => {
+      const fetch = transport(
+        () => timeout524(),
+        [],
+        (path) => (path === STATE ? timeout524() : rpcValue(true)),
+      );
+      let tool!: ReturnType<typeof guardedTool>;
+      let outcome: unknown;
+      await agentLong(async () => {
+        const sessions = await owner();
+        tool = guardedTool(sessions);
+        outcome = await settle(tool.run());
+        await sessions.cleanup();
+      });
+      expect(outcome).toMatchObject({ status: "rejected" });
+      expect(tool.execute).not.toHaveBeenCalled();
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(outcomes()).toEqual(["scheduled", "response_received"]);
+    });
+
+    it("does not retry a 524 that answered a transport recovery", async () => {
+      const fetch = transport(
+        () => timeout524(),
+        [],
+        (path, attempt) => {
+          if (path !== STATE) return rpcValue(true);
+          if (attempt === 1) throw reset();
+          return timeout524();
+        },
+      );
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(reasons()).toEqual([undefined, undefined]);
+    });
+
+    it("does not recover after earlier reads spent the run's budget", async () => {
+      const goal = makeFunctionReference<"query">("agentGoals:getForBackend");
+      const fetch = transport(() => timeout524(), [STATE]);
+      (fetch as jest.Mock)
+        .mockImplementationOnce(async () => {
+          throw reset();
+        })
+        .mockImplementationOnce(async () => rpcValue(null))
+        .mockImplementationOnce(async () => {
+          throw reset();
+        });
+      await agentLong(async () => {
+        const client = convexClient.getConvexClient();
+        await client.query(goal, { serviceKey: secret });
+        await client.query(goal, { serviceKey: secret });
+        await expect(stateQuery()).rejects.toThrow();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(1);
+      expect(reasons()).toEqual([undefined, undefined, undefined, undefined]);
+    });
+
+    it("starts no retry when the run stops during backoff", async () => {
+      const platform = new AbortController();
+      const fetch = transport(() => {
+        setTimeout(() => platform.abort(new Error("run cancelled")), 20);
+        return timeout524();
+      }, [STATE]);
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow("run cancelled");
+      }, platform.signal);
+      expect(sends(fetch, STATE)).toHaveLength(1);
+      expect(outcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
+    });
+
+    it("ends a stalled retry at the existing deadline as a plain failure", async () => {
+      const deadline = new AbortController();
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      const spy = jest
+        .spyOn(AbortSignal, "timeout")
+        .mockImplementation((ms) =>
+          ms === 1_500 ? deadline.signal : timeout(ms),
+        );
+      const fetch = transport(
+        () => timeout524(),
+        [STATE],
+        () => rpcValue(null),
+      );
+      (fetch as jest.Mock)
+        .mockImplementationOnce(async () => timeout524())
+        .mockImplementationOnce(
+          (_url, init: RequestInit) =>
+            new Promise<Response>((_resolve, reject) => {
+              const signal = init.signal!;
+              signal.addEventListener("abort", () => reject(signal.reason), {
+                once: true,
+              });
+              deadline.abort(new DOMException("Timeout", "TimeoutError"));
+            }),
+        );
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow(/timeout/i);
+      });
+      expect(spy).toHaveBeenCalledWith(1_500);
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(outcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
+    });
+  });
+
+  describe("on a connect timeout before headers for the Browser state read", () => {
+    /** Native undici connect timeout: no response, no status. */
+    const connectTimeout = (code = "UND_ERR_CONNECT_TIMEOUT") =>
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("Connect Timeout Error"), { code }),
+      });
+    const timingOut =
+      (failure: () => Error = connectTimeout) =>
+      () => {
+        throw failure();
+      };
+    const outcomes = () => recoveries().map((entry) => entry.outcome);
+
+    it("recovers once with a fresh proof, then dispatches the guarded tool once", async () => {
+      const fetch = transport(timingOut(), [STATE]);
+      let result: unknown;
+      let tool!: ReturnType<typeof guardedTool>;
+      await agentLong(async () => {
+        const sessions = await owner();
+        tool = guardedTool(sessions);
+        result = await tool.run();
+        await sessions.cleanup();
+      });
+      expect(result).toBe("dispatched");
+      expect(tool.execute).toHaveBeenCalledTimes(1);
+      const stateSends = fetch.mock.calls.flatMap(([, init], index) =>
+        JSON.parse(String(init.body)).path === STATE ? [index] : [],
+      );
+      expect(stateSends).toHaveLength(2);
+      // The tool runs only after the recovered state read, not alongside it.
+      expect(tool.execute.mock.invocationCallOrder[0]).toBeGreaterThan(
+        fetch.mock.invocationCallOrder[stateSends[1]],
+      );
+      const bodies = stateSends.map(
+        (index) => JSON.parse(String(fetch.mock.calls[index][1].body)).args[0],
+      );
+      for (const body of bodies) {
+        expect(
+          await verifyServiceArgs(
+            { deployment: production, name: STATE, type: "query" },
+            body,
+            secret,
+          ),
+        ).toBe(true);
+      }
+      expect(bodies[0].serviceKey).not.toEqual(bodies[1].serviceKey);
+      expect(outcomes()).toEqual(["scheduled", "response_received"]);
+    });
+
+    it("blocks the tool if ownership ended during the timed-out read", async () => {
+      const fetch = transport(timingOut(), [STATE], (path) =>
+        rpcValue(path === STATE ? { state: "agent", runActive: false } : true),
+      );
+      await agentLong(async () => {
+        const sessions = await owner();
+        const tool = guardedTool(sessions);
+        await expect(tool.run()).rejects.toThrow(
+          "Browser session ownership has ended.",
+        );
+        expect(tool.execute).not.toHaveBeenCalled();
+        await sessions.cleanup();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+    });
+
+    it("fails closed without stacking when the retry also times out", async () => {
+      const fetch = transport(timingOut(), [], (path) => {
+        if (path === STATE) throw connectTimeout();
+        return rpcValue(true);
+      });
+      let tool!: ReturnType<typeof guardedTool>;
+      let outcome: unknown;
+      await agentLong(async () => {
+        const sessions = await owner();
+        tool = guardedTool(sessions);
+        outcome = await settle(tool.run());
+        await sessions.cleanup();
+      });
+      expect(outcome).toMatchObject({ status: "rejected" });
+      expect(tool.execute).not.toHaveBeenCalled();
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(outcomes()).toEqual(["scheduled", "exhausted"]);
+    });
+
+    it("does not retry a timeout that answered a reset's recovery", async () => {
+      const fetch = transport(timingOut(), [], (path, attempt) => {
+        if (path !== STATE) return rpcValue(true);
+        throw attempt === 1 ? reset() : connectTimeout();
+      });
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow("fetch failed");
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+    });
+
+    it("shares the run's two extra reads with other recoveries", async () => {
+      const goal = makeFunctionReference<"query">("agentGoals:getForBackend");
+      const fetch = transport(timingOut(), [], (path, attempt) => {
+        if (path === STATE && attempt !== 2) throw connectTimeout();
+        if (path !== STATE && attempt === 1) throw reset();
+        return rpcValue(path === STATE ? { state: "agent" } : null);
+      });
+      await agentLong(async () => {
+        // A goal reset spends one; the state timeout spends the other.
+        await convexClient
+          .getConvexClient()
+          .query(goal, { serviceKey: secret });
+        await expect(stateQuery()).resolves.toMatchObject({ state: "agent" });
+        // A later state timeout reaches the SDK unchanged.
+        await expect(stateQuery()).rejects.toThrow("fetch failed");
+      });
+      expect(sends(fetch, STATE)).toHaveLength(3);
+      expect(outcomes()).toEqual([
+        "scheduled",
+        "response_received",
+        "scheduled",
+        "response_received",
+      ]);
+    });
+
+    it("does not recover after earlier reads spent the run's budget", async () => {
+      const goal = makeFunctionReference<"query">("agentGoals:getForBackend");
+      const fetch = transport(timingOut(), [], (path, attempt) => {
+        if (path === STATE) throw connectTimeout();
+        if (attempt % 2 === 1) throw reset();
+        return rpcValue(null);
+      });
+      await agentLong(async () => {
+        const client = convexClient.getConvexClient();
+        await client.query(goal, { serviceKey: secret });
+        await client.query(goal, { serviceKey: secret });
+        await expect(stateQuery()).rejects.toThrow("fetch failed");
+      });
+      expect(sends(fetch, STATE)).toHaveLength(1);
+    });
+
+    it("starts no retry when the run stops during backoff", async () => {
+      const platform = new AbortController();
+      const fetch = transport(() => {
+        setTimeout(() => platform.abort(new Error("run cancelled")), 20);
+        throw connectTimeout();
+      }, [STATE]);
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow("run cancelled");
+      }, platform.signal);
+      expect(sends(fetch, STATE)).toHaveLength(1);
+      expect(outcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
+    });
+
+    it.each(outsideAgentLong)("does not retry in %s", async (_label, scope) => {
+      const fetch = transport(timingOut(), [STATE]);
+      await expect(scope(() => stateQuery())).rejects.toThrow();
+      expect(sends(fetch, STATE)).toHaveLength(1);
+    });
+
+    const notesQuery = () =>
+      convexClient
+        .getConvexClient()
+        .query(makeFunctionReference<"query">(NOTES), {
+          serviceKey: secret,
+          userId: "owner",
+          sessionId: "session",
+        });
+    it.each([
+      ["the exit-notes read", NOTES, timingOut(), notesQuery],
+      [
+        "an unsigned state read",
+        STATE,
+        timingOut(),
+        () =>
+          convexClient
+            .getConvexClient()
+            .query(makeFunctionReference<"query">(STATE), { sessionId: "s" }),
+      ],
+      [
+        "another recoverable read",
+        "chats:getChatById",
+        timingOut(),
+        () =>
+          convexClient
+            .getConvexClient()
+            .query(makeFunctionReference<"query">("chats:getChatById"), {
+              serviceKey: secret,
+              id: "chat",
+            }),
+      ],
+      [
+        "the same code after headers",
+        STATE,
+        () => {
+          const partial = new Response('{"status":"success","value":');
+          jest.spyOn(partial, "text").mockRejectedValue(connectTimeout());
+          return partial;
+        },
+        stateQuery,
+      ],
+      [
+        "an ordinary Error",
+        STATE,
+        timingOut(
+          () =>
+            new Error("fetch failed", {
+              cause: Object.assign(new Error("timeout"), {
+                code: "UND_ERR_CONNECT_TIMEOUT",
+              }),
+            }),
+        ),
+        stateQuery,
+      ],
+      [
+        "the code on the error, not its cause",
+        STATE,
+        timingOut(() =>
+          Object.assign(new TypeError("fetch failed"), {
+            code: "UND_ERR_CONNECT_TIMEOUT",
+          }),
+        ),
+        stateQuery,
+      ],
+      [
+        "a terminated request",
+        STATE,
+        timingOut(
+          () =>
+            new TypeError("terminated", {
+              cause: Object.assign(new Error("timeout"), {
+                code: "UND_ERR_CONNECT_TIMEOUT",
+              }),
+            }),
+        ),
+        stateQuery,
+      ],
+      [
+        "a headers timeout",
+        STATE,
+        timingOut(() => connectTimeout("UND_ERR_HEADERS_TIMEOUT")),
+        stateQuery,
+      ],
+      [
+        "the goal read's ETIMEDOUT",
+        STATE,
+        timingOut(() => connectTimeout("ETIMEDOUT")),
+        stateQuery,
+      ],
+    ] as const)("does not retry %s", async (_label, name, first, read) => {
+      const fetch = transport(first, [name]);
+      await agentLong(async () => {
+        await expect(read()).rejects.toThrow();
+      });
+      expect(sends(fetch, name)).toHaveLength(1);
+      expect(recoveries()).toEqual([]);
+    });
+
+    it("does not retry a non-Production deployment", async () => {
+      const fetch = transport(timingOut(), [STATE]);
+      convexClient.setConvexUrl(deployment);
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow("fetch failed");
+      });
+      expect(sends(fetch, STATE)).toHaveLength(1);
+    });
+
+    it.each([
+      ["PUT", "query"],
+      ["POST", "mutation"],
+    ])("does not retry a %s to /api/%s", async (method, endpoint) => {
+      const http = jest.fn(timingOut());
+      const fetch = createServiceFetch(production, http);
+      await agentLong(async () => {
+        await expect(
+          fetch(`${production}/api/${endpoint}`, {
+            method,
+            body: JSON.stringify({
+              path: STATE,
+              format: "convex_encoded_json",
+              args: [
+                { serviceKey: secret, userId: "owner", sessionId: "session" },
+              ],
+            }),
+          }),
+        ).rejects.toThrow("fetch failed");
+      });
+      expect(http).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("on Convex's InternalServerError 503 during a Browser handoff read", () => {
+    const REASON = "convex_internal_http_503";
+    const BODY =
+      '{"code":"InternalServerError","message":"Your request couldn\'t be completed. Try again later."}';
+    /** The measured body, byte for byte, with only the headers a case supplies. */
+    const internal503 = ({
+      status = 503,
+      headers = {} as Record<string, string>,
+      body = BODY,
+    } = {}) => {
+      const response = new Response(body, { status, headers });
+      if (!("content-type" in headers)) response.headers.delete("content-type");
+      return response;
+    };
+    const notesQuery = (signal?: AbortSignal) =>
+      convexClient
+        .getConvexClient(signal)
+        .query(makeFunctionReference<"query">(NOTES), {
+          serviceKey: secret,
+          userId: "owner",
+          sessionId: "session",
+        });
+    const outcomes = () => recoveries().map((entry) => entry.outcome);
+    /** Every send of `name` carries a valid proof, and the retry a new one. */
+    const expectFreshProofs = async (fetch: jest.Mock, name: string) => {
+      const proofs = sends(fetch, name).map(
+        ([, init]) => JSON.parse(String(init.body)).args[0],
+      );
+      expect(proofs).toHaveLength(2);
+      for (const proof of proofs) {
+        expect(
+          await verifyServiceArgs(
+            { deployment: production, name, type: "query" },
+            proof,
+            secret,
+          ),
+        ).toBe(true);
+      }
+      expect(proofs[0].serviceKey).not.toEqual(proofs[1].serviceKey);
+    };
+
+    it("rechecks state once after the backoff, then dispatches the guarded tool once", async () => {
+      const sentAt: number[] = [];
+      const fetch = transport(
+        () => {
+          sentAt.push(performance.now());
+          return internal503();
+        },
+        [STATE],
+        (path) => {
+          if (path !== STATE) return rpcValue(true);
+          sentAt.push(performance.now());
+          return rpcValue({ state: "agent", runActive: true });
+        },
+      );
+      let tool!: ReturnType<typeof guardedTool>;
+      await agentLong(async () => {
+        const sessions = await owner();
+        tool = guardedTool(sessions);
+        await expect(tool.run()).resolves.toBe("dispatched");
+        await sessions.cleanup();
+      });
+      expect(tool.execute).toHaveBeenCalledTimes(1);
+      await expectFreshProofs(fetch, STATE);
+      expect(sentAt[1] - sentAt[0]).toBeGreaterThanOrEqual(95);
+      expect(recoveries()).toEqual([
+        expect.objectContaining({
+          function_name: STATE,
+          outcome: "scheduled",
+          reason: REASON,
+          remaining_scope_retries: 1,
+        }),
+        expect.objectContaining({
+          outcome: "response_received",
+          reason: REASON,
+        }),
+      ]);
+      expect(
+        JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
+      ).not.toContain(secret);
+    });
+
+    it("returns saved instructions after one freshly signed exit-notes retry", async () => {
+      const fetch = transport(() => internal503(), [NOTES]);
+      await agentLong(async () => {
+        const sessions = await owner();
+        await expect(sessions.getExitNotes()).resolves.toEqual([
+          { id: "note", text: "Use the staging login" },
+        ]);
+        await sessions.cleanup();
+      });
+      await expectFreshProofs(fetch, NOTES);
+      expect(recoveries()).toEqual([
+        expect.objectContaining({
+          function_name: NOTES,
+          outcome: "scheduled",
+          reason: REASON,
+          remaining_scope_retries: 1,
+        }),
+        expect.objectContaining({ outcome: "response_received" }),
+      ]);
+    });
+
+    it("blocks the tool if ownership ended during the failed read", async () => {
+      const fetch = transport(
+        () => internal503(),
+        [STATE],
+        (path) =>
+          rpcValue(
+            path === STATE ? { state: "agent", runActive: false } : true,
+          ),
+      );
+      await agentLong(async () => {
+        const sessions = await owner();
+        const tool = guardedTool(sessions);
+        await expect(tool.run()).rejects.toThrow(
+          "Browser session ownership has ended.",
+        );
+        expect(tool.execute).not.toHaveBeenCalled();
+        await sessions.cleanup();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+    });
+
+    it.each([
+      ["an extra key", { body: BODY.replace(/}$/, ',"retryable":true}') }],
+      ["malformed JSON", { body: BODY.slice(0, -1) }],
+      [
+        "reordered keys",
+        {
+          body: JSON.stringify({
+            message: JSON.parse(BODY).message,
+            code: "InternalServerError",
+          }),
+        },
+      ],
+      ["insignificant whitespace", { body: BODY.replace('","', '", "') }],
+      ["a trailing newline", { body: `${BODY}\n` }],
+      [
+        "another code",
+        { body: BODY.replace("InternalServerError", "Overloaded") },
+      ],
+      ["a near-miss message", { body: BODY.replace("later.", "later") }],
+      ["a typographic apostrophe", { body: BODY.replace("'", "’") }],
+      ["HTTP 500", { status: 500 }],
+      ["HTTP 502", { status: 502 }],
+      ["HTTP 504", { status: 504 }],
+      ["a Retry-After header", { headers: { "retry-after": "120" } }],
+      ["an empty Retry-After header", { headers: { "retry-after": "" } }],
+      ["a challenge", { headers: { "cf-mitigated": "challenge" } }],
+      ["an empty cf-mitigated header", { headers: { "cf-mitigated": "" } }],
+    ])("does not retry %s", async (_label, failure) => {
+      const fetch = transport(() => internal503(failure), [STATE, NOTES]);
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow();
+        const sessions = await owner();
+        await expect(sessions.getExitNotes()).rejects.toThrow();
+        await sessions.cleanup();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(1);
+      expect(sends(fetch, NOTES)).toHaveLength(1);
+      expect(recoveries()).toEqual([]);
+    });
+
+    it("does not retry when the retry guidance cannot be read", async () => {
+      const fetch = transport(() => {
+        const response = internal503();
+        jest.spyOn(response.headers, "has").mockImplementation(() => {
+          throw new Error("unreadable headers");
+        });
+        return response;
+      }, [STATE]);
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow(BODY);
+      });
+      expect(sends(fetch, STATE)).toHaveLength(1);
+      expect(recoveries()).toEqual([]);
+    });
+
+    it("fails closed without stacking when each retry also gets the 503", async () => {
+      const fetch = transport(
+        () => internal503(),
+        [],
+        (path) =>
+          path === STATE || path === NOTES ? internal503() : rpcValue(true),
+      );
+      await agentLong(async () => {
+        const sessions = await owner();
+        const tool = guardedTool(sessions);
+        await expect(tool.run()).rejects.toThrow();
+        expect(tool.execute).not.toHaveBeenCalled();
+        await expect(sessions.getExitNotes()).rejects.toThrow();
+        await sessions.cleanup();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(sends(fetch, NOTES)).toHaveLength(2);
+      expect(outcomes()).toEqual([
+        "scheduled",
+        "response_received",
+        "scheduled",
+        "response_received",
+      ]);
+    });
+
+    it("does not add a transport retry when the recovery's own send resets", async () => {
+      const fetch = transport(
+        () => internal503(),
+        [STATE],
+        (path) => {
+          if (path === STATE) throw reset();
+          return rpcValue(true);
+        },
+      );
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(outcomes()).toEqual(["scheduled", "exhausted"]);
+    });
+
+    it("does not retry a 503 that answered a transport recovery", async () => {
+      const fetch = transport(
+        () => internal503(),
+        [],
+        (path, attempt) => {
+          if (path !== NOTES) return rpcValue(true);
+          if (attempt === 1) throw reset();
+          return internal503();
+        },
+      );
+      await agentLong(async () => {
+        await expect(notesQuery()).rejects.toThrow();
+      });
+      expect(sends(fetch, NOTES)).toHaveLength(2);
+      expect(recoveries().map((entry) => entry.reason)).toEqual([
+        undefined,
+        undefined,
+      ]);
+    });
+
+    it("shares the run's two extra reads across concurrent state and notes reads", async () => {
+      const fetch = transport(
+        () => internal503(),
+        [],
+        (path) =>
+          path === STATE || path === NOTES ? internal503() : rpcValue(true),
+      );
+      await agentLong(async () => {
+        const results = await Promise.allSettled([
+          stateQuery(),
+          notesQuery(),
+          notesQuery(),
+          stateQuery(),
+        ]);
+        expect(results.map((r) => r.status)).toEqual([
+          "rejected",
+          "rejected",
+          "rejected",
+          "rejected",
+        ]);
+      });
+      expect(sends(fetch, STATE).length + sends(fetch, NOTES).length).toBe(6);
+      expect(
+        recoveries()
+          .filter((r) => r.outcome === "scheduled")
+          .map((r) => r.remaining_scope_retries)
+          .sort(),
+      ).toEqual([0, 1]);
+    });
+
+    it("leaves the notes read unchanged after a reset spent the other retry", async () => {
+      const goal = makeFunctionReference<"query">("agentGoals:getForBackend");
+      const fetch = transport(() => internal503(), [STATE, NOTES]);
+      fetch.mockImplementationOnce(async () => {
+        throw reset();
+      });
+      await agentLong(async () => {
+        await convexClient
+          .getConvexClient()
+          .query(goal, { serviceKey: secret });
+        await expect(stateQuery()).resolves.toMatchObject({ state: "agent" });
+        await expect(notesQuery()).rejects.toThrow();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(sends(fetch, NOTES)).toHaveLength(1);
+      expect(recoveries().map((entry) => entry.reason)).toEqual([
+        undefined,
+        undefined,
+        REASON,
+        REASON,
+      ]);
+    });
+
+    it("does not recover after earlier reads spent the run's budget", async () => {
+      const goal = makeFunctionReference<"query">("agentGoals:getForBackend");
+      const fetch = transport(() => internal503(), [STATE]);
+      fetch
+        .mockImplementationOnce(async () => {
+          throw reset();
+        })
+        .mockImplementationOnce(async () => rpcValue(null))
+        .mockImplementationOnce(async () => {
+          throw reset();
+        });
+      await agentLong(async () => {
+        const client = convexClient.getConvexClient();
+        await client.query(goal, { serviceKey: secret });
+        await client.query(goal, { serviceKey: secret });
+        await expect(stateQuery()).rejects.toThrow();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(1);
+      expect(recoveries().some((entry) => entry.reason === REASON)).toBe(false);
+    });
+
+    it.each([
+      ["state", STATE, () => stateQuery()],
+      ["exit-notes", NOTES, () => notesQuery()],
+    ])(
+      "starts no %s retry when the run stops during backoff",
+      async (_label, name, read) => {
+        const platform = new AbortController();
+        const fetch = transport(() => {
+          setTimeout(() => platform.abort(new Error("run cancelled")), 20);
+          return internal503();
+        }, [name]);
+        await agentLong(async () => {
+          await expect(read()).rejects.toThrow("run cancelled");
+        }, platform.signal);
+        expect(sends(fetch, name)).toHaveLength(1);
+        expect(outcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
+      },
+    );
+
+    it("honors the reader's own cancellation during backoff", async () => {
+      const reader = new AbortController();
+      const fetch = transport(() => {
+        setTimeout(() => reader.abort(new Error("tool aborted")), 20);
+        return internal503();
+      }, [NOTES]);
+      await agentLong(async () => {
+        await expect(notesQuery(reader.signal)).rejects.toThrow("tool aborted");
+      });
+      expect(sends(fetch, NOTES)).toHaveLength(1);
+    });
+
+    it("rejects a retry response that finishes after the run stops", async () => {
+      const platform = new AbortController();
+      const fetch = transport(
+        () => internal503(),
+        [STATE],
+        () => {
+          platform.abort(new Error("run cancelled"));
+          return rpcValue({ state: "agent", runActive: true });
+        },
+      );
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow("run cancelled");
+      }, platform.signal);
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(outcomes()).toEqual(["scheduled", "canceled_or_deadline"]);
+    });
+
+    it.each(
+      outsideAgentLong.flatMap(([label, scope]) => [
+        [`state in ${label}`, STATE, scope] as const,
+        [`exit notes in ${label}`, NOTES, scope] as const,
+      ]),
+    )("does not retry %s", async (_label, name, scope) => {
+      const fetch = transport(() => internal503(), [name]);
+      await expect(
+        scope(() => (name === STATE ? stateQuery() : notesQuery())),
+      ).rejects.toThrow();
+      expect(sends(fetch, name)).toHaveLength(1);
+      expect(recoveries()).toEqual([]);
+    });
+
+    const SUSPENSION = "userSuspensions:getActiveByUser";
+    const suspensionQuery = () =>
+      convexClient
+        .getConvexClient()
+        .query(makeFunctionReference<"query">(SUSPENSION), {
+          serviceKey: secret,
+          userId: "owner",
+        });
+    it.each([
+      [
+        "an unsigned state read",
+        () =>
+          convexClient
+            .getConvexClient()
+            .query(makeFunctionReference<"query">(STATE), { sessionId: "s" }),
+        STATE,
+      ],
+      [
+        "another recoverable read",
+        () =>
+          convexClient
+            .getConvexClient()
+            .query(makeFunctionReference<"query">("chats:getChatById"), {
+              serviceKey: secret,
+              id: "chat",
+            }),
+        "chats:getChatById",
+      ],
+      ["the suspension read in the run", suspensionQuery, SUSPENSION],
+      [
+        "the suspension read in the run's startup check",
+        () =>
+          runWithStartupSuspensionReadRecovery(
+            suspensionQuery,
+            new AbortController().signal,
+          ),
+        SUSPENSION,
+      ],
+    ])("does not retry %s", async (_label, read, name) => {
+      const fetch = transport(() => internal503(), [name]);
+      await agentLong(async () => {
+        await expect(read()).rejects.toThrow();
+      });
+      expect(sends(fetch, name)).toHaveLength(1);
+      expect(recoveries()).toEqual([]);
+    });
+
+    it("does not retry a non-Production deployment", async () => {
+      const fetch = transport(() => internal503(), [STATE]);
+      convexClient.setConvexUrl(deployment);
+      await agentLong(async () => {
+        await expect(stateQuery()).rejects.toThrow();
+      });
+      expect(sends(fetch, STATE)).toHaveLength(1);
+    });
+
+    it("does not retry a request using a method other than POST", async () => {
+      const http = jest.fn(async () => internal503());
+      const fetch = createServiceFetch(production, http);
+      await agentLong(async () => {
+        const response = await fetch(`${production}/api/query`, {
+          method: "PUT",
+          body: JSON.stringify({
+            path: NOTES,
+            format: "convex_encoded_json",
+            args: [
+              { serviceKey: secret, userId: "owner", sessionId: "session" },
+            ],
+          }),
+        });
+        expect(response.status).toBe(503);
+      });
+      expect(http).toHaveBeenCalledTimes(1);
+    });
   });
 });

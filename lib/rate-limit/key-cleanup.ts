@@ -30,6 +30,7 @@ const isFreeAgentActivationAssignmentKey = (
 export const isUserRateLimitKey = (key: string, userId: string): boolean => {
   return (
     isFreeAgentActivationAssignmentKey(key, userId) ||
+    key === `prepared_compaction:v1:${userId}` ||
     key.startsWith(`usage:monthly:${userId}:`) ||
     key === `upgrade:carryover:${userId}` ||
     key.startsWith(`upgrade:carryover:${userId}:`) ||

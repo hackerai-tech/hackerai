@@ -1445,9 +1445,11 @@ describe("paid recovery billing rate cap", () => {
       model: "model-grok-4.6-bedrock",
     });
 
-    // DeepSeek's own reported cost and summarization stay as charged.
+    // DeepSeek and capped recovery legs bill at DeepSeek 1017 canonical rates
+    // ($0.42 each); Grok summarization stays as charged; observed COGS keeps
+    // every actual provider invoice.
     expect(tracker.computeModelCostDollars(DEEPSEEK_1017)).toBeCloseTo(
-      0.5 + 0.42 + 0.42 + 0.2,
+      0.42 + 0.42 + 0.42 + 0.2,
       6,
     );
     expect(
@@ -1493,4 +1495,230 @@ describe("paid recovery billing rate cap", () => {
       ).toBeUndefined();
     },
   );
+});
+
+describe("canonical model token billing", () => {
+  it.each([
+    [
+      "DeepSeek V4.1 Flash key (cheap Morph vs expensive Together)",
+      "model-deepseek-v4.1-flash-1017-pro",
+      {
+        inputTokens: 1_000_000,
+        outputTokens: 10_000,
+        inputTokenDetails: { cacheReadTokens: 900_000 },
+      },
+      0.015,
+      0.06,
+      // 100k uncached @ $0.30/M + 900k cacheRead @ $0.006/M + 10k out @ $1.20/M
+      0.0474,
+    ],
+    [
+      "DeepSeek V4.1 Flash canonical slug",
+      "deepseek/deepseek-v4.1-flash-20261017",
+      {
+        inputTokens: 500_000,
+        outputTokens: 20_000,
+        inputTokenDetails: { cacheReadTokens: 450_000 },
+      },
+      0.012,
+      0.05,
+      // 50k @ $0.30/M + 450k @ $0.006/M + 20k @ $1.20/M = 0.015 + 0.0027 + 0.024
+      0.0417,
+    ],
+    [
+      "Amazon Ergo 1.0 key (InferenceNet vs Bedrock)",
+      "model-ergo-1.0-bedrock",
+      {
+        inputTokens: 1_000_000,
+        outputTokens: 10_000,
+        inputTokenDetails: { cacheReadTokens: 850_000 },
+      },
+      0.14,
+      0.35,
+      // 150k @ $1.10/M + 850k @ $0.033/M + 10k @ $3.30/M = 0.165 + 0.02805 + 0.033
+      0.22605,
+    ],
+    [
+      "Amazon Ergo 1.0 canonical slug",
+      "amazon/ergo-1.0-20261201",
+      {
+        inputTokens: 200_000,
+        outputTokens: 5_000,
+        inputTokenDetails: {
+          cacheReadTokens: 100_000,
+          cacheWriteTokens: 50_000,
+        },
+      },
+      0.08,
+      0.22,
+      // 50k uncached @ $1.10/M + 100k read @ $0.033/M + 50k write @ $1.10/M + 5k out @ $3.30/M
+      0.1298,
+    ],
+  ] as const)(
+    "bills %s at deterministic canonical token rates while keeping observed wholesale COGS",
+    (
+      _label,
+      stepModel,
+      usage,
+      cheapInvoice,
+      expensiveInvoice,
+      expectedCanonical,
+    ) => {
+      const cheapTracker = new UsageTracker();
+      const cheapIdx = cheapTracker.accumulateStep(
+        { ...usage, raw: { cost: cheapInvoice } },
+        stepModel,
+      );
+      cheapTracker.setAuthoritativeModelCostForStep(cheapIdx, cheapInvoice);
+
+      const expensiveTracker = new UsageTracker();
+      const expensiveIdx = expensiveTracker.accumulateStep(
+        { ...usage, raw: { cost: expensiveInvoice } },
+        stepModel,
+      );
+      expensiveTracker.setAuthoritativeModelCostForStep(
+        expensiveIdx,
+        expensiveInvoice,
+      );
+
+      expect(cheapTracker.computeModelCostDollars(stepModel)).toBeCloseTo(
+        expectedCanonical,
+        8,
+      );
+      expect(expensiveTracker.computeModelCostDollars(stepModel)).toBeCloseTo(
+        expectedCanonical,
+        8,
+      );
+
+      expect(cheapTracker.measurementProperties(stepModel)).toMatchObject({
+        usage_observed_model_cost_dollars: cheapInvoice,
+        usage_openrouter_model_cost_dollars: cheapInvoice,
+        usage_known_incurred_cost_dollars: cheapInvoice,
+      });
+      expect(expensiveTracker.measurementProperties(stepModel)).toMatchObject({
+        usage_observed_model_cost_dollars: expensiveInvoice,
+        usage_openrouter_model_cost_dollars: expensiveInvoice,
+        usage_known_incurred_cost_dollars: expensiveInvoice,
+      });
+    },
+  );
+
+  it("falls back to authoritative provider cost when canonical-billed model omits or zeroes billable tokens", () => {
+    const omittedInput = new UsageTracker();
+    omittedInput.accumulateStep(
+      { outputTokens: 10_000, raw: { cost: 0.05 } },
+      "model-deepseek-v4.1-flash-1017-pro",
+    );
+    expect(
+      omittedInput.computeModelCostDollars(
+        "model-deepseek-v4.1-flash-1017-pro",
+      ),
+    ).toBeCloseTo(0.05, 8);
+
+    const zeroTokens = new UsageTracker();
+    zeroTokens.accumulateStep(
+      { inputTokens: 0, outputTokens: 0, raw: { cost: 0.03 } },
+      "amazon/ergo-1.0",
+    );
+    expect(zeroTokens.computeModelCostDollars("amazon/ergo-1.0")).toBeCloseTo(
+      0.03,
+      8,
+    );
+  });
+
+  it.each([
+    "model-grok-4.6-bedrock",
+    "x-ai/grok-4.6",
+    "model-inference-cyber",
+    "deepseek-v4.1-flash-1017-cyber",
+    "model-glm-5.3-flash",
+    "z-ai/glm-5.3-flash",
+    "anthropic/claude-opus-4.6",
+  ])("keeps non-canonical model %s on authoritative provider cost", (model) => {
+    const tracker = new UsageTracker();
+    const idx = tracker.accumulateStep(
+      { inputTokens: 1_000_000, outputTokens: 10_000, raw: { cost: 0.123 } },
+      model,
+    );
+    tracker.setAuthoritativeModelCostForStep(idx, 0.123);
+
+    expect(tracker.computeModelCostDollars(model)).toBeCloseTo(0.123, 8);
+  });
+
+  it("aligns BudgetMonitor, settlement deltas, usage records, and discarded retry accounting on canonical cost", () => {
+    const tracker = new UsageTracker();
+    // Discarded DeepSeek leg: must stay out of canonical billing, stay in observed retry COGS.
+    tracker.accumulateStep(
+      { inputTokens: 1_000_000, outputTokens: 100_000, raw: { cost: 0.11 } },
+      "model-deepseek-v4.1-flash-1017-pro",
+    );
+    tracker.prepareModelRetry();
+
+    // Served DeepSeek leg: 1M uncached input + 500k output = $0.30 + $0.60 = $0.90 canonical,
+    // while Morph wholesale invoice is $0.25.
+    tracker.accumulateStep(
+      { inputTokens: 1_000_000, outputTokens: 500_000, raw: { cost: 0.25 } },
+      "model-deepseek-v4.1-flash-1017-pro",
+    );
+    tracker.nonModelCost = 0.1;
+
+    const cost = tracker.computeCostDollars(
+      "model-deepseek-v4.1-flash-1017-pro",
+    );
+    expect(cost).toBeCloseTo(1.0, 8);
+
+    const usage = tracker.createUsageCostRecord({
+      selectedModel: "model-deepseek-v4.1-flash-1017-pro",
+      configuredModelId: "deepseek/deepseek-v4.1-flash-1017",
+      rateLimitInfo: {
+        remaining: POINTS_PER_DOLLAR,
+        resetTime: new Date(),
+        limit: POINTS_PER_DOLLAR,
+        pointsDeducted: 0,
+      },
+    });
+    expect(usage.modelCostDollars).toBeCloseTo(0.9, 8);
+    expect(usage.costDollars).toBeCloseTo(1.0, 8);
+    expect(usage.costSource).toBe("provider");
+
+    expect(
+      getUnsettledUsagePoints(
+        createUsageSettlementState({
+          remaining: POINTS_PER_DOLLAR,
+          resetTime: new Date(),
+          limit: POINTS_PER_DOLLAR,
+          pointsDeducted: 0,
+        }),
+        cost,
+      ),
+    ).toBe(billableCostDollarsToPoints(1.0));
+
+    const monitor = new BudgetMonitor(
+      {
+        monthlyLimitPoints: POINTS_PER_DOLLAR,
+        monthlyRemainingAtStart: POINTS_PER_DOLLAR,
+        monthlyResetTime: new Date(),
+        extraUsageEnabledAtStart: false,
+        extraUsageHasBalanceAtStart: false,
+        extraUsageBalanceAtStart: 0,
+        extraUsageAutoReload: false,
+      },
+      { write: jest.fn() } as any,
+      "pro",
+    );
+    // $1.00 * 1.2x = 12,000 points > 10,000 monthly limit -> aborts at canonical cost
+    // (would have continued at Morph wholesale $0.35 * 1.2x = 4,200 points).
+    expect(monitor.checkAfterStep(cost).type).toBe("abort");
+
+    const measurement = tracker.measurementProperties(
+      "model-deepseek-v4.1-flash-1017-pro",
+    );
+    expect(measurement.usage_discarded_retry_cost_dollars).toBeCloseTo(0.11, 8);
+    expect(measurement.usage_observed_model_cost_dollars).toBeCloseTo(0.36, 8);
+    expect(measurement.usage_openrouter_model_cost_dollars).toBeCloseTo(
+      0.36,
+      8,
+    );
+    expect(measurement.usage_known_incurred_cost_dollars).toBeCloseTo(0.46, 8);
+  });
 });

@@ -1,4 +1,8 @@
 import type { PostHog } from "posthog-node";
+import {
+  selectedComputerOfflineError,
+  type SelectedComputerLookup,
+} from "@/lib/sandbox/selected-computer-diagnostics";
 import { ChatSDKError } from "@/lib/errors";
 import { LocalConnectionLostError } from "@/lib/chat/local-connection-stop";
 import {
@@ -29,6 +33,67 @@ function setup(
 }
 
 describe("Agent run reporting", () => {
+  describe("stale legacy computer at prompt preparation", () => {
+    function reported(
+      overrides: Partial<SelectedComputerLookup>,
+      phase: "prompt_context" | "acquisition" = "prompt_context",
+    ) {
+      const { reporter, events } = setup();
+      reporter.fail(
+        selectedComputerOfflineError(
+          {
+            requestedKind: "legacy_session",
+            resolvedKind: "legacy_session",
+            registryMatch: true,
+            quarantinedMatch: false,
+            staleMatch: true,
+            otherAvailable: true,
+            presence: "reliable",
+            staleIsDesktop: true,
+            ...overrides,
+          },
+          phase,
+        ),
+      );
+      reporter.finalize({ canceled: false });
+      return events().find((event) => event.event === "hackerai-agent_run")
+        .properties;
+    }
+
+    it.each([
+      [true, "desktop"],
+      [false, "non_desktop"],
+    ] as const)(
+      "records the registration flag %s on the worker failure",
+      (staleIsDesktop, host) => {
+        expect(reported({ staleIsDesktop })).toMatchObject({
+          selected_computer_stale_host_v1: host,
+          selected_computer_stale_match: true,
+          selected_computer_other_available: true,
+        });
+      },
+    );
+
+    it("omits the field outside this lookup and never forwards an unexpected value", () => {
+      const key = "selected_computer_stale_host_v1";
+      expect(reported({}, "acquisition")).not.toHaveProperty(key);
+      for (const other of [
+        { staleIsDesktop: undefined },
+        { staleIsDesktop: "PRIVATE_HOST" as unknown as boolean },
+        { requestedKind: "desktop_alias" },
+        { resolvedKind: "desktop_environment" },
+        { registryMatch: false },
+        { quarantinedMatch: true },
+        { staleMatch: false },
+        { presence: "unavailable" },
+      ] as const) {
+        const fields = reported(other);
+        expect(fields).not.toHaveProperty(key);
+        expect(JSON.stringify(fields)).not.toContain("PRIVATE_HOST");
+      }
+    });
+  });
+
   it.each([false, true])(
     "preserves automatic-continuation=%s on setup failure",
     (isAutoContinue) => {

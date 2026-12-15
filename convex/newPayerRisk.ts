@@ -1,19 +1,15 @@
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
+import { reviewArchiveSince } from "./lib/evidenceHolds";
+import { evidenceEnabled } from "./lib/newPayerEvidence";
 import { query } from "./lib/serviceFunctions";
 import { validateServiceKey } from "./lib/utils";
 import { readReviewMessageExcerpt } from "./lib/reviewMessageExcerpt";
 import {
+  MAX_FIRST_DAY_ROWS,
   NEW_PAYER_FREE_USE_WINDOW_MS,
   NEW_PAYER_SCORE_DELAY_MS,
 } from "../lib/abuse/new-payer-risk";
-
-/**
- * Bounds one read (Convex caps bytes read per query). Heavy users log a few
- * hundred requests a day; past this the totals are lower bounds and
- * `truncated` says so.
- */
-const MAX_FIRST_DAY_ROWS = 2_000;
 
 /**
  * Usage counts for a new payer's risk score: whether the user sent or received
@@ -35,6 +31,7 @@ export const usageSummary = query({
     firstDayCostDollars: v.number(),
     firstDayChats: v.number(),
     truncated: v.boolean(),
+    supportsEvidence: v.optional(v.boolean()),
     firstDayRecords: v.optional(
       v.object({ ask: v.number(), agent: v.number(), unknown: v.number() }),
     ),
@@ -82,6 +79,9 @@ export const usageSummary = query({
     }
 
     return {
+      ...((await evidenceEnabled(args.userId))
+        ? { supportsEvidence: true }
+        : {}),
       usedBeforePaying: before !== null,
       firstDayCostDollars: cost,
       firstDayChats: chats.size,
@@ -115,6 +115,7 @@ export const reviewMessages = query({
     serviceKey: v.string(),
     userId: v.string(),
     paidAt: v.number(),
+    scheduledRunId: v.optional(v.string()),
     /** Absent for the scheduled review; see REVIEW_READS. */
     read: v.optional(v.literal("explanation")),
   },
@@ -126,10 +127,13 @@ export const reviewMessages = query({
       }),
     ),
     truncated: v.boolean(),
+    recoveredCount: v.optional(v.number()),
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    const archiveSince = await reviewArchiveSince(ctx.db, args);
     return await readReviewMessageExcerpt(ctx, {
+      archiveSince,
       userId: args.userId,
       from: args.paidAt - NEW_PAYER_FREE_USE_WINDOW_MS,
       to: args.paidAt + NEW_PAYER_SCORE_DELAY_MS,

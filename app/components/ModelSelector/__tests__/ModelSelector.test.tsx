@@ -131,7 +131,7 @@ describe("ModelSelector", () => {
       await user.hover(screen.getByRole("button", { name: /HackerAI Fast/i }));
       expect(
         await screen.findAllByText(
-          "Powered by DeepSeek V4.1 Flash 1017 · Low reasoning",
+          "Powered by DeepSeek V4.1 Flash · Low reasoning",
         ),
       ).not.toHaveLength(0);
       await user.unhover(
@@ -144,7 +144,7 @@ describe("ModelSelector", () => {
       ).not.toHaveLength(0);
       expect(
         await screen.findAllByText(
-          "Powered by DeepSeek V4.1 Flash 1017 · Max reasoning",
+          "Powered by DeepSeek V4.1 Flash · Max reasoning",
         ),
       ).not.toHaveLength(0);
 

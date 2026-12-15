@@ -35,6 +35,7 @@ jest.mock("@/convex/_generated/api", () => ({
     newPayerEnforcement: {
       register: "newPayerEnforcement.register",
       bindRun: "newPayerEnforcement.bindRun",
+      prepareEvidence: "newPayerEnforcement.prepareEvidence",
     },
   },
 }));
@@ -352,6 +353,38 @@ describe("queueNewPayerRiskScore", () => {
         expect(mockTrigger).toHaveBeenCalledTimes(1);
         expect(payload()).not.toHaveProperty("enforcement");
         expect(enrollmentCalls()).toEqual(["newPayerEnforcement.register"]);
+      },
+    );
+
+    it.each(["enrolled", "not_admitted"])(
+      "prepares evidence only for the verified scheduled run, without changing %s",
+      async (status) => {
+        process.env.VERCEL_ENV = "production";
+        process.env.NEW_PAYER_ENFORCEMENT_PRODUCTION_ENROLLMENT = "true";
+        jest.spyOn(console, "warn").mockImplementation(() => {});
+        livePaidStart();
+        mockMutation.mockImplementation(async (ref) => {
+          if (ref === "newPayerEnforcement.register")
+            return { status, prepareEvidence: true };
+          if (ref === "newPayerEnforcement.bindRun") return { bound: true };
+          throw new Error("evidence unavailable");
+        });
+        await expect(queue()).resolves.toBe("queued");
+        expect(mockTrigger).toHaveBeenCalledTimes(1);
+        expect(payload().enforcement).toEqual(
+          status === "enrolled" ? { target: "production" } : undefined,
+        );
+        expect(mockMutation).toHaveBeenLastCalledWith(
+          "newPayerEnforcement.prepareEvidence",
+          expect.objectContaining({
+            stripeInvoiceId: "in_1",
+            runId: "run_scheduled1",
+            userId: "user_1",
+            paidAt: CHARGE_MS,
+            amountCents: 2000,
+            paymentPoints: 0,
+          }),
+        );
       },
     );
 

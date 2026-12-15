@@ -55,6 +55,11 @@ import { sanitizeServerActionClientContextEvent } from "@/lib/analytics/server-a
 import { sanitizeFileActionAuthDiagnosticEvent } from "@/lib/analytics/file-auth-diagnostics";
 import { sanitizeProjectCreateAuthDiagnosticEvent } from "@/lib/analytics/project-create-auth-diagnostics";
 import { sanitizeFeedbackCreateAuthDiagnosticEvent } from "@/lib/analytics/feedback-create-auth-diagnostics";
+import { sanitizeRemoteControlGetTokenAuthDiagnosticEvent } from "@/lib/analytics/remote-control-get-token-auth-diagnostics";
+import {
+  sanitizeChatEditSaveRejectedEvent,
+  sanitizeChatPersistenceCheckRejectedEvent,
+} from "@/lib/analytics/chat-persistence-check";
 import { sanitizeAgentHttp413DiagnosticEvent } from "@/lib/analytics/agent-start-privacy";
 import { sanitizeDesktopOperationReadinessEvent } from "@/lib/analytics/desktop-operation-readiness";
 import {
@@ -287,25 +292,32 @@ export function PostHogProvider({
               owner: committedDiagnosticOwner(),
               token: posthogKey,
             });
-            const sanitizedEvent = sanitizeDesktopStreamCancelEvent(
-              sanitizeDesktopOperationReadinessEvent(
-                sanitizeAgentHttp413DiagnosticEvent(
-                  sanitizeFileActionAuthDiagnosticEvent(
-                    sanitizeFeedbackCreateAuthDiagnosticEvent(
-                      sanitizeProjectCreateAuthDiagnosticEvent(
-                        sanitizeServerActionClientContextEvent(
-                          sanitizeContextFeedbackEvent(
-                            sanitizeChatPerformanceEvent(
-                              sanitizeDesktopAckEvent(
-                                sanitizeAgentCancellationEvent(
-                                  sanitizeDiffViewEvent(
-                                    sanitizeFrontendExceptionUrlProperties(
-                                      event,
+            const checkedEvent = sanitizeChatPersistenceCheckRejectedEvent(
+              sanitizeDesktopStreamCancelEvent(
+                sanitizeDesktopOperationReadinessEvent(
+                  sanitizeAgentHttp413DiagnosticEvent(
+                    sanitizeFileActionAuthDiagnosticEvent(
+                      sanitizeRemoteControlGetTokenAuthDiagnosticEvent(
+                        sanitizeFeedbackCreateAuthDiagnosticEvent(
+                          sanitizeProjectCreateAuthDiagnosticEvent(
+                            sanitizeServerActionClientContextEvent(
+                              sanitizeContextFeedbackEvent(
+                                sanitizeChatPerformanceEvent(
+                                  sanitizeDesktopAckEvent(
+                                    sanitizeAgentCancellationEvent(
+                                      sanitizeDiffViewEvent(
+                                        sanitizeFrontendExceptionUrlProperties(
+                                          event,
+                                        ),
+                                      ),
+                                      committedDiagnosticOwner,
                                     ),
                                   ),
                                 ),
                               ),
+                              committedDiagnosticExpectation,
                             ),
+                            committedDiagnosticExpectation,
                           ),
                           committedDiagnosticExpectation,
                         ),
@@ -319,6 +331,10 @@ export function PostHogProvider({
                 ),
                 committedDiagnosticExpectation,
               ),
+              committedDiagnosticExpectation,
+            );
+            const sanitizedEvent = sanitizeChatEditSaveRejectedEvent(
+              checkedEvent,
               committedDiagnosticExpectation,
             );
             if (

@@ -1,9 +1,17 @@
 import { Download, FileText, Loader2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useAction } from "convex/react";
+import {
+  readBounded,
+  DESKTOP_BINARY_SAVE_LIMIT,
+  DESKTOP_SAVE_LIMIT_MESSAGE,
+  FileTooLargeError,
+} from "@/lib/utils/file-save-limits";
+import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { isMacPlatform } from "@/lib/keyboard-shortcuts";
+import { downloadFile, startBlobDownload } from "@/lib/utils/file-download";
 import { isPdfFile, isTextViewableFile } from "@/lib/utils/file-utils";
 import {
   decodePreviewText,
@@ -12,7 +20,7 @@ import {
 } from "@/lib/utils/s3-range-preview";
 import { LocalDesktopFile } from "@/types/file";
 import { useFileUrlCacheContext } from "../contexts/FileUrlCacheContext";
-import { readLocalPreviewFile } from "../hooks/useTauri";
+import { isTauriEnvironment, readLocalPreviewFile } from "../hooks/useTauri";
 import { useS3ActionDiagnostics } from "../hooks/useS3ActionDiagnostics";
 
 const isBrowserFile = (file: File | LocalDesktopFile): file is File =>
@@ -59,6 +67,14 @@ export const FileContentViewer = ({
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [truncated, setTruncated] = useState<boolean>(false);
+  // Bounded bytes read for this exact descriptor and path; the only local copy
+  // Download may save, so a reselected or changed file never saves stale bytes.
+  const [localRead, setLocalRead] = useState<{
+    source: File | LocalDesktopFile;
+    path: string;
+    file: File;
+  } | null>(null);
+  const downloadingRef = useRef(false);
 
   const resolveFileUrl = useCallback(
     async (id: string): Promise<string | null> => {
@@ -86,6 +102,7 @@ export const FileContentViewer = ({
       setTruncated(false);
       setPdfUrl(null);
       setContent("");
+      setLocalRead(null);
 
       const pdf = isPdfFile(file);
       const docx =
@@ -114,6 +131,9 @@ export const FileContentViewer = ({
             ? file
             : null;
         if (cancelled) return;
+        if (localPath && readableFile) {
+          setLocalRead({ source: file, path: localPath, file: readableFile });
+        }
         if (pdf) {
           // Render via the browser's native PDF viewer. In-memory files use a
           // blob URL; restored-from-draft files use a short-lived signed URL.
@@ -258,24 +278,59 @@ export const FileContentViewer = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isOpen, onClose]);
 
+  // A native attachment saves only its preview read, never another copy.
+  const savedBytes = localPath
+    ? localRead?.source === file && localRead.path === localPath
+      ? localRead.file
+      : null
+    : isBrowserFile(file)
+      ? file
+      : null;
+  const remoteFileId = localPath ? undefined : fileId;
+
   const handleDownload = useCallback(async () => {
-    if (isBrowserFile(file)) {
-      const blobUrl = URL.createObjectURL(file);
-      const link = document.createElement("a");
-      link.href = blobUrl;
-      link.download = fileName;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(blobUrl);
+    if (!isTauriEnvironment()) {
+      if (savedBytes) {
+        startBlobDownload(savedBytes, fileName);
+      } else if (remoteFileId) {
+        const url = await resolveFileUrl(remoteFileId);
+        if (url) window.open(url, "_blank", "noopener,noreferrer");
+      }
       return;
     }
 
-    if (fileId) {
-      const url = await resolveFileUrl(fileId);
-      if (url) window.open(url, "_blank", "noopener,noreferrer");
+    // Desktop WebViews ignore anchor downloads; use the native save dialog.
+    if ((!savedBytes && !remoteFileId) || downloadingRef.current) return;
+    if ((savedBytes ?? file).size > DESKTOP_BINARY_SAVE_LIMIT) {
+      toast.error(DESKTOP_SAVE_LIMIT_MESSAGE);
+      return;
     }
-  }, [file, fileName, fileId, resolveFileUrl]);
+    downloadingRef.current = true;
+    try {
+      await downloadFile({
+        filename: fileName,
+        content: async () => {
+          if (savedBytes) return new Uint8Array(await savedBytes.arrayBuffer());
+          const url = await resolveFileUrl(remoteFileId!);
+          if (!url) throw new Error("Could not resolve file URL");
+          return readBounded(
+            await fetch(url),
+            DESKTOP_BINARY_SAVE_LIMIT,
+            DESKTOP_SAVE_LIMIT_MESSAGE,
+          );
+        },
+      });
+    } catch (error) {
+      console.error("Error downloading file:", error);
+      toast.error(
+        error instanceof FileTooLargeError
+          ? error.message
+          : "Failed to download file",
+      );
+    } finally {
+      downloadingRef.current = false;
+    }
+  }, [savedBytes, file, remoteFileId, fileName, resolveFileUrl]);
 
   // A drag that starts inside the dialog (e.g. selecting preview text) and
   // ends past its edge fires `click` on the backdrop; only close when the
@@ -294,7 +349,7 @@ export const FileContentViewer = ({
 
   if (!isOpen) return null;
 
-  const canDownload = isBrowserFile(file) || !!fileId;
+  const canDownload = !!savedBytes || !!remoteFileId;
 
   return (
     <div

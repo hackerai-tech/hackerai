@@ -51,6 +51,29 @@ describe("file-utils preview classification", () => {
   });
 
   it.each([
+    ["build.coffee", ""],
+    ["renovate.JSON5", "application/octet-stream"],
+    ["schema.dtd", ""],
+    ["source", "application/vnd.coffeescript"],
+    ["config", "application/json5; charset=utf-8"],
+    ["schema", "application/xml-dtd"],
+    ["repo/.dockerignore", ""],
+    [".gitignore", "application/octet-stream"],
+    [".gitattributes", ""],
+    [".editorconfig", ""],
+    [".prettierrc", ""],
+    [".npmrc", "application/octet-stream"],
+    ["Dockerfile", ""],
+    ["Containerfile", "application/octet-stream"],
+    ["GNUmakefile", ""],
+    ["Pipfile", ""],
+    ["LICENSE-MIT", ""],
+    ["LICENCE", ""],
+    ["COPYING", ""],
+    ["src\\go.mod", "audio/x-mod"],
+    ["go.mod", "application/x-object"],
+    ["go.sum", ""],
+    ["go.work", ""],
     ["report.pl", "application/x-perl"],
     ["fields.awk", "application/x-awk"],
     ["setup.csh", "application/x-csh"],
@@ -65,6 +88,20 @@ describe("file-utils preview classification", () => {
     const file = new File(["print 1;\n"], fileName, { type });
 
     expect(isTextViewableFile(file)).toBe(true);
+  });
+
+  it.each([
+    ["Dockerfile", "image/png"],
+    ["tracker.mod", "audio/x-mod"],
+    ["other.sum", ""],
+    ["custom.work", ""],
+    ["Dockerfile.exe", ""],
+    ["LICENSE-MIT.zip", "application/zip"],
+    ["settings.npmrc", ""],
+    [".dockerignore.png", "image/png"],
+    ["Pipfile/data.bin", ""],
+  ])("keeps unrelated files such as %s out of text previews", (name, type) => {
+    expect(isTextViewableFile(new File([""], name, { type }))).toBe(false);
   });
 
   it("does not preview binary attachments as text", () => {

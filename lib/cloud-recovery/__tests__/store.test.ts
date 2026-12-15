@@ -47,10 +47,35 @@ it.each([false, null])(
       userId: "owner",
       ...target,
       acquisitionId: token,
+      observedAt: target.lastFailedAt,
     });
     expect(mockEval).not.toHaveBeenCalled();
   },
 );
+// Redis orders evidence by this time. A slow rollout check must not make an
+// older failure look newer than one observed while it was being classified.
+it("records when the provider failure was observed, not when classification finished", async () => {
+  jest.useFakeTimers({ now: 1_000 });
+  try {
+    jest
+      .mocked(getPostHogBooleanFlagDecisionForUser)
+      .mockImplementation(async () => {
+        jest.setSystemTime(61_000);
+        return true;
+      });
+    await recordResumeFailure({
+      userId: "owner",
+      ...target,
+      acquisitionId: token,
+      reason: "guest_agent_unresponsive",
+      uncertain: false,
+      observedAt: Date.now(),
+    });
+    expect(JSON.parse(mockEval.mock.calls[0][2][0]).lastFailedAt).toBe(1_000);
+  } finally {
+    jest.useRealTimers();
+  }
+});
 describe("E2B's refusal to restore memory captured with a hung guest agent", () => {
   const record = () =>
     recordResumeFailure({
@@ -60,6 +85,7 @@ describe("E2B's refusal to restore memory captured with a hung guest agent", () 
       reason: "guest_agent_unresponsive",
       uncertain: false,
       timeoutOnly: false,
+      observedAt: target.lastFailedAt,
     });
   const rollout = (refusal: boolean | null) =>
     jest

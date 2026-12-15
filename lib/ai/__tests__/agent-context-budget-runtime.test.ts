@@ -285,7 +285,7 @@ describe("paid 480K context through the shared Agent runner", () => {
     );
     expect(await state.compactionPolicy!.resolve()).toMatchObject({
       expandedAgentContext: true,
-      policy: "paid_480k_large_v2_context_v1",
+      policy: "paid_480k_deepseek_morph_cache_v1",
     });
     first.experimental_onStepStart({ model: { modelId: DEEPSEEK } });
 
@@ -323,7 +323,7 @@ describe("paid 480K context through the shared Agent runner", () => {
         expect.objectContaining({ ctxMaxTokens: 500_000 }),
       );
       expect((await state.compactionPolicy!.resolve()).policy).toBe(
-        "paid_480k_large_v2_context_v1",
+        "paid_480k_deepseek_morph_cache_v1",
       );
     },
   );
@@ -487,13 +487,13 @@ describe("paid 480K context through the shared Agent runner", () => {
       "explicit Pro",
       { selectedModelOverride: "hackerai-pro", agentModelContextEnabled: true },
       496_000,
-      "pro_large_v2_context_v1",
+      "pro_deepseek_morph_cache_v1",
     ],
     [
       "explicit Max",
       { selectedModelOverride: "hackerai-max", agentModelContextEnabled: true },
       496_000,
-      "max_large_v2_context_v1",
+      "max_deepseek_morph_cache_v1",
     ],
     // A selector without the caller's expanded snapshot stays at baseline.
     ["unentitled Max", { selectedModelOverride: "hackerai-max" }, 276_000, ""],

@@ -6,7 +6,10 @@ import {
 } from "./platform-authorization";
 
 export const MODEL_HISTORY_FLAG = "cache_stable_history_v1";
+/** Max encoded/wire bytes stored in Convex (leaves headroom under 1 MiB doc cap). */
 export const MODEL_HISTORY_MAX_BYTES = 700_000;
+/** Max decompressed UTF-8 JSON bytes accepted on save/load (bounds gzip expansion). */
+export const MODEL_HISTORY_MAX_DECOMPRESSED_BYTES = 4_000_000;
 
 export type ModelHistorySnapshot = {
   version: 1;
@@ -133,7 +136,11 @@ export function isReplayableTextHistory(messages: ModelMessage[]): boolean {
 export function parseModelHistory(
   value: string | null,
 ): ModelHistorySnapshot | undefined {
-  if (!value || Buffer.byteLength(value) > MODEL_HISTORY_MAX_BYTES) return;
+  if (
+    !value ||
+    Buffer.byteLength(value, "utf8") > MODEL_HISTORY_MAX_DECOMPRESSED_BYTES
+  )
+    return;
   try {
     const parsed = JSON.parse(value) as ModelHistorySnapshot;
     if (

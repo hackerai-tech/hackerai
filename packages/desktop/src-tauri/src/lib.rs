@@ -1786,6 +1786,9 @@ struct AuthorizedStreamRequest<R: tauri::Runtime> {
     // Only literal `true`, beside the origin opt-in and independent of the
     // others, adds which path recorded an `owner_process_error` origin.
     include_stream_fence_process_error_source: Option<serde_json::Value>,
+    // Only literal `true`, beside the origin and process error source
+    // opt-ins, adds why an `unproven_launch` source was unconfirmed.
+    include_stream_fence_unproven_launch: Option<serde_json::Value>,
 }
 
 impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
@@ -1887,6 +1890,9 @@ impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
             include_stream_fence_process_error_source: CommandArg::from_command(item(
                 "includeStreamFenceProcessErrorSource",
             ))?,
+            include_stream_fence_unproven_launch: CommandArg::from_command(item(
+                "includeStreamFenceUnprovenLaunch",
+            ))?,
         })
     }
 }
@@ -1957,7 +1963,9 @@ fn respond_authorized_stream_command<R: tauri::Runtime>(
 /// `cancel_wait_timeout` origin's recorded owner phase is added as that
 /// origin's sibling. Separately, with the origin and process error source
 /// opt-ins, an `owner_process_error` origin's recorded path is added as that
-/// origin's sibling.
+/// origin's sibling. With the unproven launch opt-in as well, an
+/// `unproven_launch` source's recorded path is joined by why it was
+/// unconfirmed.
 #[allow(clippy::too_many_arguments)]
 fn authorized_stream_rejection(
     state: &StreamCommandState,
@@ -1971,6 +1979,7 @@ fn authorized_stream_rejection(
     include_stream_fence_darwin_stop: bool,
     include_stream_fence_windows_leader_wait: bool,
     include_stream_fence_process_error_source: bool,
+    include_stream_fence_unproven_launch: bool,
 ) -> tauri::ipc::InvokeError {
     let fence_rejection =
         include_stream_fence_origin && error == stream_lifecycle::STOP_UNCONFIRMED;
@@ -2041,6 +2050,13 @@ fn authorized_stream_rejection(
         .filter(|_| include_stream_fence_process_error_source)
     {
         rejection["streamFenceProcessErrorSource"] = serde_json::json!(source);
+        // Recorded only with its own `unproven_launch` source.
+        if let Some(unproven) = receipts
+            .unproven_launch
+            .filter(|_| include_stream_fence_unproven_launch)
+        {
+            rejection["streamFenceUnprovenLaunch"] = serde_json::json!(unproven);
+        }
     }
     tauri::ipc::InvokeError(rejection)
 }
@@ -2087,6 +2103,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_stream_fence_darwin_stop,
         include_stream_fence_windows_leader_wait,
         include_stream_fence_process_error_source,
+        include_stream_fence_unproven_launch,
     } = request;
     let webview = || AsRef::<tauri::Webview<R>>::as_ref(&window).clone();
     let response_channel =
@@ -2224,6 +2241,8 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_stream_fence_windows_leader_wait == Some(serde_json::Value::Bool(true));
     let include_stream_fence_process_error_source =
         include_stream_fence_process_error_source == Some(serde_json::Value::Bool(true));
+    let include_stream_fence_unproven_launch =
+        include_stream_fence_unproven_launch == Some(serde_json::Value::Bool(true));
     let keep_awake = window.try_state::<keep_awake::KeepAwake>();
     let _awake = keep_awake.as_deref().map(keep_awake::KeepAwake::activity);
     execute_stream_command(
@@ -2252,6 +2271,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
             include_stream_fence_darwin_stop,
             include_stream_fence_windows_leader_wait,
             include_stream_fence_process_error_source,
+            include_stream_fence_unproven_launch,
         )
     })
 }
@@ -3760,6 +3780,7 @@ mod tests {
                                 body["includeStreamFenceStopRequestSource"] = value.clone();
                                 body["includeStreamFenceDarwinStop"] = value.clone();
                                 body["includeStreamFenceProcessErrorSource"] = value.clone();
+                                body["includeStreamFenceUnprovenLaunch"] = value.clone();
                                 body["includeResponseReadTimingConnector"] = value.clone();
                                 body["includeConnectorTcpProgress"] = value.clone();
                                 body["includeConnectorTcpTiming"] = value.clone();
@@ -4604,6 +4625,7 @@ mod tests {
                         darwin,
                         false,
                         false,
+                        false,
                     )
                     .0,
                     *expected,
@@ -4633,6 +4655,7 @@ mod tests {
                     true,
                     true,
                     true,
+                    false,
                     false,
                     false,
                 )
@@ -4762,6 +4785,229 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn unproven_launch_fenced_stream_state(
+        may_have_run: bool,
+        cleaned_up: bool,
+    ) -> StreamCommandState {
+        let gate: &'static update_safety::UpdateGate =
+            Box::leak(Box::new(update_safety::UpdateGate::default()));
+        let state =
+            StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
+        let cmd = platform::build_command("exit 0", None, None);
+        match state
+            .launch(state.admit(), "unproven-launch", cmd)
+            .await
+            .unwrap()
+        {
+            stream_lifecycle::Launch::Started(owned) => {
+                owned
+                    .release_unproven_launch(may_have_run, cleaned_up)
+                    .await
+            }
+            stream_lifecycle::Launch::Canceled => panic!("the owner must launch"),
+        }
+        assert!(gate.install().is_err(), "the fence also blocks updates");
+        state
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authorized_stream_command_unproven_launch_fence_carries_its_path_only_when_opted_in() {
+        use crate::stream_lifecycle::ProcessErrorSource;
+        use serde_json::{json, Value};
+        use std::sync::atomic::Ordering;
+        use tauri::test::{get_ipc_response, mock_builder, INVOKE_KEY};
+
+        let scratch = unique_test_dir("fence-unproven-launch-ipc");
+        fs::create_dir_all(&scratch).unwrap();
+        let marker = scratch.join("runs");
+        let exact = json!(stream_lifecycle::STOP_UNCONFIRMED);
+        let process_error = json!({
+            "message": stream_lifecycle::STOP_UNCONFIRMED,
+            "streamFence": { "version": 1, "origin": "owner_process_error" },
+        });
+        let mut with_source = process_error.clone();
+        with_source["streamFenceProcessErrorSource"] =
+            json!({ "version": 1, "source": "unproven_launch" });
+        let yes = || Some(json!(true));
+        // [shell may have run, its cleanup confirmed, wire path]
+        for (round, (may_have_run, cleaned_up, wire)) in [
+            // Never provable, whatever its cleanup confirmed.
+            (true, true, "unexpected_resume"),
+            (true, false, "unexpected_resume"),
+            (false, false, "cleanup_unconfirmed"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut with_path = with_source.clone();
+            with_path["streamFenceUnprovenLaunch"] = json!({ "version": 1, "path": wire });
+            // [origin, source, path opt-in, every other fence opt-in, expected]
+            type Case<'a> = (
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+                Option<Value>,
+                &'a Value,
+            );
+            let cases: Vec<Case> = vec![
+                (yes(), yes(), yes(), None, &with_path),
+                // Independent of every other fence opt-in.
+                (yes(), yes(), yes(), yes(), &with_path),
+                // An older frontend keeps exactly the source receipt.
+                (yes(), yes(), None, None, &with_source),
+                (yes(), yes(), None, yes(), &with_source),
+                (yes(), yes(), Some(json!(false)), yes(), &with_source),
+                (yes(), yes(), Some(json!("true")), None, &with_source),
+                (yes(), yes(), Some(json!(1)), None, &with_source),
+                (
+                    yes(),
+                    yes(),
+                    Some(json!({ "value": true })),
+                    None,
+                    &with_source,
+                ),
+                (yes(), yes(), Some(Value::Null), None, &with_source),
+                // Only beside the source it explains.
+                (yes(), None, yes(), yes(), &process_error),
+                (yes(), Some(json!("true")), yes(), None, &process_error),
+                // Without the origin opt-in, the exact string.
+                (None, yes(), yes(), yes(), &exact),
+                (Some(json!(false)), yes(), yes(), None, &exact),
+            ];
+            let state = tauri::async_runtime::block_on(unproven_launch_fenced_stream_state(
+                may_have_run,
+                cleaned_up,
+            ));
+            let (port, approvals) = approve_authorizations(cases.len());
+            let app = mock_builder()
+                .manage(state)
+                .invoke_handler(with_authorized_stream_dispatch(|_| false))
+                .build(app_context())
+                .unwrap();
+            let page =
+                tauri::WebviewUrl::External(format!("http://localhost:{port}/").parse().unwrap());
+            let window = tauri::WebviewWindowBuilder::new(&app, "main", page)
+                .build()
+                .unwrap();
+            let command = format!("printf 'ran\\n' >> '{}'", marker.display());
+            for (index, (origin_opt_in, source_opt_in, path_opt_in, others, expected)) in
+                cases.iter().enumerate()
+            {
+                let authorization = format!("{:064x}", 0xe1_0000 + 0x100 * round + index);
+                let label = format!(
+                    "{wire} {may_have_run} {cleaned_up} {origin_opt_in:?} {source_opt_in:?} \
+                     {path_opt_in:?} {others:?}"
+                );
+                let mut body = json!({
+                    "authorizationId": authorization,
+                    "message": { "type": "command", "commandId": authorization, "command": command },
+                    "onEvent": "__CHANNEL__:1",
+                });
+                if let Some(value) = origin_opt_in {
+                    body["includeStreamFenceOrigin"] = value.clone();
+                }
+                if let Some(value) = source_opt_in {
+                    body["includeStreamFenceProcessErrorSource"] = value.clone();
+                }
+                if let Some(value) = path_opt_in {
+                    body["includeStreamFenceUnprovenLaunch"] = value.clone();
+                }
+                if let Some(value) = others {
+                    for key in [
+                        "includeStreamFenceCleanup",
+                        "includeStreamFenceWindowsTaskkill",
+                        "includeStreamFenceWindowsTaskkillRootReport",
+                        "includeStreamFenceCancelWaitOwnerPhase",
+                        "includeStreamFenceStopRequestSource",
+                        "includeStreamFenceDarwinStop",
+                        "includeStreamFenceWindowsLeaderWait",
+                    ] {
+                        body[key] = value.clone();
+                    }
+                }
+                let response = get_ipc_response(
+                    &window,
+                    tauri::webview::InvokeRequest {
+                        cmd: AUTHORIZED_STREAM_COMMAND.into(),
+                        callback: tauri::ipc::CallbackFn(0),
+                        error: tauri::ipc::CallbackFn(1),
+                        url: "https://hackerai.co/".parse().unwrap(),
+                        body: tauri::ipc::InvokeBody::Json(body),
+                        headers: Default::default(),
+                        invoke_key: INVOKE_KEY.to_string(),
+                    },
+                )
+                .map(|_| ());
+                // Redeemed once, then fenced with the exact original message;
+                // only a literal `true` beside the source opt-in adds the path.
+                assert_eq!(response, Err((*expected).clone()), "{label}");
+            }
+            assert_eq!(approvals.load(Ordering::SeqCst), cases.len());
+            // Every other rejection stays an exact string, even with every
+            // opt-in.
+            let state = tauri::async_runtime::block_on(unproven_launch_fenced_stream_state(
+                may_have_run,
+                cleaned_up,
+            ));
+            assert_eq!(
+                authorized_stream_rejection(
+                    &state,
+                    stream_lifecycle::PRIOR_CLEANUP_UNRESOLVED.into(),
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                )
+                .0,
+                json!(stream_lifecycle::PRIOR_CLEANUP_UNRESOLVED),
+                "{wire}"
+            );
+        }
+        // Another process error source, or one recorded without a path as
+        // before, never carries one, even with every opt-in.
+        for (source, wire) in [
+            (
+                ProcessErrorSource::ProcessErrorCleanup,
+                "process_error_cleanup",
+            ),
+            (ProcessErrorSource::UnprovenLaunch, "unproven_launch"),
+        ] {
+            let state = tauri::async_runtime::block_on(process_error_fenced_stream_state(source));
+            let mut expected = process_error.clone();
+            expected["streamFenceProcessErrorSource"] = json!({ "version": 1, "source": wire });
+            assert_eq!(
+                authorized_stream_rejection(
+                    &state,
+                    stream_lifecycle::STOP_UNCONFIRMED.into(),
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                )
+                .0,
+                expected,
+                "{wire}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!marker.exists(), "a fenced command ran");
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn authorized_stream_command_process_error_fence_carries_its_source_only_when_opted_in() {
         use crate::stream_lifecycle::ProcessErrorSource;
@@ -4846,6 +5092,7 @@ mod tests {
                         "includeStreamFenceStopRequestSource",
                         "includeStreamFenceDarwinStop",
                         "includeStreamFenceWindowsLeaderWait",
+                        "includeStreamFenceUnprovenLaunch",
                     ] {
                         body[key] = value.clone();
                     }
@@ -4880,6 +5127,7 @@ mod tests {
                 true,
                 true,
                 false,
+                true,
                 true,
                 true,
                 true,
@@ -5285,6 +5533,7 @@ mod tests {
                             opted_in,
                             false,
                             false,
+                            false,
                         )
                         .0
                     })
@@ -5316,6 +5565,7 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
                 false,
                 false,
             )

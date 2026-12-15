@@ -91,15 +91,20 @@ export function remarkBareUrlSuffixes() {
     attachUrlSuffixes(tree, String(file.value ?? ""));
 }
 
-// Unicode noncharacters U+FDD0/U+FDD1 are reserved for process-internal use.
+// Unicode noncharacters U+FDD0–U+FDD2 are reserved for process-internal use.
 const UNDERSCORE_MASK = String.fromCharCode(0xfdd0);
 const TILDE_MASK = String.fromCharCode(0xfdd1);
+const ASTERISK_MASK = String.fromCharCode(0xfdd2);
 const MASKS: Record<string, string> = { _: UNDERSCORE_MASK, "~": TILDE_MASK };
 const UNMASK: Record<string, string> = {
   [UNDERSCORE_MASK]: "_",
   [TILDE_MASK]: "~",
+  [ASTERISK_MASK]: "*",
 };
-const MASKED = new RegExp(`[${UNDERSCORE_MASK}${TILDE_MASK}]`, "g");
+const MASKED = new RegExp(
+  `[${UNDERSCORE_MASK}${TILDE_MASK}${ASTERISK_MASK}]`,
+  "g",
+);
 
 const URL_START = /https?:\/\/|www\./iy;
 const WWW_PREVIOUS = /[\s(*_[\]~]/;
@@ -164,11 +169,11 @@ function runEnd(text: string, start: number): number {
 
 /**
  * Replace `_`/`~` inside bare URLs, and the suffix run attached to a URL path,
- * with placeholders. With `keepClosers`, a suffix run stays visible when an
+ * with placeholders. With `repairEmphasis`, a suffix run stays visible when an
  * earlier same-character delimiter is still open, because it closes that
  * formatting instead of ending the URL.
  */
-function maskBareUrlDelimiters(text: string, keepClosers: boolean): string {
+function maskRepairDelimiters(text: string, repairEmphasis: boolean): string {
   if (text.search(MASKED) !== -1) return text;
   const open: Record<string, boolean> = { _: false, "~": false };
   const unclosedCodeRuns = new Set<number>();
@@ -192,6 +197,18 @@ function maskBareUrlDelimiters(text: string, keepClosers: boolean): string {
       // Explicit link destinations follow link rules, not bare URL rules.
       const close = text.indexOf(")", index + 2);
       index = close === -1 ? text.length : close + 1;
+    } else if (repairEmphasis && character === "*") {
+      // During emphasis repair, keep a mask like ****1234 from adding a
+      // closing delimiter. Restore it before parsing so paired runs still work.
+      const end = runEnd(text, index);
+      if (
+        end - index >= 4 &&
+        (/\S/.test(text[index - 1] ?? "") || /\S/.test(text[end] ?? ""))
+      ) {
+        output += text.slice(copied, index) + ASTERISK_MASK.repeat(end - index);
+        copied = end;
+      }
+      index = end;
     } else if (character === "_" || character === "~") {
       const end = runEnd(text, index);
       // Underscores inside a word never open or close emphasis.
@@ -219,7 +236,7 @@ function maskBareUrlDelimiters(text: string, keepClosers: boolean): string {
         const delimiter = text[index];
         const subRunEnd = runEnd(text, index);
         const subRun = text.slice(index, subRunEnd);
-        if (keepClosers && open[delimiter]) {
+        if (repairEmphasis && open[delimiter]) {
           open[delimiter] = false;
           output += subRun;
         } else {
@@ -233,7 +250,7 @@ function maskBareUrlDelimiters(text: string, keepClosers: boolean): string {
   return output + text.slice(copied);
 }
 
-function restoreBareUrlDelimiters(text: string): string {
+function restoreRepairDelimiters(text: string): string {
   return text.replace(MASKED, (found) => UNMASK[found]);
 }
 
@@ -245,11 +262,11 @@ export interface MarkdownRepairHandler {
 }
 
 /** Mask bare URL delimiters for the remend handlers between two priorities. */
-function hideBareUrlDelimiters(
+function hideRepairDelimiters(
   name: string,
   from: number,
   until: number,
-  keepClosers: boolean,
+  repairEmphasis: boolean,
 ): MarkdownRepairHandler[] {
   // remend runs its handlers synchronously in priority order, so the restore
   // step always follows the mask step from the same call.
@@ -259,7 +276,7 @@ function hideBareUrlDelimiters(
       name: `${name}-hide`,
       priority: from,
       handle: (text) => {
-        const result = maskBareUrlDelimiters(text, keepClosers);
+        const result = maskRepairDelimiters(text, repairEmphasis);
         masked = result !== text;
         return result;
       },
@@ -270,7 +287,7 @@ function hideBareUrlDelimiters(
       handle: (text) => {
         if (!masked) return text;
         masked = false;
-        return restoreBareUrlDelimiters(text);
+        return restoreRepairDelimiters(text);
       },
     },
   ];
@@ -284,7 +301,7 @@ function hideBareUrlDelimiters(
 export const bareUrlRepairHandlers: readonly MarkdownRepairHandler[] = [
   // Single-tilde escaping would turn `name~_` into `name\~_`, putting a
   // backslash into the URL.
-  ...hideBareUrlDelimiters("bare-url-tilde-escape", -1, 1, false),
+  ...hideRepairDelimiters("bare-url-tilde-escape", -1, 1, false),
   // Emphasis and strikethrough completion would close a URL suffix run.
-  ...hideBareUrlDelimiters("bare-url-delimiters", 21, 1000, true),
+  ...hideRepairDelimiters("bare-url-delimiters", 21, 1000, true),
 ];

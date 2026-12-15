@@ -10,6 +10,8 @@ import {
   ToolSet,
   ModelMessage,
 } from "ai";
+import { isInferenceCyberModel } from "@/lib/ai/inference";
+import { prepareInferenceSummary } from "./inference-summary";
 import { v4 as uuidv4 } from "uuid";
 import {
   getMaxTokensForSubscription,
@@ -421,6 +423,54 @@ export const compactModelMessagesForSummarization = <T extends ModelMessage>(
   return changed ? compacted : messages;
 };
 
+// The SDK or provider may fetch tool images even for a text summary.
+// Project only bounded summary requests. The cached prefix, retained tail
+// and replay history must keep their original tool results.
+const replaceToolResultMediaUrlsForSummary = (
+  messages: ModelMessage[],
+): ModelMessage[] =>
+  messages.map((message) => {
+    if (
+      (message.role !== "tool" && message.role !== "assistant") ||
+      !Array.isArray(message.content)
+    )
+      return message;
+
+    let changed = false;
+    const content = message.content.map((part) => {
+      if (
+        part.type !== "tool-result" ||
+        part.output?.type !== "content" ||
+        !Array.isArray(part.output.value)
+      ) {
+        return part;
+      }
+
+      let replaced = false;
+      const value = part.output.value.map((item) => {
+        if (
+          item &&
+          typeof item === "object" &&
+          "type" in item &&
+          (item.type === "image-url" || item.type === "file-url")
+        ) {
+          replaced = true;
+          return toTextModelContentPart(
+            item.type === "image-url"
+              ? "[Attached image: URL omitted for summary]"
+              : "[Attached file: URL omitted for summary]",
+          );
+        }
+        return item;
+      });
+      if (!replaced) return part;
+      changed = true;
+      return { ...part, output: { ...part.output, value } };
+    });
+    // Each replacement keeps the original role and part discriminants.
+    return changed ? ({ ...message, content } as ModelMessage) : message;
+  });
+
 const getToolPartIds = (
   message: ModelMessage,
   partType: "tool-call" | "tool-result",
@@ -819,6 +869,7 @@ export const generateSummaryText = async (
     timeout?: number;
     maxRetries?: number;
     structuredSummary?: boolean;
+    preservePrefix?: boolean;
     maxOutputTokens?: number;
     onDiscardedUsage?: (usage: SummarizationUsage) => void;
     validateText?: (text: string) => boolean;
@@ -853,14 +904,33 @@ export const generateSummaryText = async (
     (await convertToModelMessagesWithSteers(messagesToSummarize, {
       tools: tools ? createPromptSerializationTools(tools) : undefined,
     }));
-  const compactedModelMessages = compactModelMessagesForSummarization(
-    sourceModelMessages as ModelMessage[],
-  );
-  const boundedModelMessages = boundModelMessagesForSummarization(
-    compactedModelMessages,
-    { maxInputTokens: summaryInputMaxTokens },
-  );
-  const summaryModelMessages = boundedModelMessages;
+  let summaryModelMessages: ModelMessage[];
+  if (generationOptions?.preservePrefix) {
+    // Keep the exact cached conversation prefix untouched so the active
+    // provider (e.g. morph/fp8) hits its KV prompt cache instead of re-prefilling.
+    const prefixTokens = estimateSummaryInputTokens(
+      sourceModelMessages as ModelMessage[],
+    );
+    if (prefixTokens > summaryInputMaxTokens) {
+      throw new Error(
+        `Cache-aligned summary prefix exceeds input budget (${prefixTokens} > ${summaryInputMaxTokens})`,
+      );
+    }
+    summaryModelMessages = sourceModelMessages as ModelMessage[];
+  } else {
+    const history = sourceModelMessages as ModelMessage[];
+    const compactedModelMessages = compactModelMessagesForSummarization(
+      replaceToolResultMediaUrlsForSummary(
+        isInferenceCyberModel(getLanguageModelIdentifier(languageModel))
+          ? prepareInferenceSummary(history)
+          : history,
+      ),
+    );
+    summaryModelMessages = boundModelMessagesForSummarization(
+      compactedModelMessages,
+      { maxInputTokens: summaryInputMaxTokens },
+    );
+  }
   const estimatedCompactedInputTokens =
     estimateSummaryInputTokens(summaryModelMessages);
   if (sourceModelMessages.length > 0 && summaryModelMessages.length === 0) {
