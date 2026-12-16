@@ -356,6 +356,30 @@ describe("client continuation flags on the Ask route", () => {
     jest.restoreAllMocks();
   });
 
+  it("does not let an Ask client unlock a refill or spend daily quota on a blocked check", async () => {
+    mockCheckFreeMonthlyCostLimit.mockRejectedValueOnce(
+      new ChatSDKError("rate_limit:chat", "Free allowance used.", {
+        capReason: "free_monthly_exhausted",
+      }),
+    );
+    const response = await send("ask", {
+      freeAllowanceReset: {
+        version: 2,
+        variant: "test",
+        anchorMs: Date.now() - 8 * 86_400_000,
+      },
+    });
+    expect(response.status).toBe(429);
+    expect(mockCheckFreeMonthlyCostLimit).toHaveBeenCalledWith(
+      SUBJECT,
+      undefined,
+      undefined,
+    );
+    expect(mockCheckRateLimit).not.toHaveBeenCalled();
+    expect(mockProcessChatMessages).not.toHaveBeenCalled();
+    expect(mockReleaseLock).toHaveBeenCalledTimes(1);
+  });
+
   // Automatic continuation is Agent-only. A client that marked an Ask turn
   // as one previously had its message saved hidden and its reply skipped by
   // free Ask accounting.

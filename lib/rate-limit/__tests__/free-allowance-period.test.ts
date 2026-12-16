@@ -1,14 +1,43 @@
 import { describe, expect, it } from "@jest/globals";
 import {
   FREE_ALLOWANCE_WEEK_MS,
+  getFreeIntroAllowancePolicy,
   getFreeWeeklyAllowanceWindow,
   parseFreeAllowancePolicy,
 } from "../free-allowance-period";
 
-describe("free weekly allowance window", () => {
-  // Mid-afternoon signup: resets follow the account, not UTC midnight or Monday.
-  const anchor = Date.parse("2026-12-03T15:30:12.345Z");
+const HOUR_MS = 60 * 60 * 1000;
+// Mid-afternoon signup: stages follow the account, not UTC midnight.
+const anchor = Date.parse("2026-12-03T15:30:12.345Z");
 
+describe("free capped-refill stage", () => {
+  it.each([
+    ["at signup", anchor, "refill"],
+    // A worker clock slightly behind the WorkOS signup time.
+    ["before signup", anchor - 5_000, "refill"],
+    ["just before the refill", anchor + 168 * HOUR_MS - 1, "refill"],
+    ["exactly at the refill", anchor + 168 * HOUR_MS, "intro"],
+    [
+      "across the UTC month boundary",
+      Date.parse("2027-01-01T00:00:00Z"),
+      "intro",
+    ],
+    ["just before day 30", anchor + 30 * 24 * HOUR_MS - 1, "intro"],
+  ] as const)("is %s → %s", (_label, now, period) => {
+    expect(getFreeIntroAllowancePolicy(anchor, now)).toEqual({
+      period,
+      anchorMs: anchor,
+    });
+  });
+
+  it("returns to the monthly allowance from day 30", () => {
+    expect(
+      getFreeIntroAllowancePolicy(anchor, anchor + 30 * 24 * HOUR_MS),
+    ).toBeUndefined();
+  });
+});
+
+describe("legacy free weekly allowance window", () => {
   it.each([
     ["at signup", anchor, anchor],
     [
@@ -26,7 +55,6 @@ describe("free weekly allowance window", () => {
       Date.parse("2027-01-01T00:00:00Z"),
       anchor + 4 * FREE_ALLOWANCE_WEEK_MS,
     ],
-    // A worker clock slightly behind the WorkOS signup time stays in week one.
     ["before signup", anchor - 5_000, anchor],
   ])("anchors the window %s", (_label, now, expectedStart) => {
     expect(getFreeWeeklyAllowanceWindow(anchor, now)).toEqual({
@@ -35,29 +63,39 @@ describe("free weekly allowance window", () => {
       resetMs: expectedStart + FREE_ALLOWANCE_WEEK_MS,
     });
   });
+});
 
-  it("round-trips a window through a task payload", () => {
-    const window = getFreeWeeklyAllowanceWindow(anchor, Date.now());
+describe("free allowance policy task payloads", () => {
+  it.each([
+    ["a capped-refill stage", { period: "refill", anchorMs: anchor }],
+    ["the intro stage", { period: "intro", anchorMs: anchor }],
+    [
+      "an in-flight legacy weekly window",
+      getFreeWeeklyAllowanceWindow(anchor, Date.now()),
+    ],
+  ])("round-trips %s", (_label, policy) => {
     expect(
-      parseFreeAllowancePolicy(JSON.parse(JSON.stringify(window))),
-    ).toEqual(window);
+      parseFreeAllowancePolicy(JSON.parse(JSON.stringify(policy))),
+    ).toEqual(policy);
   });
 
   it.each([
     ["an old payload without the field", undefined],
     ["an unknown period", { period: "daily", windowStartMs: 1, resetMs: 2 }],
     [
-      "a window that is not one week",
+      "a weekly window that is not one week",
       { period: "weekly", windowStartMs: anchor, resetMs: anchor + 1 },
     ],
     [
-      "a non-integer start",
+      "a non-integer weekly start",
       {
         period: "weekly",
         windowStartMs: "1",
         resetMs: 1 + FREE_ALLOWANCE_WEEK_MS,
       },
     ],
+    ["a refill stage without its signup", { period: "refill" }],
+    ["an intro stage with a string signup", { period: "intro", anchorMs: "1" }],
   ])("keeps the monthly policy for %s", (_label, value) => {
     expect(parseFreeAllowancePolicy(value)).toBeUndefined();
   });

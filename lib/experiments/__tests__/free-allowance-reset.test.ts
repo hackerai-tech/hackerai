@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { ChatSDKError } from "@/lib/errors";
 import {
-  FREE_ALLOWANCE_RESET_EXPOSURE_EVENT,
-  FREE_ALLOWANCE_RESET_KEY,
+  FREE_CAPPED_REFILL_EXPOSURE_EVENT,
+  FREE_CAPPED_REFILL_KEY,
   checkFreeCostCapWithExposure,
   freeAllowancePolicyForAssignment,
   parseFreeAllowanceResetAssignment,
@@ -15,10 +15,18 @@ const SUBJECT = `free_quota:v1:${"a".repeat(64)}`;
 const GMAIL_SUBJECT = `free_quota:v2:${"b".repeat(64)}`;
 const CREATED_AT = "2026-12-03T15:30:00.000Z";
 const PAYLOAD = { version: 1, signupCutoff: "2026-12-01T00:00:00.000Z" };
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-describe("free allowance reset assignment", () => {
+describe("free capped refill assignment", () => {
+  type FlagResult = {
+    enabled: boolean;
+    variant?: string;
+    payload?: unknown;
+  };
   const getFeatureFlagResult =
-    jest.fn<(...args: unknown[]) => Promise<unknown>>();
+    jest.fn<
+      (key: string, distinctId: string, options: unknown) => Promise<unknown>
+    >();
   type Owner = {
     userId: string;
     variant: "control" | "test";
@@ -28,8 +36,29 @@ describe("free allowance reset assignment", () => {
     jest.fn<
       (subject: string, candidate: Owner | null) => Promise<Owner | null>
     >();
+  const extendLedger =
+    jest.fn<(subject: string, anchorMs: number) => Promise<void>>();
   let production = true;
-  const dependencies = { claimSubject, isProduction: () => production };
+  const dependencies = {
+    claimSubject,
+    extendLedger,
+    isProduction: () => production,
+  };
+  const flags = (byUser: Record<string, FlagResult | undefined>) =>
+    getFeatureFlagResult.mockImplementation(
+      async (_key, distinctId) => byUser[distinctId],
+    );
+  const on = (variant = "test"): FlagResult => ({
+    enabled: true,
+    variant,
+    payload: PAYLOAD,
+  });
+  const OFF: FlagResult = { enabled: false };
+  const owner: Owner = {
+    userId: "user_owner",
+    variant: "test",
+    anchorMs: Date.parse("2026-12-02T08:00:00.000Z"),
+  };
 
   const resolve = (overrides: Partial<FreeAllowanceResetInput> = {}) =>
     resolveFreeAllowanceResetAssignment(
@@ -48,31 +77,27 @@ describe("free allowance reset assignment", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     production = true;
-    getFeatureFlagResult.mockResolvedValue({
-      enabled: true,
-      variant: "test",
-      payload: PAYLOAD,
-    });
+    flags({ user_1: on(), user_owner: on() });
     // An unclaimed subject: the candidate becomes the owner.
     claimSubject.mockImplementation(async (_subject, candidate) => candidate);
+    extendLedger.mockResolvedValue(undefined);
   });
 
   it.each(["control", "test"] as const)(
     "assigns %s anchored to the authenticated signup without flag exposure",
     async (variant) => {
-      getFeatureFlagResult.mockResolvedValue({
-        enabled: true,
-        variant,
-        payload: JSON.stringify(PAYLOAD),
+      flags({
+        user_1: { ...on(variant), payload: JSON.stringify(PAYLOAD) },
       });
 
       await expect(resolve()).resolves.toEqual({
-        version: 1,
+        version: 2,
         variant,
         anchorMs: Date.parse(CREATED_AT),
       });
+      expect(getFeatureFlagResult).toHaveBeenCalledTimes(1);
       expect(getFeatureFlagResult).toHaveBeenCalledWith(
-        FREE_ALLOWANCE_RESET_KEY,
+        FREE_CAPPED_REFILL_KEY,
         "user_1",
         expect.objectContaining({ sendFeatureFlagEvents: false }),
       );
@@ -81,6 +106,10 @@ describe("free allowance reset assignment", () => {
         variant,
         anchorMs: Date.parse(CREATED_AT),
       });
+      // Only the test arm reads month buckets since signup.
+      expect(extendLedger.mock.calls).toEqual(
+        variant === "test" ? [[SUBJECT, Date.parse(CREATED_AT)]] : [],
+      );
     },
   );
 
@@ -103,6 +132,19 @@ describe("free allowance reset assignment", () => {
     expect(claimSubject).not.toHaveBeenCalled();
   });
 
+  it("does not multiply a custom monthly limit into the introductory allowance", async () => {
+    const original = process.env.FREE_MONTHLY_COST_LIMIT_USD;
+    try {
+      process.env.FREE_MONTHLY_COST_LIMIT_USD = "1";
+      await expect(resolve()).resolves.toBeUndefined();
+      expect(claimSubject).not.toHaveBeenCalled();
+    } finally {
+      if (original === undefined)
+        delete process.env.FREE_MONTHLY_COST_LIMIT_USD;
+      else process.env.FREE_MONTHLY_COST_LIMIT_USD = original;
+    }
+  });
+
   it("lets Preview target internal test accounts explicitly", async () => {
     production = false;
     await expect(
@@ -110,90 +152,70 @@ describe("free allowance reset assignment", () => {
     ).resolves.toMatchObject({ variant: "test" });
   });
 
-  it.each<[string, () => void]>([
-    ["no flag result", () => getFeatureFlagResult.mockResolvedValue(undefined)],
-    [
-      "a disabled flag",
-      () => getFeatureFlagResult.mockResolvedValue({ enabled: false }),
-    ],
-    [
-      "an unknown variant",
-      () =>
-        getFeatureFlagResult.mockResolvedValue({
-          enabled: true,
-          variant: "test-2",
-          payload: PAYLOAD,
-        }),
-    ],
-    [
-      "a missing payload",
-      () =>
-        getFeatureFlagResult.mockResolvedValue({
-          enabled: true,
-          variant: "test",
-        }),
-    ],
+  it.each<[string, FlagResult | undefined]>([
+    ["no flag result", undefined],
+    ["an unknown variant", { ...on("test-2") }],
+    ["a missing payload", { enabled: true, variant: "test" }],
     [
       "a cutoff that is not an exact UTC instant",
-      () =>
-        getFeatureFlagResult.mockResolvedValue({
-          enabled: true,
-          variant: "test",
-          payload: { version: 1, signupCutoff: "2026-12-01" },
-        }),
+      { ...on(), payload: { version: 1, signupCutoff: "2026-12-01" } },
     ],
     [
-      "a signup before the cutoff",
-      () =>
-        getFeatureFlagResult.mockResolvedValue({
-          enabled: true,
-          variant: "test",
-          payload: { version: 1, signupCutoff: "2026-12-03T15:30:01.000Z" },
-        }),
+      "a payload version other than 1",
+      { ...on(), payload: { ...PAYLOAD, version: 2 } },
     ],
-    [
-      "a flag evaluation failure",
-      () => getFeatureFlagResult.mockRejectedValue(new Error("timeout")),
-    ],
-  ])("keeps the monthly allowance for %s", async (_label, arrange) => {
-    arrange();
+  ])("keeps the monthly allowance for %s", async (_label, result) => {
+    flags({ user_1: result });
     await expect(resolve()).resolves.toBeUndefined();
     expect(claimSubject).not.toHaveBeenCalled();
   });
 
+  it("does not enroll a signup before the cutoff", async () => {
+    flags({
+      user_1: {
+        ...on(),
+        payload: { version: 1, signupCutoff: "2026-12-03T15:30:01.000Z" },
+      },
+    });
+    await expect(resolve()).resolves.toBeUndefined();
+    expect(claimSubject).not.toHaveBeenCalled();
+  });
+
+  it("keeps the monthly allowance when flag evaluation fails", async () => {
+    getFeatureFlagResult.mockRejectedValue(new Error("timeout"));
+    await expect(resolve()).resolves.toBeUndefined();
+  });
+
   it.each<[string, () => void]>([
+    // Includes a subject enrolled in the replaced weekly experiment.
     ["an unconfirmed owner", () => claimSubject.mockResolvedValue(null)],
     [
       "an owner lookup failure",
       () => claimSubject.mockRejectedValue(new Error("redis")),
     ],
+    [
+      "a failure to keep the signup months readable",
+      () => extendLedger.mockRejectedValue(new Error("redis")),
+    ],
   ])("keeps the monthly allowance for %s", async (_label, arrange) => {
     arrange();
     await expect(resolve()).resolves.toBeUndefined();
   });
 
-  it("puts an account sharing an enrolled subject in the owner's arm and window", async () => {
+  it("puts an account sharing an enrolled subject in the owner's arm and signup", async () => {
     // Its own flag variant would be control; one ledger keeps one arm.
-    getFeatureFlagResult.mockResolvedValue({
-      enabled: true,
-      variant: "control",
-      payload: PAYLOAD,
-    });
-    const owner = {
-      userId: "user_owner",
-      variant: "test" as const,
-      anchorMs: Date.parse("2026-12-02T08:00:00.000Z"),
-    };
+    flags({ user_1: on("control"), user_owner: on("test") });
     claimSubject.mockResolvedValue(owner);
 
     await expect(resolve({ freeUsageSubject: GMAIL_SUBJECT })).resolves.toEqual(
       {
-        version: 1,
+        version: 2,
         variant: "test",
         anchorMs: owner.anchorMs,
         followsSubjectOwner: true,
       },
     );
+    expect(extendLedger).toHaveBeenCalledWith(GMAIL_SUBJECT, owner.anchorMs);
   });
 
   it("lets a pre-cutoff Gmail alias follow an enrolled owner without claiming", async () => {
@@ -204,61 +226,116 @@ describe("free allowance reset assignment", () => {
     ).resolves.toBeUndefined();
     expect(claimSubject).toHaveBeenCalledWith(GMAIL_SUBJECT, null);
 
-    claimSubject.mockResolvedValue({
-      userId: "user_owner",
-      variant: "test",
-      anchorMs: Date.parse(CREATED_AT),
-    });
+    claimSubject.mockResolvedValue(owner);
     await expect(
       resolve({ ...preCutoff, freeUsageSubject: GMAIL_SUBJECT }),
     ).resolves.toMatchObject({ variant: "test", followsSubjectOwner: true });
   });
 
-  it("returns every account on an enrolled subject to monthly when the flag is off", async () => {
-    getFeatureFlagResult.mockResolvedValue({ enabled: false });
-    await expect(
-      resolve({ freeUsageSubject: GMAIL_SUBJECT }),
-    ).resolves.toBeUndefined();
-    expect(claimSubject).not.toHaveBeenCalled();
+  it("keeps an alias outside the rollout on its enrolled owner's policy", async () => {
+    flags({ user_1: OFF, user_owner: on("control") });
+    claimSubject.mockResolvedValue(owner);
+
+    await expect(resolve({ freeUsageSubject: GMAIL_SUBJECT })).resolves.toEqual(
+      {
+        version: 2,
+        variant: "test",
+        anchorMs: owner.anchorMs,
+        followsSubjectOwner: true,
+      },
+    );
+    // Read-only: an account outside the rollout never claims a subject.
+    expect(claimSubject).toHaveBeenCalledWith(GMAIL_SUBJECT, null);
   });
 
-  it("derives a weekly window only for the test arm and ignores old payloads", () => {
-    const now = Date.parse("2026-12-11T00:00:00Z");
+  it("does not enroll an account outside the rollout on an unowned subject", async () => {
+    flags({ user_1: OFF });
+    claimSubject.mockResolvedValue(null);
+    await expect(resolve()).resolves.toBeUndefined();
+    expect(claimSubject).toHaveBeenCalledWith(SUBJECT, null);
+  });
+
+  it("returns an owner that left the rollout to monthly", async () => {
+    flags({ user_1: OFF });
+    claimSubject.mockResolvedValue({ ...owner, userId: "user_1" });
+    await expect(resolve()).resolves.toBeUndefined();
+    expect(extendLedger).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, FlagResult | undefined]>([
+    ["the flag is off", OFF],
+    ["the owner's flag result is unavailable", undefined],
+  ])(
+    "returns every account on an enrolled subject to monthly when %s",
+    async (_label, ownerResult) => {
+      claimSubject.mockResolvedValue(owner);
+      for (const own of [OFF, on()]) {
+        flags({ user_1: own, user_owner: ownerResult });
+        await expect(
+          resolve({ freeUsageSubject: GMAIL_SUBJECT }),
+        ).resolves.toBeUndefined();
+      }
+      expect(extendLedger).not.toHaveBeenCalled();
+    },
+  );
+
+  it("derives the capped-refill stage only for the test arm", () => {
     const anchorMs = Date.parse(CREATED_AT);
+    const at = (days: number) => anchorMs + days * DAY_MS;
+    const test = { version: 2 as const, variant: "test" as const, anchorMs };
+
     expect(
-      freeAllowancePolicyForAssignment(
-        { version: 1, variant: "control", anchorMs },
-        now,
-      ),
+      freeAllowancePolicyForAssignment({ ...test, variant: "control" }, at(1)),
     ).toBeUndefined();
+    expect(freeAllowancePolicyForAssignment(test, at(6.9))).toEqual({
+      period: "refill",
+      anchorMs,
+    });
+    expect(freeAllowancePolicyForAssignment(test, at(7))).toEqual({
+      period: "intro",
+      anchorMs,
+    });
+    expect(freeAllowancePolicyForAssignment(test, at(30))).toBeUndefined();
+  });
+
+  it("keeps a queued legacy weekly run on its week", () => {
+    const legacy = parseFreeAllowanceResetAssignment({
+      version: 1,
+      variant: "test",
+      anchorMs: Date.parse(CREATED_AT),
+    });
     expect(
       freeAllowancePolicyForAssignment(
-        { version: 1, variant: "test", anchorMs },
-        now,
+        legacy,
+        Date.parse("2026-12-11T00:00:00Z"),
       ),
     ).toEqual({
       period: "weekly",
       windowStartMs: Date.parse("2026-12-10T15:30:00.000Z"),
       resetMs: Date.parse("2026-12-17T15:30:00.000Z"),
     });
+  });
+
+  it("parses Agent payload assignments and ignores unknown ones", () => {
+    const anchorMs = Date.parse(CREATED_AT);
     expect(parseFreeAllowanceResetAssignment(undefined)).toBeUndefined();
     // Trigger must not record exposure for a following account.
     expect(
       parseFreeAllowanceResetAssignment({
-        version: 1,
+        version: 2,
         variant: "test",
         anchorMs,
         followsSubjectOwner: true,
       }),
     ).toEqual({
-      version: 1,
+      version: 2,
       variant: "test",
       anchorMs,
       followsSubjectOwner: true,
     });
     expect(
       parseFreeAllowanceResetAssignment({
-        version: 2,
+        version: 3,
         variant: "test",
         anchorMs,
       }),
@@ -266,19 +343,22 @@ describe("free allowance reset assignment", () => {
   });
 });
 
-describe("free allowance reset exposure", () => {
+describe("free capped refill exposure", () => {
   const capture = jest.fn<(message: Record<string, unknown>) => void>();
-  const assignment: FreeAllowanceResetAssignment = {
-    version: 1,
+  const assignment = (
+    overrides: Partial<FreeAllowanceResetAssignment> = {},
+  ): FreeAllowanceResetAssignment => ({
+    version: 2,
     variant: "test",
-    anchorMs: Date.parse(CREATED_AT),
-  };
+    anchorMs: Date.now() - 3.5 * DAY_MS,
+    ...overrides,
+  });
   const exposure = (
     overrides: Partial<Parameters<typeof checkFreeCostCapWithExposure>[1]> = {},
   ) => ({
     posthog: { capture } as never,
     userId: "user_1",
-    assignment,
+    assignment: assignment(),
     surface: "agent" as const,
     mode: "agent" as const,
     dedupeId: "run_1",
@@ -287,7 +367,7 @@ describe("free allowance reset exposure", () => {
   const exhausted = () =>
     new ChatSDKError("rate_limit:chat", "used", {
       capReason: "free_monthly_exhausted",
-      allowancePeriod: "weekly",
+      allowancePeriod: "refill",
     });
 
   beforeEach(() => {
@@ -308,14 +388,18 @@ describe("free allowance reset exposure", () => {
     };
     expect(event).toMatchObject({
       distinctId: "user_1",
-      event: FREE_ALLOWANCE_RESET_EXPOSURE_EVENT,
-      properties: {
-        experiment_key: FREE_ALLOWANCE_RESET_KEY,
-        variant: "test",
-        allowance_period: "weekly",
-        exposure_surface: "agent",
-        blocked: false,
-      },
+      event: FREE_CAPPED_REFILL_EXPOSURE_EVENT,
+    });
+    expect(event.properties).toEqual({
+      experiment_key: FREE_CAPPED_REFILL_KEY,
+      variant: "test",
+      [`$feature/${FREE_CAPPED_REFILL_KEY}`]: "test",
+      exposure_surface: "agent",
+      mode: "agent",
+      subscription_tier: "free",
+      blocked: false,
+      account_age_days: 3,
+      $process_person_profile: false,
     });
     expect(JSON.stringify(event)).not.toMatch(/free_quota|@/);
   });
@@ -327,7 +411,7 @@ describe("free allowance reset exposure", () => {
         async () => {
           throw error;
         },
-        exposure({ assignment: { ...assignment, variant: "control" } }),
+        exposure({ assignment: assignment({ variant: "control" }) }),
       ),
     ).rejects.toBe(error);
 
@@ -335,7 +419,6 @@ describe("free allowance reset exposure", () => {
       expect.objectContaining({
         properties: expect.objectContaining({
           variant: "control",
-          allowance_period: "monthly",
           blocked: true,
         }),
       }),
@@ -362,7 +445,23 @@ describe("free allowance reset exposure", () => {
     [
       "accounts following another account's enrollment",
       async () => ({}),
-      { assignment: { ...assignment, followsSubjectOwner: true } },
+      { assignment: assignment({ followsSubjectOwner: true }) },
+    ],
+    [
+      "a queued legacy weekly run",
+      async () => ({}),
+      { assignment: assignment({ version: 1 }) },
+    ],
+    [
+      // Both arms are monthly from day 30.
+      "an owner past the 30-day intro",
+      async () => ({}),
+      {
+        assignment: assignment({
+          variant: "control",
+          anchorMs: Date.now() - 30 * DAY_MS,
+        }),
+      },
     ],
     [
       "a check skipped without a limiter",

@@ -6,6 +6,7 @@ import {
 } from "@/types/chat";
 import type { LimitCapReason } from "@/lib/limit-pressure";
 import { isAgentRunSpendCapBasis } from "@/lib/chat/agent-run-spend-cap";
+import type { FreeAllowancePeriod } from "@/lib/rate-limit/free-allowance-period";
 
 const WARNING_TYPES = [
   "sliding-window",
@@ -17,6 +18,11 @@ const WARNING_TYPES = [
 type RawWarningType = (typeof WARNING_TYPES)[number];
 
 const BUCKET_TYPES = ["monthly", "daily"] as const;
+const FREE_ALLOWANCE_PERIODS = [
+  "weekly",
+  "refill",
+  "intro",
+] as const satisfies readonly FreeAllowancePeriod[];
 type RawBucketType = (typeof BUCKET_TYPES)[number];
 
 function isString(v: unknown): v is string {
@@ -225,8 +231,9 @@ export function parseRateLimitWarning(
       : undefined;
 
   const cutOff = rawData.cutOff === true;
-  const allowancePeriod =
-    rawData.allowancePeriod === "weekly" ? ("weekly" as const) : undefined;
+  const allowancePeriod = FREE_ALLOWANCE_PERIODS.find(
+    (period) => period === rawData.allowancePeriod,
+  );
 
   // Monthly info warnings retain their existing weekly cooldown. Daily
   // warnings must remain visible after each reset and cannot share that key.

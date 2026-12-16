@@ -23,6 +23,7 @@ import {
 } from "@/lib/api/chat-stream-helpers";
 import { writeRateLimitWarning } from "@/lib/utils/stream-writer-utils";
 import type { LimitCapReason } from "@/lib/limit-pressure";
+import type { FreeAllowancePeriod } from "@/lib/rate-limit/free-allowance-period";
 import {
   canContinueProAgentRunWithPremium,
   type AgentRunSpendCap,
@@ -37,8 +38,11 @@ export const BUDGET_THRESHOLDS = [75, 90, 100] as const;
 
 export interface BudgetSnapshot {
   budgetPeriod?: "daily" | "monthly";
-  /** Free weekly experiment arm; the monthly* fields then describe that week. */
-  allowancePeriod?: "weekly";
+  /**
+   * Free experiment policy; the monthly* fields then describe it (a legacy
+   * week, or the cumulative capped refill since signup).
+   */
+  allowancePeriod?: FreeAllowancePeriod;
   monthlyLimitPoints: number;
   monthlyRemainingAtStart: number;
   monthlyResetTime: Date;

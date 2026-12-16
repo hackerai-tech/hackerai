@@ -144,6 +144,7 @@ import {
   recordFreeMonthlySubagentCost,
 } from "@/lib/rate-limit";
 import {
+  describeFreeAllowanceUsage,
   parseFreeAllowancePolicy,
   type FreeAllowancePolicy,
 } from "@/lib/rate-limit/free-allowance-period";
@@ -228,7 +229,11 @@ type SubagentTaskPayload = {
   convexUrl?: string;
   triggerRegion?: TriggerRunRegion;
   localConnectionPin?: LocalConnectionPin;
-  /** The parent's frozen weekly Free window. Absent (old payloads): monthly. */
+  /**
+   * The parent's frozen Free experiment policy (capped refill, or a legacy
+   * weekly window). Absent (old payloads): monthly. Workers deployed before
+   * the capped refill reject its shape and charge the same month buckets.
+   */
   freeAllowance?: FreeAllowancePolicy;
   /** Normalized tier selector forwarded from delegation/continuation. */
   selectedModelOverride?: SelectedModel;
@@ -2235,7 +2240,7 @@ export const subagentTask = task({
               ? {
                   status: "failed" as const,
                   code: "free_monthly_cost_cap",
-                  summary: `Subagent reached the shared free ${freeAllowance ? "weekly" : "monthly"} usage limit.`,
+                  summary: `Subagent reached the shared ${describeFreeAllowanceUsage(freeAllowance?.period)} usage limit.`,
                 }
               : freeMonthlyAccountingFailed
                 ? {
@@ -2466,7 +2471,7 @@ export const subagentTask = task({
               ? {
                   status: "failed" as const,
                   code: "free_monthly_cost_cap",
-                  summary: `Subagent reached the shared free ${freeAllowance ? "weekly" : "monthly"} usage limit.`,
+                  summary: `Subagent reached the shared ${describeFreeAllowanceUsage(freeAllowance?.period)} usage limit.`,
                 }
               : freeMonthlyAccountingFailed
                 ? {

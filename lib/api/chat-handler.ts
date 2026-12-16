@@ -600,7 +600,8 @@ export const createChatHandler = () => {
         projectId: projectContext.projectId,
       });
 
-      // The weekly window is frozen for this request's check and settlement.
+      // The capped-refill stage is frozen for this request's check and
+      // settlement.
       const freeAllowanceResetAssignment =
         await freeAllowanceResetAssignmentPromise;
       const freeAllowance = freeAllowancePolicyForAssignment(
