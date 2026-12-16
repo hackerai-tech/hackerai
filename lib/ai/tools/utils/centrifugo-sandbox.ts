@@ -4673,6 +4673,41 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           }
         }
         if (result.exitCode !== 0) {
+          if (
+            result.exitCode === -1 &&
+            httpClient === "curl" &&
+            this.connectionInfo.isDesktop === true
+          ) {
+            const receipt = this.commandReceipts.get(result);
+            const runId = this.triggerRunId;
+            if (
+              receipt?.terminal.type === "error" &&
+              typeof runId === "string" &&
+              /^run_[a-z0-9]{20,40}$/.test(runId) &&
+              /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(
+                receipt.commandId,
+              )
+            ) {
+              try {
+                // Join only this upload attempt. ACK publication does not
+                // prove delivery, and legacy timeouts have no ACK marker.
+                phLogger.info("desktop_curl_upload_terminal_error_receipt", {
+                  diagnostic_version: 1,
+                  trigger_run_id: runId,
+                  command_sha256: createHash("sha256")
+                    .update(receipt.commandId)
+                    .digest("hex"),
+                  acknowledged_output: receipt.acknowledgedOutput,
+                  terminal_ack_published: receipt.terminalAckPublished,
+                  native_timeout_ack_published:
+                    receipt.desktopNativeCommandTimedOut === true,
+                  stop_unconfirmed: receipt.desktopStopUnconfirmed === true,
+                });
+              } catch {
+                // Diagnostics must not change upload failure or fallback.
+              }
+            }
+          }
           // The thrown error retains the existing redacted message. Record the
           // command outcome separately without paths, signed URLs or output.
           console.warn(
