@@ -212,6 +212,7 @@ async function call(
 
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: () => ({ mutation: call, query: call }),
+  createIsolatedConvexClient: () => ({ mutation: call }),
   setConvexUrl: () => undefined,
 }));
 
