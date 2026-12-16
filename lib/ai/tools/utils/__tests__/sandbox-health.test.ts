@@ -100,6 +100,7 @@ describe("sandbox health resource observations", () => {
         expect(sandbox.getMetrics).toHaveBeenLastCalledWith({
           start: new Date(now - 5 * 60_000),
           end: new Date(now),
+          requestTimeoutMs: 1000,
         });
       } finally {
         clock.mockRestore();

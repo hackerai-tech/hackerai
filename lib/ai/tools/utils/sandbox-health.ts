@@ -115,6 +115,7 @@ function sampleMetricsInBackground(
  */
 async function checkSandboxMetrics(
   sandbox: AnySandbox,
+  options?: { requestTimeoutMs?: number; signal?: AbortSignal },
 ): Promise<(SandboxResourceMetrics & { warning: string | null }) | null> {
   if (!isE2BSandbox(sandbox)) return null;
 
@@ -122,7 +123,14 @@ async function checkSandboxMetrics(
     // Keep health diagnostics scoped to recent activity, not the sandbox's lifetime.
     const end = new Date(Date.now());
     const start = new Date(end.getTime() - 5 * 60_000);
-    const metrics = await sandbox.getMetrics({ start, end });
+    const metrics = await sandbox.getMetrics({
+      start,
+      end,
+      ...(options?.requestTimeoutMs !== undefined
+        ? { requestTimeoutMs: options.requestTimeoutMs }
+        : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
     if (!metrics.length) return null;
 
     const latest = metrics[metrics.length - 1];
@@ -199,7 +207,7 @@ async function checkSandboxMetricsWithTimeout(
   let onAbort: (() => void) | undefined;
   try {
     return await Promise.race([
-      checkSandboxMetrics(sandbox),
+      checkSandboxMetrics(sandbox, { requestTimeoutMs: timeoutMs, signal }),
       new Promise<null>((resolve) => {
         timeout = setTimeout(() => resolve(null), timeoutMs);
         if (signal) {

@@ -976,6 +976,7 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     context.ptyScopeId = "subagent-scope-1";
     const sessionId = await createSession(context, handle);
     const callsBeforeSend = handle.sendInputCalls.length;
+    requestToolApproval.mockClear();
     handle.emit(new TextEncoder().encode("Proceed? [y/N] "));
     requestToolApproval.mockResolvedValue({
       approved: true as const,
@@ -990,6 +991,13 @@ describe("interact_terminal_session — PTY action dispatch", () => {
       input: "y\n",
     })) as { result: { error?: string } };
 
+    expect(requestToolApproval).toHaveBeenCalledTimes(1);
+    expect(requestToolApproval).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation: "terminal_interact",
+        target: `send to ${sessionId}: y\n`,
+      }),
+    );
     expect(result.result.error).toBeUndefined();
     expect(handle.sendInputCalls).toHaveLength(callsBeforeSend + 1);
   });
