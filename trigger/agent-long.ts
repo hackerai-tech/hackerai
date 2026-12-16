@@ -4460,7 +4460,8 @@ export const agentLongTask = task({
               providerStreamTimeout: {
                 timeoutMs: AGENT_PROVIDER_IDLE_TIMEOUT_MS,
                 totalTimeoutMs: AGENT_PROVIDER_TOTAL_TIMEOUT_MS,
-                onTimeout: ({ phase, timeoutMs, modelId }) => {
+                observeChunkProgress: true,
+                onTimeout: ({ phase, timeoutMs, modelId, chunkProgress }) => {
                   triggerLogger.warn("[agent-long] provider stalled", {
                     event:
                       phase === "total"
@@ -4471,6 +4472,9 @@ export const agentLongTask = task({
                     phase,
                     timeout_ms: timeoutMs,
                     model: modelId,
+                    ...(chunkProgress !== undefined
+                      ? { provider_chunk_progress_v1: chunkProgress }
+                      : {}),
                     agent_step_count: state.agentStepCount,
                     active_elapsed_ms: runtimeBudget.getElapsedTimeMs(),
                     remaining_runtime_ms: Math.max(
