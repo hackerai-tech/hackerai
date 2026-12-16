@@ -99,6 +99,7 @@ const TEXT_VIEWABLE_MEDIA_TYPES = new Set([
   "application/vnd.coffeescript",
   "application/json5",
   "application/xml-dtd",
+  "application/x-m4",
 ]);
 
 /** File extensions whose content can be shown as plain text */
@@ -159,6 +160,7 @@ const TEXT_VIEWABLE_EXTENSIONS = new Set([
   "coffee",
   "json5",
   "dtd",
+  "m4",
 ]);
 
 /** Lowercase extensionless or conventional file names that hold plain text */

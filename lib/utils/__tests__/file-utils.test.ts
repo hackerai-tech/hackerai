@@ -51,6 +51,8 @@ describe("file-utils preview classification", () => {
   });
 
   it.each([
+    ["aclocal.m4", ""],
+    ["macros", "application/x-m4"],
     ["build.coffee", ""],
     ["renovate.JSON5", "application/octet-stream"],
     ["schema.dtd", ""],
