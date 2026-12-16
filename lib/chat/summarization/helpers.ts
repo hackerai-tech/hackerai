@@ -6,6 +6,7 @@ import {
 import {
   UIMessage,
   generateText,
+  streamText,
   LanguageModel,
   ToolSet,
   ModelMessage,
@@ -884,14 +885,19 @@ export const generateSummaryText = async (
     : "";
 
   // Tools are included solely to match the main streamText prefix for provider
-  // cache-hits. Execute functions are replaced with no-ops so that if the model
-  // attempts a tool call it gets an empty result and continues with text.
+  // cache hits. Never run live tools or their streaming callbacks. A tool
+  // finish fails summary validation and takes the ordinary recovery path.
   const nopTools = tools
     ? Object.fromEntries(
         Object.entries(tools).map(([name, tool]) => [
           name,
           {
             ...tool,
+            onInputStart: undefined,
+            onInputDelta: undefined,
+            onInputAvailable: undefined,
+            needsApproval: false,
+            toModelOutput: undefined,
             execute: async () =>
               "Tool calls are not allowed during summarization.",
           },
@@ -937,7 +943,7 @@ export const generateSummaryText = async (
     throw new Error("Summary input budget cannot retain any source history");
   }
 
-  const result = await generateText({
+  const request = {
     model: languageModel,
     ...(generationOptions?.maxOutputTokens !== undefined && {
       maxOutputTokens: generationOptions.maxOutputTokens,
@@ -960,7 +966,29 @@ export const generateSummaryText = async (
         content: `${summarizationPrompt}${incrementalNote}\n\nSummarize the above conversation using the structured format. Output ONLY the summary — do not continue the conversation or role-play as the assistant.`,
       },
     ],
-  });
+  };
+
+  // Match the foreground transport only for a captured Flash prefix. Reading
+  // steps drains the single SDK step and retains its raw usage and metadata.
+  let streamError: unknown;
+  const generate = async () => {
+    if (!generationOptions?.preservePrefix) return generateText(request);
+    const stream = streamText({
+      ...request,
+      experimental_include: { requestBody: false },
+      onError: ({ error }) => {
+        streamError ??= error;
+      },
+    });
+    try {
+      const [step] = await stream.steps;
+      return step;
+    } catch (error) {
+      // The SDK can reject with NoOutputGeneratedError after a provider error.
+      throw streamError ?? error;
+    }
+  };
+  const result = await generate();
 
   const routerMetadata = extractOpenRouterMetadata(result);
   const providerCost =
@@ -1008,6 +1036,7 @@ export const generateSummaryText = async (
   // usage separately before trying a differently priced bounded fallback.
   if (
     abortSignal?.aborted ||
+    streamError != null ||
     !result.text.trim() ||
     result.finishReason !== "stop" ||
     summaryText === null ||
@@ -1015,6 +1044,7 @@ export const generateSummaryText = async (
   ) {
     generationOptions?.onDiscardedUsage?.(usage);
     abortSignal?.throwIfAborted();
+    if (streamError != null) throw streamError;
     const reason = !result.text.trim()
       ? usage.reasoningTokens && usage.reasoningTokens > 0
         ? "reasoning_only"
