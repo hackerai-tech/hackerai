@@ -2394,6 +2394,162 @@ describe("sampled chat status read success timing", () => {
     expect(sampled()).toEqual([]);
   });
 
+  describe("request body-sent wait on a status read failure", () => {
+    const field = "status_body_sent_wait_ms_v1";
+    const bodySent = {
+      transport_observation: "request_body_sent",
+      transport_request_count: 1,
+    };
+    let monotonic: number;
+    let warning: jest.SpyInstance;
+    const receipts = () =>
+      warning.mock.calls
+        .map(([line]) => JSON.parse(String(line)))
+        .filter((value) => value.event === "convex_service_rpc_failed");
+    interface Failure {
+      snapshot?: Record<string, string | number | boolean>;
+      bodySentEvent?: boolean;
+      waitMs?: number;
+      outcome?: "request" | "response_body" | "http_503";
+      url?: string;
+      init?: RequestInit;
+      signal?: AbortSignal | null;
+    }
+    /** Undici's socket close after the observer reports the body sent. */
+    const fail = async ({
+      snapshot = bodySent,
+      bodySentEvent = true,
+      waitMs = 1234.6,
+      outcome = "request",
+      url = `${deployment}/api/query`,
+      init = statusRequest(),
+      signal = new AbortController().signal,
+    }: Failure = {}) => {
+      const failure = new TypeError("fetch failed", {
+        cause: Object.assign(new Error("other side closed PRIVATE_CAUSE"), {
+          code: "UND_ERR_SOCKET",
+        }),
+      });
+      let onBodySent: (() => void) | undefined;
+      serviceTransportRuntime[serviceTransportObserverKey] = (
+        _url,
+        options,
+      ) => {
+        onBodySent = options?.onBodySent;
+        return {
+          run: (operation) => operation(),
+          snapshot: () => snapshot,
+          finish: () => {},
+        };
+      };
+      const transport = jest.fn(async () => {
+        monotonic = 500.2;
+        if (bodySentEvent) onBodySent?.();
+        monotonic += waitMs;
+        // Wall-clock time differs so the wait must come from the monotonic clock.
+        clock += 7_000;
+        if (outcome === "request") throw failure;
+        const response = new Response("unused", {
+          status: outcome === "http_503" ? 503 : 200,
+        });
+        if (outcome === "response_body")
+          jest.spyOn(response, "text").mockRejectedValue(failure);
+        return response;
+      });
+      const settled = await createServiceFetch(
+        deployment,
+        transport,
+        sampledClient,
+        signal ?? undefined,
+      )(url, init).then(
+        (response) => response.status,
+        (error) => error,
+      );
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(settled).toBe(outcome === "http_503" ? 503 : failure);
+      expect(receipts()).toHaveLength(1);
+      return receipts()[0];
+    };
+    beforeEach(() => {
+      warning = jest.spyOn(console, "warn");
+      jest.spyOn(performance, "now").mockImplementation(() => monotonic);
+    });
+
+    it.each([
+      [1234.4, 1234],
+      [1234.6, 1235],
+      [0, 0],
+      [299_999.6, 300_000],
+      [400_000, 300_000],
+    ])(
+      "adds a %d ms monotonic wait as %d to the unchanged request receipt",
+      async (waitMs, expected) => {
+        await expect(fail({ waitMs })).resolves.toEqual({
+          event: "convex_service_rpc_failed",
+          client_instance_id: sampledClient,
+          rpc_kind: "query",
+          function_name: name,
+          stage: "request",
+          reason: "transport_error",
+          ...bodySent,
+          transport_code: "UND_ERR_SOCKET",
+          [field]: expected,
+          transport_elapsed_ms: 7_000,
+        });
+        expect(JSON.stringify(warning.mock.calls)).not.toMatch(
+          /PRIVATE|synthetic-credential|fixture\.convex\.cloud|\/api\//,
+        );
+      },
+    );
+
+    it.each<[string, Failure]>([
+      ["without a body-sent event", { bodySentEvent: false }],
+      ["when the clock goes backwards", { waitMs: -1 }],
+      ["when the clock is invalid", { waitMs: NaN }],
+      [
+        "after a second request",
+        { snapshot: { ...bodySent, transport_request_count: 2 } },
+      ],
+      [
+        "once response headers arrive",
+        {
+          snapshot: {
+            ...bodySent,
+            transport_observation: "response_headers_received",
+          },
+        },
+      ],
+      ["for a response body failure", { outcome: "response_body" }],
+      ["for an HTTP 503", { outcome: "http_503" }],
+      ["without a client signal", { signal: null }],
+      ["for another chat read", { init: statusRequest("chats:getChatById") }],
+      [
+        "for a browser handoff read",
+        { init: statusRequest("browserHandoffs:getForBackend") },
+      ],
+      [
+        "for an unsigned status read",
+        {
+          init: statusRequest(name, {
+            body: JSON.stringify({
+              path: name,
+              format: "convex_encoded_json",
+              args: [{}],
+            }),
+          }),
+        },
+      ],
+      ["for a timestamped query", { url: `${deployment}/api/query_at_ts` }],
+      ["for a mutation", { url: `${deployment}/api/mutation` }],
+      [
+        "for a non-POST method",
+        { init: statusRequest(name, { method: "PUT" }) },
+      ],
+    ])("omits the wait %s", async (_label, options) => {
+      expect(await fail(options)).not.toHaveProperty(field);
+    });
+  });
+
   describe.each([
     ["browserHandoffs:getForBackend", "state"],
     ["browserHandoffs:getExitNotesForBackend", "notes"],

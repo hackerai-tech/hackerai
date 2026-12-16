@@ -9,6 +9,8 @@ export interface ServiceTransportObservation {
 /** Existing service RPCs are POST; a caller may opt into one exact GET target. */
 export interface ServiceTransportObservationOptions {
   method?: "GET" | "POST";
+  /** Optional monotonic mark at the request-specific Undici bodySent event. */
+  onBodySent?: () => void;
 }
 
 export const serviceTransportObserverKey = Symbol.for(
