@@ -2252,7 +2252,11 @@ describe("sampled chat status read success timing", () => {
     },
   );
 
-  it.each<[string, Record<string, string | number | boolean>, object]>([
+  const socketCases: [
+    string,
+    Record<string, string | number | boolean>,
+    object,
+  ][] = [
     [
       "every known socket field",
       {
@@ -2286,7 +2290,8 @@ describe("sampled chat status read success timing", () => {
       },
       {},
     ],
-  ])(
+  ];
+  it.each(socketCases)(
     "adds only %s from the transport observer",
     async (_label, snapshot, socket) => {
       observe(() => snapshot);
@@ -2309,22 +2314,29 @@ describe("sampled chat status read success timing", () => {
       beforeHeaders: () => controller.abort(),
     };
   };
-  const requestAborted = (): Read => {
+  const requestAborted = (path: string) => (): Read => {
     const controller = new AbortController();
     return {
-      init: statusRequest(name, { signal: controller.signal }),
+      init: statusRequest(path, { signal: controller.signal }),
       beforeHeaders: () => controller.abort(),
     };
   };
-  it.each<[string, () => Read]>([
-    ["a similarly named query", () => ({ init: statusRequest(`${name}V2`) })],
-    ["another chat read", () => ({ init: statusRequest("chats:getChatById") })],
+  /** Quiet variants of a sampled read; `others` are names that must not match. */
+  const nearMisses = (
+    path: string,
+    others: [string, string][],
+  ): [string, () => Read][] => [
+    ["a similarly named query", () => ({ init: statusRequest(`${path}V2`) })],
+    ...others.map(([label, other]): [string, () => Read] => [
+      label,
+      () => ({ init: statusRequest(other) }),
+    ]),
     [
       "an unsigned query",
       () => ({
-        init: statusRequest(name, {
+        init: statusRequest(path, {
           body: JSON.stringify({
-            path: name,
+            path,
             format: "convex_encoded_json",
             args: [{}],
           }),
@@ -2339,7 +2351,7 @@ describe("sampled chat status read success timing", () => {
     ],
     [
       "a non-POST method",
-      () => ({ init: statusRequest(name, { method: "PUT" }) }),
+      () => ({ init: statusRequest(path, { method: "PUT" }) }),
     ],
     ["HTTP 201", () => ({ status: 201 })],
     ["HTTP 500", () => ({ status: 500 })],
@@ -2350,8 +2362,14 @@ describe("sampled chat status read success timing", () => {
     ],
     ["a non-JSON body", () => ({ text: "PRIVATE_BODY" })],
     ["a client signal aborted before headers", aborted],
-    ["a request signal aborted before headers", requestAborted],
-  ])(
+    ["a request signal aborted before headers", requestAborted(path)],
+  ];
+  it.each(
+    nearMisses(name, [
+      ["another chat read", "chats:getChatById"],
+      ["a browser handoff read", "browserHandoffs:getForBackend"],
+    ]),
+  )(
     "does not sample %s, even when slow from a 00 client",
     async (_label, near) => {
       const options = near();
@@ -2374,5 +2392,147 @@ describe("sampled chat status read success timing", () => {
     });
     await expect(read({ headersMs: 2500 })).resolves.toBe(successText);
     expect(sampled()).toEqual([]);
+  });
+
+  describe.each([
+    ["browserHandoffs:getForBackend", "state"],
+    ["browserHandoffs:getExitNotesForBackend", "notes"],
+  ])("browser handoff read %s", (path, readKind) => {
+    const handoffEvent = "convex_browser_handoff_read_success_sampled";
+    const handoffRead = (options: Read = {}) =>
+      read({ init: statusRequest(path), ...options });
+    const logged = () => info.mock.calls.map(([line]) => JSON.parse(line));
+    const handoffSampled = () =>
+      logged().filter((value) => value.event === handoffEvent);
+    const expected = (fields: object) => ({
+      event: handoffEvent,
+      read_kind: readKind,
+      ...fields,
+    });
+
+    it.each<[string, string | undefined, number, string | undefined]>([
+      ["a 00 client", sampledClient, 0, "baseline"],
+      ["a 00 client", sampledClient, 2499, "baseline"],
+      ["a 00 client", sampledClient, 2500, "slow"],
+      ["another client", otherClient, 2499, undefined],
+      ["another client", otherClient, 2500, "slow"],
+      ["no client", undefined, 2499, undefined],
+      ["no client", undefined, 2500, "slow"],
+      ["an unvalidated 00 client", "00-PRIVATE", 0, undefined],
+      ["an unvalidated 00 client", "00-PRIVATE", 2500, "slow"],
+    ])(
+      `samples %s (%s) at %d ms to headers as %s with read_kind ${readKind} only`,
+      async (_label, client, headersMs, reason) => {
+        await expect(handoffRead({ client, headersMs })).resolves.toBe(
+          successText,
+        );
+        expect(logged()).toEqual(
+          reason
+            ? [expected({ sample_reason: reason, headers_ms: headersMs })]
+            : [],
+        );
+        expect(JSON.stringify(info.mock.calls)).not.toMatch(
+          /PRIVATE|synthetic-credential|fixture\.convex\.cloud|browserHandoffs|ForBackend|chats:|a1b2c3/,
+        );
+      },
+    );
+
+    it("measures from after signing to headers, excluding the body", async () => {
+      const subtle = globalThis.crypto.subtle;
+      const sign = subtle.sign.bind(subtle);
+      const signing = jest
+        .spyOn(subtle, "sign")
+        .mockImplementation(async (...args: Parameters<typeof sign>) => {
+          clock += 10_000;
+          return sign(...args);
+        });
+      await handoffRead({
+        client: otherClient,
+        headersMs: 2499,
+        bodyMs: 10_000,
+      });
+      await handoffRead({
+        client: sampledClient,
+        headersMs: 1200,
+        bodyMs: 10_000,
+      });
+      expect(signing).toHaveBeenCalledTimes(2);
+      expect(handoffSampled()).toEqual([
+        expected({ sample_reason: "baseline", headers_ms: 1200 }),
+      ]);
+    });
+
+    it("samples a null success value and preserves its body", async () => {
+      const text = '{"status":"success","value":null,"logLines":[]}';
+      await expect(handoffRead({ client: sampledClient, text })).resolves.toBe(
+        text,
+      );
+      expect(handoffSampled()).toEqual([
+        expected({ sample_reason: "baseline", headers_ms: 0 }),
+      ]);
+    });
+
+    it.each(socketCases)(
+      "adds only %s from the transport observer",
+      async (_label, snapshot, socket) => {
+        observe(() => snapshot);
+        await expect(handoffRead({ headersMs: 2500 })).resolves.toBe(
+          successText,
+        );
+        expect(logged()).toEqual([
+          expected({ sample_reason: "slow", headers_ms: 2500, ...socket }),
+        ]);
+        expect(JSON.stringify(info.mock.calls)).not.toMatch(
+          /PRIVATE|22\.23\.4|transport_/,
+        );
+      },
+    );
+
+    it.each(
+      nearMisses(path, [
+        ["the chat status read", name],
+        ["a project read", "projects:getProjectForBackend"],
+        ["a differently cased read", path.replace("browser", "Browser")],
+        ["a prefixed read", `x${path}`],
+      ]),
+    )(
+      "does not sample %s, even when slow from a 00 client",
+      async (_label, near) => {
+        await handoffRead({
+          client: sampledClient,
+          headersMs: 5000,
+          ...near(),
+        });
+        expect(handoffSampled()).toEqual([]);
+      },
+    );
+
+    it.each<[string, () => Read]>([
+      ["HTTP 404", () => ({ status: 404 })],
+      [
+        "an action of the same name",
+        () => ({ url: `${deployment}/api/action` }),
+      ],
+    ])(
+      "does not sample %s, even when slow from a 00 client",
+      async (_label, near) => {
+        await handoffRead({
+          client: sampledClient,
+          headersMs: 5000,
+          ...near(),
+        });
+        expect(handoffSampled()).toEqual([]);
+      },
+    );
+
+    it("returns the original body when the sample logger throws", async () => {
+      info.mockImplementation(() => {
+        throw new Error("logger unavailable");
+      });
+      await expect(handoffRead({ client: sampledClient })).resolves.toBe(
+        successText,
+      );
+      expect(info).toHaveBeenCalledTimes(1);
+    });
   });
 });

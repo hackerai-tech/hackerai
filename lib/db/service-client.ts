@@ -33,9 +33,23 @@ const BACKEND_REQUEST_ID = /^\[Request ID: ([a-f0-9]{16})\]/;
 const elapsedMs = (from: number, to: number) =>
   Math.min(PROOF_TIMING_CAP_MS, Math.max(0, Math.round(to - from)));
 
+type SampledRead = "status" | "state" | "notes";
+
+function sampledReadKind(name: string | undefined): SampledRead | undefined {
+  switch (name) {
+    case "chats:getChatStatusForBackend":
+      return "status";
+    case "browserHandoffs:getForBackend":
+      return "state";
+    case "browserHandoffs:getExitNotesForBackend":
+      return "notes";
+  }
+}
+
 // Compare the slow tail against a 1/256 client sample without logging IDs.
 // Prior service use is observable on some sockets only. Missing is not false.
-function reportStatusReadSuccess(
+function reportReadSuccess(
+  kind: SampledRead,
   headersMs: number,
   clientId: string | undefined,
   observation: ReturnType<typeof observeServiceTransport>,
@@ -54,7 +68,12 @@ function reportStatusReadSuccess(
         : undefined;
     console.info(
       JSON.stringify({
-        event: "convex_status_read_success_sampled",
+        ...(kind === "status"
+          ? { event: "convex_status_read_success_sampled" }
+          : {
+              event: "convex_browser_handoff_read_success_sampled",
+              read_kind: kind,
+            }),
         sample_reason: slow ? "slow" : "baseline",
         headers_ms: headersMs,
         socket_prior_service_use_observed:
@@ -134,10 +153,9 @@ export function createServiceFetch(
     const functionName = safeFunctionName(body.path, secret ? [secret] : []);
     // Browser safety reads also report rejections the SDK only surfaces as a
     // generic Error, including errors without the native receipt used below.
-    const browserHandoffRead =
-      type === "query" &&
-      (functionName === "browserHandoffs:getForBackend" ||
-        functionName === "browserHandoffs:getExitNotesForBackend");
+    const readKind =
+      type === "query" ? sampledReadKind(functionName) : undefined;
+    const browserHandoffRead = readKind === "state" || readKind === "notes";
     // Monotonic marks only; the proof keeps its wall-clock Date.now timestamp.
     let proofTiming:
       | { capturedAt: number; dispatchedAt?: number; headersAt?: number }
@@ -297,13 +315,13 @@ export function createServiceFetch(
       if (proofTiming) proofTiming.headersAt = performance.now();
       // Measure the same post-signing interval as failure receipts, excluding
       // body consumption. A second send cannot represent a first-try control.
-      const statusHeadersMs =
+      const readHeadersMs =
         !retrySignal &&
         clientSignal &&
         secret &&
         init.method === "POST" &&
         url.pathname === "/api/query" &&
-        functionName === "chats:getChatStatusForBackend"
+        readKind !== undefined
           ? elapsedMs(startedAt, Date.now())
           : undefined;
       statusCode = response.status;
@@ -344,7 +362,7 @@ export function createServiceFetch(
         reportFailure("http_4xx");
       stage = "response_body";
       const text = await response.text();
-      return { response, text, statusHeadersMs };
+      return { response, text, readHeadersMs };
     };
     const reportRecovery = (
       outcome:
@@ -476,14 +494,20 @@ export function createServiceFetch(
       );
     }
     if (
-      received.statusHeadersMs !== undefined &&
+      readKind !== undefined &&
+      received.readHeadersMs !== undefined &&
       response.status === 200 &&
       result?.status === "success" &&
       Object.hasOwn(result, "value") &&
       !clientSignal?.aborted &&
       !init.signal?.aborted
     ) {
-      reportStatusReadSuccess(received.statusHeadersMs, clientId, observation);
+      reportReadSuccess(
+        readKind,
+        received.readHeadersMs,
+        clientId,
+        observation,
+      );
     }
     if (result?.status === "error" || result?.logLines?.length) {
       const scrub = (value: unknown): unknown => {
