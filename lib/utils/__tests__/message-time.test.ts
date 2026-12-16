@@ -30,55 +30,47 @@ beforeEach(() => {
 });
 
 describe("formatMessageActionTimestamp", () => {
-  it("shows only the time for messages from the same day", () => {
-    const now = new Date(2026, 4, 29, 15, 0);
-    const timestamp = new Date(2026, 4, 29, 8, 36).getTime();
-
-    expect(formatMessageActionTimestamp(timestamp, now)).toBe("8:36 AM");
+  const now = new Date(2026, 11, 16, 0, 1);
+  it.each([
+    [new Date(2026, 11, 16, 0, 0), "12:00 AM"],
+    [new Date(2026, 11, 15, 23, 59), "Yesterday at 11:59 PM"],
+    [new Date(2026, 11, 14, 23, 59), "Dec 14, 11:59 PM"],
+    [new Date(2026, 11, 9, 14, 34), "Dec 9, 2:34 PM"],
+    [new Date(2026, 0, 1, 14, 34), "Jan 1, 2:34 PM"],
+    [new Date(2025, 11, 12, 14, 34), "Dec 12, 2025, 2:34 PM"],
+  ] as const)("formats %s using the local calendar", (sent, expected) => {
+    expect(formatMessageActionTimestamp(sent.getTime(), now)).toBe(expected);
   });
 
-  it("shows weekday and time for messages from the previous 7 days", () => {
-    const now = new Date(2026, 4, 29, 15, 0);
-    const timestamp = new Date(2026, 4, 28, 8, 36).getTime();
-
-    expect(formatMessageActionTimestamp(timestamp, now)).toBe(
-      "Thursday 8:36 AM",
+  it("keeps New Year's Eve as yesterday throughout New Year's Day", () => {
+    const sent = new Date(2026, 11, 31, 0, 0).getTime();
+    expect(
+      formatMessageActionTimestamp(sent, new Date(2027, 0, 1, 23, 59)),
+    ).toBe("Yesterday at 12:00 AM");
+    expect(formatMessageActionTimestamp(sent, new Date(2027, 0, 2))).toBe(
+      "Dec 31, 2026, 12:00 AM",
     );
   });
 
-  it("still shows weekday and time for messages 7 days ago", () => {
-    const now = new Date(2026, 4, 29, 15, 0);
-    const timestamp = new Date(2026, 4, 22, 8, 36).getTime();
-
-    expect(formatMessageActionTimestamp(timestamp, now)).toBe("Friday 8:36 AM");
-  });
-
-  it("shows date and time for messages more than 7 days ago", () => {
-    const now = new Date(2026, 4, 29, 15, 0);
-    const timestamp = new Date(2026, 4, 20, 8, 36).getTime();
-
-    expect(formatMessageActionTimestamp(timestamp, now)).toBe("May 20 8:36 AM");
-  });
-
-  it("includes the year for messages from another year", () => {
-    const now = new Date(2026, 4, 29, 15, 0);
-    const timestamp = new Date(2025, 11, 31, 8, 36).getTime();
-
-    expect(formatMessageActionTimestamp(timestamp, now)).toBe(
-      "Dec 31, 2025 8:36 AM",
-    );
-  });
-
-  it("returns null for missing or invalid timestamps", () => {
-    expect(formatMessageActionTimestamp(undefined)).toBeNull();
-    expect(formatMessageActionTimestamp(Number.NaN)).toBeNull();
+  it.each([
+    undefined,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    8.64e15 + 1,
+  ])("omits invalid timestamp %s without reporting a failure", (value) => {
+    const observed = jest.fn();
+    expect(
+      formatMessageActionTimestamp(value, new Date(2026, 11, 16), observed),
+    ).toBeNull();
+    expect(observed).not.toHaveBeenCalled();
   });
 
   it.each([
     ["day_compare", 29, isSameDay],
     ["format_time", 29, format],
     ["days_diff", 28, differenceInCalendarDays],
-    ["format_weekday", 28, format],
+    ["format_yesterday", 28, format],
     ["year_compare", 20, isSameYear],
     ["format_date", 20, format],
   ] as const)(

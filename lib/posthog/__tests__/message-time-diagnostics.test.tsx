@@ -93,7 +93,7 @@ it.each([6000, 999, Number.NaN])(
 );
 
 it("clears facts on account changes and same-account re-identification", () => {
-  recordMessageTimestampFailure("format_weekday");
+  recordMessageTimestampFailure("format_yesterday");
   mockOwner = "owned-user-b";
   expect(getRecentMessageTimestampDiagnostics()).toEqual({});
   mockOwner = "owned-user-a";

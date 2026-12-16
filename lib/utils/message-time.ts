@@ -9,13 +9,13 @@ export const MESSAGE_TIMESTAMP_PHASES = [
   "day_compare",
   "format_time",
   "days_diff",
-  "format_weekday",
+  "format_yesterday",
   "year_compare",
   "format_date",
 ] as const;
 export type MessageTimestampPhase = (typeof MESSAGE_TIMESTAMP_PHASES)[number];
 
-/** Format display time; an optional phase observer never changes the original thrown value. */
+/** Format local message time while preserving the original error if diagnostics fail. */
 export function formatMessageActionTimestamp(
   timestamp: number | undefined,
   now: Date = new Date(),
@@ -38,16 +38,16 @@ export function formatMessageActionTimestamp(
     }
 
     phase = "days_diff";
-    const daysAgo = differenceInCalendarDays(now, date);
-    if (daysAgo >= 1 && daysAgo <= 7) {
-      phase = "format_weekday";
-      return format(date, "EEEE h:mm a");
+    // Calendar-day difference keeps Dec 31 as "Yesterday" on Jan 1.
+    if (differenceInCalendarDays(now, date) === 1) {
+      phase = "format_yesterday";
+      return format(date, "'Yesterday at' h:mm a");
     }
 
     phase = "year_compare";
     const sameYear = isSameYear(date, now);
     phase = "format_date";
-    return format(date, sameYear ? "MMM d h:mm a" : "MMM d, yyyy h:mm a");
+    return format(date, sameYear ? "MMM d, h:mm a" : "MMM d, yyyy, h:mm a");
   } catch (error) {
     try {
       onFailure?.(phase);

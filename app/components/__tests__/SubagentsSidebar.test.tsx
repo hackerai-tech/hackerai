@@ -487,16 +487,16 @@ describe("SubagentsSidebar", () => {
     expect(screen.getAllByRole("note")).toHaveLength(2);
     const first = screen.getByText("First attempt").closest("section")!;
     const corrected = screen.getByText("Corrected attempt").closest("section")!;
-    const actions = (section: HTMLElement) =>
+    const hiddenActions = (section: HTMLElement) =>
       within(section)
         .getByRole("button", { name: "Copy message" })
-        .closest(".group\\/message-actions");
-    expect(actions(first)).toHaveClass("opacity-0");
-    expect(actions(corrected)).toHaveClass("opacity-100");
+        .closest(".opacity-0");
+    expect(hiddenActions(first)).not.toBeNull();
+    expect(hiddenActions(corrected)).toBeNull();
     fireEvent.mouseEnter(first);
-    expect(actions(first)).toHaveClass("opacity-100");
+    expect(hiddenActions(first)).toBeNull();
     fireEvent.mouseLeave(first);
-    expect(actions(first)).toHaveClass("opacity-0");
+    expect(hiddenActions(first)).not.toBeNull();
   });
 
   it("ignores an Escape that dismisses an IME candidate", () => {
@@ -1548,7 +1548,7 @@ describe("SubagentsSidebar", () => {
     );
   });
 
-  it("shows the timestamp on hover, then copies and rates the subagent result", async () => {
+  it("keeps the timestamp visible while copying and rating the subagent result", async () => {
     const writeText = jest.fn<any>().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
@@ -1568,7 +1568,7 @@ describe("SubagentsSidebar", () => {
     );
 
     const timestamp = container.querySelector("time");
-    expect(timestamp).toHaveClass("opacity-0");
+    expect(timestamp!.closest(".opacity-0")).toBeNull();
     expect(timestamp).toHaveAttribute(
       "dateTime",
       new Date(persistedAssistantCreatedAt).toISOString(),
@@ -1590,9 +1590,9 @@ describe("SubagentsSidebar", () => {
     const responseSection = response.closest("section");
     expect(responseSection).not.toBeNull();
     fireEvent.mouseEnter(responseSection!);
-    expect(timestamp).toHaveClass("opacity-70");
+    expect(timestamp!.closest(".opacity-0")).toBeNull();
     fireEvent.mouseLeave(responseSection!);
-    expect(timestamp).toHaveClass("opacity-0");
+    expect(timestamp!.closest(".opacity-0")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Copy message" }));
     await waitFor(() =>

@@ -46,12 +46,16 @@ interface MessageActionsProps {
 interface MessageActionVisibility {
   shouldRenderActions: boolean;
   actionsAreVisible: boolean;
-  shouldReserveTimestamp: boolean;
+  shouldRenderTimestamp: boolean;
   timestampIsVisible: boolean;
 }
 
 const timestampClassName =
-  "flex h-7 items-center px-1.5 text-sm leading-none text-muted-foreground tabular-nums whitespace-nowrap transition-opacity duration-200 ease-in-out";
+  "flex h-7 items-center px-1.5 text-xs leading-none text-muted-foreground tabular-nums whitespace-nowrap transition-opacity duration-200 ease-in-out";
+
+// Hidden items keep their space and reveal on keyboard focus within the row.
+const revealOnFocusClassName =
+  "pointer-events-none opacity-0 group-focus-within/message-actions:pointer-events-auto group-focus-within/message-actions:opacity-100";
 
 export function getMessageActionVisibility({
   isUser,
@@ -75,14 +79,15 @@ export function getMessageActionVisibility({
   const requiresDesktopHover = isUser || isHistoricalAssistant;
   const actionsAreVisible =
     shouldRenderActions && (!requiresDesktopHover || isMobile || isHovered);
-  const shouldReserveTimestamp =
-    shouldRenderActions && !isMobile && hasTimestamp;
-  const timestampIsVisible = shouldReserveTimestamp && isHovered;
+  const shouldRenderTimestamp = shouldRenderActions && hasTimestamp;
+  // Assistant times stay visible; desktop user times wait for hover or focus.
+  const timestampIsVisible =
+    shouldRenderTimestamp && (!isUser || isMobile || isHovered);
 
   return {
     shouldRenderActions,
     actionsAreVisible,
-    shouldReserveTimestamp,
+    shouldRenderTimestamp,
     timestampIsVisible,
   };
 }
@@ -99,12 +104,7 @@ function MessageTimestamp({
   return (
     <time
       dateTime={dateTime}
-      className={cn(
-        timestampClassName,
-        isVisible
-          ? "opacity-70"
-          : "opacity-0 group-focus-within/message-actions:opacity-70",
-      )}
+      className={cn(timestampClassName, !isVisible && revealOnFocusClassName)}
     >
       {display}
     </time>
@@ -240,7 +240,7 @@ export const MessageActions = ({
   const {
     shouldRenderActions,
     actionsAreVisible,
-    shouldReserveTimestamp,
+    shouldRenderTimestamp,
     timestampIsVisible,
   } = getMessageActionVisibility({
     isUser,
@@ -251,20 +251,22 @@ export const MessageActions = ({
     isLastAssistantLoading,
     hasTimestamp: formattedCreatedAt !== null && timestampDateTime !== null,
   });
+  const actionVisibilityClassName = cn(
+    "transition-opacity duration-200 ease-in-out",
+    actionsAreVisible ? "opacity-100" : revealOnFocusClassName,
+  );
 
   return (
     <div
       className={cn(
-        "group/message-actions mt-1 flex flex-wrap items-center gap-2 transition-opacity duration-200 ease-in-out",
+        "group/message-actions mt-1 flex flex-wrap items-center gap-2",
         isUser ? "justify-end" : "justify-start",
-        actionsAreVisible
-          ? "opacity-100"
-          : "pointer-events-none opacity-0 focus-within:pointer-events-auto focus-within:opacity-100",
       )}
     >
       {shouldRenderActions ? (
         <>
-          {isUser && shouldReserveTimestamp && (
+          {/* Keep the time at the message edge when historical actions are hidden. */}
+          {shouldRenderTimestamp && (
             <MessageTimestamp
               dateTime={timestampDateTime!}
               display={formattedCreatedAt!}
@@ -272,7 +274,12 @@ export const MessageActions = ({
             />
           )}
 
-          <div className="flex items-center space-x-2">
+          <div
+            className={cn(
+              "flex items-center space-x-2",
+              actionVisibilityClassName,
+            )}
+          >
             <WithTooltip
               display={copied ? "Copied!" : "Copy message"}
               trigger={
@@ -415,7 +422,10 @@ export const MessageActions = ({
               variant="ghost"
               size="sm"
               onClick={() => setIsSourcesOpen(true)}
-              className="group/footnote bg-background hover:bg-muted flex w-fit items-center gap-1.5 rounded-3xl px-3 py-1.5 h-auto"
+              className={cn(
+                "group/footnote bg-background hover:bg-muted flex w-fit items-center gap-1.5 rounded-3xl px-3 py-1.5 h-auto",
+                actionVisibilityClassName,
+              )}
               aria-label="View sources"
             >
               <div className="flex flex-row-reverse">
@@ -436,14 +446,6 @@ export const MessageActions = ({
                 Sources
               </div>
             </Button>
-          )}
-
-          {!isUser && shouldReserveTimestamp && (
-            <MessageTimestamp
-              dateTime={timestampDateTime!}
-              display={formattedCreatedAt!}
-              isVisible={timestampIsVisible}
-            />
           )}
         </>
       ) : (
