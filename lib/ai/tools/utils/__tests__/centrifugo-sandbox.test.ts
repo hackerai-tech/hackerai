@@ -14526,6 +14526,146 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
+    describe("Windows upload connect", () => {
+      const url =
+        "https://storage.example.com/private-key?X-Amz-Signature=secret";
+      const refused =
+        "curl: (7) Failed to connect to storage.example.com port 443 after 2040 ms: Connection refused\r\n";
+      const commandFailed = {
+        level: "warn",
+        event: "sandbox_file_upload_command_failed",
+        sandbox_type: "desktop",
+        platform: "windows",
+        http_client: "curl",
+        exit_code: 7,
+      };
+      const curlEvent = {
+        ...commandFailed,
+        upload_reported_http_status: null,
+        upload_reported_storage_code: null,
+        upload_storage_diagnostic_present: false,
+        upload_signature_age_ms: null,
+        upload_signature_ttl_ms: null,
+        upload_signature_remaining_ms: null,
+      };
+
+      // One upload through the real files.uploadToUrl; returns its only warning.
+      const failUpload = async (
+        stderr: string,
+        {
+          desktop = true,
+          cmd = false,
+          platform = "win32",
+          client = "curl",
+          exitCode = 7,
+        } = {},
+      ) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const { sandbox } = cmd
+          ? createWindowsCmdSandbox()
+          : createWindowsBashSandbox();
+        (sandbox as any).connectionInfo.isDesktop = desktop;
+        (sandbox as any).connectionInfo.osInfo.platform = platform;
+        (sandbox as any).httpClient = client;
+        jest
+          .spyOn(sandbox as any, "preparePowerShellCommand")
+          .mockResolvedValue({
+            command: "prepared upload",
+            cleanup: jest.fn().mockResolvedValue(undefined),
+          });
+        const run = jest.fn(async () => ({
+          stdout: `private stdout ${url}`,
+          stderr,
+          exitCode,
+        }));
+        (sandbox as any).commands.run = run;
+        try {
+          const error = await sandbox.files
+            .uploadToUrl("C:\\private\\report-secret.txt", url, "text/plain")
+            .catch((caught: Error & { exitCode?: number }) => caught);
+          // The upload itself is the only command: no connectivity probe.
+          expect(run).toHaveBeenCalledTimes(1);
+          expect(warn).toHaveBeenCalledTimes(1);
+          const serialized = warn.mock.calls[0][1] as string;
+          return { error, serialized, event: JSON.parse(serialized) };
+        } finally {
+          warn.mockRestore();
+        }
+      };
+
+      it("recognizes the Windows cmd curl route too", async () => {
+        const { event } = await failUpload(refused, { cmd: true });
+        expect(event).toEqual({
+          ...curlEvent,
+          desktop_upload_connect_hint_v1: "refused",
+          desktop_upload_target_matches_v1: true,
+        });
+      });
+
+      it.each([
+        [
+          "refused",
+          refused,
+          {
+            desktop_upload_connect_hint_v1: "refused",
+            desktop_upload_target_matches_v1: true,
+          },
+        ],
+        [
+          "generic",
+          "curl: (7) Failed to connect to storage.example.com port 443 after 2040 ms: Could not connect to server\r\n",
+          {
+            desktop_upload_connect_hint_v1: "generic",
+            desktop_upload_target_matches_v1: true,
+          },
+        ],
+        [
+          "proxy",
+          "curl: (7) Failed to connect to proxy.example.com port 8080 after 2040 ms: Connection refused\r\n",
+          {
+            desktop_upload_connect_hint_v1: "refused",
+            desktop_upload_target_matches_v1: false,
+          },
+        ],
+        [
+          "unparseable",
+          `private stderr C:\\private\\report-secret.txt ${url}`,
+          { desktop_upload_connect_hint_v1: "unclassified" },
+        ],
+      ])(
+        "labels Desktop curl exit 7 (%s) and keeps the failure",
+        async (_, stderr, fields) => {
+          const { error, serialized, event } = await failUpload(stderr);
+          const local = await failUpload(stderr, { desktop: false });
+
+          expect(event).toEqual({ ...curlEvent, ...fields });
+          expect(local.event).toEqual({ ...curlEvent, sandbox_type: "local" });
+          expect(error).toBeInstanceOf(Error);
+          expect(error).toMatchObject({
+            message: local.error.message,
+            exitCode: 7,
+          });
+          expect(serialized).not.toMatch(
+            /private|secret|example|8080|443|2040|Connection|Could not|Amz/,
+          );
+        },
+      );
+
+      it.each([
+        ["POSIX", { platform: "linux" }, { ...curlEvent, platform: "posix" }],
+        [
+          "PowerShell",
+          { client: "powershell" },
+          { ...commandFailed, http_client: "powershell" },
+        ],
+        ["exit 26", { exitCode: 26 }, { ...curlEvent, exit_code: 26 }],
+      ])("adds no connect fields for %s", async (_, options, expected) => {
+        const { error, event } = await failUpload(refused, options);
+        expect(event).toEqual(expected);
+        expect(error).toMatchObject({ exitCode: expected.exit_code });
+      });
+    });
+
     it.each([6, 28, 35, 124, -1])(
       "measures connectivity once across concurrent failed uploads (exit %s)",
       async (exitCode) => {
