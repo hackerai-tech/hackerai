@@ -366,13 +366,15 @@ describe("saveMessage — is_hidden handling", () => {
   });
 
   it.each([undefined, "trigger_crashed_client_saved", "stop"])(
-    "server completion preserves final content over a client snapshot (existing %s)",
+    "server completion replaces partial content and timing only (existing %s)",
     async (finishReason) => {
       setupExistingMessage(
         makeMessage({
           role: "assistant",
           trigger_run_id: "run-1",
           finish_reason: finishReason,
+          generation_started_at: 1_000,
+          generation_time_ms: 500,
           parts: [{ type: "text", text: "partial" }],
         }),
       );
@@ -384,19 +386,20 @@ describe("saveMessage — is_hidden handling", () => {
         userId: USER_ID,
         role: "assistant",
         triggerRunId: "run-1",
+        generationStartedAt: 900,
+        generationTimeMs: 65_000,
         parts: [{ type: "text", text: "complete" }],
         finishReason: "stop",
       });
       if (finishReason === "stop") {
-        expect(mockCtx.db.patch).not.toHaveBeenCalledWith(
-          expect.anything(),
-          expect.objectContaining({ parts: expect.anything() }),
-        );
+        expect(mockCtx.db.patch).not.toHaveBeenCalled();
       } else {
         expect(mockCtx.db.patch).toHaveBeenCalledWith(
           expect.anything(),
           expect.objectContaining({
             parts: [{ type: "text", text: "complete" }],
+            generation_started_at: 900,
+            generation_time_ms: 65_000,
             finish_reason: "stop",
           }),
         );
@@ -404,11 +407,13 @@ describe("saveMessage — is_hidden handling", () => {
     },
   );
 
-  it("does not let a late client snapshot replace retained server content", async () => {
+  it("does not let a late client snapshot replace server content or timing", async () => {
     setupExistingMessage(
       makeMessage({
         role: "assistant",
         trigger_run_id: "run-1",
+        generation_started_at: 900,
+        generation_time_ms: 65_000,
         parts: [{ type: "text", text: "retained server content" }],
       }),
     );
@@ -421,12 +426,11 @@ describe("saveMessage — is_hidden handling", () => {
       role: "assistant",
       triggerRunId: "run-1",
       clientSnapshot: true,
+      generationStartedAt: 1_000,
+      generationTimeMs: 500,
       parts: [{ type: "text", text: "older browser snapshot" }],
     });
-    expect(mockCtx.db.patch).not.toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ parts: expect.anything() }),
-    );
+    expect(mockCtx.db.patch).not.toHaveBeenCalled();
   });
 
   it("accepts and ignores the retired attestation from older Agent workers", async () => {

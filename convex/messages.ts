@@ -904,14 +904,14 @@ export const saveMessage = mutation({
 
         // The retained server stream is authoritative over an earlier browser
         // snapshot of this same interrupted run. Never replace a final answer.
-        if (
+        const replacesPartialAnswer =
           existingMessage.role === "assistant" &&
           args.triggerRunId &&
           existingMessage.trigger_run_id === args.triggerRunId &&
           !args.clientSnapshot &&
           (!existingMessage.finish_reason ||
-            existingMessage.finish_reason === "trigger_crashed_client_saved")
-        ) {
+            existingMessage.finish_reason === "trigger_crashed_client_saved");
+        if (replacesPartialAnswer) {
           const base = {
             ...existingMessage,
             ...patch,
@@ -939,7 +939,8 @@ export const saveMessage = mutation({
           };
         }
 
-        // Update metrics if provided and not already set
+        // Fill missing metrics. When the server replaces a partial answer,
+        // its timing also supersedes the browser's estimate for that run.
         if (args.model && !existingMessage.model) {
           patch.model = args.model;
         }
@@ -948,13 +949,15 @@ export const saveMessage = mutation({
         }
         if (
           typeof args.generationStartedAt === "number" &&
-          typeof existingMessage.generation_started_at !== "number"
+          (replacesPartialAnswer ||
+            typeof existingMessage.generation_started_at !== "number")
         ) {
           patch.generation_started_at = args.generationStartedAt;
         }
         if (
           typeof args.generationTimeMs === "number" &&
-          typeof existingMessage.generation_time_ms !== "number"
+          (replacesPartialAnswer ||
+            typeof existingMessage.generation_time_ms !== "number")
         ) {
           patch.generation_time_ms = args.generationTimeMs;
         }
