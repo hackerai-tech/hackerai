@@ -757,6 +757,10 @@ describe("sandbox upload preparation failure", () => {
     expect(
       reported(new ChatSDKError("offline:sandbox", privateCause, evidence)),
     ).toMatchObject({ failure_category: "sandbox_offline" });
+
+    const upload = uploadError(evidence);
+    upload.cause = Object.assign(new Error(), { name: "TimeoutError" });
+    expect(reported(upload)).toMatchObject({ failure_category: "timeout" });
   });
 });
 
