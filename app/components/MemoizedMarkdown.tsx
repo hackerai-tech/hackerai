@@ -156,10 +156,17 @@ const MARKDOWN_REMEND: NonNullable<StreamdownProps["remend"]> = {
 // `[^...]`, keeps code with regex classes like `[^"]*` split incrementally.
 const FOOTNOTE_DEFINITION = /^ {0,3}\[\^(?:[^ \t\n\r\\[\]]|\\[^\r\n])+\]:/m;
 
+// Streamdown's splitter can miss an inline `<details>` opening tag (e.g. after
+// a multiline code span) and render the disclosure body as a separate block,
+// so raw HTML parsing never pairs it with `</details>`. Match only the opening
+// tag name followed by HTML whitespace or `>`, so `<detailsfoo>` and ordinary
+// text keep the incremental splitter.
+const DETAILS_OPENING_TAG = /<details[\t\n\f\r >]/i;
+
 const parseMarkdownBlocks: NonNullable<
   StreamdownProps["parseMarkdownIntoBlocksFn"]
 > = (markdown) =>
-  FOOTNOTE_DEFINITION.test(markdown)
+  FOOTNOTE_DEFINITION.test(markdown) || DETAILS_OPENING_TAG.test(markdown)
     ? [markdown]
     : parseMarkdownIntoBlocks(markdown);
 
