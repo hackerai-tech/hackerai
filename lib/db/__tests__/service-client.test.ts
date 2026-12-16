@@ -387,6 +387,87 @@ describe("bounded RPC failure diagnostics", () => {
     },
   );
 
+  describe("Cloudflare DNS error on a signed query", () => {
+    const production = "https://convex.haiusercontent.com";
+    const path = "localSandbox:listConnectionsForBackend";
+    const html =
+      "<html><title>DNS resolution error | convex.haiusercontent.com | Cloudflare</title><h1>Error 1001</h1>PRIVATE_BODY</html>";
+    const observe = async ({
+      origin = production,
+      endpoint = "query",
+      init = request(path),
+      status = 409,
+      failSink = false,
+    }: {
+      origin?: string;
+      endpoint?: string;
+      init?: RequestInit;
+      status?: number;
+      failSink?: boolean;
+    } = {}) => {
+      const info = jest.spyOn(console, "info").mockImplementation(() => {
+        if (failSink) throw new Error("PRIVATE_LOGGER");
+      });
+      const page = new Response(html, {
+        status,
+        headers: { "content-type": "text/html" },
+      });
+      const transport = jest.fn().mockResolvedValue(page);
+      const response = await createServiceFetch(origin, transport)(
+        origin + "/api/" + endpoint,
+        init,
+      );
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(status);
+      expect(await response.text()).toBe(html);
+      expect(JSON.stringify([warning.mock.calls, info.mock.calls])).not.toMatch(
+        /PRIVATE|synthetic-credential/,
+      );
+      return info.mock.calls.map(([line]) => JSON.parse(line));
+    };
+
+    it.each([false, true])(
+      "identifies only the read and preserves the page (sink fails %s)",
+      async (failSink) => {
+        expect(await observe({ failSink })).toStrictEqual([
+          {
+            event: "convex_service_query_dns_error",
+            diagnostic_version: 1,
+            function_name: path,
+          },
+        ]);
+      },
+    );
+    it.each([
+      ["other origin", { origin: deployment }],
+      ["timestamped read", { endpoint: "query_at_ts" }],
+      ["mutation", { endpoint: "mutation" }],
+      ["unknown path", { init: request(path + "V2") }],
+      [
+        "unsigned",
+        {
+          init: {
+            method: "POST",
+            body: JSON.stringify({
+              format: "convex_encoded_json",
+              path,
+              args: [{}],
+            }),
+          },
+        },
+      ],
+      ["non-POST", { init: { ...request(path), method: "PUT" } }],
+      ["another status", { status: 403 }],
+      ["aborted", { init: { ...request(path), signal: AbortSignal.abort() } }],
+      [
+        "Browser read with its own failure receipt",
+        { init: request("browserHandoffs:getForBackend") },
+      ],
+    ] as const)("leaves %s out", async (_, options) => {
+      expect(await observe(options)).toEqual([]);
+    });
+  });
+
   describe("HTTP 520 query observation", () => {
     const production = "https://convex.haiusercontent.com";
     const path = "findingReports:list";

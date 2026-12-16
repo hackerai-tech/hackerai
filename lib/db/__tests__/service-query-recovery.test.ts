@@ -2050,7 +2050,7 @@ describe("the Agent worker's first access check", () => {
       throw unmeasured();
     }));
 
-  describe("on Cloudflare's HTTP 520 page from Production", () => {
+  describe("on Cloudflare error pages from Production", () => {
     const production = "https://convex.haiusercontent.com";
     const TITLE =
       "haiusercontent.com | 520: Web server is returning an unknown error";
@@ -2088,16 +2088,19 @@ describe("the Agent worker's first access check", () => {
         (entry) => entry.event === "convex_service_query_recovery",
       );
     const OBSERVED = "convex_service_query_520_observed";
+    const DNS_ERROR = "convex_service_query_dns_error";
+    const DNS_TITLE =
+      "DNS resolution error | convex.haiusercontent.com | Cloudflare";
     type Observed = { retry_after: boolean; suspension_page_matches: boolean };
     /**
-     * The read's one console.info line for a first 520 the fetch did not
+     * The read's one console.info line for an edge response the fetch did not
      * retry, with exactly these bounded fields, or no line at all.
      */
-    const expectObserved = (fields?: Observed) => {
+    const expectObserved = (fields?: Partial<Observed>, event = OBSERVED) => {
       const lines = (spy: jest.SpyInstance) =>
         spy.mock.calls.filter(([line]) => {
           try {
-            return JSON.parse(String(line))?.event === OBSERVED;
+            return JSON.parse(String(line))?.event === event;
           } catch {
             return false;
           }
@@ -2110,7 +2113,7 @@ describe("the Agent worker's first access check", () => {
           ? [
               [
                 {
-                  event: OBSERVED,
+                  event,
                   diagnostic_version: 1,
                   function_name: SUSPENSION_READ,
                   ...fields,
@@ -2306,17 +2309,6 @@ describe("the Agent worker's first access check", () => {
         () => originPage({ body: `<!--${"x".repeat(70_000)}-->` }),
         mismatched,
       ],
-      [
-        "Cloudflare's 1001 page on HTTP 409",
-        () =>
-          originPage({
-            status: 409,
-            title:
-              "DNS resolution error | convex.haiusercontent.com | Cloudflare",
-            body: "<h1>Error 1001</h1>",
-          }),
-        undefined,
-      ],
     ])(
       "sends the first check once after %s",
       async (_label, page, observed) => {
@@ -2330,6 +2322,40 @@ describe("the Agent worker's first access check", () => {
         expect(recoveries()).toEqual([]);
         // Only HTTP 520 is observed; a near miss reports the exact matcher.
         expectObserved(observed);
+      },
+    );
+
+    it.each([
+      ["Cloudflare's DNS 1001 page", {}, true],
+      ["another title", { title: `${DNS_TITLE} (cached)` }, false],
+      ["another heading", { body: "<h1>Error 10010</h1>" }, false],
+    ])(
+      "reports %s on HTTP 409 by name only, without a retry",
+      async (_label, change, reported) => {
+        const { title, body } = {
+          title: DNS_TITLE,
+          body: "<h1>Error 1001</h1>",
+          ...change,
+        };
+        const page = () =>
+          new Response(
+            `<!doctype html><html><title>${title}</title><body>${body}</body></html>`,
+            { status: 409, headers: { "content-type": "text/html" } },
+          );
+        const fetch = edge(firstThenValue(null, page));
+        let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+        await inRun(async (stop) => {
+          outcome = await settle(firstCheck(stop.controller.signal));
+        });
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(recoveries()).toEqual([]);
+        // The SDK still receives the page itself as the failure.
+        expect(outcome).toMatchObject({
+          status: "rejected",
+          reason: { message: await page().text() },
+        });
+        expectObserved();
+        expectObserved(reported ? {} : undefined, DNS_ERROR);
       },
     );
 
@@ -2688,6 +2714,12 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
         reason: "cloudflare_1001_http_409",
       }),
     ]);
+    // Browser reads keep their own receipts, without a DNS error line.
+    expect(
+      jsonEvents().filter(
+        (entry) => entry.event === "convex_service_query_dns_error",
+      ),
+    ).toEqual([]);
     expect(
       JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
     ).not.toContain(secret);

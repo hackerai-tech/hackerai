@@ -1,4 +1,5 @@
 import {
+  reportQueryDnsError,
   reportUnrecoveredQuery520,
   reserveEdgeResponseRecovery,
   reserveServiceQueryRecovery,
@@ -450,6 +451,9 @@ export function createServiceFetch(
         if (recovery) received = await retry(recovery.attempt, recovery.reason);
         else if (statusCode === 520 && secret)
           reportUnrecoveredQuery520(url, functionName, received);
+        // Browser reads already emit a named 4xx receipt at headers.
+        else if (statusCode === 409 && secret && !browserHandoffRead)
+          reportQueryDnsError(url, functionName, received);
       }
     } finally {
       clearTimeout(pendingWarning);
