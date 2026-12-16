@@ -138,16 +138,61 @@ export async function GET(
         });
 
         // Abort on client disconnect (tab close, network error, etc.)
-        req.signal.addEventListener("abort", () => abortController.abort(), {
-          once: true,
-        });
+        const onRequestAbort = () => abortController.abort();
+        if (req.signal?.aborted) {
+          abortController.abort();
+        } else {
+          req.signal?.addEventListener("abort", onRequestAbort, {
+            once: true,
+          });
+        }
 
         // Abort on explicit stop button click (via Redis pub/sub or polling)
-        const cancellationSubscriber = await createCancellationSubscriber({
-          chatId,
-          abortController,
-          onStop: () => {},
-        });
+        let cancellationSubscriber: Awaited<
+          ReturnType<typeof createCancellationSubscriber>
+        >;
+        try {
+          cancellationSubscriber = await createCancellationSubscriber({
+            chatId,
+            abortController,
+            onStop: () => {},
+          });
+        } catch (error) {
+          preemptiveTimeout.clear();
+          req.signal?.removeEventListener("abort", onRequestAbort);
+          await reader.cancel().catch(() => undefined);
+          try {
+            reader.releaseLock();
+          } catch {
+            // Ignore already-released lock.
+          }
+          throw error;
+        }
+
+        let cleanedUp = false;
+        const cleanup = async ({ cancelReader }: { cancelReader: boolean }) => {
+          if (cleanedUp) return;
+          cleanedUp = true;
+          preemptiveTimeout.clear();
+          req.signal?.removeEventListener("abort", onRequestAbort);
+          if (cancelReader) {
+            try {
+              await reader.cancel();
+            } catch {
+              // Ignore cancel errors on already-closed/errored upstream streams.
+            }
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            // Lock may already be released.
+          }
+          try {
+            await cancellationSubscriber.stop();
+          } catch {
+            // Best-effort cleanup of pub/sub or polling timer.
+          }
+        };
 
         let pendingFirstDelivered = false;
 
@@ -160,30 +205,39 @@ export async function GET(
                 return;
               }
 
-              // Create a promise that rejects on abort
+              // Race between read and abort, detaching the per-chunk abort
+              // listener as soon as the race settles so long streams do not
+              // retain O(chunks) listeners on abortController.signal.
+              let onAbort: (() => void) | undefined;
               const abortPromise = new Promise<never>((_, reject) => {
                 if (abortController.signal.aborted) {
                   reject(new DOMException("Aborted", "AbortError"));
                   return;
                 }
-                abortController.signal.addEventListener(
-                  "abort",
-                  () => reject(new DOMException("Aborted", "AbortError")),
-                  { once: true },
-                );
+                onAbort = () =>
+                  reject(new DOMException("Aborted", "AbortError"));
+                abortController.signal.addEventListener("abort", onAbort, {
+                  once: true,
+                });
               });
 
-              // Race between read and abort
-              const { done, value } = await Promise.race([
-                reader.read(),
-                abortPromise,
-              ]);
+              const readPromise = reader.read();
+              void readPromise.catch(() => undefined);
 
-              if (done) {
-                preemptiveTimeout.clear();
+              let readResult: ReadableStreamReadResult<unknown>;
+              try {
+                readResult = await Promise.race([readPromise, abortPromise]);
+              } finally {
+                if (onAbort) {
+                  abortController.signal.removeEventListener("abort", onAbort);
+                }
+              }
+
+              if (readResult.done) {
+                await cleanup({ cancelReader: false });
                 controller.close();
               } else {
-                controller.enqueue(value);
+                controller.enqueue(readResult.value);
               }
             } catch (error) {
               const isPreemptive = preemptiveTimeout.isPreemptive();
@@ -200,7 +254,7 @@ export async function GET(
                 });
               }
 
-              preemptiveTimeout.clear();
+              await cleanup({ cancelReader: true });
 
               if (
                 error instanceof DOMException &&
@@ -225,9 +279,7 @@ export async function GET(
             if (isPreemptive) {
               phLogger.info("Stream route cancel called", { userId, chatId });
             }
-            preemptiveTimeout.clear();
-            reader.cancel();
-            cancellationSubscriber.stop();
+            await cleanup({ cancelReader: true });
             if (isPreemptive) {
               // Await so the serverless runtime doesn't tear down before flush.
               await phLogger.flush();

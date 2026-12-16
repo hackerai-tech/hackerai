@@ -10,20 +10,26 @@ export async function waitForAgentUiStream(
 ): Promise<void> {
   // Trigger tees output to its remote writer and this local consumer. Leaving
   // the consumer unread retains every chunk for the lifetime of a long run.
-  // Drain only that copy; remote delivery must still confirm completion.
+  // Always drain the local copy to completion even if the remote realtime
+  // writer fails mid-run so onFinish callbacks (message persistence and final
+  // usage settlement) finish before caller teardown runs.
+  const localDrain = consumeStream({
+    stream: pipe.stream,
+    onError: (error) => {
+      throw error;
+    },
+  });
   const remoteCompletion = pipe.waitUntilComplete();
-  try {
-    await Promise.all([
-      consumeStream({
-        stream: pipe.stream,
-        onError: (error) => {
-          throw error;
-        },
-      }),
-      remoteCompletion,
-    ]);
-  } catch (error) {
-    await remoteCompletion.catch(() => undefined);
-    throw error;
+
+  const [localResult, remoteResult] = await Promise.allSettled([
+    localDrain,
+    remoteCompletion,
+  ]);
+
+  if (localResult.status === "rejected") {
+    throw localResult.reason;
+  }
+  if (remoteResult.status === "rejected") {
+    throw remoteResult.reason;
   }
 }

@@ -1571,18 +1571,18 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     const heartbeatWrapperIdx = taskSrc.indexOf(
       "const withAgentLongStreamHeartbeat",
     );
-    const immediateModelHeartbeatIdx = taskSrc.indexOf(
-      'safeEnqueue(createAgentLongHeartbeatPart("model_stream"))',
+    const heartbeatStreamHelperIdx = taskSrc.indexOf(
+      "createAgentLongHeartbeatStream({",
       heartbeatWrapperIdx,
     );
-    const readerLoopIdx = taskSrc.indexOf(
-      "void (async () =>",
-      heartbeatWrapperIdx,
+    const modelHeartbeatFactoryIdx = taskSrc.indexOf(
+      'createAgentLongHeartbeatPart("model_stream")',
+      heartbeatStreamHelperIdx,
     );
 
     expect(heartbeatWrapperIdx).toBeGreaterThan(-1);
-    expect(immediateModelHeartbeatIdx).toBeGreaterThan(heartbeatWrapperIdx);
-    expect(readerLoopIdx).toBeGreaterThan(immediateModelHeartbeatIdx);
+    expect(heartbeatStreamHelperIdx).toBeGreaterThan(heartbeatWrapperIdx);
+    expect(modelHeartbeatFactoryIdx).toBeGreaterThan(heartbeatStreamHelperIdx);
   });
 
   test("sanitizes every model stream chunk before the final Trigger realtime pipe", () => {
