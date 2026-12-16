@@ -927,6 +927,70 @@ describe("automatic continuation after a Desktop comes back", () => {
     },
   );
 
+  it("allows a worker racing its start receipt, then rejects a different run or chat owner", async () => {
+    const current = (runId = "run_continued") =>
+      call(api.agentLocalAutoContinues.isCurrentForWorker, {
+        serviceKey: "service-key",
+        userId: "owner",
+        chatId: "chat",
+        stoppedRunId: "run_stopped",
+        runId,
+      });
+    await recordStop();
+    let beforeReceipt: unknown;
+    startAgent.mockImplementationOnce(async () => {
+      beforeReceipt = await current();
+      return startedRun();
+    });
+    await report();
+    expect(beforeReceipt).toBe(true);
+    expect(await current("run_unrelated")).toBe(false);
+    tables.chats[0].active_trigger_run_id = "run_newer";
+    expect(await current()).toBe(false);
+  });
+
+  it("abandons an already started continuation when a newer request wins before model input", async () => {
+    const { prepareAgentResumeMessages } =
+      await import("@/trigger/agent-resume-messages");
+    await recordStop();
+    await report();
+    expect(startAgent).toHaveBeenCalledTimes(1);
+    tables.chats[0].active_trigger_run_id = "run_continued";
+    messageSince("user");
+    Object.assign(tables.messages.at(-1)!, {
+      id: localAutoContinueMessageId("run_stopped"),
+      is_hidden: true,
+    });
+    const resume = {
+      userId: "owner",
+      chatId: "chat",
+      isAutoContinue: true,
+      localAutoContinueOfRunId: "run_stopped",
+    };
+    const work = { id: "work", role: "assistant" as const, parts: [] };
+    // The history reader omits the hidden message. Our own turn is safe.
+    const current = await prepareAgentResumeMessages(
+      [work],
+      resume,
+      "run_continued",
+    );
+    expect(current?.at(-1)?.id).toBe(localAutoContinueMessageId("run_stopped"));
+    messageSince("user", now + 2);
+    const newer = {
+      id: tables.messages.at(-1)!.id as string,
+      role: "user" as const,
+      parts: [],
+    };
+    // The stale worker must not answer the new request or revive the old one.
+    expect(
+      await prepareAgentResumeMessages([work, newer], resume, "run_continued"),
+    ).toBeNull();
+    // Also covers a send committed after the worker fetched its history.
+    expect(
+      await prepareAgentResumeMessages([work], resume, "run_continued"),
+    ).toBeNull();
+  });
+
   it("does not continue after the user saved a message, even if cancelling failed", async () => {
     await recordStop();
     // The start route saved the user's message, but its cancellation write

@@ -3815,11 +3815,18 @@ export const agentLongTask = task({
               );
             }
 
-            finalMessages = prepareAgentResumeMessages(
+            const resumed = await prepareAgentResumeMessages(
               finalMessages,
               payload,
+              ctx.run.id,
               chat?.finish_reason,
             );
+            if (resumed === null) {
+              // Use the normal preparation cancellation path for refunds and cleanup.
+              stopSignal.abort("local_continuation_superseded");
+              throw userStopSignal.signal.reason;
+            }
+            finalMessages = resumed;
 
             const noteInjectionOpts = {
               userId,

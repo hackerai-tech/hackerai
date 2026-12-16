@@ -1,5 +1,6 @@
 type DirectStopSource =
   | "local_connection_lost"
+  | "local_continuation_superseded"
   | "browser_ownership_lost"
   | "browser_handoff_abandoned"
   | "wait_for_user"

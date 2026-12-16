@@ -20,6 +20,7 @@ import {
   LOCAL_AUTO_CONTINUE_MAX_STOP_AGE_MS,
   LOCAL_AUTO_CONTINUE_START_LEASE_MS,
   localAutoContinueCapAllows,
+  localAutoContinueMessageId,
   localAutoContinueSandboxPreference,
   localAutoContinueStopEligibility,
   type LocalAutoContinueReason,
@@ -208,15 +209,24 @@ const sameSignInSession = (
  * after this stop released it. Read from the messages themselves, so a user
  * action holds even when its cancellation write or its run start failed.
  */
-async function userMessagedSince(ctx: Ctx, row: Row) {
+async function userMessagedSince(ctx: Ctx, row: Row, ownHiddenId?: string) {
   const since = row.chat_finished_at ?? row.stopped_at;
+  const limit = 20;
   const newer = await ctx.db
     .query("messages")
     .withIndex("by_chat_id", (q) =>
       q.eq("chat_id", row.chat_id).gt("_creationTime", since),
     )
-    .take(20);
-  return newer.some((message) => message.role === "user");
+    .take(limit);
+  // A full page cannot prove that no later user action exists.
+  return (
+    newer.length === limit ||
+    newer.some(
+      (message) =>
+        message.role === "user" &&
+        !(message.is_hidden && message.id === ownHiddenId),
+    )
+  );
 }
 
 /** Whether the chat's recent automatic starts leave room for one more. */
@@ -811,6 +821,47 @@ export const cancelForChat = mutation({
       }
     }
     return { cancelled, running };
+  },
+});
+
+/** Recheck after the worker reads history, which omits the hidden turn.
+ * A send or manual resume wins even if its own dispatch never succeeded. */
+export const isCurrentForWorker = query({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    chatId: v.string(),
+    stoppedRunId: v.string(),
+    runId: v.string(),
+  },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const row = await rowFor(ctx, args.stoppedRunId);
+    if (!row || row.user_id !== args.userId || row.chat_id !== args.chatId)
+      return false;
+    // Trigger can run before the start route finishes associating its handle.
+    if (row.state === "starting") {
+      if (
+        row.claimed_at === undefined ||
+        Date.now() - row.claimed_at > LOCAL_AUTO_CONTINUE_START_LEASE_MS
+      )
+        return false;
+    } else if (row.state !== "started" || row.continued_run_id !== args.runId)
+      return false;
+    const chat = await getOwnedChat(ctx, args.chatId, args.userId);
+    if (
+      !chat ||
+      chat.canceled_at !== undefined ||
+      (chat.active_trigger_run_id !== undefined &&
+        chat.active_trigger_run_id !== args.runId)
+    )
+      return false;
+    return !(await userMessagedSince(
+      ctx,
+      row,
+      localAutoContinueMessageId(row.stopped_run_id),
+    ));
   },
 });
 
