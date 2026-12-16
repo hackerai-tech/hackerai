@@ -299,15 +299,11 @@ const buildDeepSeekCompactionProviderOptions = (
       ...(preservePrefix && Array.isArray(openrouter.plugins)
         ? { plugins: openrouter.plugins }
         : {}),
-      // Keep the captured route and reasoning mode for a warm request. Cold
-      // summaries retain their low-effort policy and independent retry chain.
       ...(preservePrefix && Array.isArray(openrouter.models)
         ? { models: openrouter.models }
         : {}),
-      reasoning:
-        preservePrefix && openrouter.reasoning
-          ? openrouter.reasoning
-          : { enabled: true, effort: "low" },
+      // The summary has its own deadline even when it reuses the Agent prefix.
+      reasoning: { enabled: true, effort: "low" },
       provider: incomingProvider
         ? { ...incomingProvider, data_collection: "deny" }
         : {
