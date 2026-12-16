@@ -4501,12 +4501,14 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                     receipt,
                   );
                 } else {
-                  // Output-protocol facts only: neither says the terminal
-                  // ACK was delivered or that the HTTP request was authorized.
+                  // This command inherits the sandbox cwd. Presence does
+                  // not establish whether the directory exists on Desktop.
                   phLogger.info(
                     "desktop_attachment_download_terminal_error_receipt",
                     {
                       ...receipt,
+                      cwd_supplied_v1:
+                        typeof this.workingDirectory === "string",
                       acknowledged_output: commandReceipt.acknowledgedOutput,
                       terminal_ack_published:
                         commandReceipt.terminalAckPublished,
@@ -4698,6 +4700,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   command_sha256: createHash("sha256")
                     .update(receipt.commandId)
                     .digest("hex"),
+                  cwd_supplied_v1: typeof this.workingDirectory === "string",
                   acknowledged_output: receipt.acknowledgedOutput,
                   terminal_ack_published: receipt.terminalAckPublished,
                   native_timeout_ack_published:

@@ -8299,6 +8299,7 @@ describe("CentrifugoSandbox", () => {
       runId?: string | null;
       commandId?: string;
       acknowledged?: boolean;
+      workingDirectory?: string;
     };
     let warn: jest.SpyInstance;
     beforeEach(() => {
@@ -8312,6 +8313,7 @@ describe("CentrifugoSandbox", () => {
       acknowledged: boolean,
       nativeTimeout = false,
       stopUnconfirmed = false,
+      cwdSupplied = false,
     ) => [
       EVENT,
       {
@@ -8322,6 +8324,7 @@ describe("CentrifugoSandbox", () => {
         terminal_ack_published: acknowledged,
         native_timeout_ack_published: nativeTimeout,
         stop_unconfirmed: stopUnconfirmed,
+        cwd_supplied_v1: cwdSupplied,
       },
     ];
 
@@ -8346,7 +8349,7 @@ describe("CentrifugoSandbox", () => {
           },
         },
         defaultConfig,
-        undefined,
+        options.workingDirectory,
         runId,
       );
       Object.assign(sandbox, {
@@ -8546,6 +8549,42 @@ describe("CentrifugoSandbox", () => {
         expect(receipts()).toHaveLength(1);
         expect(failureOf(joined.error)).toEqual(failureOf(plain.error));
         expect(joined.commands).toEqual(plain.commands);
+      },
+    );
+
+    it.each([
+      [
+        "a POSIX spawn failure",
+        "Failed to spawn: /bin/bash (os error 2)",
+        false,
+      ],
+      ["an acknowledged native timeout", TIMEOUT, true],
+    ] as const)(
+      "reports only that a directory was supplied for %s",
+      async (_case, message, acknowledged) => {
+        const PRIVATE_DIR = "/Users/PRIVATE_USER/project";
+        const dispatchedCwd = () =>
+          jest.mocked(authorizeDesktopOperation).mock.calls.at(-1)?.[2].cwd;
+        const plain = await upload([errorFrame(message)], {
+          acknowledged,
+          runId: "run-probe-test",
+          workingDirectory: PRIVATE_DIR,
+        });
+        expect(receipts()).toEqual([]);
+        expect(dispatchedCwd()).toBe(PRIVATE_DIR);
+        const joined = await upload([errorFrame(message)], {
+          acknowledged,
+          workingDirectory: PRIVATE_DIR,
+        });
+        expect(dispatchedCwd()).toBe(PRIVATE_DIR);
+        expect(joined.commands).toEqual(plain.commands);
+        expect(failureOf(joined.error)).toEqual(failureOf(plain.error));
+        expect(receipts()).toStrictEqual([
+          receipt(acknowledged, message === TIMEOUT, false, true),
+        ]);
+        expect(JSON.stringify(receipts())).not.toMatch(
+          /PRIVATE|Users|project|bash|os error/,
+        );
       },
     );
 
@@ -11098,6 +11137,7 @@ describe("CentrifugoSandbox", () => {
     const terminalErrorReceipt = (
       acknowledgedOutput: boolean,
       terminalAckPublished = acknowledgedOutput,
+      cwdSupplied = false,
     ) => [
       "desktop_attachment_download_terminal_error_receipt",
       {
@@ -11105,6 +11145,7 @@ describe("CentrifugoSandbox", () => {
         trigger_run_id: RECEIPT_RUN_ID,
         command_sha256: RECEIPT_COMMAND_SHA256,
         http_client: "curl",
+        cwd_supplied_v1: cwdSupplied,
         acknowledged_output: acknowledgedOutput,
         terminal_ack_published: terminalAckPublished,
       },
@@ -11116,6 +11157,7 @@ describe("CentrifugoSandbox", () => {
       runId: string,
       client: "curl" | "powershell" = "curl",
       platform = "win32",
+      workingDirectory?: string,
     ) {
       crypto.randomUUID = jest.fn(() => RECEIPT_COMMAND_ID) as any;
       const preparedDownload = "powershell -File synthetic-transfer.ps1";
@@ -11129,6 +11171,7 @@ describe("CentrifugoSandbox", () => {
         isDownload,
         true,
         runId,
+        workingDirectory,
       );
       const cleanup = jest.fn().mockResolvedValue(undefined);
       if (client === "powershell") {
@@ -11162,6 +11205,7 @@ describe("CentrifugoSandbox", () => {
       expect(commands.filter(isDownload)).toHaveLength(1);
       // Receipt correlation never reaches the attachment error or metadata.
       const surfaced = JSON.stringify([context, (failure as Error).message]);
+      expect(surfaced).not.toContain("cwd_supplied_v1");
       expect(surfaced).not.toContain(RECEIPT_COMMAND_ID);
       expect(surfaced).not.toContain(RECEIPT_COMMAND_SHA256.slice(0, 12));
       return { failure, context, cleanup };
@@ -11239,6 +11283,22 @@ describe("CentrifugoSandbox", () => {
         expect(timeoutReceipts()).toEqual([]);
       },
     );
+
+    it("reports only directory presence on a failed Desktop download launch", async () => {
+      await failDownloadWith(
+        true,
+        true,
+        "Failed to spawn: No such file or directory (os error 2)",
+        RECEIPT_RUN_ID,
+        "curl",
+        "linux",
+        "/PRIVATE_PROJECT",
+      );
+      expect(terminalErrorReceipts()).toStrictEqual([
+        terminalErrorReceipt(true, true, true),
+      ]);
+      expect(timeoutReceipts()).toEqual([]);
+    });
 
     it("does not join a final -1 result without a receiver receipt", async () => {
       const { sandbox } = sandboxFor(
