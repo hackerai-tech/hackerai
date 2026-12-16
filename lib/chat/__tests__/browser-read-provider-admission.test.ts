@@ -40,6 +40,8 @@ import {
   appendAgentFinishContinuationLimit,
   appendProviderEmptyResponseFailure,
   classifyAgentRetryFinalization,
+  emptyRetryOutputBucket,
+  emptyRetryReasoningShare,
   decideProviderRecovery,
   hasUncertainProviderToolOutcome,
   isTerminalEmptyAssistantResponse,
@@ -1523,6 +1525,57 @@ describe("Agent finish continuation terminal reporting", () => {
       ),
       "retry completion diagnostic",
     ).initializer,
+  );
+
+  it.each(["stop", "error", "aborted"] as const)(
+    "logs only bounded final step usage for an empty retry (%s)",
+    (finish) => {
+      const info = jest.fn();
+      const result = classify({
+        budgetTerminal: () => false,
+        state: {
+          streamFinishReason: finish === "error" ? "error" : "stop",
+          streamUsage: {
+            outputTokens: 12345,
+            outputTokenDetails: { reasoningTokens: 12345 },
+            raw: "PRIVATE",
+          },
+        },
+        isTrustedBrowserHandoffReadFailure,
+        classifyAgentRetryFinalization,
+        stripAgentLongHeartbeatParts,
+        emptyRetryOutputBucket,
+        emptyRetryReasoningShare,
+        triggerLogger: { info },
+        retryMessages: [
+          {
+            role: "assistant",
+            parts: [{ type: "reasoning", text: "PRIVATE" }],
+          },
+        ],
+        finishContinuationAttempted: true,
+        retryAborted: finish === "aborted",
+        userStopSignal: running,
+      });
+      if (finish !== "stop") {
+        expect(info).not.toHaveBeenCalled();
+        return;
+      }
+      expect(result).toBe("terminal_empty");
+      expect(info.mock.calls).toStrictEqual([
+        [
+          "Agent retry stopped without an answer",
+          {
+            event: "agent_retry_terminal_empty",
+            diagnostic_version: 1,
+            finish_continuation_attempted: true,
+            shape: "reasoning",
+            final_step_output_tokens_v1: "lt_32k",
+            final_step_sdk_reasoning_share_v1: "all",
+          },
+        ],
+      ]);
+    },
   );
 
   it.each([

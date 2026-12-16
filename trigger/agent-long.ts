@@ -365,6 +365,7 @@ import {
   appendProviderEmptyResponseFailure,
   classifyAgentRetryFinalization,
   emptyRetryOutputBucket,
+  emptyRetryReasoningShare,
   decideProviderRecovery,
   detectAssistantContentLoopFromParts,
   getProviderOutputDiagnostics,
@@ -4932,6 +4933,8 @@ export const agentLongTask = task({
                             final_step_output_tokens_v1: emptyRetryOutputBucket(
                               state.streamUsage,
                             ),
+                            final_step_sdk_reasoning_share_v1:
+                              emptyRetryReasoningShare(state.streamUsage),
                           },
                         );
                       },
