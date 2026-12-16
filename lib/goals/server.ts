@@ -51,6 +51,22 @@ export async function assertGoalExecutionAllowed(
     fresh.subscription !== payload.subscription ||
     fresh.organizationId !== payload.organizationId
   ) {
+    try {
+      console.warn(
+        JSON.stringify({
+          event: "goal_execution_denied",
+          diagnostic_version: 1,
+          reason:
+            fresh.subscription === "free"
+              ? "fresh_free"
+              : fresh.subscription !== payload.subscription
+                ? "subscription_changed"
+                : "organization_changed",
+        }),
+      );
+    } catch {
+      // Logging must never replace the access denial.
+    }
     throw new ChatSDKError(
       "forbidden:chat",
       "Goal access or subscription changed. Review saved progress and resume after refreshing your account.",

@@ -6,9 +6,12 @@ jest.mock("@/lib/suspensions", () => ({
   assertUserCanMakeCostIncurringRequest: jest.fn(),
 }));
 jest.mock("@/app/posthog", () => ({ __esModule: true, default: jest.fn() }));
+jest.mock("../analytics", () => ({ captureGoalLifecycle: jest.fn() }));
 import { getCurrentAgentEntitlementContext } from "@/lib/db/actions";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
 import PostHogClient from "@/app/posthog";
+import { ChatSDKError } from "@/lib/errors";
+import { captureGoalLifecycle } from "../analytics";
 import { assertGoalExecutionAllowed } from "../server";
 
 const payload = {
@@ -17,8 +20,11 @@ const payload = {
   organizationId: "org",
   subscription: "pro" as const,
 };
+let warn: jest.SpyInstance;
+afterEach(() => warn.mockRestore());
 beforeEach(() => {
   jest.resetAllMocks();
+  warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
   jest.mocked(getCurrentAgentEntitlementContext).mockResolvedValue({
     subscription: "pro",
     organizationId: "org",
@@ -46,6 +52,7 @@ test("fails closed when the entitlement action fails", async () => {
   await expect(assertGoalExecutionAllowed(payload)).rejects.toThrow(
     "unavailable",
   );
+  expect(warn).not.toHaveBeenCalled();
   expect(PostHogClient).not.toHaveBeenCalled();
 });
 test("keeps suspension ahead of goal entitlement reads", async () => {
@@ -55,6 +62,7 @@ test("keeps suspension ahead of goal entitlement reads", async () => {
   await expect(assertGoalExecutionAllowed(payload)).rejects.toThrow(
     "suspended",
   );
+  expect(warn).not.toHaveBeenCalled();
   expect(getCurrentAgentEntitlementContext).not.toHaveBeenCalled();
 });
 
@@ -68,6 +76,7 @@ test.each(["pro", "pro-plus", "ultra", "team"] as const)(
     await expect(
       assertGoalExecutionAllowed({ ...payload, subscription }),
     ).resolves.toBeUndefined();
+    expect(warn).not.toHaveBeenCalled();
     expect(PostHogClient).not.toHaveBeenCalled();
   },
 );
@@ -85,4 +94,77 @@ test("rejects a free run even when its submitted entitlement matches", async () 
   await expect(
     assertGoalExecutionAllowed({ ...payload, subscription: "free" }),
   ).rejects.toThrow();
+});
+
+describe("goal execution denial diagnostic", () => {
+  const DENIAL_CAUSE =
+    "Goal access or subscription changed. Review saved progress and resume after refreshing your account.";
+  const secretPayload = {
+    userId: "user-secret-1",
+    chatId: "chat-secret-2",
+    organizationId: "org-secret-3",
+    subscription: "pro" as const,
+  };
+  const expectForbidden = (run: Promise<unknown>) =>
+    expect(run).rejects.toMatchObject({
+      constructor: ChatSDKError,
+      type: "forbidden",
+      surface: "chat",
+      cause: DENIAL_CAUSE,
+    });
+
+  // Include overlapping mismatches to pin first-failure precedence.
+  test.each([
+    ["fresh_free", "pro", { subscription: "free", organizationId: "org-x" }],
+    [
+      "fresh_free",
+      "free",
+      { subscription: "free", organizationId: "org-secret-3" },
+    ],
+    [
+      "subscription_changed",
+      "ultra",
+      { subscription: "pro", organizationId: "org-x" },
+    ],
+    [
+      "subscription_changed",
+      "pro",
+      { subscription: "ultra", organizationId: "org-secret-3" },
+    ],
+    [
+      "organization_changed",
+      "pro",
+      { subscription: "pro", organizationId: "org-x" },
+    ],
+  ] as const)(
+    "logs only the %s reason and keeps the denial",
+    async (reason, subscription, fresh) => {
+      jest.mocked(getCurrentAgentEntitlementContext).mockResolvedValue(fresh);
+      await expectForbidden(
+        assertGoalExecutionAllowed({ ...secretPayload, subscription }),
+      );
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(expect.any(String));
+      const [line] = warn.mock.calls[0];
+      expect(JSON.parse(line)).toStrictEqual({
+        event: "goal_execution_denied",
+        diagnostic_version: 1,
+        reason,
+      });
+      expect(line).not.toMatch(/secret|org-x/);
+      expect(PostHogClient).not.toHaveBeenCalled();
+      expect(captureGoalLifecycle).not.toHaveBeenCalled();
+    },
+  );
+
+  test("a throwing logger cannot change the denial", async () => {
+    jest
+      .mocked(getCurrentAgentEntitlementContext)
+      .mockResolvedValue({ subscription: "free", organizationId: "org" });
+    warn.mockImplementation(() => {
+      throw new Error("logger down");
+    });
+    await expectForbidden(assertGoalExecutionAllowed(payload));
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
 });
