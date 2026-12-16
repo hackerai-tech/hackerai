@@ -387,6 +387,95 @@ describe("bounded RPC failure diagnostics", () => {
     },
   );
 
+  describe("HTTP 520 query observation", () => {
+    const production = "https://convex.haiusercontent.com";
+    const path = "findingReports:list";
+    const observe = async ({
+      origin = production,
+      endpoint = "query",
+      init = request(path),
+      status = 520,
+      retryAfter,
+      unreadable = false,
+      loggerFails = false,
+    }: {
+      origin?: string;
+      endpoint?: string;
+      init?: RequestInit;
+      status?: number;
+      retryAfter?: string;
+      unreadable?: boolean;
+      loggerFails?: boolean;
+    } = {}) => {
+      const info = jest.spyOn(console, "info").mockImplementation(() => {
+        if (loggerFails) throw new Error("PRIVATE_LOGGER");
+      });
+      const page = new Response("PRIVATE_BODY", { status });
+      if (retryAfter !== undefined) page.headers.set("Retry-After", retryAfter);
+      if (unreadable)
+        jest.spyOn(page.headers, "has").mockImplementation(() => {
+          throw new Error("PRIVATE_HEADER");
+        });
+      const transport = jest.fn().mockResolvedValue(page);
+      const response = await createServiceFetch(origin, transport)(
+        origin + "/api/" + endpoint,
+        init,
+      );
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(status);
+      expect(await response.text()).toBe("PRIVATE_BODY");
+      expect(diagnostics()).toHaveLength(1);
+      expect(JSON.stringify([warning.mock.calls, info.mock.calls])).not.toMatch(
+        /PRIVATE|synthetic-credential/,
+      );
+      return info.mock.calls.map(([line]) => JSON.parse(line));
+    };
+    it.each([undefined, "", "PRIVATE_GUIDANCE"])(
+      "keeps only Retry-After presence for schedules (%p)",
+      async (retryAfter) => {
+        expect(await observe({ retryAfter })).toStrictEqual([
+          {
+            event: "convex_service_query_520_observed",
+            diagnostic_version: 1,
+            function_name: path,
+            retry_after: retryAfter !== undefined,
+          },
+        ]);
+      },
+    );
+    it.each([
+      ["other deployment", { origin: deployment }],
+      ["mutation", { endpoint: "mutation" }],
+      ["timestamped query", { endpoint: "query_at_ts" }],
+      ["other function", { init: request(path + "V2") }],
+      [
+        "unsigned",
+        {
+          init: {
+            method: "POST",
+            body: JSON.stringify({
+              format: "convex_encoded_json",
+              path,
+              args: [{}],
+            }),
+          },
+        },
+      ],
+      ["wrong method", { init: { ...request(path), method: "PUT" } }],
+      ["different status", { status: 502 }],
+      [
+        "aborted request",
+        { init: { ...request(path), signal: AbortSignal.abort() } },
+      ],
+      ["unreadable header", { unreadable: true }],
+    ] as const)("omits the observation for %s", async (_, options) => {
+      expect(await observe(options)).toEqual([]);
+    });
+    it("preserves the 520 when the diagnostic sink fails", async () => {
+      expect(await observe({ loggerFails: true })).toHaveLength(1);
+    });
+  });
+
   describe("signed query HTTP 503 edge header presence", () => {
     const keys = ["query_503_retry_after_v1", "query_503_cf_mitigated_v1"];
     const both = {
