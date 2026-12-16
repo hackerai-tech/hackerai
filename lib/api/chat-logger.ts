@@ -992,12 +992,14 @@ export function createChatLogger(config: ChatLoggerConfig) {
       const normalizedProviderContext = {
         ...(browserHandoffRead && {
           selected_model: undefined,
-          response_model: undefined,
           requested_model_slug: undefined,
           model_provider_slug: undefined,
         }),
         // Clear response-level attribution inherited from diagnostic context.
         // A previous successful step does not identify this failed call.
+        response_model: nonEmptyString(
+          openRouterMetadata.openrouter_selected_model,
+        ),
         provider_name: attributedProviderName,
         provider_name_source: attributedProviderName
           ? "openrouter_error_metadata"
