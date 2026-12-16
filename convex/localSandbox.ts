@@ -1000,3 +1000,52 @@ export const listConnectionsForBackend = query({
     return connectionsWithHeartbeats(ctx.db, args.userId);
   },
 });
+
+// A reload can tear down the relay before the page's unload notice arrives.
+// Confirm replacement without exposing the launch or sign-in binding. This
+// retires the old run only. The new page must still pass normal readiness gates.
+export const isDesktopPageReplacedForBackend = query({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    connectionId: v.string(),
+  },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const old = await ctx.db
+      .query("local_sandbox_connections")
+      .withIndex("by_connection_id", (q) =>
+        q.eq("connection_id", args.connectionId),
+      )
+      .unique();
+    if (
+      !old ||
+      old.user_id !== args.userId ||
+      old.registration_origin !== "desktop" ||
+      old.status !== "disconnected" ||
+      old.disconnect_reason !== "desktop_kicked_by_new_session" ||
+      !old.environment_id ||
+      !old.native_launch_id ||
+      old.native_page_generation === undefined ||
+      !old.auth_session_binding
+    )
+      return false;
+    const generation = old.native_page_generation;
+    const active = await ctx.db
+      .query("local_sandbox_connections")
+      .withIndex("by_user_and_status", (q) =>
+        q.eq("user_id", args.userId).eq("status", "connected"),
+      )
+      .collect();
+    return active.some(
+      (row) =>
+        row.registration_origin === "desktop" &&
+        row.environment_id === old.environment_id &&
+        row.native_launch_id === old.native_launch_id &&
+        row.native_page_generation !== undefined &&
+        row.native_page_generation > generation &&
+        sameAuthSession(row.auth_session_binding, old.auth_session_binding),
+    );
+  },
+});
