@@ -3175,6 +3175,7 @@ describe("CentrifugoSandbox", () => {
             sender_dispatch_entered: true,
             sender_publication_started: true,
             sender_response_wait_transport: "operation_channel",
+            sender_response_wait_start_v1: "lt_1s",
           },
         },
       ])(
@@ -3914,10 +3915,12 @@ describe("CentrifugoSandbox", () => {
           generatedId = requestId,
           operationChannels = true,
           stall,
+          readyAt,
         }: {
           generatedId?: string;
           operationChannels?: boolean;
           stall?: () => () => void;
+          readyAt?: number;
         }) => {
           crypto.randomUUID = jest.fn(() => generatedId) as any;
           const release = stall?.();
@@ -3927,7 +3930,17 @@ describe("CentrifugoSandbox", () => {
           const reply = mockSubscriptions[0];
           reply.emit("subscribed");
           await jest.advanceTimersByTimeAsync(0);
-          await jest.advanceTimersByTimeAsync(3000);
+          if (readyAt !== undefined) {
+            await jest.advanceTimersByTimeAsync(readyAt);
+            reply.emit("publication", {
+              data: { type: "operation_ready", requestId: generatedId },
+            });
+          }
+          // The deadline is unchanged whenever readiness arrives.
+          await jest.advanceTimersByTimeAsync(2999 - (readyAt ?? 0));
+          expect(mirrored()).toEqual([]);
+          await jest.advanceTimersByTimeAsync(1);
+          if (readyAt !== undefined) expect(mirrored()).toHaveLength(1);
           release?.();
           // The existing 5s readiness timer is released after the probe.
           await jest.advanceTimersByTimeAsync(5000);
@@ -3997,6 +4010,66 @@ describe("CentrifugoSandbox", () => {
           ]);
           expect(JSON.stringify(emitLog.mock.calls)).not.toContain(requestId);
         });
+
+        it("keeps the timeout and omits timing if the clock fails", async () => {
+          const clock = jest
+            .spyOn(performance, "now")
+            .mockImplementation(() => {
+              throw new Error("clock unavailable");
+            });
+          try {
+            await expireProbe({ readyAt: 1500 });
+            expect(fileStatPublishes()).toBe(1);
+            expect(mirrored().map((entry) => entry.attributes)).toEqual([
+              {
+                ...timeoutAttributes,
+                sender_phase: "response_wait",
+                sender_publication_started: true,
+                sender_response_wait_transport: "operation_channel",
+              },
+            ]);
+          } finally {
+            clock.mockRestore();
+          }
+        });
+
+        it.each([
+          [999, "lt_1s"],
+          [1000, "lt_2s"],
+          [1999, "lt_2s"],
+          [2000, "gte_2s"],
+          [2999, "gte_2s"],
+        ])(
+          "buckets readiness at %ims into the operation channel wait start",
+          async (readyAt, bucket) => {
+            await expireProbe({ readyAt });
+
+            expect(fileStatPublishes()).toBe(1);
+            expect(mirrored()).toEqual([
+              {
+                level: "warn",
+                event: "desktop_file_capability_probe",
+                body: "desktop_file_capability_probe",
+                attributes: {
+                  ...timeoutAttributes,
+                  sender_phase: "response_wait",
+                  sender_publication_started: true,
+                  sender_response_wait_transport: "operation_channel",
+                  sender_response_wait_start_v1: bucket,
+                },
+              },
+            ]);
+            // OTLP-only bucket; the console receipt keeps its fields.
+            expect(probeRecords()).toEqual([
+              expect.not.objectContaining({
+                sender_response_wait_start_v1: expect.anything(),
+              }),
+            ]);
+            const exported = JSON.stringify(emitLog.mock.calls);
+            expect(exported).not.toContain(requestId);
+            expect(exported).not.toContain(requestSha256);
+          },
+        );
 
         it.each([
           {
