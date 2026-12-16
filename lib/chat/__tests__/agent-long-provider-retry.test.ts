@@ -3,6 +3,7 @@ import {
   appendAgentFinishContinuationLimit,
   classifyAgentRetryFinalization,
   emptyRetryOutputBucket,
+  emptyRetryReasoningShare,
   appendProviderEmptyResponseFailure,
   prepareAgentFinishContinuation,
   prepareAgentLoopContinuation,
@@ -62,6 +63,78 @@ describe("empty retry final step output", () => {
       Object.defineProperty({}, "outputTokens", { get }),
     ])
       expect(emptyRetryOutputBucket(usage)).toBe("unknown");
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [10, 10, "all"],
+    [10, 3, "some"],
+    [10, 9, "some"],
+    [10, 0, "none"],
+  ] as const)(
+    "reports reasoning share for %i output and %i reasoning tokens",
+    (outputTokens, reasoningTokens, expected) => {
+      expect(
+        emptyRetryReasoningShare({
+          outputTokens,
+          outputTokenDetails: { reasoningTokens, textTokens: 0 },
+          reasoningTokens: 0,
+          raw: "PRIVATE",
+        }),
+      ).toBe(expected);
+    },
+  );
+
+  it("returns unknown for missing, invalid, inconsistent or non-own counts without calling accessors", () => {
+    const get = jest.fn(() => 1);
+    const details = (reasoningTokens: unknown) => ({ reasoningTokens });
+    const invalid = [-1, 1.5, NaN, Infinity, 2 ** 53, "4", null, undefined];
+    for (const usage of [
+      undefined,
+      {},
+      { outputTokens: 10 },
+      { outputTokens: 10, outputTokenDetails: {} },
+      { outputTokens: 10, outputTokenDetails: null },
+      { outputTokens: 10, reasoningTokens: 10 },
+      { outputTokens: 0, outputTokenDetails: details(0) },
+      { outputTokens: 10, outputTokenDetails: details(11) },
+      { outputTokenDetails: details(0) },
+      ...invalid.map((outputTokens) => ({
+        outputTokens,
+        outputTokenDetails: details(0),
+      })),
+      ...invalid.map((reasoningTokens) => ({
+        outputTokens: 10,
+        outputTokenDetails: details(reasoningTokens),
+      })),
+      Object.assign(Object.create({ outputTokens: 10 }), {
+        outputTokenDetails: details(0),
+      }),
+      Object.assign(Object.create({ outputTokenDetails: details(0) }), {
+        outputTokens: 10,
+      }),
+      {
+        outputTokens: 10,
+        outputTokenDetails: Object.create({ reasoningTokens: 0 }),
+      },
+      Object.defineProperty(
+        { outputTokenDetails: details(0) },
+        "outputTokens",
+        { get, enumerable: true },
+      ),
+      Object.defineProperty({ outputTokens: 10 }, "outputTokenDetails", {
+        get,
+        enumerable: true,
+      }),
+      {
+        outputTokens: 10,
+        outputTokenDetails: Object.defineProperty({}, "reasoningTokens", {
+          get,
+          enumerable: true,
+        }),
+      },
+    ])
+      expect(emptyRetryReasoningShare(usage)).toBe("unknown");
     expect(get).not.toHaveBeenCalled();
   });
 });

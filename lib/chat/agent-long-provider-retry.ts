@@ -780,6 +780,33 @@ export function emptyRetryOutputBucket(
   return "gte_32k";
 }
 
+// Compare the SDK's final-step counters only. Some adapters default missing
+// reasoning to zero, so "none" means none attributed by the SDK.
+export function emptyRetryReasoningShare(
+  usage: Record<string, unknown> | undefined,
+) {
+  if (!usage) return "unknown";
+  const output = Object.getOwnPropertyDescriptor(usage, "outputTokens")?.value;
+  const details = Object.getOwnPropertyDescriptor(
+    usage,
+    "outputTokenDetails",
+  )?.value;
+  if (
+    !isValidTokenCount(output) ||
+    !output ||
+    !details ||
+    typeof details !== "object"
+  )
+    return "unknown";
+  const reasoning = Object.getOwnPropertyDescriptor(
+    details,
+    "reasoningTokens",
+  )?.value;
+  if (!isValidTokenCount(reasoning) || reasoning > output) return "unknown";
+  if (reasoning === 0) return "none";
+  return reasoning === output ? "all" : "some";
+}
+
 // A stop classified as empty can still contain tool work or hidden output.
 // Describe only the final assistant, before a synthetic error is appended.
 function emptyRetryShape(assistant: UIMessage | undefined) {
