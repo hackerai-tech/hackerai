@@ -14,7 +14,10 @@ import type { ChatStatus } from "@/types";
 import { WithTooltip } from "@/components/ui/with-tooltip";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { formatMessageActionTimestamp } from "@/lib/utils/message-time";
+import {
+  formatMessageActionTimestamp,
+  type MessageActionTimestamp,
+} from "@/lib/utils/message-time";
 import { recordMessageTimestampFailure } from "@/lib/posthog/message-time-diagnostics";
 import { SourcesDialog } from "./SourcesDialog";
 
@@ -51,7 +54,10 @@ interface MessageActionVisibility {
 }
 
 const timestampClassName =
-  "flex h-7 items-center px-1.5 text-sm leading-none text-muted-foreground tabular-nums whitespace-nowrap transition-opacity duration-200 ease-in-out";
+  "flex h-7 items-center px-1.5 text-xs leading-none text-muted-foreground tabular-nums whitespace-nowrap transition-opacity duration-200 ease-in-out";
+
+const hiddenTimestampClassName =
+  "pointer-events-none opacity-0 group-focus-within/message-actions:pointer-events-auto group-focus-within/message-actions:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100";
 
 export function getMessageActionVisibility({
   isUser,
@@ -75,9 +81,9 @@ export function getMessageActionVisibility({
   const requiresDesktopHover = isUser || isHistoricalAssistant;
   const actionsAreVisible =
     shouldRenderActions && (!requiresDesktopHover || isMobile || isHovered);
-  const shouldReserveTimestamp =
-    shouldRenderActions && !isMobile && hasTimestamp;
-  const timestampIsVisible = shouldReserveTimestamp && isHovered;
+  const shouldReserveTimestamp = shouldRenderActions && hasTimestamp;
+  // Desktop times wait for hover or focus, even beside visible latest controls.
+  const timestampIsVisible = shouldReserveTimestamp && (isMobile || isHovered);
 
   return {
     shouldRenderActions,
@@ -89,25 +95,32 @@ export function getMessageActionVisibility({
 
 function MessageTimestamp({
   dateTime,
-  display,
+  timestamp,
   isVisible,
 }: {
   dateTime: string;
-  display: string;
+  timestamp: MessageActionTimestamp;
   isVisible: boolean;
 }) {
   return (
-    <time
-      dateTime={dateTime}
-      className={cn(
-        timestampClassName,
-        isVisible
-          ? "opacity-70"
-          : "opacity-0 group-focus-within/message-actions:opacity-70",
-      )}
-    >
-      {display}
-    </time>
+    <WithTooltip
+      display={timestamp.tooltip}
+      trigger={
+        // Focusable so keyboard users can reveal the row and read the full date.
+        <time
+          dateTime={dateTime}
+          tabIndex={0}
+          className={cn(
+            timestampClassName,
+            !isVisible && hiddenTimestampClassName,
+          )}
+        >
+          {timestamp.label}
+        </time>
+      }
+      side="bottom"
+      delayDuration={300}
+    />
   );
 }
 
@@ -259,7 +272,7 @@ export const MessageActions = ({
         isUser ? "justify-end" : "justify-start",
         actionsAreVisible
           ? "opacity-100"
-          : "pointer-events-none opacity-0 focus-within:pointer-events-auto focus-within:opacity-100",
+          : "pointer-events-none opacity-0 focus-within:pointer-events-auto focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100",
       )}
     >
       {shouldRenderActions ? (
@@ -267,7 +280,7 @@ export const MessageActions = ({
           {isUser && shouldReserveTimestamp && (
             <MessageTimestamp
               dateTime={timestampDateTime!}
-              display={formattedCreatedAt!}
+              timestamp={formattedCreatedAt!}
               isVisible={timestampIsVisible}
             />
           )}
@@ -441,7 +454,7 @@ export const MessageActions = ({
           {!isUser && shouldReserveTimestamp && (
             <MessageTimestamp
               dateTime={timestampDateTime!}
-              display={formattedCreatedAt!}
+              timestamp={formattedCreatedAt!}
               isVisible={timestampIsVisible}
             />
           )}

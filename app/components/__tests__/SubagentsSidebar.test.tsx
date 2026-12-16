@@ -1590,7 +1590,7 @@ describe("SubagentsSidebar", () => {
     const responseSection = response.closest("section");
     expect(responseSection).not.toBeNull();
     fireEvent.mouseEnter(responseSection!);
-    expect(timestamp).toHaveClass("opacity-70");
+    expect(timestamp).not.toHaveClass("opacity-0");
     fireEvent.mouseLeave(responseSection!);
     expect(timestamp).toHaveClass("opacity-0");
 

@@ -71,7 +71,7 @@ it("does not retain a phase for later identification or consent", () => {
 });
 
 it("keeps only the latest allowlisted phase and a bounded age", () => {
-  recordMessageTimestampFailure("day_compare");
+  recordMessageTimestampFailure("format_tooltip");
   recordMessageTimestampFailure("year_compare");
   now += 150;
   expect(getRecentMessageTimestampDiagnostics()).toEqual({
@@ -93,7 +93,7 @@ it.each([6000, 999, Number.NaN])(
 );
 
 it("clears facts on account changes and same-account re-identification", () => {
-  recordMessageTimestampFailure("format_weekday");
+  recordMessageTimestampFailure("format_tooltip");
   mockOwner = "owned-user-b";
   expect(getRecentMessageTimestampDiagnostics()).toEqual({});
   mockOwner = "owned-user-a";
@@ -136,7 +136,7 @@ it("removes stale attached facts on reprocessing and retains the original except
 });
 
 it("keeps formatter context off unrelated exceptions and preserves their event type", () => {
-  recordMessageTimestampFailure("day_compare");
+  recordMessageTimestampFailure("days_diff");
   const result = enrichFrontendExceptionEvent({
     event: "$exception",
     properties: { message: "unrelated failure" },
@@ -183,7 +183,7 @@ it("observes the actual MessageActions formatter throw on the retained native er
   const properties = enrichFrontendExceptionEvent(event).properties;
   expect(properties).toMatchObject({
     hackerai_recent_formatter_version: 1,
-    hackerai_recent_formatter_phase: "format_time",
+    hackerai_recent_formatter_phase: "format_tooltip",
     hackerai_recent_formatter_age: "lt_100ms",
   });
   expect(JSON.stringify(properties)).not.toContain("PRIVATE_MESSAGE");
