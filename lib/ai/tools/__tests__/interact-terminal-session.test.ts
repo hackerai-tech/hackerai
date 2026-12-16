@@ -964,6 +964,36 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     expect(handle.sendInputCalls).toHaveLength(callsBeforeSend);
   });
 
+  test("delivers automatically reviewed input in subagent scopes where ptyScopeId differs from chatId", async () => {
+    const e2b = makeFakeE2BSandbox();
+    const handle = makeFakeHandle();
+    const requestToolApproval = jest.fn(async () => ({
+      approved: true as const,
+      approvalId: "human-setup",
+      sandboxIdentity: "e2b" as const,
+    }));
+    const { context } = makeContext({ sandbox: e2b, requestToolApproval });
+    context.ptyScopeId = "subagent-scope-1";
+    const sessionId = await createSession(context, handle);
+    const callsBeforeSend = handle.sendInputCalls.length;
+    handle.emit(new TextEncoder().encode("Proceed? [y/N] "));
+    requestToolApproval.mockResolvedValue({
+      approved: true as const,
+      approvalId: "auto-review-subagent",
+      sandboxIdentity: "e2b" as const,
+      approvalSource: "auto_review" as const,
+    });
+
+    const result = (await runTool(createInteractTerminalSession(context), {
+      action: "send",
+      session: sessionId,
+      input: "y\n",
+    })) as { result: { error?: string } };
+
+    expect(result.result.error).toBeUndefined();
+    expect(handle.sendInputCalls).toHaveLength(callsBeforeSend + 1);
+  });
+
   test("does not kill an automatically reviewed session if terminal state changes during review", async () => {
     const e2b = makeFakeE2BSandbox();
     const handle = makeFakeHandle();

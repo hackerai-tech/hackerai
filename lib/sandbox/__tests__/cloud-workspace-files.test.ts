@@ -251,6 +251,8 @@ it("applies the short idle-release timeout only when resuming a paused workspace
 
   expect(jest.mocked(Sandbox.connect).mock.calls[0][1]).toMatchObject({
     timeoutMs: E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS,
+    requestTimeoutMs: 45_000,
+    retries: 0,
   });
 });
 

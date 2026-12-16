@@ -74,7 +74,7 @@ export function buildPosixCurlUploadCommand(
     reportDesktopHttp?: boolean;
   } = {},
 ): string {
-  const request = `-X PUT -H ${quote(`Content-Type: ${contentType}`)} --data-binary @${quote(path)} ${quote(url)}`;
+  const request = `-X PUT -H ${quote(`Content-Type: ${contentType}`)} --connect-timeout 15 --data-binary @${quote(path)} ${quote(url)}`;
   const tlsFlags = options.sslNoRevoke ? " --ssl-no-revoke" : "";
   const signedLength = options.signedContentLength;
   const signedLengthArgument =

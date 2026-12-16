@@ -18,6 +18,7 @@
 // `run-terminal-cmd.ts` to be importable.
 jest.mock("@e2b/code-interpreter", () => {
   class MockE2BError extends Error {}
+  class MockTimeoutError extends MockE2BError {}
   return {
     AuthenticationError: class AuthenticationError extends MockE2BError {},
     InvalidArgumentError: class InvalidArgumentError extends MockE2BError {},
@@ -25,8 +26,10 @@ jest.mock("@e2b/code-interpreter", () => {
     NotFoundError: class NotFoundError extends MockE2BError {},
     RateLimitError: class RateLimitError extends MockE2BError {},
     SandboxError: class SandboxError extends MockE2BError {},
+    SandboxNotRunningError: class SandboxNotRunningError extends MockTimeoutError {},
+    SandboxUnreachableError: class SandboxUnreachableError extends MockTimeoutError {},
     TemplateError: class TemplateError extends MockE2BError {},
-    TimeoutError: class TimeoutError extends MockE2BError {},
+    TimeoutError: MockTimeoutError,
     CommandExitError: class CommandExitError extends MockE2BError {
       exitCode: number;
       constructor(msg = "exit", exitCode = 1) {
@@ -1798,6 +1801,98 @@ exit 7
   test("reuses cached Cloud readiness across consecutive commands and reconnects if the cached sandbox dies before dispatch", () =>
     checkCachedSandboxRecovery("command"));
 
+  test("fails fast on e2b 2.67 SandboxNotRunningError without burning 6 retries before cached-readiness recovery", async () => {
+    const { SandboxNotRunningError } = jest.requireMock<
+      typeof import("@e2b/code-interpreter")
+    >("@e2b/code-interpreter");
+    let failFirstSandbox = false;
+    const firstSandbox = makeFakeE2BSandbox();
+    firstSandbox.sandboxId = "sandbox-dead-1";
+    firstSandbox.commands.run = jest.fn(async (cmd: string, opts?: any) => {
+      if (cmd === "echo ready")
+        return { stdout: "ready\n", stderr: "", exitCode: 0 };
+      if (failFirstSandbox) {
+        throw new SandboxNotRunningError(
+          "502: The sandbox was killed or reached its timeout",
+        );
+      }
+      if (opts?.background) {
+        return {
+          pid: 1101,
+          wait: async () => ({ stdout: "ok\n", stderr: "", exitCode: 0 }),
+          kill: async () => true,
+        };
+      }
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+
+    const secondSandbox = makeFakeE2BSandbox();
+    secondSandbox.sandboxId = "sandbox-dead-2";
+    secondSandbox.commands.run = jest.fn(async (cmd: string, opts?: any) => {
+      if (cmd === "echo ready")
+        return { stdout: "ready\n", stderr: "", exitCode: 0 };
+      if (opts?.background) {
+        return {
+          pid: 1102,
+          wait: async () => ({
+            stdout: "recovered-fast\n",
+            stderr: "",
+            exitCode: 0,
+          }),
+          kill: async () => true,
+        };
+      }
+      return { stdout: "recovered-fast\n", stderr: "", exitCode: 0 };
+    });
+
+    let activeSandbox: any = firstSandbox;
+    const { context, sandboxManager } = makeContext({ sandbox: firstSandbox });
+    sandboxManager.getSandbox = jest.fn(async () => ({
+      sandbox: activeSandbox,
+    }));
+    sandboxManager.resetSandbox = jest.fn(async () => {
+      activeSandbox = secondSandbox;
+    });
+    const tool = createRunTerminalCmd(context);
+
+    // Warm the cached readiness TTL.
+    await runTool(tool, {
+      command: "echo warm",
+      brief: "warm",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+
+    // Dead sandbox throws SandboxNotRunningError: must fail fast after 1 attempt
+    // (not 7 attempts / 31.5s backoff) and recover on replacement sandbox.
+    failFirstSandbox = true;
+    const startedAt = Date.now();
+    const recovered = await runTool(tool, {
+      command: "echo after-death",
+      brief: "after death",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+    const elapsedMs = Date.now() - startedAt;
+
+    const failedAttempts = firstSandbox.commands.run.mock.calls.filter(
+      ([cmd]) => String(cmd).includes("echo after-death"),
+    );
+    expect(failedAttempts).toHaveLength(1);
+    expect(elapsedMs).toBeLessThan(5_000);
+    expect(sandboxManager.resetSandbox).toHaveBeenCalledWith(
+      "terminal_health_check_failed",
+    );
+    expect(recovered).toMatchObject({
+      result: {
+        exitCode: 0,
+        output: expect.stringContaining("recovered-fast"),
+      },
+    });
+  });
+
   test("reinstalls the guard on the replacement sandbox when gate preparation loses a cached sandbox", () =>
     checkCachedSandboxRecovery("gate"));
 
@@ -2531,7 +2626,7 @@ exit 7
         if (calledCommand.startsWith("mkdir -p")) {
           return { stdout: "", stderr: "", exitCode: 0 };
         }
-        if (calledCommand === "ps -p 4321") {
+        if (calledCommand.startsWith("ps -p 4321")) {
           return { stdout: "", stderr: "", exitCode: 1 };
         }
         expect(opts?.background).toBe(true);

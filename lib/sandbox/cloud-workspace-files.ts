@@ -209,12 +209,19 @@ export async function accessCloudWorkspaceFiles(
     return { state: "missing" as const };
   // Reading files must not shorten a concurrently running Agent's sandbox lease.
   // When resuming a paused workspace solely for Workspace Files, apply the short
-  // idle-release timeout instead of E2B's 5-minute default.
+  // idle-release timeout instead of E2B's 5-minute default, allow the resume RPC
+  // up to 45s (within the route's 60s maxDuration), and disable SDK retries so
+  // slow restores do not spawn overlapping resume attempts / 409 conflicts.
   progress.step = "connect";
   const connectId = sandboxId;
   const connectOptions =
     info.state === "paused"
-      ? { ...options, timeoutMs: E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS }
+      ? {
+          ...options,
+          timeoutMs: E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS,
+          requestTimeoutMs: 45_000,
+          retries: 0,
+        }
       : options;
   let sandbox: Sandbox;
   try {

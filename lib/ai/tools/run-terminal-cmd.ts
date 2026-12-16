@@ -31,7 +31,10 @@ import {
   observeSandboxRecovery,
   observeTerminalTimeoutRecovery,
 } from "./utils/sandbox-health";
-import { isE2BSandboxUnavailableError } from "./utils/e2b-errors";
+import {
+  isE2BPermanentError,
+  isE2BSandboxUnavailableError,
+} from "./utils/e2b-errors";
 import {
   isCloudSandbox,
   isE2BSandbox,
@@ -1530,6 +1533,19 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                 // this once at the sandbox layer instead of backing off against
                 // the same stale relay connection six times.
                 if (isLocalCommandRelayUnsubscribedError(error)) {
+                  return true;
+                }
+
+                // Fail fast on dead or permanently misconfigured E2B sandboxes
+                // (e.g. e2b 2.67 SandboxNotRunningError / SandboxUnreachableError
+                // without cause, NotFoundError, auth/template errors) so cached
+                // readiness recovery can reconnect immediately instead of burning
+                // 6 exponential-backoff retries (~31.5s) against a dead sandbox.
+                if (
+                  isE2BSandbox(sandboxInstance) &&
+                  (isE2BSandboxUnavailableError(error) ||
+                    isE2BPermanentError(error))
+                ) {
                   return true;
                 }
 
