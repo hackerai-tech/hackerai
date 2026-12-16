@@ -1,6 +1,7 @@
 import type {
   ClassifyNewPayerPrompt,
   NewPayerModelCompletion,
+  NewPayerModelFailure,
 } from "./new-payer-model";
 import {
   buildNewPayerReviewPrompt,
@@ -84,17 +85,32 @@ type IncumbentObservation = {
 export function observeNewPayerReviewClassifier(
   classify: ClassifyNewPayerPrompt,
 ) {
+  let ergoFailure: NewPayerModelFailure | undefined;
+  let deepseekFailure: NewPayerModelFailure | undefined;
   const seen: IncumbentObservation = { calls: 0, route: "unavailable" };
   return {
     classify: async (prompt: string) => {
       seen.calls += 1;
       seen.prompt = prompt;
       seen.route = "unavailable";
+      ergoFailure = undefined;
+      deepseekFailure = undefined;
       const completion = await classify(prompt);
+      ergoFailure = completion.primaryFailure;
+      if ("failure" in completion) {
+        if (completion.route === "deepseek")
+          deepseekFailure = completion.failure;
+        if (completion.route === "ergo") ergoFailure = completion.failure;
+      }
       seen.route = completion.route ?? "unavailable";
       return completion;
     },
     observed: (): IncumbentObservation => ({ ...seen }),
+    // Never spread the observation into analytics. It includes the prompt.
+    failureLabels: () => ({
+      ...(ergoFailure ? { review_ergo_failure: ergoFailure } : {}),
+      ...(deepseekFailure ? { review_deepseek_failure: deepseekFailure } : {}),
+    }),
   };
 }
 

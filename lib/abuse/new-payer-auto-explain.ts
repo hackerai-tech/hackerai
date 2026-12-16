@@ -12,6 +12,7 @@ import {
   namesNewPayerShadowCategory,
   type NewPayerShadowComparisonDisposition,
 } from "./new-payer-shadow-comparison-labels";
+import { needsPersonalDataExplanation } from "./new-payer-review-facts";
 import { parseSealedReportPublicKey } from "./sealed-report";
 
 /** Trigger variable holding the operator's base64 SPKI report key. */
@@ -36,20 +37,23 @@ export type NewPayerAutoExplainPayload = z.infer<
 /**
  * Only a review this run just recorded gets the automatic explanation, and
  * only when its labels name a shadow category (`would_flag` or
- * `manual_review`), the paired comparison this run recorded names one, or
- * no model answered at all. A retried run finds its receipt `existing` and
- * queues nothing. Convex's `recordExplanation` accepts the same cases.
+ * `manual_review`), the paired comparison this run recorded names one,
+ * a grounded scope concern was recorded, or no model answered.
+ * A retry finds an existing receipt and queues nothing.
+ * Convex's `recordExplanation` accepts the same cases.
  */
 export const wantsNewPayerAutoExplanation = (
   receipt: NewPayerReviewReceiptStatus,
   result: NewPayerReviewResult,
   /** The candidate's disposition, only when this run recorded the pair. */
   pairedCandidate?: NewPayerShadowComparisonDisposition,
+  requests?: readonly string[],
 ): boolean =>
   receipt === "recorded" &&
   (result.status === "labeled"
     ? namesNewPayerShadowCategory(result.shadowDisposition) ||
-      namesNewPayerShadowCategory(pairedCandidate)
+      namesNewPayerShadowCategory(pairedCandidate) ||
+      needsPersonalDataExplanation(requests)
     : isUnansweredNewPayerReview(result.status));
 
 /** What Convex keeps: the task's clear output, never plaintext. */
