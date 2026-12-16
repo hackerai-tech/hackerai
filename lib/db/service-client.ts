@@ -1,4 +1,5 @@
 import {
+  reportUnrecoveredQuery520,
   reserveEdgeResponseRecovery,
   reserveServiceQueryRecovery,
   type ServiceQueryRecoveryReason,
@@ -447,6 +448,8 @@ export function createServiceFetch(
           received.text,
         );
         if (recovery) received = await retry(recovery.attempt, recovery.reason);
+        else if (statusCode === 520 && secret)
+          reportUnrecoveredQuery520(url, functionName, received);
       }
     } finally {
       clearTimeout(pendingWarning);

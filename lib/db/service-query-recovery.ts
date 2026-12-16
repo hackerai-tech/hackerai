@@ -209,6 +209,46 @@ const isOrigin520Page = (status: number, headers: Headers, text: string) =>
   hasEdgePageTitle(headers, text, ORIGIN_520_TITLE, "520") &&
   /^\s*<!doctype html\s*>/i.test(text);
 
+/**
+ * First signed 520 with no transport retry reserved. Schedules has its own
+ * caller-side retry, so this observation says nothing about its final outcome.
+ * Reuse the suspension page check only after the recovery decision is final.
+ */
+export function reportUnrecoveredQuery520(
+  url: URL,
+  functionName: string | undefined,
+  { response, text }: { response: Response; text: string },
+) {
+  if (
+    url.origin !== PRODUCTION_ORIGIN ||
+    url.pathname !== "/api/query" ||
+    (functionName !== "userSuspensions:getActiveByUser" &&
+      functionName !== "findingReports:list")
+  )
+    return;
+  try {
+    const retryAfter = response.headers.has("retry-after");
+    if (typeof retryAfter !== "boolean") return;
+    console.info(
+      JSON.stringify({
+        event: "convex_service_query_520_observed",
+        diagnostic_version: 1,
+        function_name: functionName,
+        retry_after: retryAfter,
+        ...(functionName === "userSuspensions:getActiveByUser" && {
+          suspension_page_matches: isOrigin520Page(
+            response.status,
+            response.headers,
+            text,
+          ),
+        }),
+      }),
+    );
+  } catch {
+    // Missing evidence must not change the error delivered to the SDK.
+  }
+}
+
 // Only the status and ray were retained for the 524. Match those without
 // inspecting the body, and defer to any contrary headers or retry guidance.
 const isEdgeTimeout = (status: number, headers: Headers) => {
