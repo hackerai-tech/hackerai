@@ -18,6 +18,10 @@ import {
 } from "@/app/components/usage/usage-charge";
 import type { DateRange } from "react-day-picker";
 import { serializeSpreadsheetCsv } from "@/lib/utils/spreadsheet-export";
+import {
+  getUsageModelDisplay,
+  USAGE_MODEL_NOT_RECORDED,
+} from "@/convex/lib/usageModelSelection";
 
 type Preset = "1d" | "7d" | "30d" | "custom";
 
@@ -78,6 +82,13 @@ const getUsageBillingLabel = (log: UsageLogBilling): string => {
   return "Included";
 };
 
+const formatFallbackUsed = (fallbackUsed: boolean | undefined): string =>
+  fallbackUsed === undefined
+    ? USAGE_MODEL_NOT_RECORDED
+    : fallbackUsed
+      ? "Yes"
+      : "No";
+
 const UsageLogsTable = () => {
   const [preset, setPreset] = useState<Preset>("30d");
   const [customRange, setCustomRange] = useState<DateRange | undefined>();
@@ -131,6 +142,7 @@ const UsageLogsTable = () => {
       "Date",
       "Type",
       "Model",
+      "Fallback used",
       "Cache Read",
       "Cache Write",
       "Input",
@@ -147,10 +159,12 @@ const UsageLogsTable = () => {
         extraUsageChargeDollars,
         totalChargeDollars,
       } = getUsageChargeBreakdown(log);
+      const { label, fallbackUsed } = getUsageModelDisplay(log);
       return [
         new Date(log._creationTime).toISOString(),
         getUsageBillingLabel(log),
-        log.model,
+        label,
+        formatFallbackUsed(fallbackUsed),
         (log.cache_read_tokens ?? 0).toString(),
         (log.cache_write_tokens ?? 0).toString(),
         log.input_tokens.toString(),
@@ -265,7 +279,7 @@ const UsageLogsTable = () => {
                 Type
               </th>
               <th className="px-3 py-2.5 text-left font-medium text-muted-foreground">
-                Model
+                Selected model
               </th>
               <th className="px-3 py-2.5 text-right font-medium text-muted-foreground">
                 Tokens
@@ -303,6 +317,7 @@ const UsageLogsTable = () => {
                   extraUsageChargeDollars,
                   totalChargeDollars,
                 } = getUsageChargeBreakdown(log);
+                const model = getUsageModelDisplay(log);
                 return (
                   <tr
                     key={log._id}
@@ -314,16 +329,19 @@ const UsageLogsTable = () => {
                     <td className="px-3 py-2.5 text-muted-foreground whitespace-nowrap">
                       {billingLabel}
                     </td>
-                    <td className="min-w-28 px-3 py-2.5 text-muted-foreground">
-                      {/* Older servers omit model_label; keep their raw model. */}
-                      <div>{log.model_label ?? log.model}</div>
-                      {log.fallback_model ? (
-                        <div className="mt-0.5 wrap-anywhere text-[11px] leading-4 text-muted-foreground/80">
-                          Fallback:{" "}
-                          {log.initial_model &&
-                          log.initial_model !== log.fallback_model
-                            ? `${log.initial_model} → ${log.fallback_model}`
-                            : log.fallback_model}
+                    <td className="min-w-28 px-3 py-2.5 whitespace-nowrap">
+                      <div
+                        className={
+                          model.label === USAGE_MODEL_NOT_RECORDED
+                            ? "text-muted-foreground"
+                            : "text-foreground"
+                        }
+                      >
+                        {model.label}
+                      </div>
+                      {model.fallbackUsed ? (
+                        <div className="mt-0.5 text-[11px] leading-4 text-muted-foreground/80">
+                          Fallback used
                         </div>
                       ) : null}
                     </td>

@@ -26,11 +26,13 @@ export type UsageModelSelection = Infer<typeof usageModelSelectionValidator>;
 
 const SELECTED_MODEL_LABELS: Record<UsageModelSelection["selected"], string> = {
   auto: "Auto",
-  "hackerai-fast": "Fast",
-  "hackerai-standard": "Standard",
-  "hackerai-pro": "Pro",
-  "hackerai-max": "Max",
+  "hackerai-fast": "HackerAI Fast",
+  "hackerai-standard": "HackerAI Standard",
+  "hackerai-pro": "HackerAI Pro",
+  "hackerai-max": "HackerAI Max",
 };
+
+export const USAGE_MODEL_NOT_RECORDED = "Not recorded";
 
 /**
  * Sticky, run-scoped record of a proven fallback route for the usage ledger.
@@ -76,13 +78,58 @@ export const observeServedModelFallback = (
 };
 
 /**
- * Usage-history label. Rows without a stored selection keep their model text;
- * only the canonical stored `auto` is capitalized.
+ * Customer-facing usage-history label. Only the stored product selection is
+ * shown; routed provider/model IDs are never exposed. Rows recorded before
+ * selections were stored read "Not recorded", except the legacy exact `auto`.
  */
 export const getUsageModelLabel = (
   model: string,
   selection: Pick<UsageModelSelection, "selected"> | undefined,
 ): string => {
   if (selection) return SELECTED_MODEL_LABELS[selection.selected];
-  return model === "auto" ? SELECTED_MODEL_LABELS.auto : model;
+  return model === "auto"
+    ? SELECTED_MODEL_LABELS.auto
+    : USAGE_MODEL_NOT_RECORDED;
 };
+
+// Keep both fields safe for clients that still export the model column directly.
+export function getPublicUsageModelFields(
+  model: string,
+  selection: UsageModelSelection | undefined,
+) {
+  const label = getUsageModelLabel(model, selection);
+  return {
+    model: label,
+    model_label: label,
+    fallback_used: selection ? Boolean(selection.fallback_model) : undefined,
+  };
+}
+
+// Older servers returned short tier labels or a raw route in model_label.
+// Allow only known tier names in the table and CSV, even during deployment.
+const DISPLAY_LABELS = new Map<string, string>([["auto", "Auto"]]);
+for (const label of Object.values(SELECTED_MODEL_LABELS)) {
+  DISPLAY_LABELS.set(label, label);
+  DISPLAY_LABELS.set(label.replace(/^HackerAI /, ""), label);
+}
+
+export function getUsageModelDisplay(log: {
+  model?: unknown;
+  model_label?: unknown;
+  fallback_used?: unknown;
+  fallback_model?: unknown;
+}) {
+  const raw = log.model_label ?? log.model;
+  const label = typeof raw === "string" ? DISPLAY_LABELS.get(raw) : undefined;
+  if (!label)
+    return { label: USAGE_MODEL_NOT_RECORDED, fallbackUsed: undefined };
+
+  // A missing fallback field on older responses is inconclusive.
+  const fallbackUsed =
+    typeof log.fallback_used === "boolean"
+      ? log.fallback_used
+      : typeof log.fallback_model === "string" && log.fallback_model
+        ? true
+        : undefined;
+  return { label, fallbackUsed };
+}

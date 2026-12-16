@@ -120,73 +120,112 @@ describe("UsageLogsTable", () => {
     expect(screen.queryByText(/Included \$0\.00/)).not.toBeInTheDocument();
   });
 
-  it("shows the selected mode with its recorded fallback and keeps historical model text", () => {
-    const row = (id: string, fields: Record<string, unknown>) => ({
-      _id: id,
-      _creationTime: Date.parse("2026-11-23T14:14:00.000Z"),
-      type: "included",
-      input_tokens: 100,
-      output_tokens: 50,
-      total_tokens: 150,
-      cost_dollars: 0.42,
-      ...fields,
-    });
+  const row = (id: string, fields: Record<string, unknown>) => ({
+    _id: id,
+    _creationTime: Date.parse("2026-11-23T14:14:00.000Z"),
+    type: "included",
+    input_tokens: 100,
+    output_tokens: 50,
+    total_tokens: 150,
+    cost_dollars: 0.42,
+    ...fields,
+  });
+
+  const renderRows = (results: Record<string, unknown>[]) => {
     convexReact.setMockPaginatedQueryResult?.({
-      results: [
-        row("max-fallback", {
-          model: "grok-4.1-fast",
-          model_label: "Max",
-          initial_model: "grok-4.6",
-          fallback_model: "grok-4.1-fast",
-        }),
-        row("pro", { model: "deepseek-v4-pro", model_label: "Pro" }),
-        row("historical", {
-          model: "claude-sonnet-4.5",
-          model_label: "claude-sonnet-4.5",
-        }),
-        // A response from a server deployed before model_label existed.
-        row("older-server", { model: "kimi-k2.6" }),
-      ],
+      results,
       status: "Exhausted",
       loadMore: jest.fn(),
       isLoading: false,
     });
-
     render(
       <TooltipProvider>
         <UsageLogsTable />
       </TooltipProvider>,
     );
+    // Skip the header row.
+    return screen.getAllByRole("row").slice(1);
+  };
 
-    const [, maxRow, proRow, historicalRow, olderServerRow] =
-      screen.getAllByRole("row");
-    expect(maxRow).toHaveTextContent("Max");
-    expect(maxRow).toHaveTextContent("Fallback: grok-4.6 → grok-4.1-fast");
-    expect(proRow).toHaveTextContent("Pro");
-    expect(proRow).not.toHaveTextContent("Fallback");
-    expect(historicalRow).toHaveTextContent("claude-sonnet-4.5");
-    expect(historicalRow).not.toHaveTextContent("Fallback");
-    expect(olderServerRow).toHaveTextContent("kimi-k2.6");
-    expect(screen.getAllByText(/^Fallback:/)).toHaveLength(1);
+  const ROUTE_IDS = /grok|deepseek|claude|kimi|FORMULA/i;
+
+  it("shows the selected tier, the fallback indicator and unrecorded rows", () => {
+    const rows = renderRows([
+      row("pro-fallback", {
+        model: "HackerAI Pro",
+        model_label: "HackerAI Pro",
+        fallback_used: true,
+      }),
+      row("auto", { model: "Auto", model_label: "Auto", fallback_used: false }),
+      row("standard", {
+        model: "HackerAI Standard",
+        model_label: "HackerAI Standard",
+        fallback_used: false,
+      }),
+      row("unrecorded", { model: "Not recorded", model_label: "Not recorded" }),
+    ]);
+
+    expect(
+      screen.getByRole("columnheader", { name: "Selected model" }),
+    ).toBeInTheDocument();
+    expect(rows[0]).toHaveTextContent("HackerAI Pro");
+    expect(rows[0]).toHaveTextContent("Fallback used");
+    expect(rows[1]).toHaveTextContent("Auto");
+    expect(rows[2]).toHaveTextContent("HackerAI Standard");
+    expect(rows[3]).toHaveTextContent("Not recorded");
+    expect(screen.getAllByText("Fallback used")).toHaveLength(1);
   });
 
-  it("uses the spreadsheet-safe serializer for CSV exports", () => {
+  it("never renders model or fallback IDs from an older server payload", () => {
+    const rows = renderRows([
+      row("max-fallback", {
+        model: "grok-4.1-fast",
+        model_label: "Max",
+        initial_model: "grok-4.6",
+        fallback_model: "grok-4.1-fast",
+      }),
+      row("pro", { model: "deepseek-v4-pro", model_label: "Pro" }),
+      row("historical", {
+        model: "claude-sonnet-4.5",
+        model_label: "claude-sonnet-4.5",
+      }),
+      // Servers deployed before model_label existed sent only the route.
+      row("pre-label", { model: "kimi-k2.6" }),
+      row("legacy-auto", { model: "auto" }),
+    ]);
+
+    expect(rows[0]).toHaveTextContent("HackerAI Max");
+    expect(rows[0]).toHaveTextContent("Fallback used");
+    expect(rows[1]).toHaveTextContent("HackerAI Pro");
+    expect(rows[2]).toHaveTextContent("Not recorded");
+    expect(rows[3]).toHaveTextContent("Not recorded");
+    expect(rows[4]).toHaveTextContent("Auto");
+    expect(screen.getByRole("table")).not.toHaveTextContent(ROUTE_IDS);
+  });
+
+  it("exports Model then Fallback used through the spreadsheet-safe serializer", () => {
     convexReact.setMockPaginatedQueryResult?.({
       results: [
-        {
-          _id: "usage-export",
-          _creationTime: Date.parse("2026-07-19T15:29:18.000Z"),
-          type: "included",
-          model: "=FORMULA,with comma",
-          // CSV keeps the recorded model, not the display label.
-          model_label: "Standard",
-          input_tokens: 100,
-          output_tokens: 50,
-          total_tokens: 150,
+        row("no-fallback", {
+          _creationTime: Date.parse("2026-12-16T05:24:00.000Z"),
+          model: "HackerAI Pro",
+          model_label: "HackerAI Pro",
+          fallback_used: false,
           cost_dollars: 1.25,
-          included_points_deducted: 1,
-          extra_usage_points_deducted: 0,
-        },
+        }),
+        // Older server: a fallback route instead of the boolean.
+        row("older-fallback", {
+          _creationTime: Date.parse("2026-12-13T05:17:00.000Z"),
+          model: "grok-4.1-fast",
+          model_label: "Max",
+          initial_model: "grok-4.6",
+          fallback_model: "grok-4.1-fast",
+        }),
+        // Untrusted text in an unrecognized model is never reflected.
+        row("unrecorded", {
+          _creationTime: Date.parse("2026-11-21T13:40:00.000Z"),
+          model: "=FORMULA,with comma",
+        }),
       ],
       status: "Exhausted",
       loadMore: jest.fn(),
@@ -222,9 +261,21 @@ describe("UsageLogsTable", () => {
 
     const exportedBlob = createObjectURL.mock.calls[0]?.[0] as TestBlob;
     expect(exportedBlob.type).toBe("text/csv");
-    expect(exportedBlob.content).toContain(
-      '"2026-07-19T15:29:18.000Z","Included","\'=FORMULA,with comma"',
+    const lines = exportedBlob.content.split("\r\n");
+    expect(lines[0]).toBe(
+      '"Date","Type","Model","Fallback used","Cache Read","Cache Write","Input","Output","Total Tokens","Cost","Included Cost","Extra Usage Cost"',
     );
+    expect(lines.slice(1).map((line) => line.split(",").slice(0, 4))).toEqual([
+      ['"2026-12-16T05:24:00.000Z"', '"Included"', '"HackerAI Pro"', '"No"'],
+      ['"2026-12-13T05:17:00.000Z"', '"Included"', '"HackerAI Max"', '"Yes"'],
+      [
+        '"2026-11-21T13:40:00.000Z"',
+        '"Included"',
+        '"Not recorded"',
+        '"Not recorded"',
+      ],
+    ]);
+    expect(exportedBlob.content).not.toMatch(ROUTE_IDS);
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:usage-export");
     expect(anchorClick).toHaveBeenCalledTimes(1);
   });
