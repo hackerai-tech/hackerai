@@ -8045,7 +8045,26 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
+    it.each([true, false])(
+      "forwards captured response bytes only with the successful POSIX 200 (%s)",
+      async (observed) => {
+        const { observer, outcome } = await uploadWithFrames(
+          { isDesktop: true },
+          [
+            { type: "stdout", data: "__HACKERAI_PUT__:200:" },
+            { type: "stdout", data: observed ? "1\r\n" : "0\n" },
+            { type: "exit", exitCode: 0 },
+          ],
+        );
+        expect(outcome).toBe("resolved");
+        expect(observer.mock.calls).toEqual([["posix_curl", "200", observed]]);
+      },
+    );
+
     it.each([
+      "__HACKERAI_PUT__:200:2\n",
+      "__HACKERAI_PUT__:other_2xx:1\n",
+      "__HACKERAI_PUT__:200:1\nPRIVATE",
       "__HACKERAI_PUT__:PRIVATE\n",
       "PRIVATE\n__HACKERAI_PUT__:200\n",
       "__HACKERAI_PUT__:200\n__HACKERAI_PUT__:3xx\n",

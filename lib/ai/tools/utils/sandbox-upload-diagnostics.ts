@@ -34,18 +34,28 @@ export function isDesktopUploadHttp(
   );
 }
 
-export function desktopUploadHttp(
+export function desktopUploadEvidence(
   stdout: string,
-): DesktopUploadHttp | undefined {
+): [http?: DesktopUploadHttp, responseBytesObserved?: boolean] {
+  const observed = /^__HACKERAI_PUT__:200:([01])\r?\n?$/.exec(stdout);
+  if (observed) return ["200", observed[1] === "1"];
   const value = /^__HACKERAI_PUT__:([a-z0-9_]+)\r?\n?$/.exec(stdout)?.[1];
-  return isDesktopUploadHttp(value) ? value : undefined;
+  return isDesktopUploadHttp(value) ? [value] : [];
 }
 
 // Classify curl's final response locally. The host's report is only a hint,
 // never a substitute for storage verification. Leave fallback uploads silent.
+// Report only whether the existing bounded sink captured bytes. A failed
+// sink can also leave it empty. Never read or forward a successful body.
 const REPORT_DESKTOP_HTTP = `
 case "$http_status" in
-  200) printf '__HACKERAI_PUT__:200\\n' ;;
+  200)
+    if [ -s "$response_file" ]; then
+      printf '__HACKERAI_PUT__:200:1\\n'
+    else
+      printf '__HACKERAI_PUT__:200:0\\n'
+    fi
+    ;;
   2[0-9][0-9]) printf '__HACKERAI_PUT__:other_2xx\\n' ;;
   3[0-9][0-9]) printf '__HACKERAI_PUT__:3xx\\n' ;;
   [0-9][0-9][0-9]) printf '__HACKERAI_PUT__:other\\n' ;;

@@ -512,6 +512,7 @@ function formatUploadFailure(
 type DesktopUploadExit = {
   route: DesktopUploadExitRoute;
   http?: DesktopUploadHttp;
+  responseBytesObserved?: boolean;
 };
 
 async function uploadGeneratedFileFromSandboxToUrl(args: {
@@ -587,15 +588,23 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
         return undefined;
       }
       let exit: DesktopUploadExit | undefined;
-      await sandbox.files.uploadToUrl(...uploadArgs, (route, http) => {
-        if (DESKTOP_UPLOAD_EXIT_ROUTES.has(route)) {
-          exit = {
-            route,
-            ...(route === "posix_curl" &&
-              isDesktopUploadHttp(http) && { http }),
-          };
-        }
-      });
+      await sandbox.files.uploadToUrl(
+        ...uploadArgs,
+        (route, http, responseBytesObserved) => {
+          if (DESKTOP_UPLOAD_EXIT_ROUTES.has(route)) {
+            exit = {
+              route,
+              ...(route === "posix_curl" &&
+                isDesktopUploadHttp(http) && { http }),
+              ...(route === "posix_curl" &&
+                http === "200" &&
+                typeof responseBytesObserved === "boolean" && {
+                  responseBytesObserved,
+                }),
+            };
+          }
+        },
+      );
       return exit;
     } catch (error) {
       reportFailure("native", error);
@@ -1151,6 +1160,10 @@ export async function uploadSandboxFileToConvex(args: {
             desktop_upload_exit_route_v1: desktopUploadExit.route,
             ...(desktopUploadExit.http && {
               desktop_upload_http_v1: desktopUploadExit.http,
+            }),
+            ...(desktopUploadExit.responseBytesObserved !== undefined && {
+              desktop_upload_response_bytes_observed_v1:
+                desktopUploadExit.responseBytesObserved,
             }),
           }),
       },

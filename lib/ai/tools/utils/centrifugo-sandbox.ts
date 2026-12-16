@@ -100,7 +100,7 @@ import {
 import { hostRecoversSession, type ConnectionInfo } from "./sandbox-types";
 import {
   buildPosixCurlUploadCommand,
-  desktopUploadHttp,
+  desktopUploadEvidence,
   type DesktopUploadHttp,
   getUploadFailureDiagnostics,
 } from "./sandbox-upload-diagnostics";
@@ -4566,6 +4566,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       onDesktopDeliveredExit0?: (
         route: DesktopUploadExitRoute,
         http?: DesktopUploadHttp,
+        responseBytesObserved?: boolean,
       ) => void,
     ): Promise<void> => {
       const { useBash, path, nativePath, escapePath, escapeValue } =
@@ -4661,11 +4662,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           try {
             // Only this relay's own result settled by an `exit` frame.
             if (this.commandReceipts.get(result)?.terminal.type === "exit") {
-              const http =
-                route === "posix_curl"
-                  ? desktopUploadHttp(result.stdout)
-                  : undefined;
-              if (http) onDesktopDeliveredExit0(route, http);
+              if (route === "posix_curl")
+                onDesktopDeliveredExit0(
+                  route,
+                  ...desktopUploadEvidence(result.stdout),
+                );
               else onDesktopDeliveredExit0(route);
             }
           } catch {
