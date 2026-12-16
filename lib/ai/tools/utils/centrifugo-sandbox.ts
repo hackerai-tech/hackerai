@@ -360,15 +360,40 @@ interface FileProbeSenderState {
   fileRequestId: string | null;
   dispatchEntered: boolean;
   publicationStarted: boolean;
+  startedAt?: number;
+  responseWaitStart?: "lt_1s" | "lt_2s" | "gte_2s";
   responseWaitTransport?: "operation_channel" | "shared_connection";
   frozen: boolean;
+}
+
+function fileProbeTime(): number | undefined {
+  try {
+    const now = performance.now();
+    return Number.isFinite(now) ? now : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function noteFileProbe(
   probe: FileProbeSenderState | undefined,
   update: Partial<Omit<FileProbeSenderState, "frozen">>,
 ): void {
-  if (probe && !probe.frozen) Object.assign(probe, update);
+  if (!probe || probe.frozen) return;
+  if (
+    update.responseWaitTransport === "operation_channel" &&
+    probe.startedAt !== undefined
+  ) {
+    // How much of the shared three-second deadline elapsed before the sender
+    // began waiting for a reply? This says nothing about native execution.
+    const now = fileProbeTime();
+    if (now !== undefined && now >= probe.startedAt) {
+      const elapsed = now - probe.startedAt;
+      probe.responseWaitStart =
+        elapsed < 1000 ? "lt_1s" : elapsed < 2000 ? "lt_2s" : "gte_2s";
+    }
+  }
+  Object.assign(probe, update);
 }
 
 type HttpClient = "curl" | "wget" | "powershell";
@@ -1027,6 +1052,7 @@ export class CentrifugoSandbox extends EventEmitter {
     const controller = new AbortController();
     // Dispatch begins with path resolution; the deadline covers every phase.
     const sender: FileProbeSenderState = {
+      startedAt: fileProbeTime(),
       phase: "path_resolution",
       fileRequestId: null,
       dispatchEntered: false,
@@ -1152,6 +1178,9 @@ export class CentrifugoSandbox extends EventEmitter {
                   sender.responseWaitTransport && {
                     sender_response_wait_transport:
                       sender.responseWaitTransport,
+                    ...(sender.responseWaitStart && {
+                      sender_response_wait_start_v1: sender.responseWaitStart,
+                    }),
                   }),
                 // The sender did not see readiness. The request UUID digest
                 // lets operators join this to an exact receiver receipt.
