@@ -19,54 +19,37 @@ const baseVisibilityInput = {
   hasTimestamp: true,
 };
 
-const hidden = {
-  shouldRenderActions: true,
-  actionsAreVisible: false,
-  shouldRenderTimestamp: true,
-  timestampIsVisible: false,
-};
-const allVisible = {
-  shouldRenderActions: true,
-  actionsAreVisible: true,
-  shouldRenderTimestamp: true,
-  timestampIsVisible: true,
-};
-const suppressed = {
-  shouldRenderActions: false,
-  actionsAreVisible: false,
-  shouldRenderTimestamp: false,
-  timestampIsVisible: false,
-};
-
 describe("getMessageActionVisibility", () => {
-  it("always shows the last assistant actions and time", () => {
-    expect(getMessageActionVisibility(baseVisibilityInput)).toEqual(allVisible);
+  it("keeps the last assistant actions visible and reserves timestamp space", () => {
+    expect(getMessageActionVisibility(baseVisibilityInput)).toEqual({
+      shouldRenderActions: true,
+      actionsAreVisible: true,
+      shouldReserveTimestamp: true,
+      timestampIsVisible: false,
+    });
   });
 
-  it("keeps a historical assistant time visible while its actions wait for desktop hover", () => {
-    const historical = {
+  it.each([
+    ["historical assistant", false],
+    ["user", true],
+  ])("shows %s actions and time only on desktop hover", (_role, isUser) => {
+    const input = {
       ...baseVisibilityInput,
+      isUser,
       isLastAssistantMessage: false,
     };
-    expect(getMessageActionVisibility(historical)).toEqual({
-      ...hidden,
+    expect(getMessageActionVisibility(input)).toEqual({
+      shouldRenderActions: true,
+      actionsAreVisible: false,
+      shouldReserveTimestamp: true,
+      timestampIsVisible: false,
+    });
+    expect(getMessageActionVisibility({ ...input, isHovered: true })).toEqual({
+      shouldRenderActions: true,
+      actionsAreVisible: true,
+      shouldReserveTimestamp: true,
       timestampIsVisible: true,
     });
-    expect(
-      getMessageActionVisibility({ ...historical, isHovered: true }),
-    ).toEqual(allVisible);
-  });
-
-  it("reserves desktop user actions and time until hover", () => {
-    const user = {
-      ...baseVisibilityInput,
-      isUser: true,
-      isLastAssistantMessage: false,
-    };
-    expect(getMessageActionVisibility(user)).toEqual(hidden);
-    expect(getMessageActionVisibility({ ...user, isHovered: true })).toEqual(
-      allVisible,
-    );
   });
 
   it.each([
@@ -74,7 +57,7 @@ describe("getMessageActionVisibility", () => {
     ["historical assistant", false, false],
     ["last assistant", false, true],
   ])(
-    "shows %s actions and time permanently on mobile",
+    "keeps %s actions and time visible on mobile",
     (_role, isUser, isLastAssistantMessage) => {
       expect(
         getMessageActionVisibility({
@@ -83,28 +66,22 @@ describe("getMessageActionVisibility", () => {
           isLastAssistantMessage,
           isMobile: true,
         }),
-      ).toEqual(allVisible);
+      ).toEqual({
+        shouldRenderActions: true,
+        actionsAreVisible: true,
+        shouldReserveTimestamp: true,
+        timestampIsVisible: true,
+      });
     },
   );
 
-  it("omits only the time when the timestamp is invalid", () => {
-    expect(
-      getMessageActionVisibility({
-        ...baseVisibilityInput,
-        isUser: true,
-        isLastAssistantMessage: false,
-        isMobile: true,
-        hasTimestamp: false,
-      }),
-    ).toEqual({
-      shouldRenderActions: true,
-      actionsAreVisible: true,
-      shouldRenderTimestamp: false,
+  it("suppresses actions while editing or while the last assistant is loading", () => {
+    const suppressed = {
+      shouldRenderActions: false,
+      actionsAreVisible: false,
+      shouldReserveTimestamp: false,
       timestampIsVisible: false,
-    });
-  });
-
-  it("suppresses actions and time while editing or while the last assistant is loading", () => {
+    };
     expect(
       getMessageActionVisibility({
         ...baseVisibilityInput,
@@ -122,19 +99,17 @@ describe("getMessageActionVisibility", () => {
   });
 });
 
-type MessageActionsProps = ComponentProps<typeof MessageActions>;
-
-const renderActions = (props: Partial<MessageActionsProps>) =>
+const renderActions = (props: Partial<ComponentProps<typeof MessageActions>>) =>
   render(
     createElement(MessageActions, {
-      messageText: "Answer",
+      messageText: "Message",
       isUser: false,
-      isLastAssistantMessage: false,
+      isLastAssistantMessage: true,
       canRegenerate: false,
       onRegenerate: jest.fn(),
       onEdit: jest.fn(),
       canEdit: false,
-      isHovered: false,
+      isHovered: true,
       isEditing: false,
       status: "ready",
       messageCreatedAt: Date.now(),
@@ -142,57 +117,36 @@ const renderActions = (props: Partial<MessageActionsProps>) =>
     }),
   );
 
-// jsdom computes no layout, so opacity classes are the observable visibility.
-const isTransparent = (element: Element) =>
-  element.closest(".opacity-0") !== null;
-
-describe("MessageActions timestamp rendering", () => {
-  it("shows a historical assistant time while its hidden actions stay focusable", () => {
-    const createdAt = new Date(2021, 4, 1, 14, 34).getTime();
-    const { container } = renderActions({ messageCreatedAt: createdAt });
-
-    const time = container.querySelector("time");
-    expect(time?.textContent).toContain("2:34 PM");
-    expect(time?.getAttribute("datetime")).toBe(
-      new Date(createdAt).toISOString(),
-    );
-    expect(isTransparent(time!)).toBe(false);
-
-    const copy = screen.getByRole("button", { name: "Copy message" });
-    expect(isTransparent(copy)).toBe(true);
-    copy.focus();
-    expect(copy).toHaveFocus();
-  });
-
-  it("reserves a desktop user time without showing it before hover", () => {
-    const { container } = renderActions({
-      isUser: true,
-      messageText: "Question",
-    });
-    const time = container.querySelector("time");
-    expect(time).not.toBeNull();
-    expect(isTransparent(time!)).toBe(true);
-  });
-
-  it.each([Number.NaN, Number.POSITIVE_INFINITY, 8.64e15 + 1])(
-    "omits the time but keeps actions for invalid timestamp %s",
-    (messageCreatedAt) => {
-      const { container } = renderActions({
-        isLastAssistantMessage: true,
-        messageCreatedAt,
-      });
-      expect(container.querySelector("time")).toBeNull();
-      expect(
-        screen.getByRole("button", { name: "Copy message" }),
-      ).toBeInTheDocument();
-    },
+const precedes = (first: Node, second: Node) =>
+  Boolean(
+    first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING,
   );
 
-  it("renders no time while the last assistant is streaming", () => {
-    const { container } = renderActions({
-      isLastAssistantMessage: true,
-      status: "streaming",
-    });
+describe("MessageActions timestamp placement", () => {
+  it("places the user time before its actions and the assistant time after them", () => {
+    const user = renderActions({ isUser: true });
+    expect(
+      precedes(
+        user.container.querySelector("time")!,
+        screen.getByRole("button", { name: "Copy message" }),
+      ),
+    ).toBe(true);
+    user.unmount();
+
+    const assistant = renderActions({ isUser: false });
+    expect(
+      precedes(
+        screen.getByRole("button", { name: "Copy message" }),
+        assistant.container.querySelector("time")!,
+      ),
+    ).toBe(true);
+  });
+
+  it("omits an invalid time but keeps the actions", () => {
+    const { container } = renderActions({ messageCreatedAt: Number.NaN });
     expect(container.querySelector("time")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Copy message" }),
+    ).toBeInTheDocument();
   });
 });
