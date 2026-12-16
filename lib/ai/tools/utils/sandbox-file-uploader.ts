@@ -29,6 +29,8 @@ import {
 import { SandboxFileNotFoundError } from "./sandbox-file-errors";
 import {
   buildPosixCurlUploadCommand,
+  isDesktopUploadHttp,
+  type DesktopUploadHttp,
   getUploadFailureDiagnostics,
 } from "./sandbox-upload-diagnostics";
 
@@ -507,6 +509,11 @@ function formatUploadFailure(
   );
 }
 
+type DesktopUploadExit = {
+  route: DesktopUploadExitRoute;
+  http?: DesktopUploadHttp;
+};
+
 async function uploadGeneratedFileFromSandboxToUrl(args: {
   sandbox: AnySandbox;
   fullPath: string;
@@ -516,7 +523,7 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
   onFailure?: (
     failure: GeneratedFileTransferAttemptFailure,
   ) => void | Promise<void>;
-}): Promise<DesktopUploadExitRoute | undefined> {
+}): Promise<DesktopUploadExit | undefined> {
   const { sandbox, fullPath, uploadUrl, mediaType, signedContentLength } = args;
   const fileName = getFileNameFromPath(sandbox, fullPath);
   const sandboxType = getSandboxLogFields(sandbox).sandbox_type;
@@ -579,11 +586,17 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
         await sandbox.files.uploadToUrl(...uploadArgs);
         return undefined;
       }
-      let exitRoute: DesktopUploadExitRoute | undefined;
-      await sandbox.files.uploadToUrl(...uploadArgs, (route) => {
-        if (DESKTOP_UPLOAD_EXIT_ROUTES.has(route)) exitRoute = route;
+      let exit: DesktopUploadExit | undefined;
+      await sandbox.files.uploadToUrl(...uploadArgs, (route, http) => {
+        if (DESKTOP_UPLOAD_EXIT_ROUTES.has(route)) {
+          exit = {
+            route,
+            ...(route === "posix_curl" &&
+              isDesktopUploadHttp(http) && { http }),
+          };
+        }
       });
-      return exitRoute;
+      return exit;
     } catch (error) {
       reportFailure("native", error);
       logger.warn("sandbox_generated_file_native_upload_failed", {
@@ -951,7 +964,7 @@ export async function uploadSandboxFileToConvex(args: {
   let transferPath = fullPath;
   let snapshot: UploadSnapshot | null = null;
   // Set only by the transfer attempt that succeeded.
-  let desktopUploadExitRoute: DesktopUploadExitRoute | undefined;
+  let desktopUploadExit: DesktopUploadExit | undefined;
   try {
     while (true) {
       try {
@@ -999,7 +1012,7 @@ export async function uploadSandboxFileToConvex(args: {
         if (content) {
           await uploadContentToUrl({ content, uploadUrl, mediaType });
         } else {
-          desktopUploadExitRoute = await uploadGeneratedFileFromSandboxToUrl({
+          desktopUploadExit = await uploadGeneratedFileFromSandboxToUrl({
             sandbox,
             fullPath: transferPath,
             uploadUrl,
@@ -1132,10 +1145,13 @@ export async function uploadSandboxFileToConvex(args: {
         size_bytes: fileSize,
         ...sandboxLogFields,
         error: errorToLog(error),
-        ...(desktopUploadExitRoute &&
+        ...(desktopUploadExit &&
           sandboxLogFields.sandbox_type === "desktop" &&
           isAccessDeniedVerificationFailure(error) && {
-            desktop_upload_exit_route_v1: desktopUploadExitRoute,
+            desktop_upload_exit_route_v1: desktopUploadExit.route,
+            ...(desktopUploadExit.http && {
+              desktop_upload_http_v1: desktopUploadExit.http,
+            }),
           }),
       },
     );

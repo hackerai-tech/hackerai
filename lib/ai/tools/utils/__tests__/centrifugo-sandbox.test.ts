@@ -8030,6 +8030,33 @@ describe("CentrifugoSandbox", () => {
       return { observer, outcome: await upload };
     }
 
+    it.each(["200", "other_2xx", "3xx", "other"])(
+      "forwards only a complete POSIX PUT marker %s",
+      async (label) => {
+        const { observer, outcome } = await uploadWithFrames(
+          { isDesktop: true },
+          [
+            { type: "stdout", data: `__HACKERAI_PUT__:${label}\n` },
+            { type: "exit", exitCode: 0 },
+          ],
+        );
+        expect(outcome).toBe("resolved");
+        expect(observer.mock.calls).toEqual([["posix_curl", label]]);
+      },
+    );
+
+    it.each([
+      "__HACKERAI_PUT__:PRIVATE\n",
+      "PRIVATE\n__HACKERAI_PUT__:200\n",
+      "__HACKERAI_PUT__:200\n__HACKERAI_PUT__:3xx\n",
+    ])("ignores ambiguous upload output %s", async (data) => {
+      const { observer } = await uploadWithFrames({ isDesktop: true }, [
+        { type: "stdout", data },
+        { type: "exit", exitCode: 0 },
+      ]);
+      expect(observer.mock.calls).toEqual([["posix_curl"]]);
+    });
+
     it("names the POSIX curl route from this call's own delivered exit 0", async () => {
       const { observer, outcome } = await uploadWithFrames(
         { isDesktop: true },
@@ -8149,6 +8176,9 @@ describe("CentrifugoSandbox", () => {
         );
         expect(observer).toHaveBeenCalledTimes(1);
         expect(observer).toHaveBeenCalledWith(expected);
+        expect(commands.some((cmd) => cmd.includes("__HACKERAI_PUT__:"))).toBe(
+          expected === "posix_curl",
+        );
         // The observer never changes what reaches the host.
         expect(commands).toEqual(plain.commands);
       },
