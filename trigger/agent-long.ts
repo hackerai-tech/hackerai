@@ -4919,6 +4919,18 @@ export const agentLongTask = task({
                       ),
                       finishReason: state.streamFinishReason,
                       finishContinuationAttempted,
+                      onTerminalEmpty: (shape) => {
+                        triggerLogger.info(
+                          "Agent retry stopped without an answer",
+                          {
+                            event: "agent_retry_terminal_empty",
+                            diagnostic_version: 1,
+                            finish_continuation_attempted:
+                              finishContinuationAttempted,
+                            shape,
+                          },
+                        );
+                      },
                       aborted: retryAborted || userStopSignal.signal.aborted,
                     });
               if (finalization === "finish_continuation_limit") {
