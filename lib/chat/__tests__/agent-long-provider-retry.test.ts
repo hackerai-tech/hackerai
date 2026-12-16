@@ -2,6 +2,7 @@ import {
   AGENT_FINISH_CONTINUATION_LIMIT_MESSAGE,
   appendAgentFinishContinuationLimit,
   classifyAgentRetryFinalization,
+  emptyRetryOutputBucket,
   appendProviderEmptyResponseFailure,
   prepareAgentFinishContinuation,
   prepareAgentLoopContinuation,
@@ -24,6 +25,46 @@ import {
 } from "../agent-long-provider-retry";
 import { convertToModelMessages, type UIMessage } from "ai";
 import { UsageTracker } from "@/lib/usage-tracker";
+
+describe("empty retry final step output", () => {
+  it.each([
+    [0, "zero"],
+    [1, "lt_1k"],
+    [999, "lt_1k"],
+    [1000, "lt_8k"],
+    [7999, "lt_8k"],
+    [8000, "lt_32k"],
+    [31999, "lt_32k"],
+    [32000, "gte_32k"],
+    [40000, "gte_32k"],
+  ] as const)(
+    "buckets %i SDK output tokens independently of totals",
+    (outputTokens, expected) => {
+      expect(
+        emptyRetryOutputBucket({
+          outputTokens,
+          totalTokens: 120000,
+          raw: "PRIVATE",
+        }),
+      ).toBe(expected);
+    },
+  );
+
+  it("keeps missing or invalid counts distinct from zero and ignores accessors", () => {
+    const get = jest.fn(() => 1);
+    for (const usage of [
+      undefined,
+      { totalTokens: 40000 },
+      ...[-1, 1.5, NaN, Infinity, 2 ** 53, "4000", null].map(
+        (outputTokens) => ({ outputTokens }),
+      ),
+      Object.create({ outputTokens: 1 }),
+      Object.defineProperty({}, "outputTokens", { get }),
+    ])
+      expect(emptyRetryOutputBucket(usage)).toBe("unknown");
+    expect(get).not.toHaveBeenCalled();
+  });
+});
 
 describe("prepareAgentFinishContinuation", () => {
   const completedTool = {

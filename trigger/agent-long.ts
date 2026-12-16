@@ -364,6 +364,7 @@ import {
   appendAgentFinishContinuationLimit,
   appendProviderEmptyResponseFailure,
   classifyAgentRetryFinalization,
+  emptyRetryOutputBucket,
   decideProviderRecovery,
   detectAssistantContentLoopFromParts,
   getProviderOutputDiagnostics,
@@ -4928,6 +4929,9 @@ export const agentLongTask = task({
                             finish_continuation_attempted:
                               finishContinuationAttempted,
                             shape,
+                            final_step_output_tokens_v1: emptyRetryOutputBucket(
+                              state.streamUsage,
+                            ),
                           },
                         );
                       },

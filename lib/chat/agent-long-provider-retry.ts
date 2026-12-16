@@ -1,3 +1,4 @@
+import { isValidTokenCount } from "@/lib/token-usage";
 import { hasMeaningfulToolInput } from "@/lib/chat/tool-abort-utils";
 import {
   DEEPSEEK_1017_MODEL_KEY,
@@ -761,6 +762,23 @@ export const prepareAgentFinishContinuation = (
 
   return { reason: "announced_next_action", messages };
 };
+
+// SDK usage on the finishing step, including hidden output. Fixed ranges
+// describe volume only, not the active provider limit or remaining budget.
+export function emptyRetryOutputBucket(
+  usage: Record<string, unknown> | undefined,
+) {
+  const tokens =
+    usage == null
+      ? undefined
+      : Object.getOwnPropertyDescriptor(usage, "outputTokens")?.value;
+  if (!isValidTokenCount(tokens)) return "unknown";
+  if (tokens === 0) return "zero";
+  if (tokens < 1_000) return "lt_1k";
+  if (tokens < 8_000) return "lt_8k";
+  if (tokens < 32_000) return "lt_32k";
+  return "gte_32k";
+}
 
 // A stop classified as empty can still contain tool work or hidden output.
 // Describe only the final assistant, before a synthetic error is appended.
