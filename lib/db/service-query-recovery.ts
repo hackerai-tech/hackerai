@@ -202,6 +202,36 @@ const isEdgeDnsErrorPage = (
   );
 };
 
+/**
+ * Identify the read when the SDK error is just an HTML page. Use the existing
+ * closed list of read names without reserving any recovery budget.
+ */
+export function reportQueryDnsError(
+  url: URL,
+  functionName: string | undefined,
+  { response, text }: { response: Response; text: string },
+) {
+  if (
+    url.origin !== PRODUCTION_ORIGIN ||
+    url.pathname !== "/api/query" ||
+    !functionName ||
+    !recoverableQueries.has(functionName)
+  )
+    return;
+  try {
+    if (!isEdgeDnsErrorPage(response.status, response.headers, text)) return;
+    console.info(
+      JSON.stringify({
+        event: "convex_service_query_dns_error",
+        diagnostic_version: 1,
+        function_name: functionName,
+      }),
+    );
+  } catch {
+    // Header access and logging must never replace the SDK response.
+  }
+}
+
 /** Cloudflare's own HTTP 520 page for the domain, with no Retry-After. */
 const isOrigin520Page = (status: number, headers: Headers, text: string) =>
   status === 520 &&
