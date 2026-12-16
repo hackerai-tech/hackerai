@@ -156,6 +156,38 @@ boundary from hostnames or the word Preview and cannot bypass deployment protect
 from the launcher; an explicitly authorized Production UI task uses the installed
 app directly.
 
+## Signed-in Preview jobs on a shared macOS guest
+
+The guest queue stages two CommonJS helpers from `scripts/desktop-qa`. The
+queue, its window checks and account selection stay on the QA machine. These
+helpers are for trusted, reviewed builds sharing a loopback WebView. They do
+not isolate arbitrary web content.
+
+Each worktree has a separate session sealing key. Reserve the `original` slot
+for the previously enrolled build so its existing cookies retain their names.
+For every other build, use a stable 32-character lowercase hex digest derived
+from the canonical worktree path, full revision and verified Preview deployment.
+Keep the original mapping fixed when promoting a new build. Never move keys
+or sessions between builds.
+
+In the loopback proxy, create one `partition(slot)` from `preview-partition.cjs`
+per selected build. Call its `request(headers)` before forwarding each request
+and `response(upstream.headers)` before writing each response, including
+redirects and sign-outs. Both mutate Node's lowercase header objects in place.
+Keep each Set-Cookie line separate.
+
+For signed-out recovery, call `readyWindow()` from `preview-guard.cjs`. The
+guest's `~/QA/QA-Neutral check` must report `ready` (exit 0). Only `behind`
+(exit 1) permits trying `QA-Focus`. If that offline window is `missing`
+(exit 1), the guard may prepare it once and must verify it again.
+
+Stop on a null result. Recheck the selected helper immediately before binding
+guest Computer Use directly to Google Chrome. Avoid waiting for the Dock.
+Confirm the designated Preview Pro profile before starting sign-in. If the
+callback outcome is uncertain, stop without replaying it. Verify the account
+and plan in the native app on a fresh launch and after reload, then return
+the guest to its neutral window.
+
 ## Preflight and result reuse
 
 Choose web or native based on the behavior you need to verify.
