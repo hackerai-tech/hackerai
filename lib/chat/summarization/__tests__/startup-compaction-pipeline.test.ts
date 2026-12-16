@@ -248,8 +248,8 @@ describe("startup compaction through the real AI SDK", () => {
     },
   );
 
-  it.each(["low", "max"])(
-    "preserves the foreground Morph stream prefix and %s reasoning for ordinary and prepared summaries",
+  it.each(["low", "high", "max"])(
+    "keeps ordinary and prepared summaries at low effort with a %s-effort Morph stream prefix",
     async (effort) => {
       const payloads: Record<string, any>[] = [];
       const markdownCheckpoint = AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!
@@ -358,6 +358,7 @@ describe("startup compaction through the real AI SDK", () => {
         maxRetries: 0,
       }).steps;
       const foreground = payloads.shift()!;
+      expect(foreground.reasoning.effort).toBe(effort);
       const result = await compactModelMessagesInRun({
         modelMessages: prefixMessages,
         transcriptModelMessages: prefixMessages,
@@ -396,7 +397,7 @@ describe("startup compaction through the real AI SDK", () => {
         max_tokens: 16384,
         user: foreground.user,
         session_id: foreground.session_id,
-        reasoning: foreground.reasoning,
+        reasoning: { enabled: true, effort: "low" },
         provider: {
           ...foreground.provider,
           data_collection: "deny",
