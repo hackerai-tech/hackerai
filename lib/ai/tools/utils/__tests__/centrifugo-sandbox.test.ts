@@ -8256,6 +8256,298 @@ describe("CentrifugoSandbox", () => {
     });
   });
 
+  describe("Desktop curl upload terminal error receipt", () => {
+    const EVENT = "desktop_curl_upload_terminal_error_receipt";
+    const RUN_ID = "run_cmabc123def456ghi789jkl0";
+    const COMMAND_ID = "11111111-1111-4111-8111-111111111111";
+    // Lowercase hex SHA-256 of COMMAND_ID's text.
+    const COMMAND_SHA256 =
+      "bd7662a5eeb41614e720d477abfcb2272e19a8a70a93b7e3bc8560d44ad326e9";
+    const UPLOAD_URL =
+      "https://s3.example/PRIVATE_KEY?X-Amz-Signature=PRIVATE_TOKEN";
+    const TIMEOUT = "Command timed out after 120000ms";
+    // stream_lifecycle.rs STOP_UNCONFIRMED, as the Desktop bridge relays it.
+    const STOP =
+      "Desktop could not confirm an earlier command stopped. New commands are blocked for this session. Close and reopen Desktop before running more commands.";
+    const isUpload = (command: string) =>
+      command.includes("-X PUT") || command.includes("--method=PUT");
+    type Options = {
+      /** `null` is an older client that published no isDesktop. */
+      isDesktop?: boolean | null;
+      platform?: "linux" | "darwin" | "win32";
+      httpClient?: "curl" | "wget";
+      /** `null` is a sandbox created without a trigger run. */
+      runId?: string | null;
+      commandId?: string;
+      acknowledged?: boolean;
+    };
+    let warn: jest.SpyInstance;
+    beforeEach(() => {
+      warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    });
+    afterEach(() => warn.mockRestore());
+
+    const receipts = () =>
+      guardLog.mock.calls.filter(([name]) => name === EVENT);
+    const receipt = (
+      acknowledged: boolean,
+      nativeTimeout = false,
+      stopUnconfirmed = false,
+    ) => [
+      EVENT,
+      {
+        diagnostic_version: 1,
+        trigger_run_id: RUN_ID,
+        command_sha256: COMMAND_SHA256,
+        acknowledged_output: acknowledged,
+        terminal_ack_published: acknowledged,
+        native_timeout_ack_published: nativeTimeout,
+        stop_unconfirmed: stopUnconfirmed,
+      },
+    ];
+
+    /** Only the upload command reaches the real receiver and its receipts. */
+    function uploadSandbox(options: Options) {
+      const platform = options.platform ?? "linux";
+      const isDesktop =
+        options.isDesktop === undefined ? true : options.isDesktop;
+      const runId =
+        options.runId === undefined ? RUN_ID : (options.runId ?? undefined);
+      const sandbox = new CentrifugoSandbox(
+        "user-1",
+        {
+          ...defaultConnection,
+          ...(isDesktop !== null && { isDesktop }),
+          capabilities: { commands: true, operationChannels: true },
+          osInfo: {
+            platform,
+            arch: "x64",
+            release: "PRIVATE_RELEASE",
+            hostname: "PRIVATE_HOST",
+          },
+        },
+        defaultConfig,
+        undefined,
+        runId,
+      );
+      Object.assign(sandbox, {
+        shellKind: platform === "win32" ? "cmd" : "bash",
+        httpClient: options.httpClient ?? "curl",
+        curlCaps: {
+          retryAllErrors: false,
+          retryConnrefused: false,
+          sslNoRevoke: false,
+        },
+      });
+      const relay = sandbox.commands.run;
+      const commands: string[] = [];
+      jest
+        .spyOn(sandbox.commands, "run")
+        .mockImplementation(async (command, ...rest) => {
+          commands.push(command);
+          if (isUpload(command)) return relay(command, ...rest);
+          if (command.startsWith("wget 2>&1"))
+            return { stdout: "GNU Wget 1.21", stderr: "", exitCode: 0 };
+          return { stdout: "", stderr: "", exitCode: 0 };
+        });
+      return { sandbox, commands };
+    }
+
+    async function upload(
+      frames: Record<string, unknown>[],
+      options: Options = {},
+    ) {
+      const commandId = options.commandId ?? COMMAND_ID;
+      crypto.randomUUID = jest.fn(() => commandId) as any;
+      const { sandbox, commands } = uploadSandbox(options);
+      const pending = sandbox.files
+        .uploadToUrl(
+          options.platform === "win32"
+            ? "C:\\private\\PRIVATE_SOURCE.txt"
+            : "/private/PRIVATE_SOURCE.txt",
+          UPLOAD_URL,
+          "text/plain",
+          12,
+        )
+        .then(
+          () => undefined,
+          (error: unknown) => error as Error & { exitCode?: number },
+        );
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions.at(-1)!;
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      reply.emit("publication", {
+        data: { type: "operation_ready", commandId },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      frames.forEach((frame, sequence) =>
+        reply.emit("publication", {
+          data: {
+            ...frame,
+            commandId,
+            ...(options.acknowledged && {
+              sequence,
+              outputProtocol: "ack-v1",
+            }),
+          },
+        }),
+      );
+      const error = await pending;
+      expect(commands.filter(isUpload)).toHaveLength(1);
+      return { error, commands };
+    }
+    const errorFrame = (message: string) => ({ type: "error", message });
+    const failureOf = (error: (Error & { exitCode?: number }) | undefined) => ({
+      message: error?.message,
+      exitCode: error?.exitCode,
+      stopUnconfirmed: isDesktopStopUnconfirmed(error),
+    });
+
+    it.each([
+      ["a plain receiver error", "linux", "Process error: PRIVATE", false],
+      ["an acknowledged plain error", "linux", "Process error: PRIVATE", true],
+      ["an acknowledged native timeout", "linux", TIMEOUT, true],
+      ["an unacknowledged timeout", "darwin", TIMEOUT, false],
+      ["a timeout with extra text", "linux", `${TIMEOUT} (unverified)`, true],
+      ["a stop refusal", "darwin", STOP, false],
+      ["an acknowledged stop refusal", "linux", STOP, true],
+      ["wrapped stop text", "linux", `${STOP} PRIVATE`, false],
+      ["a Windows cmd curl native timeout", "win32", TIMEOUT, true],
+    ] as const)(
+      "joins %s on %s to the exact upload command by digest only",
+      async (_case, platform, message, acknowledged) => {
+        const { error } = await upload([errorFrame(message)], {
+          platform,
+          acknowledged,
+        });
+        const nativeTimeout = acknowledged && message === TIMEOUT;
+        const stopUnconfirmed = message === STOP;
+
+        expect(error).toMatchObject({ exitCode: -1 });
+        expect(error?.message).toContain("Failed to upload file: ");
+        expect(isDesktopStopUnconfirmed(error)).toBe(stopUnconfirmed);
+        expect(receipts()).toStrictEqual([
+          receipt(acknowledged, nativeTimeout, stopUnconfirmed),
+        ]);
+        // No command id, host, path, URL or error text leaves in the receipt,
+        // and the digest never reaches the upload error.
+        const logged = JSON.stringify(receipts());
+        for (const secret of [COMMAND_ID, "PRIVATE", "s3.example", "Amz"])
+          expect(logged).not.toContain(secret);
+        expect(logged).not.toContain(message);
+        expect(error?.message).not.toContain(COMMAND_ID);
+        expect(error?.message).not.toContain(COMMAND_SHA256.slice(0, 12));
+      },
+    );
+
+    it.each([
+      ["a delivered exit -1", [{ type: "exit", exitCode: -1 }], {}, -1],
+      [
+        "an acknowledged delivered exit -1",
+        [{ type: "exit", exitCode: -1 }],
+        { acknowledged: true },
+        -1,
+      ],
+      ["a delivered curl failure", [{ type: "exit", exitCode: 22 }], {}, 22],
+      [
+        "a non-Desktop runner error",
+        [errorFrame(TIMEOUT)],
+        { isDesktop: false },
+        -1,
+      ],
+      ["an unknown host error", [errorFrame(TIMEOUT)], { isDesktop: null }, -1],
+      [
+        "an unvalidated run id",
+        [errorFrame(TIMEOUT)],
+        { runId: "run-probe-test" },
+        -1,
+      ],
+      [
+        "an uppercase run id",
+        [errorFrame(TIMEOUT)],
+        { runId: "run_CMABC123DEF456GHI789JKL0" },
+        -1,
+      ],
+      ["a missing run id", [errorFrame(TIMEOUT)], { runId: null }, -1],
+      [
+        "a non-UUID command id",
+        [errorFrame(TIMEOUT)],
+        { commandId: FIXED_UUID },
+        -1,
+      ],
+      [
+        "a Desktop wget error",
+        [errorFrame(TIMEOUT)],
+        { httpClient: "wget" },
+        -1,
+      ],
+    ] as const)(
+      "stays silent for %s",
+      async (_case, frames, options, exitCode) => {
+        const { error } = await upload([...frames], options as Options);
+        expect(error).toMatchObject({ exitCode });
+        expect(receipts()).toEqual([]);
+      },
+    );
+
+    it("stays silent for a delivered success", async () => {
+      const { error } = await upload([{ type: "exit", exitCode: 0 }]);
+      expect(error).toBeUndefined();
+      expect(receipts()).toEqual([]);
+    });
+
+    it("does not join a -1 result without a receiver receipt", async () => {
+      crypto.randomUUID = jest.fn(() => COMMAND_ID) as any;
+      const { sandbox } = uploadSandbox({});
+      jest.mocked(sandbox.commands.run).mockResolvedValue({
+        stdout: "",
+        stderr: TIMEOUT,
+        exitCode: -1,
+      });
+      const error = await sandbox.files
+        .uploadToUrl("/private/report.txt", UPLOAD_URL, "text/plain", 12)
+        .catch((failure: unknown) => failure);
+      expect(error).toMatchObject({ exitCode: -1 });
+      expect(receipts()).toEqual([]);
+    });
+
+    it.each([
+      ["an acknowledged native timeout", TIMEOUT, true],
+      ["a stop refusal", STOP, false],
+    ] as const)(
+      "keeps the upload command and failure for %s unchanged by the receipt",
+      async (_case, message, acknowledged) => {
+        const plain = await upload([errorFrame(message)], {
+          acknowledged,
+          runId: "run-probe-test",
+        });
+        expect(receipts()).toEqual([]);
+        const joined = await upload([errorFrame(message)], { acknowledged });
+        expect(receipts()).toHaveLength(1);
+        expect(failureOf(joined.error)).toEqual(failureOf(plain.error));
+        expect(joined.commands).toEqual(plain.commands);
+      },
+    );
+
+    it("keeps the failure when the receipt log throws", async () => {
+      const plain = await upload([errorFrame(STOP)], {
+        acknowledged: true,
+        runId: "run-probe-test",
+      });
+      guardLog.mockImplementation((name: string) => {
+        if (name === EVENT) throw new Error("logger unavailable");
+      });
+      const { error } = await upload([errorFrame(STOP)], {
+        acknowledged: true,
+      });
+      expect(receipts()).toHaveLength(1);
+      expect(error?.message).not.toContain("logger unavailable");
+      expect(failureOf(error)).toEqual(failureOf(plain.error));
+      expect(isDesktopStopUnconfirmed(error)).toBe(true);
+    });
+  });
+
   describe("commands.run command filtering", () => {
     it("ignores messages for other commandIds", async () => {
       const sandbox = createSandbox();
