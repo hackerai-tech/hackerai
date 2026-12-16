@@ -2322,6 +2322,7 @@ describe("Agent connection interruption", () => {
     type WatchOptions = {
       connectionId: string;
       desktopSession?: {
+        pageReplaced?(): Promise<boolean>;
         publishedCommands(): readonly { commandId: string }[];
       };
     };
@@ -2365,6 +2366,20 @@ describe("Agent connection interruption", () => {
       return { manager, onLost, dispose, list, gate, sandbox };
     };
 
+    it("checks the watched Desktop registration for replacement", async () => {
+      const { dispose } = await acquire(true);
+      mockConvexQuery.mockResolvedValueOnce(true);
+      await expect(
+        lastWatch().options.desktopSession!.pageReplaced!(),
+      ).resolves.toBe(true);
+      expect(mockConvexQuery).toHaveBeenLastCalledWith(expect.anything(), {
+        serviceKey: "key",
+        userId: "u",
+        connectionId: "selected",
+      });
+      dispose();
+    });
+
     it("lets a Desktop host reconcile, and gates its sandbox's publications by the run's watch", async () => {
       const { dispose, gate, sandbox } = await acquire(true);
       const { options, watch } = lastWatch();
@@ -2396,6 +2411,7 @@ describe("Agent connection interruption", () => {
 
     it("lets a CLI host that advertises session recovery reconcile like Desktop", async () => {
       const { dispose, sandbox } = await acquire(false, true);
+      expect(lastWatch().options.desktopSession!.pageReplaced).toBeUndefined();
       const inFlight = {
         commandId: "running",
         outputComplete: () => false,

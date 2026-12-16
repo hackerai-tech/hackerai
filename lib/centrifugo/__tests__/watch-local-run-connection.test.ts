@@ -1033,6 +1033,64 @@ describe("a Desktop session proof", () => {
       .map(([message]) => message)
       .filter((message) => message.type === "desktop_session_challenge");
 
+  async function startDesktop(pageReplaced: () => Promise<boolean>) {
+    const watcher = await start({ publishedCommands: () => [], pageReplaced });
+    mockSubscription.emit("publication", {
+      data: proof(challenges()[0].nonce, { retainedCommandIds: [] }),
+      info: fromHost,
+    });
+    return watcher;
+  }
+
+  test("ends the old run as soon as a replacement registers after departure", async () => {
+    const pageReplaced = jest
+      .fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValue(true);
+    const { cause, onLost } = await startDesktop(pageReplaced);
+    expect(pageReplaced).not.toHaveBeenCalled();
+    mockSubscription.presence.mockResolvedValue({ clients: {} });
+    mockSubscription.emit("leave", { info: fromHost });
+    await flush();
+    expect(onLost).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(cause()?.reason).toBe("watched_connection_replaced");
+    expect(onLost).toHaveBeenCalledTimes(1);
+  });
+
+  test("keeps the full grace period when replacement cannot be verified", async () => {
+    const { cause, onLost } = await startDesktop(async () => {
+      throw new Error("offline");
+    });
+    mockSubscription.presence.mockResolvedValue({ clients: {} });
+    mockSubscription.emit("leave", { info: fromHost });
+    await jest.advanceTimersByTimeAsync(119999);
+    expect(onLost).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(cause()?.reason).toBe("selected_host_recovery_expired");
+  });
+
+  test("ignores a late replacement result after same-page recovery", async () => {
+    let resolve!: (value: boolean) => void;
+    const pending = new Promise<boolean>((done) => {
+      resolve = done;
+    });
+    const pageReplaced = jest.fn(() => pending);
+    const { controller, onLost } = await startDesktop(pageReplaced);
+    mockSubscription.emit("leave", { info: fromHost });
+    expect(pageReplaced).toHaveBeenCalledTimes(1);
+    mockSubscription.emit("join", { info: fromHost });
+    await flush();
+    mockSubscription.emit("publication", {
+      data: proof(challenges().at(-1).nonce, { retainedCommandIds: [] }),
+      info: fromHost,
+    });
+    expect(controller.isReady()).toBe(true);
+    resolve(true);
+    await flush();
+    expect(onLost).not.toHaveBeenCalled();
+  });
+
   test("restores readiness only for the current challenge, answered by the selected host", async () => {
     const running = {
       commandId: "running",

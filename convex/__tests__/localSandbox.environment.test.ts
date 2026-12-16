@@ -29,6 +29,7 @@ import {
   listConnectionDetails,
   getConnectionHeartbeats,
   listConnectionsForBackend,
+  isDesktopPageReplacedForBackend,
   heartbeatDesktop,
   refreshCentrifugoTokenDesktop,
   refreshCentrifugoToken,
@@ -583,4 +584,43 @@ it("keeps owner-only renewal for a Desktop registered without a session claim", 
   expect(
     await handler(refreshCentrifugoTokenDesktop)(ctx, { connectionId }),
   ).toMatchObject({ ok: true });
+});
+
+it("only confirms a newer Desktop page in the same signed-in launch", async () => {
+  const { ctx, rows, setSessionId } = fixture();
+  setSessionId("session_fixture_a");
+  const register = (pageGeneration: number) =>
+    handler(connectDesktop)(ctx, {
+      connectionName: "desktop",
+      environmentId,
+      nativeSession: { launchId: "a".repeat(32), pageGeneration },
+    });
+  const { connectionId } = await register(2);
+  const replaced = (userId = "user-a") =>
+    handler(isDesktopPageReplacedForBackend)(ctx, {
+      serviceKey: "test",
+      userId,
+      connectionId,
+    });
+  expect(await replaced()).toBe(false);
+  await register(3);
+  expect(await replaced()).toBe(true);
+  expect(await replaced("user-b")).toBe(false);
+  const [old, current] = rows.local_sandbox_connections;
+  for (const change of [
+    { native_page_generation: 2 },
+    { native_page_generation: 1 },
+    { native_launch_id: "b".repeat(32) },
+    { registration_origin: "cli" },
+    { environment_id: "other" },
+    { status: "disconnected" },
+    { auth_session_binding: await authSessionBinding("session_fixture_b") },
+    { auth_session_binding: undefined },
+  ]) {
+    rows.local_sandbox_connections[1] = { ...current, ...change };
+    expect(await replaced()).toBe(false);
+  }
+  rows.local_sandbox_connections[1] = current;
+  old.disconnect_reason = "user_initiated";
+  expect(await replaced()).toBe(false);
 });

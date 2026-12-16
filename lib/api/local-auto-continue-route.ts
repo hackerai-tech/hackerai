@@ -5,14 +5,13 @@ import { api } from "@/convex/_generated/api";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { ChatSDKError } from "@/lib/errors";
-import { AUTO_CONTINUE_PROMPT } from "@/lib/chat/agent-auto-continue-policy";
 import {
   AGENT_API_ENDPOINT,
   AGENT_CANCEL_ENDPOINT,
 } from "@/lib/api/agent-endpoints";
 import {
   STOPPED_RUN_ID,
-  localAutoContinueMessageId,
+  localAutoContinueMessage,
   type LocalAutoContinueCancelReason,
   type LocalAutoContinueReason,
   type LocalAutoContinueState,
@@ -292,14 +291,7 @@ async function startContinuation(
 > {
   const body = {
     chatId: decision.chatId,
-    messages: [
-      {
-        id: localAutoContinueMessageId(decision.stoppedRunId),
-        role: "user",
-        parts: [{ type: "text", text: AUTO_CONTINUE_PROMPT }],
-        metadata: { isAutoContinue: true },
-      },
-    ],
+    messages: [localAutoContinueMessage(decision.stoppedRunId)],
     todos: [],
     isAutoContinue: true,
     localAutoContinue: { stoppedRunId: decision.stoppedRunId },

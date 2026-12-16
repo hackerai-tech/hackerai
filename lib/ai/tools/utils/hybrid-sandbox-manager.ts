@@ -521,6 +521,17 @@ export class HybridSandboxManager implements SandboxManager {
       // its departure stays terminal.
       ...(hostRecoversSession(connection) && {
         desktopSession: {
+          ...(connection.isDesktop && {
+            pageReplaced: () =>
+              getConvexClient(AbortSignal.timeout(3000)).query(
+                api.localSandbox.isDesktopPageReplacedForBackend,
+                {
+                  serviceKey: this.serviceKey,
+                  userId: this.userID,
+                  connectionId,
+                },
+              ),
+          }),
           publishedCommands: () =>
             [...this.gatedSandboxes].flatMap((sandbox) =>
               sandbox.getConnectionId() === connectionId

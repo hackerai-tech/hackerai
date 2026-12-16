@@ -110,6 +110,7 @@ type Recovery = {
   close: SocketClose;
   /** The selected host itself was seen leaving, not just this observer. */
   hostDeparted: boolean;
+  checkingReplacement?: boolean;
 };
 
 type Challenge = {
@@ -140,6 +141,7 @@ export type LocalRunConnectionWatch = DesktopDispatchGate & {
  */
 export type DesktopSessionReconciliation = {
   publishedCommands(): readonly PublishedDesktopCommand[];
+  pageReplaced?(): Promise<boolean>;
 };
 
 export function watchLocalRunConnection({
@@ -399,6 +401,24 @@ export function watchLocalRunConnection({
     if (hadPositivePresence) interrupt();
     else lost(reason);
   };
+  // A new page registers on a different channel. Probe on confirmed
+  // departures at the existing presence cadence, never on observer errors.
+  const checkReplacement = async (outage: Recovery) => {
+    if (!desktopSession?.pageReplaced || outage.checkingReplacement) return;
+    outage.checkingReplacement = true;
+    let replaced: boolean;
+    try {
+      replaced = await desktopSession.pageReplaced();
+    } catch {
+      // An unavailable registry says nothing about the original page.
+      return;
+    } finally {
+      outage.checkingReplacement = false;
+    }
+    if (stopped || recovery !== outage || replaced !== true) return;
+    if (recoveryExpired(outage)) expire();
+    else lost("watched_connection_replaced");
+  };
   // A socket or presence return is never proof of the same native session:
   // only a proven baseline lets the host itself return within the window.
   const hostDeparted = (
@@ -410,6 +430,7 @@ export function watchLocalRunConnection({
     }
     interrupt();
     recovery!.hostDeparted = true;
+    void checkReplacement(recovery!);
   };
   const challengeSession = () => {
     if (stopped || challenge || !subscription || !desktopSession) return;
