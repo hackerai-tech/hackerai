@@ -376,4 +376,49 @@ describe("on-demand image URL loading", () => {
       log.mockRestore();
     }
   });
+
+  it("caps fallback concurrency to 4 in-flight calls on transient batch failure and aborts fallback on Convex concurrency limit errors", async () => {
+    // Part 1: transient batch failure caps peak concurrent single-file fallbacks to 4 (down from 50).
+    let inFlight = 0;
+    let peakInFlight = 0;
+    mockFetch.mockRejectedValueOnce(new Error("transient gateway error"));
+    mockFetchOne.mockImplementation(async ({ fileId }: { fileId: string }) => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      inFlight -= 1;
+      return `https://single/${fileId}`;
+    });
+
+    const log = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { result, unmount } = renderHook(() => useFileUrlCache(images(20)));
+      const promises = Array.from({ length: 20 }, (_, i) =>
+        result.current.loadImageUrl(`file-${i}`),
+      );
+      await Promise.all(promises);
+      expect(peakInFlight).toBeLessThanOrEqual(4);
+      expect(peakInFlight).toBeGreaterThan(0);
+      unmount();
+
+      // Part 2: Convex concurrency-limit error rejects without launching a 50x single-file storm.
+      mockFetch.mockReset();
+      mockFetchOne.mockReset();
+      mockFetch.mockRejectedValueOnce(
+        new Error(
+          "Too many concurrent requests in a short period of time. Spread your requests out over time.",
+        ),
+      );
+      const second = renderHook(() => useFileUrlCache(images(25)));
+      const settled = await Promise.allSettled(
+        Array.from({ length: 25 }, (_, i) =>
+          second.result.current.loadImageUrl(`file-${i}`),
+        ),
+      );
+      expect(settled.every((r) => r.status === "rejected")).toBe(true);
+      expect(mockFetchOne).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
 });

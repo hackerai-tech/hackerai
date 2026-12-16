@@ -117,6 +117,7 @@ function makeContext(messages: ReturnType<typeof makeMessage>[]) {
     },
     anchor,
     anchorQuery,
+    chatQuery,
     originalChat,
     history,
     readBudget: () => ({ bytes: readBytes, rows: readRows }),
@@ -330,8 +331,9 @@ describe("atomic chat branching", () => {
           ...f.anchor,
           user_id: "another-user",
         });
-      else f.ctx.runQuery.mockResolvedValue(false);
+      else f.chatQuery.first.mockResolvedValue(null);
       await expect(branch(f)).resolves.toBeNull();
+      expect(f.ctx.runQuery).not.toHaveBeenCalled();
       expect(f.history.paginate).not.toHaveBeenCalled();
       expect(f.ctx.db.insert).not.toHaveBeenCalled();
     },

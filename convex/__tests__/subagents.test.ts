@@ -445,13 +445,13 @@ describe("subagent reservation", () => {
     expect(insert).not.toHaveBeenCalled();
   });
 
-  it("reuses an active validation of the same candidate before applying limits", async () => {
+  it("reuses an active validation of the same candidate from parentRuns without a secondary candidate query", async () => {
     const { ctx, insert } = makeCtx({
-      parentRuns: [{ status: "running" }],
-      sameCandidate: [
+      parentRuns: [
         {
           subagent_id: "sa_candidate",
           parent_trigger_run_id: "parent-run",
+          candidate_fingerprint: args.candidateFingerprint,
           status: "running",
           trigger_run_id: "child-run",
         },
@@ -464,6 +464,10 @@ describe("subagent reservation", () => {
       triggerRunId: "child-run",
     });
     expect(insert).not.toHaveBeenCalled();
+    // Should not issue a redundant by_user_chat_and_candidate lookup.
+    expect(
+      ctx.db.query.mock.calls.filter(([t]: [string]) => t === "subagent_runs"),
+    ).toHaveLength(2);
   });
 
   it("enforces the aggregate parent spend limit", async () => {

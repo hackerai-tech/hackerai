@@ -1657,17 +1657,21 @@ describe("getMessagesPageForBackend — is_hidden filtering", () => {
 });
 
 describe("client stop-save routing provenance", () => {
-  const makeClientContext = () => ({
+  const makeClientContext = (
+    chat: Record<string, unknown> | null = { id: CHAT_ID, user_id: USER_ID },
+  ) => ({
     auth: {
       getUserIdentity: jest.fn<any>().mockResolvedValue({ subject: USER_ID }),
     },
     runQuery: jest.fn<any>().mockResolvedValue(true),
     db: {
-      query: jest.fn().mockReturnValue({
+      query: jest.fn((table: string) => ({
         withIndex: jest.fn().mockReturnValue({
-          first: jest.fn<any>().mockResolvedValue(null),
+          first: jest
+            .fn<any>()
+            .mockResolvedValue(table === "chats" ? chat : null),
         }),
-      }),
+      })),
       insert: jest.fn<any>().mockResolvedValue("doc"),
     },
   });
@@ -1787,8 +1791,7 @@ describe("client stop-save routing provenance", () => {
 
   it("keeps stop-save authentication and ownership ahead of insert", async () => {
     const { saveAssistantMessage } = await import("../messages");
-    const ctx = makeClientContext();
-    ctx.runQuery.mockResolvedValue(false);
+    const ctx = makeClientContext(null);
     await expect(
       saveAssistantMessage.handler(ctx as any, {
         id: "foreign-client",
@@ -1797,9 +1800,10 @@ describe("client stop-save routing provenance", () => {
         parts: [],
       }),
     ).rejects.toThrow("Chat not found");
+    expect(ctx.runQuery).not.toHaveBeenCalled();
     expect(ctx.db.insert).not.toHaveBeenCalled();
     ctx.auth.getUserIdentity.mockResolvedValue(null);
-    ctx.runQuery.mockClear();
+    ctx.db.query.mockClear();
     await expect(
       saveAssistantMessage.handler(ctx as any, {
         id: "signed-out",
@@ -1808,7 +1812,7 @@ describe("client stop-save routing provenance", () => {
         parts: [],
       }),
     ).rejects.toThrow("Unauthorized");
-    expect(ctx.runQuery).not.toHaveBeenCalled();
+    expect(ctx.db.query).not.toHaveBeenCalled();
   });
 
   it("includes metadata in the aggregate bound and keeps duplicate saves idempotent", async () => {
@@ -1838,21 +1842,7 @@ describe("client stop-save routing provenance", () => {
 
   it("cannot insert routing evidence through client usage", async () => {
     const { saveAssistantMessage } = await import("../messages");
-    const insert = jest.fn<any>().mockResolvedValue("doc");
-    const ctx = {
-      auth: {
-        getUserIdentity: jest.fn<any>().mockResolvedValue({ subject: USER_ID }),
-      },
-      runQuery: jest.fn<any>().mockResolvedValue(true),
-      db: {
-        query: jest.fn().mockReturnValue({
-          withIndex: jest.fn().mockReturnValue({
-            first: jest.fn<any>().mockResolvedValue(null),
-          }),
-        }),
-        insert,
-      },
-    };
+    const ctx = makeClientContext();
     await saveAssistantMessage.handler(ctx as any, {
       id: "client",
       chatId: CHAT_ID,
@@ -1868,7 +1858,7 @@ describe("client stop-save routing provenance", () => {
         },
       },
     });
-    expect(insert).toHaveBeenCalledWith(
+    expect(ctx.db.insert).toHaveBeenCalledWith(
       "messages",
       expect.objectContaining({ usage: { inputTokens: 5 } }),
     );
