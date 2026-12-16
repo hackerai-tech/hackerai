@@ -1375,6 +1375,8 @@ describe("uploadSandboxFileToConvex", () => {
       route: string | null,
       connection: { isDesktop?: boolean } = { isDesktop: true },
       httpClass?: string,
+      // Empty means the observer receives no third argument at all.
+      ...responseBytesObserved: unknown[]
     ) {
       const sandbox = {
         ...makeSandbox(12),
@@ -1388,10 +1390,16 @@ describe("uploadSandboxFileToConvex", () => {
         ...args: unknown[]
       ) => {
         const observer = args[4] as
-          ((value: string, httpClass?: string) => void) | undefined;
+          | ((
+              value: string,
+              httpClass?: string,
+              responseBytesObserved?: unknown,
+            ) => void)
+          | undefined;
         if (!route) return;
-        if (httpClass === undefined) observer?.(route);
-        else observer?.(route, httpClass);
+        if (httpClass === undefined && responseBytesObserved.length === 0)
+          observer?.(route);
+        else observer?.(route, httpClass, ...responseBytesObserved);
       }) as any);
       return sandbox;
     }
@@ -1525,6 +1533,104 @@ describe("uploadSandboxFileToConvex", () => {
       },
     );
 
+    test.each([true, false])(
+      "appends exactly the received response-bytes observation (%s) to a posix_curl 200 access-denied verification failure",
+      async (observed) => {
+        const unobserved = await registrationFailure(
+          makeDesktopSandbox("posix_curl", undefined, "200"),
+          verificationFailure("access_denied", 403),
+        );
+        const reported = await registrationFailure(
+          makeDesktopSandbox("posix_curl", undefined, "200", observed),
+          verificationFailure("access_denied", 403),
+        );
+
+        const { desktop_upload_response_bytes_observed_v1: logged, ...rest } =
+          reported.event;
+        expect(logged).toBe(observed);
+        expect(rest.desktop_upload_exit_route_v1).toBe("posix_curl");
+        expect(rest.desktop_upload_http_v1).toBe("200");
+        expect(unobserved.event).not.toHaveProperty(
+          "desktop_upload_response_bytes_observed_v1",
+        );
+        // One closed field is the only change to the existing record.
+        expect(withoutVolatile(rest)).toEqual(
+          withoutVolatile(unobserved.event),
+        );
+        expect(reported.outcome).toEqual(unobserved.outcome);
+      },
+    );
+
+    test.each([
+      ["the other_2xx class", "posix_curl", "other_2xx", true],
+      ["the 3xx class", "posix_curl", "3xx", false],
+      ["the other class", "posix_curl", "other", true],
+      ["an invalid class", "posix_curl", "201", true],
+      ["no HTTP class", "posix_curl", undefined, true],
+      ["the windows_bash_curl route", "windows_bash_curl", "200", true],
+      ["the windows_cmd_curl route", "windows_cmd_curl", "200", false],
+      ["the wget route", "wget", "200", true],
+      ["the powershell route", "powershell", "200", false],
+      ["an unrecognized route", "private-upload-path", "200", true],
+      ["a string value", "posix_curl", "200", "true"],
+      ["a numeric value", "posix_curl", "200", 1],
+      ["a null value", "posix_curl", "200", null],
+      ["an explicit undefined value", "posix_curl", "200", undefined],
+      ["an object value", "posix_curl", "200", { observed: true }],
+    ] as const)(
+      "omits the response-bytes observation for %s",
+      async (_case, route, httpClass, observed) => {
+        const { event } = await registrationFailure(
+          makeDesktopSandbox(route, undefined, httpClass, observed),
+          verificationFailure("access_denied", 403),
+        );
+        expect(event).not.toHaveProperty(
+          "desktop_upload_response_bytes_observed_v1",
+        );
+      },
+    );
+
+    test.each([
+      [
+        "an unsupported diagnostic version",
+        new ConvexError({
+          ...verificationFailure("access_denied", 403).data,
+          generated_file_verification_diagnostic_version: 2,
+        }),
+      ],
+      ["a different storage reason", verificationFailure("not_found", 404)],
+      ["access denied without 403", verificationFailure("access_denied", null)],
+      [
+        "another typed code",
+        verificationFailure("access_denied", 403, "GENERATED_FILE_SAVE_FAILED"),
+      ],
+      ["an untyped error", new Error("access_denied 403")],
+    ])("omits the response-bytes observation for %s", async (_case, error) => {
+      const { event } = await registrationFailure(
+        makeDesktopSandbox("posix_curl", undefined, "200", true),
+        error,
+      );
+      expect(event).not.toHaveProperty(
+        "desktop_upload_response_bytes_observed_v1",
+      );
+    });
+
+    test.each([
+      ["a remote connection", { isDesktop: false }],
+      ["an unknown host without native relay", {}],
+    ])(
+      "omits the response-bytes observation for %s",
+      async (_case, connection) => {
+        const { event } = await registrationFailure(
+          makeDesktopSandbox("posix_curl", connection, "200", true),
+          verificationFailure("access_denied", 403),
+        );
+        expect(event).not.toHaveProperty(
+          "desktop_upload_response_bytes_observed_v1",
+        );
+      },
+    );
+
     test.each([
       [
         "an unsupported diagnostic version",
@@ -1655,10 +1761,13 @@ describe("uploadSandboxFileToConvex", () => {
       sandbox.files.uploadToUrl.mockImplementationOnce((async (
         ...args: unknown[]
       ) => {
-        (args[4] as (value: string, httpClass?: string) => void)(
-          "posix_curl",
-          "200",
-        );
+        (
+          args[4] as (
+            value: string,
+            httpClass?: string,
+            responseBytesObserved?: boolean,
+          ) => void
+        )("posix_curl", "200", true);
         throw new Error("native upload failed");
       }) as any);
 
@@ -1674,6 +1783,9 @@ describe("uploadSandboxFileToConvex", () => {
       );
       expect(event).not.toHaveProperty("desktop_upload_exit_route_v1");
       expect(event).not.toHaveProperty("desktop_upload_http_v1");
+      expect(event).not.toHaveProperty(
+        "desktop_upload_response_bytes_observed_v1",
+      );
     });
 
     test("does not carry a route into a later upload", async () => {
@@ -1694,15 +1806,21 @@ describe("uploadSandboxFileToConvex", () => {
     });
 
     test("ignores an observer called after its upload returned", async () => {
-      let late: ((value: string, httpClass?: string) => void) | undefined;
+      let late:
+        | ((
+            value: string,
+            httpClass?: string,
+            responseBytesObserved?: boolean,
+          ) => void)
+        | undefined;
       const sandbox = makeDesktopSandbox(null);
       sandbox.files.uploadToUrl.mockImplementation((async (
         ...args: unknown[]
       ) => {
-        late = args[4] as (value: string, httpClass?: string) => void;
+        late = args[4] as typeof late;
       }) as any);
       mockConvexAction.mockImplementationOnce(async () => {
-        late?.("posix_curl", "200");
+        late?.("posix_curl", "200", true);
         throw verificationFailure("access_denied", 403);
       });
 
@@ -1717,6 +1835,9 @@ describe("uploadSandboxFileToConvex", () => {
       const [event] = saveFailureEvents();
       expect(event).not.toHaveProperty("desktop_upload_exit_route_v1");
       expect(event).not.toHaveProperty("desktop_upload_http_v1");
+      expect(event).not.toHaveProperty(
+        "desktop_upload_response_bytes_observed_v1",
+      );
     });
   });
 });

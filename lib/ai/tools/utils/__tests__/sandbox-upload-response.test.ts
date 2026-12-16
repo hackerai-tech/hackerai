@@ -96,11 +96,11 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
   }
 
   it.each([
-    [200, "200"],
+    [200, "200:1"],
     [201, "other_2xx"],
     [302, "3xx"],
   ] as const)(
-    "reports only the final Desktop HTTP class for %i",
+    "reports bounded Desktop response evidence for %i",
     async (code, label) => {
       status = code;
       body = "PRIVATE response with 403";
@@ -110,6 +110,26 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
       expect(result).toMatchObject({
         code: 0,
         stdout: `__HACKERAI_PUT__:${label}\n`,
+        stderr: "",
+      });
+      expect(requests).toEqual([Buffer.from(payload)]);
+      expect(await readdir(directory)).toEqual([path.basename(source)]);
+    },
+  );
+
+  it.each([
+    ["", "0"],
+    ["PRIVATE".repeat(5000), "1"],
+  ])(
+    "reports captured response bytes for a Desktop 200 (case %#)",
+    async (response, bit) => {
+      body = response;
+      const result = await upload(directory, source, {
+        reportDesktopHttp: true,
+      });
+      expect(result).toMatchObject({
+        code: 0,
+        stdout: `__HACKERAI_PUT__:200:${bit}\n`,
         stderr: "",
       });
       expect(requests).toEqual([Buffer.from(payload)]);
