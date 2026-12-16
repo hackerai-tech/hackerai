@@ -2674,6 +2674,40 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
         sessionId: "session",
       });
 
+  it("keeps recovered Browser state out of first-attempt latency samples", async () => {
+    let now = 1_800_000_000_000;
+    jest.spyOn(Date, "now").mockImplementation(() => now);
+    const fetch = transport(
+      () => edgePage(),
+      [STATE],
+      () => {
+        now += 3_000;
+        return rpcValue({ state: "agent", runActive: true });
+      },
+    );
+    const samples = () =>
+      jsonEvents().filter(
+        (entry) =>
+          entry.event === "convex_browser_handoff_read_success_sampled",
+      );
+    await agentLong(async () => {
+      const signal = new AbortController().signal;
+      const state = { state: "agent", runActive: true };
+      await expect(stateQuery(signal)).resolves.toEqual(state);
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(samples()).toEqual([]);
+      await expect(stateQuery(signal)).resolves.toEqual(state);
+      expect(sends(fetch, STATE)).toHaveLength(3);
+      expect(samples()).toEqual([
+        expect.objectContaining({
+          read_kind: "state",
+          sample_reason: "slow",
+          headers_ms: 3_000,
+        }),
+      ]);
+    });
+  });
+
   it("recovers a Browser state read before dispatching the guarded tool once", async () => {
     const fetch = transport(() => edgePage());
     let result: unknown;
