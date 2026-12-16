@@ -100,6 +100,8 @@ import {
 import { hostRecoversSession, type ConnectionInfo } from "./sandbox-types";
 import {
   buildPosixCurlUploadCommand,
+  desktopUploadHttp,
+  type DesktopUploadHttp,
   getUploadFailureDiagnostics,
 } from "./sandbox-upload-diagnostics";
 import { validateDownloadUrl } from "./path-validation";
@@ -4561,7 +4563,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       signedContentLength?: number,
       /** Server-only, per call: told the selected route once, only when this
        * call's own Desktop result was settled by a delivered exit 0. */
-      onDesktopDeliveredExit0?: (route: DesktopUploadExitRoute) => void,
+      onDesktopDeliveredExit0?: (
+        route: DesktopUploadExitRoute,
+        http?: DesktopUploadHttp,
+      ) => void,
     ): Promise<void> => {
       const { useBash, path, nativePath, escapePath, escapeValue } =
         await this.shellContext(rawPath);
@@ -4622,6 +4627,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 sslNoRevoke:
                   this.isWindows() && (await this.detectCurlCaps()).sslNoRevoke,
                 signedContentLength,
+                reportDesktopHttp:
+                  !windows && this.connectionInfo.isDesktop === true,
               });
       } else if (httpClient === "wget") {
         route = "wget";
@@ -4654,7 +4661,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           try {
             // Only this relay's own result settled by an `exit` frame.
             if (this.commandReceipts.get(result)?.terminal.type === "exit") {
-              onDesktopDeliveredExit0(route);
+              const http =
+                route === "posix_curl"
+                  ? desktopUploadHttp(result.stdout)
+                  : undefined;
+              if (http) onDesktopDeliveredExit0(route, http);
+              else onDesktopDeliveredExit0(route);
             }
           } catch {
             // Optional diagnostics must not change the upload's outcome.

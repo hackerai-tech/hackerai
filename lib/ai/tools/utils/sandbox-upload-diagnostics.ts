@@ -21,6 +21,36 @@ const STORAGE_ERROR_MARKER = "__HACKERAI_UPLOAD_STORAGE_CODE__:";
 const CANONICAL_LENGTH_MARKER = "__HACKERAI_UPLOAD_CANONICAL_LENGTH__:";
 const quote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
 
+export type DesktopUploadHttp = "200" | "other_2xx" | "3xx" | "other";
+
+export function isDesktopUploadHttp(
+  value: unknown,
+): value is DesktopUploadHttp {
+  return (
+    value === "200" ||
+    value === "other_2xx" ||
+    value === "3xx" ||
+    value === "other"
+  );
+}
+
+export function desktopUploadHttp(
+  stdout: string,
+): DesktopUploadHttp | undefined {
+  const value = /^__HACKERAI_PUT__:([a-z0-9_]+)\r?\n?$/.exec(stdout)?.[1];
+  return isDesktopUploadHttp(value) ? value : undefined;
+}
+
+// Classify curl's final response locally. The host's report is only a hint,
+// never a substitute for storage verification. Leave fallback uploads silent.
+const REPORT_DESKTOP_HTTP = `
+case "$http_status" in
+  200) printf '__HACKERAI_PUT__:200\\n' ;;
+  2[0-9][0-9]) printf '__HACKERAI_PUT__:other_2xx\\n' ;;
+  3[0-9][0-9]) printf '__HACKERAI_PUT__:3xx\\n' ;;
+  [0-9][0-9][0-9]) printf '__HACKERAI_PUT__:other\\n' ;;
+esac 2>/dev/null || :`;
+
 /** POSIX curl PUT with a private, transient response file. Never print its body.
  * If diagnostic tools/storage are unavailable, preserve the ordinary upload.
  */
@@ -28,7 +58,11 @@ export function buildPosixCurlUploadCommand(
   path: string,
   url: string,
   contentType: string,
-  options: { sslNoRevoke?: boolean; signedContentLength?: number } = {},
+  options: {
+    sslNoRevoke?: boolean;
+    signedContentLength?: number;
+    reportDesktopHttp?: boolean;
+  } = {},
 ): string {
   const request = `-X PUT -H ${quote(`Content-Type: ${contentType}`)} --data-binary @${quote(path)} ${quote(url)}`;
   const tlsFlags = options.sslNoRevoke ? " --ssl-no-revoke" : "";
@@ -126,7 +160,7 @@ case "$http_status" in
     report_storage_rejection
     exit 22
     ;;
-esac
+esac${options.reportDesktopHttp ? REPORT_DESKTOP_HTTP : ""}
 )`;
 }
 
