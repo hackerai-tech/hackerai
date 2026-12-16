@@ -206,7 +206,8 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
                             </TooltipTrigger>
                             <TooltipContent>
                               <p className="text-xs">
-                                Branched from: {branchedFromChatTitle}
+                                Branched from:{" "}
+                                <bdi>{branchedFromChatTitle}</bdi>
                               </p>
                             </TooltipContent>
                           </Tooltip>
