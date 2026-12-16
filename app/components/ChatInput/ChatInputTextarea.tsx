@@ -8,13 +8,7 @@ import {
   useComposerInput,
 } from "@/app/contexts/ComposerState";
 import { useFileUpload } from "@/app/hooks/useFileUpload";
-import {
-  getDraftContentById,
-  isDraftGoalModeById,
-  hasDraftAttachmentsById,
-  upsertDraft,
-  removeDraft,
-} from "@/lib/utils/client-storage";
+import { getDraftContentById, upsertDraft } from "@/lib/utils/client-storage";
 import { getMaxTokensForSubscription } from "@/lib/token-limits";
 import {
   getInputTokenLimitStatus,
@@ -270,24 +264,7 @@ export function ChatInputTextarea({
     const content = getDraftContentById(draftId);
     setInput(content || "");
   }, [draftId, setInput, hasAnswerInput]);
-
-  // Save each committed edit so navigation or pagehide cannot cancel the
-  // latest draft. Accepted submissions still clear it through setInput("").
-  useEffect(() => {
-    // Restoring a draft updates the provider in a layout effect. Ignore the
-    // preceding render's value instead of overwriting that restored draft.
-    if (answerInput || input !== getInput()) return;
-    if (input.trim()) {
-      upsertDraft(draftId, input);
-    } else if (
-      hasDraftAttachmentsById(draftId) ||
-      isDraftGoalModeById(draftId)
-    ) {
-      upsertDraft(draftId, "");
-    } else {
-      removeDraft(draftId);
-    }
-  }, [input, draftId, getInput, answerInput]);
+  // ChatInput saves edits with its attachments and Goal mode (useComposerDraft).
 
   // Handle paste events for file uploads and token validation
   useEffect(() => {

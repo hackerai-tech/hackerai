@@ -220,6 +220,33 @@ const StableAttachmentSubmitHarness = () => {
   );
 };
 
+// One browser tab's chat: an accepted send clears its own composer, as the
+// chat handler does, before the composer sees the result.
+const SharedChatTab = ({
+  settle,
+}: {
+  settle: (goalInput?: string) => Promise<boolean>;
+}) => {
+  const { clearUploadedFiles } = useGlobalState();
+  const { clearInput } = useComposerActions();
+  return (
+    <ChatInput
+      chatId="shared-chat"
+      onSubmit={async (_event, goalInput) => {
+        const accepted = await settle(goalInput);
+        if (accepted) {
+          clearInput();
+          clearUploadedFiles();
+        }
+        return accepted;
+      }}
+      onStop={jest.fn()}
+      onSendNow={jest.fn()}
+      status="ready"
+    />
+  );
+};
+
 const AgentApprovalSetter = () => {
   const { setChatMode } = useGlobalState();
   const { setAgentApprovalSession, setActiveToolApprovalRequest } =
@@ -4486,6 +4513,189 @@ describe("ChatInput - Integration Tests", () => {
       });
       expect(getDraftContentById("departing-goal")).toBe(
         newerDraft ? "Newer goal draft" : null,
+      );
+    },
+  );
+
+  // Two tabs share one saved draft per chat. Tab A's send is accepted and tab
+  // B's is refused (409). Whichever tab saved last and whichever result
+  // arrives first, B's draft must survive a reload with its own text, file
+  // and Goal mode, and nothing is sent again.
+  it.each([
+    { lastSaved: "A", firstSettled: "A" },
+    { lastSaved: "A", firstSettled: "B" },
+    { lastSaved: "B", firstSettled: "A" },
+    { lastSaved: "B", firstSettled: "B" },
+  ] as const)(
+    "keeps a refused tab's whole draft when another tab's send is accepted (last saved $lastSaved, first settled $firstSettled)",
+    async ({ lastSaved, firstSettled }) => {
+      jest.mocked(useAuth).mockReturnValue({
+        user: { id: "two-tab-user" },
+        entitlements: [],
+      } as ReturnType<typeof useAuth>);
+      mockSandboxState = {
+        chatMode: "agent",
+        subscription: "pro",
+        isCheckingProPlan: false,
+        chatModeAccessResolved: true,
+      };
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: async () => ({ enabled: true }),
+      });
+      const results = new Map<string, (accepted: boolean) => void>();
+      const settleFor = (tab: string) =>
+        jest.fn(
+          (_goalInput?: string) =>
+            new Promise<boolean>((resolve) => results.set(tab, resolve)),
+        );
+      const settle = { A: settleFor("A"), B: settleFor("B") };
+      const tabFile = (tab: "A" | "B"): UploadedFileState => ({
+        file: new File([`Tab ${tab} notes`], `tab-${tab}.txt`, {
+          type: "text/plain",
+        }),
+        uploading: false,
+        uploaded: true,
+        storage: "s3",
+        fileId: `tab-${tab}-file`,
+      });
+      const tabs = {
+        A: render(
+          <TestWrapper>
+            <UploadedFilesSetter files={[tabFile("A")]} label="Attach" />
+            <SharedChatTab settle={settle.A} />
+          </TestWrapper>,
+        ),
+        B: render(
+          <TestWrapper>
+            <UploadedFilesSetter files={[tabFile("B")]} label="Attach" />
+            <SharedChatTab settle={settle.B} />
+          </TestWrapper>,
+        ),
+      };
+      const tab = (name: "A" | "B") => within(tabs[name].container);
+
+      for (const name of lastSaved === "A"
+        ? (["B", "A"] as const)
+        : (["A", "B"] as const)) {
+        fireEvent.change(tab(name).getByRole("textbox"), {
+          target: { value: `Tab ${name} objective /goal` },
+        });
+        fireEvent.click(
+          await tab(name).findByRole("button", {
+            name: "Goal Set a goal to keep pursuing",
+          }),
+        );
+        fireEvent.click(tab(name).getByRole("button", { name: "Attach" }));
+        expect(await tab(name).findByText(`tab-${name}.txt`)).toBeVisible();
+      }
+      for (const name of ["A", "B"] as const) {
+        await waitFor(() =>
+          expect(
+            tab(name).getByRole("button", { name: "Send message" }),
+          ).toBeEnabled(),
+        );
+        fireEvent.keyDown(tab(name).getByRole("textbox"), { key: "Enter" });
+        await waitFor(() =>
+          expect(settle[name]).toHaveBeenCalledWith(
+            `/goal start Tab ${name} objective`,
+          ),
+        );
+      }
+      for (const name of firstSettled === "A"
+        ? (["A", "B"] as const)
+        : (["B", "A"] as const)) {
+        await act(async () => results.get(name)!(name === "A"));
+      }
+
+      expect(tab("A").getByRole("textbox")).toHaveValue("");
+      expect(
+        tab("A").queryByRole("button", { name: "Exit goal mode" }),
+      ).not.toBeInTheDocument();
+      expect(tab("A").queryByText("tab-A.txt")).not.toBeInTheDocument();
+      expect(tab("B").getByRole("textbox")).toHaveValue("Tab B objective");
+      expect(
+        tab("B").getByRole("button", { name: "Exit goal mode" }),
+      ).toBeVisible();
+      expect(tab("B").getByText("tab-B.txt")).toBeVisible();
+
+      tabs.A.unmount();
+      tabs.B.unmount();
+      const reloadSettle = settleFor("reload");
+      render(
+        <TestWrapper>
+          <SharedChatTab settle={reloadSettle} />
+        </TestWrapper>,
+      );
+      expect(await screen.findByRole("textbox")).toHaveValue("Tab B objective");
+      expect(
+        screen.getByRole("button", { name: "Exit goal mode" }),
+      ).toBeVisible();
+      expect(screen.getByText("tab-B.txt")).toBeVisible();
+      expect(screen.queryByText("tab-A.txt")).not.toBeInTheDocument();
+      await act(async () => {});
+      expect(settle.A).toHaveBeenCalledTimes(1);
+      expect(settle.B).toHaveBeenCalledTimes(1);
+      expect(reloadSettle).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["new edit", "account switch", "logout"])(
+    "does not restore a stale goal after %s while admission is pending",
+    async (change) => {
+      const signIn = (id: string) =>
+        jest.mocked(useAuth).mockReturnValue({
+          user: { id },
+          entitlements: [],
+        } as ReturnType<typeof useAuth>);
+      signIn("first-owner");
+      mockSandboxState = {
+        chatMode: "agent",
+        subscription: "pro",
+        isCheckingProPlan: false,
+        chatModeAccessResolved: true,
+      };
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: async () => ({ enabled: true }),
+      });
+      let refuse!: (result: boolean) => void;
+      const settle = jest.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            refuse = resolve;
+          }),
+      );
+      const view = () => (
+        <TestWrapper>
+          <SharedChatTab settle={settle} />
+        </TestWrapper>
+      );
+      const { rerender } = render(view());
+      const input = await screen.findByRole("textbox");
+      fireEvent.change(input, {
+        target: { value: "Original objective /goal" },
+      });
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "Goal Set a goal to keep pursuing",
+        }),
+      );
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() => expect(settle).toHaveBeenCalledTimes(1));
+      if (change === "new edit") {
+        upsertDraft("shared-chat", "Newer objective");
+      } else {
+        window.localStorage.removeItem(CONVERSATION_DRAFTS_STORAGE_KEY);
+        if (change === "account switch") {
+          signIn("second-owner");
+          upsertDraft("other-chat", "Other owner");
+          rerender(view());
+        }
+      }
+      await act(async () => refuse(false));
+      expect(getDraftContentById("shared-chat")).toBe(
+        change === "new edit" ? "Newer objective" : null,
       );
     },
   );

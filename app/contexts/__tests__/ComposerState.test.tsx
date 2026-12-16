@@ -7,17 +7,33 @@ import {
   useComposerInput,
   useComposerGoalMode,
 } from "../ComposerState";
+import { CONVERSATION_DRAFTS_STORAGE_KEY } from "@/lib/utils/client-storage";
 
 describe("ComposerStateProvider", () => {
   beforeEach(() => window.localStorage.clear());
 
-  it("restores goal intent after a full provider remount, isolated to its draft", () => {
+  it("restores saved goal intent isolated to its draft and never rewrites the saved draft itself", () => {
+    // Another tab may own this record; the composer saves Goal mode together
+    // with its own text and files, so a late reset here must not touch it.
+    const saved = {
+      drafts: [
+        {
+          id: "chat-a",
+          content: "Another tab's goal",
+          goalMode: true,
+          timestamp: 1,
+        },
+      ],
+    };
+    window.localStorage.setItem(
+      CONVERSATION_DRAFTS_STORAGE_KEY,
+      JSON.stringify(saved),
+    );
     function Draft({ id }: { id: string }) {
       const [enabled, setEnabled] = useComposerGoalMode(id);
       return (
         <>
           <output>{enabled ? "Goal mode" : "Normal message"}</output>
-          <button onClick={() => setEnabled(true)}>Select goal</button>
           <button onClick={() => setEnabled(false)}>Exit goal</button>
         </>
       );
@@ -27,19 +43,19 @@ describe("ComposerStateProvider", () => {
         <Draft id={id} />
       </ComposerStateProvider>
     );
-    const first = render(view("chat-a"));
-    fireEvent.click(screen.getByRole("button", { name: "Select goal" }));
-    first.unmount();
-    const second = render(view("chat-a"));
+    const { rerender } = render(view("chat-a"));
     expect(screen.getByRole("status")).toHaveTextContent("Goal mode");
-    second.rerender(view("chat-b"));
+    rerender(view("chat-b"));
     expect(screen.getByRole("status")).toHaveTextContent("Normal message");
-    second.rerender(view("chat-a"));
+    rerender(view("chat-a"));
     expect(screen.getByRole("status")).toHaveTextContent("Goal mode");
     fireEvent.click(screen.getByRole("button", { name: "Exit goal" }));
-    second.unmount();
-    render(view("chat-a"));
     expect(screen.getByRole("status")).toHaveTextContent("Normal message");
+    expect(
+      JSON.parse(
+        window.localStorage.getItem(CONVERSATION_DRAFTS_STORAGE_KEY) ?? "{}",
+      ),
+    ).toEqual(saved);
   });
   it("keeps goal mode across responsive remounts and clears it when exiting", () => {
     function Draft({ id }: { id: string }) {
