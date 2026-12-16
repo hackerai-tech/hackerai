@@ -1624,6 +1624,8 @@ describe("regenerateWithNewContent feedback cleanup", () => {
     };
     const chatDoc = makeChatDoc({ latest_summary_id: undefined });
 
+    let tailScanCount = 0;
+    let yieldedTailRows = 0;
     mockCtx.db.query.mockImplementation((table: string) => {
       if (table === "model_history") {
         return {
@@ -1641,15 +1643,14 @@ describe("regenerateWithNewContent feedback cleanup", () => {
               };
             }
             if (indexName === "by_chat_id") {
+              tailScanCount += 1;
               return {
-                order: jest.fn().mockReturnValue({
-                  filter: jest.fn().mockReturnValue({
-                    first: jest.fn<any>().mockResolvedValue(null),
-                  }),
-                }),
-                collect: jest
-                  .fn<any>()
-                  .mockResolvedValue([laterAssistantMessage]),
+                order: jest.fn().mockImplementation(() => ({
+                  async *[Symbol.asyncIterator]() {
+                    yieldedTailRows += 1;
+                    yield laterAssistantMessage;
+                  },
+                })),
               };
             }
             throw new Error(`Unexpected messages index ${indexName}`);
@@ -1679,6 +1680,8 @@ describe("regenerateWithNewContent feedback cleanup", () => {
     const deleteArgs = mockCtx.db.delete.mock.calls.map(
       (call: any[]) => call[0],
     );
+    expect(tailScanCount).toBe(1);
+    expect(yieldedTailRows).toBe(1);
     expect(deleteArgs).toContain("feedback-2");
     expect(deleteArgs).toContain(laterAssistantMessage._id);
     expect(deleteArgs.indexOf("feedback-2")).toBeLessThan(
@@ -1775,11 +1778,10 @@ describe("regenerateWithNewContent feedback cleanup", () => {
               ? userMessage
               : chat,
           order: () => ({
-            filter: () => ({
-              first: async () => null,
-            }),
+            async *[Symbol.asyncIterator]() {
+              yield oldResponse;
+            },
           }),
-          collect: async () => [oldResponse],
         }),
       }));
       const { regenerateWithNewContent } = await import("../messages");
@@ -1856,6 +1858,17 @@ describe("regenerateWithNewContent feedback cleanup", () => {
       is_hidden: undefined,
     };
 
+    const intermediateAssistantMessage = {
+      _id: "asst-doc-mid" as Id<"messages">,
+      id: "asst-msg-mid",
+      chat_id: CHAT_ID,
+      user_id: USER_ID,
+      role: "assistant",
+      parts: [{ type: "text", text: "large intermediate response" }],
+      _creationTime: 2000,
+    };
+
+    let yieldedTailRows = 0;
     const collectTail = jest.fn<any>().mockResolvedValue([laterUserMessage]);
     mockCtx.db.query.mockImplementation((table: string) => {
       if (table === "model_history") {
@@ -1885,11 +1898,17 @@ describe("regenerateWithNewContent feedback cleanup", () => {
           }
           if (indexName === "by_chat_id") {
             return {
-              order: jest.fn().mockReturnValue({
-                filter: jest.fn().mockReturnValue({
-                  first: jest.fn<any>().mockResolvedValue(laterUserMessage),
-                }),
-              }),
+              order: jest.fn().mockImplementation(() => ({
+                async *[Symbol.asyncIterator]() {
+                  for (const row of [
+                    laterUserMessage,
+                    intermediateAssistantMessage,
+                  ]) {
+                    yieldedTailRows += 1;
+                    yield row;
+                  }
+                },
+              })),
               collect: collectTail,
             };
           }
@@ -1910,6 +1929,7 @@ describe("regenerateWithNewContent feedback cleanup", () => {
         code: "MESSAGE_NOT_EDITABLE",
       }),
     });
+    expect(yieldedTailRows).toBe(1);
     expect(collectTail).not.toHaveBeenCalled();
     expect(mockCtx.runQuery).not.toHaveBeenCalled();
     expect(mockCtx.db.patch).not.toHaveBeenCalled();
@@ -2031,14 +2051,11 @@ describe("regenerateWithNewContent feedback cleanup", () => {
             }
             if (indexName === "by_chat_id") {
               return {
-                order: jest.fn().mockReturnValue({
-                  filter: jest.fn().mockReturnValue({
-                    first: jest.fn<any>().mockResolvedValue(null),
-                  }),
-                }),
-                collect: jest
-                  .fn<any>()
-                  .mockResolvedValue([laterAssistantMessage]),
+                order: jest.fn().mockImplementation(() => ({
+                  async *[Symbol.asyncIterator]() {
+                    yield laterAssistantMessage;
+                  },
+                })),
               };
             }
             throw new Error(`Unexpected messages index ${indexName}`);

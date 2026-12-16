@@ -3179,40 +3179,29 @@ export const regenerateWithNewContent = mutation({
         });
       }
 
-      // Check from the newest end before collecting later messages so
-      // rejecting an edit on an earlier turn cannot exceed Convex's 16 MiB
-      // read budget on long chats.
-      const newerVisibleUserMessage = await ctx.db
+      // Scan later messages once from newest to oldest so:
+      // - rejecting an edit on an earlier turn stops as soon as a newer visible
+      //   user message is seen (without scanning older turns in between), and
+      // - an eligible edit reads each later message exactly once (avoiding
+      //   double-counting the tail against Convex's 16 MiB transaction read limit).
+      const messages: Array<Doc<"messages">> = [];
+      for await (const laterMessage of ctx.db
         .query("messages")
         .withIndex("by_chat_id", (q) =>
           q
             .eq("chat_id", message.chat_id)
             .gt("_creationTime", message._creationTime),
         )
-        .order("desc")
-        .filter((q) =>
-          q.and(
-            q.eq(q.field("role"), "user"),
-            q.neq(q.field("is_hidden"), true),
-          ),
-        )
-        .first();
-
-      if (newerVisibleUserMessage) {
-        throw new ConvexError({
-          code: "MESSAGE_NOT_EDITABLE",
-          message: "Only the latest user message can be edited",
-        });
+        .order("desc")) {
+        if (laterMessage.role === "user" && !laterMessage.is_hidden) {
+          throw new ConvexError({
+            code: "MESSAGE_NOT_EDITABLE",
+            message: "Only the latest user message can be edited",
+          });
+        }
+        messages.push(laterMessage);
       }
-
-      const messages = await ctx.db
-        .query("messages")
-        .withIndex("by_chat_id", (q) =>
-          q
-            .eq("chat_id", message.chat_id)
-            .gt("_creationTime", message._creationTime),
-        )
-        .collect();
+      messages.reverse();
 
       // Update the saved objective in the same transaction as the message.
       // A stale/cleared goal or unfinished cancellation must not rewrite history.
