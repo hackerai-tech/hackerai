@@ -13,20 +13,24 @@ jest.mock("@/lib/analytics/client", () => ({
 }));
 
 describe("TermsAcceptanceGate", () => {
-  it("keeps Continue disabled until both confirmations are checked", async () => {
+  it("requires one checkbox for both the policies and authorized testing", async () => {
     const onAccept = jest.fn(async () => "accepted" as const);
     render(<TermsAcceptanceGate kind="new_account" onAccept={onAccept} />);
 
-    const continueButton = screen.getByRole("button", { name: "Continue" });
-    expect(continueButton).toBeDisabled();
+    const confirmation = screen.getByRole("checkbox");
+    expect(confirmation).toHaveAccessibleName(
+      /I agree to the Terms of Service and Privacy Policy.*only test systems I own or have written permission to test/,
+    );
+    const agree = screen.getByRole("button", { name: "Agree and continue" });
+    expect(agree).toBeDisabled();
 
-    fireEvent.click(screen.getByLabelText(/I agree to the/));
-    expect(continueButton).toBeDisabled();
+    fireEvent.click(confirmation);
+    expect(agree).toBeEnabled();
+    fireEvent.click(confirmation);
+    expect(agree).toBeDisabled();
 
-    fireEvent.click(screen.getByLabelText(/only test systems I own/));
-    expect(continueButton).toBeEnabled();
-
-    fireEvent.click(continueButton);
+    fireEvent.click(confirmation);
+    fireEvent.click(agree);
     await waitFor(() => expect(onAccept).toHaveBeenCalledWith(true));
   });
 
