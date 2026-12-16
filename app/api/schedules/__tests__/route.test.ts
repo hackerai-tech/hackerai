@@ -620,11 +620,23 @@ describe("/api/schedules history access read", () => {
   });
 
   it.each([
-    ["", LIST, "load_schedules"],
-    ["?id=synthetic-report&at=123", "findingReports:readRun", "read_report"],
+    // This mock client never reports response headers to the list observer.
+    [
+      "",
+      LIST,
+      {
+        schedules_get_stage_v1: "load_schedules",
+        schedules_list_initial_response_v1: "unobserved",
+      },
+    ],
+    [
+      "?id=synthetic-report&at=123",
+      "findingReports:readRun",
+      { schedules_get_stage_v1: "read_report" },
+    ],
   ])(
     "GET identifies the failed read for search %j without logging the error text",
-    async (search, expectedRead, stage) => {
+    async (search, expectedRead, fields) => {
       mockHistoryRead.mockResolvedValue(null);
       mockQuery.mockImplementation((reference) =>
         getFunctionName(reference as never) === HISTORY
@@ -639,7 +651,7 @@ describe("/api/schedules history access read", () => {
       expect(errorSpy.mock.calls).toEqual([
         [
           "Finding report schedules request failed",
-          { errorType: "Error", schedules_get_stage_v1: stage },
+          { errorType: "Error", ...fields },
         ],
       ]);
     },
@@ -951,14 +963,18 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     expect(errorSpy.mock.calls).toEqual([
       [
         "Finding report schedules request failed",
-        { errorType: "Error", schedules_get_stage_v1: "load_schedules" },
+        {
+          errorType: "Error",
+          schedules_get_stage_v1: "load_schedules",
+          schedules_list_initial_response_v1: "other",
+        },
       ],
     ]);
   });
 
   it.each([
-    ["520 with Retry-After", status(520, { "Retry-After": "1" })],
-    ["502 with Retry-After", status(502, { "Retry-After": "1" })],
+    ["520 with Retry-After", status(520, { "Retry-After": "1" }), "other"],
+    ["502 with Retry-After", status(502, { "Retry-After": "1" }), "other"],
     [
       "502 with an interrupted response body",
       () =>
@@ -970,10 +986,12 @@ describe("GET /api/schedules list read over the signed service transport", () =>
           }),
           { status: 502 },
         ),
+      "other",
     ],
-    ["503", status(503)],
-    ["500", status(500)],
-    ["403", status(403)],
+    ["503", status(503), "other"],
+    ["500", status(500), "other"],
+    ["429", status(429), "http_429"],
+    ["403", status(403), "other_4xx"],
     [
       "an application rejection",
       () =>
@@ -984,17 +1002,39 @@ describe("GET /api/schedules list read over the signed service transport", () =>
             logLines: [],
           }),
         ),
+      "http_200",
     ],
-  ])("does not retry a list read that fails with %s", async (_name, reply) => {
-    arrange(HISTORY, clear);
-    arrange(LIST, reply);
+    [
+      "a transport failure before response headers",
+      () => {
+        throw new TypeError("fetch failed");
+      },
+      "unobserved",
+    ],
+  ] as const)(
+    "does not retry a list read that fails with %s",
+    async (_name, reply, initialResponse) => {
+      arrange(HISTORY, clear);
+      arrange(LIST, reply);
 
-    const response = await get();
+      const response = await get();
 
-    expect(response.status).toBe(500);
-    expect(reads()).toEqual([HISTORY, LIST]);
-    expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([]);
-  });
+      expect(response.status).toBe(500);
+      expect(reads()).toEqual([HISTORY, LIST]);
+      expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([]);
+      // Only the closed status class: never the upstream body or message.
+      expect(errorSpy.mock.calls).toEqual([
+        [
+          "Finding report schedules request failed",
+          {
+            errorType: expect.any(String),
+            schedules_get_stage_v1: "load_schedules",
+            schedules_list_initial_response_v1: initialResponse,
+          },
+        ],
+      ]);
+    },
+  );
 
   it("does not retry a 502 from the report read", async () => {
     const READ_RUN = "findingReports:readRun";
@@ -1037,6 +1077,16 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     expect(logs(warnSpy, "schedules_list_read_retry_result")).toEqual([
       expect.objectContaining({ outcome: "exhausted" }),
     ]);
+    expect(errorSpy.mock.calls).toEqual([
+      [
+        "Finding report schedules request failed",
+        {
+          errorType: "Error",
+          schedules_get_stage_v1: "load_schedules",
+          schedules_list_initial_response_v1: "other",
+        },
+      ],
+    ]);
   });
 
   it("ends a stalled retry 4s after the first 502, backoff included", async () => {
@@ -1068,7 +1118,11 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     ]);
     expect(errorSpy).toHaveBeenCalledWith(
       "Finding report schedules request failed",
-      { errorType: "TimeoutError", schedules_get_stage_v1: "load_schedules" },
+      {
+        errorType: "TimeoutError",
+        schedules_get_stage_v1: "load_schedules",
+        schedules_list_initial_response_v1: "other",
+      },
     );
   });
 
@@ -1108,7 +1162,12 @@ describe("GET /api/schedules list read over the signed service transport", () =>
     expect(errorSpy.mock.calls).toEqual([
       [
         "Finding report schedules request failed",
-        { errorType: "RangeError", schedules_get_stage_v1: "load_schedules" },
+        {
+          errorType: "RangeError",
+          schedules_get_stage_v1: "load_schedules",
+          // The list's first read, not the sibling failure, sets the class.
+          schedules_list_initial_response_v1: "other",
+        },
       ],
     ]);
     expect(logs(warnSpy, "schedules_list_read_retry_result")).toEqual([
