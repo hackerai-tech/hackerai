@@ -2,7 +2,10 @@ import { NextRequest, NextResponse } from "next/server";
 import type { PostHog } from "posthog-node";
 import PostHogClient from "@/app/posthog";
 import { api } from "@/convex/_generated/api";
-import { getConvexClient } from "@/lib/db/convex-client";
+import {
+  createIsolatedConvexClient,
+  getConvexClient,
+} from "@/lib/db/convex-client";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { ChatSDKError } from "@/lib/errors";
 import {
@@ -588,10 +591,13 @@ export const createLocalAutoContinuePost = ({
     // Without a proven session nothing can continue; manual Resume remains.
     if (authSessionBinding === undefined)
       return NextResponse.json({ pending: false });
-    const convex = getConvexClient();
+    // One report can wait on a slow connection. Give its observation pages
+    // their own SDK queue so other reports and Stop writes can still proceed.
+    // Keep claims on the same queue as cancellation and settlement.
+    const observer = createIsolatedConvexClient();
     // Later pages pass back the first page's bound with its cursor.
     const observe = (cursor: string | null, stoppedAfter?: number) =>
-      convex.mutation(api.agentLocalAutoContinues.observeReturn, {
+      observer.mutation(api.agentLocalAutoContinues.observeReturn, {
         serviceKey: serviceKey(),
         userId,
         connectionId: body.connectionId,
@@ -612,7 +618,7 @@ export const createLocalAutoContinuePost = ({
           recordOutcome(telemetry, userId, decision);
         for (const { stoppedRunId } of page.candidates) {
           progress.stage = "claim_return";
-          const claim = await convex.mutation(
+          const claim = await getConvexClient().mutation(
             api.agentLocalAutoContinues.claimReturn,
             {
               serviceKey: serviceKey(),
