@@ -304,3 +304,27 @@ it("observes real Node fetch on a reused socket reset and correlates an HTTP 520
   });
   expect(JSON.stringify(result.logs)).not.toMatch(/PRIVATE|127\.0\.0\.1/);
 }, 20000);
+
+it("notifies only the active owner when its current request body is sent", () => {
+  const onBodySent = jest.fn();
+  const owner = observeServiceTransport(url, { onBodySent });
+  const other = observeServiceTransport(url);
+  const old = request();
+  const current = request();
+  const parallel = request();
+  owner.run(() => {
+    publish("request:create", { request: old });
+    publish("request:create", { request: current });
+  });
+  other.run(() => publish("request:create", { request: parallel }));
+  publish("request:bodySent", { request: old });
+  publish("request:bodySent", { request: parallel });
+  expect(onBodySent).not.toHaveBeenCalled();
+  publish("request:bodySent", { request: current });
+  expect(onBodySent.mock.calls).toEqual([[]]);
+  expect(owner.snapshot().transport_observation).toBe("request_body_sent");
+  owner.finish();
+  other.finish();
+  publish("request:bodySent", { request: current });
+  expect(onBodySent).toHaveBeenCalledTimes(1);
+});
