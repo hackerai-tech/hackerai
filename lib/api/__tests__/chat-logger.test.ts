@@ -3653,6 +3653,55 @@ describe("createChatLogger OpenRouter metadata", () => {
     },
   );
 
+  it.each([
+    { metadata: undefined, responseModel: undefined },
+    {
+      metadata: { openrouter_selected_model: "retry/served-model" },
+      responseModel: "retry/served-model",
+    },
+  ])(
+    "reports only the failed call's response model on retry: %j",
+    ({ metadata, responseModel }) => {
+      const errorSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const phSpy = jest.spyOn(phLogger, "error").mockImplementation(() => {});
+      try {
+        const logger = createChatLogger({
+          chatId: "retry-response-model",
+          endpoint: "/api/agent",
+        });
+        logger.setModelResponse("previous/actual-model", {
+          provider_name: "PreviousProvider",
+          openrouter_selected_model: "previous/actual-model",
+          openrouter_generation_id: "gen-previous-success",
+        });
+        const error = Object.assign(new Error("Bad gateway"), {
+          statusCode: 502,
+        });
+        logger.recordProviderError(error, {
+          mode: "agent",
+          model: "retry-target",
+          requestedModelSlug: "retry/target-model",
+          openRouterMetadata: metadata,
+        });
+
+        const runtime = JSON.parse(String(errorSpy.mock.calls.at(-1)![0]));
+        const posthog = phSpy.mock.calls.at(-1)![1] as Record<string, unknown>;
+        for (const fields of [runtime, posthog]) {
+          expect(fields.response_model).toBe(responseModel);
+          expect(fields).toMatchObject({
+            configured_model: "retry-target",
+            requested_model_slug: "retry/target-model",
+          });
+        }
+      } finally {
+        errorSpy.mockRestore();
+        phSpy.mockRestore();
+      }
+    },
+  );
+
   it("records request and upstream IDs for failed provider streams", () => {
     const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
     const logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
