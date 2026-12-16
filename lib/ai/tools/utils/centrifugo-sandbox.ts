@@ -100,6 +100,7 @@ import {
 import { hostRecoversSession, type ConnectionInfo } from "./sandbox-types";
 import {
   buildPosixCurlUploadCommand,
+  desktopUploadConnectEvidence,
   desktopUploadEvidence,
   type DesktopUploadHttp,
   getUploadFailureDiagnostics,
@@ -4724,6 +4725,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               http_client: httpClient,
               ...(httpClient === "curl"
                 ? getUploadFailureDiagnostics(uploadUrl, result.stderr)
+                : {}),
+              ...(result.exitCode === 7 &&
+              this.connectionInfo.isDesktop === true &&
+              (route === "windows_cmd_curl" || route === "windows_bash_curl")
+                ? desktopUploadConnectEvidence(uploadUrl, result.stderr)
                 : {}),
               exit_code: Number.isSafeInteger(result.exitCode)
                 ? result.exitCode
