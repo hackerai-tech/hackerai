@@ -220,6 +220,34 @@ it("recovers an actual SDK read after a reset, retaining scoped proofs and its r
   ).not.toContain(secret);
 });
 
+it("excludes a recovered status query from first-send socket controls", async () => {
+  const transport = jest
+    .fn()
+    .mockRejectedValueOnce(reset())
+    .mockImplementation(success);
+  const send = createServiceFetch(
+    deployment,
+    transport,
+    "00000000-0000-4000-8000-000000000001",
+    new AbortController().signal,
+  );
+  const response = await runWithServiceQueryRecovery(() =>
+    send(deployment + "/api/query", {
+      method: "POST",
+      body: JSON.stringify({
+        path: "chats:getChatStatusForBackend",
+        format: "convex_encoded_json",
+        args: [{ serviceKey: secret, id: "fixture" }],
+      }),
+    }),
+  );
+  expect(await response.json()).toEqual(await success().json());
+  expect(transport).toHaveBeenCalledTimes(2);
+  expect(info.mock.calls.map(([line]) => JSON.parse(line).event)).toStrictEqual(
+    ["convex_service_query_recovery", "convex_service_query_recovery"],
+  );
+});
+
 // Exact pre-response request timeout admitted only for the signed goal read.
 const timedOut = () =>
   new TypeError("fetch failed", {

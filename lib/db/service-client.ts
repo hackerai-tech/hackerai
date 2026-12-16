@@ -31,6 +31,41 @@ const BACKEND_REQUEST_ID = /^\[Request ID: ([a-f0-9]{16})\]/;
 const elapsedMs = (from: number, to: number) =>
   Math.min(PROOF_TIMING_CAP_MS, Math.max(0, Math.round(to - from)));
 
+// Compare the slow tail against a 1/256 client sample without logging IDs.
+// Prior service use is observable on some sockets only. Missing is not false.
+function reportStatusReadSuccess(
+  headersMs: number,
+  clientId: string | undefined,
+  observation: ReturnType<typeof observeServiceTransport>,
+) {
+  const slow = headersMs >= 2_500;
+  if (!slow && !clientId?.startsWith("00")) return;
+  try {
+    const {
+      socket_prior_service_use_observed: prior,
+      socket_connection_age_ms: age,
+      socket_previous_dispatch_age_ms: idle,
+    } = observation.snapshot();
+    const duration = (value: unknown) =>
+      typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+        ? value
+        : undefined;
+    console.info(
+      JSON.stringify({
+        event: "convex_status_read_success_sampled",
+        sample_reason: slow ? "slow" : "baseline",
+        headers_ms: headersMs,
+        socket_prior_service_use_observed:
+          typeof prior === "boolean" ? prior : undefined,
+        socket_connection_age_ms: duration(age),
+        socket_previous_dispatch_age_ms: duration(idle),
+      }),
+    );
+  } catch {
+    // A missing observation or failed log must not change the SDK response.
+  }
+}
+
 /** Bounded status supplied to an opted-in, caller-scoped signed query. */
 export type ServiceQueryResponseObserver = (response: {
   status: number;
@@ -258,6 +293,17 @@ export function createServiceFetch(
         return transport(input, sendInit);
       });
       if (proofTiming) proofTiming.headersAt = performance.now();
+      // Measure the same post-signing interval as failure receipts, excluding
+      // body consumption. A second send cannot represent a first-try control.
+      const statusHeadersMs =
+        !retrySignal &&
+        clientSignal &&
+        secret &&
+        init.method === "POST" &&
+        url.pathname === "/api/query" &&
+        functionName === "chats:getChatStatusForBackend"
+          ? elapsedMs(startedAt, Date.now())
+          : undefined;
       statusCode = response.status;
       if (onServiceQueryResponse && type === "query" && secret) {
         try {
@@ -296,7 +342,7 @@ export function createServiceFetch(
         reportFailure("http_4xx");
       stage = "response_body";
       const text = await response.text();
-      return { response, text };
+      return { response, text, statusHeadersMs };
     };
     const reportRecovery = (
       outcome:
@@ -421,6 +467,16 @@ export function createServiceFetch(
           status: response.status,
         },
       );
+    }
+    if (
+      received.statusHeadersMs !== undefined &&
+      response.status === 200 &&
+      result?.status === "success" &&
+      Object.hasOwn(result, "value") &&
+      !clientSignal?.aborted &&
+      !init.signal?.aborted
+    ) {
+      reportStatusReadSuccess(received.statusHeadersMs, clientId, observation);
     }
     if (result?.status === "error" || result?.logLines?.length) {
       const scrub = (value: unknown): unknown => {

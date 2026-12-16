@@ -1930,3 +1930,279 @@ describe("SDK mutation wait diagnostics", () => {
     }
   });
 });
+
+describe("sampled chat status read success timing", () => {
+  const name = "chats:getChatStatusForBackend";
+  const event = "convex_status_read_success_sampled";
+  const sampledClient = "00a1b2c3-d4e5-4f60-8a1b-2c3d4e5f6071";
+  const otherClient = "01a1b2c3-d4e5-4f60-8a1b-2c3d4e5f6071";
+  const successText =
+    '{"status":"success","value":{"status":"PRIVATE_STATUS"},"logLines":[]}';
+  let clock: number;
+  let info: jest.SpyInstance;
+  let previousObserver: (typeof serviceTransportRuntime)[typeof serviceTransportObserverKey];
+  const sampled = () =>
+    info.mock.calls
+      .map(([line]) => JSON.parse(line))
+      .filter((value) => value.event === event);
+  const statusRequest = (
+    path = name,
+    overrides: Partial<RequestInit> = {},
+  ): RequestInit => ({
+    method: "POST",
+    headers: { authorization: "PRIVATE_HEADER" },
+    body: JSON.stringify({
+      path,
+      format: "convex_encoded_json",
+      args: [{ serviceKey: secret, id: "PRIVATE_CHAT_ID" }],
+    }),
+    ...overrides,
+  });
+  interface Read {
+    client?: string;
+    signal?: AbortSignal | null;
+    url?: string;
+    init?: RequestInit;
+    headersMs?: number;
+    bodyMs?: number;
+    status?: number;
+    text?: string;
+    beforeHeaders?: () => void;
+  }
+  /** Advance the wall clock until headers, then again while reading the body. */
+  const read = async ({
+    client,
+    signal = new AbortController().signal,
+    url = `${deployment}/api/query`,
+    init = statusRequest(),
+    headersMs = 0,
+    bodyMs = 0,
+    status = 200,
+    text = successText,
+    beforeHeaders,
+  }: Read = {}) => {
+    const transport = jest.fn(async () => {
+      beforeHeaders?.();
+      clock += headersMs;
+      const response = new Response("unused", { status });
+      jest.spyOn(response, "text").mockImplementation(async () => {
+        clock += bodyMs;
+        return text;
+      });
+      return response;
+    });
+    const response = await createServiceFetch(
+      deployment,
+      transport,
+      client,
+      signal ?? undefined,
+    )(url, init);
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(status);
+    return response.text();
+  };
+  const observe = (snapshot: () => Record<string, string | number | boolean>) =>
+    (serviceTransportRuntime[serviceTransportObserverKey] = () => ({
+      run: (operation) => operation(),
+      snapshot,
+      finish: () => {},
+    }));
+  beforeEach(() => {
+    previousObserver = serviceTransportRuntime[serviceTransportObserverKey];
+    delete serviceTransportRuntime[serviceTransportObserverKey];
+    clock = 1_800_000_000_000;
+    jest.spyOn(Date, "now").mockImplementation(() => clock);
+    info = jest.spyOn(console, "info").mockImplementation(() => undefined);
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    if (previousObserver)
+      serviceTransportRuntime[serviceTransportObserverKey] = previousObserver;
+    else delete serviceTransportRuntime[serviceTransportObserverKey];
+  });
+
+  it.each<[string, string | undefined, number, string | undefined]>([
+    ["a 00 client", sampledClient, 0, "baseline"],
+    ["a 00 client", sampledClient, 2499, "baseline"],
+    ["a 00 client", sampledClient, 2500, "slow"],
+    ["another client", otherClient, 2499, undefined],
+    ["another client", otherClient, 2500, "slow"],
+    ["no client", undefined, 2499, undefined],
+    ["no client", undefined, 2500, "slow"],
+    ["an unvalidated 00 client", "00-PRIVATE", 0, undefined],
+    ["an unvalidated 00 client", "00-PRIVATE", 2500, "slow"],
+  ])(
+    "samples %s (%s) at %d ms to headers as %s with only bounded fields",
+    async (_label, client, headersMs, reason) => {
+      await expect(read({ client, headersMs })).resolves.toBe(successText);
+      expect(info.mock.calls.map(([line]) => JSON.parse(line))).toEqual(
+        reason ? [{ event, sample_reason: reason, headers_ms: headersMs }] : [],
+      );
+      expect(JSON.stringify(info.mock.calls)).not.toMatch(
+        /PRIVATE|synthetic-credential|fixture\.convex\.cloud|chats:|a1b2c3/,
+      );
+    },
+  );
+
+  it.each<[string, number, unknown[]]>([
+    [
+      sampledClient,
+      1200,
+      [{ event, sample_reason: "baseline", headers_ms: 1200 }],
+    ],
+    [otherClient, 2499, []],
+  ])(
+    "for %s measures %d ms from after signing to headers, excluding the body",
+    async (client, headersMs, expected) => {
+      const subtle = globalThis.crypto.subtle;
+      const sign = subtle.sign.bind(subtle);
+      const signing = jest
+        .spyOn(subtle, "sign")
+        .mockImplementation(async (...args: Parameters<typeof sign>) => {
+          clock += 10_000;
+          return sign(...args);
+        });
+      await expect(read({ client, headersMs, bodyMs: 10_000 })).resolves.toBe(
+        successText,
+      );
+      expect(signing).toHaveBeenCalledTimes(1);
+      expect(sampled()).toEqual(expected);
+    },
+  );
+
+  it.each(["null", "false", '""', "0"])(
+    "samples a success with a %s value and preserves its body",
+    async (value) => {
+      const text = `{"status":"success","value":${value},"logLines":[]}`;
+      await expect(read({ client: sampledClient, text })).resolves.toBe(text);
+      expect(sampled()).toEqual([
+        { event, sample_reason: "baseline", headers_ms: 0 },
+      ]);
+    },
+  );
+
+  it.each<[string, Record<string, string | number | boolean>, object]>([
+    [
+      "every known socket field",
+      {
+        node_version: "22.23.4",
+        transport_observation: "response_headers_received",
+        transport_request_count: 1,
+        socket_prior_service_use_observed: true,
+        socket_connection_age_ms: 61_000,
+        socket_previous_dispatch_age_ms: 0,
+      },
+      {
+        socket_prior_service_use_observed: true,
+        socket_connection_age_ms: 61_000,
+        socket_previous_dispatch_age_ms: 0,
+      },
+    ],
+    [
+      "a first observed socket use",
+      {
+        transport_observation: "socket_assigned",
+        socket_prior_service_use_observed: false,
+      },
+      { socket_prior_service_use_observed: false },
+    ],
+    [
+      "mistyped socket fields",
+      {
+        socket_prior_service_use_observed: "PRIVATE_TRUE",
+        socket_connection_age_ms: "PRIVATE_AGE",
+        socket_previous_dispatch_age_ms: true,
+      },
+      {},
+    ],
+  ])(
+    "adds only %s from the transport observer",
+    async (_label, snapshot, socket) => {
+      observe(() => snapshot);
+      await expect(read({ headersMs: 2500 })).resolves.toBe(successText);
+      expect(sampled()).toEqual([
+        { event, sample_reason: "slow", headers_ms: 2500, ...socket },
+      ]);
+      expect(JSON.stringify(info.mock.calls)).not.toMatch(
+        /PRIVATE|22\.23\.4|transport_/,
+      );
+    },
+  );
+
+  const errorText =
+    '{"status":"error","errorMessage":"PRIVATE_ERROR","logLines":[]}';
+  const aborted = (): Read => {
+    const controller = new AbortController();
+    return {
+      signal: controller.signal,
+      beforeHeaders: () => controller.abort(),
+    };
+  };
+  const requestAborted = (): Read => {
+    const controller = new AbortController();
+    return {
+      init: statusRequest(name, { signal: controller.signal }),
+      beforeHeaders: () => controller.abort(),
+    };
+  };
+  it.each<[string, () => Read]>([
+    ["a similarly named query", () => ({ init: statusRequest(`${name}V2`) })],
+    ["another chat read", () => ({ init: statusRequest("chats:getChatById") })],
+    [
+      "an unsigned query",
+      () => ({
+        init: statusRequest(name, {
+          body: JSON.stringify({
+            path: name,
+            format: "convex_encoded_json",
+            args: [{}],
+          }),
+        }),
+      }),
+    ],
+    ["no client signal", () => ({ signal: null })],
+    ["a timestamped query", () => ({ url: `${deployment}/api/query_at_ts` })],
+    [
+      "a mutation of the same name",
+      () => ({ url: `${deployment}/api/mutation` }),
+    ],
+    [
+      "a non-POST method",
+      () => ({ init: statusRequest(name, { method: "PUT" }) }),
+    ],
+    ["HTTP 201", () => ({ status: 201 })],
+    ["HTTP 500", () => ({ status: 500 })],
+    ["an application error", () => ({ text: errorText })],
+    [
+      "a success without a value",
+      () => ({ text: '{"status":"success","logLines":[]}' }),
+    ],
+    ["a non-JSON body", () => ({ text: "PRIVATE_BODY" })],
+    ["a client signal aborted before headers", aborted],
+    ["a request signal aborted before headers", requestAborted],
+  ])(
+    "does not sample %s, even when slow from a 00 client",
+    async (_label, near) => {
+      const options = near();
+      await read({ client: sampledClient, headersMs: 5000, ...options });
+      expect(sampled()).toEqual([]);
+    },
+  );
+
+  it("returns the original body when the sample logger throws", async () => {
+    info.mockImplementation(() => {
+      throw new Error("logger unavailable");
+    });
+    await expect(read({ client: sampledClient })).resolves.toBe(successText);
+    expect(info).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns the original body when the transport snapshot throws", async () => {
+    observe(() => {
+      throw new Error("PRIVATE_SNAPSHOT");
+    });
+    await expect(read({ headersMs: 2500 })).resolves.toBe(successText);
+    expect(sampled()).toEqual([]);
+  });
+});
