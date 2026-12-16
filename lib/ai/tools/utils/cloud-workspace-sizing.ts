@@ -215,11 +215,10 @@ export async function connectAtWorkspaceSize<T>(options: {
     observe: true,
   };
   if (!size || !current) return { sandbox: await options.connect(), sizing };
-  const state = await readSizeState(options.sandboxId);
-  const requested = state.fixedSize
-    ? undefined
-    : resumeResources(current, size);
-  if (!requested) return { sandbox: await options.connect(), sizing };
+  // The fixed-size guard only matters when the size would change.
+  const requested = resumeResources(current, size);
+  if (!requested || (await readSizeState(options.sandboxId)).fixedSize)
+    return { sandbox: await options.connect(), sizing };
   try {
     const sandbox = await options.connect(requested);
     return { sandbox, sizing: { ...sizing, requested } };
