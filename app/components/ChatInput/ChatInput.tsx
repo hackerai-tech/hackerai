@@ -15,6 +15,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useCommittedRef } from "@/app/hooks/useLatestRef";
 import { useNextActions } from "@/app/hooks/useNextActions";
 import type { CompletedPredictionTurn } from "@/lib/chat/next-actions/contracts";
 import { RegionalSubscriptionGate } from "../RegionalSubscriptionGate";
@@ -36,15 +37,17 @@ import {
   readGeneratedTextAttachment,
 } from "@/app/hooks/useTauri";
 import {
+  EMPTY_DRAFT_SNAPSHOT,
   getDraftAttachmentsById,
-  getDraftContentById,
   isDraftGoalModeById,
   removeDraft,
   removeDraftAttachments,
+  replaceDraftIfCurrent,
   setDraftGoalMode,
   upsertDraftAttachments,
   type ConversationDraftAttachment,
 } from "@/lib/utils/client-storage";
+import { useComposerDraft } from "./useComposerDraft";
 import {
   RateLimitWarning,
   type RateLimitWarningData,
@@ -591,8 +594,6 @@ const ChatInputContent = ({
     (isNewChat && !!chatId && pendingNewChatSubmission === chatId)
       ? "new"
       : chatId || NULL_THREAD_DRAFT_ID;
-  const skipNextAttachmentPersistRef = useRef(false);
-  const hasPersistedDraftAttachmentsRef = useRef(false);
   const isSubmittingAttachmentsRef = useRef(false);
   const isSubmittingRef = useRef(false);
   // A new chat whose unconfirmed goal start kept its message; its Goal mode
@@ -814,8 +815,6 @@ const ChatInputContent = ({
     prevDraftIdRef.current = draftId;
 
     if (!restoreDraftAttachments) {
-      hasPersistedDraftAttachmentsRef.current = false;
-      skipNextAttachmentPersistRef.current = true;
       setUploadedFiles([]);
       return;
     }
@@ -833,8 +832,6 @@ const ChatInputContent = ({
         uploadedFilesRef.current = [];
         removeDraft("new");
         removeDraft(draftId);
-        hasPersistedDraftAttachmentsRef.current = false;
-        skipNextAttachmentPersistRef.current = true;
         isSubmittingAttachmentsRef.current = false;
         return;
       }
@@ -849,46 +846,14 @@ const ChatInputContent = ({
       if (draftAttachments.length > 0) {
         upsertDraftAttachments(draftId, draftAttachments);
         removeDraftAttachments("new");
-        hasPersistedDraftAttachmentsRef.current = true;
       }
 
-      if (uploadedFilesRef.current.length > 0) {
-        skipNextAttachmentPersistRef.current = true;
-        return;
-      }
+      if (uploadedFilesRef.current.length > 0) return;
     }
 
     const draftAttachments = getDraftAttachmentsById(draftId);
-    hasPersistedDraftAttachmentsRef.current = draftAttachments.length > 0;
-    skipNextAttachmentPersistRef.current = true;
     setUploadedFiles(draftAttachments.map(draftAttachmentToUploadedFile));
   }, [draftId, restoreDraftAttachments, setUploadedFiles]);
-
-  useEffect(() => {
-    if (skipNextAttachmentPersistRef.current) {
-      skipNextAttachmentPersistRef.current = false;
-      return;
-    }
-
-    if (!restoreDraftAttachments) {
-      return;
-    }
-
-    const draftAttachments = uploadedFiles
-      .map(uploadedFileToDraftAttachment)
-      .filter(
-        (attachment): attachment is NonNullable<typeof attachment> =>
-          attachment !== null,
-      );
-
-    if (draftAttachments.length > 0) {
-      upsertDraftAttachments(draftId, draftAttachments);
-      hasPersistedDraftAttachmentsRef.current = true;
-    } else if (hasPersistedDraftAttachmentsRef.current) {
-      removeDraftAttachments(draftId);
-      hasPersistedDraftAttachmentsRef.current = false;
-    }
-  }, [draftId, restoreDraftAttachments, uploadedFiles]);
 
   // Free agent mode constraints:
   // 1. Requires a connected local sandbox — Desktop may use either its
@@ -1009,7 +974,27 @@ const ChatInputContent = ({
     selectedComputerUnavailable,
     sendDisabledReason: computerSendDisabledReason,
   } = useSelectedComputerConnection();
-  const [goalMode, setGoalMode] = useComposerGoalMode(draftId);
+  const [goalMode, setGoalMode, getGoalMode] = useComposerGoalMode(draftId);
+  const ownerRef = useCommittedRef(user?.id);
+  const captureSubmission = useComposerDraft({
+    draftId,
+    // A reply answer replaces the textarea, which then restores no draft.
+    enabled: !isResolvingInitialState && !questionKey,
+    input,
+    uploadedFiles,
+    goalMode,
+    getInput,
+    getGoalMode,
+    getAttachments: restoreDraftAttachments
+      ? () =>
+          getUploadedFiles()
+            .map(uploadedFileToDraftAttachment)
+            .filter(
+              (attachment): attachment is ConversationDraftAttachment =>
+                attachment !== null,
+            )
+      : undefined,
+  });
   // A workspace-selection refusal belongs to the chat, environment and Goal
   // mode that sent it. Any change there makes its Retry unsafe (for example,
   // a goal Retry becoming an ordinary send), so drop the selector.
@@ -1328,9 +1313,7 @@ const ChatInputContent = ({
       const submittedScope = workspaceRecoveryScope;
       const submittedGeneration = workspaceRecoveryGenerationRef.current;
       goalCarryChatIdRef.current = null;
-      const submittedDraftAttachments = JSON.stringify(
-        getDraftAttachmentsById(draftId),
-      );
+      const submission = captureSubmission(user?.id);
       try {
         isSubmittingAttachmentsRef.current =
           clearDraftOnSubmit && uploadedFiles.length > 0;
@@ -1343,6 +1326,10 @@ const ChatInputContent = ({
         finishPredictionSubmission(accepted !== false);
         if (accepted !== false && isMountedRef.current)
           clearWorkspaceRecovery(submittedScope);
+        if (ownerRef.current !== user?.id) {
+          isSubmittingAttachmentsRef.current = false;
+          return;
+        }
         if (accepted !== false && isGoalSubmission) setGoalMode(false);
         const unchanged =
           getInput() === submittedInput &&
@@ -1355,14 +1342,25 @@ const ChatInputContent = ({
           prevDraftIdRef.current === draftId ||
           (draftId === "new" && prevDraftIdRef.current === chatId);
         if (
+          accepted === false &&
+          isMountedRef.current &&
+          sameDraft &&
+          unchanged
+        )
+          submission?.restoreAfterRefusal();
+        // A departed composer clears only the draft it saved; a newer edit
+        // or another tab's draft has replaced that record.
+        if (
           accepted !== false &&
           (!sameDraft || !isMountedRef.current) &&
           clearDraftOnSubmit &&
-          getDraftContentById(draftId) === submittedInput &&
-          JSON.stringify(getDraftAttachmentsById(draftId)) ===
-            submittedDraftAttachments
+          submission?.record !== undefined
         )
-          removeDraft(draftId);
+          replaceDraftIfCurrent(
+            draftId,
+            submission.record,
+            EMPTY_DRAFT_SNAPSHOT,
+          );
         if (!isMountedRef.current) return;
         if (
           accepted === false ||
@@ -1374,11 +1372,12 @@ const ChatInputContent = ({
         }
         if (clearDraftOnSubmit) {
           uploadedFilesRef.current = [];
-          removeDraft(draftId);
-          if (draftId === "new" && chatId) {
-            removeDraft(chatId);
-          }
-          if (draftId !== "new") {
+          // An existing chat's draft clears through useComposerDraft as the
+          // composer empties, unless another tab has saved it since.
+          if (draftId === "new") {
+            removeDraft("new");
+            if (chatId) removeDraft(chatId);
+          } else {
             isSubmittingAttachmentsRef.current = false;
           }
           setInput("");
@@ -1422,7 +1421,7 @@ const ChatInputContent = ({
           // new-chat transition clears the submitted draft at that point.
           // If Goal mode is still on (the start was not confirmed and its
           // message stays), that draft keeps Goal mode as it moves too.
-          if (draftId === "new" && chatId && isDraftGoalModeById("new"))
+          if (draftId === "new" && chatId && getGoalMode())
             goalCarryChatIdRef.current = chatId;
           setPendingNewChatSubmission(null);
         }

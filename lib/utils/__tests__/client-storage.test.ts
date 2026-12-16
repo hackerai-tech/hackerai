@@ -1,6 +1,10 @@
 import { describe, it, expect, beforeEach } from "@jest/globals";
 import {
   CONVERSATION_DRAFTS_STORAGE_KEY,
+  EMPTY_DRAFT_SNAPSHOT,
+  createDraftSnapshot,
+  replaceDraftIfCurrent,
+  writeConversationDraft,
   clearAllDrafts,
   getDraftAttachmentsById,
   getDraftContentById,
@@ -645,6 +649,43 @@ describe("goal intent saved with a conversation draft", () => {
     setDraftGoalMode("chat", true);
     clearAllDrafts();
     expect(isDraftGoalModeById("chat")).toBe(false);
+  });
+});
+
+describe("whole-draft saves shared by tabs", () => {
+  beforeEach(() => window.localStorage.clear());
+
+  it("saves every field together and clears only the record a composer saved", () => {
+    const file = {
+      kind: "file" as const,
+      fileId: "file-a",
+      name: "a.txt",
+      mediaType: "text/plain",
+      size: 1,
+      timestamp: Date.now(),
+    };
+    const tabA = writeConversationDraft(
+      "chat",
+      createDraftSnapshot("Tab A goal", [file], true),
+    );
+    // Another tab saves its own draft: none of tab A's fields survive.
+    const tabB = writeConversationDraft(
+      "chat",
+      createDraftSnapshot("Tab B text", [], false),
+    );
+    expect(readDraftStore().drafts).toEqual([
+      { id: "chat", content: "Tab B text", timestamp: tabB!.timestamp },
+    ]);
+
+    expect(
+      replaceDraftIfCurrent("chat", tabA, EMPTY_DRAFT_SNAPSHOT),
+    ).toBeUndefined();
+    expect(getDraftContentById("chat")).toBe("Tab B text");
+
+    expect(replaceDraftIfCurrent("chat", tabB, EMPTY_DRAFT_SNAPSHOT)).toBe(
+      null,
+    );
+    expect(readDraftStore().drafts).toEqual([]);
   });
 });
 

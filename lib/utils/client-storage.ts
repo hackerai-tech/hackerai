@@ -728,6 +728,153 @@ export const removeDraftAttachments = (id: string): void => {
   writeDraftStore(store);
 };
 
+/** The parts of a draft one composer owns; fields are never mixed across tabs. */
+export type ConversationDraftSnapshot = {
+  content: string;
+  attachments: ConversationDraftAttachment[];
+  goalMode: boolean;
+};
+
+export const EMPTY_DRAFT_SNAPSHOT: ConversationDraftSnapshot = {
+  content: "",
+  attachments: [],
+  goalMode: false,
+};
+
+export const createDraftSnapshot = (
+  content: string,
+  attachments: unknown,
+  goalMode: boolean,
+): ConversationDraftSnapshot => ({
+  content,
+  attachments: normalizeDraftAttachments(attachments),
+  goalMode,
+});
+
+export const readConversationDraft = (id: string): ConversationDraft | null =>
+  readDraftStore().drafts.find((draft) => draft.id === id) ?? null;
+
+export const getDraftSnapshot = (
+  draft: ConversationDraft | null,
+): ConversationDraftSnapshot =>
+  createDraftSnapshot(
+    typeof draft?.content === "string" ? draft.content : "",
+    draft?.attachments,
+    draft?.goalMode === true,
+  );
+
+export const isEmptyDraftSnapshot = (
+  snapshot: ConversationDraftSnapshot,
+): boolean =>
+  !snapshot.content.trim() &&
+  snapshot.attachments.length === 0 &&
+  !snapshot.goalMode;
+
+// The stored file identifies an attachment. Its metadata can be refreshed
+// after a restore without the draft changing.
+const draftAttachmentKey = (attachment: ConversationDraftAttachment) =>
+  attachment.storage === "local-desktop"
+    ? `local-desktop:${attachment.generatedTextAttachmentId}`
+    : `s3:${attachment.fileId}`;
+
+export const draftAttachmentKeys = (
+  snapshot: ConversationDraftSnapshot,
+): string[] => snapshot.attachments.map(draftAttachmentKey);
+
+export const areDraftSnapshotsEqual = (
+  left: ConversationDraftSnapshot,
+  right: ConversationDraftSnapshot,
+): boolean =>
+  left.content === right.content &&
+  left.goalMode === right.goalMode &&
+  left.attachments.length === right.attachments.length &&
+  left.attachments.every(
+    (file, index) =>
+      draftAttachmentKey(file) === draftAttachmentKey(right.attachments[index]),
+  );
+
+/** Whether `left` is exactly the saved record `right`, including when it was saved. */
+const isSameDraftRecord = (
+  left: ConversationDraft | null,
+  right: ConversationDraft | null,
+): boolean =>
+  left === null || right === null
+    ? left === right
+    : left.timestamp === right.timestamp &&
+      areDraftSnapshotsEqual(getDraftSnapshot(left), getDraftSnapshot(right));
+
+/**
+ * Save one composer's whole draft, replacing every field of the chat's record,
+ * or remove the record when the snapshot is empty. Returns the stored record.
+ */
+const saveDraft = (
+  store: ConversationDraftStore,
+  id: string,
+  snapshot: ConversationDraftSnapshot,
+): ConversationDraft | null => {
+  const idx = store.drafts.findIndex((draft) => draft.id === id);
+  if (isEmptyDraftSnapshot(snapshot)) {
+    if (idx >= 0) {
+      writeDraftStore({
+        ...store,
+        drafts: store.drafts.filter((draft) => draft.id !== id),
+      });
+    }
+    return null;
+  }
+  const attachments = normalizeDraftAttachments(snapshot.attachments);
+  const entry: ConversationDraft = {
+    id,
+    content: snapshot.content,
+    ...(snapshot.goalMode ? { goalMode: true as const } : {}),
+    timestamp: Date.now(),
+    ...(attachments.length > 0 ? { attachments } : {}),
+  };
+  const drafts = [...store.drafts];
+  if (idx >= 0) drafts[idx] = entry;
+  else drafts.push(entry);
+  writeDraftStore({ ...store, drafts });
+  return entry;
+};
+
+export const writeConversationDraft = (
+  id: string,
+  snapshot: ConversationDraftSnapshot,
+) => saveDraft(readDraftStore(), id, snapshot);
+
+/**
+ * Replace or remove a draft only while it is still `expected`, so a late
+ * clear or reset cannot erase a draft another tab saved since. Returns the
+ * stored record, or undefined when the draft was left alone.
+ */
+export const replaceDraftIfCurrent = (
+  id: string,
+  expected: ConversationDraft | null,
+  snapshot: ConversationDraftSnapshot,
+): ConversationDraft | null | undefined => {
+  const store = readDraftStore();
+  const current = store.drafts.find((draft) => draft.id === id) ?? null;
+  return isSameDraftRecord(current, expected)
+    ? saveDraft(store, id, snapshot)
+    : undefined;
+};
+
+// An accepted send in a sibling tab may remove the record we saw at submit.
+// A newer edit takes priority, and logout removes the entire store.
+export const restoreRefusedDraft = (
+  id: string,
+  atSubmit: ConversationDraft | null,
+  snapshot: ConversationDraftSnapshot,
+  userId: string | undefined,
+) => {
+  const store = readDraftStore();
+  if (!draftStoreMemory?.raw || (store.userId && store.userId !== userId))
+    return;
+  const current = store.drafts.find((draft) => draft.id === id);
+  if (current && !isSameDraftRecord(current, atSubmit)) return;
+  return saveDraft(store, id, snapshot);
+};
+
 export const removeDraft = (id: string): void => {
   const store = readDraftStore();
   const nextDrafts = store.drafts.filter((d) => d.id !== id);
