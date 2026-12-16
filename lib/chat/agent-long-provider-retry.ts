@@ -762,17 +762,34 @@ export const prepareAgentFinishContinuation = (
   return { reason: "announced_next_action", messages };
 };
 
+// A stop classified as empty can still contain tool work or hidden output.
+// Describe only the final assistant, before a synthetic error is appended.
+function emptyRetryShape(assistant: UIMessage | undefined) {
+  if (!assistant) return "no_assistant";
+  if (!assistant.parts?.length) return "no_parts";
+  let shape: "reasoning" | "blank_text" | "metadata_only" = "metadata_only";
+  for (const part of assistant.parts) {
+    const type = getPartType(part);
+    if (type?.startsWith("tool-")) return "tool";
+    if (type === "reasoning") shape = "reasoning";
+    if (type === "text" && shape === "metadata_only") shape = "blank_text";
+  }
+  return shape;
+}
+
 /** Prefer the bounded finish message over generic provider-empty handling. */
 export const classifyAgentRetryFinalization = ({
   messages,
   finishReason,
   finishContinuationAttempted,
   aborted,
+  onTerminalEmpty,
 }: {
   messages: UIMessage[];
   finishReason?: string;
   finishContinuationAttempted: boolean;
   aborted: boolean;
+  onTerminalEmpty?: (shape: ReturnType<typeof emptyRetryShape>) => void;
 }): "finish_continuation_limit" | "terminal_empty" | undefined => {
   if (aborted) return undefined;
   if (
@@ -783,9 +800,14 @@ export const classifyAgentRetryFinalization = ({
   const assistant = messages.findLast(
     (message) => message.role === "assistant",
   );
-  return isTerminalEmptyAssistantResponse(assistant?.parts ?? [], finishReason)
-    ? "terminal_empty"
-    : undefined;
+  if (!isTerminalEmptyAssistantResponse(assistant?.parts ?? [], finishReason))
+    return undefined;
+  try {
+    onTerminalEmpty?.(emptyRetryShape(assistant));
+  } catch {
+    // Observation must not change the terminal error or permit another retry.
+  }
+  return "terminal_empty";
 };
 
 /** Make the bounded second stop honest in both the live stream and saved chat. */

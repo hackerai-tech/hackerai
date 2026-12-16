@@ -146,6 +146,125 @@ describe("prepareAgentFinishContinuation", () => {
       }),
     ).toBeUndefined();
   });
+
+  describe("terminal-empty shape diagnostic", () => {
+    const user = { id: "user", role: "user", parts: [] };
+    const finalize = (
+      messages: unknown[],
+      {
+        finishReason = "stop",
+        finishContinuationAttempted = false,
+        aborted = false,
+        onTerminalEmpty = jest.fn(),
+      }: {
+        finishReason?: string;
+        finishContinuationAttempted?: boolean;
+        aborted?: boolean;
+        onTerminalEmpty?: jest.Mock;
+      } = {},
+    ) => ({
+      outcome: classifyAgentRetryFinalization({
+        messages: messages as UIMessage[],
+        finishReason,
+        finishContinuationAttempted,
+        aborted,
+        onTerminalEmpty,
+      }),
+      calls: onTerminalEmpty.mock.calls,
+    });
+
+    it.each([
+      [
+        "tool",
+        assistant([
+          { type: "step-start" },
+          { type: "reasoning", text: "PRIVATE" },
+          { type: "text", text: " " },
+          {
+            type: "tool-save",
+            toolCallId: "pending",
+            state: "input-streaming",
+          },
+        ]),
+      ],
+      [
+        "reasoning",
+        assistant([
+          { type: "data-agent-heartbeat" },
+          { type: "text", text: "\n" },
+          { type: "reasoning", text: "PRIVATE" },
+        ]),
+      ],
+      [
+        "blank_text",
+        assistant([
+          { type: "step-start" },
+          { type: "text", text: " \n\t" },
+          { type: "data-context-usage" },
+        ]),
+      ],
+      [
+        "metadata_only",
+        assistant([{ type: "step-start" }, { type: "data-agent-heartbeat" }]),
+      ],
+      ["no_parts", assistant([])],
+      ["no_parts", [{ id: "missing-parts", role: "assistant" }]],
+      ["no_assistant", [user]],
+      [
+        "reasoning",
+        [
+          ...assistant([completedTool]),
+          user,
+          ...assistant([{ type: "reasoning", text: "PRIVATE" }]),
+        ],
+      ],
+    ])(
+      "reports one fixed %s shape for the final empty stop",
+      (shape, messages) => {
+        expect(finalize(messages)).toEqual({
+          outcome: "terminal_empty",
+          calls: [[shape]],
+        });
+      },
+    );
+
+    it.each([
+      [
+        "a bounded second stop after repeated completed tools",
+        assistant([{ type: "step-start" }, completedTool, completedTool]),
+        { finishContinuationAttempted: true },
+        "finish_continuation_limit",
+      ],
+      [
+        "a visible answer",
+        assistant([{ type: "text", text: "Done" }]),
+        {},
+        undefined,
+      ],
+      ["an aborted stop", assistant([]), { aborted: true }, undefined],
+      [
+        "a quiet non-stop finish",
+        assistant([{ type: "reasoning", text: "PRIVATE" }]),
+        { finishReason: "length" },
+        undefined,
+      ],
+    ])(
+      "stays silent and keeps the outcome for %s",
+      (_label, messages, options, outcome) => {
+        expect(finalize(messages, options)).toEqual({ outcome, calls: [] });
+      },
+    );
+
+    it("keeps terminal_empty when the diagnostic throws", () => {
+      const onTerminalEmpty = jest.fn(() => {
+        throw new Error("diagnostics unavailable");
+      });
+      expect(finalize(assistant([]), { onTerminalEmpty })).toEqual({
+        outcome: "terminal_empty",
+        calls: [["no_parts"]],
+      });
+    });
+  });
 });
 
 describe("prepareProviderDisconnectContinuation", () => {
