@@ -256,6 +256,74 @@ it("applies the short idle-release timeout only when resuming a paused workspace
   });
 });
 
+it("shares one 55s overall deadline across resume discovery, getInfo, connect, and list reader", async () => {
+  let now = 1_000_000;
+  const nowSpy = jest.spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    jest.mocked(Sandbox.list).mockReturnValue({
+      hasNext: false,
+      nextItems: jest.fn(async () => {
+        now += 15_000;
+        return [
+          {
+            sandboxId: "discovered-sandbox",
+            state: "paused",
+            startedAt: new Date(now),
+            metadata: {
+              userID: "owner",
+              template: "terminal-agent-sandbox",
+            },
+          },
+        ];
+      }),
+    } as any);
+    jest.mocked(Sandbox.getInfo).mockImplementation(async () => {
+      now += 15_000; // 30s elapsed after discovery + getInfo -> 25s left for connect
+      return {
+        sandboxId: "discovered-sandbox",
+        state: "paused",
+        metadata: { userID: "owner", template: "terminal-agent-sandbox" },
+      } as any;
+    });
+    jest.mocked(Sandbox.connect).mockImplementation(async () => {
+      now += 18_000; // 48s elapsed after connect -> 7s left for list reader
+      return { commands } as any;
+    });
+
+    await accessCloudWorkspaceFiles(
+      "owner",
+      "us-east-1",
+      input({ action: "resume" }),
+    );
+
+    expect(jest.mocked(Sandbox.connect).mock.calls[0][1]).toMatchObject({
+      requestTimeoutMs: 25_000,
+      retries: 0,
+    });
+    expect(run.mock.calls[0][1]).toMatchObject({
+      timeoutMs: 7_000,
+      background: true,
+    });
+
+    // If connect exhausts the remaining budget, fail cleanly before starting the reader.
+    run.mockClear();
+    jest.mocked(Sandbox.connect).mockImplementationOnce(async () => {
+      now += 30_000;
+      return { commands } as any;
+    });
+    await expect(
+      accessCloudWorkspaceFiles(
+        "owner",
+        "us-east-1",
+        input({ action: "resume" }),
+      ),
+    ).rejects.toMatchObject({ code: "workspace_unavailable", status: 503 });
+    expect(run).not.toHaveBeenCalled();
+  } finally {
+    nowSpy.mockRestore();
+  }
+});
+
 it("returns a 0-byte unchanged preview when knownRevision matches", async () => {
   const revision = "c".repeat(64);
   run.mockResolvedValue({
