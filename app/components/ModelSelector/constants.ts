@@ -3,32 +3,27 @@ import type { SelectedModel } from "@/types/chat";
 export interface ModelOption {
   id: SelectedModel;
   label: string;
-  /** Short tagline shown in the hover popup (e.g. "Maximum intelligence for complex work") */
-  description?: string;
-  /** Models and reasoning shown beneath the description in the hover popup. */
-  poweredBy?: string;
-  thinking?: boolean;
+  /** Capability line shown under the name in the selector. */
+  description: string;
 }
+
+export const AUTO_MODEL_DESCRIPTION =
+  "Balances speed and reasoning for each request.";
 
 export const AGENT_MODEL_OPTIONS: ModelOption[] = [
   {
     id: "hackerai-fast",
     label: "HackerAI Fast",
-    description: "Quick answers and everyday tasks",
-    poweredBy: "DeepSeek V4.1 Flash · Low reasoning",
-    thinking: true,
+    description: "Quick answers and straightforward tasks.",
   },
   {
     id: "hackerai-pro",
     label: "HackerAI Pro",
-    description: "Superior performance for most assignments",
-    poweredBy: "DeepSeek V4.1 Flash · Max reasoning",
-    thinking: true,
+    description: "Deeper reasoning for technical tasks.",
   },
   {
     id: "hackerai-max",
     label: "HackerAI Max",
-    description: "Maximum intelligence for complex work",
-    thinking: true,
+    description: "Advanced reasoning for complex investigations.",
   },
 ];

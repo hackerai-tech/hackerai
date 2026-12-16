@@ -1,13 +1,6 @@
 "use client";
 
-import {
-  Brain,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Loader2,
-  Lock,
-} from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Loader2, Lock } from "lucide-react";
 import {
   Popover,
   PopoverContent,
@@ -33,7 +26,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
-import { useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import {
@@ -54,6 +47,7 @@ import { openSettingsDialog } from "@/lib/utils/settings-dialog";
 import { CostIndicator } from "./ModelSelector/CostIndicator";
 import {
   AGENT_MODEL_OPTIONS,
+  AUTO_MODEL_DESCRIPTION,
   type ModelOption,
 } from "./ModelSelector/constants";
 
@@ -64,9 +58,6 @@ interface ModelSelectorProps {
   onChange: (model: SelectedModel) => void;
   mode: ChatMode;
 }
-
-const AUTO_MODEL_DESCRIPTION =
-  "Balanced quality and speed, recommended for most tasks";
 
 const isMaxModel = (model: SelectedModel): boolean => model === "hackerai-max";
 
@@ -149,6 +140,52 @@ const handleLockedModelCta = ({
   });
 };
 
+const optionRowClassName = (mobile: boolean) =>
+  `group w-full flex items-center gap-2.5 px-2.5 rounded-lg text-left transition-colors select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+    mobile ? "py-3" : "py-2"
+  }`;
+
+const OptionText = ({
+  label,
+  description,
+  descriptionId,
+  isSelected,
+  children,
+}: {
+  label: string;
+  description: string;
+  descriptionId?: string;
+  isSelected: boolean;
+  children?: ReactNode;
+}) => (
+  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+    <div className="flex items-center gap-1.5">
+      <span
+        className={`text-sm font-medium leading-5 transition-colors ${
+          isSelected ? "text-accent-foreground" : "text-popover-foreground"
+        }`}
+      >
+        {label}
+      </span>
+      {children}
+    </div>
+    <span
+      id={descriptionId}
+      className="text-[13px] leading-[18px] text-muted-foreground"
+    >
+      {description}
+    </span>
+  </div>
+);
+
+// A fixed slot keeps names and descriptions aligned whether or not a row shows
+// a check, lock or spinner.
+const OptionStatusSlot = ({ children }: { children?: ReactNode }) => (
+  <span className="flex size-4 shrink-0 items-center justify-center">
+    {children}
+  </span>
+);
+
 const AutoOptionButton = ({
   isSelected,
   onSelect,
@@ -162,23 +199,20 @@ const AutoOptionButton = ({
     type="button"
     onClick={onSelect}
     aria-pressed={isSelected}
-    className={`group w-full flex items-center gap-2.5 px-2.5 rounded-lg text-left transition-colors select-none cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
-      mobile ? "py-2.5" : "py-2"
-    } ${isSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted active:bg-muted"}`}
+    className={`${optionRowClassName(mobile)} cursor-pointer ${
+      isSelected
+        ? "bg-accent text-accent-foreground"
+        : "hover:bg-muted active:bg-muted"
+    }`}
   >
-    <div className="flex-1 min-w-0">
-      <span
-        className={`text-sm font-medium transition-colors ${
-          isSelected ? "text-accent-foreground" : "text-popover-foreground"
-        }`}
-      >
-        Auto
-      </span>
-      <p className="text-xs text-muted-foreground leading-snug mt-0.5">
-        {AUTO_MODEL_DESCRIPTION}
-      </p>
-    </div>
-    {isSelected ? <Check className="h-3.5 w-3.5 shrink-0" /> : null}
+    <OptionText
+      label="Auto"
+      description={AUTO_MODEL_DESCRIPTION}
+      isSelected={isSelected}
+    />
+    <OptionStatusSlot>
+      {isSelected ? <Check className="h-3.5 w-3.5" /> : null}
+    </OptionStatusSlot>
   </button>
 );
 
@@ -199,26 +233,25 @@ const ModelOptionButton = ({
   onSelect: (option: ModelOption) => void;
   mobile?: boolean;
 }) => {
-  const button = (
+  const descriptionId = useId();
+  // Pending and locked rows replace their name with the gate announcement, so
+  // their visible description is attached as the accessible description.
+  const announcement = isPending
+    ? `${option.label}. Checking Extra Usage for Max mode.`
+    : isLocked
+      ? `${option.label}. ${getLockedModelAnnouncement(option.id, subscription)}.`
+      : undefined;
+
+  return (
     <button
       type="button"
       onClick={() => onSelect(option)}
       disabled={isPending}
       aria-busy={isPending || undefined}
       aria-pressed={isSelected}
-      aria-label={
-        isPending
-          ? `${option.label}. Checking Extra Usage for Max mode.`
-          : isLocked
-            ? `${option.label}. ${getLockedModelAnnouncement(
-                option.id,
-                subscription,
-              )}.`
-            : undefined
-      }
-      className={`group w-full flex items-center gap-2.5 px-2.5 rounded-lg text-left transition-colors select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
-        mobile ? "py-2.5" : "py-1.5"
-      } ${
+      aria-label={announcement}
+      aria-describedby={announcement ? descriptionId : undefined}
+      className={`${optionRowClassName(mobile)} ${
         isPending
           ? `cursor-wait opacity-80 ${isSelected ? "bg-accent" : ""}`
           : isSelected
@@ -226,54 +259,24 @@ const ModelOptionButton = ({
             : "cursor-pointer hover:bg-muted active:bg-muted"
       }`}
     >
-      <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-1.5">
-          <span
-            className={`text-sm transition-colors ${
-              isSelected ? "text-accent-foreground" : "text-popover-foreground"
-            }`}
-          >
-            {option.label}
-          </span>
-          {option.thinking && (
-            <Brain className="h-3 w-3 text-muted-foreground/60" />
-          )}
-          {option.id !== "auto" && <CostIndicator modelId={option.id} />}
-        </div>
-      </div>
-      {isPending ? (
-        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
-      ) : isLocked ? (
-        <Lock className="h-3.5 w-3.5 shrink-0 text-muted-foreground group-hover:text-foreground transition-colors" />
-      ) : isSelected ? (
-        <Check className="h-3.5 w-3.5 shrink-0" />
-      ) : null}
-    </button>
-  );
-
-  // Locked options get the upgrade tooltip from the parent ModelOptionList; skipping
-  // the inner one prevents a flicker where both nested tooltips race to render.
-  if (mobile || !option.description || isLocked) return button;
-
-  return (
-    <Tooltip delayDuration={150}>
-      <TooltipTrigger asChild>{button}</TooltipTrigger>
-      <TooltipContent
-        side="right"
-        sideOffset={12}
-        align="start"
-        className="bg-popover text-popover-foreground border border-border shadow-lg rounded-xl px-4 py-3 max-w-[240px] space-y-1.5 [&_svg]:!hidden"
+      <OptionText
+        label={option.label}
+        description={option.description}
+        descriptionId={descriptionId}
+        isSelected={isSelected}
       >
-        <p className="text-sm font-semibold text-foreground leading-snug">
-          {option.description}
-        </p>
-        {option.poweredBy && (
-          <p className="text-xs text-muted-foreground">
-            Powered by {option.poweredBy}
-          </p>
-        )}
-      </TooltipContent>
-    </Tooltip>
+        <CostIndicator modelId={option.id} />
+      </OptionText>
+      <OptionStatusSlot>
+        {isPending ? (
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+        ) : isLocked ? (
+          <Lock className="h-3.5 w-3.5 text-muted-foreground group-hover:text-foreground transition-colors" />
+        ) : isSelected ? (
+          <Check className="h-3.5 w-3.5" />
+        ) : null}
+      </OptionStatusSlot>
+    </button>
   );
 };
 
@@ -388,23 +391,11 @@ const ModelOptionList = ({
             side="right"
             sideOffset={12}
             align="start"
-            className="bg-popover text-popover-foreground border border-border shadow-lg rounded-xl px-4 py-3 max-w-[240px] space-y-1.5 [&_svg]:!hidden"
+            className="bg-popover text-popover-foreground border border-border shadow-lg rounded-xl px-3 py-2 max-w-[240px] [&_svg]:!hidden"
           >
-            {option.description ? (
-              <p className="text-sm font-semibold text-foreground leading-snug">
-                {option.description}
-              </p>
-            ) : (
-              <p className="text-sm font-semibold text-foreground leading-snug">
-                {option.label}
-              </p>
-            )}
-            {option.poweredBy && (
-              <p className="text-xs text-muted-foreground">
-                Powered by {option.poweredBy}
-              </p>
-            )}
-            <p className="text-xs text-muted-foreground leading-relaxed pt-1">
+            {/* The row already shows its description; this keeps only the
+                upgrade or Extra Usage action. */}
+            <p className="text-xs text-muted-foreground leading-relaxed">
               <a
                 href={
                   isMaxModel(option.id) &&
@@ -600,10 +591,10 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
         <Sheet open={open} onOpenChange={setOpen}>
           <SheetContent
             side="bottom"
-            className="rounded-t-2xl px-3 pb-8 pt-0 overscroll-contain"
+            className="max-h-[85dvh] overflow-y-auto rounded-t-2xl px-3 pb-[max(2rem,env(safe-area-inset-bottom))] pt-0 overscroll-contain"
           >
             <SheetHeader className="pb-1 pt-4">
-              <SheetTitle className="text-base">Select Model</SheetTitle>
+              <SheetTitle className="text-base">Select model</SheetTitle>
               <SheetDescription className="sr-only">
                 Choose a model
               </SheetDescription>
@@ -632,7 +623,11 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
     <>
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>{trigger}</PopoverTrigger>
-        <PopoverContent className="w-[270px] p-1.5 rounded-xl" align="start">
+        <PopoverContent
+          align="end"
+          collisionPadding={8}
+          className="w-[372px] max-w-(--radix-popover-content-available-width) max-h-(--radix-popover-content-available-height) overflow-y-auto overscroll-contain p-1.5 rounded-xl"
+        >
           <ModelOptionList
             options={listedOptions}
             value={displayValue}

@@ -342,10 +342,10 @@ describe("usageLogs", () => {
     expect(rows[1].model_selection).toBeUndefined();
   });
 
-  it("labels rows by stored selection and leaves historical rows unrelabeled", async () => {
+  it("returns the selected tier and fallback flag without routed model IDs", async () => {
     const { getUserUsageLogs } = await import("../usageLogs");
     const row = (overrides: Record<string, unknown>) => ({
-      _id: `usage-${String(overrides.model)}`,
+      _id: "usage-row",
       _creationTime: 1,
       user_id: "user_1",
       type: "included",
@@ -375,6 +375,13 @@ describe("usageLogs", () => {
           model: "auto",
           model_selection: { selected: "auto", initial_model: "model-a" },
         }),
+        row({
+          model: "deepseek/deepseek-v4-flash",
+          model_selection: {
+            selected: "hackerai-standard",
+            initial_model: "deepseek/deepseek-v4-flash",
+          },
+        }),
         // Historical: an explicit pre-selection Grok row and a stored "auto".
         row({ model: "x-ai/grok-4.1-fast" }),
         row({ model: "auto" }),
@@ -401,19 +408,23 @@ describe("usageLogs", () => {
       endDate: 10,
     });
 
+    // `model` mirrors the safe label so older clients reading it stay safe.
     expect(
-      page.map((log: any) => [
-        log.model_label,
-        log.initial_model,
-        log.fallback_model,
-        log.model,
-      ]),
+      page.map((log: any) => [log.model_label, log.model, log.fallback_used]),
     ).toEqual([
-      ["Max", "grok-4.6", "grok-4.1-fast", "grok-4.1-fast"],
-      ["Pro", undefined, undefined, "deepseek-v4-pro"],
-      ["Auto", undefined, undefined, "auto"],
-      ["grok-4.1-fast", undefined, undefined, "grok-4.1-fast"],
-      ["Auto", undefined, undefined, "auto"],
+      ["HackerAI Max", "HackerAI Max", true],
+      ["HackerAI Pro", "HackerAI Pro", false],
+      ["Auto", "Auto", false],
+      ["HackerAI Standard", "HackerAI Standard", false],
+      ["Not recorded", "Not recorded", undefined],
+      ["Auto", "Auto", undefined],
     ]);
+    // Older clients rendered these route fields whenever present.
+    for (const log of page) {
+      expect(log).not.toHaveProperty("initial_model");
+      expect(log).not.toHaveProperty("fallback_model");
+      expect(log).not.toHaveProperty("model_selection");
+    }
+    expect(JSON.stringify(page)).not.toMatch(/grok|deepseek|model-a/i);
   });
 });
