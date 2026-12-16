@@ -1626,6 +1626,8 @@ describe("regenerateWithNewContent feedback cleanup", () => {
 
     let tailScanCount = 0;
     let yieldedTailRows = 0;
+    const tailOrderDirections: string[] = [];
+    const tailBounds: Array<[string, string, unknown]> = [];
     mockCtx.db.query.mockImplementation((table: string) => {
       if (table === "model_history") {
         return {
@@ -1636,7 +1638,7 @@ describe("regenerateWithNewContent feedback cleanup", () => {
       }
       if (table === "messages") {
         return {
-          withIndex: jest.fn((indexName: string) => {
+          withIndex: jest.fn((indexName: string, builder?: (q: any) => any) => {
             if (indexName === "by_message_id") {
               return {
                 first: jest.fn<any>().mockResolvedValue(editedUserMessage),
@@ -1644,13 +1646,27 @@ describe("regenerateWithNewContent feedback cleanup", () => {
             }
             if (indexName === "by_chat_id") {
               tailScanCount += 1;
+              const q: any = {
+                eq: (field: string, value: unknown) => {
+                  tailBounds.push(["eq", field, value]);
+                  return q;
+                },
+                gt: (field: string, value: unknown) => {
+                  tailBounds.push(["gt", field, value]);
+                  return q;
+                },
+              };
+              builder?.(q);
               return {
-                order: jest.fn().mockImplementation(() => ({
-                  async *[Symbol.asyncIterator]() {
-                    yieldedTailRows += 1;
-                    yield laterAssistantMessage;
-                  },
-                })),
+                order: jest.fn().mockImplementation((direction: any) => {
+                  tailOrderDirections.push(String(direction));
+                  return {
+                    async *[Symbol.asyncIterator]() {
+                      yieldedTailRows += 1;
+                      yield laterAssistantMessage;
+                    },
+                  };
+                }),
               };
             }
             throw new Error(`Unexpected messages index ${indexName}`);
@@ -1681,6 +1697,11 @@ describe("regenerateWithNewContent feedback cleanup", () => {
       (call: any[]) => call[0],
     );
     expect(tailScanCount).toBe(1);
+    expect(tailOrderDirections).toEqual(["desc"]);
+    expect(tailBounds).toEqual([
+      ["eq", "chat_id", CHAT_ID],
+      ["gt", "_creationTime", editedUserMessage._creationTime],
+    ]);
     expect(yieldedTailRows).toBe(1);
     expect(deleteArgs).toContain("feedback-2");
     expect(deleteArgs).toContain(laterAssistantMessage._id);
@@ -1869,6 +1890,8 @@ describe("regenerateWithNewContent feedback cleanup", () => {
     };
 
     let yieldedTailRows = 0;
+    const tailOrderDirections: string[] = [];
+    const tailBounds: Array<[string, string, unknown]> = [];
     const collectTail = jest.fn<any>().mockResolvedValue([laterUserMessage]);
     mockCtx.db.query.mockImplementation((table: string) => {
       if (table === "model_history") {
@@ -1890,25 +1913,40 @@ describe("regenerateWithNewContent feedback cleanup", () => {
       }
 
       return {
-        withIndex: jest.fn((indexName: string) => {
+        withIndex: jest.fn((indexName: string, builder?: (q: any) => any) => {
           if (indexName === "by_message_id") {
             return {
               first: jest.fn<any>().mockResolvedValue(editedUserMessage),
             };
           }
           if (indexName === "by_chat_id") {
+            const q: any = {
+              eq: (field: string, value: unknown) => {
+                tailBounds.push(["eq", field, value]);
+                return q;
+              },
+              gt: (field: string, value: unknown) => {
+                tailBounds.push(["gt", field, value]);
+                return q;
+              },
+            };
+            builder?.(q);
             return {
-              order: jest.fn().mockImplementation(() => ({
-                async *[Symbol.asyncIterator]() {
-                  for (const row of [
-                    laterUserMessage,
-                    intermediateAssistantMessage,
-                  ]) {
-                    yieldedTailRows += 1;
-                    yield row;
-                  }
-                },
-              })),
+              order: jest.fn().mockImplementation((direction: any) => {
+                tailOrderDirections.push(String(direction));
+                const rows =
+                  direction === "desc"
+                    ? [laterUserMessage, intermediateAssistantMessage]
+                    : [intermediateAssistantMessage, laterUserMessage];
+                return {
+                  async *[Symbol.asyncIterator]() {
+                    for (const row of rows) {
+                      yieldedTailRows += 1;
+                      yield row;
+                    }
+                  },
+                };
+              }),
               collect: collectTail,
             };
           }
@@ -1929,6 +1967,11 @@ describe("regenerateWithNewContent feedback cleanup", () => {
         code: "MESSAGE_NOT_EDITABLE",
       }),
     });
+    expect(tailOrderDirections).toEqual(["desc"]);
+    expect(tailBounds).toEqual([
+      ["eq", "chat_id", CHAT_ID],
+      ["gt", "_creationTime", editedUserMessage._creationTime],
+    ]);
     expect(yieldedTailRows).toBe(1);
     expect(collectTail).not.toHaveBeenCalled();
     expect(mockCtx.runQuery).not.toHaveBeenCalled();

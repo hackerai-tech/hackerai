@@ -458,13 +458,15 @@ describe("on-demand image URL loading", () => {
       pending.get("file-4")!.resolve("https://single/file-4");
 
       const thirdSettled = await Promise.allSettled(thirdPromises);
-      expect(thirdSettled[0]).toEqual({
-        status: "fulfilled",
-        value: "https://single/file-0",
-      });
-      expect(third.result.current.getCachedUrl("file-0")).toBe(
-        "https://single/file-0",
-      );
+      for (const idx of [0, 2, 3, 4]) {
+        expect(thirdSettled[idx]).toEqual({
+          status: "fulfilled",
+          value: `https://single/file-${idx}`,
+        });
+        expect(third.result.current.getCachedUrl(`file-${idx}`)).toBe(
+          `https://single/file-${idx}`,
+        );
+      }
       expect(thirdSettled[1].status).toBe("rejected");
       expect(thirdSettled[5]).toEqual({
         status: "rejected",
