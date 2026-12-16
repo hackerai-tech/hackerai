@@ -82,9 +82,13 @@ const setNavigatorOnline = (isOnline: boolean) => {
 };
 
 const originalMatchMedia = window.matchMedia;
-const mockPredictionCapability = (capable: boolean) => {
+const mockPredictionCapability = (capability: "tab" | "space" | false) => {
   window.matchMedia = ((query: string) => ({
-    matches: capable && query === "(min-width: 768px) and (any-pointer: fine)",
+    matches:
+      (capability === "tab" &&
+        query === "(min-width: 768px) and (any-pointer: fine)") ||
+      (capability === "space" &&
+        query === "(max-width: 767px), (any-pointer: coarse)"),
     media: query,
     onchange: null,
     addListener: () => {},
@@ -4042,13 +4046,21 @@ describe("ChatInput - Integration Tests", () => {
       preference: true,
       requests: 0,
     },
-    // A large touch-only screen, or a browser without `any-pointer`, never
-    // matches the combined capability query.
+    // A phone or touch-only tablet is eligible with Space.
     {
       hasActiveGoalRun: false,
       pauseGoalOnSend: false,
       preference: true,
-      capable: false,
+      capable: "space" as const,
+      requests: 1,
+    },
+    // A large screen matching neither query, such as a browser without
+    // `any-pointer`, stays ineligible.
+    {
+      hasActiveGoalRun: false,
+      pauseGoalOnSend: false,
+      preference: true,
+      capable: false as const,
       requests: 0,
     },
   ])(
@@ -4058,7 +4070,7 @@ describe("ChatInput - Integration Tests", () => {
       pauseGoalOnSend,
       requests,
       preference,
-      capable = true,
+      capable = "tab",
     }) => {
       mockPredictionCapability(capable);
       mockUseQuery.mockImplementation((query) =>
@@ -4111,7 +4123,7 @@ describe("ChatInput - Integration Tests", () => {
     },
   );
 
-  it("hides a suggestion while offline or attached and restores the same batch without regeneration", async () => {
+  async function hidesAndRestoresSuggestion(capability: "tab" | "space") {
     const suggestion = "Show me the response headers.";
     const attachment: UploadedFileState = {
       file: new File(["pasted"], "pasted-text.txt", { type: "text/plain" }),
@@ -4120,7 +4132,7 @@ describe("ChatInput - Integration Tests", () => {
       storage: "s3",
       fileId: "file_pasted",
     };
-    mockPredictionCapability(true);
+    mockPredictionCapability(capability);
     const observerDescriptor = Object.getOwnPropertyDescriptor(
       window,
       "IntersectionObserver",
@@ -4215,7 +4227,18 @@ describe("ChatInput - Integration Tests", () => {
 
       expect(predictionCalls("POST")).toHaveLength(1);
       expect(predictionCalls("DELETE")).toHaveLength(0);
-      fireEvent.keyDown(input, { key: "Tab" });
+      expect(
+        screen.getByText(capability === "space" ? "Space to use" : "⇥ Tab"),
+      ).toBeInTheDocument();
+      if (capability === "space") {
+        fireEvent.input(input, {
+          target: { value: " " },
+          inputType: "insertText",
+          data: " ",
+        });
+      } else {
+        fireEvent.keyDown(input, { key: "Tab" });
+      }
       expect(input).toHaveValue(suggestion);
       expect(mockOnSubmit).not.toHaveBeenCalled();
     } finally {
@@ -4227,7 +4250,11 @@ describe("ChatInput - Integration Tests", () => {
         );
       else Reflect.deleteProperty(window, "IntersectionObserver");
     }
-  });
+  }
+  it.each(["tab", "space"] as const)(
+    "hides a suggestion while offline or attached and restores the same batch without regeneration (%s)",
+    hidesAndRestoresSuggestion,
+  );
 
   it.each([false, true])(
     "restores a goal draft on reload and submits it as a goal (mobile=%s)",

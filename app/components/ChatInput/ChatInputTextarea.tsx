@@ -27,6 +27,8 @@ const PREDICTION_AFTER_CLEAR_DELAY_MS = 450;
 export interface ChatInputTextareaProps {
   answerInput?: { value: string; onChange: (value: string) => void };
   prediction?: string;
+  /** Key the hint advertises. Tab and Escape always work; Space only in "space". */
+  predictionAcceptKey?: "tab" | "space";
   /** Changes whenever a chat switch or assistant turn completes to pace fast reveals. */
   predictionSettleKey?: string;
   onAcceptPrediction?: () => boolean;
@@ -52,6 +54,7 @@ export interface ChatInputTextareaProps {
 export function ChatInputTextarea({
   answerInput,
   prediction,
+  predictionAcceptKey = "tab",
   predictionSettleKey,
   onAcceptPrediction,
   onPredictionExposed,
@@ -384,6 +387,20 @@ export function ChatInputTextarea({
           onChange={(e) => {
             // Record before setInput: React can throw synchronously in the setter.
             recordComposerChange(e.nativeEvent);
+            // Software keyboards can report keyCode 229 for every key.
+            // Check the insertion itself so paste and IME stay literal.
+            const inserted = e.nativeEvent as Partial<InputEvent>;
+            if (
+              predictionAcceptKey === "space" &&
+              activePrediction &&
+              getInput() === "" &&
+              e.target.value === " " &&
+              inserted.inputType === "insertText" &&
+              !inserted.isComposing &&
+              acceptPrediction()
+            ) {
+              return;
+            }
             if (e.target.value !== "") onPredictionTyping?.();
             else if (input !== "") setClearToken((token) => token + 1);
             if (answerInput) answerInput.onChange(e.target.value);
@@ -467,7 +484,7 @@ export function ChatInputTextarea({
                 {activePrediction}
               </span>
               <kbd className="chat-prediction-kbd-enter ml-2 inline-flex h-5 select-none items-center whitespace-nowrap rounded border border-b-2 border-border px-1 align-[1px] font-sans text-[11px] font-medium leading-none text-muted-foreground">
-                ⇥ Tab
+                {predictionAcceptKey === "space" ? "Space to use" : "⇥ Tab"}
               </kbd>
             </div>
           </div>
@@ -478,8 +495,11 @@ export function ChatInputTextarea({
           id={predictionDescriptionId}
           className="sr-only ph-no-capture ph-mask"
         >
-          Suggested next message: {activePrediction}. Press Tab to add it to the
-          composer, or Escape to dismiss. Review and send when ready.
+          Suggested next message: {activePrediction}.{" "}
+          {predictionAcceptKey === "space"
+            ? "Press Space to add it to the composer."
+            : "Press Tab to add it to the composer, or Escape to dismiss."}{" "}
+          Review and send when ready.
         </span>
       )}
     </div>

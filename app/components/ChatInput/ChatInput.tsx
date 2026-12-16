@@ -465,11 +465,21 @@ const ChatInputContent = ({
   >(null);
   const [isReconnecting, setIsReconnecting] = useState(false);
   const isMobile = useIsMobile();
-  // Tab suggestions need a large viewport and a fine pointer (including hybrid
-  // touch devices with a mouse or trackpad). Unsupported queries never match.
-  const predictionCapable = useMediaQuery(
+  // Large screens with a fine pointer (including hybrid touch devices with a
+  // mouse or trackpad) accept with Tab. Narrow screens and touch-only devices
+  // accept with Space. A large screen matching neither, such as a browser
+  // without `any-pointer`, stays ineligible.
+  const tabPredictionCapable = useMediaQuery(
     "(min-width: 768px) and (any-pointer: fine)",
   );
+  const spacePredictionCapable = useMediaQuery(
+    "(max-width: 767px), (any-pointer: coarse)",
+  );
+  const predictionAcceptKey = tabPredictionCapable
+    ? "tab"
+    : spacePredictionCapable
+      ? "space"
+      : undefined;
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const showAgentApprovalPrompt =
@@ -1215,7 +1225,7 @@ const ChatInputContent = ({
       isWaitingForReply,
     // Temporary conditions hide the same batch without consuming it.
     suspended:
-      !predictionCapable ||
+      !predictionAcceptKey ||
       isOffline ||
       !!effectiveSendDisabledReason ||
       isResolvingInitialState ||
@@ -1806,6 +1816,7 @@ const ChatInputContent = ({
                   submissionPending)
               }
               prediction={nextActions.batch?.suggestions[0]}
+              predictionAcceptKey={predictionAcceptKey}
               predictionSettleKey={
                 isGenerating
                   ? `${draftId}:busy`
