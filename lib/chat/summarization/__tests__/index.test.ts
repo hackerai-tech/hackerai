@@ -25,7 +25,7 @@ import {
 import { MAX_TOKENS_PAID, safeCountTokens } from "@/lib/token-utils";
 import { IncompleteFileWriteError } from "@/lib/ai/tools/utils/incomplete-file-write";
 
-const mockGenerateText = jest.fn<() => Promise<any>>();
+const mockGenerateText = jest.fn<(request: any) => Promise<any>>();
 const mockSaveChatSummary = jest.fn<() => Promise<void>>();
 const mockAttachChatSummaryTranscript = jest.fn<() => Promise<boolean>>();
 const mockProviderLanguageModel = jest.fn(
@@ -36,6 +36,10 @@ jest.doMock("server-only", () => ({}));
 jest.doMock("ai", () => ({
   ...jest.requireActual("ai"),
   generateText: mockGenerateText,
+  // Share the ordered provider responses across streaming and cold attempts.
+  streamText: (request: unknown) => ({
+    steps: mockGenerateText(request).then((step) => [step]),
+  }),
 }));
 jest.doMock("@/lib/db/actions", () => ({
   saveChatSummary: mockSaveChatSummary,

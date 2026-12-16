@@ -51,6 +51,7 @@ const mockPruneToolOutputs = jest.fn((messages: UIMessage[]) => ({
   messages,
   prunedCount: 0,
 }));
+const mockPruneModelMessages = jest.fn();
 const mockLoadHistory = jest.fn();
 const mockSaveHistory = jest.fn();
 const mockNotesUpdate = jest.fn();
@@ -156,10 +157,12 @@ jest.mock("@/lib/chat/compaction/prune-tool-outputs", () => ({
     messages,
   }),
   pruneToolOutputs: mockPruneToolOutputs,
-  pruneModelMessages: (messages: ModelMessage[]) => ({
-    messages,
-    prunedCount: 0,
-  }),
+  // Without an implementation the send keeps every tool output.
+  pruneModelMessages: (messages: ModelMessage[], ...rest: unknown[]) =>
+    mockPruneModelMessages(messages, ...rest) ?? {
+      messages,
+      prunedCount: 0,
+    },
   limitModelImageToolResults: (...args: unknown[]) =>
     mockLimitModelImageToolResults(...args),
 }));
@@ -11306,6 +11309,49 @@ describe("prepared rolling compaction", () => {
       summarizationUsage: usage,
       userMessageContextTokens: 0,
     });
+
+  it("uses the pruned paid Agent request for the 480K check but keeps full history for real compaction", async () => {
+    const run = await setup();
+    mockPruneModelMessages.mockImplementation(
+      jest.requireActual("@/lib/chat/compaction/prune-tool-outputs")
+        .pruneModelMessages,
+    );
+    try {
+      const turns = [
+        ...Array.from({ length: 6 }, (_, n) =>
+          toolTurn(`old-${n}`, `OLD_SCAN_${n}` + " ordinary".repeat(90_000)),
+        ).flat(),
+        ...toolTurn("recent", "RECENT_SCAN" + " ordinary".repeat(30_000)),
+      ];
+      const ordinary = await run.step(run.stream, turns, warm(180_000));
+      expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+      expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+      const sent = JSON.stringify(ordinary.messages);
+      expect(sent).toContain("RECENT_SCAN");
+      expect(sent).toContain("[Terminal: ran 'scan old-0'");
+      expect(sent).not.toContain("OLD_SCAN_0");
+      expect(mockPruneModelMessages).toHaveBeenCalledTimes(1);
+
+      // New protected input can still demand a summary even if the preceding
+      // provider usage was low. The summarizer retains the unpruned source.
+      foregroundCompaction();
+      const compacted = await run.step(
+        run.stream,
+        toolTurn("fresh", " ordinary".repeat(481_000)),
+        warm(180_000),
+      );
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+      expect(
+        mockCompactModelMessagesInRun.mock.calls[0][0].modelMessages,
+      ).toEqual(run.history());
+      expect(JSON.stringify(compacted.messages)).toContain(
+        "<context_summary>FG",
+      );
+      expect(run.tracker.recordSummarization).toHaveBeenCalledTimes(1);
+    } finally {
+      mockPruneModelMessages.mockReset();
+    }
+  });
 
   const forecastRun = async (overrides = {}) => {
     mockGetPreparationPolicy.mockResolvedValue("predictive");

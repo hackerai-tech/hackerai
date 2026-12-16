@@ -3410,15 +3410,45 @@ export async function createAgentStream(
         const shouldCheckDurableSummary =
           ctx.summarizationTracker.summarizationCount === 0 &&
           steps.length === 0;
+        // The ordinary send prunes old tool outputs from the rolling history.
+        // Compute that projection once per source so the rolling estimate
+        // measures what is actually sent and the batch checkpoint advances
+        // once. Successful compaction replaces the source and resets the
+        // checkpoint, so a projection never outlives its source.
+        let sendPrune:
+          { source: ModelMessage[]; messages: ModelMessage[] } | undefined;
+        const prunedSendMessages = (): ModelMessage[] => {
+          if (sendPrune?.source !== rollingModelMessages) {
+            const result = pruneModelMessages(
+              rollingModelMessages as Array<Record<string, unknown>>,
+              undefined,
+              undefined,
+              modelPruneCheckpoint,
+            );
+            sendPrune = {
+              source: rollingModelMessages,
+              messages:
+                result.prunedCount > 0
+                  ? (result.messages as ModelMessage[])
+                  : rollingModelMessages,
+            };
+          }
+          return sendPrune.messages;
+        };
         // Records the value only when the existing short-circuited comparison
         // actually evaluates it; no additional estimate is computed.
         const rollingCheckInputTokens = async (): Promise<number> => {
+          // History replay sends its exact unpruned projection unless it
+          // compacts, so only the ordinary send measures the pruned one.
+          const sendMessages = historyEnabled
+            ? rollingModelMessages
+            : prunedSendMessages();
           // The route-aware send guard counts parsed-file annotations attached
           // to the prepared request and the memoized tool schema estimate.
           // Count both here so compaction triggers before that guard fails.
           const decisionProjection = projectOpenRouterFileAnnotationsForRequest(
             {
-              messages: rollingModelMessages,
+              messages: sendMessages,
               annotations: openRouterFileAnnotations,
               routeAwareContext,
               modelId: effectiveModelInfo.requestedSlug,
@@ -3430,7 +3460,7 @@ export async function createAgentStream(
                 decisionProjection.messages,
                 decisionProjection.annotations,
               )
-            : rollingModelMessages;
+            : sendMessages;
           const inputTokens =
             estimateSummaryInputTokens(decisionMessages) +
             ctx.systemPromptTokens +
@@ -3928,21 +3958,11 @@ export async function createAgentStream(
           }
         }
 
-        let currentMessages = rollingModelMessages as Array<
-          Record<string, unknown>
-        >;
-        const modelPrune =
+        const currentMessages = (
           historyEnabled && !shouldCompactInRun
-            ? { prunedCount: 0, messages: currentMessages }
-            : pruneModelMessages(
-                currentMessages,
-                undefined,
-                undefined,
-                modelPruneCheckpoint,
-              );
-        if (modelPrune.prunedCount > 0) {
-          currentMessages = modelPrune.messages;
-        }
+            ? rollingModelMessages
+            : prunedSendMessages()
+        ) as Array<Record<string, unknown>>;
 
         let updatedMessages = historyEnabled
           ? historyReplay.append(

@@ -1,9 +1,14 @@
+/** @jest-environment node */
 import { MockLanguageModelV3 } from "ai/test";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import type { LanguageModel } from "ai";
-import { APICallError, type UIMessage, type UIMessageStreamWriter } from "ai";
 import {
-  afterAll,
+  APICallError,
+  streamText,
+  type UIMessage,
+  type UIMessageStreamWriter,
+} from "ai";
+import {
   afterEach,
   beforeEach,
   describe,
@@ -11,22 +16,6 @@ import {
   it,
   jest,
 } from "@jest/globals";
-import { deserialize, serialize } from "node:v8";
-
-// jsdom omits this Node/Web API used by the real SDK's successful result path.
-const cloneDescriptor = Object.getOwnPropertyDescriptor(
-  globalThis,
-  "structuredClone",
-);
-Object.defineProperty(globalThis, "structuredClone", {
-  configurable: true,
-  value: <T>(value: T): T => deserialize(serialize(value)),
-});
-afterAll(() => {
-  if (cloneDescriptor)
-    Object.defineProperty(globalThis, "structuredClone", cloneDescriptor);
-  else Reflect.deleteProperty(globalThis, "structuredClone");
-});
 
 const models = new Map<string, LanguageModel>();
 const saveSummary = jest.fn(async (_args: unknown) => undefined);
@@ -259,12 +248,9 @@ describe("startup compaction through the real AI SDK", () => {
     },
   );
 
-  it("sends cache-aligned morph/fp8 wire payload with session_id, no-op tools, and untouched prefix over OpenRouter", async () => {
-    const EdgeResponse: typeof Response =
-      require("next/dist/compiled/@edge-runtime/primitives/fetch").Response;
-    const originalResponse = globalThis.Response;
-    globalThis.Response = EdgeResponse;
-    try {
+  it.each(["low", "max"])(
+    "preserves the foreground Morph stream prefix and %s reasoning for ordinary and prepared summaries",
+    async (effort) => {
       const payloads: Record<string, any>[] = [];
       const markdownCheckpoint = AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!
         .map((h) => `${h}\nScope fixture.test; PID 73142 running.`)
@@ -273,30 +259,36 @@ describe("startup compaction through the real AI SDK", () => {
         apiKey: "synthetic-not-a-credential",
         fetch: createOpenRouterPatchFetch((async (_url, init) => {
           payloads.push(JSON.parse(String(init?.body)));
-          return new EdgeResponse(
+          const frame = (delta: string, finish: boolean) =>
+            "data: " +
             JSON.stringify({
               id: "gen-morph-cache-fixture",
-              created: 0,
-              model: "deepseek/deepseek-v4.1-flash-1017",
+              created: 1,
+              model: "deepseek/deepseek-v4.1-flash-1214",
               provider: "Morph",
               choices: [
                 {
                   index: 0,
-                  message: {
-                    role: "assistant",
-                    content: markdownCheckpoint,
-                  },
-                  finish_reason: "stop",
+                  delta: { role: "assistant", content: delta },
+                  finish_reason: finish ? "stop" : null,
                 },
               ],
-              usage: {
-                prompt_tokens: 48_000,
-                completion_tokens: 900,
-                total_tokens: 48_900,
-                prompt_tokens_details: { cached_tokens: 45_000 },
-              },
-            }),
-            { headers: { "content-type": "application/json" } },
+              ...(finish && {
+                usage: {
+                  prompt_tokens: 48_000,
+                  completion_tokens: 900,
+                  total_tokens: 48_900,
+                  cost: 0.002,
+                  prompt_tokens_details: { cached_tokens: 45_000 },
+                },
+              }),
+            }) +
+            "\n\n";
+          return new Response(
+            frame(markdownCheckpoint.slice(0, 23), false) +
+              frame(markdownCheckpoint.slice(23), true) +
+              "data: [DONE]\n\n",
+            { headers: { "content-type": "text/event-stream" } },
           );
         }) as typeof fetch),
       }).chat("deepseek/deepseek-v4.1-flash-1017");
@@ -346,14 +338,26 @@ describe("startup compaction through the real AI SDK", () => {
           openrouter: {
             user: "user-morph",
             session_id: "sess-morph-123",
+            models: ["deepseek/deepseek-v4-pro-0813"],
+            reasoning: { enabled: true, effort },
             provider: {
               order: ["morph/fp8", "inference-net/fp8"],
               allow_fallbacks: true,
-              data_collection: "deny",
+              require_parameters: true,
             },
           },
         },
       };
+      // Compare serialized requests after SDK conversion and the production fetch patch.
+      await streamText({
+        model: deepSeekWire,
+        messages: prefixMessages,
+        system: cacheAlignedPrefix.systemPrompt,
+        tools,
+        providerOptions: cacheAlignedPrefix.providerOptions,
+        maxRetries: 0,
+      }).steps;
+      const foreground = payloads.shift()!;
       const result = await compactModelMessagesInRun({
         modelMessages: prefixMessages,
         transcriptModelMessages: prefixMessages,
@@ -383,16 +387,18 @@ describe("startup compaction through the real AI SDK", () => {
       expect(result?.summaryText).toContain("PID 73142 running.");
       expect(result?.summarizationUsage?.cacheReadTokens).toBe(45_000);
       expect(payloads).toHaveLength(1);
+      expect(payloads[0].messages.slice(0, -1)).toEqual(foreground.messages);
+      expect(payloads[0].tools).toEqual(foreground.tools);
       expect(payloads[0]).toMatchObject({
-        model: "deepseek/deepseek-v4.1-flash-1214",
-        models: ["deepseek/deepseek-v4.1-flash-1017"],
+        stream: true,
+        model: foreground.model,
+        models: foreground.models,
         max_tokens: 16384,
-        user: "user-morph",
-        session_id: "sess-morph-123",
-        reasoning: { enabled: true, effort: "low" },
+        user: foreground.user,
+        session_id: foreground.session_id,
+        reasoning: foreground.reasoning,
         provider: {
-          order: ["morph/fp8", "inference-net/fp8"],
-          allow_fallbacks: true,
+          ...foreground.provider,
           data_collection: "deny",
           zdr: true,
         },
@@ -400,7 +406,7 @@ describe("startup compaction through the real AI SDK", () => {
       // Guard against the 10x morph/fast pricing regression and tool_choice=none cache busts.
       expect(payloads[0]).not.toHaveProperty("response_format");
       expect(payloads[0].provider).not.toHaveProperty("sort");
-      expect(payloads[0].provider).not.toHaveProperty("require_parameters");
+      expect(payloads[0].provider.require_parameters).toBe(true);
       expect(payloads[0].tool_choice).not.toBe("none");
       expect(payloads[0].tools).toEqual([
         expect.objectContaining({
@@ -420,6 +426,8 @@ describe("startup compaction through the real AI SDK", () => {
           cache_aligned_prefix: true,
           summary_output_16k: true,
           cache_read_tokens: 45_000,
+          cost_dollars: 0.002,
+          generation_id: "gen-morph-cache-fixture",
           upstream_provider: "Morph",
         }),
       );
@@ -438,9 +446,46 @@ describe("startup compaction through the real AI SDK", () => {
       expect(payloads).toHaveLength(2);
       expect(payloads[1]).toEqual(payloads[0]);
       expect(recordEvent).not.toHaveBeenCalled();
-    } finally {
-      globalThis.Response = originalResponse;
-    }
+    },
+  );
+
+  it("rejects an errored summary stream even after complete-looking text and accounts for its usage once", async () => {
+    const deadline = new DOMException("Synthetic timeout", "TimeoutError");
+    const text = AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.join("\nOK\n");
+    const model = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: "text-start", id: "t" });
+            controller.enqueue({ type: "text-delta", id: "t", delta: text });
+            controller.enqueue({ type: "text-end", id: "t" });
+            controller.enqueue({ type: "error", error: deadline });
+            const { usage, finishReason } = summary();
+            controller.enqueue({ type: "finish", usage, finishReason });
+            controller.close();
+          },
+        }),
+      }),
+    });
+    models.set(DEEPSEEK_1017, model);
+    const discarded = jest.fn();
+    await expect(
+      generatePreparedRollingSummary({
+        prefix: {
+          systemPrompt: "system",
+          messages: [{ role: "user", content: "test" }],
+        },
+        mode: "agent",
+        hasExistingSummary: false,
+        abortSignal: new AbortController().signal,
+        onDiscardedUsage: discarded,
+      }),
+    ).rejects.toBe(deadline);
+    expect(discarded).toHaveBeenCalledTimes(1);
+    expect(discarded).toHaveBeenCalledWith(
+      expect.objectContaining({ inputTokens: 100, outputTokens: 20 }),
+    );
+    expect(model.doStreamCalls).toHaveLength(1);
   });
 
   it("persists one fallback after a recoverable primary failure", async () => {
