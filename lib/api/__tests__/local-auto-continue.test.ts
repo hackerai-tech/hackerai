@@ -168,6 +168,9 @@ let transaction: Promise<unknown> = Promise.resolve();
 const failures: Record<string, number> = {};
 /** Responses from an older Convex deployment, by function name. */
 const legacyResponses: Record<string, unknown> = {};
+/** Holds the next call of one Convex function until released. */
+let hold:
+  { name: string; reached: () => void; release: Promise<void> } | undefined;
 async function call(
   reference: unknown,
   args: Record<string, unknown>,
@@ -176,6 +179,12 @@ async function call(
   const [moduleName, name] = getFunctionName(reference as never).split(":");
   if (moduleName !== "agentLocalAutoContinues")
     throw new Error(`unexpected Convex call ${moduleName}`);
+  if (hold?.name === name) {
+    const { reached, release } = hold;
+    hold = undefined;
+    reached();
+    await release;
+  }
   if (failures[name]) {
     failures[name]--;
     throw new Error("Convex unavailable");
@@ -415,6 +424,7 @@ beforeEach(async () => {
   for (const key of Object.keys(tables)) delete tables[key];
   for (const key of Object.keys(failures)) delete failures[key];
   for (const key of Object.keys(legacyResponses)) delete legacyResponses[key];
+  hold = undefined;
   now = NOW;
   jest.spyOn(Date, "now").mockImplementation(() => now);
   process.env.CONVEX_SERVICE_ROLE_KEY = "service-key";
@@ -1616,6 +1626,209 @@ describe("automatic continuation belongs to the sign-in session that ran it", ()
     await report();
     mockSessionId.mockReturnValue(SIGN_IN_B);
 
+    expect(await chatNotice()).toEqual({
+      state: "started",
+      stoppedRunId: "run_stopped",
+      continuedRunId: "run_continued",
+    });
+  });
+});
+
+describe("a return report still waiting after 45 seconds", () => {
+  const PENDING = "agent_local_auto_continue_pending";
+  let warnSpy: jest.SpiedFunction<typeof console.warn>;
+  const pendingWarnings = () =>
+    warnSpy.mock.calls.filter(([line]) => String(line).includes(PENDING));
+  const warning = (stage: string) => [
+    {
+      level: "warn",
+      event: PENDING,
+      service: "hackerai-web",
+      diagnostic_version: 1,
+      stage,
+    },
+  ];
+  const parsed = () =>
+    pendingWarnings().map((args) => {
+      expect(args).toHaveLength(1);
+      return JSON.parse(String(args[0]));
+    });
+
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => (resolve = done));
+    return { promise, resolve };
+  }
+
+  /** Makes the report wait at one stage until released. */
+  function waitAt(stage: string) {
+    const reached = deferred();
+    const release = deferred();
+    const blocked = async () => {
+      reached.resolve();
+      await release.promise;
+    };
+    if (stage === "observe_return" || stage === "claim_return")
+      hold = {
+        name: stage === "observe_return" ? "observeReturn" : "claimReturn",
+        reached: reached.resolve,
+        release: release.promise,
+      };
+    else if (stage === "start_agent")
+      startAgent.mockImplementation(async () => {
+        await blocked();
+        return startedRun();
+      });
+    else {
+      // The user stopped while it started, so the route stops the started run.
+      startAgent.mockImplementation(async () => {
+        await cancelLocalAutoContinuesForChat({
+          userId: "owner",
+          chatId: "chat",
+          reason: "user_stop",
+        });
+        return startedRun();
+      });
+      cancelAgent.mockImplementation(async () => {
+        await blocked();
+        return NextResponse.json({});
+      });
+    }
+    return { reached: reached.promise, release: release.resolve };
+  }
+
+  beforeEach(() => {
+    warnSpy = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    // Only timers: Date.now stays pinned and promises settle normally.
+    jest.useFakeTimers({
+      doNotFake: [
+        "Date",
+        "hrtime",
+        "nextTick",
+        "performance",
+        "queueMicrotask",
+        "setImmediate",
+        "clearImmediate",
+      ],
+    });
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it.each([
+    ["observe_return", "started"],
+    ["claim_return", "started"],
+    ["start_agent", "started"],
+    ["stop_agent", "cancelled"],
+  ])(
+    "warns once at 45 seconds while waiting at %s, then completes",
+    async (stage, outcome) => {
+      await recordStop();
+      const { reached, release } = waitAt(stage);
+      const response = report();
+      await reached;
+
+      await jest.advanceTimersByTimeAsync(44_999);
+      expect(pendingWarnings()).toEqual([]);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(parsed()).toEqual(warning(stage));
+      await jest.advanceTimersByTimeAsync(5 * 60_000);
+      expect(pendingWarnings()).toHaveLength(1);
+
+      release();
+      expect((await response).status).toBe(200);
+      expect(jest.getTimerCount()).toBe(0);
+      await jest.advanceTimersByTimeAsync(5 * 60_000);
+      expect(pendingWarnings()).toHaveLength(1);
+      expect(startAgent).toHaveBeenCalledTimes(1);
+      expect(cancelAgent).toHaveBeenCalledTimes(stage === "stop_agent" ? 1 : 0);
+      expect(
+        events("agent_local_auto_continue_outcome").map(
+          (event) => event.outcome,
+        ),
+      ).toEqual([outcome]);
+    },
+  );
+
+  it("keeps one clock per request when a Stop overlaps a returning computer", async () => {
+    await recordStop();
+    const observe = waitAt("observe_return");
+    const returning = report();
+    await observe.reached;
+    await jest.advanceTimersByTimeAsync(20_000);
+    const claim = waitAt("claim_return");
+    observe.release();
+    await claim.reached;
+    const reached = deferred();
+    const release = deferred();
+    hold = {
+      name: "cancelForChat",
+      reached: reached.resolve,
+      release: release.promise,
+    };
+    const stopping = cancelReport("user_stop");
+    await reached.promise;
+
+    await jest.advanceTimersByTimeAsync(25_000);
+    expect(parsed()).toEqual(warning("claim_return"));
+    await jest.advanceTimersByTimeAsync(20_000);
+    expect(parsed()).toEqual([
+      ...warning("claim_return"),
+      ...warning("store_cancel"),
+    ]);
+
+    release.resolve();
+    expect((await stopping).status).toBe(200);
+    claim.release();
+    expect((await returning).status).toBe(200);
+    expect(startAgent).not.toHaveBeenCalled();
+  });
+
+  it("never warns for a report that finishes first", async () => {
+    // Nothing to continue: the early response leaves no timer behind.
+    expect((await report()).status).toBe(200);
+    expect(jest.getTimerCount()).toBe(0);
+
+    await recordStop();
+    const { reached, release } = waitAt("observe_return");
+    const response = report();
+    await reached;
+    await jest.advanceTimersByTimeAsync(44_999);
+    release();
+    expect((await response).status).toBe(200);
+    expect(jest.getTimerCount()).toBe(0);
+    await jest.advanceTimersByTimeAsync(5 * 60_000);
+
+    expect(pendingWarnings()).toEqual([]);
+    expect(startAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it("continues once when writing the warning throws", async () => {
+    warnSpy.mockImplementation(() => {
+      throw new Error("log sink unavailable");
+    });
+    await recordStop();
+    const { reached, release } = waitAt("start_agent");
+    const response = report();
+    await reached;
+
+    await jest.advanceTimersByTimeAsync(45_000);
+    expect(parsed()).toEqual(warning("start_agent"));
+    release();
+
+    expect((await response).status).toBe(200);
+    expect(jest.getTimerCount()).toBe(0);
+    await jest.advanceTimersByTimeAsync(5 * 60_000);
+    expect(pendingWarnings()).toHaveLength(1);
+    expect(startAgent).toHaveBeenCalledTimes(1);
+    expect(events("agent_local_auto_continue_outcome")).toEqual([
+      expect.objectContaining({
+        outcome: "started",
+        continued_run_id: "run_continued",
+      }),
+    ]);
     expect(await chatNotice()).toEqual({
       state: "started",
       stoppedRunId: "run_stopped",
