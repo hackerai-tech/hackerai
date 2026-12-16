@@ -246,7 +246,12 @@ describe("GET /api/chat/[id]/stream", () => {
       active_stream_id: "stream-2",
     } as never);
 
-    const upstreamCancel = jest.fn();
+    const upstreamCancel = jest.fn(
+      () =>
+        new Promise<void>(() => {
+          // Simulate a Redis unsubscribe hanging indefinitely during an outage.
+        }),
+    );
     let reads = 0;
     const upstream = new ReadableStream<string>({
       pull(controller) {

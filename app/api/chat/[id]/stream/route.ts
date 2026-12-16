@@ -160,7 +160,8 @@ export async function GET(
         } catch (error) {
           preemptiveTimeout.clear();
           req.signal?.removeEventListener("abort", onRequestAbort);
-          await reader.cancel().catch(() => undefined);
+          // Do not await reader.cancel(): resumable-stream cancel waits on Redis unsubscribe.
+          void reader.cancel().catch(() => undefined);
           try {
             reader.releaseLock();
           } catch {
@@ -176,11 +177,9 @@ export async function GET(
           preemptiveTimeout.clear();
           req.signal?.removeEventListener("abort", onRequestAbort);
           if (cancelReader) {
-            try {
-              await reader.cancel();
-            } catch {
-              // Ignore cancel errors on already-closed/errored upstream streams.
-            }
+            // Do not await reader.cancel(): resumable-stream cancel can block on
+            // Redis unsubscribe during an outage; stop subscriber immediately.
+            void reader.cancel().catch(() => undefined);
           }
           try {
             reader.releaseLock();
