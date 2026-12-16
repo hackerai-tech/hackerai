@@ -98,11 +98,13 @@ async function listSchedules(
   owner: ScheduleOwner,
   signal: AbortSignal,
   reserveRetry: () => boolean,
+  observeInitialStatus: (status: number) => void,
 ) {
   let retryStatus: 502 | 520 | undefined;
   const observe: ServiceQueryResponseObserver = ({ status, hasRetryAfter }) => {
     retryStatus =
       !hasRetryAfter && (status === 502 || status === 520) ? status : undefined;
+    observeInitialStatus(status);
   };
   try {
     return await getConvexClient(undefined, observe).query(
@@ -177,7 +179,21 @@ function failure(message: string, status: number) {
   return NextResponse.json({ message }, { status, headers: privateHeaders });
 }
 
-function handleError(error: unknown, getStage?: SchedulesGetStage) {
+// The SDK can surface a rejected HTTP response and an application error
+// as the same plain Error. Keep only the first observed list response.
+function listResponseBucket(status?: number) {
+  if (status === undefined) return "unobserved";
+  if (status === 200) return "http_200";
+  if (status === 429) return "http_429";
+  if (status >= 400 && status < 500) return "other_4xx";
+  return "other";
+}
+
+function handleError(
+  error: unknown,
+  getStage?: SchedulesGetStage,
+  initialListStatus?: number,
+) {
   if (error instanceof ChatSDKError) return error.toResponse();
   if (error instanceof ConvexError && typeof error.data === "string") {
     const status =
@@ -191,12 +207,16 @@ function handleError(error: unknown, getStage?: SchedulesGetStage) {
   console.error("Finding report schedules request failed", {
     errorType: error instanceof Error ? error.name : "unknown",
     ...(getStage && { schedules_get_stage_v1: getStage }),
+    ...(getStage === "load_schedules" && {
+      schedules_list_initial_response_v1: listResponseBucket(initialListStatus),
+    }),
   });
   return failure("Could not update schedules. Try again.", 500);
 }
 
 export async function GET(req: NextRequest) {
   let stage: SchedulesGetStage = "authenticate";
+  let initialListStatus: number | undefined;
   // One extra read per request, shared by the history gate and the list.
   let retryAvailable = true;
   const reserveRetry = () => {
@@ -250,6 +270,9 @@ export async function GET(req: NextRequest) {
           ? AbortSignal.any([req.signal, settled.signal])
           : settled.signal,
         reserveRetry,
+        (status) => {
+          initialListStatus ??= status;
+        },
       ),
       enabled
         ? canUseScheduledAgentRuns(userId, subscription)
@@ -263,7 +286,7 @@ export async function GET(req: NextRequest) {
       schedules,
     });
   } catch (error) {
-    return handleError(error, stage);
+    return handleError(error, stage, initialListStatus);
   } finally {
     settled.abort();
   }
