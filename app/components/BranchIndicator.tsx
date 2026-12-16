@@ -64,6 +64,7 @@ export const BranchIndicator = memo(function BranchIndicator({
             onClick={handleClick}
             className="font-medium underline hover:text-foreground/50 transition-colors cursor-pointer"
             type="button"
+            dir="auto"
             aria-label={`Open branched-from task ${taskTitle}`}
           >
             {taskTitle}
