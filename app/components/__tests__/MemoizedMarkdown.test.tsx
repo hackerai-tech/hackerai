@@ -138,6 +138,20 @@ describe("MemoizedMarkdown", () => {
     }
   });
 
+  it("keeps a streamed disclosure body with its inline opening tag", () => {
+    const prefix =
+      "Look at `foo\nbar` <details><summary>More</summary> `baz`\n\n";
+    const { rerender } = render(
+      <MemoizedMarkdown content={prefix + "Hidden"} isAnimating />,
+    );
+    expect(screen.getByTestId("markdown-block")).toHaveTextContent("Hidden");
+
+    rerender(<MemoizedMarkdown content={prefix + "Hidden body</details>"} />);
+    expect(screen.getByTestId("markdown-block")).toHaveTextContent(
+      "Hidden body</details>",
+    );
+  });
+
   // Regex classes in code are not footnotes; forcing one block would re-render
   // every finished code block on each streamed token.
   it("keeps the default block splitter for code without footnote definitions", () => {
