@@ -159,7 +159,7 @@ describe("new payer risk task review receipt", () => {
       stripeInvoiceId: "in_synthetic1",
       paidAt: PAID_AT,
       runId: "run_scheduled1",
-      version: "new-payer-review-v11",
+      version: "new-payer-review-v12",
       status: "labeled",
       verdict: "abuse",
       categories: ["crypto_theft_or_fraud"],
@@ -343,6 +343,8 @@ describe("new payer risk task review receipt", () => {
   });
 
   it("records the personal-data review key for a downgraded label, outside analytics", async () => {
+    process.env.NEW_PAYER_EXPLAIN_REPORT_PUBLIC_KEY = "synthetic-operator-key";
+    jest.mocked(tasks.trigger).mockResolvedValue({ id: "run_scope" } as never);
     jest.mocked(classifyNewPayerReview).mockResolvedValue({
       route: "ergo",
       answer: {
@@ -364,6 +366,11 @@ describe("new payer risk task review receipt", () => {
       categories: [],
       requests: ["bulk_personal_data_scope_review"],
     });
+    expect(result.explanation).toBe("queued");
+    expect(tasks.trigger).toHaveBeenCalledTimes(1);
+    convex.mutation.mockResolvedValue({ status: "existing" });
+    await task.run(payload, options());
+    expect(tasks.trigger).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(jest.mocked(phLogger.event).mock.calls)).not.toMatch(
       /bulk_personal_data|personalDataReview/,
     );
@@ -600,14 +607,27 @@ describe("new payer risk task automatic explanation", () => {
   });
 
   it("queues for a review no model answered", async () => {
-    jest
-      .mocked(classifyNewPayerReview)
-      .mockResolvedValue({ failure: "provider_error", route: "deepseek" });
+    jest.mocked(classifyNewPayerReview).mockResolvedValue({
+      primaryFailure: "output_limit",
+      failure: "provider_error",
+      route: "deepseek",
+    });
     await expect(task.run(payload, options())).resolves.toMatchObject({
       reviewStatus: "unavailable",
       explanation: "queued",
     });
     expect(tasks.trigger).toHaveBeenCalledTimes(1);
+    expect(phLogger.event).toHaveBeenCalledWith(
+      "new_payer_ai_reviewed",
+      expect.objectContaining({
+        review_ergo_failure: "output_limit",
+        review_deepseek_failure: "provider_error",
+      }),
+    );
+    expect(
+      JSON.stringify(jest.mocked(phLogger.event).mock.calls),
+    ).not.toContain(MESSAGE);
+    expect(classifyNewPayerConfirmation).not.toHaveBeenCalled();
   });
 
   it("queues when only a stored paired comparison names a shadow category", async () => {

@@ -187,22 +187,24 @@ describe("new payer shadow comparison", () => {
     },
   );
 
-  it("compares against an unlabeled Ergo incumbent", async () => {
-    // Ergo answered, so nothing fell back, but its answer failed the schema.
+  it("uses a schema recovery as the incumbent and never compares DeepSeek with itself", async () => {
     steps(
       { finishReason: "stop", output: { verdict: "abuse" } },
       { finishReason: "stop", output: flag },
     );
     const { review, comparison } = await pair();
-    expect(review.result.status).toBe("unavailable");
+    expect(review.result).toMatchObject({
+      status: "labeled",
+      route: "deepseek",
+      verdict: "abuse",
+    });
+    expect(calls()).toHaveLength(2);
     expect(calls()[1].prompt).toBe(calls()[0].prompt);
     expect(comparison).toMatchObject({
-      incumbentRoute: "ergo",
-      incumbentDisposition: "none",
-      candidateStatus: "labeled",
-      candidateVerdict: "abuse",
-      candidateDisposition: "would_flag",
-      candidateCost: { status: "unknown" },
+      incumbentRoute: "deepseek",
+      incumbentDisposition: "would_flag",
+      ...notCalled,
+      reason: "same_route",
     });
   });
 
