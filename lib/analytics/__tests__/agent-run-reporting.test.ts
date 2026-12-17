@@ -1,5 +1,6 @@
 import type { PostHog } from "posthog-node";
 import {
+  desktopFileProbeError,
   selectedComputerOfflineError,
   type SelectedComputerLookup,
 } from "@/lib/sandbox/selected-computer-diagnostics";
@@ -761,6 +762,67 @@ describe("sandbox upload preparation failure", () => {
     const upload = uploadError(evidence);
     upload.cause = Object.assign(new Error(), { name: "TimeoutError" });
     expect(reported(upload)).toMatchObject({ failure_category: "timeout" });
+  });
+});
+
+describe("desktop file probe preparation failure", () => {
+  const privateMessage = "Could not read /Users/PRIVATE_CANARY/secret.pdf";
+  function reported(error: unknown) {
+    const { reporter, capture } = setup();
+    reporter.setStage("preparation");
+    reporter.fail(error);
+    reporter.finalize({ canceled: false });
+    const events = capture.mock.calls.map(([event]) => event);
+    const [run, cost] = events;
+    expect(events.map(({ event }) => event)).toEqual([
+      "hackerai-agent_run",
+      "hackerai-usage_cost",
+    ]);
+    expect(JSON.stringify([run, cost])).not.toContain("PRIVATE_CANARY");
+    return { run: run.properties, cost: cost.properties };
+  }
+
+  it("attributes only the exact probe failure without exporting its message", () => {
+    const { run, cost } = reported(desktopFileProbeError(privateMessage));
+    expect(run).toMatchObject({
+      outcome: "error",
+      failure_stage: "preparation",
+      failure_kind: "error",
+      failure_category: "desktop_file_probe_failed",
+    });
+    expect(cost).toMatchObject({
+      failure_category: "desktop_file_probe_failed",
+      cost_dollars: null,
+      cost_accounting_status: "incomplete",
+    });
+  });
+
+  it("does not attribute a lookalike, copy or wrapper", () => {
+    const probe = desktopFileProbeError(privateMessage);
+    for (const candidate of [
+      new ChatSDKError("bad_request:sandbox", privateMessage),
+      { ...probe },
+      Object.create(probe),
+      new Error("wrapper", { cause: probe }),
+      Object.assign(new ChatSDKError("bad_request:sandbox", "wrapper"), {
+        cause: probe,
+      }),
+    ]) {
+      expect(reported(candidate).run).toMatchObject({
+        outcome: "error",
+        failure_category: "unknown",
+      });
+    }
+  });
+
+  it("keeps database concurrency in its cause chain ahead of the probe", () => {
+    const probe = desktopFileProbeError(privateMessage);
+    probe.cause = Object.assign(new Error("PRIVATE_CANARY"), {
+      code: "TooManyConcurrentRequests",
+    });
+    expect(reported(probe).run).toMatchObject({
+      failure_category: "database_concurrency",
+    });
   });
 });
 

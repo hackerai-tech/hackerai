@@ -6,7 +6,10 @@ import {
 import type { PostHog } from "posthog-node";
 import { v5 as uuidv5 } from "uuid";
 import { ChatSDKError } from "@/lib/errors";
-import { selectedComputerFailureDiagnostics } from "@/lib/sandbox/selected-computer-diagnostics";
+import {
+  isDesktopFileProbeError,
+  selectedComputerFailureDiagnostics,
+} from "@/lib/sandbox/selected-computer-diagnostics";
 import { knownIncurredCostLowerBound } from "@/lib/analytics/serving-cost";
 import { sampleDiagnosticOperation } from "@/lib/analytics/diagnostic-sampling";
 import {
@@ -93,6 +96,9 @@ export function agentFailureCategory(error: unknown): string {
   // cause chain has had a chance to supply a more specific category.
   if (category === "unknown" && isSandboxUploadFailure(original)) {
     return "sandbox_upload_failure";
+  }
+  if (category === "unknown" && isDesktopFileProbeError(original)) {
+    return "desktop_file_probe_failed";
   }
   return category;
 }

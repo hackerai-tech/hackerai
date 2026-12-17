@@ -72,6 +72,7 @@ import {
   presenceHasConnectionId,
 } from "@/lib/centrifugo/presence";
 import type { ConnectionInfo } from "../sandbox-types";
+import { agentFailureCategory } from "@/lib/analytics/agent-run-reporting";
 import { ChatSDKError } from "@/lib/errors";
 import { serializeChatSDKErrorForStream } from "@/lib/errors";
 import { selectedComputerFailureDiagnostics } from "@/lib/sandbox/selected-computer-diagnostics";
@@ -226,15 +227,24 @@ describe("stable environment acquisition", () => {
         }),
       ]);
       try {
-        await expect(
-          manager.getSandboxContextForPrompt(),
-        ).rejects.toMatchObject({
+        const failure = await manager
+          .getSandboxContextForPrompt()
+          .catch((error: unknown) => error);
+        if (!(failure instanceof ChatSDKError))
+          throw new Error("Expected Desktop file probe rejection");
+        expect(failure).toMatchObject({
           type: "bad_request",
           surface: "sandbox",
           message: expect.stringContaining(
             "Desktop file access could not be verified",
           ),
         });
+        expect(serializeChatSDKErrorForStream(failure)).toEqual(
+          serializeChatSDKErrorForStream(
+            new ChatSDKError("bad_request:sandbox", failure.message),
+          ),
+        );
+        expect(agentFailureCategory(failure)).toBe("desktop_file_probe_failed");
         expect(setSandbox).not.toHaveBeenCalled();
         expect(close).toHaveBeenCalledTimes(1);
         expect(sandboxApi.connect).not.toHaveBeenCalled();
