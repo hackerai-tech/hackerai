@@ -1,3 +1,4 @@
+import { ConvexError } from "convex/values";
 import { afterEach, describe, expect, it, jest } from "@jest/globals";
 
 jest.mock("../lib/serviceFunctions", () => ({
@@ -58,6 +59,8 @@ function fixture() {
   const chats = new Map<string, Record<string, unknown>>();
   const ctx = {
     db: {
+      normalizeId: (table: string, id: string) =>
+        table === "finding_report_schedules" && id === schedule._id ? id : null,
       get: async (id: string) => rows.get(id) ?? null,
       patch: async (id: string, patch: object) =>
         Object.assign(rows.get(id) ?? chats.get(id)!, patch),
@@ -155,6 +158,33 @@ describe("scheduled Findings reports", () => {
     ).rejects.toThrow("Schedule not found");
     rows.delete("a");
     expect(await readRun.handler(ctx, { ...service, at: first })).toEqual([]);
+  });
+
+  it("returns a typed not-found for malformed and wrong-table schedule controls before lookup", async () => {
+    const { ctx } = fixture();
+    const get = jest.spyOn(ctx.db, "get");
+    const patch = jest.spyOn(ctx.db, "patch");
+    // The handler must receive the string to return a public ConvexError.
+    expect(setState.args.id.kind).toBe("string");
+    for (const id of ["malformed", "a"]) {
+      await expect(
+        setState.handler(ctx, { ...service, id, state: "paused" }),
+      ).rejects.toMatchObject({
+        constructor: ConvexError,
+        data: "Schedule not found.",
+      });
+    }
+    expect(get).not.toHaveBeenCalled();
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("still rejects another owner's valid schedule ID", async () => {
+    const { ctx } = fixture();
+    const patch = jest.spyOn(ctx.db, "patch");
+    await expect(
+      setState.handler(ctx, { ...service, userId: "another", state: "paused" }),
+    ).rejects.toMatchObject({ data: "Schedule not found." });
+    expect(patch).not.toHaveBeenCalled();
   });
 
   it("records one occurrence across retries and fences an already-fetched tick when paused", async () => {
@@ -303,6 +333,8 @@ function agentFixture(chat: Record<string, unknown> | null = {}) {
   });
   const ctx = {
     db: {
+      normalizeId: (table: string, id: string) =>
+        table === "finding_report_schedules" && schedules.has(id) ? id : null,
       get: async (id: string) => schedules.get(id) ?? null,
       patch: async (id: string, patch: object) =>
         Object.assign(schedules.get(id)!, patch),
