@@ -44,7 +44,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { CentrifugoSandbox, parseSandboxMessage } from "../centrifugo-sandbox";
+import {
+  CentrifugoSandbox,
+  DESKTOP_OUTPUT_UNRECONCILED_MESSAGE,
+  parseSandboxMessage,
+} from "../centrifugo-sandbox";
 import { createCentrifugoPtyHandle } from "../centrifugo-pty-adapter";
 import { estimateRelayPayloadBytes } from "@/lib/centrifugo/traffic";
 import * as relayTraffic from "@/lib/centrifugo/traffic";
@@ -808,47 +812,47 @@ describe("CentrifugoSandbox", () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  describe("a fragmented command whose host becomes unverified mid-publication", () => {
-    /** The run's live readiness, opened, closed and failed by the test. */
-    function controllableGate() {
-      let ready = true;
-      const waiters = new Set<{
-        resolve: () => void;
-        reject: (error: unknown) => void;
-      }>();
-      return {
-        gate: {
-          isReady: () => ready,
-          waitUntilReady: (signal?: AbortSignal) =>
-            new Promise<void>((resolve, reject) => {
-              const waiter = { resolve, reject };
-              waiters.add(waiter);
-              signal?.addEventListener(
-                "abort",
-                () => {
-                  waiters.delete(waiter);
-                  reject(signal.reason);
-                },
-                { once: true },
-              );
-            }),
-          reportUncertainExecution: jest.fn(),
-        },
-        close: () => {
-          ready = false;
-        },
-        open: () => {
-          ready = true;
-          for (const waiter of [...waiters]) waiter.resolve();
-          waiters.clear();
-        },
-        fail: (error: Error) => {
-          for (const waiter of [...waiters]) waiter.reject(error);
-          waiters.clear();
-        },
-      };
-    }
+  /** The run's live readiness, opened, closed and failed by the test. */
+  function controllableGate() {
+    let ready = true;
+    const waiters = new Set<{
+      resolve: () => void;
+      reject: (error: unknown) => void;
+    }>();
+    return {
+      gate: {
+        isReady: () => ready,
+        waitUntilReady: (signal?: AbortSignal) =>
+          new Promise<void>((resolve, reject) => {
+            const waiter = { resolve, reject };
+            waiters.add(waiter);
+            signal?.addEventListener(
+              "abort",
+              () => {
+                waiters.delete(waiter);
+                reject(signal.reason);
+              },
+              { once: true },
+            );
+          }),
+        reportUncertainExecution: jest.fn(),
+      },
+      close: () => {
+        ready = false;
+      },
+      open: () => {
+        ready = true;
+        for (const waiter of [...waiters]) waiter.resolve();
+        waiters.clear();
+      },
+      fail: (error: Error) => {
+        for (const waiter of [...waiters]) waiter.reject(error);
+        waiters.clear();
+      },
+    };
+  }
 
+  describe("a fragmented command whose host becomes unverified mid-publication", () => {
     /** Starts a large Desktop command and holds its first fragment's publish. */
     async function publishFirstFragment() {
       const sandbox = new CentrifugoSandbox(
@@ -12045,6 +12049,96 @@ describe("CentrifugoSandbox", () => {
       expect(isDesktopStopUnconfirmed(await pending)).toBe(true);
       expect(commands.at(-1)).toBe(CURL_PROBE);
       expect((sandbox as any).httpClient).toBeNull();
+    });
+
+    describe("unreconciled curl discovery on an Agent download", () => {
+      const EVENT = "desktop_setup_unreconciled";
+      const unreconciled = () =>
+        info.mock.calls.filter(([name]) => name === EVENT);
+      /** Publishes the real curl probe on a gated run, then abandons it. */
+      async function abandonCurlDiscovery(
+        namedInChallenge: boolean,
+        runId = RECEIPT_RUN_ID,
+      ) {
+        crypto.randomUUID = jest.fn(() => RECEIPT_COMMAND_ID) as any;
+        const { sandbox, commands } = sandboxFor(
+          true,
+          "linux",
+          (command) => command === CURL_PROBE,
+          false,
+          runId,
+        );
+        Object.assign(sandbox, {
+          httpClient: null,
+          httpClientProbePositive: undefined,
+        });
+        sandbox.setDispatchGate(controllableGate().gate);
+        const seen = mockSubscriptions.length;
+        const pending = sandbox.files.downloadFromUrl(URL, DEST).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        await jest.advanceTimersByTimeAsync(0);
+        expect(mockSubscriptions).toHaveLength(seen + 1);
+        const reply = mockSubscriptions.at(-1)!;
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        expect(reply.publish).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "command", command: CURL_PROBE }),
+        );
+
+        sandbox.getPublishedCommands()[0].abandon(namedInChallenge);
+        const failure = await pending;
+        // Past any setup retry delay or later discovery probe.
+        await jest.advanceTimersByTimeAsync(10_000);
+        expect(failure).toMatchObject({
+          message: DESKTOP_OUTPUT_UNRECONCILED_MESSAGE,
+          executionOutcome: "unknown",
+          retryable: false,
+        });
+        expect(commands.slice(commands.indexOf(CURL_PROBE))).toEqual([
+          CURL_PROBE,
+        ]);
+        expect(
+          reply.publish.mock.calls.filter(([sent]) => sent.type === "command"),
+        ).toHaveLength(1);
+        return failure;
+      }
+
+      it.each([true, false])(
+        "records one digest-only receipt and keeps the original failure (named in challenge: %s)",
+        async (namedInChallenge) => {
+          const failure = await abandonCurlDiscovery(namedInChallenge);
+          expect(unreconciled()).toEqual([
+            [
+              EVENT,
+              {
+                diagnostic_version: 1,
+                trigger_run_id: RECEIPT_RUN_ID,
+                command_sha256: RECEIPT_COMMAND_SHA256,
+                desktop_setup_probe_v1: "curl_detection",
+                named_in_challenge: namedInChallenge,
+              },
+            ],
+          ]);
+
+          // A failing logger changes neither the outcome nor its dispatch.
+          info.mockImplementation((name: string) => {
+            if (name === EVENT) throw new Error("logger unavailable");
+          });
+          const despiteLogger = await abandonCurlDiscovery(namedInChallenge);
+          expect(unreconciled()).toHaveLength(2);
+          expect(despiteLogger).toEqual(failure);
+          expect(getAttachmentDownloadFailureContext(despiteLogger)).toEqual(
+            getAttachmentDownloadFailureContext(failure),
+          );
+        },
+      );
+
+      it("records nothing for a run without a valid trigger run ID", async () => {
+        await abandonCurlDiscovery(true, "run-probe-test");
+        expect(unreconciled()).toEqual([]);
+      });
     });
 
     it.each([

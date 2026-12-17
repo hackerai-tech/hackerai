@@ -1149,6 +1149,47 @@ describe("a Desktop session proof", () => {
     expect(onLost).not.toHaveBeenCalled();
   });
 
+  test("distinguishes an unretained command from one added after the challenge", async () => {
+    const command = (commandId: string) => ({
+      commandId,
+      kind: "command" as const,
+      outputComplete: () => false,
+      resumeOutput: jest.fn(),
+      abandon: jest.fn(),
+    });
+    const asked = command("asked");
+    const late = command("late");
+    const retained = command("running");
+    const published = [asked, retained];
+    const { controller, onLost } = await start({
+      publishedCommands: () => published,
+    });
+    mockSubscription.emit("publication", {
+      data: proof(challenges()[0].nonce, { retainedCommandIds: [] }),
+      info: fromHost,
+    });
+    mockSubscription.emit("leave", { info: fromHost });
+    mockSubscription.emit("join", { info: fromHost });
+    await flush();
+    const recovery = challenges().at(-1);
+    expect(recovery.commandIds).toEqual(["asked", "running"]);
+    published.push(late);
+    mockSubscription.emit("publication", {
+      data: proof(recovery.nonce),
+      info: fromHost,
+    });
+
+    expect(asked.abandon.mock.calls).toEqual([[true]]);
+    expect(late.abandon.mock.calls).toEqual([[false]]);
+    expect(asked.resumeOutput).not.toHaveBeenCalled();
+    expect(late.resumeOutput).not.toHaveBeenCalled();
+    expect(retained.abandon).not.toHaveBeenCalled();
+    expect(retained.resumeOutput).toHaveBeenCalledTimes(1);
+    expect(controller.recoverySummary().unknownOutcomeOperations).toBe(2);
+    expect(controller.isReady()).toBe(true);
+    expect(onLost).not.toHaveBeenCalled();
+  });
+
   test("a challenge superseded by a later interruption cannot be answered", async () => {
     const { controller, cause } = await start({ publishedCommands: () => [] });
     const [baseline] = challenges();
