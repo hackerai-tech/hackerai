@@ -722,10 +722,14 @@ describe("default compaction policy pipeline", () => {
     const hugePrefix: ModelMessage[] = [
       { role: "user", content: "word ".repeat(500_000) },
     ];
+    const history: ModelMessage[] = [
+      ...hugePrefix,
+      { role: "user", content: "Compactable tail" },
+    ];
     const result = await compactModelMessagesInRun({
       compactionPolicy: experiment,
-      modelMessages: [{ role: "user", content: "Compactable tail" }],
-      transcriptModelMessages: [{ role: "user", content: "Compactable tail" }],
+      modelMessages: history,
+      transcriptModelMessages: history,
       subscription: "pro",
       languageModel: mockLanguageModel,
       mode: "agent",
@@ -749,6 +753,12 @@ describe("default compaction policy pipeline", () => {
     expect(result?.summaryText).toContain("## Target & Scope");
     expect(mockGenerateText).toHaveBeenCalledTimes(1);
     const call = mockGenerateText.mock.calls[0][0];
+    // The final user message is the summary instruction, outside the history.
+    const historyTokens = estimateSummaryInputTokens(
+      call.messages.slice(0, -1),
+    );
+    expect(historyTokens).toBeGreaterThan(0);
+    expect(historyTokens).toBeLessThan(estimateSummaryInputTokens(history));
     expect(call.system).toBe("base system");
     expect(call.tools).toBeUndefined();
     expect(call.providerOptions.openrouter.provider).toMatchObject({
@@ -762,7 +772,7 @@ describe("default compaction policy pipeline", () => {
       expect.anything(),
       undefined,
       undefined,
-      { cacheAlignedPrefix: false, historyTokens: expect.any(Number) },
+      { cacheAlignedPrefix: false, historyTokens },
     );
   });
   it.each(["provider", "truncated", "invalid", "empty"])(
