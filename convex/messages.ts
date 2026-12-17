@@ -1631,10 +1631,7 @@ export const saveAssistantMessage = mutation({
       }
 
       // Verify chat ownership in the same transaction without a nested runQuery
-      const ownedChat = await findOwnedChat(ctx, args.chatId, user.subject);
-      if (!ownedChat) {
-        throw new Error("Chat not found");
-      }
+      await loadOwnedChat(ctx, args.chatId, user.subject);
 
       // Save parts as-is - fixing happens at read time in chat-processor.ts,
       // except a steer the client already withdrew back to its queue.
@@ -1869,10 +1866,7 @@ export const deleteLastAssistantMessage = mutation({
           );
         } else {
           // Verify chat ownership in the same transaction without a nested runQuery
-          const ownedChat = await findOwnedChat(ctx, args.chatId, user.subject);
-          if (!ownedChat) {
-            throw new Error("Chat not found");
-          }
+          await loadOwnedChat(ctx, args.chatId, user.subject);
         }
 
         await deleteTrailingResponseChain(
@@ -3167,10 +3161,7 @@ export const regenerateWithNewContent = mutation({
       }
 
       // Verify chat ownership in the same transaction without a nested runQuery
-      const ownedChat = await findOwnedChat(ctx, message.chat_id, user.subject);
-      if (!ownedChat) {
-        throw new Error("Chat not found");
-      }
+      const ownedChat = await loadOwnedChat(ctx, message.chat_id, user.subject);
 
       if (message.role !== "user" || message.is_hidden) {
         throw new ConvexError({
@@ -3383,17 +3374,10 @@ export const regenerateWithNewContent = mutation({
       // an edit discards that response; without this write, the reactive chat
       // query can restore those stale todos in the UI.
       if (args.todos !== undefined) {
-        const chat = await ctx.db
-          .query("chats")
-          .withIndex("by_chat_id", (q) => q.eq("id", message.chat_id))
-          .first();
-
-        if (chat && chat.user_id === user.subject) {
-          await ctx.db.patch(chat._id, {
-            todos: args.todos,
-            update_time: Date.now(),
-          });
-        }
+        await ctx.db.patch(ownedChat._id, {
+          todos: args.todos,
+          update_time: Date.now(),
+        });
       }
 
       return editedGoalGeneration === undefined

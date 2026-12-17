@@ -1794,14 +1794,35 @@ describe("client stop-save routing provenance", () => {
     const ctx = makeClientContext(null);
     await expect(
       saveAssistantMessage.handler(ctx as any, {
+        id: "missing-chat",
+        chatId: CHAT_ID,
+        role: "assistant",
+        parts: [],
+      }),
+    ).rejects.toMatchObject({
+      data: { code: "CHAT_NOT_FOUND" },
+    });
+    expect(ctx.runQuery).not.toHaveBeenCalled();
+    expect(ctx.db.insert).not.toHaveBeenCalled();
+
+    const foreignCtx = makeClientContext({
+      _id: "chat-doc-foreign",
+      id: CHAT_ID,
+      user_id: "other-user",
+    });
+    await expect(
+      saveAssistantMessage.handler(foreignCtx as any, {
         id: "foreign-client",
         chatId: CHAT_ID,
         role: "assistant",
         parts: [],
       }),
-    ).rejects.toThrow("Chat not found");
-    expect(ctx.runQuery).not.toHaveBeenCalled();
-    expect(ctx.db.insert).not.toHaveBeenCalled();
+    ).rejects.toMatchObject({
+      data: { code: "CHAT_UNAUTHORIZED" },
+    });
+    expect(foreignCtx.runQuery).not.toHaveBeenCalled();
+    expect(foreignCtx.db.insert).not.toHaveBeenCalled();
+
     ctx.auth.getUserIdentity.mockResolvedValue(null);
     ctx.db.query.mockClear();
     await expect(
