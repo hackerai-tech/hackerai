@@ -17,6 +17,7 @@ export const GOAL_CONTROL_GENERATION_CONFLICT =
 
 export type GoalReconciliationFailureKind =
   | "goal_generation_conflict"
+  | "goal_missing"
   | "goal_chat_unavailable"
   | "chat_access_suspended"
   | "type_error"
@@ -53,6 +54,11 @@ export function classifyGoalReconciliationFailure(error: unknown): {
         data === GOAL_CONTROL_GENERATION_CONFLICT
       )
         failureKind = "goal_generation_conflict";
+      else if (
+        failureKind === "convex_error" &&
+        data === "No goal in this chat"
+      )
+        failureKind = "goal_missing";
       else if (data === "Goal chat unavailable")
         failureKind = "goal_chat_unavailable";
       else if (

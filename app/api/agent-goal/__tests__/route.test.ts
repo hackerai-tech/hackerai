@@ -1110,6 +1110,73 @@ describe("goal control failure diagnostics", () => {
     expect(await response.json()).toEqual(unavailable);
   });
 
+  it("returns a conflict with the unavailable body when the paused goal is missing", async () => {
+    mockMutation.mockRejectedValueOnce(
+      Object.assign(new ConvexError("No goal in this chat"), {
+        message: "[Request ID: ABCDEF0123456789] PRIVATE_GOAL",
+      }),
+    );
+
+    const response = await POST(request(pause));
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual(unavailable);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith("agent_goal_control_unavailable", {
+      diagnostic_version: 1,
+      failure_stage: "control_goal",
+      failure_kind: "goal_missing",
+      convex_request_id: "abcdef0123456789",
+    });
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("PRIVATE");
+    expect(mockMutation).toHaveBeenCalledTimes(1);
+    expect(close).not.toHaveBeenCalled();
+    expect(mockCancel).not.toHaveBeenCalled();
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "an untyped error with the same data",
+      pause,
+      "control_goal",
+      Object.assign(new Error("No goal in this chat"), {
+        data: "No goal in this chat",
+      }),
+    ],
+    [
+      "a near-miss typed error",
+      pause,
+      "control_goal",
+      new ConvexError("No goal in this chat."),
+    ],
+    [
+      "a differently cased typed error",
+      pause,
+      "control_goal",
+      new ConvexError("no goal in this chat"),
+    ],
+    [
+      "the exact typed error from an update",
+      update,
+      "update_goal",
+      new ConvexError("No goal in this chat"),
+    ],
+  ])("keeps %s on the unavailable path", async (_case, body, stage, error) => {
+    mockMutation.mockRejectedValueOnce(error);
+
+    const response = await POST(request(body));
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual(unavailable);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(
+      "agent_goal_control_unavailable",
+      expect.objectContaining({ failure_stage: stage }),
+    );
+    expect(mockMutation).toHaveBeenCalledTimes(1);
+  });
+
   it("cancels the run returned by a successful update before any later failure", async () => {
     capture.mockRejectedValueOnce(new Error("PRIVATE_CAPTURE"));
     expect((await POST(request(update))).status).toBe(503);
