@@ -81,6 +81,7 @@ import {
   resolveEnvironmentConnection,
 } from "@/lib/sandbox/environment";
 import {
+  desktopFileProbeError,
   selectedComputerOfflineError,
   selectedComputerPreferenceKind,
   type SelectedComputerLookup,
@@ -1279,7 +1280,7 @@ export class HybridSandboxManager implements SandboxManager {
       // different computer. The caller can retry acquisition after reconnecting.
       await sandbox.close();
       if (error instanceof DesktopFileBridgeError) {
-        throw new ChatSDKError("bad_request:sandbox", error.message);
+        throw desktopFileProbeError(error.message);
       }
       throw error;
     }
