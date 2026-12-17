@@ -243,6 +243,15 @@ test("a throttled send is retried, and Stripe redelivery never queues twice", as
     .mockResolvedValueOnce(sent());
   const { ctx, enqueue, attempt, rows } = harness();
 
+  findCheckoutAuthRecovery.mockResolvedValue({
+    status: "expired",
+    plan: "pro-monthly-plan",
+    amountCents: 2900,
+  });
+  const authExposures = () =>
+    capture.mock.calls.filter(
+      ([event]) => event.event === "checkout_auth_recovery_exposure",
+    );
   await enqueue({ sessionId: "cs_same" });
   await expect(enqueue({ sessionId: "cs_same" })).resolves.toEqual({
     queued: false,
@@ -250,6 +259,7 @@ test("a throttled send is retried, and Stripe redelivery never queues twice", as
   });
   await attempt(rows()[0]._id);
   expect(rows()[0]).toMatchObject({ status: "pending", attempts: 1 });
+  expect(authExposures()).toHaveLength(0);
   expect(ctx.scheduler.runAfter).toHaveBeenLastCalledWith(
     60_000,
     expect.anything(),
@@ -263,6 +273,7 @@ test("a throttled send is retried, and Stripe redelivery never queues twice", as
     variant: "test",
   });
   expect(fetch).toHaveBeenCalledTimes(2);
+  expect(authExposures()).toHaveLength(1);
   // The retry keeps its arm and is not exposed again.
   expect(exposures()).toHaveLength(1);
 });

@@ -202,7 +202,16 @@ export const deliver = internalAction({
     if (!outcome && variant === "control")
       outcome = { status: "canceled", error: "holdout" };
     if (!outcome) {
-      if (authVariant) {
+      outcome = await sendNotice(
+        email!,
+        buildCheckoutRecoveryEmail({
+          appUrl: claim.appUrl,
+          requestedPlan: claim.requestedPlan,
+          unsubscribeToken: claim.unsubscribeToken,
+          verificationAmountCents,
+        }),
+      );
+      if (authVariant && outcome.status === "sent") {
         analytics?.capture(
           claim.userId,
           "checkout_auth_recovery_exposure",
@@ -214,15 +223,6 @@ export const deliver = internalAction({
           ),
         );
       }
-      outcome = await sendNotice(
-        email!,
-        buildCheckoutRecoveryEmail({
-          appUrl: claim.appUrl,
-          requestedPlan: claim.requestedPlan,
-          unsubscribeToken: claim.unsubscribeToken,
-          verificationAmountCents,
-        }),
-      );
       // Cloudflare may have accepted a message before answering 5xx. Record it
       // as uncertain so the reminder is never sent twice; 409/429 still retry.
       if (outcome.status === "retry" && /^http_5/.test(outcome.error ?? ""))

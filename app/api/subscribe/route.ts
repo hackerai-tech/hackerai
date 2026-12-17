@@ -1,3 +1,4 @@
+import { v5 as uuidv5 } from "uuid";
 import { withServiceQueryRecovery } from "@/lib/db/service-query-recovery.node";
 import { rejectUnsafeRequest } from "@/lib/security/same-origin-request";
 import { flushInfluencerAnalytics } from "@/lib/influencers/analytics";
@@ -815,6 +816,29 @@ const handleSubscribe = async (req: NextRequest) => {
     const reusedCheckoutSession = Boolean(session);
 
     if (!session) {
+      // Keyed replacement creates must be byte-for-byte equivalent across
+      // tabs. Keep the per-click ID in request analytics only.
+      const metadata = {
+        userId,
+        workOSOrganizationId: organization.id,
+        requestedPlan: subscriptionLevel,
+        resolvedPriceLookupKey,
+        checkoutQuantity: String(quantity),
+        checkoutType: "new_subscription",
+        ...(recovery
+          ? {
+              checkoutAttemptId: `ca_${uuidv5("checkout-auth:" + recovery.sessionId, uuidv5.URL)}`,
+              checkoutSource: "checkout_auth_recovery",
+              checkoutSurface: "pricing_dialog",
+            }
+          : {
+              checkoutAttemptId,
+              ...(checkoutSource && { checkoutSource }),
+              ...(checkoutSurface && { checkoutSurface }),
+              ...(checkoutReason && { checkoutReason }),
+              ...(checkoutLimitType && { checkoutLimitType }),
+            }),
+      };
       const sessionParams: Stripe.Checkout.SessionCreateParams = {
         customer: customer.id,
         billing_address_collection: "auto",
@@ -832,36 +856,10 @@ const handleSubscribe = async (req: NextRequest) => {
           },
         ],
         mode: "subscription",
-        success_url: successUrl.toString(),
-        cancel_url: cancelUrl.toString(),
-        metadata: {
-          userId,
-          workOSOrganizationId: organization.id,
-          requestedPlan: subscriptionLevel,
-          resolvedPriceLookupKey,
-          checkoutQuantity: String(quantity),
-          checkoutAttemptId,
-          ...(checkoutSource && { checkoutSource }),
-          ...(checkoutSurface && { checkoutSurface }),
-          ...(checkoutReason && { checkoutReason }),
-          ...(checkoutLimitType && { checkoutLimitType }),
-          checkoutType: "new_subscription",
-        },
-        subscription_data: {
-          metadata: {
-            userId,
-            workOSOrganizationId: organization.id,
-            requestedPlan: subscriptionLevel,
-            resolvedPriceLookupKey,
-            checkoutQuantity: String(quantity),
-            checkoutAttemptId,
-            ...(checkoutSource && { checkoutSource }),
-            ...(checkoutSurface && { checkoutSurface }),
-            ...(checkoutReason && { checkoutReason }),
-            ...(checkoutLimitType && { checkoutLimitType }),
-            checkoutType: "new_subscription",
-          },
-        },
+        success_url: recovery?.successUrl ?? successUrl.toString(),
+        cancel_url: recovery?.cancelUrl ?? cancelUrl.toString(),
+        metadata,
+        subscription_data: { metadata },
         custom_text: {
           submit: {
             message: renewalMessage,

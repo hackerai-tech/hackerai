@@ -49,10 +49,10 @@ beforeAll(async () => {
   actions = await import("../checkout-auth-recovery");
 });
 const getCheckoutAuthRecovery = () => actions.getCheckoutAuthRecovery();
-const continueCheckoutAuthRecovery = (attempt: string) =>
+const continueCheckoutAuthRecovery = (attempt: string, userId = "user_1") =>
   retry.verifyCheckoutAuthRetry({
     attempt,
-    userId: "user_1",
+    userId,
     organizationId: "org_1",
     customerId: "cus_1",
     plan: "pro-plus-monthly-plan",
@@ -122,9 +122,11 @@ function baseState(): State {
 
 let state: State;
 const sessionsList = jest.fn(async (params: Record<string, unknown>) =>
-  params.payment_intent
-    ? { data: [{ id: state.linkedSessionId }], has_more: false }
-    : { data: [state.session], has_more: false },
+  params.status === "open" && state.session.status !== "open"
+    ? { data: [], has_more: false }
+    : params.payment_intent
+      ? { data: [{ id: state.linkedSessionId }], has_more: false }
+      : { data: [state.session], has_more: false },
 );
 
 function installStripe() {
@@ -355,10 +357,6 @@ describe("checkout authentication recovery actions", () => {
         }),
     ],
     [
-      "the session expired",
-      () => Object.assign(state.session, { status: "expired", url: null }),
-    ],
-    [
       "the user moved to the control arm",
       () => mockGetVariant.mockResolvedValue("control"),
     ],
@@ -393,6 +391,20 @@ describe("checkout authentication recovery actions", () => {
     ).resolves.toBeNull();
   });
 
+  it("requires a fresh decision before an open retry can become a replacement", async () => {
+    const openAttempt = await readAttempt();
+    Object.assign(state.session, {
+      status: "expired",
+      url: null,
+      expires_at: Math.floor(Date.now() / 1000) - 30,
+    });
+    const expiredAttempt = await readAttempt();
+    await expect(continueCheckoutAuthRecovery(openAttempt)).resolves.toBeNull();
+    await expect(
+      continueCheckoutAuthRecovery(expiredAttempt),
+    ).resolves.toMatchObject({ status: "expired" });
+  });
+
   it("binds the attempt to the authenticated payer", async () => {
     const attempt = await readAttempt();
     mockGetBillingStatusContext.mockResolvedValue({
@@ -401,6 +413,11 @@ describe("checkout authentication recovery actions", () => {
       stripeCustomerId: "cus_1",
     });
     state.session.metadata.userId = "user_2";
-    await expect(continueCheckoutAuthRecovery(attempt)).resolves.toBeNull();
+    await expect(
+      continueCheckoutAuthRecovery(attempt, "user_2"),
+    ).resolves.toBeNull();
+    await expect(
+      continueCheckoutAuthRecovery(await readAttempt(), "user_2"),
+    ).resolves.toMatchObject({ status: "open" });
   });
 });

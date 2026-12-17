@@ -219,6 +219,20 @@ describe("findCheckoutAuthRecovery", () => {
       type: "payment_intent.payment_failed",
       created: NOW - 120,
     } as Stripe.Event;
+    const byKey = new Map<string, Map<string, number>>();
+    mockRedis.zadd.mockImplementation((key, options, { member, score }) => {
+      const scores = byKey.get(key) ?? new Map<string, number>();
+      if (!options.gt || score > (scores.get(member) ?? -1))
+        scores.set(member, score);
+      byKey.set(key, scores);
+      return mockRedis;
+    });
+    mockRedis.zrange.mockImplementation(async (key, _start, _end, options) => {
+      const entries = Array.from(byKey.get(key) ?? []);
+      entries.sort(([a, x], [b, y]) => x - y || a.localeCompare(b));
+      return (options?.rev ? entries.reverse() : entries).map(([name]) => name);
+    });
+    const original = { ...state.intent } as Stripe.PaymentIntent;
     await rememberCheckoutAttempt(
       state.session as Stripe.Checkout.Session,
       state.intent as Stripe.PaymentIntent,
@@ -232,9 +246,6 @@ describe("findCheckoutAuthRecovery", () => {
       { score: event.created, member: "auth" },
     );
     expect(mockRedis.expire).toHaveBeenCalledWith(key, 7 * DAY);
-    mockRedis.zrange.mockImplementation(async (lookup) =>
-      lookup === key ? ["auth"] : [],
-    );
     Object.assign(state.session, {
       status: "expired",
       url: null,
@@ -254,9 +265,42 @@ describe("findCheckoutAuthRecovery", () => {
     state.intent.cancellation_reason = "fraudulent";
     await expect(findCheckoutAuthRecovery(stripe, input)).resolves.toBeNull();
     state.intent.cancellation_reason = "automatic";
-    mockRedis.zrange.mockResolvedValue(["other"]);
+    const newer = {
+      ...original,
+      last_payment_error: { code: "card_declined" },
+    } as Stripe.PaymentIntent;
+    await rememberCheckoutAttempt(
+      state.session as Stripe.Checkout.Session,
+      newer,
+      { ...event, created: event.created + 1 },
+    );
+    await rememberCheckoutAttempt(
+      state.session as Stripe.Checkout.Session,
+      original,
+      event,
+    );
     await expect(findCheckoutAuthRecovery(stripe, input)).resolves.toBeNull();
   });
+
+  it.each([
+    { status: "requires_action" },
+    { status: "processing" },
+    { id: "pi_retried" },
+    { last_payment_error: { code: "insufficient_funds" } },
+  ])(
+    "suppresses the offer when a new payment state appears during validation (%p)",
+    async (change) => {
+      const state = baseState();
+      const { stripe, intentsList } = fakeStripe(state);
+      intentsList
+        .mockResolvedValueOnce({ data: [state.intent], has_more: false })
+        .mockResolvedValueOnce({
+          data: [{ ...state.intent, ...change }],
+          has_more: false,
+        });
+      await expect(findCheckoutAuthRecovery(stripe, input)).resolves.toBeNull();
+    },
+  );
 
   it("refuses to start a second checkout if an unrelated checkout is open", async () => {
     const state = baseState();

@@ -42,6 +42,7 @@ function attemptFor(
         customerId,
         recovery.sessionId,
         recovery.priceId,
+        recovery.paymentAttempt,
         recovery.status,
       ].join("\0"),
     )

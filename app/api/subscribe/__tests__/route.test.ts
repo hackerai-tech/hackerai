@@ -265,15 +265,30 @@ describe("POST /api/subscribe", () => {
         mockVerifyAuthRetry.mockResolvedValueOnce({
           status: "expired",
           sessionId: "cs_expired",
+          successUrl: "https://hackerai.example/?refresh=entitlements",
+          cancelUrl: "https://hackerai.example/#pricing",
         } as never);
-        expect((await POST(makeRequest(retry))).status).toBe(200);
+        const response = await POST(
+          makeRequest({
+            ...retry,
+            returnPath: "/c/chat_" + i,
+            source: "tab_" + i,
+            checkoutAttemptId: "ca_per_request_" + i,
+          }),
+        );
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({
+          checkoutAttemptId: "ca_per_request_" + i,
+        });
       }
       expect(mockCreateCheckoutSession).toHaveBeenCalledTimes(2);
       const first = mockCreateCheckoutSession.mock.calls[0][1];
       expect(first).toMatchObject({
         idempotencyKey: expect.stringContaining("cs_expired"),
       });
-      expect(mockCreateCheckoutSession.mock.calls[1][1]).toEqual(first);
+      expect(mockCreateCheckoutSession.mock.calls[1]).toEqual(
+        mockCreateCheckoutSession.mock.calls[0],
+      );
       expect(mockCreateCheckoutSession.mock.calls[0][0]).toMatchObject({
         consent_collection: { promotions: "auto" },
         line_items: [{ price: "price_pro_29", quantity: 1 }],

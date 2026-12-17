@@ -32,6 +32,7 @@ export type CheckoutAuthRecovery = {
   plan: CheckoutAuthRecoveryPlan;
   amountCents: number;
   sessionId: string;
+  paymentAttempt: string;
   status: "open" | "expired";
   /** Hosted Checkout URL while the session is open; null once expired. */
   url: string | null;
@@ -247,6 +248,20 @@ function isOwnedActiveCustomer(
   );
 }
 
+// A second try can reuse a Checkout session and even a PaymentIntent.
+// Bind the offer to the failure we actually saw. This stays server-side.
+function paymentAttempt(intent: Stripe.PaymentIntent): string {
+  const error = intent.last_payment_error;
+  return [
+    intent.id,
+    intent.status,
+    stripeObjectId(intent.latest_charge),
+    stripeObjectId(error?.payment_method),
+    error?.code,
+    error?.decline_code,
+  ].join("\0");
+}
+
 /**
  * Finds the customer's latest unpaid personal monthly Checkout Session when its
  * latest payment attempt failed authentication, within seven days. Read-only:
@@ -266,20 +281,23 @@ export async function findCheckoutAuthRecovery(
     return null;
   }
 
-  const [sessions, intents] = await Promise.all([
+  const latestIntent = async () =>
+    (
+      await stripe.paymentIntents.list({
+        customer: input.customerId,
+        limit: 1,
+        expand: ["data.latest_charge"],
+      })
+    ).data[0];
+  const [sessions, intent] = await Promise.all([
     stripe.checkout.sessions.list({
       customer: input.customerId,
       limit: 1,
       expand: ["data.line_items"],
     }),
-    stripe.paymentIntents.list({
-      customer: input.customerId,
-      limit: 1,
-      expand: ["data.latest_charge"],
-    }),
+    latestIntent(),
   ]);
   const session = sessions.data[0];
-  const intent = intents.data[0];
   if (!session || !intent) return null;
   const candidate = sessionCandidate(session, input, nowSeconds);
   if (
@@ -344,11 +362,29 @@ export async function findCheckoutAuthRecovery(
     return null;
   }
 
+  // An open session may have moved to a new attempt or bank challenge
+  // while we checked the price and customer. Canceled intents are terminal.
+  const attempt = paymentAttempt(intent);
+  if (intent.status !== "canceled") {
+    const fresh = await latestIntent();
+    if (
+      !fresh ||
+      paymentAttempt(fresh) !== attempt ||
+      !(await isSettledAuthenticationFailure(
+        fresh,
+        session,
+        candidate.amountCents,
+      ))
+    )
+      return null;
+  }
+
   return {
     session,
     plan: candidate.plan,
     amountCents: candidate.amountCents,
     sessionId: session.id,
+    paymentAttempt: attempt,
     status: session.status === "open" ? "open" : "expired",
     url: session.status === "open" ? session.url : null,
     priceId: price.id,
