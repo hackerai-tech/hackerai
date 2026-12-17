@@ -1201,6 +1201,57 @@ const settleAsk = (
   return { outcome, chatLogger };
 };
 
+describe("Ask fallback completion log", () => {
+  const success = compile(
+    ask,
+    only(
+      collect(
+        ask,
+        (node): node is ts.PropertyAssignment =>
+          ts.isPropertyAssignment(node) &&
+          node.name.getText(ask) === "fallbackSuccess",
+      ),
+      "fallbackSuccess",
+    ).initializer,
+  );
+
+  function loggedSuccess({
+    reason = "stop",
+    retryAborted = false,
+    retryEmptyResponse = false,
+    fallbackHasContent = true,
+    localReadFailed = false,
+  } = {}) {
+    const { outcome } = settleAsk(
+      "fallback",
+      localReadFailed ? local : undefined,
+      reason,
+      retryAborted,
+      retryEmptyResponse,
+    );
+    return success({
+      outcome,
+      retryAborted,
+      retryEmptyResponse,
+      fallbackHasContent,
+    });
+  }
+
+  it("rejects partial content after an abort or failed settlement", () => {
+    expect(loggedSuccess({ retryAborted: true, reason: "error" })).toBe(false);
+    expect(loggedSuccess({ reason: "content-filter" })).toBe(false);
+    expect(loggedSuccess({ localReadFailed: true })).toBe(false);
+    expect(loggedSuccess({ retryEmptyResponse: true, reason: "error" })).toBe(
+      false,
+    );
+  });
+
+  it("requires content even on a successful settlement", () => {
+    expect(loggedSuccess({ fallbackHasContent: false })).toBe(false);
+    expect(loggedSuccess()).toBe(true);
+  });
+});
+
 describe.each(["primary", "fallback"] as const)(
   "Ask %s outcome after a local read",
   (leg) => {
