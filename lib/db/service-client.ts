@@ -174,6 +174,7 @@ export function createServiceFetch(
         (init.method === "POST" &&
           url.pathname === "/api/query" &&
           (browserHandoffRead ||
+            functionName === "subagents:getForBackend" ||
             functionName === "projects:getProjectForBackend"))
       ) {
         const issuedAt = Date.now();

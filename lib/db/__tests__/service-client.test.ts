@@ -1244,6 +1244,7 @@ describe("bounded RPC failure diagnostics", () => {
     });
 
     const timedPostQueries = [
+      "subagents:getForBackend",
       "projects:getProjectForBackend",
       "browserHandoffs:getForBackend",
       "browserHandoffs:getExitNotesForBackend",
@@ -1418,6 +1419,7 @@ describe("bounded RPC failure diagnostics", () => {
         "browserHandoffs:getForBackendExtra",
         "browserHandoffs:getExitNotesForBackend_v2",
         "projects:getProjectForBackendExtra",
+        "subagents:getForBackendExtra",
         "xbrowserHandoffs:getForBackend",
         "BrowserHandoffs:getExitNotesForBackend",
       ].map(
