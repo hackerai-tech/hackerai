@@ -140,12 +140,19 @@ export async function GET(
         // Abort on client disconnect (tab close, network error, etc.)
         const onRequestAbort = () => abortController.abort();
         if (req.signal?.aborted) {
-          abortController.abort();
-        } else {
-          req.signal?.addEventListener("abort", onRequestAbort, {
-            once: true,
-          });
+          preemptiveTimeout.clear();
+          // Do not await reader.cancel(): resumable-stream cancel waits on Redis unsubscribe.
+          void reader.cancel().catch(() => undefined);
+          try {
+            reader.releaseLock();
+          } catch {
+            // Ignore already-released lock.
+          }
+          return new Response(null, { status: 204 });
         }
+        req.signal?.addEventListener("abort", onRequestAbort, {
+          once: true,
+        });
 
         // Abort on explicit stop button click (via Redis pub/sub or polling)
         let cancellationSubscriber: Awaited<
@@ -170,27 +177,29 @@ export async function GET(
           throw error;
         }
 
-        let cleanedUp = false;
-        const cleanup = async ({ cancelReader }: { cancelReader: boolean }) => {
-          if (cleanedUp) return;
-          cleanedUp = true;
-          preemptiveTimeout.clear();
-          req.signal?.removeEventListener("abort", onRequestAbort);
-          if (cancelReader) {
-            // Do not await reader.cancel(): resumable-stream cancel can block on
-            // Redis unsubscribe during an outage; stop subscriber immediately.
-            void reader.cancel().catch(() => undefined);
-          }
-          try {
-            reader.releaseLock();
-          } catch {
-            // Lock may already be released.
-          }
-          try {
-            await cancellationSubscriber.stop();
-          } catch {
-            // Best-effort cleanup of pub/sub or polling timer.
-          }
+        let cleanupPromise: Promise<void> | undefined;
+        const cleanup = ({ cancelReader }: { cancelReader: boolean }) => {
+          if (cleanupPromise) return cleanupPromise;
+          cleanupPromise = (async () => {
+            preemptiveTimeout.clear();
+            req.signal?.removeEventListener("abort", onRequestAbort);
+            if (cancelReader) {
+              // Do not await reader.cancel(): resumable-stream cancel can block on
+              // Redis unsubscribe during an outage; stop subscriber immediately.
+              void reader.cancel().catch(() => undefined);
+            }
+            try {
+              reader.releaseLock();
+            } catch {
+              // Lock may already be released.
+            }
+            try {
+              await cancellationSubscriber.stop();
+            } catch {
+              // Best-effort cleanup of pub/sub or polling timer.
+            }
+          })();
+          return cleanupPromise;
         };
 
         let pendingFirstDelivered = false;
@@ -198,6 +207,10 @@ export async function GET(
         const abortableStream = new ReadableStream({
           async pull(controller) {
             try {
+              if (abortController.signal.aborted) {
+                throw new DOMException("Aborted", "AbortError");
+              }
+
               if (!pendingFirstDelivered) {
                 pendingFirstDelivered = true;
                 controller.enqueue(first.value);
@@ -234,7 +247,11 @@ export async function GET(
 
               if (readResult.done) {
                 await cleanup({ cancelReader: false });
-                controller.close();
+                try {
+                  controller.close();
+                } catch {
+                  // Stream may have been canceled concurrently during cleanup.
+                }
               } else {
                 controller.enqueue(readResult.value);
               }
@@ -267,9 +284,17 @@ export async function GET(
                   });
                   await phLogger.flush();
                 }
-                controller.close();
+                try {
+                  controller.close();
+                } catch {
+                  // Stream may have been canceled concurrently during cleanup.
+                }
               } else {
-                controller.error(error);
+                try {
+                  controller.error(error);
+                } catch {
+                  // Stream may have been canceled concurrently during cleanup.
+                }
               }
             }
           },

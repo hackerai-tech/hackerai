@@ -308,4 +308,131 @@ describe("GET /api/chat/[id]/stream", () => {
     expect(clearPreemptive).toHaveBeenCalledTimes(1);
     expect(upstreamCancel).toHaveBeenCalledTimes(1);
   });
+
+  it("returns 204 without opening a cancellation subscriber when request is already aborted", async () => {
+    const { GET } = await import("../route");
+    mockGetChatById.mockResolvedValue({
+      id: "chat-1",
+      user_id: "user-1",
+      active_stream_id: "stream-3",
+    } as never);
+
+    const upstreamCancel = jest.fn(async () => undefined);
+    const upstream = new ReadableStream<string>({
+      start(controller) {
+        controller.enqueue('data: {"chunk":0}\n\n');
+      },
+      cancel: upstreamCancel,
+    });
+    mockGetStreamContext.mockReturnValue({
+      resumableStream: jest.fn(async () => upstream),
+    } as never);
+
+    const clearPreemptive = jest.fn();
+    mockCreatePreemptiveTimeout.mockReturnValue({
+      clear: clearPreemptive,
+      isPreemptive: () => false,
+      getTriggerTime: () => null,
+    });
+
+    const alreadyAborted = new AbortController();
+    alreadyAborted.abort();
+
+    const response = (await GET(
+      {
+        headers: new Headers(),
+        signal: alreadyAborted.signal,
+      } as any,
+      paramsFor(),
+    )) as any;
+
+    expect(response.status).toBe(204);
+    expect(mockCreateCancellationSubscriber).not.toHaveBeenCalled();
+    expect(clearPreemptive).toHaveBeenCalledTimes(1);
+    expect(upstreamCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops emitting buffered replay chunks on abort and shares cleanup across concurrent cancel", async () => {
+    const { GET } = await import("../route");
+    mockGetChatById.mockResolvedValue({
+      id: "chat-1",
+      user_id: "user-1",
+      active_stream_id: "stream-4",
+    } as never);
+
+    const upstream = new ReadableStream<string>({
+      start(controller) {
+        controller.enqueue('data: {"chunk":0}\n\n');
+        controller.enqueue('data: {"chunk":1}\n\n');
+        controller.enqueue('data: {"chunk":2}\n\n');
+        controller.close();
+      },
+    });
+    mockGetStreamContext.mockReturnValue({
+      resumableStream: jest.fn(async () => upstream),
+    } as never);
+
+    let streamAbortController!: AbortController;
+    mockCreatePreemptiveTimeout.mockImplementation((opts: any) => {
+      streamAbortController = opts.abortController;
+      return {
+        clear: jest.fn(),
+        isPreemptive: () => false,
+        getTriggerTime: () => null,
+      };
+    });
+
+    let resolveStop!: () => void;
+    let stopResolved = false;
+    const stopSubscriber = jest.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveStop = () => {
+            stopResolved = true;
+            resolve();
+          };
+        }),
+    );
+    mockCreateCancellationSubscriber.mockResolvedValue({
+      stop: stopSubscriber,
+      isUsingPubSub: false,
+      shouldSkipSave: () => false,
+    } as never);
+
+    const response = (await GET(
+      {
+        headers: new Headers(),
+        signal: new AbortController().signal,
+      } as any,
+      paramsFor(),
+    )) as any;
+
+    const reader = response.body.getReader();
+    expect(await reader.read()).toEqual({
+      done: false,
+      value: 'data: {"chunk":0}\n\n',
+    });
+
+    // Abort before reading buffered chunks 1 & 2, then cancel concurrently while stop() is pending.
+    streamAbortController.abort();
+    const abortedRead = reader.read();
+    await Promise.resolve();
+    const cancelPromise = reader.cancel();
+    let cancelSettled = false;
+    void cancelPromise.then(() => {
+      cancelSettled = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(stopSubscriber).toHaveBeenCalledTimes(1);
+    expect(cancelSettled).toBe(false);
+
+    resolveStop();
+    await expect(cancelPromise).resolves.toBeUndefined();
+    await expect(abortedRead).resolves.toEqual({
+      done: true,
+      value: undefined,
+    });
+    expect(stopResolved).toBe(true);
+  });
 });

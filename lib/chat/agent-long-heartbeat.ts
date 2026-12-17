@@ -50,10 +50,13 @@ type AgentLongHeartbeatStreamOptions<TInput, TOutput> = {
 };
 
 /**
- * Wrap a model UI stream with periodic hidden heartbeats while preserving Web
- * Streams pull-based backpressure. Pulling on demand and suppressing interval
- * heartbeats whenever downstream is full (`desiredSize <= 0`) prevents a slow
- * remote realtime writer from buffering unbounded chunks in V8 heap.
+ * Wrap a model UI stream with periodic hidden heartbeats using Web Streams
+ * pull-based reading. Pulling on demand and suppressing interval heartbeats
+ * whenever downstream is full (`desiredSize <= 0`) prevents eager wrapper-side
+ * buffering before a consumer reads. Note that `createUIMessageStream`'s
+ * `writer.merge` and Trigger's `StreamsWriterV2.tee()` intentionally do not
+ * propagate remote S2 stalls back into `streamText`, so slow realtime writes
+ * cannot stall model token consumption or tool execution.
  */
 export const createAgentLongHeartbeatStream = <TInput, TOutput>({
   source,
@@ -113,6 +116,7 @@ export const createAgentLongHeartbeatStream = <TInput, TOutput>({
         }
         safeEnqueue(createHeartbeat());
       }, intervalMs);
+      intervalId.unref?.();
 
       signal.addEventListener("abort", stop, { once: true });
       if (signal.aborted) {
@@ -123,7 +127,9 @@ export const createAgentLongHeartbeatStream = <TInput, TOutput>({
     },
     async pull(controller) {
       if (pendingIndex < pendingParts.length) {
-        const nextPart = pendingParts[pendingIndex++];
+        const nextPart = pendingParts[pendingIndex];
+        pendingParts[pendingIndex] = undefined as unknown as TOutput;
+        pendingIndex++;
         if (pendingIndex >= pendingParts.length) {
           pendingParts.length = 0;
           pendingIndex = 0;
@@ -166,6 +172,7 @@ export const createAgentLongHeartbeatStream = <TInput, TOutput>({
       } catch (error) {
         stopHeartbeat?.();
         if (!canceled) {
+          void reader.cancel(error).catch(() => undefined);
           try {
             controller.error(error);
           } catch {
