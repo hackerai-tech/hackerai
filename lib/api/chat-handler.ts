@@ -2742,7 +2742,7 @@ export const createChatHandler = () => {
                                   fallbackDurationMs:
                                     Date.now() - fallbackStartTime,
                                   fallbackSuccess:
-                                    fallbackHasContent && !retryEmptyResponse,
+                                    outcome === "success" && fallbackHasContent,
                                   fallbackWasAborted: retryAborted,
                                   fallbackMessageCount: retryMessages.length,
                                   fallbackPartTypes,
