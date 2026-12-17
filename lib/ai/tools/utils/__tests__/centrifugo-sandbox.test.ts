@@ -12051,7 +12051,7 @@ describe("CentrifugoSandbox", () => {
       expect((sandbox as any).httpClient).toBeNull();
     });
 
-    describe("unreconciled curl discovery on an Agent download", () => {
+    describe("unreconciled Desktop setup commands on an Agent run", () => {
       const EVENT = "desktop_setup_unreconciled";
       const unreconciled = () =>
         info.mock.calls.filter(([name]) => name === EVENT);
@@ -12139,6 +12139,88 @@ describe("CentrifugoSandbox", () => {
         await abandonCurlDiscovery(true, "run-probe-test");
         expect(unreconciled()).toEqual([]);
       });
+
+      it.each([
+        [
+          "a native file_read request path",
+          true,
+          true,
+          {
+            desktop_path_conversion_source_v1: "file_request_path",
+            desktop_file_request_type_v1: "file_read",
+          },
+        ],
+        [
+          "a shell read path",
+          false,
+          false,
+          { desktop_path_conversion_source_v1: "shell_path" },
+        ],
+      ] as const)(
+        "adds only fixed path conversion labels for %s on Windows",
+        async (_case, files, namedInChallenge, labels) => {
+          crypto.randomUUID = jest.fn(() => RECEIPT_COMMAND_ID) as any;
+          const convert = "/usr/bin/cygpath -w -- '/tmp/PRIVATE_FILE.txt'";
+          const { sandbox, commands } = sandboxFor(
+            true,
+            "win32",
+            (command) => command === convert,
+            false,
+            RECEIPT_RUN_ID,
+          );
+          Object.assign(sandbox, { shellKind: "bash" });
+          (sandbox as any).connectionInfo.capabilities = { files };
+          sandbox.setDispatchGate(controllableGate().gate);
+          const seen = mockSubscriptions.length;
+          const pending = sandbox.files.read("/tmp/PRIVATE_FILE.txt").then(
+            () => null,
+            (error: unknown) => error,
+          );
+          await jest.advanceTimersByTimeAsync(0);
+          const reply = mockSubscriptions.at(-1)!;
+          reply.emit("subscribed");
+          await jest.advanceTimersByTimeAsync(0);
+          expect(reply.publish).toHaveBeenCalledWith(
+            expect.objectContaining({ type: "command", command: convert }),
+          );
+
+          sandbox.getPublishedCommands()[0].abandon(namedInChallenge);
+          const failure = await pending;
+          await jest.advanceTimersByTimeAsync(10_000);
+          // The rejection is the abandoned conversion's own; nothing reruns it
+          // or falls through to the file request or shell read.
+          expect(failure).toMatchObject({
+            message: DESKTOP_OUTPUT_UNRECONCILED_MESSAGE,
+          });
+          expect(commands).toEqual([convert]);
+          expect(mockSubscriptions).toHaveLength(seen + 1);
+          expect(reply.publish.mock.calls.map(([sent]) => sent.type)).toEqual(
+            expect.not.arrayContaining([expect.stringMatching(/^file_/)]),
+          );
+          expect(
+            reply.publish.mock.calls.filter(
+              ([sent]) => sent.type === "command",
+            ),
+          ).toHaveLength(1);
+
+          expect(unreconciled()).toStrictEqual([
+            [
+              EVENT,
+              {
+                diagnostic_version: 1,
+                trigger_run_id: RECEIPT_RUN_ID,
+                command_sha256: RECEIPT_COMMAND_SHA256,
+                desktop_setup_probe_v1: "path_conversion",
+                ...labels,
+                named_in_challenge: namedInChallenge,
+              },
+            ],
+          ]);
+          expect(JSON.stringify(unreconciled())).not.toMatch(
+            /cygpath|PRIVATE|conversion_(?:file_read|shell)/,
+          );
+        },
+      );
     });
 
     it.each([

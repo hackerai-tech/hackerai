@@ -832,13 +832,13 @@ function reportUnreconciledSetup(
       !/^run_[a-z0-9]{20,40}$/.test(runId)
     )
       return;
-    const probe = desktopSetupProbeFields(setupProbe).desktop_setup_probe_v1;
-    if (!probe) return;
+    const probe = desktopSetupProbeFields(setupProbe);
+    if (!probe.desktop_setup_probe_v1) return;
     phLogger.info("desktop_setup_unreconciled", {
       diagnostic_version: 1,
       trigger_run_id: runId,
       command_sha256: createHash("sha256").update(commandId).digest("hex"),
-      desktop_setup_probe_v1: probe,
+      ...probe,
       named_in_challenge: namedInChallenge,
     });
   } catch {
