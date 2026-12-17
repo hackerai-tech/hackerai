@@ -7,6 +7,12 @@ jest.mock("../lib/serviceFunctions", () => ({
   internalQuery: (definition: unknown) => definition,
 }));
 
+const findCheckoutAuthRecovery = jest.fn();
+jest.mock("../../lib/billing/checkout-auth-recovery", () => ({
+  findCheckoutAuthRecovery: (...args: unknown[]) =>
+    findCheckoutAuthRecovery(...args),
+}));
+
 const getUser = jest.fn();
 jest.mock("@workos-inc/node", () => ({
   WorkOS: class {
@@ -54,6 +60,7 @@ beforeEach(() => {
   });
   flagResult.mockReset().mockResolvedValue({ enabled: true, variant: "test" });
   capture.mockReset();
+  findCheckoutAuthRecovery.mockReset().mockResolvedValue(null);
   getUser.mockReset().mockImplementation(async (id: string) => ({
     id,
     email: recipient,
@@ -131,6 +138,63 @@ test("an abandoned checkout gets one reminder that links to pricing and can unsu
   expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(2); // send + lease
 });
 
+test.each(["test", "control"])(
+  "verification %s changes only the existing reminder instructions",
+  async (arm) => {
+    const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+    flagResult.mockImplementation(async (key: string) => ({
+      enabled: true,
+      variant: key === "checkout-auth-recovery" ? arm : "test",
+    }));
+    findCheckoutAuthRecovery.mockResolvedValue({
+      status: "expired",
+      plan: "pro-monthly-plan",
+      amountCents: 2900,
+    });
+    const { enqueue, attempt, rows } = harness();
+    await enqueue();
+    await attempt(rows()[0]._id);
+    expect(findCheckoutAuthRecovery).toHaveBeenCalledWith(expect.anything(), {
+      userId: "user_1",
+      customerId: "cus_1",
+      expectedSessionId: "cs_0",
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const email = JSON.parse(fetch.mock.calls[0][1]!.body as string);
+    expect(email.text.includes("Bank verification")).toBe(arm === "test");
+    if (arm === "test") expect(email.text).toContain("$29 USD per month");
+    expect(email.html).toContain("#pricing");
+    expect(email.headers["List-Unsubscribe-Post"]).toBe(
+      "List-Unsubscribe=One-Click",
+    );
+    expect(capture).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "checkout_auth_recovery_exposure",
+        properties: expect.objectContaining({
+          "$feature/checkout-auth-recovery": arm,
+          surface: "reminder",
+        }),
+      }),
+    );
+    expect(exposures()).toHaveLength(1);
+  },
+);
+
+test("a verification lookup failure keeps the ordinary reminder with no new exposure", async () => {
+  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+  findCheckoutAuthRecovery.mockRejectedValue(new Error("Unavailable"));
+  const { enqueue, attempt, rows } = harness();
+  await enqueue();
+  await attempt(rows()[0]._id);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(fetch.mock.calls[0][1]!.body as string).text).not.toContain(
+    "Bank verification",
+  );
+  expect(capture).not.toHaveBeenCalledWith(
+    expect.objectContaining({ event: "checkout_auth_recovery_exposure" }),
+  );
+});
+
 test("a customer who subscribed after abandoning checkout gets no reminder", async () => {
   const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
   listSubscriptions.mockResolvedValue({ data: [{ status: "active" }] });
@@ -179,6 +243,15 @@ test("a throttled send is retried, and Stripe redelivery never queues twice", as
     .mockResolvedValueOnce(sent());
   const { ctx, enqueue, attempt, rows } = harness();
 
+  findCheckoutAuthRecovery.mockResolvedValue({
+    status: "expired",
+    plan: "pro-monthly-plan",
+    amountCents: 2900,
+  });
+  const authExposures = () =>
+    capture.mock.calls.filter(
+      ([event]) => event.event === "checkout_auth_recovery_exposure",
+    );
   await enqueue({ sessionId: "cs_same" });
   await expect(enqueue({ sessionId: "cs_same" })).resolves.toEqual({
     queued: false,
@@ -186,6 +259,7 @@ test("a throttled send is retried, and Stripe redelivery never queues twice", as
   });
   await attempt(rows()[0]._id);
   expect(rows()[0]).toMatchObject({ status: "pending", attempts: 1 });
+  expect(authExposures()).toHaveLength(0);
   expect(ctx.scheduler.runAfter).toHaveBeenLastCalledWith(
     60_000,
     expect.anything(),
@@ -199,6 +273,7 @@ test("a throttled send is retried, and Stripe redelivery never queues twice", as
     variant: "test",
   });
   expect(fetch).toHaveBeenCalledTimes(2);
+  expect(authExposures()).toHaveLength(1);
   // The retry keeps its arm and is not exposed again.
   expect(exposures()).toHaveLength(1);
 });
@@ -227,6 +302,7 @@ test("the holdout arm is exposed at the same point but gets no email", async () 
   await attempt(rows()[0]._id);
 
   expect(fetch).not.toHaveBeenCalled();
+  expect(findCheckoutAuthRecovery).not.toHaveBeenCalled();
   expect(rows()[0]).toMatchObject({
     status: "canceled",
     error: "holdout",

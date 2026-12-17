@@ -163,6 +163,7 @@ export const claim = internalMutation({
     v.object({
       userId: v.string(),
       customerId: v.string(),
+      sessionId: v.string(),
       requestedPlan: v.string(),
       appUrl: v.string(),
       unsubscribeToken: v.string(),
@@ -205,6 +206,7 @@ export const claim = internalMutation({
     return {
       userId: row.user_id,
       customerId: row.stripe_customer_id,
+      sessionId: row.stripe_checkout_session_id,
       requestedPlan: row.requested_plan,
       appUrl: row.app_url,
       unsubscribeToken: row.unsubscribe_token,

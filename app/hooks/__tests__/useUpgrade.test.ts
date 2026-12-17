@@ -91,6 +91,40 @@ describe("useUpgrade checkout attempts", () => {
     jest.useRealTimers();
   });
 
+  it("only sends the recovery token to the guarded route and never falls back on a stale response", async () => {
+    const fetch = jest.fn().mockResolvedValue(
+      response({
+        ok: false,
+        status: 409,
+        body: { code: "checkout_auth_recovery_stale" },
+      }),
+    );
+    global.fetch = fetch;
+    const { result } = renderHook(() => useUpgrade());
+    const authRecoveryAttempt = "private-opaque-attempt";
+    await act(async () => {
+      await expect(
+        result.current.handleUpgrade(
+          "pro-monthly-plan",
+          undefined,
+          undefined,
+          "free",
+          { source: "checkout_auth_recovery", authRecoveryAttempt },
+        ),
+      ).resolves.toMatchObject({ authRecoveryStale: true });
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][0]).toBe("/api/subscribe");
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toMatchObject({
+      authRecoveryAttempt,
+    });
+    expect(
+      JSON.stringify(mockCaptureAuthenticatedEvent.mock.calls),
+    ).not.toContain(authRecoveryAttempt);
+    expect(mockToastError).not.toHaveBeenCalled();
+    expect(result.current.upgradeLoading).toBe(false);
+  });
+
   it("turns a canceled-renewal 409 into a persistent actionable billing error", async () => {
     global.fetch = jest.fn().mockResolvedValue(
       response({

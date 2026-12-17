@@ -5,6 +5,11 @@ import {
 } from "convex/browser";
 import { ChatSDKError } from "@/lib/errors";
 
+const mockVerifyAuthRetry = jest.fn();
+jest.mock("@/lib/billing/checkout-auth-retry", () => ({
+  verifyCheckoutAuthRetry: mockVerifyAuthRetry,
+}));
+
 const mockGetUserIDAndPro = jest.fn();
 const mockGetUser = jest.fn();
 const mockListOrganizationMemberships = jest.fn();
@@ -210,6 +215,135 @@ describe("POST /api/subscribe", () => {
           metadata: params.metadata ?? {},
         }) as never,
     );
+  });
+
+  describe("an explicit bank verification retry", () => {
+    const authRecoveryAttempt = "A".repeat(43);
+    const retry = { plan: "pro-monthly-plan", authRecoveryAttempt };
+    beforeEach(() => {
+      mockListOrganizationMemberships.mockResolvedValue({
+        data: [{ organizationId: "org_1", role: { slug: "admin" } }],
+      } as never);
+      mockGetOrganization.mockResolvedValue({
+        id: "org_1",
+        stripeCustomerId: "cus_1",
+      } as never);
+      mockRetrieveCustomer.mockResolvedValue({
+        id: "cus_1",
+        metadata: { workOSOrganizationId: "org_1" },
+      } as never);
+    });
+
+    it("returns only the verified open checkout and never creates a replacement", async () => {
+      const { POST } = await import("../route");
+      const url = "https://checkout.stripe.com/c/pay/cs_open";
+      mockVerifyAuthRetry.mockResolvedValueOnce({
+        status: "open",
+        session: { id: "cs_open", url },
+      } as never);
+      const response = await POST(makeRequest(retry));
+      expect(await response.json()).toMatchObject({ url });
+      expect(mockVerifyAuthRetry).toHaveBeenCalledWith({
+        attempt: authRecoveryAttempt,
+        userId: "user_123",
+        organizationId: "org_1",
+        customerId: "cus_1",
+        plan: retry.plan,
+        priceId: "price_pro_29",
+      });
+      expect(mockCreateCheckoutSession).not.toHaveBeenCalled();
+      expect(mockUpdateCheckoutSession).not.toHaveBeenCalled();
+      expect(mockPostHogEvent).toHaveBeenCalledWith(
+        "checkout_started",
+        expect.objectContaining({ stripe_checkout_session_reused: true }),
+      );
+    });
+
+    it("shares one replacement key across tabs when the verified session has expired", async () => {
+      const { POST } = await import("../route");
+      for (let i = 0; i < 2; i++) {
+        mockVerifyAuthRetry.mockResolvedValueOnce({
+          status: "expired",
+          sessionId: "cs_expired",
+          successUrl: "https://hackerai.example/?refresh=entitlements",
+          cancelUrl: "https://hackerai.example/#pricing",
+        } as never);
+        const response = await POST(
+          makeRequest({
+            ...retry,
+            returnPath: "/c/chat_" + i,
+            source: "tab_" + i,
+            checkoutAttemptId: "ca_per_request_" + i,
+          }),
+        );
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({
+          checkoutAttemptId: "ca_per_request_" + i,
+        });
+      }
+      expect(mockCreateCheckoutSession).toHaveBeenCalledTimes(2);
+      const first = mockCreateCheckoutSession.mock.calls[0][1];
+      expect(first).toMatchObject({
+        idempotencyKey: expect.stringContaining("cs_expired"),
+      });
+      expect(mockCreateCheckoutSession.mock.calls[1]).toEqual(
+        mockCreateCheckoutSession.mock.calls[0],
+      );
+      expect(mockCreateCheckoutSession.mock.calls[0][0]).toMatchObject({
+        consent_collection: { promotions: "auto" },
+        line_items: [{ price: "price_pro_29", quantity: 1 }],
+      });
+    });
+
+    it.each([
+      ["an unavailable resume check", false, 500],
+      ["a confirmed resume conflict", true, 409],
+    ])(
+      "withholds the shared replacement on %s",
+      async (_, conflict, status) => {
+        const { POST } = await import("../route");
+        mockVerifyAuthRetry.mockResolvedValueOnce({
+          status: "expired",
+          sessionId: "cs_expired",
+        } as never);
+        let reads = 0;
+        mockConvexQuery.mockImplementation(async (_query, args) => {
+          if (!args?.stripeCustomerId) return null;
+          if (++reads === 1) return "no_pause";
+          if (conflict) return "in_progress";
+          throw new Error("Convex unavailable");
+        });
+
+        const response = await POST(makeRequest(retry));
+        expect(response.status).toBe(status);
+        expect(await response.json()).not.toHaveProperty("url");
+        expect(mockCreateCheckoutSession).toHaveBeenCalledTimes(1);
+        if (conflict) {
+          expect(mockExpireCheckoutSession).toHaveBeenCalledWith("cs_123");
+        } else {
+          expect(mockExpireCheckoutSession).not.toHaveBeenCalled();
+        }
+      },
+    );
+
+    it("refuses stale or forged recoveries without silently starting a regular checkout", async () => {
+      const { POST } = await import("../route");
+      mockVerifyAuthRetry.mockResolvedValueOnce(null as never);
+      for (const body of [
+        retry,
+        { ...retry, quantity: 2 },
+        { ...retry, plan: "bogus" },
+        { ...retry, authRecoveryAttempt: null },
+      ]) {
+        const response = await POST(makeRequest(body));
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({
+          code: "checkout_auth_recovery_stale",
+        });
+      }
+      expect(mockCreateCheckoutSession).not.toHaveBeenCalled();
+      expect(mockUpdateCheckoutSession).not.toHaveBeenCalled();
+    });
   });
 
   it("blocks checkout creation while the account has an active dispute hold", async () => {
