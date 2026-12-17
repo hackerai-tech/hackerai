@@ -4815,6 +4815,7 @@ export const agentLongTask = task({
                 | "no_next_model";
               retry_uncertain_tool_outcome_v1: boolean;
               retry_paid_context_v1?: "estimate_unavailable" | "over_threshold";
+              retry_paid_estimate_v1?: "lt_200k" | "lt_480k" | "gte_480k";
             };
 
             const finalizeRetryStream = async ({
@@ -6426,23 +6427,32 @@ export const agentLongTask = task({
                                   retry_continuation_v1: nextContinuation
                                     ? "no_next_model"
                                     : retryContinuationRejection,
-                                  ...(checkedPaidContext
-                                    ? {
-                                        retry_paid_context_v1:
-                                          requiredContextTokens === undefined ||
-                                          !Number.isFinite(
-                                            requiredContextTokens,
-                                          ) ||
-                                          requiredContextTokens < 0
-                                            ? "estimate_unavailable"
-                                            : "over_threshold",
-                                      }
-                                    : {}),
                                   retry_uncertain_tool_outcome_v1:
                                     hasUncertainProviderToolOutcome(
                                       retryAssistantParts,
                                     ),
                                 };
+                                if (checkedPaidContext) {
+                                  if (
+                                    requiredContextTokens === undefined ||
+                                    !Number.isFinite(requiredContextTokens) ||
+                                    requiredContextTokens < 0
+                                  ) {
+                                    retryDecision.retry_paid_context_v1 =
+                                      "estimate_unavailable";
+                                  } else {
+                                    retryDecision.retry_paid_context_v1 =
+                                      "over_threshold";
+                                    // Compare the existing estimate with the Grok price
+                                    // boundary and paid history target. Neither is a fit test.
+                                    retryDecision.retry_paid_estimate_v1 =
+                                      requiredContextTokens < 200_000
+                                        ? "lt_200k"
+                                        : requiredContextTokens < 480_000
+                                          ? "lt_480k"
+                                          : "gte_480k";
+                                  }
+                                }
                               }
                             } catch {
                               // Optional diagnostics cannot interrupt finalization.
