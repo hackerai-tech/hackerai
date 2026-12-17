@@ -298,6 +298,23 @@ describe("POST /api/schedules Agent tasks", () => {
     },
   );
 
+  it("reports an invalid pause target as not found without retrying the mutation", async () => {
+    mockMutation.mockRejectedValueOnce(new ConvexError("Schedule not found."));
+
+    const response = await post({ action: "pause", id: "invalid-target" });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ message: "Schedule not found." });
+    expect(mockMutation).toHaveBeenCalledTimes(1);
+    const [, properties] = events("schedule_operation")[0];
+    expect(properties).toMatchObject({
+      operation: "pause",
+      outcome: "rejected",
+      rejection_reason: "not_found",
+    });
+    expect(JSON.stringify(properties)).not.toContain("invalid-target");
+  });
+
   it("records a server failure as failed, without a rejection reason", async () => {
     mockMutation.mockRejectedValueOnce(new Error("connection reset"));
 
