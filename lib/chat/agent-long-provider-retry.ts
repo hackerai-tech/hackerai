@@ -143,13 +143,37 @@ const hasDurableAssistantPart = (parts: unknown[]): boolean =>
     return isCompletedToolPart(part);
   });
 
-export const getProviderOutputDiagnostics = (parts: unknown[]) => ({
-  part_count: parts.length,
-  completed_tool_count: parts.filter(isCompletedToolPart).length,
-  has_durable_output: hasDurableAssistantPart(parts),
-  has_step_boundary: parts.some((part) => getPartType(part) === "step-start"),
-  uncertain_tool_outcome: hasUncertainProviderToolOutcome(parts),
-});
+// Describe only the first blocker in message order. A missing result does
+// not establish whether the tool ran.
+const firstUncertainToolState = (parts: unknown[]) => {
+  for (const part of parts) {
+    const reason = uncertainToolReason(part);
+    if (!reason) continue;
+    if (reason === "execution_unknown") return reason;
+    switch (getPartState(part)) {
+      case "input-available":
+        return "input_available";
+      case "input-streaming":
+        return "input_streaming";
+      case "approval-requested":
+        return "approval_requested";
+      default:
+        return "other_incomplete";
+    }
+  }
+};
+
+export const getProviderOutputDiagnostics = (parts: unknown[]) => {
+  const first = firstUncertainToolState(parts);
+  return {
+    part_count: parts.length,
+    completed_tool_count: parts.filter(isCompletedToolPart).length,
+    has_durable_output: hasDurableAssistantPart(parts),
+    has_step_boundary: parts.some((part) => getPartType(part) === "step-start"),
+    uncertain_tool_outcome: first !== undefined,
+    ...(first && { first_uncertain_tool_state_v1: first }),
+  };
+};
 
 /** Shared eligibility and skip reason so telemetry cannot drift from behavior. */
 export function decideProviderRecovery(options: {
@@ -883,15 +907,16 @@ export const appendAgentFinishContinuationLimit = (
   writer.write({ type: "text-end", id: textId });
 };
 
+const uncertainToolReason = (part: unknown) => {
+  if (!isToolPart(part)) return;
+  if (hasUnknownExecutionOutcome(part)) return "execution_unknown";
+  if (!isCompletedToolPart(part) && !isRestartableInterruptedToolInput(part))
+    return "incomplete";
+};
+
 /** Unknown tool outcomes require review before automatic provider recovery. */
 export const hasUncertainProviderToolOutcome = (parts: unknown[]): boolean =>
-  parts.some(
-    (part) =>
-      isToolPart(part) &&
-      (hasUnknownExecutionOutcome(part) ||
-        (!isCompletedToolPart(part) &&
-          !isRestartableInterruptedToolInput(part))),
-  );
+  parts.some(uncertainToolReason);
 
 export const PROVIDER_EMPTY_RESPONSE_MESSAGE =
   "The model finished without a usable answer. Any completed tool results remain in this chat, but I could not safely finish the response. Continue this chat to review the work before repeating any action.";
