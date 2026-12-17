@@ -950,10 +950,9 @@ const handleSubscribe = async (req: NextRequest) => {
       resumeConflict =
         !newCustomer && (await hasConflictingResume(stripe, customer.id));
     } catch (error) {
-      // Unverified: never expose the URL. A session created here was never
-      // returned, so retiring it cannot interrupt a payment; a reused one
-      // may already be in the customer's hands.
-      if (!reusedCheckoutSession) {
+      // Withhold the URL. Another tab may already have received a reused
+      // session or the same idempotently created recovery replacement.
+      if (!reusedCheckoutSession && !recovery) {
         try {
           await stripe.checkout.sessions.expire(session.id);
         } catch {

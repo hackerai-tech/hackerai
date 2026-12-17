@@ -295,6 +295,37 @@ describe("POST /api/subscribe", () => {
       });
     });
 
+    it.each([
+      ["an unavailable resume check", false, 500],
+      ["a confirmed resume conflict", true, 409],
+    ])(
+      "withholds the shared replacement on %s",
+      async (_, conflict, status) => {
+        const { POST } = await import("../route");
+        mockVerifyAuthRetry.mockResolvedValueOnce({
+          status: "expired",
+          sessionId: "cs_expired",
+        } as never);
+        let reads = 0;
+        mockConvexQuery.mockImplementation(async (_query, args) => {
+          if (!args?.stripeCustomerId) return null;
+          if (++reads === 1) return "no_pause";
+          if (conflict) return "in_progress";
+          throw new Error("Convex unavailable");
+        });
+
+        const response = await POST(makeRequest(retry));
+        expect(response.status).toBe(status);
+        expect(await response.json()).not.toHaveProperty("url");
+        expect(mockCreateCheckoutSession).toHaveBeenCalledTimes(1);
+        if (conflict) {
+          expect(mockExpireCheckoutSession).toHaveBeenCalledWith("cs_123");
+        } else {
+          expect(mockExpireCheckoutSession).not.toHaveBeenCalled();
+        }
+      },
+    );
+
     it("refuses stale or forged recoveries without silently starting a regular checkout", async () => {
       const { POST } = await import("../route");
       mockVerifyAuthRetry.mockResolvedValueOnce(null as never);
