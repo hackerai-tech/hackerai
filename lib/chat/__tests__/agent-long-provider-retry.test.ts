@@ -1398,6 +1398,7 @@ describe("provider recovery decisions", () => {
       has_step_boundary: true,
       uncertain_tool_outcome: false,
     });
+    expect("first_uncertain_tool_state_v1" in diagnostics).toBe(false);
     expect(JSON.stringify(diagnostics)).not.toContain("private");
   });
   it.each([
@@ -1405,6 +1406,7 @@ describe("provider recovery decisions", () => {
       "unconfirmed execution",
       { state: "input-available", input: "private input" },
       true,
+      "input_available",
     ],
     [
       "nested unknown execution despite an available result",
@@ -1413,28 +1415,86 @@ describe("provider recovery decisions", () => {
         output: { result: { executionOutcome: "unknown" } },
       },
       true,
+      "execution_unknown",
     ],
     [
       "confirmed execution",
       { state: "output-available", output: "private" },
       false,
+      undefined,
     ],
     [
       "interrupted input before execution",
       { state: "input-streaming", input: "private partial input" },
       false,
+      undefined,
     ],
-    ["incomplete tool identity", { state: "input-streaming" }, true],
-  ])("distinguishes %s in output diagnostics", (_name, tool, uncertain) => {
-    const diagnostics = getProviderOutputDiagnostics([
+    [
+      "incomplete tool identity",
+      { state: "input-streaming" },
+      true,
+      "input_streaming",
+    ],
+    [
+      "pending approval",
+      { state: "approval-requested", input: "private input" },
+      true,
+      "approval_requested",
+    ],
+    [
+      "untrusted state",
+      { state: "private-state", input: "private input" },
+      true,
+      "other_incomplete",
+    ],
+    ["missing state", { input: "private input" }, true, "other_incomplete"],
+  ])(
+    "distinguishes %s in output diagnostics",
+    (_name, tool, uncertain, firstUncertainState) => {
+      const parts = [
+        { type: "step-start" },
+        { type: "text", text: "private answer" },
+        { type: "tool-save", ...tool },
+      ];
+      const diagnostics = getProviderOutputDiagnostics(parts);
+      // Durable output and a step boundary alone cannot explain recovery safety.
+      expect(diagnostics.has_durable_output).toBe(true);
+      expect(diagnostics.has_step_boundary).toBe(true);
+      expect(diagnostics.uncertain_tool_outcome).toBe(uncertain);
+      expect(hasUncertainProviderToolOutcome(parts)).toBe(uncertain);
+      // The state names the blocker only when recovery is actually blocked.
+      expect("first_uncertain_tool_state_v1" in diagnostics).toBe(uncertain);
+      expect(diagnostics.first_uncertain_tool_state_v1).toBe(
+        firstUncertainState,
+      );
+      expect(JSON.stringify(diagnostics)).not.toContain("private");
+    },
+  );
+  it("reports the first blocking tool in output diagnostics order", () => {
+    const parts = [
       { type: "step-start" },
-      { type: "text", text: "private answer" },
-      { type: "tool-save", ...tool },
-    ]);
-    // Durable output and a step boundary alone cannot explain recovery safety.
-    expect(diagnostics.has_durable_output).toBe(true);
-    expect(diagnostics.has_step_boundary).toBe(true);
-    expect(diagnostics.uncertain_tool_outcome).toBe(uncertain);
+      { type: "tool-private-read", state: "output-available", output: "ok" },
+      {
+        type: "tool-private-write",
+        state: "input-streaming",
+        input: "private partial input",
+      },
+      {
+        type: "tool-private-save",
+        state: "input-available",
+        input: "private input",
+      },
+      {
+        type: "tool-private-run",
+        state: "output-available",
+        output: { executionOutcome: "unknown", detail: "private output" },
+      },
+    ];
+    const diagnostics = getProviderOutputDiagnostics(parts);
+    expect(diagnostics.uncertain_tool_outcome).toBe(true);
+    expect(hasUncertainProviderToolOutcome(parts)).toBe(true);
+    // Skips completed and restartable parts; a later unknown cannot override.
+    expect(diagnostics.first_uncertain_tool_state_v1).toBe("input_available");
     expect(JSON.stringify(diagnostics)).not.toContain("private");
   });
 });
