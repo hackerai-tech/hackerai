@@ -186,6 +186,16 @@ const TEXT_VIEWABLE_BASENAMES = new Set([
   "go.work",
   ".editorconfig",
   ".gitattributes",
+  ".gitconfig",
+  ".gitmodules",
+  ".git-blame-ignore-revs",
+  "codeowners",
+  ".profile",
+  ".bash_profile",
+  ".bash_login",
+  ".zprofile",
+  ".zshenv",
+  ".zlogin",
 ]);
 
 /**
