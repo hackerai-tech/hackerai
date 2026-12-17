@@ -1788,3 +1788,189 @@ describe("Agent final usage settlement with an active goal", () => {
     expect(settlement.recordFreeMonthlyCost).toHaveBeenCalledTimes(1);
   });
 });
+
+// --- Agent recovery leg that ends on a provider failure --------------------
+
+describe("Agent recovery leg provider terminal diagnostic", () => {
+  const settleRecoveryLeg = compile(
+    agent,
+    declaration(agent, "settleRecoveryLeg").initializer!,
+  );
+  const completion = compile(
+    agent,
+    declaration(agent, "recoveryFields").initializer!,
+  );
+  const PRIVATE = "PRIVATE-retry-leg-text";
+  const step = { type: "step-start" };
+  const savedTool = {
+    type: "tool-save",
+    toolCallId: "saved-once",
+    state: "output-available",
+    input: { query: PRIVATE },
+    output: { saved: PRIVATE },
+  };
+  const text = { type: "text", text: PRIVATE, state: "streaming" };
+  const assistant = (...parts: unknown[]) =>
+    [{ id: "retry", role: "assistant", parts }] as UIMessage[];
+
+  const settle = async (options: Record<string, unknown> = {}) => {
+    const {
+      retryMessages = assistant(step, savedTool, step, text),
+      retryAborted = false,
+      providerError,
+      outcome = "error",
+      ...overrides
+    } = { providerError: providerFailures.provider_disconnect, ...options };
+    const finalizeRetryStream = jest.fn(
+      async (_args: Record<string, unknown>) => undefined,
+    );
+    const releaseFreeRunLockOnce = jest.fn(async () => undefined);
+    const getNextProviderDisconnectRetryModel = jest.fn(() => undefined);
+    const state = {
+      providerError,
+      streamFinishReason: providerError ? "error" : "stop",
+      finalMessages: [],
+    };
+    const leg = {
+      retryModel: "model-deepseek-v4.1-flash-1017-pro",
+      retryMessages,
+      retryAborted,
+      retryMessageId: "retry",
+      fallbackStartTime: 1,
+      retryProviderErrors: { release: jest.fn(), discard: jest.fn() },
+      recoveryLeg: 1,
+    };
+    const run = settleRecoveryLeg({
+      hasUncertainProviderToolOutcome,
+      prepareProviderDisconnectContinuation,
+      isTerminalEmptyAssistantResponse,
+      getNextProviderDisconnectRetryModel,
+      goalFinalMessages: [],
+      retainGoalRunMessages: (retained: UIMessage[]) => retained,
+      goalRunMessageIds: new Set(),
+      stripAgentLongHeartbeatParts,
+      isProviderContentFilterFinishReason,
+      isTerminalProviderStreamError,
+      isRetriableProviderStreamDisconnectError,
+      isTrustedBrowserHandoffReadFailure,
+      GROK_4_6_BEDROCK_MODEL_KEY: "model-grok-4.6-bedrock",
+      MAX_ERGO_MODEL_KEY: "model-ergo-1.0-bedrock",
+      paidProviderSkip: false,
+      paidDeepSeekRoute: false,
+      selectedModelOverride: undefined,
+      grokContextContinuation: undefined,
+      providerRecoveryAttempts: 1,
+      agentModelContextEnabled: false,
+      subscription: "pro",
+      budgetTerminal: () => false,
+      userStopSignal: running,
+      streamError: undefined,
+      state,
+      withProviderDisconnectContinuationPrompt: (messages: UIMessage[]) =>
+        messages,
+      finalizeRetryStream,
+      releaseFreeRunLockOnce,
+      ...overrides,
+    }) as (args: typeof leg) => Promise<void>;
+    await run(leg);
+    expect(finalizeRetryStream).toHaveBeenCalledTimes(1);
+    const { retryDecision, ...original } = finalizeRetryStream.mock.calls[0][0];
+    expect(original).toEqual({
+      retryProviderErrors: leg.retryProviderErrors,
+      retryMessages,
+      retryAborted,
+      retryMessageId: "retry",
+      retryStartTime: 1,
+    });
+    expect(releaseFreeRunLockOnce).toHaveBeenCalledTimes(1);
+    const base = {
+      userId: "user",
+      run_id: "run",
+      chat_id: "chat",
+      original_model: "original",
+      final_model: leg.retryModel,
+      recovery_attempts: 1,
+      recovery_models: [leg.retryModel],
+      outcome,
+    };
+    const terminal = completion({
+      userId: base.userId,
+      ctx: { run: { id: base.run_id } },
+      chatId: base.chat_id,
+      selectedModel: base.original_model,
+      activeModelName: leg.retryModel,
+      providerRecoveryAttempts: 1,
+      providerRecoveryModels: base.recovery_models,
+      outcome,
+      retryDecision,
+    });
+    expect(JSON.stringify(terminal)).not.toContain(PRIVATE);
+    return { terminal, base, getNextProviderDisconnectRetryModel };
+  };
+
+  it.each([
+    ["no next model", assistant(step, savedTool, step, text), "no_next_model"],
+    ["no step boundary", assistant(text), "missing_step_boundary"],
+    ["no assistant", [], "missing_assistant"],
+  ])(
+    "reports why a disconnected leg ended: %s",
+    async (_case, retryMessages, continuation) => {
+      const { terminal, base, getNextProviderDisconnectRetryModel } =
+        await settle({
+          retryMessages,
+        });
+      expect(terminal).toStrictEqual({
+        ...base,
+        retry_continuation_v1: continuation,
+        retry_uncertain_tool_outcome_v1: false,
+      });
+      expect(getNextProviderDisconnectRetryModel).toHaveBeenCalledTimes(
+        continuation === "no_next_model" ? 1 : 0,
+      );
+    },
+  );
+
+  it("reports an uncertain tool without evaluating a continuation", async () => {
+    const pending = {
+      type: "tool-save",
+      toolCallId: "pending",
+      state: "input-available",
+      input: { query: PRIVATE },
+    };
+    const { terminal, base } = await settle({
+      retryMessages: assistant(step, savedTool, step, pending),
+    });
+    expect(terminal).toStrictEqual({
+      ...base,
+      retry_continuation_v1: "not_evaluated",
+      retry_uncertain_tool_outcome_v1: true,
+    });
+  });
+
+  it.each([
+    [
+      "failed diagnostic inspection",
+      {
+        providerError: new Error("non-retryable"),
+        hasUncertainProviderToolOutcome: () => {
+          throw new Error(PRIVATE);
+        },
+      },
+    ],
+    ["final outcome aborted", { outcome: "aborted" }],
+    ["final outcome success", { outcome: "success" }],
+    ["no recovery attempt", { providerRecoveryAttempts: 0 }],
+    ["no provider error", { providerError: undefined }],
+    ["retry aborted", { retryAborted: true }],
+    ["Stop", { userStopSignal: stopped }],
+    ["budget terminal", { budgetTerminal: () => true }],
+    ["local read stream error", () => ({ streamError: local })],
+    ["local read provider error", () => ({ providerError: local })],
+    ["wrapped local read", () => ({ providerError: wrappedLocal })],
+  ])("stays quiet after %s", async (_case, options) => {
+    const { terminal, base } = await settle(
+      typeof options === "function" ? options() : options,
+    );
+    expect(terminal).toStrictEqual(base);
+  });
+});
