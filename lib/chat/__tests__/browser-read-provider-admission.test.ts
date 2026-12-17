@@ -2012,12 +2012,19 @@ describe("Agent recovery leg provider terminal diagnostic", () => {
     };
   };
 
+  // Both candidates use the 175.5K threshold below Grok’s price cliff, so every
+  // band boundary below is refused by the real fit check.
   it.each([
-    ["an unavailable estimate", undefined, "estimate_unavailable"],
-    ["an oversized estimate", OVERSIZED, "over_threshold"],
+    ["an unavailable estimate", undefined, "estimate_unavailable", undefined],
+    ["an invalid estimate", NaN, "estimate_unavailable", undefined],
+    ["a 199,999 token estimate", 199_999, "over_threshold", "lt_200k"],
+    ["a 200,000 token estimate", 200_000, "over_threshold", "lt_480k"],
+    ["a 479,999 token estimate", 479_999, "over_threshold", "lt_480k"],
+    ["a 480,000 token estimate", 480_000, "over_threshold", "gte_480k"],
+    ["an oversized estimate", OVERSIZED, "over_threshold", "gte_480k"],
   ] as const)(
     "reports why a paid fit check ended the chain after %s",
-    async (_case, estimate, reason) => {
+    async (_case, estimate, reason, band) => {
       const { estimateRecoveryContextTokens, fits, overrides } = paid(estimate);
       const { terminal, base, getNextProviderDisconnectRetryModel } =
         await settle(overrides);
@@ -2037,12 +2044,31 @@ describe("Agent recovery leg provider terminal diagnostic", () => {
         retry_continuation_v1: "no_next_model",
         retry_uncertain_tool_outcome_v1: false,
         retry_paid_context_v1: reason,
+        ...(band ? { retry_paid_estimate_v1: band } : {}),
       });
       const serialized = JSON.stringify(terminal);
-      for (const raw of [String(OVERSIZED), MAX_ERGO_MODEL_KEY, "bedrock"])
+      for (const raw of [String(estimate), MAX_ERGO_MODEL_KEY, "bedrock"])
         expect(serialized).not.toContain(raw);
     },
   );
+
+  it("reports a vision retry just above the single candidate’s threshold", async () => {
+    const { fits, overrides, estimateRecoveryContextTokens } = paid(175_501);
+    const { terminal, base } = await settle({
+      ...overrides,
+      requestHasImages: true,
+    });
+    expect(estimateRecoveryContextTokens).toHaveBeenCalledTimes(1);
+    expect(fits).toHaveBeenCalledTimes(1);
+    expect(fits).toHaveReturnedWith(false);
+    expect(terminal).toStrictEqual({
+      ...base,
+      retry_continuation_v1: "no_next_model",
+      retry_uncertain_tool_outcome_v1: false,
+      retry_paid_context_v1: "over_threshold",
+      retry_paid_estimate_v1: "lt_200k",
+    });
+  });
 
   it("omits the paid fit reason when the paid chain ends without a fit check", async () => {
     // A failed Grok 4.6 Bedrock leg is the end of the paid chain.
