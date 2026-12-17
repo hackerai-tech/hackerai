@@ -5,6 +5,11 @@ import { WorkOS } from "@workos-inc/node";
 import { v } from "convex/values";
 
 import { internal } from "./_generated/api";
+import { findCheckoutAuthRecovery } from "../lib/billing/checkout-auth-recovery";
+import {
+  CHECKOUT_AUTH_RECOVERY_FLAG,
+  checkoutAuthExposure,
+} from "../lib/experiments/checkout-auth-recovery";
 import { internalAction } from "./lib/serviceFunctions";
 import { buildCheckoutRecoveryEmail } from "../lib/checkout-recovery-mail";
 import { sendNotice, type NoticeOutcome } from "../lib/notify-mail";
@@ -152,6 +157,35 @@ export const deliver = internalAction({
         });
       }
     }
+    // Only personalize a reminder the independent email experiment would
+    // already send. Recheck the exact expired session even on a delivery retry.
+    let authVariant: CheckoutRecoveryVariant | undefined;
+    let verificationAmountCents: number | undefined;
+    if (
+      !outcome &&
+      variant === "test" &&
+      analytics &&
+      Date.now() - claimedAt < SEND_DEADLINE_MS
+    ) {
+      const arm = await analytics.assign(
+        claim.userId,
+        CHECKOUT_AUTH_RECOVERY_FLAG,
+      );
+      if (arm === "control" || arm === "test") {
+        const recovery = await findCheckoutAuthRecovery(getStripe(), {
+          userId: claim.userId,
+          customerId: claim.customerId,
+          expectedSessionId: claim.sessionId,
+        }).catch(() => null);
+        if (
+          recovery?.status === "expired" &&
+          recovery.plan === claim.requestedPlan
+        ) {
+          authVariant = arm;
+          if (arm === "test") verificationAmountCents = recovery.amountCents;
+        }
+      }
+    }
     if (
       !outcome &&
       variant === "test" &&
@@ -168,12 +202,25 @@ export const deliver = internalAction({
     if (!outcome && variant === "control")
       outcome = { status: "canceled", error: "holdout" };
     if (!outcome) {
+      if (authVariant) {
+        analytics?.capture(
+          claim.userId,
+          "checkout_auth_recovery_exposure",
+          checkoutAuthExposure(
+            authVariant,
+            "reminder",
+            claim.requestedPlan,
+            "expired",
+          ),
+        );
+      }
       outcome = await sendNotice(
         email!,
         buildCheckoutRecoveryEmail({
           appUrl: claim.appUrl,
           requestedPlan: claim.requestedPlan,
           unsubscribeToken: claim.unsubscribeToken,
+          verificationAmountCents,
         }),
       );
       // Cloudflare may have accepted a message before answering 5xx. Record it
@@ -194,6 +241,7 @@ export const deliver = internalAction({
       attempt: claim.attempt,
       requested_plan: claim.requestedPlan,
       outcome: outcome.status,
+      checkout_auth_variant: authVariant,
       error: outcome.error,
       variant,
     };

@@ -49,6 +49,7 @@ import {
   RESUME_PURCHASE_CONFLICT,
 } from "@/lib/billing/pause-resume-purchase";
 import { hasRecentCanceledRenewalAtRisk } from "@/lib/billing/canceled-renewal-invoice";
+import { verifyCheckoutAuthRetry } from "@/lib/billing/checkout-auth-retry";
 import { PROMOTIONS_CONSENT_UNAVAILABLE_KEY } from "@/lib/billing/checkout-recovery";
 
 function canManageOrganizationBilling(
@@ -334,6 +335,16 @@ const handleSubscribe = async (req: NextRequest) => {
   try {
     const body = await req.json().catch(() => ({}));
     const requestedPlan: string | undefined = body?.plan;
+    const isAuthRetry = body?.authRecoveryAttempt !== undefined;
+    const staleRecovery = () =>
+      json(
+        {
+          error:
+            "This checkout changed. Check your billing status before trying again.",
+          code: "checkout_auth_recovery_stale",
+        },
+        { status: 409 },
+      );
     const requestedQuantity: number | undefined = body?.quantity;
     const requestedReturnPath: unknown = body?.returnPath;
     const checkoutAttemptId =
@@ -380,6 +391,20 @@ const handleSubscribe = async (req: NextRequest) => {
             | "team-yearly-plan")
         : "pro-monthly-plan";
     const resolvedPriceLookupKey = subscriptionLevel;
+    if (
+      isAuthRetry &&
+      (subscription !== "free" ||
+        requestedPlan !== subscriptionLevel ||
+        ![
+          "pro-monthly-plan",
+          "pro-plus-monthly-plan",
+          "ultra-monthly-plan",
+        ].includes(subscriptionLevel) ||
+        (requestedQuantity !== undefined && requestedQuantity !== 1) ||
+        typeof body.authRecoveryAttempt !== "string" ||
+        !/^[A-Za-z0-9_-]{43}$/.test(body.authRecoveryAttempt))
+    )
+      return staleRecovery();
 
     await attributeInfluencer(req, {
       userId,
@@ -491,6 +516,7 @@ const handleSubscribe = async (req: NextRequest) => {
         membership.organizationId,
       );
     } else {
+      if (isAuthRetry) return staleRecovery();
       // Create new organization for the user
       organization = await workos.organizations.createOrganization({
         name: orgName,
@@ -602,6 +628,7 @@ const handleSubscribe = async (req: NextRequest) => {
 
       customer = existingCustomer;
     } else {
+      if (isAuthRetry) return staleRecovery();
       // Try to find existing customer by email and organization metadata
       const existingCustomers = await stripe.customers.list({
         email: user.email,
@@ -630,6 +657,11 @@ const handleSubscribe = async (req: NextRequest) => {
         );
       }
 
+      if (
+        isAuthRetry &&
+        customer.metadata.workOSOrganizationId !== organization.id
+      )
+        return staleRecovery();
       if (!customer.metadata.workOSOrganizationId) {
         customer = await stripe.customers.update(customer.id, {
           metadata: {
@@ -752,17 +784,34 @@ const handleSubscribe = async (req: NextRequest) => {
     const renewalCadence =
       selectedPrice.recurring?.interval === "year" ? "yearly" : "monthly";
     const renewalMessage = `Renews ${renewalCadence} until cancelled. Cancel anytime in Settings.`;
-    let session = await findReusableCheckoutSession({
-      customerId: customer.id,
-      organizationId: organization.id,
-      requestedPlan: subscriptionLevel,
-      resolvedPriceLookupKey,
-      quantity,
-      successUrl: successUrl.toString(),
-      cancelUrl: cancelUrl.toString(),
-      renewalMessage,
-      requireTaxIdCollection: isTeamPlan,
-    });
+    // Recheck the authenticated payer and exact failed attempt on click.
+    // Never let a stale retry fall through to normal session creation or reuse.
+    const recovery = isAuthRetry
+      ? await verifyCheckoutAuthRetry({
+          userId,
+          organizationId: organization.id,
+          customerId: customer.id,
+          attempt: body.authRecoveryAttempt,
+          plan: subscriptionLevel,
+          priceId: selectedPrice.id,
+        })
+      : null;
+    if (isAuthRetry && !recovery) return staleRecovery();
+    let session = recovery
+      ? recovery.status === "open"
+        ? recovery.session
+        : undefined
+      : await findReusableCheckoutSession({
+          customerId: customer.id,
+          organizationId: organization.id,
+          requestedPlan: subscriptionLevel,
+          resolvedPriceLookupKey,
+          quantity,
+          successUrl: successUrl.toString(),
+          cancelUrl: cancelUrl.toString(),
+          renewalMessage,
+          requireTaxIdCollection: isTeamPlan,
+        });
     const reusedCheckoutSession = Boolean(session);
 
     if (!session) {
@@ -820,10 +869,18 @@ const handleSubscribe = async (req: NextRequest) => {
         },
         integration_identifier: "hackerai_pricing_kqtmxvra",
       };
+      // Concurrent tabs retrying the same expired session may only open one
+      // replacement. Stripe refuses competing parameters under the same key.
+      const create = (params: Stripe.Checkout.SessionCreateParams) =>
+        recovery
+          ? stripe.checkout.sessions.create(params, {
+              idempotencyKey: `checkout-auth:${recovery.sessionId}:${params.consent_collection ? "consent" : "fallback"}`,
+            })
+          : stripe.checkout.sessions.create(params);
       try {
         // Stripe shows a promotions checkbox only where opt-in is required.
         // Declining it suppresses the abandoned-checkout reminder.
-        session = await stripe.checkout.sessions.create({
+        session = await create({
           ...sessionParams,
           consent_collection: { promotions: "auto" },
         });
@@ -841,7 +898,7 @@ const handleSubscribe = async (req: NextRequest) => {
         });
         // Without the checkbox nobody could decline, so the expiry webhook
         // must not treat this session as consent to a reminder.
-        session = await stripe.checkout.sessions.create({
+        session = await create({
           ...sessionParams,
           metadata: {
             ...sessionParams.metadata,
@@ -849,7 +906,7 @@ const handleSubscribe = async (req: NextRequest) => {
           },
         });
       }
-    } else {
+    } else if (!recovery) {
       const previousCheckoutAttemptId = session.metadata?.checkoutAttemptId;
       session = await stripe.checkout.sessions.update(session.id, {
         metadata: {

@@ -1,4 +1,5 @@
 import type Stripe from "stripe";
+import { rememberCheckoutAttempt } from "./checkout-auth-history";
 import { v5 as uuidv5 } from "uuid";
 import {
   normalizeCheckoutAttemptId,
@@ -73,6 +74,10 @@ export async function captureCheckoutPaymentAnalytics(
     return;
 
   if (intent) {
+    // A cache outage must not interrupt the webhook or change billing.
+    await rememberCheckoutAttempt(session, intent, event).catch(() => {
+      phLogger.warn("checkout_auth_history_unavailable", {});
+    });
     const chargeRef = intent.last_payment_error?.charge ?? intent.latest_charge;
     // Fetch only the charge referenced by this event, never the intent's newer charge.
     charge =

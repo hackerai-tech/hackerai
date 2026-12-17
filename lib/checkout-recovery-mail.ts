@@ -67,10 +67,12 @@ export function buildCheckoutRecoveryEmail({
   appUrl,
   requestedPlan,
   unsubscribeToken,
+  verificationAmountCents,
 }: {
   appUrl: string;
   requestedPlan: string;
   unsubscribeToken: string;
+  verificationAmountCents?: number;
 }): NoticeMessage {
   const plan = planCopy(requestedPlan);
   const unsubscribeUrl = checkoutRecoveryUnsubscribeUrl(
@@ -80,13 +82,21 @@ export function buildCheckoutRecoveryEmail({
   const message = renderNotice({
     subject: `Finish upgrading to HackerAI ${plan.name}`,
     heading: `Your ${plan.name} upgrade is waiting`,
-    paragraphs: [
-      `You started upgrading to HackerAI ${plan.name} but didn't finish checkout, so you haven't been charged.`,
-      plan.pitch,
-      "If something went wrong at checkout, contact us at https://help.hackerai.co/ and we'll help.",
-    ],
+    paragraphs: verificationAmountCents
+      ? [
+          `Bank verification didn't finish for your HackerAI ${plan.name} checkout ($${verificationAmountCents / 100} USD per month).`,
+          "Return to checkout and approve the verification request from your bank, or try a different card.",
+          "If you need help, contact us at https://help.hackerai.co/.",
+        ]
+      : [
+          `You started upgrading to HackerAI ${plan.name} but didn't finish checkout, so you haven't been charged.`,
+          plan.pitch,
+          "If something went wrong at checkout, contact us at https://help.hackerai.co/ and we'll help.",
+        ],
     action: {
-      label: `Upgrade to ${plan.name}`,
+      label: verificationAmountCents
+        ? "Return to checkout"
+        : `Upgrade to ${plan.name}`,
       url: checkoutRecoveryResumeUrl(appUrl, requestedPlan),
     },
     footer:

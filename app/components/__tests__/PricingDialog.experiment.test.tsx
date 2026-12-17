@@ -10,12 +10,17 @@ import {
   jest,
 } from "@jest/globals";
 
-const mockHandleUpgrade = jest.fn();
+const mockHandleUpgrade = jest.fn<(...args: unknown[]) => Promise<unknown>>();
 const mockFetch = jest.fn();
 const mockClearBillingReview = jest.fn();
+const mockCapture = jest.fn();
+const mockGetCheckoutAuthRecovery = jest.fn<() => Promise<unknown>>();
 let mockBillingReviewRequired = false;
 let mockAuthLoading = false;
 let mockSubscription = "free";
+let mockUser: { id: string } | null = { id: "user_free" };
+let mockOrganizationId: string | undefined;
+let mockIsTauri = false;
 let mockBilling = {
   data: { hasActiveSubscription: false, cancelAtPeriodEnd: false } as
     | import("@/lib/billing/api-types").SubscriptionCancellationStatus
@@ -26,7 +31,15 @@ let mockBilling = {
 };
 
 jest.mock("@workos-inc/authkit-nextjs/components", () => ({
-  useAuth: () => ({ user: { id: "user_free" }, loading: mockAuthLoading }),
+  useAuth: () => ({
+    user: mockUser,
+    organizationId: mockOrganizationId,
+    loading: mockAuthLoading,
+  }),
+}));
+// The server action is the network boundary; the exposure helper stays real.
+jest.mock("@/lib/actions/checkout-auth-recovery", () => ({
+  getCheckoutAuthRecovery: () => mockGetCheckoutAuthRecovery(),
 }));
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({
@@ -47,9 +60,12 @@ jest.mock("@/app/hooks/useBillingRecoveryStatus", () => ({
   useBillingRecoveryStatus: () => mockBilling,
 }));
 
-jest.mock("@/app/hooks/useTauri", () => ({ navigateToAuth: jest.fn() }));
+jest.mock("@/app/hooks/useTauri", () => ({
+  navigateToAuth: jest.fn(),
+  isTauriEnvironment: () => mockIsTauri,
+}));
 jest.mock("@/lib/analytics/client", () => ({
-  captureAuthenticatedEvent: jest.fn(),
+  captureAuthenticatedEvent: (...args: unknown[]) => mockCapture(...args),
   captureQueuedAuthenticatedEvent: jest.fn(),
   captureUpgradeCtaImpression: jest.fn(),
   getPermittedAnalyticsUserId: () => null,
@@ -102,6 +118,10 @@ describe("PricingDialog prices and billing status", () => {
     mockBillingReviewRequired = false;
     mockAuthLoading = false;
     mockSubscription = "free";
+    mockUser = { id: "user_free" };
+    mockOrganizationId = undefined;
+    mockIsTauri = false;
+    mockGetCheckoutAuthRecovery.mockResolvedValue(null);
     mockBilling = {
       data: { hasActiveSubscription: false, cancelAtPeriodEnd: false },
       isLoading: false,
@@ -345,5 +365,233 @@ describe("PricingDialog prices and billing status", () => {
       screen.queryByText("Checking your billing status…"),
     ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Get Pro" })).toBeEnabled();
+  });
+
+  describe("checkout authentication recovery", () => {
+    beforeEach(() => {
+      mockBilling.data!.billingAccountAvailable = true;
+    });
+    const recovery = (overrides: Record<string, unknown> = {}) => ({
+      variant: "test",
+      plan: "pro-monthly-plan",
+      amountCents: 2900,
+      attempt: "attempt_fake_token",
+      status: "open",
+      ...overrides,
+    });
+    const capturedEvents = (name: string) =>
+      mockCapture.mock.calls.filter(([event]) => event === name);
+    const findRecoveryPanel = () =>
+      screen.findByRole("region", {
+        name: "Your bank needs to verify your Pro payment",
+      });
+    const flushLookup = () =>
+      act(async () => {
+        await Promise.resolve();
+      });
+
+    it("shows the test panel with plan and monthly price, exposes once and keeps plans available", async () => {
+      mockOrganizationId = "org_personal";
+      mockGetCheckoutAuthRecovery.mockResolvedValue(recovery());
+      const { rerender } = render(<PricingDialog isOpen onClose={jest.fn()} />);
+      const panel = await findRecoveryPanel();
+      expect(panel).toHaveTextContent("Pro · $29 USD / month");
+      expect(
+        screen.getByRole("button", { name: /Verify or change card/ }),
+      ).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Get Pro" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Get Pro+" })).toBeEnabled();
+      // Viewing never starts a payment.
+      expect(mockHandleUpgrade).not.toHaveBeenCalled();
+
+      rerender(<PricingDialog isOpen onClose={jest.fn()} />);
+      expect(capturedEvents("checkout_auth_recovery_exposure")).toEqual([
+        [
+          "checkout_auth_recovery_exposure",
+          {
+            "$feature/checkout-auth-recovery": "test",
+            variant: "test",
+            surface: "pricing_dialog",
+            requested_plan: "pro-monthly-plan",
+            checkout_status: "open",
+          },
+        ],
+      ]);
+      expect(capturedEvents("checkout_auth_recovery_shown")).toHaveLength(1);
+    });
+
+    it("keeps the monthly recovery visible when yearly billing is selected", async () => {
+      mockGetCheckoutAuthRecovery.mockResolvedValue(recovery());
+      render(
+        <PricingDialog
+          isOpen
+          onClose={jest.fn()}
+          context={{ billing: "yearly", plan: "pro", source: "pricing_page" }}
+        />,
+      );
+      expect(await findRecoveryPanel()).toHaveTextContent(
+        "Pro · $29 USD / month",
+      );
+      expect(screen.getByText("24")).toBeVisible();
+    });
+
+    it("exposes control without changing the dialog", async () => {
+      mockGetCheckoutAuthRecovery.mockResolvedValue(
+        recovery({ variant: "control" }),
+      );
+      render(<PricingDialog isOpen onClose={jest.fn()} />);
+      await waitFor(() =>
+        expect(capturedEvents("checkout_auth_recovery_exposure")).toHaveLength(
+          1,
+        ),
+      );
+      expect(capturedEvents("checkout_auth_recovery_exposure")[0][1]).toEqual(
+        expect.objectContaining({ variant: "control" }),
+      );
+      expect(screen.queryByRole("region")).not.toBeInTheDocument();
+      expect(capturedEvents("checkout_auth_recovery_shown")).toHaveLength(0);
+    });
+
+    it("returns to Stripe through the ordinary checkout with the recovery attempt, without sending it to analytics", async () => {
+      mockGetCheckoutAuthRecovery.mockResolvedValue(
+        recovery({ status: "expired" }),
+      );
+      mockHandleUpgrade.mockResolvedValue({
+        openedInBrowser: false,
+        navigationStarted: true,
+      });
+      render(<PricingDialog isOpen onClose={jest.fn()} />);
+      await findRecoveryPanel();
+      await userEvent.click(
+        screen.getByRole("button", { name: /Verify or change card/ }),
+      );
+      expect(mockHandleUpgrade).toHaveBeenCalledTimes(1);
+      expect(mockHandleUpgrade).toHaveBeenCalledWith(
+        "pro-monthly-plan",
+        undefined,
+        undefined,
+        "free",
+        {
+          source: "checkout_auth_recovery",
+          surface: "pricing_dialog",
+          authRecoveryAttempt: "attempt_fake_token",
+        },
+      );
+      expect(capturedEvents("checkout_auth_recovery_clicked")).toEqual([
+        [
+          "checkout_auth_recovery_clicked",
+          {
+            surface: "pricing_dialog",
+            requested_plan: "pro-monthly-plan",
+            checkout_status: "expired",
+          },
+        ],
+      ]);
+      expect(JSON.stringify(mockCapture.mock.calls)).not.toContain(
+        "attempt_fake_token",
+      );
+      expect(screen.getByRole("button", { name: /Opening/ })).toBeDisabled();
+    });
+
+    it("shows a stale recovery in place without starting another checkout", async () => {
+      mockGetCheckoutAuthRecovery.mockResolvedValue(recovery());
+      mockHandleUpgrade.mockResolvedValue({
+        openedInBrowser: false,
+        authRecoveryStale: true,
+      });
+      render(<PricingDialog isOpen onClose={jest.fn()} />);
+      await findRecoveryPanel();
+      await userEvent.click(
+        screen.getByRole("button", { name: /Verify or change card/ }),
+      );
+      expect(
+        await screen.findByText("This checkout can’t be resumed"),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: /Verify or change card/ }),
+      ).not.toBeInTheDocument();
+      expect(mockHandleUpgrade).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: "Get Pro" })).toBeEnabled();
+    });
+
+    it.each([
+      ["a guest", () => (mockUser = null)],
+      [
+        "a first visit without a billing account",
+        () => (mockBilling.data!.billingAccountAvailable = false),
+      ],
+      ["a paid subscriber", () => (mockSubscription = "pro")],
+      ["Desktop", () => (mockIsTauri = true)],
+      ["a billing lookup in progress", () => (mockBilling.isLoading = true)],
+      [
+        "a failed billing lookup",
+        () => {
+          mockBilling.data = undefined;
+          mockBilling.error = new Error("Billing unavailable");
+        },
+      ],
+      ["a payment review", () => (mockBillingReviewRequired = true)],
+      [
+        "an unpaid renewal",
+        () =>
+          (mockBilling.data = {
+            hasActiveSubscription: false,
+            cancelAtPeriodEnd: false,
+            subscriptionStatus: "past_due",
+          }),
+      ],
+    ])("keeps the current dialog for %s", async (_label, arrange) => {
+      arrange();
+      mockGetCheckoutAuthRecovery.mockResolvedValue(recovery());
+      render(<PricingDialog isOpen onClose={jest.fn()} />);
+      await flushLookup();
+      expect(mockGetCheckoutAuthRecovery).not.toHaveBeenCalled();
+      expect(
+        screen.queryByText(/needs to verify your/),
+      ).not.toBeInTheDocument();
+      expect(mockCapture).not.toHaveBeenCalledWith(
+        "checkout_auth_recovery_exposure",
+        expect.anything(),
+      );
+    });
+
+    it("falls back to the normal dialog quietly when the lookup is unavailable", async () => {
+      mockGetCheckoutAuthRecovery.mockRejectedValue(new Error("unavailable"));
+      render(<PricingDialog isOpen onClose={jest.fn()} />);
+      await flushLookup();
+      expect(mockGetCheckoutAuthRecovery).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("region")).not.toBeInTheDocument();
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Get Pro" })).toBeEnabled();
+    });
+
+    it("discards a lookup that finishes after the dialog closes or the account changes", async () => {
+      let resolveFirst: (value: unknown) => void = () => {};
+      mockGetCheckoutAuthRecovery.mockImplementationOnce(
+        () => new Promise((resolve) => (resolveFirst = resolve)),
+      );
+      const { rerender } = render(<PricingDialog isOpen onClose={jest.fn()} />);
+      rerender(<PricingDialog isOpen={false} onClose={jest.fn()} />);
+      await act(async () => resolveFirst(recovery()));
+
+      let resolveSecond: (value: unknown) => void = () => {};
+      mockGetCheckoutAuthRecovery.mockImplementationOnce(
+        () => new Promise((resolve) => (resolveSecond = resolve)),
+      );
+      rerender(<PricingDialog isOpen onClose={jest.fn()} />);
+      mockUser = { id: "user_other" };
+      rerender(<PricingDialog isOpen onClose={jest.fn()} />);
+      await act(async () => resolveSecond(recovery()));
+      await flushLookup();
+
+      expect(mockGetCheckoutAuthRecovery).toHaveBeenCalledTimes(3);
+      expect(
+        screen.queryByText(/needs to verify your/),
+      ).not.toBeInTheDocument();
+      expect(mockCapture).not.toHaveBeenCalledWith(
+        "checkout_auth_recovery_exposure",
+        expect.anything(),
+      );
+    });
   });
 });

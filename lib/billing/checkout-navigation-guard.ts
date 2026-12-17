@@ -56,6 +56,20 @@ export function rememberCheckoutNavigation({
   }
 }
 
+/** A cached pre-checkout billing status can outlive a quick return from Stripe.
+ * This is only a lookup hint. It never grants a redirect or clears the guard. */
+export function hasCheckoutNavigationHint(): boolean {
+  try {
+    return Boolean(
+      parseCheckoutNavigationRecord(
+        getSessionStorage()?.getItem(CHECKOUT_NAVIGATION_STORAGE_KEY) ?? null,
+      ),
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function getRecentCheckoutNavigation({
   plan,
   now = Date.now(),
