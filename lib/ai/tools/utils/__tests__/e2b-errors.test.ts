@@ -16,7 +16,10 @@ import {
   SandboxNotRunningError,
   SandboxUnreachableError,
 } from "../e2b-errors";
-import { GuestUnresponsiveError } from "@e2b/code-interpreter";
+import {
+  GuestUnresponsiveError,
+  ServiceBusyError,
+} from "@e2b/code-interpreter";
 
 it.each([
   [new NotFoundError("private provider body"), "not_found"],
@@ -257,6 +260,19 @@ describe("errors added by e2b 2.67", () => {
       "guest_agent_unresponsive",
     );
     expect(error.statusCode).toBe(409);
+
+    // Typed SDK identity still classifies even if the provider rewords the text.
+    const reworded = new GuestUnresponsiveError("409: provider reworded body");
+    expect(getE2BConnectConflictMessageSignal(reworded)).toBe(
+      "guest_agent_unresponsive",
+    );
+  });
+
+  it("classifies ServiceBusyError (HTTP 503) as transient with a retryable user message", () => {
+    const error = new ServiceBusyError("503: Service temporarily busy");
+    expect(classifyE2BError(error)).toBe("transient");
+    expect(getE2BErrorKind(error)).toBe("sandbox");
+    expect(getUserFacingE2BErrorMessage(error)).toMatch(/temporarily busy/i);
   });
 
   // e2b 2.52 raised TimeoutError("<proxy message>: ...sandbox timeout...") for
