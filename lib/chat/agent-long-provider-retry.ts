@@ -872,6 +872,7 @@ export const classifyAgentRetryFinalization = ({
   onTerminalEmpty?: (
     shape: ReturnType<typeof emptyRetryShape>,
     toolState?: ReturnType<typeof emptyRetryToolState>,
+    finalStepHasTool?: boolean,
   ) => void;
 }): "finish_continuation_limit" | "terminal_empty" | undefined => {
   if (aborted) return undefined;
@@ -889,7 +890,19 @@ export const classifyAgentRetryFinalization = ({
     if (onTerminalEmpty) {
       const shape = emptyRetryShape(assistant);
       if (shape === "tool" && assistant) {
-        onTerminalEmpty(shape, emptyRetryToolState(assistant.parts));
+        const { parts } = assistant;
+        const toolState = emptyRetryToolState(parts);
+        const lastStep = parts.findLastIndex(
+          (part) => getPartType(part) === "step-start",
+        );
+        // Without a boundary we only know about the assistant as a whole.
+        if (lastStep < 0) onTerminalEmpty(shape, toolState);
+        else
+          onTerminalEmpty(
+            shape,
+            toolState,
+            parts.findLastIndex(isToolPart) > lastStep,
+          );
       } else {
         onTerminalEmpty(shape);
       }

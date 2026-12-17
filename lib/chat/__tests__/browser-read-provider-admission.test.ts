@@ -1587,10 +1587,18 @@ describe("Agent finish continuation terminal reporting", () => {
     ).initializer,
   );
 
-  it.each(["stop", "error", "aborted", "tool stop"] as const)(
+  it.each([
+    "stop",
+    "error",
+    "aborted",
+    "tool stop",
+    "earlier tool",
+    "final tool",
+  ] as const)(
     "logs only bounded final step diagnostics for an empty retry (%s)",
     (finish) => {
-      const toolStop = finish === "tool stop";
+      const hasBoundary = finish === "earlier tool" || finish === "final tool";
+      const toolStop = finish === "tool stop" || hasBoundary;
       const info = jest.fn();
       const result = classify({
         budgetTerminal: () => false,
@@ -1613,12 +1621,21 @@ describe("Agent finish continuation terminal reporting", () => {
             role: "assistant",
             parts: toolStop
               ? [
+                  ...(hasBoundary ? [{ type: "step-start" }] : []),
                   {
                     type: "tool-PRIVATE",
                     toolCallId: "PRIVATE",
-                    state: "input-available",
+                    ...(hasBoundary
+                      ? { state: "output-available", output: "PRIVATE" }
+                      : { state: "input-available" }),
                     input: { query: "PRIVATE" },
                   },
+                  ...(finish === "earlier tool"
+                    ? [
+                        { type: "step-start" },
+                        { type: "reasoning", text: "PRIVATE" },
+                      ]
+                    : []),
                 ]
               : [{ type: "reasoning", text: "PRIVATE" }],
           },
@@ -1640,7 +1657,15 @@ describe("Agent finish continuation terminal reporting", () => {
             diagnostic_version: 1,
             finish_continuation_attempted: !toolStop,
             ...(toolStop
-              ? { shape: "tool", final_tool_state_v1: "input_available" }
+              ? {
+                  shape: "tool",
+                  final_tool_state_v1: hasBoundary
+                    ? "completed_only"
+                    : "input_available",
+                  ...(hasBoundary && {
+                    final_step_has_tool_v1: finish === "final tool",
+                  }),
+                }
               : { shape: "reasoning" }),
             final_step_output_tokens_v1: "lt_32k",
             final_step_sdk_reasoning_share_v1: "all",
