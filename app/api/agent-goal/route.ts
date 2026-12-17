@@ -193,7 +193,13 @@ export async function POST(req: NextRequest) {
       {
         message: "Goal control could not finish. Reload to check saved state.",
       },
-      { status: 503 },
+      {
+        // The control mutation rejects a missing goal before writing anything.
+        status:
+          failureStage === "control_goal" && failureKind === "goal_missing"
+            ? 409
+            : 503,
+      },
     );
   }
 }
