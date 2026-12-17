@@ -436,7 +436,7 @@ describe("default compaction policy pipeline", () => {
       expect.objectContaining({ cacheReadTokens: 42_000 }),
       undefined,
       undefined,
-      { cacheAlignedPrefix: true },
+      { cacheAlignedPrefix: true, historyTokens: expect.any(Number) },
     );
   });
   describe("prepared rolling compaction", () => {
@@ -698,7 +698,11 @@ describe("default compaction policy pipeline", () => {
     ).toHaveProperty("response_format");
     expect(onDiscardedUsage).toHaveBeenCalledTimes(1);
     expect(attempt.mock.calls.map((c) => [c[0], c[1], c[6]])).toEqual([
-      [DEEPSEEK_1017, "error", { cacheAlignedPrefix: true }],
+      [
+        DEEPSEEK_1017,
+        "error",
+        { cacheAlignedPrefix: true, historyTokens: expect.any(Number) },
+      ],
       ["model-inference-cyber", "error", { cacheAlignedPrefix: false }],
       ["model-glm-5.3-flash", "completed", { cacheAlignedPrefix: false }],
     ]);
@@ -718,10 +722,14 @@ describe("default compaction policy pipeline", () => {
     const hugePrefix: ModelMessage[] = [
       { role: "user", content: "word ".repeat(500_000) },
     ];
+    const history: ModelMessage[] = [
+      ...hugePrefix,
+      { role: "user", content: "Compactable tail" },
+    ];
     const result = await compactModelMessagesInRun({
       compactionPolicy: experiment,
-      modelMessages: [{ role: "user", content: "Compactable tail" }],
-      transcriptModelMessages: [{ role: "user", content: "Compactable tail" }],
+      modelMessages: history,
+      transcriptModelMessages: history,
       subscription: "pro",
       languageModel: mockLanguageModel,
       mode: "agent",
@@ -745,6 +753,12 @@ describe("default compaction policy pipeline", () => {
     expect(result?.summaryText).toContain("## Target & Scope");
     expect(mockGenerateText).toHaveBeenCalledTimes(1);
     const call = mockGenerateText.mock.calls[0][0];
+    // The final user message is the summary instruction, outside the history.
+    const historyTokens = estimateSummaryInputTokens(
+      call.messages.slice(0, -1),
+    );
+    expect(historyTokens).toBeGreaterThan(0);
+    expect(historyTokens).toBeLessThan(estimateSummaryInputTokens(history));
     expect(call.system).toBe("base system");
     expect(call.tools).toBeUndefined();
     expect(call.providerOptions.openrouter.provider).toMatchObject({
@@ -758,7 +772,7 @@ describe("default compaction policy pipeline", () => {
       expect.anything(),
       undefined,
       undefined,
-      { cacheAlignedPrefix: false },
+      { cacheAlignedPrefix: false, historyTokens },
     );
   });
   it.each(["provider", "truncated", "invalid", "empty"])(
@@ -1214,7 +1228,11 @@ describe("default compaction policy pipeline", () => {
     expect(glmInput).not.toContain("uploads.example.test");
     expect(glmInput).toContain("Viewed /home/user/chart.png (image/png)");
     expect(attempt.mock.calls.map((c) => [c[0], c[1], c[6]])).toEqual([
-      [DEEPSEEK_1017, "error", { cacheAlignedPrefix: true }],
+      [
+        DEEPSEEK_1017,
+        "error",
+        { cacheAlignedPrefix: true, historyTokens: expect.any(Number) },
+      ],
       ["model-inference-cyber", "error", { cacheAlignedPrefix: false }],
       ["model-glm-5.3-flash", "completed", { cacheAlignedPrefix: false }],
     ]);

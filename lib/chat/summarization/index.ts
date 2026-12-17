@@ -723,6 +723,10 @@ const generateSummaryTextWithRetry = async ({
                   isStructuredRecovery ? mode : undefined,
                   modelName === "model-glm-5.3-flash",
                 );
+          const attemptOptions: {
+            cacheAlignedPrefix: boolean;
+            historyTokens?: number;
+          } = { cacheAlignedPrefix: useCacheAlignedPrefix };
           let discardedUsage: SummarizationUsage | undefined;
           startupCompaction?.onAttempt?.({
             variant: assignment.policy,
@@ -749,6 +753,9 @@ const generateSummaryTextWithRetry = async ({
               {
                 maxRetries: 0,
                 preservePrefix: useCacheAlignedPrefix,
+                onHistoryEstimated: (tokens) => {
+                  if (isDeepSeek) attemptOptions.historyTokens = tokens;
+                },
                 // Direct providers must finish the full checkpoint before
                 // returning; retain bounded recovery and cancellation.
                 timeout: isInferenceCyberModel(modelName)
@@ -776,7 +783,7 @@ const generateSummaryTextWithRetry = async ({
               result.usage,
               undefined,
               undefined,
-              { cacheAlignedPrefix: useCacheAlignedPrefix },
+              attemptOptions,
             );
             telemetry.finish("completed", modelName);
             return {
@@ -799,7 +806,7 @@ const generateSummaryTextWithRetry = async ({
                     ? "timeout"
                     : "provider_error",
               error,
-              { cacheAlignedPrefix: useCacheAlignedPrefix },
+              attemptOptions,
             );
             markSummarizationAttemptError(
               error,
