@@ -329,8 +329,8 @@ import {
 } from "@/lib/ai/tools/utils/sandbox-fallback";
 import { getCloudBackgroundInventoryReminder } from "@/lib/ai/tools/utils/cloud-background-processes";
 import {
-  AGENT_LONG_HEARTBEAT_INTERVAL_MS,
   AGENT_LONG_HEARTBEAT_PART_TYPE,
+  createAgentLongHeartbeatStream,
   stripAgentLongHeartbeatParts,
 } from "@/lib/chat/agent-long-heartbeat";
 import type { PersistedAgentApprovalTargetGrant } from "@/lib/chat/agent-approval-grants";
@@ -1397,87 +1397,16 @@ const recordAgentLongHandledToolFailureForDashboard = async (
 const withAgentLongStreamHeartbeat = (
   source: ReadableStream<AgentLongUiStreamPart>,
   signal: AbortSignal,
-): ReadableStream<AgentLongUiStreamPart> => {
-  let reader: ReadableStreamDefaultReader<AgentLongUiStreamPart> | undefined;
-  let stopHeartbeat: (() => void) | undefined;
-
-  return new ReadableStream<AgentLongUiStreamPart>({
-    start(controller) {
-      reader = source.getReader();
-      let stopped = false;
-      const safeEnqueue = (part: AgentLongUiStreamPart) => {
-        try {
-          controller.enqueue(part);
-        } catch {
-          stop();
-        }
-      };
-      const safeClose = () => {
-        try {
-          controller.close();
-        } catch {
-          // The consumer may already have canceled the wrapper stream.
-        }
-      };
-      const safeError = (error: unknown) => {
-        try {
-          controller.error(error);
-        } catch {
-          // The consumer may already have canceled the wrapper stream.
-        }
-      };
-
-      const stop = () => {
-        if (stopped) return;
-        stopped = true;
-        clearInterval(intervalId);
-        signal.removeEventListener("abort", stop);
-      };
-      stopHeartbeat = stop;
-
-      const intervalId = setInterval(() => {
-        if (signal.aborted) {
-          stop();
-          return;
-        }
-
-        safeEnqueue(createAgentLongHeartbeatPart("model_stream"));
-      }, AGENT_LONG_HEARTBEAT_INTERVAL_MS);
-
-      signal.addEventListener("abort", stop, { once: true });
-      if (signal.aborted) stop();
-      if (!stopped) {
-        safeEnqueue(createAgentLongHeartbeatPart("model_stream"));
-      }
-
-      void (async () => {
-        try {
-          while (true) {
-            const { done, value } = await reader!.read();
-            if (done) {
-              safeClose();
-              return;
-            }
-            for (const part of sanitizeAgentLongRealtimeChunk(
-              stripUiStreamProviderMetadata(value) as AgentLongStreamChunk,
-            )) {
-              safeEnqueue(part as AgentLongUiStreamPart);
-            }
-          }
-        } catch (error) {
-          safeError(error);
-        } finally {
-          stop();
-          reader?.releaseLock();
-        }
-      })();
-    },
-    cancel(reason) {
-      stopHeartbeat?.();
-      return reader?.cancel(reason);
-    },
+): ReadableStream<AgentLongUiStreamPart> =>
+  createAgentLongHeartbeatStream({
+    source,
+    signal,
+    createHeartbeat: () => createAgentLongHeartbeatPart("model_stream"),
+    transformChunk: (value) =>
+      sanitizeAgentLongRealtimeChunk(
+        stripUiStreamProviderMetadata(value) as AgentLongStreamChunk,
+      ) as AgentLongUiStreamPart[],
   });
-};
 
 // Shared between run() and onCancel() since onCancel is defined at task scope.
 type RunCleanupState = {
@@ -4905,11 +4834,13 @@ export const agentLongTask = task({
                 typeof createProviderErrorDeferral
               >;
             }) => {
-              goalFinalMessages = retainGoalRunMessages(
-                goalFinalMessages,
-                retryMessages,
-                goalRunMessageIds,
-              );
+              if (activeGoal) {
+                goalFinalMessages = retainGoalRunMessages(
+                  goalFinalMessages,
+                  retryMessages,
+                  goalRunMessageIds,
+                );
+              }
               goalFinalMessageId = retryMessageId;
               stopLocalConnectionWatch?.();
               const manualResume = manualResumeFinishReason();
@@ -5336,11 +5267,13 @@ export const agentLongTask = task({
                     messages: finishedMessages,
                     isAborted,
                   }) => {
-                    goalFinalMessages = retainGoalRunMessages(
-                      goalFinalMessages,
-                      finishedMessages,
-                      goalRunMessageIds,
-                    );
+                    if (activeGoal) {
+                      goalFinalMessages = retainGoalRunMessages(
+                        goalFinalMessages,
+                        finishedMessages,
+                        goalRunMessageIds,
+                      );
+                    }
                     const primaryManualResume = manualResumeFinishReason();
                     if (primaryManualResume) {
                       isAborted = true;
@@ -6198,11 +6131,13 @@ export const agentLongTask = task({
                           recoveryLeg: number;
                         }) => {
                           // Capture this attempt before it can schedule another retry.
-                          goalFinalMessages = retainGoalRunMessages(
-                            goalFinalMessages,
-                            retryMessages,
-                            goalRunMessageIds,
-                          );
+                          if (activeGoal) {
+                            goalFinalMessages = retainGoalRunMessages(
+                              goalFinalMessages,
+                              retryMessages,
+                              goalRunMessageIds,
+                            );
+                          }
                           let finalRetryScheduled = false;
                           try {
                             const normalizedRetryMessages = retryMessages

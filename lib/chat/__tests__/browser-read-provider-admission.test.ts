@@ -1855,6 +1855,7 @@ describe("Agent recovery leg provider terminal diagnostic", () => {
       prepareProviderDisconnectContinuation,
       isTerminalEmptyAssistantResponse,
       getNextProviderDisconnectRetryModel,
+      activeGoal: undefined,
       goalFinalMessages: [],
       retainGoalRunMessages: (retained: UIMessage[]) => retained,
       goalRunMessageIds: new Set(),
