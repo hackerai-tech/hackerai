@@ -220,6 +220,9 @@ type NativePathStderrFamily =
   | "shell_no_such_file"
   | "unknown";
 
+const NATIVE_PATH_SHELL_REPORT =
+  /^(?:\/(?:usr\/)?bin\/)?bash(?:\.exe)?: (?:line \d{1,8}: )?\/usr\/bin\/cygpath: (command not found|No such file or directory)$/;
+
 /**
  * Classify returned conversion stderr by a fixed leading text shape only. A
  * shape is not proof of its producer or cause, and no text is retained.
@@ -235,10 +238,7 @@ function nativePathStderrFamily(
   // MSYS2 cygpath.cc leads its own messages with its program name.
   if (/^cygpath(?:\.exe)?: /.test(line)) return "utility_name_prefix";
   if (exitCode === 127) {
-    const shellReport =
-      /^(?:\/(?:usr\/)?bin\/)?bash(?:\.exe)?: (?:line \d{1,8}: )?\/usr\/bin\/cygpath: (command not found|No such file or directory)$/.exec(
-        line,
-      );
+    const shellReport = NATIVE_PATH_SHELL_REPORT.exec(line);
     if (shellReport)
       return shellReport[1] === "command not found"
         ? "shell_command_not_found"
@@ -251,6 +251,26 @@ function nativePathStderrFamily(
   )
     return "runtime_fatal_shape";
   return "unknown";
+}
+
+// A startup warning can precede a shell report. Preserve the leading
+// family and never treat a truncated line as a complete report.
+function nativePathStderrFields(stderr: string, exitCode: number) {
+  const family = nativePathStderrFamily(stderr, exitCode);
+  if (exitCode !== 127 || family !== "unknown")
+    return { stderr_family: family };
+
+  const lines = stderr
+    .slice(0, NATIVE_PATH_STDERR_SCAN_CODE_UNITS)
+    .split(/\r?\n/);
+  if (stderr.length > NATIVE_PATH_STDERR_SCAN_CODE_UNITS) lines.pop();
+  const laterReport = lines.some(
+    (line, index) => index > 0 && NATIVE_PATH_SHELL_REPORT.test(line),
+  );
+  return {
+    stderr_family: family,
+    stderr_127_shape_v1: laterReport ? "later_shell_report" : "other",
+  };
 }
 
 type NativeReceiverErrorClass =
@@ -3025,10 +3045,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   result.exitCode <= 255
                     ? result.exitCode
                     : "other",
-                stderr_family: nativePathStderrFamily(
-                  result.stderr,
-                  result.exitCode,
-                ),
+                ...nativePathStderrFields(result.stderr, result.exitCode),
               }),
               ...(failure === "non_absolute_output" && {
                 stdout_shape_version: 1,

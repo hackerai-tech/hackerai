@@ -9918,6 +9918,18 @@ describe("CentrifugoSandbox", () => {
     });
 
     const RUNTIME_HEADER = "      1 [main] cygpath (4321) C:\\PRIVATE_GIT\\";
+    const MISSING_REPORT = "bash: /usr/bin/cygpath: command not found";
+    // Leading private noise with surrogate pairs, so only a UTF-16 code-unit
+    // scan places the following line at `start`.
+    const noiseBefore = (start: number) =>
+      `PRIVATE_${"\u{1F600}".repeat(500)}`.padEnd(start - 1, "P") + "\n";
+    // A report starting here ends exactly at the 2048 code-unit scan limit.
+    const SCAN_END_START = 2048 - MISSING_REPORT.length;
+    const unknown127 = (
+      stderr: string,
+      reason: "missing_utility" | "command_failed",
+      shape: "later_shell_report" | "other",
+    ) => [127, stderr, reason, 127, "unknown", shape] as const;
     it.each([
       // Utility program-name prefix, independent of a long private suffix.
       [
@@ -9926,6 +9938,7 @@ describe("CentrifugoSandbox", () => {
         "command_failed",
         1,
         "utility_name_prefix",
+        undefined,
       ],
       [
         255,
@@ -9933,6 +9946,7 @@ describe("CentrifugoSandbox", () => {
         "command_failed",
         255,
         "utility_name_prefix",
+        undefined,
       ],
       [
         255,
@@ -9940,8 +9954,9 @@ describe("CentrifugoSandbox", () => {
         "command_failed",
         255,
         "runtime_fatal_shape",
+        undefined,
       ],
-      [2, "", "command_failed", 2, "empty"],
+      [2, "", "command_failed", 2, "empty", undefined],
       // Classify exact shell reports for exit 127 without inferring their cause.
       [
         127,
@@ -9949,6 +9964,7 @@ describe("CentrifugoSandbox", () => {
         "missing_utility",
         127,
         "shell_command_not_found",
+        undefined,
       ],
       [
         127,
@@ -9956,6 +9972,7 @@ describe("CentrifugoSandbox", () => {
         "command_failed",
         127,
         "shell_no_such_file",
+        undefined,
       ],
       [
         127,
@@ -9963,6 +9980,7 @@ describe("CentrifugoSandbox", () => {
         "missing_utility",
         127,
         "unknown",
+        "other",
       ],
       [
         127,
@@ -9970,6 +9988,126 @@ describe("CentrifugoSandbox", () => {
         "command_failed",
         127,
         "unknown",
+        "other",
+      ],
+      // Exit 127 with an unknown family adds only whether a later complete LF
+      // or CRLF line is an exact shell report, never its text or position.
+      unknown127(
+        `PRIVATE_NOISE_CANARY\n${MISSING_REPORT}`,
+        "missing_utility",
+        "later_shell_report",
+      ),
+      unknown127(
+        `PRIVATE_NOISE_CANARY\n${MISSING_REPORT}\n`,
+        "missing_utility",
+        "later_shell_report",
+      ),
+      unknown127(
+        "PRIVATE_A\r\nPRIVATE_B\r\n/usr/bin/bash: line 7: /usr/bin/cygpath: No such file or directory\r\n",
+        "command_failed",
+        "later_shell_report",
+      ),
+      unknown127(
+        "PRIVATE\r\n/bin/bash.exe: /usr/bin/cygpath: No such file or directory",
+        "command_failed",
+        "later_shell_report",
+      ),
+      unknown127(
+        `PRIVATE\n${MISSING_REPORT}\nPRIVATE_AFTER_CANARY\n`,
+        "missing_utility",
+        "later_shell_report",
+      ),
+      // Near matches and private-only output stay generic.
+      unknown127(
+        `PRIVATE\n${MISSING_REPORT} PRIVATE_SUFFIX_CANARY\n`,
+        "missing_utility",
+        "other",
+      ),
+      unknown127(
+        `PRIVATE\n${MISSING_REPORT}PRIVATE_SUFFIX_CANARY`,
+        "missing_utility",
+        "other",
+      ),
+      unknown127(
+        "PRIVATE\nPRIVATE bash: /usr/bin/cygpath: No such file or directory\n",
+        "command_failed",
+        "other",
+      ),
+      unknown127(
+        "PRIVATE\nbash: /usr/bin/other: command not found\n",
+        "missing_utility",
+        "other",
+      ),
+      // A lone CR is not an LF or CRLF line ending.
+      unknown127(`PRIVATE\r${MISSING_REPORT}`, "missing_utility", "other"),
+      [127, "PRIVATE_ONLY_CANARY", "command_failed", 127, "unknown", "other"],
+      // The report must be complete within the 2048 UTF-16 code-unit scan.
+      unknown127(
+        `${noiseBefore(SCAN_END_START)}${MISSING_REPORT}`,
+        "missing_utility",
+        "later_shell_report",
+      ),
+      unknown127(
+        `${noiseBefore(SCAN_END_START - 1)}${MISSING_REPORT}\nPRIVATE_AFTER_CANARY`,
+        "missing_utility",
+        "later_shell_report",
+      ),
+      unknown127(
+        `${noiseBefore(SCAN_END_START)}${MISSING_REPORT}PRIVATE_SUFFIX_CANARY\n`,
+        "missing_utility",
+        "other",
+      ),
+      unknown127(
+        `${noiseBefore(SCAN_END_START + 1)}${MISSING_REPORT}\n`,
+        "missing_utility",
+        "other",
+      ),
+      unknown127(
+        `${noiseBefore(2100)}${MISSING_REPORT}\n`,
+        "missing_utility",
+        "other",
+      ),
+      // Known families and other exits never add the field.
+      [127, "", "command_failed", 127, "empty", undefined],
+      [
+        127,
+        `cygpath: PRIVATE\n${MISSING_REPORT}`,
+        "missing_utility",
+        127,
+        "utility_name_prefix",
+        undefined,
+      ],
+      [
+        127,
+        `${MISSING_REPORT}\n${MISSING_REPORT}`,
+        "missing_utility",
+        127,
+        "shell_command_not_found",
+        undefined,
+      ],
+      [
+        1,
+        `PRIVATE\n${MISSING_REPORT}`,
+        "missing_utility",
+        1,
+        "unknown",
+        undefined,
+      ],
+      [
+        126,
+        `PRIVATE\r\n${MISSING_REPORT}\r\n`,
+        "missing_utility",
+        126,
+        "unknown",
+        undefined,
+      ],
+      [
+        -1,
+        `PRIVATE\n${MISSING_REPORT}`,
+        "missing_utility",
+        "other",
+        "unknown",
+        undefined,
       ],
       [
         1,
@@ -9977,6 +10115,7 @@ describe("CentrifugoSandbox", () => {
         "command_failed",
         1,
         "unknown",
+        undefined,
       ],
       [
         1,
@@ -9984,8 +10123,16 @@ describe("CentrifugoSandbox", () => {
         "command_failed",
         1,
         "unknown",
+        undefined,
       ],
-      [1, "PRIVATE\ncygpath: PRIVATE", "command_failed", 1, "unknown"],
+      [
+        1,
+        "PRIVATE\ncygpath: PRIVATE",
+        "command_failed",
+        1,
+        "unknown",
+        undefined,
+      ],
       // A runtime header alone, or a fatal marker beyond the scan, is not fatal.
       [
         1,
@@ -9993,6 +10140,7 @@ describe("CentrifugoSandbox", () => {
         "command_failed",
         1,
         "unknown",
+        undefined,
       ],
       [
         1,
@@ -10000,6 +10148,7 @@ describe("CentrifugoSandbox", () => {
         "command_failed",
         1,
         "unknown",
+        undefined,
       ],
       [
         1,
@@ -10007,6 +10156,7 @@ describe("CentrifugoSandbox", () => {
         "command_failed",
         1,
         "unknown",
+        undefined,
       ],
       // Unsupported returned codes collapse to one finite value.
       [
@@ -10015,14 +10165,15 @@ describe("CentrifugoSandbox", () => {
         "command_failed",
         "other",
         "utility_name_prefix",
+        undefined,
       ],
-      [256, "", "command_failed", "other", "empty"],
-      [3221225794, "PRIVATE", "command_failed", "other", "unknown"],
-      [Number.NaN, "PRIVATE", "command_failed", "other", "unknown"],
-      [undefined, "PRIVATE", "command_failed", "other", "unknown"],
+      [256, "", "command_failed", "other", "empty", undefined],
+      [3221225794, "PRIVATE", "command_failed", "other", "unknown", undefined],
+      [Number.NaN, "PRIVATE", "command_failed", "other", "unknown", undefined],
+      [undefined, "PRIVATE", "command_failed", "other", "unknown", undefined],
     ] as const)(
       "projects returned nonzero exit %s without copying stderr",
-      async (exitCode, stderr, reason, exitObservation, family) => {
+      async (exitCode, stderr, reason, exitObservation, family, shape) => {
         const sandbox = createDesktopSandbox("/tmp/PRIVATE_PATH_CANARY");
         (sandbox as any).shellKind = "bash";
         const command = jest.spyOn(sandbox.commands, "run").mockResolvedValue({
@@ -10048,9 +10199,13 @@ describe("CentrifugoSandbox", () => {
           stdout_bytes: 0,
           stderr_bytes: Buffer.byteLength(stderr, "utf8"),
         });
+        // Only exit 127 with an unknown family carries the later-line shape.
+        if (shape === undefined)
+          expect(records[0][1]).not.toHaveProperty("stderr_127_shape_v1");
+        else expect(records[0][1]).toHaveProperty("stderr_127_shape_v1", shape);
         expect(records[0][1]).not.toHaveProperty("stdout_shape");
         expect(JSON.stringify(records)).not.toMatch(
-          /PRIVATE|cygpath|\[main\]|C:|file\.txt|4321/,
+          /PRIVATE|cygpath|bash|not found|No such|\u{1F600}|\[main\]|C:|file\.txt|4321/u,
         );
         expect(command).toHaveBeenCalledTimes(2);
         expect(mockSubscriptions).toHaveLength(0);
