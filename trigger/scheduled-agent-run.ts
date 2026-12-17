@@ -10,6 +10,7 @@ import {
   saveChat,
 } from "@/lib/db/actions";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
+import { canFundScheduledInput } from "@/lib/schedules/agent-budget";
 import { finalizeStartedAgentRun } from "@/lib/api/agent-run-start";
 import { AGENT_API_ENDPOINT } from "@/lib/api/agent-endpoints";
 import { AGENT_APPROVAL_PROTOCOL_VERSION } from "@/lib/api/agent-approval-session";
@@ -57,11 +58,11 @@ const REGION_CLASSES: readonly string[] = [
  * Starts the Agent run for an occurrence the schedule already recorded. Like
  * the server send of a queued message, it applies the Agent route's checks
  * that do not depend on a request: account access, a fresh plan read, the
- * scheduled-runs flag and cloud workspace availability. It then saves the
- * prompt as the user's message and starts an unattended Full access run in
- * the cloud sandbox, capped at SCHEDULED_RUN_CAP_DOLLARS. A run that cannot
- * start marks its history entry skipped or failed; nothing is retried, and
- * the next occurrence tries again.
+ * scheduled-runs flag, current usage and cloud workspace availability. It
+ * then saves the prompt as the user's message and starts an unattended Full
+ * access run in the cloud sandbox, capped at SCHEDULED_RUN_CAP_DOLLARS. A run
+ * that cannot start marks its history entry skipped or failed; nothing is
+ * retried, and the next occurrence tries again.
  */
 export const scheduledAgentRun = task({
   id: SCHEDULED_AGENT_RUN_TASK_ID,
@@ -131,7 +132,34 @@ export const scheduledAgentRun = task({
       if (!(await canUseScheduledAgentRuns(userId, subscription)))
         return await skip("ineligible");
 
+      const { chatId } = request;
       const template = request.agentRun ?? {};
+      const selectedModel = normalizeSelectedModelOverrideForSubscription(
+        coerceSelectedModel(scheduledRunModel(template.model) ?? null),
+        subscription,
+      );
+      const userMessage = {
+        id: scheduledRunMessageId(scheduleId, at),
+        role: "user" as const,
+        parts: [
+          {
+            type: "text" as const,
+            text: scheduledRunMessage(request.name, request.prompt),
+          },
+        ],
+      };
+      if (
+        !(await canFundScheduledInput({
+          userId,
+          subscription,
+          organizationId,
+          chatId,
+          userMessage,
+          selectedModelOverride: selectedModel,
+        }))
+      )
+        return await skip("budget_exhausted");
+
       let triggerRegion: TriggerRunRegion;
       try {
         triggerRegion = await resolveCloudWorkspaceRegion({
@@ -152,7 +180,6 @@ export const scheduledAgentRun = task({
         return await skip("workspace_unavailable");
       }
 
-      const { chatId } = request;
       let chat = await getChatById({ id: chatId });
       if (!chat) {
         // A schedule made on the Schedules page gets its chat on the first run.
@@ -174,16 +201,6 @@ export const scheduledAgentRun = task({
       )
         return await skip("chat_unavailable");
 
-      const userMessage = {
-        id: scheduledRunMessageId(scheduleId, at),
-        role: "user" as const,
-        parts: [
-          {
-            type: "text" as const,
-            text: scheduledRunMessage(request.name, request.prompt),
-          },
-        ],
-      };
       await handleInitialChatAndUserMessage({
         chatId,
         userId,
@@ -206,10 +223,7 @@ export const scheduledAgentRun = task({
         sandboxPreference: "e2b",
         agentPermissionMode: "full_access",
         approvalProtocolVersion: AGENT_APPROVAL_PROTOCOL_VERSION,
-        selectedModel: normalizeSelectedModelOverrideForSubscription(
-          coerceSelectedModel(scheduledRunModel(template.model) ?? null),
-          subscription,
-        ),
+        selectedModel,
         userLocation: template.country ? { country: template.country } : {},
         triggerRegion,
         ...(REGION_CLASSES.includes(template.region_class ?? "") && {
