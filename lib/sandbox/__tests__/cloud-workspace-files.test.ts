@@ -254,6 +254,11 @@ it("applies the short idle-release timeout only when resuming a paused workspace
     requestTimeoutMs: 30_000,
     retries: 0,
   });
+  expect(run.mock.calls[0][1]).toMatchObject({
+    timeoutMs: 15_000,
+    requestTimeoutMs: 10_000,
+    background: true,
+  });
 });
 
 it("shares one 55s overall deadline across resume discovery, getInfo, connect, and list reader", async () => {
@@ -302,6 +307,7 @@ it("shares one 55s overall deadline across resume discovery, getInfo, connect, a
     });
     expect(run.mock.calls[0][1]).toMatchObject({
       timeoutMs: 7_000,
+      requestTimeoutMs: 7_000,
       background: true,
     });
 

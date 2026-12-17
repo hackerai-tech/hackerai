@@ -1893,6 +1893,61 @@ exit 7
     });
   });
 
+  test("retries transient e2b 2.67 SandboxUnreachableError without tearing down a running sandbox", async () => {
+    const { SandboxUnreachableError } = jest.requireMock<
+      typeof import("@e2b/code-interpreter")
+    >("@e2b/code-interpreter");
+    const sandbox = makeFakeE2BSandbox();
+    sandbox.sandboxId = "sandbox-transient-blip";
+    let dispatchCount = 0;
+    sandbox.commands.run = jest.fn(async (cmd: string, opts?: any) => {
+      if (cmd === "echo ready")
+        return { stdout: "ready\n", stderr: "", exitCode: 0 };
+      if (cmd.includes("echo transient-ok")) {
+        dispatchCount += 1;
+        if (dispatchCount === 1) {
+          throw new SandboxUnreachableError(
+            "502: The sandbox port is not open",
+          );
+        }
+        if (opts?.background) {
+          return {
+            pid: 2202,
+            wait: async () => ({
+              stdout: "transient-recovered\n",
+              stderr: "",
+              exitCode: 0,
+            }),
+            kill: async () => true,
+          };
+        }
+        return { stdout: "transient-recovered\n", stderr: "", exitCode: 0 };
+      }
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+
+    const { context, sandboxManager } = makeContext({ sandbox });
+    sandboxManager.resetSandbox = jest.fn(async () => {});
+    const tool = createRunTerminalCmd(context);
+
+    const res = await runTool(tool, {
+      command: "echo transient-ok",
+      brief: "transient blip",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+
+    expect(dispatchCount).toBe(2);
+    expect(sandboxManager.resetSandbox).not.toHaveBeenCalled();
+    expect(res).toMatchObject({
+      result: {
+        exitCode: 0,
+        output: expect.stringContaining("transient-recovered"),
+      },
+    });
+  });
+
   test("reinstalls the guard on the replacement sandbox when gate preparation loses a cached sandbox", () =>
     checkCachedSandboxRecovery("gate"));
 

@@ -42,7 +42,12 @@ export const listingSchema = z.object({
 async function runCloudListReader(
   sandbox: Sandbox,
   command: string,
-  options: { user: "root"; cwd: string; timeoutMs: number },
+  options: {
+    user: "root";
+    cwd: string;
+    timeoutMs: number;
+    requestTimeoutMs: number;
+  },
   progress: WorkspaceAccessProgress,
   targetFingerprint: () => string | null,
 ) {
@@ -285,10 +290,14 @@ export async function accessCloudWorkspaceFiles(
     "/home/user",
     shouldStreamDownload ? { stageForRead: true } : undefined,
   );
+  const readerTimeoutMs = remainingResumeBudgetMs(READER_DEFAULT_TIMEOUT_MS);
   const commandOptions = {
     user: "root" as const,
     cwd: "/home/user",
-    timeoutMs: remainingResumeBudgetMs(READER_DEFAULT_TIMEOUT_MS),
+    timeoutMs: readerTimeoutMs,
+    // Keep the start-RPC handshake capped at LOOKUP_DEFAULT_TIMEOUT_MS even when
+    // Sandbox.connect raised connectionConfig.requestTimeoutMs to 30s for resume.
+    requestTimeoutMs: Math.min(LOOKUP_DEFAULT_TIMEOUT_MS, readerTimeoutMs),
   };
   const result =
     request.action === "list"
