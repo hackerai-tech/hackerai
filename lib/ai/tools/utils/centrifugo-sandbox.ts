@@ -682,6 +682,8 @@ function desktopErrorOriginEvent(message: string, cancelRequested: boolean) {
     "authorization_send_unavailable"
   )
     return "desktop_authorization_error_origin";
+  if (classifyNativeTerminalError(message) === "native_command_timeout")
+    return "desktop_command_timeout_origin";
 }
 
 /** Worker-only markers for calls to toNativePath. Never sent to the host. */
