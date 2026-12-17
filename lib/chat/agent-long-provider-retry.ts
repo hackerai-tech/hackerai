@@ -846,6 +846,17 @@ function emptyRetryShape(assistant: UIMessage | undefined) {
   return shape;
 }
 
+// Use the same uncertainty rules as the initial provider decision. Completed
+// includes tool errors and does not imply that an operation succeeded.
+function emptyRetryToolState(parts: unknown[]) {
+  return (
+    firstUncertainToolState(parts) ??
+    (parts.some(isRestartableInterruptedToolInput)
+      ? "restartable_input"
+      : "completed_only")
+  );
+}
+
 /** Prefer the bounded finish message over generic provider-empty handling. */
 export const classifyAgentRetryFinalization = ({
   messages,
@@ -858,7 +869,10 @@ export const classifyAgentRetryFinalization = ({
   finishReason?: string;
   finishContinuationAttempted: boolean;
   aborted: boolean;
-  onTerminalEmpty?: (shape: ReturnType<typeof emptyRetryShape>) => void;
+  onTerminalEmpty?: (
+    shape: ReturnType<typeof emptyRetryShape>,
+    toolState?: ReturnType<typeof emptyRetryToolState>,
+  ) => void;
 }): "finish_continuation_limit" | "terminal_empty" | undefined => {
   if (aborted) return undefined;
   if (
@@ -872,7 +886,14 @@ export const classifyAgentRetryFinalization = ({
   if (!isTerminalEmptyAssistantResponse(assistant?.parts ?? [], finishReason))
     return undefined;
   try {
-    onTerminalEmpty?.(emptyRetryShape(assistant));
+    if (onTerminalEmpty) {
+      const shape = emptyRetryShape(assistant);
+      if (shape === "tool" && assistant) {
+        onTerminalEmpty(shape, emptyRetryToolState(assistant.parts));
+      } else {
+        onTerminalEmpty(shape);
+      }
+    }
   } catch {
     // Observation must not change the terminal error or permit another retry.
   }

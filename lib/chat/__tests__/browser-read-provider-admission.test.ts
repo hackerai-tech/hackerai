@@ -1536,9 +1536,10 @@ describe("Agent finish continuation terminal reporting", () => {
     ).initializer,
   );
 
-  it.each(["stop", "error", "aborted"] as const)(
-    "logs only bounded final step usage for an empty retry (%s)",
+  it.each(["stop", "error", "aborted", "tool stop"] as const)(
+    "logs only bounded final step diagnostics for an empty retry (%s)",
     (finish) => {
+      const toolStop = finish === "tool stop";
       const info = jest.fn();
       const result = classify({
         budgetTerminal: () => false,
@@ -1559,14 +1560,23 @@ describe("Agent finish continuation terminal reporting", () => {
         retryMessages: [
           {
             role: "assistant",
-            parts: [{ type: "reasoning", text: "PRIVATE" }],
+            parts: toolStop
+              ? [
+                  {
+                    type: "tool-PRIVATE",
+                    toolCallId: "PRIVATE",
+                    state: "input-available",
+                    input: { query: "PRIVATE" },
+                  },
+                ]
+              : [{ type: "reasoning", text: "PRIVATE" }],
           },
         ],
-        finishContinuationAttempted: true,
+        finishContinuationAttempted: !toolStop,
         retryAborted: finish === "aborted",
         userStopSignal: running,
       });
-      if (finish !== "stop") {
+      if (finish !== "stop" && !toolStop) {
         expect(info).not.toHaveBeenCalled();
         return;
       }
@@ -1577,8 +1587,10 @@ describe("Agent finish continuation terminal reporting", () => {
           {
             event: "agent_retry_terminal_empty",
             diagnostic_version: 1,
-            finish_continuation_attempted: true,
-            shape: "reasoning",
+            finish_continuation_attempted: !toolStop,
+            ...(toolStop
+              ? { shape: "tool", final_tool_state_v1: "input_available" }
+              : { shape: "reasoning" }),
             final_step_output_tokens_v1: "lt_32k",
             final_step_sdk_reasoning_share_v1: "all",
           },

@@ -289,19 +289,6 @@ describe("prepareAgentFinishContinuation", () => {
 
     it.each([
       [
-        "tool",
-        assistant([
-          { type: "step-start" },
-          { type: "reasoning", text: "PRIVATE" },
-          { type: "text", text: " " },
-          {
-            type: "tool-save",
-            toolCallId: "pending",
-            state: "input-streaming",
-          },
-        ]),
-      ],
-      [
         "reasoning",
         assistant([
           { type: "data-agent-heartbeat" },
@@ -335,10 +322,108 @@ describe("prepareAgentFinishContinuation", () => {
     ])(
       "reports one fixed %s shape for the final empty stop",
       (shape, messages) => {
-        expect(finalize(messages)).toEqual({
+        const result = finalize(messages);
+        expect(result).toEqual({ outcome: "terminal_empty", calls: [[shape]] });
+        expect(result.calls[0]).toHaveLength(1);
+      },
+    );
+
+    const restartable = {
+      type: "tool-save",
+      toolCallId: "restartable",
+      state: "input-streaming",
+      input: { path: "PRIVATE" },
+    };
+    const inputAvailable = {
+      type: "tool-run",
+      state: "input-available",
+      input: "PRIVATE",
+    };
+
+    it.each([
+      [
+        "input_streaming",
+        assistant([
+          { type: "step-start" },
+          { type: "reasoning", text: "PRIVATE" },
+          { type: "text", text: " " },
+          {
+            type: "tool-save",
+            toolCallId: "pending",
+            state: "input-streaming",
+          },
+        ]),
+      ],
+      [
+        // The first blocker wins over restartable input and later blockers.
+        "input_available",
+        assistant([
+          completedTool,
+          restartable,
+          inputAvailable,
+          { type: "tool-x", output: { executionOutcome: "unknown" } },
+        ]),
+      ],
+      [
+        "approval_requested",
+        assistant([
+          restartable,
+          { type: "tool-x", state: "approval-requested", input: "PRIVATE" },
+        ]),
+      ],
+      ["other_incomplete", assistant([{ type: "tool-x", input: "PRIVATE" }])],
+      [
+        "execution_unknown",
+        assistant([
+          completedTool,
+          {
+            type: "tool-x",
+            state: "output-available",
+            output: {
+              result: { executionOutcome: "unknown", data: "PRIVATE" },
+            },
+          },
+          inputAvailable,
+        ]),
+      ],
+      [
+        "restartable_input",
+        assistant([
+          completedTool,
+          restartable,
+          { type: "reasoning", text: "PRIVATE" },
+        ]),
+      ],
+      [
+        "completed_only",
+        assistant([
+          completedTool,
+          {
+            type: "tool-x",
+            state: "output-error",
+            input: "PRIVATE",
+            errorText: "PRIVATE",
+          },
+        ]),
+      ],
+      [
+        // Earlier turns cannot describe the final stop.
+        "completed_only",
+        [
+          ...assistant([inputAvailable, restartable]),
+          user,
+          ...assistant([completedTool]),
+        ],
+      ],
+    ])(
+      "adds the fixed %s tool state for a final tool stop",
+      (state, messages) => {
+        const result = finalize(messages);
+        expect(result).toEqual({
           outcome: "terminal_empty",
-          calls: [[shape]],
+          calls: [["tool", state]],
         });
+        expect(JSON.stringify(result.calls)).not.toContain("PRIVATE");
       },
     );
 
