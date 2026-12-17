@@ -340,11 +340,11 @@ describe("prepareAgentFinishContinuation", () => {
       input: "PRIVATE",
     };
 
+    // Without a step-start the diagnostic cannot place the final step.
     it.each([
       [
         "input_streaming",
         assistant([
-          { type: "step-start" },
           { type: "reasoning", text: "PRIVATE" },
           { type: "text", text: " " },
           {
@@ -415,6 +415,15 @@ describe("prepareAgentFinishContinuation", () => {
           ...assistant([completedTool]),
         ],
       ],
+      [
+        // A step-start on an earlier assistant does not describe this one.
+        "completed_only",
+        [
+          ...assistant([{ type: "step-start" }, completedTool]),
+          user,
+          ...assistant([completedTool]),
+        ],
+      ],
     ])(
       "adds the fixed %s tool state for a final tool stop",
       (state, messages) => {
@@ -422,6 +431,58 @@ describe("prepareAgentFinishContinuation", () => {
         expect(result).toEqual({
           outcome: "terminal_empty",
           calls: [["tool", state]],
+        });
+        // toEqual treats a trailing undefined as absent; pin the arity.
+        expect(result.calls[0]).toHaveLength(2);
+        expect(JSON.stringify(result.calls)).not.toContain("PRIVATE");
+      },
+    );
+
+    it.each([
+      [
+        "earlier completed tool, final reasoning-only step",
+        assistant([
+          { type: "step-start" },
+          completedTool,
+          { type: "step-start" },
+          { type: "reasoning", text: "PRIVATE" },
+        ]),
+        "completed_only",
+        false,
+      ],
+      [
+        "final completed tool",
+        assistant([
+          { type: "step-start" },
+          { type: "reasoning", text: "PRIVATE" },
+          { type: "step-start" },
+          completedTool,
+        ]),
+        "completed_only",
+        true,
+      ],
+      [
+        "final streaming tool after blank output",
+        assistant([
+          { type: "step-start" },
+          { type: "reasoning", text: "PRIVATE" },
+          { type: "text", text: " " },
+          {
+            type: "tool-save",
+            toolCallId: "pending",
+            state: "input-streaming",
+          },
+        ]),
+        "input_streaming",
+        true,
+      ],
+    ])(
+      "reports whether the last step has a tool for %s",
+      (_label, messages, state, lastStepHasTool) => {
+        const result = finalize(messages);
+        expect(result).toEqual({
+          outcome: "terminal_empty",
+          calls: [["tool", state, lastStepHasTool]],
         });
         expect(JSON.stringify(result.calls)).not.toContain("PRIVATE");
       },
