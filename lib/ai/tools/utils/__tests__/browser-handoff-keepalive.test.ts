@@ -8,6 +8,7 @@ import {
   HANDOFF_KEEPALIVE_INTERVAL_MS,
 } from "../browser-sessions";
 import { AGENT_BROWSER_IDLE_TIMEOUT_MS } from "../agent-browser-runtime";
+import { phLogger } from "@/lib/posthog/server";
 
 const mockQuery = jest.fn();
 const mockMutation = jest.fn();
@@ -67,6 +68,7 @@ beforeEach(() => {
   jest.useFakeTimers();
   mockQuery.mockReset();
   mockMutation.mockReset().mockResolvedValue(true);
+  jest.mocked(phLogger.info).mockReset();
 });
 afterEach(() => jest.useRealTimers());
 
@@ -183,6 +185,81 @@ it.each([
       error: expect.stringContaining("not executed"),
     });
     expect(execute).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+  },
+);
+
+it.each([false, true])(
+  "samples the first connected and failed keepalive per browser (logger throws %s)",
+  async (throws) => {
+    const sessions = new BrowserSessions(scope);
+    const a = cloudSandbox("a");
+    const b = cloudSandbox("b");
+    await sessions.prepare(a.sandbox);
+    await sessions.prepare(b.sandbox);
+    const ids = Object.fromEntries(
+      mockMutation.mock.calls.map(([, args]) => [
+        args.sandboxId,
+        args.sessionId,
+      ]),
+    );
+    expect(ids.a).not.toBe(ids.b);
+    mockMutation.mockClear();
+    mockQuery.mockResolvedValue(held("waiting"));
+    const info = jest.mocked(phLogger.info);
+    info.mockClear();
+    if (throws)
+      info.mockImplementation(() => {
+        throw new Error("delivery failed");
+      });
+    a.run
+      .mockClear()
+      .mockResolvedValueOnce(connected)
+      .mockResolvedValueOnce({ exitCode: 1, stdout: "PRIVATE stdout" })
+      .mockRejectedValueOnce(new Error("PRIVATE transport"))
+      .mockResolvedValue(connected);
+    b.run
+      .mockClear()
+      .mockRejectedValueOnce(new Error("PRIVATE transport"))
+      .mockResolvedValue(connected);
+    const resumed = jest.fn();
+    const pending = sessions.waitForAgentControl().then(resumed);
+    await jest.advanceTimersByTimeAsync(3 * KEEPALIVE_MS);
+    expect(resumed).not.toHaveBeenCalled();
+    expect(mockMutation).not.toHaveBeenCalled();
+
+    mockQuery.mockResolvedValue(held("agent"));
+    await jest.advanceTimersByTimeAsync(1_000);
+    await pending;
+    expect(resumed).toHaveBeenCalledWith(true);
+    const logs = info.mock.calls.filter(
+      ([event]) => event === "browser_handoff_keepalive_diagnostics",
+    );
+    expect(logs).toHaveLength(4);
+    for (const [browser, id, expected] of [
+      [a, ids.a, ["connected", "command_failed"]],
+      [b, ids.b, ["transport_error", "connected"]],
+    ] as const) {
+      expect(statusCalls(browser.run)).toHaveLength(4);
+      expect(browser.run).toHaveBeenCalledTimes(4);
+
+      expect(
+        logs.filter(([, fields]) => fields?.browser_session_id === id),
+      ).toStrictEqual(
+        expected.map((result) => [
+          "browser_handoff_keepalive_diagnostics",
+          {
+            diagnostic_version: 1,
+            browser_session_id: id,
+            trigger_run_id: "run",
+            keepalive_result: result,
+          },
+        ]),
+      );
+    }
+    expect(JSON.stringify(logs)).not.toMatch(
+      /PRIVATE|test-key|stdout|"port"|\/dev\/shm/,
+    );
     expect(jest.getTimerCount()).toBe(0);
   },
 );
