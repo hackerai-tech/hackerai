@@ -75,3 +75,19 @@ export function selectedComputerFailureDiagnostics(error: unknown) {
     ? diagnostics.get(error)
     : undefined;
 }
+
+// Keep probe attribution off the wire. Other sandbox failures can have the
+// same code and message, so only recognize the exact rejection we created.
+const failedFileProbes = new WeakSet<object>();
+
+export function desktopFileProbeError(message: string) {
+  const error = new ChatSDKError("bad_request:sandbox", message);
+  failedFileProbes.add(error);
+  return error;
+}
+
+export function isDesktopFileProbeError(error: unknown) {
+  return (
+    typeof error === "object" && error !== null && failedFileProbes.has(error)
+  );
+}

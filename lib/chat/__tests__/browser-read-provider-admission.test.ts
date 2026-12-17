@@ -26,7 +26,14 @@ import {
   isTrustedBrowserHandoffReadFailure,
   rethrowBrowserHandoffReadError,
 } from "@/lib/ai/browser-handoff/read-error";
-import { isProviderApiError } from "@/lib/api/chat-stream-helpers";
+import {
+  getFallbackSlugs,
+  isProviderApiError,
+} from "@/lib/api/chat-stream-helpers";
+import { myProvider } from "@/lib/ai/providers";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { messagesNeedMaxVisionModel } from "@/lib/ai/max-text-model";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import { settleFinalChatUsage } from "@/lib/api/chat-usage-settlement";
 import { recordFreeMonthlyCost as mockedRecordFreeMonthlyCost } from "@/lib/rate-limit";
 import {
@@ -40,7 +47,11 @@ import {
   appendAgentFinishContinuationLimit,
   appendProviderEmptyResponseFailure,
   classifyAgentRetryFinalization,
+  emptyRetryOutputBucket,
+  emptyRetryReasoningShare,
   decideProviderRecovery,
+  fitsAgentRecoveryContext,
+  getNextProviderDisconnectRetryModel as selectNextRetryModel,
   hasUncertainProviderToolOutcome,
   isTerminalEmptyAssistantResponse,
   prepareProviderDisconnectContinuation,
@@ -1525,6 +1536,57 @@ describe("Agent finish continuation terminal reporting", () => {
     ).initializer,
   );
 
+  it.each(["stop", "error", "aborted"] as const)(
+    "logs only bounded final step usage for an empty retry (%s)",
+    (finish) => {
+      const info = jest.fn();
+      const result = classify({
+        budgetTerminal: () => false,
+        state: {
+          streamFinishReason: finish === "error" ? "error" : "stop",
+          streamUsage: {
+            outputTokens: 12345,
+            outputTokenDetails: { reasoningTokens: 12345 },
+            raw: "PRIVATE",
+          },
+        },
+        isTrustedBrowserHandoffReadFailure,
+        classifyAgentRetryFinalization,
+        stripAgentLongHeartbeatParts,
+        emptyRetryOutputBucket,
+        emptyRetryReasoningShare,
+        triggerLogger: { info },
+        retryMessages: [
+          {
+            role: "assistant",
+            parts: [{ type: "reasoning", text: "PRIVATE" }],
+          },
+        ],
+        finishContinuationAttempted: true,
+        retryAborted: finish === "aborted",
+        userStopSignal: running,
+      });
+      if (finish !== "stop") {
+        expect(info).not.toHaveBeenCalled();
+        return;
+      }
+      expect(result).toBe("terminal_empty");
+      expect(info.mock.calls).toStrictEqual([
+        [
+          "Agent retry stopped without an answer",
+          {
+            event: "agent_retry_terminal_empty",
+            diagnostic_version: 1,
+            finish_continuation_attempted: true,
+            shape: "reasoning",
+            final_step_output_tokens_v1: "lt_32k",
+            final_step_sdk_reasoning_share_v1: "all",
+          },
+        ],
+      ]);
+    },
+  );
+
   it.each([
     ["stop", true, "error", true],
     ["error", true, "error", false],
@@ -1734,4 +1796,301 @@ describe("Agent final usage settlement with an active goal", () => {
     expect(settlement.judgeGoalCompletion).not.toHaveBeenCalled();
     expect(settlement.recordFreeMonthlyCost).toHaveBeenCalledTimes(1);
   });
+});
+
+// --- Agent recovery leg that ends on a provider failure --------------------
+
+describe("Agent recovery leg provider terminal diagnostic", () => {
+  const settleRecoveryLeg = compile(
+    agent,
+    declaration(agent, "settleRecoveryLeg").initializer!,
+  );
+  const completion = compile(
+    agent,
+    declaration(agent, "recoveryFields").initializer!,
+  );
+  const PRIVATE = "PRIVATE-retry-leg-text";
+  const step = { type: "step-start" };
+  const savedTool = {
+    type: "tool-save",
+    toolCallId: "saved-once",
+    state: "output-available",
+    input: { query: PRIVATE },
+    output: { saved: PRIVATE },
+  };
+  const text = { type: "text", text: PRIVATE, state: "streaming" };
+  const assistant = (...parts: unknown[]) =>
+    [{ id: "retry", role: "assistant", parts }] as UIMessage[];
+
+  const settle = async (options: Record<string, unknown> = {}) => {
+    const {
+      retryMessages = assistant(step, savedTool, step, text),
+      retryAborted = false,
+      providerError,
+      outcome = "error",
+      retryModel = "model-deepseek-v4.1-flash-1017-pro",
+      getNextProviderDisconnectRetryModel = jest.fn(() => undefined),
+      ...overrides
+    } = { providerError: providerFailures.provider_disconnect, ...options };
+    const finalizeRetryStream = jest.fn(
+      async (_args: Record<string, unknown>) => undefined,
+    );
+    const releaseFreeRunLockOnce = jest.fn(async () => undefined);
+    const state = {
+      providerError,
+      streamFinishReason: providerError ? "error" : "stop",
+      finalMessages: [],
+    };
+    const leg = {
+      retryModel: retryModel as string,
+      retryMessages,
+      retryAborted,
+      retryMessageId: "retry",
+      fallbackStartTime: 1,
+      retryProviderErrors: { release: jest.fn(), discard: jest.fn() },
+      recoveryLeg: 1,
+    };
+    const run = settleRecoveryLeg({
+      hasUncertainProviderToolOutcome,
+      prepareProviderDisconnectContinuation,
+      isTerminalEmptyAssistantResponse,
+      getNextProviderDisconnectRetryModel,
+      goalFinalMessages: [],
+      retainGoalRunMessages: (retained: UIMessage[]) => retained,
+      goalRunMessageIds: new Set(),
+      stripAgentLongHeartbeatParts,
+      isProviderContentFilterFinishReason,
+      isTerminalProviderStreamError,
+      isRetriableProviderStreamDisconnectError,
+      isTrustedBrowserHandoffReadFailure,
+      GROK_4_6_BEDROCK_MODEL_KEY,
+      MAX_ERGO_MODEL_KEY,
+      paidProviderSkip: false,
+      paidDeepSeekRoute: false,
+      selectedModelOverride: undefined,
+      grokContextContinuation: undefined,
+      providerRecoveryAttempts: 1,
+      agentModelContextEnabled: false,
+      subscription: "pro",
+      budgetTerminal: () => false,
+      userStopSignal: running,
+      streamError: undefined,
+      state,
+      withProviderDisconnectContinuationPrompt: (messages: UIMessage[]) =>
+        messages,
+      finalizeRetryStream,
+      releaseFreeRunLockOnce,
+      ...overrides,
+    }) as (args: typeof leg) => Promise<void>;
+    await run(leg);
+    expect(finalizeRetryStream).toHaveBeenCalledTimes(1);
+    const { retryDecision, ...original } = finalizeRetryStream.mock.calls[0][0];
+    expect(original).toEqual({
+      retryProviderErrors: leg.retryProviderErrors,
+      retryMessages,
+      retryAborted,
+      retryMessageId: "retry",
+      retryStartTime: 1,
+    });
+    expect(releaseFreeRunLockOnce).toHaveBeenCalledTimes(1);
+    const base = {
+      userId: "user",
+      run_id: "run",
+      chat_id: "chat",
+      original_model: "original",
+      final_model: leg.retryModel,
+      recovery_attempts: 1,
+      recovery_models: [leg.retryModel],
+      outcome,
+    };
+    const terminal = completion({
+      userId: base.userId,
+      ctx: { run: { id: base.run_id } },
+      chatId: base.chat_id,
+      selectedModel: base.original_model,
+      activeModelName: leg.retryModel,
+      providerRecoveryAttempts: 1,
+      providerRecoveryModels: base.recovery_models,
+      outcome,
+      retryDecision,
+    });
+    expect(JSON.stringify(terminal)).not.toContain(PRIVATE);
+    return { terminal, base, getNextProviderDisconnectRetryModel };
+  };
+
+  it.each([
+    ["no next model", assistant(step, savedTool, step, text), "no_next_model"],
+    ["no step boundary", assistant(text), "missing_step_boundary"],
+    ["no assistant", [], "missing_assistant"],
+  ])(
+    "reports why a disconnected leg ended: %s",
+    async (_case, retryMessages, continuation) => {
+      const { terminal, base, getNextProviderDisconnectRetryModel } =
+        await settle({
+          retryMessages,
+        });
+      expect(terminal).toStrictEqual({
+        ...base,
+        retry_continuation_v1: continuation,
+        retry_uncertain_tool_outcome_v1: false,
+      });
+      expect(getNextProviderDisconnectRetryModel).toHaveBeenCalledTimes(
+        continuation === "no_next_model" ? 1 : 0,
+      );
+    },
+  );
+
+  it("reports an uncertain tool without evaluating a continuation", async () => {
+    const pending = {
+      type: "tool-save",
+      toolCallId: "pending",
+      state: "input-available",
+      input: { query: PRIVATE },
+    };
+    const { terminal, base } = await settle({
+      retryMessages: assistant(step, savedTool, step, pending),
+    });
+    expect(terminal).toStrictEqual({
+      ...base,
+      retry_continuation_v1: "not_evaluated",
+      retry_uncertain_tool_outcome_v1: true,
+    });
+  });
+
+  it.each([
+    [
+      "failed diagnostic inspection",
+      {
+        providerError: new Error("non-retryable"),
+        hasUncertainProviderToolOutcome: () => {
+          throw new Error(PRIVATE);
+        },
+      },
+    ],
+    ["final outcome aborted", { outcome: "aborted" }],
+    ["final outcome success", { outcome: "success" }],
+    ["no recovery attempt", { providerRecoveryAttempts: 0 }],
+    ["no provider error", { providerError: undefined }],
+    ["retry aborted", { retryAborted: true }],
+    ["Stop", { userStopSignal: stopped }],
+    ["budget terminal", { budgetTerminal: () => true }],
+    ["local read stream error", () => ({ streamError: local })],
+    ["local read provider error", () => ({ providerError: local })],
+    ["wrapped local read", () => ({ providerError: wrappedLocal })],
+  ])("stays quiet after %s", async (_case, options) => {
+    const { terminal, base } = await settle(
+      typeof options === "function" ? options() : options,
+    );
+    expect(terminal).toStrictEqual(base);
+  });
+
+  // A text-only Pro paid DeepSeek leg on the paid 480k policy, sized by one
+  // estimator call and admitted by the real paid chain and real fit check.
+  const OVERSIZED = 9_876_543;
+  const paid = (estimate: number | undefined) => {
+    const estimateRecoveryContextTokens = jest.fn(
+      async (_messages: UIMessage[], _tools: unknown) => estimate,
+    );
+    const fits = jest.fn(fitsAgentRecoveryContext);
+    return {
+      estimateRecoveryContextTokens,
+      fits,
+      overrides: {
+        paidDeepSeekRoute: true,
+        getNextProviderDisconnectRetryModel: jest.fn(selectNextRetryModel),
+        fitsAgentRecoveryContext: fits,
+        estimateRecoveryContextTokens,
+        streamCtx: { tools: {} },
+        requestHasImages: false,
+        messagesNeedMaxVisionModel,
+        agentContextPolicy: "paid_480k",
+        trackedProvider: myProvider,
+        getFallbackSlugs,
+        mode: "agent",
+      },
+    };
+  };
+
+  it.each([
+    ["an unavailable estimate", undefined, "estimate_unavailable"],
+    ["an oversized estimate", OVERSIZED, "over_threshold"],
+  ] as const)(
+    "reports why a paid fit check ended the chain after %s",
+    async (_case, estimate, reason) => {
+      const { estimateRecoveryContextTokens, fits, overrides } = paid(estimate);
+      const { terminal, base, getNextProviderDisconnectRetryModel } =
+        await settle(overrides);
+      expect(getNextProviderDisconnectRetryModel).toHaveBeenCalledTimes(1);
+      expect(getNextProviderDisconnectRetryModel).toHaveReturnedWith(undefined);
+      expect(estimateRecoveryContextTokens).toHaveBeenCalledTimes(1);
+      // Text-only: Ergo first, then Grok 4.6 on Bedrock, both refused.
+      expect(
+        fits.mock.calls.map(([args]) => args.requiredContextTokens),
+      ).toEqual([estimate, estimate]);
+      expect(fits.mock.results.map(({ value }) => value)).toEqual([
+        false,
+        false,
+      ]);
+      expect(terminal).toStrictEqual({
+        ...base,
+        retry_continuation_v1: "no_next_model",
+        retry_uncertain_tool_outcome_v1: false,
+        retry_paid_context_v1: reason,
+      });
+      const serialized = JSON.stringify(terminal);
+      for (const raw of [String(OVERSIZED), MAX_ERGO_MODEL_KEY, "bedrock"])
+        expect(serialized).not.toContain(raw);
+    },
+  );
+
+  it("omits the paid fit reason when the paid chain ends without a fit check", async () => {
+    // A failed Grok 4.6 Bedrock leg is the end of the paid chain.
+    const { estimateRecoveryContextTokens, fits, overrides } = paid(OVERSIZED);
+    const { terminal, base, getNextProviderDisconnectRetryModel } =
+      await settle({ ...overrides, retryModel: GROK_4_6_BEDROCK_MODEL_KEY });
+    expect(getNextProviderDisconnectRetryModel).toHaveBeenCalledTimes(1);
+    expect(estimateRecoveryContextTokens).toHaveBeenCalledTimes(1);
+    expect(fits).not.toHaveBeenCalled();
+    expect(terminal).toStrictEqual({
+      ...base,
+      retry_continuation_v1: "no_next_model",
+      retry_uncertain_tool_outcome_v1: false,
+    });
+  });
+
+  it("omits the paid fit reason when no continuation reaches the selector", async () => {
+    const { estimateRecoveryContextTokens, fits, overrides } = paid(OVERSIZED);
+    const { terminal, base, getNextProviderDisconnectRetryModel } =
+      await settle({ ...overrides, retryMessages: assistant(text) });
+    expect(getNextProviderDisconnectRetryModel).not.toHaveBeenCalled();
+    expect(estimateRecoveryContextTokens).not.toHaveBeenCalled();
+    expect(fits).not.toHaveBeenCalled();
+    expect(terminal).toStrictEqual({
+      ...base,
+      retry_continuation_v1: "missing_step_boundary",
+      retry_uncertain_tool_outcome_v1: false,
+    });
+  });
+
+  it.each([
+    ["final outcome success", { outcome: "success" }],
+    ["no recovery attempt", { providerRecoveryAttempts: 0 }],
+    ["retry aborted", { retryAborted: true }],
+    ["Stop", { userStopSignal: stopped }],
+    ["budget terminal", { budgetTerminal: () => true }],
+    ["local read provider error", () => ({ providerError: local })],
+  ])(
+    "keeps a refused paid fit check quiet after %s",
+    async (_case, options) => {
+      const { estimateRecoveryContextTokens, overrides } = paid(OVERSIZED);
+      const { terminal, base } = await settle({
+        ...overrides,
+        ...(typeof options === "function" ? options() : options),
+      });
+      expect(
+        estimateRecoveryContextTokens.mock.calls.length,
+      ).toBeLessThanOrEqual(1);
+      expect(terminal).toStrictEqual(base);
+    },
+  );
 });

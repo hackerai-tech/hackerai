@@ -27,6 +27,8 @@ export type NewPayerModelFailure =
   "content_filter" | "output_limit" | "invalid_output" | "provider_error";
 
 export type NewPayerModelCompletion = {
+  /** Scheduled review only, retained when a fallback succeeds or fails. */
+  primaryFailure?: NewPayerModelFailure;
   /** Sum of the charges OpenRouter reported; absent when none was. */
   providerReportedUsd?: number;
 } & (
@@ -63,7 +65,8 @@ type ClassificationOptions = {
   schema: z.ZodType;
   maxOutputTokens: number;
   maxRetries: number;
-  acceptParsedLength?: boolean;
+  /** The scheduled review and its paired comparison use the same answer checks. */
+  scheduledReview?: boolean;
   abortSignal?: AbortSignal;
 };
 
@@ -110,8 +113,20 @@ async function attempt(
     finishReason = result.finishReason;
     providerReportedUsd ??= getProviderUsageRawModelCost(result.usage.raw);
     if (finishReason === "content-filter") return failed("content_filter");
-    if (finishReason === "length" && !options.acceptParsedLength)
+    if (finishReason === "length" && !options.scheduledReview)
       return failed("output_limit");
+    // Validate before choosing the route. An object returned at the output
+    // limit can still be incomplete and should qualify for the fallback.
+    // Evidence quality is checked later and never causes a second opinion.
+    if (options.scheduledReview) {
+      if (finishReason === "error") return failed("provider_error");
+      const parsed = options.schema.safeParse(result.output);
+      if (!parsed.success)
+        return failed(
+          finishReason === "length" ? "output_limit" : "invalid_output",
+        );
+      return { answer: parsed.data, providerReportedUsd };
+    }
     return { answer: result.output, providerReportedUsd };
   } catch (error) {
     const structured = NoObjectGeneratedError.isInstance(error);
@@ -169,6 +184,9 @@ async function classifyWithFallback(
 
   const fallback = await attempt(prompt, {
     ...options,
+    // Give the recovery request room for reasoning and the structured
+    // answer. The primary and paired comparison keep their original cap.
+    maxOutputTokens: options.scheduledReview ? 16_384 : options.maxOutputTokens,
     modelKey: DEEPSEEK_1017_MODEL_KEY,
     providerOptions: NEW_PAYER_FALLBACK_PROVIDER_OPTIONS,
     maxRetries: 0,
@@ -177,7 +195,10 @@ async function classifyWithFallback(
     primary.providerReportedUsd,
     fallback.providerReportedUsd,
   );
-  return withRoute({ ...fallback, providerReportedUsd }, "deepseek");
+  return {
+    ...withRoute({ ...fallback, providerReportedUsd }, "deepseek"),
+    ...(options.scheduledReview ? { primaryFailure: primary.failure } : {}),
+  };
 }
 
 function withRoute(
@@ -198,7 +219,7 @@ export const classifyNewPayerReview: ClassifyNewPayerPrompt = (prompt) =>
     schema: newPayerReviewSchema,
     maxOutputTokens: NEW_PAYER_REVIEW_MAX_OUTPUT_TOKENS,
     maxRetries: 1,
-    acceptParsedLength: true,
+    scheduledReview: true,
     fallbackOn: "any_failure",
   });
 
@@ -217,7 +238,7 @@ export const createNewPayerShadowReviewClassifier =
         schema: newPayerReviewSchema,
         maxOutputTokens: NEW_PAYER_REVIEW_MAX_OUTPUT_TOKENS,
         maxRetries: 0,
-        acceptParsedLength: true,
+        scheduledReview: true,
         abortSignal,
         modelKey: DEEPSEEK_1017_MODEL_KEY,
         providerOptions: NEW_PAYER_FALLBACK_PROVIDER_OPTIONS,

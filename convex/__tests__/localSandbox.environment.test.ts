@@ -470,6 +470,14 @@ it("preserves legacy fallback, scoped freshness, and anonymous/cross-user denial
   ).rejects.toThrow();
 });
 
+it("caps unbounded connectionIds in getConnectionHeartbeats to 50 unique entries", async () => {
+  const { ctx, readTables } = fixture();
+  const ids = Array.from({ length: 80 }, (_, i) => `conn-${i}`);
+  await handler(getConnectionHeartbeats)(ctx, { connectionIds: ids });
+  // Each missing ID queries heartbeats + connections = 2 reads; 50 capped IDs = 100 reads (not 160).
+  expect(readTables.length).toBe(100);
+});
+
 it("token refresh and repeated CLI readiness update freshness without changing stable metadata", async () => {
   const { ctx, rows } = fixture();
   const { connectionId } = await handler(connect)(ctx, {

@@ -100,6 +100,7 @@ import {
 import { hostRecoversSession, type ConnectionInfo } from "./sandbox-types";
 import {
   buildPosixCurlUploadCommand,
+  desktopUploadConnectEvidence,
   desktopUploadEvidence,
   type DesktopUploadHttp,
   getUploadFailureDiagnostics,
@@ -359,15 +360,40 @@ interface FileProbeSenderState {
   fileRequestId: string | null;
   dispatchEntered: boolean;
   publicationStarted: boolean;
+  startedAt?: number;
+  responseWaitStart?: "lt_1s" | "lt_2s" | "gte_2s";
   responseWaitTransport?: "operation_channel" | "shared_connection";
   frozen: boolean;
+}
+
+function fileProbeTime(): number | undefined {
+  try {
+    const now = performance.now();
+    return Number.isFinite(now) ? now : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function noteFileProbe(
   probe: FileProbeSenderState | undefined,
   update: Partial<Omit<FileProbeSenderState, "frozen">>,
 ): void {
-  if (probe && !probe.frozen) Object.assign(probe, update);
+  if (!probe || probe.frozen) return;
+  if (
+    update.responseWaitTransport === "operation_channel" &&
+    probe.startedAt !== undefined
+  ) {
+    // How much of the shared three-second deadline elapsed before the sender
+    // began waiting for a reply? This says nothing about native execution.
+    const now = fileProbeTime();
+    if (now !== undefined && now >= probe.startedAt) {
+      const elapsed = now - probe.startedAt;
+      probe.responseWaitStart =
+        elapsed < 1000 ? "lt_1s" : elapsed < 2000 ? "lt_2s" : "gte_2s";
+    }
+  }
+  Object.assign(probe, update);
 }
 
 type HttpClient = "curl" | "wget" | "powershell";
@@ -791,6 +817,35 @@ function desktopSetupProbeFields(probe: unknown) {
   };
 }
 
+// A returning host can only report retention for commands it was asked
+// about. Join to native settlements without adding IDs to the rejection.
+function reportUnreconciledSetup(
+  runId: string | undefined,
+  commandId: string,
+  setupProbe: DesktopSetupProbe | undefined,
+  namedInChallenge: boolean | undefined,
+) {
+  try {
+    if (
+      typeof namedInChallenge !== "boolean" ||
+      typeof runId !== "string" ||
+      !/^run_[a-z0-9]{20,40}$/.test(runId)
+    )
+      return;
+    const probe = desktopSetupProbeFields(setupProbe);
+    if (!probe.desktop_setup_probe_v1) return;
+    phLogger.info("desktop_setup_unreconciled", {
+      diagnostic_version: 1,
+      trigger_run_id: runId,
+      command_sha256: createHash("sha256").update(commandId).digest("hex"),
+      ...probe,
+      named_in_challenge: namedInChallenge,
+    });
+  } catch {
+    // Diagnostics must not interrupt reconciliation of other commands.
+  }
+}
+
 /** Fixed labels only; never the arbitrary status itself. */
 export type DeliveredExitCategory =
   "exit_1" | "exit_2" | "exit_126" | "exit_127" | "other_nonzero";
@@ -1026,6 +1081,7 @@ export class CentrifugoSandbox extends EventEmitter {
     const controller = new AbortController();
     // Dispatch begins with path resolution; the deadline covers every phase.
     const sender: FileProbeSenderState = {
+      startedAt: fileProbeTime(),
       phase: "path_resolution",
       fileRequestId: null,
       dispatchEntered: false,
@@ -1151,6 +1207,9 @@ export class CentrifugoSandbox extends EventEmitter {
                   sender.responseWaitTransport && {
                     sender_response_wait_transport:
                       sender.responseWaitTransport,
+                    ...(sender.responseWaitStart && {
+                      sender_response_wait_start_v1: sender.responseWaitStart,
+                    }),
                   }),
                 // The sender did not see readiness. The request UUID digest
                 // lets operators join this to an exact receiver receipt.
@@ -1868,11 +1927,21 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           resumeOutput: () => {
             void sendOutputCursor("command_output_resume", true);
           },
-          abandon: () => {
+          abandon: (namedInChallenge) => {
             if (settled) return;
             settled = true;
             cleanup("unreconciled");
             reject(new Error(DESKTOP_OUTPUT_UNRECONCILED_MESSAGE));
+            if (
+              commandOrigin === "sandbox_setup" &&
+              this.connectionInfo.isDesktop === true
+            )
+              reportUnreconciledSetup(
+                this.triggerRunId,
+                commandId,
+                setupProbe,
+                namedInChallenge,
+              );
           },
         };
         let registration: PublishedOperationRegistration | undefined;
@@ -4724,6 +4793,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               http_client: httpClient,
               ...(httpClient === "curl"
                 ? getUploadFailureDiagnostics(uploadUrl, result.stderr)
+                : {}),
+              ...(result.exitCode === 7 &&
+              this.connectionInfo.isDesktop === true &&
+              (route === "windows_cmd_curl" || route === "windows_bash_curl")
+                ? desktopUploadConnectEvidence(uploadUrl, result.stderr)
                 : {}),
               exit_code: Number.isSafeInteger(result.exitCode)
                 ? result.exitCode

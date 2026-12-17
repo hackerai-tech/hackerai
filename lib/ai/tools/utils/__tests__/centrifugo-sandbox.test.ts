@@ -44,7 +44,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { CentrifugoSandbox, parseSandboxMessage } from "../centrifugo-sandbox";
+import {
+  CentrifugoSandbox,
+  DESKTOP_OUTPUT_UNRECONCILED_MESSAGE,
+  parseSandboxMessage,
+} from "../centrifugo-sandbox";
 import { createCentrifugoPtyHandle } from "../centrifugo-pty-adapter";
 import { estimateRelayPayloadBytes } from "@/lib/centrifugo/traffic";
 import * as relayTraffic from "@/lib/centrifugo/traffic";
@@ -808,47 +812,47 @@ describe("CentrifugoSandbox", () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  describe("a fragmented command whose host becomes unverified mid-publication", () => {
-    /** The run's live readiness, opened, closed and failed by the test. */
-    function controllableGate() {
-      let ready = true;
-      const waiters = new Set<{
-        resolve: () => void;
-        reject: (error: unknown) => void;
-      }>();
-      return {
-        gate: {
-          isReady: () => ready,
-          waitUntilReady: (signal?: AbortSignal) =>
-            new Promise<void>((resolve, reject) => {
-              const waiter = { resolve, reject };
-              waiters.add(waiter);
-              signal?.addEventListener(
-                "abort",
-                () => {
-                  waiters.delete(waiter);
-                  reject(signal.reason);
-                },
-                { once: true },
-              );
-            }),
-          reportUncertainExecution: jest.fn(),
-        },
-        close: () => {
-          ready = false;
-        },
-        open: () => {
-          ready = true;
-          for (const waiter of [...waiters]) waiter.resolve();
-          waiters.clear();
-        },
-        fail: (error: Error) => {
-          for (const waiter of [...waiters]) waiter.reject(error);
-          waiters.clear();
-        },
-      };
-    }
+  /** The run's live readiness, opened, closed and failed by the test. */
+  function controllableGate() {
+    let ready = true;
+    const waiters = new Set<{
+      resolve: () => void;
+      reject: (error: unknown) => void;
+    }>();
+    return {
+      gate: {
+        isReady: () => ready,
+        waitUntilReady: (signal?: AbortSignal) =>
+          new Promise<void>((resolve, reject) => {
+            const waiter = { resolve, reject };
+            waiters.add(waiter);
+            signal?.addEventListener(
+              "abort",
+              () => {
+                waiters.delete(waiter);
+                reject(signal.reason);
+              },
+              { once: true },
+            );
+          }),
+        reportUncertainExecution: jest.fn(),
+      },
+      close: () => {
+        ready = false;
+      },
+      open: () => {
+        ready = true;
+        for (const waiter of [...waiters]) waiter.resolve();
+        waiters.clear();
+      },
+      fail: (error: Error) => {
+        for (const waiter of [...waiters]) waiter.reject(error);
+        waiters.clear();
+      },
+    };
+  }
 
+  describe("a fragmented command whose host becomes unverified mid-publication", () => {
     /** Starts a large Desktop command and holds its first fragment's publish. */
     async function publishFirstFragment() {
       const sandbox = new CentrifugoSandbox(
@@ -3175,6 +3179,7 @@ describe("CentrifugoSandbox", () => {
             sender_dispatch_entered: true,
             sender_publication_started: true,
             sender_response_wait_transport: "operation_channel",
+            sender_response_wait_start_v1: "lt_1s",
           },
         },
       ])(
@@ -3914,10 +3919,12 @@ describe("CentrifugoSandbox", () => {
           generatedId = requestId,
           operationChannels = true,
           stall,
+          readyAt,
         }: {
           generatedId?: string;
           operationChannels?: boolean;
           stall?: () => () => void;
+          readyAt?: number;
         }) => {
           crypto.randomUUID = jest.fn(() => generatedId) as any;
           const release = stall?.();
@@ -3927,7 +3934,17 @@ describe("CentrifugoSandbox", () => {
           const reply = mockSubscriptions[0];
           reply.emit("subscribed");
           await jest.advanceTimersByTimeAsync(0);
-          await jest.advanceTimersByTimeAsync(3000);
+          if (readyAt !== undefined) {
+            await jest.advanceTimersByTimeAsync(readyAt);
+            reply.emit("publication", {
+              data: { type: "operation_ready", requestId: generatedId },
+            });
+          }
+          // The deadline is unchanged whenever readiness arrives.
+          await jest.advanceTimersByTimeAsync(2999 - (readyAt ?? 0));
+          expect(mirrored()).toEqual([]);
+          await jest.advanceTimersByTimeAsync(1);
+          if (readyAt !== undefined) expect(mirrored()).toHaveLength(1);
           release?.();
           // The existing 5s readiness timer is released after the probe.
           await jest.advanceTimersByTimeAsync(5000);
@@ -3997,6 +4014,66 @@ describe("CentrifugoSandbox", () => {
           ]);
           expect(JSON.stringify(emitLog.mock.calls)).not.toContain(requestId);
         });
+
+        it("keeps the timeout and omits timing if the clock fails", async () => {
+          const clock = jest
+            .spyOn(performance, "now")
+            .mockImplementation(() => {
+              throw new Error("clock unavailable");
+            });
+          try {
+            await expireProbe({ readyAt: 1500 });
+            expect(fileStatPublishes()).toBe(1);
+            expect(mirrored().map((entry) => entry.attributes)).toEqual([
+              {
+                ...timeoutAttributes,
+                sender_phase: "response_wait",
+                sender_publication_started: true,
+                sender_response_wait_transport: "operation_channel",
+              },
+            ]);
+          } finally {
+            clock.mockRestore();
+          }
+        });
+
+        it.each([
+          [999, "lt_1s"],
+          [1000, "lt_2s"],
+          [1999, "lt_2s"],
+          [2000, "gte_2s"],
+          [2999, "gte_2s"],
+        ])(
+          "buckets readiness at %ims into the operation channel wait start",
+          async (readyAt, bucket) => {
+            await expireProbe({ readyAt });
+
+            expect(fileStatPublishes()).toBe(1);
+            expect(mirrored()).toEqual([
+              {
+                level: "warn",
+                event: "desktop_file_capability_probe",
+                body: "desktop_file_capability_probe",
+                attributes: {
+                  ...timeoutAttributes,
+                  sender_phase: "response_wait",
+                  sender_publication_started: true,
+                  sender_response_wait_transport: "operation_channel",
+                  sender_response_wait_start_v1: bucket,
+                },
+              },
+            ]);
+            // OTLP-only bucket; the console receipt keeps its fields.
+            expect(probeRecords()).toEqual([
+              expect.not.objectContaining({
+                sender_response_wait_start_v1: expect.anything(),
+              }),
+            ]);
+            const exported = JSON.stringify(emitLog.mock.calls);
+            expect(exported).not.toContain(requestId);
+            expect(exported).not.toContain(requestSha256);
+          },
+        );
 
         it.each([
           {
@@ -11974,6 +12051,178 @@ describe("CentrifugoSandbox", () => {
       expect((sandbox as any).httpClient).toBeNull();
     });
 
+    describe("unreconciled Desktop setup commands on an Agent run", () => {
+      const EVENT = "desktop_setup_unreconciled";
+      const unreconciled = () =>
+        info.mock.calls.filter(([name]) => name === EVENT);
+      /** Publishes the real curl probe on a gated run, then abandons it. */
+      async function abandonCurlDiscovery(
+        namedInChallenge: boolean,
+        runId = RECEIPT_RUN_ID,
+      ) {
+        crypto.randomUUID = jest.fn(() => RECEIPT_COMMAND_ID) as any;
+        const { sandbox, commands } = sandboxFor(
+          true,
+          "linux",
+          (command) => command === CURL_PROBE,
+          false,
+          runId,
+        );
+        Object.assign(sandbox, {
+          httpClient: null,
+          httpClientProbePositive: undefined,
+        });
+        sandbox.setDispatchGate(controllableGate().gate);
+        const seen = mockSubscriptions.length;
+        const pending = sandbox.files.downloadFromUrl(URL, DEST).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        await jest.advanceTimersByTimeAsync(0);
+        expect(mockSubscriptions).toHaveLength(seen + 1);
+        const reply = mockSubscriptions.at(-1)!;
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        expect(reply.publish).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "command", command: CURL_PROBE }),
+        );
+
+        sandbox.getPublishedCommands()[0].abandon(namedInChallenge);
+        const failure = await pending;
+        // Past any setup retry delay or later discovery probe.
+        await jest.advanceTimersByTimeAsync(10_000);
+        expect(failure).toMatchObject({
+          message: DESKTOP_OUTPUT_UNRECONCILED_MESSAGE,
+          executionOutcome: "unknown",
+          retryable: false,
+        });
+        expect(commands.slice(commands.indexOf(CURL_PROBE))).toEqual([
+          CURL_PROBE,
+        ]);
+        expect(
+          reply.publish.mock.calls.filter(([sent]) => sent.type === "command"),
+        ).toHaveLength(1);
+        return failure;
+      }
+
+      it.each([true, false])(
+        "records one digest-only receipt and keeps the original failure (named in challenge: %s)",
+        async (namedInChallenge) => {
+          const failure = await abandonCurlDiscovery(namedInChallenge);
+          expect(unreconciled()).toEqual([
+            [
+              EVENT,
+              {
+                diagnostic_version: 1,
+                trigger_run_id: RECEIPT_RUN_ID,
+                command_sha256: RECEIPT_COMMAND_SHA256,
+                desktop_setup_probe_v1: "curl_detection",
+                named_in_challenge: namedInChallenge,
+              },
+            ],
+          ]);
+
+          // A failing logger changes neither the outcome nor its dispatch.
+          info.mockImplementation((name: string) => {
+            if (name === EVENT) throw new Error("logger unavailable");
+          });
+          const despiteLogger = await abandonCurlDiscovery(namedInChallenge);
+          expect(unreconciled()).toHaveLength(2);
+          expect(despiteLogger).toEqual(failure);
+          expect(getAttachmentDownloadFailureContext(despiteLogger)).toEqual(
+            getAttachmentDownloadFailureContext(failure),
+          );
+        },
+      );
+
+      it("records nothing for a run without a valid trigger run ID", async () => {
+        await abandonCurlDiscovery(true, "run-probe-test");
+        expect(unreconciled()).toEqual([]);
+      });
+
+      it.each([
+        [
+          "a native file_read request path",
+          true,
+          true,
+          {
+            desktop_path_conversion_source_v1: "file_request_path",
+            desktop_file_request_type_v1: "file_read",
+          },
+        ],
+        [
+          "a shell read path",
+          false,
+          false,
+          { desktop_path_conversion_source_v1: "shell_path" },
+        ],
+      ] as const)(
+        "adds only fixed path conversion labels for %s on Windows",
+        async (_case, files, namedInChallenge, labels) => {
+          crypto.randomUUID = jest.fn(() => RECEIPT_COMMAND_ID) as any;
+          const convert = "/usr/bin/cygpath -w -- '/tmp/PRIVATE_FILE.txt'";
+          const { sandbox, commands } = sandboxFor(
+            true,
+            "win32",
+            (command) => command === convert,
+            false,
+            RECEIPT_RUN_ID,
+          );
+          Object.assign(sandbox, { shellKind: "bash" });
+          (sandbox as any).connectionInfo.capabilities = { files };
+          sandbox.setDispatchGate(controllableGate().gate);
+          const seen = mockSubscriptions.length;
+          const pending = sandbox.files.read("/tmp/PRIVATE_FILE.txt").then(
+            () => null,
+            (error: unknown) => error,
+          );
+          await jest.advanceTimersByTimeAsync(0);
+          const reply = mockSubscriptions.at(-1)!;
+          reply.emit("subscribed");
+          await jest.advanceTimersByTimeAsync(0);
+          expect(reply.publish).toHaveBeenCalledWith(
+            expect.objectContaining({ type: "command", command: convert }),
+          );
+
+          sandbox.getPublishedCommands()[0].abandon(namedInChallenge);
+          const failure = await pending;
+          await jest.advanceTimersByTimeAsync(10_000);
+          // The rejection is the abandoned conversion's own; nothing reruns it
+          // or falls through to the file request or shell read.
+          expect(failure).toMatchObject({
+            message: DESKTOP_OUTPUT_UNRECONCILED_MESSAGE,
+          });
+          expect(commands).toEqual([convert]);
+          expect(mockSubscriptions).toHaveLength(seen + 1);
+          expect(reply.publish.mock.calls.map(([sent]) => sent.type)).toEqual(
+            expect.not.arrayContaining([expect.stringMatching(/^file_/)]),
+          );
+          expect(
+            reply.publish.mock.calls.filter(
+              ([sent]) => sent.type === "command",
+            ),
+          ).toHaveLength(1);
+
+          expect(unreconciled()).toStrictEqual([
+            [
+              EVENT,
+              {
+                diagnostic_version: 1,
+                trigger_run_id: RECEIPT_RUN_ID,
+                command_sha256: RECEIPT_COMMAND_SHA256,
+                desktop_setup_probe_v1: "path_conversion",
+                ...labels,
+                named_in_challenge: namedInChallenge,
+              },
+            ],
+          ]);
+          expect(JSON.stringify(unreconciled())).not.toMatch(
+            /cygpath|PRIVATE|conversion_(?:file_read|shell)/,
+          );
+        },
+      );
+    });
+
     it.each([
       ["negative lookups", true, [notFound, notFound]],
       ["wrapped stop text", true, [errorFrame(`${STOP} PRIVATE`)]],
@@ -14525,6 +14774,146 @@ describe("CentrifugoSandbox", () => {
         }
       },
     );
+
+    describe("Windows upload connect", () => {
+      const url =
+        "https://storage.example.com/private-key?X-Amz-Signature=secret";
+      const refused =
+        "curl: (7) Failed to connect to storage.example.com port 443 after 2040 ms: Connection refused\r\n";
+      const commandFailed = {
+        level: "warn",
+        event: "sandbox_file_upload_command_failed",
+        sandbox_type: "desktop",
+        platform: "windows",
+        http_client: "curl",
+        exit_code: 7,
+      };
+      const curlEvent = {
+        ...commandFailed,
+        upload_reported_http_status: null,
+        upload_reported_storage_code: null,
+        upload_storage_diagnostic_present: false,
+        upload_signature_age_ms: null,
+        upload_signature_ttl_ms: null,
+        upload_signature_remaining_ms: null,
+      };
+
+      // One upload through the real files.uploadToUrl; returns its only warning.
+      const failUpload = async (
+        stderr: string,
+        {
+          desktop = true,
+          cmd = false,
+          platform = "win32",
+          client = "curl",
+          exitCode = 7,
+        } = {},
+      ) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const { sandbox } = cmd
+          ? createWindowsCmdSandbox()
+          : createWindowsBashSandbox();
+        (sandbox as any).connectionInfo.isDesktop = desktop;
+        (sandbox as any).connectionInfo.osInfo.platform = platform;
+        (sandbox as any).httpClient = client;
+        jest
+          .spyOn(sandbox as any, "preparePowerShellCommand")
+          .mockResolvedValue({
+            command: "prepared upload",
+            cleanup: jest.fn().mockResolvedValue(undefined),
+          });
+        const run = jest.fn(async () => ({
+          stdout: `private stdout ${url}`,
+          stderr,
+          exitCode,
+        }));
+        (sandbox as any).commands.run = run;
+        try {
+          const error = await sandbox.files
+            .uploadToUrl("C:\\private\\report-secret.txt", url, "text/plain")
+            .catch((caught: Error & { exitCode?: number }) => caught);
+          // The upload itself is the only command: no connectivity probe.
+          expect(run).toHaveBeenCalledTimes(1);
+          expect(warn).toHaveBeenCalledTimes(1);
+          const serialized = warn.mock.calls[0][1] as string;
+          return { error, serialized, event: JSON.parse(serialized) };
+        } finally {
+          warn.mockRestore();
+        }
+      };
+
+      it("recognizes the Windows cmd curl route too", async () => {
+        const { event } = await failUpload(refused, { cmd: true });
+        expect(event).toEqual({
+          ...curlEvent,
+          desktop_upload_connect_hint_v1: "refused",
+          desktop_upload_target_matches_v1: true,
+        });
+      });
+
+      it.each([
+        [
+          "refused",
+          refused,
+          {
+            desktop_upload_connect_hint_v1: "refused",
+            desktop_upload_target_matches_v1: true,
+          },
+        ],
+        [
+          "generic",
+          "curl: (7) Failed to connect to storage.example.com port 443 after 2040 ms: Could not connect to server\r\n",
+          {
+            desktop_upload_connect_hint_v1: "generic",
+            desktop_upload_target_matches_v1: true,
+          },
+        ],
+        [
+          "proxy",
+          "curl: (7) Failed to connect to proxy.example.com port 8080 after 2040 ms: Connection refused\r\n",
+          {
+            desktop_upload_connect_hint_v1: "refused",
+            desktop_upload_target_matches_v1: false,
+          },
+        ],
+        [
+          "unparseable",
+          `private stderr C:\\private\\report-secret.txt ${url}`,
+          { desktop_upload_connect_hint_v1: "unclassified" },
+        ],
+      ])(
+        "labels Desktop curl exit 7 (%s) and keeps the failure",
+        async (_, stderr, fields) => {
+          const { error, serialized, event } = await failUpload(stderr);
+          const local = await failUpload(stderr, { desktop: false });
+
+          expect(event).toEqual({ ...curlEvent, ...fields });
+          expect(local.event).toEqual({ ...curlEvent, sandbox_type: "local" });
+          expect(error).toBeInstanceOf(Error);
+          expect(error).toMatchObject({
+            message: local.error.message,
+            exitCode: 7,
+          });
+          expect(serialized).not.toMatch(
+            /private|secret|example|8080|443|2040|Connection|Could not|Amz/,
+          );
+        },
+      );
+
+      it.each([
+        ["POSIX", { platform: "linux" }, { ...curlEvent, platform: "posix" }],
+        [
+          "PowerShell",
+          { client: "powershell" },
+          { ...commandFailed, http_client: "powershell" },
+        ],
+        ["exit 26", { exitCode: 26 }, { ...curlEvent, exit_code: 26 }],
+      ])("adds no connect fields for %s", async (_, options, expected) => {
+        const { error, event } = await failUpload(refused, options);
+        expect(event).toEqual(expected);
+        expect(error).toMatchObject({ exitCode: expected.exit_code });
+      });
+    });
 
     it.each([6, 28, 35, 124, -1])(
       "measures connectivity once across concurrent failed uploads (exit %s)",

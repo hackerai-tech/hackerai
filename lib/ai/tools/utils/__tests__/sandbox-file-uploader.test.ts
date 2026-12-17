@@ -1258,6 +1258,46 @@ describe("uploadSandboxFileToConvex", () => {
     );
   });
 
+  test("rejects POSIX non-regular files (directories/FIFOs) via exit 67 and checks broken symlinks via -e", async () => {
+    const sandbox = makeSandbox(0);
+    (sandbox.commands.run as jest.Mock).mockImplementation(
+      async (command: string) => {
+        if (command.includes("stat -Lc%s")) {
+          expect(command).toContain("if [ ! -e ");
+          expect(command).not.toContain("&& [ ! -L ");
+          expect(command).toContain("if [ ! -f ");
+          expect(command).toContain("exit 67");
+          return { stdout: "", stderr: "", exitCode: 67 };
+        }
+        return { stdout: "", stderr: "", exitCode: 0 };
+      },
+    );
+
+    await expect(
+      uploadSandboxFileToConvex({
+        sandbox: sandbox as any,
+        userId: "u1",
+        fullPath: "/workspace/output-dir",
+      }),
+    ).rejects.toThrow(
+      "Cannot upload /workspace/output-dir: not a regular file",
+    );
+    expect(mockGenerateS3UploadUrl).not.toHaveBeenCalled();
+  });
+
+  test("passes --connect-timeout 15 on POSIX curl uploads", async () => {
+    const sandbox = makeSandbox(42, true);
+    await uploadSandboxFileToConvex({
+      sandbox: sandbox as any,
+      userId: "u1",
+      fullPath: "/workspace/report.txt",
+    });
+    const uploadCmd = (sandbox.commands.run as jest.Mock).mock.calls
+      .map(([cmd]) => String(cmd))
+      .find((cmd) => cmd.includes("curl -fsSL -X PUT"));
+    expect(uploadCmd).toContain("--connect-timeout 15");
+  });
+
   test("rejects unsafe Windows size fallback paths before running cmd.exe fallback", async () => {
     const sandbox = makeSandbox(0, false, true);
     (sandbox.commands.run as jest.Mock).mockImplementation(

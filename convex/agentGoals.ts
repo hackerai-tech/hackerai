@@ -573,13 +573,43 @@ export const finish = mutation({
       if (source?.chat_id === args.chatId && source.role === "assistant")
         runMessages.push(source);
     }
-    const priorMessages: { runId: string; message: Doc<"messages"> }[] = [];
+    const rawEvidence = (
+      args.judgment?.evidence ??
+      goal.checkpoint?.evidence ??
+      []
+    ).slice(0, 8);
+    const neededPriorRunIds = new Set(
+      rawEvidence.filter((e) => e.runId !== args.runId).map((e) => e.runId),
+    );
+    const priorSourcesToLoad: { runId: string; messageId: string }[] = [];
+    const seenPriorSourceKeys = new Set<string>();
     for (const source of evidenceSources) {
-      if (source.runId === args.runId) continue;
-      const saved = await ctx.db
-        .query("messages")
-        .withIndex("by_message_id", (q) => q.eq("id", source.messageId))
-        .unique();
+      if (!neededPriorRunIds.has(source.runId)) continue;
+      const key = `${source.runId}:${source.messageId}`;
+      if (seenPriorSourceKeys.has(key)) continue;
+      seenPriorSourceKeys.add(key);
+      priorSourcesToLoad.push(source);
+    }
+    const uniquePriorMessageIds = [
+      ...new Set(priorSourcesToLoad.map((source) => source.messageId)),
+    ];
+    const priorMessagesById = new Map<string, Doc<"messages"> | null>(
+      await Promise.all(
+        uniquePriorMessageIds.map(
+          async (messageId) =>
+            [
+              messageId,
+              await ctx.db
+                .query("messages")
+                .withIndex("by_message_id", (q) => q.eq("id", messageId))
+                .unique(),
+            ] as const,
+        ),
+      ),
+    );
+    const priorMessages: { runId: string; message: Doc<"messages"> }[] = [];
+    for (const source of priorSourcesToLoad) {
+      const saved = priorMessagesById.get(source.messageId);
       if (
         saved?.chat_id === args.chatId &&
         saved.role === "assistant" &&
@@ -587,33 +617,27 @@ export const finish = mutation({
       )
         priorMessages.push({ runId: source.runId, message: saved });
     }
-    const verified = (
-      args.judgment?.evidence ??
-      goal.checkpoint?.evidence ??
-      []
-    )
-      .slice(0, 8)
-      .flatMap((e) => {
-        if (
-          !Number.isInteger(e.criterion) ||
-          e.criterion < 0 ||
-          e.criterion >= goal.criteria.length ||
-          !e.explanation.trim() ||
-          e.explanation.length > 1000 ||
-          e.toolCallId.length > 200
-        )
-          return [];
-        const candidates =
-          e.runId === args.runId
-            ? runMessages
-            : priorMessages
-                .filter((p) => p.runId === e.runId)
-                .map((p) => p.message);
-        const source = candidates.find((m) =>
-          m.parts?.some((p) => isGoalEvidencePart(p, e.toolCallId)),
-        );
-        return source ? [{ ...e, messageId: source.id }] : [];
-      });
+    const verified = rawEvidence.flatMap((e) => {
+      if (
+        !Number.isInteger(e.criterion) ||
+        e.criterion < 0 ||
+        e.criterion >= goal.criteria.length ||
+        !e.explanation.trim() ||
+        e.explanation.length > 1000 ||
+        e.toolCallId.length > 200
+      )
+        return [];
+      const candidates =
+        e.runId === args.runId
+          ? runMessages
+          : priorMessages
+              .filter((p) => p.runId === e.runId)
+              .map((p) => p.message);
+      const source = candidates.find((m) =>
+        m.parts?.some((p) => isGoalEvidencePart(p, e.toolCallId)),
+      );
+      return source ? [{ ...e, messageId: source.id }] : [];
+    });
     const evidence = mergeGoalEvidence(goal.evidence, verified);
     const responseEvidence =
       args.judgment?.verdict === "done" &&
@@ -772,12 +796,27 @@ export const evidenceForBackend = query({
     validateServiceKey(args.serviceKey);
     await owned(ctx, args.chatId, args.userId);
     const goal = await byChat(ctx, args.chatId);
+    const entries = goal?.evidence ?? [];
+    const uniqueMessageIds = [
+      ...new Set(entries.map((e) => e.messageId ?? e.runId)),
+    ];
+    const messagesById = new Map<string, Doc<"messages"> | null>(
+      await Promise.all(
+        uniqueMessageIds.map(
+          async (id) =>
+            [
+              id,
+              await ctx.db
+                .query("messages")
+                .withIndex("by_message_id", (q) => q.eq("id", id))
+                .unique(),
+            ] as const,
+        ),
+      ),
+    );
     const result = [];
-    for (const e of goal?.evidence ?? []) {
-      const message = await ctx.db
-        .query("messages")
-        .withIndex("by_message_id", (q) => q.eq("id", e.messageId ?? e.runId))
-        .unique();
+    for (const e of entries) {
+      const message = messagesById.get(e.messageId ?? e.runId);
       const part =
         message?.chat_id === args.chatId && message.role === "assistant"
           ? message.parts?.find((p) => isGoalEvidencePart(p, e.toolCallId))
@@ -804,32 +843,65 @@ export const retainedResultsForBackend = query({
     validateServiceKey(args.serviceKey);
     await owned(ctx, args.chatId, args.userId);
     const goal = await byChat(ctx, args.chatId);
-    const results = [];
-    for (const source of (goal?.evidenceSources ?? []).slice(-32)) {
+    const MAX_RETAINED_RESULTS = 64;
+    const sources = (goal?.evidenceSources ?? []).slice(-32);
+    const messageCache = new Map<string, Doc<"messages"> | null>();
+    const chunksNewestFirst: Array<
+      Array<{
+        runId: string;
+        toolCallId: string;
+        eligibleEvidence: boolean;
+        result: string;
+      }>
+    > = [];
+    let collected = 0;
+
+    // Walk newest-first and stop reading older assistant messages once we have
+    // at least 64 retained results, preserving chronological output order.
+    for (
+      let i = sources.length - 1;
+      i >= 0 && collected < MAX_RETAINED_RESULTS;
+      i--
+    ) {
+      const source = sources[i];
       if (source.runId === goal?.activeRunId) continue;
-      const message = await ctx.db
-        .query("messages")
-        .withIndex("by_message_id", (q) => q.eq("id", source.messageId))
-        .unique();
+      let message = messageCache.get(source.messageId);
+      if (message === undefined) {
+        message = await ctx.db
+          .query("messages")
+          .withIndex("by_message_id", (q) => q.eq("id", source.messageId))
+          .unique();
+        messageCache.set(source.messageId, message);
+      }
       if (
         message?.chat_id !== args.chatId ||
         message.role !== "assistant" ||
         (message.id !== source.runId && message.trigger_run_id !== source.runId)
       )
         continue;
+      const sourceResults = [];
       for (const part of message.parts ?? []) {
         if (
           typeof part?.toolCallId === "string" &&
           isGoalEvidencePart(part, part.toolCallId)
         )
-          results.push({
+          sourceResults.push({
             runId: source.runId,
             toolCallId: part.toolCallId,
             eligibleEvidence: true,
             result: serializeGoalEvidence(part),
           });
       }
+      if (sourceResults.length > 0) {
+        chunksNewestFirst.push(sourceResults);
+        collected += sourceResults.length;
+      }
     }
-    return results.slice(-64);
+
+    const results = [];
+    for (let i = chunksNewestFirst.length - 1; i >= 0; i--) {
+      results.push(...chunksNewestFirst[i]);
+    }
+    return results.slice(-MAX_RETAINED_RESULTS);
   },
 });

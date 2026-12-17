@@ -100,7 +100,7 @@ export interface PublishedDesktopCommand {
    * stays recorded as unknown. Called by the observer before readiness
    * resumes; it must not report back to the gate.
    */
-  abandon(): void;
+  abandon(namedInChallenge?: boolean): void;
 }
 
 /** A published execution whose outcome became unknown; content-free. */

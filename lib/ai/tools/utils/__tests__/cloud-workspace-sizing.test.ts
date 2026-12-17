@@ -223,6 +223,37 @@ describe("resuming an existing workspace", () => {
     );
   });
 
+  it.each([
+    ["at the selected size", standard],
+    ["with memory retained after a downgrade", performance],
+  ])(
+    "resumes a paused workspace %s without reading sizing state first",
+    async (_case, resources) => {
+      listed("paused", resources);
+      const resumed = workspace(resources);
+      const sizeStateReads = () =>
+        redis.hgetall.mock.calls.filter(
+          ([key]) => key === cloudWorkspaceSizeStateKey("sandbox-1"),
+        ).length;
+      let readsBeforeConnect: number | undefined;
+      api.connect.mockImplementation(async () => {
+        readsBeforeConnect = sizeStateReads();
+        return resumed;
+      });
+
+      await acquire();
+      await settled();
+
+      expect(readsBeforeConnect).toBe(0);
+      expect(api.connect).toHaveBeenCalledTimes(1);
+      expect(api.connect.mock.calls[0][1]).not.toHaveProperty("onResume");
+      // Memory observation still reads the state once connected.
+      expect(resumed.commands.run).toHaveBeenCalled();
+      expect(sizeStateReads()).toBe(1);
+      expect(getE2BSandboxBilledResources(resumed)).toEqual(standard);
+    },
+  );
+
   it("ignores legacy growth requests for a Standard workspace", async () => {
     hashes.set(cloudWorkspaceSizeStateKey("sandbox-1"), {
       grow_memory: 1,

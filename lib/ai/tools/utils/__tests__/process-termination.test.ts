@@ -91,3 +91,43 @@ it("retains the process when an exit error contains its PID", async () => {
     false,
   );
 });
+
+it.each(["4321 Z\n", "  4321 Z+\n", "4321 Zs\n"])(
+  "treats zombie process state as terminated (%j)",
+  async (stdout) => {
+    const run = jest
+      .fn()
+      .mockResolvedValue({ exitCode: 0, stdout, stderr: "" });
+    const localSandbox = {
+      sandboxKind: "centrifugo" as const,
+      commands: { run },
+    } as unknown as AnySandbox;
+    await expect(
+      verifyProcessTerminated(localSandbox, 4321, 1, 0),
+    ).resolves.toBe(true);
+    expect(run).toHaveBeenCalledWith("ps -p 4321 -o pid=,stat=", {
+      timeoutMs: 5000,
+      displayName: "",
+    });
+  },
+);
+
+it("treats active ps stat output as still running and bounds E2B requestTimeoutMs", async () => {
+  const run = jest.fn().mockResolvedValue({
+    exitCode: 0,
+    stdout: "4321 Sl\n",
+    stderr: "",
+  });
+  const e2bSandbox = {
+    jupyterUrl: "http://fake",
+    commands: { run },
+  } as unknown as AnySandbox;
+  await expect(verifyProcessTerminated(e2bSandbox, 4321, 1, 0)).resolves.toBe(
+    false,
+  );
+  expect(run).toHaveBeenCalledWith("ps -p 4321 -o pid=,stat=", {
+    timeoutMs: 5000,
+    requestTimeoutMs: 5000,
+    displayName: "",
+  });
+});

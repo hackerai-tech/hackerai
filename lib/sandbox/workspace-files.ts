@@ -151,6 +151,8 @@ export type WorkspaceAccessProgress = {
 /** Local list only: the failed reader result's own delivered exit label. */
 type LocalReaderExitDiagnostics = {
   readonly local_reader_delivered_exit_v1: DeliveredExitCategory;
+  readonly local_reader_exit_1_stderr_v1?:
+    "empty" | "python_traceback" | "xcode_select" | "other";
 };
 
 export class WorkspaceFileError extends Error {

@@ -192,6 +192,7 @@ export function useFileUrlCache(_messages?: ChatMessage[]) {
       };
 
       let urls: Record<string, string> = {};
+      let batchError: unknown = null;
       try {
         const result = await getFileUrlsBatchAction({
           fileIds: fileIds as Array<Id<"files">>,
@@ -199,10 +200,12 @@ export function useFileUrlCache(_messages?: ChatMessage[]) {
         if (result && typeof result === "object") urls = result;
       } catch (error) {
         if (scope.signal.aborted) return;
+        batchError = error;
         console.error("Failed to load image URLs:", error);
       }
       if (scope.signal.aborted) return;
 
+      const missingFileIds: string[] = [];
       for (const fileId of fileIds) {
         const request = scope.requests.get(fileId);
         if (!request || request.settled) continue;
@@ -210,15 +213,70 @@ export function useFileUrlCache(_messages?: ChatMessage[]) {
           deliver(fileId, urls[fileId]);
           continue;
         }
-        // Ask once more on its own; a null answer means the file is gone.
-        getFileUrlAction({ fileId: fileId as Id<"files"> }).then(
-          (url) => deliver(fileId, url),
-          (error) => {
-            if (!request.settled && !scope.signal.aborted)
-              request.reject(error);
-          },
-        );
+        missingFileIds.push(fileId);
       }
+      if (missingFileIds.length === 0) return;
+
+      const isConcurrencyOrAuthFailure = (error: unknown) => {
+        const message =
+          error instanceof Error
+            ? error.message
+            : typeof error === "string"
+              ? error
+              : "";
+        return /too many concurrent requests|unauthenticated|unauthorized/i.test(
+          message,
+        );
+      };
+
+      // Do not turn a Convex concurrency-limit or auth batch failure into a 50x
+      // individual-action storm.
+      if (batchError && isConcurrencyOrAuthFailure(batchError)) {
+        for (const fileId of missingFileIds) {
+          const request = scope.requests.get(fileId);
+          if (request && !request.settled && !scope.signal.aborted) {
+            request.reject(batchError);
+          }
+        }
+        return;
+      }
+
+      // Ask once more per missing file with bounded concurrency so transient
+      // batch failures recover cleanly without flooding Convex with 50 parallel
+      // actions.
+      const MAX_FALLBACK_CONCURRENCY = 4;
+      let cursor = 0;
+      let abortFallbackError: unknown = null;
+      const runFallbackWorker = async () => {
+        while (cursor < missingFileIds.length && !scope.signal.aborted) {
+          const fileId = missingFileIds[cursor++];
+          const request = scope.requests.get(fileId);
+          if (!request || request.settled) continue;
+          if (abortFallbackError) {
+            request.reject(abortFallbackError);
+            continue;
+          }
+          try {
+            const url = await getFileUrlAction({
+              fileId: fileId as Id<"files">,
+            });
+            deliver(fileId, url);
+          } catch (error) {
+            if (!request.settled && !scope.signal.aborted) {
+              request.reject(error);
+            }
+            if (isConcurrencyOrAuthFailure(error)) {
+              abortFallbackError = error;
+            }
+          }
+        }
+      };
+
+      const workerCount = Math.min(
+        MAX_FALLBACK_CONCURRENCY,
+        missingFileIds.length,
+      );
+      await Promise.all(Array.from({ length: workerCount }, runFallbackWorker));
     },
     [getFileUrlAction, getFileUrlsBatchAction, setCachedUrl],
   );

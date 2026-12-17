@@ -10,6 +10,7 @@ interface Observation {
   path: string;
   method: "GET" | "POST";
   active: boolean;
+  onBodySent?: () => void;
   request?: object;
   fields: Record<string, string | number | boolean>;
 }
@@ -95,8 +96,10 @@ export function registerServiceTransportObserver() {
   });
   subscribe("undici:request:bodySent", ({ request }) => {
     const observation = requests.get(request);
-    if (observation?.active && observation.request === request)
+    if (observation?.active && observation.request === request) {
       observation.fields.transport_observation = "request_body_sent";
+      observation.onBodySent?.();
+    }
   });
   subscribe("undici:request:headers", ({ request }) => {
     const observation = requests.get(request);
@@ -112,6 +115,7 @@ export function registerServiceTransportObserver() {
       // Only an exact opt-in selects GET; every existing caller remains POST.
       method: options?.method === "GET" ? "GET" : "POST",
       active: true,
+      onBodySent: options?.onBodySent,
       fields: { transport_observation: "no_request_event" },
     };
     return {

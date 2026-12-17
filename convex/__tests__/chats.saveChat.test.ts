@@ -422,6 +422,34 @@ describe("updateChat", () => {
       "chat-doc-1",
       expect.objectContaining({
         active_stream_id: undefined,
+        finish_reason: "stop",
+        last_run_finished_at: expect.any(Number),
+      }),
+    );
+  });
+
+  it("clears canceled_at when it is set on the chat", async () => {
+    const { updateChat } = await import("../chats");
+    const { ctx, patch } = makeCtx({
+      existingChat: {
+        _id: "chat-doc-1",
+        id: "chat-1",
+        user_id: "user-1",
+        active_stream_id: "stream-1",
+        canceled_at: 999,
+      },
+    });
+
+    await updateChat.handler(ctx, {
+      serviceKey: SERVICE_KEY,
+      chatId: "chat-1",
+      finishReason: "stop",
+    });
+
+    expect(patch).toHaveBeenCalledWith(
+      "chat-doc-1",
+      expect.objectContaining({
+        active_stream_id: undefined,
         canceled_at: undefined,
         finish_reason: "stop",
         last_run_finished_at: expect.any(Number),
@@ -536,12 +564,8 @@ describe("updateChat", () => {
       chatId: "chat-1",
       title: "Same title",
     });
-    const sameUpdate = sameTitleCtx.patch.mock.calls.at(-1)?.[1] as Record<
-      string,
-      unknown
-    >;
-    expect(sameUpdate).not.toHaveProperty("title");
-    expect(sameUpdate).not.toHaveProperty("update_time");
+    // No-op update skips both ctx.db.patch and finding_sources sync.
+    expect(sameTitleCtx.patch).not.toHaveBeenCalled();
 
     const newTitleCtx = makeCtx({
       existingChat: {

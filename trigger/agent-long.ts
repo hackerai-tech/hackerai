@@ -365,6 +365,7 @@ import {
   appendProviderEmptyResponseFailure,
   classifyAgentRetryFinalization,
   emptyRetryOutputBucket,
+  emptyRetryReasoningShare,
   decideProviderRecovery,
   detectAssistantContentLoopFromParts,
   getProviderOutputDiagnostics,
@@ -4807,7 +4808,17 @@ export const agentLongTask = task({
                 .set("providerRecoveryErrorCategory", failure.category);
             };
 
+            type RetryDecision = {
+              retry_continuation_v1:
+                | ProviderDisconnectContinuationRejection
+                | "not_evaluated"
+                | "no_next_model";
+              retry_uncertain_tool_outcome_v1: boolean;
+              retry_paid_context_v1?: "estimate_unavailable" | "over_threshold";
+            };
+
             const finalizeRetryStream = async ({
+              retryDecision,
               retryMessages,
               retryAborted,
               retryMessageId,
@@ -4818,6 +4829,7 @@ export const agentLongTask = task({
               retryAborted: boolean;
               retryMessageId: string;
               retryStartTime: number;
+              retryDecision?: RetryDecision;
               retryProviderErrors: ReturnType<
                 typeof createProviderErrorDeferral
               >;
@@ -4863,6 +4875,8 @@ export const agentLongTask = task({
                             final_step_output_tokens_v1: emptyRetryOutputBucket(
                               state.streamUsage,
                             ),
+                            final_step_sdk_reasoning_share_v1:
+                              emptyRetryReasoningShare(state.streamUsage),
                           },
                         );
                       },
@@ -5086,6 +5100,7 @@ export const agentLongTask = task({
                   recovery_attempts: providerRecoveryAttempts,
                   recovery_models: providerRecoveryModels,
                   outcome,
+                  ...(outcome === "error" && retryDecision),
                 };
                 phLogger.info(
                   "[agent-long] Provider disconnect recovery completed",
@@ -6163,6 +6178,9 @@ export const agentLongTask = task({
                               paidProviderSkip &&
                               recoveryLeg === 1 &&
                               isTerminalProviderStreamError(state);
+                            let retryContinuationRejection:
+                              | ProviderDisconnectContinuationRejection
+                              | "not_evaluated" = "not_evaluated";
                             const nextContinuation =
                               !budgetTerminal() &&
                               !isTrustedBrowserHandoffReadFailure(
@@ -6185,6 +6203,9 @@ export const agentLongTask = task({
                                       allowEmptyResponse:
                                         selectedModelOverride ===
                                           "hackerai-max" || paidDeepSeekRoute,
+                                      onRejected: (reason) => {
+                                        retryContinuationRejection = reason;
+                                      },
                                     },
                                   )
                                 : undefined;
@@ -6204,6 +6225,9 @@ export const agentLongTask = task({
                                     streamCtx.tools,
                                   )
                                 : undefined;
+                            // A selector can stop without testing context, for example
+                            // after the last model. Only report checks it actually ran.
+                            let checkedPaidContext = false;
                             const finalRetryModel = nextRecoveryMessages
                               ? getNextProviderDisconnectRetryModel({
                                   failedModel: retryModel,
@@ -6228,8 +6252,9 @@ export const agentLongTask = task({
                                           messagesNeedMaxVisionModel(
                                             nextRecoveryMessages,
                                           ),
-                                        fits: (model) =>
-                                          fitsAgentRecoveryContext({
+                                        fits: (model) => {
+                                          checkedPaidContext = true;
+                                          return fitsAgentRecoveryContext({
                                             requiredContextTokens,
                                             policy: agentContextPolicy,
                                             subscription,
@@ -6245,7 +6270,8 @@ export const agentLongTask = task({
                                                 subscription,
                                               },
                                             ),
-                                          }),
+                                          });
+                                        },
                                       }
                                     : undefined,
                                 })
@@ -6381,10 +6407,52 @@ export const agentLongTask = task({
                               return;
                             }
 
+                            // Observe only the final leg. An uncertain tool
+                            // is evidence, not necessarily the gate that fired.
+                            let retryDecision: RetryDecision | undefined;
+                            try {
+                              if (
+                                providerRecoveryAttempts > 0 &&
+                                state.providerError != null &&
+                                !retryAborted &&
+                                !userStopSignal.signal.aborted &&
+                                !budgetTerminal() &&
+                                !isTrustedBrowserHandoffReadFailure(
+                                  streamError,
+                                  state.providerError,
+                                )
+                              ) {
+                                retryDecision = {
+                                  retry_continuation_v1: nextContinuation
+                                    ? "no_next_model"
+                                    : retryContinuationRejection,
+                                  ...(checkedPaidContext
+                                    ? {
+                                        retry_paid_context_v1:
+                                          requiredContextTokens === undefined ||
+                                          !Number.isFinite(
+                                            requiredContextTokens,
+                                          ) ||
+                                          requiredContextTokens < 0
+                                            ? "estimate_unavailable"
+                                            : "over_threshold",
+                                      }
+                                    : {}),
+                                  retry_uncertain_tool_outcome_v1:
+                                    hasUncertainProviderToolOutcome(
+                                      retryAssistantParts,
+                                    ),
+                                };
+                              }
+                            } catch {
+                              // Optional diagnostics cannot interrupt finalization.
+                            }
+
                             await finalizeRetryStream({
                               retryProviderErrors,
                               retryMessages,
                               retryAborted,
+                              retryDecision,
                               retryMessageId,
                               retryStartTime: fallbackStartTime,
                             });

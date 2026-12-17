@@ -69,6 +69,16 @@ const unchangedPreviewResultSchema = resultSchema.required({
   revision: true,
 });
 
+// Only a hint about the first line. A shell profile can emit the same
+// text, so this cannot establish that the Python reader ran.
+function readerStderrHint(stderr: string) {
+  if (stderr === "") return "empty";
+  if (/^Traceback \(most recent call last\):\r?\n/.test(stderr))
+    return "python_traceback";
+  if (stderr.startsWith("xcode-select: ")) return "xcode_select";
+  return "other";
+}
+
 /** Resolve an authenticated owner connection using the already-normalized
  * environment preference, then pin every read to its session. This path never
  * acquires a sandbox or chooses a different environment.
@@ -145,7 +155,17 @@ export async function accessLocalWorkspaceFiles(
         "local_reader_unavailable",
         503,
         deliveredExit
-          ? { local_reader_delivered_exit_v1: deliveredExit }
+          ? {
+              local_reader_delivered_exit_v1: deliveredExit,
+              ...(deliveredExit === "exit_1" &&
+              typeof result.stderr === "string"
+                ? {
+                    local_reader_exit_1_stderr_v1: readerStderrHint(
+                      result.stderr,
+                    ),
+                  }
+                : {}),
+            }
           : undefined,
       );
     }

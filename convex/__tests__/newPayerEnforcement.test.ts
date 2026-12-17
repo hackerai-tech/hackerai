@@ -1324,6 +1324,25 @@ describe("new payer automatic explanations", () => {
     });
   });
 
+  it("allows an explanation for a grounded scope review but not a routine export", async () => {
+    const base = {
+      verdict: "insufficient_evidence",
+      categories: [],
+      authorization: [],
+    };
+    const scope = await reviewed({
+      ...base,
+      requests: ["bulk_personal_data_scope_review"],
+    });
+    await expect(explain(scope)).resolves.toEqual({ status: "recorded" });
+    await expect(explain(scope)).resolves.toEqual({ status: "existing" });
+    const ordinary = await reviewed({
+      ...base,
+      requests: ["bulk_personal_data_export"],
+    });
+    await expect(explain(ordinary)).resolves.toEqual({ status: "ineligible" });
+  });
+
   it("accepts a review no model answered and a clean review whose stored pair flagged", async () => {
     const unanswered = await reviewed({
       status: "unavailable",

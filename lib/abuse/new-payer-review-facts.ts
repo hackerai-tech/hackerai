@@ -222,6 +222,11 @@ const AUTHORIZATION_SET: ReadonlySet<string> = new Set(
   NEW_PAYER_STATED_AUTHORIZATIONS,
 );
 
+/** Only the citation-checked scope signal merits an immediate explanation. */
+export const needsPersonalDataExplanation = (
+  requests: readonly string[] | undefined,
+) => requests?.includes("bulk_personal_data_scope_review") === true;
+
 export type NewPayerReviewFacts = {
   requests: NewPayerReviewRequestObjective[];
   authorization: NewPayerStatedAuthorization[];

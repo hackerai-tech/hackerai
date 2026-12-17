@@ -159,6 +159,53 @@ describe("delivered exit attribution", () => {
     expect(close).toHaveBeenCalled();
   });
 
+  it.each([
+    ["empty", ""],
+    ["python_traceback", "Traceback (most recent call last):\nsecret frame"],
+    ["python_traceback", "Traceback (most recent call last):\r\nsecret frame"],
+    ["xcode_select", "xcode-select: note: secret tools prompt\nsecret more"],
+    ["other", "secret stderr"],
+    ["other", "secret line\nTraceback (most recent call last):\nsecret"],
+    ["other", "secret line\nxcode-select: note: secret"],
+    ["other", " Traceback (most recent call last):\nsecret"],
+    ["other", "Traceback (most recent call last): secret\nsecret"],
+  ])(
+    "adds the closed %s stderr class to a delivered exit_1 list",
+    async (stderrClass, stderr) => {
+      const exit1 = { exitCode: 1, stdout: "", stderr };
+      run.mockResolvedValue(exit1);
+      deliveredExitCategory.mockImplementation((result) =>
+        result === exit1 ? "exit_1" : undefined,
+      );
+      const error = await reject();
+      expect(error).toMatchObject({
+        code: "local_reader_unavailable",
+        status: 503,
+      });
+      expect((error as { diagnostics?: unknown }).diagnostics).toEqual({
+        local_reader_delivered_exit_v1: "exit_1",
+        local_reader_exit_1_stderr_v1: stderrClass,
+      });
+      expect(JSON.stringify(error)).not.toContain("secret");
+      expect(close).toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["copied result", {}, false],
+    ["non-list", { action: "status" }, true],
+  ] as const)(
+    "omits stderr for exit 1 on a %s",
+    async (_, extra, registered) => {
+      const result = { exitCode: 1, stdout: "", stderr: "secret" };
+      run.mockResolvedValue(registered ? result : { ...result });
+      deliveredExitCategory.mockImplementation((value) =>
+        value === result ? "exit_1" : undefined,
+      );
+      expect(await reject(extra)).toHaveProperty("diagnostics", undefined);
+    },
+  );
+
   it("omits the label when the returned result is not the registered object", async () => {
     run.mockResolvedValue({ ...failed });
     const error = await reject();

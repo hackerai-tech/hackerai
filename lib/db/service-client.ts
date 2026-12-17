@@ -174,6 +174,7 @@ export function createServiceFetch(
         (init.method === "POST" &&
           url.pathname === "/api/query" &&
           (browserHandoffRead ||
+            functionName === "subagents:getForBackend" ||
             functionName === "projects:getProjectForBackend"))
       ) {
         const issuedAt = Date.now();
@@ -189,7 +190,22 @@ export function createServiceFetch(
         ? clientInstanceId
         : undefined;
     const startedAt = Date.now();
-    const observation = observeServiceTransport(url);
+    // A sent body is a local milestone, not evidence of delivery to Convex.
+    let statusBodySentAt: number | undefined;
+    const observation = observeServiceTransport(
+      url,
+      readKind === "status" &&
+        clientSignal &&
+        secret &&
+        init.method === "POST" &&
+        url.pathname === "/api/query"
+        ? {
+            onBodySent: () => {
+              statusBodySentAt ??= performance.now();
+            },
+          }
+        : undefined,
+    );
     let stage: "request" | "response_body" = "request";
     let statusCode: number | undefined;
     let cfRay: string | undefined;
@@ -223,6 +239,27 @@ export function createServiceFetch(
                 applicationError.errorMessage.slice(0, 256),
               )?.[1]
             : undefined;
+        const snapshot = observation.snapshot();
+        let statusWaitMs: number | undefined;
+        if (
+          reason === "transport_error" &&
+          stage === "request" &&
+          statusBodySentAt !== undefined &&
+          snapshot.transport_request_count === 1 &&
+          snapshot.transport_observation === "request_body_sent"
+        ) {
+          try {
+            const now = performance.now();
+            if (
+              Number.isFinite(now) &&
+              Number.isFinite(statusBodySentAt) &&
+              now >= statusBodySentAt
+            )
+              statusWaitMs = elapsedMs(statusBodySentAt, now);
+          } catch {
+            // Keep the existing failure receipt even if timing is unavailable.
+          }
+        }
         console.warn(
           JSON.stringify({
             event: "convex_service_rpc_failed",
@@ -234,7 +271,8 @@ export function createServiceFetch(
             ...(functionName ? { function_name: functionName } : {}),
             stage,
             reason,
-            ...observation.snapshot(),
+            ...snapshot,
+            status_body_sent_wait_ms_v1: statusWaitMs,
             ...query503,
             ...(cfRay ? { cf_ray: cfRay } : {}),
             ...(["connect", "read", "write", "shutdown"].includes(syscall ?? "")

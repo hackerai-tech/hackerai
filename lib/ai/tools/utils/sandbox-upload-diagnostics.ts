@@ -74,7 +74,7 @@ export function buildPosixCurlUploadCommand(
     reportDesktopHttp?: boolean;
   } = {},
 ): string {
-  const request = `-X PUT -H ${quote(`Content-Type: ${contentType}`)} --data-binary @${quote(path)} ${quote(url)}`;
+  const request = `-X PUT -H ${quote(`Content-Type: ${contentType}`)} --connect-timeout 15 --data-binary @${quote(path)} ${quote(url)}`;
   const tlsFlags = options.sslNoRevoke ? " --ssl-no-revoke" : "";
   const signedLength = options.signedContentLength;
   const signedLengthArgument =
@@ -263,4 +263,51 @@ export function getUploadFailureDiagnostics(
   // Negative age can indicate clock skew; remaining time is an observation at
   // failure logging, not an assertion about the remote server's clock/access.
   return fields;
+}
+
+// Treat a single curl exit-7 line as a hint only. A redirect or proxy can
+// change the reported destination. Never retain the host, port or reason text.
+export function desktopUploadConnectEvidence(
+  uploadUrl: string,
+  stderr: string,
+) {
+  const unknown = { desktop_upload_connect_hint_v1: "unclassified" };
+  if (typeof stderr !== "string" || stderr.length > 2048) return unknown;
+  const match =
+    /^curl: \(7\) Failed to connect to (\S{1,255}) port (\d{1,5})(?: after \d{1,8} ms)?: (.+)\r?\n?$/.exec(
+      stderr,
+    );
+  if (!match) return unknown;
+  const [, host, port, reason] = match;
+  if (Number(port) < 1 || Number(port) > 65535) return unknown;
+  try {
+    const url = new URL(uploadUrl);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return unknown;
+    const expectedPort = url.port || (url.protocol === "https:" ? "443" : "80");
+    return {
+      desktop_upload_connect_hint_v1: connectHint(reason),
+      desktop_upload_target_matches_v1:
+        host.toLowerCase() === url.hostname && port === expectedPort,
+    };
+  } catch {
+    return unknown;
+  }
+}
+
+function connectHint(reason: string) {
+  switch (reason) {
+    case "Connection refused":
+      return "refused";
+    case "Network is unreachable":
+    case "No route to host":
+    case "Host is unreachable":
+      return "unreachable";
+    case "Connection timed out":
+      return "timed_out";
+    case "Couldn't connect to server":
+    case "Could not connect to server":
+      return "generic";
+    default:
+      return "unclassified";
+  }
 }

@@ -22,7 +22,6 @@ import {
   type Infer,
   type Value,
 } from "convex/values";
-import { internal } from "./_generated/api";
 import type { DataModel, Doc, Id } from "./_generated/dataModel";
 import {
   paginationOptsValidator,
@@ -637,6 +636,23 @@ export const verifyChatOwnership = internalQuery({
     return true;
   },
 });
+
+async function findOwnedChat(
+  ctx: { db: GenericDatabaseReader<DataModel> },
+  chatId: string,
+  userId: string,
+): Promise<Doc<"chats"> | null> {
+  const chat = await ctx.db
+    .query("chats")
+    .withIndex("by_chat_id", (q) => q.eq("id", chatId))
+    .first();
+
+  if (!chat || chat.user_id !== userId) {
+    return null;
+  }
+
+  return chat;
+}
 
 async function loadOwnedChat(
   ctx: { db: GenericDatabaseReader<DataModel> },
@@ -1614,18 +1630,8 @@ export const saveAssistantMessage = mutation({
         return null;
       }
 
-      // Verify chat ownership
-      const chatExists: boolean = await ctx.runQuery(
-        internal.messages.verifyChatOwnership,
-        {
-          chatId: args.chatId,
-          userId: user.subject,
-        },
-      );
-
-      if (!chatExists) {
-        throw new Error("Chat not found");
-      }
+      // Verify chat ownership in the same transaction without a nested runQuery
+      await loadOwnedChat(ctx, args.chatId, user.subject);
 
       // Save parts as-is - fixing happens at read time in chat-processor.ts,
       // except a steer the client already withdrew back to its queue.
@@ -1859,18 +1865,8 @@ export const deleteLastAssistantMessage = mutation({
             "Unauthorized: User not allowed to delete this message",
           );
         } else {
-          // Verify chat ownership
-          const chatExists: boolean = await ctx.runQuery(
-            internal.messages.verifyChatOwnership,
-            {
-              chatId: args.chatId,
-              userId: user.subject,
-            },
-          );
-
-          if (!chatExists) {
-            throw new Error("Chat not found");
-          }
+          // Verify chat ownership in the same transaction without a nested runQuery
+          await loadOwnedChat(ctx, args.chatId, user.subject);
         }
 
         await deleteTrailingResponseChain(
@@ -2135,12 +2131,8 @@ export const getLastAssistantMessage = query({
     validateServiceKey(args.serviceKey);
 
     try {
-      const chatExists: boolean = await ctx.runQuery(
-        internal.messages.verifyChatOwnership,
-        { chatId: args.chatId, userId: args.userId },
-      );
-
-      if (!chatExists) return null;
+      const ownedChat = await findOwnedChat(ctx, args.chatId, args.userId);
+      if (!ownedChat) return null;
 
       const message = await ctx.db
         .query("messages")
@@ -2999,31 +2991,14 @@ export const branchChat = mutation({
         return null;
       }
 
-      const chatExists: boolean = await ctx.runQuery(
-        internal.messages.verifyChatOwnership,
-        {
-          chatId: message.chat_id,
-          userId: user.subject,
-        },
+      const originalChat = await findOwnedChat(
+        ctx,
+        message.chat_id,
+        user.subject,
       );
 
-      if (!chatExists) {
-        convexLogger.warn("branch_chat_chat_missing_or_denied", {
-          user_id: user.subject,
-          message_id: args.messageId,
-          chat_id: message.chat_id,
-        });
-        return null;
-      }
-
-      // Get original chat to copy title
-      const originalChat = await ctx.db
-        .query("chats")
-        .withIndex("by_chat_id", (q) => q.eq("id", message.chat_id))
-        .first();
-
       if (!originalChat) {
-        convexLogger.warn("branch_chat_original_chat_missing", {
+        convexLogger.warn("branch_chat_chat_missing_or_denied", {
           user_id: user.subject,
           message_id: args.messageId,
           chat_id: message.chat_id,
@@ -3178,46 +3153,46 @@ export const regenerateWithNewContent = mutation({
         // Silently no-op if the message no longer exists (edited/removed locally or race)
         // Avoid throwing/logging to prevent noisy errors on client
         return null;
-      } else if (message.user_id && message.user_id !== user.subject) {
+      }
+      if (message.user_id && message.user_id !== user.subject) {
         throw new Error(
           "Unauthorized: User not allowed to regenerate this message",
         );
-      } else {
-        // Verify chat ownership
-        const chatExists: boolean = await ctx.runQuery(
-          internal.messages.verifyChatOwnership,
-          {
-            chatId: message.chat_id,
-            userId: user.subject,
-          },
-        );
-
-        if (!chatExists) {
-          throw new Error("Chat not found");
-        }
       }
 
-      const messages = await ctx.db
+      // Verify chat ownership in the same transaction without a nested runQuery
+      const ownedChat = await loadOwnedChat(ctx, message.chat_id, user.subject);
+
+      if (message.role !== "user" || message.is_hidden) {
+        throw new ConvexError({
+          code: "MESSAGE_NOT_EDITABLE",
+          message: "Only the latest user message can be edited",
+        });
+      }
+
+      // Scan later messages once from newest to oldest so:
+      // - rejecting an edit on an earlier turn stops as soon as a newer visible
+      //   user message is seen (without scanning older turns in between), and
+      // - an eligible edit reads each later message exactly once (avoiding
+      //   double-counting the tail against Convex's 16 MiB transaction read limit).
+      const messages: Array<Doc<"messages">> = [];
+      for await (const laterMessage of ctx.db
         .query("messages")
         .withIndex("by_chat_id", (q) =>
           q
             .eq("chat_id", message.chat_id)
             .gt("_creationTime", message._creationTime),
         )
-        .collect();
-
-      if (
-        message.role !== "user" ||
-        message.is_hidden ||
-        messages.some((laterMessage) => {
-          return laterMessage.role === "user" && !laterMessage.is_hidden;
-        })
-      ) {
-        throw new ConvexError({
-          code: "MESSAGE_NOT_EDITABLE",
-          message: "Only the latest user message can be edited",
-        });
+        .order("desc")) {
+        if (laterMessage.role === "user" && !laterMessage.is_hidden) {
+          throw new ConvexError({
+            code: "MESSAGE_NOT_EDITABLE",
+            message: "Only the latest user message can be edited",
+          });
+        }
+        messages.push(laterMessage);
       }
+      messages.reverse();
 
       // Update the saved objective in the same transaction as the message.
       // A stale/cleared goal or unfinished cancellation must not rewrite history.
@@ -3227,10 +3202,7 @@ export const regenerateWithNewContent = mutation({
           .query("agent_goals")
           .withIndex("by_chatId", (q) => q.eq("chatId", message.chat_id))
           .unique();
-        const chat = await ctx.db
-          .query("chats")
-          .withIndex("by_chat_id", (q) => q.eq("id", message.chat_id))
-          .first();
+        const chat = ownedChat;
         if (
           !goal ||
           goal.deletedAt ||
@@ -3402,17 +3374,10 @@ export const regenerateWithNewContent = mutation({
       // an edit discards that response; without this write, the reactive chat
       // query can restore those stale todos in the UI.
       if (args.todos !== undefined) {
-        const chat = await ctx.db
-          .query("chats")
-          .withIndex("by_chat_id", (q) => q.eq("id", message.chat_id))
-          .first();
-
-        if (chat && chat.user_id === user.subject) {
-          await ctx.db.patch(chat._id, {
-            todos: args.todos,
-            update_time: Date.now(),
-          });
-        }
+        await ctx.db.patch(ownedChat._id, {
+          todos: args.todos,
+          update_time: Date.now(),
+        });
       }
 
       return editedGoalGeneration === undefined

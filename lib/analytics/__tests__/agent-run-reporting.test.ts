@@ -1,5 +1,6 @@
 import type { PostHog } from "posthog-node";
 import {
+  desktopFileProbeError,
   selectedComputerOfflineError,
   type SelectedComputerLookup,
 } from "@/lib/sandbox/selected-computer-diagnostics";
@@ -610,6 +611,218 @@ it("keeps reconnect-required Agent attempts unsuccessful in analytics", () => {
   expect(events()[1].properties).toMatchObject({
     cost_dollars: null,
     cost_accounting_status: "incomplete",
+  });
+});
+
+describe("sandbox upload preparation failure", () => {
+  const privateCause = "Could not upload PRIVATE_FILE.pdf to the sandbox.";
+  function reported(error: unknown) {
+    const { reporter, events } = setup();
+    reporter.setStage("preparation");
+    reporter.fail(error);
+    reporter.finalize({ canceled: false });
+    return events().find((event) => event.event === "hackerai-agent_run")
+      .properties;
+  }
+  const uploadError = (
+    metadata?: Record<string, unknown>,
+    cause = privateCause,
+  ) => new ChatSDKError("bad_request:sandbox", cause, metadata);
+
+  it.each(
+    (["url", "localPath"] as const).flatMap((kind) =>
+      (["acquisition", "readiness", "transfer"] as const).map((phase) => ({
+        kind,
+        phase,
+      })),
+    ),
+  )(
+    "attributes a $kind $phase failure without changing the error outcome",
+    ({ kind, phase }) => {
+      expect(
+        reported(
+          uploadError({
+            upload_failure_kind: kind,
+            upload_failure_phase: phase,
+          }),
+        ),
+      ).toMatchObject({
+        failure_stage: "preparation",
+        failure_category: "sandbox_upload_failure",
+        failure_kind: "error",
+        outcome: "error",
+        finish_reason: "unknown",
+      });
+    },
+  );
+
+  it("attributes the observed URL readiness failure without exporting its details", () => {
+    const fields = reported(
+      uploadError({
+        upload_failure_kind: "url",
+        upload_failure_phase: "readiness",
+        upload_failure_reason: "command_channel_failure",
+        upload_failure_readiness_probe_reason: "operation_timeout",
+        upload_failure_cause:
+          "PRIVATE_CAUSE https://private.invalid/a?t=secret",
+        upload_retried_after_reconnect: true,
+      }),
+    );
+    expect(fields).toMatchObject({
+      failure_category: "sandbox_upload_failure",
+      outcome: "error",
+    });
+    expect(fields).not.toHaveProperty("abort_source");
+    expect(
+      Object.keys(fields).filter((key) => key.startsWith("upload_")),
+    ).toEqual([]);
+    expect(JSON.stringify(fields)).not.toMatch(
+      /PRIVATE|private\.invalid|secret|command_channel_failure|operation_timeout/,
+    );
+  });
+
+  it.each([
+    ["no metadata", uploadError()],
+    ["a missing kind", uploadError({ upload_failure_phase: "transfer" })],
+    ["a missing phase", uploadError({ upload_failure_kind: "url" })],
+    [
+      "an unknown kind",
+      uploadError({
+        upload_failure_kind: "PRIVATE",
+        upload_failure_phase: "transfer",
+      }),
+    ],
+    [
+      "an unknown phase",
+      uploadError({
+        upload_failure_kind: "url",
+        upload_failure_phase: "PRIVATE",
+      }),
+    ],
+    [
+      "another surface",
+      new ChatSDKError("bad_request:chat", privateCause, {
+        upload_failure_kind: "url",
+        upload_failure_phase: "transfer",
+      }),
+    ],
+    [
+      "only upload wording in its text",
+      uploadError(
+        undefined,
+        "sandbox_upload_failure: url transfer upload failed",
+      ),
+    ],
+    [
+      "only upload wording in a plain error",
+      new Error("sandbox_upload_failure url"),
+    ],
+  ])("does not attribute an upload failure with %s", (_case, error) => {
+    const fields = reported(error);
+    expect(fields).toMatchObject({
+      failure_category: "unknown",
+      outcome: "error",
+    });
+    expect(JSON.stringify(fields)).not.toContain("PRIVATE");
+  });
+
+  it("ignores copied or wrapped failures and inherited or accessor metadata", () => {
+    const metadata = {
+      upload_failure_kind: "url",
+      upload_failure_phase: "readiness",
+    };
+    const getter = jest.fn(() => "url");
+    for (const candidate of [
+      { ...uploadError(metadata) },
+      new Error("wrapper", { cause: uploadError(metadata) }),
+      uploadError(Object.create(metadata)),
+      uploadError(
+        Object.defineProperty({ ...metadata }, "upload_failure_kind", {
+          get: getter,
+        }),
+      ),
+    ]) {
+      expect(agentFailureCategory(candidate)).toBe("unknown");
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it("keeps more specific existing categories ahead of upload evidence", () => {
+    const evidence = {
+      upload_failure_kind: "url",
+      upload_failure_phase: "transfer",
+    };
+    expect(
+      reported(uploadError(evidence, "TooManyConcurrentRequests: 256 queries")),
+    ).toMatchObject({ failure_category: "database_concurrency" });
+    expect(
+      reported(new ChatSDKError("offline:sandbox", privateCause, evidence)),
+    ).toMatchObject({ failure_category: "sandbox_offline" });
+
+    const upload = uploadError(evidence);
+    upload.cause = Object.assign(new Error(), { name: "TimeoutError" });
+    expect(reported(upload)).toMatchObject({ failure_category: "timeout" });
+  });
+});
+
+describe("desktop file probe preparation failure", () => {
+  const privateMessage = "Could not read /Users/PRIVATE_CANARY/secret.pdf";
+  function reported(error: unknown) {
+    const { reporter, capture } = setup();
+    reporter.setStage("preparation");
+    reporter.fail(error);
+    reporter.finalize({ canceled: false });
+    const events = capture.mock.calls.map(([event]) => event);
+    const [run, cost] = events;
+    expect(events.map(({ event }) => event)).toEqual([
+      "hackerai-agent_run",
+      "hackerai-usage_cost",
+    ]);
+    expect(JSON.stringify([run, cost])).not.toContain("PRIVATE_CANARY");
+    return { run: run.properties, cost: cost.properties };
+  }
+
+  it("attributes only the exact probe failure without exporting its message", () => {
+    const { run, cost } = reported(desktopFileProbeError(privateMessage));
+    expect(run).toMatchObject({
+      outcome: "error",
+      failure_stage: "preparation",
+      failure_kind: "error",
+      failure_category: "desktop_file_probe_failed",
+    });
+    expect(cost).toMatchObject({
+      failure_category: "desktop_file_probe_failed",
+      cost_dollars: null,
+      cost_accounting_status: "incomplete",
+    });
+  });
+
+  it("does not attribute a lookalike, copy or wrapper", () => {
+    const probe = desktopFileProbeError(privateMessage);
+    for (const candidate of [
+      new ChatSDKError("bad_request:sandbox", privateMessage),
+      { ...probe },
+      Object.create(probe),
+      new Error("wrapper", { cause: probe }),
+      Object.assign(new ChatSDKError("bad_request:sandbox", "wrapper"), {
+        cause: probe,
+      }),
+    ]) {
+      expect(reported(candidate).run).toMatchObject({
+        outcome: "error",
+        failure_category: "unknown",
+      });
+    }
+  });
+
+  it("keeps database concurrency in its cause chain ahead of the probe", () => {
+    const probe = desktopFileProbeError(privateMessage);
+    probe.cause = Object.assign(new Error("PRIVATE_CANARY"), {
+      code: "TooManyConcurrentRequests",
+    });
+    expect(reported(probe).run).toMatchObject({
+      failure_category: "database_concurrency",
+    });
   });
 });
 

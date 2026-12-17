@@ -5,7 +5,11 @@ import {
 } from "@/lib/experiments/agent-model-context";
 import type { PostHog } from "posthog-node";
 import { v5 as uuidv5 } from "uuid";
-import { selectedComputerFailureDiagnostics } from "@/lib/sandbox/selected-computer-diagnostics";
+import { ChatSDKError } from "@/lib/errors";
+import {
+  isDesktopFileProbeError,
+  selectedComputerFailureDiagnostics,
+} from "@/lib/sandbox/selected-computer-diagnostics";
 import { knownIncurredCostLowerBound } from "@/lib/analytics/serving-cost";
 import { sampleDiagnosticOperation } from "@/lib/analytics/diagnostic-sampling";
 import {
@@ -44,6 +48,7 @@ function field(value: unknown, key: string): unknown {
 
 /** Only fixed categories leave this boundary, never arbitrary error content. */
 export function agentFailureCategory(error: unknown): string {
+  const original = error;
   const seen = new Set<unknown>();
   let category = "unknown";
   for (let depth = 0; error != null && depth < 6; depth++) {
@@ -87,7 +92,43 @@ export function agentFailureCategory(error: unknown): string {
       category = providerCategory;
     error = field(error, "cause");
   }
+  // Match the staging error thrown by agent-long only after the entire
+  // cause chain has had a chance to supply a more specific category.
+  if (category === "unknown" && isSandboxUploadFailure(original)) {
+    return "sandbox_upload_failure";
+  }
+  if (category === "unknown" && isDesktopFileProbeError(original)) {
+    return "desktop_file_probe_failed";
+  }
   return category;
+}
+
+function isSandboxUploadFailure(error: unknown): boolean {
+  try {
+    if (
+      !(error instanceof ChatSDKError) ||
+      error.type !== "bad_request" ||
+      error.surface !== "sandbox"
+    )
+      return false;
+    const metadata = error.metadata;
+    if (!metadata) return false;
+    const kind = Object.getOwnPropertyDescriptor(
+      metadata,
+      "upload_failure_kind",
+    )?.value;
+    const phase = Object.getOwnPropertyDescriptor(
+      metadata,
+      "upload_failure_phase",
+    )?.value;
+    return (
+      (kind === "url" || kind === "localPath") &&
+      (phase === "acquisition" || phase === "readiness" || phase === "transfer")
+    );
+  } catch {
+    // Failure attribution must tolerate hostile getters and proxies.
+    return false;
+  }
 }
 
 type FailureSignalContext = {
