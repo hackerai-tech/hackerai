@@ -4864,7 +4864,7 @@ export const agentLongTask = task({
                       ),
                       finishReason: state.streamFinishReason,
                       finishContinuationAttempted,
-                      onTerminalEmpty: (shape) => {
+                      onTerminalEmpty: (shape, toolState) => {
                         triggerLogger.info(
                           "Agent retry stopped without an answer",
                           {
@@ -4873,6 +4873,9 @@ export const agentLongTask = task({
                             finish_continuation_attempted:
                               finishContinuationAttempted,
                             shape,
+                            ...(toolState && {
+                              final_tool_state_v1: toolState,
+                            }),
                             final_step_output_tokens_v1: emptyRetryOutputBucket(
                               state.streamUsage,
                             ),
