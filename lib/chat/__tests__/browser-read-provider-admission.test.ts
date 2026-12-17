@@ -26,7 +26,14 @@ import {
   isTrustedBrowserHandoffReadFailure,
   rethrowBrowserHandoffReadError,
 } from "@/lib/ai/browser-handoff/read-error";
-import { isProviderApiError } from "@/lib/api/chat-stream-helpers";
+import {
+  getFallbackSlugs,
+  isProviderApiError,
+} from "@/lib/api/chat-stream-helpers";
+import { myProvider } from "@/lib/ai/providers";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import { messagesNeedMaxVisionModel } from "@/lib/ai/max-text-model";
+import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import { settleFinalChatUsage } from "@/lib/api/chat-usage-settlement";
 import { recordFreeMonthlyCost as mockedRecordFreeMonthlyCost } from "@/lib/rate-limit";
 import {
@@ -43,6 +50,8 @@ import {
   emptyRetryOutputBucket,
   emptyRetryReasoningShare,
   decideProviderRecovery,
+  fitsAgentRecoveryContext,
+  getNextProviderDisconnectRetryModel as selectNextRetryModel,
   hasUncertainProviderToolOutcome,
   isTerminalEmptyAssistantResponse,
   prepareProviderDisconnectContinuation,
@@ -1819,20 +1828,21 @@ describe("Agent recovery leg provider terminal diagnostic", () => {
       retryAborted = false,
       providerError,
       outcome = "error",
+      retryModel = "model-deepseek-v4.1-flash-1017-pro",
+      getNextProviderDisconnectRetryModel = jest.fn(() => undefined),
       ...overrides
     } = { providerError: providerFailures.provider_disconnect, ...options };
     const finalizeRetryStream = jest.fn(
       async (_args: Record<string, unknown>) => undefined,
     );
     const releaseFreeRunLockOnce = jest.fn(async () => undefined);
-    const getNextProviderDisconnectRetryModel = jest.fn(() => undefined);
     const state = {
       providerError,
       streamFinishReason: providerError ? "error" : "stop",
       finalMessages: [],
     };
     const leg = {
-      retryModel: "model-deepseek-v4.1-flash-1017-pro",
+      retryModel: retryModel as string,
       retryMessages,
       retryAborted,
       retryMessageId: "retry",
@@ -1853,8 +1863,8 @@ describe("Agent recovery leg provider terminal diagnostic", () => {
       isTerminalProviderStreamError,
       isRetriableProviderStreamDisconnectError,
       isTrustedBrowserHandoffReadFailure,
-      GROK_4_6_BEDROCK_MODEL_KEY: "model-grok-4.6-bedrock",
-      MAX_ERGO_MODEL_KEY: "model-ergo-1.0-bedrock",
+      GROK_4_6_BEDROCK_MODEL_KEY,
+      MAX_ERGO_MODEL_KEY,
       paidProviderSkip: false,
       paidDeepSeekRoute: false,
       selectedModelOverride: undefined,
@@ -1973,4 +1983,114 @@ describe("Agent recovery leg provider terminal diagnostic", () => {
     );
     expect(terminal).toStrictEqual(base);
   });
+
+  // A text-only Pro paid DeepSeek leg on the paid 480k policy, sized by one
+  // estimator call and admitted by the real paid chain and real fit check.
+  const OVERSIZED = 9_876_543;
+  const paid = (estimate: number | undefined) => {
+    const estimateRecoveryContextTokens = jest.fn(
+      async (_messages: UIMessage[], _tools: unknown) => estimate,
+    );
+    const fits = jest.fn(fitsAgentRecoveryContext);
+    return {
+      estimateRecoveryContextTokens,
+      fits,
+      overrides: {
+        paidDeepSeekRoute: true,
+        getNextProviderDisconnectRetryModel: jest.fn(selectNextRetryModel),
+        fitsAgentRecoveryContext: fits,
+        estimateRecoveryContextTokens,
+        streamCtx: { tools: {} },
+        requestHasImages: false,
+        messagesNeedMaxVisionModel,
+        agentContextPolicy: "paid_480k",
+        trackedProvider: myProvider,
+        getFallbackSlugs,
+        mode: "agent",
+      },
+    };
+  };
+
+  it.each([
+    ["an unavailable estimate", undefined, "estimate_unavailable"],
+    ["an oversized estimate", OVERSIZED, "over_threshold"],
+  ] as const)(
+    "reports why a paid fit check ended the chain after %s",
+    async (_case, estimate, reason) => {
+      const { estimateRecoveryContextTokens, fits, overrides } = paid(estimate);
+      const { terminal, base, getNextProviderDisconnectRetryModel } =
+        await settle(overrides);
+      expect(getNextProviderDisconnectRetryModel).toHaveBeenCalledTimes(1);
+      expect(getNextProviderDisconnectRetryModel).toHaveReturnedWith(undefined);
+      expect(estimateRecoveryContextTokens).toHaveBeenCalledTimes(1);
+      // Text-only: Ergo first, then Grok 4.6 on Bedrock, both refused.
+      expect(
+        fits.mock.calls.map(([args]) => args.requiredContextTokens),
+      ).toEqual([estimate, estimate]);
+      expect(fits.mock.results.map(({ value }) => value)).toEqual([
+        false,
+        false,
+      ]);
+      expect(terminal).toStrictEqual({
+        ...base,
+        retry_continuation_v1: "no_next_model",
+        retry_uncertain_tool_outcome_v1: false,
+        retry_paid_context_v1: reason,
+      });
+      const serialized = JSON.stringify(terminal);
+      for (const raw of [String(OVERSIZED), MAX_ERGO_MODEL_KEY, "bedrock"])
+        expect(serialized).not.toContain(raw);
+    },
+  );
+
+  it("omits the paid fit reason when the paid chain ends without a fit check", async () => {
+    // A failed Grok 4.6 Bedrock leg is the end of the paid chain.
+    const { estimateRecoveryContextTokens, fits, overrides } = paid(OVERSIZED);
+    const { terminal, base, getNextProviderDisconnectRetryModel } =
+      await settle({ ...overrides, retryModel: GROK_4_6_BEDROCK_MODEL_KEY });
+    expect(getNextProviderDisconnectRetryModel).toHaveBeenCalledTimes(1);
+    expect(estimateRecoveryContextTokens).toHaveBeenCalledTimes(1);
+    expect(fits).not.toHaveBeenCalled();
+    expect(terminal).toStrictEqual({
+      ...base,
+      retry_continuation_v1: "no_next_model",
+      retry_uncertain_tool_outcome_v1: false,
+    });
+  });
+
+  it("omits the paid fit reason when no continuation reaches the selector", async () => {
+    const { estimateRecoveryContextTokens, fits, overrides } = paid(OVERSIZED);
+    const { terminal, base, getNextProviderDisconnectRetryModel } =
+      await settle({ ...overrides, retryMessages: assistant(text) });
+    expect(getNextProviderDisconnectRetryModel).not.toHaveBeenCalled();
+    expect(estimateRecoveryContextTokens).not.toHaveBeenCalled();
+    expect(fits).not.toHaveBeenCalled();
+    expect(terminal).toStrictEqual({
+      ...base,
+      retry_continuation_v1: "missing_step_boundary",
+      retry_uncertain_tool_outcome_v1: false,
+    });
+  });
+
+  it.each([
+    ["final outcome success", { outcome: "success" }],
+    ["no recovery attempt", { providerRecoveryAttempts: 0 }],
+    ["retry aborted", { retryAborted: true }],
+    ["Stop", { userStopSignal: stopped }],
+    ["budget terminal", { budgetTerminal: () => true }],
+    ["local read provider error", () => ({ providerError: local })],
+  ])(
+    "keeps a refused paid fit check quiet after %s",
+    async (_case, options) => {
+      const { estimateRecoveryContextTokens, overrides } = paid(OVERSIZED);
+      const { terminal, base } = await settle({
+        ...overrides,
+        ...(typeof options === "function" ? options() : options),
+      });
+      expect(
+        estimateRecoveryContextTokens.mock.calls.length,
+      ).toBeLessThanOrEqual(1);
+      expect(terminal).toStrictEqual(base);
+    },
+  );
 });

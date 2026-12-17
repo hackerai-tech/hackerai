@@ -4885,6 +4885,7 @@ export const agentLongTask = task({
                 | "not_evaluated"
                 | "no_next_model";
               retry_uncertain_tool_outcome_v1: boolean;
+              retry_paid_context_v1?: "estimate_unavailable" | "over_threshold";
             };
 
             const finalizeRetryStream = async ({
@@ -6289,6 +6290,9 @@ export const agentLongTask = task({
                                     streamCtx.tools,
                                   )
                                 : undefined;
+                            // A selector can stop without testing context, for example
+                            // after the last model. Only report checks it actually ran.
+                            let checkedPaidContext = false;
                             const finalRetryModel = nextRecoveryMessages
                               ? getNextProviderDisconnectRetryModel({
                                   failedModel: retryModel,
@@ -6313,8 +6317,9 @@ export const agentLongTask = task({
                                           messagesNeedMaxVisionModel(
                                             nextRecoveryMessages,
                                           ),
-                                        fits: (model) =>
-                                          fitsAgentRecoveryContext({
+                                        fits: (model) => {
+                                          checkedPaidContext = true;
+                                          return fitsAgentRecoveryContext({
                                             requiredContextTokens,
                                             policy: agentContextPolicy,
                                             subscription,
@@ -6330,7 +6335,8 @@ export const agentLongTask = task({
                                                 subscription,
                                               },
                                             ),
-                                          }),
+                                          });
+                                        },
                                       }
                                     : undefined,
                                 })
@@ -6485,6 +6491,18 @@ export const agentLongTask = task({
                                   retry_continuation_v1: nextContinuation
                                     ? "no_next_model"
                                     : retryContinuationRejection,
+                                  ...(checkedPaidContext
+                                    ? {
+                                        retry_paid_context_v1:
+                                          requiredContextTokens === undefined ||
+                                          !Number.isFinite(
+                                            requiredContextTokens,
+                                          ) ||
+                                          requiredContextTokens < 0
+                                            ? "estimate_unavailable"
+                                            : "over_threshold",
+                                      }
+                                    : {}),
                                   retry_uncertain_tool_outcome_v1:
                                     hasUncertainProviderToolOutcome(
                                       retryAssistantParts,
