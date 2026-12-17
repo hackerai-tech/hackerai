@@ -7045,8 +7045,12 @@ describe("CentrifugoSandbox", () => {
         const AUTH_UNAVAILABLE = "Desktop operation authorization unavailable";
         const EVENT = "desktop_authorization_error_origin";
         const STOP_EVENT = "desktop_stop_unconfirmed_origin";
+        const TIMEOUT = "Command timed out after 30000ms";
+        const TIMEOUT_EVENT = "desktop_command_timeout_origin";
         const originLogs = () =>
           guardLog.mock.calls.filter(([event]) => event === EVENT);
+        const timeoutLogs = () =>
+          guardLog.mock.calls.filter(([event]) => event === TIMEOUT_EVENT);
         const stopLogs = () =>
           guardLog.mock.calls.filter(([event]) => event === STOP_EVENT);
         // Distinct generated IDs, so every sample names its own command.
@@ -7239,6 +7243,83 @@ describe("CentrifugoSandbox", () => {
           ]);
         });
 
+        it("samples exact native timeouts 1, 8 and 32 per sanitized caller apart from authorization failures", async () => {
+          const sandbox = desktop();
+          // Authorization failures and near misses for the same caller must
+          // not advance its timeout counter; duration must not split a caller's samples.
+          const runs = [
+            [EVENT, AUTH_UNAVAILABLE, "terminal_tool", undefined],
+            [undefined, `${TIMEOUT}.`, "terminal_tool", undefined],
+            [TIMEOUT_EVENT, TIMEOUT, "terminal_tool", undefined],
+            [TIMEOUT_EVENT, TIMEOUT, "PRIVATE_ORIGIN", undefined],
+            [
+              TIMEOUT_EVENT,
+              TIMEOUT,
+              "sandbox_setup",
+              "path_conversion_file_read_request_path",
+            ],
+          ] as const;
+          const expected: unknown[] = [];
+          for (let n = 1; n <= 33; n++) {
+            for (const [event, template, origin, probe] of runs) {
+              const message = template.replace("30000ms", `${n}000ms`);
+              const { result, commandId } = await fail(
+                sandbox,
+                origin,
+                probe,
+                message,
+              );
+              expect(result).toEqual({
+                stdout: "",
+                stderr: message,
+                exitCode: -1,
+              });
+              if (event && [1, 8, 32].includes(n))
+                expected.push([
+                  event,
+                  {
+                    diagnostic_version: 1,
+                    command_id: commandId,
+                    occurrence: n,
+                    desktop_command_origin_v1:
+                      origin === "PRIVATE_ORIGIN" ? "unattributed" : origin,
+                    ...(probe && {
+                      desktop_setup_probe_v1: "path_conversion",
+                      desktop_path_conversion_source_v1: "file_request_path",
+                      desktop_file_request_type_v1: "file_read",
+                    }),
+                  },
+                ]);
+            }
+          }
+          expect(
+            guardLog.mock.calls.filter(
+              ([event]) => event === EVENT || event === TIMEOUT_EVENT,
+            ),
+          ).toEqual(expected);
+          expect(JSON.stringify(timeoutLogs())).not.toMatch(
+            /timed out|\d+ms|PRIVATE|secret/,
+          );
+          guardLog.mockClear();
+          const { commandId } = await fail(
+            desktop(),
+            "terminal_tool",
+            undefined,
+            TIMEOUT,
+          );
+          expect(timeoutLogs()).toEqual([
+            [
+              TIMEOUT_EVENT,
+              {
+                diagnostic_version: 1,
+                command_id: commandId,
+                occurrence: 1,
+                desktop_command_origin_v1: "terminal_tool",
+              },
+            ],
+          ]);
+        });
+
         it.each([
           ["a trailing period", true, `${AUTH_UNAVAILABLE}.`],
           ["a leading space", true, ` ${AUTH_UNAVAILABLE}`],
@@ -7257,6 +7338,12 @@ describe("CentrifugoSandbox", () => {
           ["an unrelated error", true, "spawn failed"],
           ["a non-Desktop runner", false, AUTH_UNAVAILABLE],
           ["an unknown host", undefined, AUTH_UNAVAILABLE],
+          ["a timeout with a trailing period", true, `${TIMEOUT}.`],
+          ["a wrapped timeout", true, `Error: ${TIMEOUT}`],
+          ["a timeout in seconds", true, "Command timed out after 30s"],
+          ["a native process error", true, "Process error: spawn failed"],
+          ["a non-Desktop timeout", false, TIMEOUT],
+          ["an unknown host timeout", undefined, TIMEOUT],
         ] as const)("does not record %s", async (_case, isDesktop, message) => {
           const sandbox = createSandbox(
             isDesktop === undefined ? {} : ({ isDesktop } as object),
@@ -7274,58 +7361,73 @@ describe("CentrifugoSandbox", () => {
           });
           expect(errorWarnings()).toHaveLength(1);
           expect(originLogs()).toEqual([]);
+          expect(timeoutLogs()).toEqual([]);
         });
 
-        it("does not record the message relayed as output", async () => {
-          const { result } = await runWith(
-            desktop(),
-            "terminal_tool",
-            undefined,
-            [
-              { type: "stderr", data: AUTH_UNAVAILABLE },
-              { type: "exit", exitCode: 1 },
-            ],
-          );
-          expect(result).toMatchObject({
-            exitCode: 1,
-            stderr: AUTH_UNAVAILABLE,
-          });
-          expect(originLogs()).toEqual([]);
-        });
+        it.each([AUTH_UNAVAILABLE, TIMEOUT])(
+          "does not record %s relayed as output",
+          async (message) => {
+            const { result } = await runWith(
+              desktop(),
+              "terminal_tool",
+              undefined,
+              [
+                { type: "stderr", data: message },
+                { type: "exit", exitCode: 1 },
+              ],
+            );
+            expect(result).toMatchObject({ exitCode: 1, stderr: message });
+            expect(originLogs()).toEqual([]);
+            expect(timeoutLogs()).toEqual([]);
+          },
+        );
 
-        it("does not sample an authorization failure that raced cancellation", async () => {
-          const sandbox = desktop();
-          const abortController = new AbortController();
-          const promise = sandbox.commands.run(
-            "PRIVATE_COMMAND",
-            { timeoutMs: 5000, signal: abortController.signal },
-            undefined,
-            "terminal_tool",
-          );
-          await jest.advanceTimersByTimeAsync(0);
-          const sub = mockSubscriptions[0];
-          sub.emit("subscribed");
-          await jest.advanceTimersByTimeAsync(0);
-          const { commandId } = sub.publish.mock.calls[0][0];
-          abortController.abort();
-          await jest.advanceTimersByTimeAsync(0);
-          sub.emit("publication", {
-            data: { commandId, ...errorOf(AUTH_UNAVAILABLE) },
-          });
-          await expect(promise).resolves.toMatchObject({ exitCode: 130 });
-          expect(originLogs()).toEqual([]);
-          // A later failure on the same sandbox is still the first sample.
-          const later = await fail(sandbox, "terminal_tool");
-          expect(originLogs()).toEqual([
-            [
-              EVENT,
-              expect.objectContaining({
-                command_id: later.commandId,
-                occurrence: 1,
-              }),
-            ],
-          ]);
-        });
+        it.each([
+          ["an authorization failure", EVENT, AUTH_UNAVAILABLE],
+          ["a native timeout", TIMEOUT_EVENT, TIMEOUT],
+        ])(
+          "does not sample %s that raced cancellation",
+          async (_case, event, message) => {
+            const logs = () =>
+              guardLog.mock.calls.filter(([name]) => name === event);
+            const sandbox = desktop();
+            const abortController = new AbortController();
+            const promise = sandbox.commands.run(
+              "PRIVATE_COMMAND",
+              { timeoutMs: 5000, signal: abortController.signal },
+              undefined,
+              "terminal_tool",
+            );
+            await jest.advanceTimersByTimeAsync(0);
+            const sub = mockSubscriptions[0];
+            sub.emit("subscribed");
+            await jest.advanceTimersByTimeAsync(0);
+            const { commandId } = sub.publish.mock.calls[0][0];
+            abortController.abort();
+            await jest.advanceTimersByTimeAsync(0);
+            sub.emit("publication", {
+              data: { commandId, ...errorOf(message) },
+            });
+            await expect(promise).resolves.toMatchObject({ exitCode: 130 });
+            expect(logs()).toEqual([]);
+            // A later failure on the same sandbox is still the first sample.
+            const later = await fail(
+              sandbox,
+              "terminal_tool",
+              undefined,
+              message,
+            );
+            expect(logs()).toEqual([
+              [
+                event,
+                expect.objectContaining({
+                  command_id: later.commandId,
+                  occurrence: 1,
+                }),
+              ],
+            ]);
+          },
+        );
 
         describe("stop-unconfirmed frames", () => {
           it("records the exact frame with the same sanitized caller labels", async () => {
@@ -7967,6 +8069,7 @@ describe("CentrifugoSandbox", () => {
           terminals.flatMap(([ack, make, run]) => [
             [`an ${ack} authorization`, EVENT, AUTH_UNAVAILABLE, make, run],
             [`an ${ack} stop-unconfirmed`, STOP_EVENT, STOP, make, run],
+            [`an ${ack} native timeout`, TIMEOUT_EVENT, TIMEOUT, make, run],
           ]),
         )(
           "keeps %s terminal's outcome when the logger throws",
