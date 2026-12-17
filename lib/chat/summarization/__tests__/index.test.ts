@@ -436,7 +436,7 @@ describe("default compaction policy pipeline", () => {
       expect.objectContaining({ cacheReadTokens: 42_000 }),
       undefined,
       undefined,
-      { cacheAlignedPrefix: true },
+      { cacheAlignedPrefix: true, historyTokens: expect.any(Number) },
     );
   });
   describe("prepared rolling compaction", () => {
@@ -698,7 +698,11 @@ describe("default compaction policy pipeline", () => {
     ).toHaveProperty("response_format");
     expect(onDiscardedUsage).toHaveBeenCalledTimes(1);
     expect(attempt.mock.calls.map((c) => [c[0], c[1], c[6]])).toEqual([
-      [DEEPSEEK_1017, "error", { cacheAlignedPrefix: true }],
+      [
+        DEEPSEEK_1017,
+        "error",
+        { cacheAlignedPrefix: true, historyTokens: expect.any(Number) },
+      ],
       ["model-inference-cyber", "error", { cacheAlignedPrefix: false }],
       ["model-glm-5.3-flash", "completed", { cacheAlignedPrefix: false }],
     ]);
@@ -758,7 +762,7 @@ describe("default compaction policy pipeline", () => {
       expect.anything(),
       undefined,
       undefined,
-      { cacheAlignedPrefix: false },
+      { cacheAlignedPrefix: false, historyTokens: expect.any(Number) },
     );
   });
   it.each(["provider", "truncated", "invalid", "empty"])(
@@ -1214,7 +1218,11 @@ describe("default compaction policy pipeline", () => {
     expect(glmInput).not.toContain("uploads.example.test");
     expect(glmInput).toContain("Viewed /home/user/chart.png (image/png)");
     expect(attempt.mock.calls.map((c) => [c[0], c[1], c[6]])).toEqual([
-      [DEEPSEEK_1017, "error", { cacheAlignedPrefix: true }],
+      [
+        DEEPSEEK_1017,
+        "error",
+        { cacheAlignedPrefix: true, historyTokens: expect.any(Number) },
+      ],
       ["model-inference-cyber", "error", { cacheAlignedPrefix: false }],
       ["model-glm-5.3-flash", "completed", { cacheAlignedPrefix: false }],
     ]);

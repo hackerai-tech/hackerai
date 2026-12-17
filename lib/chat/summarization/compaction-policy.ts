@@ -19,6 +19,13 @@ import type { AgentContextPolicy } from "@/lib/ai/agent-context-budget";
 import { getSafeProviderErrorCode } from "@/lib/ai/inference-request-recovery";
 import { describeBedrockToolPairing } from "@/lib/ai/openrouter-tool-pairing-diagnostic";
 
+function historyEstimateBand(tokens: number) {
+  if (tokens < 100_000) return "lt_100k";
+  if (tokens < 200_000) return "lt_200k";
+  if (tokens < 400_000) return "lt_400k";
+  return "gte_400k";
+}
+
 export const COMPACTION_POLICY_VERSION = "deepseek_morph_cache_v1";
 export const COMPACTION_FALLBACK_MODEL = "model-glm-5.3-flash";
 /** Primary compaction model: 1M-context DeepSeek V4.1 Flash routed to morph/fp8 first. */
@@ -225,18 +232,25 @@ export class CompactionModelPolicy {
           | "timeout"
           | "canceled",
         error?: unknown,
-        options?: { cacheAlignedPrefix?: boolean },
+        options?: { cacheAlignedPrefix?: boolean; historyTokens?: number },
       ) => {
         attempts++;
         // A timed-out preparation can send the very first foreground request to recovery.
         fallbackUsed ||= attempts > 1 || model !== assignment.model;
         const errorMetadata = extractOpenRouterMetadataFromError(error);
         const failure = compactionProviderFailure(error);
+        const history = options?.historyTokens;
         phLogger.event("compaction_model_attempt_finished", {
           ...properties,
           attempt_index: attempts,
           served_model: model,
           cache_aligned_prefix: options?.cacheAlignedPrefix === true,
+          ...(model === DEEPSEEK_1017_MODEL_KEY &&
+            history !== undefined &&
+            Number.isFinite(history) &&
+            history >= 0 && {
+              summary_history_estimate_v1: historyEstimateBand(history),
+            }),
           outcome,
           failure_reason: failureReason ?? null,
           ...(failureReason === "missing_sections" &&

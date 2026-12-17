@@ -872,6 +872,7 @@ export const generateSummaryText = async (
     structuredSummary?: boolean;
     preservePrefix?: boolean;
     maxOutputTokens?: number;
+    onHistoryEstimated?: (tokens: number) => void;
     onDiscardedUsage?: (usage: SummarizationUsage) => void;
     validateText?: (text: string) => boolean;
   },
@@ -943,6 +944,8 @@ export const generateSummaryText = async (
     throw new Error("Summary input budget cannot retain any source history");
   }
 
+  // The bounded history is known even if the provider never returns usage.
+  generationOptions?.onHistoryEstimated?.(estimatedCompactedInputTokens);
   const request = {
     model: languageModel,
     ...(generationOptions?.maxOutputTokens !== undefined && {

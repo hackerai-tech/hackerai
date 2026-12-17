@@ -103,6 +103,21 @@ const messages: UIMessage[] = Array.from({ length: 6 }, (_, index) => ({
     },
   ],
 }));
+// Per attempt: served model and any history-size analytics, so a raw
+// estimate under another key cannot slip past the closed bucket.
+const attemptHistoryEstimates = () =>
+  recordEvent.mock.calls
+    .filter(([event]) => event === "compaction_model_attempt_finished")
+    .map(([, properties]) => {
+      const { served_model, ...rest } = properties as Record<string, unknown>;
+      return [
+        served_model,
+        Object.fromEntries(
+          Object.entries(rest).filter(([key]) => /estimat|history/i.test(key)),
+        ),
+      ];
+    });
+const UNDER_100K = { summary_history_estimate_v1: "lt_100k" };
 
 describe("startup compaction through the real AI SDK", () => {
   let primary: MockLanguageModelV3;
@@ -432,6 +447,7 @@ describe("startup compaction through the real AI SDK", () => {
           upstream_provider: "Morph",
         }),
       );
+      expect(attemptHistoryEstimates()).toEqual([[DEEPSEEK_1017, UNDER_100K]]);
 
       // A different provider, request shape or prompt would forfeit reuse of
       // the foreground prefix. Preparation itself is not a billed checkpoint.
@@ -891,6 +907,18 @@ describe("startup compaction through the real AI SDK", () => {
             }),
           );
         }
+        // Only DeepSeek attempts, timed out or successful, carry the bucket;
+        // recovery models never do. (Earlier DeepSeek errors are out of scope.)
+        expect(
+          attemptHistoryEstimates().filter(
+            ([model]) => isDeepSeek || model !== DEEPSEEK_1017,
+          ),
+        ).toEqual([
+          [modelKey, isDeepSeek ? UNDER_100K : {}],
+          ...(completionMs > deadline && !isGlm
+            ? [["model-glm-5.3-flash", {}]]
+            : []),
+        ]);
         // Timeouts and successful attempts never carry the structured subtype.
         expect(JSON.stringify(recordEvent.mock.calls)).not.toContain(
           "structured_summary_",
