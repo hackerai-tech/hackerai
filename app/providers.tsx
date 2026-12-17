@@ -69,6 +69,7 @@ import {
   sanitizeXReferralEvent,
   X_REFERRAL_EVENT,
 } from "@/lib/analytics/x-referral";
+import { sendCheckoutRecoveryClick } from "@/lib/analytics/checkout-recovery-click";
 
 import {
   captureInfluencerVisit,
@@ -113,6 +114,7 @@ export function PostHogProvider({
   const userLastName = user?.lastName;
   const userLocale = user?.locale;
   const referralHandled = useRef(false);
+  const recoveryClickHandled = useRef(false);
   const pathname = usePathname();
   const privatePage = isAbuseReportingPath(pathname ?? "");
   const privateReplaySession = useRef(false);
@@ -140,6 +142,19 @@ export function PostHogProvider({
       clearMessageNavigatorDiagnostics();
       clearReactBoundaryCatches();
     };
+  }, [analyticsAllowed, privatePage, userId]);
+
+  // A layout effect, so it runs before any child passive effect can redirect a
+  // signed-out pricing arrival to sign-in. Independent of SDK loading.
+  useLayoutEffect(() => {
+    if (!analyticsAllowed || privatePage || recoveryClickHandled.current)
+      return;
+    recoveryClickHandled.current = sendCheckoutRecoveryClick({
+      token: process.env.NEXT_PUBLIC_POSTHOG_KEY,
+      apiHost:
+        process.env.NEXT_PUBLIC_POSTHOG_HOST ?? "https://us.i.posthog.com",
+      userId,
+    });
   }, [analyticsAllowed, privatePage, userId]);
 
   useEffect(() => {
