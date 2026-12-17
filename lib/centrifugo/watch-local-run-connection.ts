@@ -538,10 +538,10 @@ export function watchLocalRunConnection({
         complete = false;
       }
       if (complete || !reconcile) continue;
-      if (named.has(command.commandId) && retained.has(command.commandId))
-        continue;
+      const namedInChallenge = named.has(command.commandId);
+      if (namedInChallenge && retained.has(command.commandId)) continue;
       try {
-        command.abandon();
+        command.abandon(namedInChallenge);
       } catch {
         unreconciled("settle_failed", command.kind);
         return;

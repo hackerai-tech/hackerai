@@ -817,6 +817,35 @@ function desktopSetupProbeFields(probe: unknown) {
   };
 }
 
+// A returning host can only report retention for commands it was asked
+// about. Join to native settlements without adding IDs to the rejection.
+function reportUnreconciledSetup(
+  runId: string | undefined,
+  commandId: string,
+  setupProbe: DesktopSetupProbe | undefined,
+  namedInChallenge: boolean | undefined,
+) {
+  try {
+    if (
+      typeof namedInChallenge !== "boolean" ||
+      typeof runId !== "string" ||
+      !/^run_[a-z0-9]{20,40}$/.test(runId)
+    )
+      return;
+    const probe = desktopSetupProbeFields(setupProbe).desktop_setup_probe_v1;
+    if (!probe) return;
+    phLogger.info("desktop_setup_unreconciled", {
+      diagnostic_version: 1,
+      trigger_run_id: runId,
+      command_sha256: createHash("sha256").update(commandId).digest("hex"),
+      desktop_setup_probe_v1: probe,
+      named_in_challenge: namedInChallenge,
+    });
+  } catch {
+    // Diagnostics must not interrupt reconciliation of other commands.
+  }
+}
+
 /** Fixed labels only; never the arbitrary status itself. */
 export type DeliveredExitCategory =
   "exit_1" | "exit_2" | "exit_126" | "exit_127" | "other_nonzero";
@@ -1898,11 +1927,21 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           resumeOutput: () => {
             void sendOutputCursor("command_output_resume", true);
           },
-          abandon: () => {
+          abandon: (namedInChallenge) => {
             if (settled) return;
             settled = true;
             cleanup("unreconciled");
             reject(new Error(DESKTOP_OUTPUT_UNRECONCILED_MESSAGE));
+            if (
+              commandOrigin === "sandbox_setup" &&
+              this.connectionInfo.isDesktop === true
+            )
+              reportUnreconciledSetup(
+                this.triggerRunId,
+                commandId,
+                setupProbe,
+                namedInChallenge,
+              );
           },
         };
         let registration: PublishedOperationRegistration | undefined;
