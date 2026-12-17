@@ -1522,17 +1522,16 @@ export const getExtraUsageBalanceForBackend = query({
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
 
-    // Get enabled flag from user_customization
-    const customization = await ctx.db
-      .query("user_customization")
-      .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
-      .first();
-
-    // Get balance and settings from extra_usage
-    const settings = await ctx.db
-      .query("extra_usage")
-      .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
-      .first();
+    const [customization, settings] = await Promise.all([
+      ctx.db
+        .query("user_customization")
+        .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
+        .first(),
+      ctx.db
+        .query("extra_usage")
+        .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
+        .first(),
+    ]);
 
     const balancePoints = settings?.balance_points ?? 0;
     const thresholdPoints = settings?.auto_reload_threshold_points;

@@ -1105,6 +1105,31 @@ describe("useAuthFromAuthKit", () => {
       expect(mockRefresh).toHaveBeenCalledTimes(1);
       expect(token).toBe("new-refreshed-token");
     });
+
+    it("does not echo back the exact same rejected token from shared storage on forceRefreshToken", async () => {
+      // Initial fetch caches the current token and writes it to shared storage.
+      mockGetAccessToken.mockResolvedValue("rejected-token");
+      mockRefresh.mockResolvedValue("fresh-replacement-token");
+
+      const { result } = renderHook(() => useAuthFromAuthKit(mockDeps));
+
+      const initial = await result.current.fetchAccessToken({
+        forceRefreshToken: false,
+      });
+      expect(initial).toBe("rejected-token");
+
+      // Simulate the same rejected token still sitting fresh in localStorage.
+      mockStorage[sharedToken.SHARED_TOKEN_KEY] = JSON.stringify({
+        token: "rejected-token",
+        refreshedAt: Date.now() - 1000,
+      });
+
+      const refreshed = await result.current.fetchAccessToken({
+        forceRefreshToken: true,
+      });
+      expect(refreshed).toBe("fresh-replacement-token");
+      expect(mockRefresh).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("fetchAccessToken with forceRefresh - path 2: post-lock fresh shared token check", () => {

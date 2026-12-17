@@ -1284,3 +1284,82 @@ it("retains distinct proofs across slices for one multi-stage criterion", async 
   const evidence = await invoke(evidenceForBackend, db.ctx, owner);
   expect(evidence.map((e: { runId: string }) => e.runId)).toEqual(["r1", "r2"]);
 });
+
+it("avoids reading uncited prior messages in finish, deduplicates evidence reads, and stops retainedResults early at 64", async () => {
+  const db = database();
+  await invoke(start, db.ctx, startArgs);
+
+  // Seed 20 prior runs with 10 eligible tool results each (200 total).
+  const priorSources: Array<{ runId: string; messageId: string }> = [];
+  for (let i = 1; i <= 20; i++) {
+    const runId = `prior-${i}`;
+    const parts = Array.from({ length: 10 }, (_, j) => ({
+      ...result,
+      toolCallId: `cmd-${i}-${j}`,
+    }));
+    await db.message(runId, parts);
+    priorSources.push({ runId, messageId: runId });
+  }
+  await invoke(claimRun, db.ctx, { ...owner, generation: 1, runId: "r-cur" });
+  await db.message("r-cur", [result]);
+  await db.ctx.db.patch(db.goal()._id, {
+    evidenceSources: [...priorSources, { runId: "r-cur", messageId: "r-cur" }],
+  });
+
+  // Spy on message table queries during finish when only current run is cited.
+  let messageReads = 0;
+  const origQuery = db.ctx.db.query;
+  db.ctx.db.query = (table: string) => {
+    if (table === "messages") messageReads++;
+    return origQuery(table);
+  };
+
+  await invoke(finish, db.ctx, {
+    ...terminal,
+    runId: "r-cur",
+    judgment: {
+      verdict: "continue",
+      reason: "In progress",
+      evidence: [{ ...proof, runId: "r-cur", toolCallId: "cmd" }],
+    },
+  });
+  // Only reads r-cur's own message (1 read), NOT the 20 uncited prior messages.
+  expect(messageReads).toBe(1);
+
+  // evidenceForBackend deduplicates repeated messageId references.
+  await db.ctx.db.patch(db.goal()._id, {
+    evidence: [
+      {
+        ...proof,
+        runId: "prior-20",
+        messageId: "prior-20",
+        toolCallId: "cmd-20-0",
+      },
+      {
+        ...proof,
+        runId: "prior-20",
+        messageId: "prior-20",
+        toolCallId: "cmd-20-1",
+      },
+      {
+        ...proof,
+        runId: "prior-20",
+        messageId: "prior-20",
+        toolCallId: "cmd-20-2",
+      },
+    ],
+  });
+  messageReads = 0;
+  const loadedEvidence = await invoke(evidenceForBackend, db.ctx, owner);
+  expect(loadedEvidence).toHaveLength(3);
+  expect(messageReads).toBe(1);
+
+  // retainedResultsForBackend walks newest-first and stops after 7 messages (70 >= 64),
+  // instead of reading all 20 prior messages, while preserving chronological order.
+  messageReads = 0;
+  const retained = await invoke(retainedResultsForBackend, db.ctx, owner);
+  expect(retained).toHaveLength(64);
+  expect(messageReads).toBe(8); // r-cur (1) + 7 prior messages (70) -> 71 >= 64
+  expect(retained.at(-1)?.runId).toBe("r-cur");
+  expect(retained[0]?.toolCallId).toBe("cmd-14-7");
+});

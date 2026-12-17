@@ -504,14 +504,22 @@ export function useAuthFromAuthKit(
 
           // Use new cross-tab coordination if feature flag is enabled
           if (isCrossTabEnabled) {
-            // Convex is asking for a fresh token (current one was rejected).
+            // Convex is asking for a fresh token because the current one was
+            // rejected. Never hand back that exact rejected token from
+            // localStorage for up to 60s; still accept a newer token refreshed
+            // by another tab.
+            const rejectedToken = accessTokenRef.current;
+            const isFreshReplacementToken = (candidate: string) =>
+              isUsableToken(candidate) &&
+              (!rejectedToken || candidate !== rejectedToken);
+
             // Coordinate refresh across tabs to avoid redundant API calls.
             const refreshWithLock = async () => {
               const token = await deps.mutex.withLock(async () => {
                 // Double-check after acquiring lock - another tab may have refreshed while we waited
                 return getFreshSharedTokenWithFallback(
                   refreshOnce,
-                  isUsableToken,
+                  isFreshReplacementToken,
                 );
               });
               // If lock timed out, fall back to getAccessToken
@@ -519,14 +527,14 @@ export function useAuthFromAuthKit(
                 token ??
                 (await getFreshSharedTokenWithFallback(
                   getObservedAccessToken,
-                  isUsableToken,
+                  isFreshReplacementToken,
                 ))
               );
             };
 
             token = await getFreshSharedTokenWithFallback(
               refreshWithLock,
-              isUsableToken,
+              isFreshReplacementToken,
             );
           } else {
             // Legacy behavior: direct refresh without cross-tab coordination

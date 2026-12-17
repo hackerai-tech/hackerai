@@ -937,6 +937,8 @@ export const listConnectionDetails = query({
 // Only selected remote Desktop sessions need reactive freshness in the UI.
 // Heartbeat ownership is immutable; membership/readiness comes from the stable
 // list. Legacy sessions fall back until their first separated heartbeat arrives.
+const MAX_CONNECTION_HEARTBEAT_LOOKUP_IDS = 50;
+
 export const getConnectionHeartbeats = query({
   args: { connectionIds: v.array(v.string()) },
   returns: v.array(
@@ -945,24 +947,33 @@ export const getConnectionHeartbeats = query({
   handler: async (ctx, { connectionIds }) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return [];
-    const result = [];
-    for (const connectionId of new Set(connectionIds)) {
-      const heartbeat = await findHeartbeat(ctx.db, connectionId);
-      if (heartbeat) {
-        if (heartbeat.user_id === identity.subject)
-          result.push({ connectionId, lastSeen: heartbeat.last_heartbeat });
-      } else {
+    const uniqueIds = [...new Set(connectionIds)].slice(
+      0,
+      MAX_CONNECTION_HEARTBEAT_LOOKUP_IDS,
+    );
+    const entries = await Promise.all(
+      uniqueIds.map(async (connectionId) => {
+        const heartbeat = await findHeartbeat(ctx.db, connectionId);
+        if (heartbeat) {
+          return heartbeat.user_id === identity.subject
+            ? { connectionId, lastSeen: heartbeat.last_heartbeat }
+            : null;
+        }
         const connection = await ctx.db
           .query("local_sandbox_connections")
           .withIndex("by_connection_id", (q) =>
             q.eq("connection_id", connectionId),
           )
           .unique();
-        if (connection?.user_id === identity.subject)
-          result.push({ connectionId, lastSeen: connection.last_heartbeat });
-      }
-    }
-    return result;
+        return connection?.user_id === identity.subject
+          ? { connectionId, lastSeen: connection.last_heartbeat }
+          : null;
+      }),
+    );
+    return entries.filter(
+      (entry): entry is { connectionId: string; lastSeen: number } =>
+        entry !== null,
+    );
   },
 });
 
