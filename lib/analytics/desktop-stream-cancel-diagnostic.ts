@@ -43,20 +43,7 @@ export function isDesktopStreamCancelOwner(value: unknown): value is string {
   return typeof value === "string" && OPAQUE_ID.test(value);
 }
 
-/** Use the configured cloud region or the legacy US hostname the SDK maps. */
-export function desktopStreamCancelCaptureUrl(apiHost: unknown): string | null {
-  if (typeof apiHost !== "string") return null;
-  const origin = apiHost.trim().replace(/\/$/, "").toLowerCase();
-  switch (origin) {
-    case "https://app.posthog.com":
-    case "https://us.i.posthog.com":
-      return "https://us.i.posthog.com/i/v0/e/";
-    case "https://eu.i.posthog.com":
-      return "https://eu.i.posthog.com/i/v0/e/";
-    default:
-      return null;
-  }
-}
+export { posthogCaptureUrl as desktopStreamCancelCaptureUrl } from "./posthog-capture-url";
 
 /**
  * Start exactly one request for an already projected event, in the pinned
