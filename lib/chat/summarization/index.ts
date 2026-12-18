@@ -14,6 +14,7 @@ import {
   MAX_CONTEXT_SUMMARY_INPUT_TOKENS,
   hasStructuredCompactionSummary,
 } from "@/lib/chat/summarization/compaction-policy";
+import { resolveOpenRouterProviderSlug } from "@/lib/ai/openrouter-provider-slugs";
 import { isInferenceCyberModel } from "@/lib/ai/inference";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
@@ -278,9 +279,42 @@ const buildContextCompactionProviderOptions = (
   };
 };
 
+// OpenRouter's manual order overrides session affinity. Prefer the first
+// already permitted tier of the provider that served the warm Flash step.
+// A display name is never itself an endpoint or permission to add one.
+function preferWarmProvider(
+  provider: Record<string, unknown>,
+  warmProvider?: string,
+) {
+  const { order, ignore } = provider;
+  const slug = resolveOpenRouterProviderSlug(warmProvider);
+  if (
+    !slug ||
+    !Array.isArray(order) ||
+    !order.every((entry) => typeof entry === "string") ||
+    provider.only !== undefined ||
+    provider.sort !== undefined ||
+    provider.allow_fallbacks !== true
+  )
+    return provider;
+  const index = order.findIndex(
+    (entry) => entry === slug || entry.startsWith(slug + "/"),
+  );
+  if (
+    index <= 0 ||
+    (Array.isArray(ignore) &&
+      (ignore.includes(slug) || ignore.includes(order[index])))
+  )
+    return provider;
+  const preferred = [...order];
+  preferred.unshift(...preferred.splice(index, 1));
+  return { ...provider, order: preferred };
+}
+
 const buildDeepSeekCompactionProviderOptions = (
   providerOptions?: Record<string, Record<string, unknown>>,
   preservePrefix = false,
+  warmProvider?: string,
 ): Record<string, Record<string, unknown>> => {
   const openrouter = providerOptions?.openrouter ?? {};
   const incomingProvider =
@@ -305,7 +339,10 @@ const buildDeepSeekCompactionProviderOptions = (
       // The summary has its own deadline even when it reuses the Agent prefix.
       reasoning: { enabled: true, effort: "low" },
       provider: incomingProvider
-        ? { ...incomingProvider, data_collection: "deny" }
+        ? {
+            ...preferWarmProvider(incomingProvider, warmProvider),
+            data_collection: "deny",
+          }
         : {
             ...DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
             data_collection: "deny",
@@ -1128,12 +1165,14 @@ const buildInRunCompactionResult = ({
  */
 export const generatePreparedRollingSummary = ({
   prefix,
+  warmProvider,
   mode,
   hasExistingSummary,
   abortSignal,
   onDiscardedUsage,
 }: {
   prefix: CacheAlignedCompactionPrefix;
+  warmProvider?: string;
   mode: ChatMode;
   hasExistingSummary: boolean;
   abortSignal: AbortSignal;
@@ -1146,7 +1185,11 @@ export const generatePreparedRollingSummary = ({
     prefix.systemPrompt,
     hasExistingSummary,
     prefix.tools,
-    buildDeepSeekCompactionProviderOptions(prefix.providerOptions, true),
+    buildDeepSeekCompactionProviderOptions(
+      prefix.providerOptions,
+      true,
+      warmProvider,
+    ),
     abortSignal,
     prefix.messages,
     MAX_CONTEXT_SUMMARY_INPUT_TOKENS,

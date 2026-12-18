@@ -250,6 +250,7 @@ import {
 } from "@/lib/chat/summarization/rolling-context";
 import {
   buildContextBudgetProjectionDiagnostics,
+  CONTEXT_BUDGET_ANNOTATION_IMAGE_MAX_ANNOTATIONS,
   CONTEXT_BUDGET_DECISION_NOT_EVALUATED,
   projectWithoutOrphanedFileAnnotations,
   type ContextBudgetDecision,
@@ -760,6 +761,86 @@ export const addOpenRouterFileAnnotationsToLastAssistantMessage = (
     },
   } as ModelMessage;
   return nextMessages;
+};
+
+const fileAnnotationHash = (annotation: unknown): string | undefined => {
+  if (
+    !isRecord(annotation) ||
+    annotation.type !== "file" ||
+    !isRecord(annotation.file) ||
+    typeof annotation.file.name !== "string"
+  )
+    return undefined;
+  const { hash } = annotation.file;
+  return typeof hash === "string" && hash.length > 0 ? hash : undefined;
+};
+
+/**
+ * Attach this request's parsed PDFs to its own assistant response, including
+ * the first PDF turn. Leave the cached prefix and original documents intact.
+ * Ambiguous responses fall back to ordinary provider parsing.
+ */
+const attachResponseFileAnnotations = ({
+  sentMessages,
+  trailingMessages,
+  responseAnnotations,
+}: {
+  sentMessages: readonly ModelMessage[];
+  trailingMessages: ModelMessage[];
+  responseAnnotations: unknown[] | undefined;
+}): ModelMessage[] => {
+  try {
+    const response = trailingMessages[0];
+    if (
+      !responseAnnotations?.length ||
+      responseAnnotations.length >
+        CONTEXT_BUDGET_ANNOTATION_IMAGE_MAX_ANNOTATIONS ||
+      response?.role !== "assistant" ||
+      response.providerOptions?.openrouter?.annotations !== undefined ||
+      trailingMessages.some(
+        (message, index) => index > 0 && message.role === "assistant",
+      )
+    )
+      return trailingMessages;
+
+    const files = responseAnnotations.filter(
+      (annotation) => isRecord(annotation) && annotation.type === "file",
+    );
+    if (
+      !files.length ||
+      files.length > getProviderRequestMediaCounts(sentMessages).pdf_file_parts
+    )
+      return trailingMessages;
+
+    const present = new Set<string>();
+    let remaining = CONTEXT_BUDGET_ANNOTATION_IMAGE_MAX_ANNOTATIONS;
+    for (const message of sentMessages) {
+      if (message.role !== "assistant") continue;
+      const stored = message.providerOptions?.openrouter?.annotations;
+      if (!Array.isArray(stored)) continue;
+      remaining -= stored.length;
+      if (remaining < 0) return trailingMessages;
+      for (const annotation of stored) {
+        const hash = fileAnnotationHash(annotation);
+        if (hash) present.add(hash);
+      }
+    }
+    const fresh: unknown[] = [];
+    for (const file of files) {
+      const hash = fileAnnotationHash(file);
+      if (!hash) return trailingMessages;
+      if (present.has(hash)) continue;
+      present.add(hash);
+      fresh.push(file);
+    }
+    if (fresh.length > remaining) return trailingMessages;
+    return addOpenRouterFileAnnotationsToLastAssistantMessage(
+      trailingMessages,
+      fresh,
+    );
+  } catch {
+    return trailingMessages;
+  }
 };
 
 /** Shared by the rolling estimate and the actual provider request. */
@@ -2034,7 +2115,13 @@ export async function createAgentStream(
         providerOptions?: Record<string, Record<string, unknown>>;
         handoffNoteIds: Set<string>;
         // Keep the receipt on the request itself. A replacement must not reuse it.
-        usage?: { inputTokens?: number; cacheReadTokens?: number };
+        usage?: {
+          inputTokens?: number;
+          cacheReadTokens?: number;
+          warmProvider?: string;
+        };
+        // Parsed-file annotations from this request's own response only.
+        fileAnnotations?: unknown[];
       }
     | undefined;
   // Draining reports telemetry only; it never delays the model step.
@@ -3221,6 +3308,13 @@ export async function createAgentStream(
               ? omitPdfFilePartsFromModelMessages(trailingRawMessages)
               : trailingRawMessages,
           ).map((message) => sanitizeToolResultAuthorization(message));
+          const annotatedTrailing = providerPdfAttachmentsDisabled
+            ? sanitizedTrailing
+            : attachResponseFileAnnotations({
+                sentMessages: lastSentCachePrefix.messages,
+                trailingMessages: sanitizedTrailing,
+                responseAnnotations: lastSentCachePrefix.fileAnnotations,
+              });
           const pendingNoteMessages: ModelMessage[] = handoffNotes
             .filter((note) => !lastSentCachePrefix!.handoffNoteIds.has(note.id))
             .map((note) => ({ role: "user", content: note.text }));
@@ -3238,7 +3332,7 @@ export async function createAgentStream(
             systemPrompt: lastSentCachePrefix.systemPrompt,
             messages: [
               ...lastSentCachePrefix.messages,
-              ...sanitizedTrailing,
+              ...annotatedTrailing,
               ...pendingNoteMessages,
             ],
             tools: prefixTools,
@@ -3361,6 +3455,7 @@ export async function createAgentStream(
           ) =>
             generatePreparedRollingSummary({
               prefix,
+              warmProvider: usage.warmProvider,
               mode: ctx.mode,
               hasExistingSummary: summaryExists,
               abortSignal: signal,
@@ -4460,9 +4555,13 @@ export async function createAgentStream(
           );
         }
       }
+      const responseFileAnnotations =
+        getOpenRouterFileAnnotations(providerMetadata);
       openRouterFileAnnotations =
-        getOpenRouterFileAnnotations(providerMetadata) ??
-        openRouterFileAnnotations;
+        responseFileAnnotations ?? openRouterFileAnnotations;
+      // The run-level batch above may come from an earlier request.
+      if (lastSentCachePrefix)
+        lastSentCachePrefix.fileAnnotations = responseFileAnnotations;
       let stepUsageCostIndex: number | undefined;
       // A malformed count is unknown: it must not lower context usage or
       // confirm that an earlier compaction recovered the context.
@@ -4490,10 +4589,21 @@ export async function createAgentStream(
           };
         }
       }
+      const stepOpenRouterMetadata = extractOpenRouterMetadata({
+        response,
+        providerMetadata,
+      });
       if (lastSentCachePrefix && paidContext) {
         lastSentCachePrefix.usage = {
           inputTokens: reportedInputTokens,
           cacheReadTokens: usage?.inputTokenDetails?.cacheReadTokens,
+          // Use only this step's provider. A fallback snapshot or a prior
+          // step's merged metadata cannot establish affinity for the primary.
+          warmProvider:
+            response?.modelId &&
+            normalizeFlashSnapshot(response.modelId) === DEEPSEEK_1214_SLUG
+              ? stepOpenRouterMetadata.provider_name
+              : undefined,
         };
       }
       compactionAttempts.confirm(reportedInputTokens, summarizationThreshold);
@@ -4505,10 +4615,6 @@ export async function createAgentStream(
       );
       stepUsageCostIndexes.push(stepUsageCostIndex);
 
-      const stepOpenRouterMetadata = extractOpenRouterMetadata({
-        response,
-        providerMetadata,
-      });
       state.openRouterMetadata = mergeOpenRouterMetadata(
         stepOpenRouterMetadata,
         state.openRouterMetadata,
