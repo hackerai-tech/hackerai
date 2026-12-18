@@ -73,6 +73,7 @@ type Start = {
   subscription: SubscriptionTier;
   selectedModel: string;
   interactive: boolean;
+  enqueueReceipt: (payload: FlashStartReceipt) => Promise<unknown>;
   signal: AbortSignal;
 };
 
@@ -88,6 +89,7 @@ export function createFlashAgentStart({
   subscription,
   selectedModel,
   interactive,
+  enqueueReceipt,
   signal,
 }: Start): FlashAgentStart | undefined {
   if (
@@ -129,60 +131,36 @@ export function createFlashAgentStart({
     bypassed: boolean,
   ) {
     const id = entry.openrouter_generation_id;
-    const receipt =
-      id && /^gen-[a-zA-Z0-9_-]{1,200}$/.test(id)
-        ? await fetchOpenRouterGenerationMetadata(id, {
-            timeoutMs: 1500,
-            includeAttempts: true,
-          }).catch(() => undefined)
-        : undefined;
-    const complete = !!id && isCompleteOpenRouterGenerationReceipt(receipt, id);
-    const hops = receipt?.openrouter_attempts;
-    const first = hops?.[0];
-    const latency = first?.latency_ms;
-    const slow =
-      complete &&
-      call === 1 &&
-      !bypassed &&
-      entry.outcome !== "aborted" &&
-      first?.provider === "Morph" &&
-      first.model &&
-      normalizeFlashSnapshot(first.model) === DEEPSEEK_1214_SLUG &&
-      latency !== undefined &&
-      latency >= 20_000 &&
-      (entry.first_chunk_ms ?? entry.duration_ms ?? 0) >= 20_000;
-    const opened =
-      slow && latency !== undefined
-        ? await recordSlowMorph(
-            environment,
-            userId,
-            Date.parse(entry.timestamp) + Math.round(latency),
-          ).catch(() => null)
-        : false;
-    // One event per generation, including missing receipts. Preserve the order
-    // of failed attempts even when the serving provider ultimately changes.
-    phLogger.event("agent_flash_provider_attempts", {
+    const fields = {
       ...base,
       call_index: call,
-      generation_id: receipt?.openrouter_generation_id,
       bypassed,
       outcome: entry.outcome,
       first_chunk_ms: entry.first_chunk_ms,
       duration_ms: entry.duration_ms,
-      receipt: complete
-        ? "verified"
-        : hops
-          ? "partial"
-          : id
-            ? "unavailable"
-            : "no_generation_id",
-      first_provider: first?.provider,
-      first_status: first?.status,
-      first_latency_ms: latency,
-      serving_provider: receipt?.provider_name ?? entry.upstream_provider,
-      attempts: hops ?? entry.openrouter_attempts,
-      opened_bypass: opened,
-    });
+      serving_provider: entry.upstream_provider,
+      attempts: entry.openrouter_attempts,
+    };
+    if (!id || !/^gen-[a-zA-Z0-9_-]{1,200}$/.test(id)) {
+      phLogger.event("agent_flash_provider_attempts", {
+        ...fields,
+        receipt: "no_generation_id",
+      });
+      return;
+    }
+    try {
+      await enqueueReceipt({
+        ...fields,
+        startedAt: Date.parse(entry.timestamp),
+        generation_id: id,
+      });
+    } catch {
+      phLogger.event("agent_flash_provider_attempts", {
+        ...fields,
+        generation_id: id,
+        receipt: "enqueue_failed",
+      });
+    }
   }
   return {
     wrap(model, history) {
@@ -240,4 +218,78 @@ export function createFlashAgentStart({
     },
     drain: () => drainBackgroundWork(work, { signal, timeoutMs: 1800 }),
   };
+}
+
+// Carry only routing identifiers and timings across the task boundary.
+export type FlashStartReceipt = {
+  userId: string;
+  trigger_run_id: string;
+  generation_id: string;
+  subscription_tier: SubscriptionTier;
+  flag_key: string;
+  $process_person_profile: boolean;
+  call_index: number;
+  bypassed: boolean;
+  outcome: ProviderModelHistoryEntry["outcome"];
+  first_chunk_ms?: number;
+  duration_ms?: number;
+  serving_provider?: string;
+  attempts?: ProviderModelHistoryEntry["openrouter_attempts"];
+  startedAt: number;
+};
+
+export async function collectFlashStartReceipt(
+  { startedAt, ...receiptFields }: FlashStartReceipt,
+  environment: string,
+  retryMissing: boolean,
+) {
+  const {
+    generation_id: id,
+    call_index: call,
+    bypassed,
+    userId,
+  } = receiptFields;
+  const receipt = await fetchOpenRouterGenerationMetadata(id, {
+    timeoutMs: 2500,
+    includeAttempts: true,
+  }).catch(() => undefined);
+  const complete = !!id && isCompleteOpenRouterGenerationReceipt(receipt, id);
+  const hops = receipt?.openrouter_attempts;
+  const first = hops?.[0];
+  const latency = first?.latency_ms;
+  if (!complete && retryMissing) {
+    // Retry only the lookup, before writing health state or emitting a result.
+    throw new Error("Flash generation receipt unavailable");
+  }
+  const slow =
+    complete &&
+    call === 1 &&
+    !bypassed &&
+    receiptFields.outcome !== "aborted" &&
+    first?.provider === "Morph" &&
+    first.model &&
+    normalizeFlashSnapshot(first.model) === DEEPSEEK_1214_SLUG &&
+    latency !== undefined &&
+    latency >= 20_000 &&
+    (receiptFields.first_chunk_ms ?? receiptFields.duration_ms ?? 0) >= 20_000;
+  const opened =
+    slow && latency !== undefined
+      ? await recordSlowMorph(
+          environment,
+          userId,
+          startedAt + Math.round(latency),
+        ).catch(() => null)
+      : false;
+  // One event per generation, including missing receipts. Preserve the order
+  // of failed attempts even when the serving provider ultimately changes.
+  phLogger.event("agent_flash_provider_attempts", {
+    ...receiptFields,
+    receipt: complete ? "verified" : hops ? "partial" : "unavailable",
+    first_provider: first?.provider,
+    first_status: first?.status,
+    first_latency_ms: latency,
+    serving_provider: receipt?.provider_name ?? receiptFields.serving_provider,
+    attempts: hops ?? receiptFields.attempts,
+    opened_bypass: opened,
+  });
 }

@@ -14,7 +14,11 @@ import {
   DEEPSEEK_1214_SLUG,
   DEEPSEEK_1214_CANONICAL_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
-import { createFlashAgentStart } from "../flash-agent-start";
+import {
+  createFlashAgentStart,
+  collectFlashStartReceipt,
+  type FlashStartReceipt,
+} from "../flash-agent-start";
 
 jest.mock("server-only", () => ({}), { virtual: true });
 jest.mock("@/lib/db/actions", () => ({}));
@@ -33,6 +37,9 @@ const options = {
   subscription: "pro" as const,
   environment: "test",
   interactive: true,
+  enqueueReceipt: jest.fn((payload: FlashStartReceipt) =>
+    collectFlashStartReceipt(payload, "test", false),
+  ),
   signal: new AbortController().signal,
 };
 const gen = "gen-test";
@@ -347,5 +354,51 @@ it("keeps routing when Redis never replies", async () => {
   expect(phLogger.event).toHaveBeenCalledWith(
     "agent_flash_start_dispatched",
     expect.objectContaining({ bypass_active: null, bypassed: false }),
+  );
+});
+
+it("retries an unpublished generation off the Agent worker and records a single verified result", async () => {
+  redis.get.mockResolvedValue(null);
+  options.enqueueReceipt.mockResolvedValueOnce(undefined);
+  const { run, monitor } = await setup();
+  await run();
+  await monitor.drain();
+  expect(options.enqueueReceipt).toHaveBeenCalledTimes(1);
+  const payload = options.enqueueReceipt.mock.calls[0][0];
+  expect(payload).toMatchObject({
+    generation_id: gen,
+    trigger_run_id: options.runId,
+    call_index: 1,
+  });
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+  jest
+    .mocked(globalThis.fetch)
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(new Response(null, { status: 404 }));
+  jest.spyOn(console, "warn").mockImplementation(() => {});
+  await expect(collectFlashStartReceipt(payload, "test", true)).rejects.toThrow(
+    "receipt unavailable",
+  );
+  expect(redis.eval).not.toHaveBeenCalled();
+  expect(phLogger.event).toHaveBeenCalledTimes(1); // dispatch only
+  await collectFlashStartReceipt(payload, "test", false);
+  expect(redis.eval).toHaveBeenCalledTimes(1);
+  expect(phLogger.event).toHaveBeenCalledTimes(2);
+  expect(phLogger.event).toHaveBeenLastCalledWith(
+    "agent_flash_provider_attempts",
+    expect.objectContaining({ receipt: "verified", first_status: 429 }),
+  );
+});
+
+it("does not block a completed stream or count a missing queue delivery as provider evidence", async () => {
+  options.enqueueReceipt.mockRejectedValueOnce(new Error("Unavailable"));
+  const { run, monitor } = await setup();
+  await run();
+  await monitor.drain();
+  expect(redis.eval).not.toHaveBeenCalled();
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+  expect(phLogger.event).toHaveBeenLastCalledWith(
+    "agent_flash_provider_attempts",
+    expect.objectContaining({ receipt: "enqueue_failed", generation_id: gen }),
   );
 });

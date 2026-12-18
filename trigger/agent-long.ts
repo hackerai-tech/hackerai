@@ -88,6 +88,7 @@ import {
 } from "@trigger.dev/sdk";
 import * as triggerSdk from "@trigger.dev/sdk";
 import { agentUiStream } from "./streams";
+import { enqueueFlashStartReceipt } from "./flash-start-receipt";
 import { waitForAgentUiStream } from "@/lib/chat/consume-agent-ui-stream";
 import { createAgentUiMessageStream } from "@/lib/chat/agent-ui-message-stream";
 import {
@@ -2872,6 +2873,7 @@ export const agentLongTask = task({
             }
 
             flashStart = createFlashAgentStart({
+              enqueueReceipt: enqueueFlashStartReceipt,
               userId,
               runId: ctx.run.id,
               environment: ctx.environment.id,
@@ -7271,7 +7273,7 @@ export const agentLongTask = task({
         triggerDurationMs: reportingUsage?.compute?.total?.durationMs,
         observedAccumulatedCostDollars: observedUsageTracker?.providerCost,
       });
-      // Generation receipts run off the stream and settlement paths.
+      // Drain only the enqueue. Receipt lookup runs in a separate task.
       if (flashStart) {
         await flashStart.drain().catch(() => undefined);
         // phLogger has its own buffered client, separate from the run client.
