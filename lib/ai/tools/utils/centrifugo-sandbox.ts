@@ -122,6 +122,7 @@ import {
   hasUnknownExecutionOutcome,
   isLocalCommandRelayUnsubscribedError,
   markDesktopStopUnconfirmed,
+  markWindowsPathConversionError,
   markWindowsProjectFolderError,
 } from "./local-sandbox-errors";
 import {
@@ -3096,6 +3097,16 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               }
             : undefined,
         );
+        if (
+          result.exitCode === 127 &&
+          receipt?.terminal.type === "exit" &&
+          this.connectionInfo.isDesktop === true &&
+          normalizeSandboxPlatform(
+            this.connectionInfo.osInfo?.platform ?? "",
+          ) === "win32"
+        ) {
+          markWindowsPathConversionError(resolutionError);
+        }
         throw receipt?.desktopStopUnconfirmed
           ? markDesktopStopUnconfirmed(resolutionError)
           : resolutionError;

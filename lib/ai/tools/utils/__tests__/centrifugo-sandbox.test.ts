@@ -12370,6 +12370,70 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
+    const CYGPATH_GUIDANCE =
+      "HackerAI Desktop could not convert the Windows attachment path. Check that Git Bash can run /usr/bin/cygpath, then try again.";
+    const isConversion = (command: string) =>
+      command.startsWith("/usr/bin/cygpath ");
+    // Unfamiliar stderr: no known missing-utility or shell report.
+    const privateExit = (exitCode: number) => [
+      { type: "stderr", data: "PRIVATE_STDERR_CANARY C:\\Users\\PRIVATE\r\n" },
+      { type: "exit", exitCode },
+    ];
+    it.each([
+      ["Desktop download exit 127", true, urlFile, privateExit(127), true],
+      [
+        "Desktop local copy destination exit 127",
+        true,
+        { ...copyFile, path: "C:\\Users\\PRIVATE\\report.pdf" },
+        privateExit(127),
+        true,
+      ],
+      ["Desktop download exit 130", true, urlFile, privateExit(130), false],
+      [
+        "Desktop download error frame",
+        true,
+        urlFile,
+        [errorFrame("PRIVATE_RELAY_ERROR exit 127")],
+        false,
+      ],
+      ["runner download exit 127", false, urlFile, privateExit(127), false],
+    ] as const)(
+      "guides cygpath recovery only for a %s from Windows path conversion",
+      async (_name, isDesktop, file, frames, guided) => {
+        const { sandbox, commands } = sandboxFor(
+          isDesktop,
+          "win32",
+          isConversion,
+        );
+        Object.assign(sandbox, { shellKind: "bash" });
+        const pending = uploadSandboxFiles([file], async () => sandbox);
+        for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+          await jest.advanceTimersByTimeAsync(0);
+        const [first, ...rest] = frames;
+        const reply = await sendTerminal(first);
+        for (const frame of rest)
+          reply.emit("publication", {
+            data: { commandId: FIXED_UUID, ...frame },
+          });
+        const result = await pending;
+
+        expect(result.failedCount).toBe(1);
+        const message = getSandboxUploadUserMessage(result);
+        expect(message).toBe(guided ? CYGPATH_GUIDANCE : GENERIC);
+        // The failed conversion is neither replayed nor followed by a transfer.
+        expect(commands.filter(isConversion)).toHaveLength(1);
+        expect(
+          reply.publish.mock.calls.filter(([sent]) => sent.type === "command"),
+        ).toHaveLength(1);
+        expect(commands.some((c) => isDownload(c) || isCopy(c))).toBe(false);
+        const metadata = getSandboxUploadFailureMetadata(result);
+        expect(JSON.stringify([message, metadata])).not.toMatch(
+          /PRIVATE|private\.example|Signature|hackerai-upload|report\.pdf|C:/,
+        );
+        expect(JSON.stringify(metadata)).not.toMatch(/cygpath/);
+      },
+    );
+
     const CURL_PROBE = "command -v curl || true";
     const WGET_PROBE = "command -v wget || true";
     const notFound = { type: "exit", exitCode: 0 };
