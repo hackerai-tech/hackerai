@@ -74,16 +74,6 @@ export const clearSidebarState = (
 };
 
 /**
- * Clears all sidebar states from localStorage
- * Useful for logout or complete reset operations
- */
-export const clearAllSidebarStates = (): void => {
-  Object.values(STORAGE_KEYS).forEach((key) => {
-    clearSidebarState(key);
-  });
-};
-
-/**
  * Creates sidebar storage utilities for a specific context
  * @param storageKey - The storage key to use
  * @returns Object with get, save, and clear functions for the specific context

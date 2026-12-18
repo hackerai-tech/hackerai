@@ -1,17 +1,3 @@
-import React from "react";
-import {
-  Edit,
-  Eye,
-  FileText,
-  Terminal,
-  Search,
-  FolderSearch,
-  StickyNote,
-  ShieldAlert,
-  FileDown,
-  Radar,
-  CircleAlert,
-} from "lucide-react";
 import {
   isSidebarFile,
   isSidebarTerminal,
@@ -209,34 +195,6 @@ export function getActionText(content: SidebarContent): string {
   }
 
   return "Unknown action";
-}
-
-const iconClass = "w-5 h-5 text-muted-foreground";
-
-export function getSidebarIcon(content: SidebarContent): React.ReactNode {
-  if (isSidebarFile(content)) {
-    if (content.action === "viewing") {
-      return content.kind === "pdf" ? (
-        <FileText className={iconClass} />
-      ) : (
-        <Eye className={iconClass} />
-      );
-    }
-    if (content.action === "searching") {
-      return <FolderSearch className={iconClass} />;
-    }
-    return <Edit className={iconClass} />;
-  }
-  if (isSidebarProxy(content)) return <Radar className={iconClass} />;
-  if (isSidebarTerminal(content)) return <Terminal className={iconClass} />;
-  if (isSidebarWebSearch(content)) return <Search className={iconClass} />;
-  if (isSidebarNotes(content)) return <StickyNote className={iconClass} />;
-  if (isSidebarFinding(content)) return <ShieldAlert className={iconClass} />;
-  if (isSidebarToolError(content)) {
-    return <CircleAlert className="h-5 w-5 text-destructive" />;
-  }
-  if (isSidebarSharedFiles(content)) return <FileDown className={iconClass} />;
-  return <Edit className={iconClass} />;
 }
 
 export function getToolName(content: SidebarContent): string {
