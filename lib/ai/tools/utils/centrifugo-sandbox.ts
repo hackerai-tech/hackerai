@@ -948,9 +948,13 @@ export class CentrifugoSandbox extends EventEmitter {
        * stop-unconfirmed message. Never set from output or other hosts. */
       desktopStopUnconfirmed?: true;
       desktopNativeCommandTimedOut?: true;
+      retryOfNativeTimeout?: string;
       /** Closed hint from this Desktop probe's error frame only, never stderr. */
       desktopShellSpawnHint?: DesktopInvocationSpawnOsCodeHint | null;
     }
+  >();
+  private readonly reportedPathRetries = new Set<
+    "resolved" | "timed_out" | "rejected"
   >();
   private readonly reportedNativePathFailures =
     new Set<NativePathResolutionFailure>();
@@ -2984,11 +2988,34 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         },
       );
       const resolved = result.stdout.replace(/\r?\n$/, "");
-      if (
+      const rejected =
         result.exitCode !== 0 ||
         /[\r\n\0]/.test(resolved) ||
-        !/^(?:[A-Za-z]:[\\/]|\\\\)/.test(resolved)
-      ) {
+        !/^(?:[A-Za-z]:[\\/]|\\\\)/.test(resolved);
+      const receipt = this.commandReceipts.get(result);
+      if (receipt?.retryOfNativeTimeout) {
+        // Sample once per outcome per sandbox, only after the path guard.
+        // A resolved path says nothing about the subsequent file operation.
+        const outcome = receipt.desktopNativeCommandTimedOut
+          ? "timed_out"
+          : rejected
+            ? "rejected"
+            : "resolved";
+        if (!this.reportedPathRetries.has(outcome)) {
+          this.reportedPathRetries.add(outcome);
+          try {
+            phLogger.info("windows_native_path_timeout_retry", {
+              diagnostic_version: 1,
+              first_command_id: receipt.retryOfNativeTimeout,
+              command_id: receipt.commandId,
+              outcome,
+            });
+          } catch {
+            // Diagnostics must not change path resolution.
+          }
+        }
+      }
+      if (rejected) {
         // Never guess another file location when conversion fails.
         let failure: NativePathResolutionFailure;
         if (result.exitCode !== 0) {
@@ -3009,7 +3036,6 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         }
         // Link the actual guard to existing command receipts, not the metric
         // exporter's run context. Each sandbox emits at most one per reason.
-        const receipt = this.commandReceipts.get(result);
         let receiverMode: NativePathReceiverMode | undefined;
         try {
           receiverMode = this.receiverMode();
@@ -3217,6 +3243,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       retryReturnedNativeTimeout?: boolean;
     },
   ): Promise<CommandResult> {
+    let nativeTimeoutCommandId: string | undefined;
     for (let attempt = 1; attempt <= SETUP_COMMAND_MAX_ATTEMPTS; attempt++) {
       try {
         const result = await runAttachmentCommand(
@@ -3233,12 +3260,17 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           options.shellCaller,
         );
         options.signal?.throwIfAborted();
+        const receipt = this.commandReceipts.get(result);
+        if (nativeTimeoutCommandId && receipt) {
+          receipt.retryOfNativeTimeout = nativeTimeoutCommandId;
+        }
         if (
           attempt === SETUP_COMMAND_MAX_ATTEMPTS ||
           !options.retryReturnedNativeTimeout ||
-          !this.commandReceipts.get(result)?.desktopNativeCommandTimedOut
+          !receipt?.desktopNativeCommandTimedOut
         )
           return result;
+        nativeTimeoutCommandId = receipt.commandId;
         // A new invocation still goes through Desktop’s stop fence.
         console.warn(
           "[centrifugo-setup] Windows path conversion timed out, retrying once",

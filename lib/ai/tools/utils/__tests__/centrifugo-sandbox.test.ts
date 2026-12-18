@@ -11709,28 +11709,104 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
+    async function openConversion(commandId: string) {
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions.at(-1)!;
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(0);
+      reply.emit("publication", {
+        data: { type: "operation_ready", commandId },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      return reply;
+    }
+
+    it("keeps the path guard and samples once per retry outcome even if logging throws", async () => {
+      const { sandbox, commands } = sandboxFor(
+        true,
+        "win32",
+        (command) => command.startsWith("/usr/bin/cygpath "),
+        true,
+      );
+      info.mockImplementation((event) => {
+        if (event === "windows_native_path_timeout_retry")
+          throw new Error("offline");
+      });
+      for (const last of [pathTimeout, pathTimeout, errorFrame("PRIVATE")]) {
+        const pending = sandbox.files
+          .downloadFromUrl(URL, DEST)
+          .catch((error: unknown) => error);
+        for (const frame of [pathTimeout, last]) {
+          const reply = await openConversion(FIXED_UUID);
+          reply.emit("publication", {
+            data: {
+              ...frame,
+              commandId: FIXED_UUID,
+              sequence: 0,
+              outputProtocol: "ack-v1",
+            },
+          });
+          await jest.advanceTimersByTimeAsync(500);
+        }
+        await expect(pending).resolves.toMatchObject({
+          failure: "command_failed",
+        });
+      }
+      expect(commands).toEqual([
+        SHELL_PROBE,
+        ...Array(6).fill(convertDestination),
+      ]);
+      expect(
+        info.mock.calls
+          .filter(([event]) => event === "windows_native_path_timeout_retry")
+          .map(([, data]) => data.outcome),
+      ).toEqual(["timed_out", "rejected"]);
+    });
+
     it.each([
-      ["recovers after one conversion retry", pathTimeout, "exit", true],
-      ["stops after the second native timeout", pathTimeout, "error", true],
+      [
+        "recovers after one conversion retry",
+        pathTimeout,
+        "exit",
+        true,
+        "resolved",
+      ],
+      [
+        "stops after the second native timeout",
+        pathTimeout,
+        "error",
+        true,
+        "timed_out",
+      ],
+      [
+        "keeps the path guard when the retry exits 0 with an invalid path",
+        pathTimeout,
+        "invalid",
+        true,
+        "rejected",
+      ],
       [
         "keeps a plain exit 1 terminal",
         { type: "exit", exitCode: 1 },
         null,
         true,
+        null,
       ],
       [
         "keeps a native error with extra text",
         errorFrame("Command timed out after 30000ms (unverified)"),
         null,
         true,
+        null,
       ],
       [
         "does not retry an unacknowledged native timeout",
         pathTimeout,
         null,
         false,
+        null,
       ],
-    ] as const)("%s", async (_label, first, second, acknowledged) => {
+    ] as const)("%s", async (_label, first, second, acknowledged, outcome) => {
       const { sandbox, commands } = sandboxFor(
         true,
         "win32",
@@ -11744,18 +11820,6 @@ describe("CentrifugoSandbox", () => {
         () => null,
         (failure: unknown) => failure,
       );
-
-      async function openConversion(commandId: string) {
-        await jest.advanceTimersByTimeAsync(0);
-        const reply = mockSubscriptions.at(-1)!;
-        reply.emit("subscribed");
-        await jest.advanceTimersByTimeAsync(0);
-        reply.emit("publication", {
-          data: { type: "operation_ready", commandId },
-        });
-        await jest.advanceTimersByTimeAsync(0);
-        return reply;
-      }
 
       const original = await openConversion(FIXED_UUID);
       original.emit("publication", {
@@ -11773,12 +11837,15 @@ describe("CentrifugoSandbox", () => {
           convertDestination,
         ]);
         const reply = await openConversion(retryId);
-        if (second === "exit") {
+        if (second === "exit" || second === "invalid") {
           reply.emit("publication", {
             data: {
               type: "stdout",
               commandId: retryId,
-              data: "C:\\Temp\\hackerai-upload\\file.pdf\n",
+              data:
+                second === "exit"
+                  ? "C:\\Temp\\hackerai-upload\\file.pdf\n"
+                  : "PRIVATE_RELATIVE\\file.pdf\n",
               sequence: 0,
               outputProtocol: "ack-v1",
             },
@@ -11811,13 +11878,55 @@ describe("CentrifugoSandbox", () => {
           commands.filter((command) => command.includes("curl -fsSL")),
         ).toHaveLength(1);
       } else {
-        expect(failure).toMatchObject({ failure: "command_failed" });
+        expect(failure).toMatchObject({
+          failure:
+            second === "invalid" ? "non_absolute_output" : "command_failed",
+        });
         expect(commands).toEqual([
           SHELL_PROBE,
           convertDestination,
           ...(second ? [convertDestination] : []),
         ]);
       }
+      if (second === "invalid") {
+        // The retry outcome adds to, never replaces, the existing path guard.
+        expect(
+          info.mock.calls.filter(
+            ([name]) => name === "windows_native_path_resolution_failed",
+          ),
+        ).toEqual([
+          [
+            "windows_native_path_resolution_failed",
+            expect.objectContaining({
+              reason: "non_absolute_output",
+              command_id: retryId,
+            }),
+          ],
+        ]);
+      }
+      // Only a returned retry after an acknowledged native timeout reports,
+      // linking both conversion commands by ID and never raw path or output.
+      const retryEvents = info.mock.calls.filter(
+        ([name]) => name === "windows_native_path_timeout_retry",
+      );
+      expect(retryEvents).toStrictEqual(
+        outcome
+          ? [
+              [
+                "windows_native_path_timeout_retry",
+                {
+                  diagnostic_version: 1,
+                  first_command_id: FIXED_UUID,
+                  command_id: retryId,
+                  outcome,
+                },
+              ],
+            ]
+          : [],
+      );
+      expect(JSON.stringify(retryEvents)).not.toMatch(
+        /PRIVATE|hackerai-upload|Temp/,
+      );
     });
 
     it.each([
