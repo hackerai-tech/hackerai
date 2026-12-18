@@ -16,6 +16,7 @@ import type { QueueBehavior } from "@/types/chat";
 import { SandboxSelector } from "@/app/components/SandboxSelector";
 import { AgentPermissionSelector } from "@/app/components/AgentPermissionSelector";
 import { AgentInputNotificationSetting } from "@/app/components/AgentInputNotificationSetting";
+import { DesktopOutputDiagnostic } from "./DesktopOutputDiagnostic";
 import { KeepAwakeSetting } from "@/app/components/KeepAwakeSetting";
 import { DesktopManualResumeSetting } from "@/app/components/DesktopManualResumeSetting";
 
@@ -87,6 +88,8 @@ const AgentsTab = () => {
       <AgentInputNotificationSetting />
 
       <KeepAwakeSetting />
+
+      <DesktopOutputDiagnostic />
 
       <DesktopManualResumeSetting />
 
