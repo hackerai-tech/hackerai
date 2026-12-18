@@ -70,7 +70,7 @@ export function LocalFilePreviewCard({ fileName }: { fileName: string }) {
           )}
         </span>
         <span className="min-w-0">
-          <span className="block truncate text-sm font-semibold">
+          <span dir="auto" className="block truncate text-sm font-semibold">
             {fileName}
           </span>
           <span className="block text-xs text-muted-foreground">
