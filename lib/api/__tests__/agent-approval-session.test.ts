@@ -159,6 +159,10 @@ describe("agent approval session lifecycle", () => {
         finish = resolve;
       }),
     );
+    const released = jest.fn();
+    mockWaitUntil.mockImplementationOnce((work) => {
+      void work.then(released);
+    });
     const stopped = jest.fn();
     const response = cancelAgentTriggerRun("run_accepted").then(stopped);
     // Drain only this turn's microtasks. Neither the enqueue nor its deadline
@@ -168,11 +172,13 @@ describe("agent approval session lifecycle", () => {
       expect(mockTasksTrigger).toHaveBeenCalledTimes(1);
       expect(stopped).toHaveBeenCalledWith(true);
       expect(mockWaitUntil).toHaveBeenCalledTimes(1);
+      expect(released).not.toHaveBeenCalled();
     } finally {
       finish();
       await response;
-      await mockWaitUntil.mock.calls[0]?.[0];
     }
+    await jest.advanceTimersByTimeAsync(0);
+    expect(released).toHaveBeenCalledTimes(1);
   });
 
   it("keeps an accepted cancellation when the report cannot be scheduled", async () => {
