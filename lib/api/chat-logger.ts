@@ -17,9 +17,9 @@ import {
   type AgentResumeTrigger,
 } from "@/lib/chat/manual-agent-resume";
 import {
-  FREE_ASK_DEEPSEEK_1017_KEY,
+  FREE_ASK_DEEPSEEK_1214_KEY,
   FREE_ASK_MODEL_OUTCOME_EVENT,
-} from "@/lib/experiments/free-ask-deepseek-1017";
+} from "@/lib/experiments/free-ask-deepseek-1214";
 import { parseCloudAcquisitionStage } from "@/lib/ai/tools/utils/cloud-acquisition-budget";
 /**
  * Chat Handler Wide Event Logger
@@ -2013,7 +2013,7 @@ export function captureAgentCompletionAnalytics(
     args.hasResponseContent &&
     !args.stepLimitTelemetry?.stepLimitReached &&
     args.finishReason === "stop";
-  if (args.experiment?.key === FREE_ASK_DEEPSEEK_1017_KEY) {
+  if (args.experiment?.key === FREE_ASK_DEEPSEEK_1214_KEY) {
     try {
       posthog?.capture({
         distinctId: userId,
@@ -2058,7 +2058,7 @@ export function captureAgentCompletionAnalytics(
             args.stepLimitTelemetry?.stepLimitReached ?? false,
           sandbox_type: sandboxInfo?.type,
           sandbox_provider: sandboxInfo?.provider,
-          $insert_id: `${args.experiment.requestId}:free-ask-1017-outcome`,
+          $insert_id: `${args.experiment.requestId}:free-ask-1214-outcome`,
           $process_person_profile: false,
         },
       });

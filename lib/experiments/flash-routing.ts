@@ -3,14 +3,14 @@ import type { ModelName } from "@/lib/ai/providers";
 import { getExperimentAnalyticsProperties } from "@/lib/analytics/experiment-context";
 import type { ChatMode, SubscriptionTier } from "@/types";
 import {
-  evaluateFreeAskDeepSeek1017,
-  FREE_ASK_DEEPSEEK_1017_KEY,
-} from "./free-ask-deepseek-1017";
+  evaluateFreeAskDeepSeek1214,
+  FREE_ASK_DEEPSEEK_1214_KEY,
+} from "./free-ask-deepseek-1214";
 
 export const FLASH_ROUTING_EXPOSURE_EVENT = "flash_routing_experiment_exposed";
 
 export type FlashRoutingAssignment = {
-  key: typeof FREE_ASK_DEEPSEEK_1017_KEY;
+  key: typeof FREE_ASK_DEEPSEEK_1214_KEY;
   variant: "control" | "test";
   modelKey: ModelName;
   configuredModel: string;
@@ -44,7 +44,7 @@ export async function evaluateFlashRouting({
     selectedModel === "ask-model-free-glm"
   ) {
     try {
-      return await evaluateFreeAskDeepSeek1017(posthog, userId);
+      return await evaluateFreeAskDeepSeek1214(posthog, userId);
     } catch {
       return undefined;
     }
@@ -103,8 +103,8 @@ export function createFlashRoutingExposureRecorder({
           request_id: requestId,
           message_id: requestId,
           exposure_surface: "provider_request",
-          ...(assignment.key === FREE_ASK_DEEPSEEK_1017_KEY && {
-            $insert_id: `${requestId}:free-ask-1017-exposure`,
+          ...(assignment.key === FREE_ASK_DEEPSEEK_1214_KEY && {
+            $insert_id: `${requestId}:free-ask-1214-exposure`,
           }),
           $process_person_profile: false,
         },

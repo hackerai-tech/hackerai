@@ -4035,7 +4035,7 @@ it.each([
       chatLogger: undefined,
       stepLimitTelemetry: { stepLimitReached } as any,
       experiment: {
-        key: "free_ask_deepseek_1017_conversion_v2",
+        key: "free_ask_deepseek_1214_conversion_v3",
         variant: "test",
         requestId: "original-request",
         startedAt,
@@ -4058,7 +4058,7 @@ it.each([
       fallback_served: true,
       response_model: "z-ai/glm-5.3-flash",
       time_to_first_chunk_ms: 50,
-      $insert_id: "original-request:free-ask-1017-outcome",
+      $insert_id: "original-request:free-ask-1214-outcome",
       $process_person_profile: false,
     });
     expect(events[0].properties.duration_ms).toBeGreaterThanOrEqual(250);
@@ -4082,14 +4082,14 @@ it.each(["success", "error", "aborted"] as const)(
       finishReason: outcome === "success" ? "stop" : "error",
       responseMessageId: "recovered-message",
       selectedModel: "ask-model-free-deepseek-v41",
-      configuredModelId: "deepseek/deepseek-v4.1-flash-1017",
+      configuredModelId: "deepseek/deepseek-v4.1-flash-1214",
       responseModel: "z-ai/glm-5.3-flash",
       fallbackServed: true,
       sandboxInfo: null,
       chatLogger: undefined,
       abliteratedProviderSummary: undefined,
       experiment: {
-        key: "free_ask_deepseek_1017_conversion_v2",
+        key: "free_ask_deepseek_1214_conversion_v3",
         variant: "test",
         requestId: "original-request",
         startedAt,
@@ -4103,7 +4103,7 @@ it.each(["success", "error", "aborted"] as const)(
     expect(terminal).toHaveLength(1);
     expect(terminal[0].properties).toMatchObject({
       experiment_request_id: "original-request",
-      experiment_key: "free_ask_deepseek_1017_conversion_v2",
+      experiment_key: "free_ask_deepseek_1214_conversion_v3",
       experiment_variant: "test",
       message_id: "recovered-message",
       outcome,
@@ -4112,7 +4112,7 @@ it.each(["success", "error", "aborted"] as const)(
       response_model: "z-ai/glm-5.3-flash",
       fallback_served: true,
       time_to_first_chunk_ms: 50,
-      $insert_id: "original-request:free-ask-1017-outcome",
+      $insert_id: "original-request:free-ask-1214-outcome",
     });
     expect(terminal[0].properties.duration_ms).toBeGreaterThanOrEqual(250);
     expect(

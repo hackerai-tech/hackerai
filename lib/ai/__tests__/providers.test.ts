@@ -192,7 +192,7 @@ describe("provider registry", () => {
           modelId: string;
         }
       ).modelId,
-    ).toBe("deepseek/deepseek-v4.1-flash-1017");
+    ).toBe("deepseek/deepseek-v4.1-flash-1214");
     expect(isDeepSeekModel("ask-model-free-deepseek-v41")).toBe(true);
     expect(supportsMultimodalToolResults("ask-model-free-deepseek-v41")).toBe(
       true,
