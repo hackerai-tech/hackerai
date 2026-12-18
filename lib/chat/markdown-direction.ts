@@ -54,6 +54,63 @@ const BLOCK_TAGS = new Set([
   "ul",
 ]);
 
+type MarkdownDirectionFailurePhase = "traversal" | "direction" | "isolation";
+type MarkdownDirectionLengthBucket =
+  "unknown" | "lt_256" | "lt_4k" | "lt_64k" | "lt_1m" | "gte_1m";
+
+/**
+ * Where the direction pass was when an exception left it, keyed by the thrown
+ * object's identity. Only a fixed phase and coarse UTF-16 length buckets are
+ * kept: never text, paths, exact lengths or the error's own fields.
+ */
+interface MarkdownDirectionFailureContext {
+  phase: MarkdownDirectionFailurePhase;
+  proseLength: MarkdownDirectionLengthBucket;
+  wordLength: MarkdownDirectionLengthBucket;
+}
+
+const failureContexts = new WeakMap<object, MarkdownDirectionFailureContext>();
+
+function lengthBucket(length: number): MarkdownDirectionLengthBucket {
+  if (!Number.isInteger(length) || length < 0) return "unknown";
+  if (length < 256) return "lt_256";
+  if (length < 4_096) return "lt_4k";
+  if (length < 65_536) return "lt_64k";
+  if (length < 1_048_576) return "lt_1m";
+  return "gte_1m";
+}
+
+// Keep the innermost observation when the plugin rethrows a word-test failure.
+function tagFailure(
+  error: unknown,
+  phase: MarkdownDirectionFailurePhase,
+  prose?: string,
+  word?: string,
+): void {
+  try {
+    if (
+      typeof error !== "object" ||
+      error === null ||
+      failureContexts.has(error)
+    )
+      return;
+    failureContexts.set(error, {
+      phase,
+      proseLength: lengthBucket(prose?.length ?? -1),
+      wordLength: lengthBucket(word?.length ?? -1),
+    });
+  } catch {
+    // Diagnostics cannot replace the original exception.
+  }
+}
+
+/** Only the exact caught object can supply context to the error boundary. */
+export function getMarkdownDirectionFailureContext(error: unknown) {
+  return typeof error === "object" && error !== null
+    ? failureContexts.get(error)
+    : undefined;
+}
+
 function wordDirection(word: string): TextDirection | null {
   if (RTL_LETTER.test(word)) return "rtl";
   return ANY_LETTER.test(word) ? "ltr" : null;
@@ -69,21 +126,30 @@ export function detectTextDirection(text: string): TextDirection | null {
   let rtlWords = 0;
   let ltrWords = 0;
   let firstDirection: TextDirection | null = null;
+  // Outside the loop so a failure can bucket the word under test; holding the
+  // reference adds no per-word work.
+  let word: string | undefined;
 
-  for (const sentence of text.replace(SENTENCE_END, "\n").split("\n")) {
-    let rtl = 0;
-    let ltr = 0;
-    for (const word of sentence.split(/\s+/)) {
-      const direction = wordDirection(word);
-      if (!direction) continue;
-      firstDirection ??= direction;
-      if (direction === "rtl") rtl++;
-      else ltr++;
+  try {
+    for (const sentence of text.replace(SENTENCE_END, "\n").split("\n")) {
+      let rtl = 0;
+      let ltr = 0;
+      for (word of sentence.split(/\s+/)) {
+        const direction = wordDirection(word);
+        if (!direction) continue;
+        firstDirection ??= direction;
+        if (direction === "rtl") rtl++;
+        else ltr++;
+      }
+      word = undefined; // Do not attribute a split failure to the preceding sentence.
+      rtlWords += rtl;
+      ltrWords += ltr;
+      if (rtl > ltr) rtlSentences++;
+      else if (ltr > rtl) ltrSentences++;
     }
-    rtlWords += rtl;
-    ltrWords += ltr;
-    if (rtl > ltr) rtlSentences++;
-    else if (ltr > rtl) ltrSentences++;
+  } catch (error) {
+    tagFailure(error, "direction", text, word);
+    throw error;
   }
 
   if (rtlSentences !== ltrSentences) {
@@ -202,10 +268,20 @@ export function rehypeMarkdownDirection() {
       if (block.type !== "element" || block.tagName === "pre") continue;
       // Keep a direction the author set explicitly in allowed raw HTML.
       if (block.properties?.dir) continue;
-      const direction = detectTextDirection(proseText(block));
-      if (!direction) continue;
-      block.properties = { ...block.properties, dir: direction };
-      if (direction === "rtl") isolateBarePaths(block);
+      let phase: MarkdownDirectionFailurePhase = "traversal";
+      let text: string | undefined;
+      try {
+        text = proseText(block);
+        phase = "direction";
+        const direction = detectTextDirection(text);
+        if (!direction) continue;
+        block.properties = { ...block.properties, dir: direction };
+        phase = "isolation";
+        if (direction === "rtl") isolateBarePaths(block);
+      } catch (error) {
+        tagFailure(error, phase, text);
+        throw error;
+      }
     }
   };
 }
