@@ -232,6 +232,7 @@ describe("token-bucket async functions", () => {
           "pro-plus",
           "in_upgrade",
           250_000,
+          290_000,
         ],
       );
     });
@@ -271,6 +272,7 @@ describe("token-bucket async functions", () => {
           "pro-plus",
           "in_upgrade",
           250_000,
+          290_000,
         ],
       );
     });
@@ -312,6 +314,7 @@ describe("token-bucket async functions", () => {
           "pro-plus",
           "in_upgrade",
           250_000,
+          290_000,
         ],
       );
     });

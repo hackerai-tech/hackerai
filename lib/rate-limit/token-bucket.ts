@@ -2336,6 +2336,8 @@ local subscriptionId = ARGV[5]
 local targetTier = ARGV[6]
 local transitionId = ARGV[7]
 local oldDefaultAllocation = tonumber(ARGV[8]) or oldCycleMax
+local oldTierMax = tonumber(ARGV[9]) or oldCycleMax
+if oldTierMax < oldCycleMax then oldTierMax = oldCycleMax end
 
 if redis.call("EXISTS", completedKey) == 1 then
   redis.call("DEL", bucketKey)
@@ -2350,10 +2352,14 @@ end
 
 -- Legacy buckets without an explicit cycleAllocation were provisioned at the
 -- fail-closed tier default ($25 for Pro), never at a higher price variant ($29).
+-- An explicitly stored allocation (for example a $29 cycle held after a switch
+-- to annual before its first refill) stays bounded by the tier ceiling so
+-- already-consumed points are not under-counted.
 local missingAllocation = math.min(oldCycleMax, oldDefaultAllocation)
 local storedAllocation = tonumber(redis.call("HGET", bucketKey, "cycleAllocation"))
-local allocation = storedAllocation or missingAllocation
-allocation = math.max(0, math.min(oldCycleMax, allocation))
+local allocation = storedAllocation
+  and math.max(0, math.min(oldTierMax, storedAllocation))
+  or math.max(0, missingAllocation)
 local tokens = tonumber(redis.call("HGET", bucketKey, "tokens")) or allocation
 local remaining = math.max(0, math.min(allocation, tokens))
 local consumedOffset = tonumber(redis.call("HGET", bucketKey, "tierChangeConsumedOffset")) or 0
@@ -2517,7 +2523,7 @@ export const stashTierChangeBucketState = async (
       : Date.now() + THIRTY_DAYS_MS;
   const stashKey = tierChangeStashKey(userId, options.identity.transitionId);
   const raw = await redis.eval<
-    [number, number, string, number, string, string, string, number],
+    [number, number, string, number, string, string, string, number, number],
     string | null
   >(
     STASH_TIER_CHANGE_BUCKET_SCRIPT,
@@ -2535,6 +2541,7 @@ export const stashTierChangeBucketState = async (
       options.identity.targetTier,
       options.identity.transitionId,
       oldDefaultAllocation,
+      oldTierMax,
     ],
   );
 

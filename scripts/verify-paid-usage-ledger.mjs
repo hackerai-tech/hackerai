@@ -645,6 +645,40 @@ try {
       assert.equal(explicitStash.cycleAllocation, 290000);
       assert.equal(explicitStash.remaining, 280000);
       assert.equal(explicitStash.consumedCredits, 10000);
+
+      // Held $29 cycle after switching to annual (oldCycleMax=250k) still records full 90k consumed on upgrade.
+      command(
+        "HSET",
+        "pro-annual-held-29-stash",
+        "tokens",
+        200000,
+        "cycleAllocation",
+        290000,
+        "refilledAt",
+        start,
+      );
+      const heldAnnualStash = JSON.parse(
+        command(
+          "EVAL",
+          stashTierChangeLua,
+          3,
+          "pro-annual-held-29-stash",
+          "pro-annual-held-29-stash:stash",
+          "pro-annual-held-29-stash:completed",
+          250000,
+          start + 30 * day,
+          "pro",
+          3600,
+          "sub_pro29_ann_up",
+          "pro-plus",
+          "tr_annual_held_29",
+          250000,
+          290000,
+        ),
+      );
+      assert.equal(heldAnnualStash.cycleAllocation, 290000);
+      assert.equal(heldAnnualStash.remaining, 200000);
+      assert.equal(heldAnnualStash.consumedCredits, 90000);
     },
   );
   console.log(`${cases} real Redis ledger scenarios passed`);
