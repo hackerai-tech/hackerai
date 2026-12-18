@@ -358,6 +358,73 @@ describe("ImmediateCheckoutNotice", () => {
     }
   });
 
+  it("detects a first checkout when Back restores pre-checkout billing data", async () => {
+    const { rememberCheckoutNavigation } =
+      await import("@/lib/billing/checkout-navigation-guard");
+    mockStatus.mockResolvedValue({
+      ...freeBilling,
+      billingAccountAvailable: false,
+    });
+    setup();
+    await settle();
+    expect(mockGetImmediate).not.toHaveBeenCalled();
+
+    rememberCheckoutNavigation({
+      attemptId: "ca_first_checkout",
+      plan: "pro-monthly-plan",
+      startedAt: Date.now(),
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new PageTransitionEvent("pageshow", { persisted: true }),
+      );
+    });
+    expect(action()).toBeEnabled();
+  });
+
+  it("finds a delayed failure on a later Back return without another focus", async () => {
+    jest.useFakeTimers();
+    try {
+      const { rememberCheckoutNavigation } =
+        await import("@/lib/billing/checkout-navigation-guard");
+      const navigate = (attemptId: string) =>
+        rememberCheckoutNavigation({
+          attemptId,
+          plan: "pro-monthly-plan",
+          startedAt: Date.now(),
+        });
+      navigate("ca_first_return");
+      mockGetImmediate.mockResolvedValue(null);
+      setup();
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(15_000);
+      });
+      expect(mockGetImmediate).toHaveBeenCalledTimes(3);
+
+      // The same tab is restored before Stripe reports the next failure.
+      navigate("ca_next_return");
+      await act(async () => {
+        window.dispatchEvent(
+          new PageTransitionEvent("pageshow", { persisted: true }),
+        );
+      });
+      expect(mockGetImmediate).toHaveBeenCalledTimes(4);
+      expect(action()).not.toBeInTheDocument();
+      mockGetImmediate.mockResolvedValue(offer);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(4_000);
+      });
+      expect(action()).toBeEnabled();
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(30_000);
+      });
+      expect(mockGetImmediate).toHaveBeenCalledTimes(5);
+      expect(mockHandleUpgrade).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it("does not follow up without a recent checkout navigation", async () => {
     jest.useFakeTimers();
     try {

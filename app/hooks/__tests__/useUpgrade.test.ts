@@ -98,13 +98,15 @@ describe("useUpgrade checkout attempts", () => {
       plan: "pro-monthly-plan",
       startedAt: Date.now() - 3000,
     });
-    global.fetch = jest.fn().mockResolvedValue(
+    const authRecoveryAttempt = "i." + "A".repeat(43);
+    const fetch = jest.fn().mockResolvedValue(
       response({
         ok: false,
         status: 409,
         body: { code: "checkout_auth_recovery_stale" },
       }),
     );
+    global.fetch = fetch;
     const { result } = renderHook(() => useUpgrade());
     await act(async () => {
       await result.current.handleUpgrade("pro-monthly-plan");
@@ -114,11 +116,15 @@ describe("useUpgrade checkout attempts", () => {
         undefined,
         undefined,
         "free",
-        { authRecoveryAttempt: "i." + "A".repeat(43) },
+        { authRecoveryAttempt },
       );
       expect(resultAfterClick.authRecoveryStale).toBe(true);
     });
-    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, request] = fetch.mock.calls[0];
+    expect(url).toBe("/api/subscribe");
+    expect(request.method).toBe("POST");
+    expect(JSON.parse(request.body)).toMatchObject({ authRecoveryAttempt });
   });
 
   it("only sends the recovery token to the guarded route and never falls back on a stale response", async () => {

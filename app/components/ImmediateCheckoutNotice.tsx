@@ -206,6 +206,23 @@ export function ImmediateCheckoutNotice({
     [scopeRef],
   );
 
+  // Back can restore the pre-checkout page, including an account with no
+  // billing history. Re-read the navigation hint and restart the bounded
+  // lookup cycle even when the account and billing data are unchanged.
+  const [restoreCount, setRestoreCount] = useState(0);
+  useEffect(() => {
+    if (!scope) return;
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      forgetLookup(scope);
+      followedUpScopes.delete(scope);
+      setAnswer(null);
+      setRestoreCount((count) => count + 1);
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, [scope]);
+
   // Entry: one lookup per account, then a bounded follow-up after a quick
   // return from Stripe in case the failure webhook has not landed yet.
   useEffect(() => {
@@ -233,9 +250,9 @@ export function ImmediateCheckoutNotice({
       active = false;
       timers.forEach(clearTimeout);
     };
-  }, [check, lookupScope, recoveryRef]);
+  }, [check, lookupScope, recoveryRef, restoreCount]);
 
-  // Refocus and back/forward-cache returns: Stripe may have changed the offer.
+  // Ordinary refocuses reuse a recent result.
   useEffect(() => {
     if (!lookupScope) return;
     const recheck = () => {
@@ -245,19 +262,11 @@ export function ImmediateCheckoutNotice({
         recoveryRef.current ? VISIBLE_LOOKUP_MAX_AGE_MS : LOOKUP_MAX_AGE_MS,
       );
     };
-    const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) {
-        setAnswer(null);
-        void check(lookupScope, 0);
-      }
-    };
     window.addEventListener("focus", recheck);
     document.addEventListener("visibilitychange", recheck);
-    window.addEventListener("pageshow", onPageShow);
     return () => {
       window.removeEventListener("focus", recheck);
       document.removeEventListener("visibilitychange", recheck);
-      window.removeEventListener("pageshow", onPageShow);
     };
   }, [check, lookupScope, recoveryRef]);
 
