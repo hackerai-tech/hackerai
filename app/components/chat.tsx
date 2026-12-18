@@ -4226,6 +4226,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                       messages.at(-1)?.role === "assistant"
                     }
                     goalPanel={goalPanel}
+                    hasActiveAgentRun={!!activeDurableRunId}
                     hasActiveGoalRun={hasActiveGoalRun}
                     pauseGoalOnSend={pauseGoalOnSend}
                     topNotice={

@@ -3,8 +3,9 @@
 import { Button } from "@/components/ui/button";
 import { TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import * as TooltipPrimitive from "@radix-ui/react-tooltip";
-import { ArrowUp, Square } from "lucide-react";
-import { useEffect } from "react";
+import { ArrowUp, CornerUpRight, ListPlus, Square } from "lucide-react";
+import { useEffect, useState } from "react";
+import { isAlternateSubmit } from "@/lib/chat/follow-up-behavior";
 import { useShortcutPlatform } from "@/hooks/use-shortcut-platform";
 import {
   formatShortcut,
@@ -13,10 +14,23 @@ import {
   matchesShortcut,
 } from "@/lib/keyboard-shortcuts";
 import type { ChatStatus } from "@/types";
-import type { ChatMode } from "@/types/chat";
+import type { ChatMode, QueueBehavior } from "@/types/chat";
 import type { UploadedFileState } from "@/types/file";
 
 const BASE_BUTTON_CLASSES = "rounded-full p-0 w-8 h-8 min-w-0";
+
+const FOLLOW_UP_ACTIONS: Record<
+  QueueBehavior,
+  { label: string; verb: string; Icon: typeof ArrowUp }
+> = {
+  steer: { label: "Steer message", verb: "steer", Icon: CornerUpRight },
+  queue: { label: "Queue message", verb: "queue", Icon: ListPlus },
+  "stop-and-send": {
+    label: "Stop and send message",
+    verb: "stop and send",
+    Icon: ArrowUp,
+  },
+};
 
 const FREE_STOP_BUTTON_VARIANT_CLASSES: Record<ChatMode, string> = {
   agent:
@@ -87,6 +101,7 @@ export interface SubmitStopButtonProps {
   sendDisabledReason?: string;
   isReplyingToAgent?: boolean;
   replyActionLabel?: string;
+  followUp?: { primary: QueueBehavior; alternate: QueueBehavior };
 }
 
 export function SubmitStopButton({
@@ -107,8 +122,36 @@ export function SubmitStopButton({
   sendDisabledReason,
   isReplyingToAgent = false,
   replyActionLabel = "Submit answer",
+  followUp,
 }: SubmitStopButtonProps) {
   const isMac = useShortcutPlatform();
+  const hasDraft = input.trim().length > 0 || uploadedFiles.length > 0;
+  // A blocked draft keeps Stop reachable instead of a dead button.
+  const showFollowUp =
+    followUp &&
+    hasDraft &&
+    !sendDisabledReason &&
+    isOnline &&
+    !isUploadingFiles;
+
+  const canAlternate = followUp?.primary !== followUp?.alternate;
+  const [alternateHeld, setAlternateHeld] = useState(false);
+  useEffect(() => {
+    if (!canAlternate) return;
+    const update = (event: KeyboardEvent) =>
+      setAlternateHeld(isAlternateSubmit(event));
+    const release = () => setAlternateHeld(false);
+    window.addEventListener("keydown", update);
+    window.addEventListener("keyup", update);
+    window.addEventListener("blur", release);
+    return () => {
+      window.removeEventListener("keydown", update);
+      window.removeEventListener("keyup", update);
+      window.removeEventListener("blur", release);
+      release();
+    };
+  }, [canAlternate]);
+
   useEffect(() => {
     if ((!isGenerating && !isReplyingToAgent) || hideStop) return;
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -134,11 +177,46 @@ export function SubmitStopButton({
 
   const containerClass = "flex gap-2 shrink-0 items-center ml-auto";
 
+  if (showFollowUp) {
+    const primaryAction = FOLLOW_UP_ACTIONS[followUp.primary];
+    const alternateAction = FOLLOW_UP_ACTIONS[followUp.alternate];
+    const shownAction = alternateHeld ? alternateAction : primaryAction;
+    const modifier = isMac ? "⌘" : "Ctrl";
+    // The modifier may have been pressed while another window had focus.
+    const syncModifier = (event: React.MouseEvent) =>
+      setAlternateHeld(isAlternateSubmit(event));
+
+    return (
+      <div className={containerClass}>
+        <TooltipPrimitive.Root>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              onMouseEnter={syncModifier}
+              onMouseDown={syncModifier}
+              // The click event carries ⌘/Ctrl to the same handler as Enter.
+              onClick={(event) => void onSubmit(event)}
+              variant="default"
+              className={`${BASE_BUTTON_CLASSES} ${getSubmitButtonVariantClasses(chatMode, isPaid, useNeutralAgentStyle)}`}
+              aria-label={shownAction.label}
+            >
+              <shownAction.Icon size={15} strokeWidth={3} aria-hidden="true" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>
+            <p>
+              {canAlternate
+                ? `Click to ${primaryAction.verb}, ${modifier}-click or ${modifier}+Enter to ${alternateAction.verb}`
+                : `${primaryAction.label} (⏎)`}
+            </p>
+          </TooltipContent>
+        </TooltipPrimitive.Root>
+      </div>
+    );
+  }
+
   const showStop = isGenerating && !hideStop;
-  const showSend =
-    !showStop ||
-    (allowSendWhileGenerating &&
-      (input.trim().length > 0 || uploadedFiles.length > 0));
+  const showSend = !showStop || (allowSendWhileGenerating && hasDraft);
 
   return (
     <div className={containerClass}>

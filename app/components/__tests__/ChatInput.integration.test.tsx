@@ -1512,6 +1512,85 @@ describe("ChatInput - Integration Tests", () => {
         entitlements: [],
       } as ReturnType<typeof useAuth>);
     });
+    it.each(["steer", "queue"] as const)(
+      "swaps Stop for the selected %s action and passes modifier clicks through to submission",
+      async (queueBehavior) => {
+        mockSandboxState = {
+          chatMode: "agent",
+          subscription: "pro",
+          queueBehavior,
+        };
+        render(
+          <TestWrapper>
+            <ChatInput
+              onSubmit={mockOnSubmit}
+              onStop={mockOnStop}
+              status="streaming"
+              hasActiveAgentRun
+            />
+          </TestWrapper>,
+        );
+
+        const input = await screen.findByRole("textbox");
+        const primary =
+          queueBehavior === "steer" ? "Steer message" : "Queue message";
+        const alternate =
+          queueBehavior === "steer" ? "Queue message" : "Steer message";
+        const type = (value: string) =>
+          fireEvent.change(input, { target: { value } });
+        expect(screen.getByLabelText("Stop generation")).toBeEnabled();
+        type("Use the second example");
+        expect(
+          screen.queryByLabelText("Stop generation"),
+        ).not.toBeInTheDocument();
+        expect(screen.getByLabelText(primary)).toBeEnabled();
+        type("  ");
+        expect(screen.getByLabelText("Stop generation")).toBeEnabled();
+        type("Check the dates");
+        fireEvent.keyDown(input, { key: "Meta", metaKey: true });
+        expect(screen.getByLabelText(alternate)).toBeEnabled();
+        fireEvent.keyUp(input, { key: "Meta" });
+        expect(screen.getByLabelText(primary)).toBeEnabled();
+        fireEvent.keyDown(input, { key: "Control", ctrlKey: true });
+        expect(screen.getByLabelText(alternate)).toBeEnabled();
+        const modified = queueBehavior === "queue";
+        // Returning with Control held does not deliver another keydown.
+        fireEvent.blur(window);
+        const button = screen.getByLabelText(primary);
+        fireEvent.mouseEnter(button, { ctrlKey: true });
+        expect(button).toHaveAccessibleName(alternate);
+        fireEvent.mouseDown(button, { ctrlKey: modified });
+        expect(button).toHaveAccessibleName("Steer message");
+        fireEvent.click(screen.getByLabelText("Steer message"), {
+          ctrlKey: modified,
+        });
+        await waitFor(() => expect(mockOnSubmit).toHaveBeenCalledTimes(1));
+        expect(mockOnSubmit.mock.calls[0][0]).toMatchObject({
+          ctrlKey: modified,
+        });
+        expect(mockOnStop).not.toHaveBeenCalled();
+      },
+    );
+
+    it("queues until the Agent can be steered and keeps Escape available with a draft", async () => {
+      mockSandboxState = { chatMode: "agent", subscription: "pro" };
+      render(
+        <TestWrapper>
+          <ChatInput
+            onSubmit={mockOnSubmit}
+            onStop={mockOnStop}
+            status="submitted"
+          />
+        </TestWrapper>,
+      );
+      const input = await screen.findByRole("textbox");
+      fireEvent.change(input, { target: { value: "One more thing" } });
+      expect(screen.getByLabelText("Queue message")).toBeEnabled();
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(mockOnStop).toHaveBeenCalledTimes(1);
+      expect(mockOnSubmit).not.toHaveBeenCalled();
+    });
+
     it.each([
       ["desktop", []],
       ["missing-remote", []],
