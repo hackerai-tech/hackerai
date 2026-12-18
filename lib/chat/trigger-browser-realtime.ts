@@ -34,14 +34,6 @@ type ReadTriggerRunStreamOptions = {
   timeoutInSeconds?: number;
 };
 
-type SendTriggerSessionInputOptions = {
-  sessionId: string;
-  accessToken: string;
-  partId: string;
-  value: unknown;
-  signal?: AbortSignal;
-};
-
 const TRIGGER_API_BASE_URL = "https://api.trigger.dev";
 const TRIGGER_VERSION = "4.5.0";
 const TRIGGER_API_VERSION = "2025-07-16";
@@ -51,20 +43,6 @@ const NON_RETRYABLE_STATUSES = new Set([400, 404, 409, 410, 422]);
 const AUTHORIZATION_FAILURE_STATUSES = new Set([401, 403]);
 
 class TriggerRealtimeNonRetryableError extends Error {}
-
-export class TriggerSessionInputHttpError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-  ) {
-    super(message);
-    this.name = "TriggerSessionInputHttpError";
-  }
-}
-
-export const isTriggerSessionInputAuthorizationError = (error: unknown) =>
-  error instanceof TriggerSessionInputHttpError &&
-  AUTHORIZATION_FAILURE_STATUSES.has(error.status);
 
 const getTriggerStreamHeaders = (
   accessToken: string,
@@ -89,18 +67,6 @@ const getTriggerStreamHeaders = (
 
   return headers;
 };
-
-const getTriggerJsonHeaders = (
-  accessToken: string,
-): Record<string, string> => ({
-  Authorization: `Bearer ${accessToken}`,
-  "Content-Type": "application/json",
-  "trigger-version": TRIGGER_VERSION,
-  "x-trigger-api-version": TRIGGER_API_VERSION,
-  "x-trigger-client": "browser",
-  "x-trigger-realtime-streams-version": "v2",
-  "x-trigger-source": "sdk",
-});
 
 const linkAbort = (
   parent: AbortSignal | undefined,
@@ -281,45 +247,6 @@ export async function retrieveTriggerRunStatus(
 
   const run = (await response.json()) as TriggerRunStatusResponse;
   return run.status;
-}
-
-export async function sendTriggerSessionInput({
-  sessionId,
-  accessToken,
-  partId,
-  value,
-  signal,
-}: SendTriggerSessionInputOptions): Promise<void> {
-  const abortController = new AbortController();
-  const unlinkAbort = linkAbort(signal, abortController);
-  const timeoutId = setTimeout(() => abortController.abort(), FETCH_TIMEOUT_MS);
-
-  try {
-    const response = await fetch(
-      `${TRIGGER_API_BASE_URL}/realtime/v1/sessions/${encodeURIComponent(
-        sessionId,
-      )}/in/append`,
-      {
-        method: "POST",
-        headers: {
-          ...getTriggerJsonHeaders(accessToken),
-          "X-Part-Id": partId,
-        },
-        body: JSON.stringify(value),
-        signal: abortController.signal,
-      },
-    );
-
-    if (!response.ok) {
-      throw new TriggerSessionInputHttpError(
-        `Trigger session append failed: ${response.status}`,
-        response.status,
-      );
-    }
-  } finally {
-    clearTimeout(timeoutId);
-    unlinkAbort();
-  }
 }
 
 export async function* readTriggerRunStream<T>(

@@ -30,8 +30,6 @@ export const COMPACTION_POLICY_VERSION = "deepseek_morph_cache_v1";
 export const COMPACTION_FALLBACK_MODEL = "model-glm-5.3-flash";
 /** Primary compaction model: 1M-context DeepSeek V4.1 Flash routed to morph/fp8 first. */
 export const DEEPSEEK_COMPACTION_PRIMARY_MODEL = DEEPSEEK_1017_MODEL_KEY;
-/** Legacy export kept for callers referencing the Inference fallback constant. */
-export const INFERENCE_COMPACTION_FALLBACK_MODEL = DEEPSEEK_1017_MODEL_KEY;
 // Keep per-model policy labels so compaction monitoring cannot mix cohorts.
 export const MAX_CONTEXT_COMPACTION_POLICY_VERSION =
   "max_deepseek_morph_cache_v1";

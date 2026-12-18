@@ -7,7 +7,6 @@
  *
  * Shared across:
  *  - E2B PTY sessions  (translateInput)
- *  - Local tmux sessions (TMUX_SPECIAL_KEYS set)
  *  - UI display         (reverse lookup for formatSendInput)
  */
 export const SPECIAL_KEYS: Record<string, string> = {
@@ -72,11 +71,6 @@ export const SPECIAL_KEYS: Record<string, string> = {
   F11: "\x1b[23~",
   F12: "\x1b[24~",
 };
-
-/** Set of all known tmux special key names (derived from SPECIAL_KEYS). */
-export const TMUX_SPECIAL_KEYS: ReadonlySet<string> = new Set(
-  Object.keys(SPECIAL_KEYS),
-);
 
 /**
  * Reverse lookup: raw character/escape sequence → tmux key name.

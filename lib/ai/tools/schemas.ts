@@ -247,12 +247,6 @@ export const FILE_ACTIONS_WITH_VIEW = [
   "append",
   "edit",
 ] as const;
-export const FILE_ACTIONS_TEXT_ONLY = [
-  "read",
-  "write",
-  "append",
-  "edit",
-] as const;
 export type FileToolAction = (typeof FILE_ACTIONS_WITH_VIEW)[number];
 
 const fileEditSchema = z.object({
