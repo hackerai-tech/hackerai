@@ -222,7 +222,10 @@ const FilePartRendererComponent = ({
             {icon}
           </div>
           <div className="overflow-hidden flex-1">
-            <div className="truncate font-semibold text-sm text-left">
+            <div
+              dir="auto"
+              className="truncate font-semibold text-sm text-left"
+            >
               {fileName}
             </div>
             <div className="text-muted-foreground truncate text-xs text-left">

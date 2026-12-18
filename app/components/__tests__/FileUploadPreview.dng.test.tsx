@@ -164,3 +164,17 @@ describe("with object URL previews", () => {
     );
   });
 });
+
+it("keeps the direction of a Hebrew file name local to its composer label", async () => {
+  const file = new File(["bytes"], "דוח 42.pdf", { type: "application/pdf" });
+  render(
+    <FileUploadPreview
+      uploadedFiles={[imageUpload(file)]}
+      onRemoveFile={jest.fn()}
+    />,
+  );
+  expect(await screen.findByText(file.name)).toHaveAttribute("dir", "auto");
+  expect(
+    screen.getByRole("button", { name: "View " + file.name }),
+  ).not.toHaveAttribute("dir");
+});
