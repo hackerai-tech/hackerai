@@ -1554,7 +1554,13 @@ describe("ChatInput - Integration Tests", () => {
         fireEvent.keyDown(input, { key: "Control", ctrlKey: true });
         expect(screen.getByLabelText(alternate)).toBeEnabled();
         const modified = queueBehavior === "queue";
-        if (!modified) fireEvent.keyUp(input, { key: "Control" });
+        // Returning with Control held does not deliver another keydown.
+        fireEvent.blur(window);
+        const button = screen.getByLabelText(primary);
+        fireEvent.mouseEnter(button, { ctrlKey: true });
+        expect(button).toHaveAccessibleName(alternate);
+        fireEvent.mouseDown(button, { ctrlKey: modified });
+        expect(button).toHaveAccessibleName("Steer message");
         fireEvent.click(screen.getByLabelText("Steer message"), {
           ctrlKey: modified,
         });

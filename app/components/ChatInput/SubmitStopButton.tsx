@@ -182,6 +182,9 @@ export function SubmitStopButton({
     const alternateAction = FOLLOW_UP_ACTIONS[followUp.alternate];
     const shownAction = alternateHeld ? alternateAction : primaryAction;
     const modifier = isMac ? "⌘" : "Ctrl";
+    // The modifier may have been pressed while another window had focus.
+    const syncModifier = (event: React.MouseEvent) =>
+      setAlternateHeld(isAlternateSubmit(event));
 
     return (
       <div className={containerClass}>
@@ -189,6 +192,8 @@ export function SubmitStopButton({
           <TooltipTrigger asChild>
             <Button
               type="button"
+              onMouseEnter={syncModifier}
+              onMouseDown={syncModifier}
               // The click event carries ⌘/Ctrl to the same handler as Enter.
               onClick={(event) => void onSubmit(event)}
               variant="default"
