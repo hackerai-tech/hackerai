@@ -1420,7 +1420,7 @@ const buildProviderMap = (
     [DEEPSEEK_1017_MODEL_KEY]: or(DEEPSEEK_1017_SLUG),
     "ask-model-free": or(freeAskModelSlug),
     "ask-model-free-glm": or(GLM_5_3_FLASH_SLUG),
-    "ask-model-free-deepseek-v41": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
+    "ask-model-free-deepseek-v41": or(DEEPSEEK_1214_SLUG),
     "agent-model-free": or(freeAgentModelSlug),
     "model-grok-4.6": or(GROK_4_6_SLUG),
     // Separate internal keys use the same Grok 4.5 provider model while

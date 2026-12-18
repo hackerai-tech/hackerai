@@ -4,8 +4,8 @@ import {
   createFlashRoutingExposureRecorder,
   getActiveFlashRoutingAssignment,
 } from "../flash-routing";
-import { FREE_ASK_DEEPSEEK_1017_KEY } from "../free-ask-deepseek-1017";
-import { DEEPSEEK_1017_SLUG } from "../paid-deepseek-1017";
+import { FREE_ASK_DEEPSEEK_1214_KEY } from "../free-ask-deepseek-1214";
+import { DEEPSEEK_1214_SLUG } from "../paid-deepseek-1017";
 
 const freeAsk = {
   userId: "synthetic-user",
@@ -20,7 +20,7 @@ const flags = (variant: unknown, enabled = true) => ({
   capture: jest.fn(),
 });
 
-describe("Free Ask DeepSeek 1017", () => {
+describe("Free Ask DeepSeek 1214", () => {
   it.each(["control", "test"] as const)(
     "uses the exact %s provider without treating assignment as exposure",
     async (variant) => {
@@ -30,16 +30,16 @@ describe("Free Ask DeepSeek 1017", () => {
         posthog: posthog as never,
       });
       expect(assignment).toMatchObject({
-        key: FREE_ASK_DEEPSEEK_1017_KEY,
+        key: FREE_ASK_DEEPSEEK_1214_KEY,
         variant,
         configuredModel:
-          variant === "test" ? DEEPSEEK_1017_SLUG : "z-ai/glm-5.3-flash",
+          variant === "test" ? DEEPSEEK_1214_SLUG : "z-ai/glm-5.3-flash",
       });
       expect(myProvider.languageModel(assignment!.modelKey).modelId).toBe(
         assignment!.configuredModel,
       );
       expect(posthog.getFeatureFlagResult).toHaveBeenCalledWith(
-        FREE_ASK_DEEPSEEK_1017_KEY,
+        FREE_ASK_DEEPSEEK_1214_KEY,
         freeAsk.userId,
         {
           sendFeatureFlagEvents: false,
@@ -53,16 +53,19 @@ describe("Free Ask DeepSeek 1017", () => {
         assignment,
         requestId: "synthetic-request",
       });
-      record("deepseek-v4.1-flash-1017-cyber");
+      record("deepseek/deepseek-v4.1-flash-1017");
+      record("deepseek-v4.1-flash-1214-cyber");
       expect(posthog.capture).not.toHaveBeenCalled();
       record(assignment!.configuredModel);
       record(assignment!.configuredModel);
       expect(posthog.capture).toHaveBeenCalledTimes(1);
       expect(posthog.capture.mock.calls[0][0].properties).toMatchObject({
-        experiment_key: FREE_ASK_DEEPSEEK_1017_KEY,
+        experiment_key: FREE_ASK_DEEPSEEK_1214_KEY,
         experiment_variant: variant,
+        "$feature/free_ask_deepseek_1214_conversion_v3": variant,
+        configured_model: assignment!.configuredModel,
         request_id: "synthetic-request",
-        $insert_id: "synthetic-request:free-ask-1017-exposure",
+        $insert_id: "synthetic-request:free-ask-1214-exposure",
       });
       expect(
         getActiveFlashRoutingAssignment(
