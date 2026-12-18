@@ -40,10 +40,37 @@ export class InvalidCompactionSummaryError extends Error {
       | "invalid_summary" = "invalid_summary",
     /** Set only when a nonempty stop-finished structured response was rejected. */
     readonly structuredFailureKind?: StructuredSummaryFailureKind,
+    /** Required Markdown headings absent from a rejected checkpoint. */
+    readonly missingHeadingCount?: number,
   ) {
     super("Compaction returned an empty or incomplete summary");
     this.name = "InvalidCompactionSummaryError";
   }
+}
+
+const streamErrors = new WeakSet<object>();
+
+/** Marks a provider stream failure without changing the thrown value. */
+export function markCompactionStreamError<T>(error: T): T {
+  if (typeof error === "object" && error !== null) streamErrors.add(error);
+  return error;
+}
+
+/** Closed telemetry class; never derived from messages or provider strings. */
+export type CompactionFailureReason =
+  | InvalidCompactionSummaryError["reason"]
+  | "timeout"
+  | "stream_error"
+  | "error";
+
+export function compactionFailureReason(
+  error: unknown,
+): CompactionFailureReason {
+  if (isCompactionTimeout(error)) return "timeout";
+  if (error instanceof InvalidCompactionSummaryError) return error.reason;
+  return typeof error === "object" && error !== null && streamErrors.has(error)
+    ? "stream_error"
+    : "error";
 }
 
 /** SDK total deadlines can be nested in a retry or API error. */

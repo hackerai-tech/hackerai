@@ -12,6 +12,9 @@ const {
   PREPARED_COMPACTION_DRAIN_MS,
 }: typeof import("../prepared-compaction") = require("../prepared-compaction");
 
+const { InvalidCompactionSummaryError } =
+  require("../startup-compaction") as typeof import("../startup-compaction");
+
 const THRESHOLD = 480_000;
 const usage = (inputTokens: number) => ({ inputTokens, outputTokens: 800 });
 
@@ -218,14 +221,74 @@ describe("PreparedRollingCompaction", () => {
     await expect(opportunity.take()).resolves.toEqual({ outcome: "failed" });
     await opportunity.close("finish");
     expect(generate).toHaveBeenCalledTimes(1);
-    expect(report).toHaveBeenCalledWith(
+    // An arbitrary error message never becomes a validation reason.
+    expect(report).toHaveBeenCalledWith({
+      outcome: "failed",
+      failureReason: "error",
+      required: false,
+      blockingMs: 0,
+      usage: usage(441_000),
+      preparationMs: expect.any(Number),
+    });
+  });
+
+  it("attributes a rejected checkpoint only when the preparation itself failed", async () => {
+    const reject = (error: unknown) =>
+      start(async (_signal, discarded) => {
+        discarded(usage(442_000));
+        throw error;
+      });
+    const missing = reject(
+      new InvalidCompactionSummaryError("missing_sections", undefined, 3),
+    );
+    await expect(missing.opportunity.take()).resolves.toEqual({
+      outcome: "failed",
+    });
+    await missing.opportunity.finish("failed", {
+      required: true,
+      blockingMs: 4,
+    });
+    expect(missing.report).toHaveBeenCalledWith(
       expect.objectContaining({
         outcome: "failed",
-        required: false,
-        blockingMs: 0,
-        usage: usage(441_000),
+        failureReason: "missing_sections",
+        missingHeadingCount: 3,
+        usage: usage(442_000),
       }),
     );
+
+    const truncated = reject(
+      new InvalidCompactionSummaryError("non_stop_finish"),
+    );
+    await truncated.opportunity.take();
+    await truncated.opportunity.close("finish");
+    const receipt = truncated.report.mock.calls[0][0];
+    expect(receipt).toMatchObject({
+      outcome: "failed",
+      failureReason: "non_stop_finish",
+    });
+    expect(receipt).not.toHaveProperty("missingHeadingCount");
+
+    // A failed preparation later superseded at demand is not a failed receipt.
+    const stale = reject(
+      new InvalidCompactionSummaryError("missing_sections", undefined, 3),
+    );
+    await stale.opportunity.take();
+    await stale.opportunity.finish("stale", { required: true, blockingMs: 0 });
+    // The foreground's own failure is not attributed to a running preparation.
+    const pending = deferred<never>();
+    const running = start(() => pending.promise);
+    const finished = running.opportunity.finish("failed", {
+      required: true,
+      blockingMs: 0,
+    });
+    pending.reject(new InvalidCompactionSummaryError("empty_summary"));
+    await finished;
+    for (const { report } of [stale, running]) {
+      expect(report).toHaveBeenCalledTimes(1);
+      expect(report.mock.calls[0][0]).not.toHaveProperty("failureReason");
+      expect(report.mock.calls[0][0]).not.toHaveProperty("missingHeadingCount");
+    }
   });
 
   it("cancels with the run and reports unknown usage when the response never returns", async () => {
@@ -336,7 +399,11 @@ describe("PreparedRollingCompaction", () => {
       blockingMs: 12,
     });
     expect(timedOut.report).toHaveBeenCalledWith(
-      expect.objectContaining({ outcome: "failed", timeoutSource: "provider" }),
+      expect.objectContaining({
+        outcome: "failed",
+        timeoutSource: "provider",
+        failureReason: "timeout",
+      }),
     );
 
     // A failure that never reached demand is reported through close().
@@ -344,7 +411,11 @@ describe("PreparedRollingCompaction", () => {
     await unused.opportunity.take();
     await unused.opportunity.close("finish");
     expect(unused.report).toHaveBeenCalledWith(
-      expect.objectContaining({ outcome: "failed", timeoutSource: "provider" }),
+      expect.objectContaining({
+        outcome: "failed",
+        timeoutSource: "provider",
+        failureReason: "timeout",
+      }),
     );
 
     // Other provider failures, and stale or cancelled demand after a
@@ -367,6 +438,9 @@ describe("PreparedRollingCompaction", () => {
       expect(report).toHaveBeenCalledTimes(1);
       expect(report.mock.calls[0][0]).not.toHaveProperty("timeoutSource");
     }
+    expect(rejected.report.mock.calls[0][0].failureReason).toBe("error");
+    for (const { report } of [stale, cancelled])
+      expect(report.mock.calls[0][0]).not.toHaveProperty("failureReason");
     expect(stale.report.mock.calls[0][0].outcome).toBe("stale");
     expect(cancelled.report.mock.calls[0][0].outcome).toBe("cancelled");
   });

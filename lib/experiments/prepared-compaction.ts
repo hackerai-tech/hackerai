@@ -88,6 +88,8 @@ export function reportPreparedCompaction({
   usage,
   preparationMs,
   timeoutSource,
+  failureReason,
+  missingHeadingCount,
 }: Opportunity) {
   const cost =
     usage?.cost ??
@@ -105,6 +107,14 @@ export function reportPreparedCompaction({
       prepared_prompt_variant: promptVariant,
     }),
     ...(timeoutSource && { timeout_source: timeoutSource }),
+    ...(outcome === "failed" &&
+      failureReason && {
+        failure_reason: failureReason,
+        ...(failureReason === "missing_sections" &&
+          Number.isInteger(missingHeadingCount) && {
+            missing_heading_count: missingHeadingCount,
+          }),
+      }),
     outcome,
     required,
     blocking_ms: blockingMs,

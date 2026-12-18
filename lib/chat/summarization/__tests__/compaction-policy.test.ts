@@ -21,6 +21,8 @@ const {
   COMPACTION_POLICY_VERSION,
   hasStructuredCompactionSummary,
 } = require("../compaction-policy") as typeof import("../compaction-policy");
+const { getCompactionSections, countMissingCompactionSections } =
+  require("../structured-summary") as typeof import("../structured-summary");
 const DEEPSEEK_1017 = "model-deepseek-v4.1-flash-1017-pro";
 const context = {
   userId: "test-user",
@@ -469,15 +471,34 @@ describe("compaction model assignment and telemetry", () => {
       { sendFeatureFlagEvents: false },
     );
   });
-  it("rejects refusal prose and incomplete structured output", () => {
-    expect(
-      hasStructuredCompactionSummary(
-        "I cannot summarize this content",
-        "agent",
-      ),
-    ).toBe(false);
+  it("rejects refusal prose and incomplete structured output, counting each missing exact heading", () => {
+    const refusal = "I cannot summarize this content";
+    expect(hasStructuredCompactionSummary(refusal, "agent")).toBe(false);
+    expect(countMissingCompactionSections(refusal, "agent")).toBe(
+      getCompactionSections("agent").length,
+    );
     expect(
       hasStructuredCompactionSummary("## Current State\n(none)", "ask"),
     ).toBe(false);
+    expect(
+      countMissingCompactionSections("## Current State\n(none)", "ask"),
+    ).toBe(getCompactionSections("ask").length - 1);
+
+    const [first, second, third, ...rest] = getCompactionSections("agent");
+    const complete = getCompactionSections("agent")
+      .map((name) => `  ## ${name}  \n- (none)`)
+      .join("\n");
+    expect(hasStructuredCompactionSummary(complete, "agent")).toBe(true);
+    expect(countMissingCompactionSections(complete, "agent")).toBe(0);
+    // Near-miss headings and a repeated heading do not satisfy the validator.
+    const nearMisses = [
+      `### ${first}`,
+      `## ${second}:`,
+      `## ${third.toLowerCase()}`,
+      ...rest.map((name) => `## ${name}`),
+      `## ${rest[0]}`,
+    ].join("\n- (none)\n");
+    expect(hasStructuredCompactionSummary(nearMisses, "agent")).toBe(false);
+    expect(countMissingCompactionSections(nearMisses, "agent")).toBe(3);
   });
 });

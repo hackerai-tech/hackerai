@@ -577,6 +577,108 @@ describe("startup compaction through the real AI SDK", () => {
     expect(model.doStreamCalls).toHaveLength(1);
   });
 
+  it("reports a rejected prepared checkpoint's missing heading count for both prompt arms, separately from stream errors", async () => {
+    const { PreparedRollingCompaction } =
+      require("../prepared-compaction") as typeof import("../prepared-compaction");
+    const SENTINEL = "SYNTHETIC_PRIVATE_BODY";
+    const headings = [
+      ...new Set(AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)),
+    ];
+    // Two required headings absent, one of them present only as a near miss.
+    const incomplete = [...headings.slice(0, -2), `${headings.at(-1)}:`].join(
+      `\n${SENTINEL}\n`,
+    );
+    let streamFailure: Error | undefined;
+    const model = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: "text-start", id: "t" });
+            controller.enqueue({
+              type: "text-delta",
+              id: "t",
+              delta: incomplete,
+            });
+            controller.enqueue({ type: "text-end", id: "t" });
+            if (streamFailure)
+              controller.enqueue({ type: "error", error: streamFailure });
+            const { usage, finishReason } = summary();
+            controller.enqueue({ type: "finish", usage, finishReason });
+            controller.close();
+          },
+        }),
+      }),
+    });
+    models.set(DEEPSEEK_1017, model);
+    const prefix = {
+      systemPrompt: "system",
+      messages: [{ role: "user" as const, content: "test" }],
+    };
+    const prepare = (promptVariant: "control" | "concise") => {
+      const report = jest.fn();
+      const opportunity = PreparedRollingCompaction.start({
+        cycle: 0,
+        boundary: {
+          route: DEEPSEEK_1017,
+          checkpoint: null,
+          historyEnabled: false,
+          projection: prefix.messages,
+        },
+        parentSignal: new AbortController().signal,
+        report,
+        promptVariant,
+        generate: (abortSignal, onDiscardedUsage, variant) =>
+          generatePreparedRollingSummary({
+            prefix,
+            mode: "agent",
+            hasExistingSummary: false,
+            abortSignal,
+            onDiscardedUsage,
+            promptVariant: variant,
+          }),
+      })!;
+      return { opportunity, report };
+    };
+
+    for (const promptVariant of ["control", "concise"] as const) {
+      const { opportunity, report } = prepare(promptVariant);
+      await expect(opportunity.take()).resolves.toEqual({ outcome: "failed" });
+      // Reported without demand, after the request settled.
+      await opportunity.close("finish");
+      expect(report).toHaveBeenCalledTimes(1);
+      expect(report).toHaveBeenCalledWith({
+        outcome: "failed",
+        promptVariant,
+        failureReason: "missing_sections",
+        missingHeadingCount: 2,
+        required: false,
+        blockingMs: 0,
+        usage: expect.objectContaining({ inputTokens: 100, outputTokens: 20 }),
+        preparationMs: expect.any(Number),
+      });
+      expect(JSON.stringify(report.mock.calls)).not.toContain(SENTINEL);
+    }
+    const instructions = model.doStreamCalls.map((call) =>
+      JSON.stringify(call.prompt.at(-1)),
+    );
+    expect(instructions[0]).not.toEqual(instructions[1]);
+
+    // The same incomplete text with a stream error is a transport failure.
+    streamFailure = new Error(`upstream reset ${SENTINEL}`);
+    const errored = prepare("control");
+    await errored.opportunity.take();
+    await errored.opportunity.close("finish");
+    const receipt = errored.report.mock.calls[0][0];
+    expect(receipt).toMatchObject({
+      outcome: "failed",
+      failureReason: "stream_error",
+      usage: expect.objectContaining({ inputTokens: 100 }),
+    });
+    expect(receipt).not.toHaveProperty("missingHeadingCount");
+    expect(JSON.stringify(receipt)).not.toContain(SENTINEL);
+    expect(model.doStreamCalls).toHaveLength(3);
+  });
+
   it("persists one fallback after a recoverable primary failure", async () => {
     let primarySignal: AbortSignal | undefined;
     primary.doGenerate = async ({ abortSignal }) => {

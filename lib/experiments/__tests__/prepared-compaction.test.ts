@@ -163,3 +163,39 @@ it("reports a provider timeout source only on a confirmed deadline", () => {
   expect(timedOut).not.toHaveProperty("preparation_policy");
   expect(failed).not.toHaveProperty("timeout_source");
 });
+
+it("reports a failed preparation's closed reason and heading count only where they apply", () => {
+  reportPreparedCompaction({
+    ...opportunity,
+    outcome: "failed",
+    failureReason: "missing_sections",
+    missingHeadingCount: 2,
+  });
+  reportPreparedCompaction({
+    ...opportunity,
+    outcome: "failed",
+    failureReason: "stream_error",
+    missingHeadingCount: 2,
+  });
+  reportPreparedCompaction({
+    ...opportunity,
+    outcome: "stale",
+    failureReason: "missing_sections",
+    missingHeadingCount: 2,
+  });
+  reportPreparedCompaction({ ...opportunity, outcome: "unused" });
+  const [missing, stream, stale, unused] = capture.mock.calls.map(
+    ([, props]) => props,
+  );
+  expect(missing).toMatchObject({
+    outcome: "failed",
+    failure_reason: "missing_sections",
+    missing_heading_count: 2,
+  });
+  expect(stream).toMatchObject({ failure_reason: "stream_error" });
+  expect(stream).not.toHaveProperty("missing_heading_count");
+  for (const props of [stale, unused]) {
+    expect(props).not.toHaveProperty("failure_reason");
+    expect(props).not.toHaveProperty("missing_heading_count");
+  }
+});
