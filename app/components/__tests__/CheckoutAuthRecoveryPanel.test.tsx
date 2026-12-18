@@ -67,6 +67,27 @@ describe("CheckoutAuthRecoveryOffer", () => {
     window.sessionStorage.clear();
   });
 
+  it("keeps immediate email returns out of the original pricing experiment", async () => {
+    mockGetCheckoutAuthRecovery.mockResolvedValue({
+      ...recovery,
+      immediate: true,
+    });
+    render(
+      <CheckoutAuthRecoveryOffer
+        hasBillingAccount
+        busy={false}
+        onContinue={jest.fn(async () => undefined)}
+      />,
+    );
+    await userEvent.click(
+      await screen.findByRole("button", { name: /Verify or change card/ }),
+    );
+    expect(mockCapture.mock.calls.map(([event]) => event)).toEqual([
+      "checkout_auth_immediate_shown",
+      "checkout_auth_immediate_clicked",
+    ]);
+  });
+
   it("sends one checkout request while Stripe is opening", async () => {
     const onContinue = jest.fn(() => new Promise<never>(() => {}));
     render(

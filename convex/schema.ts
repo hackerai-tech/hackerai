@@ -1962,6 +1962,12 @@ export default defineSchema({
     ),
     // Holdout arm, set once when an eligible reminder is assigned.
     variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
+    // Set only on a reminder queued while the session was still open, after
+    // a bank verification failure: when it failed and a SHA-256 digest of
+    // that payment attempt. Absent on reminders for expired sessions.
+    early_auth: v.optional(
+      v.object({ failed_at: v.number(), payment_attempt_sha256: v.string() }),
+    ),
     status: v.union(
       v.literal("pending"),
       v.literal("sending"),

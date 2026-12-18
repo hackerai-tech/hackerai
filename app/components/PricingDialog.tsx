@@ -294,7 +294,9 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
   const continueAuthRecovery = async (recovery: CheckoutAuthRecovery) => {
     if (billingBlocked) return undefined;
     return handleUpgrade(recovery.plan, undefined, undefined, "free", {
-      source: "checkout_auth_recovery",
+      source: recovery.immediate
+        ? "checkout_auth_immediate"
+        : "checkout_auth_recovery",
       surface: "pricing_dialog",
       authRecoveryAttempt: recovery.attempt,
     });

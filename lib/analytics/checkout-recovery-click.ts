@@ -8,7 +8,7 @@ const DEDUPE_KEY = "hackerai:checkout-recovery-click:v1";
  * Email clients may drop the hash, so only the root path and the three exact
  * UTM values count.
  */
-function readCheckoutRecoveryLanding(): "individual" | "team" | null {
+function readCheckoutRecoveryLanding() {
   if (/bot|crawler|spider|slurp|headless|preview/i.test(navigator.userAgent))
     return null;
   const { pathname, search } = window.location;
@@ -21,13 +21,18 @@ function readCheckoutRecoveryLanding(): "individual" | "team" | null {
   if (
     !exactly("utm_source", "hackerai") ||
     !exactly("utm_medium", "email") ||
-    !exactly("utm_campaign", "checkout_recovery")
+    (!exactly("utm_campaign", "checkout_recovery") &&
+      !exactly("utm_campaign", "checkout_auth_immediate"))
   )
     return null;
   const selectedPlan = params.get("selectedPlan");
-  return selectedPlan === "monthly" || selectedPlan === "yearly"
-    ? "team"
-    : "individual";
+  return {
+    early: exactly("utm_campaign", "checkout_auth_immediate"),
+    scope:
+      selectedPlan === "monthly" || selectedPlan === "yearly"
+        ? "team"
+        : "individual",
+  };
 }
 
 /**
@@ -45,12 +50,14 @@ export function sendCheckoutRecoveryClick({
   userId: string | undefined;
 }): boolean {
   if (typeof window === "undefined") return false;
-  const scope = readCheckoutRecoveryLanding();
+  const landing = readCheckoutRecoveryLanding();
   const url = posthogCaptureUrl(apiHost);
-  if (!scope || !token || !url) return false;
+  if (!landing || !token || !url) return false;
+  const { scope, early } = landing;
+  const key = early ? DEDUPE_KEY + ":immediate" : DEDUPE_KEY;
   try {
-    if (window.sessionStorage.getItem(DEDUPE_KEY) === "1") return true;
-    window.sessionStorage.setItem(DEDUPE_KEY, "1");
+    if (window.sessionStorage.getItem(key) === "1") return true;
+    window.sessionStorage.setItem(key, "1");
   } catch {
     // The caller's ref still guards this document.
   }
@@ -60,7 +67,9 @@ export function sendCheckoutRecoveryClick({
       batch: [
         {
           uuid: crypto.randomUUID(),
-          event: CHECKOUT_RECOVERY_CLICK_EVENT,
+          event: early
+            ? "checkout_auth_immediate_email_clicked"
+            : CHECKOUT_RECOVERY_CLICK_EVENT,
           properties: {
             token,
             // Signed out: a one-off ID; the arrival is not linked to a person.

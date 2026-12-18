@@ -403,7 +403,7 @@ const handleSubscribe = async (req: NextRequest) => {
         ].includes(subscriptionLevel) ||
         (requestedQuantity !== undefined && requestedQuantity !== 1) ||
         typeof body.authRecoveryAttempt !== "string" ||
-        !/^[A-Za-z0-9_-]{43}$/.test(body.authRecoveryAttempt))
+        !/^(?:i\.)?[A-Za-z0-9_-]{43}$/.test(body.authRecoveryAttempt))
     )
       return staleRecovery();
 

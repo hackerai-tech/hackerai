@@ -90,7 +90,13 @@ export const useUpgrade = () => {
       const recentNavigation = getRecentCheckoutNavigation({
         plan: selectedPlan,
       });
-      if (recentNavigation) {
+      // A confirmed failure can return within the 30-second double-click
+      // window. Only the guarded immediate path can resume that exact open
+      // session, with no fallback to creation. Keep the in-flight lock above.
+      if (
+        recentNavigation &&
+        !analyticsContext.authRecoveryAttempt?.startsWith("i.")
+      ) {
         captureAuthenticatedEvent(
           PAID_FUNNEL_EVENTS.checkoutRedirectSuppressed,
           {
