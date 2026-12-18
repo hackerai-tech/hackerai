@@ -804,6 +804,17 @@ export const getUserFriendlyProviderError = (error: unknown): string => {
     return "The model provider rejected this request because the conversation exceeded its context limit. The conversation may need another compaction pass, or you can retry after removing large tool output or attachments.";
   }
 
+  // Keep this out of overflow classification so a fallback model can still
+  // accept the same PDFs before the final error reaches the user.
+  if (
+    getProviderStatusCode(diagnostics) === 400 &&
+    /\bPDF pages exceed the remaining conversation image limit\b/i.test(
+      getProviderMessageText(diagnostics),
+    )
+  ) {
+    return "The PDF pages exceed this chat’s remaining image limit. Start a new chat and attach only the pages you need.";
+  }
+
   // Friendly summary based on status code
   const summary = getStatusSummary(statusCode);
 
