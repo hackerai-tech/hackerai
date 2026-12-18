@@ -2,8 +2,28 @@ import {
   extractOpenRouterMetadata,
   extractOpenRouterMetadataFromError,
   fetchOpenRouterGenerationMetadata,
+  isCompleteOpenRouterGenerationReceipt,
   mergeOpenRouterMetadata,
 } from "../openrouter-metadata";
+
+const generationRecord = (data: Record<string, unknown>) =>
+  jest.fn(async () => ({ ok: true, json: async () => ({ data }) }));
+const lookup = (
+  fetchMock: jest.Mock,
+  options: { includeAttempts?: boolean } = {},
+  generationId = "gen-receipt",
+) =>
+  fetchOpenRouterGenerationMetadata(generationId, {
+    apiKey: "test-secret",
+    fetch: fetchMock as unknown as typeof globalThis.fetch,
+    ...options,
+  });
+const hop = (provider: string, status: number, latency = 100) => ({
+  provider_name: provider,
+  status,
+  latency,
+  model_permaslug: "deepseek/deepseek-v4-flash-0731",
+});
 
 describe("OpenRouter metadata extraction", () => {
   it("extracts generation and selected provider metadata from the finish result", () => {
@@ -269,6 +289,156 @@ describe("OpenRouter metadata extraction", () => {
       }),
     );
   });
+
+  it("returns ordered provider hops with latency only when attempts are requested", async () => {
+    const fetchMock = generationRecord({
+      id: "gen-receipt",
+      provider_name: "DeepInfra",
+      provider_responses: [
+        { ...hop("Novita", 503, 4_200), private_payload: "do not log this" },
+        hop("DeepInfra", 200, 850),
+      ],
+    });
+
+    const metadata = await lookup(fetchMock, { includeAttempts: true });
+
+    expect(metadata.openrouter_attempts).toEqual([
+      {
+        provider: "Novita",
+        status: 503,
+        latency_ms: 4_200,
+        model: "deepseek/deepseek-v4-flash-0731",
+      },
+      {
+        provider: "DeepInfra",
+        status: 200,
+        latency_ms: 850,
+        model: "deepseek/deepseek-v4-flash-0731",
+        selected: true,
+      },
+    ]);
+    expect(JSON.stringify(metadata)).not.toContain("do not log this");
+    expect(isCompleteOpenRouterGenerationReceipt(metadata, "gen-receipt")).toBe(
+      true,
+    );
+    expect(isCompleteOpenRouterGenerationReceipt(metadata, "gen-other")).toBe(
+      false,
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ redirect: "error" }),
+    );
+
+    // Existing callers keep their analytics shape without the opt-in.
+    expect(await lookup(fetchMock)).not.toHaveProperty("openrouter_attempts");
+  });
+
+  it("does not treat stream attempts without latency as a complete receipt", () => {
+    const streamMetadata = extractOpenRouterMetadata({
+      response: { id: "gen-receipt" },
+      providerMetadata: {
+        openrouter: {
+          attempts: [{ provider: "DeepInfra", status: 200, selected: true }],
+        },
+      },
+    });
+
+    expect(
+      isCompleteOpenRouterGenerationReceipt(streamMetadata, "gen-receipt"),
+    ).toBe(false);
+  });
+
+  it.each([
+    ["a malformed hop", [hop("Novita", 503), "bad", hop("DeepInfra", 200)]],
+    [
+      "a hop without a provider",
+      [{ status: 503, latency: 10 }, hop("DeepInfra", 200)],
+    ],
+    [
+      "more hops than are retained",
+      [...Array.from({ length: 8 }, () => hop("Novita", 503)), hop("A", 200)],
+    ],
+  ])(
+    "drops the hop list for %s rather than shifting the first provider",
+    async (_case, providerResponses) => {
+      const metadata = await lookup(
+        generationRecord({
+          id: "gen-receipt",
+          provider_name: "DeepInfra",
+          provider_responses: providerResponses,
+        }),
+        { includeAttempts: true },
+      );
+
+      expect(metadata).toEqual({
+        provider_name: "DeepInfra",
+        openrouter_generation_id: "gen-receipt",
+      });
+    },
+  );
+
+  it("marks only the last successful hop as serving", async () => {
+    const metadata = await lookup(
+      generationRecord({
+        id: "gen-receipt",
+        provider_name: "DeepInfra",
+        provider_responses: [hop("Novita", 200), hop("DeepInfra", 200)],
+      }),
+      { includeAttempts: true },
+    );
+
+    expect(
+      metadata.openrouter_attempts?.map(({ selected }) => selected),
+    ).toEqual([undefined, true]);
+  });
+
+  it.each([
+    ["no hop succeeded", "DeepInfra", [hop("Novita", 503), hop("A", 429)]],
+    [
+      "the record names a different serving provider",
+      "Other",
+      [hop("Novita", 503), hop("DeepInfra", 200)],
+    ],
+  ])(
+    "does not mark a serving hop when %s",
+    async (_case, servingProvider, providerResponses) => {
+      const metadata = await lookup(
+        generationRecord({
+          id: "gen-receipt",
+          provider_name: servingProvider,
+          provider_responses: providerResponses,
+        }),
+        { includeAttempts: true },
+      );
+
+      expect(metadata.openrouter_attempts).toHaveLength(2);
+      expect(
+        metadata.openrouter_attempts?.some((attempt) => attempt.selected),
+      ).toBe(false);
+    },
+  );
+
+  it.each([false, true])(
+    "rejects a generation record for another generation (attempts: %s)",
+    async (includeAttempts) => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await expect(
+          lookup(
+            generationRecord({
+              id: "gen-someone-else",
+              provider_name: "DeepInfra",
+              upstream_id: "upstream-other",
+              provider_responses: [hop("DeepInfra", 200)],
+            }),
+            { includeAttempts },
+          ),
+        ).resolves.toEqual({});
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
 
   it("retries once when a generation record is not immediately available", async () => {
     const fetchMock = jest

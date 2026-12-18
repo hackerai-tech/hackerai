@@ -126,6 +126,10 @@ import { ptySessionManager } from "@/lib/ai/tools/utils/pty-session-manager";
 import { generateTitleFromUserMessageWithWriter } from "@/lib/actions";
 import { createTrackedProvider } from "@/lib/ai/providers";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import {
+  createFlashAgentStart,
+  type FlashAgentStart,
+} from "@/lib/ai/flash-agent-start";
 import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import {
   getSameCallDeepSeekImageDownloadPriorParts,
@@ -1836,6 +1840,7 @@ export const agentLongTask = task({
     );
     const agentLongMaxDurationMs = getAgentLongMaxDurationMs(subscription);
     const runTimingTracker = new AgentRunTimingTracker();
+    let flashStart: FlashAgentStart | undefined;
     const backgroundRunWork = new Set<Promise<void>>();
     const registerBackgroundRunWork = (work: Promise<void>) => {
       backgroundRunWork.add(work);
@@ -2866,6 +2871,24 @@ export const agentLongTask = task({
               rateLimitInfo = rescue.rateLimitInfo;
             }
 
+            flashStart = createFlashAgentStart({
+              userId,
+              runId: ctx.run.id,
+              environment: ctx.environment.id,
+              subscription,
+              selectedModel,
+              interactive:
+                mode === "agent" &&
+                !activeGoal &&
+                !payload.scheduledRun &&
+                !isAutoContinue &&
+                !isAutomaticContinuation &&
+                !regenerate &&
+                !limitRescue &&
+                !paidDailyFreeAllowanceReservation &&
+                !abliteratedExperiment,
+              signal: userStopSignal.signal,
+            });
             const activeFlashRoutingAssignment =
               getActiveFlashRoutingAssignment(
                 flashRoutingAssignment,
@@ -4384,6 +4407,7 @@ export const agentLongTask = task({
 
             // Shared runner context — immutable deps + platform hook.
             const streamCtx: AgentStreamContext = {
+              flashStart,
               runtimeCheckpoint,
               limitWrapUp,
               budgetFinish,
@@ -7247,6 +7271,12 @@ export const agentLongTask = task({
         triggerDurationMs: reportingUsage?.compute?.total?.durationMs,
         observedAccumulatedCostDollars: observedUsageTracker?.providerCost,
       });
+      // Generation receipts run off the stream and settlement paths.
+      if (flashStart) {
+        await flashStart.drain().catch(() => undefined);
+        // phLogger has its own buffered client, separate from the run client.
+        await phLogger.flush().catch(() => undefined);
+      }
       // Flush fallback records and quota-check exposure before the worker exits.
       await posthog?.shutdown().catch(() => undefined);
       stopLocalConnectionWatch?.();
