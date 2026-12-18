@@ -35,6 +35,10 @@ jest.mock("../../lib/rate-limit/redis", () => ({
 }));
 
 import {
+  saveAgentUsageCheckpoint,
+  type AgentUsageCheckpoint,
+} from "../../lib/analytics/agent-usage-checkpoint";
+import {
   checkFreeMonthlyCostLimit,
   claimFreeAllowanceSubjectOwner,
   extendFreeIntroLedger,
@@ -415,4 +419,53 @@ describe("month bucket and checkpoint retention", () => {
     expect(points(monthKey(signup + DAY_MS))).toBe(1000);
     expect(points(monthKey(signup + 33 * DAY_MS))).toBe(0);
   });
+});
+
+it("keeps only the latest Agent receipt and seals it on cancellation", async () => {
+  const snapshot: AgentUsageCheckpoint = {
+    settlementId: "settlement-1",
+    sequence: 3,
+    phase: "step",
+    // Not exactly representable in a short decimal; must survive storage.
+    costDollars: 0.1 + 0.2,
+    modelCostDollars: 0.25,
+    nonModelCostDollars: 0.05000000000000002,
+    inputTokens: 1200,
+    outputTokens: 340,
+    includedPoints: 2500.5,
+    extraPoints: 0,
+    midRunCount: 2,
+    admissionOperationId: "admission-1",
+  };
+
+  const key = "agent_usage_checkpoint:v1:run-1";
+  const read = () => mockDecode(mockCommand("HGET", key, "payload"));
+  const write = (change: Partial<AgentUsageCheckpoint>) =>
+    saveAgentUsageCheckpoint("run-1", { ...snapshot, ...change });
+  const start = redisNowMs();
+  const wider = { ...snapshot, prompt: "private" };
+  await saveAgentUsageCheckpoint("run-1", wider);
+  expect(read()).toStrictEqual(snapshot);
+  const expiry = expiresAt(key);
+  expect(expiry).toBeGreaterThanOrEqual(start + 7 * DAY_MS);
+  expect(expiry).toBeLessThanOrEqual(redisNowMs() + 7 * DAY_MS);
+
+  await write({ sequence: 2 });
+  await write({ costDollars: 2 });
+  await write({ sequence: 4, settlementId: "other" });
+  await expect(write({ sequence: 4, costDollars: NaN })).rejects.toThrow();
+  expect(read()).toStrictEqual(snapshot);
+  expect(expiresAt(key)).toBe(expiry);
+
+  const final = {
+    ...snapshot,
+    sequence: 4,
+    phase: "canceled" as const,
+    modelCostDollars: 0.05,
+    costDollars: 0.1,
+  };
+  await write(final);
+  await write({ sequence: 5 });
+  await write({ sequence: 6, phase: "settled" });
+  expect(read()).toStrictEqual(final);
 });

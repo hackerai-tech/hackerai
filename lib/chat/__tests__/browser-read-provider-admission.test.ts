@@ -34,6 +34,7 @@ import { myProvider } from "@/lib/ai/providers";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { messagesNeedMaxVisionModel } from "@/lib/ai/max-text-model";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
+import { createAgentUsageLifecycle } from "@/lib/api/agent-usage-lifecycle";
 import { settleFinalChatUsage } from "@/lib/api/chat-usage-settlement";
 import { recordFreeMonthlyCost as mockedRecordFreeMonthlyCost } from "@/lib/rate-limit";
 import {
@@ -60,6 +61,9 @@ import {
 import { stripAgentLongHeartbeatParts } from "../agent-long-heartbeat";
 import { createProviderErrorDeferral } from "../provider-error-stream";
 
+jest.mock("@/lib/analytics/agent-usage-checkpoint", () => ({
+  saveAgentUsageCheckpoint: jest.fn(async () => undefined),
+}));
 jest.mock("next/server", () => ({ after: jest.fn() }));
 jest.mock("@/lib/db/actions", () => ({ getNotes: jest.fn() }));
 jest.mock("@/lib/rate-limit", () => ({
@@ -130,11 +134,11 @@ const declaration = (source: ts.SourceFile, name: string) =>
 
 /** Compile an expression; a missing scope name fails as a ReferenceError. */
 const compile =
-  (source: ts.SourceFile, node: ts.Node) =>
+  (source: ts.SourceFile, node: ts.Node, prelude = "") =>
   (scope: Record<string, unknown>): unknown =>
     new Function(
       ...Object.keys(scope),
-      ts.transpileModule(`return (${node.getText(source)});`, {
+      ts.transpileModule(`${prelude} return (${node.getText(source)});`, {
         compilerOptions: { target: ts.ScriptTarget.ES2022 },
       }).outputText,
     )(...Object.values(scope));
@@ -1715,6 +1719,8 @@ describe("Agent final usage settlement with an active goal", () => {
   const deductAccumulatedUsage = compile(
     agent,
     declaration(agent, "deductAccumulatedUsage").initializer!,
+    // Both closures share hasRecordedUsage in the worker.
+    `const ${declaration(agent, "usageLifecycle").getText(agent)};`,
   );
 
   const settle = (state: object, signal = running) => {
@@ -1731,6 +1737,10 @@ describe("Agent final usage settlement with an active goal", () => {
     const releaseFreeRunLockOnce = jest.fn(async () => undefined);
     const noop = () => undefined;
     const run = deductAccumulatedUsage({
+      createAgentUsageLifecycle,
+      observedUsageTracker: undefined,
+      settleUsageAfterStep: noop,
+      triggerLogger: { warn: noop },
       hasRecordedUsage: false,
       goalJudgePromise: undefined,
       goalJudgment: undefined,

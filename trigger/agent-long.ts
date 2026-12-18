@@ -249,6 +249,7 @@ import {
   resolveAgentAbortSource,
   type ChatLogger,
 } from "@/lib/api/chat-logger";
+import { createAgentUsageLifecycle } from "@/lib/api/agent-usage-lifecycle";
 import {
   createMidRunUsageSettler,
   settleFinalChatUsage,
@@ -1432,6 +1433,7 @@ type RunCleanupState = {
   goalMessageIds: () => string[];
   /** Delivers the run-local PostHog batch if the run's finally is stuck. */
   cancellationReporting: AgentCancellationReporting;
+  settleCanceledUsage: () => Promise<void> | undefined;
 };
 const runCleanupMap = new Map<string, RunCleanupState>();
 
@@ -1716,7 +1718,9 @@ export const agentLongTask = task({
       });
     });
     if (!cleanup) return;
-    await cleanup.cancellationReporting.waitForRun(runPromise);
+    if (!(await cleanup.cancellationReporting.waitForRun(runPromise))) {
+      await cleanup.settleCanceledUsage();
+    }
     if (!cleanup.hasObservedUsage()) {
       await cleanup.usageRefundTracker.refund().catch(() => {});
       await cleanup.releasePaidDailyFreeAllowanceReservation().catch(() => {});
@@ -2001,6 +2005,7 @@ export const agentLongTask = task({
     // instead of a silent abort.
     let streamPiped = false;
     let observedUsageTracker: UsageTracker | undefined;
+    let settleCanceledUsage: (() => Promise<void>) | undefined;
     // Reads the tracker with the run's current model for terminal reporting.
     let observeUsageMeasurement:
       (() => ReturnType<UsageTracker["measurementProperties"]>) | undefined;
@@ -2079,6 +2084,7 @@ export const agentLongTask = task({
       cleanupBrowserSessions: () => cleanupBrowserSessions(),
       goalMessageIds: () => [...goalRunMessageIds],
       cancellationReporting,
+      settleCanceledUsage: () => settleCanceledUsage?.(),
     });
     let taskOutcomeSurvey: Awaited<ReturnType<typeof selectTaskOutcomeSurvey>>;
     let activeRuntimeBudget: ActiveRuntimeBudget | undefined;
@@ -4008,11 +4014,125 @@ export const agentLongTask = task({
                 stopSignal.abort("usage_settlement_uncovered"),
             });
 
+            const usageLifecycle = createAgentUsageLifecycle({
+              runId: ctx.run.id,
+              tracker: usageTracker,
+              deductions: usageSettlementState,
+              admissionOperationId:
+                rateLimitInfo.extraUsageAdmissionOperationId,
+              midRunCount: getUsageSettlementMidRunCount,
+              settleStep: settleUsageAfterStep,
+              warn: (reason) =>
+                triggerLogger.warn("[agent-long] usage recovery incomplete", {
+                  event: "agent_usage_recovery_incomplete",
+                  trigger_run_id: ctx.run.id,
+                  reason,
+                }),
+              settleFinal: async (usageTracker, canceled) => {
+                // Cleanup must see the same usage as billing even if a late
+                // provider retry resets the live tracker.
+                observedUsageTracker = usageTracker;
+                const sandboxUsage = await getSandboxSessionUsage();
+                const sandboxCost = sandboxUsage.totalCostDollars;
+                if (sandboxCost > 0) {
+                  usageTracker.providerCost += sandboxCost;
+                  usageTracker.nonModelCost += sandboxCost;
+                  chatLogger?.getBuilder().addToolCost(sandboxCost);
+                }
+                if (!usageTracker.hasUsage) {
+                  // Release an unused rescue lease and refund any preflight
+                  // reservation so a failed or canceled start with no model or
+                  // sandbox work does not consume credits or hold the 6h lease.
+                  if (paidDailyFreeAllowanceReservation) {
+                    await releasePaidDailyFreeAllowanceReservation();
+                    hasRecordedUsage = paidDailyFreeAllowanceFinalized;
+                  }
+                  await usageRefundTracker.refund().catch(() => {});
+                  return undefined;
+                }
+                const triggerRunUsage = getTriggerRunUsage();
+                const triggerRunCost = triggerRunUsage.totalCostDollars;
+                if (triggerRunCost > 0) {
+                  usageTracker.addTriggerRunCost(triggerRunCost);
+                  chatLogger?.getBuilder().addToolCost(triggerRunCost);
+                }
+                hasRecordedUsage = true;
+                const settled = await settleFinalChatUsage({
+                  userId,
+                  organizationId,
+                  chatId,
+                  assistantMessageId,
+                  endpoint,
+                  mode,
+                  subscription,
+                  selectedModel,
+                  selectedModelOverride,
+                  configuredModelId,
+                  activeModelName,
+                  estimatedInputTokens,
+                  extraUsageConfig,
+                  rateLimitInfo,
+                  usageTracker,
+                  usageRefundTracker,
+                  usageSettlementState,
+                  state,
+                  paidDailyFreeAllowanceReservation,
+                  freeUsageSubject,
+                  freeAllowance,
+                });
+                if (paidDailyFreeAllowanceReservation) {
+                  paidDailyFreeAllowanceFinalized =
+                    settled.paidDailyFreeAllowanceFinalized;
+                }
+                runReporting.captureCost(captureUsageCost, {
+                  cacheHistoryTelemetry: state.cacheHistoryTelemetry,
+                  usageMeasurement:
+                    usageTracker.measurementProperties(selectedModel),
+                  usageSettlementId: usageTracker.usageSettlementId,
+                  usageLog: settled.usageLog,
+                  ...(canceled && { canceledUsageRecovery: true }),
+                  triggerRunId: ctx.run.id,
+                  posthog,
+                  userId,
+                  subscription,
+                  organizationId,
+                  chatId,
+                  endpoint,
+                  mode,
+                  agentPermissionMode,
+                  analyticsRequestContext,
+                  experiment: routingExperimentContext,
+                  usage: settled.usageCostRecord,
+                  ...(sandboxCost > 0 && { sandboxUsage }),
+                  ...(triggerRunCost > 0 && { triggerRunUsage }),
+                  responseModel: state.responseModel,
+                  ...(usageSettlementState && {
+                    usageSettlement: {
+                      id: usageTracker.usageSettlementId,
+                      midRunCount: getUsageSettlementMidRunCount(),
+                    },
+                  }),
+                  ...(paidDailyFreeAllowanceReservation && {
+                    paidDailyFreeAllowance:
+                      createPaidDailyFreeAllowanceUsageLogContext(
+                        paidDailyFreeAllowanceReservation,
+                        state.stoppedDueToBudgetExhaustion,
+                      ),
+                  }),
+                });
+                return settled.usageCostRecord;
+              },
+            });
+            settleCanceledUsage = usageLifecycle.cancel;
+
             const deductAccumulatedUsage = async (
               terminalEmptyResponse = false,
             ) => {
               try {
-                if (hasRecordedUsage) return;
+                if (hasRecordedUsage) {
+                  await usageLifecycle.finish();
+                  return;
+                }
                 // An empty answer or a failed local safety read can still have
                 // a stale "stop" until settlement resolves the final reason.
                 if (
@@ -4058,93 +4178,7 @@ export const agentLongTask = task({
                 // Title generation starts in parallel with the main run. Wait
                 // for it so its provider cost cannot race final settlement.
                 await titlePromise;
-                const sandboxUsage = await getSandboxSessionUsage();
-                const sandboxCost = sandboxUsage.totalCostDollars;
-                if (sandboxCost > 0) {
-                  usageTracker.providerCost += sandboxCost;
-                  usageTracker.nonModelCost += sandboxCost;
-                  chatLogger?.getBuilder().addToolCost(sandboxCost);
-                }
-                if (!usageTracker.hasUsage) {
-                  // Release an unused rescue lease and refund any preflight
-                  // reservation so a failed or canceled start with no model or
-                  // sandbox work does not consume credits or hold the 6h lease.
-                  if (paidDailyFreeAllowanceReservation) {
-                    await releasePaidDailyFreeAllowanceReservation();
-                    hasRecordedUsage = paidDailyFreeAllowanceFinalized;
-                  }
-                  await usageRefundTracker.refund().catch(() => {});
-                  return;
-                }
-                const triggerRunUsage = getTriggerRunUsage();
-                const triggerRunCost = triggerRunUsage.totalCostDollars;
-                if (triggerRunCost > 0) {
-                  usageTracker.addTriggerRunCost(triggerRunCost);
-                  chatLogger?.getBuilder().addToolCost(triggerRunCost);
-                }
-                hasRecordedUsage = true;
-                const settled = await settleFinalChatUsage({
-                  userId,
-                  organizationId,
-                  chatId,
-                  assistantMessageId,
-                  endpoint,
-                  mode,
-                  subscription,
-                  selectedModel,
-                  selectedModelOverride,
-                  configuredModelId,
-                  activeModelName,
-                  estimatedInputTokens,
-                  extraUsageConfig,
-                  rateLimitInfo,
-                  usageTracker,
-                  usageRefundTracker,
-                  usageSettlementState,
-                  state,
-                  paidDailyFreeAllowanceReservation,
-                  freeUsageSubject,
-                  freeAllowance,
-                });
-                if (paidDailyFreeAllowanceReservation) {
-                  paidDailyFreeAllowanceFinalized =
-                    settled.paidDailyFreeAllowanceFinalized;
-                }
-                runReporting.captureCost(captureUsageCost, {
-                  cacheHistoryTelemetry: state.cacheHistoryTelemetry,
-                  usageMeasurement:
-                    usageTracker.measurementProperties(selectedModel),
-                  usageSettlementId: usageTracker.usageSettlementId,
-                  usageLog: settled.usageLog,
-                  triggerRunId: ctx.run.id,
-                  posthog,
-                  userId,
-                  subscription,
-                  organizationId,
-                  chatId,
-                  endpoint,
-                  mode,
-                  agentPermissionMode,
-                  analyticsRequestContext,
-                  experiment: routingExperimentContext,
-                  usage: settled.usageCostRecord,
-                  ...(sandboxCost > 0 && { sandboxUsage }),
-                  ...(triggerRunCost > 0 && { triggerRunUsage }),
-                  responseModel: state.responseModel,
-                  ...(usageSettlementState && {
-                    usageSettlement: {
-                      id: usageTracker.usageSettlementId,
-                      midRunCount: getUsageSettlementMidRunCount(),
-                    },
-                  }),
-                  ...(paidDailyFreeAllowanceReservation && {
-                    paidDailyFreeAllowance:
-                      createPaidDailyFreeAllowanceUsageLogContext(
-                        paidDailyFreeAllowanceReservation,
-                        state.stoppedDueToBudgetExhaustion,
-                      ),
-                  }),
-                });
+                await usageLifecycle.finish();
               } finally {
                 // Billing still settles normally, but a concurrent usage limit
                 // must not replace the manual-resume boundary for a lost host.
@@ -4563,7 +4597,7 @@ export const agentLongTask = task({
                   memoryTelemetry.startPeriodicCheckpoints();
                 }
               },
-              settleUsageAfterStep,
+              settleUsageAfterStep: usageLifecycle.afterStep,
               checkBudgetBeforeStep: async () => {
                 if (activeGoal) {
                   const latest = await getGoal(chatId, userId);
@@ -7248,6 +7282,8 @@ export const agentLongTask = task({
       // A stopped stream can stop awaiting a tool callback that still holds a
       // Session waitpoint. Settle every started wait before the task returns.
       await approvalSessionWaits.finish();
+      // The stream can also exit on abort without invoking its finish callback.
+      if (triggerSignal.aborted) await settleCanceledUsage?.();
       // Fill only missing reports; never repeat billing or manufacture a full cost.
       let reportingUsage:
         ReturnType<typeof triggerUsage.getCurrent> | undefined;
