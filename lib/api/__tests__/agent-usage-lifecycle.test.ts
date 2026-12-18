@@ -1,5 +1,11 @@
 /** @jest-environment node */
+import type { PostHog } from "posthog-node";
 import { createAgentUsageLifecycle } from "../agent-usage-lifecycle";
+import { captureUsageCost } from "../chat-logger";
+import {
+  agentRunEventUuid,
+  createAgentRunReporting,
+} from "@/lib/analytics/agent-run-reporting";
 import {
   createMidRunUsageSettler,
   settleFinalChatUsage,
@@ -66,6 +72,15 @@ function setup(free = false) {
     routingExperimentContext: undefined,
     onBudgetExhausted: jest.fn(),
   });
+  const posthog = { capture: jest.fn() };
+  const reporting = createAgentRunReporting({
+    posthog: posthog as unknown as PostHog,
+    runId,
+    userId: shared.userId,
+    chatId: shared.chatId,
+    subscription: shared.subscription,
+    endpoint: shared.endpoint,
+  });
   const settleFinal = jest.fn(async (usageTracker: UsageTracker) => {
     const result = await settleFinalChatUsage({
       ...shared,
@@ -81,6 +96,15 @@ function setup(free = false) {
       freeUsageSubject: "quota-owner",
       freeAllowance: undefined,
     });
+    // The worker records the authoritative cost after its debit.
+    if (result.usageCostRecord)
+      reporting.captureCost(captureUsageCost, {
+        ...shared,
+        posthog: posthog as unknown as PostHog,
+        triggerRunId: runId,
+        usageSettlementId: usageTracker.usageSettlementId,
+        usage: result.usageCostRecord,
+      });
     return result.usageCostRecord;
   });
   const warn = jest.fn();
@@ -106,7 +130,11 @@ function setup(free = false) {
       force: false,
     });
   };
-  return { tracker, step, settleFinal, warn, ...lifecycle };
+  const events = (event: string) =>
+    posthog.capture.mock.calls
+      .map(([message]) => message)
+      .filter((message) => message.event === event);
+  return { tracker, step, settleFinal, warn, reporting, events, ...lifecycle };
 }
 beforeEach(() => {
   save.mockResolvedValue(undefined);
@@ -264,3 +292,82 @@ it("does not retry an uncertain final debit on late completion", async () => {
   expect(run.warn).toHaveBeenCalledWith("cancel_settlement");
   expect(save).toHaveBeenCalledTimes(1);
 });
+
+type Debit = (
+  ...args: Parameters<typeof deductUsage>
+) => ReturnType<typeof deductUsage>;
+const debitAfter =
+  (ms: number): Debit =>
+  (...args) =>
+    new Promise((resolve) =>
+      setTimeout(() => resolve(deduction(args[10]?.pointsDeducted ?? 0)), ms),
+    );
+
+it.each<{ debit: string; settle: Debit; cost: number | null; warned: boolean }>(
+  [
+    { debit: "at 400ms", settle: debitAfter(400), cost: 0.03, warned: false },
+    {
+      debit: "at 2200ms, after the cancel timeout",
+      settle: debitAfter(2_200),
+      cost: 0.03,
+      warned: true,
+    },
+    {
+      debit: "never",
+      settle: () => new Promise(() => {}),
+      cost: null,
+      warned: true,
+    },
+    {
+      debit: "with a rejection",
+      settle: () => Promise.reject(new Error("unknown outcome")),
+      cost: null,
+      warned: true,
+    },
+  ],
+)(
+  "reports one cost for a canceled run whose debit settles $debit",
+  async ({ settle, cost, warned }) => {
+    jest.useFakeTimers();
+    const run = setup();
+    await run.step(0.03);
+    const id = run.tracker.usageSettlementId;
+    jest.mocked(deductUsage).mockImplementationOnce(settle);
+    // The worker's finally: cancel settlement, report, ~300ms of analytics
+    // cleanup, then the last drain before PostHog shutdown.
+    const settled = run.cancel();
+    await jest.advanceTimersByTimeAsync(2_000);
+    const drainCost = run.reporting.finalize({
+      canceled: true,
+      drainSettlement: await settled,
+    });
+    expect(run.events("hackerai-agent_run")).toEqual([
+      expect.objectContaining({
+        properties: expect.objectContaining({ outcome: "aborted" }),
+      }),
+    ]);
+    await jest.advanceTimersByTimeAsync(300);
+    const drained = drainCost?.();
+    await jest.advanceTimersByTimeAsync(1_000);
+    await drained;
+
+    expect(run.events("hackerai-usage_cost")).toEqual([
+      expect.objectContaining({
+        uuid: agentRunEventUuid("run_test", "hackerai-usage_cost"),
+        properties: expect.objectContaining({
+          trigger_run_id: "run_test",
+          cost_accounting_status: cost === null ? "incomplete" : "recorded",
+          cost_dollars: cost,
+        }),
+      }),
+    ]);
+    expect(deductUsage).toHaveBeenCalledTimes(1);
+    expect(jest.mocked(deductUsage).mock.calls[0][12]).toBe(id);
+    expect(run.warn.mock.calls).toEqual(warned ? [["cancel_settlement"]] : []);
+    const receipts = save.mock.calls.filter(([, s]) => s.phase === "canceled");
+    expect(receipts.map(([, s]) => s.settlementId)).toEqual(
+      cost === null ? [] : [id],
+    );
+    expect(logUsageRecord).toHaveBeenCalledTimes(cost === null ? 0 : 1);
+  },
+);

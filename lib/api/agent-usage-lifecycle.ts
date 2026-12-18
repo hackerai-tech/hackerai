@@ -9,13 +9,15 @@ import type { AgentStreamContext } from "./agent-stream-runner";
 type Step = NonNullable<AgentStreamContext["settleUsageAfterStep"]>;
 type Phase = AgentUsageCheckpoint["phase"];
 
+class UsageTimeout extends Error {}
+
 async function bounded(work: Promise<void>, ms: number) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
       work,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("Usage timeout")), ms);
+        timer = setTimeout(() => reject(new UsageTimeout("Usage timeout")), ms);
       }),
     ]);
   } finally {
@@ -145,8 +147,14 @@ export function createAgentUsageLifecycle({
       try {
         // A timeout must not release ownership or replay an uncertain debit.
         await bounded(finish(true), 2_000);
-      } catch {
+      } catch (error) {
         report("cancel_settlement");
+        // Keep the same writer alive during cleanup. Only the run's owner
+        // drains this before closing analytics. Never start another debit.
+        // A rejected settlement is definitive and has nothing left to drain.
+        const pending = final;
+        if (error instanceof UsageTimeout && pending)
+          return () => bounded(pending, 1_000).catch(() => undefined);
       }
     },
   };

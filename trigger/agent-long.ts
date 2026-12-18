@@ -249,6 +249,7 @@ import {
   resolveAgentAbortSource,
   type ChatLogger,
 } from "@/lib/api/chat-logger";
+import { createAgentCancellationUsage } from "@/lib/analytics/agent-cancellation-usage";
 import { createAgentUsageLifecycle } from "@/lib/api/agent-usage-lifecycle";
 import {
   createMidRunUsageSettler,
@@ -1419,6 +1420,8 @@ const withAgentLongStreamHeartbeat = (
   });
 
 // Shared between run() and onCancel() since onCancel is defined at task scope.
+type CancelUsage = ReturnType<typeof createAgentUsageLifecycle>["cancel"];
+
 type RunCleanupState = {
   usageRefundTracker: UsageRefundTracker;
   hasObservedUsage: () => boolean;
@@ -1433,7 +1436,7 @@ type RunCleanupState = {
   goalMessageIds: () => string[];
   /** Delivers the run-local PostHog batch if the run's finally is stuck. */
   cancellationReporting: AgentCancellationReporting;
-  settleCanceledUsage: () => Promise<void> | undefined;
+  settleCanceledUsage: () => ReturnType<CancelUsage> | undefined;
 };
 const runCleanupMap = new Map<string, RunCleanupState>();
 
@@ -1718,9 +1721,11 @@ export const agentLongTask = task({
       });
     });
     if (!cleanup) return;
-    if (!(await cleanup.cancellationReporting.waitForRun(runPromise))) {
-      await cleanup.settleCanceledUsage();
-    }
+    const drainSettlement = (await cleanup.cancellationReporting.waitForRun(
+      runPromise,
+    ))
+      ? undefined
+      : await cleanup.settleCanceledUsage();
     if (!cleanup.hasObservedUsage()) {
       await cleanup.usageRefundTracker.refund().catch(() => {});
       await cleanup.releasePaidDailyFreeAllowanceReservation().catch(() => {});
@@ -1750,7 +1755,7 @@ export const agentLongTask = task({
     } finally {
       await Promise.all([
         phLogger.flush().catch(() => {}),
-        cleanup.cancellationReporting.finish(),
+        cleanup.cancellationReporting.finish(drainSettlement),
       ]);
       runCleanupMap.delete(ctx.run.id);
     }
@@ -2004,11 +2009,13 @@ export const agentLongTask = task({
     // synthetic error stream so the frontend receives a proper error chunk
     // instead of a silent abort.
     let streamPiped = false;
+    const cancellationUsage = createAgentCancellationUsage();
     let observedUsageTracker: UsageTracker | undefined;
-    let settleCanceledUsage: (() => Promise<void>) | undefined;
+    let settleCanceledUsage: CancelUsage | undefined;
     // Reads the tracker with the run's current model for terminal reporting.
     let observeUsageMeasurement:
-      (() => ReturnType<UsageTracker["measurementProperties"]>) | undefined;
+      | (() => Promise<ReturnType<UsageTracker["measurementProperties"]>>)
+      | undefined;
     const hasObservedUsage = () => !!observedUsageTracker?.hasUsage;
     let paidDailyFreeAllowanceReservation:
       PaidDailyFreeAllowanceReservation | undefined;
@@ -2070,6 +2077,7 @@ export const agentLongTask = task({
     const cancellationReporting = createAgentCancellationReporting({
       posthog,
       reporting: runReporting,
+      observeUsage: () => observeUsageMeasurement?.(),
     });
     runCleanupMap.set(ctx.run.id, {
       usageRefundTracker,
@@ -2803,7 +2811,12 @@ export const agentLongTask = task({
             const usageTracker = new UsageTracker();
             observedUsageTracker = usageTracker;
             observeUsageMeasurement = () =>
-              usageTracker.measurementProperties(selectedModel);
+              cancellationUsage.measure(
+                observedUsageTracker ?? usageTracker,
+                selectedModel,
+                cancellationReporting.canceling ||
+                  userStopSignal.signal.aborted,
+              );
             const auxiliaryVision = directGlmVisionEnabled
               ? {
                   isEnabled: visionSummaryRecovery.isEnabled,
@@ -4086,8 +4099,7 @@ export const agentLongTask = task({
                 }
                 runReporting.captureCost(captureUsageCost, {
                   cacheHistoryTelemetry: state.cacheHistoryTelemetry,
-                  usageMeasurement:
-                    usageTracker.measurementProperties(selectedModel),
+                  usageMeasurement: await observeUsageMeasurement?.(),
                   usageSettlementId: usageTracker.usageSettlementId,
                   usageLog: settled.usageLog,
                   ...(canceled && { canceledUsageRecovery: true }),
@@ -4548,6 +4560,7 @@ export const agentLongTask = task({
               getActiveElapsedTimeMs: runtimeBudget.getElapsedTimeMs,
               writer,
               abortController: userStopSignal,
+              cancellationUsage,
               summarizationTracker,
               usageTracker,
               budgetMonitor,
@@ -5015,11 +5028,13 @@ export const agentLongTask = task({
                 ? publishBudgetHandoff(retryMessages, retryMessageId)
                 : undefined;
               if (!budgetFinishResult) retryProviderErrors.release();
-              const outcome = retryAborted
-                ? "aborted"
-                : isTerminalProviderStreamError(state)
-                  ? "error"
-                  : "success";
+              const usageMeasurement = await observeUsageMeasurement?.();
+              const { outcome, requestCancelled } =
+                cancellationReporting.terminalOutcome({
+                  streamAborted: retryAborted,
+                  terminalError: isTerminalProviderStreamError(state),
+                  triggerAborted: triggerSignal.aborted,
+                });
               runReporting.captureTerminal(captureAgentCompletionAnalytics, {
                 responseMessageId: retryMessageId,
                 budgetFinishAssignment,
@@ -5031,8 +5046,7 @@ export const agentLongTask = task({
                     ? finalization === "terminal_empty"
                     : undefined,
                 cacheHistoryTelemetry: state.cacheHistoryTelemetry,
-                usageMeasurement:
-                  usageTracker.measurementProperties(selectedModel),
+                usageMeasurement,
                 hasResponseContent:
                   outcome === "success" &&
                   budgetFinishResult !== "fallback" &&
@@ -5055,7 +5069,7 @@ export const agentLongTask = task({
                   stoppedDueToAgentRunSpendCap:
                     state.stoppedDueToAgentRunSpendCap,
                   stoppedDueToElapsedTimeout: state.stoppedDueToElapsedTimeout,
-                  requestCancelled: triggerSignal.aborted,
+                  requestCancelled,
                   budgetWrapUp:
                     budgetFinishResult === "fallback" &&
                     state.budgetFinishReason === "usage",
@@ -5092,7 +5106,7 @@ export const agentLongTask = task({
               if (!isTerminalProviderStreamError(state)) {
                 chatLogger?.emitSuccess({
                   finishReason: state.streamFinishReason,
-                  wasAborted: retryAborted,
+                  wasAborted: outcome === "aborted",
                   wasPreemptiveTimeout: false,
                   hadSummarization: summarizationTracker.hasSummarized,
                 });
@@ -6662,11 +6676,14 @@ export const agentLongTask = task({
                         assistantMessageId,
                       );
                       if (!budgetFinishResult) primaryProviderErrors.release();
-                      const outcome = isAborted
-                        ? "aborted"
-                        : isTerminalProviderStreamError(state)
-                          ? "error"
-                          : "success";
+                      const usageMeasurement =
+                        await observeUsageMeasurement?.();
+                      const { outcome, requestCancelled } =
+                        cancellationReporting.terminalOutcome({
+                          streamAborted: isAborted,
+                          terminalError: isTerminalProviderStreamError(state),
+                          triggerAborted: triggerSignal.aborted,
+                        });
                       runReporting.captureTerminal(
                         captureAgentCompletionAnalytics,
                         {
@@ -6674,8 +6691,7 @@ export const agentLongTask = task({
                           budgetFinishAssignment,
                           budgetFinishResult,
                           cacheHistoryTelemetry: state.cacheHistoryTelemetry,
-                          usageMeasurement:
-                            usageTracker.measurementProperties(selectedModel),
+                          usageMeasurement,
                           hasResponseContent:
                             outcome === "success" &&
                             budgetFinishResult !== "fallback" &&
@@ -6703,7 +6719,7 @@ export const agentLongTask = task({
                               state.stoppedDueToAgentRunSpendCap,
                             stoppedDueToElapsedTimeout:
                               state.stoppedDueToElapsedTimeout,
-                            requestCancelled: triggerSignal.aborted,
+                            requestCancelled,
                             budgetWrapUp:
                               budgetFinishResult === "fallback" &&
                               state.budgetFinishReason === "usage",
@@ -6741,7 +6757,7 @@ export const agentLongTask = task({
                       if (!isTerminalProviderStreamError(state)) {
                         chatLogger?.emitSuccess({
                           finishReason: state.streamFinishReason,
-                          wasAborted: isAborted,
+                          wasAborted: outcome === "aborted",
                           wasPreemptiveTimeout:
                             state.stoppedDueToElapsedTimeout,
                           hadSummarization: summarizationTracker.hasSummarized,
@@ -7283,7 +7299,10 @@ export const agentLongTask = task({
       // Session waitpoint. Settle every started wait before the task returns.
       await approvalSessionWaits.finish();
       // The stream can also exit on abort without invoking its finish callback.
-      if (triggerSignal.aborted) await settleCanceledUsage?.();
+      const drainSettlement =
+        triggerSignal.aborted || cancellationReporting.canceling
+          ? await settleCanceledUsage?.()
+          : undefined;
       // Fill only missing reports; never repeat billing or manufacture a full cost.
       let reportingUsage:
         ReturnType<typeof triggerUsage.getCurrent> | undefined;
@@ -7295,13 +7314,14 @@ export const agentLongTask = task({
       let usageMeasurement:
         ReturnType<UsageTracker["measurementProperties"]> | undefined;
       try {
-        usageMeasurement = observeUsageMeasurement?.();
+        usageMeasurement = await observeUsageMeasurement?.();
       } catch {
         /* Measurement must not block terminal reporting. */
       }
-      runReporting.finalize({
+      const drainCost = runReporting.finalize({
         usageMeasurement,
-        canceled: triggerSignal.aborted,
+        drainSettlement,
+        canceled: triggerSignal.aborted || cancellationReporting.canceling,
         triggerCostDollars:
           typeof reportingUsage?.totalCostInCents === "number"
             ? reportingUsage.totalCostInCents / 100
@@ -7316,6 +7336,7 @@ export const agentLongTask = task({
         await phLogger.flush().catch(() => undefined);
       }
       // Flush fallback records and quota-check exposure before the worker exits.
+      await drainCost?.();
       await posthog?.shutdown().catch(() => undefined);
       stopLocalConnectionWatch?.();
       triggerSignal.removeEventListener("abort", forwardTriggerAbort);
