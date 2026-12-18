@@ -234,8 +234,10 @@ import {
 import { reservePreparedCompactionOpportunity } from "@/lib/rate-limit/prepared-compaction";
 import {
   exposePreparedCompaction,
+  exposePreparedPrompt,
   getPreparationPolicy,
   getPreparedCompactionVariant,
+  getPreparedPromptVariant,
   reportPreparedCompaction,
 } from "@/lib/experiments/prepared-compaction";
 import {
@@ -3461,15 +3463,21 @@ export async function createAgentStream(
           const generate: GeneratePreparedSummary = (
             signal,
             onDiscardedUsage,
-          ) =>
-            generatePreparedRollingSummary({
+            promptVariant,
+          ) => {
+            if (promptVariant) {
+              exposePreparedPrompt(ctx.userId, promptVariant, telemetryRunId);
+            }
+            return generatePreparedRollingSummary({
               prefix,
               warmProvider: usage.warmProvider,
               mode: ctx.mode,
               hasExistingSummary: summaryExists,
               abortSignal: signal,
               onDiscardedUsage,
+              ...(promptVariant && { promptVariant }),
             });
+          };
           if (pending) {
             pending.launch(preparedBoundary(), generate);
             return;
@@ -3482,12 +3490,17 @@ export async function createAgentStream(
             abortSignal.aborted
           )
             return;
-          const policy =
+          const [policy, promptVariant] =
             variant === "prepared"
-              ? await getPreparationPolicy(ctx.userId, ctx.subscription).catch(
-                  () => undefined,
-                )
-              : undefined;
+              ? await Promise.all([
+                  getPreparationPolicy(ctx.userId, ctx.subscription).catch(
+                    () => undefined,
+                  ),
+                  getPreparedPromptVariant(ctx.userId, ctx.subscription).catch(
+                    () => undefined,
+                  ),
+                ])
+              : [undefined, undefined];
           if (abortSignal.aborted) return;
           const predictive = policy === "predictive";
           const opportunity = PreparedRollingCompaction.start({
@@ -3505,6 +3518,7 @@ export async function createAgentStream(
                 policy,
                 ...receipt,
               }),
+            promptVariant,
             generate,
           });
           if (!opportunity) return;

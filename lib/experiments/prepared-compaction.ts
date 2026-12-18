@@ -1,6 +1,7 @@
 import type {
   PreparedCompactionVariant as Variant,
   PreparedCompactionReceipt,
+  PreparedPromptVariant,
 } from "@/lib/chat/summarization/prepared-compaction";
 import {
   getPostHogFeatureFlagVariantForUser,
@@ -24,6 +25,37 @@ export async function getPreparationPolicy(
     personProperties: { subscription, subscription_tier: subscription },
   });
   return value === "control" || value === "predictive" ? value : undefined;
+}
+
+const BRIEF_FLAG = "agent-prepared-brief-v1";
+
+// Nested only within the admitted prepared arm. Missing assignment keeps the
+// existing checkpoint instruction and is never exposed.
+export async function getPreparedPromptVariant(
+  userId: string,
+  subscription: string,
+): Promise<PreparedPromptVariant | undefined> {
+  const value = await getPostHogFeatureFlagVariantForUser(BRIEF_FLAG, userId, {
+    sendFeatureFlagEvents: false,
+    personProperties: { subscription, subscription_tier: subscription },
+  });
+  return value === "control" || value === "concise" ? value : undefined;
+}
+
+/** Emit only when an assigned prepared generation actually starts. */
+export function exposePreparedPrompt(
+  userId: string,
+  variant: PreparedPromptVariant,
+  runId: string,
+) {
+  phLogger.event("$experiment_exposure", {
+    userId,
+    $feature_flag: BRIEF_FLAG,
+    $feature_flag_response: variant,
+    [`$feature/${BRIEF_FLAG}`]: variant,
+    compaction_run_id: runId,
+    $process_person_profile: false,
+  });
 }
 
 export async function getPreparedCompactionVariant(
@@ -80,6 +112,7 @@ export function reportPreparedCompaction({
   runId,
   variant,
   policy,
+  promptVariant,
   outcome,
   required,
   blockingMs,
@@ -103,6 +136,10 @@ export function reportPreparedCompaction({
       [`$feature/${POLICY_FLAG}`]: policy,
       preparation_policy: policy,
       preparation_started: outcome !== "skipped",
+    }),
+    ...(promptVariant && {
+      [`$feature/${BRIEF_FLAG}`]: promptVariant,
+      prepared_prompt_variant: promptVariant,
     }),
     ...(timeoutSource && { timeout_source: timeoutSource }),
     variant,

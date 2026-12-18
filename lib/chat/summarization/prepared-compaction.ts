@@ -20,6 +20,8 @@ const FORECAST_MAX_SAMPLE_GAP_MS = 3 * 60_000;
 const FORECAST_MAX_RATES = 4;
 
 export type PreparedCompactionVariant = "control" | "prepared";
+/** Checkpoint instruction for an actual prepared Agent generation. */
+export type PreparedPromptVariant = "control" | "concise";
 export type PreparedCompactionOutcome =
   | "control"
   | "adopted"
@@ -33,6 +35,7 @@ export type PreparedCompactionOutcome =
 export type PreparedSummary = { text: string; usage: SummarizationUsage };
 export type PreparedCompactionReceipt = {
   outcome: PreparedCompactionOutcome;
+  promptVariant?: PreparedPromptVariant;
   required: boolean;
   blockingMs: number;
   usage?: SummarizationUsage;
@@ -42,6 +45,7 @@ export type PreparedCompactionReceipt = {
 export type GeneratePreparedSummary = (
   signal: AbortSignal,
   onDiscardedUsage: (usage: SummarizationUsage) => void,
+  promptVariant?: PreparedPromptVariant,
 ) => Promise<PreparedSummary>;
 
 /** Mirror both demand triggers. Only the measured provider step establishes cache reuse. */
@@ -191,6 +195,7 @@ export class PreparedRollingCompaction {
     private pendingLaunch: boolean,
     private readonly parentSignal: AbortSignal,
     private readonly report: (receipt: PreparedCompactionReceipt) => void,
+    private readonly promptVariant?: PreparedPromptVariant,
   ) {}
 
   private run(generate: GeneratePreparedSummary): void {
@@ -203,9 +208,13 @@ export class PreparedRollingCompaction {
     this.settled = (async () => {
       try {
         controller.signal.throwIfAborted();
-        const result = await generate(controller.signal, (usage) => {
-          this.usage = usage;
-        });
+        const result = await generate(
+          controller.signal,
+          (usage) => {
+            this.usage = usage;
+          },
+          this.promptVariant,
+        );
         this.usage = result.usage;
         if (!controller.signal.aborted) this.summary = result;
       } catch (error) {
@@ -233,6 +242,8 @@ export class PreparedRollingCompaction {
     parentSignal: AbortSignal;
     report: (receipt: PreparedCompactionReceipt) => void;
     generate: GeneratePreparedSummary;
+    /** Retain assignment until launch, including for deferred work. */
+    promptVariant?: PreparedPromptVariant;
     /** Forecast-started: demand waits at most PREDICTIVE_COMPACTION_DEMAND_WAIT_MS. */
     predictive?: boolean;
     /** Predictive prepared arm only: start no work until `launch`. */
@@ -251,6 +262,7 @@ export class PreparedRollingCompaction {
       deferred,
       args.parentSignal,
       args.report,
+      args.promptVariant,
     );
     if (prepared && !deferred) opportunity.run(args.generate);
     return opportunity;
@@ -373,6 +385,8 @@ export class PreparedRollingCompaction {
               : undefined;
         this.report({
           outcome: reported,
+          ...(this.started &&
+            this.promptVariant && { promptVariant: this.promptVariant }),
           ...(timeoutSource && { timeoutSource }),
           required,
           blockingMs: Math.max(0, Math.round(blockingMs)),
