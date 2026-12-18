@@ -234,6 +234,98 @@ test("a declined promotions checkbox or an unsubscribe stops the reminder", asyn
   ).resolves.toEqual({ queued: false, reason: "unsubscribed" });
 });
 
+test("a checkout decline outlasts the reminder window for that account only", async () => {
+  const start = 1_800_000_000_000;
+  const now = jest.spyOn(Date, "now").mockReturnValue(start);
+  const { ctx, enqueue } = harness();
+  await enqueue({ customerId: "cus_old", promotionsConsent: "opt_out" });
+
+  now.mockReturnValue(start + 120 * 24 * 60 * 60 * 1000);
+  for (const promotionsConsent of [undefined, "opt_in"]) {
+    await expect(
+      enqueue({ customerId: "cus_new", promotionsConsent }),
+    ).resolves.toEqual({ queued: false, reason: "consent_declined" });
+  }
+  expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  await expect(enqueue({ userId: "user_2" })).resolves.toEqual({
+    queued: true,
+  });
+});
+
+test("a decline recorded while mail is disabled still applies when it returns", async () => {
+  const { enqueue, rows } = harness();
+  delete process.env.CLOUDFLARE_EMAIL_API_TOKEN;
+  await expect(enqueue()).resolves.toEqual({
+    queued: false,
+    reason: "not_configured",
+  });
+  await enqueue({ promotionsConsent: "opt_out" });
+  expect(rows()).toHaveLength(1);
+  expect(rows()[0]).toMatchObject({
+    status: "canceled",
+    error: "consent_declined",
+  });
+
+  process.env.CLOUDFLARE_EMAIL_API_TOKEN = "synthetic-token";
+  await expect(enqueue()).resolves.toEqual({
+    queued: false,
+    reason: "consent_declined",
+  });
+});
+
+test.each(["first attempt", "retry"])(
+  "a decline on another checkout stops the queued %s before assignment",
+  async (stage) => {
+    const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+    const { enqueue, attempt, rows } = harness();
+    await enqueue();
+    const reminder = rows()[0];
+    if (stage === "retry") {
+      fetch.mockResolvedValueOnce(
+        Response.json({ errors: [{ code: 10001 }] }, { status: 429 }),
+      );
+      await attempt(reminder._id);
+      expect(reminder).toMatchObject({ status: "pending", attempts: 1 });
+    }
+    await enqueue({ promotionsConsent: "opt_out" });
+    await attempt(reminder._id);
+
+    const previousAttempts = stage === "retry" ? 1 : 0;
+    expect(reminder).toMatchObject({
+      status: "canceled",
+      error: "consent_declined",
+      attempts: previousAttempts,
+    });
+    expect(fetch).toHaveBeenCalledTimes(previousAttempts);
+    expect(exposures()).toHaveLength(previousAttempts);
+  },
+);
+
+test("a decline during lookup stops delivery and verification exposure", async () => {
+  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+  const { enqueue, attempt, rows } = harness();
+  await enqueue();
+  getUser.mockImplementationOnce(async (id: string) => {
+    await enqueue({ promotionsConsent: "opt_out" });
+    return { id, email: recipient, emailVerified: true };
+  });
+  findCheckoutAuthRecovery.mockResolvedValue({
+    status: "expired",
+    plan: "pro-monthly-plan",
+    amountCents: 2900,
+  });
+  await attempt(rows()[0]._id);
+
+  expect(rows()[0]).toMatchObject({
+    status: "canceled",
+    error: "consent_declined",
+  });
+  expect(fetch).not.toHaveBeenCalled();
+  expect(capture).not.toHaveBeenCalledWith(
+    expect.objectContaining({ event: "checkout_auth_recovery_exposure" }),
+  );
+});
+
 test("a throttled send is retried, and Stripe redelivery never queues twice", async () => {
   const fetch = jest
     .spyOn(globalThis, "fetch")
