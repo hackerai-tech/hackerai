@@ -75,7 +75,7 @@ export function createAgentUsageLifecycle({
       | "nonModelCostDollars"
       | "inputTokens"
       | "outputTokens"
-    >,
+    > & { triggerRunCostDollars?: number },
   ) {
     try {
       await bounded(
@@ -88,6 +88,9 @@ export function createAgentUsageLifecycle({
           costDollars: usage.costDollars,
           modelCostDollars: usage.modelCostDollars,
           nonModelCostDollars: usage.nonModelCostDollars,
+          ...(usage.triggerRunCostDollars !== undefined && {
+            triggerRunCostDollars: usage.triggerRunCostDollars,
+          }),
           inputTokens: usage.inputTokens,
           outputTokens: usage.outputTokens,
           includedPoints: deductions?.includedPointsDeducted ?? 0,
@@ -122,6 +125,7 @@ export function createAgentUsageLifecycle({
           step.currentCostDollars - nonModelCostDollars,
         ),
         nonModelCostDollars,
+        triggerRunCostDollars: step.triggerRunCostDollars,
       });
     });
     return steps;

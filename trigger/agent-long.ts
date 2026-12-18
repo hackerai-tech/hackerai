@@ -89,6 +89,7 @@ import {
 import * as triggerSdk from "@trigger.dev/sdk";
 import { agentUiStream } from "./streams";
 import { enqueueFlashStartReceipt } from "./flash-start-receipt";
+import { enqueueCanceledCallCostRecovery } from "./agent-canceled-call-cost";
 import { waitForAgentUiStream } from "@/lib/chat/consume-agent-ui-stream";
 import { createAgentUiMessageStream } from "@/lib/chat/agent-ui-message-stream";
 import {
@@ -250,6 +251,7 @@ import {
   type ChatLogger,
 } from "@/lib/api/chat-logger";
 import { createAgentCancellationUsage } from "@/lib/analytics/agent-cancellation-usage";
+import { recordAgentRunReportsSentBestEffort } from "@/lib/analytics/agent-run-report-receipt";
 import { createAgentUsageLifecycle } from "@/lib/api/agent-usage-lifecycle";
 import {
   createMidRunUsageSettler,
@@ -1437,6 +1439,10 @@ type RunCleanupState = {
   /** Delivers the run-local PostHog batch if the run's finally is stuck. */
   cancellationReporting: AgentCancellationReporting;
   settleCanceledUsage: () => ReturnType<CancelUsage> | undefined;
+  /** After delivery, tells the canceled-run fallback which reports were sent. */
+  recordSentReports: () => Promise<void>;
+  /** Hands an unresolved canceled call to its delayed lookup before exit. */
+  drainCanceledCallRecovery: () => Promise<void>;
 };
 const runCleanupMap = new Map<string, RunCleanupState>();
 
@@ -1757,6 +1763,10 @@ export const agentLongTask = task({
         phLogger.flush().catch(() => {}),
         cleanup.cancellationReporting.finish(drainSettlement),
       ]);
+      await Promise.all([
+        cleanup.recordSentReports(),
+        cleanup.drainCanceledCallRecovery(),
+      ]);
       runCleanupMap.delete(ctx.run.id);
     }
   },
@@ -2009,7 +2019,18 @@ export const agentLongTask = task({
     // synthetic error stream so the frontend receives a proper error chunk
     // instead of a silent abort.
     let streamPiped = false;
-    const cancellationUsage = createAgentCancellationUsage();
+    const cancellationUsage = createAgentCancellationUsage({
+      runId: ctx.run.id,
+      requestRecovery: (generationId) =>
+        enqueueCanceledCallCostRecovery({
+          trigger_run_id: ctx.run.id,
+          generation_id: generationId,
+          user_id: userId,
+          chat_id: chatId,
+          subscription,
+          endpoint,
+        }),
+    });
     let observedUsageTracker: UsageTracker | undefined;
     let settleCanceledUsage: CancelUsage | undefined;
     // Reads the tracker with the run's current model for terminal reporting.
@@ -2093,6 +2114,13 @@ export const agentLongTask = task({
       goalMessageIds: () => [...goalRunMessageIds],
       cancellationReporting,
       settleCanceledUsage: () => settleCanceledUsage?.(),
+      recordSentReports: () =>
+        recordAgentRunReportsSentBestEffort(
+          ctx.run.id,
+          runReporting.deliveredReports(),
+        ),
+      drainCanceledCallRecovery: () =>
+        cancellationUsage.drainRecoveryRequests(),
     });
     let taskOutcomeSurvey: Awaited<ReturnType<typeof selectTaskOutcomeSurvey>>;
     let activeRuntimeBudget: ActiveRuntimeBudget | undefined;
@@ -7338,6 +7366,16 @@ export const agentLongTask = task({
       // Flush fallback records and quota-check exposure before the worker exits.
       await drainCost?.();
       await posthog?.shutdown().catch(() => undefined);
+      await Promise.all([
+        // Only a canceled run can get a fallback report.
+        (triggerSignal.aborted || cancellationReporting.canceling) &&
+          recordAgentRunReportsSentBestEffort(
+            ctx.run.id,
+            runReporting.deliveredReports(),
+          ),
+        // A product stop can also leave a canceled call to look up.
+        cancellationUsage.drainRecoveryRequests(),
+      ]);
       stopLocalConnectionWatch?.();
       triggerSignal.removeEventListener("abort", forwardTriggerAbort);
       stopSignal.dispose();
