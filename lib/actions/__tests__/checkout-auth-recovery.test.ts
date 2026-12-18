@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import type Stripe from "stripe";
 import {
   beforeAll,
   beforeEach,
@@ -11,6 +12,20 @@ import {
   jest,
 } from "@jest/globals";
 
+const mockMarkers = new Map<string, unknown>();
+const mockEvent = jest.fn();
+jest.mock("@workos-inc/authkit-nextjs", () => ({
+  withAuth: async () => ({ user: { id: "user_1" } }),
+}));
+jest.mock("@/lib/rate-limit/redis", () => ({
+  createRedisClient: () => ({
+    get: async (k: string) => mockMarkers.get(k),
+    set: async (k: string, v: unknown) => {
+      mockMarkers.set(k, v);
+      return "OK";
+    },
+  }),
+}));
 const mockGetBillingStatusContext = jest.fn<() => Promise<unknown>>();
 const mockGetVariant = jest.fn<(...args: unknown[]) => Promise<unknown>>();
 const mockHasActiveSuspension = jest.fn<(userId: string) => Promise<boolean>>();
@@ -27,6 +42,7 @@ jest.mock("@/lib/actions/billing-context", () => ({
   getBillingStatusContext: () => mockGetBillingStatusContext(),
 }));
 jest.mock("@/lib/posthog/server", () => ({
+  phLogger: { event: mockEvent, info: jest.fn() },
   getPostHogFeatureFlagVariantForUser: (...args: unknown[]) =>
     mockGetVariant(...args),
 }));
@@ -179,6 +195,7 @@ async function readAttempt(): Promise<string> {
 describe("checkout authentication recovery actions", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockMarkers.clear();
     process.env = {
       ...ORIGINAL_ENV,
       NEXT_PUBLIC_BASE_URL: "https://app.example",
@@ -199,6 +216,111 @@ describe("checkout authentication recovery actions", () => {
 
   afterEach(() => {
     process.env = ORIGINAL_ENV;
+  });
+
+  async function failure(consent?: string, age = 0) {
+    const { handleImmediateFailure } =
+      await import("../../billing/checkout-auth-immediate");
+    const enqueue = jest.fn(async (_args: unknown) => ({ queued: true }));
+    state.session.consent_collection = { promotions: "auto" };
+    state.session.consent = { promotions: consent };
+    await handleImmediateFailure(
+      mockStripe as Stripe,
+      {
+        type: "payment_intent.payment_failed",
+        id: "evt_test",
+        created: Math.floor(Date.now() / 1000) - age,
+        data: { object: state.intent },
+      } as Stripe.PaymentIntentPaymentFailedEvent,
+      state.session as Stripe.Checkout.Session,
+      enqueue,
+    );
+    return enqueue;
+  }
+
+  it("reopens only the verified open attempt, even when ordinary pricing is control", async () => {
+    mockGetVariant.mockImplementation(async (key) =>
+      key === "checkout-auth-immediate" ? "test" : "control",
+    );
+    const enqueue = await failure("opt_in");
+    expect(enqueue).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: "cs_failed",
+        promotionsConsent: "opt_in",
+        earlyAuth: expect.objectContaining({
+          attempt: expect.stringMatching(/^[a-f0-9]{64}$/),
+        }),
+      }),
+    );
+    const view = await actions.getImmediateCheckoutAuthRecovery();
+    expect(view).toMatchObject({
+      immediate: true,
+      variant: "test",
+      status: "open",
+    });
+    await expect(getCheckoutAuthRecovery()).resolves.toEqual(view);
+    expect(mockEvent).toHaveBeenCalledWith(
+      "checkout_auth_immediate_exposure",
+      expect.objectContaining({ "$feature/checkout-auth-immediate": "test" }),
+    );
+    await expect(
+      continueCheckoutAuthRecovery(view!.attempt),
+    ).resolves.toMatchObject({ url: CHECKOUT_URL });
+    await expect(
+      continueCheckoutAuthRecovery(view!.attempt, "user_2"),
+    ).resolves.toBeNull();
+    state.intent.last_payment_error.payment_method = { id: "pm_new" };
+    await expect(
+      continueCheckoutAuthRecovery(view!.attempt),
+    ).resolves.toBeNull();
+    await expect(
+      actions.getImmediateCheckoutAuthRecovery(),
+    ).resolves.toBeNull();
+  });
+  it("does not consult billing on ordinary returns and drops old deliveries", async () => {
+    expect(await failure("opt_in", 3601)).not.toHaveBeenCalled();
+    await expect(
+      actions.getImmediateCheckoutAuthRecovery(),
+    ).resolves.toBeNull();
+    expect(mockGetBillingStatusContext).not.toHaveBeenCalled();
+    expect(mockEvent).not.toHaveBeenCalled();
+  });
+  it("retains opt-outs without authorizing an early send and skips absent consent", async () => {
+    expect(await failure("opt_out")).toHaveBeenCalledWith({
+      customerId: "cus_1",
+      sessionId: "cs_failed",
+      userId: "user_1",
+      appUrl: "https://app.example",
+      requestedPlan: "pro-plus-monthly-plan",
+      promotionsConsent: "opt_out",
+    });
+    expect(await failure()).not.toHaveBeenCalled();
+    expect(await failure("opt_in", 601)).not.toHaveBeenCalled();
+  });
+  it("records the control opportunity without enabling a retry or an early email", async () => {
+    mockGetVariant.mockResolvedValue("control");
+    expect(await failure("opt_in")).not.toHaveBeenCalled();
+    const view = await actions.getImmediateCheckoutAuthRecovery();
+    expect(view?.variant).toBe("control");
+    await expect(
+      continueCheckoutAuthRecovery(view!.attempt),
+    ).resolves.toBeNull();
+  });
+  it("withdraws the prompt and invalidates the retry if the rollout stops or payment finishes", async () => {
+    await failure("opt_in");
+    const view = await actions.getImmediateCheckoutAuthRecovery();
+    mockGetVariant.mockResolvedValue(undefined);
+    await expect(
+      continueCheckoutAuthRecovery(view!.attempt),
+    ).resolves.toBeNull();
+    mockGetVariant.mockResolvedValue("test");
+    state.session.payment_status = "paid";
+    await expect(
+      actions.getImmediateCheckoutAuthRecovery(),
+    ).resolves.toBeNull();
+    await expect(
+      continueCheckoutAuthRecovery(view!.attempt),
+    ).resolves.toBeNull();
   });
 
   it("reads the payer's recovery without exposing Stripe identifiers or URLs", async () => {

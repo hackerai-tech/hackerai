@@ -44,6 +44,7 @@ import { ComposerOverlay } from "./ComposerOverlay";
 import { ScrollToBottomButton } from "./ScrollToBottomButton";
 import { BrowserHandoffEntry } from "./BrowserHandoffEntry";
 import { EarlyRenewalPaymentNotice } from "./EarlyRenewalPaymentNotice";
+import { ImmediateCheckoutNotice } from "./ImmediateCheckoutNotice";
 import type { RateLimitWarningData } from "./RateLimitWarning";
 import ChatHeader from "./ChatHeader";
 import Footer from "./Footer";
@@ -4245,6 +4246,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                         )}
                         {/* New chats too: returning subscribers often start there. */}
                         <EarlyRenewalPaymentNotice
+                          actionDisabled={billingNavigationBlocked}
+                          suppressed={isQuotaBlocked}
+                        />
+                        <ImmediateCheckoutNotice
                           actionDisabled={billingNavigationBlocked}
                           suppressed={isQuotaBlocked}
                         />

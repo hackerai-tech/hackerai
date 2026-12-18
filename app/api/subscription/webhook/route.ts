@@ -73,6 +73,7 @@ import {
   subscriptionPauseFromMetadata,
 } from "@/lib/billing/retention-offers";
 import { reconcilePaidPauseResume } from "@/lib/billing/pause-resume";
+import { handleImmediateFailure } from "@/lib/billing/checkout-auth-immediate";
 import { checkoutRecoveryRequest } from "@/lib/billing/checkout-recovery";
 import {
   proMonthlyPricingAssignmentFromMetadata,
@@ -3566,8 +3567,30 @@ async function handleSubscriptionWebhook(
   if (isCheckoutPaymentAnalyticsEvent(event.type)) {
     diagnostic.phase = "checkout_payment_analytics";
     try {
-      await captureCheckoutPaymentAnalytics(stripe, event);
-      after(() => phLogger.flush());
+      const failedSession = await captureCheckoutPaymentAnalytics(
+        stripe,
+        event,
+      );
+      // Optional recovery must not delay Stripe's acknowledgement or retry billing.
+      after(async () => {
+        if (failedSession && event.type === "payment_intent.payment_failed") {
+          try {
+            await handleImmediateFailure(
+              stripe,
+              event,
+              failedSession,
+              (request) =>
+                getConvexClient().mutation(api.checkoutRecovery.enqueue, {
+                  serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+                  ...request,
+                }),
+            );
+          } catch {
+            phLogger.warn("checkout_auth_immediate_failed", {});
+          }
+        }
+        await phLogger.flush();
+      });
       return NextResponse.json({ received: true });
     } catch {
       // Avoid logging Stripe objects or raw errors containing payment details.

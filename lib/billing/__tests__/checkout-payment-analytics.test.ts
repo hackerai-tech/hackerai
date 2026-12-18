@@ -91,6 +91,29 @@ describe("initial subscription Checkout analytics", () => {
     expect(retrieveIntent).not.toHaveBeenCalled();
   });
 
+  it("hands off only an open unpaid subscription linked to a bank authentication failure", async () => {
+    const open = { ...session, status: "open", payment_status: "unpaid" };
+    list.mockResolvedValue({ data: [open], has_more: false });
+    const failed = event("payment_intent.payment_failed", {
+      ...intent,
+      latest_charge: null,
+      last_payment_error: { code: "payment_intent_authentication_failure" },
+    });
+    await expect(
+      captureCheckoutPaymentAnalytics(stripe, failed),
+    ).resolves.toEqual(open);
+    await expect(
+      captureCheckoutPaymentAnalytics(stripe, event()),
+    ).resolves.toBeUndefined();
+    list.mockResolvedValue({
+      data: [{ ...open, payment_status: "paid" }],
+      has_more: false,
+    });
+    await expect(
+      captureCheckoutPaymentAnalytics(stripe, failed),
+    ).resolves.toBeUndefined();
+  });
+
   it("gives retries a stable UUID even if session reuse changes attempt metadata", async () => {
     await captureCheckoutPaymentAnalytics(stripe, event());
     const first = (phLogger.event as jest.Mock).mock.calls[0][1];

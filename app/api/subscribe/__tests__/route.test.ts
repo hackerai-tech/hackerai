@@ -234,30 +234,35 @@ describe("POST /api/subscribe", () => {
       } as never);
     });
 
-    it("returns only the verified open checkout and never creates a replacement", async () => {
-      const { POST } = await import("../route");
-      const url = "https://checkout.stripe.com/c/pay/cs_open";
-      mockVerifyAuthRetry.mockResolvedValueOnce({
-        status: "open",
-        session: { id: "cs_open", url },
-      } as never);
-      const response = await POST(makeRequest(retry));
-      expect(await response.json()).toMatchObject({ url });
-      expect(mockVerifyAuthRetry).toHaveBeenCalledWith({
-        attempt: authRecoveryAttempt,
-        userId: "user_123",
-        organizationId: "org_1",
-        customerId: "cus_1",
-        plan: retry.plan,
-        priceId: "price_pro_29",
-      });
-      expect(mockCreateCheckoutSession).not.toHaveBeenCalled();
-      expect(mockUpdateCheckoutSession).not.toHaveBeenCalled();
-      expect(mockPostHogEvent).toHaveBeenCalledWith(
-        "checkout_started",
-        expect.objectContaining({ stripe_checkout_session_reused: true }),
-      );
-    });
+    it.each([authRecoveryAttempt, "i." + authRecoveryAttempt])(
+      "returns only the verified open checkout and never creates a replacement for %s",
+      async (attempt) => {
+        const { POST } = await import("../route");
+        const url = "https://checkout.stripe.com/c/pay/cs_open";
+        mockVerifyAuthRetry.mockResolvedValueOnce({
+          status: "open",
+          session: { id: "cs_open", url },
+        } as never);
+        const response = await POST(
+          makeRequest({ ...retry, authRecoveryAttempt: attempt }),
+        );
+        expect(await response.json()).toMatchObject({ url });
+        expect(mockVerifyAuthRetry).toHaveBeenCalledWith({
+          attempt,
+          userId: "user_123",
+          organizationId: "org_1",
+          customerId: "cus_1",
+          plan: retry.plan,
+          priceId: "price_pro_29",
+        });
+        expect(mockCreateCheckoutSession).not.toHaveBeenCalled();
+        expect(mockUpdateCheckoutSession).not.toHaveBeenCalled();
+        expect(mockPostHogEvent).toHaveBeenCalledWith(
+          "checkout_started",
+          expect.objectContaining({ stripe_checkout_session_reused: true }),
+        );
+      },
+    );
 
     it("shares one replacement key across tabs when the verified session has expired", async () => {
       const { POST } = await import("../route");

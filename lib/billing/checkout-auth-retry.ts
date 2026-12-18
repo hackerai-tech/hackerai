@@ -1,4 +1,9 @@
 import { createHash } from "node:crypto";
+import {
+  readImmediateMarker,
+  IMMEDIATE_FLAG,
+  type ImmediateMarker,
+} from "./checkout-auth-marker";
 import { stripe } from "@/app/api/stripe";
 import {
   findCheckoutAuthRecovery,
@@ -8,7 +13,7 @@ import {
 import { getPostHogFeatureFlagVariantForUser } from "@/lib/posthog/server";
 import { CHECKOUT_AUTH_RECOVERY_FLAG } from "@/lib/experiments/checkout-auth-recovery";
 
-const ATTEMPT_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const ATTEMPT_PATTERN = /^(?:i\.)?[A-Za-z0-9_-]{43}$/;
 const RETURN_PATH_PATTERN = /^\/c\/[A-Za-z0-9_-]{1,128}$/;
 
 export type CheckoutAuthRecoveryVariant = "control" | "test";
@@ -20,6 +25,8 @@ export type CheckoutAuthRecoveryView = {
   amountCents: number;
   attempt: string;
   status: "open" | "expired";
+  immediate?: true;
+  validUntil?: number;
 };
 
 type ResolvedRecovery = {
@@ -29,7 +36,7 @@ type ResolvedRecovery = {
 };
 
 /** Opaque, stable per exact Session and Price. Not a credential. */
-function attemptFor(
+export function attemptFor(
   userId: string,
   customerId: string,
   recovery: CheckoutAuthRecovery,
@@ -100,21 +107,38 @@ function isHostedStripeCheckoutUrl(raw: string | null): raw is string {
   }
 }
 
+export function trustedCheckoutOrigin(
+  recovery: CheckoutAuthRecovery,
+): string | null {
+  const origins = trustedReturnOrigins();
+  if (
+    (recovery.status === "open" && !isHostedStripeCheckoutUrl(recovery.url)) ||
+    !isTrustedReturnUrl(recovery.successUrl, origins) ||
+    !isTrustedReturnUrl(recovery.cancelUrl, origins)
+  )
+    return null;
+  return new URL(recovery.successUrl!).origin;
+}
+
 /** Recomputes eligibility from the authenticated payer; accepts no client identity. */
-export async function resolveRecovery(payer: {
-  userId: string;
-  customerId: string;
-  organizationId: string;
-}): Promise<ResolvedRecovery | null> {
+export async function resolveRecovery(
+  payer: {
+    userId: string;
+    customerId: string;
+    organizationId: string;
+  },
+  marker?: ImmediateMarker,
+): Promise<ResolvedRecovery | null> {
   const { userId, customerId } = payer;
 
   const variant = await getPostHogFeatureFlagVariantForUser(
-    CHECKOUT_AUTH_RECOVERY_FLAG,
+    marker ? IMMEDIATE_FLAG : CHECKOUT_AUTH_RECOVERY_FLAG,
     userId,
     { sendFeatureFlagEvents: false },
   );
   if (variant !== "control" && variant !== "test") return null;
 
+  if (marker && variant !== marker.variant) return null;
   const recovery = await findCheckoutAuthRecovery(stripe, {
     userId,
     customerId,
@@ -122,19 +146,14 @@ export async function resolveRecovery(payer: {
   });
   if (!recovery) return null;
 
-  const origins = trustedReturnOrigins();
-  if (
-    (recovery.status === "open" && !isHostedStripeCheckoutUrl(recovery.url)) ||
-    !isTrustedReturnUrl(recovery.successUrl, origins) ||
-    !isTrustedReturnUrl(recovery.cancelUrl, origins)
-  ) {
+  const attempt = attemptFor(userId, customerId, recovery);
+  if (marker && (recovery.status !== "open" || marker.attempt !== attempt))
     return null;
-  }
-
+  if (!trustedCheckoutOrigin(recovery)) return null;
   return {
     variant,
     recovery,
-    attempt: attemptFor(userId, customerId, recovery),
+    attempt: marker ? "i." + attempt : attempt,
   };
 }
 
@@ -149,7 +168,12 @@ export async function verifyCheckoutAuthRetry(input: {
 }) {
   if (typeof input.attempt !== "string" || !ATTEMPT_PATTERN.test(input.attempt))
     return null;
-  const resolved = await resolveRecovery(input);
+  const immediate = input.attempt.startsWith("i.");
+  const marker = immediate
+    ? await readImmediateMarker(input.userId).catch(() => null)
+    : null;
+  if (immediate && !marker) return null;
+  const resolved = await resolveRecovery(input, marker ?? undefined);
   if (
     !resolved ||
     resolved.variant !== "test" ||

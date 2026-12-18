@@ -39,6 +39,7 @@ jest.mock("posthog-node", () => ({
   })),
 }));
 
+import { createHash } from "node:crypto";
 import { getFunctionName } from "convex/server";
 import { database } from "../../__mocks__/abuse-database";
 import * as recovery from "../checkoutRecovery";
@@ -607,4 +608,496 @@ test("turning the experiment off stops a reminder already waiting to retry", asy
     ["canceled", "experiment_off"],
     ["canceled", "experiment_not_configured"],
   ]);
+});
+
+describe("early reminder after a verification failure on an open checkout", () => {
+  const failedAt = 1_800_000_000_000;
+  const minutes = (n: number) => n * 60_000;
+  const paymentAttempt = [
+    "pi_1",
+    "requires_payment_method",
+    "ch_1",
+    "pm_1",
+    "card_declined",
+    "authentication_required",
+  ].join("\0");
+  const attemptDigest = createHash("sha256")
+    .update(paymentAttempt)
+    .digest("hex");
+
+  const openCheckout = (
+    overrides: Record<string, unknown> = {},
+    session: Record<string, unknown> = {},
+  ) => ({
+    status: "open",
+    plan: "pro-monthly-plan",
+    amountCents: 2900,
+    sessionId: "cs_open",
+    paymentAttempt,
+    ...overrides,
+    session: {
+      id: "cs_open",
+      consent_collection: { promotions: "auto" },
+      consent: { promotions: "opt_in" },
+      success_url: "https://hackerai.co/?checkout=success",
+      ...session,
+    },
+  });
+
+  const flags = (results: Record<string, unknown>) =>
+    flagResult.mockImplementation(async (key: string) =>
+      key in results ? results[key] : { enabled: true, variant: "test" },
+    );
+
+  const events = (name: string) =>
+    capture.mock.calls
+      .filter(([event]) => event.event === name)
+      .map(([event]) => event.properties);
+
+  function earlyHarness() {
+    const h = harness();
+    const now = jest.spyOn(Date, "now").mockReturnValue(failedAt + 30_000);
+    const early = (overrides: Record<string, unknown> = {}) =>
+      h.enqueue({
+        sessionId: "cs_open",
+        promotionsConsent: "opt_in",
+        earlyAuth: { failedAt, attempt: attemptDigest },
+        ...overrides,
+      });
+    // The ordinary expiry (or open-session decline) enqueue for the session.
+    const expiry = (overrides: Record<string, unknown> = {}) =>
+      h.enqueue({
+        sessionId: "cs_open",
+        promotionsConsent: "opt_in",
+        ...overrides,
+      });
+    return { ...h, now, early, expiry };
+  }
+
+  beforeEach(() => {
+    findCheckoutAuthRecovery.mockResolvedValue(openCheckout());
+  });
+
+  test("is sent once at seven minutes with the approved copy and its own telemetry", async () => {
+    const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+    // An unrelated pricing-dialog holdout must not veto a permitted email.
+    flags({ "checkout-auth-recovery": { enabled: true, variant: "control" } });
+    const { ctx, now, early, attempt, rows } = earlyHarness();
+
+    await expect(early()).resolves.toEqual({ queued: true });
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+      minutes(7) - 30_000,
+      expect.anything(),
+      { recoveryId: rows()[0]._id },
+    );
+    now.mockReturnValue(failedAt + minutes(7));
+    await attempt(rows()[0]._id);
+
+    expect(rows()[0]).toMatchObject({ status: "sent", attempts: 1 });
+    expect(findCheckoutAuthRecovery).toHaveBeenCalledWith(expect.anything(), {
+      userId: "user_1",
+      customerId: "cus_1",
+      expectedSessionId: "cs_open",
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const email = JSON.parse(fetch.mock.calls[0][1]!.body as string);
+    expect(email.to).toBe(recipient);
+    expect(email.subject).toBe("Trouble verifying your HackerAI payment?");
+    expect(email.html).toContain(
+      ">Trouble verifying your HackerAI payment?</h1>",
+    );
+    expect(email.text).toContain("HackerAI Pro ($29 USD per month)");
+    expect(email.html).toContain(
+      'href="https://hackerai.co/?utm_source=hackerai&amp;utm_medium=email&amp;utm_campaign=checkout_auth_immediate#pricing"',
+    );
+    expect(email.headers).toEqual({
+      "List-Unsubscribe": `<https://hackerai.co/api/email/unsubscribe?token=${rows()[0].unsubscribe_token}>`,
+      "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+    });
+    expect(`${email.subject}${email.text}${email.html}`).not.toMatch(
+      new RegExp(`cs_open|pi_1|ch_1|pm_1|cus_1|${attemptDigest}`),
+    );
+
+    expect(exposures()).toHaveLength(1);
+    expect(events("checkout_auth_recovery_exposure")).toHaveLength(0);
+    expect(events("checkout_recovery_email_exposure")).toEqual([
+      expect.objectContaining({
+        "$feature/checkout-recovery-email": "test",
+        variant: "test",
+        reminder_timing: "immediate",
+      }),
+    ]);
+    expect(events("checkout_recovery_email_outcome")).toEqual([
+      expect.objectContaining({
+        outcome: "sent",
+        reminder_timing: "immediate",
+        checkout_auth_immediate_variant: "test",
+      }),
+    ]);
+  });
+
+  test.each([
+    ["sent", sent],
+    [
+      "uncertain",
+      () => Response.json({ errors: [{ code: 10000 }] }, { status: 502 }),
+    ],
+  ])(
+    "once %s, repeats and the expiry event never send again but a later decline still applies",
+    async (status, response) => {
+      const fetch = jest
+        .spyOn(globalThis, "fetch")
+        .mockImplementation(async () => response());
+      const { now, early, expiry, enqueue, attempt, rows } = earlyHarness();
+      await early();
+      now.mockReturnValue(failedAt + minutes(7));
+      await attempt(rows()[0]._id);
+      expect(rows()[0]).toMatchObject({ status });
+      await attempt(rows()[0]._id);
+
+      await expect(early()).resolves.toEqual({
+        queued: false,
+        reason: "duplicate_session",
+      });
+      now.mockReturnValue(failedAt + 24 * 60 * 60 * 1000);
+      await expect(expiry()).resolves.toEqual({
+        queued: false,
+        reason: "duplicate_session",
+      });
+      // The account cooldown covers the user's other checkouts.
+      await expect(enqueue({ sessionId: "cs_other" })).resolves.toEqual({
+        queued: false,
+        reason: "recently_reminded",
+      });
+      await expect(expiry({ promotionsConsent: "opt_out" })).resolves.toEqual({
+        queued: false,
+        reason: "duplicate_session",
+      });
+      expect(rows()[0]).toMatchObject({
+        status,
+        promotions_consent: "opt_out",
+      });
+
+      now.mockReturnValue(failedAt + 60 * 24 * 60 * 60 * 1000);
+      await expect(enqueue({ sessionId: "cs_much_later" })).resolves.toEqual({
+        queued: false,
+        reason: "consent_declined",
+      });
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  test("one that sent nothing leaves the ordinary expiry reminder for that session", async () => {
+    const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+    flags({
+      "checkout-auth-immediate": { enabled: true, variant: "control" },
+    });
+    const { now, early, expiry, attempt, rows } = earlyHarness();
+    await early();
+    now.mockReturnValue(failedAt + minutes(7));
+    await attempt(rows()[0]._id);
+    expect(rows()[0]).toMatchObject({
+      status: "canceled",
+      error: "immediate_control",
+    });
+
+    findCheckoutAuthRecovery.mockResolvedValue(null);
+    now.mockReturnValue(failedAt + 24 * 60 * 60 * 1000);
+    await expect(expiry()).resolves.toEqual({ queued: true });
+    await attempt(rows()[1]._id);
+
+    expect(rows()[1]).toMatchObject({ status: "sent", variant: "test" });
+    expect(rows()[1].early_auth).toBeUndefined();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fetch.mock.calls[0][1]!.body as string).html).toContain(
+      "utm_campaign=checkout_recovery#pricing",
+    );
+    expect(exposures()).toHaveLength(1);
+    expect(events("checkout_recovery_email_outcome")).toEqual([
+      expect.objectContaining({
+        error: "immediate_control",
+        reminder_timing: "immediate",
+        checkout_auth_immediate_variant: "control",
+      }),
+      expect.objectContaining({ outcome: "sent", reminder_timing: "expired" }),
+    ]);
+  });
+
+  test("an expiry or decline before it is due cancels it and records the decline", async () => {
+    jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+    const { early, expiry, attempt, rows } = earlyHarness();
+    await early();
+    await expect(expiry({ promotionsConsent: "opt_out" })).resolves.toEqual({
+      queued: false,
+      reason: "consent_declined",
+    });
+    expect(rows()[0]).toMatchObject({
+      status: "canceled",
+      error: "consent_declined",
+      promotions_consent: "opt_out",
+    });
+    await attempt(rows()[0]._id);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+
+    // A session that expires before its early reminder is due.
+    await early({ userId: "user_2", sessionId: "cs_short" });
+    await expect(
+      expiry({ userId: "user_2", sessionId: "cs_short" }),
+    ).resolves.toEqual({ queued: true });
+    expect(
+      rows().find((row) => row.user_id === "user_2" && row.early_auth),
+    ).toMatchObject({ status: "canceled", error: "checkout_expired" });
+  });
+
+  test.each([
+    ["no opt-in", { promotionsConsent: undefined }, "early_consent_required"],
+    [
+      "a malformed digest",
+      { earlyAuth: { failedAt, attempt: "pi_1" } },
+      "early_invalid",
+    ],
+    [
+      "a fractional time",
+      { earlyAuth: { failedAt: failedAt + 0.5, attempt: attemptDigest } },
+      "early_invalid",
+    ],
+    [
+      "a future failure",
+      {
+        earlyAuth: { failedAt: failedAt + minutes(2), attempt: attemptDigest },
+      },
+      "early_future",
+    ],
+    [
+      "a stale failure",
+      {
+        earlyAuth: {
+          failedAt: failedAt - minutes(7),
+          attempt: attemptDigest,
+        },
+      },
+      "early_stale",
+    ],
+  ])("is rejected without a row for %s", async (_case, overrides, reason) => {
+    const { ctx, early, expiry, rows } = earlyHarness();
+    await expect(early(overrides)).resolves.toEqual({
+      queued: false,
+      reason,
+    });
+    expect(rows()).toHaveLength(0);
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+    // The session's ordinary expiry reminder is unaffected.
+    await expect(expiry()).resolves.toEqual({ queued: true });
+  });
+
+  test("an account reminded recently gets no early reminder", async () => {
+    jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+    findCheckoutAuthRecovery.mockResolvedValue(null);
+    const { early, enqueue, attempt, rows } = earlyHarness();
+    await enqueue({ sessionId: "cs_old" });
+    await attempt(rows()[0]._id);
+    await expect(early()).resolves.toEqual({
+      queued: false,
+      reason: "recently_reminded",
+    });
+  });
+
+  const arm = (flag: string, result: unknown) => () =>
+    flags({ [flag]: result });
+  const lookup =
+    (overrides: Record<string, unknown>, session?: Record<string, unknown>) =>
+    () =>
+      findCheckoutAuthRecovery.mockResolvedValue(
+        openCheckout(overrides, session),
+      );
+  test.each([
+    [
+      "immediate control",
+      arm("checkout-auth-immediate", { enabled: true, variant: "control" }),
+      "immediate_control",
+    ],
+    [
+      "immediate off",
+      arm("checkout-auth-immediate", { enabled: false }),
+      "immediate_off",
+    ],
+    [
+      "email holdout",
+      arm("checkout-recovery-email", { enabled: true, variant: "control" }),
+      "holdout",
+    ],
+    [
+      "email off",
+      arm("checkout-recovery-email", { enabled: false }),
+      "experiment_off",
+    ],
+    [
+      "PostHog unconfigured",
+      () => delete process.env.POSTHOG_PROJECT_API_KEY,
+      "experiment_not_configured",
+    ],
+    [
+      "no recovery",
+      () => findCheckoutAuthRecovery.mockResolvedValue(null),
+      "checkout_not_open",
+    ],
+    ["an expired session", lookup({ status: "expired" }), "checkout_not_open"],
+    ["another session", lookup({ sessionId: "cs_new" }), "checkout_not_open"],
+    ["another plan", lookup({ plan: "ultra-monthly-plan" }), "plan_changed"],
+    [
+      "a newer payment attempt",
+      lookup({ paymentAttempt: `${paymentAttempt}x` }),
+      "payment_attempt_changed",
+    ],
+    [
+      "an opt-out",
+      lookup({}, { consent: { promotions: "opt_out" } }),
+      "consent_declined",
+    ],
+    [
+      "no consent collection",
+      lookup({}, { consent_collection: null }),
+      "consent_not_opted_in",
+    ],
+    [
+      "another origin",
+      lookup({}, { success_url: "https://preview.example.test/" }),
+      "origin_mismatch",
+    ],
+    [
+      "an active subscription",
+      () =>
+        listSubscriptions.mockResolvedValue({ data: [{ status: "active" }] }),
+      "already_subscribed",
+    ],
+  ])(
+    "with %s is canceled without falling back to the generic reminder",
+    async (_case, arrange, error) => {
+      const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+      arrange();
+      const { now, early, attempt, rows } = earlyHarness();
+      await early();
+      now.mockReturnValue(failedAt + minutes(7));
+      await expect(attempt(rows()[0]._id)).resolves.toBeNull();
+
+      expect(rows()[0]).toMatchObject({ status: "canceled", error });
+      expect(fetch).not.toHaveBeenCalled();
+      expect(exposures()).toHaveLength(error === "holdout" ? 1 : 0);
+      if (error === "consent_declined")
+        expect(rows()[0].promotions_consent).toBe("opt_out");
+      expect(events("checkout_auth_recovery_exposure")).toHaveLength(0);
+    },
+  );
+
+  test.each([
+    [
+      "a decline on the same checkout",
+      (h: ReturnType<typeof earlyHarness>) =>
+        h.expiry({ promotionsConsent: "opt_out" }),
+      "consent_declined",
+    ],
+    [
+      "an unsubscribe",
+      (h: ReturnType<typeof earlyHarness>) =>
+        h.run("unsubscribe", {
+          serviceKey,
+          token: h.rows()[0].unsubscribe_token,
+        }),
+      "unsubscribed",
+    ],
+    [
+      "a suspension",
+      (h: ReturnType<typeof earlyHarness>) =>
+        h.ctx.db.insert("user_suspensions", {
+          user_id: "user_1",
+          status: "active",
+          category: "dispute_billing_hold",
+        }),
+      "account_suspended",
+    ],
+  ])(
+    "%s during the final checks stops the send",
+    async (_case, interrupt, error) => {
+      const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+      const h = earlyHarness();
+      await h.early();
+      findCheckoutAuthRecovery.mockImplementationOnce(async () => {
+        await interrupt(h);
+        return openCheckout();
+      });
+      h.now.mockReturnValue(failedAt + minutes(7));
+      await h.attempt(h.rows()[0]._id);
+
+      expect(h.rows()[0]).toMatchObject({ status: "canceled", error });
+      expect(fetch).not.toHaveBeenCalled();
+      expect(events("checkout_auth_recovery_exposure")).toHaveLength(0);
+    },
+  );
+
+  test("a transient failure retries only while it can still go out within ten minutes", async () => {
+    const fetch = jest
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(
+        Response.json({ errors: [{ code: 10001 }] }, { status: 429 }),
+      );
+    findCheckoutAuthRecovery.mockRejectedValueOnce(new Error("Unavailable"));
+    const { ctx, now, early, attempt, rows } = earlyHarness();
+    await early();
+
+    now.mockReturnValue(failedAt + minutes(7));
+    await expect(attempt(rows()[0]._id)).resolves.toBeNull();
+    expect(rows()[0]).toMatchObject({
+      status: "pending",
+      error: "auth_lookup_failed",
+    });
+    expect(ctx.scheduler.runAfter).toHaveBeenLastCalledWith(
+      60_000,
+      expect.anything(),
+      { recoveryId: rows()[0]._id },
+    );
+
+    // The next retry would land after the deadline, so none is scheduled.
+    now.mockReturnValue(failedAt + minutes(8));
+    await attempt(rows()[0]._id);
+    expect(rows()[0]).toMatchObject({
+      status: "failed",
+      error: "http_429:10001",
+      attempts: 2,
+    });
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalledWith(
+      240_000,
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test("is never sent after ten minutes, even from a late retry or slow checks", async () => {
+    const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+    flags({ "checkout-auth-immediate": undefined });
+    const { now, early, attempt, rows } = earlyHarness();
+    await early();
+    now.mockReturnValue(failedAt + minutes(7));
+    await attempt(rows()[0]._id);
+    expect(rows()[0]).toMatchObject({
+      status: "pending",
+      error: "experiment_unavailable",
+    });
+    flags({});
+    now.mockReturnValue(failedAt + minutes(10) + 1);
+    await attempt(rows()[0]._id);
+    expect(rows()[0]).toMatchObject({ status: "canceled", error: "stale" });
+
+    // The deadline passes while the final Stripe check runs.
+    now.mockReturnValue(failedAt + 30_000);
+    await early({ userId: "user_2", sessionId: "cs_slow" });
+    now.mockReturnValue(failedAt + minutes(9));
+    findCheckoutAuthRecovery.mockImplementationOnce(async () => {
+      now.mockReturnValue(failedAt + minutes(10) + 1);
+      return openCheckout({ sessionId: "cs_slow" }, { id: "cs_slow" });
+    });
+    await attempt(rows()[1]._id);
+    expect(rows()[1]).toMatchObject({ status: "canceled", error: "stale" });
+    expect(fetch).not.toHaveBeenCalled();
+  });
 });

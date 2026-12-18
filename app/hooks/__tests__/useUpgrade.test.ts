@@ -1,6 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { toast } from "sonner";
+import { rememberCheckoutNavigation } from "@/lib/billing/checkout-navigation-guard";
 import { useUpgrade } from "../useUpgrade";
 import { DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT } from "../useTauri";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -89,6 +90,41 @@ describe("useUpgrade checkout attempts", () => {
       value: undefined,
     });
     jest.useRealTimers();
+  });
+
+  it("allows an explicit immediate retry after a fast bank return without unlocking ordinary purchases", async () => {
+    rememberCheckoutNavigation({
+      attemptId: "ca_quickreturn",
+      plan: "pro-monthly-plan",
+      startedAt: Date.now() - 3000,
+    });
+    const authRecoveryAttempt = "i." + "A".repeat(43);
+    const fetch = jest.fn().mockResolvedValue(
+      response({
+        ok: false,
+        status: 409,
+        body: { code: "checkout_auth_recovery_stale" },
+      }),
+    );
+    global.fetch = fetch;
+    const { result } = renderHook(() => useUpgrade());
+    await act(async () => {
+      await result.current.handleUpgrade("pro-monthly-plan");
+      expect(global.fetch).not.toHaveBeenCalled();
+      const resultAfterClick = await result.current.handleUpgrade(
+        "pro-monthly-plan",
+        undefined,
+        undefined,
+        "free",
+        { authRecoveryAttempt },
+      );
+      expect(resultAfterClick.authRecoveryStale).toBe(true);
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, request] = fetch.mock.calls[0];
+    expect(url).toBe("/api/subscribe");
+    expect(request.method).toBe("POST");
+    expect(JSON.parse(request.body)).toMatchObject({ authRecoveryAttempt });
   });
 
   it("only sends the recovery token to the guarded route and never falls back on a stale response", async () => {

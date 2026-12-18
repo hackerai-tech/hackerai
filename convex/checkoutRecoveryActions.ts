@@ -1,17 +1,27 @@
 "use node";
 
+import { PROMOTIONS_CONSENT_UNAVAILABLE_KEY } from "../lib/billing/checkout-recovery";
+import { createHash } from "node:crypto";
 import Stripe from "stripe";
 import { WorkOS } from "@workos-inc/node";
+
 import { v } from "convex/values";
 
 import { internal } from "./_generated/api";
-import { findCheckoutAuthRecovery } from "../lib/billing/checkout-auth-recovery";
+
+import {
+  findCheckoutAuthRecovery,
+  type CheckoutAuthRecovery,
+} from "../lib/billing/checkout-auth-recovery";
 import {
   CHECKOUT_AUTH_RECOVERY_FLAG,
   checkoutAuthExposure,
 } from "../lib/experiments/checkout-auth-recovery";
 import { internalAction } from "./lib/serviceFunctions";
-import { buildCheckoutRecoveryEmail } from "../lib/checkout-recovery-mail";
+import {
+  buildCheckoutAuthImmediateEmail,
+  buildCheckoutRecoveryEmail,
+} from "../lib/checkout-recovery-mail";
 import { sendNotice, type NoticeOutcome } from "../lib/notify-mail";
 import {
   CHECKOUT_RECOVERY_EMAIL_EXPOSURE,
@@ -20,6 +30,11 @@ import {
   checkoutRecoveryAnalytics,
   type CheckoutRecoveryVariant,
 } from "../lib/experiments/checkout-recovery-email";
+
+// Kill switch and arm for the early reminder after a verification failure.
+const CHECKOUT_AUTH_IMMEDIATE_FLAG = "checkout-auth-immediate";
+
+type Claim = { sessionId: string; requestedPlan: string; appUrl: string };
 
 let stripeInstance: Stripe | null = null;
 let workosInstance: WorkOS | null = null;
@@ -115,6 +130,40 @@ async function lookupEmail(
   }
 }
 
+/** Why the checkout no longer matches the queued early reminder, if so. */
+function earlyCheckoutMismatch(
+  recovery: CheckoutAuthRecovery | null,
+  claim: Claim,
+  paymentAttemptSha256: string,
+): string | null {
+  if (
+    !recovery ||
+    recovery.status !== "open" ||
+    recovery.sessionId !== claim.sessionId
+  )
+    return "checkout_not_open";
+  const { session } = recovery;
+  if (session.consent?.promotions === "opt_out") return "consent_declined";
+  if (recovery.plan !== claim.requestedPlan) return "plan_changed";
+  const attempt = createHash("sha256")
+    .update(recovery.paymentAttempt)
+    .digest("hex");
+  if (attempt !== paymentAttemptSha256) return "payment_attempt_changed";
+
+  if (
+    session.metadata?.[PROMOTIONS_CONSENT_UNAVAILABLE_KEY] === "true" ||
+    session.consent_collection?.promotions !== "auto" ||
+    session.consent?.promotions !== "opt_in"
+  )
+    return "consent_not_opted_in";
+  try {
+    if (new URL(session.success_url ?? "").origin === claim.appUrl) return null;
+  } catch {
+    // Treated as a different origin below.
+  }
+  return "origin_mismatch";
+}
+
 /** Send one reminder queued by checkoutRecovery.enqueue. */
 export const deliver = internalAction({
   args: { recoveryId: v.id("checkout_recovery_emails") },
@@ -135,6 +184,48 @@ export const deliver = internalAction({
       if ("email" in lookup) email = lookup.email;
       else outcome = lookup;
     }
+    const timing = claim.early ? "immediate" : "expired";
+    let immediateVariant: CheckoutRecoveryVariant | undefined;
+    let earlyAmount: number | undefined;
+    if (!outcome && claim.early) {
+      const arm = await analytics?.assign(
+        claim.userId,
+        CHECKOUT_AUTH_IMMEDIATE_FLAG,
+      );
+      if (!arm)
+        outcome = { status: "canceled", error: "experiment_not_configured" };
+      else if (arm === "unavailable")
+        outcome = { status: "retry", error: "experiment_unavailable" };
+      else if (arm === "off")
+        outcome = { status: "canceled", error: "immediate_off" };
+      else {
+        immediateVariant = arm;
+        if (arm === "control")
+          outcome = { status: "canceled", error: "immediate_control" };
+        else {
+          try {
+            const recovery = await findCheckoutAuthRecovery(getStripe(), {
+              userId: claim.userId,
+              customerId: claim.customerId,
+              expectedSessionId: claim.sessionId,
+            });
+            const mismatch = earlyCheckoutMismatch(
+              recovery,
+              claim,
+              claim.early.paymentAttemptSha256,
+            );
+            if (mismatch || !recovery)
+              outcome = {
+                status: "canceled",
+                error: mismatch ?? "checkout_not_open",
+              };
+            else earlyAmount = recovery.amountCents;
+          } catch {
+            outcome = { status: "retry", error: "auth_lookup_failed" };
+          }
+        }
+      }
+    }
     // Eligible from here on. The flag is the kill switch, so every attempt
     // checks it; a retry keeps its first arm and is not exposed again.
     if (!outcome) {
@@ -148,12 +239,15 @@ export const deliver = internalAction({
         };
       else if (assignment === "unavailable")
         outcome = { status: "retry", error: "experiment_unavailable" };
+      else if (claim.early && variant && assignment !== variant)
+        outcome = { status: "canceled", error: "assignment_changed" };
       else if (!variant) {
         variant = assignment;
         analytics?.capture(claim.userId, CHECKOUT_RECOVERY_EMAIL_EXPOSURE, {
           [`$feature/${CHECKOUT_RECOVERY_EMAIL_FLAG}`]: variant,
           variant,
           requested_plan: claim.requestedPlan,
+          reminder_timing: timing,
         });
       }
     }
@@ -163,6 +257,7 @@ export const deliver = internalAction({
     let verificationAmountCents: number | undefined;
     if (
       !outcome &&
+      !claim.early &&
       variant === "test" &&
       analytics &&
       Date.now() - claimedAt < SEND_DEADLINE_MS
@@ -199,17 +294,30 @@ export const deliver = internalAction({
       );
       if (blocker) outcome = { status: "canceled", error: blocker };
     }
+    if (
+      !outcome &&
+      claim.early &&
+      (Date.now() > claim.early.sendBy || !earlyAmount)
+    )
+      outcome = { status: "canceled", error: "stale" };
     if (!outcome && variant === "control")
       outcome = { status: "canceled", error: "holdout" };
     if (!outcome) {
       outcome = await sendNotice(
         email!,
-        buildCheckoutRecoveryEmail({
-          appUrl: claim.appUrl,
-          requestedPlan: claim.requestedPlan,
-          unsubscribeToken: claim.unsubscribeToken,
-          verificationAmountCents,
-        }),
+        earlyAmount
+          ? buildCheckoutAuthImmediateEmail({
+              appUrl: claim.appUrl,
+              requestedPlan: claim.requestedPlan,
+              unsubscribeToken: claim.unsubscribeToken,
+              amountCents: earlyAmount,
+            })
+          : buildCheckoutRecoveryEmail({
+              appUrl: claim.appUrl,
+              requestedPlan: claim.requestedPlan,
+              unsubscribeToken: claim.unsubscribeToken,
+              verificationAmountCents,
+            }),
       );
       if (authVariant && outcome.status === "sent") {
         analytics?.capture(
@@ -242,6 +350,8 @@ export const deliver = internalAction({
       requested_plan: claim.requestedPlan,
       outcome: outcome.status,
       checkout_auth_variant: authVariant,
+      checkout_auth_immediate_variant: immediateVariant,
+      reminder_timing: timing,
       error: outcome.error,
       variant,
     };

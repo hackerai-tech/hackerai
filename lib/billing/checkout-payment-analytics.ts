@@ -33,7 +33,7 @@ export function isCheckoutPaymentAnalyticsEvent(
 export async function captureCheckoutPaymentAnalytics(
   stripe: Stripe,
   event: Stripe.Event,
-): Promise<void> {
+): Promise<Stripe.Checkout.Session | undefined> {
   if (!isCheckoutPaymentAnalyticsEvent(event.type)) return;
 
   let session: Stripe.Checkout.Session;
@@ -96,6 +96,18 @@ export async function captureCheckoutPaymentAnalytics(
     event.type === "checkout.session.expired"
       ? PAID_FUNNEL_EVENTS.checkoutExpired
       : PAYMENT_EVENTS[event.type as keyof typeof PAYMENT_EVENTS];
+  const failureGroup =
+    failureCode ||
+    declineCode ||
+    outcomeType === "blocked" ||
+    outcomeType === "issuer_declined"
+      ? paymentFailureGroup({
+          failureCode,
+          declineCode,
+          outcomeType,
+          outcomeReason,
+        })
+      : undefined;
   const insertId = `${eventName}:${event.id}`;
   phLogger.event(eventName, {
     userId,
@@ -140,18 +152,16 @@ export async function captureCheckoutPaymentAnalytics(
       outcome_reason: outcomeReason,
       risk_level: label(charge?.outcome?.risk_level),
       network_status: label(charge?.outcome?.network_status),
-      billing_failure_group:
-        failureCode ||
-        declineCode ||
-        outcomeType === "blocked" ||
-        outcomeType === "issuer_declined"
-          ? paymentFailureGroup({
-              failureCode,
-              declineCode,
-              outcomeType,
-              outcomeReason,
-            })
-          : undefined,
+      billing_failure_group: failureGroup,
     }),
   });
+
+  // Reuse the verified intent-to-session linkage, never a client-supplied ID.
+  if (
+    event.type === "payment_intent.payment_failed" &&
+    failureGroup === "authentication_failed" &&
+    session.status === "open" &&
+    session.payment_status === "unpaid"
+  )
+    return session;
 }

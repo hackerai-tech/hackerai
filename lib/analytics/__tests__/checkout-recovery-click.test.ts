@@ -58,6 +58,26 @@ describe("checkout recovery email click matching", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("keeps early reminder arrivals distinct from expiry links and dedupes both", () => {
+    for (const campaign of ["checkout_auth_immediate", "checkout_recovery"]) {
+      land(
+        "/?utm_source=hackerai&utm_medium=email&utm_campaign=" +
+          campaign +
+          "#pricing",
+      );
+      send();
+      send();
+    }
+    expect(
+      fetchMock.mock.calls.map(
+        ([, init]) => JSON.parse(String(init.body)).batch[0].event,
+      ),
+    ).toEqual([
+      "checkout_auth_immediate_email_clicked",
+      "checkout_recovery_email_clicked",
+    ]);
+  });
+
   it("ignores bots and unsupported capture hosts", () => {
     const url = new URL(
       checkoutRecoveryResumeUrl("https://hackerai.co", "pro-monthly-plan"),

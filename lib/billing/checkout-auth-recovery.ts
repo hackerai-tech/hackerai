@@ -250,7 +250,7 @@ function isOwnedActiveCustomer(
 
 // A second try can reuse a Checkout session and even a PaymentIntent.
 // Bind the offer to the failure we actually saw. This stays server-side.
-function paymentAttempt(intent: Stripe.PaymentIntent): string {
+export function paymentAttempt(intent: Stripe.PaymentIntent): string {
   const error = intent.last_payment_error;
   return [
     intent.id,

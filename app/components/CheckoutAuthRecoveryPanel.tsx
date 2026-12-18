@@ -12,7 +12,7 @@ import { checkoutAuthExposure } from "@/lib/experiments/checkout-auth-recovery";
 import { isTauriEnvironment } from "../hooks/useTauri";
 import type { UpgradeResult } from "../hooks/useUpgrade";
 
-const PLAN_NAMES = {
+export const PLAN_NAMES = {
   "pro-monthly-plan": "Pro",
   "pro-plus-monthly-plan": "Pro+",
   "ultra-monthly-plan": "Ultra",
@@ -22,7 +22,7 @@ const PLAN_NAMES = {
 export type CheckoutAuthRecovery = CheckoutAuthRecoveryView;
 
 /** Anything unexpected from the lookup is treated as "no recovery". */
-function parseRecovery(value: unknown): CheckoutAuthRecovery | null {
+export function parseRecovery(value: unknown): CheckoutAuthRecovery | null {
   if (!value || typeof value !== "object") return null;
   const r = value as Record<string, unknown>;
   if (r.variant !== "control" && r.variant !== "test") return null;
@@ -48,7 +48,7 @@ function recoveryEventProperties(recovery: CheckoutAuthRecovery) {
   };
 }
 
-function formatMonthlyPrice(amountCents: number) {
+export function formatMonthlyPrice(amountCents: number) {
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
@@ -125,6 +125,13 @@ export function CheckoutAuthRecoveryOffer({
     function recordExposure() {
       if (!recovery || exposed.current) return;
       exposed.current = true;
+      if (recovery.immediate) {
+        captureAuthenticatedEvent(
+          "checkout_auth_immediate_shown",
+          recoveryEventProperties(recovery),
+        );
+        return;
+      }
       captureAuthenticatedEvent(
         "checkout_auth_recovery_exposure",
         checkoutAuthExposure(
@@ -179,7 +186,9 @@ export function CheckoutAuthRecoveryPanel({
     if (phase !== "idle" || busy) return;
     setPhase("opening");
     captureAuthenticatedEvent(
-      "checkout_auth_recovery_clicked",
+      recovery.immediate
+        ? "checkout_auth_immediate_clicked"
+        : "checkout_auth_recovery_clicked",
       recoveryEventProperties(recovery),
     );
     try {
