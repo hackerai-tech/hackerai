@@ -16,6 +16,15 @@ type StreamResult = Awaited<ReturnType<StreamOptions["doStream"]>>;
 type StreamPart =
   StreamResult["stream"] extends ReadableStream<infer T> ? T : never;
 
+// Separate from logged history. Never retain raw usage in the routing log.
+export type ProviderUsageObserver = {
+  generation: (id: string) => void;
+  finish: (
+    usage: Extract<StreamPart, { type: "finish" }>["usage"],
+    metadata: OpenRouterModelMetadata,
+  ) => void;
+};
+
 export interface ProviderModelHistoryEntry {
   // Assigned by the request logger; retries can share a generation step.
   call_index?: number;
@@ -85,6 +94,9 @@ export function withProviderModelHistory(
     configured: string;
     generationStep: number;
     onStart: (entry: ProviderModelHistoryEntry) => void;
+    observeUsage?: (
+      entry: ProviderModelHistoryEntry,
+    ) => ProviderUsageObserver | undefined;
     onSettled?: (entry: ProviderModelHistoryEntry) => void;
   },
 ): LanguageModel {
@@ -106,7 +118,9 @@ export function withProviderModelHistory(
           provider: model.provider,
           outcome: "pending",
         };
+        let usageObserver: ProviderUsageObserver | undefined;
         try {
+          usageObserver = options.observeUsage?.(entry);
           options.onStart(entry);
         } catch {
           // Observability must not interrupt generation.
@@ -130,6 +144,21 @@ export function withProviderModelHistory(
                 selected,
               }),
             );
+          }
+        };
+        // Only transport headers and stream response IDs can authorize a
+        // generation lookup. Error payloads can also contain unrelated IDs.
+        const responseRouting = (metadata: OpenRouterModelMetadata) => {
+          routing(metadata);
+          if (
+            metadata.openrouter_generation_id &&
+            entry.outcome === "pending"
+          ) {
+            try {
+              usageObserver?.generation(metadata.openrouter_generation_id);
+            } catch {
+              // Diagnostics must not interrupt the stream.
+            }
           }
         };
         const settle = (outcome: ProviderModelHistoryEntry["outcome"]) => {
@@ -161,7 +190,9 @@ export function withProviderModelHistory(
           throw error;
         }
         if (isOpenRouter) {
-          routing(extractOpenRouterMetadata({ response: result.response }));
+          responseRouting(
+            extractOpenRouterMetadata({ response: result.response }),
+          );
         }
         const reader = result.stream.getReader();
         return {
@@ -191,15 +222,26 @@ export function withProviderModelHistory(
                     if (actual) entry.actual = actual;
                     if (responseId) entry.response_id = responseId;
                     if (isOpenRouter) {
-                      routing(extractOpenRouterMetadata({ response: value }));
+                      responseRouting(
+                        extractOpenRouterMetadata({ response: value }),
+                      );
                     }
                   } else if (value.type === "finish") {
-                    if (isOpenRouter) {
-                      routing(
-                        extractOpenRouterMetadata({
+                    const metadata = isOpenRouter
+                      ? extractOpenRouterMetadata({
                           providerMetadata: value.providerMetadata,
-                        }),
-                      );
+                        })
+                      : {};
+                    if (isOpenRouter) routing(metadata);
+                    if (
+                      entry.outcome === "pending" &&
+                      value.finishReason.unified !== "error"
+                    ) {
+                      try {
+                        usageObserver?.finish(value.usage, metadata);
+                      } catch {
+                        // Ignore unusable receipts, preserving the actual finish.
+                      }
                     }
                     entry.finish_reason = value.finishReason.unified;
                     settle(

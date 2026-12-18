@@ -424,6 +424,8 @@ export async function fetchOpenRouterGenerationMetadata(
     fetch?: typeof globalThis.fetch;
     timeoutMs?: number;
     includeAttempts?: boolean;
+    /** Cancellation receipts require a positive match, including for a 200. */
+    requireExactId?: boolean;
   } = {},
 ): Promise<OpenRouterModelMetadata> {
   const apiKey = options.apiKey ?? process.env.OPENROUTER_API_KEY;
@@ -456,6 +458,14 @@ export async function fetchOpenRouterGenerationMetadata(
               ? payload.data
               : payload;
           const recordId = isRecord(data) ? pickString(data.id) : undefined;
+          if (
+            options.requireExactId &&
+            (!isRecord(data) ||
+              data.id !== generationId ||
+              data.error ||
+              (isRecord(payload) && payload.error))
+          )
+            return {};
           if (recordId !== undefined && recordId !== generationId) {
             console.warn("[openrouter-metadata] generation lookup failed", {
               event: "openrouter_generation_lookup_failed",

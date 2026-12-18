@@ -12,7 +12,10 @@ import {
 import {
   captureAgentCompletionAnalytics,
   captureUsageCost,
+  resolveAgentAbortSource,
 } from "@/lib/api/chat-logger";
+import type { AgentStopSignalSource } from "@/lib/chat/agent-stop-signal";
+import { LOCAL_CONNECTION_LOST_FINISH_REASON } from "@/lib/chat/local-connection-stop";
 
 const RUN_ID = "run_cancel_synthetic";
 const USER_ID = "user_synthetic";
@@ -55,10 +58,15 @@ function bufferedPostHog() {
   };
 }
 
-function setup() {
+function setup(
+  observeUsage?: Parameters<
+    typeof createAgentCancellationReporting
+  >[0]["observeUsage"],
+) {
   const transport = bufferedPostHog();
   const posthog = transport.posthog as unknown as PostHog;
   let cancellation: AgentCancellationReporting | undefined;
+  const metadata: Record<string, unknown> = {};
   const reporting = createAgentRunReporting({
     posthog,
     runId: RUN_ID,
@@ -66,11 +74,15 @@ function setup() {
     chatId: CHAT_ID,
     subscription: "free",
     endpoint: "/api/agent",
+    setRunMetadata: (key, value) => {
+      metadata[key] = value;
+    },
     onCaptured: () => cancellation?.captured(),
   });
   cancellation = createAgentCancellationReporting({
     posthog: transport.posthog,
     reporting,
+    observeUsage,
   });
   const shared = {
     posthog,
@@ -85,6 +97,56 @@ function setup() {
     ...transport,
     reporting,
     cancellation,
+    metadata,
+    /**
+     * One Agent completion leg as its terminal capture is wired: the SDK's
+     * abort flag is read when the stream finishes, then async finish work
+     * (drain and usage reconciliation) runs before outcome and capture.
+     * Content and recovery success are derived from the decided outcome.
+     */
+    async finishLeg({
+      finishWork = Promise.resolve(),
+      streamAborted = false,
+      terminalError = false,
+      triggerAborted = () => false,
+      stopSource,
+      stoppedDueToBudgetExhaustion,
+      finishReason = "stop",
+    }: {
+      finishWork?: Promise<void>;
+      streamAborted?: boolean;
+      terminalError?: boolean;
+      triggerAborted?: () => boolean;
+      stopSource?: AgentStopSignalSource;
+      stoppedDueToBudgetExhaustion?: boolean;
+      finishReason?: string;
+    }) {
+      await finishWork;
+      const { outcome, requestCancelled } = cancellation!.terminalOutcome({
+        streamAborted,
+        terminalError,
+        triggerAborted: triggerAborted(),
+      });
+      reporting.captureTerminal(captureAgentCompletionAnalytics, {
+        ...shared,
+        outcome,
+        abortSource: resolveAgentAbortSource({
+          outcome,
+          stopSource,
+          stoppedDueToBudgetExhaustion,
+          requestCancelled,
+        }),
+        finishReason,
+        hasResponseContent: outcome === "success",
+        providerRecoveryAttempts: 1,
+        providerRecoverySucceeded: outcome === "success",
+        sandboxInfo: null,
+        chatLogger: undefined,
+        selectedModel: "auto",
+        configuredModelId: "synthetic/model",
+        abliteratedProviderSummary: undefined,
+      });
+    },
     /** The authoritative capture made after settleFinalChatUsage. */
     settleCost(costDollars: number) {
       reporting.captureCost(captureUsageCost, {
@@ -191,7 +253,10 @@ describe("Agent cancellation reporting", () => {
   });
 
   it("reports a stuck cancellation once, reserving the cost UUID for real settlement", async () => {
-    const run = setup();
+    const run = setup(async () => ({
+      usage_canceled_call_source: "provider_finish",
+      usage_canceled_call_provider_cost_dollars: 0.03,
+    }));
     run.cancellation.begin();
     await expireGrace(run.cancellation);
     await run.cancellation.finish();
@@ -201,6 +266,7 @@ describe("Agent cancellation reporting", () => {
         uuid: agentRunEventUuid(RUN_ID, "hackerai-agent_run"),
         properties: expect.objectContaining({
           terminal_reporting_source: "on_cancel",
+          usage_canceled_call_provider_cost_dollars: 0.03,
           outcome: "aborted",
           abort_source: "request_cancel",
         }),
@@ -217,6 +283,25 @@ describe("Agent cancellation reporting", () => {
         properties: expect.objectContaining({ cost_dollars: 0.1 }),
       }),
     ]);
+  });
+
+  it("keeps the hook alive for an outstanding debit even if the terminal flush returns immediately", async () => {
+    const run = setup();
+    run.cancellation.begin();
+    await expireGrace(run.cancellation);
+    const pending = Promise.withResolvers<void>();
+    const returned = jest.fn();
+    const done = run.cancellation.finish(() => pending.promise).then(returned);
+    await jest.advanceTimersByTimeAsync(200);
+    expect(returned).not.toHaveBeenCalled();
+    expect(run.sent("hackerai-agent_run")).toHaveLength(1);
+    run.settleCost(0.02);
+    pending.resolve();
+    await done;
+    expect(run.sent("hackerai-usage_cost")).toHaveLength(1);
+    expect(run.sent("hackerai-usage_cost")[0].properties.cost_dollars).toBe(
+      0.02,
+    );
   });
 
   it("waits for a cost that arrives while the hook is sending the terminal", async () => {
@@ -380,4 +465,172 @@ describe("Agent cancellation reporting", () => {
       }),
     ]);
   });
+});
+
+describe("Agent terminal outcome when cancellation races completion", () => {
+  /** onCancel's ordering: begin reporting, then wait for the run's finally. */
+  function cancel(run: ReturnType<typeof setup>, finishing: Promise<void>) {
+    run.cancellation.begin();
+    return run.cancellation.waitForRun(finishing);
+  }
+
+  /** The run's own finally after a canceled completion. */
+  async function runFinally(run: ReturnType<typeof setup>) {
+    run.reporting.finalize({ canceled: true });
+    await run.posthog.shutdown();
+  }
+
+  it.each([
+    ["onCancel has begun but the Trigger signal has not fired", false],
+    ["the Trigger signal has fired", true],
+  ])(
+    "reports an abort, not success, when cancellation arrives during finish work and %s",
+    async (_, signalFired) => {
+      const run = setup();
+      run.reporting.recordModelRecovery({
+        reason: "provider_api_error",
+        retryModel: "synthetic/fallback",
+      });
+      const finishWork = Promise.withResolvers<void>();
+      let triggerAborted = false;
+      // The SDK finished without an abort; finish work is still pending.
+      const finishing = run.finishLeg({
+        finishWork: finishWork.promise,
+        streamAborted: false,
+        triggerAborted: () => triggerAborted,
+      });
+      let settled: Promise<boolean> | undefined;
+      if (signalFired) triggerAborted = true;
+      else settled = cancel(run, finishing);
+      finishWork.resolve();
+      await finishing;
+      if (settled) await expect(settled).resolves.toBe(true);
+      await runFinally(run);
+
+      expect(run.sent("hackerai-agent_run")).toEqual([
+        expect.objectContaining({
+          properties: expect.objectContaining({
+            outcome: "aborted",
+            abort_source: "request_cancel",
+            provider_recovery_succeeded: false,
+            model_recovery_succeeded: false,
+          }),
+        }),
+      ]);
+      // A canceled reply is not a completed response for activation.
+      expect(run.sent("chat_response_completed")).toEqual([]);
+      expect(run.metadata).toMatchObject({
+        agentOutcome: "aborted",
+        agentOutcomeSource: "completion",
+        agentAbortSource: "request_cancel",
+        agentRecoverySucceeded: false,
+      });
+    },
+  );
+
+  it("keeps a success already captured when cancellation arrives afterwards", async () => {
+    const run = setup();
+    run.reporting.recordModelRecovery({
+      reason: "provider_api_error",
+      retryModel: "synthetic/fallback",
+    });
+    const finishing = run.finishLeg({});
+    await finishing;
+
+    await expect(cancel(run, finishing)).resolves.toBe(true);
+    await run.cancellation.finish();
+    await runFinally(run);
+
+    expect(run.sent("hackerai-agent_run")).toEqual([
+      expect.objectContaining({
+        properties: expect.objectContaining({
+          outcome: "success",
+          provider_recovery_succeeded: true,
+          model_recovery_succeeded: true,
+        }),
+      }),
+    ]);
+    expect(
+      run.sent("hackerai-agent_run")[0].properties.abort_source,
+    ).toBeUndefined();
+    expect(run.sent("chat_response_completed")).toHaveLength(1);
+    expect(run.metadata).toMatchObject({
+      agentOutcome: "success",
+      agentOutcomeSource: "completion",
+      agentRecoverySucceeded: true,
+    });
+    expect(run.metadata.agentAbortSource).toBeUndefined();
+  });
+
+  it("keeps a definitive provider error when cancellation arrives during finish work", async () => {
+    const run = setup();
+    const finishWork = Promise.withResolvers<void>();
+    const finishing = run.finishLeg({
+      finishWork: finishWork.promise,
+      terminalError: true,
+      finishReason: "error",
+    });
+    const settled = cancel(run, finishing);
+    finishWork.resolve();
+    await finishing;
+    await settled;
+    await runFinally(run);
+
+    const [event] = run.sent("hackerai-agent_run");
+    expect(event.properties).toMatchObject({
+      outcome: "error",
+      finish_reason: "error",
+    });
+    expect(event.properties.abort_source).toBeUndefined();
+    expect(run.metadata).toMatchObject({
+      agentOutcome: "error",
+      agentFinishReason: "error",
+    });
+    expect(run.metadata.agentAbortSource).toBeUndefined();
+  });
+
+  it.each([
+    [
+      "a budget stop",
+      { stoppedDueToBudgetExhaustion: true },
+      "budget_exhausted",
+      "stop",
+    ],
+    [
+      "a manual-resume local connection stop",
+      {
+        stopSource: "local_connection_lost" as const,
+        finishReason: LOCAL_CONNECTION_LOST_FINISH_REASON,
+      },
+      "unknown",
+      LOCAL_CONNECTION_LOST_FINISH_REASON,
+    ],
+  ])(
+    "keeps the abort source of %s when cancellation arrives during finish work",
+    async (_, leg, abortSource, finishReason) => {
+      const run = setup();
+      const finishWork = Promise.withResolvers<void>();
+      const finishing = run.finishLeg({
+        ...leg,
+        finishWork: finishWork.promise,
+        streamAborted: true,
+      });
+      const settled = cancel(run, finishing);
+      finishWork.resolve();
+      await finishing;
+      await settled;
+      await runFinally(run);
+
+      expect(run.sent("hackerai-agent_run")[0].properties).toMatchObject({
+        outcome: "aborted",
+        abort_source: abortSource,
+        finish_reason: finishReason,
+      });
+      expect(run.metadata).toMatchObject({
+        agentOutcome: "aborted",
+        agentAbortSource: abortSource,
+        agentFinishReason: finishReason,
+      });
+    },
+  );
 });

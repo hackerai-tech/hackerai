@@ -1739,6 +1739,7 @@ describe("Agent final usage settlement with an active goal", () => {
     const run = deductAccumulatedUsage({
       createAgentUsageLifecycle,
       observedUsageTracker: undefined,
+      observeUsageMeasurement: undefined,
       settleUsageAfterStep: noop,
       triggerLogger: { warn: noop },
       hasRecordedUsage: false,

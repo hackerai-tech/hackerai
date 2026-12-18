@@ -602,6 +602,8 @@ export function createAgentRunReporting(context: {
       canceled: boolean;
       /** A timed-out cancel hook can report the stop, but settlement may still finish. */
       terminalOnlyOnCancel?: true;
+      /** If settlement timed out, let it report until the last pre-shutdown drain. */
+      drainSettlement?: () => Promise<void>;
       triggerCostDollars?: number;
       triggerDurationMs?: number;
       /** Legacy: provider-reported cost only; excludes estimates and retries. */
@@ -725,13 +727,7 @@ export function createAgentRunReporting(context: {
         recoveryHistory(),
         outcome,
       );
-      for (const event of [
-        "hackerai-agent_run",
-        "hackerai-usage_cost",
-      ] as const) {
-        // An incomplete cost would claim the UUID of a real, late settlement.
-        if (snapshot.terminalOnlyOnCancel && event === "hackerai-usage_cost")
-          continue;
+      const fill = (event: "hackerai-agent_run" | "hackerai-usage_cost") => {
         once(
           event,
           () =>
@@ -742,6 +738,11 @@ export function createAgentRunReporting(context: {
               properties: {
                 ...properties,
                 ...(event === "hackerai-agent_run" && {
+                  // The hook must leave the cost UUID free for a late settlement.
+                  ...(snapshot.terminalOnlyOnCancel &&
+                  snapshot.usageMeasurement?.usage_canceled_call_source
+                    ? snapshot.usageMeasurement
+                    : {}),
                   ...(generalDelegationAvailable && {
                     subagent_available: true,
                   }),
@@ -792,7 +793,24 @@ export function createAgentRunReporting(context: {
             }),
           undefined,
         );
+      };
+      fill("hackerai-agent_run");
+      // An incomplete cost would claim the UUID of a real, late settlement.
+      if (snapshot.terminalOnlyOnCancel) return;
+      const drain = snapshot.drainSettlement;
+      if (!drain) {
+        fill("hackerai-usage_cost");
+        return;
       }
+      // The terminal is already queued; settlement may still record the cost.
+      return async () => {
+        try {
+          await drain();
+        } catch {
+          // The incomplete record below still fills a missing cost.
+        }
+        fill("hackerai-usage_cost");
+      };
     },
   };
 }

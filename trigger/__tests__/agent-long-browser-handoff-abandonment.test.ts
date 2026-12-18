@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { createAgentCancellationReporting } from "@/lib/analytics/agent-cancellation-reporting";
 import { finishAgentBudgetTurn } from "@/lib/chat/agent-budget-handoff";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
 import { LocalConnectionLostError } from "@/lib/chat/local-connection-stop";
@@ -28,6 +29,10 @@ const text = (node: ts.Node) => node.getText(source);
 const declares = (statement: ts.Statement, name: string) =>
   ts.isVariableStatement(statement) &&
   statement.declarationList.declarations.some((d) => text(d.name) === name);
+const calls = (statement: ts.Statement, callee: string) =>
+  ts.isExpressionStatement(statement) &&
+  ts.isCallExpression(statement.expression) &&
+  text(statement.expression.expression) === callee;
 
 let stopSetup: ts.Statement[] | undefined;
 let abandonCallback: ts.Expression | undefined;
@@ -53,10 +58,13 @@ function visit(node: ts.Node) {
       )
         budgetSetup.push(statement);
     }
-    // Main and retry finalization: first stop check through billing settlement.
+    // Main and retry finalization: first stop check through the terminal
+    // outcome, ending before the completion analytics capture.
     for (const marker of ["finalManualResume", "manualResume"]) {
       const from = statements.findIndex((s) => declares(s, marker));
-      const to = statements.findIndex((s) => declares(s, "outcome"));
+      const to = statements.findIndex((s) =>
+        calls(s, "runReporting.captureTerminal"),
+      );
       if (from >= 0 && to > from)
         finalizations[marker] = statements.slice(from, to);
     }
@@ -130,7 +138,7 @@ function startRun() {
   return { ...setup, trigger, onAbandoned };
 }
 
-/** Run one finalization's stop check, settlement and restore with stubs. */
+/** Run one finalization's stop check, settlement, restore and outcome. */
 async function finalize(
   marker: "finalManualResume" | "manualResume",
   run: ReturnType<typeof startRun>,
@@ -194,18 +202,23 @@ async function finalize(
     userId: "user-test",
     mode: "agent",
     ctx: { run: { id: "run-test" } },
+    observeUsageMeasurement: undefined,
+    cancellationReporting: createAgentCancellationReporting({
+      posthog: null,
+      reporting: { finalize: jest.fn() },
+    }),
   };
-  const result = await compile(
+  const result = (await compile(
     `return (async () => {
        let ${aborted} = false;
        ${budgetSetup.map(text).join("\n")}
        ${statements.map(text).join("\n")}
-       return ${aborted};
+       return { aborted: ${aborted}, outcome };
      })();`,
     Object.keys(dependencies),
-  )(...Object.values(dependencies));
+  )(...Object.values(dependencies))) as { aborted: boolean; outcome: string };
   return {
-    aborted: result as boolean,
+    ...result,
     state,
     deductAccumulatedUsage,
     dependencies,
@@ -281,6 +294,7 @@ describe("a committed parent handoff abandonment in the worker", () => {
       const result = await finalize(marker, run);
       expect(result.deductAccumulatedUsage).toHaveBeenCalledTimes(1);
       expect(result.aborted).toBe(true);
+      expect(result.outcome).toBe("aborted");
       expect(result.dependencies.writer.write).not.toHaveBeenCalled();
       // A concurrent usage-limit reason cannot replace the manual boundary.
       expect(result.state.streamFinishReason).toBe("browser-handoff-abandoned");

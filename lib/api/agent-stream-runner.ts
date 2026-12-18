@@ -74,6 +74,7 @@ import {
   CompactionModelPolicy,
   MAX_CONTEXT_SUMMARY_INPUT_TOKENS,
 } from "@/lib/chat/summarization/compaction-policy";
+import type { createAgentCancellationUsage } from "@/lib/analytics/agent-cancellation-usage";
 import type { FlashAgentStart } from "@/lib/ai/flash-agent-start";
 import { withProviderModelHistory } from "@/lib/ai/provider-model-history";
 import { getProviderRequestMediaCounts } from "@/lib/ai/provider-request-media";
@@ -1087,6 +1088,7 @@ const reportContextPressure = (
 // ---------------------------------------------------------------------------
 
 export type AgentStreamContext = {
+  cancellationUsage?: ReturnType<typeof createAgentCancellationUsage>;
   flashStart?: FlashAgentStart;
   runtimeCheckpoint?: import("@/lib/chat/agent-runtime-checkpoint").AgentRuntimeCheckpoint;
   /** Agent only: asks the model to deliver files and report before a stop. */
@@ -1232,6 +1234,7 @@ export async function createAgentStream(
   ctx: AgentStreamContext,
   state: AgentStreamState,
 ) {
+  const usageLeg = ctx.cancellationUsage?.beginLeg();
   const reportMemoryActivity = (activity: AgentMemoryActivity) => {
     try {
       ctx.onMemoryActivity?.(activity);
@@ -1477,10 +1480,11 @@ export async function createAgentStream(
         ctx.mode === "agent" && stepIndex === 0 ? ctx.flashStart : undefined;
       const withHistory = start?.wrap ?? withProviderModelHistory;
       const historyModel =
-        ctx.chatLogger || countMaxAdapterCalls || start
+        ctx.chatLogger || countMaxAdapterCalls || start || usageLeg
           ? withHistory(attemptModel, {
               configured: activeStepModelName,
               generationStep: stepIndex + 1,
+              observeUsage: usageLeg?.observeUsage,
               onStart: (entry) => {
                 ctx.chatLogger?.recordProviderModelCall(entry);
                 if (countMaxAdapterCalls && !abortSignal.aborted) {
@@ -4586,6 +4590,7 @@ export async function createAgentStream(
           usage as Parameters<typeof ctx.usageTracker.accumulateStep>[0],
           stepAccountingModel,
         );
+        usageLeg?.stepRecorded();
         state.lastStepInputTokens = reportedInputTokens ?? 0;
         if (reportedInputTokens) {
           state.ctxUsage = {
