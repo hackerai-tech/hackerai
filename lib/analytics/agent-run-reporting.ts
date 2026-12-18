@@ -312,6 +312,8 @@ export function createAgentRunReporting(context: {
    * COMPLETED only means orchestration settled; these describe the Agent.
    */
   setRunMetadata?: (key: string, value: AgentRunMetadataValue) => void;
+  /** Called after each run event is enqueued, so cancellation can send it. */
+  onCaptured?: () => void;
 }) {
   let stage: FailureStage = "setup";
   let agentModelContextFlag: AgentModelContextFlag = AGENT_MODEL_CONTEXT_FLAG;
@@ -355,6 +357,12 @@ export function createAgentRunReporting(context: {
     } catch {
       // A failed analytics enqueue must not turn a settled run into a failure.
       // Leave this event eligible for the outer fallback.
+      return;
+    }
+    try {
+      context.onCaptured?.();
+    } catch {
+      // Delivery scheduling cannot undo an enqueued report.
     }
   }
 
@@ -592,6 +600,8 @@ export function createAgentRunReporting(context: {
     /** Fill missing reports without changing outcomes, settlement or capture identity. */
     finalize(snapshot: {
       canceled: boolean;
+      /** A timed-out cancel hook can report the stop, but settlement may still finish. */
+      terminalOnlyOnCancel?: true;
       triggerCostDollars?: number;
       triggerDurationMs?: number;
       /** Legacy: provider-reported cost only; excludes estimates and retries. */
@@ -626,7 +636,7 @@ export function createAgentRunReporting(context: {
                   ? "unknown"
                   : "request_cancel"))
           : undefined;
-      if (!terminalOutcome)
+      if (!terminalOutcome && !snapshot.terminalOnlyOnCancel)
         setTerminalMetadata("run_finally", outcome, finishReason, abortSource);
       if (!context.posthog) return;
       const costRecorded = settlementCostCaptured;
@@ -689,7 +699,9 @@ export function createAgentRunReporting(context: {
         terminal_reporting_version: 1,
         run_metadata_version: 1,
         is_auto_continue: context.isAutoContinue ?? null,
-        terminal_reporting_source: "run_finally",
+        terminal_reporting_source: snapshot.terminalOnlyOnCancel
+          ? "on_cancel"
+          : "run_finally",
         failure_stage: failure?.stage ?? stage,
         failure_category: failure?.category ?? "missing_finalization",
         failure_kind:
@@ -717,6 +729,9 @@ export function createAgentRunReporting(context: {
         "hackerai-agent_run",
         "hackerai-usage_cost",
       ] as const) {
+        // An incomplete cost would claim the UUID of a real, late settlement.
+        if (snapshot.terminalOnlyOnCancel && event === "hackerai-usage_cost")
+          continue;
         once(
           event,
           () =>
@@ -781,3 +796,5 @@ export function createAgentRunReporting(context: {
     },
   };
 }
+
+export type AgentRunReporting = ReturnType<typeof createAgentRunReporting>;
