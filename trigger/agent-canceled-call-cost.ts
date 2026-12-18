@@ -1,4 +1,4 @@
-import { idempotencyKeys, logger, task } from "@trigger.dev/sdk";
+import { idempotencyKeys, logger, task, TriggerClient } from "@trigger.dev/sdk";
 import PostHogClient from "@/app/posthog";
 import {
   collectCanceledCallCost,
@@ -7,12 +7,13 @@ import {
 } from "@/lib/analytics/agent-canceled-call-cost";
 
 const MAX_ATTEMPTS = 3;
+const TASK_ID = "agent-canceled-call-cost";
 
 // OpenRouter can return 404 for a canceled generation for about a second after
 // cancellation. Look it up later, off the worker's cleanup path.
 export const canceledCallCostTask = task({
-  id: "agent-canceled-call-cost",
-  queue: { name: "agent-canceled-call-cost", concurrencyLimit: 4 },
+  id: TASK_ID,
+  queue: { name: TASK_ID, concurrencyLimit: 4 },
   machine: { preset: "micro" },
   maxDuration: 20,
   retry: {
@@ -45,21 +46,25 @@ export const canceledCallCostTask = task({
   },
 });
 
+// Trigger cancels delayed children with the Agent. Detach live lookups and
+// pin the deployment explicitly. Only dashboard tests need the parent context
+// because the SDK would otherwise turn their lookups into ordinary runs.
 export async function enqueueCanceledCallCostRecovery(
   payload: CanceledCallCostRecovery,
+  parent: { isTest: boolean },
 ) {
   if (!isCanceledCallCostRecovery(payload)) return;
-  return canceledCallCostTask.trigger(payload, {
+  const idempotencyKey = await idempotencyKeys.create(
+    [TASK_ID, payload.trigger_run_id, payload.generation_id],
+    { scope: "global" },
+  );
+  const client = new TriggerClient({ inheritContext: parent.isTest });
+  return client.tasks.trigger<typeof canceledCallCostTask>(TASK_ID, payload, {
+    queue: TASK_ID,
     delay: "10s",
     ttl: "5m",
-    idempotencyKey: await idempotencyKeys.create(
-      [
-        "agent-canceled-call-cost",
-        payload.trigger_run_id,
-        payload.generation_id,
-      ],
-      { scope: "global" },
-    ),
+    idempotencyKey,
     idempotencyKeyTTL: "1d",
+    version: process.env.TRIGGER_VERSION,
   });
 }

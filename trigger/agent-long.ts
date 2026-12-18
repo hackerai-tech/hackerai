@@ -2025,14 +2025,17 @@ export const agentLongTask = task({
     const cancellationUsage = createAgentCancellationUsage({
       runId: ctx.run.id,
       requestRecovery: (generationId) =>
-        enqueueCanceledCallCostRecovery({
-          trigger_run_id: ctx.run.id,
-          generation_id: generationId,
-          user_id: userId,
-          chat_id: chatId,
-          subscription,
-          endpoint,
-        }),
+        enqueueCanceledCallCostRecovery(
+          {
+            trigger_run_id: ctx.run.id,
+            generation_id: generationId,
+            user_id: userId,
+            chat_id: chatId,
+            subscription,
+            endpoint,
+          },
+          ctx.run,
+        ),
     });
     let observedUsageTracker: UsageTracker | undefined;
     let settleCanceledUsage: CancelUsage | undefined;
