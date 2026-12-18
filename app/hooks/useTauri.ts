@@ -199,33 +199,6 @@ export async function navigateToAuth(
   window.location.href = resolvedPath;
 }
 
-/**
- * Get the local command execution server info (port + auth token).
- * Returns null if not in Tauri or server not started.
- */
-export async function getCmdServerInfo(): Promise<{
-  port: number;
-  token: string;
-} | null> {
-  if (!detectTauri()) {
-    return null;
-  }
-
-  try {
-    const { invoke } = await import("@tauri-apps/api/core");
-    const info = await invoke<{
-      port: number;
-      token: string;
-    }>("get_cmd_server_info");
-    if (info.port > 0 && info.token) {
-      return info;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 export type LocalFileMetadata = {
   path: string;
   name: string;
