@@ -1,4 +1,4 @@
-import { getCompactionSections } from "./structured-summary";
+import { countMissingCompactionSections } from "./structured-summary";
 import { randomUUID } from "node:crypto";
 import {
   INFERENCE_CYBER_FLAG,
@@ -115,10 +115,7 @@ function compactionProviderFailure(
 
 // Missing sections catch plain refusal prose; headings cannot prove fidelity.
 export function hasStructuredCompactionSummary(text: string, mode: ChatMode) {
-  const sections = getCompactionSections(mode);
-  return sections.every((section) =>
-    text.split("\n").some((line) => line.trim() === `## ${section}`),
-  );
+  return countMissingCompactionSections(text, mode) === 0;
 }
 
 /** Kept in AgentStreamState so provider retries and repeated compactions share assignment. */

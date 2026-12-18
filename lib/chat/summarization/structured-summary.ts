@@ -55,6 +55,14 @@ const sectionsFor = (mode: ChatMode) =>
 export const getCompactionSections = (mode: ChatMode) =>
   Object.keys(sectionsFor(mode));
 
+/** Required headings with no exact `## Section` line, ignoring surrounding whitespace. */
+export function countMissingCompactionSections(text: string, mode: ChatMode) {
+  const lines = new Set(text.split("\n").map((line) => line.trim()));
+  return getCompactionSections(mode).filter(
+    (section) => !lines.has(`## ${section}`),
+  ).length;
+}
+
 export const getCompactionResponseFormat = (mode: ChatMode) => ({
   type: "json_schema",
   json_schema: {

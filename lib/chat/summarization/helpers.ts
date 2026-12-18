@@ -1,5 +1,6 @@
 import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
 import {
+  countMissingCompactionSections,
   getStructuredCompactionPrompt,
   renderStructuredCompaction,
 } from "./structured-summary";
@@ -43,7 +44,10 @@ import {
 } from "./prompts";
 import { buildTodoContext } from "../todo-context";
 import type { RetainedTailMetadata } from "./retained-tail";
-import { InvalidCompactionSummaryError } from "./startup-compaction";
+import {
+  InvalidCompactionSummaryError,
+  markCompactionStreamError,
+} from "./startup-compaction";
 import { extractOpenRouterMetadata } from "@/lib/api/openrouter-metadata";
 import { getProviderUsageRawModelCost } from "@/lib/provider-usage-cost";
 import { isValidTokenCount } from "@/lib/token-usage";
@@ -933,7 +937,7 @@ export const generateSummaryText = async (
       return step;
     } catch (error) {
       // The SDK can reject with NoOutputGeneratedError after a provider error.
-      throw streamError ?? error;
+      throw markCompactionStreamError(streamError ?? error);
     }
   };
   const result = await generate();
@@ -992,7 +996,7 @@ export const generateSummaryText = async (
   ) {
     generationOptions?.onDiscardedUsage?.(usage);
     abortSignal?.throwIfAborted();
-    if (streamError != null) throw streamError;
+    if (streamError != null) throw markCompactionStreamError(streamError);
     const reason = !result.text.trim()
       ? usage.reasoningTokens && usage.reasoningTokens > 0
         ? "reasoning_only"
@@ -1003,6 +1007,9 @@ export const generateSummaryText = async (
     throw new InvalidCompactionSummaryError(
       reason,
       reason === "missing_sections" ? structured?.failureKind : undefined,
+      reason === "missing_sections" && !structured
+        ? countMissingCompactionSections(result.text, mode)
+        : undefined,
     );
   }
   return { text: summaryText, usage };

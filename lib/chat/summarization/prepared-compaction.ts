@@ -2,7 +2,11 @@ import type { ModelMessage } from "ai";
 import { historyDigest } from "@/lib/chat/model-history";
 import { isValidTokenCount } from "@/lib/token-usage";
 import type { SummarizationUsage } from "./helpers";
-import { isCompactionTimeout } from "./startup-compaction";
+import {
+  compactionFailureReason,
+  InvalidCompactionSummaryError,
+  type CompactionFailureReason,
+} from "./startup-compaction";
 
 /** Prepare only in the last stretch before the paid 480K rolling threshold. */
 export const PREPARED_COMPACTION_MIN_INPUT_TOKENS = 440_000;
@@ -24,6 +28,9 @@ export type PreparedCompactionReceipt = {
   preparationMs?: number;
   /** The failed request hit its provider deadline. */
   timeoutSource?: "provider";
+  failureReason?: CompactionFailureReason;
+  /** Only with missing_sections. */
+  missingHeadingCount?: number;
 };
 export type GeneratePreparedSummary = (
   signal: AbortSignal,
@@ -101,8 +108,10 @@ export class PreparedRollingCompaction {
   private settled: Promise<void> = Promise.resolve();
   private summary: PreparedSummary | undefined;
   private usage: SummarizationUsage | undefined;
-  private failed = false;
-  private providerTimedOut = false;
+  private failure?: {
+    failureReason: CompactionFailureReason;
+    missingHeadingCount?: number;
+  };
   /** `generate` was invoked, so its prompt assignment was exposed. */
   private generated = false;
   private preparationMs: number | undefined;
@@ -137,8 +146,15 @@ export class PreparedRollingCompaction {
         if (!controller.signal.aborted) this.summary = result;
       } catch (error) {
         if (!controller.signal.aborted) {
-          this.failed = true;
-          this.providerTimedOut = isCompactionTimeout(error);
+          const failureReason = compactionFailureReason(error);
+          this.failure = {
+            failureReason,
+            ...(failureReason === "missing_sections" &&
+              error instanceof InvalidCompactionSummaryError &&
+              error.missingHeadingCount !== undefined && {
+                missingHeadingCount: error.missingHeadingCount,
+              }),
+          };
         }
       } finally {
         this.preparationMs = Date.now() - startedAt;
@@ -210,7 +226,7 @@ export class PreparedRollingCompaction {
     if (this.parentSignal.aborted || signal.aborted)
       return { outcome: "cancelled" };
     if (this.summary) return { summary: this.summary };
-    return { outcome: this.failed ? "failed" : "cancelled" };
+    return { outcome: this.failure ? "failed" : "cancelled" };
   }
 
   /** Stops an unneeded request before foreground work starts. */
@@ -240,7 +256,10 @@ export class PreparedRollingCompaction {
           ...(this.generated &&
             this.promptVariant && { promptVariant: this.promptVariant }),
           ...(outcome === "failed" &&
-            this.providerTimedOut && { timeoutSource: "provider" as const }),
+            this.failure?.failureReason === "timeout" && {
+              timeoutSource: "provider" as const,
+            }),
+          ...(outcome === "failed" && this.failure),
           required,
           blockingMs: Math.max(0, Math.round(blockingMs)),
           ...(this.usage && { usage: this.usage }),
@@ -260,7 +279,7 @@ export class PreparedRollingCompaction {
     return this.finish(
       reason === "cancel" || this.parentSignal.aborted
         ? "cancelled"
-        : this.failed
+        : this.failure
           ? "failed"
           : "unused",
       { required: false, blockingMs: 0 },
