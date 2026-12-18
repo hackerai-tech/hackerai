@@ -4,6 +4,7 @@ import { ChatSDKError } from "@/lib/errors";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import {
   getBudgetLimits,
+  getMaxMonthlyCredits,
   getMonthlyBucketKey,
 } from "@/lib/rate-limit/token-bucket";
 import { limitPaidBucket } from "@/lib/rate-limit/paid-bucket";
@@ -29,6 +30,9 @@ export async function GET(req: NextRequest) {
       getMonthlyBucketKey(userId, subscription),
       getBudgetLimits(subscription).monthly,
       0,
+      undefined,
+      false,
+      getMaxMonthlyCredits(subscription),
     );
     const status = await getPaidDailyFreeAllowanceStatus({
       userId,

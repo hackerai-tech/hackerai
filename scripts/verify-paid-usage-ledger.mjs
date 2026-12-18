@@ -34,6 +34,14 @@ const stashTierChangeLua = script(
   bucketSource,
   "STASH_TIER_CHANGE_BUCKET_SCRIPT",
 );
+const restoreAnnualLua = script(
+  bucketSource,
+  "RESTORE_ANNUAL_ALLOWANCE_SCHEDULE_SCRIPT",
+);
+const applyTierChangeLua = script(
+  bucketSource,
+  "APPLY_TIER_CHANGE_BUCKET_SCRIPT",
+);
 const seatDebtLua = script(bucketSource, "APPLY_TEAM_SEAT_DEBT_SCRIPT");
 const directory = mkdtempSync(join(tmpdir(), "paid-ledger-"));
 const socket = join(directory, "redis.sock");
@@ -428,6 +436,151 @@ try {
         200000,
       ]);
       assert.equal(limit("proration", start + day)[1], 0);
+    },
+  );
+  await check(
+    "$29 Pro allocation is honored while unallocated and $25 Pro buckets fail closed at $25",
+    () => {
+      const limitPro = (key, at, debit = 0) =>
+        evalLua(limitLua, key, [250000, 30 * day, at, debit, 0, "", 290000]);
+
+      // Legacy/missing Pro bucket without cycleAllocation fails closed at $25 (250k), never $29.
+      assert.deepEqual(limitPro("pro-unallocated", start, 10000), [
+        1,
+        240000,
+        start + 30 * day,
+        250000,
+      ]);
+
+      // Verified $29/mo Pro paid reset receives full 290k and stays 290k across debits & holds.
+      evalLua(paidLua, "pro-29", [
+        290000,
+        290000,
+        290000,
+        start,
+        start,
+        35 * 86400,
+        start,
+        "sub_pro29",
+        "in_pro29",
+        start + 30 * day,
+      ]);
+      assert.deepEqual(limitPro("pro-29", start + day, 15000), [
+        1,
+        275000,
+        start + 30 * day,
+        290000,
+      ]);
+
+      // Delinquency hold preserves remaining $29 balance (> $25) without truncating to $25.
+      assert.deepEqual(
+        evalLua(holdLua, "pro-29", [
+          290000,
+          start + 2 * day,
+          start + 2 * day,
+          35 * 86400,
+          "sub_pro29",
+          "in_pro29_fail",
+          250000,
+        ]),
+        [1, 275000, 290000],
+      );
+
+      // Switching a $29/mo Pro bucket to annual keeps $29 for the paid month, then steps down to $25 on refill.
+      evalLua(paidLua, "pro-29-to-annual", [
+        290000,
+        290000,
+        290000,
+        start,
+        start,
+        35 * 86400,
+        start,
+        "sub_pro29_ann",
+        "in_pro29_m1",
+        start + 30 * day,
+      ]);
+      assert.equal(
+        evalLua(restoreAnnualLua, "pro-29-to-annual", [
+          "sub_pro29_ann",
+          "in_pro29_ann",
+          start + 5 * day,
+          start + 30 * day,
+          30 * day,
+          250000,
+          290000,
+          250000,
+        ]),
+        "applied",
+      );
+      assert.equal(
+        limitPro("pro-29-to-annual", start + 10 * day, 20000)[3],
+        290000,
+      );
+      assert.deepEqual(limitPro("pro-29-to-annual", start + 30 * day, 0), [
+        1,
+        250000,
+        start + 60 * day,
+        250000,
+      ]);
+
+      // Pre-deploy migrated Pro bucket with cycleTierMax=250k still matches annual restore.
+      evalLua(initLua, "pro-legacy-migrated", [
+        180000,
+        250000,
+        250000,
+        start,
+        start,
+        35 * 86400,
+        start + 20 * day,
+      ]);
+      command("HSET", "pro-legacy-migrated", "tierChangeConsumedOffset", 0);
+      command("SET", "pro-legacy-migrated:completed", "1");
+      assert.equal(
+        command(
+          "EVAL",
+          restoreAnnualLua,
+          2,
+          "pro-legacy-migrated",
+          "pro-legacy-migrated:completed",
+          "sub_legacy",
+          "in_ann",
+          start + 5 * day,
+          start + 30 * day,
+          30 * day,
+          250000,
+          290000,
+          250000,
+        ),
+        "applied",
+      );
+
+      // Provisional unallocated Pro bucket computes consumed against 250k default, not 290k ceiling.
+      limitPro("pro-provisional", start, 10000);
+      command("SET", "pro-provisional:stash", "claim-1");
+      command("SET", "pro-provisional:claim", "claim-1");
+      assert.deepEqual(
+        command(
+          "EVAL",
+          applyTierChangeLua,
+          4,
+          "pro-provisional",
+          "pro-provisional:stash",
+          "pro-provisional:claim",
+          "pro-provisional:completed",
+          "claim-1",
+          200000,
+          290000,
+          290000,
+          start,
+          start,
+          30 * 86400,
+          35 * 86400,
+          start + 30 * day,
+          90000,
+          250000,
+        ),
+        [1, 190000],
+      );
     },
   );
   console.log(`${cases} real Redis ledger scenarios passed`);

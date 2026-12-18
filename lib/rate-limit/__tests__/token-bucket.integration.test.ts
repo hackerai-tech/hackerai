@@ -1488,7 +1488,7 @@ describe("token-bucket async functions", () => {
         [
           250_000,
           250_000,
-          250_000,
+          290_000,
           expect.any(Number),
           expect.any(Number),
           30 * 24 * 60 * 60,
@@ -1513,7 +1513,7 @@ describe("token-bucket async functions", () => {
           [
             250_000,
             250_000,
-            250_000,
+            290_000,
             nowSeconds * 1000,
             (periodEndSeconds - 30 * 24 * 60 * 60) * 1000,
             32 * 24 * 60 * 60,
@@ -1536,7 +1536,27 @@ describe("token-bucket async functions", () => {
         [
           200_000,
           200_000,
-          250_000,
+          290_000,
+          expect.any(Number),
+          expect.any(Number),
+          30 * 24 * 60 * 60,
+          0,
+        ],
+      );
+    });
+
+    it("initializes a $29 Pro cycle allocation up to the Pro ceiling while keeping the default at $25", async () => {
+      const { resetRateLimitBuckets } = getIsolatedModule();
+
+      await resetRateLimitBuckets("user-123", "pro", undefined, 290_000);
+
+      expect(mockEvalFn).toHaveBeenCalledWith(
+        expect.any(String),
+        ["usage:monthly:user-123:pro"],
+        [
+          290_000,
+          290_000,
+          290_000,
           expect.any(Number),
           expect.any(Number),
           30 * 24 * 60 * 60,
@@ -1561,7 +1581,7 @@ describe("token-bucket async functions", () => {
           [
             250_000,
             250_000,
-            250_000,
+            290_000,
             nowSeconds * 1000,
             nowSeconds * 1000,
             30 * 24 * 60 * 60,
@@ -1621,12 +1641,13 @@ describe("token-bucket async functions", () => {
           expect.stringContaining('"billingTransitionType", "payment_failed"'),
           ["usage:monthly:user-past-due:pro"],
           [
-            250_000,
+            290_000,
             transition.occurredAtMs,
             nowMs,
             35 * 24 * 60 * 60,
             transition.subscriptionId,
             transition.invoiceId,
+            250_000,
           ],
         );
       } finally {
@@ -1713,7 +1734,7 @@ describe("token-bucket async functions", () => {
           [
             200_000,
             200_000,
-            250_000,
+            290_000,
             nowSeconds * 1000,
             (periodEndSeconds - 30 * 24 * 60 * 60) * 1000,
             31 * 24 * 60 * 60,
@@ -1794,6 +1815,7 @@ describe("token-bucket async functions", () => {
           transition.replacedPeriodEndMs,
           30 * 24 * 60 * 60 * 1000,
           250_000,
+          290_000,
           250_000,
         ],
       );
@@ -1821,7 +1843,7 @@ describe("token-bucket async functions", () => {
       ]);
       // The scheduled annual allocation never exceeds the tier allowance.
       expect((mockEvalFn.mock.calls[0][2] as unknown[]).slice(5)).toEqual([
-        600_000, 600_000,
+        600_000, 600_000, 600_000,
       ]);
     });
 
@@ -1836,7 +1858,7 @@ describe("token-bucket async functions", () => {
         }),
       ).resolves.toBe("recorded");
       expect((mockEvalFn.mock.calls[0][2] as unknown[]).slice(5)).toEqual([
-        200_000, 250_000,
+        200_000, 290_000, 250_000,
       ]);
     });
 
@@ -1904,7 +1926,7 @@ describe("token-bucket async functions", () => {
       expect(mockEvalFn).toHaveBeenCalledWith(
         expect.stringContaining('"HSET"'),
         ["usage:monthly:user-123:pro"],
-        expect.arrayContaining([200_000, 200_000, 250_000]),
+        expect.arrayContaining([200_000, 200_000, 290_000]),
       );
     });
 
@@ -1932,7 +1954,7 @@ describe("token-bucket async functions", () => {
       expect(mockEvalFn).toHaveBeenCalledWith(
         expect.any(String),
         ["usage:monthly:user-123:pro"],
-        [200_000, 250_000, -1],
+        [200_000, 290_000, -1, 250_000],
       );
     });
 

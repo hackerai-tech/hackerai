@@ -508,7 +508,7 @@ async function sameTierMonthlyToAnnualTransition({
   return {
     replacedPeriodEndMs: replaced.replacedPeriodEndMs,
     creditedInvoiceId: replaced.creditedInvoiceId,
-    cycleAllocationPoints: includedUsagePointsForStripePrice(annualPrice.id),
+    cycleAllocationPoints: includedUsagePointsForStripePrice(annualPrice),
   };
 }
 
@@ -1706,9 +1706,8 @@ async function handleInvoicePaid(
     });
   }
 
-  const includedUsagePoints = includedUsagePointsForStripePrice(
-    entitlementPrice?.id,
-  );
+  const includedUsagePoints =
+    includedUsagePointsForStripePrice(entitlementPrice);
   const annualTransition =
     resetMode.mode === "subscription_update_proration"
       ? await sameTierMonthlyToAnnualTransition({
@@ -3071,7 +3070,7 @@ async function handleSubscriptionUpdated(
       latestInvoiceId ??
       `subscription:${subscription.id}:${currentTier}:${subscriptionCurrentPeriodEndSeconds(subscription) ?? "unknown"}`;
     const previousIncludedUsagePoints = includedUsagePointsForStripePrice(
-      typeof previousPriceId === "string" ? previousPriceId : undefined,
+      previousItems?.data?.[0]?.price,
     );
     await Promise.all(
       userIds.map((uid) =>
@@ -3092,9 +3091,7 @@ async function handleSubscriptionUpdated(
         userIds,
         tier: currentTier,
         subscription,
-        includedUsagePoints: includedUsagePointsForStripePrice(
-          currentPrice?.id,
-        ),
+        includedUsagePoints: includedUsagePointsForStripePrice(currentPrice),
         subscriptionId: subscription.id,
         transitionId: paidTierChangeInvoice.id,
         effectiveChangeAtMs: invoicePaidAtMs(paidTierChangeInvoice),
