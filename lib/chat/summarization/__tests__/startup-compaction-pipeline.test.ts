@@ -45,8 +45,11 @@ const { createOpenRouterPatchFetch } =
   jest.requireActual<typeof import("@/lib/ai/providers")>("@/lib/ai/providers");
 const { CompactionModelPolicy } =
   require("../compaction-policy") as typeof import("../compaction-policy");
-const { AGENT_SUMMARIZATION_PROMPT, ASK_SUMMARIZATION_PROMPT } =
-  require("../prompts") as typeof import("../prompts");
+const {
+  AGENT_SUMMARIZATION_PROMPT,
+  ASK_SUMMARIZATION_PROMPT,
+  INCREMENTAL_SUMMARIZATION_INSTRUCTIONS,
+} = require("../prompts") as typeof import("../prompts");
 const {
   checkAndSummarizeIfNeeded,
   compactModelMessagesInRun,
@@ -487,6 +490,50 @@ describe("startup compaction through the real AI SDK", () => {
       expect(
         cacheAlignedPrefix.providerOptions.openrouter.provider.order,
       ).toEqual(foreground.provider.order);
+      // Exercise both instructions through SDK serialization and the fetch patch.
+      const prepare = (
+        promptVariant: "control" | "concise",
+        mode: "agent" | "ask" = "agent",
+      ) =>
+        generatePreparedRollingSummary({
+          prefix: cacheAlignedPrefix,
+          warmProvider,
+          mode,
+          hasExistingSummary: true,
+          abortSignal: new AbortController().signal,
+          onDiscardedUsage: jest.fn(),
+          promptVariant,
+        });
+      await prepare("control");
+      await prepare("concise");
+      const [, , control, concise] = payloads;
+      const instruction = concise.messages.at(-1);
+      expect(concise).toEqual({
+        ...control,
+        messages: [...control.messages.slice(0, -1), instruction],
+      });
+      const textOf = (message: { content: string | { text: string }[] }) =>
+        typeof message.content === "string"
+          ? message.content
+          : message.content.map((part) => part.text).join("");
+      expect(textOf(control.messages.at(-1))).toContain(
+        AGENT_SUMMARIZATION_PROMPT,
+      );
+      const text = textOf(instruction);
+      expect(text).toContain(INCREMENTAL_SUMMARIZATION_INSTRUCTIONS);
+      expect(text).not.toMatch(/ANALYSIS PHASE|EXAMPLE OUTPUT/);
+      expect(text.match(/^## .+$/gm)).toEqual([
+        ...new Set(AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)),
+      ]);
+      // Ask still requests its own format and rejects the Agent fixture.
+      const { InvalidCompactionSummaryError } =
+        require("../startup-compaction") as typeof import("../startup-compaction");
+      await expect(prepare("concise", "ask")).rejects.toBeInstanceOf(
+        InvalidCompactionSummaryError,
+      );
+      expect(textOf(payloads[4].messages.at(-1))).toContain(
+        ASK_SUMMARIZATION_PROMPT,
+      );
       expect(recordEvent).not.toHaveBeenCalled();
     },
   );

@@ -1,6 +1,8 @@
 import {
   exposePreparedCompaction,
+  exposePreparedPrompt,
   getPreparedCompactionVariant,
+  getPreparedPromptVariant,
   getPreparationPolicy,
   reportPreparedCompaction,
 } from "../prepared-compaction";
@@ -123,6 +125,46 @@ it("counts a deferred opportunity once per flag and distinguishes no request fro
     ["predictive", false, 0],
     ["predictive", true, null],
   ]);
+});
+
+it("assigns the checkpoint instruction silently and attributes it only when the caller says it started", async () => {
+  assignment.mockResolvedValueOnce("concise").mockResolvedValueOnce("other");
+  expect(await getPreparedPromptVariant("sample", "pro")).toBe("concise");
+  expect(await getPreparedPromptVariant("sample", "pro")).toBeUndefined();
+  expect(assignment).toHaveBeenCalledWith(
+    "agent-prepared-brief-v1",
+    "sample",
+    expect.objectContaining({ sendFeatureFlagEvents: false }),
+  );
+  expect(capture).not.toHaveBeenCalled();
+
+  exposePreparedPrompt("sample", "concise", "run");
+  reportPreparedCompaction({
+    ...opportunity,
+    promptVariant: "concise",
+    outcome: "adopted",
+  });
+  reportPreparedCompaction({ ...opportunity, outcome: "skipped" });
+  const [exposure, started, skipped] = capture.mock.calls;
+  expect(exposure).toEqual([
+    "$experiment_exposure",
+    expect.objectContaining({
+      $feature_flag: "agent-prepared-brief-v1",
+      $feature_flag_response: "concise",
+      compaction_run_id: "run",
+    }),
+  ]);
+  // A prompt exposure never doubles as a V2 or policy exposure.
+  expect(exposure[1]).not.toHaveProperty(
+    "$feature/agent-prepared-compaction-v2",
+  );
+  expect(started[1]).toMatchObject({
+    prepared_prompt_variant: "concise",
+    "$feature/agent-prepared-brief-v1": "concise",
+    "$feature/agent-prepared-compaction-v2": "prepared",
+  });
+  expect(skipped[1]).not.toHaveProperty("prepared_prompt_variant");
+  expect(skipped[1]).not.toHaveProperty("$feature/agent-prepared-brief-v1");
 });
 
 it("reports a provider timeout source for an immediate V2 preparation without a policy", () => {

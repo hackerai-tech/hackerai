@@ -5,7 +5,10 @@ import {
   DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
 } from "@/lib/experiments/paid-deepseek-1017";
 
-import { getCompactionResponseFormat } from "./structured-summary";
+import {
+  AGENT_CONCISE_CHECKPOINT_PROMPT,
+  getCompactionResponseFormat,
+} from "./structured-summary";
 
 import {
   CompactionModelPolicy,
@@ -52,6 +55,7 @@ import {
   type StartupCompactionContext,
 } from "./startup-compaction";
 import type { ProviderPromptPressure } from "./provider-pressure";
+import type { PreparedPromptVariant } from "./prepared-compaction";
 
 import {
   MESSAGES_TO_KEEP_UNSUMMARIZED,
@@ -1161,7 +1165,8 @@ const buildInRunCompactionResult = ({
  * The first cache-aligned DeepSeek attempt of generateSummaryTextWithRetry,
  * run ahead of demand: same model, exact prefix, provider options, 16K cap and
  * validation, but no fallback chain, retries, compaction_model telemetry or
- * usage callbacks into billing. The caller owns every usage receipt.
+ * usage callbacks into billing. The caller owns every usage receipt. The
+ * concise treatment replaces only the Agent checkpoint instruction.
  */
 export const generatePreparedRollingSummary = ({
   prefix,
@@ -1170,6 +1175,7 @@ export const generatePreparedRollingSummary = ({
   hasExistingSummary,
   abortSignal,
   onDiscardedUsage,
+  promptVariant,
 }: {
   prefix: CacheAlignedCompactionPrefix;
   warmProvider?: string;
@@ -1177,6 +1183,7 @@ export const generatePreparedRollingSummary = ({
   hasExistingSummary: boolean;
   abortSignal: AbortSignal;
   onDiscardedUsage: (usage: SummarizationUsage) => void;
+  promptVariant?: PreparedPromptVariant;
 }): Promise<{ text: string; usage: SummarizationUsage }> =>
   generateSummaryText(
     [],
@@ -1201,6 +1208,10 @@ export const generatePreparedRollingSummary = ({
       structuredSummary: false,
       validateText: (text) => hasStructuredCompactionSummary(text, mode),
       onDiscardedUsage,
+      ...(promptVariant === "concise" &&
+        mode === "agent" && {
+          summarizationPrompt: AGENT_CONCISE_CHECKPOINT_PROMPT,
+        }),
     },
   );
 

@@ -875,11 +875,15 @@ export const generateSummaryText = async (
     onHistoryEstimated?: (tokens: number) => void;
     onDiscardedUsage?: (usage: SummarizationUsage) => void;
     validateText?: (text: string) => boolean;
+    /** Replaces only the mode's checkpoint instruction; framing is unchanged. */
+    summarizationPrompt?: string;
   },
 ): Promise<{ text: string; usage: SummarizationUsage }> => {
-  const summarizationPrompt = generationOptions?.structuredSummary
-    ? getStructuredCompactionPrompt(mode)
-    : getSummarizationPrompt(mode);
+  const summarizationPrompt =
+    generationOptions?.summarizationPrompt ??
+    (generationOptions?.structuredSummary
+      ? getStructuredCompactionPrompt(mode)
+      : getSummarizationPrompt(mode));
 
   const incrementalNote = hasExistingSummary
     ? `\n\n${INCREMENTAL_SUMMARIZATION_INSTRUCTIONS}`
