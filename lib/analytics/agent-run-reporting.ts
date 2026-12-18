@@ -326,6 +326,21 @@ export function createAgentRunReporting(context: {
     ReturnType<typeof selectedComputerFailureDiagnostics> | undefined;
   let failureSignals: FailureSignalContext | undefined;
   const captured = new Set<RunEvent>();
+  // The run owns this PostHog client. A capture queues a message, while the
+  // SDK's flush event identifies the messages in a successful delivery.
+  const delivered = new Set<"terminal" | "cost">();
+  context.posthog?.on?.("flush", (messages: unknown) => {
+    if (!Array.isArray(messages)) return;
+    for (const message of messages) {
+      const event = message?.event;
+      if (
+        (event === "hackerai-agent_run" || event === "hackerai-usage_cost") &&
+        message.uuid === agentRunEventUuid(context.runId, event)
+      ) {
+        delivered.add(event === "hackerai-agent_run" ? "terminal" : "cost");
+      }
+    }
+  });
   let settlementCostCaptured = false;
   let terminalOutcome: "success" | "error" | "aborted" | undefined;
   let terminalAbortSource: string | undefined;
@@ -587,6 +602,7 @@ export function createAgentRunReporting(context: {
           : args,
       );
     },
+    deliveredReports: () => [...delivered],
     captureCost<T>(capture: (args: T) => void, args: T) {
       once(
         "hackerai-usage_cost",
@@ -608,6 +624,15 @@ export function createAgentRunReporting(context: {
       triggerDurationMs?: number;
       /** Legacy: provider-reported cost only; excludes estimates and retries. */
       observedAccumulatedCostDollars?: number;
+      /**
+       * A separate task reporting a canceled run whose worker never reported.
+       * It fills only the named reports, after the run has ended.
+       */
+      cancelFallback?: {
+        reports: readonly ("terminal" | "cost")[];
+        properties: Record<string, string | number | boolean | null>;
+        timestamp?: Date;
+      };
       /** UsageTracker measurement, including discarded and estimated steps. */
       usageMeasurement?: {
         usage_known_incurred_cost_dollars?: number;
@@ -638,7 +663,11 @@ export function createAgentRunReporting(context: {
                   ? "unknown"
                   : "request_cancel"))
           : undefined;
-      if (!terminalOutcome && !snapshot.terminalOnlyOnCancel)
+      if (
+        !terminalOutcome &&
+        !snapshot.terminalOnlyOnCancel &&
+        !snapshot.cancelFallback
+      )
         setTerminalMetadata("run_finally", outcome, finishReason, abortSource);
       if (!context.posthog) return;
       const costRecorded = settlementCostCaptured;
@@ -701,10 +730,15 @@ export function createAgentRunReporting(context: {
         terminal_reporting_version: 1,
         run_metadata_version: 1,
         is_auto_continue: context.isAutoContinue ?? null,
-        terminal_reporting_source: snapshot.terminalOnlyOnCancel
-          ? "on_cancel"
-          : "run_finally",
-        failure_stage: failure?.stage ?? stage,
+        terminal_reporting_source: snapshot.cancelFallback
+          ? "cancel_fallback"
+          : snapshot.terminalOnlyOnCancel
+            ? "on_cancel"
+            : "run_finally",
+        // The fallback cannot observe where the worker was when it stopped.
+        failure_stage: snapshot.cancelFallback
+          ? "unknown"
+          : (failure?.stage ?? stage),
         failure_category: failure?.category ?? "missing_finalization",
         failure_kind:
           failure?.kind ?? (snapshot.canceled || localStop ? "canceled" : null),
@@ -721,6 +755,7 @@ export function createAgentRunReporting(context: {
         finish_reason: finishReason,
         step_limit_reached: terminalStepLimitReached ?? null,
         ...(abortSource && { abort_source: abortSource }),
+        ...snapshot.cancelFallback?.properties,
         $process_person_profile: false,
       };
       const modelRecoveryProperties = modelRecoveryAnalyticsProperties(
@@ -735,6 +770,10 @@ export function createAgentRunReporting(context: {
               distinctId: context.userId,
               uuid: agentRunEventUuid(context.runId, event),
               event,
+              // When the run stopped, so a worker copy with this UUID dedupes.
+              ...(snapshot.cancelFallback?.timestamp && {
+                timestamp: snapshot.cancelFallback.timestamp,
+              }),
               properties: {
                 ...properties,
                 ...(event === "hackerai-agent_run" && {
@@ -794,6 +833,12 @@ export function createAgentRunReporting(context: {
           undefined,
         );
       };
+      const fallback = snapshot.cancelFallback;
+      if (fallback) {
+        if (fallback.reports.includes("terminal")) fill("hackerai-agent_run");
+        if (fallback.reports.includes("cost")) fill("hackerai-usage_cost");
+        return;
+      }
       fill("hackerai-agent_run");
       // An incomplete cost would claim the UUID of a real, late settlement.
       if (snapshot.terminalOnlyOnCancel) return;

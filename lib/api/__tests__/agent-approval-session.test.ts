@@ -7,8 +7,15 @@ import {
   jest,
 } from "@jest/globals";
 
+const mockWaitUntil = jest.fn<(work: Promise<void>) => void>();
+jest.mock("@vercel/functions", () => ({ waitUntil: mockWaitUntil }));
 const mockRunsCancel = jest.fn();
 const mockSessionsClose = jest.fn();
+const mockTasksTrigger = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+const mockIdempotencyKeyCreate = jest.fn(
+  async (parts: string[], options: { scope: string }) =>
+    `${options.scope}:${parts.join(":")}`,
+);
 
 class MockApiError extends Error {
   status?: number;
@@ -23,6 +30,8 @@ jest.mock("@trigger.dev/sdk", () => ({
   ApiError: MockApiError,
   runs: { cancel: mockRunsCancel },
   sessions: { close: mockSessionsClose },
+  tasks: { trigger: mockTasksTrigger },
+  idempotencyKeys: { create: mockIdempotencyKeyCreate },
 }));
 
 describe("agent approval session lifecycle", () => {
@@ -31,6 +40,7 @@ describe("agent approval session lifecycle", () => {
   beforeEach(() => {
     jest.resetModules();
     jest.clearAllMocks();
+    mockTasksTrigger.mockResolvedValue({ id: "run_report" });
     delete process.env.AGENT_APPROVAL_TOKEN_EXPIRATION;
   });
 
@@ -110,5 +120,62 @@ describe("agent approval session lifecycle", () => {
       }),
     ).resolves.toBe(true);
     expect(mockRunsCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("schedules one delayed report only for a cancellation Trigger accepted", async () => {
+    const { cancelAgentTriggerRun } = await import("../agent-approval-session");
+
+    mockRunsCancel.mockResolvedValueOnce({ id: "run_accepted" });
+    await expect(cancelAgentTriggerRun("run_accepted")).resolves.toBe(true);
+    for (const status of [404, 409]) {
+      mockRunsCancel.mockRejectedValueOnce(new MockApiError(status));
+      await cancelAgentTriggerRun("run_already_ended");
+    }
+    mockRunsCancel.mockRejectedValueOnce(new MockApiError(503));
+    await expect(cancelAgentTriggerRun("run_outage")).rejects.toThrow();
+
+    expect(mockTasksTrigger.mock.calls).toEqual([
+      [
+        "agent-canceled-run-report",
+        { runId: "run_accepted" },
+        expect.objectContaining({
+          delay: "2m",
+          // Global, so cancels from the web and from inside a task dedupe.
+          idempotencyKey: "global:agent-canceled-run-report:run_accepted",
+        }),
+      ],
+    ]);
+  });
+
+  it("returns Stop on Vercel while the accepted cancellation report is still scheduling", async () => {
+    process.env.VERCEL = "1";
+    const { cancelAgentTriggerRun } = await import("../agent-approval-session");
+    let finish!: () => void;
+    mockRunsCancel.mockResolvedValueOnce({ id: "run_accepted" });
+    mockTasksTrigger.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    await expect(cancelAgentTriggerRun("run_accepted")).resolves.toBe(true);
+    expect(mockWaitUntil).toHaveBeenCalledTimes(1);
+    finish();
+    await mockWaitUntil.mock.calls[0][0];
+  });
+
+  it("keeps an accepted cancellation when the report cannot be scheduled", async () => {
+    jest.useFakeTimers();
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+    const { cancelAgentTriggerRun } = await import("../agent-approval-session");
+
+    mockRunsCancel.mockResolvedValue({ id: "run_accepted" });
+    mockTasksTrigger.mockRejectedValueOnce(new Error("Trigger unavailable"));
+    await expect(cancelAgentTriggerRun("run_accepted")).resolves.toBe(true);
+
+    mockTasksTrigger.mockImplementationOnce(() => new Promise(() => {}));
+    const stuck = cancelAgentTriggerRun("run_accepted");
+    await jest.advanceTimersByTimeAsync(2_000);
+    await expect(stuck).resolves.toBe(true);
+    jest.useRealTimers();
   });
 });

@@ -13,6 +13,8 @@ const checkpoint = z.object({
   costDollars: amount,
   modelCostDollars: amount,
   nonModelCostDollars: amount,
+  /** The Trigger compute share of nonModelCostDollars, when recorded. */
+  triggerRunCostDollars: amount.optional(),
   inputTokens: count,
   outputTokens: count,
   includedPoints: amount,
@@ -21,6 +23,8 @@ const checkpoint = z.object({
   admissionOperationId: id.optional(),
 });
 export type AgentUsageCheckpoint = z.infer<typeof checkpoint>;
+
+const checkpointKey = (runId: string) => `agent_usage_checkpoint:v1:${runId}`;
 
 const CHECKPOINT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -53,7 +57,7 @@ export async function saveAgentUsageCheckpoint(
   if (!redis) return;
   await redis.eval(
     SAVE_CHECKPOINT_SCRIPT,
-    [`agent_usage_checkpoint:v1:${runId}`],
+    [checkpointKey(runId)],
     [
       data.settlementId,
       String(data.sequence),
@@ -62,4 +66,28 @@ export async function saveAgentUsageCheckpoint(
       String(CHECKPOINT_TTL_MS),
     ],
   );
+}
+
+/**
+ * The latest receipt, or null when none was saved. Undefined when Redis is not
+ * configured. A malformed receipt is reported as absent evidence, never as zero.
+ */
+export async function readAgentUsageCheckpoint(
+  runId: string,
+): Promise<AgentUsageCheckpoint | null | undefined> {
+  if (!id.safeParse(runId).success) throw new Error("Invalid Agent run ID");
+  const redis = createRedisClient();
+  if (!redis) return undefined;
+  const payload = await redis.hget<unknown>(checkpointKey(runId), "payload");
+  if (payload == null) return null;
+  let value = payload;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  const parsed = checkpoint.safeParse(value);
+  return parsed.success ? parsed.data : null;
 }

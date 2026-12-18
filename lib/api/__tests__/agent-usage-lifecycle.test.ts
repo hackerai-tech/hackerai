@@ -371,3 +371,27 @@ it.each<{ debit: string; settle: Debit; cost: number | null; warned: boolean }>(
     expect(logUsageRecord).toHaveBeenCalledTimes(cost === null ? 0 : 1);
   },
 );
+
+it("keeps the Trigger compute share in step receipts so a fallback cannot count it twice", async () => {
+  const run = setup();
+  run.tracker.accumulateStep(
+    { inputTokens: 20, outputTokens: 10, raw: { cost: 0.02 } },
+    "synthetic-model",
+  );
+  await run.afterStep({
+    model: "synthetic-model",
+    currentCostDollars: 0.03,
+    sandboxCostDollars: 0,
+    triggerRunCostDollars: 0.01,
+    force: false,
+  });
+  expect(save).toHaveBeenLastCalledWith(
+    "run_test",
+    expect.objectContaining({
+      phase: "step",
+      costDollars: 0.03,
+      nonModelCostDollars: 0.01,
+      triggerRunCostDollars: 0.01,
+    }),
+  );
+});

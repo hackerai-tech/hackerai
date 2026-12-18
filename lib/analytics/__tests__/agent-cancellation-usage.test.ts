@@ -4,7 +4,10 @@ import type { PostHog } from "posthog-node";
 import { z } from "zod";
 import { withProviderModelHistory } from "@/lib/ai/provider-model-history";
 import { UsageTracker } from "@/lib/usage-tracker";
-import { createAgentCancellationUsage } from "../agent-cancellation-usage";
+import {
+  createAgentCancellationUsage,
+  canceledCallCostEventUuid,
+} from "../agent-cancellation-usage";
 import { createAgentRunReporting } from "../agent-run-reporting";
 
 jest.mock("@/lib/db/actions", () => ({ logUsageRecord: jest.fn() }));
@@ -242,5 +245,129 @@ it("stops waiting for a slow generation record and reports no invented charge", 
   expect(await result).toMatchObject({
     usage_canceled_call_provider_cost_dollars: null,
     usage_model_records: 0,
+  });
+});
+
+describe("delayed recovery of an unpublished generation record", () => {
+  function recoverable() {
+    const requestRecovery = jest.fn(async (_generationId: string) => {});
+    const observer = createAgentCancellationUsage({
+      runId: "run_canceledcall1",
+      requestRecovery,
+    });
+    const tracker = new UsageTracker();
+    const leg = observer.beginLeg();
+    const usage = leg.observeUsage({
+      provider: "openrouter.chat",
+      configured: model,
+    } as Parameters<typeof leg.observeUsage>[0])!;
+    return { observer, tracker, leg, usage, requestRecovery };
+  }
+
+  it("hands the exact generation to one delayed lookup while every report keeps it unknown", async () => {
+    const { observer, tracker, usage, requestRecovery } = recoverable();
+    usage.generation(id);
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+    jest.mocked(fetch).mockResolvedValue(new Response(null, { status: 404 }));
+
+    const reports = await Promise.all([
+      observer.measure(tracker, model, true),
+      observer.measure(tracker, model, true),
+    ]);
+    reports.push(await observer.measure(tracker, model, true));
+
+    expect(requestRecovery.mock.calls).toEqual([[id]]);
+    for (const report of reports)
+      expect(report).toMatchObject({
+        usage_canceled_call_source: "unknown",
+        usage_canceled_call_provider_cost_dollars: null,
+        usage_canceled_call_cost_recovery_requested: true,
+        usage_canceled_call_recovery_id: canceledCallCostEventUuid(
+          "run_canceledcall1",
+          id,
+        ),
+        usage_known_incurred_cost_dollars: 0,
+      });
+  });
+
+  it.each([
+    [
+      "the immediate lookup found the cost",
+      () =>
+        jest
+          .mocked(fetch)
+          .mockResolvedValueOnce(
+            Response.json({ data: { id, total_cost: 0.05 } }),
+          ),
+      false,
+    ],
+    ["the provider reported tokens", () => {}, true],
+  ])(
+    "does not request recovery when %s",
+    async (_label, mockLookup, tokens) => {
+      const { observer, tracker, usage, requestRecovery } = recoverable();
+      usage.generation(id);
+      if (tokens)
+        usage.finish(
+          { ...finish.usage, raw: {} } as unknown as Parameters<
+            typeof usage.finish
+          >[0],
+          {},
+        );
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+      jest.mocked(fetch).mockResolvedValue(new Response(null, { status: 404 }));
+      mockLookup();
+
+      const report = await observer.measure(tracker, model, true);
+      expect(report).not.toHaveProperty(
+        "usage_canceled_call_cost_recovery_requested",
+      );
+      expect(requestRecovery).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a delayed receipt separate from a later report that already includes the step", async () => {
+    const { observer, tracker, leg, usage } = recoverable();
+    usage.generation(id);
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+    jest.mocked(fetch).mockResolvedValue(new Response(null, { status: 404 }));
+    const early = observer.measure(tracker, model, true);
+    tracker.accumulateStep({ raw: { cost: 0.07 } }, model);
+    leg.stepRecorded();
+    expect(await early).toHaveProperty("usage_canceled_call_recovery_id");
+    const late = await observer.measure(tracker, model, true);
+    expect(late).not.toHaveProperty("usage_canceled_call_recovery_id");
+    expect(late.usage_known_incurred_cost_dollars).toBe(0.07);
+  });
+
+  it("does not request recovery for a run that was not canceled", async () => {
+    const { observer, tracker, usage, requestRecovery } = recoverable();
+    usage.generation(id);
+    await observer.measure(tracker, model, false);
+    expect(requestRecovery).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("bounds the wait for a stuck recovery request and survives its failure", async () => {
+    jest.useFakeTimers();
+    const { observer, tracker, usage, requestRecovery } = recoverable();
+    usage.generation(id);
+    requestRecovery.mockImplementation(() => new Promise(() => {}));
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+    jest.mocked(fetch).mockResolvedValue(new Response(null, { status: 404 }));
+    const measured = observer.measure(tracker, model, true);
+    await jest.advanceTimersByTimeAsync(1_000);
+    await measured;
+    expect(requestRecovery).toHaveBeenCalledTimes(1);
+
+    let drained = false;
+    const drain = observer.drainRecoveryRequests().then(() => {
+      drained = true;
+    });
+    await jest.advanceTimersByTimeAsync(999);
+    expect(drained).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    await drain;
+    expect(drained).toBe(true);
   });
 });
