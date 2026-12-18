@@ -12046,7 +12046,7 @@ describe("CentrifugoSandbox", () => {
     const PRIVATE_DIR = "C:\\Users\\PRIVATE_USER\\project";
     const spawnFailed = (code: number) =>
       `Failed to spawn: C:\\PRIVATE\\bash.exe (os error ${code})`;
-    it.each([
+    const SPAWN_ROWS = [
       // Desktop's own spawn error frame gains only closed spawn hints.
       [
         true,
@@ -12086,7 +12086,8 @@ describe("CentrifugoSandbox", () => {
         { type: "exit", exitCode: -1, message: spawnFailed(267) },
         null,
       ],
-    ] as const)(
+    ] as const;
+    it.each(SPAWN_ROWS)(
       "adds closed spawn hints only to the Desktop shell probe's own error (isDesktop=%s, %s, cwd=%s, %j)",
       async (isDesktop, platform, workingDirectory, frame, hints) => {
         const { sandbox, commands } = sandboxFor(
@@ -12305,6 +12306,37 @@ describe("CentrifugoSandbox", () => {
           getSandboxUploadFailureMetadata(result)?.upload_failure_reason ===
             "desktop_stop_unconfirmed",
         ).toBe(expected === STOP_GUIDANCE);
+      },
+    );
+    it.each(SPAWN_ROWS)(
+      "guides only a Desktop Windows linked-folder probe spawn 267 (isDesktop=%s, %s, cwd=%s, %j)",
+      async (isDesktop, platform, workingDirectory, frame, hints) => {
+        const { sandbox, commands } = sandboxFor(
+          isDesktop,
+          platform,
+          (c) => c === SHELL_PROBE,
+          false,
+          "run-probe-test",
+          workingDirectory,
+        );
+        const pending = uploadSandboxFiles([urlFile], async () => sandbox);
+        for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+          await jest.advanceTimersByTimeAsync(0);
+        await sendTerminal(frame);
+        const result = await pending;
+        expect(result.failedCount).toBe(1);
+        const message = getSandboxUploadUserMessage(result);
+        expect(message).toBe(
+          hints?.[0] === "code_267" && hints[1] && hints[2]
+            ? "Windows could not start the attachment command. In HackerAI Desktop, check that the linked project folder is available on this computer, then try again."
+            : GENERIC,
+        );
+        expect(commands).toEqual([SHELL_PROBE]);
+        const metadata = getSandboxUploadFailureMetadata(result);
+        expect(metadata?.upload_failure_reason).toBe("unknown");
+        expect(JSON.stringify([message, metadata])).not.toMatch(
+          /shell_spawn_|code_267|4242|PRIVATE|bash\.exe|os error/,
+        );
       },
     );
     it.each([

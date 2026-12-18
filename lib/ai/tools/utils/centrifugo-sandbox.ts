@@ -122,6 +122,7 @@ import {
   hasUnknownExecutionOutcome,
   isLocalCommandRelayUnsubscribedError,
   markDesktopStopUnconfirmed,
+  markWindowsProjectFolderError,
 } from "./local-sandbox-errors";
 import {
   STOP_UNCONFIRMED_MESSAGE,
@@ -3183,6 +3184,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       throw error;
     }
     if (probe.exitCode !== 0) {
+      const failure = this.persistenceErrorForCommand(
+        "Failed to detect local shell",
+        probe,
+      );
       if (observation) {
         observation.detectShellResult =
           probe.exitCode === -1
@@ -3196,6 +3201,15 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           this.connectionInfo.isDesktop === true &&
           receipt?.terminal.type === "error"
         ) {
+          const windowsReported =
+            normalizeSandboxPlatform(declaredPlatform ?? "") === "win32";
+          if (
+            receipt.desktopShellSpawnHint === "code_267" &&
+            this.workingDirectory &&
+            windowsReported
+          ) {
+            markWindowsProjectFolderError(failure);
+          }
           try {
             // Join only the exact probe receipt to existing native ACKs.
             // Keep the identifier out of the attachment error and its metadata.
@@ -3210,8 +3224,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 shell_spawn_os_code_v1: receipt.desktopShellSpawnHint,
                 shell_spawn_cwd_supplied_v1:
                   typeof this.workingDirectory === "string",
-                shell_spawn_windows_reported_v1:
-                  normalizeSandboxPlatform(declaredPlatform ?? "") === "win32",
+                shell_spawn_windows_reported_v1: windowsReported,
               }),
             });
           } catch {
@@ -3219,10 +3232,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           }
         }
       }
-      throw this.persistenceErrorForCommand(
-        "Failed to detect local shell",
-        probe,
-      );
+      throw failure;
     }
     this.shellKind = probe.stdout.trim() === "$BASH_VERSION" ? "cmd" : "bash";
     return this.shellKind;
