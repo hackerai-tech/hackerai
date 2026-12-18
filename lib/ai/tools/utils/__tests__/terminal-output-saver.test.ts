@@ -828,36 +828,78 @@ describe("saveFullOutputToFile", () => {
     jest.useRealTimers();
   });
 
-  it("tells the agent when truncated output could not be persisted", async () => {
-    const sandbox = createSandbox();
-    sandbox.files.write.mockRejectedValueOnce(new Error("Permission denied"));
-    const terminalWriter = jest.fn(async () => undefined);
-    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
-    const handler = {
-      wasTruncated: () => true,
-      getFullOutput: () => "full output",
-      wasFullOutputCapped: () => false,
-    };
+  it.each([
+    [
+      "a generic write permission failure",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.files.write.mockRejectedValueOnce(
+          new Error("Permission denied"),
+        ),
+      1,
+      "",
+    ],
+    [
+      "an E2B mkdir permission exit",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.commands.run.mockRejectedValueOnce(
+          new CommandExitError({
+            exitCode: 1,
+            error: "exit status 1",
+            stdout: "",
+            stderr:
+              "mkdir: cannot create directory 'PRIVATE': Permission denied",
+          }),
+        ),
+      0,
+      "\n[Cloud workspace permissions blocked creation of the output folder. Tell the user. Do not change permissions or ownership to work around this.]",
+    ],
+    [
+      "an opaque E2B NotEnoughSpaceError write",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.files.write.mockRejectedValueOnce(
+          new NotEnoughSpaceError("PRIVATE opaque envd body"),
+        ),
+      1,
+      "\n[The Cloud workspace is out of storage space. Tell the user before attempting more writes. Do not delete files without their permission.]",
+    ],
+  ] as const)(
+    "tells the agent when truncated output could not be persisted after %s",
+    async (_source, arrange, writeCalls, guidance) => {
+      const sandbox = createSandbox();
+      arrange(sandbox);
+      const terminalWriter = jest.fn(async () => undefined);
+      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const handler = {
+        wasTruncated: () => true,
+        getFullOutput: () => "full output",
+        wasFullOutputCapped: () => false,
+      };
 
-    await expect(
-      saveTruncatedOutput({
-        handler: handler as any,
-        sandbox: sandbox as any,
-        terminalWriter,
-        scopeId: CHAT_ID,
-      }),
-    ).resolves.toBe(FULL_OUTPUT_SAVE_FAILED_MESSAGE);
-    expect(FULL_OUTPUT_SAVE_FAILED_MESSAGE).toContain(
-      "Do not rerun the original command unchanged",
-    );
-    expect(FULL_OUTPUT_SAVE_FAILED_MESSAGE).toContain(
-      "use a safe, read-only follow-up",
-    );
-    expect(terminalWriter).toHaveBeenCalledWith(
-      FULL_OUTPUT_SAVE_FAILED_MESSAGE,
-    );
-    warnSpy.mockRestore();
-  });
+      try {
+        const message = await saveTruncatedOutput({
+          handler: handler as any,
+          sandbox: sandbox as any,
+          terminalWriter,
+          scopeId: CHAT_ID,
+        });
+        expect(message).toBe(FULL_OUTPUT_SAVE_FAILED_MESSAGE + guidance);
+        expect(terminalWriter.mock.calls).toEqual([[message]]);
+        expect(message).not.toMatch(/PRIVATE|exit status|envd|cannot create/);
+        expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+        expect(sandbox.files.write).toHaveBeenCalledTimes(writeCalls);
+        expect(sandbox.files.list).not.toHaveBeenCalled();
+        expect(sandbox.files.remove).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+      expect(FULL_OUTPUT_SAVE_FAILED_MESSAGE).toContain(
+        "Do not rerun the original command unchanged",
+      );
+      expect(FULL_OUTPUT_SAVE_FAILED_MESSAGE).toContain(
+        "use a safe, read-only follow-up",
+      );
+    },
+  );
 
   it.each([
     [true, undefined],
