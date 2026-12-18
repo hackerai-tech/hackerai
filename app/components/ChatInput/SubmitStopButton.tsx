@@ -5,6 +5,7 @@ import { TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import * as TooltipPrimitive from "@radix-ui/react-tooltip";
 import { ArrowUp, CornerUpRight, ListPlus, Square } from "lucide-react";
 import { useEffect, useState } from "react";
+import { isAlternateSubmit } from "@/lib/chat/follow-up-behavior";
 import { useShortcutPlatform } from "@/hooks/use-shortcut-platform";
 import {
   formatShortcut,
@@ -138,7 +139,7 @@ export function SubmitStopButton({
   useEffect(() => {
     if (!canAlternate) return;
     const update = (event: KeyboardEvent) =>
-      setAlternateHeld(isMac ? event.metaKey : event.ctrlKey);
+      setAlternateHeld(isAlternateSubmit(event));
     const release = () => setAlternateHeld(false);
     window.addEventListener("keydown", update);
     window.addEventListener("keyup", update);
@@ -149,7 +150,7 @@ export function SubmitStopButton({
       window.removeEventListener("blur", release);
       release();
     };
-  }, [canAlternate, isMac]);
+  }, [canAlternate]);
 
   useEffect(() => {
     if ((!isGenerating && !isReplyingToAgent) || hideStop) return;

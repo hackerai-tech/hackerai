@@ -1547,6 +1547,10 @@ describe("ChatInput - Integration Tests", () => {
         type("  ");
         expect(screen.getByLabelText("Stop generation")).toBeEnabled();
         type("Check the dates");
+        fireEvent.keyDown(input, { key: "Meta", metaKey: true });
+        expect(screen.getByLabelText(alternate)).toBeEnabled();
+        fireEvent.keyUp(input, { key: "Meta" });
+        expect(screen.getByLabelText(primary)).toBeEnabled();
         fireEvent.keyDown(input, { key: "Control", ctrlKey: true });
         expect(screen.getByLabelText(alternate)).toBeEnabled();
         const modified = queueBehavior === "queue";
