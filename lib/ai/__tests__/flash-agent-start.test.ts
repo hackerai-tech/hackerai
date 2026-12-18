@@ -412,7 +412,7 @@ it("does not block a completed stream or count a missing queue delivery as provi
   );
 });
 
-it("fails over after 15s when Morph stalls on step 1, records slow Morph, and emits start dispatch once", async () => {
+it("fails over after 15s when Morph stalls on step 1 without writing unattributed health data, and labels the backup receipt", async () => {
   jest.useFakeTimers();
   redis.get.mockResolvedValue(null);
   const bodies: {
@@ -501,7 +501,15 @@ it("fails over after 15s when Morph stalls on step 1, records slow Morph, and em
   expect(bodies[0].provider.order[0]).toBe("morph/fp8");
   expect(bodies[1].provider.order[0]).toBe("fireworks/spot");
   expect(bodies[1].provider.ignore).toEqual(["morph"]);
-  expect(redis.eval).toHaveBeenCalledTimes(1);
+  // No generation ID arrived on attempt 1, so Redis health is not written from a head guess.
+  expect(redis.eval).not.toHaveBeenCalled();
+  expect(options.enqueueReceipt).toHaveBeenCalledWith(
+    expect.objectContaining({
+      generation_id: gen,
+      call_index: 2,
+      bypassed: true,
+    }),
+  );
   const dispatchCalls = jest
     .mocked(phLogger.event)
     .mock.calls.filter(([name]) => name === "agent_flash_start_dispatched");
@@ -509,10 +517,32 @@ it("fails over after 15s when Morph stalls on step 1, records slow Morph, and em
   expect(phLogger.event).toHaveBeenCalledWith(
     "agent_flash_first_chunk_failover",
     expect.objectContaining({
-      timed_out_provider: "morph",
+      skipped_provider: "morph",
       next_provider: "fireworks/spot",
       phase: "response",
-      opened_bypass: true,
     }),
   );
+});
+
+it("records slow Morph when a verified OpenRouter receipt confirms Morph stalled on a failover-aborted call", async () => {
+  redis.get.mockResolvedValue(null);
+  await collectFlashStartReceipt(
+    {
+      userId: options.userId,
+      trigger_run_id: options.runId,
+      generation_id: gen,
+      subscription_tier: options.subscription,
+      flag_key: "agent-flash-morph-bypass-v1",
+      $process_person_profile: false,
+      call_index: 1,
+      bypassed: false,
+      failover_aborted: true,
+      outcome: "aborted",
+      duration_ms: FLASH_FIRST_CHUNK_TIMEOUT_MS,
+      startedAt: now - FLASH_FIRST_CHUNK_TIMEOUT_MS,
+    },
+    "test",
+    false,
+  );
+  expect(redis.eval).toHaveBeenCalledTimes(1);
 });

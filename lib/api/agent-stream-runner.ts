@@ -1481,6 +1481,10 @@ export async function createAgentStream(
     const wrapAttempt = (attemptModel: LanguageModel): LanguageModel => {
       const start =
         ctx.mode === "agent" && stepIndex === 0 ? ctx.flashStart : undefined;
+      const beforeRetry = async () => {
+        await ctx.waitForBrowserHandoff?.(abortSignal);
+        await ctx.checkBudgetBeforeStep?.();
+      };
       const withHistory = start?.wrap ?? withProviderModelHistory;
       const observedModel =
         ctx.chatLogger || countMaxAdapterCalls || start || usageLeg
@@ -1488,6 +1492,7 @@ export async function createAgentStream(
               configured: activeStepModelName,
               generationStep: stepIndex + 1,
               observeUsage: usageLeg?.observeUsage,
+              ...(start ? { beforeRetry } : {}),
               onStart: (entry) => {
                 ctx.chatLogger?.recordProviderModelCall(entry);
                 if (countMaxAdapterCalls && !abortSignal.aborted) {
@@ -1505,6 +1510,7 @@ export async function createAgentStream(
       const historyModel = start
         ? observedModel
         : withFlashFirstChunkFailover(observedModel, {
+            beforeRetry,
             onFailover: (details) => {
               phLogger.event("agent_flash_first_chunk_failover", {
                 userId: ctx.userId,
@@ -1513,7 +1519,7 @@ export async function createAgentStream(
                 mode: ctx.mode,
                 generation_step: stepIndex + 1,
                 attempt: details.attempt,
-                timed_out_provider: details.timedOutProvider,
+                skipped_provider: details.skippedProvider,
                 next_provider: details.nextProvider,
                 phase: details.phase,
                 elapsed_ms: details.elapsedMs,

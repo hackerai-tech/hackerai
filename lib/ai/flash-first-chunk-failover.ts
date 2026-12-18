@@ -3,8 +3,6 @@ import {
   type LanguageModel,
   type LanguageModelMiddleware,
 } from "ai";
-import { resolveOpenRouterProviderSlug } from "@/lib/ai/openrouter-provider-slugs";
-import { extractOpenRouterMetadata } from "@/lib/api/openrouter-metadata";
 import { isDeepSeek1017RouteServedModelId } from "@/lib/experiments/paid-deepseek-1017";
 
 type StreamOptions = Parameters<
@@ -25,7 +23,8 @@ export const FLASH_FIRST_CHUNK_MAX_FAILOVERS = 2;
 
 export type FlashFirstChunkFailoverDetails = {
   attempt: number;
-  timedOutProvider: string;
+  /** Configured head provider family excluded for the backup attempt (routing decision, not verified upstream attribution). */
+  skippedProvider: string;
   nextProvider: string;
   phase: "response" | "chunk";
   elapsedMs: number;
@@ -36,6 +35,8 @@ export type FlashFirstChunkFailoverDetails = {
 export type FlashFirstChunkFailoverOptions = {
   timeoutMs?: number;
   maxFailovers?: number;
+  /** Gate invoked before each backup attempt (e.g. browser handoff & authorization fence). */
+  beforeRetry?: () => Promise<void> | void;
   onFailover?: (details: FlashFirstChunkFailoverDetails) => void;
 };
 
@@ -62,7 +63,7 @@ export function skipOpenRouterProviderFamily(
   family: string,
   options?: { requireHeadMatch?: boolean },
 ):
-  | { timedOutProvider: string; nextProvider: string; nextParams: StreamParams }
+  | { skippedProvider: string; nextProvider: string; nextParams: StreamParams }
   | undefined {
   const router = params.providerOptions?.openrouter;
   const prefs = router?.provider;
@@ -82,7 +83,7 @@ export function skipOpenRouterProviderFamily(
   const rest = order.filter((slug) => !isFamily(slug));
   if (!rest.length) return undefined;
   return {
-    timedOutProvider: family,
+    skippedProvider: family,
     nextProvider: rest[0],
     nextParams: {
       ...params,
@@ -97,19 +98,7 @@ export function skipOpenRouterProviderFamily(
   };
 }
 
-function planFailoverParams(
-  params: StreamParams,
-  observedProviderSlug?: string,
-):
-  | { timedOutProvider: string; nextProvider: string; nextParams: StreamParams }
-  | undefined {
-  if (observedProviderSlug) {
-    const byObserved = skipOpenRouterProviderFamily(
-      params,
-      observedProviderSlug,
-    );
-    if (byObserved) return byObserved;
-  }
+function planFailoverParams(params: StreamParams) {
   const prefs = params.providerOptions?.openrouter?.provider;
   if (!prefs || typeof prefs !== "object" || Array.isArray(prefs))
     return undefined;
@@ -179,6 +168,11 @@ export function withFlashFirstChunkFailover(
 
         while (true) {
           params.abortSignal?.throwIfAborted();
+          if (attempt > 0 && options.beforeRetry) {
+            await options.beforeRetry();
+            params.abortSignal?.throwIfAborted();
+          }
+
           const plannedFailover =
             attempt < maxFailovers
               ? planFailoverParams(currentParams)
@@ -194,7 +188,6 @@ export function withFlashFirstChunkFailover(
           let phase: "response" | "chunk" = "response";
           let timedOut = false;
           let waitSettled = false;
-          let observedProviderSlug: string | undefined;
           let timer: ReturnType<typeof setTimeout> | undefined;
 
           const cancelAttempt = (reason: unknown) => {
@@ -214,8 +207,23 @@ export function withFlashFirstChunkFailover(
           const timeoutPromise = new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => {
               if (waitSettled || params.abortSignal?.aborted) return;
+              waitSettled = true;
               timedOut = true;
+              const elapsedMs = Date.now() - startedAt;
               const sentinel = new FlashFirstChunkTimeoutSentinel(phase);
+              try {
+                options.onFailover?.({
+                  attempt: attempt + 1,
+                  skippedProvider: plannedFailover.skippedProvider,
+                  nextProvider: plannedFailover.nextProvider,
+                  phase,
+                  elapsedMs,
+                  timeoutMs,
+                  modelId: model.modelId,
+                });
+              } catch {
+                // Diagnostics must never block provider failover.
+              }
               cancelAttempt(sentinel);
               reject(sentinel);
             }, timeoutMs);
@@ -265,12 +273,6 @@ export function withFlashFirstChunkFailover(
               throw new FlashFirstChunkTimeoutSentinel("response");
             }
 
-            const responseProvider = extractOpenRouterMetadata({
-              response: result.response,
-            }).provider_name;
-            observedProviderSlug ??=
-              resolveOpenRouterProviderSlug(responseProvider);
-
             phase = "chunk";
             reader = result.stream.getReader();
             const buffered: StreamPart[] = [];
@@ -290,13 +292,6 @@ export function withFlashFirstChunkFailover(
               }
               const part = next.value;
               buffered.push(part);
-              if (part.type === "response-metadata") {
-                const partProvider = extractOpenRouterMetadata({
-                  response: part,
-                }).provider_name;
-                observedProviderSlug ??=
-                  resolveOpenRouterProviderSlug(partProvider);
-              }
               if (isFirstSubstantivePart(part) || isTerminalPart(part)) {
                 break;
               }
@@ -357,11 +352,6 @@ export function withFlashFirstChunkFailover(
               ),
             };
           } catch (error) {
-            const elapsedMs = Date.now() - startedAt;
-            const failoverPhase =
-              error instanceof FlashFirstChunkTimeoutSentinel
-                ? error.phase
-                : phase;
             cleanupAll();
 
             if (params.abortSignal?.aborted) {
@@ -374,23 +364,7 @@ export function withFlashFirstChunkFailover(
               throw error;
             }
 
-            const nextPlan =
-              planFailoverParams(currentParams, observedProviderSlug) ??
-              plannedFailover;
-            try {
-              options.onFailover?.({
-                attempt: attempt + 1,
-                timedOutProvider: nextPlan.timedOutProvider,
-                nextProvider: nextPlan.nextProvider,
-                phase: failoverPhase,
-                elapsedMs,
-                timeoutMs,
-                modelId: model.modelId,
-              });
-            } catch {
-              // Diagnostics must never block provider failover.
-            }
-            currentParams = nextPlan.nextParams;
+            currentParams = plannedFailover.nextParams;
             attempt += 1;
           }
         }

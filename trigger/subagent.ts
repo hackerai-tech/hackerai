@@ -1461,6 +1461,7 @@ export const subagentTask = task({
                     providerHistory.record(entry, generationAttempt),
                 }),
                 {
+                  beforeRetry: () => fenceProviderRequest(),
                   onFailover: (details) => {
                     triggerLogger.warn(
                       "[subagent] Flash first-chunk failover",
@@ -1473,7 +1474,7 @@ export const subagentTask = task({
                         generation_attempt: generationAttempt,
                         step: stepIndex + 1,
                         attempt: details.attempt,
-                        timed_out_provider: details.timedOutProvider,
+                        skipped_provider: details.skippedProvider,
                         next_provider: details.nextProvider,
                         phase: details.phase,
                         elapsed_ms: details.elapsedMs,

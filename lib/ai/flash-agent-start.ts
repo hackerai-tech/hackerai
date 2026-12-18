@@ -36,7 +36,9 @@ export const FLASH_BYPASS_FLAG = "agent-flash-morph-bypass-v1";
 type Params = Parameters<
   NonNullable<LanguageModelMiddleware["wrapStream"]>
 >[0]["params"];
-type History = Parameters<typeof withProviderModelHistory>[1];
+type History = Parameters<typeof withProviderModelHistory>[1] & {
+  beforeRetry?: () => Promise<void> | void;
+};
 
 // Work on the final options of this adapter invocation only. A retry can
 // legitimately need the original order, and summaries reuse the SDK options.
@@ -111,12 +113,14 @@ export function createFlashAgentStart({
     entry: ProviderModelHistoryEntry,
     call: number,
     bypassed: boolean,
+    failoverAborted: boolean,
   ) {
     const id = entry.openrouter_generation_id;
     const fields = {
       ...base,
       call_index: call,
       bypassed,
+      ...(failoverAborted ? { failover_aborted: true } : {}),
       outcome: entry.outcome,
       first_chunk_ms: entry.first_chunk_ms,
       duration_ms: entry.duration_ms,
@@ -146,16 +150,18 @@ export function createFlashAgentStart({
   }
   return {
     wrap(model, history) {
+      const { beforeRetry, ...modelHistory } = history;
       if (
         typeof model === "string" ||
         model.specificationVersion !== "v3" ||
         model.provider.split(".")[0] !== "openrouter" ||
         !isDeepSeek1017RouteServedModelId(model.modelId) ||
-        history.configured !== DEEPSEEK_1017_MODEL_KEY ||
-        history.generationStep !== 1
+        modelHistory.configured !== DEEPSEEK_1017_MODEL_KEY ||
+        modelHistory.generationStep !== 1
       )
         return withFlashFirstChunkFailover(
-          withProviderModelHistory(model, history),
+          withProviderModelHistory(model, modelHistory),
+          { beforeRetry },
         );
       return wrapLanguageModel({
         model,
@@ -173,11 +179,12 @@ export function createFlashAgentStart({
             const routed = decision && active ? skipMorph(params) : params;
             const bypassed = routed !== params;
             let attemptIndex = 0;
+            let lastFailoverAttempt = 0;
             const observed = withProviderModelHistory(model, {
-              ...history,
+              ...modelHistory,
               onStart(entry) {
                 attemptIndex += 1;
-                history.onStart(entry);
+                modelHistory.onStart(entry);
                 if (call === 1 && attemptIndex === 1)
                   phLogger.event("agent_flash_start_dispatched", {
                     ...base,
@@ -188,45 +195,36 @@ export function createFlashAgentStart({
               },
               onSettled(entry) {
                 const settledCall = attemptIndex === 1 ? call : ++calls;
+                const failoverAborted = lastFailoverAttempt === attemptIndex;
                 const task = report(
                   entry,
                   settledCall,
                   bypassed || attemptIndex > 1,
+                  failoverAborted,
                 ).catch(() => {});
                 work.add(task);
                 void task.then(() => work.delete(task));
               },
             });
             const resilient = withFlashFirstChunkFailover(observed, {
+              beforeRetry,
               onFailover(details) {
-                const track = (async () => {
-                  const opened =
-                    call === 1 &&
-                    !bypassed &&
-                    !signal.aborted &&
-                    details.timedOutProvider === "morph"
-                      ? await recordSlowMorph(
-                          environment,
-                          userId,
-                          Date.now(),
-                        ).catch(() => null)
-                      : false;
-                  phLogger.event("agent_flash_first_chunk_failover", {
-                    ...base,
-                    generation_step: history.generationStep,
-                    bypassed,
-                    attempt: details.attempt,
-                    timed_out_provider: details.timedOutProvider,
-                    next_provider: details.nextProvider,
-                    phase: details.phase,
-                    elapsed_ms: details.elapsedMs,
-                    timeout_ms: details.timeoutMs,
-                    model: details.modelId,
-                    opened_bypass: opened,
-                  });
-                })().catch(() => {});
-                work.add(track);
-                void track.then(() => work.delete(track));
+                lastFailoverAttempt = details.attempt;
+                // Only record Morph health from confirmed OpenRouter receipts
+                // (including failover-aborted generations), never from an
+                // unattributed configured-head guess.
+                phLogger.event("agent_flash_first_chunk_failover", {
+                  ...base,
+                  generation_step: modelHistory.generationStep,
+                  bypassed,
+                  attempt: details.attempt,
+                  skipped_provider: details.skippedProvider,
+                  next_provider: details.nextProvider,
+                  phase: details.phase,
+                  elapsed_ms: details.elapsedMs,
+                  timeout_ms: details.timeoutMs,
+                  model: details.modelId,
+                });
               },
             });
             if (
@@ -253,6 +251,7 @@ export type FlashStartReceipt = {
   $process_person_profile: boolean;
   call_index: number;
   bypassed: boolean;
+  failover_aborted?: boolean;
   outcome: ProviderModelHistoryEntry["outcome"];
   first_chunk_ms?: number;
   duration_ms?: number;
@@ -288,7 +287,8 @@ export async function collectFlashStartReceipt(
     complete &&
     call === 1 &&
     !bypassed &&
-    receiptFields.outcome !== "aborted" &&
+    (receiptFields.outcome !== "aborted" ||
+      receiptFields.failover_aborted === true) &&
     first?.provider === "Morph" &&
     first.model &&
     normalizeFlashSnapshot(first.model) === DEEPSEEK_1214_SLUG &&

@@ -123,7 +123,7 @@ describe("skipOpenRouterProviderFamily", () => {
       requireHeadMatch: true,
     });
     expect(rewritten).toBeDefined();
-    expect(rewritten?.timedOutProvider).toBe("fireworks");
+    expect(rewritten?.skippedProvider).toBe("fireworks");
     expect(rewritten?.nextProvider).toBe("modal");
     expect(openrouterProvider(rewritten!.nextParams)).toEqual({
       order: ["modal", "baseten"],
@@ -196,7 +196,12 @@ describe("withFlashFirstChunkFailover", () => {
     });
     const textPromise = result.text;
 
-    await jest.advanceTimersByTimeAsync(FLASH_FIRST_CHUNK_TIMEOUT_MS);
+    await jest.advanceTimersByTimeAsync(FLASH_FIRST_CHUNK_TIMEOUT_MS - 1);
+    expect(calls).toHaveLength(1);
+    expect(abortedSignals).toEqual([]);
+    expect(failovers).toHaveLength(0);
+
+    await jest.advanceTimersByTimeAsync(1);
     await expect(textPromise).resolves.toBe("from-fireworks");
 
     expect(calls).toHaveLength(2);
@@ -208,7 +213,7 @@ describe("withFlashFirstChunkFailover", () => {
     expect(failovers).toEqual([
       expect.objectContaining({
         attempt: 1,
-        timedOutProvider: "morph",
+        skippedProvider: "morph",
         nextProvider: "fireworks/spot",
         phase: "response",
         timeoutMs: FLASH_FIRST_CHUNK_TIMEOUT_MS,
@@ -284,7 +289,7 @@ describe("withFlashFirstChunkFailover", () => {
     expect(failovers).toEqual([
       expect.objectContaining({
         attempt: 1,
-        timedOutProvider: "morph",
+        skippedProvider: "morph",
         nextProvider: "fireworks/spot",
         phase: "chunk",
       }),
@@ -482,5 +487,56 @@ describe("withFlashFirstChunkFailover", () => {
   it("leaves non-Flash models untouched", () => {
     const grok = makeFlashModel(jest.fn(), { modelId: "x-ai/grok-4.6" });
     expect(withFlashFirstChunkFailover(grok)).toBe(grok);
+  });
+
+  it("awaits beforeRetry before dispatching a backup attempt and skips the first attempt", async () => {
+    jest.useFakeTimers();
+    const calls: DoStreamParams[] = [];
+    let releaseGate!: () => void;
+    const beforeRetry = jest.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        }),
+    );
+
+    const doStream = jest.fn<
+      ReturnType<MockV3Model["doStream"]>,
+      [DoStreamParams]
+    >((params) => {
+      calls.push(params);
+      if (calls.length === 1) {
+        return new Promise((_resolve, reject) => {
+          params.abortSignal?.addEventListener(
+            "abort",
+            () => reject(params.abortSignal?.reason),
+            { once: true },
+          );
+        });
+      }
+      return Promise.resolve({ stream: makeTextStream("after-gate") });
+    });
+
+    const model = withFlashFirstChunkFailover(makeFlashModel(doStream), {
+      timeoutMs: 15_000,
+      beforeRetry,
+    });
+
+    const result = streamText({
+      model,
+      providerOptions: baseProviderOptions,
+      prompt: "check",
+      maxRetries: 0,
+    });
+    const textPromise = result.text;
+
+    expect(beforeRetry).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(15_000);
+    expect(beforeRetry).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(1);
+
+    releaseGate();
+    await expect(textPromise).resolves.toBe("after-gate");
+    expect(calls).toHaveLength(2);
   });
 });
