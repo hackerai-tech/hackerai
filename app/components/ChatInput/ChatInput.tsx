@@ -29,6 +29,8 @@ import {
 import { TodoPanel } from "../TodoPanel";
 import { getTodoPanelViewState } from "@/lib/utils/todo-utils";
 import type { ChatStatus } from "@/types";
+import { AGENT_STEER_MAX_TEXT_LENGTH } from "@/lib/chat/agent-steer";
+import { resolveFollowUpBehavior } from "@/lib/chat/follow-up-behavior";
 import { FileUploadPreview } from "../FileUploadPreview";
 import { QueuedMessagesPanel } from "../QueuedMessagesPanel";
 import { useFileUpload } from "@/app/hooks/useFileUpload";
@@ -134,6 +136,7 @@ interface ChatInputProps {
   latestMessageIsAssistant?: boolean;
   predictionModeReady?: boolean;
   goalPanel?: (placement: "attached" | "detached") => React.ReactNode;
+  hasActiveAgentRun?: boolean;
   hasActiveGoalRun?: boolean;
   pauseGoalOnSend?: boolean;
   onSubmit: (
@@ -342,6 +345,7 @@ const ChatInputContent = ({
   latestMessageIsAssistant,
   predictionModeReady = true,
   goalPanel,
+  hasActiveAgentRun = false,
   hasActiveGoalRun = false,
   pauseGoalOnSend = false,
   onSubmit,
@@ -1235,6 +1239,22 @@ const ChatInputContent = ({
       messageQueue.length > 0,
   });
 
+  // Preview the same action as Enter. A steer needs a running Agent and
+  // text only. While the server dispatches a queued row, all drafts queue.
+  const dispatching = messageQueue.some((message) => message.dispatching);
+  const followUpAction = (alternate: boolean) => {
+    if (dispatching) return "queue";
+    const behavior = resolveFollowUpBehavior(queueBehavior, alternate);
+    if (
+      behavior === "steer" &&
+      (!hasActiveAgentRun ||
+        uploadedFiles.length > 0 ||
+        input.trim().length > AGENT_STEER_MAX_TEXT_LENGTH)
+    )
+      return "queue";
+    return behavior;
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmittingRef.current) return;
@@ -1940,6 +1960,22 @@ const ChatInputContent = ({
                 ) : undefined
               }
               allowSendWhileGenerating={hasActiveGoalRun}
+              followUp={
+                isGenerating &&
+                !hasActiveGoalRun &&
+                !isWaitingForReply &&
+                !hideStop &&
+                agentSteeringEnabled &&
+                isAgent &&
+                !goalMode &&
+                !showGoalSuggestion &&
+                !pauseGoalOnSend
+                  ? {
+                      primary: followUpAction(false),
+                      alternate: followUpAction(true),
+                    }
+                  : undefined
+              }
               pausesGoal={
                 pauseGoalOnSend &&
                 !isWaitingForReply &&
