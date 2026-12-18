@@ -2282,6 +2282,7 @@ export function captureUsageCost({
   experiment,
   triggerRunId,
   usageSettlementId,
+  canceledUsageRecovery,
   usageLog,
   subagent,
 }: {
@@ -2318,6 +2319,7 @@ export function captureUsageCost({
   triggerRunId?: string;
   /** Present for every tier, including Free and allowance rescue. */
   usageSettlementId?: string;
+  canceledUsageRecovery?: boolean;
   usageLog?: UsageLogPersistence | "not_applicable";
   /** Child execution costs are separate records; never add them to the parent. */
   subagent?: { id: string; parentTriggerRunId: string };
@@ -2346,6 +2348,7 @@ export function captureUsageCost({
     ...(eventUuid && { uuid: eventUuid }),
     properties: {
       cost_accounting_status: "recorded",
+      ...(canceledUsageRecovery && { usage_settlement_source: "on_cancel" }),
       ...cacheHistoryProperties(cacheHistoryTelemetry),
       ...usageMeasurement,
       ...usageLogProperties(usageLog),
