@@ -235,6 +235,33 @@ describe("SubagentsSidebar", () => {
     });
   });
 
+  it.each([false, true])(
+    "isolates a right-to-left task name (selected %s)",
+    (selected) => {
+      const child = { ...activeChild, name: "בדיקת קבצים 42!" };
+      mockUseQuery.mockImplementation((query) => {
+        if (query === "listForParentMessage") return [child, doneChild];
+        if (query === "getOwned") return child;
+        return [];
+      });
+      render(
+        <SubagentsSidebar
+          content={{
+            kind: "subagents",
+            parentMessageId: "parent-message",
+            toolCallId: "tool-1",
+            selectedSubagentId: selected ? child.subagent_id : undefined,
+          }}
+          closeSidebar={jest.fn()}
+        />,
+      );
+      const label = selected
+        ? screen.getByRole("heading", { name: child.name })
+        : screen.getByText(child.name);
+      expect(label).toHaveAttribute("dir", "auto");
+    },
+  );
+
   it("updates only elapsed labels while the sidebar and its queries stay idle", () => {
     jest.useFakeTimers();
     jest.setSystemTime(activeChild.started_at + 4_000);
