@@ -20,6 +20,11 @@ import {
   phLogger,
 } from "@/lib/posthog/server";
 import type { SubscriptionTier } from "@/types";
+import {
+  FLASH_FIRST_CHUNK_TIMEOUT_MS,
+  skipOpenRouterProviderFamily,
+  withFlashFirstChunkFailover,
+} from "./flash-first-chunk-failover";
 import { morphBypassActive, recordSlowMorph } from "./flash-provider-health";
 import {
   withProviderModelHistory,
@@ -32,38 +37,15 @@ type Params = Parameters<
   NonNullable<LanguageModelMiddleware["wrapStream"]>
 >[0]["params"];
 type History = Parameters<typeof withProviderModelHistory>[1];
-const isMorph = (slug: string) => slug === "morph" || slug.startsWith("morph/");
 
 // Work on the final options of this adapter invocation only. A retry can
 // legitimately need the original order, and summaries reuse the SDK options.
 function skipMorph(params: Params): Params {
-  const router = params.providerOptions?.openrouter;
-  const prefs = router?.provider;
-  if (!prefs || typeof prefs !== "object" || Array.isArray(prefs) || prefs.only)
-    return params;
-  const { order, ignore = [] } = prefs;
-  if (
-    !Array.isArray(order) ||
-    !order.every((s): s is string => typeof s === "string") ||
-    !Array.isArray(ignore) ||
-    !ignore.every((s): s is string => typeof s === "string") ||
-    !order.length ||
-    !isMorph(order[0]) ||
-    ignore.some(isMorph)
-  )
-    return params;
-  const rest = order.filter((slug) => !isMorph(slug));
-  if (!rest.length) return params;
-  return {
-    ...params,
-    providerOptions: {
-      ...params.providerOptions,
-      openrouter: {
-        ...router,
-        provider: { ...prefs, order: rest, ignore: [...ignore, "morph"] },
-      },
-    },
-  };
+  return (
+    skipOpenRouterProviderFamily(params, "morph", {
+      requireHeadMatch: true,
+    })?.nextParams ?? params
+  );
 }
 
 type Start = {
@@ -172,7 +154,9 @@ export function createFlashAgentStart({
         history.configured !== DEEPSEEK_1017_MODEL_KEY ||
         history.generationStep !== 1
       )
-        return withProviderModelHistory(model, history);
+        return withFlashFirstChunkFailover(
+          withProviderModelHistory(model, history),
+        );
       return wrapLanguageModel({
         model,
         middleware: {
@@ -188,11 +172,13 @@ export function createFlashAgentStart({
               throw params.abortSignal?.reason ?? signal.reason;
             const routed = decision && active ? skipMorph(params) : params;
             const bypassed = routed !== params;
+            let attemptIndex = 0;
             const observed = withProviderModelHistory(model, {
               ...history,
               onStart(entry) {
+                attemptIndex += 1;
                 history.onStart(entry);
-                if (call === 1)
+                if (call === 1 && attemptIndex === 1)
                   phLogger.event("agent_flash_start_dispatched", {
                     ...base,
                     assigned: decision,
@@ -201,17 +187,54 @@ export function createFlashAgentStart({
                   });
               },
               onSettled(entry) {
-                const task = report(entry, call, bypassed).catch(() => {});
+                const settledCall = attemptIndex === 1 ? call : ++calls;
+                const task = report(
+                  entry,
+                  settledCall,
+                  bypassed || attemptIndex > 1,
+                ).catch(() => {});
                 work.add(task);
                 void task.then(() => work.delete(task));
               },
             });
+            const resilient = withFlashFirstChunkFailover(observed, {
+              onFailover(details) {
+                const track = (async () => {
+                  const opened =
+                    call === 1 &&
+                    !bypassed &&
+                    !signal.aborted &&
+                    details.timedOutProvider === "morph"
+                      ? await recordSlowMorph(
+                          environment,
+                          userId,
+                          Date.now(),
+                        ).catch(() => null)
+                      : false;
+                  phLogger.event("agent_flash_first_chunk_failover", {
+                    ...base,
+                    generation_step: history.generationStep,
+                    bypassed,
+                    attempt: details.attempt,
+                    timed_out_provider: details.timedOutProvider,
+                    next_provider: details.nextProvider,
+                    phase: details.phase,
+                    elapsed_ms: details.elapsedMs,
+                    timeout_ms: details.timeoutMs,
+                    model: details.modelId,
+                    opened_bypass: opened,
+                  });
+                })().catch(() => {});
+                work.add(track);
+                void track.then(() => work.delete(track));
+              },
+            });
             if (
-              typeof observed === "string" ||
-              observed.specificationVersion !== "v3"
+              typeof resilient === "string" ||
+              resilient.specificationVersion !== "v3"
             )
               throw new Error("Expected a Flash adapter");
-            return observed.doStream(routed);
+            return resilient.doStream(routed);
           },
         },
       });
@@ -270,8 +293,9 @@ export async function collectFlashStartReceipt(
     first.model &&
     normalizeFlashSnapshot(first.model) === DEEPSEEK_1214_SLUG &&
     latency !== undefined &&
-    latency >= 20_000 &&
-    (receiptFields.first_chunk_ms ?? receiptFields.duration_ms ?? 0) >= 20_000;
+    latency >= FLASH_FIRST_CHUNK_TIMEOUT_MS &&
+    (receiptFields.first_chunk_ms ?? receiptFields.duration_ms ?? 0) >=
+      FLASH_FIRST_CHUNK_TIMEOUT_MS;
   const opened =
     slow && latency !== undefined
       ? await recordSlowMorph(
