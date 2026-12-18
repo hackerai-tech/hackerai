@@ -33,7 +33,36 @@ export interface ProviderModelHistoryEntry {
   outcome: "pending" | "completed" | "error" | "aborted" | "incomplete";
   finish_reason?: string;
   duration_ms?: number;
+  // Only recorded for calls observed with `onSettled`: elapsed from the
+  // adapter call to the first non-empty text/reasoning/tool-input delta or
+  // tool call. Stream setup, metadata, finish and error parts do not count.
+  first_chunk_ms?: number;
 }
+
+const isFirstSubstantivePart = (part: StreamPart): boolean => {
+  switch (part.type) {
+    case "text-delta":
+    case "reasoning-delta":
+    case "tool-input-delta":
+      return part.delta.length > 0;
+    case "tool-call":
+      return true;
+    default:
+      return false;
+  }
+};
+
+const snapshot = (
+  entry: ProviderModelHistoryEntry,
+): ProviderModelHistoryEntry =>
+  entry.openrouter_attempts
+    ? {
+        ...entry,
+        openrouter_attempts: entry.openrouter_attempts.map((attempt) => ({
+          ...attempt,
+        })),
+      }
+    : { ...entry };
 
 const identifier = (value: unknown): string | undefined =>
   typeof value === "string" && value.length > 0 && value.length <= 512
@@ -45,6 +74,10 @@ const identifier = (value: unknown): string | undefined =>
  * retains the entry by reference so terminal logs include its latest state.
  * Only allowlisted routing identifiers are retained, never request/response
  * bodies, headers, tool arguments, or raw errors.
+ *
+ * `onSettled` receives a copy of the entry exactly once, when the call
+ * completes, errors, aborts or ends without a finish part, with the
+ * identifiers observed by then. Providing it also records `first_chunk_ms`.
  */
 export function withProviderModelHistory(
   model: LanguageModel,
@@ -52,6 +85,7 @@ export function withProviderModelHistory(
     configured: string;
     generationStep: number;
     onStart: (entry: ProviderModelHistoryEntry) => void;
+    onSettled?: (entry: ProviderModelHistoryEntry) => void;
   },
 ): LanguageModel {
   if (typeof model === "string" || model.specificationVersion !== "v3") {
@@ -103,6 +137,13 @@ export function withProviderModelHistory(
           entry.outcome = outcome;
           entry.duration_ms = Date.now() - startedAt;
           params.abortSignal?.removeEventListener("abort", onAbort);
+          if (!options.onSettled) return;
+          try {
+            const pending: unknown = options.onSettled(snapshot(entry));
+            if (pending instanceof Promise) pending.catch(() => {});
+          } catch {
+            // Observability must not interrupt generation.
+          }
         };
         const onAbort = () => settle("aborted");
         params.abortSignal?.addEventListener("abort", onAbort, { once: true });
@@ -135,6 +176,14 @@ export function withProviderModelHistory(
                     reader.releaseLock();
                     controller.close();
                     return;
+                  }
+                  if (
+                    options.onSettled &&
+                    entry.outcome === "pending" &&
+                    entry.first_chunk_ms === undefined &&
+                    isFirstSubstantivePart(value)
+                  ) {
+                    entry.first_chunk_ms = Date.now() - startedAt;
                   }
                   if (value.type === "response-metadata") {
                     const actual = identifier(value.modelId);

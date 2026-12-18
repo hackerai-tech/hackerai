@@ -74,6 +74,7 @@ import {
   CompactionModelPolicy,
   MAX_CONTEXT_SUMMARY_INPUT_TOKENS,
 } from "@/lib/chat/summarization/compaction-policy";
+import type { FlashAgentStart } from "@/lib/ai/flash-agent-start";
 import { withProviderModelHistory } from "@/lib/ai/provider-model-history";
 import { getProviderRequestMediaCounts } from "@/lib/ai/provider-request-media";
 import { getProviderFailedImageReferenceDiagnostics } from "@/lib/ai/provider-failed-image-reference";
@@ -1086,6 +1087,7 @@ const reportContextPressure = (
 // ---------------------------------------------------------------------------
 
 export type AgentStreamContext = {
+  flashStart?: FlashAgentStart;
   runtimeCheckpoint?: import("@/lib/chat/agent-runtime-checkpoint").AgentRuntimeCheckpoint;
   /** Agent only: asks the model to deliver files and report before a stop. */
   limitWrapUp?: AgentLimitWrapUp;
@@ -1471,9 +1473,12 @@ export async function createAgentStream(
     stepIndex: number,
   ): LanguageModel => {
     const wrapAttempt = (attemptModel: LanguageModel): LanguageModel => {
+      const start =
+        ctx.mode === "agent" && stepIndex === 0 ? ctx.flashStart : undefined;
+      const withHistory = start?.wrap ?? withProviderModelHistory;
       const historyModel =
-        ctx.chatLogger || countMaxAdapterCalls
-          ? withProviderModelHistory(attemptModel, {
+        ctx.chatLogger || countMaxAdapterCalls || start
+          ? withHistory(attemptModel, {
               configured: activeStepModelName,
               generationStep: stepIndex + 1,
               onStart: (entry) => {
