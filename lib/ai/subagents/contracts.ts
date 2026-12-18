@@ -450,15 +450,6 @@ export const agentSubagentResultSchema = z.discriminatedUnion("profile", [
 ]);
 export type AgentSubagentResult = z.infer<typeof agentSubagentResultSchema>;
 
-export const createAgentResultSchema = z.object({
-  success: z.boolean(),
-  agent_id: z.string().optional(),
-  name: z.string().optional(),
-  status: subagentStatusSchema.optional(),
-  message: z.string().optional(),
-  error: z.string().optional(),
-});
-
 export const subagentLifecycleDataSchema = z.object({
   subagent_id: z.string(),
   parent_message_id: z.string(),

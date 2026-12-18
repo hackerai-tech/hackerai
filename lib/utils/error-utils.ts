@@ -328,10 +328,6 @@ export const classifyProviderOverflowError = (
   return null;
 };
 
-export const isProviderContextOrMediaOverflowError = (
-  error: unknown,
-): boolean => classifyProviderOverflowError(error) !== null;
-
 /**
  * Extracts structured error details for logging to PostHog or other services.
  * Handles both standard Error objects and provider-specific error formats (AI SDK, etc.)
