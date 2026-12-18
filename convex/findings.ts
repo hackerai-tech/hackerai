@@ -1417,11 +1417,15 @@ export const listReportsForBackend = query({
     try {
       page = await reportQuery.paginate(args.paginationOpts);
     } catch (error) {
-      // A malformed model-supplied cursor needs a new first-page request, not a retry.
+      // Only a rejected continuation should ask the Agent to restart pagination.
       if (
         args.paginationOpts.cursor !== null &&
-        error instanceof Error &&
-        error.message === "Failed to parse cursor"
+        ((error instanceof Error &&
+          error.message === "Failed to parse cursor") ||
+          (error instanceof ConvexError &&
+            typeof error.data === "object" &&
+            error.data?.isConvexSystemError === true &&
+            error.data.paginationError === "InvalidCursor"))
       ) {
         return {
           success: false as const,
