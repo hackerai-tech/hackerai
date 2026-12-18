@@ -232,16 +232,19 @@ it.each<[string, Partial<CanceledAgentRunSnapshot>]>([
   expect(mockHashes.has(`agent_run_report_receipt:v1:${RUN}`)).toBe(false);
 });
 
-it("defers to a terminal recorded in run metadata", async () => {
-  await expect(
-    report(
-      canceledRun({
-        metadata: { ...canceledRun().metadata, agentOutcome: "success" },
-      }),
-    ),
-  ).resolves.toMatchObject({ outcome: "already_reported" });
-  expect(capture).not.toHaveBeenCalled();
-});
+it.each(["success", "error"])(
+  "does not relabel an earlier %s as a cancellation",
+  async (agentOutcome) => {
+    await expect(
+      report(
+        canceledRun({
+          metadata: { ...canceledRun().metadata, agentOutcome },
+        }),
+      ),
+    ).resolves.toMatchObject({ outcome: "other_outcome" });
+    expect(capture).not.toHaveBeenCalled();
+  },
+);
 
 it.each([
   ["missing owner", { userId: undefined }],
@@ -294,7 +297,11 @@ it("leaves failed PostHog batches eligible and acknowledges only delivered repor
     fetchRetryCount: 0,
     fetch: async () => new Response("{}", { status: offline ? 400 : 200 }),
   });
+  const metadata = { ...canceledRun().metadata };
   const reporter = createAgentRunReporting({
+    setRunMetadata: (key, value) => {
+      metadata[key] = value;
+    },
     posthog: client,
     runId: RUN,
     userId: "owner",
@@ -303,7 +310,17 @@ it("leaves failed PostHog batches eligible and acknowledges only delivered repor
     endpoint: "/api/agent",
   });
   try {
-    reporter.finalize({ canceled: true, terminalOnlyOnCancel: true });
+    reporter.captureTerminal(
+      () =>
+        client.capture({
+          distinctId: "owner",
+          event: "hackerai-agent_run",
+          uuid: agentRunEventUuid(RUN, "hackerai-agent_run"),
+          properties: { outcome: "aborted" },
+        }),
+      { outcome: "aborted", abortSource: "user_stop", finishReason: "stop" },
+    );
+    expect(metadata.agentOutcome).toBe("aborted");
     expect(reporter.deliveredReports()).toEqual([]);
     await expect(client.flush()).rejects.toThrow();
     expect(reporter.deliveredReports()).toEqual([]);
@@ -317,8 +334,42 @@ it("leaves failed PostHog batches eligible and acknowledges only delivered repor
     await client.flush();
     expect(reporter.deliveredReports()).toEqual(["cost"]);
     await recordAgentRunReportsSent(RUN, reporter.deliveredReports());
-    expect((await report()).reports).toEqual(["terminal"]);
+    const run = canceledRun({ metadata });
+    expect((await report(run)).reports).toEqual(["terminal"]);
+    expect(events()["hackerai-agent_run"].properties).toMatchObject({
+      outcome: "aborted",
+      abort_source: "user_stop",
+      finish_reason: "stop",
+    });
+    // A successful worker delivery still takes precedence over a fallback retry.
+    await recordAgentRunReportsSent(RUN, ["terminal"]);
+    expect((await report(run)).reports).toEqual([]);
   } finally {
     await client.shutdown();
   }
+});
+
+it("does not repeat an acknowledged abort when its Redis receipt write was lost", async () => {
+  const metadata = { ...canceledRun().metadata };
+  const client = new PostHog("test-only", {
+    flushInterval: 0,
+    fetch: async () => new Response("{}"),
+  });
+  const reporter = createAgentRunReporting({
+    posthog: client,
+    runId: RUN,
+    userId: "owner",
+    chatId: "chat",
+    subscription: "pro",
+    endpoint: "/api/agent",
+    setRunMetadata: (key, value) => {
+      metadata[key] = value;
+    },
+  });
+  reporter.finalize({ canceled: true, terminalOnlyOnCancel: true });
+  await client.shutdown();
+  expect(reporter.deliveredReports()).toEqual(["terminal"]);
+  // Redis has no worker receipt. Only the missing cost is eligible.
+  expect((await report(canceledRun({ metadata }))).reports).toEqual(["cost"]);
+  expect(Object.keys(events())).toEqual(["hackerai-usage_cost"]);
 });

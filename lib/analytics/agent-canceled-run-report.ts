@@ -27,7 +27,7 @@ export type CanceledAgentRunReportOutcome =
   | "nothing_missing"
   | "not_canceled_agent_run"
   | "identity_unavailable"
-  | "already_reported"
+  | "other_outcome"
   | "receipts_unavailable";
 
 const SUBSCRIPTIONS = ["free", "pro", "pro-plus", "ultra", "team"];
@@ -83,9 +83,9 @@ function checkpointMeasurement(checkpoint: AgentUsageCheckpoint) {
  * durable wait (no onCancel or finally runs then). Analytics only: it never
  * settles, refunds, debits or retries usage.
  *
- * A report the worker sent, a terminal recorded in run metadata, or a final
- * settlement receipt each stay authoritative. Event UUIDs match the worker's,
- * so a retransmission cannot add a second record.
+ * A confirmed delivery or final settlement takes precedence. If both the Redis
+ * and Trigger delivery receipts are lost, retry with the worker's event UUID
+ * and the run's end time so PostHog can deduplicate the retransmission.
  */
 export async function reportCanceledAgentRun({
   runId,
@@ -122,9 +122,11 @@ export async function reportCanceledAgentRun({
     return none("not_canceled_agent_run");
   const identity = runIdentity(run.metadata);
   if (!identity || !posthog) return none("identity_unavailable");
-  // The worker reached terminal reporting (completion or finally).
-  if (typeof run.metadata?.agentOutcome === "string")
-    return none("already_reported");
+  // A later cancellation cannot relabel a prior success or error. An aborted
+  // outcome says what happened, not whether the report reached PostHog.
+  const outcome = run.metadata?.agentOutcome;
+  if (outcome === "success" || outcome === "error")
+    return none("other_outcome");
 
   const checkpoint = await readCheckpoint(runId);
   if (checkpoint === undefined) return none("receipts_unavailable");
@@ -135,6 +137,8 @@ export async function reportCanceledAgentRun({
     : ["terminal", "cost"];
   const reports: AgentRunReportField[] = [];
   for (const field of wanted) {
+    if (field === "terminal" && run.metadata?.agentAbortDelivered === true)
+      continue;
     const claimed = await claimReport(runId, field);
     if (claimed === undefined) return none("receipts_unavailable");
     if (claimed) reports.push(field);
@@ -161,6 +165,8 @@ export async function reportCanceledAgentRun({
         usage_final_settlement_recorded: settled,
       },
       timestamp: run.finishedAt ?? run.updatedAt,
+      abortSource: run.metadata?.agentAbortSource,
+      finishReason: run.metadata?.agentFinishReason,
     },
     usageMeasurement: checkpoint ? checkpointMeasurement(checkpoint) : {},
     // Without the tracked Trigger share, adding the run's compute could count

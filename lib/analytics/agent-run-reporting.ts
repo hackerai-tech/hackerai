@@ -338,6 +338,13 @@ export function createAgentRunReporting(context: {
         message.uuid === agentRunEventUuid(context.runId, event)
       ) {
         delivered.add(event === "hackerai-agent_run" ? "terminal" : "cost");
+        // A second receipt for an abort survives a lost Redis write. Unlike
+        // agentOutcome, this is set only after PostHog accepts the batch.
+        if (
+          event === "hackerai-agent_run" &&
+          message.properties?.outcome === "aborted"
+        )
+          setMetadata({ agentAbortDelivered: true });
       }
     }
   });
@@ -632,6 +639,8 @@ export function createAgentRunReporting(context: {
         reports: readonly ("terminal" | "cost")[];
         properties: Record<string, string | number | boolean | null>;
         timestamp?: Date;
+        abortSource?: unknown;
+        finishReason?: unknown;
       };
       /** UsageTracker measurement, including discarded and estimated steps. */
       usageMeasurement?: {
@@ -648,12 +657,20 @@ export function createAgentRunReporting(context: {
       // Never relabel an authoritative error as the local stop's finish.
       const finishReason =
         terminalFinishReason ??
+        allowed(
+          snapshot.cancelFallback?.finishReason,
+          TERMINAL_FINISH_REASONS,
+        ) ??
         (localStop && outcome === "aborted"
           ? LOCAL_CONNECTION_LOST_FINISH_REASON
           : "unknown");
       const abortSource =
         outcome === "aborted"
           ? (terminalAbortSource ??
+            allowed(
+              snapshot.cancelFallback?.abortSource,
+              TERMINAL_ABORT_SOURCES,
+            ) ??
             (kind === "usage_limit"
               ? "budget_exhausted"
               : kind === "elapsed_timeout"

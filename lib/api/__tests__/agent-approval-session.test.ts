@@ -45,6 +45,7 @@ describe("agent approval session lifecycle", () => {
   });
 
   afterEach(() => {
+    jest.useRealTimers();
     jest.restoreAllMocks();
     process.env = { ...originalEnv };
   });
@@ -148,6 +149,7 @@ describe("agent approval session lifecycle", () => {
   });
 
   it("returns Stop on Vercel while the accepted cancellation report is still scheduling", async () => {
+    jest.useFakeTimers();
     process.env.VERCEL = "1";
     const { cancelAgentTriggerRun } = await import("../agent-approval-session");
     let finish!: () => void;
@@ -157,10 +159,20 @@ describe("agent approval session lifecycle", () => {
         finish = resolve;
       }),
     );
-    await expect(cancelAgentTriggerRun("run_accepted")).resolves.toBe(true);
-    expect(mockWaitUntil).toHaveBeenCalledTimes(1);
-    finish();
-    await mockWaitUntil.mock.calls[0][0];
+    const stopped = jest.fn();
+    const response = cancelAgentTriggerRun("run_accepted").then(stopped);
+    // Drain only this turn's microtasks. Neither the enqueue nor its deadline
+    // has completed when the response must be available.
+    await jest.advanceTimersByTimeAsync(0);
+    try {
+      expect(mockTasksTrigger).toHaveBeenCalledTimes(1);
+      expect(stopped).toHaveBeenCalledWith(true);
+      expect(mockWaitUntil).toHaveBeenCalledTimes(1);
+    } finally {
+      finish();
+      await response;
+      await mockWaitUntil.mock.calls[0]?.[0];
+    }
   });
 
   it("keeps an accepted cancellation when the report cannot be scheduled", async () => {
@@ -176,6 +188,5 @@ describe("agent approval session lifecycle", () => {
     const stuck = cancelAgentTriggerRun("run_accepted");
     await jest.advanceTimersByTimeAsync(2_000);
     await expect(stuck).resolves.toBe(true);
-    jest.useRealTimers();
   });
 });
