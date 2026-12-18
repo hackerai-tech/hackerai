@@ -370,6 +370,7 @@ export const FileContentViewer = ({
               <FileText className="size-5" aria-hidden="true" />
             </div>
             <span
+              dir="auto"
               className="truncate text-sm font-medium leading-5 text-foreground"
               title={fileName}
             >
