@@ -124,3 +124,20 @@ it("counts a deferred opportunity once per flag and distinguishes no request fro
     ["predictive", true, null],
   ]);
 });
+
+it("reports a provider timeout source for an immediate V2 preparation without a policy", () => {
+  reportPreparedCompaction({
+    ...opportunity,
+    outcome: "failed",
+    required: true,
+    timeoutSource: "provider",
+  });
+  reportPreparedCompaction({ ...opportunity, outcome: "failed" });
+  const [timedOut, failed] = capture.mock.calls.map(([, props]) => props);
+  expect(timedOut).toMatchObject({
+    outcome: "failed",
+    timeout_source: "provider",
+  });
+  expect(timedOut).not.toHaveProperty("preparation_policy");
+  expect(failed).not.toHaveProperty("timeout_source");
+});

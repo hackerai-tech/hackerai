@@ -263,9 +263,21 @@ describe("startup compaction through the real AI SDK", () => {
     },
   );
 
-  it.each(["low", "high", "max"])(
-    "keeps ordinary and prepared summaries at low effort with a %s-effort Morph stream prefix",
-    async (effort) => {
+  it.each([
+    { effort: "low", warmProvider: undefined, preferWarm: false },
+    { effort: "high", warmProvider: "InferenceNet", preferWarm: true },
+    {
+      effort: "low",
+      warmProvider: "InferenceNet",
+      preferWarm: false,
+      ignore: ["inference-net"],
+    },
+    { effort: "max", warmProvider: "Morph", preferWarm: false },
+    { effort: "high", warmProvider: "Reka", preferWarm: false },
+    { effort: "low", warmProvider: "unknown", preferWarm: false },
+  ])(
+    "keeps low effort and reuses the $effort-effort prefix with warm provider $warmProvider only when allowed",
+    async ({ effort, warmProvider, preferWarm, ignore }) => {
       const payloads: Record<string, any>[] = [];
       const markdownCheckpoint = AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!
         .map((h) => `${h}\nScope fixture.test; PID 73142 running.`)
@@ -357,6 +369,7 @@ describe("startup compaction through the real AI SDK", () => {
             reasoning: { enabled: true, effort },
             provider: {
               order: ["morph/fp8", "inference-net/fp8"],
+              ...(ignore && { ignore }),
               allow_fallbacks: true,
               require_parameters: true,
             },
@@ -449,11 +462,12 @@ describe("startup compaction through the real AI SDK", () => {
       );
       expect(attemptHistoryEstimates()).toEqual([[DEEPSEEK_1017, UNDER_100K]]);
 
-      // A different provider, request shape or prompt would forfeit reuse of
-      // the foreground prefix. Preparation itself is not a billed checkpoint.
+      // Keep the captured request intact. Only the preparation can prefer
+      // a different, already permitted endpoint after a warm response.
       recordEvent.mockClear();
       const prepared = await generatePreparedRollingSummary({
         prefix: cacheAlignedPrefix,
+        warmProvider,
         mode: "agent",
         hasExistingSummary: false,
         abortSignal: new AbortController().signal,
@@ -461,7 +475,18 @@ describe("startup compaction through the real AI SDK", () => {
       });
       expect(prepared.usage.cacheReadTokens).toBe(45_000);
       expect(payloads).toHaveLength(2);
-      expect(payloads[1]).toEqual(payloads[0]);
+      expect(payloads[1]).toEqual({
+        ...payloads[0],
+        provider: {
+          ...payloads[0].provider,
+          order: preferWarm
+            ? ["inference-net/fp8", "morph/fp8"]
+            : foreground.provider.order,
+        },
+      });
+      expect(
+        cacheAlignedPrefix.providerOptions.openrouter.provider.order,
+      ).toEqual(foreground.provider.order);
       expect(recordEvent).not.toHaveBeenCalled();
     },
   );

@@ -177,6 +177,8 @@ export class PreparedRollingCompaction {
   private summary: PreparedSummary | undefined;
   private usage: SummarizationUsage | undefined;
   private failure: "failed" | "timeout" | undefined;
+  /** The provider request itself hit its deadline, even when reported as failed. */
+  private providerTimedOut = false;
   private started = false;
   private preparationMs: number | undefined;
   private finished: Promise<void> | undefined;
@@ -207,11 +209,11 @@ export class PreparedRollingCompaction {
         this.usage = result.usage;
         if (!controller.signal.aborted) this.summary = result;
       } catch (error) {
-        if (!controller.signal.aborted)
+        if (!controller.signal.aborted) {
+          this.providerTimedOut = isCompactionTimeout(error);
           this.failure =
-            this.predictive && isCompactionTimeout(error)
-              ? "timeout"
-              : "failed";
+            this.predictive && this.providerTimedOut ? "timeout" : "failed";
+        }
       } finally {
         this.preparationMs = Date.now() - startedAt;
         parentSignal.removeEventListener("abort", onParentAbort);
@@ -354,17 +356,24 @@ export class PreparedRollingCompaction {
       ]);
       clearTimeout(timer);
       try {
+        const reported =
+          this.variant === "control"
+            ? "control"
+            : !this.started
+              ? "skipped"
+              : outcome;
+        // Only predictive timeouts change foreground recovery. Immediate
+        // timeouts still report a failed preparation with a provider cause.
+        const timeoutSource =
+          (reported === "failed" || reported === "timeout") &&
+          this.providerTimedOut
+            ? "provider"
+            : reported === "timeout"
+              ? "demand_wait"
+              : undefined;
         this.report({
-          outcome:
-            this.variant === "control"
-              ? "control"
-              : !this.started
-                ? "skipped"
-                : outcome,
-          ...(outcome === "timeout" && {
-            timeoutSource:
-              this.failure === "timeout" ? "provider" : "demand_wait",
-          }),
+          outcome: reported,
+          ...(timeoutSource && { timeoutSource }),
           required,
           blockingMs: Math.max(0, Math.round(blockingMs)),
           ...(this.usage && { usage: this.usage }),

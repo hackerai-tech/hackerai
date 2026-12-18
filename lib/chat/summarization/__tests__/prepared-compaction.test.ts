@@ -604,6 +604,62 @@ describe("predictive PreparedRollingCompaction", () => {
       outcome: "failed",
     });
   });
+
+  it("attributes an immediate preparation's failure to a provider deadline without changing its outcome", async () => {
+    const nestedDeadline = () =>
+      Promise.reject(
+        new AggregateError([
+          new Error("connection reset"),
+          Object.assign(new Error("request failed"), {
+            cause: Object.assign(new Error("deadline"), {
+              name: "TimeoutError",
+            }),
+          }),
+        ]),
+      );
+    const timedOut = start(nestedDeadline);
+    await expect(timedOut.opportunity.take()).resolves.toEqual({
+      outcome: "failed",
+    });
+    await timedOut.opportunity.finish("failed", {
+      required: true,
+      blockingMs: 12,
+    });
+    expect(timedOut.report).toHaveBeenCalledWith(
+      expect.objectContaining({ outcome: "failed", timeoutSource: "provider" }),
+    );
+
+    // A failure that never reached demand is reported through close().
+    const unused = start(nestedDeadline);
+    await unused.opportunity.take();
+    await unused.opportunity.close("finish");
+    expect(unused.report).toHaveBeenCalledWith(
+      expect.objectContaining({ outcome: "failed", timeoutSource: "provider" }),
+    );
+
+    // Other provider failures, and stale or cancelled demand after a
+    // deadline, carry no timeout source.
+    const rejected = start(() =>
+      Promise.reject(Object.assign(new Error("bad request"), { status: 400 })),
+    );
+    await rejected.opportunity.take();
+    await rejected.opportunity.finish("failed", {
+      required: true,
+      blockingMs: 0,
+    });
+    const stale = start(nestedDeadline);
+    await stale.opportunity.take();
+    await stale.opportunity.finish("stale", { required: true, blockingMs: 0 });
+    const cancelled = start(nestedDeadline);
+    await cancelled.opportunity.take();
+    await cancelled.opportunity.close("cancel");
+    for (const { report } of [rejected, stale, cancelled]) {
+      expect(report).toHaveBeenCalledTimes(1);
+      expect(report.mock.calls[0][0]).not.toHaveProperty("timeoutSource");
+    }
+    expect(stale.report.mock.calls[0][0].outcome).toBe("stale");
+    expect(cancelled.report.mock.calls[0][0].outcome).toBe("cancelled");
+  });
 });
 
 describe("prepared rolling tail", () => {

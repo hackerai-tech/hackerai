@@ -11149,6 +11149,208 @@ describe("cache-aligned rolling compaction prefix capture", () => {
   });
 });
 
+describe("cache-aligned rolling compaction prefix PDF annotation reuse", () => {
+  const parsed = (hash: string | undefined, name: string) => ({
+    type: "file",
+    file: {
+      ...(hash !== undefined && { hash }),
+      name,
+      content: [{ type: "text", text: `PARSED_${name}` }],
+    },
+  });
+  const citation = {
+    type: "url_citation",
+    url_citation: { url: "https://example.test", title: "cited" },
+  };
+  const pdfPart = (filename: string) => ({
+    type: "file" as const,
+    mediaType: "application/pdf",
+    filename,
+    data: `data:application/pdf;base64,${Buffer.from(filename).toString("base64")}`,
+  });
+
+  beforeEach(() => {
+    mockLimitModelImageToolResults.mockImplementation((messages) => ({
+      messages,
+      totalImageCount: 0,
+      elidedImageCount: 0,
+    }));
+    mockHistoryFlag.mockResolvedValue(false);
+    mockAppendAssistantDelta.mockReturnValue({ detected: false });
+    mockStreamText.mockImplementation((options) => options);
+    mockGetProviderPromptPressure.mockReturnValue(null);
+    mockCompactModelMessagesInRun.mockReset();
+    mockCompactModelMessagesInRun.mockResolvedValue({
+      summaryMessage: uiMessage(
+        "sum-pdf",
+        "<context_summary>\nOK\n</context_summary>",
+      ),
+      summaryText: "OK",
+      summarizationUsage: { inputTokens: 100, outputTokens: 20 },
+    });
+  });
+
+  const createPdfStream = async (pdfs = ["a.pdf", "b.pdf"]) => {
+    // The shared conversion mock keeps text only; supply the PDF-bearing turn.
+    jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Review the attached reports" },
+          ...pdfs.map(pdfPart),
+        ],
+      },
+    ] satisfies ModelMessage[]);
+    const state = initAgentStreamState(
+      [uiMessage("u-pdf", "Review the attached reports")],
+      { usedTokens: 1_000, maxTokens: MAX_TOKENS_PAID },
+    );
+    const stream = (await createAgentStream(
+      "model-deepseek-v4.1-flash-1017-pro",
+      createTestStreamContext({
+        mode: "agent",
+        currentSystemPrompt: "BASE_SYSTEM_PROMPT",
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: () => 0,
+        },
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+    return { state, stream };
+  };
+  const finishStep = (stream: any, annotations?: unknown[]) =>
+    stream.onStepFinish({
+      content: [],
+      response: { modelId: "deepseek/deepseek-v4.1-flash-1017", messages: [] },
+      providerMetadata: annotations ? { openrouter: { annotations } } : {},
+      toolCalls: [],
+      toolResults: [],
+      text: "",
+      finishReason: "tool-calls",
+    });
+  const prefixMessages = (): ModelMessage[] =>
+    mockCompactModelMessagesInRun.mock.calls[0][0].cacheAlignedPrefix.messages;
+  const annotationsOf = (message: ModelMessage | undefined) =>
+    (message?.providerOptions?.openrouter as { annotations?: unknown[] })
+      ?.annotations;
+
+  it("attaches the first PDF turn's own parsed files to its response without changing the sent prefix", async () => {
+    const { state, stream } = await createPdfStream();
+    const initialMessages: ModelMessage[] = structuredClone(stream.messages);
+    const assistant: ModelMessage = {
+      role: "assistant",
+      content: "Reading both reports",
+    };
+    const a = parsed("hash-a", "a.pdf");
+    const b = parsed("hash-b", "b.pdf");
+    await finishStep(stream, [a, citation, b]);
+    state.lastStepInputTokens = MAX_TOKENS_PAID;
+
+    await stream.prepareStep({
+      steps: [{ toolResults: [] }],
+      messages: [...stream.messages, assistant],
+      stepNumber: 1,
+    });
+
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    const messages = prefixMessages();
+    // The cached request bytes and its documents are unchanged.
+    expect(messages.slice(0, initialMessages.length)).toEqual(initialMessages);
+    expect(
+      JSON.stringify(messages.slice(0, initialMessages.length)),
+    ).not.toContain("PARSED_");
+    expect(messages[initialMessages.length]).toEqual({
+      ...assistant,
+      providerOptions: { openrouter: { annotations: [a, b] } },
+    });
+    // History objects are copied, never annotated in place.
+    expect(assistant).toEqual({
+      role: "assistant",
+      content: "Reading both reports",
+    });
+  });
+
+  it.each<[string, string[], unknown[]]>([
+    [
+      "a parsed file without a name",
+      ["a.pdf"],
+      [{ type: "file", file: { hash: "hash-a" } }],
+    ],
+    ["a parsed file without identity", ["a.pdf"], [parsed(undefined, "a.pdf")]],
+    [
+      "more parsed files than the request sent",
+      ["a.pdf"],
+      [parsed("hash-a", "a.pdf"), parsed("hash-b", "b.pdf")],
+    ],
+    ["no PDF in the request", [], [parsed("hash-a", "a.pdf")]],
+    ["only non-file annotations", ["a.pdf"], [citation]],
+  ])(
+    "keeps the documents for reparsing when the response has %s",
+    async (_case, pdfs, annotations) => {
+      const { state, stream } = await createPdfStream(pdfs);
+      await finishStep(stream, annotations);
+      state.lastStepInputTokens = MAX_TOKENS_PAID;
+
+      await stream.prepareStep({
+        steps: [{ toolResults: [] }],
+        messages: [...stream.messages, { role: "assistant", content: "Read" }],
+        stepNumber: 1,
+      });
+
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+      const messages = prefixMessages();
+      expect(messages.some((message) => annotationsOf(message))).toBe(false);
+      expect(
+        JSON.stringify(messages).split('"mediaType":"application/pdf"').length -
+          1,
+      ).toBe(pdfs.length);
+    },
+  );
+
+  it.each<[string, (a: unknown) => unknown[] | undefined]>([
+    ["returned none", () => undefined],
+    ["repeated the parsed file already sent", (a) => [a]],
+  ])(
+    "attaches nothing new when the just-completed response %s",
+    async (_case, laterAnnotations) => {
+      const { state, stream } = await createPdfStream(["a.pdf"]);
+      const a = parsed("hash-a", "a.pdf");
+      const first: ModelMessage = { role: "assistant", content: "Step 0" };
+      const second: ModelMessage = { role: "assistant", content: "Step 1" };
+      await finishStep(stream, [a]);
+      // Below the threshold: the ordinary request carries the earlier batch.
+      state.lastStepInputTokens = 100;
+      const sent = await stream.prepareStep({
+        steps: [{ toolResults: [] }],
+        messages: [...stream.messages, first],
+        stepNumber: 1,
+      });
+      expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+      expect(annotationsOf(sent.messages.at(-1))).toEqual([a]);
+
+      await finishStep(stream, laterAnnotations(a));
+      state.lastStepInputTokens = MAX_TOKENS_PAID;
+      await stream.prepareStep({
+        steps: [{ toolResults: [] }, { toolResults: [] }],
+        messages: [...stream.messages, first, second],
+        stepNumber: 2,
+      });
+
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+      const messages = prefixMessages();
+      expect(messages.at(-1)).toEqual(second);
+      expect(JSON.stringify(messages).split("PARSED_a.pdf").length - 1).toBe(1);
+    },
+  );
+});
+
 describe("prepared rolling compaction", () => {
   const DS = "model-deepseek-v4.1-flash-1017-pro";
   const summaryUsage = { inputTokens: 452_000, outputTokens: 900 };
@@ -11460,6 +11662,31 @@ describe("prepared rolling compaction", () => {
     ).toBe(0);
   });
 
+  it("reports an immediate provider timeout but still retries Flash and bills only the foreground summary", async () => {
+    const run = await setup();
+    mockGeneratePreparedRollingSummary.mockRejectedValueOnce(
+      new DOMException("deadline", "TimeoutError"),
+    );
+    await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
+    await run.step(run.stream, toolTurn("eligible", "A"), warm(450_000));
+    foregroundCompaction();
+    await run.step(run.stream, toolTurn("demand", "B"), warm(490_000));
+    await Promise.all(run.background);
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledWith(
+      expect.objectContaining({ preparedPrimaryTimedOut: false }),
+    );
+    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        outcome: "failed",
+        timeoutSource: "provider",
+        required: true,
+      }),
+    );
+    expect(
+      run.usageTracker.measurementProperties(DS).usage_summary_records,
+    ).toBe(1);
+  });
+
   it("takes the recovery chain after a predictive timeout and bills only the recovery", async () => {
     const { run, advance } = await forecastRun();
     mockGeneratePreparedRollingSummary.mockRejectedValueOnce(
@@ -11500,6 +11727,38 @@ describe("prepared rolling compaction", () => {
       expect.objectContaining({ policy: "control", outcome: "adopted" }),
     );
   });
+
+  it.each([
+    ["deepseek/deepseek-v4.1-flash-20261214", "InferenceNet"],
+    [DEEPSEEK_1017_SLUG, undefined],
+  ])(
+    "uses only the preceding warm primary Flash response for cache affinity (%s)",
+    async (modelId, expected) => {
+      const run = await setup();
+      mockGeneratePreparedRollingSummary.mockResolvedValueOnce({
+        text: "summary",
+        usage: summaryUsage,
+      });
+      await run.stream.onStepFinish({
+        usage: {
+          inputTokens: 450_000,
+          outputTokens: 10,
+          inputTokenDetails: { cacheReadTokens: 440_000 },
+        },
+        response: { modelId, messages: [] },
+        providerMetadata: { openrouter: { provider: "InferenceNet" } },
+        toolCalls: [],
+        toolResults: [],
+      });
+      await run.step(run.stream, toolTurn("warm", OLD_OUTPUT));
+      expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+      expect(
+        mockGeneratePreparedRollingSummary.mock.calls[0][0].warmProvider,
+      ).toBe(expected);
+      run.abortController.abort();
+      await Promise.all(run.background);
+    },
+  );
 
   it("adopts a prepared checkpoint at demand and appends new tool tails exactly once", async () => {
     const run = await setup();
