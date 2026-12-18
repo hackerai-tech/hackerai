@@ -171,6 +171,8 @@ function desktopWriteFailureContext(error: unknown) {
   }
 }
 
+type CloudSaveFailure = "directory_permission" | "no_space";
+
 const emitPersistenceFailure = (args: {
   sandbox: AnySandbox;
   error?: unknown;
@@ -185,7 +187,7 @@ const emitPersistenceFailure = (args: {
   telemetry?: TerminalOutputPersistenceTelemetry;
   failureStage?: "ensure_directory" | "write_output";
   desktopStopUnconfirmed?: true;
-}): void => {
+}): CloudSaveFailure | undefined => {
   const cloudContext =
     args.provider === "e2b" &&
     args.failureStage === "write_output" &&
@@ -250,6 +252,16 @@ const emitPersistenceFailure = (args: {
     ...(args.telemetry?.userId && { userId: args.telemetry.userId }),
     ...fields,
   });
+
+  // Only return the closed distinctions we can explain without exposing stderr.
+  if (args.provider !== "e2b" || args.result !== "failed") return;
+  if (
+    args.failureStage === "write_output" &&
+    fields.failure_category === "no_space"
+  )
+    return "no_space";
+  if (fields.directory_exit_category_v1 === "permission")
+    return "directory_permission";
 };
 
 /** Builds a stable, non-identifying output directory for one chat scope. */
@@ -308,6 +320,16 @@ export async function saveFullOutputToFile(
   scopeId?: string,
   telemetry?: TerminalOutputPersistenceTelemetry,
 ): Promise<string | null> {
+  return (await persistFullOutput(sandbox, fullOutput, scopeId, telemetry))
+    .path;
+}
+
+async function persistFullOutput(
+  sandbox: AnySandbox,
+  fullOutput: string,
+  scopeId?: string,
+  telemetry?: TerminalOutputPersistenceTelemetry,
+): Promise<{ path: string | null; failure?: CloudSaveFailure }> {
   const provider = getPersistenceProvider(sandbox);
   const now = new Date();
   const timestamp = now
@@ -380,7 +402,7 @@ export async function saveFullOutputToFile(
       request_id: telemetry?.requestId ?? null,
       trigger_run_id: telemetry?.triggerRunId ?? null,
     });
-    return savedPath;
+    return { path: savedPath };
   } catch (firstError) {
     const firstStage = failureStage;
     const firstCategory = classifyTerminalOutputPersistenceFailure(firstError);
@@ -408,7 +430,7 @@ export async function saveFullOutputToFile(
               failureStage: firstStage,
               telemetry,
             });
-            return filePath;
+            return { path: filePath };
           }
         } catch (error) {
           timeoutVerification = "probe_failed";
@@ -428,7 +450,7 @@ export async function saveFullOutputToFile(
           failureStage: firstStage,
           telemetry,
         });
-        return null;
+        return { path: null };
       }
     }
     // The native process blocks further streamed commands after this receipt.
@@ -439,7 +461,7 @@ export async function saveFullOutputToFile(
       stopUnconfirmed ||
       !canRetryPersistenceFailure(provider, firstCategory)
     ) {
-      emitPersistenceFailure({
+      const failure = emitPersistenceFailure({
         sandbox,
         error: firstError,
         timeoutVerification:
@@ -456,7 +478,7 @@ export async function saveFullOutputToFile(
         failureStage: firstStage,
         ...(stopUnconfirmed && { desktopStopUnconfirmed: true }),
       });
-      return null;
+      return { path: null, failure };
     }
 
     await new Promise((resolve) =>
@@ -476,7 +498,7 @@ export async function saveFullOutputToFile(
         telemetry,
         failureStage: firstStage,
       });
-      return savedPath;
+      return { path: savedPath };
     } catch (retryError) {
       emitPersistenceFailure({
         sandbox,
@@ -489,10 +511,17 @@ export async function saveFullOutputToFile(
         telemetry,
         failureStage,
       });
-      return null;
+      return { path: null };
     }
   }
 }
+
+const CLOUD_SAVE_GUIDANCE: Record<CloudSaveFailure, string> = {
+  directory_permission:
+    "\n[Cloud workspace permissions blocked creation of the output folder. Tell the user. Do not change permissions or ownership to work around this.]",
+  no_space:
+    "\n[The Cloud workspace is out of storage space. Tell the user before attempting more writes. Do not delete files without their permission.]",
+};
 
 /**
  * If the terminal handler's output was truncated, saves the full output to a file
@@ -517,7 +546,7 @@ export async function saveTruncatedOutput(opts: {
   }
 
   const fullOutput = handler.getFullOutput();
-  const savedPath = await saveFullOutputToFile(
+  const { path: savedPath, failure } = await persistFullOutput(
     sandbox,
     fullOutput,
     scopeId,
@@ -536,7 +565,9 @@ export async function saveTruncatedOutput(opts: {
           ? "\n[Desktop file access is unavailable. Ask the user to restart or update the Desktop app and reconnect this computer. Do not work around the private-storage guard.]"
           : "\n[The local client has not enabled private artifact storage. Ask the user to reconnect an up-to-date local client; if it persists, check the local client's private-storage startup error. Do not bypass the ownership checks.]"
       : "";
-    const message = FULL_OUTPUT_SAVE_FAILED_MESSAGE + recovery;
+    const message =
+      FULL_OUTPUT_SAVE_FAILED_MESSAGE +
+      (failure ? CLOUD_SAVE_GUIDANCE[failure] : recovery);
     await terminalWriter(message);
     return message;
   }
