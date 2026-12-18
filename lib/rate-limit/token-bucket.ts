@@ -2335,6 +2335,7 @@ local ttlSeconds = tonumber(ARGV[4])
 local subscriptionId = ARGV[5]
 local targetTier = ARGV[6]
 local transitionId = ARGV[7]
+local oldDefaultAllocation = tonumber(ARGV[8]) or oldCycleMax
 
 if redis.call("EXISTS", completedKey) == 1 then
   redis.call("DEL", bucketKey)
@@ -2347,9 +2348,13 @@ if existing then
   return existing
 end
 
-local tokens = tonumber(redis.call("HGET", bucketKey, "tokens")) or oldCycleMax
-local allocation = tonumber(redis.call("HGET", bucketKey, "cycleAllocation")) or oldCycleMax
+-- Legacy buckets without an explicit cycleAllocation were provisioned at the
+-- fail-closed tier default ($25 for Pro), never at a higher price variant ($29).
+local missingAllocation = math.min(oldCycleMax, oldDefaultAllocation)
+local storedAllocation = tonumber(redis.call("HGET", bucketKey, "cycleAllocation"))
+local allocation = storedAllocation or missingAllocation
 allocation = math.max(0, math.min(oldCycleMax, allocation))
+local tokens = tonumber(redis.call("HGET", bucketKey, "tokens")) or allocation
 local remaining = math.max(0, math.min(allocation, tokens))
 local consumedOffset = tonumber(redis.call("HGET", bucketKey, "tierChangeConsumedOffset")) or 0
 local state = cjson.encode({
@@ -2512,7 +2517,7 @@ export const stashTierChangeBucketState = async (
       : Date.now() + THIRTY_DAYS_MS;
   const stashKey = tierChangeStashKey(userId, options.identity.transitionId);
   const raw = await redis.eval<
-    [number, number, string, number, string, string, string],
+    [number, number, string, number, string, string, string, number],
     string | null
   >(
     STASH_TIER_CHANGE_BUCKET_SCRIPT,
@@ -2529,6 +2534,7 @@ export const stashTierChangeBucketState = async (
       options.identity.subscriptionId,
       options.identity.targetTier,
       options.identity.transitionId,
+      oldDefaultAllocation,
     ],
   );
 

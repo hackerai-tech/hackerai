@@ -231,6 +231,7 @@ describe("token-bucket async functions", () => {
           "sub_upgrade",
           "pro-plus",
           "in_upgrade",
+          250_000,
         ],
       );
     });
@@ -269,6 +270,48 @@ describe("token-bucket async functions", () => {
           "sub_upgrade",
           "pro-plus",
           "in_upgrade",
+          250_000,
+        ],
+      );
+    });
+
+    it("forwards $29 oldCycleMax alongside the $25 fail-closed default when stashing a $29 Pro upgrade", async () => {
+      const resetAtMs = Date.now() + 12 * 24 * 60 * 60 * 1000;
+      mockLimitFn.mockResolvedValueOnce({
+        success: true,
+        remaining: 280_000,
+        reset: resetAtMs,
+        limit: 290_000,
+      });
+      mockEvalFn.mockResolvedValueOnce(
+        tierChangeState({
+          remaining: 280_000,
+          cycleAllocation: 290_000,
+          oldPlanMax: 290_000,
+          consumedCredits: 10_000,
+          resetAtMs,
+        }),
+      );
+      const { stashTierChangeBucketState } = getIsolatedModule();
+
+      const stashed = await stashTierChangeBucketState("user-123", "pro", {
+        identity,
+        oldCycleAllocationPoints: 290_000,
+      });
+
+      expect(stashed?.consumedCredits).toBe(10_000);
+      expect(mockEvalFn).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(Array),
+        [
+          290_000,
+          resetAtMs,
+          "pro",
+          86_400,
+          "sub_upgrade",
+          "pro-plus",
+          "in_upgrade",
+          250_000,
         ],
       );
     });

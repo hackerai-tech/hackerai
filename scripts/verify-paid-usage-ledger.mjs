@@ -581,6 +581,70 @@ try {
         ),
         [1, 190000],
       );
+
+      // Legacy $29 Pro bucket WITHOUT cycleAllocation stashes against $25 default (10k consumed, not 50k).
+      command(
+        "HSET",
+        "pro-legacy-29-stash",
+        "tokens",
+        240000,
+        "refilledAt",
+        start,
+      );
+      const legacyStash = JSON.parse(
+        command(
+          "EVAL",
+          stashTierChangeLua,
+          3,
+          "pro-legacy-29-stash",
+          "pro-legacy-29-stash:stash",
+          "pro-legacy-29-stash:completed",
+          290000,
+          start + 30 * day,
+          "pro",
+          3600,
+          "sub_pro29_up",
+          "pro-plus",
+          "tr_legacy_29",
+          250000,
+        ),
+      );
+      assert.equal(legacyStash.cycleAllocation, 250000);
+      assert.equal(legacyStash.remaining, 240000);
+      assert.equal(legacyStash.consumedCredits, 10000);
+
+      // Explicit $29 Pro bucket WITH cycleAllocation=290k and 280k remaining stashes 10k consumed.
+      command(
+        "HSET",
+        "pro-explicit-29-stash",
+        "tokens",
+        280000,
+        "cycleAllocation",
+        290000,
+        "refilledAt",
+        start,
+      );
+      const explicitStash = JSON.parse(
+        command(
+          "EVAL",
+          stashTierChangeLua,
+          3,
+          "pro-explicit-29-stash",
+          "pro-explicit-29-stash:stash",
+          "pro-explicit-29-stash:completed",
+          290000,
+          start + 30 * day,
+          "pro",
+          3600,
+          "sub_pro29_up2",
+          "pro-plus",
+          "tr_explicit_29",
+          250000,
+        ),
+      );
+      assert.equal(explicitStash.cycleAllocation, 290000);
+      assert.equal(explicitStash.remaining, 280000);
+      assert.equal(explicitStash.consumedCredits, 10000);
     },
   );
   console.log(`${cases} real Redis ledger scenarios passed`);
