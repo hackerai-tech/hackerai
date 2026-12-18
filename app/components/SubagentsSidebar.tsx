@@ -230,6 +230,7 @@ const ChildRow = ({
     </div>
     <div className="min-w-0 flex-1">
       <div
+        dir="auto"
         className="truncate text-[15px] font-medium text-foreground"
         title={childTitle(child)}
       >
@@ -1502,7 +1503,7 @@ export const SubagentTabPanel = ({
     <div className="flex h-full min-h-0 flex-col overflow-hidden px-1">
       <div className="flex items-start gap-2 px-1 pt-1">
         <div className="min-w-0 flex-1">
-          <h2 className="truncate text-lg font-semibold">
+          <h2 dir="auto" className="truncate text-lg font-semibold">
             {childTitle(selected)}
           </h2>
           {childSubtitle(selected) && (
@@ -1623,7 +1624,10 @@ export const SubagentsSidebar = ({
                   </div>
                 )}
                 <div className="min-w-0">
-                  <h2 className="truncate text-lg font-semibold">
+                  <h2
+                    dir={selected ? "auto" : undefined}
+                    className="truncate text-lg font-semibold"
+                  >
                     {selected ? childTitle(selected) : "Subagents"}
                   </h2>
                   {(selected ? childSubtitle(selected) : "Delegated tasks") && (
