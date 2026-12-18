@@ -54,6 +54,10 @@ import {
   createAgentRunReporting,
   agentFailureSignalContext,
 } from "@/lib/analytics/agent-run-reporting";
+import {
+  createAgentCancellationReporting,
+  type AgentCancellationReporting,
+} from "@/lib/analytics/agent-cancellation-reporting";
 import { isInferenceCyberModel } from "@/lib/ai/inference";
 import {
   getLocalStopDiagnostic,
@@ -1421,6 +1425,8 @@ type RunCleanupState = {
   finishCloudSandboxLifecycle: () => Promise<void>;
   cleanupBrowserSessions: () => Promise<void>;
   goalMessageIds: () => string[];
+  /** Delivers the run-local PostHog batch if the run's finally is stuck. */
+  cancellationReporting: AgentCancellationReporting;
 };
 const runCleanupMap = new Map<string, RunCleanupState>();
 
@@ -1692,6 +1698,7 @@ export const agentLongTask = task({
   }) => {
     if (isInputlessProviderContinuation(payload)) return;
     const cleanup = runCleanupMap.get(ctx.run.id);
+    cleanup?.cancellationReporting.begin();
     await finishGoalRun(payload, ctx.run.id, {
       messageIds: cleanup?.goalMessageIds(),
       canceled: true,
@@ -1704,10 +1711,7 @@ export const agentLongTask = task({
       });
     });
     if (!cleanup) return;
-    await Promise.race([
-      runPromise.catch(() => undefined),
-      new Promise((r) => setTimeout(r, 5000)),
-    ]);
+    await cleanup.cancellationReporting.waitForRun(runPromise);
     if (!cleanup.hasObservedUsage()) {
       await cleanup.usageRefundTracker.refund().catch(() => {});
       await cleanup.releasePaidDailyFreeAllowanceReservation().catch(() => {});
@@ -1730,11 +1734,17 @@ export const agentLongTask = task({
         cleanup.chatId,
       ).catch(() => undefined);
     }
-    await ptySessionManager.closeAll(cleanup.chatId).catch(() => {});
-    await cleanup.cleanupBrowserSessions();
-    await cleanup.finishCloudSandboxLifecycle();
-    await phLogger.flush().catch(() => {});
-    runCleanupMap.delete(ctx.run.id);
+    try {
+      await ptySessionManager.closeAll(cleanup.chatId).catch(() => {});
+      await cleanup.cleanupBrowserSessions();
+      await cleanup.finishCloudSandboxLifecycle();
+    } finally {
+      await Promise.all([
+        phLogger.flush().catch(() => {}),
+        cleanup.cancellationReporting.finish(),
+      ]);
+      runCleanupMap.delete(ctx.run.id);
+    }
   },
 
   run: async (payload: AgentLongPayload, { ctx, signal: triggerSignal }) => {
@@ -2026,19 +2036,6 @@ export const agentLongTask = task({
       return cloudSandboxLifecyclePromise;
     };
     const goalRunMessageIds = new Set([ctx.run.id]);
-    runCleanupMap.set(ctx.run.id, {
-      usageRefundTracker,
-      hasObservedUsage,
-      releaseFreeRunLock: releaseFreeRunLockOnce,
-      releasePaidDailyFreeAllowanceReservation,
-      chatLogger,
-      chatId,
-      userId,
-      subagentsEnabled,
-      finishCloudSandboxLifecycle,
-      cleanupBrowserSessions: () => cleanupBrowserSessions(),
-      goalMessageIds: () => [...goalRunMessageIds],
-    });
 
     // Available before the first database read, including failed setup.
     const posthog = PostHogClient();
@@ -2057,6 +2054,25 @@ export const agentLongTask = task({
       setRunMetadata: (key, value) => {
         metadata.set(key, value);
       },
+      onCaptured: () => cancellationReporting.captured(),
+    });
+    const cancellationReporting = createAgentCancellationReporting({
+      posthog,
+      reporting: runReporting,
+    });
+    runCleanupMap.set(ctx.run.id, {
+      usageRefundTracker,
+      hasObservedUsage,
+      releaseFreeRunLock: releaseFreeRunLockOnce,
+      releasePaidDailyFreeAllowanceReservation,
+      chatLogger,
+      chatId,
+      userId,
+      subagentsEnabled,
+      finishCloudSandboxLifecycle,
+      cleanupBrowserSessions: () => cleanupBrowserSessions(),
+      goalMessageIds: () => [...goalRunMessageIds],
+      cancellationReporting,
     });
     let taskOutcomeSurvey: Awaited<ReturnType<typeof selectTaskOutcomeSurvey>>;
     let activeRuntimeBudget: ActiveRuntimeBudget | undefined;
