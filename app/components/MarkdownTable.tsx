@@ -8,11 +8,22 @@ import {
   serializeSpreadsheetTsv,
 } from "@/lib/utils/spreadsheet-export";
 
+// Checkboxes have no text, so exports would make checked, unchecked and
+// empty cells identical. Only call this on a clone: it replaces elements.
+function replaceCheckboxesWithText(root: Element): void {
+  for (const input of Array.from(root.querySelectorAll("input"))) {
+    if (input.type === "checkbox") {
+      input.replaceWith(input.checked ? "[x]" : "[ ]");
+    }
+  }
+}
+
 // Read a cell with each line break as a space: textContent drops <br>
 // entirely, which would glue "line 1<br>line 2" into "line 1line 2".
 // Other spacing is kept, since inline code can show repeated spaces.
 function cellText(cell: Element): string {
   const clone = cell.cloneNode(true) as Element;
+  replaceCheckboxesWithText(clone);
   for (const br of Array.from(clone.querySelectorAll("br"))) {
     br.replaceWith(" ");
   }
@@ -33,6 +44,7 @@ function extractTableData(tableEl: HTMLTableElement): string[][] {
 
 function serializeSpreadsheetTableHtml(tableEl: HTMLTableElement): string {
   const clone = tableEl.cloneNode(true) as HTMLTableElement;
+  replaceCheckboxesWithText(clone);
 
   for (const cell of Array.from(clone.querySelectorAll("th, td"))) {
     const value = cellText(cell);
