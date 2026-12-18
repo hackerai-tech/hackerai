@@ -1288,6 +1288,15 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(routeSrc).toMatch(/old workers ignore this field/);
   });
 
+  test("approval runs publish the owner and plan needed for suspended cancellation recovery", () => {
+    const setup = taskSrc.slice(
+      taskSrc.indexOf('.set("status", "setup")'),
+      taskSrc.indexOf("const usageRefundTracker ="),
+    );
+    expect(setup).toContain('.set("userId", userId)');
+    expect(setup).toContain('.set("subscription", subscription)');
+  });
+
   test("approval decisions are owner-checked, signed, and appended server-side", () => {
     expect(agentApprovalClientSrc).toMatch(/AGENT_APPROVAL_ENDPOINT/);
     expect(agentApprovalClientSrc).not.toMatch(/sendTriggerSessionInput/);
@@ -1298,7 +1307,6 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(agentApprovalRouteSrc).toMatch(/pending\?\.toolCallId/);
     expect(agentApprovalRouteSrc).not.toMatch(/streams\.read/);
     expect(approvalRuntimeSrc).toMatch(/\.set\("approvalToolCallId"/);
-    expect(approvalRuntimeSrc).toContain('.set("userId", userId)');
     expect(approvalRuntimeSrc).toContain(
       '.set("approvalSessionId", approvalSessionId)',
     );

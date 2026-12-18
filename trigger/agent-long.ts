@@ -1952,8 +1952,11 @@ export const agentLongTask = task({
       .set("endpoint", endpoint)
       .set("triggerPayloadMessageCount", messages.length);
     if (approvalSessionId) {
+      // sessions.start sets session metadata. A suspended cancellation
+      // can only recover the owner and plan from the run itself.
       metadata
         .set("userId", userId)
+        .set("subscription", subscription)
         .set("approvalSessionId", approvalSessionId)
         .set("approvalProtocolVersion", AGENT_TOOL_APPROVAL_PROTOCOL_VERSION);
     }
