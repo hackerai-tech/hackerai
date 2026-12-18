@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { v, type Infer } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import type { QueryCtx } from "./_generated/server";
@@ -13,9 +13,9 @@ import { notifyMailConfigured } from "../lib/notify-mail";
 /**
  * Abandoned-checkout reminders. The subscription webhook queues one row per
  * expired, unpaid subscription Checkout Session. Delivery is at most one
- * reminder per user per window, never after an unsubscribe or a declined
- * Stripe promotions checkbox, and never to a customer who is already paying
- * (checked by the delivery action against Stripe).
+ * reminder per user per window. A lifecycle unsubscribe or a recorded
+ * promotions decline on any checkout blocks reminders for that account.
+ * The delivery action also checks Stripe for an existing subscription.
  */
 
 export const CHECKOUT_RECOVERY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
@@ -47,15 +47,33 @@ function holdsWindow(row: Doc<"checkout_recovery_emails">, now: number) {
   }
 }
 
-async function hasOptedOut(ctx: Pick<QueryCtx, "db">, userId: string) {
-  return (
-    (await ctx.db
-      .query("email_opt_outs")
-      .withIndex("by_user_and_kind", (q) =>
-        q.eq("user_id", userId).eq("kind", "lifecycle"),
-      )
-      .first()) !== null
-  );
+const optOutValidator = v.union(
+  v.literal("unsubscribed"),
+  v.literal("consent_declined"),
+);
+
+/**
+ * A decline outlives the reminder cooldown. A later checkout with opt_in
+ * or no recorded preference does not reset it.
+ */
+async function reminderOptOut(
+  ctx: Pick<QueryCtx, "db">,
+  userId: string,
+): Promise<Infer<typeof optOutValidator> | undefined> {
+  const unsubscribed = await ctx.db
+    .query("email_opt_outs")
+    .withIndex("by_user_and_kind", (q) =>
+      q.eq("user_id", userId).eq("kind", "lifecycle"),
+    )
+    .first();
+  if (unsubscribed) return "unsubscribed";
+  const declined = await ctx.db
+    .query("checkout_recovery_emails")
+    .withIndex("by_user_and_promotions_consent", (q) =>
+      q.eq("user_id", userId).eq("promotions_consent", "opt_out"),
+    )
+    .first();
+  return declined ? "consent_declined" : undefined;
 }
 
 // Any active suspension, including a billing hold, blocks upgrade reminders.
@@ -102,7 +120,9 @@ export const enqueue = mutation({
   returns: v.object({ queued: v.boolean(), reason: v.optional(v.string()) }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-    if (!notifyMailConfigured())
+    const declined = args.promotionsConsent === "opt_out";
+    // Record a decline even without mail, so it applies once mail is set up.
+    if (!declined && !notifyMailConfigured())
       return { queued: false, reason: "not_configured" };
     // A delayed webhook must not recreate rows for a deleted account.
     if (await isBeingDeleted(ctx, args.userId))
@@ -117,10 +137,10 @@ export const enqueue = mutation({
     if (existing) return { queued: false, reason: "duplicate_session" };
 
     const now = Date.now();
-    let skipReason: string | undefined;
-    if (args.promotionsConsent === "opt_out") skipReason = "consent_declined";
-    else if (await hasOptedOut(ctx, args.userId)) skipReason = "unsubscribed";
-    else {
+    let skipReason: string | undefined = declined
+      ? "consent_declined"
+      : await reminderOptOut(ctx, args.userId);
+    if (!skipReason) {
       const recent = await ctx.db
         .query("checkout_recovery_emails")
         .withIndex("by_user_and_created", (q) =>
@@ -184,9 +204,10 @@ export const claim = internalMutation({
     };
     if (Date.now() - row.created_at > MAX_DELIVERY_DELAY_MS)
       return cancel("stale");
-    // The user may unsubscribe, be suspended or start account deletion while
-    // a retry waits.
-    if (await hasOptedOut(ctx, row.user_id)) return cancel("unsubscribed");
+    // The user may unsubscribe, decline promotions on another checkout, be
+    // suspended or start account deletion while a retry waits.
+    const optOut = await reminderOptOut(ctx, row.user_id);
+    if (optOut) return cancel(optOut);
     if (await isSuspended(ctx, row.user_id)) return cancel("account_suspended");
     if (await isBeingDeleted(ctx, row.user_id))
       return cancel("account_deleted");
@@ -218,18 +239,20 @@ export const claim = internalMutation({
 
 /**
  * Rechecked right before the send, after the Stripe and WorkOS lookups, so an
- * unsubscribe or suspension during those calls still stops this reminder.
+ * unsubscribe, decline or suspension during those calls still stops this
+ * reminder.
  */
 export const sendBlocker = internalQuery({
   args: { userId: v.string() },
   returns: v.union(
     v.null(),
-    v.literal("unsubscribed"),
+    optOutValidator,
     v.literal("account_suspended"),
     v.literal("account_deleted"),
   ),
   handler: async (ctx, { userId }) => {
-    if (await hasOptedOut(ctx, userId)) return "unsubscribed";
+    const optOut = await reminderOptOut(ctx, userId);
+    if (optOut) return optOut;
     if (await isSuspended(ctx, userId)) return "account_suspended";
     if (await isBeingDeleted(ctx, userId)) return "account_deleted";
     return null;

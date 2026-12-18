@@ -1978,7 +1978,8 @@ export default defineSchema({
   })
     .index("by_session", ["stripe_checkout_session_id"])
     .index("by_user_and_created", ["user_id", "created_at"])
-    .index("by_unsubscribe_token", ["unsubscribe_token"]),
+    .index("by_unsubscribe_token", ["unsubscribe_token"])
+    .index("by_user_and_promotions_consent", ["user_id", "promotions_consent"]),
 
   // Users who unsubscribed from lifecycle email such as checkout reminders.
   email_opt_outs: defineTable({
