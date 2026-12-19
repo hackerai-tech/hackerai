@@ -5,7 +5,13 @@ const mockFlag =
     typeof import("@/lib/posthog/server").getPostHogBooleanFlagDecisionForUser
   >();
 const mockEvent =
-  jest.fn<(event: string, properties: Record<string, any>) => void>();
+  jest.fn<
+    (
+      event: string,
+      properties: Record<string, any>,
+      options?: { flush?: boolean },
+    ) => void
+  >();
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: mockEvent },
   getPostHogBooleanFlagDecisionForUser: mockFlag,
@@ -155,6 +161,28 @@ describe("compaction model assignment and telemetry", () => {
         primary_success: false,
         fallback_used: true,
       }),
+    );
+  });
+  it("exposes one foreground prompt per compaction even if dispatch is reported twice", async () => {
+    const policy = new CompactionModelPolicy({
+      ...context,
+      agentContextPolicy: "paid_480k",
+    });
+    const telemetry = policy.start(await policy.resolve(), "run_scoped");
+    telemetry.exposeForegroundPrompt("concise");
+    telemetry.exposeForegroundPrompt("control");
+    const exposures = mockEvent.mock.calls.filter(
+      ([name]) => name === "$experiment_exposure",
+    );
+    expect(exposures).toHaveLength(1);
+    expect(exposures[0][1]).toMatchObject({
+      $feature_flag_response: "concise",
+    });
+    telemetry.finish("completed", DEEPSEEK_1017);
+    expect(mockEvent).toHaveBeenLastCalledWith(
+      "compaction_model_finished",
+      expect.objectContaining({ foreground_prompt_variant: "concise" }),
+      { flush: true },
     );
   });
   it("only counts tool pairing on otherwise unclassified Inference 400s", async () => {

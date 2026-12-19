@@ -3062,6 +3062,9 @@ describe("createAgentStream repeated compaction", () => {
               sourceUiMessages: [saved],
             }),
           );
+          // Request-size recovery keeps the default checkpoint instruction.
+          for (const [options] of mockCompactModelMessagesInRun.mock.calls)
+            expect(options).not.toHaveProperty("foregroundPromptExperiment");
           const next: ModelMessage = {
             role: "assistant",
             content: "new verification after recovery",
@@ -11549,6 +11552,11 @@ describe("prepared rolling compaction", () => {
       expect(
         mockCompactModelMessagesInRun.mock.calls[0][0].modelMessages,
       ).toEqual(run.history());
+      // An ordinary demand with no preparation may use the foreground arm.
+      expect(
+        mockCompactModelMessagesInRun.mock.calls[0][0]
+          .foregroundPromptExperiment,
+      ).toBe(true);
       expect(JSON.stringify(compacted.messages)).toContain(
         "<context_summary>FG",
       );
@@ -11570,6 +11578,10 @@ describe("prepared rolling compaction", () => {
     await run.step(run.stream, toolTurn("demand", "B"), warm(490_000));
     await Promise.all(run.background);
     expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    // Recovery after a prepared attempt keeps the default instruction.
+    expect(
+      mockCompactModelMessagesInRun.mock.calls[0][0].foregroundPromptExperiment,
+    ).toBe(false);
     expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
       expect.objectContaining({
         outcome: "failed",

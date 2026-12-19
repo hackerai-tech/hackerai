@@ -3866,6 +3866,8 @@ export async function createAgentStream(
                 inRunResult = await compactModelMessagesInRun({
                   ...inRunOptions,
                   cacheAlignedPrefix: buildCacheAlignedPrefix(),
+                  // Recovery after a prepared attempt keeps the default prompt.
+                  foregroundPromptExperiment: !preparedOpportunity,
                 });
                 if (inRunResult)
                   compactedBase = await buildCompactedRollingBase({
