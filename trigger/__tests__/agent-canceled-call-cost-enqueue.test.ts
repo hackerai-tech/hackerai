@@ -1,10 +1,20 @@
 /** @jest-environment node */
 import { tasks } from "@trigger.dev/sdk";
 import { enqueueCanceledCallCostRecovery } from "../agent-canceled-call-cost";
+import { enqueueFlashStartReceipt } from "../flash-start-receipt";
 import type { CanceledCallCostRecovery } from "@/lib/analytics/agent-canceled-call-cost";
+import type { FlashStartReceipt } from "@/lib/ai/flash-agent-start";
 
 jest.mock("@/app/posthog", () => ({ __esModule: true, default: jest.fn() }));
 jest.mock("@/lib/db/actions", () => ({ logUsageRecord: jest.fn() }));
+// Only the receipt task's enqueue path is under test; its collector and log
+// flush run in the delayed task, not here.
+jest.mock("@/lib/ai/flash-agent-start", () => ({
+  collectFlashStartReceipt: jest.fn(),
+}));
+jest.mock("@/lib/posthog/server", () => ({
+  phLogger: { flush: jest.fn() },
+}));
 
 // Its crypto helpers load `uncrypto` by dynamic import, which Jest's CommonJS
 // runtime cannot do; give them Node's implementation. (Jest hoists this call,
@@ -169,5 +179,85 @@ it("keeps dashboard test lookups in the test run tree", async () => {
   expect(sent[0].body.options).toMatchObject({
     test: true,
     parentRunId: PARENT_RUN_ID,
+  });
+});
+
+describe("Flash start receipts", () => {
+  const receipt: FlashStartReceipt = {
+    userId: "user_owner",
+    trigger_run_id: PARENT_RUN_ID,
+    generation_id: "gen-flash-1",
+    subscription_tier: "pro",
+    flag_key: "agent-flash-morph-bypass-v1",
+    $process_person_profile: false,
+    call_index: 1,
+    bypassed: false,
+    outcome: "completed",
+    first_chunk_ms: 850,
+    startedAt: 1_766_000_000_000,
+  };
+
+  it("triggers the delayed receipt as a top-level run, so canceling the Agent run cannot cancel it", async () => {
+    const parent = setParent(false);
+    // An old worker running alongside this one still queues a child.
+    await tasks.trigger("flash-start-receipt", receipt, {
+      idempotencyKey: `flash-receipt:${receipt.trigger_run_id}:${receipt.generation_id}`,
+    });
+    expect(sent[0].body.options.parentRunId).toBe(PARENT_RUN_ID);
+
+    await enqueueFlashStartReceipt(receipt, parent);
+    await enqueueFlashStartReceipt(receipt, parent);
+    await enqueueFlashStartReceipt(
+      { ...receipt, generation_id: "gen-flash-2" },
+      parent,
+    );
+    await enqueueFlashStartReceipt(
+      { ...receipt, trigger_run_id: "run_otherparent2" },
+      parent,
+    );
+
+    const [first, repeated, otherGeneration, otherRun] = sent.slice(1);
+    expect(sent).toHaveLength(5);
+    expect(first.url).toBe(
+      "https://trigger.invalid/api/v1/tasks/flash-start-receipt/trigger",
+    );
+    // Same environment, Preview branch and deployment as the requesting worker.
+    expect(first.headers.get("authorization")).toBe(
+      `Bearer ${workerEnv.TRIGGER_SECRET_KEY}`,
+    );
+    expect(first.headers.get("x-trigger-branch")).toBe(
+      workerEnv.TRIGGER_PREVIEW_BRANCH,
+    );
+    expect(JSON.parse(first.body.payload).json).toEqual(receipt);
+    expect(first.body.options).toMatchObject({
+      queue: { name: "flash-start-receipt" },
+      delay: "10s",
+      ttl: "2m",
+      idempotencyKeyTTL: "1h",
+      lockToVersion: workerEnv.TRIGGER_VERSION,
+    });
+    expect(first.body.options).not.toHaveProperty("parentRunId");
+    expect(first.body.options.test).not.toBe(true);
+
+    // One receipt per run and generation.
+    const key = first.body.options.idempotencyKey;
+    expect(key).toEqual(expect.any(String));
+    expect(key).toBe(sent[0].body.options.idempotencyKey);
+    expect(repeated.body.options.idempotencyKey).toBe(key);
+    expect(otherGeneration.body.options.idempotencyKey).not.toBe(key);
+    expect(otherRun.body.options.idempotencyKey).not.toBe(key);
+  });
+
+  it("keeps dashboard test receipts in the test run tree", async () => {
+    const parent = setParent(true);
+    await enqueueFlashStartReceipt(receipt, parent);
+    expect(sent[0].url).toBe(
+      "https://trigger.invalid/api/v1/tasks/flash-start-receipt/trigger",
+    );
+    expect(sent[0].body.options).toMatchObject({
+      test: true,
+      parentRunId: PARENT_RUN_ID,
+      queue: { name: "flash-start-receipt" },
+    });
   });
 });

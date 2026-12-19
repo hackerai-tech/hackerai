@@ -2926,7 +2926,8 @@ export const agentLongTask = task({
             }
 
             flashStart = createFlashAgentStart({
-              enqueueReceipt: enqueueFlashStartReceipt,
+              enqueueReceipt: (payload) =>
+                enqueueFlashStartReceipt(payload, ctx.run),
               userId,
               runId: ctx.run.id,
               environment: ctx.environment.id,
