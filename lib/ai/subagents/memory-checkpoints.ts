@@ -19,6 +19,7 @@ import {
   SUBAGENT_CLEANUP_STEPS,
   SUBAGENT_GENERATION_WAIT_PHASES,
   SUBAGENT_RUNTIME_STAGES,
+  subagentGenerationProgress,
   type SubagentHardCapState,
 } from "./hard-cap-diagnostics";
 
@@ -102,9 +103,7 @@ const projectCgroupMemory = (
  * generation wait label names the outer await pending at capture time, not the
  * code that allocated memory.
  */
-const readLabels = (
-  readState: () => SubagentHardCapState,
-): Record<string, string> => {
+const readLifecycle = (readState: () => SubagentHardCapState) => {
   let state: SubagentHardCapState;
   try {
     state = readState();
@@ -125,6 +124,9 @@ const readLabels = (
   if (state.lifecyclePhase === "runtime") {
     const waitPhase = closed(state.generationWaitPhase, GENERATION_WAIT_PHASES);
     if (waitPhase) labels.generation_wait_phase = waitPhase;
+    if (runtimeStage === "generation") {
+      return { ...labels, ...subagentGenerationProgress(state) };
+    }
   } else {
     const cleanupStep = closed(state.cleanupStep, SUBAGENT_CLEANUP_STEPS);
     if (cleanupStep) labels.cleanup_step = cleanupStep;
@@ -249,7 +251,7 @@ export function createSubagentMemoryCheckpoints({
         elapsed_ms: elapsedAtFirstSample + nonNegative(now - firstSampleAt),
         ...(sampleGap === undefined ? {} : { sample_gap_ms: sampleGap }),
         sample_gap_high_water_ms: sampleGapHighWater,
-        ...readLabels(readState),
+        ...readLifecycle(readState),
         process_rss_bytes: rss,
         process_rss_sampled_high_water_bytes: rssHighWater,
         process_heap_total_bytes: heapTotal,
