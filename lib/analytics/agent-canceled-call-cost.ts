@@ -1,10 +1,10 @@
 import type { PostHog } from "posthog-node";
 import {
   providerCost,
-  canceledCallCostEventUuid,
-  canceledInferenceCallCostEventUuid,
+  canceledCallRecoveryId,
   type CanceledCallTarget,
 } from "@/lib/analytics/agent-cancellation-usage";
+import { isProviderCallTag } from "@/lib/ai/provider-call-tag";
 import {
   fetchInferenceCallCost,
   isInferenceRequestId,
@@ -29,22 +29,33 @@ type Untrusted = Partial<
     | keyof CanceledCallCostRecovery
     | "generation_id"
     | "inference_request_id"
+    | "inference_call_tag"
     | "inference_sent_at",
     unknown
   >
 >;
 
 /** Exactly one provider target: an ID is never read as another provider's. */
-const isTarget = (value: Untrusted) =>
-  "generation_id" in value
-    ? !("inference_request_id" in value) &&
+const isTarget = (value: Untrusted) => {
+  const ids = (
+    ["generation_id", "inference_request_id", "inference_call_tag"] as const
+  ).filter((key) => key in value);
+  if (ids.length !== 1) return false;
+  if (ids[0] === "generation_id")
+    return (
       !("inference_sent_at" in value) &&
       typeof value.generation_id === "string" &&
       GENERATION_ID.test(value.generation_id)
-    : isInferenceRequestId(value.inference_request_id) &&
-      typeof value.inference_sent_at === "string" &&
-      ISO_TIMESTAMP.test(value.inference_sent_at) &&
-      Number.isFinite(Date.parse(value.inference_sent_at));
+    );
+  return (
+    (ids[0] === "inference_request_id"
+      ? isInferenceRequestId(value.inference_request_id)
+      : isProviderCallTag(value.inference_call_tag)) &&
+    typeof value.inference_sent_at === "string" &&
+    ISO_TIMESTAMP.test(value.inference_sent_at) &&
+    Number.isFinite(Date.parse(value.inference_sent_at))
+  );
+};
 
 export const isCanceledCallCostRecovery = (
   value: Untrusted | null | undefined,
@@ -65,7 +76,8 @@ export class CanceledCallCostPending extends Error {
 }
 
 /**
- * Look up the exact generation (or direct Inference request) a canceled run
+ * Look up the exact generation (or direct Inference request, by its request
+ * ID or, before response headers, by the task ID it was sent with) a canceled run
  * reported as unknown and record its provider cost once. Only pair this
  * observation with an unknown measurement carrying the same recovery ID.
  * A late step can already be
@@ -90,7 +102,6 @@ export async function collectCanceledCallCost(
 ): Promise<"recovered" | "recorded_without_cost" | "unavailable"> {
   let found: boolean;
   let cost: number | undefined;
-  let recoveryId: string;
   if ("generation_id" in payload) {
     const id = payload.generation_id;
     const metadata = await fetchOpenRouterGenerationMetadata(id, {
@@ -100,19 +111,19 @@ export async function collectCanceledCallCost(
     found = metadata?.openrouter_generation_id === id;
     cost = metadata && found ? providerCost(metadata) : undefined;
     if (!found && !finalAttempt) throw new CanceledCallCostPending();
-    recoveryId = canceledCallCostEventUuid(payload.trigger_run_id, id);
   } else {
-    const id = payload.inference_request_id;
     const record = await fetchInferenceCallCost(
-      id,
+      "inference_request_id" in payload
+        ? { requestId: payload.inference_request_id }
+        : { callTag: payload.inference_call_tag },
       Date.parse(payload.inference_sent_at),
     );
     if (record.status === "missing" && !finalAttempt)
       throw new CanceledCallCostPending();
     found = record.status === "found";
     cost = record.status === "found" ? record.cost : undefined;
-    recoveryId = canceledInferenceCallCostEventUuid(payload.trigger_run_id, id);
   }
+  const recoveryId = canceledCallRecoveryId(payload.trigger_run_id, payload);
   const outcome = cost
     ? "recovered"
     : found
@@ -128,7 +139,9 @@ export async function collectCanceledCallCost(
       recovery_source:
         "generation_id" in payload
           ? "openrouter_generation"
-          : "inference_request",
+          : "inference_request_id" in payload
+            ? "inference_request"
+            : "inference_call_tag",
       trigger_run_id: payload.trigger_run_id,
       chat_id: payload.chat_id,
       subscription: payload.subscription,

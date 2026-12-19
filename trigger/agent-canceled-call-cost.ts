@@ -58,12 +58,19 @@ export async function enqueueCanceledCallCostRecovery(
   const idempotencyKey = await idempotencyKeys.create(
     "generation_id" in payload
       ? [TASK_ID, payload.trigger_run_id, payload.generation_id]
-      : [
-          TASK_ID,
-          payload.trigger_run_id,
-          "inference",
-          payload.inference_request_id,
-        ],
+      : "inference_request_id" in payload
+        ? [
+            TASK_ID,
+            payload.trigger_run_id,
+            "inference",
+            payload.inference_request_id,
+          ]
+        : [
+            TASK_ID,
+            payload.trigger_run_id,
+            "inference-call-tag",
+            payload.inference_call_tag,
+          ],
     { scope: "global" },
   );
   const client = new TriggerClient({ inheritContext: parent.isTest });

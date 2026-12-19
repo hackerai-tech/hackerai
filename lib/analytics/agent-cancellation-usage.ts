@@ -37,10 +37,32 @@ export const canceledInferenceCallCostEventUuid = (
     uuidv5.URL,
   );
 
+/** A pre-header Inference call, identified by the task ID it was sent with. */
+export const canceledInferenceCallTagCostEventUuid = (
+  runId: string,
+  callTag: string,
+) =>
+  uuidv5(
+    `hackerai:agent-canceled-call-cost:inference-call-tag:v1:${runId}:${callTag}`,
+    uuidv5.URL,
+  );
+
 /** The exact provider record a delayed lookup may read for one call. */
 export type CanceledCallTarget =
   | { generation_id: string }
-  | { inference_request_id: string; inference_sent_at: string };
+  | { inference_request_id: string; inference_sent_at: string }
+  | { inference_call_tag: string; inference_sent_at: string };
+
+/** The one recovery identity a target has, shared by report and lookup. */
+export const canceledCallRecoveryId = (
+  runId: string,
+  target: CanceledCallTarget,
+) =>
+  "generation_id" in target
+    ? canceledCallCostEventUuid(runId, target.generation_id)
+    : "inference_request_id" in target
+      ? canceledInferenceCallCostEventUuid(runId, target.inference_request_id)
+      : canceledInferenceCallTagCostEventUuid(runId, target.inference_call_tag);
 
 type Receipt = Parameters<UsageTracker["accumulateStep"]>[0];
 type Attempt = {
@@ -92,6 +114,10 @@ async function lookupCost(id: string) {
  * unknown, so the recovered amount is never counted in it. An unknown call
  * also reports the opaque tag sent with its final request, which provider
  * telemetry such as OpenRouter Broadcast can match without a generation ID.
+ * Inference.net can bill a call canceled before response headers, so such a
+ * call is looked up by that tag, which it keeps as the record's task ID. An
+ * OpenRouter call without a generation ID has no authoritative record to
+ * read: its early-cancel trace carries no cost, so it stays unknown.
  */
 export function createAgentCancellationUsage(recovery?: {
   runId: string;
@@ -102,13 +128,7 @@ export function createAgentCancellationUsage(recovery?: {
   const recoveryRequests = new Set<Promise<unknown>>();
   function recover(attempt: Attempt, target: CanceledCallTarget) {
     if (!recovery || attempt.recoveryId) return attempt.recoveryId;
-    attempt.recoveryId =
-      "generation_id" in target
-        ? canceledCallCostEventUuid(recovery.runId, target.generation_id)
-        : canceledInferenceCallCostEventUuid(
-            recovery.runId,
-            target.inference_request_id,
-          );
+    attempt.recoveryId = canceledCallRecoveryId(recovery.runId, target);
     try {
       const request = recovery.requestRecovery(target).catch(() => undefined);
       recoveryRequests.add(request);
@@ -180,6 +200,7 @@ export function createAgentCancellationUsage(recovery?: {
       if (!canceled || !attempt || attempt.entry.outcome === "error")
         return tracker.measurementProperties(model);
 
+      const provider = attempt.entry.provider.split(".")[0];
       try {
         // Snapshot both sides before yielding. A late SDK callback may add
         // the same step to the live tracker during the lookup.
@@ -206,26 +227,35 @@ export function createAgentCancellationUsage(recovery?: {
         }
         // Only a call absent from this report: a token receipt is already
         // counted as an estimate, so a recovered cost would count it twice.
-        // An OpenRouter generation ID is preferred; one target per call.
+        // A provider-returned ID is preferred over our tag; one target per
+        // call, kept even if that ID arrives after this report.
         const unknown = !receipt && !cost;
+        const inferenceTarget =
+          provider === "inference" &&
+          attempt.entry.finish_reason !== "content-filter"
+            ? attempt.inferenceRequestId
+              ? {
+                  inference_request_id: attempt.inferenceRequestId,
+                  inference_sent_at: attempt.entry.timestamp,
+                }
+              : attempt.callTag && {
+                  inference_call_tag: attempt.callTag,
+                  inference_sent_at: attempt.entry.timestamp,
+                }
+            : undefined;
         const recoveryId =
           unknown &&
           (attempt.generationId
             ? attempt.lookup !== undefined &&
               recover(attempt, { generation_id: attempt.generationId })
-            : attempt.inferenceRequestId &&
-              attempt.entry.finish_reason !== "content-filter" &&
-              recover(attempt, {
-                inference_request_id: attempt.inferenceRequestId,
-                inference_sent_at: attempt.entry.timestamp,
-              }));
+            : inferenceTarget && recover(attempt, inferenceTarget));
         return {
           ...observed.measurementProperties(model),
           usage_canceled_call_source: unknown ? "unknown" : source,
           usage_canceled_call_provider_cost_dollars: cost ?? null,
           ...(unknown && {
             // Our adapter's provider family, e.g. openrouter or inference.
-            usage_canceled_call_provider: attempt.entry.provider.split(".")[0],
+            usage_canceled_call_provider: provider,
             ...(attempt.callTag && {
               usage_canceled_call_correlation_id: attempt.callTag,
             }),

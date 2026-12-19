@@ -1,5 +1,8 @@
 /** @jest-environment node */
-import { fetchInferenceCallCost } from "../inference-call-cost";
+import {
+  fetchInferenceCallCost,
+  type InferenceCallMatch,
+} from "../inference-call-cost";
 
 const ID = "0b6f8f4e-3c1a-4d2b-9e7f-5a6b7c8d9e0f";
 const SENT_AT = Date.parse("2026-12-18T10:00:00.250Z");
@@ -23,13 +26,16 @@ const sse = (body: unknown) =>
 const page = (items: unknown[], hasMore = false) =>
   sse(reply({ items, hasMore, totalCount: items.length }));
 
-const lookup = (respond: () => Promise<Response> | Response) => {
+const lookup = (
+  respond: () => Promise<Response> | Response,
+  match: InferenceCallMatch = { requestId: ID },
+) => {
   const fetch = jest.fn(async (..._: Parameters<typeof globalThis.fetch>) =>
     respond(),
   );
   return {
     fetch,
-    result: fetchInferenceCallCost(ID, SENT_AT, {
+    result: fetchInferenceCallCost(match, SENT_AT, {
       apiKey: "test-only",
       fetch: fetch as typeof globalThis.fetch,
     }),
@@ -121,7 +127,7 @@ it("bounds a hung lookup, including a body that stops arriving", async () => {
         },
       }),
     )) as typeof globalThis.fetch;
-  const result = fetchInferenceCallCost(ID, SENT_AT, {
+  const result = fetchInferenceCallCost({ requestId: ID }, SENT_AT, {
     apiKey: "test-only",
     timeoutMs: 1_000,
     fetch: hung,
@@ -133,13 +139,59 @@ it("bounds a hung lookup, including a body that stops arriving", async () => {
 it("never sends a malformed request ID or a request without a key", async () => {
   const fetch = jest.fn();
   await expect(
-    fetchInferenceCallCost("not-a-uuid", SENT_AT, {
+    fetchInferenceCallCost({ requestId: "not-a-uuid" }, SENT_AT, {
       apiKey: "test-only",
       fetch,
     }),
   ).resolves.toEqual({ status: "unavailable" });
   await expect(
-    fetchInferenceCallCost(ID, SENT_AT, { apiKey: "", fetch }),
+    fetchInferenceCallCost({ callTag: "not-a-tag" }, SENT_AT, {
+      apiKey: "test-only",
+      fetch,
+    }),
+  ).resolves.toEqual({ status: "unavailable" });
+  await expect(
+    fetchInferenceCallCost({ requestId: ID }, SENT_AT, { apiKey: "", fetch }),
   ).resolves.toEqual({ status: "unavailable" });
   expect(fetch).not.toHaveBeenCalled();
+});
+
+describe("a call canceled before response headers, by the task ID it was sent with", () => {
+  const TAG = "0123456789abcdef0123456789abcdef";
+  const byTag = { callTag: TAG };
+
+  it("reads only the record carrying that task ID", async () => {
+    const { result } = lookup(
+      () =>
+        page([
+          item({ id: "other-1", taskId: "default", totalCost: 0.5 }),
+          item({ id: "other-2", taskId: TAG }),
+        ]),
+      byTag,
+    );
+    await expect(result).resolves.toEqual({ status: "found", cost: 0.0123 });
+  });
+
+  it("never matches a tag against a request ID, or a record by the window alone", async () => {
+    await expect(
+      lookup(() => page([item({ id: TAG })]), byTag).result,
+    ).resolves.toEqual({ status: "missing" });
+    // A record shape without a task ID can never be attributed.
+    await expect(lookup(() => page([item()]), byTag).result).resolves.toEqual({
+      status: "missing",
+    });
+  });
+
+  it.each<[string, () => Response]>([
+    [
+      "two records with the same task ID",
+      () => page([item({ taskId: TAG }), item({ id: "other", taskId: TAG })]),
+    ],
+    ["an incomplete page", () => page([item({ taskId: TAG })], true)],
+    ["a malformed cost", () => page([item({ taskId: TAG, totalCost: null })])],
+  ])("never takes a cost from %s", async (_label, respond) => {
+    await expect(lookup(respond, byTag).result).resolves.toEqual({
+      status: "unavailable",
+    });
+  });
 });

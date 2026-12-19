@@ -7,6 +7,8 @@ import { UsageTracker } from "@/lib/usage-tracker";
 import {
   createAgentCancellationUsage,
   canceledCallCostEventUuid,
+  canceledInferenceCallCostEventUuid,
+  canceledInferenceCallTagCostEventUuid,
   type CanceledCallTarget,
 } from "../agent-cancellation-usage";
 import { createAgentRunReporting } from "../agent-run-reporting";
@@ -370,5 +372,92 @@ describe("delayed recovery of an unpublished generation record", () => {
     await jest.advanceTimersByTimeAsync(1);
     await drain;
     expect(drained).toBe(true);
+  });
+});
+
+describe("delayed recovery of a direct Inference call canceled before response headers", () => {
+  const tag = "0123456789abcdef0123456789abcdef";
+  const requestId = "0b6f8f4e-3c1a-4d2b-9e7f-5a6b7c8d9e0f";
+  const timestamp = "2026-12-18T23:59:50.000Z";
+  function recoverable(provider = "inference.chat") {
+    const requestRecovery = jest.fn(async (_target: CanceledCallTarget) => {});
+    const observer = createAgentCancellationUsage({
+      runId: "run_canceledcall1",
+      requestRecovery,
+    });
+    const leg = observer.beginLeg();
+    const usage = leg.observeUsage({
+      provider,
+      configured: model,
+      timestamp,
+    } as Parameters<typeof leg.observeUsage>[0])!;
+    const measure = () => observer.measure(new UsageTracker(), model, true);
+    return { usage, requestRecovery, measure };
+  }
+
+  it("keeps the first target for the call even if its request ID arrives after the report", async () => {
+    const { usage, requestRecovery, measure } = recoverable();
+    usage.call?.(tag, "sent");
+    const early = await measure();
+    usage.inferenceRequest?.(requestId);
+    const late = await measure();
+
+    expect(requestRecovery.mock.calls).toEqual([
+      [{ inference_call_tag: tag, inference_sent_at: timestamp }],
+    ]);
+    const recoveryId = canceledInferenceCallTagCostEventUuid(
+      "run_canceledcall1",
+      tag,
+    );
+    expect(recoveryId).not.toBe(
+      canceledInferenceCallCostEventUuid("run_canceledcall1", tag),
+    );
+    for (const report of [early, late])
+      expect(report).toMatchObject({
+        usage_canceled_call_source: "unknown",
+        usage_canceled_call_recovery_id: recoveryId,
+      });
+  });
+
+  it("prefers the request ID the provider returned over our tag", async () => {
+    const { usage, requestRecovery, measure } = recoverable();
+    usage.call?.(tag, "sent");
+    usage.inferenceRequest?.(requestId);
+    await measure();
+    expect(requestRecovery.mock.calls).toEqual([
+      [{ inference_request_id: requestId, inference_sent_at: timestamp }],
+    ]);
+  });
+
+  it.each<[string, (usage: ReturnType<typeof recoverable>["usage"]) => void]>([
+    ["the request was rejected", (usage) => usage.call?.(tag, "rejected")],
+    [
+      "a late receipt already counted the call",
+      (usage) =>
+        usage.finish(
+          { ...finish.usage, raw: {} } as unknown as Parameters<
+            typeof usage.finish
+          >[0],
+          {},
+        ),
+    ],
+  ])("does not look up the tag when %s", async (_label, change) => {
+    const { usage, requestRecovery, measure } = recoverable();
+    usage.call?.(tag, "sent");
+    change(usage);
+    const report = await measure();
+    expect(report).not.toHaveProperty("usage_canceled_call_recovery_id");
+    expect(requestRecovery).not.toHaveBeenCalled();
+  });
+
+  it("never sends an OpenRouter tag to the Inference lookup", async () => {
+    const { usage, requestRecovery, measure } = recoverable("openrouter.chat");
+    usage.call?.(tag, "sent");
+    expect(await measure()).toMatchObject({
+      usage_canceled_call_source: "unknown",
+      usage_canceled_call_correlation_id: tag,
+      usage_canceled_call_provider_cost_dollars: null,
+    });
+    expect(requestRecovery).not.toHaveBeenCalled();
   });
 });

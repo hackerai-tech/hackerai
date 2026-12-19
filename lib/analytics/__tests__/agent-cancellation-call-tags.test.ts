@@ -7,6 +7,7 @@ import { createOpenRouterPatchFetch } from "@/lib/ai/providers";
 import { UsageTracker } from "@/lib/usage-tracker";
 import {
   canceledInferenceCallCostEventUuid,
+  canceledInferenceCallTagCostEventUuid,
   createAgentCancellationUsage,
   type CanceledCallTarget,
 } from "../agent-cancellation-usage";
@@ -161,6 +162,30 @@ describe("OpenRouter", () => {
     expect(requestRecovery).not.toHaveBeenCalled();
   });
 
+  it("never takes a cost or a lookup from an early-cancel 499 without a generation ID", async () => {
+    const provider = wire(() =>
+      Promise.resolve(
+        Response.json(
+          { error: { code: 499, message: "Client closed request" } },
+          { status: 499 },
+        ),
+      ),
+    );
+    const { wrapped, requestRecovery, measure } = tracked(
+      openrouter(provider.fetch),
+    );
+    await expect(wrapped.doStream({ prompt })).rejects.toThrow();
+
+    // A rejected request served nothing, and a trace is not a receipt.
+    const report = await measure();
+    expect(report).not.toHaveProperty(
+      "usage_canceled_call_provider_cost_dollars",
+    );
+    expect(report).not.toHaveProperty("usage_canceled_call_correlation_id");
+    expect(report).toMatchObject({ usage_known_incurred_cost_dollars: 0 });
+    expect(requestRecovery).not.toHaveBeenCalled();
+  });
+
   it("prefers the exact generation ID for the delayed lookup when one arrived", async () => {
     const provider = wire((sent) =>
       openStream(sent, { "x-generation-id": "gen-123-abc" }),
@@ -227,7 +252,7 @@ describe("direct Inference", () => {
     await canceled;
 
     const tags = provider.sent.map(({ headers }) =>
-      headers.get("x-inference-metadata-hacall"),
+      headers.get("x-inference-task-id"),
     );
     expect(provider.sent.map(({ url }) => new URL(url).host)).toEqual([
       "api.inference.net",
@@ -275,22 +300,64 @@ describe("direct Inference", () => {
     expect(requestRecovery).not.toHaveBeenCalled();
   });
 
-  it("keeps a call canceled before response headers correlated but never looks it up", async () => {
+  it("looks up a call canceled before response headers by the task ID it was sent with", async () => {
     const provider = wire(hang);
     jest.spyOn(globalThis, "fetch").mockImplementation(provider.fetch);
-    const { wrapped, requestRecovery, measure } = tracked(
+    const { wrapped, entries, requestRecovery, measure } = tracked(
       inference(INFERENCE_CYBER_MODEL_ID),
     );
     await cancelDuring(wrapped, { afterHeaders: false }, async () => {
       while (!provider.sent.length) await new Promise(setImmediate);
     });
 
-    expect(await measure()).toMatchObject({
-      usage_canceled_call_correlation_id: provider.sent[0].headers.get(
-        "x-inference-metadata-hacall",
+    const tag = provider.sent[0].headers.get("x-inference-task-id");
+    expect(tag).toMatch(TAG);
+    // The metadata header is not kept on direct API records.
+    expect(
+      [...provider.sent[0].headers.keys()].filter((name) =>
+        name.startsWith("x-inference-metadata-"),
       ),
+    ).toEqual([]);
+    const reports = [await measure(), await measure()];
+    for (const report of reports)
+      expect(report).toMatchObject({
+        usage_canceled_call_source: "unknown",
+        usage_canceled_call_provider_cost_dollars: null,
+        usage_canceled_call_correlation_id: tag,
+        usage_canceled_call_cost_recovery_requested: true,
+        usage_canceled_call_recovery_id: canceledInferenceCallTagCostEventUuid(
+          RUN_ID,
+          tag!,
+        ),
+      });
+    expect(requestRecovery.mock.calls).toEqual([
+      [{ inference_call_tag: tag, inference_sent_at: entries[0].timestamp }],
+    ]);
+  });
+
+  it("looks up a pre-header fallback request by its own tag, never the rejected one", async () => {
+    jest.useFakeTimers();
+    jest.spyOn(Math, "random").mockReturnValue(0);
+    const provider = wire((sent, index) =>
+      index === 0 ? unavailable() : hang(sent),
+    );
+    jest.spyOn(globalThis, "fetch").mockImplementation(provider.fetch);
+    const { wrapped, requestRecovery, measure } = tracked(
+      inference(INFERENCE_CYBER_MODEL_ID),
+    );
+    await cancelDuring(wrapped, { afterHeaders: false }, async () => {
+      for (let waited = 0; provider.sent.length < 2 && waited < 5_000;)
+        waited += await jest.advanceTimersByTimeAsync(100).then(() => 100);
     });
-    expect(requestRecovery).not.toHaveBeenCalled();
+
+    const [rejected, fallback] = provider.sent.map(({ headers }) =>
+      headers.get("x-inference-task-id"),
+    );
+    expect(fallback).not.toBe(rejected);
+    await measure();
+    expect(requestRecovery.mock.calls).toEqual([
+      [expect.objectContaining({ inference_call_tag: fallback })],
+    ]);
   });
 
   it("leaves untracked traffic untagged", async () => {
@@ -301,8 +368,6 @@ describe("direct Inference", () => {
     await cancelDuring(inference(INFERENCE_CYBER_MODEL_ID), {
       afterHeaders: true,
     });
-    expect(provider.sent[0].headers.has("x-inference-metadata-hacall")).toBe(
-      false,
-    );
+    expect(provider.sent[0].headers.has("x-inference-task-id")).toBe(false);
   });
 });

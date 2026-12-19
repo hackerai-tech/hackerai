@@ -173,6 +173,31 @@ it("keys a direct Inference lookup by its own request ID, once", async () => {
   );
 });
 
+it("keys a pre-header Inference lookup by its call tag, once", async () => {
+  const parent = setParent(false);
+  const { generation_id: _, ...shared } = payload;
+  const tagged: CanceledCallCostRecovery = {
+    ...shared,
+    inference_call_tag: "0123456789abcdef0123456789abcdef",
+    inference_sent_at: "2026-12-18T23:59:50.000Z",
+  };
+  await enqueueCanceledCallCostRecovery(tagged, parent);
+  await enqueueCanceledCallCostRecovery(tagged, parent);
+  await enqueueCanceledCallCostRecovery(
+    { ...tagged, inference_call_tag: "fedcba9876543210fedcba9876543210" },
+    parent,
+  );
+
+  const [first, repeated, otherCall] = sent;
+  expect(JSON.parse(first.body.payload).json).toEqual(tagged);
+  expect(repeated.body.options.idempotencyKey).toBe(
+    first.body.options.idempotencyKey,
+  );
+  expect(otherCall.body.options.idempotencyKey).not.toBe(
+    first.body.options.idempotencyKey,
+  );
+});
+
 it("keeps dashboard test lookups in the test run tree", async () => {
   const parent = setParent(true);
   await enqueueCanceledCallCostRecovery(payload, parent);
