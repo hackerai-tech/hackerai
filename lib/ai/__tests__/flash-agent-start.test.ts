@@ -24,7 +24,7 @@ import {
   collectFlashStartReceipt,
   type FlashStartReceipt,
 } from "../flash-agent-start";
-import { FLASH_FIRST_CHUNK_TIMEOUT_MS } from "../flash-first-chunk-failover";
+import { FLASH_SLOW_START_MS } from "../flash-provider-routing";
 
 jest.mock("server-only", () => ({}), { virtual: true });
 jest.mock("@/lib/db/actions", () => ({}));
@@ -343,15 +343,10 @@ it("does not dispatch if Stop wins the health read", async () => {
 });
 
 it.each([
-  [FLASH_FIRST_CHUNK_TIMEOUT_MS - 1, 21_000, DEEPSEEK_1214_SLUG, false],
-  [21_000, FLASH_FIRST_CHUNK_TIMEOUT_MS - 1, DEEPSEEK_1214_SLUG, false],
+  [FLASH_SLOW_START_MS - 1, 21_000, DEEPSEEK_1214_SLUG, false],
+  [21_000, FLASH_SLOW_START_MS - 1, DEEPSEEK_1214_SLUG, false],
   [21_000, 21_000, DEEPSEEK_1017_SLUG, false],
-  [
-    FLASH_FIRST_CHUNK_TIMEOUT_MS,
-    FLASH_FIRST_CHUNK_TIMEOUT_MS,
-    DEEPSEEK_1214_SLUG,
-    true,
-  ],
+  [FLASH_SLOW_START_MS, FLASH_SLOW_START_MS, DEEPSEEK_1214_SLUG, true],
 ] as const)(
   "checks both the first chunk (%i ms) and first-hop latency (%i ms) for slow successes on %s",
   async (wait, latency, model, signal) => {
@@ -442,117 +437,113 @@ it("does not block a completed stream or count a missing queue delivery as provi
   );
 });
 
-it("fails over after 15s when Morph stalls on step 1 without writing unattributed health data, and labels the backup receipt", async () => {
-  jest.useFakeTimers();
-  redis.get.mockResolvedValue(null);
-  const bodies: {
-    model: string;
-    provider: { order: string[]; ignore?: string[] };
-  }[] = [];
-  const adapter = createOpenRouter({
-    apiKey: "example",
-    fetch: createOpenRouterPatchFetch(async (_url, init) => {
-      bodies.push(JSON.parse(String(init?.body)));
-      if (bodies.length === 1) {
-        return new Promise((_resolve, reject) => {
-          init?.signal?.addEventListener(
-            "abort",
-            () => reject(init.signal?.reason),
-            { once: true },
-          );
+it.each([
+  [1, "headers"],
+  [1, "body"],
+  [2, "headers"],
+  [2, "body"],
+] as const)(
+  "keeps one billable dispatch on step %i while waiting for %s",
+  async (generationStep, phase) => {
+    jest.useFakeTimers();
+    try {
+      redis.get.mockResolvedValue(null);
+      const delay = () =>
+        new Promise<void>((resolve) => setTimeout(resolve, 32_000));
+      const send = jest.fn(async () => {
+        if (phase === "headers") await delay();
+        const base = { id: gen, created: 0, model: DEEPSEEK_1214_SLUG };
+        const body = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            if (phase === "body") await delay();
+            const chunks = [
+              {
+                ...base,
+                choices: [
+                  {
+                    index: 0,
+                    delta: { role: "assistant", content: "original" },
+                    finish_reason: null,
+                  },
+                ],
+              },
+              {
+                ...base,
+                choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+                usage: {
+                  prompt_tokens: 12,
+                  completion_tokens: 2,
+                  total_tokens: 14,
+                },
+              },
+            ];
+            controller.enqueue(
+              new TextEncoder().encode(
+                chunks
+                  .map((c) => "data: " + JSON.stringify(c) + "\n\n")
+                  .join("") + "data: [DONE]\n\n",
+              ),
+            );
+            controller.close();
+          },
         });
-      }
-      const base = { id: gen, created: 0, model: DEEPSEEK_1214_SLUG };
-      const chunks = [
-        {
-          ...base,
-          choices: [
-            {
-              index: 0,
-              delta: { role: "assistant", content: "fast-backup" },
-              finish_reason: null,
-            },
-          ],
-        },
-        {
-          ...base,
-          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-          usage: { prompt_tokens: 12, completion_tokens: 2, total_tokens: 14 },
-        },
-      ];
-      return new Response(
-        chunks.map((c) => "data: " + JSON.stringify(c) + "\n\n").join("") +
-          "data: [DONE]\n\n",
-        {
+        return new Response(body, {
           headers: {
             "content-type": "text/event-stream",
             "x-generation-id": gen,
           },
-        },
+        });
+      });
+      const adapter = createOpenRouter({
+        apiKey: "example",
+        fetch: createOpenRouterPatchFetch(send),
+      })(DEEPSEEK_1017_SLUG);
+      const monitor = createFlashAgentStart(options)!;
+      const onStart = jest.fn();
+      const model = monitor.wrap(adapter, {
+        configured: options.selectedModel,
+        generationStep,
+        onStart,
+      });
+      const result = streamText({
+        model,
+        prompt: "sample",
+        maxRetries: 0,
+        providerOptions: buildProviderOptions(
+          true,
+          options.userId,
+          options.selectedModel,
+          "agent",
+          {
+            requestedModelSlug: DEEPSEEK_1017_SLUG,
+            subscription: "pro",
+            selectedModelOverride: "hackerai-pro",
+            cacheSessionId: "session-slow",
+          },
+        ),
+      });
+      const text = result.text;
+      await jest.advanceTimersByTimeAsync(32_000);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(onStart).toHaveBeenCalledTimes(1);
+      await expect(text).resolves.toBe("original");
+      await expect(result.usage).resolves.toMatchObject({
+        inputTokens: 12,
+        outputTokens: 2,
+      });
+      await monitor.drain();
+      expect(options.enqueueReceipt).toHaveBeenCalledTimes(
+        generationStep === 1 ? 1 : 0,
       );
-    }),
-  })(DEEPSEEK_1017_SLUG);
-
-  const monitor = createFlashAgentStart(options)!;
-  const providerOptions = buildProviderOptions(
-    true,
-    options.userId,
-    options.selectedModel,
-    "agent",
-    {
-      requestedModelSlug: DEEPSEEK_1017_SLUG,
-      subscription: "pro",
-      selectedModelOverride: "hackerai-pro",
-      cacheSessionId: "session-failover",
-    },
-  );
-  await Promise.resolve();
-
-  const model = monitor.wrap(adapter, {
-    configured: options.selectedModel,
-    generationStep: 1,
-    onStart: jest.fn(),
-  });
-  const result = streamText({
-    model,
-    providerOptions,
-    abortSignal: options.signal,
-    prompt: "sample",
-    maxRetries: 0,
-  });
-  const textPromise = result.text;
-
-  await jest.advanceTimersByTimeAsync(FLASH_FIRST_CHUNK_TIMEOUT_MS);
-  await expect(textPromise).resolves.toBe("fast-backup");
-  await monitor.drain();
-  jest.useRealTimers();
-
-  expect(bodies).toHaveLength(2);
-  expect(bodies[0].provider.order[0]).toBe("morph/fp8");
-  expect(bodies[1].provider.order[0]).toBe("fireworks/spot");
-  expect(bodies[1].provider.ignore).toEqual(["morph"]);
-  // No generation ID arrived on attempt 1, so Redis health is not written from a head guess.
-  expect(redis.eval).not.toHaveBeenCalled();
-  expect(options.enqueueReceipt).toHaveBeenCalledWith(
-    expect.objectContaining({
-      generation_id: gen,
-      call_index: 2,
-      bypassed: true,
-    }),
-  );
-  const dispatchCalls = jest
-    .mocked(phLogger.event)
-    .mock.calls.filter(([name]) => name === "agent_flash_start_dispatched");
-  expect(dispatchCalls).toHaveLength(1);
-  expect(phLogger.event).toHaveBeenCalledWith(
-    "agent_flash_first_chunk_failover",
-    expect.objectContaining({
-      skipped_provider: "morph",
-      next_provider: "fireworks/spot",
-      phase: "response",
-    }),
-  );
-});
+      expect(phLogger.event).not.toHaveBeenCalledWith(
+        "agent_flash_first_chunk_failover",
+        expect.anything(),
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  },
+);
 
 it("records slow Morph when a verified OpenRouter receipt confirms Morph stalled on a failover-aborted call", async () => {
   redis.get.mockResolvedValue(null);
@@ -568,8 +559,8 @@ it("records slow Morph when a verified OpenRouter receipt confirms Morph stalled
       bypassed: false,
       failover_aborted: true,
       outcome: "aborted",
-      duration_ms: FLASH_FIRST_CHUNK_TIMEOUT_MS,
-      startedAt: now - FLASH_FIRST_CHUNK_TIMEOUT_MS,
+      duration_ms: FLASH_SLOW_START_MS,
+      startedAt: now - FLASH_SLOW_START_MS,
     },
     "test",
     false,

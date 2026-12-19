@@ -53,7 +53,6 @@ import {
   MAX_PROVIDER_TOOL_CALLS_PER_RESPONSE,
 } from "@/lib/ai/provider-response-guard";
 import { namespaceLanguageModelToolCalls } from "@/lib/ai/tool-call-id-namespace";
-import { withFlashFirstChunkFailover } from "@/lib/ai/flash-first-chunk-failover";
 import { withProviderModelHistory } from "@/lib/ai/provider-model-history";
 import {
   AGENT_PROVIDER_IDLE_TIMEOUT_MS,
@@ -1453,36 +1452,13 @@ export const subagentTask = task({
               generationAttempt: number,
               stepIndex: number,
             ): LanguageModel => {
-              const languageModel = withFlashFirstChunkFailover(
-                withProviderModelHistory(provider.languageModel(modelName), {
+              const languageModel = withProviderModelHistory(
+                provider.languageModel(modelName),
+                {
                   configured: modelName,
                   generationStep: stepIndex + 1,
                   onStart: (entry) =>
                     providerHistory.record(entry, generationAttempt),
-                }),
-                {
-                  beforeRetry: () => fenceProviderRequest(),
-                  onFailover: (details) => {
-                    triggerLogger.warn(
-                      "[subagent] Flash first-chunk failover",
-                      {
-                        event: "subagent_flash_first_chunk_failover",
-                        service: "hackerai-subagent",
-                        subagent_id: row.subagent_id,
-                        parent_trigger_run_id: row.parent_trigger_run_id,
-                        trigger_run_id: ctx.run.id,
-                        generation_attempt: generationAttempt,
-                        step: stepIndex + 1,
-                        attempt: details.attempt,
-                        skipped_provider: details.skippedProvider,
-                        next_provider: details.nextProvider,
-                        phase: details.phase,
-                        elapsed_ms: details.elapsedMs,
-                        timeout_ms: details.timeoutMs,
-                        model: details.modelId,
-                      },
-                    );
-                  },
                 },
               );
               const boundedModel = withProviderStreamTimeout(languageModel, {

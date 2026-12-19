@@ -76,7 +76,6 @@ import {
 } from "@/lib/chat/summarization/compaction-policy";
 import type { createAgentCancellationUsage } from "@/lib/analytics/agent-cancellation-usage";
 import type { FlashAgentStart } from "@/lib/ai/flash-agent-start";
-import { withFlashFirstChunkFailover } from "@/lib/ai/flash-first-chunk-failover";
 import { withProviderModelHistory } from "@/lib/ai/provider-model-history";
 import { getProviderRequestMediaCounts } from "@/lib/ai/provider-request-media";
 import { getProviderFailedImageReferenceDiagnostics } from "@/lib/ai/provider-failed-image-reference";
@@ -1477,18 +1476,13 @@ export async function createAgentStream(
     const wrapAttempt = (attemptModel: LanguageModel): LanguageModel => {
       const start =
         ctx.mode === "agent" && stepIndex === 0 ? ctx.flashStart : undefined;
-      const beforeRetry = async () => {
-        await ctx.waitForBrowserHandoff?.(abortSignal);
-        await ctx.checkBudgetBeforeStep?.();
-      };
       const withHistory = start?.wrap ?? withProviderModelHistory;
-      const observedModel =
+      const historyModel =
         ctx.chatLogger || countMaxAdapterCalls || start || usageLeg
           ? withHistory(attemptModel, {
               configured: activeStepModelName,
               generationStep: stepIndex + 1,
               observeUsage: usageLeg?.observeUsage,
-              ...(start ? { beforeRetry } : {}),
               onStart: (entry) => {
                 ctx.chatLogger?.recordProviderModelCall(entry);
                 if (countMaxAdapterCalls && !abortSignal.aborted) {
@@ -1503,28 +1497,6 @@ export async function createAgentStream(
               },
             })
           : attemptModel;
-      const historyModel = start
-        ? observedModel
-        : withFlashFirstChunkFailover(observedModel, {
-            beforeRetry,
-            onFailover: (details) => {
-              phLogger.event("agent_flash_first_chunk_failover", {
-                userId: ctx.userId,
-                trigger_run_id: ctx.triggerRunId,
-                subscription_tier: ctx.subscription,
-                mode: ctx.mode,
-                generation_step: stepIndex + 1,
-                attempt: details.attempt,
-                skipped_provider: details.skippedProvider,
-                next_provider: details.nextProvider,
-                phase: details.phase,
-                elapsed_ms: details.elapsedMs,
-                timeout_ms: details.timeoutMs,
-                model: details.modelId,
-                $process_person_profile: false,
-              });
-            },
-          });
       const telemetryModel =
         ctx.abliteratedTelemetry?.wrap(
           historyModel,
