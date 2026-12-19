@@ -91,6 +91,7 @@ async function main() {
     start(): ReturnType<InstanceType<typeof CompactionModelPolicy>["start"]> {
       return {
         onDiscardedUsage: () => {},
+        exposeForegroundPrompt: () => {},
         attempt: () => {},
         finish: () => {},
       };

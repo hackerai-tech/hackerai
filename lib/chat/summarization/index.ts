@@ -643,6 +643,7 @@ const generateSummaryTextWithRetry = async ({
   persistence = "durable",
   nextStepModelName,
   cacheAlignedPrefix,
+  foregroundAssignment,
 }: {
   messagesToSummarize: UIMessage[];
   modelMessages?: ModelMessage[];
@@ -665,6 +666,7 @@ const generateSummaryTextWithRetry = async ({
   nextStepModelName?: string;
   /** Exact cached prompt prefix from the preceding DeepSeek 1017 step. */
   cacheAlignedPrefix?: CacheAlignedCompactionPrefix;
+  foregroundAssignment?: Promise<PreparedPromptVariant | undefined>;
 }): Promise<
   Awaited<ReturnType<typeof generateSummaryText>> & {
     languageModel: LanguageModel;
@@ -677,8 +679,17 @@ const generateSummaryTextWithRetry = async ({
     const assignment = await compactionPolicy?.resolve();
     abortSignal?.throwIfAborted();
     if (assignment && compactionPolicy) {
-      const telemetry = compactionPolicy.start(assignment, persistence);
       const deepSeekPrimary = assignment.model === DEEPSEEK_1017_MODEL_KEY;
+      // Started by compactModelMessagesInRun; settles before compaction telemetry.
+      const foregroundVariant =
+        foregroundAssignment &&
+        persistence === "run_scoped" &&
+        mode === "agent" &&
+        deepSeekPrimary
+          ? await foregroundAssignment
+          : undefined;
+      abortSignal?.throwIfAborted();
+      const telemetry = compactionPolicy.start(assignment, persistence);
       const inferencePrimary = isInferenceCyberModel(assignment.model);
       const models = deepSeekPrimary
         ? [
@@ -757,6 +768,11 @@ const generateSummaryTextWithRetry = async ({
             cacheAlignedPrefix: boolean;
             historyTokens?: number;
           } = { cacheAlignedPrefix: useCacheAlignedPrefix };
+          // Only the assigned primary Flash request; fallbacks are unchanged.
+          const primaryVariant =
+            index === 0 && isDeepSeek && !isStructuredRecovery
+              ? foregroundVariant
+              : undefined;
           let discardedUsage: SummarizationUsage | undefined;
           startupCompaction?.onAttempt?.({
             variant: assignment.policy,
@@ -803,6 +819,13 @@ const generateSummaryTextWithRetry = async ({
                   discardedUsage = usage;
                   telemetry.onDiscardedUsage(usage);
                 },
+                ...(primaryVariant && {
+                  onDispatch: () =>
+                    telemetry.exposeForegroundPrompt(primaryVariant),
+                  ...(primaryVariant === "concise" && {
+                    summarizationPrompt: AGENT_CONCISE_CHECKPOINT_PROMPT,
+                  }),
+                }),
               },
             );
             servedModel = modelName;
@@ -1108,6 +1131,12 @@ export interface CompactModelMessagesInRunOptions {
   nextStepModelName?: string;
   /** Exact cached prefix from the preceding DeepSeek 1017 step for KV cache reuse. */
   cacheAlignedPrefix?: CacheAlignedCompactionPrefix;
+  /**
+   * Set only by the top-level Agent runner for an ordinary demand compaction
+   * with no prepared attempt. The policy limits assignment to paid 480K plans;
+   * only its DeepSeek primary request may use the concise instruction.
+   */
+  foregroundPromptExperiment?: boolean;
 }
 
 export interface InRunModelCompactionResult {
@@ -1336,7 +1365,13 @@ export const compactModelMessagesInRun = async ({
   compactionPolicy,
   nextStepModelName,
   cacheAlignedPrefix,
+  foregroundPromptExperiment,
 }: CompactModelMessagesInRunOptions): Promise<InRunModelCompactionResult | null> => {
+  // Overlap the memoized silent assignment with the policy lookup below.
+  const foregroundAssignment =
+    foregroundPromptExperiment && !abortSignal?.aborted
+      ? compactionPolicy?.foregroundPromptVariant()
+      : undefined;
   const summarizationThreshold = getSummarizationThresholdTokens(maxTokens);
   const compactionReason = getCompactionLogReason({
     providerPromptPressure,
@@ -1397,6 +1432,7 @@ export const compactModelMessagesInRun = async ({
       persistence: "run_scoped",
       nextStepModelName,
       cacheAlignedPrefix,
+      foregroundAssignment,
     });
     const transcriptSave = startTranscriptSave({
       messages: [],

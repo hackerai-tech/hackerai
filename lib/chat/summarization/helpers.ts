@@ -822,6 +822,8 @@ export const generateSummaryText = async (
     validateText?: (text: string) => boolean;
     /** Replaces only the mode's checkpoint instruction; framing is unchanged. */
     summarizationPrompt?: string;
+    /** Runs once, after local input checks, just before the provider request. */
+    onDispatch?: () => void;
   },
 ): Promise<{ text: string; usage: SummarizationUsage }> => {
   const summarizationPrompt =
@@ -940,6 +942,7 @@ export const generateSummaryText = async (
       throw markCompactionStreamError(streamError ?? error);
     }
   };
+  if (!abortSignal?.aborted) generationOptions?.onDispatch?.();
   const result = await generate();
 
   const routerMetadata = extractOpenRouterMetadata(result);

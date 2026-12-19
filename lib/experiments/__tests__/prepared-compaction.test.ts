@@ -147,6 +147,23 @@ it("reports unassigned work without labeling it as prompt control", () => {
   }
 });
 
+it("flushes each start batch once and every outcome promptly", () => {
+  // Assigned: the exposure sends the start queued immediately before it.
+  reportPreparedCompactionStart("sample", "run", "concise");
+  exposePreparedPrompt("sample", "concise", "run");
+  // Unassigned: there is no exposure, so the start flushes itself.
+  reportPreparedCompactionStart("sample", "run");
+  reportPreparedCompaction({ ...opportunity, outcome: "unused" });
+  expect(
+    capture.mock.calls.map(([event, , options]) => [event, options?.flush]),
+  ).toEqual([
+    ["agent_prepared_compaction_started", false],
+    ["$experiment_exposure", true],
+    ["agent_prepared_compaction_started", true],
+    ["agent_prepared_compaction_outcome", true],
+  ]);
+});
+
 it("reports a provider timeout source only on a confirmed deadline", () => {
   reportPreparedCompaction({
     ...opportunity,

@@ -329,7 +329,11 @@ export const phLogger = {
     if (!wroteLog) console.log(message, fields);
   },
 
-  event(name: string, fields: EventFields = {}) {
+  /**
+   * `flush` sends this and any queued events now, without waiting, so a run
+   * can report checkpoints before it ends. Delivery remains best effort.
+   */
+  event(name: string, fields: EventFields = {}, options?: { flush?: boolean }) {
     const client = getClient();
     if (!client) return;
     try {
@@ -341,6 +345,12 @@ export const phLogger = {
         ...(isValidDate(eventTimestamp) && { timestamp: eventTimestamp }),
         properties: { ...rest, ...($set && { $set }) },
       });
+    } catch {
+      // best-effort
+    }
+    if (!options?.flush) return;
+    try {
+      void Promise.resolve(client.flush()).catch(() => undefined);
     } catch {
       // best-effort
     }

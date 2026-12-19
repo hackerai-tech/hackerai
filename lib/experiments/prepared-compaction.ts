@@ -42,33 +42,45 @@ export async function getPreparedPromptVariant(
   return value === "control" || value === "concise" ? value : undefined;
 }
 
-/** Emit only when an assigned prepared generation actually starts. */
+/**
+ * Emit only when an assigned prepared generation actually starts. Sends the
+ * start receipt queued just before it in the same flush.
+ */
 export function exposePreparedPrompt(
   userId: string,
   variant: PreparedPromptVariant,
   runId: string,
 ) {
-  phLogger.event("$experiment_exposure", {
-    userId,
-    $feature_flag: BRIEF_FLAG,
-    $feature_flag_response: variant,
-    [`$feature/${BRIEF_FLAG}`]: variant,
-    compaction_run_id: runId,
-    $process_person_profile: false,
-  });
+  phLogger.event(
+    "$experiment_exposure",
+    {
+      userId,
+      $feature_flag: BRIEF_FLAG,
+      $feature_flag_response: variant,
+      [`$feature/${BRIEF_FLAG}`]: variant,
+      compaction_run_id: runId,
+      $process_person_profile: false,
+    },
+    { flush: true },
+  );
 }
 
+/** An assigned start is flushed by the exposure that immediately follows it. */
 export function reportPreparedCompactionStart(
   userId: string,
   runId: string,
   promptVariant?: PreparedPromptVariant,
 ) {
-  phLogger.event("agent_prepared_compaction_started", {
-    userId,
-    compaction_run_id: runId,
-    ...(promptVariant && { prepared_prompt_variant: promptVariant }),
-    $process_person_profile: false,
-  });
+  phLogger.event(
+    "agent_prepared_compaction_started",
+    {
+      userId,
+      compaction_run_id: runId,
+      ...(promptVariant && { prepared_prompt_variant: promptVariant }),
+      $process_person_profile: false,
+    },
+    { flush: !promptVariant },
+  );
 }
 
 type Opportunity = PreparedCompactionReceipt & {
@@ -99,32 +111,36 @@ export function reportPreparedCompaction({
           modelName: DEEPSEEK_1017_MODEL_KEY,
         })
       : null);
-  phLogger.event("agent_prepared_compaction_outcome", {
-    userId,
-    compaction_run_id: runId,
-    ...(promptVariant && {
-      [`$feature/${BRIEF_FLAG}`]: promptVariant,
-      prepared_prompt_variant: promptVariant,
-    }),
-    ...(timeoutSource && { timeout_source: timeoutSource }),
-    ...(outcome === "failed" &&
-      failureReason && {
-        failure_reason: failureReason,
-        ...(failureReason === "missing_sections" &&
-          Number.isInteger(missingHeadingCount) && {
-            missing_heading_count: missingHeadingCount,
-          }),
+  phLogger.event(
+    "agent_prepared_compaction_outcome",
+    {
+      userId,
+      compaction_run_id: runId,
+      ...(promptVariant && {
+        [`$feature/${BRIEF_FLAG}`]: promptVariant,
+        prepared_prompt_variant: promptVariant,
       }),
-    outcome,
-    required,
-    blocking_ms: blockingMs,
-    preparation_ms: preparationMs,
-    input_tokens: usage?.inputTokensReported ? usage.inputTokens : null,
-    output_tokens: usage?.outputTokens,
-    cache_read_tokens: usage?.cacheReadTokens,
-    cost_reported: usage?.cost !== undefined,
-    preparation_cost_dollars: cost,
-    discarded_cost_dollars: outcome === "adopted" ? 0 : cost,
-    $process_person_profile: false,
-  });
+      ...(timeoutSource && { timeout_source: timeoutSource }),
+      ...(outcome === "failed" &&
+        failureReason && {
+          failure_reason: failureReason,
+          ...(failureReason === "missing_sections" &&
+            Number.isInteger(missingHeadingCount) && {
+              missing_heading_count: missingHeadingCount,
+            }),
+        }),
+      outcome,
+      required,
+      blocking_ms: blockingMs,
+      preparation_ms: preparationMs,
+      input_tokens: usage?.inputTokensReported ? usage.inputTokens : null,
+      output_tokens: usage?.outputTokens,
+      cache_read_tokens: usage?.cacheReadTokens,
+      cost_reported: usage?.cost !== undefined,
+      preparation_cost_dollars: cost,
+      discarded_cost_dollars: outcome === "adopted" ? 0 : cost,
+      $process_person_profile: false,
+    },
+    { flush: true },
+  );
 }

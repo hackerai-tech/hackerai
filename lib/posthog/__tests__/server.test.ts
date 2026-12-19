@@ -5,11 +5,13 @@ const mockCaptureException = jest.fn();
 const mockGetFlag = jest.fn();
 const mockGetFeatureFlagResult = jest.fn();
 const mockEvaluateFlags = jest.fn();
+const mockFlush = jest.fn<() => Promise<void>>();
 const mockPostHogClient = jest.fn(() => ({
   capture: mockCapture,
   captureException: mockCaptureException,
   getFeatureFlagResult: mockGetFeatureFlagResult,
   evaluateFlags: mockEvaluateFlags,
+  flush: mockFlush,
 }));
 const mockEmitPostHogLog = jest.fn(() => true);
 
@@ -424,5 +426,62 @@ describe("phLogger", () => {
       event: "invoice_paid",
       properties: { amount: 20 },
     });
+  });
+
+  describe("prompt event flush", () => {
+    beforeEach(() => {
+      mockFlush.mockReset();
+    });
+
+    it("leaves ordinary events to the normal batch", () => {
+      phLogger.event("invoice_paid", { userId: "user_123" });
+      phLogger.event("invoice_paid", { userId: "user_123" }, { flush: false });
+      expect(mockCapture).toHaveBeenCalledTimes(2);
+      expect(mockFlush).not.toHaveBeenCalled();
+    });
+
+    it("sends the queued batch after capture without waiting for delivery", () => {
+      const order: string[] = [];
+      mockCapture.mockImplementationOnce(() => order.push("capture"));
+      mockFlush.mockImplementationOnce(() => {
+        order.push("flush");
+        return new Promise(() => undefined);
+      });
+      expect(
+        phLogger.event("checkpoint_finished", { userId: "u" }, { flush: true }),
+      ).toBeUndefined();
+      expect(order).toEqual(["capture", "flush"]);
+    });
+
+    it.each<[string, () => void]>([
+      [
+        "rejects",
+        () => mockFlush.mockRejectedValueOnce(new Error("network down")),
+      ],
+      [
+        "throws",
+        () =>
+          mockFlush.mockImplementationOnce(() => {
+            throw new Error("closed");
+          }),
+      ],
+    ])(
+      "contains a flush that %s without an unhandled rejection",
+      async (_, arrange) => {
+        arrange();
+        const unhandled = jest.fn();
+        process.on("unhandledRejection", unhandled);
+        try {
+          expect(() =>
+            phLogger.event("checkpoint_finished", {}, { flush: true }),
+          ).not.toThrow();
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          expect(mockFlush).toHaveBeenCalledTimes(1);
+          expect(unhandled).not.toHaveBeenCalled();
+        } finally {
+          process.off("unhandledRejection", unhandled);
+        }
+      },
+    );
   });
 });
