@@ -2024,11 +2024,11 @@ export const agentLongTask = task({
     let streamPiped = false;
     const cancellationUsage = createAgentCancellationUsage({
       runId: ctx.run.id,
-      requestRecovery: (generationId) =>
+      requestRecovery: (target) =>
         enqueueCanceledCallCostRecovery(
           {
+            ...target,
             trigger_run_id: ctx.run.id,
-            generation_id: generationId,
             user_id: userId,
             chat_id: chatId,
             subscription,
@@ -4595,6 +4595,12 @@ export const agentLongTask = task({
               writer,
               abortController: userStopSignal,
               cancellationUsage,
+              providerReceiptEnvironment:
+                !ctx.run.isTest && ctx.environment.type === "PRODUCTION"
+                  ? "production"
+                  : ctx.environment.type === "PREVIEW"
+                    ? "preview"
+                    : undefined,
               summarizationTracker,
               usageTracker,
               budgetMonitor,

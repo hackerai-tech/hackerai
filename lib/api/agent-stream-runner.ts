@@ -1087,6 +1087,7 @@ const reportContextPressure = (
 
 export type AgentStreamContext = {
   cancellationUsage?: ReturnType<typeof createAgentCancellationUsage>;
+  providerReceiptEnvironment?: "production" | "preview";
   flashStart?: FlashAgentStart;
   runtimeCheckpoint?: import("@/lib/chat/agent-runtime-checkpoint").AgentRuntimeCheckpoint;
   /** Agent only: asks the model to deliver files and report before a stop. */
@@ -1872,6 +1873,7 @@ export async function createAgentStream(
       mode: ctx.mode,
       requestedModelSlug,
       recoveryKey: ctx.cacheSessionRecoveryKey,
+      receiptEnvironment: ctx.providerReceiptEnvironment,
     });
     return buildProviderOptions(
       ctx.isReasoningModel,
