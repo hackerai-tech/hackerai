@@ -199,6 +199,39 @@ describe("useChatBillingRecoveryStatus focus throttling and fresh bypass", () =>
     unmount();
   });
 
+  it("rechecks fresh at 30s when an active subscription's upgrade lookup failed", async () => {
+    // The status itself loaded; only the pending-upgrade lookup was transient.
+    statusMock
+      .mockResolvedValueOnce({
+        ...healthyStatus,
+        upgradeLookupUnavailable: true,
+      })
+      .mockResolvedValue(healthyStatus);
+
+    const { unmount } = renderHook(
+      () =>
+        useChatBillingRecoveryStatus(true, {
+          minIntervalMs: HEALTHY_BILLING_FOCUS_THROTTLE_MS,
+        }),
+      { wrapper: createWrapper() },
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(statusMock).toHaveBeenCalledTimes(1);
+
+    // Not treated as confirmed healthy, so it does not wait 30 minutes.
+    await act(async () => {
+      jest.advanceTimersByTime(ACTIVE_BILLING_ISSUE_FOCUS_THROTTLE_MS);
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+    expect(statusMock).toHaveBeenCalledTimes(2);
+    expect(statusMock).toHaveBeenLastCalledWith({ fresh: true });
+    unmount();
+  });
+
   it("revalidates a cached active payment notice within 30s on remount while keeping healthy remounts throttled for 30m", async () => {
     const sharedCache = new Map();
     const SharedWrapper = ({ children }: { children: React.ReactNode }) => (

@@ -28,7 +28,11 @@ import {
 import { hasActiveSuspensionForUser } from "@/lib/suspensions";
 import { BILLING_ERRORS } from "@/lib/billing/billing-errors";
 import { subscriptionTierFromPrice } from "@/lib/billing/current-subscription";
-import { resolvePendingUltraUpgrade } from "@/lib/billing/pending-ultra-upgrade";
+import { createRedisClient } from "@/lib/rate-limit/redis";
+import {
+  resolvePendingUltraUpgrade,
+  uniqueUpgradeCustomer,
+} from "@/lib/billing/pending-ultra-upgrade";
 import {
   invoicePaymentIntent,
   stripeObjectId,
@@ -175,15 +179,17 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
       limit: 10,
     });
 
-    const matches = customers.data.filter(
-      (c) => c.metadata.workOSOrganizationId === organization.id,
-    );
-
-    const matchingCustomer = matches[0];
-    if (ultra && (matches.length > 1 || customers.has_more)) {
-      return unavailable();
-    }
+    const matchingCustomer = ultra
+      ? uniqueUpgradeCustomer(
+          customers,
+          organization.id,
+          organization.stripeCustomerId,
+        )
+      : customers.data.find(
+          (c) => c.metadata.workOSOrganizationId === organization.id,
+        );
     if (!matchingCustomer) {
+      if (ultra) return unavailable();
       return NextResponse.json(
         { error: "No Stripe customer found" },
         { status: 404 },
@@ -236,6 +242,7 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
     const quantity = quantityResult.value;
 
     // Include overlapping past-due or incomplete subscriptions for Ultra.
+    const readStartedAt = Date.now();
     const subscriptions = await stripe.subscriptions.list({
       customer: matchingCustomer.id,
       ...(ultra
@@ -258,8 +265,7 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
         existing.pause_collection ||
         existing.cancel_at ||
         existing.cancel_at_period_end ||
-        (existing.metadata?.userId && existing.metadata.userId !== userId) ||
-        organization.stripeCustomerId !== matchingCustomer.id)
+        (existing.metadata?.userId && existing.metadata.userId !== userId))
     )
       return unavailable();
 
@@ -437,6 +443,32 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
       // If confirm flag is true, actually update the subscription
       if (confirm) {
         try {
+          let idempotencyKey = `plan-change:${subscription.id}:${checkoutAttemptId}`;
+          if (ultra) {
+            // Serialize new confirmations across tabs. Retain the reservation
+            // through ambiguous errors, but don't pin a cached Stripe 500 to
+            // the previous invoice for 24h. Resuming never needs this lock.
+            const prior = stripeObjectId(subscription.latest_invoice);
+            if (!prior || Date.now() - readStartedAt > 30_000)
+              return unavailable();
+            const redis = createRedisClient();
+            if (!redis) throw new Error("Upgrade reservation unavailable");
+            const key = `ultra:${subscription.id}:${prior}`;
+            const attempt = createCheckoutAttemptId();
+            const reserved = await redis.set(key, attempt, {
+              nx: true,
+              ex: 180,
+            });
+            if (reserved !== "OK")
+              return NextResponse.json(
+                {
+                  error:
+                    "An upgrade was just submitted. Refresh billing to check its status. If nothing changed, try again in three minutes.",
+                },
+                { status: 409 },
+              );
+            idempotencyKey = `${key}:${attempt}`;
+          }
           phLogger.event(
             PAID_FUNNEL_EVENTS.checkoutStarted,
             paidFunnelProperties({
@@ -480,6 +512,10 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
             },
           );
 
+          // Never send a delayed confirmation based on a snapshot that could
+          // outlive its reservation. Leave room for Stripe's transport retry.
+          if (ultra && Date.now() - readStartedAt > 30_000)
+            return unavailable();
           const updatedSubscription = await stripe.subscriptions.update(
             subscription.id,
             {
@@ -503,12 +539,9 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
                 checkoutType: "subscription_change",
               },
             },
-            // Concurrent tabs see the same previous invoice. Stripe accepts
-            // only one mutation even when their checkout attempt IDs differ.
             {
-              idempotencyKey: ultra
-                ? `ultra:${subscription.id}:${stripeObjectId(subscription.latest_invoice) ?? subscription.items.data[0].id}`
-                : `plan-change:${subscription.id}:${checkoutAttemptId}`,
+              idempotencyKey,
+              ...(ultra && { timeout: 20_000, maxNetworkRetries: 1 }),
             },
           );
 
@@ -555,9 +588,16 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
                 : "Payment requires attention. Please complete payment to activate your new plan.",
             });
           }
-          if (
+          // Another tab can finish authentication while we fetch the invoice.
+          const settled =
             updatedSubscription.pending_update ||
             updatedSubscription.items.data[0]?.price.id !== targetPrice.id
+              ? await stripe.subscriptions.retrieve(subscription.id)
+              : updatedSubscription;
+          if (
+            settled.pending_update ||
+            stripeObjectId(settled.latest_invoice) !== latestInvoiceId ||
+            settled.items.data[0]?.price.id !== targetPrice.id
           )
             return unavailable();
 

@@ -23,6 +23,11 @@ const mockCreatePreview = jest.fn();
 const mockRetrieveInvoice = jest.fn();
 const mockPaymentIntent = jest.fn();
 const mockUpdateSubscription = jest.fn();
+const mockRetrieveSubscription = jest.fn();
+const mockReserve = jest.fn();
+jest.mock("@/lib/rate-limit/redis", () => ({
+  createRedisClient: () => ({ set: mockReserve }),
+}));
 const mockPostHogEvent = jest.fn();
 const mockPostHogFlush = jest.fn();
 const mockHasActiveSuspensionForUser =
@@ -90,6 +95,7 @@ jest.mock("../../stripe", () => ({
     subscriptions: {
       list: mockListSubscriptions,
       update: mockUpdateSubscription,
+      retrieve: mockRetrieveSubscription,
     },
     invoices: {
       createPreview: mockCreatePreview,
@@ -183,6 +189,7 @@ describe("POST /api/subscription-details", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockReserve.mockReset().mockResolvedValue("OK" as never);
     mockHasActiveSuspensionForUser.mockResolvedValue(false);
 
     mockGetUserIDAndPro.mockResolvedValue({
@@ -544,10 +551,12 @@ describe("POST /api/subscription-details", () => {
       expect(response.status).toBe(200);
       const json = await response.json();
       expect(json.pendingUltraUpgrade).toEqual(offer);
-      if (body.confirm || body.resumeUltra)
+      if (body.confirm || body.resumeUltra) {
+        expect(json.requiresPayment).toBe(true);
         expect(json.invoiceUrl).toBe(invoice.hosted_invoice_url);
-      else expect(json.invoiceUrl).toBeUndefined();
+      } else expect(json.invoiceUrl).toBeUndefined();
     }
+    expect(mockReserve).toHaveBeenCalledTimes(1);
     expect(mockUpdateSubscription).toHaveBeenCalledTimes(1);
     expect(mockCreatePreview).toHaveBeenCalledTimes(1);
     expect(mockPostHogEvent).not.toHaveBeenCalledWith(
@@ -567,6 +576,7 @@ describe("POST /api/subscription-details", () => {
     "blocked",
     "processing",
     "overlap",
+    "ambiguous customer",
     "wrong price",
     "removed",
     "unknown attempt",
@@ -600,6 +610,15 @@ describe("POST /api/subscription-details", () => {
         break;
       case "processing":
         intent.status = "processing";
+        break;
+      case "ambiguous customer":
+        mockListCustomers.mockResolvedValueOnce({
+          data: ["cus_team", "cus_other"].map((id) => ({
+            id,
+            email: "billing@example.com",
+            metadata: { workOSOrganizationId: "org_team" },
+          })),
+        } as never);
         break;
       case "overlap":
         mockListSubscriptions.mockResolvedValueOnce({
@@ -645,6 +664,97 @@ describe("POST /api/subscription-details", () => {
     },
   );
 
+  it("does not mutate the subscription when the reservation is unavailable", async () => {
+    const { POST } = await import("../route");
+    arrangeProToUltraChange();
+    mockReserve.mockRejectedValueOnce(new Error("timeout") as never);
+    const response = await POST(
+      makeRequest({ plan: "ultra-monthly-plan", confirm: true }),
+    );
+    expect(response.status).toBe(503);
+    expect(mockUpdateSubscription).not.toHaveBeenCalled();
+    mockUpdateSubscription.mockReset();
+  });
+
+  it("serializes concurrent tabs but permits a fresh confirmation after a failed Stripe request", async () => {
+    const { POST } = await import("../route");
+    const confirm = (checkoutAttemptId: string) =>
+      POST(
+        makeRequest({
+          plan: "ultra-monthly-plan",
+          confirm: true,
+          checkoutAttemptId,
+        }),
+      );
+    let heldUntil = 0;
+    let now = 0;
+    const claims = new Map<string, number>();
+    mockReserve.mockImplementation(
+      async (
+        key: string,
+        _token: string,
+        options: { nx: boolean; ex: number },
+      ) => {
+        if (options.nx && now < (claims.get(key) ?? 0)) return null;
+        heldUntil = now + options.ex;
+        claims.set(key, heldUntil);
+        return "OK";
+      },
+    );
+    mockUpdateSubscription.mockRejectedValueOnce({ statusCode: 500 } as never);
+    arrangeProToUltraChange();
+    arrangeProToUltraChange();
+    const attempts = await Promise.all([
+      confirm("ca_first"),
+      confirm("ca_other"),
+    ]);
+    expect(attempts.map((x) => x.status).sort()).toEqual([409, 503]);
+    expect(mockUpdateSubscription).toHaveBeenCalledTimes(1);
+    expect(heldUntil).toBeGreaterThan(0);
+    expect(heldUntil).toBeLessThanOrEqual(180);
+    now = heldUntil + 1;
+    arrangeProToUltraChange();
+    const retry = await confirm("ca_first");
+    expect((await retry.json()).success).toBe(true);
+    const keys = mockUpdateSubscription.mock.calls.map(
+      (call) => (call[2] as { idempotencyKey: string }).idempotencyKey,
+    );
+    expect(new Set(keys).size).toBe(2);
+    mockUpdateSubscription.mockReset();
+  });
+
+  it.each([true, false])(
+    "reconciles payment during confirmation against the applied subscription (applied=%s)",
+    async (applied) => {
+      const { POST } = await import("../route");
+      arrangeProToUltraChange();
+      const pending = {
+        id: "sub_123",
+        latest_invoice: "in_success",
+        pending_update: {},
+        items: { data: [{ price: { id: "price_pro" } }] },
+      };
+      mockUpdateSubscription
+        .mockReset()
+        .mockResolvedValueOnce(pending as never);
+      mockRetrieveSubscription.mockResolvedValueOnce(
+        (applied
+          ? {
+              ...pending,
+              pending_update: null,
+              items: { data: [{ price: { id: "price_ultra" } }] },
+            }
+          : pending) as never,
+      );
+      const response = await POST(
+        makeRequest({ plan: "ultra-monthly-plan", confirm: true }),
+      );
+      expect(response.status).toBe(applied ? 200 : 409);
+      expect((await response.json()).success === true).toBe(applied);
+      expect(mockUpdateSubscription).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("persists subscription-change attribution in metadata and analytics", async () => {
     arrangeProToUltraChange();
 
@@ -678,7 +788,9 @@ describe("POST /api/subscription-details", () => {
           checkoutType: "subscription_change",
         }),
       }),
-      { idempotencyKey: "ultra:sub_123:in_previous" },
+      expect.objectContaining({
+        idempotencyKey: expect.stringMatching(/^ultra:sub_123:in_previous:ca_/),
+      }),
     );
     expect(mockPostHogEvent).toHaveBeenCalledWith(
       "checkout_started",

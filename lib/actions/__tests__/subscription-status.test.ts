@@ -2,6 +2,10 @@ import { describe, expect, it, jest, beforeEach } from "@jest/globals";
 
 const mockListSubscriptions = jest.fn();
 const mockRetrievePrice = jest.fn();
+const mockListCustomers = jest.fn();
+jest.mock("@/lib/suspensions", () => ({
+  hasActiveSuspensionForUser: async () => false,
+}));
 const mockRetrievePaymentIntent = jest.fn();
 const mockGetBillingStatusContext = jest.fn();
 const mockPostHogError = jest.fn();
@@ -17,6 +21,7 @@ jest.mock("@/app/api/stripe", () => ({
     subscriptions: {
       list: mockListSubscriptions,
     },
+    customers: { list: mockListCustomers },
     prices: { retrieve: mockRetrievePrice },
     paymentIntents: { retrieve: mockRetrievePaymentIntent },
     invoices: { list: mockListInvoices },
@@ -44,6 +49,28 @@ describe("getSubscriptionCancellationStatusAction", () => {
       user: { id: "user_123" },
       stripeCustomerId: "cus_123",
     } as never);
+  });
+
+  it("keeps active subscription details but signals a transient pending upgrade lookup failure", async () => {
+    mockListSubscriptions.mockResolvedValue({
+      data: [
+        {
+          id: "sub_123",
+          status: "active",
+          pending_update: {},
+          items: { data: [] },
+        },
+      ],
+    } as never);
+    mockListCustomers.mockRejectedValueOnce(new Error("unavailable") as never);
+    const { default: getStatus } = await import("../subscription-status");
+    const status = await getStatus();
+    expect(status).toMatchObject({
+      subscriptionStatus: "active",
+      hasActiveSubscription: true,
+      upgradeLookupUnavailable: true,
+    });
+    expect(status.pendingUltraUpgrade).toBeUndefined();
   });
 
   it("returns ordinary free status without calling Stripe when the user has no billing context", async () => {

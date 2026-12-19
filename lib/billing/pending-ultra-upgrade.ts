@@ -8,6 +8,21 @@ import {
   stripeObjectId,
 } from "./subscription-payment-failure";
 
+/** The lookup must prove uniqueness within the authenticated organization. */
+export function uniqueUpgradeCustomer(
+  customers: Pick<Stripe.ApiList<Stripe.Customer>, "data" | "has_more">,
+  organizationId: string,
+  expectedCustomerId: string | null | undefined,
+) {
+  if (customers.has_more || !expectedCustomerId) return null;
+  const matches = customers.data.filter(
+    (customer) => customer.metadata.workOSOrganizationId === organizationId,
+  );
+  return matches.length === 1 && matches[0].id === expectedCustomerId
+    ? matches[0]
+    : null;
+}
+
 /** Neither an open renewal nor a standalone invoice authorizes an upgrade. */
 export async function resolvePendingUltraUpgrade(
   stripe: Pick<Stripe, "paymentIntents">,
@@ -30,6 +45,8 @@ export async function resolvePendingUltraUpgrade(
     customer.metadata.workOSOrganizationId !== payer.organizationId ||
     !customer.email ||
     customer.email.toLowerCase() !== payer.email.toLowerCase() ||
+    (subscription.metadata?.userId &&
+      subscription.metadata.userId !== payer.userId) ||
     (metadata?.userId && metadata.userId !== payer.userId) ||
     (metadata?.workOSOrganizationId &&
       metadata.workOSOrganizationId !== payer.organizationId) ||

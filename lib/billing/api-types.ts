@@ -30,6 +30,7 @@ export type PendingUltraUpgrade = {
 
 export type SubscriptionCancellationStatus = {
   pendingUltraUpgrade?: PendingUltraUpgrade;
+  upgradeLookupUnavailable?: boolean;
   /** Present for former subscribers too; billing management must remain available. */
   billingAccountAvailable?: boolean;
   /** New checkout is blocked by the existing canceled-renewal safety guard. */

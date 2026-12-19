@@ -33,8 +33,10 @@ function isConfirmedHealthyBillingStatus(
     status !== undefined &&
     !error &&
     !hasActiveBillingRecoveryIssue(status) &&
-    // A pending upgrade invoice refreshes on the active-issue interval.
-    !status.pendingUltraUpgrade
+    // A pending upgrade invoice, or a failed lookup for one, refreshes on the
+    // active-issue interval.
+    !status.pendingUltraUpgrade &&
+    !status.upgradeLookupUnavailable
   );
 }
 

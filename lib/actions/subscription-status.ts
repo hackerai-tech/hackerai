@@ -1,6 +1,9 @@
 "use server";
 
-import { resolvePendingUltraUpgrade } from "@/lib/billing/pending-ultra-upgrade";
+import {
+  resolvePendingUltraUpgrade,
+  uniqueUpgradeCustomer,
+} from "@/lib/billing/pending-ultra-upgrade";
 import { hasActiveSuspensionForUser } from "@/lib/suspensions";
 import { annualSwitchTier } from "@/lib/billing/annual-switch";
 import { stripe } from "../../app/api/stripe";
@@ -153,13 +156,19 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
   // Reuse the existing status lookup. Only an actual pending update warrants
   // checking the payer and payment attempt. Never cache a hosted payment URL.
   let pendingUltraUpgrade: SubscriptionCancellationStatus["pendingUltraUpgrade"];
+  let upgradeLookupUnavailable = false;
   if (currentSubscription.pending_update && subscriptions.length === 1) {
     try {
-      const [customer, suspended] = await Promise.all([
-        stripe.customers.retrieve(stripeCustomerId),
+      const [customers, suspended] = await Promise.all([
+        stripe.customers.list({ email: context.user.email, limit: 10 }),
         hasActiveSuspensionForUser(context.user.id),
       ]);
-      if (!suspended && !customer.deleted) {
+      const customer = uniqueUpgradeCustomer(
+        customers,
+        context.organizationId,
+        stripeCustomerId,
+      );
+      if (!suspended && customer) {
         const recovery = await resolvePendingUltraUpgrade(
           stripe,
           currentSubscription,
@@ -173,6 +182,7 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
         pendingUltraUpgrade = recovery?.offer;
       }
     } catch {
+      upgradeLookupUnavailable = true;
       phLogger.error("billing_upgrade_lookup_failed", {
         event: "billing_upgrade_lookup_failed",
         ...billingFields,
@@ -269,6 +279,7 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
   return {
     billingAccountAvailable: true,
     ...(pendingUltraUpgrade && { pendingUltraUpgrade }),
+    ...(upgradeLookupUnavailable && { upgradeLookupUnavailable }),
     ...(renewalPaymentRequired &&
       typeof invoice === "object" &&
       invoice && {
