@@ -39,6 +39,10 @@ import {
   type OpenRouterBodyFailurePhase,
 } from "@/lib/utils/openrouter-stream-error-context";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import {
+  OPENROUTER_CALL_TAG_HEADERS,
+  withProviderCallTag,
+} from "./provider-call-tag";
 import type { SelectedModel } from "@/types/chat";
 import { openrouterAttributionHeaders } from "@/lib/ai/openrouter-attribution";
 import {
@@ -1094,6 +1098,11 @@ function routeFlashSnapshot(
 export const createOpenRouterPatchFetch =
   (fetchImplementation: typeof fetch = globalThis.fetch): typeof fetch =>
   async (url, init) => {
+    // Each actual request, including a PDF parser recovery, is tagged apart.
+    const sendTagged = withProviderCallTag(
+      OPENROUTER_CALL_TAG_HEADERS,
+      fetchImplementation,
+    );
     // Bind before any await: only the opted-in SDK call's own scope is visible.
     const wireAttempt = claimGrokBedrockWireAttempt();
     let nextInit: RequestInit = {
@@ -1162,7 +1171,7 @@ export const createOpenRouterPatchFetch =
         guarded.bodyBytes,
       );
       return {
-        response: await fetchImplementation(url, guarded.init),
+        response: await sendTagged(url, guarded.init),
         shape,
         request: shape
           ? "described"

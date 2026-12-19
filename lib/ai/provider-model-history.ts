@@ -8,6 +8,8 @@ import {
   extractOpenRouterMetadataFromError,
   type OpenRouterModelMetadata,
 } from "@/lib/api/openrouter-metadata";
+import type { ProviderCallTagObserver } from "./provider-call-tag";
+import { runWithProviderCallTags } from "./provider-call-tag.node";
 
 type StreamOptions = Parameters<
   NonNullable<LanguageModelMiddleware["wrapStream"]>
@@ -19,6 +21,10 @@ type StreamPart =
 // Separate from logged history. Never retain raw usage in the routing log.
 export type ProviderUsageObserver = {
   generation: (id: string) => void;
+  /** Tags each request this call sends; without it requests are untagged. */
+  call?: ProviderCallTagObserver;
+  /** The `x-request-id` of the Inference response this call received. */
+  inferenceRequest?: (id: string) => void;
   finish: (
     usage: Extract<StreamPart, { type: "finish" }>["usage"],
     metadata: OpenRouterModelMetadata,
@@ -186,7 +192,10 @@ export function withProviderModelHistory(
 
         let result: StreamResult;
         try {
-          result = await doStream();
+          const tagCalls = usageObserver?.call;
+          result = await (tagCalls
+            ? runWithProviderCallTags(tagCalls, doStream)
+            : doStream());
         } catch (error) {
           onError(error);
           throw error;
@@ -195,6 +204,16 @@ export function withProviderModelHistory(
           responseRouting(
             extractOpenRouterMetadata({ response: result.response }),
           );
+        } else if (model.provider.split(".")[0] === "inference") {
+          // Returned only after a successful HTTP response.
+          const requestId = Object.entries(result.response?.headers ?? {}).find(
+            ([name]) => name.toLowerCase() === "x-request-id",
+          )?.[1];
+          try {
+            if (requestId) usageObserver?.inferenceRequest?.(requestId);
+          } catch {
+            // Diagnostics must not interrupt the stream.
+          }
         }
         const reader = result.stream.getReader();
         return {

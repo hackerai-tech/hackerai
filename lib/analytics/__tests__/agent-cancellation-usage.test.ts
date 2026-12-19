@@ -7,6 +7,7 @@ import { UsageTracker } from "@/lib/usage-tracker";
 import {
   createAgentCancellationUsage,
   canceledCallCostEventUuid,
+  type CanceledCallTarget,
 } from "../agent-cancellation-usage";
 import { createAgentRunReporting } from "../agent-run-reporting";
 
@@ -250,7 +251,7 @@ it("stops waiting for a slow generation record and reports no invented charge", 
 
 describe("delayed recovery of an unpublished generation record", () => {
   function recoverable() {
-    const requestRecovery = jest.fn(async (_generationId: string) => {});
+    const requestRecovery = jest.fn(async (_target: CanceledCallTarget) => {});
     const observer = createAgentCancellationUsage({
       runId: "run_canceledcall1",
       requestRecovery,
@@ -276,7 +277,7 @@ describe("delayed recovery of an unpublished generation record", () => {
     ]);
     reports.push(await observer.measure(tracker, model, true));
 
-    expect(requestRecovery.mock.calls).toEqual([[id]]);
+    expect(requestRecovery.mock.calls).toEqual([[{ generation_id: id }]]);
     for (const report of reports)
       expect(report).toMatchObject({
         usage_canceled_call_source: "unknown",

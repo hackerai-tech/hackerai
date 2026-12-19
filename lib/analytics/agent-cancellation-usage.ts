@@ -12,6 +12,8 @@ import {
   getProviderUsageRawModelCost,
   isPositiveFiniteNumber,
 } from "@/lib/provider-usage-cost";
+import { isProviderCallTag } from "@/lib/ai/provider-call-tag";
+import { isInferenceRequestId } from "@/lib/api/inference-call-cost";
 import { isValidTokenCount } from "@/lib/token-usage";
 import type { UsageTracker } from "@/lib/usage-tracker";
 
@@ -25,10 +27,27 @@ export const canceledCallCostEventUuid = (
     uuidv5.URL,
   );
 
+/** Its own namespace, so an Inference ID never shares an OpenRouter identity. */
+export const canceledInferenceCallCostEventUuid = (
+  runId: string,
+  requestId: string,
+) =>
+  uuidv5(
+    `hackerai:agent-canceled-call-cost:inference:v1:${runId}:${requestId}`,
+    uuidv5.URL,
+  );
+
+/** The exact provider record a delayed lookup may read for one call. */
+export type CanceledCallTarget =
+  | { generation_id: string }
+  | { inference_request_id: string; inference_sent_at: string };
+
 type Receipt = Parameters<UsageTracker["accumulateStep"]>[0];
 type Attempt = {
   entry: ProviderModelHistoryEntry;
   generationId?: string;
+  inferenceRequestId?: string;
+  callTag?: string;
   receipt?: Receipt;
   lookup?: Promise<number | undefined>;
   recoveryId?: string;
@@ -68,26 +87,30 @@ async function lookupCost(id: string) {
  *
  * OpenRouter can publish a canceled generation's record about a second after
  * the immediate lookup gives up. `requestRecovery` hands that exact generation
- * to a delayed, analytics-only lookup, once per call; the immediate report keeps
- * the call unknown, so the recovered amount is never counted in it.
+ * (or, for a direct Inference call, its exact request ID) to a delayed,
+ * analytics-only lookup, once per call; the immediate report keeps the call
+ * unknown, so the recovered amount is never counted in it. An unknown call
+ * also reports the opaque tag sent with its final request, which provider
+ * telemetry such as OpenRouter Broadcast can match without a generation ID.
  */
 export function createAgentCancellationUsage(recovery?: {
   runId: string;
-  requestRecovery: (generationId: string) => Promise<unknown>;
+  requestRecovery: (target: CanceledCallTarget) => Promise<unknown>;
 }) {
   let current: Attempt | undefined;
   let leg = 0;
   const recoveryRequests = new Set<Promise<unknown>>();
-  function recover(attempt: Attempt, generationId: string) {
+  function recover(attempt: Attempt, target: CanceledCallTarget) {
     if (!recovery || attempt.recoveryId) return attempt.recoveryId;
-    attempt.recoveryId = canceledCallCostEventUuid(
-      recovery.runId,
-      generationId,
-    );
+    attempt.recoveryId =
+      "generation_id" in target
+        ? canceledCallCostEventUuid(recovery.runId, target.generation_id)
+        : canceledInferenceCallCostEventUuid(
+            recovery.runId,
+            target.inference_request_id,
+          );
     try {
-      const request = recovery
-        .requestRecovery(generationId)
-        .catch(() => undefined);
+      const request = recovery.requestRecovery(target).catch(() => undefined);
       recoveryRequests.add(request);
       void request.finally(() => recoveryRequests.delete(request));
     } catch {
@@ -106,13 +129,24 @@ export function createAgentCancellationUsage(recovery?: {
           if (ownLeg !== leg) return;
           const attempt: Attempt = { entry };
           current = attempt;
+          const provider = entry.provider.split(".")[0];
           return {
             generation(id) {
               if (
-                entry.provider.split(".")[0] === "openrouter" &&
+                provider === "openrouter" &&
                 /^gen-[a-zA-Z0-9_-]{1,200}$/.test(id)
               )
                 attempt.generationId = id;
+            },
+            call(tag, state) {
+              if (state === "sent") {
+                attempt.callTag = isProviderCallTag(tag) ? tag : undefined;
+                attempt.inferenceRequestId = undefined;
+              } else if (attempt.callTag === tag) attempt.callTag = undefined;
+            },
+            inferenceRequest(id) {
+              if (provider === "inference" && isInferenceRequestId(id))
+                attempt.inferenceRequestId = id;
             },
             finish(usage, metadata) {
               const cost = providerCost(metadata, usage.raw);
@@ -172,16 +206,30 @@ export function createAgentCancellationUsage(recovery?: {
         }
         // Only a call absent from this report: a token receipt is already
         // counted as an estimate, so a recovered cost would count it twice.
+        // An OpenRouter generation ID is preferred; one target per call.
+        const unknown = !receipt && !cost;
         const recoveryId =
-          !receipt &&
-          !cost &&
-          attempt.lookup !== undefined &&
-          attempt.generationId &&
-          recover(attempt, attempt.generationId);
+          unknown &&
+          (attempt.generationId
+            ? attempt.lookup !== undefined &&
+              recover(attempt, { generation_id: attempt.generationId })
+            : attempt.inferenceRequestId &&
+              attempt.entry.finish_reason !== "content-filter" &&
+              recover(attempt, {
+                inference_request_id: attempt.inferenceRequestId,
+                inference_sent_at: attempt.entry.timestamp,
+              }));
         return {
           ...observed.measurementProperties(model),
-          usage_canceled_call_source: receipt || cost ? source : "unknown",
+          usage_canceled_call_source: unknown ? "unknown" : source,
           usage_canceled_call_provider_cost_dollars: cost ?? null,
+          ...(unknown && {
+            // Our adapter's provider family, e.g. openrouter or inference.
+            usage_canceled_call_provider: attempt.entry.provider.split(".")[0],
+            ...(attempt.callTag && {
+              usage_canceled_call_correlation_id: attempt.callTag,
+            }),
+          }),
           ...(recoveryId && {
             usage_canceled_call_recovery_id: recoveryId,
             usage_canceled_call_cost_recovery_requested: true,

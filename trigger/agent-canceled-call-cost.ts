@@ -10,7 +10,8 @@ const MAX_ATTEMPTS = 3;
 const TASK_ID = "agent-canceled-call-cost";
 
 // OpenRouter can return 404 for a canceled generation for about a second after
-// cancellation. Look it up later, off the worker's cleanup path.
+// cancellation, and Inference.net publishes its records later still. Look them
+// up later, off the worker's cleanup path.
 export const canceledCallCostTask = task({
   id: TASK_ID,
   queue: { name: TASK_ID, concurrencyLimit: 4 },
@@ -55,7 +56,14 @@ export async function enqueueCanceledCallCostRecovery(
 ) {
   if (!isCanceledCallCostRecovery(payload)) return;
   const idempotencyKey = await idempotencyKeys.create(
-    [TASK_ID, payload.trigger_run_id, payload.generation_id],
+    "generation_id" in payload
+      ? [TASK_ID, payload.trigger_run_id, payload.generation_id]
+      : [
+          TASK_ID,
+          payload.trigger_run_id,
+          "inference",
+          payload.inference_request_id,
+        ],
     { scope: "global" },
   );
   const client = new TriggerClient({ inheritContext: parent.isTest });

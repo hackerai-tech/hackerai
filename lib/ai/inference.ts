@@ -1,5 +1,9 @@
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { withInferenceRequestRecovery } from "./inference-request-recovery";
+import {
+  INFERENCE_CALL_TAG_HEADERS,
+  withProviderCallTag,
+} from "./provider-call-tag";
 import { withStreamErrorParts } from "./stream-error-parts";
 
 export const INFERENCE_CYBER_MODEL_KEY = "model-inference-cyber";
@@ -24,6 +28,8 @@ const inferenceProvider = createOpenAICompatible({
   baseURL: "https://api.inference.net/v1",
   apiKey: process.env.INFERENCE_API_KEY,
   includeUsage: true,
+  // Both revisions share it, so a fallback request gets its own call tag.
+  fetch: withProviderCallTag(INFERENCE_CALL_TAG_HEADERS),
 });
 
 /** The registered model; streaming and summary generation share its recovery. */

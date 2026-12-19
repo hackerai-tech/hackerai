@@ -7,7 +7,10 @@ import {
   type CanceledCallCostRecovery,
 } from "../agent-canceled-call-cost";
 
-import { canceledCallCostEventUuid } from "../agent-cancellation-usage";
+import {
+  canceledCallCostEventUuid,
+  canceledInferenceCallCostEventUuid,
+} from "../agent-cancellation-usage";
 
 jest.mock("@/lib/db/actions", () => ({ logUsageRecord: jest.fn() }));
 
@@ -120,10 +123,107 @@ it("stops on a published record without a cost instead of retrying", async () =>
   });
 });
 
+describe("direct Inference request", () => {
+  const { generation_id: _, ...shared } = payload;
+  const inference: CanceledCallCostRecovery = {
+    ...shared,
+    inference_request_id: "0b6f8f4e-3c1a-4d2b-9e7f-5a6b7c8d9e0f",
+    inference_sent_at: "2026-12-18T23:59:50.000Z",
+  };
+  const page = (items: unknown[]) =>
+    Response.json({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        content: [
+          { type: "text", text: JSON.stringify({ items, hasMore: false }) },
+        ],
+      },
+    });
+  const record = {
+    id: inference.inference_request_id,
+    sentAt: Date.parse(inference.inference_sent_at) + 300,
+    status: 499,
+    isError: false,
+    totalCost: 0.02,
+  };
+  const collectInference = (attempt: number, finalAttempt = false) =>
+    collectCanceledCallCost(inference, {
+      posthog,
+      attempt,
+      finalAttempt,
+      requestedAt,
+    });
+  const previousInferenceKey = process.env.INFERENCE_API_KEY;
+  beforeEach(() => {
+    process.env.INFERENCE_API_KEY = "test-only";
+  });
+  afterEach(() => {
+    if (previousInferenceKey === undefined)
+      delete process.env.INFERENCE_API_KEY;
+    else process.env.INFERENCE_API_KEY = previousInferenceKey;
+  });
+
+  it("retries an unpublished record, then records the exact request's cost under its own identity", async () => {
+    jest.mocked(fetch).mockResolvedValueOnce(page([]));
+    await expect(collectInference(1)).rejects.toBeInstanceOf(
+      CanceledCallCostPending,
+    );
+    jest.mocked(fetch).mockResolvedValueOnce(page([record]));
+    await expect(collectInference(2)).resolves.toBe("recovered");
+
+    const [event] = capture.mock.calls.map(([captured]) => captured);
+    const uuid = canceledInferenceCallCostEventUuid(
+      inference.trigger_run_id,
+      inference.inference_request_id,
+    );
+    expect(uuid).not.toBe(
+      canceledCallCostEventUuid(
+        inference.trigger_run_id,
+        inference.inference_request_id,
+      ),
+    );
+    expect(event).toMatchObject({
+      uuid,
+      properties: {
+        recovery_source: "inference_request",
+        recovery_outcome: "recovered",
+        canceled_call_provider_cost_dollars: 0.02,
+        usage_canceled_call_recovery_id: uuid,
+      },
+    });
+    expect(String(jest.mocked(fetch).mock.calls[0][0])).toBe(
+      "https://mcp.inference.net/mcp",
+    );
+  });
+
+  it("records an ambiguous match as unavailable at once, without a cost", async () => {
+    jest.mocked(fetch).mockResolvedValueOnce(page([record, record]));
+    await expect(collectInference(1)).resolves.toBe("unavailable");
+    expect(capture.mock.calls[0][0].properties).toMatchObject({
+      canceled_call_provider_cost_dollars: null,
+    });
+  });
+
+  it.each([
+    { inference_request_id: "not-a-uuid" },
+    { inference_sent_at: "yesterday" },
+    // One provider target only: an ID is never read as another provider's.
+    { generation_id: "gen-123-abc" },
+  ])("rejects a malformed recovery request %j", (change) => {
+    expect(isCanceledCallCostRecovery({ ...inference, ...change })).toBe(false);
+  });
+
+  it("accepts a well-formed request", () => {
+    expect(isCanceledCallCostRecovery(inference)).toBe(true);
+  });
+});
+
 it.each([
   { generation_id: "gen-x?id=other" },
   { trigger_run_id: "run with spaces" },
   { user_id: "" },
+  { inference_request_id: "0b6f8f4e-3c1a-4d2b-9e7f-5a6b7c8d9e0f" },
 ])("rejects a malformed recovery request %j", (change) => {
   expect(isCanceledCallCostRecovery({ ...payload, ...change })).toBe(false);
 });

@@ -141,6 +141,28 @@ it("triggers the delayed lookup as a top-level run, so canceling the Agent run c
   );
 });
 
+it("keys a direct Inference lookup by its own request ID, once", async () => {
+  const parent = setParent(false);
+  const { generation_id: _, ...shared } = payload;
+  const inference: CanceledCallCostRecovery = {
+    ...shared,
+    inference_request_id: "0b6f8f4e-3c1a-4d2b-9e7f-5a6b7c8d9e0f",
+    inference_sent_at: "2026-12-18T23:59:50.000Z",
+  };
+  await enqueueCanceledCallCostRecovery(inference, parent);
+  await enqueueCanceledCallCostRecovery(inference, parent);
+  await enqueueCanceledCallCostRecovery(payload, parent);
+
+  const [first, repeated, generation] = sent;
+  expect(JSON.parse(first.body.payload).json).toEqual(inference);
+  expect(repeated.body.options.idempotencyKey).toBe(
+    first.body.options.idempotencyKey,
+  );
+  expect(generation.body.options.idempotencyKey).not.toBe(
+    first.body.options.idempotencyKey,
+  );
+});
+
 it("keeps dashboard test lookups in the test run tree", async () => {
   const parent = setParent(true);
   await enqueueCanceledCallCostRecovery(payload, parent);
