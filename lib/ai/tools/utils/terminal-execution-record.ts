@@ -249,16 +249,18 @@ export function createTerminalRecordStore(
   // count, and measuring ends at its first success. Never reset or reassigned.
   type StopObservation = {
     session: string;
+    markedAt: number;
     blockedReported: boolean;
     finished: boolean;
   };
   let afterDesktopStop: StopObservation | undefined;
   const reportAfterDesktopStop = (
     prior: StopObservation | undefined,
-    session: string,
+    snapshot: Pick<TerminalExecutionRecord, "session" | "status">,
+    startedAt: number,
     outcome: "blocked_again" | "saved",
   ) => {
-    if (!prior || prior.finished || prior.session !== session) return;
+    if (!prior || prior.finished || prior.session !== snapshot.session) return;
     if (outcome === "saved") prior.finished = true;
     else if (prior.blockedReported) return;
     else prior.blockedReported = true;
@@ -266,6 +268,8 @@ export function createTerminalRecordStore(
       phLogger.info("terminal_record_after_desktop_stop", {
         diagnostic_version: 1,
         outcome,
+        snapshot_status_v1: snapshot.status,
+        started_within_60s_v1: startedAt - prior.markedAt < 60_000,
       });
     } catch {
       // Optional diagnostics must not change a best-effort save result.
@@ -370,11 +374,14 @@ export function createTerminalRecordStore(
       let fileFailure: DesktopFileFailure | undefined;
       let failureOrigin: CheckpointFailureOrigin | undefined;
       const priorStop = afterDesktopStop;
-      let writeSession: string | undefined;
+      // Measure when the follow-up starts. A slow write may finish well
+      // after the session manager's 60-second refresh window.
+      const startedAt = priorStop ? performance.now() : 0;
+      let writeSnapshot: TerminalExecutionRecord | undefined;
       try {
         const validated = recordSchema.parse(record);
         const path = pathFor(record.session);
-        writeSession = validated.session;
+        writeSnapshot = validated;
         const content = JSON.stringify(validated);
         payloadBytes = Buffer.byteLength(content, "utf8");
         if (ownerOnlyPosix) {
@@ -393,7 +400,7 @@ export function createTerminalRecordStore(
         outcome = "success";
         if (lastSaveFailure?.session === record.session)
           lastSaveFailure = undefined;
-        reportAfterDesktopStop(priorStop, validated.session, "saved");
+        reportAfterDesktopStop(priorStop, validated, startedAt, "saved");
         return path;
       } catch (error) {
         failureOrigin = checkpointFailureOrigin(error);
@@ -408,13 +415,19 @@ export function createTerminalRecordStore(
           // Optional adapter context must not change a best-effort save result.
         }
         const stopUnconfirmed = desktopStopUnconfirmedFailure(sandbox, error);
-        if (stopUnconfirmed && writeSession) {
+        if (stopUnconfirmed && writeSnapshot) {
           afterDesktopStop ??= {
-            session: writeSession,
+            session: writeSnapshot.session,
+            markedAt: performance.now(),
             blockedReported: false,
             finished: false,
           };
-          reportAfterDesktopStop(priorStop, writeSession, "blocked_again");
+          reportAfterDesktopStop(
+            priorStop,
+            writeSnapshot,
+            startedAt,
+            "blocked_again",
+          );
         }
         try {
           const local = isCentrifugoSandbox(sandbox);
@@ -456,7 +469,7 @@ export function createTerminalRecordStore(
                       ? ownerContext
                       : {}),
                     ...(stopUnconfirmed &&
-                      session === writeSession && {
+                      session === writeSnapshot?.session && {
                         desktop_stop_unconfirmed: true,
                       }),
                   },

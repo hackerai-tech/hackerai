@@ -6808,7 +6808,12 @@ describe("CentrifugoSandbox", () => {
             ],
             [
               "terminal_record_after_desktop_stop",
-              { diagnostic_version: 1, outcome: "blocked_again" },
+              {
+                diagnostic_version: 1,
+                outcome: "blocked_again",
+                snapshot_status_v1: "running",
+                started_within_60s_v1: true,
+              },
             ],
           ]);
         },
