@@ -1476,7 +1476,7 @@ export async function createAgentStream(
       const start =
         ctx.mode === "agent" && stepIndex === 0 ? ctx.flashStart : undefined;
       const withHistory = start?.wrap ?? withProviderModelHistory;
-      const observedModel =
+      const historyModel =
         ctx.chatLogger || countMaxAdapterCalls || start || usageLeg
           ? withHistory(attemptModel, {
               configured: activeStepModelName,
@@ -1498,10 +1498,10 @@ export async function createAgentStream(
           : attemptModel;
       const telemetryModel =
         ctx.abliteratedTelemetry?.wrap(
-          observedModel,
+          historyModel,
           stepIndex,
           activeStepRouting,
-        ) ?? observedModel;
+        ) ?? historyModel;
       return ctx.providerStreamTimeout
         ? withProviderStreamTimeout(telemetryModel, ctx.providerStreamTimeout)
         : telemetryModel;
