@@ -785,7 +785,61 @@ describe("terminal execution records", () => {
   });
 
   describe("after a Desktop stop-unconfirmed checkpoint", () => {
-    afterEach(() => jest.restoreAllMocks());
+    afterEach(() => {
+      jest.useRealTimers();
+      jest.restoreAllMocks();
+    });
+
+    const completedSnapshot = {
+      diagnostic_version: 1,
+      snapshot_status_v1: "completed",
+      started_within_60s_v1: true,
+    };
+
+    it("measures the validated snapshot at save start relative to the first refusal", async () => {
+      jest.useFakeTimers();
+      const { store, writes, followUps } = desktopStoreFixture();
+      const first = store.save(record());
+      jest.advanceTimersByTime(10_000);
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await first).toBeNull();
+
+      jest.advanceTimersByTime(59_999);
+      const snapshot = record({
+        status: "running",
+        exitCode: null,
+        exitReason: null,
+      });
+      const blocked = store.save(snapshot);
+      snapshot.status = "failed";
+      jest.advanceTimersByTime(1);
+      writes.shift()!.reject(stopUnconfirmed());
+      expect(await blocked).toBeNull();
+
+      const saved = store.save(record({ status: "stopped" }));
+      writes.shift()!.resolve();
+      expect(await saved).toMatch(/abcdef12\.json$/);
+      expect(followUps()).toEqual([
+        [
+          FOLLOW_UP_EVENT,
+          {
+            diagnostic_version: 1,
+            outcome: "blocked_again",
+            snapshot_status_v1: "running",
+            started_within_60s_v1: true,
+          },
+        ],
+        [
+          FOLLOW_UP_EVENT,
+          {
+            diagnostic_version: 1,
+            outcome: "saved",
+            snapshot_status_v1: "stopped",
+            started_within_60s_v1: false,
+          },
+        ],
+      ]);
+    });
 
     it("marks the failure and reports each later outcome of that session once", async () => {
       const { store, writes, followUps, reportedFailure } =
@@ -807,7 +861,7 @@ describe("terminal execution records", () => {
       writes.shift()!.resolve();
       expect(await other).toMatch(/\/12345678\.json$/);
       expect(followUps()).toEqual([
-        [FOLLOW_UP_EVENT, { diagnostic_version: 1, outcome: "blocked_again" }],
+        [FOLLOW_UP_EVENT, { ...completedSnapshot, outcome: "blocked_again" }],
       ]);
 
       const saved = store.save(record());
@@ -821,8 +875,8 @@ describe("terminal execution records", () => {
       writes.shift()!.resolve();
       expect(await savedLater).toMatch(/\/abcdef12\.json$/);
       expect(followUps()).toEqual([
-        [FOLLOW_UP_EVENT, { diagnostic_version: 1, outcome: "blocked_again" }],
-        [FOLLOW_UP_EVENT, { diagnostic_version: 1, outcome: "saved" }],
+        [FOLLOW_UP_EVENT, { ...completedSnapshot, outcome: "blocked_again" }],
+        [FOLLOW_UP_EVENT, { ...completedSnapshot, outcome: "saved" }],
       ]);
     });
 
@@ -914,7 +968,7 @@ describe("terminal execution records", () => {
       writes.shift()!.resolve();
       expect(await saved).toMatch(/\/abcdef12\.json$/);
       expect(followUps()).toEqual([
-        [FOLLOW_UP_EVENT, { diagnostic_version: 1, outcome: "saved" }],
+        [FOLLOW_UP_EVENT, { ...completedSnapshot, outcome: "saved" }],
       ]);
     });
 
