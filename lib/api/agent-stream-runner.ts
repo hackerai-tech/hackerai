@@ -3576,6 +3576,7 @@ export async function createAgentStream(
         let startupGateMessages: ModelMessage[] | undefined;
         let startupGateInputTokens: number | undefined;
         if (
+          routeAwareContext &&
           shouldCheckDurableSummary &&
           !shouldCompactInRun &&
           !historyEnabled &&
