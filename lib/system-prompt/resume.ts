@@ -73,7 +73,8 @@ The previous Agent run ended unexpectedly. Continue the original task using the 
   ) {
     return `<resume_context>
 Your previous response was stopped because the streaming duration exceeded the server time limit. \
-This is a normal operational limit, not an error. The conversation is intact and your work is preserved. \
+This is a normal operational limit, not an error. Completed tool results are saved. \
+A tool call cut off by the limit may have taken effect; check the current state before repeating it. \
 Resume the task exactly where you left off without repeating what was already done.
 </resume_context>`;
   } else if (finishReason === "agent-run-spend-cap") {

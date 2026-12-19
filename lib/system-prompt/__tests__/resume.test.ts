@@ -35,6 +35,21 @@ describe("getResumeSection", () => {
       );
   });
 
+  it.each(["preemptive-timeout", "timeout"])(
+    "tells a %s resume to check a cut-off tool call before repeating it",
+    (reason) => {
+      const section = getResumeSection(reason);
+
+      // The time limit aborts tools that are still running, so only completed
+      // results are known; a cut-off mutation may already have taken effect.
+      expect(section).not.toContain("your work is preserved");
+      expect(section).toContain("Completed tool results are saved.");
+      expect(section).toContain(
+        "A tool call cut off by the limit may have taken effect; check the current state before repeating it.",
+      );
+    },
+  );
+
   it("instructs compaction-incomplete continuations to act instead of acknowledging", () => {
     const section = getResumeSection(
       POST_SUMMARIZATION_INCOMPLETE_FINISH_REASON,

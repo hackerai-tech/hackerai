@@ -20,6 +20,8 @@ import {
   updateVulnerabilityReportInputSchema,
   createVulnerabilityReportInputSchema,
 } from "@/lib/findings/validation";
+import { AGENT_BROWSER_GUIDANCE } from "@/lib/ai/browser-guidance";
+import { IncompleteFileWriteError } from "../utils/incomplete-file-write";
 import { zodSchema } from "ai";
 
 const getDescription = (value: unknown): string =>
@@ -497,6 +499,47 @@ describe("agent tool schema descriptions", () => {
     expect(getDescription(fileTool)).toContain(
       "Treat LINE_NUMBER| as metadata, not as part of the file content.",
     );
+  });
+
+  test("lets the file tool verify a write whose outcome was not confirmed", () => {
+    // A partial Desktop write asks for a read-back; an unconditional
+    // "don't reread" rule in the same request would forbid that check.
+    expect(new IncompleteFileWriteError(2, 3, "write").message).toContain(
+      "then read it back to verify",
+    );
+    const description = getDescription(
+      createFileToolSchema({ supportsView: true }),
+    );
+
+    expect(description).toContain(
+      "Do not reread a file right after a confirmed successful write",
+    );
+    expect(description).toContain(
+      "After a failed, partial, or unknown-outcome write, read it to verify.",
+    );
+    expect(description).not.toContain(
+      "DO NOT read files that were just written",
+    );
+  });
+
+  test("allows the stdin heredoc that browser guidance asks for", () => {
+    // Both texts reach every Agent request, so a blanket newline ban
+    // contradicts the browser guidance.
+    expect(AGENT_BROWSER_GUIDANCE).toContain(
+      "`agent-browser eval --stdin` with a complete quoted heredoc",
+    );
+    for (const description of [
+      getDescription(runTerminalCmdTool),
+      getDescription(createRunTerminalCmdToolSchema({ approvalGated: true })),
+    ]) {
+      expect(description).toContain(
+        "except a quoted heredoc when a tool reads stdin",
+      );
+      expect(description).toContain(
+        "Never send a multi-line command to Windows cmd.exe.",
+      );
+      expect(description).not.toContain("Dont include any newlines");
+    }
   });
 
   test("keeps task-management completion guidance with the todo tool", () => {
