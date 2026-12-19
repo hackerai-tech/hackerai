@@ -8383,6 +8383,10 @@ describe("CentrifugoSandbox", () => {
         expect(commands.some((cmd) => cmd.includes("__HACKERAI_PUT__:"))).toBe(
           expected === "posix_curl",
         );
+        // Desktop may run this through fish even on the "bash" route.
+        expect(commands.some((cmd) => cmd.startsWith("/bin/sh -c "))).toBe(
+          expected === "posix_curl",
+        );
         // The observer never changes what reaches the host.
         expect(commands).toEqual(plain.commands);
       },
