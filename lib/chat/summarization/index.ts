@@ -484,6 +484,12 @@ export interface CheckAndSummarizeOptions {
   providerInputTokens?: number;
   /** Prepared model request estimate, including its system prompt. */
   preparedInputTokens?: number;
+  /**
+   * The prepared estimate measures the exact request the next send makes, so
+   * it replaces the UI estimate. Provider-reported input and provider pressure
+   * still require a summary.
+   */
+  preparedInputTokensAuthoritative?: boolean;
   chatSystemPrompt?: string;
   tools?: ToolSet;
   providerOptions?: Record<string, Record<string, unknown>>;
@@ -1624,6 +1630,7 @@ export const checkAndSummarizeIfNeeded = async ({
   systemPromptTokens = 0,
   providerInputTokens = 0,
   preparedInputTokens = 0,
+  preparedInputTokensAuthoritative = false,
   chatSystemPrompt = "",
   tools,
   providerOptions,
@@ -1667,17 +1674,24 @@ export const checkAndSummarizeIfNeeded = async ({
   // Restored or provider-prepared history can exceed the smaller UI estimate.
   // Use the same estimate as the final guard without changing the hard limit.
   const preparedInputPressure = preparedInputTokens > summarizationThreshold;
+  // An authoritative projection already measures what will be sent (for
+  // example after old tool outputs are pruned), so the larger unpruned UI
+  // estimate must not force a summary that request does not need.
+  const estimatedInputPressure =
+    preparedInputTokensAuthoritative && preparedInputTokens > 0
+      ? providerInputTokens > summarizationThreshold
+      : isAboveTokenThreshold(
+          uiMessages,
+          subscription,
+          fileTokens,
+          systemPromptTokens,
+          providerInputTokens,
+          effectiveMaxTokensOverride,
+        );
   if (
     !providerPromptPressure &&
     !preparedInputPressure &&
-    !isAboveTokenThreshold(
-      uiMessages,
-      subscription,
-      fileTokens,
-      systemPromptTokens,
-      providerInputTokens,
-      effectiveMaxTokensOverride,
-    )
+    !estimatedInputPressure
   ) {
     return NO_SUMMARIZATION(uiMessages);
   }

@@ -1956,6 +1956,74 @@ describe("checkAndSummarizeIfNeeded", () => {
     },
   );
 
+  it.each([
+    // The pruned projected send fits, so the unpruned UI estimate cannot
+    // force a blocking startup summary.
+    { case: "authoritative fit", authoritative: true, provider: 0, ran: false },
+    // Without authority the larger UI estimate still triggers as before.
+    { case: "non-authoritative", authoritative: false, provider: 0, ran: true },
+    // Provider-reported input remains evidence of real pressure.
+    {
+      case: "provider over threshold",
+      authoritative: true,
+      provider: 95_000,
+      ran: true,
+    },
+  ])(
+    "gates on an authoritative prepared estimate: $case",
+    async ({ authoritative, provider, ran }) => {
+      // 4 × 30K UI tokens exceed the 90K threshold of a 100K budget.
+      const messages = Array.from({ length: 4 }, (_, index) =>
+        createMessageWithTokens(
+          `ui-${index}`,
+          index % 2 ? "assistant" : "user",
+          30_000,
+        ),
+      );
+      mockGenerateText.mockResolvedValue({
+        finishReason: "stop",
+        text: AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.join("\n(none)\n"),
+      });
+
+      const result = await checkAndSummarizeIfNeeded({
+        uiMessages: messages,
+        subscription: "pro",
+        languageModel: mockLanguageModel,
+        mode: "agent",
+        writer: mockWriter,
+        chatId: "authoritative-projection",
+        providerInputTokens: provider,
+        preparedInputTokens: 60_000,
+        preparedInputTokensAuthoritative: authoritative,
+        maxTokensOverride: 100_000,
+      });
+
+      expect(result.summarizationAttempted).toBe(ran);
+      expect(mockGenerateText).toHaveBeenCalledTimes(ran ? 1 : 0);
+      if (!ran) expect(result.summarizedMessages).toBe(messages);
+    },
+  );
+
+  it("still compacts an oversized authoritative projection", async () => {
+    mockGenerateText.mockResolvedValue({
+      finishReason: "stop",
+      text: AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.join("\n(none)\n"),
+    });
+    const result = await checkAndSummarizeIfNeeded({
+      uiMessages: fourMessages,
+      subscription: "pro",
+      languageModel: mockLanguageModel,
+      mode: "agent",
+      writer: mockWriter,
+      chatId: "authoritative-oversized",
+      preparedInputTokens: 110_000,
+      preparedInputTokensAuthoritative: true,
+      maxTokensOverride: 100_000,
+    });
+    expect(result.needsSummarization).toBe(true);
+    expect(mockSaveChatSummary).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves history when prepared-input pressure cannot be compacted", async () => {
     mockGenerateText.mockRejectedValue(new Error("Summary unavailable"));
     const result = await checkAndSummarizeIfNeeded({
