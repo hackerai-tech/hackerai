@@ -1,9 +1,14 @@
+/** @jest-environment node */
 import { MockLanguageModelV3 } from "ai/test";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import type { LanguageModel } from "ai";
-import { APICallError, type UIMessage, type UIMessageStreamWriter } from "ai";
 import {
-  afterAll,
+  APICallError,
+  streamText,
+  type UIMessage,
+  type UIMessageStreamWriter,
+} from "ai";
+import {
   afterEach,
   beforeEach,
   describe,
@@ -11,22 +16,6 @@ import {
   it,
   jest,
 } from "@jest/globals";
-import { deserialize, serialize } from "node:v8";
-
-// jsdom omits this Node/Web API used by the real SDK's successful result path.
-const cloneDescriptor = Object.getOwnPropertyDescriptor(
-  globalThis,
-  "structuredClone",
-);
-Object.defineProperty(globalThis, "structuredClone", {
-  configurable: true,
-  value: <T>(value: T): T => deserialize(serialize(value)),
-});
-afterAll(() => {
-  if (cloneDescriptor)
-    Object.defineProperty(globalThis, "structuredClone", cloneDescriptor);
-  else Reflect.deleteProperty(globalThis, "structuredClone");
-});
 
 const models = new Map<string, LanguageModel>();
 const saveSummary = jest.fn(async (_args: unknown) => undefined);
@@ -46,18 +35,25 @@ jest.doMock("@/lib/ai/inference", () => ({
   isInferenceConfigured: () => mockInferenceConfigured(),
 }));
 const mockFlag = jest.fn<() => Promise<boolean | null>>();
+const mockVariant = jest.fn<(...args: unknown[]) => Promise<unknown>>();
 const recordEvent = jest.fn();
 jest.doMock("@/lib/posthog/server", () => ({
   phLogger: { event: recordEvent },
   getPostHogBooleanFlagDecisionForUser: mockFlag,
+  getPostHogFeatureFlagVariantForUser: mockVariant,
 }));
 // The production transport, isolated from the mocked provider registry.
 const { createOpenRouterPatchFetch } =
   jest.requireActual<typeof import("@/lib/ai/providers")>("@/lib/ai/providers");
 const { CompactionModelPolicy } =
   require("../compaction-policy") as typeof import("../compaction-policy");
-const { AGENT_SUMMARIZATION_PROMPT, ASK_SUMMARIZATION_PROMPT } =
-  require("../prompts") as typeof import("../prompts");
+const {
+  AGENT_SUMMARIZATION_PROMPT,
+  ASK_SUMMARIZATION_PROMPT,
+  INCREMENTAL_SUMMARIZATION_INSTRUCTIONS,
+} = require("../prompts") as typeof import("../prompts");
+const { AGENT_CONCISE_CHECKPOINT_PROMPT } =
+  require("../structured-summary") as typeof import("../structured-summary");
 const {
   checkAndSummarizeIfNeeded,
   compactModelMessagesInRun,
@@ -114,6 +110,21 @@ const messages: UIMessage[] = Array.from({ length: 6 }, (_, index) => ({
     },
   ],
 }));
+// Per attempt: served model and any history-size analytics, so a raw
+// estimate under another key cannot slip past the closed bucket.
+const attemptHistoryEstimates = () =>
+  recordEvent.mock.calls
+    .filter(([event]) => event === "compaction_model_attempt_finished")
+    .map(([, properties]) => {
+      const { served_model, ...rest } = properties as Record<string, unknown>;
+      return [
+        served_model,
+        Object.fromEntries(
+          Object.entries(rest).filter(([key]) => /estimat|history/i.test(key)),
+        ),
+      ];
+    });
+const UNDER_100K = { summary_history_estimate_v1: "lt_100k" };
 
 describe("startup compaction through the real AI SDK", () => {
   let primary: MockLanguageModelV3;
@@ -259,12 +270,21 @@ describe("startup compaction through the real AI SDK", () => {
     },
   );
 
-  it("sends cache-aligned morph/fp8 wire payload with session_id, no-op tools, and untouched prefix over OpenRouter", async () => {
-    const EdgeResponse: typeof Response =
-      require("next/dist/compiled/@edge-runtime/primitives/fetch").Response;
-    const originalResponse = globalThis.Response;
-    globalThis.Response = EdgeResponse;
-    try {
+  it.each([
+    { effort: "low", warmProvider: undefined, preferWarm: false },
+    { effort: "high", warmProvider: "InferenceNet", preferWarm: true },
+    {
+      effort: "low",
+      warmProvider: "InferenceNet",
+      preferWarm: false,
+      ignore: ["inference-net"],
+    },
+    { effort: "max", warmProvider: "Morph", preferWarm: false },
+    { effort: "high", warmProvider: "Reka", preferWarm: false },
+    { effort: "low", warmProvider: "unknown", preferWarm: false },
+  ])(
+    "keeps low effort and reuses the $effort-effort prefix with warm provider $warmProvider only when allowed",
+    async ({ effort, warmProvider, preferWarm, ignore }) => {
       const payloads: Record<string, any>[] = [];
       const markdownCheckpoint = AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!
         .map((h) => `${h}\nScope fixture.test; PID 73142 running.`)
@@ -273,30 +293,36 @@ describe("startup compaction through the real AI SDK", () => {
         apiKey: "synthetic-not-a-credential",
         fetch: createOpenRouterPatchFetch((async (_url, init) => {
           payloads.push(JSON.parse(String(init?.body)));
-          return new EdgeResponse(
+          const frame = (delta: string, finish: boolean) =>
+            "data: " +
             JSON.stringify({
               id: "gen-morph-cache-fixture",
-              created: 0,
-              model: "deepseek/deepseek-v4.1-flash-1017",
+              created: 1,
+              model: "deepseek/deepseek-v4.1-flash-1214",
               provider: "Morph",
               choices: [
                 {
                   index: 0,
-                  message: {
-                    role: "assistant",
-                    content: markdownCheckpoint,
-                  },
-                  finish_reason: "stop",
+                  delta: { role: "assistant", content: delta },
+                  finish_reason: finish ? "stop" : null,
                 },
               ],
-              usage: {
-                prompt_tokens: 48_000,
-                completion_tokens: 900,
-                total_tokens: 48_900,
-                prompt_tokens_details: { cached_tokens: 45_000 },
-              },
-            }),
-            { headers: { "content-type": "application/json" } },
+              ...(finish && {
+                usage: {
+                  prompt_tokens: 48_000,
+                  completion_tokens: 900,
+                  total_tokens: 48_900,
+                  cost: 0.002,
+                  prompt_tokens_details: { cached_tokens: 45_000 },
+                },
+              }),
+            }) +
+            "\n\n";
+          return new Response(
+            frame(markdownCheckpoint.slice(0, 23), false) +
+              frame(markdownCheckpoint.slice(23), true) +
+              "data: [DONE]\n\n",
+            { headers: { "content-type": "text/event-stream" } },
           );
         }) as typeof fetch),
       }).chat("deepseek/deepseek-v4.1-flash-1017");
@@ -346,14 +372,28 @@ describe("startup compaction through the real AI SDK", () => {
           openrouter: {
             user: "user-morph",
             session_id: "sess-morph-123",
+            models: ["deepseek/deepseek-v4-pro-0813"],
+            reasoning: { enabled: true, effort },
             provider: {
               order: ["morph/fp8", "inference-net/fp8"],
+              ...(ignore && { ignore }),
               allow_fallbacks: true,
-              data_collection: "deny",
+              require_parameters: true,
             },
           },
         },
       };
+      // Compare serialized requests after SDK conversion and the production fetch patch.
+      await streamText({
+        model: deepSeekWire,
+        messages: prefixMessages,
+        system: cacheAlignedPrefix.systemPrompt,
+        tools,
+        providerOptions: cacheAlignedPrefix.providerOptions,
+        maxRetries: 0,
+      }).steps;
+      const foreground = payloads.shift()!;
+      expect(foreground.reasoning.effort).toBe(effort);
       const result = await compactModelMessagesInRun({
         modelMessages: prefixMessages,
         transcriptModelMessages: prefixMessages,
@@ -383,15 +423,18 @@ describe("startup compaction through the real AI SDK", () => {
       expect(result?.summaryText).toContain("PID 73142 running.");
       expect(result?.summarizationUsage?.cacheReadTokens).toBe(45_000);
       expect(payloads).toHaveLength(1);
+      expect(payloads[0].messages.slice(0, -1)).toEqual(foreground.messages);
+      expect(payloads[0].tools).toEqual(foreground.tools);
       expect(payloads[0]).toMatchObject({
-        model: "deepseek/deepseek-v4.1-flash-1017",
+        stream: true,
+        model: foreground.model,
+        models: foreground.models,
         max_tokens: 16384,
-        user: "user-morph",
-        session_id: "sess-morph-123",
+        user: foreground.user,
+        session_id: foreground.session_id,
         reasoning: { enabled: true, effort: "low" },
         provider: {
-          order: ["morph/fp8", "inference-net/fp8"],
-          allow_fallbacks: true,
+          ...foreground.provider,
           data_collection: "deny",
           zdr: true,
         },
@@ -399,7 +442,7 @@ describe("startup compaction through the real AI SDK", () => {
       // Guard against the 10x morph/fast pricing regression and tool_choice=none cache busts.
       expect(payloads[0]).not.toHaveProperty("response_format");
       expect(payloads[0].provider).not.toHaveProperty("sort");
-      expect(payloads[0].provider).not.toHaveProperty("require_parameters");
+      expect(payloads[0].provider.require_parameters).toBe(true);
       expect(payloads[0].tool_choice).not.toBe("none");
       expect(payloads[0].tools).toEqual([
         expect.objectContaining({
@@ -419,15 +462,19 @@ describe("startup compaction through the real AI SDK", () => {
           cache_aligned_prefix: true,
           summary_output_16k: true,
           cache_read_tokens: 45_000,
+          cost_dollars: 0.002,
+          generation_id: "gen-morph-cache-fixture",
           upstream_provider: "Morph",
         }),
       );
+      expect(attemptHistoryEstimates()).toEqual([[DEEPSEEK_1017, UNDER_100K]]);
 
-      // A different provider, request shape or prompt would forfeit reuse of
-      // the foreground prefix. Preparation itself is not a billed checkpoint.
+      // Keep the captured request intact. Only the preparation can prefer
+      // a different, already permitted endpoint after a warm response.
       recordEvent.mockClear();
       const prepared = await generatePreparedRollingSummary({
         prefix: cacheAlignedPrefix,
+        warmProvider,
         mode: "agent",
         hasExistingSummary: false,
         abortSignal: new AbortController().signal,
@@ -435,11 +482,205 @@ describe("startup compaction through the real AI SDK", () => {
       });
       expect(prepared.usage.cacheReadTokens).toBe(45_000);
       expect(payloads).toHaveLength(2);
-      expect(payloads[1]).toEqual(payloads[0]);
+      expect(payloads[1]).toEqual({
+        ...payloads[0],
+        provider: {
+          ...payloads[0].provider,
+          order: preferWarm
+            ? ["inference-net/fp8", "morph/fp8"]
+            : foreground.provider.order,
+        },
+      });
+      expect(
+        cacheAlignedPrefix.providerOptions.openrouter.provider.order,
+      ).toEqual(foreground.provider.order);
+      // Exercise both instructions through SDK serialization and the fetch patch.
+      const prepare = (
+        promptVariant: "control" | "concise",
+        mode: "agent" | "ask" = "agent",
+      ) =>
+        generatePreparedRollingSummary({
+          prefix: cacheAlignedPrefix,
+          warmProvider,
+          mode,
+          hasExistingSummary: true,
+          abortSignal: new AbortController().signal,
+          onDiscardedUsage: jest.fn(),
+          promptVariant,
+        });
+      await prepare("control");
+      await prepare("concise");
+      const [, , control, concise] = payloads;
+      const instruction = concise.messages.at(-1);
+      expect(concise).toEqual({
+        ...control,
+        messages: [...control.messages.slice(0, -1), instruction],
+      });
+      const textOf = (message: { content: string | { text: string }[] }) =>
+        typeof message.content === "string"
+          ? message.content
+          : message.content.map((part) => part.text).join("");
+      expect(textOf(control.messages.at(-1))).toContain(
+        AGENT_SUMMARIZATION_PROMPT,
+      );
+      const text = textOf(instruction);
+      expect(text).toContain(INCREMENTAL_SUMMARIZATION_INSTRUCTIONS);
+      expect(text).not.toMatch(/ANALYSIS PHASE|EXAMPLE OUTPUT/);
+      expect(text.match(/^## .+$/gm)).toEqual([
+        ...new Set(AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)),
+      ]);
+      // Ask still requests its own format and rejects the Agent fixture.
+      const { InvalidCompactionSummaryError } =
+        require("../startup-compaction") as typeof import("../startup-compaction");
+      await expect(prepare("concise", "ask")).rejects.toBeInstanceOf(
+        InvalidCompactionSummaryError,
+      );
+      expect(textOf(payloads[4].messages.at(-1))).toContain(
+        ASK_SUMMARIZATION_PROMPT,
+      );
       expect(recordEvent).not.toHaveBeenCalled();
-    } finally {
-      globalThis.Response = originalResponse;
+    },
+  );
+
+  it("rejects an errored summary stream even after complete-looking text and accounts for its usage once", async () => {
+    const deadline = new DOMException("Synthetic timeout", "TimeoutError");
+    const text = AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.join("\nOK\n");
+    const model = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: "text-start", id: "t" });
+            controller.enqueue({ type: "text-delta", id: "t", delta: text });
+            controller.enqueue({ type: "text-end", id: "t" });
+            controller.enqueue({ type: "error", error: deadline });
+            const { usage, finishReason } = summary();
+            controller.enqueue({ type: "finish", usage, finishReason });
+            controller.close();
+          },
+        }),
+      }),
+    });
+    models.set(DEEPSEEK_1017, model);
+    const discarded = jest.fn();
+    await expect(
+      generatePreparedRollingSummary({
+        prefix: {
+          systemPrompt: "system",
+          messages: [{ role: "user", content: "test" }],
+        },
+        mode: "agent",
+        hasExistingSummary: false,
+        abortSignal: new AbortController().signal,
+        onDiscardedUsage: discarded,
+      }),
+    ).rejects.toBe(deadline);
+    expect(discarded).toHaveBeenCalledTimes(1);
+    expect(discarded).toHaveBeenCalledWith(
+      expect.objectContaining({ inputTokens: 100, outputTokens: 20 }),
+    );
+    expect(model.doStreamCalls).toHaveLength(1);
+  });
+
+  it("reports a rejected prepared checkpoint's missing heading count for both prompt arms, separately from stream errors", async () => {
+    const { PreparedRollingCompaction } =
+      require("../prepared-compaction") as typeof import("../prepared-compaction");
+    const SENTINEL = "SYNTHETIC_PRIVATE_BODY";
+    const headings = [
+      ...new Set(AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)),
+    ];
+    // Two required headings absent, one of them present only as a near miss.
+    const incomplete = [...headings.slice(0, -2), `${headings.at(-1)}:`].join(
+      `\n${SENTINEL}\n`,
+    );
+    let streamFailure: Error | undefined;
+    const model = new MockLanguageModelV3({
+      doStream: async () => ({
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: "text-start", id: "t" });
+            controller.enqueue({
+              type: "text-delta",
+              id: "t",
+              delta: incomplete,
+            });
+            controller.enqueue({ type: "text-end", id: "t" });
+            if (streamFailure)
+              controller.enqueue({ type: "error", error: streamFailure });
+            const { usage, finishReason } = summary();
+            controller.enqueue({ type: "finish", usage, finishReason });
+            controller.close();
+          },
+        }),
+      }),
+    });
+    models.set(DEEPSEEK_1017, model);
+    const prefix = {
+      systemPrompt: "system",
+      messages: [{ role: "user" as const, content: "test" }],
+    };
+    const prepare = (promptVariant: "control" | "concise") => {
+      const report = jest.fn();
+      const opportunity = PreparedRollingCompaction.start({
+        cycle: 0,
+        boundary: {
+          route: DEEPSEEK_1017,
+          checkpoint: null,
+          historyEnabled: false,
+          projection: prefix.messages,
+        },
+        parentSignal: new AbortController().signal,
+        report,
+        promptVariant,
+        generate: (abortSignal, onDiscardedUsage, variant) =>
+          generatePreparedRollingSummary({
+            prefix,
+            mode: "agent",
+            hasExistingSummary: false,
+            abortSignal,
+            onDiscardedUsage,
+            promptVariant: variant,
+          }),
+      })!;
+      return { opportunity, report };
+    };
+
+    for (const promptVariant of ["control", "concise"] as const) {
+      const { opportunity, report } = prepare(promptVariant);
+      await expect(opportunity.take()).resolves.toEqual({ outcome: "failed" });
+      // Reported without demand, after the request settled.
+      await opportunity.close("finish");
+      expect(report).toHaveBeenCalledTimes(1);
+      expect(report).toHaveBeenCalledWith({
+        outcome: "failed",
+        promptVariant,
+        failureReason: "missing_sections",
+        missingHeadingCount: 2,
+        required: false,
+        blockingMs: 0,
+        usage: expect.objectContaining({ inputTokens: 100, outputTokens: 20 }),
+        preparationMs: expect.any(Number),
+      });
+      expect(JSON.stringify(report.mock.calls)).not.toContain(SENTINEL);
     }
+    const instructions = model.doStreamCalls.map((call) =>
+      JSON.stringify(call.prompt.at(-1)),
+    );
+    expect(instructions[0]).not.toEqual(instructions[1]);
+
+    // The same incomplete text with a stream error is a transport failure.
+    streamFailure = new Error(`upstream reset ${SENTINEL}`);
+    const errored = prepare("control");
+    await errored.opportunity.take();
+    await errored.opportunity.close("finish");
+    const receipt = errored.report.mock.calls[0][0];
+    expect(receipt).toMatchObject({
+      outcome: "failed",
+      failureReason: "stream_error",
+      usage: expect.objectContaining({ inputTokens: 100 }),
+    });
+    expect(receipt).not.toHaveProperty("missingHeadingCount");
+    expect(JSON.stringify(receipt)).not.toContain(SENTINEL);
+    expect(model.doStreamCalls).toHaveLength(3);
   });
 
   it("persists one fallback after a recoverable primary failure", async () => {
@@ -844,6 +1085,18 @@ describe("startup compaction through the real AI SDK", () => {
             }),
           );
         }
+        // Only DeepSeek attempts, timed out or successful, carry the bucket;
+        // recovery models never do. (Earlier DeepSeek errors are out of scope.)
+        expect(
+          attemptHistoryEstimates().filter(
+            ([model]) => isDeepSeek || model !== DEEPSEEK_1017,
+          ),
+        ).toEqual([
+          [modelKey, isDeepSeek ? UNDER_100K : {}],
+          ...(completionMs > deadline && !isGlm
+            ? [["model-glm-5.3-flash", {}]]
+            : []),
+        ]);
         // Timeouts and successful attempts never carry the structured subtype.
         expect(JSON.stringify(recordEvent.mock.calls)).not.toContain(
           "structured_summary_",
@@ -1398,5 +1651,327 @@ describe("startup compaction through the real AI SDK", () => {
         ]);
       },
     );
+  });
+
+  describe("foreground paid 480K checkpoint instruction", () => {
+    const FLAG = "agent-foreground-brief-v1";
+    const checkpoint = AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.join(
+      "\n- Synthetic PID 73142 running.\n",
+    );
+    const history = [
+      { role: "user" as const, content: "Inspect fixture.test only" },
+    ];
+    let flash: MockLanguageModelV3;
+    type PolicyContext = ConstructorParameters<typeof CompactionModelPolicy>[0];
+    const policyFor = (overrides: Partial<PolicyContext> = {}) =>
+      new CompactionModelPolicy({
+        userId: "synthetic-user",
+        runId: "run-foreground",
+        chatId: "chat-foreground",
+        mode: "agent",
+        subscription: "pro",
+        baselineModel: DEEPSEEK_1017,
+        platformAuthorized: false,
+        agentContextPolicy: "paid_480k",
+        onDiscardedUsage: jest.fn(),
+        ...overrides,
+      });
+    const compact = ({
+      policy = policyFor(),
+      mode = "agent",
+      optIn = true,
+      abortSignal,
+    }: {
+      policy?: InstanceType<typeof CompactionModelPolicy>;
+      mode?: "agent" | "ask";
+      optIn?: boolean;
+      abortSignal?: AbortSignal;
+    } = {}) =>
+      compactModelMessagesInRun({
+        modelMessages: history,
+        transcriptModelMessages: history,
+        subscription: "pro",
+        languageModel: flash,
+        mode,
+        writer,
+        chatId: "chat-foreground",
+        maxTokens: 480_000,
+        compactionIndex: 1,
+        hasExistingSummary: false,
+        abortSignal,
+        compactionPolicy: policy,
+        ...(optIn && { foregroundPromptExperiment: true }),
+      });
+    const instructionOf = (model: MockLanguageModelV3, call = 0) => {
+      const message = model.doGenerateCalls[call].prompt.at(-1)!;
+      return message.role === "user"
+        ? message.content
+            .map((part) => (part.type === "text" ? part.text : ""))
+            .join("")
+        : "";
+    };
+    const eventsNamed = (name: string) =>
+      recordEvent.mock.calls.filter(([event]) => event === name);
+
+    beforeEach(() => {
+      mockVariant.mockReset().mockResolvedValue(undefined);
+      flash = new MockLanguageModelV3({
+        modelId: "synthetic-flash",
+        doGenerate: async () => ({
+          ...summary(),
+          content: [{ type: "text", text: checkpoint }],
+        }),
+      });
+      models.set(DEEPSEEK_1017, flash);
+    });
+
+    it.each(["control", "concise"] as const)(
+      "sends the assigned %s instruction to the primary Flash request and exposes that dispatch",
+      async (variant) => {
+        mockVariant.mockResolvedValue(variant);
+        const result = await compact();
+
+        expect(result?.summaryText).toContain("Synthetic PID 73142 running.");
+        expect(flash.doGenerateCalls).toHaveLength(1);
+        const instruction = instructionOf(flash);
+        if (variant === "concise") {
+          expect(instruction).toContain(AGENT_CONCISE_CHECKPOINT_PROMPT);
+          expect(instruction).not.toContain(AGENT_SUMMARIZATION_PROMPT);
+        } else {
+          expect(instruction).toContain(AGENT_SUMMARIZATION_PROMPT);
+          expect(instruction).not.toContain(AGENT_CONCISE_CHECKPOINT_PROMPT);
+        }
+        expect(mockVariant).toHaveBeenCalledTimes(1);
+        expect(mockVariant).toHaveBeenCalledWith(FLAG, "synthetic-user", {
+          sendFeatureFlagEvents: false,
+          personProperties: { subscription: "pro", subscription_tier: "pro" },
+        });
+        expect(recordEvent.mock.calls.map(([event]) => event)).toEqual([
+          "compaction_model_started",
+          "$experiment_exposure",
+          "compaction_model_attempt_finished",
+          "compaction_model_finished",
+        ]);
+        const [
+          [, started],
+          [, exposure, exposureOptions],
+          [, attempt],
+          [, finished, finishedOptions],
+        ] = recordEvent.mock.calls as [
+          string,
+          Record<string, unknown>,
+          unknown,
+        ][];
+        expect(exposure).toEqual({
+          userId: "synthetic-user",
+          $feature_flag: FLAG,
+          $feature_flag_response: variant,
+          [`$feature/${FLAG}`]: variant,
+          compaction_id: started.compaction_id,
+          compaction_run_id: "run-foreground",
+          $process_person_profile: false,
+        });
+        expect(exposureOptions).toEqual({ flush: true });
+        expect(started).not.toHaveProperty("foreground_prompt_variant");
+        for (const properties of [attempt, finished])
+          expect(properties).toMatchObject({
+            compaction_id: started.compaction_id,
+            foreground_prompt_variant: variant,
+            [`$feature/${FLAG}`]: variant,
+          });
+        expect(attempt).toMatchObject({
+          attempt_index: 1,
+          served_model: DEEPSEEK_1017,
+          outcome: "completed",
+        });
+        expect(finished).toMatchObject({
+          primary_success: true,
+          fallback_used: false,
+        });
+        // Attempt receipts are sent with the outcome's flush.
+        expect(finishedOptions).toEqual({ flush: true });
+      },
+    );
+
+    it("changes only the checkpoint instruction between arms", async () => {
+      for (const variant of ["control", "concise"]) {
+        mockVariant.mockResolvedValueOnce(variant);
+        await compact();
+      }
+      const [control, concise] = flash.doGenerateCalls;
+      expect(concise.prompt.slice(0, -1)).toEqual(control.prompt.slice(0, -1));
+      expect({ ...concise, prompt: undefined }).toEqual({
+        ...control,
+        prompt: undefined,
+      });
+      expect(instructionOf(flash, 1)).not.toEqual(instructionOf(flash, 0));
+    });
+
+    it.each<[string, () => void]>([
+      ["unassigned", () => mockVariant.mockResolvedValue(undefined)],
+      ["an unknown variant", () => mockVariant.mockResolvedValue("test")],
+      ["a boolean", () => mockVariant.mockResolvedValue(true)],
+      [
+        "a rejected lookup",
+        () => mockVariant.mockRejectedValue(new Error("unavailable")),
+      ],
+      [
+        "a throwing lookup",
+        () =>
+          mockVariant.mockImplementation(() => {
+            throw new Error("unavailable");
+          }),
+      ],
+    ])(
+      "keeps the default instruction without exposure when %s",
+      async (_, arrange) => {
+        arrange();
+        const result = await compact();
+
+        expect(result?.summaryText).toContain("Synthetic PID 73142 running.");
+        expect(instructionOf(flash)).toContain(AGENT_SUMMARIZATION_PROMPT);
+        expect(eventsNamed("$experiment_exposure")).toHaveLength(0);
+        expect(JSON.stringify(recordEvent.mock.calls)).not.toContain(FLAG);
+        expect(JSON.stringify(recordEvent.mock.calls)).not.toContain(
+          "foreground_prompt_variant",
+        );
+        // Ordinary compaction events keep their existing unflushed call.
+        expect(eventsNamed("compaction_model_finished")[0]).toHaveLength(2);
+      },
+    );
+
+    it.each([
+      { case: "a caller without the opt-in", optIn: false },
+      { case: "Ask", mode: "ask" as const, policy: { mode: "ask" as const } },
+      {
+        case: "baseline context",
+        policy: { agentContextPolicy: "baseline" as const },
+      },
+      {
+        case: "explicit Max context",
+        policy: {
+          agentContextPolicy: "expanded" as const,
+          selectedModel: "hackerai-max" as const,
+        },
+      },
+      {
+        case: "a subagent's expanded shorthand",
+        policy: { agentContextPolicy: undefined, expandedAgentContext: true },
+      },
+      { case: "a free plan", policy: { subscription: "free" as const } },
+    ])("never assigns or exposes for $case", async (scenario) => {
+      mockVariant.mockResolvedValue("concise");
+      await compact({
+        policy: policyFor(scenario.policy),
+        mode: scenario.mode,
+        optIn: scenario.optIn ?? true,
+      });
+
+      expect(mockVariant).not.toHaveBeenCalled();
+      expect(instructionOf(flash)).not.toContain(
+        AGENT_CONCISE_CHECKPOINT_PROMPT,
+      );
+      expect(eventsNamed("$experiment_exposure")).toHaveLength(0);
+    });
+
+    it("keeps the unchanged fallback instruction after an exposed concise primary fails", async () => {
+      mockVariant.mockResolvedValue("concise");
+      flash = new MockLanguageModelV3({
+        doGenerate: async () => {
+          throw new APICallError({
+            message: "Synthetic 503",
+            url: "https://synthetic.invalid",
+            requestBodyValues: {},
+            statusCode: 503,
+            isRetryable: false,
+          });
+        },
+      });
+      models.set(DEEPSEEK_1017, flash);
+      const glmFlash = new MockLanguageModelV3({
+        doGenerate: async () => ({
+          ...summary(),
+          content: [
+            {
+              type: "text",
+              text: jsonCheckpoint("agent", "Synthetic PID 73142 running."),
+            },
+          ],
+        }),
+      });
+      models.set("model-glm-5.3-flash", glmFlash);
+
+      const result = await compact();
+
+      expect(result?.summaryText).toContain("Synthetic PID 73142 running.");
+      expect(flash.doGenerateCalls).toHaveLength(1);
+      expect(glmFlash.doGenerateCalls).toHaveLength(1);
+      expect(instructionOf(flash)).toContain(AGENT_CONCISE_CHECKPOINT_PROMPT);
+      const fallbackInstruction = instructionOf(glmFlash);
+      expect(fallbackInstruction).not.toContain(
+        AGENT_CONCISE_CHECKPOINT_PROMPT,
+      );
+      expect(fallbackInstruction).toContain("Return only a JSON object");
+      expect(eventsNamed("$experiment_exposure")).toHaveLength(1);
+      expect(
+        eventsNamed("compaction_model_attempt_finished").map(([, p]) => p),
+      ).toEqual([
+        expect.objectContaining({
+          attempt_index: 1,
+          served_model: DEEPSEEK_1017,
+          outcome: "error",
+          foreground_prompt_variant: "concise",
+        }),
+        expect.objectContaining({
+          attempt_index: 2,
+          served_model: "model-glm-5.3-flash",
+          outcome: "completed",
+          foreground_prompt_variant: "concise",
+        }),
+      ]);
+      expect(eventsNamed("compaction_model_finished")[0][1]).toMatchObject({
+        fallback_used: true,
+        primary_success: false,
+        foreground_prompt_variant: "concise",
+      });
+    });
+
+    it("assigns once per run and exposes each dispatched compaction once", async () => {
+      mockVariant.mockResolvedValue("concise");
+      const policy = policyFor();
+      await compact({ policy });
+      await compact({ policy });
+
+      expect(mockVariant).toHaveBeenCalledTimes(1);
+      expect(flash.doGenerateCalls).toHaveLength(2);
+      const started = eventsNamed("compaction_model_started").map(
+        ([, p]) => (p as Record<string, unknown>).compaction_id,
+      );
+      const exposed = eventsNamed("$experiment_exposure").map(
+        ([, p]) => (p as Record<string, unknown>).compaction_id,
+      );
+      expect(new Set(started).size).toBe(2);
+      expect(exposed).toEqual(started);
+    });
+
+    it("neither exposes nor sends a request when Stop lands during assignment", async () => {
+      const controller = new AbortController();
+      let resolveVariant!: (variant: string) => void;
+      mockVariant.mockReturnValue(
+        new Promise<string>((resolve) => {
+          resolveVariant = resolve;
+        }),
+      );
+      const pending = compact({ abortSignal: controller.signal });
+      expect(mockVariant).toHaveBeenCalledTimes(1);
+      controller.abort();
+      resolveVariant("concise");
+
+      await expect(pending).rejects.toBe(controller.signal.reason);
+      expect(flash.doGenerateCalls).toHaveLength(0);
+      expect(primary.doGenerateCalls).toHaveLength(0);
+      expect(eventsNamed("$experiment_exposure")).toHaveLength(0);
+      expect(eventsNamed("compaction_model_started")).toHaveLength(0);
+    });
   });
 });

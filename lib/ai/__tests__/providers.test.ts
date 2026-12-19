@@ -192,7 +192,7 @@ describe("provider registry", () => {
           modelId: string;
         }
       ).modelId,
-    ).toBe("deepseek/deepseek-v4.1-flash-1017");
+    ).toBe("deepseek/deepseek-v4.1-flash-1214");
     expect(isDeepSeekModel("ask-model-free-deepseek-v41")).toBe(true);
     expect(supportsMultimodalToolResults("ask-model-free-deepseek-v41")).toBe(
       true,
@@ -1034,6 +1034,7 @@ describe("OpenRouter request normalization", () => {
     expect(requestBody.model).toBe("deepseek/deepseek-v4-flash-0731");
     expect(requestBody.models).toEqual([
       "z-ai/glm-5.3",
+      "deepseek/deepseek-v4.1-flash-1214",
       "deepseek/deepseek-v4.1-flash-1017",
     ]);
     expect(requestBody.messages).toEqual([
@@ -1069,12 +1070,13 @@ describe("OpenRouter request normalization", () => {
     });
 
     const requestBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+    // The promoted Flash primary still gets the 1214-first wire route.
     expect(requestBody).toMatchObject({
-      model: "deepseek/deepseek-v4.1-flash-1017",
+      model: "deepseek/deepseek-v4.1-flash-1214",
+      models: ["deepseek/deepseek-v4.1-flash-1017"],
       reasoning: { enabled: true, effort: "high" },
       tool_choice: toolChoice,
     });
-    expect(requestBody.models).toBeUndefined();
   });
 });
 

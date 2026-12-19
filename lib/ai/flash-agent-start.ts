@@ -1,0 +1,307 @@
+import {
+  wrapLanguageModel,
+  type LanguageModel,
+  type LanguageModelMiddleware,
+} from "ai";
+import {
+  fetchOpenRouterGenerationMetadata,
+  isCompleteOpenRouterGenerationReceipt,
+} from "@/lib/api/openrouter-metadata";
+import { resolveAgentRunFlag } from "@/lib/chat/agent-runtime-checkpoint";
+import { drainBackgroundWork } from "@/lib/chat/background-work-drain";
+import {
+  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_1214_SLUG,
+  isDeepSeek1017RouteServedModelId,
+  normalizeFlashSnapshot,
+} from "@/lib/experiments/paid-deepseek-1017";
+import {
+  getPostHogBooleanFlagDecisionForUser,
+  phLogger,
+} from "@/lib/posthog/server";
+import type { SubscriptionTier } from "@/types";
+import {
+  FLASH_SLOW_START_MS,
+  skipOpenRouterProviderFamily,
+} from "./flash-provider-routing";
+import { morphBypassActive, recordSlowMorph } from "./flash-provider-health";
+import { observeFlashStart, recordRouterRecovery } from "./flash-start-shadow";
+import {
+  withProviderModelHistory,
+  type ProviderModelHistoryEntry,
+} from "./provider-model-history";
+
+export const FLASH_BYPASS_FLAG = "agent-flash-morph-bypass-v1";
+
+type Params = Parameters<
+  NonNullable<LanguageModelMiddleware["wrapStream"]>
+>[0]["params"];
+type History = Parameters<typeof withProviderModelHistory>[1];
+
+// Work on the final options of this adapter invocation only. A retry can
+// legitimately need the original order, and summaries reuse the SDK options.
+function skipMorph(params: Params): Params {
+  return (
+    skipOpenRouterProviderFamily(params, "morph", {
+      requireHeadMatch: true,
+    })?.nextParams ?? params
+  );
+}
+
+type Start = {
+  userId: string;
+  runId: string;
+  environment: string;
+  subscription: SubscriptionTier;
+  selectedModel: string;
+  interactive: boolean;
+  enqueueReceipt: (payload: FlashStartReceipt) => Promise<unknown>;
+  signal: AbortSignal;
+};
+
+export type FlashAgentStart = {
+  wrap: (model: LanguageModel, options: History) => LanguageModel;
+  drain: () => Promise<unknown>;
+};
+
+export function createFlashAgentStart({
+  userId,
+  runId,
+  environment,
+  subscription,
+  selectedModel,
+  interactive,
+  enqueueReceipt,
+  signal,
+}: Start): FlashAgentStart | undefined {
+  if (
+    !interactive ||
+    signal.aborted ||
+    !userId ||
+    !environment ||
+    selectedModel !== DEEPSEEK_1017_MODEL_KEY ||
+    !["pro", "pro-plus", "ultra", "team"].includes(subscription)
+  )
+    return;
+  let assigned: boolean | null = null;
+  // Start alongside run setup. A late decision must never hold dispatch.
+  void resolveAgentRunFlag({
+    signal,
+    loadDecision: () =>
+      getPostHogBooleanFlagDecisionForUser(
+        FLASH_BYPASS_FLAG,
+        userId,
+        undefined,
+        { sendFeatureFlagEvents: false },
+      ),
+  }).then((value) => {
+    assigned = value;
+  });
+  const work = new Set<Promise<void>>();
+  let calls = 0;
+  const base = {
+    userId,
+    trigger_run_id: runId,
+    subscription_tier: subscription,
+    flag_key: FLASH_BYPASS_FLAG,
+    $process_person_profile: false,
+  };
+
+  async function report(
+    entry: ProviderModelHistoryEntry,
+    call: number,
+    bypassed: boolean,
+  ) {
+    const id = entry.openrouter_generation_id;
+    const fields = {
+      ...base,
+      call_index: call,
+      bypassed,
+      outcome: entry.outcome,
+      first_chunk_ms: entry.first_chunk_ms,
+      duration_ms: entry.duration_ms,
+      serving_provider: entry.upstream_provider,
+      attempts: entry.openrouter_attempts,
+    };
+    if (!id || !/^gen-[a-zA-Z0-9_-]{1,200}$/.test(id)) {
+      phLogger.event("agent_flash_provider_attempts", {
+        ...fields,
+        receipt: "no_generation_id",
+      });
+      return;
+    }
+    try {
+      await enqueueReceipt({
+        ...fields,
+        startedAt: Date.parse(entry.timestamp),
+        generation_id: id,
+      });
+    } catch {
+      phLogger.event("agent_flash_provider_attempts", {
+        ...fields,
+        generation_id: id,
+        receipt: "enqueue_failed",
+      });
+    }
+  }
+  return {
+    wrap(model, modelHistory) {
+      if (
+        typeof model === "string" ||
+        model.specificationVersion !== "v3" ||
+        model.provider.split(".")[0] !== "openrouter" ||
+        !isDeepSeek1017RouteServedModelId(model.modelId) ||
+        modelHistory.configured !== DEEPSEEK_1017_MODEL_KEY ||
+        modelHistory.generationStep !== 1
+      )
+        return withProviderModelHistory(model, modelHistory);
+      return wrapLanguageModel({
+        model,
+        middleware: {
+          specificationVersion: "v3",
+          wrapStream: async ({ params }) => {
+            const call = ++calls;
+            const active =
+              call === 1
+                ? await morphBypassActive(environment, params.abortSignal)
+                : null;
+            const decision = assigned;
+            if (params.abortSignal?.aborted || signal.aborted)
+              throw params.abortSignal?.reason ?? signal.reason;
+            const fallback = call === 1 ? skipMorph(params) : params;
+            const routed = decision && active ? fallback : params;
+            const shadow =
+              routed === params && fallback !== params
+                ? observeFlashStart(
+                    environment,
+                    base,
+                    signal,
+                    params.abortSignal,
+                    work,
+                  )
+                : undefined;
+            const bypassed = routed !== params;
+            const observed = withProviderModelHistory(model, {
+              ...modelHistory,
+              onFirstChunk: shadow?.firstChunk,
+              onStart(entry) {
+                modelHistory.onStart(entry);
+                if (call === 1)
+                  phLogger.event("agent_flash_start_dispatched", {
+                    ...base,
+                    assigned: decision,
+                    bypass_active: active,
+                    bypassed,
+                  });
+              },
+              onSettled(entry) {
+                const task = report(entry, call, bypassed).catch(() => {});
+                work.add(task);
+                shadow?.settled(entry.outcome);
+                void task.then(() => work.delete(task));
+              },
+            });
+            if (
+              typeof observed === "string" ||
+              observed.specificationVersion !== "v3"
+            )
+              throw new Error("Expected a Flash adapter");
+            return observed.doStream(routed);
+          },
+        },
+      });
+    },
+    drain: () => drainBackgroundWork(work, { signal, timeoutMs: 1800 }),
+  };
+}
+
+// Carry only routing identifiers and timings across the task boundary.
+export type FlashStartReceipt = {
+  userId: string;
+  trigger_run_id: string;
+  generation_id: string;
+  subscription_tier: SubscriptionTier;
+  flag_key: string;
+  $process_person_profile: boolean;
+  call_index: number;
+  bypassed: boolean;
+  // Older workers may still have queued these analytics-only receipts.
+  failover_aborted?: boolean;
+  outcome: ProviderModelHistoryEntry["outcome"];
+  first_chunk_ms?: number;
+  duration_ms?: number;
+  serving_provider?: string;
+  attempts?: ProviderModelHistoryEntry["openrouter_attempts"];
+  startedAt: number;
+};
+
+export async function collectFlashStartReceipt(
+  { startedAt, ...receiptFields }: FlashStartReceipt,
+  environment: string,
+  retryMissing: boolean,
+) {
+  const {
+    generation_id: id,
+    call_index: call,
+    bypassed,
+    userId,
+  } = receiptFields;
+  const receipt = await fetchOpenRouterGenerationMetadata(id, {
+    timeoutMs: 2500,
+    includeAttempts: true,
+  }).catch(() => undefined);
+  const complete = !!id && isCompleteOpenRouterGenerationReceipt(receipt, id);
+  const hops = receipt?.openrouter_attempts;
+  const first = hops?.[0];
+  const latency = first?.latency_ms;
+  if (!complete && retryMissing) {
+    // Retry only the lookup, before writing health state or emitting a result.
+    throw new Error("Flash generation receipt unavailable");
+  }
+  const firstHopAt =
+    latency !== undefined ? startedAt + Math.round(latency) : undefined;
+  const slow =
+    complete &&
+    call === 1 &&
+    !bypassed &&
+    (receiptFields.outcome !== "aborted" ||
+      receiptFields.failover_aborted === true) &&
+    first?.provider === "Morph" &&
+    first.model &&
+    normalizeFlashSnapshot(first.model) === DEEPSEEK_1214_SLUG &&
+    latency !== undefined &&
+    latency >= FLASH_SLOW_START_MS &&
+    (receiptFields.first_chunk_ms ?? receiptFields.duration_ms ?? 0) >=
+      FLASH_SLOW_START_MS;
+  const opened =
+    slow && firstHopAt !== undefined
+      ? await recordSlowMorph(environment, userId, firstHopAt).catch(() => null)
+      : false;
+  if (
+    slow &&
+    firstHopAt !== undefined &&
+    receiptFields.outcome === "completed" &&
+    receiptFields.first_chunk_ms !== undefined &&
+    complete
+  ) {
+    await recordRouterRecovery(
+      environment,
+      receiptFields,
+      firstHopAt,
+      receipt.openrouter_attempts,
+    ).catch(() => {});
+  }
+  // One event per generation, including missing receipts. Preserve the order
+  // of failed attempts even when the serving provider ultimately changes.
+  phLogger.event("agent_flash_provider_attempts", {
+    ...receiptFields,
+    receipt: complete ? "verified" : hops ? "partial" : "unavailable",
+    first_provider: first?.provider,
+    first_status: first?.status,
+    first_latency_ms: latency,
+    serving_provider: receipt?.provider_name ?? receiptFields.serving_provider,
+    attempts: hops ?? receiptFields.attempts,
+    ...(slow && firstHopAt !== undefined ? { slow_hop_at_ms: firstHopAt } : {}),
+    opened_bypass: opened,
+  });
+}

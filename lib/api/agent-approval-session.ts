@@ -1,5 +1,7 @@
+import { waitUntil } from "@vercel/functions";
 import { ApiError, runs, sessions } from "@trigger.dev/sdk";
 import { AGENT_TOOL_APPROVAL_PROTOCOL_VERSION } from "@/types";
+import { scheduleCanceledAgentRunReport } from "@/lib/api/agent-canceled-run-report-schedule";
 
 const DEFAULT_AGENT_APPROVAL_TOKEN_EXPIRATION = "15m";
 const IDEMPOTENT_TRIGGER_CLEANUP_STATUSES = new Set([400, 404, 409, 410, 422]);
@@ -27,6 +29,9 @@ const isIdempotentTriggerCleanupError = (error: unknown): boolean =>
  * `onCancelResponse` runs only when Trigger answered the cancel request
  * successfully, not for tolerated errors. It says nothing about the run's
  * state, and a throwing callback cannot change the result.
+ *
+ * An accepted cancellation also schedules a delayed, best-effort analytics
+ * report: a run canceled while suspended never runs onCancel or finally.
  */
 export const cancelAgentTriggerRun = async (
   triggerRunId: string | undefined,
@@ -44,6 +49,18 @@ export const cancelAgentTriggerRun = async (
   } catch {
     // Optional diagnostics must not change the cleanup result.
   }
+  // Begin immediately. Vercel can keep the enqueue alive after Stop returns.
+  // Outside a request (including Trigger workers), drain the bounded enqueue.
+  const scheduled = scheduleCanceledAgentRunReport(triggerRunId);
+  if (process.env.VERCEL === "1") {
+    try {
+      waitUntil(scheduled);
+      return true;
+    } catch {
+      // Fall through if no request lifetime is available.
+    }
+  }
+  await scheduled;
   return true;
 };
 

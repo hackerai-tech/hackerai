@@ -9,13 +9,9 @@ import {
   useRef,
   useState,
   type ReactNode,
-  type Dispatch,
   type SetStateAction,
 } from "react";
-import {
-  isDraftGoalModeById,
-  setDraftGoalMode,
-} from "@/lib/utils/client-storage";
+import { isDraftGoalModeById } from "@/lib/utils/client-storage";
 
 type ComposerActions = {
   clearInput: () => void;
@@ -31,7 +27,8 @@ const ComposerActionsContext = createContext<ComposerActions | undefined>(
 const ComposerGoalContext = createContext<
   | {
       draftId: string | null;
-      setDraftId: Dispatch<SetStateAction<string | null>>;
+      getDraftId: () => string | null;
+      setDraftId: (update: SetStateAction<string | null>) => void;
     }
   | undefined
 >(undefined);
@@ -39,10 +36,27 @@ const ComposerGoalContext = createContext<
 export function ComposerStateProvider({ children }: { children: ReactNode }) {
   const [input, setInputState] = useState("");
   const inputRef = useRef(input);
-  const [goalDraftId, setGoalDraftId] = useState<string | null>(null);
+  const [goalDraftId, setGoalDraftIdState] = useState<string | null>(null);
+  // Draft persistence reads Goal mode with the text and files, before React
+  // publishes a restore or reset made in a layout effect or async handler.
+  const goalDraftIdRef = useRef(goalDraftId);
+  const setGoalDraftId = useCallback(
+    (update: SetStateAction<string | null>) => {
+      const next =
+        typeof update === "function" ? update(goalDraftIdRef.current) : update;
+      goalDraftIdRef.current = next;
+      setGoalDraftIdState(next);
+    },
+    [],
+  );
+  const getGoalDraftId = useCallback(() => goalDraftIdRef.current, []);
   const goal = useMemo(
-    () => ({ draftId: goalDraftId, setDraftId: setGoalDraftId }),
-    [goalDraftId],
+    () => ({
+      draftId: goalDraftId,
+      getDraftId: getGoalDraftId,
+      setDraftId: setGoalDraftId,
+    }),
+    [goalDraftId, getGoalDraftId, setGoalDraftId],
   );
 
   const setInput = useCallback((value: string) => {
@@ -94,6 +108,8 @@ export function useComposerActions(): ComposerActions {
 
 // New-chat composers move between centered and bottom placement at mobile
 // breakpoints. Keep goal intent with the draft across those component remounts.
+// The composer saves it with the rest of its draft (see useComposerDraft), so
+// a reset here can never rewrite a draft another tab saved.
 export function useComposerGoalMode(draftId: string) {
   const goal = useContext(ComposerGoalContext);
   if (goal === undefined) {
@@ -101,18 +117,21 @@ export function useComposerGoalMode(draftId: string) {
       "useComposerGoalMode must be used within a ComposerStateProvider",
     );
   }
-  const { setDraftId } = goal;
+  const { getDraftId, setDraftId } = goal;
   useLayoutEffect(() => {
     if (isDraftGoalModeById(draftId)) setDraftId(draftId);
   }, [draftId, setDraftId]);
   const setGoalMode = useCallback(
     (enabled: boolean) => {
-      setDraftGoalMode(draftId, enabled);
       setDraftId((current) =>
         enabled ? draftId : current === draftId ? null : current,
       );
     },
     [draftId, setDraftId],
   );
-  return [goal.draftId === draftId, setGoalMode] as const;
+  const getGoalMode = useCallback(
+    () => getDraftId() === draftId,
+    [draftId, getDraftId],
+  );
+  return [goal.draftId === draftId, setGoalMode, getGoalMode] as const;
 }

@@ -2,36 +2,6 @@ import type { UIToolInvocation } from "ai";
 import { ChatMessage } from "@/types/chat";
 import { getIncompleteToolErrorText } from "@/lib/chat/tool-abort-utils";
 
-/**
- * Checks if a part is a completed reasoning block with redacted text.
- * These should be filtered out entirely as they provide no value when saved.
- */
-const isRedactedReasoningPart = (part: Record<string, any>): boolean => {
-  return (
-    part.type === "reasoning" &&
-    part.state === "done" &&
-    part.text === "[REDACTED]"
-  );
-};
-
-/**
- * Filters out redacted reasoning parts from a message.
- *
- * IMPORTANT: This function intentionally preserves providerMetadata on all parts.
- * Some providers require signed reasoning/tool metadata to be passed back in
- * subsequent requests for function calling to work correctly.
- */
-export const filterRedactedReasoning = <T extends { parts?: any[] }>(
-  message: T,
-): T => {
-  if (!message.parts) return message;
-  const filtered = message.parts.filter(
-    (part) => !isRedactedReasoningPart(part),
-  );
-  if (filtered.length === message.parts.length) return message;
-  return { ...message, parts: filtered };
-};
-
 // Generic interface for all tool parts
 interface BaseToolPart {
   type: string;

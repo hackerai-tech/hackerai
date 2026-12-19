@@ -19,7 +19,9 @@ export const getResumeSection = (
     return `<resume_context>
 The previous Agent run stopped because its local computer connection was lost.
 ${resumedBy} Do not restart completed work.
-A command that was running when the connection disappeared may have completed or may still be running.
+A command that was running when the connection disappeared may have completed or may still be running. It also may have been terminated during a reload.
+A missing process, lost tracking, partial output or an earlier completion claim cannot establish success. Only report success with a confirmed successful exit or a verified intended effect.
+Follow the user's explicit instructions for interruption or reconnection, including any limits on further commands.
 Inspect its saved output and current state before taking further action. Never replay an uncertain mutation automatically.
 </resume_context>`;
   }
@@ -71,7 +73,8 @@ The previous Agent run ended unexpectedly. Continue the original task using the 
   ) {
     return `<resume_context>
 Your previous response was stopped because the streaming duration exceeded the server time limit. \
-This is a normal operational limit, not an error. The conversation is intact and your work is preserved. \
+This is a normal operational limit, not an error. Completed tool results are saved. \
+A tool call cut off by the limit may have taken effect; check the current state before repeating it. \
 Resume the task exactly where you left off without repeating what was already done.
 </resume_context>`;
   } else if (finishReason === "agent-run-spend-cap") {
@@ -79,6 +82,10 @@ Resume the task exactly where you left off without repeating what was already do
 Your previous response was paused by a legacy Pro Agent per-run spend cap. \
 This was a user cost-control pause, not a task failure. If the user says "continue" or similar, \
 resume the task exactly where you left off without repeating what was already done.
+</resume_context>`;
+  } else if (finishReason === "budget-wrapup") {
+    return `<resume_context>
+The previous run wrapped up near its usage limit. If the user requests continuation, use the saved results and files. Verify any uncertain action before repeating it. Do not assume the allowance was exhausted.
 </resume_context>`;
   } else if (finishReason === "budget-exhausted") {
     return `<resume_context>

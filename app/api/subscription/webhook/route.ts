@@ -73,6 +73,7 @@ import {
   subscriptionPauseFromMetadata,
 } from "@/lib/billing/retention-offers";
 import { reconcilePaidPauseResume } from "@/lib/billing/pause-resume";
+import { handleImmediateFailure } from "@/lib/billing/checkout-auth-immediate";
 import { checkoutRecoveryRequest } from "@/lib/billing/checkout-recovery";
 import {
   proMonthlyPricingAssignmentFromMetadata,
@@ -508,7 +509,7 @@ async function sameTierMonthlyToAnnualTransition({
   return {
     replacedPeriodEndMs: replaced.replacedPeriodEndMs,
     creditedInvoiceId: replaced.creditedInvoiceId,
-    cycleAllocationPoints: includedUsagePointsForStripePrice(annualPrice.id),
+    cycleAllocationPoints: includedUsagePointsForStripePrice(annualPrice),
   };
 }
 
@@ -1706,9 +1707,8 @@ async function handleInvoicePaid(
     });
   }
 
-  const includedUsagePoints = includedUsagePointsForStripePrice(
-    entitlementPrice?.id,
-  );
+  const includedUsagePoints =
+    includedUsagePointsForStripePrice(entitlementPrice);
   const annualTransition =
     resetMode.mode === "subscription_update_proration"
       ? await sameTierMonthlyToAnnualTransition({
@@ -3071,7 +3071,7 @@ async function handleSubscriptionUpdated(
       latestInvoiceId ??
       `subscription:${subscription.id}:${currentTier}:${subscriptionCurrentPeriodEndSeconds(subscription) ?? "unknown"}`;
     const previousIncludedUsagePoints = includedUsagePointsForStripePrice(
-      typeof previousPriceId === "string" ? previousPriceId : undefined,
+      previousItems?.data?.[0]?.price,
     );
     await Promise.all(
       userIds.map((uid) =>
@@ -3092,9 +3092,7 @@ async function handleSubscriptionUpdated(
         userIds,
         tier: currentTier,
         subscription,
-        includedUsagePoints: includedUsagePointsForStripePrice(
-          currentPrice?.id,
-        ),
+        includedUsagePoints: includedUsagePointsForStripePrice(currentPrice),
         subscriptionId: subscription.id,
         transitionId: paidTierChangeInvoice.id,
         effectiveChangeAtMs: invoicePaidAtMs(paidTierChangeInvoice),
@@ -3566,8 +3564,30 @@ async function handleSubscriptionWebhook(
   if (isCheckoutPaymentAnalyticsEvent(event.type)) {
     diagnostic.phase = "checkout_payment_analytics";
     try {
-      await captureCheckoutPaymentAnalytics(stripe, event);
-      after(() => phLogger.flush());
+      const failedSession = await captureCheckoutPaymentAnalytics(
+        stripe,
+        event,
+      );
+      // Optional recovery must not delay Stripe's acknowledgement or retry billing.
+      after(async () => {
+        if (failedSession && event.type === "payment_intent.payment_failed") {
+          try {
+            await handleImmediateFailure(
+              stripe,
+              event,
+              failedSession,
+              (request) =>
+                getConvexClient().mutation(api.checkoutRecovery.enqueue, {
+                  serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+                  ...request,
+                }),
+            );
+          } catch {
+            phLogger.warn("checkout_auth_immediate_failed", {});
+          }
+        }
+        await phLogger.flush();
+      });
       return NextResponse.json({ received: true });
     } catch {
       // Avoid logging Stripe objects or raw errors containing payment details.

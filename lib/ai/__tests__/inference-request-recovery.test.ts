@@ -10,7 +10,12 @@ import {
   withInferenceRequestRecovery,
   type InferenceAttemptDiagnostic,
 } from "../inference-request-recovery";
-import { INFERENCE_CYBER_MODEL_KEY } from "../inference";
+import {
+  INFERENCE_CYBER_FALLBACK_MODEL_ID,
+  INFERENCE_CYBER_MODEL_ID,
+  INFERENCE_CYBER_MODEL_KEY,
+  isInferenceCyberModel,
+} from "../inference";
 import { myProvider } from "../providers";
 
 type Model = Parameters<
@@ -26,6 +31,8 @@ type Part =
 const PROMPT = "Synthetic benign prompt: summarize this changelog.";
 const PROVIDER_TEXT = "Synthetic provider detail that must stay out of logs";
 const REQUEST_ID = "req_synthetic_0001";
+const PRIMARY = "primary-revision";
+const FALLBACK = "fallback-revision";
 const prompt = [
   { role: "user" as const, content: [{ type: "text" as const, text: PROMPT }] },
 ];
@@ -58,27 +65,47 @@ const sse = (...chunks: object[]) =>
     ].join(""),
     { headers: { "content-type": "text/event-stream" } },
   );
-const streamed = (text: string) =>
+const streamed = (text: string, model = FALLBACK) =>
   sse(
     {
       id: "r",
-      model: "m",
+      model,
       choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
     },
     {
       id: "r",
-      model: "m",
+      model,
       choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
     },
   );
+const completion = (text: string, model = FALLBACK) =>
+  new Response(
+    JSON.stringify({
+      id: "r",
+      model,
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: text },
+          finish_reason: "stop",
+        },
+      ],
+    }),
+    { headers: { "content-type": "application/json" } },
+  );
+const networkFailure = () => {
+  throw Object.assign(new TypeError("fetch failed"), {
+    cause: new Error("connect ECONNREFUSED"),
+  });
+};
 
 function setup(
-  respond: (call: number) => Response,
+  respond: (call: number, init?: RequestInit) => Response | Promise<Response>,
   observe?: (diagnostic: InferenceAttemptDiagnostic) => void,
 ) {
   const diagnostics: InferenceAttemptDiagnostic[] = [];
-  const fetch = jest.fn(async (_url: RequestInfo | URL, _init?: RequestInit) =>
-    respond(fetch.mock.calls.length),
+  const fetch = jest.fn(async (_url: RequestInfo | URL, init?: RequestInit) =>
+    respond(fetch.mock.calls.length, init),
   );
   const provider = createOpenAICompatible({
     name: "inference",
@@ -86,12 +113,24 @@ function setup(
     apiKey: "synthetic-test-key",
     fetch,
   });
-  const model = withInferenceRequestRecovery(provider("synthetic-model"), {
-    random: () => 0.5,
-    observe: observe ?? ((diagnostic) => diagnostics.push(diagnostic)),
-  });
-  return { fetch, diagnostics, model };
+  const model = withInferenceRequestRecovery(
+    provider(PRIMARY),
+    provider(FALLBACK),
+    {
+      random: () => 0.5,
+      observe: observe ?? ((diagnostic) => diagnostics.push(diagnostic)),
+    },
+  );
+  /** The model each provider request asked for, in order. */
+  const requested = () =>
+    fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).model);
+  return { fetch, diagnostics, model, requested };
 }
+
+const responseModel = (parts: Part[]) =>
+  parts.flatMap((part) =>
+    part.type === "response-metadata" ? [part.modelId] : [],
+  )[0];
 
 const rejected = (pending: PromiseLike<unknown>) =>
   Promise.resolve(pending).then(
@@ -133,14 +172,28 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-it("retries one capacity rejection after jitter and returns the recovered stream", async () => {
+it("serves a healthy request from the requested revision only", async () => {
+  const s = setup(() => streamed("Primary", PRIMARY));
+  const { parts, text } = await readText(
+    (await s.model.doStream({ prompt })).stream,
+  );
+  expect(text).toBe("Primary");
+  expect(responseModel(parts)).toBe(PRIMARY);
+  expect(s.requested()).toEqual([PRIMARY]);
+  expect(s.diagnostics).toEqual([]);
+});
+
+it("recovers one capacity rejection on the fallback revision after jitter", async () => {
   const s = setup((call) => (call === 1 ? capacity() : streamed("Recovered")));
   const pending = s.model.doStream({ prompt });
   await jest.advanceTimersByTimeAsync(1499);
   expect(s.fetch).toHaveBeenCalledTimes(1);
   await jest.advanceTimersByTimeAsync(1);
-  expect((await readText((await pending).stream)).text).toBe("Recovered");
-  expect(s.fetch).toHaveBeenCalledTimes(2);
+  const { parts, text } = await readText((await pending).stream);
+  expect(text).toBe("Recovered");
+  // The model that actually served the request is reported, not the wrapper's.
+  expect(responseModel(parts)).toBe(FALLBACK);
+  expect(s.requested()).toEqual([PRIMARY, FALLBACK]);
   expect(s.diagnostics).toEqual([
     {
       ...base,
@@ -166,7 +219,7 @@ it("retries one capacity rejection after jitter and returns the recovered stream
     expect(logged).not.toContain(secret);
 });
 
-it("stops after one owned retry and keeps SDK retries from repeating exhausted capacity", async () => {
+it("stops after the fallback revision and keeps SDK retries from repeating exhausted capacity", async () => {
   const s = setup(() => capacity());
   // Summary generation's doGenerate path, with the SDK's default maxRetries.
   const outcome = rejected(generateText({ model: s.model, prompt: PROMPT }));
@@ -181,7 +234,7 @@ it("stops after one owned retry and keeps SDK retries from repeating exhausted c
   // Compaction telemetry still classifies the rewrapped error exactly.
   expect(getSafeProviderErrorCode(error)).toBe("capacity_exceeded");
   expect(JSON.stringify(error)).not.toContain(PROVIDER_TEXT);
-  expect(s.fetch).toHaveBeenCalledTimes(2);
+  expect(s.requested()).toEqual([PRIMARY, FALLBACK]);
   expect(
     s.diagnostics.map((d) => [d.operation, d.attempt, d.outcome, d.retry]),
   ).toEqual([
@@ -189,6 +242,69 @@ it("stops after one owned retry and keeps SDK retries from repeating exhausted c
     ["generate", 2, "rejected", "exhausted"],
   ]);
 });
+
+it.each([
+  ["HTTP 500", () => rejection(500, "internal_error")],
+  ["HTTP 503", () => rejection(503, "service_unavailable")],
+  ["an unknown model", () => rejection(404, "model_not_found")],
+  ["a network failure", networkFailure],
+])(
+  "recovers generation from %s on the fallback revision",
+  async (_label, fail) => {
+    const s = setup((call) => (call === 1 ? fail() : completion("Recovered")));
+    const outcome = generateText({ model: s.model, prompt: PROMPT });
+    await jest.advanceTimersByTimeAsync(1500);
+    const result = await outcome;
+    expect(result.text).toBe("Recovered");
+    expect(result.response.modelId).toBe(FALLBACK);
+    expect(s.requested()).toEqual([PRIMARY, FALLBACK]);
+    expect(s.diagnostics.map((d) => [d.attempt, d.outcome])).toEqual([
+      [1, "rejected"],
+      [2, "accepted"],
+    ]);
+  },
+);
+
+it.each([
+  [
+    "a 5xx",
+    () => rejection(503, "service_unavailable"),
+    { statusCode: 503, message: "provider_unavailable", isRetryable: false },
+  ],
+  [
+    "a network failure",
+    networkFailure,
+    { message: "provider_unavailable", isRetryable: false },
+  ],
+  [
+    "a rate-limited fallback",
+    () => rejection(429, "rate_limit_exceeded"),
+    { statusCode: 429, isRetryable: false },
+  ],
+  // Non-retryable validation errors pass through unchanged.
+  [
+    "an unrelated rejection",
+    () => rejection(400, "invalid_request_error"),
+    { statusCode: 400, message: PROVIDER_TEXT, isRetryable: false },
+  ],
+])(
+  "hands exhaustion by %s to the caller without nested SDK retries",
+  async (_label, failFallback, expected) => {
+    const s = setup((call) =>
+      call === 1 ? rejection(502, "bad_gateway") : failFallback(),
+    );
+    const outcome = rejected(generateText({ model: s.model, prompt: PROMPT }));
+    await jest.advanceTimersByTimeAsync(60_000);
+    const error = await outcome;
+    expect(APICallError.isInstance(error)).toBe(true);
+    expect(error).toMatchObject(expected);
+    expect(s.requested()).toEqual([PRIMARY, FALLBACK]);
+    expect(s.diagnostics.at(-1)).toMatchObject({
+      attempt: 2,
+      retry: "exhausted",
+    });
+  },
+);
 
 it.each([
   ["2", 2000],
@@ -235,30 +351,62 @@ it("stops waiting without a retry when the upstream request is canceled", async 
   controller.abort();
   expect(await outcome).toMatchObject({ name: "AbortError" });
   await jest.advanceTimersByTimeAsync(5000);
-  expect(s.fetch).toHaveBeenCalledTimes(1);
+  expect(s.requested()).toEqual([PRIMARY]);
   expect(s.diagnostics.at(-1)).toMatchObject({
     attempt: 2,
     outcome: "cancelled",
   });
 });
 
-it.each([
-  [429, "rate_limit_exceeded"],
-  [503, "capacity_exceeded"],
-])("keeps existing policy for unrelated HTTP %i %s", async (status, code) => {
-  const s = setup(() => rejection(status, code));
-  const error = await rejected(s.model.doStream({ prompt }));
-  expect(s.fetch).toHaveBeenCalledTimes(1);
-  // The SDK's own error, so its default retry policy is unchanged.
-  expect(error).toMatchObject({
-    statusCode: status,
-    isRetryable: true,
-    message: PROVIDER_TEXT,
-  });
-  expect(s.diagnostics).toEqual([
-    expect.objectContaining({ retry: "not_retryable", status_code: status }),
+it("propagates cancellation of the fallback request without converting it", async () => {
+  const controller = new AbortController();
+  const s = setup((call, init) =>
+    call === 1
+      ? rejection(503, "service_unavailable")
+      : new Promise<Response>((_, reject) =>
+          init?.signal?.addEventListener("abort", () =>
+            reject(init?.signal?.reason),
+          ),
+        ),
+  );
+  const outcome = rejected(
+    generateText({
+      model: s.model,
+      prompt: PROMPT,
+      abortSignal: controller.signal,
+    }),
+  );
+  await jest.advanceTimersByTimeAsync(1500);
+  expect(s.requested()).toEqual([PRIMARY, FALLBACK]);
+  controller.abort();
+  expect(await outcome).toMatchObject({ name: "AbortError" });
+  await jest.advanceTimersByTimeAsync(60_000);
+  expect(s.fetch).toHaveBeenCalledTimes(2);
+  expect(s.diagnostics.map((d) => [d.attempt, d.outcome])).toEqual([
+    [1, "rejected"],
   ]);
 });
+
+it.each([
+  [429, "rate_limit_exceeded", true],
+  [400, "invalid_request_error", false],
+])(
+  "keeps existing policy for unrelated HTTP %i %s",
+  async (status, code, isRetryable) => {
+    const s = setup(() => rejection(status, code));
+    const error = await rejected(s.model.doStream({ prompt }));
+    expect(s.requested()).toEqual([PRIMARY]);
+    // The SDK's own error, so its default retry policy is unchanged.
+    expect(error).toMatchObject({
+      statusCode: status,
+      isRetryable,
+      message: PROVIDER_TEXT,
+    });
+    expect(s.diagnostics).toEqual([
+      expect.objectContaining({ retry: "not_retryable", status_code: status }),
+    ]);
+  },
+);
 
 it("reports sent request bytes, never content, for an exact context-length rejection", async () => {
   const inferenceId = "6e06c563-b393-4395-a40c-6b4b73ddb576";
@@ -322,22 +470,52 @@ it.each([
   expect(parseRetryAfterMs(value, Date.now())).toBe(expected);
 });
 
-it("installs recovery on the registered Inference model with content-free logs", async () => {
+it("recognizes both Cyber revisions under the logical key", () => {
+  expect(INFERENCE_CYBER_MODEL_ID).toBe("deepseek-v4.1-flash-1214-cyber");
+  expect(INFERENCE_CYBER_FALLBACK_MODEL_ID).toBe(
+    "deepseek-v4.1-flash-1017-cyber",
+  );
+  for (const id of [
+    INFERENCE_CYBER_MODEL_KEY,
+    INFERENCE_CYBER_MODEL_ID,
+    INFERENCE_CYBER_FALLBACK_MODEL_ID,
+  ])
+    expect(isInferenceCyberModel(id)).toBe(true);
+  expect(isInferenceCyberModel("deepseek-v4.1-flash-cyber")).toBe(false);
+});
+
+it("installs 1214-first recovery on 1017 for the registered model with content-free logs", async () => {
   const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
   jest.spyOn(console, "info").mockImplementation(() => {});
   const fetch = jest
     .spyOn(globalThis, "fetch")
     .mockImplementation(async () =>
-      fetch.mock.calls.length === 1 ? capacity() : streamed("Registered"),
+      fetch.mock.calls.length === 1
+        ? capacity()
+        : streamed("Registered", INFERENCE_CYBER_FALLBACK_MODEL_ID),
     );
   const model = myProvider.languageModel(INFERENCE_CYBER_MODEL_KEY) as Model;
+  expect(model.modelId).toBe("deepseek-v4.1-flash-1214-cyber");
   const pending = model.doStream({ prompt });
   await jest.advanceTimersByTimeAsync(2000);
-  expect((await readText((await pending).stream)).text).toBe("Registered");
-  expect(fetch).toHaveBeenCalledTimes(2);
-  expect(String(fetch.mock.calls[0][0])).toBe(
-    "https://api.inference.net/v1/chat/completions",
-  );
+  const { parts, text } = await readText((await pending).stream);
+  expect(text).toBe("Registered");
+  expect(responseModel(parts)).toBe("deepseek-v4.1-flash-1017-cyber");
+  expect(
+    fetch.mock.calls.map(([url, init]) => [
+      String(url),
+      JSON.parse(String(init?.body)).model,
+    ]),
+  ).toEqual([
+    [
+      "https://api.inference.net/v1/chat/completions",
+      "deepseek-v4.1-flash-1214-cyber",
+    ],
+    [
+      "https://api.inference.net/v1/chat/completions",
+      "deepseek-v4.1-flash-1017-cyber",
+    ],
+  ]);
   const [line] = warn.mock.calls[0] as [string];
   expect(JSON.parse(line)).toMatchObject({
     event: "inference_request_attempt",

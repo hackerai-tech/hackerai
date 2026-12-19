@@ -13,6 +13,7 @@ import {
   afterEach,
   jest,
 } from "@jest/globals";
+import { withExtraUsageBillingForModel } from "@/types/chat";
 
 describe("token-bucket async functions", () => {
   // Mock functions we can control
@@ -230,6 +231,8 @@ describe("token-bucket async functions", () => {
           "sub_upgrade",
           "pro-plus",
           "in_upgrade",
+          250_000,
+          290_000,
         ],
       );
     });
@@ -268,6 +271,50 @@ describe("token-bucket async functions", () => {
           "sub_upgrade",
           "pro-plus",
           "in_upgrade",
+          250_000,
+          290_000,
+        ],
+      );
+    });
+
+    it("forwards $29 oldCycleMax alongside the $25 fail-closed default when stashing a $29 Pro upgrade", async () => {
+      const resetAtMs = Date.now() + 12 * 24 * 60 * 60 * 1000;
+      mockLimitFn.mockResolvedValueOnce({
+        success: true,
+        remaining: 280_000,
+        reset: resetAtMs,
+        limit: 290_000,
+      });
+      mockEvalFn.mockResolvedValueOnce(
+        tierChangeState({
+          remaining: 280_000,
+          cycleAllocation: 290_000,
+          oldPlanMax: 290_000,
+          consumedCredits: 10_000,
+          resetAtMs,
+        }),
+      );
+      const { stashTierChangeBucketState } = getIsolatedModule();
+
+      const stashed = await stashTierChangeBucketState("user-123", "pro", {
+        identity,
+        oldCycleAllocationPoints: 290_000,
+      });
+
+      expect(stashed?.consumedCredits).toBe(10_000);
+      expect(mockEvalFn).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(Array),
+        [
+          290_000,
+          resetAtMs,
+          "pro",
+          86_400,
+          "sub_upgrade",
+          "pro-plus",
+          "in_upgrade",
+          250_000,
+          290_000,
         ],
       );
     });
@@ -1487,7 +1534,7 @@ describe("token-bucket async functions", () => {
         [
           250_000,
           250_000,
-          250_000,
+          290_000,
           expect.any(Number),
           expect.any(Number),
           30 * 24 * 60 * 60,
@@ -1512,7 +1559,7 @@ describe("token-bucket async functions", () => {
           [
             250_000,
             250_000,
-            250_000,
+            290_000,
             nowSeconds * 1000,
             (periodEndSeconds - 30 * 24 * 60 * 60) * 1000,
             32 * 24 * 60 * 60,
@@ -1535,7 +1582,27 @@ describe("token-bucket async functions", () => {
         [
           200_000,
           200_000,
-          250_000,
+          290_000,
+          expect.any(Number),
+          expect.any(Number),
+          30 * 24 * 60 * 60,
+          0,
+        ],
+      );
+    });
+
+    it("initializes a $29 Pro cycle allocation up to the Pro ceiling while keeping the default at $25", async () => {
+      const { resetRateLimitBuckets } = getIsolatedModule();
+
+      await resetRateLimitBuckets("user-123", "pro", undefined, 290_000);
+
+      expect(mockEvalFn).toHaveBeenCalledWith(
+        expect.any(String),
+        ["usage:monthly:user-123:pro"],
+        [
+          290_000,
+          290_000,
+          290_000,
           expect.any(Number),
           expect.any(Number),
           30 * 24 * 60 * 60,
@@ -1560,7 +1627,7 @@ describe("token-bucket async functions", () => {
           [
             250_000,
             250_000,
-            250_000,
+            290_000,
             nowSeconds * 1000,
             nowSeconds * 1000,
             30 * 24 * 60 * 60,
@@ -1620,12 +1687,13 @@ describe("token-bucket async functions", () => {
           expect.stringContaining('"billingTransitionType", "payment_failed"'),
           ["usage:monthly:user-past-due:pro"],
           [
-            250_000,
+            290_000,
             transition.occurredAtMs,
             nowMs,
             35 * 24 * 60 * 60,
             transition.subscriptionId,
             transition.invoiceId,
+            250_000,
           ],
         );
       } finally {
@@ -1712,7 +1780,7 @@ describe("token-bucket async functions", () => {
           [
             200_000,
             200_000,
-            250_000,
+            290_000,
             nowSeconds * 1000,
             (periodEndSeconds - 30 * 24 * 60 * 60) * 1000,
             31 * 24 * 60 * 60,
@@ -1793,6 +1861,7 @@ describe("token-bucket async functions", () => {
           transition.replacedPeriodEndMs,
           30 * 24 * 60 * 60 * 1000,
           250_000,
+          290_000,
           250_000,
         ],
       );
@@ -1820,7 +1889,7 @@ describe("token-bucket async functions", () => {
       ]);
       // The scheduled annual allocation never exceeds the tier allowance.
       expect((mockEvalFn.mock.calls[0][2] as unknown[]).slice(5)).toEqual([
-        600_000, 600_000,
+        600_000, 600_000, 600_000,
       ]);
     });
 
@@ -1835,7 +1904,7 @@ describe("token-bucket async functions", () => {
         }),
       ).resolves.toBe("recorded");
       expect((mockEvalFn.mock.calls[0][2] as unknown[]).slice(5)).toEqual([
-        200_000, 250_000,
+        200_000, 290_000, 250_000,
       ]);
     });
 
@@ -1903,7 +1972,7 @@ describe("token-bucket async functions", () => {
       expect(mockEvalFn).toHaveBeenCalledWith(
         expect.stringContaining('"HSET"'),
         ["usage:monthly:user-123:pro"],
-        expect.arrayContaining([200_000, 200_000, 250_000]),
+        expect.arrayContaining([200_000, 200_000, 290_000]),
       );
     });
 
@@ -1931,7 +2000,7 @@ describe("token-bucket async functions", () => {
       expect(mockEvalFn).toHaveBeenCalledWith(
         expect.any(String),
         ["usage:monthly:user-123:pro"],
-        [200_000, 250_000, -1],
+        [200_000, 290_000, -1, 250_000],
       );
     });
 
@@ -1952,6 +2021,57 @@ describe("token-bucket async functions", () => {
   });
 
   describe("deductUsage - split deduction (peek-then-deduct)", () => {
+    it("charges only the Pro+ Max overflow to a funded Extra Usage wallet", async () => {
+      const { checkTokenBucketLimit, deductUsage } = getIsolatedModule();
+      const billing = withExtraUsageBillingForModel(
+        { enabled: true, hasBalance: true, autoReloadEnabled: false },
+        "hackerai-max",
+        "pro-plus",
+      );
+      const admission = await checkTokenBucketLimit(
+        "user-123",
+        "pro-plus",
+        1000,
+        billing,
+      );
+      const admitted = admission.pointsDeducted ?? 0;
+      expect(admitted).toBeGreaterThan(0);
+      expect(mockDeductFromBalance).not.toHaveBeenCalled();
+
+      // Ten points remain by the time the provider cost is known.
+      mockLimitFn.mockResolvedValueOnce({
+        success: true,
+        remaining: 10,
+        reset: Date.now() + 3600000,
+      });
+      const settled = await deductUsage(
+        "user-123",
+        "pro-plus",
+        1000,
+        5000,
+        1000,
+        billing,
+        0.005,
+        undefined,
+        0,
+        undefined,
+        admission,
+      );
+      expect(settled).toMatchObject({
+        includedPointsDeducted: admitted + 10,
+        extraUsagePointsDeducted: 60 - admitted - 10,
+        uncoveredPoints: 0,
+        usageDeductionFailed: false,
+      });
+      expect(mockDeductFromBalance).toHaveBeenCalledTimes(1);
+      expect(mockDeductFromBalance).toHaveBeenCalledWith(
+        "user-123",
+        settled.extraUsagePointsDeducted,
+        undefined,
+        expect.any(String),
+      );
+    });
+
     it("keeps final reconciliation entirely on extra usage when required", async () => {
       const { deductUsage } = getIsolatedModule();
 

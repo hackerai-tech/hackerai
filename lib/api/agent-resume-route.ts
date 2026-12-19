@@ -31,6 +31,35 @@ const PUBLIC_TOKEN_WAIT_MS = 8_000;
 // Both resume routes have a 30s function budget. Leave time to return the 503.
 const PUBLIC_TOKEN_CUTOFF_MS = 25_000;
 
+function reportResumeDenial(
+  req: NextRequest,
+  endpoint: AgentApiEndpoint,
+  stage: "get_chat" | "reconcile_terminal_trigger_run",
+  result: "missing" | "owner_mismatch",
+) {
+  try {
+    // Fetch metadata is an untrusted hint. Never log arbitrary header values.
+    const site = req.headers.get("sec-fetch-site");
+    console.warn(
+      JSON.stringify({
+        level: "warn",
+        event: "agent_resume_lookup_denied",
+        endpoint,
+        stage,
+        lookup_result_v1: result,
+        fetch_site_v1:
+          site === null
+            ? "absent"
+            : ["same-origin", "same-site", "cross-site", "none"].includes(site)
+              ? site
+              : "other",
+      }),
+    );
+  } catch {
+    // Keep the same public denial even when diagnostics fail.
+  }
+}
+
 export const createAgentResumeGet =
   ({ endpoint }: { endpoint: AgentApiEndpoint }) =>
   async (req: NextRequest) => {
@@ -78,6 +107,12 @@ export const createAgentResumeGet =
       stage = "get_chat";
       const chat = await getChatStatusForBackend({ id: chatId });
       if (!chat || chat.user_id !== userId) {
+        reportResumeDenial(
+          req,
+          endpoint,
+          "get_chat",
+          chat ? "owner_mismatch" : "missing",
+        );
         return new NextResponse("Forbidden", { status: 403 });
       }
       runId = chat.active_trigger_run_id;
@@ -179,6 +214,12 @@ export const createAgentResumeGet =
           stage = "reconcile_terminal_trigger_run";
           const latestChat = await getChatStatusForBackend({ id: chatId });
           if (!latestChat || latestChat.user_id !== userId) {
+            reportResumeDenial(
+              req,
+              endpoint,
+              "reconcile_terminal_trigger_run",
+              latestChat ? "owner_mismatch" : "missing",
+            );
             return new NextResponse("Forbidden", { status: 403 });
           }
           return new NextResponse(null, {

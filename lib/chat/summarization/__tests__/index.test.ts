@@ -25,7 +25,7 @@ import {
 import { MAX_TOKENS_PAID, safeCountTokens } from "@/lib/token-utils";
 import { IncompleteFileWriteError } from "@/lib/ai/tools/utils/incomplete-file-write";
 
-const mockGenerateText = jest.fn<() => Promise<any>>();
+const mockGenerateText = jest.fn<(request: any) => Promise<any>>();
 const mockSaveChatSummary = jest.fn<() => Promise<void>>();
 const mockAttachChatSummaryTranscript = jest.fn<() => Promise<boolean>>();
 const mockProviderLanguageModel = jest.fn(
@@ -36,6 +36,10 @@ jest.doMock("server-only", () => ({}));
 jest.doMock("ai", () => ({
   ...jest.requireActual("ai"),
   generateText: mockGenerateText,
+  // Share the ordered provider responses across streaming and cold attempts.
+  streamText: (request: unknown) => ({
+    steps: mockGenerateText(request).then((step) => [step]),
+  }),
 }));
 jest.doMock("@/lib/db/actions", () => ({
   saveChatSummary: mockSaveChatSummary,
@@ -432,7 +436,7 @@ describe("default compaction policy pipeline", () => {
       expect.objectContaining({ cacheReadTokens: 42_000 }),
       undefined,
       undefined,
-      { cacheAlignedPrefix: true },
+      { cacheAlignedPrefix: true, historyTokens: expect.any(Number) },
     );
   });
   describe("prepared rolling compaction", () => {
@@ -579,49 +583,6 @@ describe("default compaction policy pipeline", () => {
       await expect(interrupted).rejects.toMatchObject({ name: "AbortError" });
     });
   });
-  it("does not repeat a timed-out rolling primary before structured recovery", async () => {
-    resolve.mockResolvedValue({
-      model: DEEPSEEK_1017,
-      largeSummary: true,
-      policy: "paid_480k_deepseek_morph_cache_v1",
-    });
-    mockGenerateText.mockResolvedValueOnce({
-      text: JSON.stringify(
-        Object.fromEntries(
-          AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.map((h) => [
-            h.slice(3),
-            "Recovered context.",
-          ]),
-        ),
-      ),
-      finishReason: "stop",
-      usage: { inputTokens: 400, outputTokens: 80 },
-    });
-    const history: ModelMessage[] = [
-      { role: "user", content: "Review the example" },
-    ];
-    const result = await compactModelMessagesInRun({
-      compactionPolicy: experiment,
-      modelMessages: history,
-      transcriptModelMessages: history,
-      subscription: "pro",
-      languageModel: mockLanguageModel,
-      mode: "agent",
-      writer: createMockWriter(),
-      chatId: "slow-primary",
-      maxTokens: 500_000,
-      compactionIndex: 1,
-      hasExistingSummary: false,
-      preparedPrimaryTimedOut: true,
-    });
-    expect(result?.summaryText).toContain("Recovered context.");
-    expect(
-      mockGenerateText.mock.calls.map(([args]) => args.model.modelId),
-    ).toEqual(["model-glm-5.3-flash"]);
-    expect(
-      mockGenerateText.mock.calls[0][0].providerOptions.openrouter,
-    ).toHaveProperty("response_format");
-  });
   it("falls back from cache-aligned DeepSeek tool-call or refusal to tool-less Inference then structured GLM", async () => {
     resolve.mockResolvedValue({
       model: DEEPSEEK_1017,
@@ -694,7 +655,11 @@ describe("default compaction policy pipeline", () => {
     ).toHaveProperty("response_format");
     expect(onDiscardedUsage).toHaveBeenCalledTimes(1);
     expect(attempt.mock.calls.map((c) => [c[0], c[1], c[6]])).toEqual([
-      [DEEPSEEK_1017, "error", { cacheAlignedPrefix: true }],
+      [
+        DEEPSEEK_1017,
+        "error",
+        { cacheAlignedPrefix: true, historyTokens: expect.any(Number) },
+      ],
       ["model-inference-cyber", "error", { cacheAlignedPrefix: false }],
       ["model-glm-5.3-flash", "completed", { cacheAlignedPrefix: false }],
     ]);
@@ -714,10 +679,14 @@ describe("default compaction policy pipeline", () => {
     const hugePrefix: ModelMessage[] = [
       { role: "user", content: "word ".repeat(500_000) },
     ];
+    const history: ModelMessage[] = [
+      ...hugePrefix,
+      { role: "user", content: "Compactable tail" },
+    ];
     const result = await compactModelMessagesInRun({
       compactionPolicy: experiment,
-      modelMessages: [{ role: "user", content: "Compactable tail" }],
-      transcriptModelMessages: [{ role: "user", content: "Compactable tail" }],
+      modelMessages: history,
+      transcriptModelMessages: history,
       subscription: "pro",
       languageModel: mockLanguageModel,
       mode: "agent",
@@ -741,6 +710,12 @@ describe("default compaction policy pipeline", () => {
     expect(result?.summaryText).toContain("## Target & Scope");
     expect(mockGenerateText).toHaveBeenCalledTimes(1);
     const call = mockGenerateText.mock.calls[0][0];
+    // The final user message is the summary instruction, outside the history.
+    const historyTokens = estimateSummaryInputTokens(
+      call.messages.slice(0, -1),
+    );
+    expect(historyTokens).toBeGreaterThan(0);
+    expect(historyTokens).toBeLessThan(estimateSummaryInputTokens(history));
     expect(call.system).toBe("base system");
     expect(call.tools).toBeUndefined();
     expect(call.providerOptions.openrouter.provider).toMatchObject({
@@ -754,7 +729,7 @@ describe("default compaction policy pipeline", () => {
       expect.anything(),
       undefined,
       undefined,
-      { cacheAlignedPrefix: false },
+      { cacheAlignedPrefix: false, historyTokens },
     );
   });
   it.each(["provider", "truncated", "invalid", "empty"])(
@@ -1210,7 +1185,11 @@ describe("default compaction policy pipeline", () => {
     expect(glmInput).not.toContain("uploads.example.test");
     expect(glmInput).toContain("Viewed /home/user/chart.png (image/png)");
     expect(attempt.mock.calls.map((c) => [c[0], c[1], c[6]])).toEqual([
-      [DEEPSEEK_1017, "error", { cacheAlignedPrefix: true }],
+      [
+        DEEPSEEK_1017,
+        "error",
+        { cacheAlignedPrefix: true, historyTokens: expect.any(Number) },
+      ],
       ["model-inference-cyber", "error", { cacheAlignedPrefix: false }],
       ["model-glm-5.3-flash", "completed", { cacheAlignedPrefix: false }],
     ]);
@@ -1976,6 +1955,74 @@ describe("checkAndSummarizeIfNeeded", () => {
       expect(mockSaveChatSummary).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([
+    // The pruned projected send fits, so the unpruned UI estimate cannot
+    // force a blocking startup summary.
+    { case: "authoritative fit", authoritative: true, provider: 0, ran: false },
+    // Without authority the larger UI estimate still triggers as before.
+    { case: "non-authoritative", authoritative: false, provider: 0, ran: true },
+    // Provider-reported input remains evidence of real pressure.
+    {
+      case: "provider over threshold",
+      authoritative: true,
+      provider: 95_000,
+      ran: true,
+    },
+  ])(
+    "gates on an authoritative prepared estimate: $case",
+    async ({ authoritative, provider, ran }) => {
+      // 4 × 30K UI tokens exceed the 90K threshold of a 100K budget.
+      const messages = Array.from({ length: 4 }, (_, index) =>
+        createMessageWithTokens(
+          `ui-${index}`,
+          index % 2 ? "assistant" : "user",
+          30_000,
+        ),
+      );
+      mockGenerateText.mockResolvedValue({
+        finishReason: "stop",
+        text: AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.join("\n(none)\n"),
+      });
+
+      const result = await checkAndSummarizeIfNeeded({
+        uiMessages: messages,
+        subscription: "pro",
+        languageModel: mockLanguageModel,
+        mode: "agent",
+        writer: mockWriter,
+        chatId: "authoritative-projection",
+        providerInputTokens: provider,
+        preparedInputTokens: 60_000,
+        preparedInputTokensAuthoritative: authoritative,
+        maxTokensOverride: 100_000,
+      });
+
+      expect(result.summarizationAttempted).toBe(ran);
+      expect(mockGenerateText).toHaveBeenCalledTimes(ran ? 1 : 0);
+      if (!ran) expect(result.summarizedMessages).toBe(messages);
+    },
+  );
+
+  it("still compacts an oversized authoritative projection", async () => {
+    mockGenerateText.mockResolvedValue({
+      finishReason: "stop",
+      text: AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.join("\n(none)\n"),
+    });
+    const result = await checkAndSummarizeIfNeeded({
+      uiMessages: fourMessages,
+      subscription: "pro",
+      languageModel: mockLanguageModel,
+      mode: "agent",
+      writer: mockWriter,
+      chatId: "authoritative-oversized",
+      preparedInputTokens: 110_000,
+      preparedInputTokensAuthoritative: true,
+      maxTokensOverride: 100_000,
+    });
+    expect(result.needsSummarization).toBe(true);
+    expect(mockSaveChatSummary).toHaveBeenCalledTimes(1);
+  });
 
   it("preserves history when prepared-input pressure cannot be compacted", async () => {
     mockGenerateText.mockRejectedValue(new Error("Summary unavailable"));

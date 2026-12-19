@@ -1,15 +1,18 @@
 import {
-  exposePreparedCompaction,
-  getPreparedCompactionVariant,
-  getPreparationPolicy,
+  reportPreparedCompactionStart,
+  exposePreparedPrompt,
+  isPreparedCompactionEnabled,
+  getPreparedPromptVariant,
   reportPreparedCompaction,
 } from "../prepared-compaction";
 import {
+  getPostHogBooleanFlagDecisionForUser,
   getPostHogFeatureFlagVariantForUser,
   phLogger,
 } from "@/lib/posthog/server";
 
 jest.mock("@/lib/posthog/server", () => ({
+  getPostHogBooleanFlagDecisionForUser: jest.fn(),
   getPostHogFeatureFlagVariantForUser: jest.fn(),
   phLogger: { event: jest.fn() },
 }));
@@ -19,44 +22,50 @@ const capture = jest.mocked(phLogger.event);
 const opportunity = {
   userId: "sample",
   runId: "run",
-  variant: "prepared",
   blockingMs: 0,
   required: false,
 } as const;
 
 beforeEach(() => jest.clearAllMocks());
 
-it("keeps unsupported assignments and non-paying users out of the experiment", async () => {
-  assignment.mockResolvedValue("prepared");
-  expect(await getPreparedCompactionVariant("sample", "free")).toBeUndefined();
-  expect(assignment).not.toHaveBeenCalled();
-  assignment.mockResolvedValue("unexpected");
-  expect(await getPreparedCompactionVariant("sample", "pro")).toBeUndefined();
-  expect(capture).not.toHaveBeenCalled();
+const enabled = jest.mocked(getPostHogBooleanFlagDecisionForUser);
+
+it("rejects anonymous and unpaid runs before checking the switch", async () => {
+  enabled.mockResolvedValue(true);
+  expect(await isPreparedCompactionEnabled("", "pro")).toBe(false);
+  expect(await isPreparedCompactionEnabled("sample", "free")).toBe(false);
+  expect(enabled).not.toHaveBeenCalled();
 });
 
-it.each(["control", "prepared"] as const)(
-  "attributes %s only at an actual opportunity",
-  async (variant) => {
-    assignment.mockResolvedValue(variant);
-    expect(await getPreparedCompactionVariant("sample", "pro")).toBe(variant);
-    expect(assignment).toHaveBeenCalledWith(
-      "agent-prepared-compaction-v2",
+it.each(["pro", "pro-plus", "ultra", "team"])(
+  "admits %s without assigning a preparation variant",
+  async (plan) => {
+    enabled.mockResolvedValue(true);
+    expect(await isPreparedCompactionEnabled("sample", plan)).toBe(true);
+    expect(enabled).toHaveBeenCalledWith(
+      "agent-prepared-compaction-enabled",
       "sample",
-      expect.objectContaining({ sendFeatureFlagEvents: false }),
+      { subscription: plan, subscription_tier: plan },
+      { sendFeatureFlagEvents: false },
     );
+    expect(assignment).not.toHaveBeenCalled();
     expect(capture).not.toHaveBeenCalled();
-    exposePreparedCompaction("sample", variant, "run");
-    expect(capture).toHaveBeenCalledWith(
-      "$experiment_exposure",
-      expect.objectContaining({
-        $feature_flag: "agent-prepared-compaction-v2",
-        $feature_flag_response: variant,
-        compaction_run_id: "run",
-      }),
-    );
   },
 );
+
+it.each([false, null])(
+  "keeps on-demand when the switch returns %s",
+  async (decision) => {
+    enabled.mockResolvedValue(decision);
+    expect(await isPreparedCompactionEnabled("sample", "pro")).toBe(false);
+    expect(capture).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps on-demand if switch initialization rejects", async () => {
+  enabled.mockRejectedValueOnce(new Error("unavailable"));
+  expect(await isPreparedCompactionEnabled("sample", "pro")).toBe(false);
+});
 
 it("separates discarded spend from adopted charges and unreported cancellations", () => {
   const usage = {
@@ -84,43 +93,126 @@ it("separates discarded spend from adopted charges and unreported cancellations"
   expect(JSON.stringify(receipts)).not.toContain("private-id");
 });
 
-it("counts a deferred opportunity once per flag and distinguishes no request from missing usage", async () => {
-  assignment.mockResolvedValueOnce("predictive");
-  const policy = await getPreparationPolicy("sample", "pro");
+it("assigns the checkpoint instruction silently and attributes it only when the caller says it started", async () => {
+  assignment.mockResolvedValueOnce("concise").mockResolvedValueOnce("other");
+  expect(await getPreparedPromptVariant("sample", "pro")).toBe("concise");
+  expect(await getPreparedPromptVariant("sample", "pro")).toBeUndefined();
   expect(assignment).toHaveBeenCalledWith(
-    "agent-prepared-compaction-v3",
+    "agent-prepared-brief-v1",
     "sample",
     expect.objectContaining({ sendFeatureFlagEvents: false }),
   );
   expect(capture).not.toHaveBeenCalled();
-  exposePreparedCompaction("sample", "prepared", "run", policy);
-  expect(
-    capture.mock.calls.map(([event, props]) => [
-      event,
-      props?.$feature_flag,
-      props?.$feature_flag_response,
-    ]),
-  ).toEqual([
-    ["$experiment_exposure", "agent-prepared-compaction-v2", "prepared"],
-    ["$experiment_exposure", "agent-prepared-compaction-v3", "predictive"],
-  ]);
-  reportPreparedCompaction({ ...opportunity, policy, outcome: "skipped" });
+
+  reportPreparedCompactionStart("sample", "run", "concise");
+  exposePreparedPrompt("sample", "concise", "run");
   reportPreparedCompaction({
     ...opportunity,
-    policy,
-    outcome: "timeout",
-    required: true,
+    promptVariant: "concise",
+    outcome: "adopted",
   });
-  expect(
-    capture.mock.calls
-      .slice(2)
-      .map(([, props]) => [
-        props?.preparation_policy,
-        props?.preparation_started,
-        props?.discarded_cost_dollars,
-      ]),
-  ).toEqual([
-    ["predictive", false, 0],
-    ["predictive", true, null],
+  expect(capture.mock.calls.map(([event]) => event)).toEqual([
+    "agent_prepared_compaction_started",
+    "$experiment_exposure",
+    "agent_prepared_compaction_outcome",
   ]);
+  const [start, exposure, receipt] = capture.mock.calls;
+  for (const event of [start, receipt]) {
+    expect(event[1]).toMatchObject({
+      compaction_run_id: "run",
+      prepared_prompt_variant: "concise",
+    });
+  }
+  expect(exposure[1]).toMatchObject({
+    $feature_flag: "agent-prepared-brief-v1",
+    $feature_flag_response: "concise",
+    compaction_run_id: "run",
+  });
+  expect(receipt[1]).toHaveProperty(
+    ["$feature/agent-prepared-brief-v1"],
+    "concise",
+  );
+  expect(JSON.stringify(capture.mock.calls)).not.toContain(
+    "agent-prepared-compaction-v",
+  );
+});
+
+it("reports unassigned work without labeling it as prompt control", () => {
+  reportPreparedCompactionStart("sample", "run");
+  reportPreparedCompaction({ ...opportunity, outcome: "unused" });
+  expect(capture).toHaveBeenCalledTimes(2);
+  for (const [, props] of capture.mock.calls) {
+    expect(props).not.toHaveProperty("prepared_prompt_variant");
+    expect(props).not.toHaveProperty("$feature/agent-prepared-brief-v1");
+  }
+});
+
+it("flushes each start batch once and every outcome promptly", () => {
+  // Assigned: the exposure sends the start queued immediately before it.
+  reportPreparedCompactionStart("sample", "run", "concise");
+  exposePreparedPrompt("sample", "concise", "run");
+  // Unassigned: there is no exposure, so the start flushes itself.
+  reportPreparedCompactionStart("sample", "run");
+  reportPreparedCompaction({ ...opportunity, outcome: "unused" });
+  expect(
+    capture.mock.calls.map(([event, , options]) => [event, options?.flush]),
+  ).toEqual([
+    ["agent_prepared_compaction_started", false],
+    ["$experiment_exposure", true],
+    ["agent_prepared_compaction_started", true],
+    ["agent_prepared_compaction_outcome", true],
+  ]);
+});
+
+it("reports a provider timeout source only on a confirmed deadline", () => {
+  reportPreparedCompaction({
+    ...opportunity,
+    outcome: "failed",
+    required: true,
+    timeoutSource: "provider",
+  });
+  reportPreparedCompaction({ ...opportunity, outcome: "failed" });
+  const [timedOut, failed] = capture.mock.calls.map(([, props]) => props);
+  expect(timedOut).toMatchObject({
+    outcome: "failed",
+    timeout_source: "provider",
+  });
+  expect(timedOut).not.toHaveProperty("preparation_policy");
+  expect(failed).not.toHaveProperty("timeout_source");
+});
+
+it("reports a failed preparation's closed reason and heading count only where they apply", () => {
+  reportPreparedCompaction({
+    ...opportunity,
+    outcome: "failed",
+    failureReason: "missing_sections",
+    missingHeadingCount: 2,
+  });
+  reportPreparedCompaction({
+    ...opportunity,
+    outcome: "failed",
+    failureReason: "stream_error",
+    missingHeadingCount: 2,
+  });
+  reportPreparedCompaction({
+    ...opportunity,
+    outcome: "stale",
+    failureReason: "missing_sections",
+    missingHeadingCount: 2,
+  });
+  reportPreparedCompaction({ ...opportunity, outcome: "unused" });
+  const [missing, stream, stale, unused] = capture.mock.calls.map(
+    ([, props]) => props,
+  );
+  expect(missing).toMatchObject({
+    outcome: "failed",
+    failure_reason: "missing_sections",
+    missing_heading_count: 2,
+  });
+  expect(stream).toMatchObject({ failure_reason: "stream_error" });
+  expect(stream).not.toHaveProperty("missing_heading_count");
+  for (const props of [stale, unused]) {
+    expect(props).not.toHaveProperty("failure_reason");
+    expect(props).not.toHaveProperty("missing_heading_count");
+  }
 });

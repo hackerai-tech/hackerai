@@ -9,7 +9,7 @@ import {
   jest,
 } from "@jest/globals";
 import { render, waitFor } from "@testing-library/react";
-import { useLayoutEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
 import {
   createPostHogIdentitySignature,
   POSTHOG_IDENTITY_SIGNATURE_STORAGE_KEY,
@@ -1827,6 +1827,135 @@ describe("X referral consent and identity continuity", () => {
       posthog.capture.mock.invocationCallOrder[0],
     );
     expect(posthog.identify).not.toHaveBeenCalled();
+  });
+});
+
+describe("checkout recovery email click-through", () => {
+  const { checkoutRecoveryResumeUrl } =
+    require("@/lib/checkout-recovery-mail") as typeof import("@/lib/checkout-recovery-mail");
+  const originalFetch = global.fetch;
+  const fetchMock = jest.fn<typeof fetch>(() =>
+    Promise.resolve({ ok: true } as Response),
+  );
+  const sentProperties = (call = 0) =>
+    JSON.parse(String(fetchMock.mock.calls[call][1]?.body)).batch[0].properties;
+  const landFromEmail = (plan: string) => {
+    const url = new URL(checkoutRecoveryResumeUrl("https://hackerai.co", plan));
+    window.history.replaceState(
+      {},
+      "",
+      `${url.pathname}${url.search}${url.hash}`,
+    );
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue({ ok: true } as Response);
+    global.fetch = fetchMock;
+    sessionStorage.clear();
+    mockUseAuth.mockReturnValue({ user: null });
+    mockGetPostHogClient.mockReturnValue(null);
+    // The SDK never finishes loading: the click must not depend on it.
+    mockLoadPostHogClient.mockReturnValue(new Promise(() => {}));
+    jest.spyOn(document, "referrer", "get").mockReturnValue("");
+    jest.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0");
+  });
+  afterEach(() => {
+    global.fetch = originalFetch;
+    jest.restoreAllMocks();
+    window.history.replaceState({}, "", "/");
+  });
+
+  it("sends a signed-out Team arrival before a child sign-in redirect, without the SDK", () => {
+    landFromEmail("team-yearly-plan");
+    let fetchesAtRedirect = -1;
+    // Like HomePageClient: a passive effect leaves for sign-in immediately.
+    function SignInRedirect() {
+      useEffect(() => {
+        fetchesAtRedirect = fetchMock.mock.calls.length;
+        window.history.replaceState({}, "", "/signup?intent=pricing");
+      }, []);
+      return null;
+    }
+    render(
+      <PostHogProvider analyticsAllowed>
+        <SignInRedirect />
+      </PostHogProvider>,
+    );
+
+    expect(fetchesAtRedirect).toBe(1);
+    expect(mockLoadPostHogClient).not.toHaveBeenCalled();
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://us.i.posthog.com/i/v0/e/");
+    expect(init).toMatchObject({
+      method: "POST",
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      redirect: "error",
+      keepalive: true,
+    });
+    expect(sentProperties()).toEqual({
+      token: "phc_test",
+      distinct_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      recovery_plan_scope: "team",
+      recovery_click_version: 1,
+      $process_person_profile: false,
+      $geoip_disable: true,
+    });
+  });
+
+  it("sends nothing without consent, touches no click storage, and does not replay after navigating away", () => {
+    landFromEmail("pro-monthly-plan");
+    const getItem = jest.spyOn(Storage.prototype, "getItem");
+    const setItem = jest.spyOn(Storage.prototype, "setItem");
+    const view = render(
+      <PostHogProvider analyticsAllowed={false}>content</PostHogProvider>,
+    );
+    const clickKeys = [...getItem.mock.calls, ...setItem.mock.calls].filter(
+      ([key]) => key.includes("checkout-recovery"),
+    );
+    expect(clickKeys).toEqual([]);
+
+    window.history.replaceState({}, "", "/c/next-chat");
+    view.rerender(<PostHogProvider analyticsAllowed>content</PostHogProvider>);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("sends a signed-in arrival once with the account id across rerender and same-tab reload", () => {
+    landFromEmail("pro-monthly-plan");
+    mockUseAuth.mockReturnValue({ user: { id: "recovery-member" } });
+    const view = render(
+      <PostHogProvider analyticsAllowed>content</PostHogProvider>,
+    );
+    view.rerender(<PostHogProvider analyticsAllowed>other</PostHogProvider>);
+    view.unmount();
+    render(<PostHogProvider analyticsAllowed>content</PostHogProvider>);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sentProperties()).toMatchObject({
+      distinct_id: "recovery-member",
+      recovery_plan_scope: "individual",
+    });
+  });
+
+  it("does not throw or resend after sign-in when storage is blocked and fetch fails", () => {
+    landFromEmail("pro-monthly-plan");
+    for (const method of ["getItem", "setItem", "removeItem"] as const)
+      jest.spyOn(Storage.prototype, method).mockImplementation(() => {
+        throw new Error("SecurityError");
+      });
+    fetchMock.mockImplementation(() => {
+      throw new TypeError("blocked");
+    });
+    const view = render(
+      <PostHogProvider analyticsAllowed>content</PostHogProvider>,
+    );
+    mockUseAuth.mockReturnValue({ user: { id: "recovery-signup" } });
+    view.rerender(<PostHogProvider analyticsAllowed>content</PostHogProvider>);
+
+    expect(view.container.textContent).toBe("content");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 

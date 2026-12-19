@@ -7,6 +7,7 @@ import {
 import { recordTerminalMaintenance } from "@/lib/centrifugo/terminal-maintenance-metrics";
 import {
   LocalFileRequestError,
+  markDesktopStopUnconfirmed,
   NativePathResolutionError,
 } from "../local-sandbox-errors";
 import { DesktopFileBridgeError } from "@/lib/centrifugo/desktop-file-errors";
@@ -150,6 +151,62 @@ test("attributes UTF-8 record writes, recovery reads and Windows retention reads
   ]) {
     expect(serialized).not.toContain(privateValue);
   }
+});
+
+test("a Desktop stop refusal withdraws queued reads from only its own scan", async () => {
+  const busy = fixture(true);
+  const stopped = fixture(true);
+  for (let i = 0; i < 4; i++) {
+    const session = i.toString().padStart(8, "0");
+    if (i < 3) await busy.store.save({ ...busy.record, session });
+    await stopped.store.save({ ...stopped.record, session });
+  }
+
+  // Leave exactly one retention slot free. Even peers in the same batch
+  // must not start after the first read returns the relay's marked refusal.
+  let release!: () => void;
+  let ready!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const occupied = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  let started = 0;
+  busy.sandbox.files.read.mockImplementation(async (path: string) => {
+    if (++started === 3) ready();
+    await pending;
+    return busy.files.get(path);
+  });
+  const otherScan = busy.store.prune();
+  await occupied;
+  const controller = new AbortController();
+  stopped.sandbox.files.read.mockRejectedValue(
+    markDesktopStopUnconfirmed(
+      new NativePathResolutionError("command_failed", {
+        commandId: randomUUID(),
+        receiverMode: "desktop_shared",
+      }),
+    ),
+  );
+  try {
+    await stopped.store.prune(controller.signal);
+    expect(controller.signal.aborted).toBe(false);
+    expect(stopped.sandbox.files.read).toHaveBeenCalledTimes(1);
+    expect(stopped.sandbox.files.remove).not.toHaveBeenCalled();
+    expect(events("retention_read")).toHaveLength(1);
+    expect(events("prune_fallback").map((s) => s.labels.outcome)).toEqual([
+      "incomplete",
+    ]);
+  } finally {
+    release();
+    await otherScan;
+  }
+  expect(events("retention_read")).toHaveLength(4);
+  expect(events("prune_fallback").map((s) => s.labels.outcome)).toEqual([
+    "incomplete",
+    "success",
+  ]);
 });
 
 test("counts returned rejected payloads and write attempts on failure, without claiming missing reads transferred bytes", async () => {

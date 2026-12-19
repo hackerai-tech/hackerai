@@ -5,18 +5,22 @@ import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import {
   HEALTHY_BILLING_FOCUS_THROTTLE_MS,
+  hasActiveBillingRecoveryIssue,
   useChatBillingRecoveryStatus,
 } from "@/app/hooks/useBillingRecoveryStatus";
 import {
   parseEntitlements,
   resolveSubscriptionTier,
 } from "@/lib/auth/entitlements";
+import type { SubscriptionCancellationStatus } from "@/lib/billing/api-types";
 import { getEarlyRenewalNotice } from "@/lib/billing/early-renewal-notice";
 import { BillingRecoveryPanel } from "./BillingRecoveryPanel";
+import { PendingUltraUpgradeNotice } from "./PendingUltraUpgradeNotice";
 
 /** Checks healthy billing at most once per 30 minutes on entry/focus; active payment issues refresh promptly. */
 const STATUS_MIN_INTERVAL_MS = HEALTHY_BILLING_FOCUS_THROTTLE_MS;
 const HIDDEN_KEY_PREFIX = "hackerai:early-renewal-notice:hidden:";
+const ULTRA_HIDDEN_KEY_PREFIX = "hackerai:ultra-upgrade-notice:hidden:";
 
 function isHidden(key: string) {
   try {
@@ -69,6 +73,49 @@ export function EarlyRenewalPaymentNotice({
     () => new Set(),
   );
 
+  const hide = (key: string) => {
+    // Hidden for this tab session only; the next app entry shows it again.
+    try {
+      window.sessionStorage.setItem(key, "1");
+    } catch {}
+    setHiddenKeys((keys) => new Set(keys).add(key));
+  };
+
+  // A pending personal Ultra upgrade, shown even under quota pressure since
+  // paying it is the way out. Any renewal problem takes precedence.
+  const status: SubscriptionCancellationStatus | undefined = data;
+  const ultra =
+    eligible &&
+    !team &&
+    (subscription === "pro" || subscription === "pro-plus") &&
+    !hasActiveBillingRecoveryIssue(status)
+      ? status?.pendingUltraUpgrade
+      : undefined;
+  if (ultra && scopeKey) {
+    const offerKey = `${scopeKey}:${ultra.invoiceId}`;
+    const ultraHiddenKey = `${ULTRA_HIDDEN_KEY_PREFIX}${offerKey}`;
+    if (
+      hiddenKeys.has(offerKey) ||
+      hiddenKeys.has(ultraHiddenKey) ||
+      isHidden(ultraHiddenKey)
+    )
+      return null;
+    return (
+      <PendingUltraUpgradeNotice
+        // A new account, organization or invoice starts with no in-flight action.
+        key={offerKey}
+        offer={ultra}
+        actionDisabled={actionDisabled}
+        onDismiss={() => hide(ultraHiddenKey)}
+        onStale={() => {
+          // Withdrawn for this page until a fresh lookup offers another invoice.
+          setHiddenKeys((keys) => new Set(keys).add(offerKey));
+          void checkFresh().catch(() => {});
+        }}
+      />
+    );
+  }
+
   const notice = eligible ? getEarlyRenewalNotice(data) : null;
   if (!notice || !data || !scopeKey || suppressed) return null;
   const hiddenKey = `${HIDDEN_KEY_PREFIX}${scopeKey}:${notice.invoiceId}`;
@@ -88,13 +135,7 @@ export function EarlyRenewalPaymentNotice({
       actionDisabled={actionDisabled}
       scopeKey={scopeKey}
       onCheck={() => checkFresh()}
-      onDismiss={() => {
-        // Hidden for this tab session only; the next app entry shows it again.
-        try {
-          window.sessionStorage.setItem(hiddenKey, "1");
-        } catch {}
-        setHiddenKeys((keys) => new Set(keys).add(hiddenKey));
-      }}
+      onDismiss={() => hide(hiddenKey)}
     />
   );
 }

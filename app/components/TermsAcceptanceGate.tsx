@@ -59,8 +59,9 @@ function ConfirmationRow({
 }
 
 /**
- * Blocks the app until the account accepts the current Terms: two required
- * confirmations for a new account, one click after a Terms update.
+ * Blocks the app until the account accepts the current Terms: one required
+ * confirmation covering the policies and authorized testing for a new account,
+ * one click after a Terms update.
  */
 export function TermsAcceptanceGate({
   kind,
@@ -72,13 +73,13 @@ export function TermsAcceptanceGate({
   ) => Promise<TermsAcceptanceOutcome>;
 }) {
   const { user } = useAuth();
-  const [agreedToTerms, setAgreedToTerms] = useState(false);
-  const [authorizedTesting, setAuthorizedTesting] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [failed, setFailed] = useState(false);
   const shownAtRef = useRef(0);
   const isNewAccount = kind === "new_account";
-  const canContinue = isNewAccount ? agreedToTerms && authorizedTesting : true;
+  const canContinue = !isNewAccount || confirmed;
+
   useEffect(() => {
     shownAtRef.current = Date.now();
     // Analytics may still be initializing right after sign-in.
@@ -104,7 +105,7 @@ export function TermsAcceptanceGate({
     setSubmitting(true);
     setFailed(false);
     try {
-      const outcome = await onAccept(isNewAccount && authorizedTesting);
+      const outcome = await onAccept(isNewAccount && confirmed);
       if (outcome !== "accepted") return;
       captureAuthenticatedEvent("terms_gate_accepted", {
         terms_acceptance_kind: kind,
@@ -145,24 +146,13 @@ export function TermsAcceptanceGate({
         </div>
 
         {isNewAccount ? (
-          <div className="flex flex-col gap-2.5">
-            <ConfirmationRow
-              checked={agreedToTerms}
-              onChange={setAgreedToTerms}
-            >
-              I agree to the{" "}
-              <PolicyLink href="/terms-of-service">Terms of Service</PolicyLink>{" "}
-              and <PolicyLink href="/privacy-policy">Privacy Policy</PolicyLink>
-              .
-            </ConfirmationRow>
-            <ConfirmationRow
-              checked={authorizedTesting}
-              onChange={setAuthorizedTesting}
-            >
-              I&apos;ll only test systems I own or have written permission to
-              test.
-            </ConfirmationRow>
-          </div>
+          <ConfirmationRow checked={confirmed} onChange={setConfirmed}>
+            I agree to the{" "}
+            <PolicyLink href="/terms-of-service">Terms of Service</PolicyLink>{" "}
+            and <PolicyLink href="/privacy-policy">Privacy Policy</PolicyLink>,
+            and confirm that I&rsquo;ll only test systems I own or have written
+            permission to test.
+          </ConfirmationRow>
         ) : (
           <div className="border-border flex flex-col gap-3.5 rounded-xl border p-5 text-[15px] leading-[22px]">
             {TERMS_UPDATE.changes.length > 0 && (
@@ -192,7 +182,7 @@ export function TermsAcceptanceGate({
             disabled={!canContinue || submitting}
             onClick={handleContinue}
           >
-            {isNewAccount ? "Continue" : "Agree and continue"}
+            Agree and continue
           </Button>
           {failed && (
             <p role="alert" className="text-destructive text-center text-sm">

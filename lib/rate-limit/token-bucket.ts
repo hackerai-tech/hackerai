@@ -1,4 +1,5 @@
 import {
+  INFERENCE_CYBER_FALLBACK_MODEL_ID,
   INFERENCE_CYBER_MODEL_ID,
   INFERENCE_CYBER_MODEL_KEY,
   INFERENCE_CYBER_PRICING,
@@ -43,6 +44,7 @@ import {
 } from "@/lib/limit-pressure";
 import { isUserRateLimitKey } from "./key-cleanup";
 import {
+  getMaxMonthlyCredits,
   MONTHLY_CREDITS,
   NORMAL_USAGE_MULTIPLIER,
   POINTS_PER_DOLLAR,
@@ -52,6 +54,7 @@ import {
 
 export { isUserRateLimitKey } from "./key-cleanup";
 export {
+  getMaxMonthlyCredits,
   NORMAL_USAGE_MULTIPLIER,
   POINTS_PER_DOLLAR,
   EXTRA_USAGE_REQUEST_MULTIPLIER,
@@ -168,6 +171,7 @@ const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
   [DEEPSEEK_1214_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
   [DEEPSEEK_1214_CANONICAL_SLUG]: DEEPSEEK_V4_1_FLASH_PRICING,
   [INFERENCE_CYBER_MODEL_ID]: INFERENCE_CYBER_PRICING,
+  [INFERENCE_CYBER_FALLBACK_MODEL_ID]: INFERENCE_CYBER_PRICING,
   [INFERENCE_CYBER_MODEL_KEY]: INFERENCE_CYBER_PRICING,
   // Grok 4.6 shares the $2/$6 base rate, with a 2x tier from 200k prompt
   // tokens handled by getModelPricing when the input size is available.
@@ -655,11 +659,14 @@ export const getMonthlyBucketKey = (userId: string, tier: SubscriptionTier) =>
   `usage:monthly:${userId}:${tier}`;
 
 const normalizeCycleAllocation = (
+  defaultAllocation: number,
   tierMax: number,
   requestedAllocation?: number,
 ): number => {
   const normalized = finiteNonNegativePoints(requestedAllocation);
-  return normalized === null ? tierMax : Math.min(tierMax, normalized);
+  return normalized === null
+    ? defaultAllocation
+    : Math.min(tierMax, normalized);
 };
 
 const getStoredCycleAllocation = async (
@@ -695,9 +702,10 @@ local key = KEYS[1]
 local requestedAllocation = tonumber(ARGV[1])
 local tierMax = tonumber(ARGV[2])
 local targetRefilledAt = tonumber(ARGV[3])
+local defaultAllocation = tonumber(ARGV[4]) or tierMax
 
-local currentTokens = tonumber(redis.call("HGET", key, "tokens")) or tierMax
-local previousAllocation = tonumber(redis.call("HGET", key, "cycleAllocation")) or tierMax
+local currentTokens = tonumber(redis.call("HGET", key, "tokens")) or defaultAllocation
+local previousAllocation = tonumber(redis.call("HGET", key, "cycleAllocation")) or defaultAllocation
 local targetAllocation = math.min(previousAllocation, requestedAllocation)
 local previousRemaining = math.max(0, math.min(previousAllocation, currentTokens))
 local previousOffset = tonumber(redis.call("HGET", key, "tierChangeConsumedOffset")) or 0
@@ -746,6 +754,7 @@ local nowMs = tonumber(ARGV[3])
 local expireSeconds = tonumber(ARGV[4])
 local subscriptionId = ARGV[5]
 local invoiceId = ARGV[6]
+local defaultAllocation = tonumber(ARGV[7]) or tierMax
 
 local existingTransitionType = redis.call("HGET", bucketKey, "billingTransitionType")
 local existingTransitionAtMs = tonumber(redis.call("HGET", bucketKey, "billingTransitionAtMs"))
@@ -768,7 +777,7 @@ end
 local bucketExists = redis.call("EXISTS", bucketKey) == 1
 local allocation = tonumber(redis.call("HGET", bucketKey, "cycleAllocation"))
 if not allocation then
-  allocation = bucketExists and tierMax or 0
+  allocation = bucketExists and defaultAllocation or 0
 end
 allocation = math.max(0, math.min(tierMax, allocation))
 local remaining = math.max(0, math.min(allocation, currentTokens))
@@ -886,6 +895,7 @@ local replacedPeriodEndMs = tonumber(ARGV[4])
 local interval = tonumber(ARGV[5])
 local nextAllocation = tonumber(ARGV[6])
 local tierMax = tonumber(ARGV[7])
+local defaultAllocation = tonumber(ARGV[8]) or tierMax
 
 local function recordPaidTransition()
   redis.call(
@@ -934,6 +944,7 @@ end
 
 if periodEnd ~= replacedPeriodEndMs then
   local startedAt = tonumber(redis.call("HGET", bucketKey, "cycleStartedAt"))
+  local storedTierMax = tonumber(redis.call("HGET", bucketKey, "cycleTierMax"))
   local migrated = migrationReceiptKey
     and redis.call("EXISTS", migrationReceiptKey) == 1
     and not transitionType
@@ -941,7 +952,7 @@ if periodEnd ~= replacedPeriodEndMs then
     and not existingInvoiceId
     and not existingTransitionAtMs
     and redis.call("HEXISTS", bucketKey, "tierChangeConsumedOffset") == 1
-    and tonumber(redis.call("HGET", bucketKey, "cycleTierMax")) == tierMax
+    and (storedTierMax == tierMax or storedTierMax == defaultAllocation)
     and startedAt
     and startedAt <= transitionAtMs
     and startedAt < periodEnd
@@ -1011,9 +1022,11 @@ const createRateLimiter = (
   subscription: SubscriptionTier,
 ) => {
   const { monthly: monthlyLimit } = getBudgetLimits(subscription);
+  const maxMonthlyLimit = getMaxMonthlyCredits(subscription);
 
   return {
     monthlyLimit,
+    maxMonthlyLimit,
     monthly: {
       limiter: {
         limit: (
@@ -1027,6 +1040,7 @@ const createRateLimiter = (
             options?.rate ?? 1,
             Date.now(),
             options?.allowPartial ?? false,
+            maxMonthlyLimit,
           ),
       },
       key: `${userId}:${subscription}`,
@@ -1077,7 +1091,7 @@ export const checkTokenBucketLimit = async (
       organizationId &&
       !(await redis.exists(getMonthlyBucketKey(userId, "team")));
 
-    const { monthly, monthlyLimit } = createRateLimiter(
+    const { monthly, monthlyLimit, maxMonthlyLimit } = createRateLimiter(
       redis,
       userId,
       subscription,
@@ -1205,7 +1219,7 @@ export const checkTokenBucketLimit = async (
     const enforcedCycleAllocation = await enforceStoredCycleAllocation(
       redis,
       monthlyStorageKey,
-      monthlyLimit,
+      maxMonthlyLimit,
     );
     if (enforcedCycleAllocation) {
       effectiveMonthlyLimit = enforcedCycleAllocation.allocation;
@@ -1844,7 +1858,8 @@ export const freezeRateLimitBucketForDelinquency = async (
   const redis = createRedisClient();
   if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
 
-  const tierMax = MONTHLY_CREDITS[subscription] ?? 0;
+  const defaultAllocation = MONTHLY_CREDITS[subscription] ?? 0;
+  const tierMax = getMaxMonthlyCredits(subscription);
   if (tierMax <= 0) {
     throw new Error(
       `Cannot freeze a delinquency bucket for tier "${subscription}"`,
@@ -1858,7 +1873,7 @@ export const freezeRateLimitBucketForDelinquency = async (
       : nowMs;
   const [outcomeCode, remainingPoints, previousAllocationPoints] =
     await redis.eval<
-      [number, number, number, number, string, string],
+      [number, number, number, number, string, string, number],
       [number, number, number]
     >(
       FREEZE_DELINQUENT_BUCKET_SCRIPT,
@@ -1870,6 +1885,7 @@ export const freezeRateLimitBucketForDelinquency = async (
         BILLING_CREDIT_STATE_TTL_SECONDS,
         transition.subscriptionId,
         transition.invoiceId,
+        defaultAllocation,
       ],
     );
 
@@ -1902,12 +1918,14 @@ export const resetRateLimitBucketAfterPayment = async (
   const redis = createRedisClient();
   if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
 
-  const tierMax = MONTHLY_CREDITS[subscription] ?? 0;
+  const defaultAllocation = MONTHLY_CREDITS[subscription] ?? 0;
+  const tierMax = getMaxMonthlyCredits(subscription);
   if (tierMax <= 0) {
     throw new Error(`Cannot reset a paid bucket for tier "${subscription}"`);
   }
 
   const cycleAllocation = normalizeCycleAllocation(
+    defaultAllocation,
     tierMax,
     cycleAllocationPoints,
   );
@@ -2015,7 +2033,8 @@ export const restoreAnnualAllowanceSchedule = async (
   const redis = createRedisClient();
   if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
 
-  const tierMax = MONTHLY_CREDITS[subscription] ?? 0;
+  const defaultAllocation = MONTHLY_CREDITS[subscription] ?? 0;
+  const tierMax = getMaxMonthlyCredits(subscription);
   if (tierMax <= 0) {
     throw new Error(
       `Cannot restore an annual allowance for tier "${subscription}"`,
@@ -2032,7 +2051,7 @@ export const restoreAnnualAllowanceSchedule = async (
   }
 
   const outcome = await redis.eval<
-    [string, string, number, number, number, number, number],
+    [string, string, number, number, number, number, number, number],
     string
   >(
     RESTORE_ANNUAL_ALLOWANCE_SCHEDULE_SCRIPT,
@@ -2053,8 +2072,13 @@ export const restoreAnnualAllowanceSchedule = async (
       Math.floor(occurredAtMs),
       replacedPeriodEndMs,
       THIRTY_DAYS_SECONDS * 1000,
-      normalizeCycleAllocation(tierMax, transition.cycleAllocationPoints),
+      normalizeCycleAllocation(
+        defaultAllocation,
+        tierMax,
+        transition.cycleAllocationPoints,
+      ),
       tierMax,
+      defaultAllocation,
     ],
   );
   if (!ANNUAL_ALLOWANCE_SCHEDULE_OUTCOMES.has(outcome)) {
@@ -2085,12 +2109,14 @@ export const capCurrentCycleAllocation = async (
   const redis = createRedisClient();
   if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
 
-  const { monthly: tierMax } = getBudgetLimits(subscription);
+  const { monthly: defaultAllocation } = getBudgetLimits(subscription);
+  const tierMax = getMaxMonthlyCredits(subscription);
   if (tierMax <= 0) {
     throw new Error(`Cannot set a cycle allocation for tier "${subscription}"`);
   }
 
   const requestedTargetAllocation = normalizeCycleAllocation(
+    defaultAllocation,
     tierMax,
     requestedAllocation,
   );
@@ -2121,8 +2147,8 @@ export const capCurrentCycleAllocation = async (
     }
     return {
       created: true,
-      previousAllocation: tierMax,
-      previousRemaining: tierMax,
+      previousAllocation: defaultAllocation,
+      previousRemaining: defaultAllocation,
       targetAllocation: requestedTargetAllocation,
       targetRemaining: requestedTargetAllocation,
       pointsRemoved: 0,
@@ -2145,12 +2171,12 @@ export const capCurrentCycleAllocation = async (
     targetRemaining,
     pointsRemoved,
   ] = await redis.eval<
-    [number, number, number],
+    [number, number, number, number],
     [number, number, number, number, number]
   >(
     CAP_CYCLE_ALLOCATION_SCRIPT,
     [monthlyKey],
-    [requestedTargetAllocation, tierMax, targetRefilledAt],
+    [requestedTargetAllocation, tierMax, targetRefilledAt, defaultAllocation],
   );
   if (!periodEndSeconds) {
     await redis.expire(
@@ -2309,6 +2335,9 @@ local ttlSeconds = tonumber(ARGV[4])
 local subscriptionId = ARGV[5]
 local targetTier = ARGV[6]
 local transitionId = ARGV[7]
+local oldDefaultAllocation = tonumber(ARGV[8]) or oldCycleMax
+local oldTierMax = tonumber(ARGV[9]) or oldCycleMax
+if oldTierMax < oldCycleMax then oldTierMax = oldCycleMax end
 
 if redis.call("EXISTS", completedKey) == 1 then
   redis.call("DEL", bucketKey)
@@ -2321,9 +2350,17 @@ if existing then
   return existing
 end
 
-local tokens = tonumber(redis.call("HGET", bucketKey, "tokens")) or oldCycleMax
-local allocation = tonumber(redis.call("HGET", bucketKey, "cycleAllocation")) or oldCycleMax
-allocation = math.max(0, math.min(oldCycleMax, allocation))
+-- Legacy buckets without an explicit cycleAllocation were provisioned at the
+-- fail-closed tier default ($25 for Pro), never at a higher price variant ($29).
+-- An explicitly stored allocation (for example a $29 cycle held after a switch
+-- to annual before its first refill) stays bounded by the tier ceiling so
+-- already-consumed points are not under-counted.
+local missingAllocation = math.min(oldCycleMax, oldDefaultAllocation)
+local storedAllocation = tonumber(redis.call("HGET", bucketKey, "cycleAllocation"))
+local allocation = storedAllocation
+  and math.max(0, math.min(oldTierMax, storedAllocation))
+  or math.max(0, missingAllocation)
+local tokens = tonumber(redis.call("HGET", bucketKey, "tokens")) or allocation
 local remaining = math.max(0, math.min(allocation, tokens))
 local consumedOffset = tonumber(redis.call("HGET", bucketKey, "tierChangeConsumedOffset")) or 0
 local state = cjson.encode({
@@ -2408,6 +2445,7 @@ local expireSeconds = tonumber(ARGV[7])
 local completedTtlSeconds = tonumber(ARGV[8])
 local periodEndMs = tonumber(ARGV[9])
 local carriedConsumed = tonumber(ARGV[10])
+local defaultAllocation = tonumber(ARGV[11]) or tierMax
 
 if redis.call("GET", claimKey) ~= expectedClaim then
   return {0, 0}
@@ -2423,7 +2461,7 @@ local existingAllocation = redis.call("HGET", bucketKey, "cycleAllocation")
 local remaining = desiredRemaining
 local provisionalConsumed = 0
 if existingTokens and not existingAllocation then
-  provisionalConsumed = math.max(0, tierMax - existingTokens)
+  provisionalConsumed = math.max(0, defaultAllocation - existingTokens)
   remaining = math.max(0, desiredRemaining - provisionalConsumed)
 end
 local consumedOffset = math.max(0, carriedConsumed + provisionalConsumed - (allocation - remaining))
@@ -2466,11 +2504,13 @@ export const stashTierChangeBucketState = async (
   const redis = createRedisClient();
   if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
 
-  const oldTierMax = MONTHLY_CREDITS[oldTier] ?? 0;
+  const oldDefaultAllocation = MONTHLY_CREDITS[oldTier] ?? 0;
+  const oldTierMax = getMaxMonthlyCredits(oldTier);
   if (oldTierMax <= 0) {
     throw new Error(`Cannot migrate a bucket from tier "${oldTier}"`);
   }
   const oldCycleMax = normalizeCycleAllocation(
+    oldDefaultAllocation,
     oldTierMax,
     options.oldCycleAllocationPoints,
   );
@@ -2483,7 +2523,7 @@ export const stashTierChangeBucketState = async (
       : Date.now() + THIRTY_DAYS_MS;
   const stashKey = tierChangeStashKey(userId, options.identity.transitionId);
   const raw = await redis.eval<
-    [number, number, string, number, string, string, string],
+    [number, number, string, number, string, string, string, number, number],
     string | null
   >(
     STASH_TIER_CHANGE_BUCKET_SCRIPT,
@@ -2500,6 +2540,8 @@ export const stashTierChangeBucketState = async (
       options.identity.subscriptionId,
       options.identity.targetTier,
       options.identity.transitionId,
+      oldDefaultAllocation,
+      oldTierMax,
     ],
   );
 
@@ -2559,12 +2601,14 @@ const writeMonthlyBucketState = async (
   remainingCredits: number,
   periodEndSeconds?: number,
 ): Promise<void> => {
-  const tierMax = MONTHLY_CREDITS[tier] ?? 0;
+  const defaultAllocation = MONTHLY_CREDITS[tier] ?? 0;
+  const tierMax = getMaxMonthlyCredits(tier);
   if (tierMax <= 0) {
     throw new Error(`Cannot initialize a bucket for tier "${tier}"`);
   }
 
   const normalizedAllocation = normalizeCycleAllocation(
+    defaultAllocation,
     tierMax,
     cycleAllocation,
   );
@@ -2646,8 +2690,10 @@ export const applyProratedTierChangeBucket = async (
   // Never let a delayed proration webhook overwrite a newer renewal bucket.
   if (storedResetAtMs > 0 && storedResetAtMs <= nowMs) return null;
 
-  const tierMax = MONTHLY_CREDITS[newTier] ?? 0;
+  const defaultAllocation = MONTHLY_CREDITS[newTier] ?? 0;
+  const tierMax = getMaxMonthlyCredits(newTier);
   const newCycleMax = normalizeCycleAllocation(
+    defaultAllocation,
     tierMax,
     options.cycleAllocationPoints,
   );
@@ -2684,6 +2730,7 @@ export const applyProratedTierChangeBucket = async (
       number,
       number,
       number,
+      number,
     ],
     [number, number]
   >(
@@ -2707,6 +2754,7 @@ export const applyProratedTierChangeBucket = async (
         ? periodEndSeconds * 1000
         : 0,
       credits.consumedCredits,
+      defaultAllocation,
     ],
   );
   if (applied !== 1) return null;
@@ -2740,10 +2788,15 @@ export const initProratedBucket = async (
   const redis = createRedisClient();
   if (!redis) return;
 
-  const newTierMax = MONTHLY_CREDITS[newTier] ?? 0;
+  const defaultAllocation = MONTHLY_CREDITS[newTier] ?? 0;
+  const newTierMax = getMaxMonthlyCredits(newTier);
   if (newTierMax === 0) return;
 
-  const cycleMax = normalizeCycleAllocation(newTierMax, cycleAllocationPoints);
+  const cycleMax = normalizeCycleAllocation(
+    defaultAllocation,
+    newTierMax,
+    cycleAllocationPoints,
+  );
   const normalizedRatio = Number.isFinite(proratedRatio)
     ? Math.max(0, Math.min(1, proratedRatio))
     : 0;

@@ -1,3 +1,4 @@
+import { isValidTokenCount } from "@/lib/token-usage";
 import { hasMeaningfulToolInput } from "@/lib/chat/tool-abort-utils";
 import {
   DEEPSEEK_1017_MODEL_KEY,
@@ -142,13 +143,37 @@ const hasDurableAssistantPart = (parts: unknown[]): boolean =>
     return isCompletedToolPart(part);
   });
 
-export const getProviderOutputDiagnostics = (parts: unknown[]) => ({
-  part_count: parts.length,
-  completed_tool_count: parts.filter(isCompletedToolPart).length,
-  has_durable_output: hasDurableAssistantPart(parts),
-  has_step_boundary: parts.some((part) => getPartType(part) === "step-start"),
-  uncertain_tool_outcome: hasUncertainProviderToolOutcome(parts),
-});
+// Describe only the first blocker in message order. A missing result does
+// not establish whether the tool ran.
+const firstUncertainToolState = (parts: unknown[]) => {
+  for (const part of parts) {
+    const reason = uncertainToolReason(part);
+    if (!reason) continue;
+    if (reason === "execution_unknown") return reason;
+    switch (getPartState(part)) {
+      case "input-available":
+        return "input_available";
+      case "input-streaming":
+        return "input_streaming";
+      case "approval-requested":
+        return "approval_requested";
+      default:
+        return "other_incomplete";
+    }
+  }
+};
+
+export const getProviderOutputDiagnostics = (parts: unknown[]) => {
+  const first = firstUncertainToolState(parts);
+  return {
+    part_count: parts.length,
+    completed_tool_count: parts.filter(isCompletedToolPart).length,
+    has_durable_output: hasDurableAssistantPart(parts),
+    has_step_boundary: parts.some((part) => getPartType(part) === "step-start"),
+    uncertain_tool_outcome: first !== undefined,
+    ...(first && { first_uncertain_tool_state_v1: first }),
+  };
+};
 
 /** Shared eligibility and skip reason so telemetry cannot drift from behavior. */
 export function decideProviderRecovery(options: {
@@ -762,17 +787,93 @@ export const prepareAgentFinishContinuation = (
   return { reason: "announced_next_action", messages };
 };
 
+// SDK usage on the finishing step, including hidden output. Fixed ranges
+// describe volume only, not the active provider limit or remaining budget.
+export function emptyRetryOutputBucket(
+  usage: Record<string, unknown> | undefined,
+) {
+  const tokens =
+    usage == null
+      ? undefined
+      : Object.getOwnPropertyDescriptor(usage, "outputTokens")?.value;
+  if (!isValidTokenCount(tokens)) return "unknown";
+  if (tokens === 0) return "zero";
+  if (tokens < 1_000) return "lt_1k";
+  if (tokens < 8_000) return "lt_8k";
+  if (tokens < 32_000) return "lt_32k";
+  return "gte_32k";
+}
+
+// Compare the SDK's final-step counters only. Some adapters default missing
+// reasoning to zero, so "none" means none attributed by the SDK.
+export function emptyRetryReasoningShare(
+  usage: Record<string, unknown> | undefined,
+) {
+  if (!usage) return "unknown";
+  const output = Object.getOwnPropertyDescriptor(usage, "outputTokens")?.value;
+  const details = Object.getOwnPropertyDescriptor(
+    usage,
+    "outputTokenDetails",
+  )?.value;
+  if (
+    !isValidTokenCount(output) ||
+    !output ||
+    !details ||
+    typeof details !== "object"
+  )
+    return "unknown";
+  const reasoning = Object.getOwnPropertyDescriptor(
+    details,
+    "reasoningTokens",
+  )?.value;
+  if (!isValidTokenCount(reasoning) || reasoning > output) return "unknown";
+  if (reasoning === 0) return "none";
+  return reasoning === output ? "all" : "some";
+}
+
+// A stop classified as empty can still contain tool work or hidden output.
+// Describe only the final assistant, before a synthetic error is appended.
+function emptyRetryShape(assistant: UIMessage | undefined) {
+  if (!assistant) return "no_assistant";
+  if (!assistant.parts?.length) return "no_parts";
+  let shape: "reasoning" | "blank_text" | "metadata_only" = "metadata_only";
+  for (const part of assistant.parts) {
+    const type = getPartType(part);
+    if (type?.startsWith("tool-")) return "tool";
+    if (type === "reasoning") shape = "reasoning";
+    if (type === "text" && shape === "metadata_only") shape = "blank_text";
+  }
+  return shape;
+}
+
+// Use the same uncertainty rules as the initial provider decision. Completed
+// includes tool errors and does not imply that an operation succeeded.
+function emptyRetryToolState(parts: unknown[]) {
+  return (
+    firstUncertainToolState(parts) ??
+    (parts.some(isRestartableInterruptedToolInput)
+      ? "restartable_input"
+      : "completed_only")
+  );
+}
+
 /** Prefer the bounded finish message over generic provider-empty handling. */
 export const classifyAgentRetryFinalization = ({
   messages,
   finishReason,
   finishContinuationAttempted,
   aborted,
+  onTerminalEmpty,
 }: {
   messages: UIMessage[];
   finishReason?: string;
   finishContinuationAttempted: boolean;
   aborted: boolean;
+  onTerminalEmpty?: (
+    shape: ReturnType<typeof emptyRetryShape>,
+    toolState?: ReturnType<typeof emptyRetryToolState>,
+    finalStepHasTool?: boolean,
+  ) => void;
 }): "finish_continuation_limit" | "terminal_empty" | undefined => {
   if (aborted) return undefined;
   if (
@@ -783,9 +884,33 @@ export const classifyAgentRetryFinalization = ({
   const assistant = messages.findLast(
     (message) => message.role === "assistant",
   );
-  return isTerminalEmptyAssistantResponse(assistant?.parts ?? [], finishReason)
-    ? "terminal_empty"
-    : undefined;
+  if (!isTerminalEmptyAssistantResponse(assistant?.parts ?? [], finishReason))
+    return undefined;
+  try {
+    if (onTerminalEmpty) {
+      const shape = emptyRetryShape(assistant);
+      if (shape === "tool" && assistant) {
+        const { parts } = assistant;
+        const toolState = emptyRetryToolState(parts);
+        const lastStep = parts.findLastIndex(
+          (part) => getPartType(part) === "step-start",
+        );
+        // Without a boundary we only know about the assistant as a whole.
+        if (lastStep < 0) onTerminalEmpty(shape, toolState);
+        else
+          onTerminalEmpty(
+            shape,
+            toolState,
+            parts.findLastIndex(isToolPart) > lastStep,
+          );
+      } else {
+        onTerminalEmpty(shape);
+      }
+    }
+  } catch {
+    // Observation must not change the terminal error or permit another retry.
+  }
+  return "terminal_empty";
 };
 
 /** Make the bounded second stop honest in both the live stream and saved chat. */
@@ -816,15 +941,16 @@ export const appendAgentFinishContinuationLimit = (
   writer.write({ type: "text-end", id: textId });
 };
 
+const uncertainToolReason = (part: unknown) => {
+  if (!isToolPart(part)) return;
+  if (hasUnknownExecutionOutcome(part)) return "execution_unknown";
+  if (!isCompletedToolPart(part) && !isRestartableInterruptedToolInput(part))
+    return "incomplete";
+};
+
 /** Unknown tool outcomes require review before automatic provider recovery. */
 export const hasUncertainProviderToolOutcome = (parts: unknown[]): boolean =>
-  parts.some(
-    (part) =>
-      isToolPart(part) &&
-      (hasUnknownExecutionOutcome(part) ||
-        (!isCompletedToolPart(part) &&
-          !isRestartableInterruptedToolInput(part))),
-  );
+  parts.some(uncertainToolReason);
 
 export const PROVIDER_EMPTY_RESPONSE_MESSAGE =
   "The model finished without a usable answer. Any completed tool results remain in this chat, but I could not safely finish the response. Continue this chat to review the work before repeating any action.";
@@ -837,12 +963,26 @@ export const appendProviderEmptyResponseFailure = (
   messageId: string,
   writer: UIMessageStreamWriter,
 ): void => {
+  appendAgentInterruption(messages, messageId, writer, {
+    text: PROVIDER_EMPTY_RESPONSE_MESSAGE,
+    kind: "provider-empty",
+  });
+};
+
+export const appendAgentInterruption = (
+  messages: UIMessage[],
+  messageId: string,
+  writer: UIMessageStreamWriter,
+  { text, kind }: { text: string; kind: "provider-empty" | "budget" },
+): void => {
   const assistant = messages.findLast(
-    (message) => message.role === "assistant",
+    (message) =>
+      message.role === "assistant" &&
+      (kind === "provider-empty" || message.id === messageId),
   );
   const failurePart = {
     type: "text" as const,
-    text: PROVIDER_EMPTY_RESPONSE_MESSAGE,
+    text,
     state: "done" as const,
   };
   if (assistant) {
@@ -867,7 +1007,7 @@ export const appendProviderEmptyResponseFailure = (
   } else {
     messages.push({ id: messageId, role: "assistant", parts: [failurePart] });
   }
-  const textId = `provider-empty-${messageId}`;
+  const textId = `${kind}-${messageId}`;
   writer.write({ type: "text-start", id: textId });
   writer.write({ type: "text-delta", id: textId, delta: failurePart.text });
   writer.write({ type: "text-end", id: textId });

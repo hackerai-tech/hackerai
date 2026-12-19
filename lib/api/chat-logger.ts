@@ -1,13 +1,4 @@
 import {
-  FLASH_SNAPSHOT_FLAG,
-  type FlashExposure,
-} from "@/lib/experiments/deepseek-flash-1214";
-import {
-  DEEPSEEK_1017_SLUG,
-  DEEPSEEK_1214_SLUG,
-  normalizeFlashSnapshot,
-} from "@/lib/experiments/paid-deepseek-1017";
-import {
   AGENT_MODEL_CONTEXT_FLAG,
   type AgentModelContextVariant,
   type AgentModelContextFlag,
@@ -26,9 +17,9 @@ import {
   type AgentResumeTrigger,
 } from "@/lib/chat/manual-agent-resume";
 import {
-  FREE_ASK_DEEPSEEK_1017_KEY,
+  FREE_ASK_DEEPSEEK_1214_KEY,
   FREE_ASK_MODEL_OUTCOME_EVENT,
-} from "@/lib/experiments/free-ask-deepseek-1017";
+} from "@/lib/experiments/free-ask-deepseek-1214";
 import { parseCloudAcquisitionStage } from "@/lib/ai/tools/utils/cloud-acquisition-budget";
 /**
  * Chat Handler Wide Event Logger
@@ -1001,12 +992,14 @@ export function createChatLogger(config: ChatLoggerConfig) {
       const normalizedProviderContext = {
         ...(browserHandoffRead && {
           selected_model: undefined,
-          response_model: undefined,
           requested_model_slug: undefined,
           model_provider_slug: undefined,
         }),
         // Clear response-level attribution inherited from diagnostic context.
         // A previous successful step does not identify this failed call.
+        response_model: nonEmptyString(
+          openRouterMetadata.openrouter_selected_model,
+        ),
         provider_name: attributedProviderName,
         provider_name_source: attributedProviderName
           ? "openrouter_error_metadata"
@@ -1453,6 +1446,7 @@ export function captureToolCalls({
 export type AgentRunOutcome = "success" | "aborted" | "error";
 
 export type AgentAbortSource =
+  | "budget_wrapup"
   | "budget_exhausted"
   | "agent_spend_cap"
   | "elapsed_timeout"
@@ -1470,6 +1464,7 @@ export function resolveAgentAbortSource({
   stoppedDueToAgentRunSpendCap = false,
   stoppedDueToElapsedTimeout = false,
   userStopRequested = false,
+  budgetWrapUp = false,
   requestCancelled = false,
   stopSource,
 }: {
@@ -1478,6 +1473,7 @@ export function resolveAgentAbortSource({
   stoppedDueToAgentRunSpendCap?: boolean;
   stoppedDueToElapsedTimeout?: boolean;
   userStopRequested?: boolean;
+  budgetWrapUp?: boolean;
   requestCancelled?: boolean;
   stopSource?: import("@/lib/chat/agent-stop-signal").AgentStopSignalSource;
 }): AgentAbortSource | undefined {
@@ -1492,11 +1488,11 @@ export function resolveAgentAbortSource({
   if (stopSource === "approval_timeout") return "approval_timeout";
   if (userStopRequested) return "user_stop";
   if (requestCancelled) return "request_cancel";
+  if (budgetWrapUp) return "budget_wrapup";
   return "unknown";
 }
 
 type AgentCompletionAnalyticsArgs = {
-  flashExposure?: FlashExposure;
   agentModelContextVariant?: AgentModelContextVariant;
   agentModelContextFlag?: AgentModelContextFlag;
   cacheHistoryTelemetry?: import("@/lib/analytics/cache-history").CacheHistoryTelemetry;
@@ -1555,6 +1551,8 @@ type AgentCompletionAnalyticsArgs = {
   hadSummarization?: boolean;
   isAutoContinue?: boolean;
   stepLimitTelemetry?: AgentStepLimitTelemetry;
+  budgetFinishAssignment?: boolean | null;
+  budgetFinishResult?: "model" | "fallback";
   experiment?: ExperimentAnalyticsContext;
   upstreamProvider?: string;
   providerErrorProvider?: string;
@@ -1637,6 +1635,8 @@ export function captureAgentRun({
   hadSummarization,
   isAutoContinue,
   stepLimitTelemetry,
+  budgetFinishAssignment,
+  budgetFinishResult,
   experiment,
   upstreamProvider,
   providerErrorProvider,
@@ -1956,6 +1956,10 @@ export function captureAgentRun({
       ...(providerRecoveryServedModel && {
         provider_recovery_served_model: providerRecoveryServedModel,
       }),
+      ...(budgetFinishAssignment !== undefined && {
+        budget_finish_assignment: budgetFinishAssignment ?? "unknown",
+        budget_finish_result: budgetFinishResult,
+      }),
       ...(stepLimitTelemetry && {
         step_limit_telemetry_version: stepLimitTelemetry.version,
         configured_max_steps: stepLimitTelemetry.configuredMaxSteps,
@@ -2009,52 +2013,7 @@ export function captureAgentCompletionAnalytics(
     args.hasResponseContent &&
     !args.stepLimitTelemetry?.stepLimitReached &&
     args.finishReason === "stop";
-  // One terminal receipt per exposed chat request. Never count a tool step,
-  // a utility generation, or an unused provider fallback as another reply.
-  if (args.flashExposure) {
-    const { variant, firstChunkMs } = args.flashExposure;
-    const served = normalizeFlashSnapshot(args.responseModel ?? "");
-    const usage = args.usageMeasurement;
-    const costRecorded =
-      !!usage &&
-      usage.usage_model_records > 0 &&
-      usage.usage_unreported_model_records === 0 &&
-      usage.usage_model_records >= usage.usage_model_calls_started;
-    const id = args.triggerRunId ?? args.responseMessageId;
-    try {
-      posthog?.capture({
-        distinctId: userId,
-        event: "deepseek_flash_response_outcome",
-        properties: {
-          [`$feature/${FLASH_SNAPSHOT_FLAG}`]: variant,
-          ...(id && { $insert_id: `${id}:flash-1214-outcome` }),
-          mode,
-          subscription_tier: subscription,
-          outcome,
-          natural_completion: naturalCompletion,
-          user_stopped: args.abortSource === "user_stop",
-          served_snapshot:
-            served === DEEPSEEK_1214_SLUG
-              ? "1214"
-              : served === DEEPSEEK_1017_SLUG
-                ? "1017"
-                : served
-                  ? "other"
-                  : "unknown",
-          fallback_served: args.fallbackServed,
-          timing_recorded: firstChunkMs !== undefined,
-          first_chunk_ms: firstChunkMs,
-          slow_start: firstChunkMs !== undefined && firstChunkMs > 10_000,
-          cost_recorded: costRecorded,
-          model_cost_usd: usage?.usage_observed_model_cost_dollars,
-          $process_person_profile: false,
-        },
-      });
-    } catch {
-      // Experiment reporting must not interrupt persistence or billing.
-    }
-  }
-  if (args.experiment?.key === FREE_ASK_DEEPSEEK_1017_KEY) {
+  if (args.experiment?.key === FREE_ASK_DEEPSEEK_1214_KEY) {
     try {
       posthog?.capture({
         distinctId: userId,
@@ -2099,7 +2058,7 @@ export function captureAgentCompletionAnalytics(
             args.stepLimitTelemetry?.stepLimitReached ?? false,
           sandbox_type: sandboxInfo?.type,
           sandbox_provider: sandboxInfo?.provider,
-          $insert_id: `${args.experiment.requestId}:free-ask-1017-outcome`,
+          $insert_id: `${args.experiment.requestId}:free-ask-1214-outcome`,
           $process_person_profile: false,
         },
       });
@@ -2270,6 +2229,8 @@ export function captureAgentCompletionAnalytics(
     hadSummarization: args.hadSummarization,
     isAutoContinue: args.isAutoContinue,
     stepLimitTelemetry: args.stepLimitTelemetry,
+    budgetFinishAssignment: args.budgetFinishAssignment,
+    budgetFinishResult: args.budgetFinishResult,
     experiment: args.experiment,
     upstreamProvider: args.upstreamProvider,
     providerErrorProvider: args.providerErrorProvider,
@@ -2321,6 +2282,7 @@ export function captureUsageCost({
   experiment,
   triggerRunId,
   usageSettlementId,
+  canceledUsageRecovery,
   usageLog,
   subagent,
 }: {
@@ -2357,6 +2319,7 @@ export function captureUsageCost({
   triggerRunId?: string;
   /** Present for every tier, including Free and allowance rescue. */
   usageSettlementId?: string;
+  canceledUsageRecovery?: boolean;
   usageLog?: UsageLogPersistence | "not_applicable";
   /** Child execution costs are separate records; never add them to the parent. */
   subagent?: { id: string; parentTriggerRunId: string };
@@ -2385,6 +2348,7 @@ export function captureUsageCost({
     ...(eventUuid && { uuid: eventUuid }),
     properties: {
       cost_accounting_status: "recorded",
+      ...(canceledUsageRecovery && { usage_settlement_source: "on_cancel" }),
       ...cacheHistoryProperties(cacheHistoryTelemetry),
       ...usageMeasurement,
       ...usageLogProperties(usageLog),

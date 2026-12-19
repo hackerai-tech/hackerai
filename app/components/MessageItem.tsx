@@ -35,6 +35,7 @@ import {
   hasTextContent,
   extractWebSourcesFromMessage,
 } from "@/lib/utils/message-utils";
+import { getAssistantCompletedAt } from "@/lib/utils/message-time";
 import type { ChatStatus, ChatMessage, ChatMode, SelectedModel } from "@/types";
 import type { RateLimitWarningData } from "./RateLimitWarning";
 import type { FileDetails } from "@/types/file";
@@ -845,7 +846,16 @@ export const MessageItem = memo(function MessageItem({
           isHovered={isHovered}
           isEditing={isEditing}
           isMobile={isMobile}
-          messageCreatedAt={message.createdAt ?? message.metadata?.createdAt}
+          messageCreatedAt={
+            (isUser
+              ? undefined
+              : getAssistantCompletedAt(
+                  generationStartedAt,
+                  generationTimeMs,
+                )) ??
+            message.createdAt ??
+            message.metadata?.createdAt
+          }
           status={status}
           onFeedback={handleFeedbackClick}
           existingFeedback={message.metadata?.feedbackType || null}

@@ -120,6 +120,14 @@ const MessageErrorContent = ({
     displayError instanceof ChatSDKError ? displayError.metadata : undefined;
   const resetTimestamp = metadata?.resetTimestamp as number | undefined;
   const capReason = metadata?.capReason as LimitCapReason | undefined;
+  // The free refill and the return of monthly limits happen once, so their
+  // countdowns must not read as a recurring reset.
+  const countdownLabel =
+    metadata?.allowancePeriod === "refill"
+      ? "One-time refill in"
+      : metadata?.allowancePeriod === "intro"
+        ? "Monthly limits resume in"
+        : "Resets in";
   const reconnectHelpId = useId();
   const upgradeImpressionRef = useRef(false);
   const addCreditImpressionRef = useRef(false);
@@ -461,7 +469,7 @@ const MessageErrorContent = ({
         )}
         {isRateLimitError && !isSpendingLimitBlock && timeRemaining > 0 && (
           <p className="text-xs text-muted-foreground mt-1">
-            Resets in {formatCountdown(timeRemaining)}
+            {countdownLabel} {formatCountdown(timeRemaining)}
           </p>
         )}
         {canUsePaidDailyFreeAllowance && (

@@ -518,6 +518,14 @@ export class UsageTracker {
     return Math.min(1, Math.max(0, this.cacheReadTokens / this.inputTokens));
   }
 
+  /** Isolate cancellation from late model callbacks while retaining the settlement ID. */
+  snapshotForSettlement(): UsageTracker {
+    return Object.assign(
+      Object.create(UsageTracker.prototype),
+      structuredClone(this),
+    );
+  }
+
   get hasUsage(): boolean {
     return (
       this.inputTokens > 0 ||

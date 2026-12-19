@@ -96,10 +96,14 @@ const formatPerplexityFailureForTool = (
   return `Error performing web search: Perplexity search failed (HTTP ${error.status}${statusText}).`;
 };
 
+type FirstSearchFailure =
+  "http_503" | "http_504" | "other_http" | "request_error";
+
 const fetchPerplexitySearch = async (
   searchBody: Record<string, unknown>,
   abortSignal?: AbortSignal,
-): Promise<Response> => {
+) => {
+  let firstFailure: FirstSearchFailure | undefined;
   for (
     let attemptIndex = 0;
     attemptIndex < WEB_SEARCH_MAX_ATTEMPTS;
@@ -120,7 +124,7 @@ const fetchPerplexitySearch = async (
       });
 
       if (response.ok) {
-        return response;
+        return { response, attempt, firstFailure };
       }
 
       const error = await createPerplexityApiError(response);
@@ -130,6 +134,12 @@ const fetchPerplexitySearch = async (
       }
 
       const delayMs = getRetryDelayMs(attemptIndex);
+      firstFailure ??=
+        error.status === 503
+          ? "http_503"
+          : error.status === 504
+            ? "http_504"
+            : "other_http";
       console.warn("Web search provider error; retrying", {
         attempt,
         maxAttempts: WEB_SEARCH_MAX_ATTEMPTS,
@@ -153,6 +163,7 @@ const fetchPerplexitySearch = async (
       }
 
       const delayMs = getRetryDelayMs(attemptIndex);
+      firstFailure ??= "request_error";
       console.warn("Web search network error; retrying", {
         attempt,
         maxAttempts: WEB_SEARCH_MAX_ATTEMPTS,
@@ -208,7 +219,10 @@ export const createWebSearch = (context: ToolContext) => {
           },
         );
 
-        const response = await fetchPerplexitySearch(searchBody, abortSignal);
+        const { response, attempt, firstFailure } = await fetchPerplexitySearch(
+          searchBody,
+          abortSignal,
+        );
 
         // Report web search cost ($5 per 1K requests)
         onToolCost?.(WEB_SEARCH_COST_PER_REQUEST);
@@ -229,7 +243,20 @@ export const createWebSearch = (context: ToolContext) => {
           allResults = searchResponse.results as PerplexitySearchResult[];
         }
 
-        return formatSearchResults(allResults);
+        // A successful HTTP response can still fail during decoding or formatting.
+        const results = formatSearchResults(allResults);
+        if (firstFailure) {
+          try {
+            console.info("web_search_retry_succeeded", {
+              attempt,
+              first_failure_v1: firstFailure,
+              has_results: results.length > 0,
+            });
+          } catch {
+            // Reporting must never replace a successful tool result.
+          }
+        }
+        return results;
       } catch (error) {
         // Handle abort errors gracefully without logging
         if (error instanceof Error && error.name === "AbortError") {

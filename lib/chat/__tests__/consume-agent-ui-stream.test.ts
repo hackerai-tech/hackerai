@@ -132,4 +132,66 @@ describe("Agent realtime stream completion", () => {
     await completion;
     expect(outcome).toBe(error);
   });
+
+  it("drains the local stream to completion before propagating a mid-run remote transport failure", async () => {
+    const remoteError = new Error("S2 realtime transport failed");
+    let finishLocal!: () => void;
+    const localFinishGate = new Promise<void>((resolve) => {
+      finishLocal = resolve;
+    });
+    let onFinishRan = false;
+    const localStream = new ReadableStream({
+      async start(controller) {
+        controller.enqueue({ type: "text-delta", delta: "working" });
+        await localFinishGate;
+        controller.enqueue({ type: "finish" });
+        onFinishRan = true;
+        controller.close();
+      },
+    });
+
+    let settledError: unknown;
+    const completion = waitForAgentUiStream({
+      stream: localStream,
+      waitUntilComplete: async () => {
+        throw remoteError;
+      },
+    }).catch((error) => {
+      settledError = error;
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(settledError).toBeUndefined();
+    expect(onFinishRan).toBe(false);
+
+    finishLocal();
+    await completion;
+    expect(onFinishRan).toBe(true);
+    expect(settledError).toBe(remoteError);
+  });
+
+  it("prefers a local stream error over a remote transport error so real failures are not swallowed", async () => {
+    const remoteError = new Error("S2 realtime transport failed");
+    const localError = new Error("model execution failed");
+    let triggerLocalError!: () => void;
+    const localErrorGate = new Promise<void>((resolve) => {
+      triggerLocalError = resolve;
+    });
+    const localStream = new ReadableStream({
+      async start(controller) {
+        await localErrorGate;
+        controller.error(localError);
+      },
+    });
+
+    const completion = waitForAgentUiStream({
+      stream: localStream,
+      waitUntilComplete: async () => {
+        throw remoteError;
+      },
+    });
+
+    triggerLocalError();
+    await expect(completion).rejects.toBe(localError);
+  });
 });

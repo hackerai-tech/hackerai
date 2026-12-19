@@ -450,21 +450,19 @@ export const reserveForBackend = mutation({
       )
       .take(MAX_SUBAGENTS_PER_PARENT_RUN + 1);
 
-    const sameCandidate = await ctx.db
-      .query("subagent_runs")
-      .withIndex("by_user_chat_and_candidate", (q) =>
-        q
-          .eq("user_id", args.userId)
-          .eq("chat_id", args.chatId)
-          .eq("candidate_fingerprint", args.candidateFingerprint),
-      )
-      .order("desc")
-      .take(5);
-    const reusable = sameCandidate.find(
-      (row) =>
-        row.parent_trigger_run_id === args.parentTriggerRunId &&
-        (isActiveStatus(row.status) || row.status === "completed"),
-    );
+    // Every child for this parent run is already in parentRuns; scan newest
+    // first instead of issuing a second by_user_chat_and_candidate query.
+    let reusable: (typeof parentRuns)[number] | undefined;
+    for (let i = parentRuns.length - 1; i >= 0; i--) {
+      const row = parentRuns[i];
+      if (
+        row.candidate_fingerprint === args.candidateFingerprint &&
+        (isActiveStatus(row.status) || row.status === "completed")
+      ) {
+        reusable = row;
+        break;
+      }
+    }
     if (reusable) {
       return {
         outcome: "existing" as const,
@@ -1866,9 +1864,60 @@ export const resolveContextForBackend = query({
       resolved.push({ label, content });
     };
 
-    for (const rawRef of run.context_refs.slice(0, 8)) {
-      if (!rawRef || typeof rawRef !== "object") continue;
-      const ref = rawRef as Record<string, unknown>;
+    const refs = run.context_refs
+      .slice(0, 8)
+      .filter((rawRef): rawRef is Record<string, unknown> =>
+        Boolean(rawRef && typeof rawRef === "object"),
+      );
+    const uniqueNoteIds = [
+      ...new Set(
+        refs.flatMap((ref) =>
+          ref.kind === "note" && typeof ref.note_id === "string"
+            ? [ref.note_id]
+            : [],
+        ),
+      ),
+    ];
+    const uniqueMessageIds = [
+      ...new Set(
+        refs.flatMap((ref) =>
+          (ref.kind === "message_part" || ref.kind === "tool_call") &&
+          typeof ref.message_id === "string"
+            ? [ref.message_id]
+            : [],
+        ),
+      ),
+    ];
+    const [noteEntries, messageEntries] = await Promise.all([
+      Promise.all(
+        uniqueNoteIds.map(
+          async (noteId) =>
+            [
+              noteId,
+              await ctx.db
+                .query("notes")
+                .withIndex("by_note_id", (q) => q.eq("note_id", noteId))
+                .first(),
+            ] as const,
+        ),
+      ),
+      Promise.all(
+        uniqueMessageIds.map(
+          async (messageId) =>
+            [
+              messageId,
+              await ctx.db
+                .query("messages")
+                .withIndex("by_message_id", (q) => q.eq("id", messageId))
+                .first(),
+            ] as const,
+        ),
+      ),
+    ]);
+    const notesById = new Map(noteEntries);
+    const messagesById = new Map(messageEntries);
+
+    for (const ref of refs) {
       if (ref.kind === "sandbox_file" && typeof ref.path === "string") {
         append(
           "Sandbox file reference",
@@ -1877,12 +1926,7 @@ export const resolveContextForBackend = query({
         continue;
       }
       if (ref.kind === "note" && typeof ref.note_id === "string") {
-        const note = await ctx.db
-          .query("notes")
-          .withIndex("by_note_id", (q) =>
-            q.eq("note_id", ref.note_id as string),
-          )
-          .first();
+        const note = notesById.get(ref.note_id);
         if (note?.user_id === run.user_id) {
           append(`Note: ${note.title}`, note.content);
         }
@@ -1892,12 +1936,7 @@ export const resolveContextForBackend = query({
         (ref.kind === "message_part" || ref.kind === "tool_call") &&
         typeof ref.message_id === "string"
       ) {
-        const message = await ctx.db
-          .query("messages")
-          .withIndex("by_message_id", (q) =>
-            q.eq("id", ref.message_id as string),
-          )
-          .first();
+        const message = messagesById.get(ref.message_id);
         if (
           !message ||
           message.user_id !== run.user_id ||

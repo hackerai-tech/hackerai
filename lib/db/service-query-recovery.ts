@@ -202,12 +202,82 @@ const isEdgeDnsErrorPage = (
   );
 };
 
+/**
+ * Identify the read when the SDK error is just an HTML page. Use the existing
+ * closed list of read names without reserving any recovery budget.
+ */
+export function reportQueryDnsError(
+  url: URL,
+  functionName: string | undefined,
+  { response, text }: { response: Response; text: string },
+) {
+  if (
+    url.origin !== PRODUCTION_ORIGIN ||
+    url.pathname !== "/api/query" ||
+    !functionName ||
+    !recoverableQueries.has(functionName)
+  )
+    return;
+  try {
+    if (!isEdgeDnsErrorPage(response.status, response.headers, text)) return;
+    console.info(
+      JSON.stringify({
+        event: "convex_service_query_dns_error",
+        diagnostic_version: 1,
+        function_name: functionName,
+      }),
+    );
+  } catch {
+    // Header access and logging must never replace the SDK response.
+  }
+}
+
 /** Cloudflare's own HTTP 520 page for the domain, with no Retry-After. */
 const isOrigin520Page = (status: number, headers: Headers, text: string) =>
   status === 520 &&
   !headers.has("retry-after") &&
   hasEdgePageTitle(headers, text, ORIGIN_520_TITLE, "520") &&
   /^\s*<!doctype html\s*>/i.test(text);
+
+/**
+ * First signed 520 with no transport retry reserved. Schedules has its own
+ * caller-side retry, so this observation says nothing about its final outcome.
+ * Reuse the suspension page check only after the recovery decision is final.
+ */
+export function reportUnrecoveredQuery520(
+  url: URL,
+  functionName: string | undefined,
+  { response, text }: { response: Response; text: string },
+) {
+  if (
+    url.origin !== PRODUCTION_ORIGIN ||
+    url.pathname !== "/api/query" ||
+    (functionName !== "userSuspensions:getActiveByUser" &&
+      functionName !== "findingReports:list")
+  )
+    return;
+  try {
+    const retryAfter = response.headers.has("retry-after");
+    if (typeof retryAfter !== "boolean") return;
+    console.info(
+      JSON.stringify({
+        event: "convex_service_query_520_observed",
+        diagnostic_version: 1,
+        function_name: functionName,
+        retry_after: retryAfter,
+        ...(functionName === "userSuspensions:getActiveByUser" && {
+          suspension_page_matches: isOrigin520Page(
+            response.status,
+            response.headers,
+            text,
+          ),
+        }),
+      }),
+    );
+  } catch {
+    // Missing evidence must not change the error delivered to the SDK.
+  }
+}
 
 // Only the status and ray were retained for the 524. Match those without
 // inspecting the body, and defer to any contrary headers or retry guidance.

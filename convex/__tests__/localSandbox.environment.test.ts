@@ -29,6 +29,7 @@ import {
   listConnectionDetails,
   getConnectionHeartbeats,
   listConnectionsForBackend,
+  isDesktopPageReplacedForBackend,
   heartbeatDesktop,
   refreshCentrifugoTokenDesktop,
   refreshCentrifugoToken,
@@ -469,6 +470,14 @@ it("preserves legacy fallback, scoped freshness, and anonymous/cross-user denial
   ).rejects.toThrow();
 });
 
+it("caps unbounded connectionIds in getConnectionHeartbeats to 50 unique entries", async () => {
+  const { ctx, readTables } = fixture();
+  const ids = Array.from({ length: 80 }, (_, i) => `conn-${i}`);
+  await handler(getConnectionHeartbeats)(ctx, { connectionIds: ids });
+  // Each missing ID queries heartbeats + connections = 2 reads; 50 capped IDs = 100 reads (not 160).
+  expect(readTables.length).toBe(100);
+});
+
 it("token refresh and repeated CLI readiness update freshness without changing stable metadata", async () => {
   const { ctx, rows } = fixture();
   const { connectionId } = await handler(connect)(ctx, {
@@ -583,4 +592,43 @@ it("keeps owner-only renewal for a Desktop registered without a session claim", 
   expect(
     await handler(refreshCentrifugoTokenDesktop)(ctx, { connectionId }),
   ).toMatchObject({ ok: true });
+});
+
+it("only confirms a newer Desktop page in the same signed-in launch", async () => {
+  const { ctx, rows, setSessionId } = fixture();
+  setSessionId("session_fixture_a");
+  const register = (pageGeneration: number) =>
+    handler(connectDesktop)(ctx, {
+      connectionName: "desktop",
+      environmentId,
+      nativeSession: { launchId: "a".repeat(32), pageGeneration },
+    });
+  const { connectionId } = await register(2);
+  const replaced = (userId = "user-a") =>
+    handler(isDesktopPageReplacedForBackend)(ctx, {
+      serviceKey: "test",
+      userId,
+      connectionId,
+    });
+  expect(await replaced()).toBe(false);
+  await register(3);
+  expect(await replaced()).toBe(true);
+  expect(await replaced("user-b")).toBe(false);
+  const [old, current] = rows.local_sandbox_connections;
+  for (const change of [
+    { native_page_generation: 2 },
+    { native_page_generation: 1 },
+    { native_launch_id: "b".repeat(32) },
+    { registration_origin: "cli" },
+    { environment_id: "other" },
+    { status: "disconnected" },
+    { auth_session_binding: await authSessionBinding("session_fixture_b") },
+    { auth_session_binding: undefined },
+  ]) {
+    rows.local_sandbox_connections[1] = { ...current, ...change };
+    expect(await replaced()).toBe(false);
+  }
+  rows.local_sandbox_connections[1] = current;
+  old.disconnect_reason = "user_initiated";
+  expect(await replaced()).toBe(false);
 });

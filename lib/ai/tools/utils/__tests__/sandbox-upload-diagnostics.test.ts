@@ -1,4 +1,7 @@
-import { getUploadFailureDiagnostics } from "../sandbox-upload-diagnostics";
+import {
+  desktopUploadConnectEvidence,
+  getUploadFailureDiagnostics,
+} from "../sandbox-upload-diagnostics";
 
 const signedUrl =
   "https://upload.example/private-file?X-Amz-Date=20261025T175700Z&X-Amz-Expires=60&X-Amz-Credential=fixture-credential&X-Amz-Signature=fixture-signature";
@@ -95,4 +98,56 @@ test("unusual errors and invalid clocks cannot break failure logging", () => {
   expect(
     getUploadFailureDiagnostics(signedUrl, error, NaN).upload_signature_age_ms,
   ).toBeNull();
+});
+
+describe("Windows curl connect hints", () => {
+  const line = "curl: (7) Failed to connect to UPLOAD.example port 443";
+  test.each([
+    ["Connection refused", "refused"],
+    ["Network is unreachable", "unreachable"],
+    ["No route to host", "unreachable"],
+    ["Connection timed out", "timed_out"],
+    ["Couldn't connect to server", "generic"],
+    ["Could not connect to server", "generic"],
+    ["private detail", "unclassified"],
+  ])("reduces %s to closed evidence", (reason, hint) => {
+    expect(
+      desktopUploadConnectEvidence(
+        signedUrl,
+        `${line} after 2150 ms: ${reason}\r\n`,
+      ),
+    ).toStrictEqual({
+      desktop_upload_connect_hint_v1: hint,
+      desktop_upload_target_matches_v1: true,
+    });
+  });
+  test.each([
+    ["https://upload.example:8443", false],
+    ["https://other.example", false],
+    ["https://upload.example", true],
+  ])("compares both host and port for %s", (url, matches) => {
+    expect(
+      desktopUploadConnectEvidence(url, `${line}: Connection refused`),
+    ).toStrictEqual({
+      desktop_upload_connect_hint_v1: "refused",
+      desktop_upload_target_matches_v1: matches,
+    });
+  });
+  test.each([
+    "Connection refused",
+    "private " + line + ": Connection refused",
+    line.replace("(7)", "(6)") + ": Connection refused",
+    line + ": Connection refused\n" + line + ": No route to host",
+    line + ": " + "x".repeat(2048),
+    line.replace("443", "99999") + ": Connection refused",
+  ])("does not attribute ambiguous or malformed output %#", (stderr) => {
+    expect(desktopUploadConnectEvidence(signedUrl, stderr)).toStrictEqual({
+      desktop_upload_connect_hint_v1: "unclassified",
+    });
+  });
+  test("does not let an invalid URL replace the transfer error", () => {
+    expect(
+      desktopUploadConnectEvidence("private", line + ": Connection refused"),
+    ).toStrictEqual({ desktop_upload_connect_hint_v1: "unclassified" });
+  });
 });

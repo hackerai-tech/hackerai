@@ -60,6 +60,8 @@ export const PAID_AGENT_CONTEXT_MAX_TOKENS = 500_000;
 // Use the smaller advertised top_provider.context_length where it differs.
 // Exact IDs deliberately fail closed for new models and custom endpoints.
 const MODEL_CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
+  // Inference.net /v1/models reports the same window on both Cyber revisions.
+  "deepseek-v4.1-flash-1214-cyber": 1_040_000,
   "deepseek-v4.1-flash-1017-cyber": 1_040_000,
   "deepseek/deepseek-v4.1-flash": 1_048_576,
   "deepseek/deepseek-v4.1-flash-1017": 1_048_576,
@@ -128,14 +130,6 @@ function getVerifiedRouteCapacity(
   );
   if (!capacities.every((capacity) => capacity !== undefined)) return undefined;
   return Math.min(...capacities);
-}
-
-/** Verified window minus the output reserve, or undefined if unverified. */
-export function getVerifiedModelInputCapacity(
-  modelId: string,
-): number | undefined {
-  const capacity = getVerifiedRouteCapacity(modelId, []);
-  return capacity === undefined ? undefined : capacity - MAX_OUTPUT_TOKENS;
 }
 
 const appliesToRun = (

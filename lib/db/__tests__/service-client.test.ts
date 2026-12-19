@@ -214,6 +214,56 @@ describe("bounded RPC failure diagnostics", () => {
     expect(JSON.stringify(diagnostics())).not.toContain("PRIVATE");
   });
 
+  it.each([
+    [
+      "localSandbox:listConnectionsForBackend",
+      "string stop",
+      "matched_non_error",
+    ],
+    [
+      "localSandbox:resolveEnvironmentPreferenceForBackend",
+      "error stop",
+      "matched_error",
+    ],
+    [
+      "localSandbox:listConnectionsForBackend",
+      "same message race",
+      "different",
+    ],
+    ["localSandbox:listConnectionsForBackend", "no stop", "active"],
+    ["fixture:accept", "error stop", undefined],
+  ] as const)(
+    "compares the local lookup rejection before SDK wrapping (%s, %s)",
+    async (path, scenario, expected) => {
+      const controller = new AbortController();
+      const reason =
+        scenario === "string stop" ? "PRIVATE_STOP" : new Error("PRIVATE_STOP");
+      const failure =
+        scenario === "same message race" ? new Error("PRIVATE_STOP") : reason;
+      globalThis.fetch = jest.fn(async () => {
+        if (scenario !== "no stop") controller.abort(reason);
+        throw failure;
+      });
+      const client = createServiceConvexClient(deployment, {
+        signal: controller.signal,
+      });
+      const lookup = client.query(makeFunctionReference<"query">(path), {
+        serviceKey: secret,
+      });
+      if (typeof failure === "string") {
+        await expect(lookup).rejects.toThrow("PRIVATE_STOP");
+      } else {
+        await expect(lookup).rejects.toBe(failure);
+      }
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      expect(diagnostics()).toHaveLength(1);
+      expect(diagnostics()[0].local_lookup_transport_abort_v1).toBe(expected);
+      expect(JSON.stringify(diagnostics())).not.toMatch(
+        /PRIVATE|synthetic-credential/,
+      );
+    },
+  );
+
   it("attributes a real SDK failure while preserving signed arguments and redacted errors", async () => {
     let wire: Record<string, unknown> | undefined;
     globalThis.fetch = jest.fn(async (_input, init) => {
@@ -386,6 +436,176 @@ describe("bounded RPC failure diagnostics", () => {
       expect(warning).not.toHaveBeenCalled();
     },
   );
+
+  describe("Cloudflare DNS error on a signed query", () => {
+    const production = "https://convex.haiusercontent.com";
+    const path = "localSandbox:listConnectionsForBackend";
+    const html =
+      "<html><title>DNS resolution error | convex.haiusercontent.com | Cloudflare</title><h1>Error 1001</h1>PRIVATE_BODY</html>";
+    const observe = async ({
+      origin = production,
+      endpoint = "query",
+      init = request(path),
+      status = 409,
+      failSink = false,
+    }: {
+      origin?: string;
+      endpoint?: string;
+      init?: RequestInit;
+      status?: number;
+      failSink?: boolean;
+    } = {}) => {
+      const info = jest.spyOn(console, "info").mockImplementation(() => {
+        if (failSink) throw new Error("PRIVATE_LOGGER");
+      });
+      const page = new Response(html, {
+        status,
+        headers: { "content-type": "text/html" },
+      });
+      const transport = jest.fn().mockResolvedValue(page);
+      const response = await createServiceFetch(origin, transport)(
+        origin + "/api/" + endpoint,
+        init,
+      );
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(status);
+      expect(await response.text()).toBe(html);
+      expect(JSON.stringify([warning.mock.calls, info.mock.calls])).not.toMatch(
+        /PRIVATE|synthetic-credential/,
+      );
+      return info.mock.calls.map(([line]) => JSON.parse(line));
+    };
+
+    it.each([false, true])(
+      "identifies only the read and preserves the page (sink fails %s)",
+      async (failSink) => {
+        expect(await observe({ failSink })).toStrictEqual([
+          {
+            event: "convex_service_query_dns_error",
+            diagnostic_version: 1,
+            function_name: path,
+          },
+        ]);
+      },
+    );
+    it.each([
+      ["other origin", { origin: deployment }],
+      ["timestamped read", { endpoint: "query_at_ts" }],
+      ["mutation", { endpoint: "mutation" }],
+      ["unknown path", { init: request(path + "V2") }],
+      [
+        "unsigned",
+        {
+          init: {
+            method: "POST",
+            body: JSON.stringify({
+              format: "convex_encoded_json",
+              path,
+              args: [{}],
+            }),
+          },
+        },
+      ],
+      ["non-POST", { init: { ...request(path), method: "PUT" } }],
+      ["another status", { status: 403 }],
+      ["aborted", { init: { ...request(path), signal: AbortSignal.abort() } }],
+      [
+        "Browser read with its own failure receipt",
+        { init: request("browserHandoffs:getForBackend") },
+      ],
+    ] as const)("leaves %s out", async (_, options) => {
+      expect(await observe(options)).toEqual([]);
+    });
+  });
+
+  describe("HTTP 520 query observation", () => {
+    const production = "https://convex.haiusercontent.com";
+    const path = "findingReports:list";
+    const observe = async ({
+      origin = production,
+      endpoint = "query",
+      init = request(path),
+      status = 520,
+      retryAfter,
+      unreadable = false,
+      loggerFails = false,
+    }: {
+      origin?: string;
+      endpoint?: string;
+      init?: RequestInit;
+      status?: number;
+      retryAfter?: string;
+      unreadable?: boolean;
+      loggerFails?: boolean;
+    } = {}) => {
+      const info = jest.spyOn(console, "info").mockImplementation(() => {
+        if (loggerFails) throw new Error("PRIVATE_LOGGER");
+      });
+      const page = new Response("PRIVATE_BODY", { status });
+      if (retryAfter !== undefined) page.headers.set("Retry-After", retryAfter);
+      if (unreadable)
+        jest.spyOn(page.headers, "has").mockImplementation(() => {
+          throw new Error("PRIVATE_HEADER");
+        });
+      const transport = jest.fn().mockResolvedValue(page);
+      const response = await createServiceFetch(origin, transport)(
+        origin + "/api/" + endpoint,
+        init,
+      );
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(status);
+      expect(await response.text()).toBe("PRIVATE_BODY");
+      expect(diagnostics()).toHaveLength(1);
+      expect(JSON.stringify([warning.mock.calls, info.mock.calls])).not.toMatch(
+        /PRIVATE|synthetic-credential/,
+      );
+      return info.mock.calls.map(([line]) => JSON.parse(line));
+    };
+    it.each([undefined, "", "PRIVATE_GUIDANCE"])(
+      "keeps only Retry-After presence for schedules (%p)",
+      async (retryAfter) => {
+        expect(await observe({ retryAfter })).toStrictEqual([
+          {
+            event: "convex_service_query_520_observed",
+            diagnostic_version: 1,
+            function_name: path,
+            retry_after: retryAfter !== undefined,
+          },
+        ]);
+      },
+    );
+    it.each([
+      ["other deployment", { origin: deployment }],
+      ["mutation", { endpoint: "mutation" }],
+      ["timestamped query", { endpoint: "query_at_ts" }],
+      ["other function", { init: request(path + "V2") }],
+      [
+        "unsigned",
+        {
+          init: {
+            method: "POST",
+            body: JSON.stringify({
+              format: "convex_encoded_json",
+              path,
+              args: [{}],
+            }),
+          },
+        },
+      ],
+      ["wrong method", { init: { ...request(path), method: "PUT" } }],
+      ["different status", { status: 502 }],
+      [
+        "aborted request",
+        { init: { ...request(path), signal: AbortSignal.abort() } },
+      ],
+      ["unreadable header", { unreadable: true }],
+    ] as const)("omits the observation for %s", async (_, options) => {
+      expect(await observe(options)).toEqual([]);
+    });
+    it("preserves the 520 when the diagnostic sink fails", async () => {
+      expect(await observe({ loggerFails: true })).toHaveLength(1);
+    });
+  });
 
   describe("signed query HTTP 503 edge header presence", () => {
     const keys = ["query_503_retry_after_v1", "query_503_cf_mitigated_v1"];
@@ -1043,7 +1263,7 @@ describe("bounded RPC failure diagnostics", () => {
     );
   });
 
-  describe("subagent proof timing receipt", () => {
+  describe("service query proof timing receipt", () => {
     const name = "subagents:listForParentBackend";
     const reference = makeFunctionReference<"query">(name);
     const receipt = "[Request ID: 0123456789abcdef] Server Error";
@@ -1073,7 +1293,13 @@ describe("bounded RPC failure diagnostics", () => {
         .mockImplementation(() => clock);
     });
 
-    it.each([
+    const timedPostQueries = [
+      "subagents:getForBackend",
+      "projects:getProjectForBackend",
+      "browserHandoffs:getForBackend",
+      "browserHandoffs:getExitNotesForBackend",
+    ];
+    const errors = [
       ["a production redacted", receipt, []],
       [
         "a guard rejection with a proof marker",
@@ -1082,9 +1308,14 @@ describe("bounded RPC failure diagnostics", () => {
           `[WARN] '{"level":"warn","event":"service_proof_rejected","timestamp":"2026-11-16T16:04:34.714Z","diagnostic_version":1,"public_input_observation":"proof_expired"}'`,
         ],
       ],
-    ])(
-      "times %s real SDK error once, joined by its receipt",
-      async (_name, errorMessage, logLines) => {
+    ] as const;
+    it.each(
+      [name, ...timedPostQueries].flatMap((path) =>
+        errors.map((error) => [path, ...error] as const),
+      ),
+    )(
+      "times a %s %s real SDK error once, joined by its receipt",
+      async (path, _name, errorMessage, logLines) => {
         let wire: Record<string, unknown> | undefined;
         const transport = jest.fn(async (_input, init?: RequestInit) => {
           wire = JSON.parse(String(init?.body)).args[0];
@@ -1092,7 +1323,7 @@ describe("bounded RPC failure diagnostics", () => {
         });
         globalThis.fetch = transport as typeof fetch;
         const failure = await createServiceConvexClient(deployment)
-          .query(reference, {
+          .query(makeFunctionReference<"query">(path), {
             serviceKey: secret,
             parentTriggerRunId: "PRIVATE_RUN",
           } as never)
@@ -1105,7 +1336,7 @@ describe("bounded RPC failure diagnostics", () => {
         expect(String(wire?.serviceKey)).toMatch(/^hmac1\.1800000000000\./);
         expect(
           await verifyServiceArgs(
-            { deployment, name, type: "query" },
+            { deployment, name: path, type: "query" },
             wire!,
             secret,
             issuedAt,
@@ -1118,7 +1349,7 @@ describe("bounded RPC failure diagnostics", () => {
               event: "convex_service_query_proof_timing",
               body: "convex_service_query_proof_timing",
               attributes: {
-                function_name: name,
+                function_name: path,
                 backend_request_id: "0123456789abcdef",
                 timestamp_to_dispatch_ms: 250,
                 dispatch_to_headers_ms: 61_000,
@@ -1129,7 +1360,7 @@ describe("bounded RPC failure diagnostics", () => {
         // The existing console receipt is unchanged and carries the join key.
         expect(diagnostics()).toEqual([
           expect.objectContaining({
-            function_name: name,
+            function_name: path,
             reason: "application_error",
             backend_request_id: "0123456789abcdef",
           }),
@@ -1152,19 +1383,19 @@ describe("bounded RPC failure diagnostics", () => {
       });
     });
 
-    const unsigned = {
+    const unsigned = (path = name) => ({
       method: "POST",
       body: JSON.stringify({
-        path: name,
+        path,
         format: "convex_encoded_json",
         args: [{ parentTriggerRunId: "PRIVATE_RUN" }],
       }),
-    };
+    });
     it.each([
       ["a success", "query", request(name), { status: "success", value: [] }],
       ["another function", "query", request(), errorBody()],
       ["the same name as a mutation", "mutation", request(name), errorBody()],
-      ["an unsigned call", "query", unsigned, errorBody()],
+      ["an unsigned call", "query", unsigned(), errorBody()],
       [
         "a receipt containing the configured credential",
         "query",
@@ -1203,6 +1434,48 @@ describe("bounded RPC failure diagnostics", () => {
           errorMessage: `${receipt}\nUncaught Error: Too many bytes read in a single function execution`,
         }),
       ],
+      ...timedPostQueries.flatMap(
+        (path) =>
+          [
+            [
+              `a ${path} success`,
+              "query",
+              request(path),
+              { status: "success", value: null },
+            ],
+            [`a ${path} mutation`, "mutation", request(path), errorBody()],
+            [
+              `a ${path} query_at_ts`,
+              "query_at_ts",
+              request(path),
+              errorBody(),
+            ],
+            [
+              `a non-POST ${path}`,
+              "query",
+              { ...request(path), method: "PUT" },
+              errorBody(),
+            ],
+            [`an unsigned ${path}`, "query", unsigned(path), errorBody()],
+            [
+              `a typed ${path} ConvexError`,
+              "query",
+              request(path),
+              errorBody({ errorData: { reason: "PRIVATE_DATA" } }),
+            ],
+          ] as const,
+      ),
+      ...[
+        "browserHandoffs:getForBackendExtra",
+        "browserHandoffs:getExitNotesForBackend_v2",
+        "projects:getProjectForBackendExtra",
+        "subagents:getForBackendExtra",
+        "xbrowserHandoffs:getForBackend",
+        "BrowserHandoffs:getExitNotesForBackend",
+      ].map(
+        (path) =>
+          [`lookalike ${path}`, "query", request(path), errorBody()] as const,
+      ),
     ])("stays quiet for %s", async (_name, kind, init, payload) => {
       const response = await createServiceFetch(
         deployment,
@@ -1877,5 +2150,597 @@ describe("SDK mutation wait diagnostics", () => {
       release(success("unused"));
       await expect(Promise.all(calls)).resolves.toEqual(["ok", "ok"]);
     }
+  });
+});
+
+describe("sampled chat status read success timing", () => {
+  const name = "chats:getChatStatusForBackend";
+  const event = "convex_status_read_success_sampled";
+  const sampledClient = "00a1b2c3-d4e5-4f60-8a1b-2c3d4e5f6071";
+  const otherClient = "01a1b2c3-d4e5-4f60-8a1b-2c3d4e5f6071";
+  const successText =
+    '{"status":"success","value":{"status":"PRIVATE_STATUS"},"logLines":[]}';
+  let clock: number;
+  let info: jest.SpyInstance;
+  let previousObserver: (typeof serviceTransportRuntime)[typeof serviceTransportObserverKey];
+  const sampled = () =>
+    info.mock.calls
+      .map(([line]) => JSON.parse(line))
+      .filter((value) => value.event === event);
+  const statusRequest = (
+    path = name,
+    overrides: Partial<RequestInit> = {},
+  ): RequestInit => ({
+    method: "POST",
+    headers: { authorization: "PRIVATE_HEADER" },
+    body: JSON.stringify({
+      path,
+      format: "convex_encoded_json",
+      args: [{ serviceKey: secret, id: "PRIVATE_CHAT_ID" }],
+    }),
+    ...overrides,
+  });
+  interface Read {
+    client?: string;
+    signal?: AbortSignal | null;
+    url?: string;
+    init?: RequestInit;
+    headersMs?: number;
+    bodyMs?: number;
+    status?: number;
+    text?: string;
+    beforeHeaders?: () => void;
+  }
+  /** Advance the wall clock until headers, then again while reading the body. */
+  const read = async ({
+    client,
+    signal = new AbortController().signal,
+    url = `${deployment}/api/query`,
+    init = statusRequest(),
+    headersMs = 0,
+    bodyMs = 0,
+    status = 200,
+    text = successText,
+    beforeHeaders,
+  }: Read = {}) => {
+    const transport = jest.fn(async () => {
+      beforeHeaders?.();
+      clock += headersMs;
+      const response = new Response("unused", { status });
+      jest.spyOn(response, "text").mockImplementation(async () => {
+        clock += bodyMs;
+        return text;
+      });
+      return response;
+    });
+    const response = await createServiceFetch(
+      deployment,
+      transport,
+      client,
+      signal ?? undefined,
+    )(url, init);
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(status);
+    return response.text();
+  };
+  const observe = (snapshot: () => Record<string, string | number | boolean>) =>
+    (serviceTransportRuntime[serviceTransportObserverKey] = () => ({
+      run: (operation) => operation(),
+      snapshot,
+      finish: () => {},
+    }));
+  beforeEach(() => {
+    previousObserver = serviceTransportRuntime[serviceTransportObserverKey];
+    delete serviceTransportRuntime[serviceTransportObserverKey];
+    clock = 1_800_000_000_000;
+    jest.spyOn(Date, "now").mockImplementation(() => clock);
+    info = jest.spyOn(console, "info").mockImplementation(() => undefined);
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    if (previousObserver)
+      serviceTransportRuntime[serviceTransportObserverKey] = previousObserver;
+    else delete serviceTransportRuntime[serviceTransportObserverKey];
+  });
+
+  it.each<[string, string | undefined, number, string | undefined]>([
+    ["a 00 client", sampledClient, 0, "baseline"],
+    ["a 00 client", sampledClient, 2499, "baseline"],
+    ["a 00 client", sampledClient, 2500, "slow"],
+    ["another client", otherClient, 2499, undefined],
+    ["another client", otherClient, 2500, "slow"],
+    ["no client", undefined, 2499, undefined],
+    ["no client", undefined, 2500, "slow"],
+    ["an unvalidated 00 client", "00-PRIVATE", 0, undefined],
+    ["an unvalidated 00 client", "00-PRIVATE", 2500, "slow"],
+  ])(
+    "samples %s (%s) at %d ms to headers as %s with only bounded fields",
+    async (_label, client, headersMs, reason) => {
+      await expect(read({ client, headersMs })).resolves.toBe(successText);
+      expect(info.mock.calls.map(([line]) => JSON.parse(line))).toEqual(
+        reason ? [{ event, sample_reason: reason, headers_ms: headersMs }] : [],
+      );
+      expect(JSON.stringify(info.mock.calls)).not.toMatch(
+        /PRIVATE|synthetic-credential|fixture\.convex\.cloud|chats:|a1b2c3/,
+      );
+    },
+  );
+
+  it.each<[string, number, unknown[]]>([
+    [
+      sampledClient,
+      1200,
+      [{ event, sample_reason: "baseline", headers_ms: 1200 }],
+    ],
+    [otherClient, 2499, []],
+  ])(
+    "for %s measures %d ms from after signing to headers, excluding the body",
+    async (client, headersMs, expected) => {
+      const subtle = globalThis.crypto.subtle;
+      const sign = subtle.sign.bind(subtle);
+      const signing = jest
+        .spyOn(subtle, "sign")
+        .mockImplementation(async (...args: Parameters<typeof sign>) => {
+          clock += 10_000;
+          return sign(...args);
+        });
+      await expect(read({ client, headersMs, bodyMs: 10_000 })).resolves.toBe(
+        successText,
+      );
+      expect(signing).toHaveBeenCalledTimes(1);
+      expect(sampled()).toEqual(expected);
+    },
+  );
+
+  it.each(["null", "false", '""', "0"])(
+    "samples a success with a %s value and preserves its body",
+    async (value) => {
+      const text = `{"status":"success","value":${value},"logLines":[]}`;
+      await expect(read({ client: sampledClient, text })).resolves.toBe(text);
+      expect(sampled()).toEqual([
+        { event, sample_reason: "baseline", headers_ms: 0 },
+      ]);
+    },
+  );
+
+  const socketCases: [
+    string,
+    Record<string, string | number | boolean>,
+    object,
+  ][] = [
+    [
+      "every known socket field",
+      {
+        node_version: "22.23.4",
+        transport_observation: "response_headers_received",
+        transport_request_count: 1,
+        socket_prior_service_use_observed: true,
+        socket_connection_age_ms: 61_000,
+        socket_previous_dispatch_age_ms: 0,
+      },
+      {
+        socket_prior_service_use_observed: true,
+        socket_connection_age_ms: 61_000,
+        socket_previous_dispatch_age_ms: 0,
+      },
+    ],
+    [
+      "a first observed socket use",
+      {
+        transport_observation: "socket_assigned",
+        socket_prior_service_use_observed: false,
+      },
+      { socket_prior_service_use_observed: false },
+    ],
+    [
+      "mistyped socket fields",
+      {
+        socket_prior_service_use_observed: "PRIVATE_TRUE",
+        socket_connection_age_ms: "PRIVATE_AGE",
+        socket_previous_dispatch_age_ms: true,
+      },
+      {},
+    ],
+  ];
+  it.each(socketCases)(
+    "adds only %s from the transport observer",
+    async (_label, snapshot, socket) => {
+      observe(() => snapshot);
+      await expect(read({ headersMs: 2500 })).resolves.toBe(successText);
+      expect(sampled()).toEqual([
+        { event, sample_reason: "slow", headers_ms: 2500, ...socket },
+      ]);
+      expect(JSON.stringify(info.mock.calls)).not.toMatch(
+        /PRIVATE|22\.23\.4|transport_/,
+      );
+    },
+  );
+
+  const errorText =
+    '{"status":"error","errorMessage":"PRIVATE_ERROR","logLines":[]}';
+  const aborted = (): Read => {
+    const controller = new AbortController();
+    return {
+      signal: controller.signal,
+      beforeHeaders: () => controller.abort(),
+    };
+  };
+  const requestAborted = (path: string) => (): Read => {
+    const controller = new AbortController();
+    return {
+      init: statusRequest(path, { signal: controller.signal }),
+      beforeHeaders: () => controller.abort(),
+    };
+  };
+  /** Quiet variants of a sampled read; `others` are names that must not match. */
+  const nearMisses = (
+    path: string,
+    others: [string, string][],
+  ): [string, () => Read][] => [
+    ["a similarly named query", () => ({ init: statusRequest(`${path}V2`) })],
+    ...others.map(([label, other]): [string, () => Read] => [
+      label,
+      () => ({ init: statusRequest(other) }),
+    ]),
+    [
+      "an unsigned query",
+      () => ({
+        init: statusRequest(path, {
+          body: JSON.stringify({
+            path,
+            format: "convex_encoded_json",
+            args: [{}],
+          }),
+        }),
+      }),
+    ],
+    ["no client signal", () => ({ signal: null })],
+    ["a timestamped query", () => ({ url: `${deployment}/api/query_at_ts` })],
+    [
+      "a mutation of the same name",
+      () => ({ url: `${deployment}/api/mutation` }),
+    ],
+    [
+      "a non-POST method",
+      () => ({ init: statusRequest(path, { method: "PUT" }) }),
+    ],
+    ["HTTP 201", () => ({ status: 201 })],
+    ["HTTP 500", () => ({ status: 500 })],
+    ["an application error", () => ({ text: errorText })],
+    [
+      "a success without a value",
+      () => ({ text: '{"status":"success","logLines":[]}' }),
+    ],
+    ["a non-JSON body", () => ({ text: "PRIVATE_BODY" })],
+    ["a client signal aborted before headers", aborted],
+    ["a request signal aborted before headers", requestAborted(path)],
+  ];
+  it.each(
+    nearMisses(name, [
+      ["another chat read", "chats:getChatById"],
+      ["a browser handoff read", "browserHandoffs:getForBackend"],
+    ]),
+  )(
+    "does not sample %s, even when slow from a 00 client",
+    async (_label, near) => {
+      const options = near();
+      await read({ client: sampledClient, headersMs: 5000, ...options });
+      expect(sampled()).toEqual([]);
+    },
+  );
+
+  it("returns the original body when the sample logger throws", async () => {
+    info.mockImplementation(() => {
+      throw new Error("logger unavailable");
+    });
+    await expect(read({ client: sampledClient })).resolves.toBe(successText);
+    expect(info).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns the original body when the transport snapshot throws", async () => {
+    observe(() => {
+      throw new Error("PRIVATE_SNAPSHOT");
+    });
+    await expect(read({ headersMs: 2500 })).resolves.toBe(successText);
+    expect(sampled()).toEqual([]);
+  });
+
+  describe("request body-sent wait on a status read failure", () => {
+    const field = "status_body_sent_wait_ms_v1";
+    const bodySent = {
+      transport_observation: "request_body_sent",
+      transport_request_count: 1,
+    };
+    let monotonic: number;
+    let warning: jest.SpyInstance;
+    const receipts = () =>
+      warning.mock.calls
+        .map(([line]) => JSON.parse(String(line)))
+        .filter((value) => value.event === "convex_service_rpc_failed");
+    interface Failure {
+      snapshot?: Record<string, string | number | boolean>;
+      bodySentEvent?: boolean;
+      waitMs?: number;
+      outcome?: "request" | "response_body" | "http_503";
+      url?: string;
+      init?: RequestInit;
+      signal?: AbortSignal | null;
+    }
+    /** Undici's socket close after the observer reports the body sent. */
+    const fail = async ({
+      snapshot = bodySent,
+      bodySentEvent = true,
+      waitMs = 1234.6,
+      outcome = "request",
+      url = `${deployment}/api/query`,
+      init = statusRequest(),
+      signal = new AbortController().signal,
+    }: Failure = {}) => {
+      const failure = new TypeError("fetch failed", {
+        cause: Object.assign(new Error("other side closed PRIVATE_CAUSE"), {
+          code: "UND_ERR_SOCKET",
+        }),
+      });
+      let onBodySent: (() => void) | undefined;
+      serviceTransportRuntime[serviceTransportObserverKey] = (
+        _url,
+        options,
+      ) => {
+        onBodySent = options?.onBodySent;
+        return {
+          run: (operation) => operation(),
+          snapshot: () => snapshot,
+          finish: () => {},
+        };
+      };
+      const transport = jest.fn(async () => {
+        monotonic = 500.2;
+        if (bodySentEvent) onBodySent?.();
+        monotonic += waitMs;
+        // Wall-clock time differs so the wait must come from the monotonic clock.
+        clock += 7_000;
+        if (outcome === "request") throw failure;
+        const response = new Response("unused", {
+          status: outcome === "http_503" ? 503 : 200,
+        });
+        if (outcome === "response_body")
+          jest.spyOn(response, "text").mockRejectedValue(failure);
+        return response;
+      });
+      const settled = await createServiceFetch(
+        deployment,
+        transport,
+        sampledClient,
+        signal ?? undefined,
+      )(url, init).then(
+        (response) => response.status,
+        (error) => error,
+      );
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(settled).toBe(outcome === "http_503" ? 503 : failure);
+      expect(receipts()).toHaveLength(1);
+      return receipts()[0];
+    };
+    beforeEach(() => {
+      warning = jest.spyOn(console, "warn");
+      jest.spyOn(performance, "now").mockImplementation(() => monotonic);
+    });
+
+    it.each([
+      [1234.4, 1234],
+      [1234.6, 1235],
+      [0, 0],
+      [299_999.6, 300_000],
+      [400_000, 300_000],
+    ])(
+      "adds a %d ms monotonic wait as %d to the unchanged request receipt",
+      async (waitMs, expected) => {
+        await expect(fail({ waitMs })).resolves.toEqual({
+          event: "convex_service_rpc_failed",
+          client_instance_id: sampledClient,
+          rpc_kind: "query",
+          function_name: name,
+          stage: "request",
+          reason: "transport_error",
+          ...bodySent,
+          transport_code: "UND_ERR_SOCKET",
+          [field]: expected,
+          transport_elapsed_ms: 7_000,
+        });
+        expect(JSON.stringify(warning.mock.calls)).not.toMatch(
+          /PRIVATE|synthetic-credential|fixture\.convex\.cloud|\/api\//,
+        );
+      },
+    );
+
+    it.each<[string, Failure]>([
+      ["without a body-sent event", { bodySentEvent: false }],
+      ["when the clock goes backwards", { waitMs: -1 }],
+      ["when the clock is invalid", { waitMs: NaN }],
+      [
+        "after a second request",
+        { snapshot: { ...bodySent, transport_request_count: 2 } },
+      ],
+      [
+        "once response headers arrive",
+        {
+          snapshot: {
+            ...bodySent,
+            transport_observation: "response_headers_received",
+          },
+        },
+      ],
+      ["for a response body failure", { outcome: "response_body" }],
+      ["for an HTTP 503", { outcome: "http_503" }],
+      ["without a client signal", { signal: null }],
+      ["for another chat read", { init: statusRequest("chats:getChatById") }],
+      [
+        "for a browser handoff read",
+        { init: statusRequest("browserHandoffs:getForBackend") },
+      ],
+      [
+        "for an unsigned status read",
+        {
+          init: statusRequest(name, {
+            body: JSON.stringify({
+              path: name,
+              format: "convex_encoded_json",
+              args: [{}],
+            }),
+          }),
+        },
+      ],
+      ["for a timestamped query", { url: `${deployment}/api/query_at_ts` }],
+      ["for a mutation", { url: `${deployment}/api/mutation` }],
+      [
+        "for a non-POST method",
+        { init: statusRequest(name, { method: "PUT" }) },
+      ],
+    ])("omits the wait %s", async (_label, options) => {
+      expect(await fail(options)).not.toHaveProperty(field);
+    });
+  });
+
+  describe.each([
+    ["browserHandoffs:getForBackend", "state"],
+    ["browserHandoffs:getExitNotesForBackend", "notes"],
+  ])("browser handoff read %s", (path, readKind) => {
+    const handoffEvent = "convex_browser_handoff_read_success_sampled";
+    const handoffRead = (options: Read = {}) =>
+      read({ init: statusRequest(path), ...options });
+    const logged = () => info.mock.calls.map(([line]) => JSON.parse(line));
+    const handoffSampled = () =>
+      logged().filter((value) => value.event === handoffEvent);
+    const expected = (fields: object) => ({
+      event: handoffEvent,
+      read_kind: readKind,
+      ...fields,
+    });
+
+    it.each<[string, string | undefined, number, string | undefined]>([
+      ["a 00 client", sampledClient, 0, "baseline"],
+      ["a 00 client", sampledClient, 2499, "baseline"],
+      ["a 00 client", sampledClient, 2500, "slow"],
+      ["another client", otherClient, 2499, undefined],
+      ["another client", otherClient, 2500, "slow"],
+      ["no client", undefined, 2499, undefined],
+      ["no client", undefined, 2500, "slow"],
+      ["an unvalidated 00 client", "00-PRIVATE", 0, undefined],
+      ["an unvalidated 00 client", "00-PRIVATE", 2500, "slow"],
+    ])(
+      `samples %s (%s) at %d ms to headers as %s with read_kind ${readKind} only`,
+      async (_label, client, headersMs, reason) => {
+        await expect(handoffRead({ client, headersMs })).resolves.toBe(
+          successText,
+        );
+        expect(logged()).toEqual(
+          reason
+            ? [expected({ sample_reason: reason, headers_ms: headersMs })]
+            : [],
+        );
+        expect(JSON.stringify(info.mock.calls)).not.toMatch(
+          /PRIVATE|synthetic-credential|fixture\.convex\.cloud|browserHandoffs|ForBackend|chats:|a1b2c3/,
+        );
+      },
+    );
+
+    it("measures from after signing to headers, excluding the body", async () => {
+      const subtle = globalThis.crypto.subtle;
+      const sign = subtle.sign.bind(subtle);
+      const signing = jest
+        .spyOn(subtle, "sign")
+        .mockImplementation(async (...args: Parameters<typeof sign>) => {
+          clock += 10_000;
+          return sign(...args);
+        });
+      await handoffRead({
+        client: otherClient,
+        headersMs: 2499,
+        bodyMs: 10_000,
+      });
+      await handoffRead({
+        client: sampledClient,
+        headersMs: 1200,
+        bodyMs: 10_000,
+      });
+      expect(signing).toHaveBeenCalledTimes(2);
+      expect(handoffSampled()).toEqual([
+        expected({ sample_reason: "baseline", headers_ms: 1200 }),
+      ]);
+    });
+
+    it("samples a null success value and preserves its body", async () => {
+      const text = '{"status":"success","value":null,"logLines":[]}';
+      await expect(handoffRead({ client: sampledClient, text })).resolves.toBe(
+        text,
+      );
+      expect(handoffSampled()).toEqual([
+        expected({ sample_reason: "baseline", headers_ms: 0 }),
+      ]);
+    });
+
+    it.each(socketCases)(
+      "adds only %s from the transport observer",
+      async (_label, snapshot, socket) => {
+        observe(() => snapshot);
+        await expect(handoffRead({ headersMs: 2500 })).resolves.toBe(
+          successText,
+        );
+        expect(logged()).toEqual([
+          expected({ sample_reason: "slow", headers_ms: 2500, ...socket }),
+        ]);
+        expect(JSON.stringify(info.mock.calls)).not.toMatch(
+          /PRIVATE|22\.23\.4|transport_/,
+        );
+      },
+    );
+
+    it.each(
+      nearMisses(path, [
+        ["the chat status read", name],
+        ["a project read", "projects:getProjectForBackend"],
+        ["a differently cased read", path.replace("browser", "Browser")],
+        ["a prefixed read", `x${path}`],
+      ]),
+    )(
+      "does not sample %s, even when slow from a 00 client",
+      async (_label, near) => {
+        await handoffRead({
+          client: sampledClient,
+          headersMs: 5000,
+          ...near(),
+        });
+        expect(handoffSampled()).toEqual([]);
+      },
+    );
+
+    it.each<[string, () => Read]>([
+      ["HTTP 404", () => ({ status: 404 })],
+      [
+        "an action of the same name",
+        () => ({ url: `${deployment}/api/action` }),
+      ],
+    ])(
+      "does not sample %s, even when slow from a 00 client",
+      async (_label, near) => {
+        await handoffRead({
+          client: sampledClient,
+          headersMs: 5000,
+          ...near(),
+        });
+        expect(handoffSampled()).toEqual([]);
+      },
+    );
+
+    it("returns the original body when the sample logger throws", async () => {
+      info.mockImplementation(() => {
+        throw new Error("logger unavailable");
+      });
+      await expect(handoffRead({ client: sampledClient })).resolves.toBe(
+        successText,
+      );
+      expect(info).toHaveBeenCalledTimes(1);
+    });
   });
 });

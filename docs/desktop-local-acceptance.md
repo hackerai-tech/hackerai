@@ -265,6 +265,36 @@ VM. If it becomes unusable, rebuild it from official media using this section.
 Retain task-owned test logs and report any installer, service or acceptance
 step left unfinished.
 
+### Windows output diagnostic
+
+For a dedicated Windows QA installation, the frontend server can opt in one
+authenticated account and one Desktop environment. Set the server-only
+`DESKTOP_OUTPUT_DIAGNOSTIC` to a JSON object with `userId` (the authenticated
+user ID), `environmentId` (the stable Desktop UUID, not the relay connection
+ID) and `root` (an existing private local folder such as `C:\\QA\\Output`).
+Use a fresh folder on a local drive with no links. Keep identifiers and
+configuration out of source control. Use the environment's existing Redis,
+Convex and native file relay. Omit the setting to disable access.
+
+1. In the signed-in Windows app, wait for This computer to connect. Open
+   Settings → Agents → Output check. Choose **Run check** or **Run again**
+   once. Expect **Saved and read back**, a new run ID, a relative path under
+   `.hackerai/terminal_full_output`, 3,000 lines, 132,000 bytes and SHA-256.
+2. Reload, reopen the same settings and match the **Previous run** ID.
+   Choose **Verify saved file**. Require **Verified** and the same ID, path,
+   size and digest. A previous receipt alone proves no fresh read. For an
+   independent check, compare the exact new file with 3,000 UTF-8 rows
+   `QA-00001 blue sky <run ID>` through `QA-03000 blue sky <run ID>` with
+   CRLF after every row, including the last.
+3. If delivery is uncertain, reopen settings before retrying. A new write
+   is rate limited for 150 seconds. A read never regenerates the file. The
+   latest receipt expires after 24 hours. Synthetic files remain in the
+   dedicated folder for review.
+
+This exercises stream truncation, automatic saving, the live relay and native
+file handling. It does not invoke a shell or Agent, or establish terminal
+execution or chat persistence. Report those outcomes separately.
+
 ## Record results and leave a reviewable state
 
 For every check, record **PASS**, **FAIL**, or **BLOCKED**, with evidence and

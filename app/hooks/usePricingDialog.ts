@@ -159,6 +159,9 @@ export const usePricingDialog = (subscription?: SubscriptionTier) => {
         document.title || "",
         `${url.pathname}${url.search}`,
       );
+      // replaceState does not emit hashchange. Let the chat retry notice
+      // resume only once the pricing dialog has closed.
+      window.dispatchEvent(new Event("hashchange"));
     }
     setPricingContext({});
   };

@@ -24,7 +24,12 @@ export type ScheduleOperation =
 
 /** Why an Agent task's run did not start. Content-free by construction. */
 export type AgentStartSkipReason =
-  "not_found" | "ineligible" | "chat_unavailable" | "workspace_unavailable";
+  | "not_found"
+  | "ineligible"
+  /** Available usage cannot cover the estimated input. */
+  | "budget_exhausted"
+  | "chat_unavailable"
+  | "workspace_unavailable";
 
 export interface ScheduleEvent {
   operation: ScheduleOperation;

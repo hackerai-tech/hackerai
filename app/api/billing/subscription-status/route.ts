@@ -25,6 +25,8 @@ export async function GET(req?: NextRequest) {
   try {
     const status = await getSubscriptionCancellationStatus();
     const hasActiveBillingIssue = Boolean(
+      status.pendingUltraUpgrade ||
+      status.upgradeLookupUnavailable ||
       status.renewalPaymentRequired ||
       status.checkoutRequiresReview ||
       status.subscriptionStatus === "past_due" ||

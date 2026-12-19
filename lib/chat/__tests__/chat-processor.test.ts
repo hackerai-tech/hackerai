@@ -293,10 +293,13 @@ describe("selectModel", () => {
     });
 
     it("preserves Max entitlement and media routes", () => {
+      // Pro+ and Ultra include Max; Pro and Team need usable Extra Usage.
+      const maxIncluded =
+        subscription === "ultra" || subscription === "pro-plus";
       for (const extraUsageAvailable of [false, true]) {
+        const maxAllowed = maxIncluded || extraUsageAvailable;
         for (const [hasImage, hasPdf] of attachments) {
           for (const directGlmVisionEnabled of [false, true]) {
-            const maxAllowed = subscription === "ultra" || extraUsageAvailable;
             expect(
               selectModel(
                 "agent",
@@ -326,9 +329,7 @@ describe("selectModel", () => {
               },
             ),
           ).toBe(
-            subscription === "ultra" || extraUsageAvailable
-              ? "model-grok-4.6-bedrock"
-              : DEEPSEEK_1017_MODEL_KEY,
+            maxAllowed ? "model-grok-4.6-bedrock" : DEEPSEEK_1017_MODEL_KEY,
           );
         }
       }

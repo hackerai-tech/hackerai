@@ -8,6 +8,7 @@ import { redirectToPricing } from "../hooks/usePricingDialog";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
 import type { ChatMode, SubscriptionTier } from "@/types";
+import type { FreeAllowancePeriod } from "@/lib/rate-limit/free-allowance-period";
 import type { LimitCapReason } from "@/lib/limit-pressure";
 import type { AgentRunSpendCapBasis } from "@/lib/chat/agent-run-spend-cap";
 import {
@@ -34,7 +35,12 @@ export type RateLimitWarningData =
   | {
       warningType: "token-bucket";
       bucketType: "monthly" | "daily";
-      allowancePeriod?: "weekly";
+      /**
+       * Free allowance policy. "refill": the starter allowance before its
+       * one-time refill, resetTime is the refill. "intro": cumulative
+       * introductory usage after it, resetTime is when monthly limits resume.
+       */
+      allowancePeriod?: FreeAllowancePeriod;
       remainingPercent: number;
       resetTime: Date;
       subscription: SubscriptionTier;
@@ -114,6 +120,49 @@ const formatTimeUntil = (resetTime: Date): string => {
   return `in ${hoursUntil}h ${minutesUntil}m`;
 };
 
+const toCents = (dollars: number) => Math.round(dollars * 100) / 100;
+
+// The refill and the return of monthly limits are one-time dates, not a
+// recurring reset, so show them as dates in the user's own time zone.
+const formatRefillTime = (date: Date) =>
+  date.toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+const formatMonthlyResumeDate = (date: Date) =>
+  date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+
+const getIntroAllowanceMessage = (
+  data: Extract<RateLimitWarningData, { warningType: "token-bucket" }>,
+  purchase: (sentence: string) => string,
+): string => {
+  const next =
+    data.allowancePeriod === "refill"
+      ? `One-time refill on ${formatRefillTime(data.resetTime)}.`
+      : `Monthly limits resume on ${formatMonthlyResumeDate(data.resetTime)}.`;
+  const limitDollars =
+    data.limitDollars !== undefined ? toCents(data.limitDollars) : 0;
+  const allowance =
+    limitDollars > 0
+      ? `$${limitDollars.toFixed(2)} free allowance`
+      : "free allowance";
+
+  if (data.remainingPercent === 0) {
+    return `You've used your ${allowance}${data.cutOff ? " and this response was cut off" : ""}. ${purchase("Upgrade for higher limits.")}${next}`;
+  }
+  if (data.usedDollars !== undefined && limitDollars > 0) {
+    const usedDollars = toCents(data.usedDollars);
+    const usedPercent = Math.min(
+      99,
+      Math.round((usedDollars / limitDollars) * 100),
+    );
+    return `You've used $${usedDollars.toFixed(2)} of your ${allowance} (${usedPercent}%). ${next}`;
+  }
+  return `You have ${data.remainingPercent}% of your ${allowance} left. ${next}`;
+};
+
 const getMessage = (
   data: RateLimitWarningData,
   timeString: string,
@@ -172,6 +221,13 @@ const getMessage = (
     return `You've used $${(data.usedDollars ?? 0).toFixed(2)} of today's $${(data.limitDollars ?? 0.1).toFixed(2)} free Agent allowance. Resets ${timeString} at midnight UTC.`;
   }
 
+  if (
+    data.subscription === "free" &&
+    (data.allowancePeriod === "refill" || data.allowancePeriod === "intro")
+  ) {
+    return getIntroAllowanceMessage(data, purchase);
+  }
+
   // Token bucket warning — show dollar amounts when available
   const freePeriod = data.allowancePeriod === "weekly" ? "weekly" : "monthly";
   if (data.remainingPercent === 0) {
@@ -194,7 +250,6 @@ const getMessage = (
     return `You've reached your monthly usage limit. ${monthlyReset(`It resets ${timeString}.`)}`;
   }
 
-  const toCents = (dollars: number) => Math.round(dollars * 100) / 100;
   if (
     data.usedDollars !== undefined &&
     data.limitDollars !== undefined &&

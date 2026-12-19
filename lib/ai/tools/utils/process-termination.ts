@@ -2,9 +2,34 @@ import { CommandExitError } from "@e2b/code-interpreter";
 import type { AnySandbox } from "@/types";
 import { isE2BSandbox } from "./sandbox-types";
 
+const PROCESS_TERMINATION_COMMAND_TIMEOUT_MS = 5_000;
+const ZOMBIE_STAT_PATTERN = /^Z[+<LNslEW]*$/;
+
+function isPidStillActive(stdout: string, pid: number): boolean {
+  const pidStr = pid.toString();
+  const lines = stdout.split(/\r?\n/);
+  let sawPidLine = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts[0] === pidStr) {
+      sawPidLine = true;
+      const secondToken = parts[1];
+      // A zombie (`Z`) process has already exited and cannot execute code or be
+      // killed further; treat it as terminated.
+      if (secondToken && ZOMBIE_STAT_PATTERN.test(secondToken)) {
+        return false;
+      }
+      return true;
+    }
+  }
+  return !sawPidLine && stdout.includes(pidStr);
+}
+
 /**
  * Verifies that a process has been terminated by checking if it still exists.
- * Uses the `ps -p ${pid}` command pattern established in BackgroundProcessTracker.
+ * Uses `ps -p ${pid} -o pid=,stat=` so zombie processes (`Z`) count as exited.
  *
  * @param sandbox - The sandbox instance (E2B or CentrifugoSandbox)
  * @param pid - Process ID to check
@@ -18,12 +43,23 @@ export async function verifyProcessTerminated(
   maxAttempts: number = 3,
   delayMs: number = 100,
 ): Promise<boolean> {
+  const runOptions = {
+    timeoutMs: PROCESS_TERMINATION_COMMAND_TIMEOUT_MS,
+    displayName: "",
+    ...(isE2BSandbox(sandbox)
+      ? { requestTimeoutMs: PROCESS_TERMINATION_COMMAND_TIMEOUT_MS }
+      : {}),
+  } as { timeoutMs: number; requestTimeoutMs?: number; displayName?: string };
+
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const result = await sandbox.commands.run(`ps -p ${pid}`, {});
+      const result = await sandbox.commands.run(
+        `ps -p ${pid} -o pid=,stat=`,
+        runOptions,
+      );
 
-      // Process is still running if PID appears in output
-      const isRunning = result.stdout.includes(pid.toString());
+      // Process is still running if PID appears in output in a non-zombie state
+      const isRunning = isPidStillActive(result.stdout, pid);
 
       if (
         !isRunning &&
@@ -39,7 +75,7 @@ export async function verifyProcessTerminated(
         error instanceof CommandExitError &&
         error.exitCode === 1 &&
         error.stderr.trim() === "" &&
-        !error.stdout.includes(pid.toString())
+        !isPidStillActive(error.stdout, pid)
       ) {
         return true;
       }
@@ -70,7 +106,9 @@ export async function forceKillProcess(
   try {
     if (isE2BSandbox(sandbox)) {
       // Use E2B's native kill method which uses SIGKILL
-      const killed = await sandbox.commands.kill(pid);
+      const killed = await sandbox.commands.kill(pid, {
+        requestTimeoutMs: PROCESS_TERMINATION_COMMAND_TIMEOUT_MS,
+      });
 
       if (!killed) {
         console.warn(
@@ -81,7 +119,10 @@ export async function forceKillProcess(
       return killed;
     } else {
       // For CentrifugoSandbox, use kill -9 command
-      const result = await sandbox.commands.run(`kill -9 ${pid}`, {});
+      const result = await sandbox.commands.run(`kill -9 ${pid}`, {
+        timeoutMs: PROCESS_TERMINATION_COMMAND_TIMEOUT_MS,
+        displayName: "",
+      } as { timeoutMs: number; displayName?: string });
       return result.exitCode === 0;
     }
   } catch (error) {

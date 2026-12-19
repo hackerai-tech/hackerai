@@ -5,7 +5,13 @@ const mockFlag =
     typeof import("@/lib/posthog/server").getPostHogBooleanFlagDecisionForUser
   >();
 const mockEvent =
-  jest.fn<(event: string, properties: Record<string, any>) => void>();
+  jest.fn<
+    (
+      event: string,
+      properties: Record<string, any>,
+      options?: { flush?: boolean },
+    ) => void
+  >();
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: mockEvent },
   getPostHogBooleanFlagDecisionForUser: mockFlag,
@@ -21,6 +27,8 @@ const {
   COMPACTION_POLICY_VERSION,
   hasStructuredCompactionSummary,
 } = require("../compaction-policy") as typeof import("../compaction-policy");
+const { getCompactionSections, countMissingCompactionSections } =
+  require("../structured-summary") as typeof import("../structured-summary");
 const DEEPSEEK_1017 = "model-deepseek-v4.1-flash-1017-pro";
 const context = {
   userId: "test-user",
@@ -155,6 +163,28 @@ describe("compaction model assignment and telemetry", () => {
       }),
     );
   });
+  it("exposes one foreground prompt per compaction even if dispatch is reported twice", async () => {
+    const policy = new CompactionModelPolicy({
+      ...context,
+      agentContextPolicy: "paid_480k",
+    });
+    const telemetry = policy.start(await policy.resolve(), "run_scoped");
+    telemetry.exposeForegroundPrompt("concise");
+    telemetry.exposeForegroundPrompt("control");
+    const exposures = mockEvent.mock.calls.filter(
+      ([name]) => name === "$experiment_exposure",
+    );
+    expect(exposures).toHaveLength(1);
+    expect(exposures[0][1]).toMatchObject({
+      $feature_flag_response: "concise",
+    });
+    telemetry.finish("completed", DEEPSEEK_1017);
+    expect(mockEvent).toHaveBeenLastCalledWith(
+      "compaction_model_finished",
+      expect.objectContaining({ foreground_prompt_variant: "concise" }),
+      { flush: true },
+    );
+  });
   it("only counts tool pairing on otherwise unclassified Inference 400s", async () => {
     const policy = new CompactionModelPolicy(context);
     const attempt = policy.start(await policy.resolve(), "run_scoped");
@@ -204,6 +234,46 @@ describe("compaction model assignment and telemetry", () => {
       expect(event).not.toHaveProperty("summary_pairing_evidence");
     expect(JSON.stringify(mockEvent.mock.calls)).not.toContain("private-");
   });
+  it.each([
+    [99_999, "lt_100k"],
+    [100_000, "lt_200k"],
+    [199_999, "lt_200k"],
+    [200_000, "lt_400k"],
+    [399_999, "lt_400k"],
+    [400_000, "gte_400k"],
+    [undefined, undefined],
+    [Number.NaN, undefined],
+    [-1, undefined],
+  ] as const)(
+    "bounds the DeepSeek history estimate %s on timeout",
+    async (estimate, band) => {
+      const policy = new CompactionModelPolicy(context);
+      const cycle = policy.start(await policy.resolve(), "run_scoped");
+      cycle.attempt(
+        DEEPSEEK_1017,
+        "error",
+        60_000,
+        undefined,
+        "timeout",
+        undefined,
+        { historyTokens: estimate },
+      );
+      const event = mockEvent.mock.calls.find(
+        ([name]) => name === "compaction_model_attempt_finished",
+      )?.[1];
+      expect(event).toMatchObject({
+        input_tokens: null,
+        usage_reported: false,
+      });
+      if (band) {
+        expect(event).toHaveProperty("summary_history_estimate_v1", band);
+        expect(Object.values(event)).not.toContain(estimate);
+      } else {
+        expect(event).not.toHaveProperty("summary_history_estimate_v1");
+      }
+    },
+  );
+
   it("records safe provider rejection facts without response content", async () => {
     const policy = new CompactionModelPolicy(context);
     const attempt = policy.start(await policy.resolve(), "run_scoped");
@@ -429,15 +499,34 @@ describe("compaction model assignment and telemetry", () => {
       { sendFeatureFlagEvents: false },
     );
   });
-  it("rejects refusal prose and incomplete structured output", () => {
-    expect(
-      hasStructuredCompactionSummary(
-        "I cannot summarize this content",
-        "agent",
-      ),
-    ).toBe(false);
+  it("rejects refusal prose and incomplete structured output, counting each missing exact heading", () => {
+    const refusal = "I cannot summarize this content";
+    expect(hasStructuredCompactionSummary(refusal, "agent")).toBe(false);
+    expect(countMissingCompactionSections(refusal, "agent")).toBe(
+      getCompactionSections("agent").length,
+    );
     expect(
       hasStructuredCompactionSummary("## Current State\n(none)", "ask"),
     ).toBe(false);
+    expect(
+      countMissingCompactionSections("## Current State\n(none)", "ask"),
+    ).toBe(getCompactionSections("ask").length - 1);
+
+    const [first, second, third, ...rest] = getCompactionSections("agent");
+    const complete = getCompactionSections("agent")
+      .map((name) => `  ## ${name}  \n- (none)`)
+      .join("\n");
+    expect(hasStructuredCompactionSummary(complete, "agent")).toBe(true);
+    expect(countMissingCompactionSections(complete, "agent")).toBe(0);
+    // Near-miss headings and a repeated heading do not satisfy the validator.
+    const nearMisses = [
+      `### ${first}`,
+      `## ${second}:`,
+      `## ${third.toLowerCase()}`,
+      ...rest.map((name) => `## ${name}`),
+      `## ${rest[0]}`,
+    ].join("\n- (none)\n");
+    expect(hasStructuredCompactionSummary(nearMisses, "agent")).toBe(false);
+    expect(countMissingCompactionSections(nearMisses, "agent")).toBe(3);
   });
 });

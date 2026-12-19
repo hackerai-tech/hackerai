@@ -112,6 +112,8 @@ type Plan = "stall" | "commit_and_drop_response" | undefined;
 const createFixtureDeployment = () => {
   const chats = new Map<string, Doc>();
   const goals = new Map<string, Doc>();
+  /** Desktop return pages by the cursor that requests them. */
+  const returnPages = new Map<string | null, Doc>();
   const calls: Call[] = [];
   const stalls: Stall[] = [];
   const waiters: Array<{
@@ -197,6 +199,8 @@ const createFixtureDeployment = () => {
       case "agentGoals:failDispatch":
         goals.get(args.chatId)!.state = "failed";
         return null;
+      case "agentLocalAutoContinues:observeReturn":
+        return returnPages.get(args.cursor ?? null);
       default:
         throw new Error(`Unexpected fixture function ${path}`);
     }
@@ -267,6 +271,7 @@ const createFixtureDeployment = () => {
   return {
     chats,
     goals,
+    returnPages,
     calls,
     stalls,
     server,
@@ -283,6 +288,7 @@ const createFixtureDeployment = () => {
       for (const stall of stalls.splice(0)) stall.respond(null);
       chats.clear();
       goals.clear();
+      returnPages.clear();
       calls.length = 0;
       waiters.length = 0;
       plan = () => undefined;
@@ -295,6 +301,7 @@ let routes: {
   agentStatus: (req: Request) => Promise<Response>;
   agentLongStatus: (req: Request) => Promise<Response>;
   agentStart: (req: Request) => Promise<Response>;
+  localAutoContinue: (req: Request) => Promise<Response>;
 };
 let actions: typeof import("@/lib/db/actions");
 
@@ -324,6 +331,8 @@ beforeAll(async () => {
     agentStatus: require("@/app/api/agent/status/route").POST,
     agentLongStatus: require("@/app/api/agent-long/status/route").POST,
     agentStart: require("@/app/api/agent/route").POST,
+    localAutoContinue: require("@/app/api/agent/local-auto-continue/route")
+      .POST,
   };
 });
 
@@ -516,6 +525,127 @@ describe("Agent admission isolation from another chat's pending write", () => {
     await expect(chatA).resolves.toBeNull();
     await expect(control).resolves.toBe("stale");
   });
+});
+
+describe("Desktop return report isolation from another chat's pending write", () => {
+  const noCandidates = { candidates: [], settled: [] };
+  // Release A even after a failure or timeout, so neither its queued control
+  // write nor a report still waiting behind it lands in a later test.
+  const queued: Promise<unknown>[] = [];
+  afterEach(async () => {
+    for (const stall of fixture.stalls) stall.respond(null);
+    await Promise.allSettled(queued.splice(0));
+  });
+  it.each([
+    ["a single page", [{ ...noCandidates, continueCursor: "", isDone: true }]],
+    [
+      "each later page",
+      [
+        {
+          ...noCandidates,
+          continueCursor: "page-2",
+          isDone: false,
+          stoppedAfter: 1_000,
+        },
+        { ...noCandidates, continueCursor: "", isDone: true },
+      ],
+    ],
+  ])(
+    "reads %s while an unrelated write is stalled on the shared client",
+    async (_pages, pages) => {
+      pages.forEach((page, index) =>
+        fixture.returnPages.set(
+          index ? pages[index - 1].continueCursor : null,
+          page,
+        ),
+      );
+      mockGetUserIDAndPro.mockResolvedValue({
+        userId: "user-1",
+        subscription: "pro",
+        authSessionBinding: "binding-1",
+      });
+      fixture.setPlan(({ path, args }) =>
+        path === "messages:saveMessage" && args.chatId === "chat-a"
+          ? "stall"
+          : undefined,
+      );
+      // An Ask/worker-style write for unrelated chat A holds the process
+      // singleton's serial SDK mutation queue.
+      let chatASettled = false;
+      const chatA = actions
+        .saveMessage({
+          chatId: "chat-a",
+          userId: "user-a",
+          message: {
+            id: "a-1",
+            role: "user",
+            parts: [{ type: "text", text: "A" }],
+          },
+        })
+        .finally(() => (chatASettled = true));
+      queued.push(chatA);
+      await fixture.arrived(
+        ({ path, args }) =>
+          path === "messages:saveMessage" && args.chatId === "chat-a",
+      );
+      // Control: a default-client write queues behind A and never reaches the
+      // deployment, proving this fixture reproduces the shared-queue stall.
+      let controlSettled = false;
+      const control = actions
+        .setActiveTriggerRun({
+          chatId: "chat-b",
+          triggerRunId: null,
+          expectedRunId: "run-unrelated",
+        })
+        .finally(() => (controlSettled = true));
+      queued.push(control);
+
+      // Before isolation, this read queued behind A and the report never
+      // answered while A stayed stalled (the test times out).
+      const report = routes.localAutoContinue(
+        post("http://localhost/api/agent/local-auto-continue", {
+          action: "return",
+          connectionId: "connection-1",
+        }),
+      );
+      queued.push(report);
+      const response = await report;
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ pending: false });
+      // Every page reached the deployment for this session, with the first
+      // page's cursor and bound, while A and the control stayed queued.
+      expect(
+        fixture.calls
+          .filter(({ path }) => path !== "messages:saveMessage")
+          .map(({ path, args }) => ({ path, args })),
+      ).toEqual(
+        pages.map((_, index) => ({
+          path: "agentLocalAutoContinues:observeReturn",
+          args: {
+            serviceKey: expect.any(String),
+            userId: "user-1",
+            connectionId: "connection-1",
+            authSessionBinding: "binding-1",
+            cursor: index ? pages[index - 1].continueCursor : null,
+            ...(index > 0 && { stoppedAfter: pages[0].stoppedAfter }),
+          },
+        })),
+      );
+      expect(chatASettled).toBe(false);
+      expect(controlSettled).toBe(false);
+      // Nothing was waiting, so no Agent run started or stopped.
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+      expect(mockSessionsStart).not.toHaveBeenCalled();
+      expect(mockCancelRun).not.toHaveBeenCalled();
+      expect(mockCloseSession).not.toHaveBeenCalled();
+
+      // Releasing A drains the shared queue unchanged.
+      fixture.stalls[0].respond(null);
+      await expect(chatA).resolves.toBeNull();
+      await expect(control).resolves.toBe("not_found");
+    },
+  );
 });
 
 describe("Agent ordinary-chat owner read before dispatch", () => {

@@ -53,6 +53,7 @@ export {
   calculateTokenCost,
   calculateRawTokenCost,
   getBudgetLimits,
+  getMaxMonthlyCredits,
   getSubscriptionPrice,
   getMonthlyBucketKey,
   getCycleExpireSeconds,

@@ -366,13 +366,15 @@ describe("saveMessage — is_hidden handling", () => {
   });
 
   it.each([undefined, "trigger_crashed_client_saved", "stop"])(
-    "server completion preserves final content over a client snapshot (existing %s)",
+    "server completion replaces partial content and timing only (existing %s)",
     async (finishReason) => {
       setupExistingMessage(
         makeMessage({
           role: "assistant",
           trigger_run_id: "run-1",
           finish_reason: finishReason,
+          generation_started_at: 1_000,
+          generation_time_ms: 500,
           parts: [{ type: "text", text: "partial" }],
         }),
       );
@@ -384,19 +386,20 @@ describe("saveMessage — is_hidden handling", () => {
         userId: USER_ID,
         role: "assistant",
         triggerRunId: "run-1",
+        generationStartedAt: 900,
+        generationTimeMs: 65_000,
         parts: [{ type: "text", text: "complete" }],
         finishReason: "stop",
       });
       if (finishReason === "stop") {
-        expect(mockCtx.db.patch).not.toHaveBeenCalledWith(
-          expect.anything(),
-          expect.objectContaining({ parts: expect.anything() }),
-        );
+        expect(mockCtx.db.patch).not.toHaveBeenCalled();
       } else {
         expect(mockCtx.db.patch).toHaveBeenCalledWith(
           expect.anything(),
           expect.objectContaining({
             parts: [{ type: "text", text: "complete" }],
+            generation_started_at: 900,
+            generation_time_ms: 65_000,
             finish_reason: "stop",
           }),
         );
@@ -404,11 +407,13 @@ describe("saveMessage — is_hidden handling", () => {
     },
   );
 
-  it("does not let a late client snapshot replace retained server content", async () => {
+  it("does not let a late client snapshot replace server content or timing", async () => {
     setupExistingMessage(
       makeMessage({
         role: "assistant",
         trigger_run_id: "run-1",
+        generation_started_at: 900,
+        generation_time_ms: 65_000,
         parts: [{ type: "text", text: "retained server content" }],
       }),
     );
@@ -421,12 +426,11 @@ describe("saveMessage — is_hidden handling", () => {
       role: "assistant",
       triggerRunId: "run-1",
       clientSnapshot: true,
+      generationStartedAt: 1_000,
+      generationTimeMs: 500,
       parts: [{ type: "text", text: "older browser snapshot" }],
     });
-    expect(mockCtx.db.patch).not.toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ parts: expect.anything() }),
-    );
+    expect(mockCtx.db.patch).not.toHaveBeenCalled();
   });
 
   it("accepts and ignores the retired attestation from older Agent workers", async () => {
@@ -1653,17 +1657,21 @@ describe("getMessagesPageForBackend — is_hidden filtering", () => {
 });
 
 describe("client stop-save routing provenance", () => {
-  const makeClientContext = () => ({
+  const makeClientContext = (
+    chat: Record<string, unknown> | null = { id: CHAT_ID, user_id: USER_ID },
+  ) => ({
     auth: {
       getUserIdentity: jest.fn<any>().mockResolvedValue({ subject: USER_ID }),
     },
     runQuery: jest.fn<any>().mockResolvedValue(true),
     db: {
-      query: jest.fn().mockReturnValue({
+      query: jest.fn((table: string) => ({
         withIndex: jest.fn().mockReturnValue({
-          first: jest.fn<any>().mockResolvedValue(null),
+          first: jest
+            .fn<any>()
+            .mockResolvedValue(table === "chats" ? chat : null),
         }),
-      }),
+      })),
       insert: jest.fn<any>().mockResolvedValue("doc"),
     },
   });
@@ -1783,19 +1791,40 @@ describe("client stop-save routing provenance", () => {
 
   it("keeps stop-save authentication and ownership ahead of insert", async () => {
     const { saveAssistantMessage } = await import("../messages");
-    const ctx = makeClientContext();
-    ctx.runQuery.mockResolvedValue(false);
+    const ctx = makeClientContext(null);
     await expect(
       saveAssistantMessage.handler(ctx as any, {
+        id: "missing-chat",
+        chatId: CHAT_ID,
+        role: "assistant",
+        parts: [],
+      }),
+    ).rejects.toMatchObject({
+      data: { code: "CHAT_NOT_FOUND" },
+    });
+    expect(ctx.runQuery).not.toHaveBeenCalled();
+    expect(ctx.db.insert).not.toHaveBeenCalled();
+
+    const foreignCtx = makeClientContext({
+      _id: "chat-doc-foreign",
+      id: CHAT_ID,
+      user_id: "other-user",
+    });
+    await expect(
+      saveAssistantMessage.handler(foreignCtx as any, {
         id: "foreign-client",
         chatId: CHAT_ID,
         role: "assistant",
         parts: [],
       }),
-    ).rejects.toThrow("Chat not found");
-    expect(ctx.db.insert).not.toHaveBeenCalled();
+    ).rejects.toMatchObject({
+      data: { code: "CHAT_UNAUTHORIZED" },
+    });
+    expect(foreignCtx.runQuery).not.toHaveBeenCalled();
+    expect(foreignCtx.db.insert).not.toHaveBeenCalled();
+
     ctx.auth.getUserIdentity.mockResolvedValue(null);
-    ctx.runQuery.mockClear();
+    ctx.db.query.mockClear();
     await expect(
       saveAssistantMessage.handler(ctx as any, {
         id: "signed-out",
@@ -1804,7 +1833,7 @@ describe("client stop-save routing provenance", () => {
         parts: [],
       }),
     ).rejects.toThrow("Unauthorized");
-    expect(ctx.runQuery).not.toHaveBeenCalled();
+    expect(ctx.db.query).not.toHaveBeenCalled();
   });
 
   it("includes metadata in the aggregate bound and keeps duplicate saves idempotent", async () => {
@@ -1834,21 +1863,7 @@ describe("client stop-save routing provenance", () => {
 
   it("cannot insert routing evidence through client usage", async () => {
     const { saveAssistantMessage } = await import("../messages");
-    const insert = jest.fn<any>().mockResolvedValue("doc");
-    const ctx = {
-      auth: {
-        getUserIdentity: jest.fn<any>().mockResolvedValue({ subject: USER_ID }),
-      },
-      runQuery: jest.fn<any>().mockResolvedValue(true),
-      db: {
-        query: jest.fn().mockReturnValue({
-          withIndex: jest.fn().mockReturnValue({
-            first: jest.fn<any>().mockResolvedValue(null),
-          }),
-        }),
-        insert,
-      },
-    };
+    const ctx = makeClientContext();
     await saveAssistantMessage.handler(ctx as any, {
       id: "client",
       chatId: CHAT_ID,
@@ -1864,7 +1879,7 @@ describe("client stop-save routing provenance", () => {
         },
       },
     });
-    expect(insert).toHaveBeenCalledWith(
+    expect(ctx.db.insert).toHaveBeenCalledWith(
       "messages",
       expect.objectContaining({ usage: { inputTokens: 5 } }),
     );

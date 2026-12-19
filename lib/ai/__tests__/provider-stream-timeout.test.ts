@@ -476,3 +476,223 @@ it("does not mistake provider errors for local response timeouts", () => {
   ).toBe(false);
   expect(isProviderResponseTimeout(new Error("request timed out"))).toBe(false);
 });
+
+describe("observeChunkProgress", () => {
+  const secret = "SECRET-provider-output";
+  const parts = {
+    start: { type: "stream-start", warnings: [] },
+    meta: { type: "response-metadata", id: secret, modelId: secret },
+    reasoning: { type: "reasoning-delta", id: "r", delta: secret },
+    text: { type: "text-delta", id: "t", delta: secret },
+    toolInput: { type: "tool-input-delta", id: "c", delta: secret },
+    toolCall: {
+      type: "tool-call",
+      toolCallId: "c",
+      toolName: secret,
+      input: JSON.stringify({ secret }),
+    },
+    textStart: { type: "text-start", id: "t" },
+    raw: { type: "raw", rawValue: { secret } },
+    unknown: { type: secret, value: secret },
+  };
+  type PartName = keyof typeof parts;
+
+  // Deliver each part through the real wrapper, then stall the provider.
+  const stallAfter = async (
+    names: PartName[],
+    options: { observeChunkProgress?: boolean; totalTimeoutMs?: number } = {
+      observeChunkProgress: true,
+    },
+  ) => {
+    let source!: ReadableStreamDefaultController;
+    const cancel = jest.fn();
+    const onTimeout = jest.fn();
+    const response = await open(
+      withProviderStreamTimeout(
+        makeModel(
+          jest.fn(async () => ({
+            stream: new ReadableStream({
+              start(c) {
+                source = c;
+              },
+              cancel,
+            }),
+          })),
+        ),
+        { timeoutMs: 1000, ...options, onTimeout },
+      ),
+    );
+    const reader = response.stream.getReader();
+    for (const name of names) {
+      const part = Object.freeze({ ...parts[name] });
+      const next = reader.read();
+      source.enqueue(part);
+      // Forwarded parts are the provider's own objects, unchanged.
+      expect((await next).value).toBe(part);
+      expect(part).toEqual(parts[name]);
+    }
+    const stalled = reader.read();
+    await jest.advanceTimersByTimeAsync(options.totalTimeoutMs ?? 1000);
+    const error = (await stalled).value;
+    expect(error.type).toBe("error");
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect((await reader.read()).done).toBe(true);
+    expect(onTimeout).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+    return { details: onTimeout.mock.calls[0][0], error: error.error };
+  };
+
+  it.each<[PartName[], string]>([
+    [[], "none"],
+    [["start"], "setup_only"],
+    [["start", "meta"], "setup_only"],
+    [["reasoning"], "reasoning"],
+    [["start", "meta", "text"], "text"],
+    [["toolInput"], "tool"],
+    [["toolCall"], "tool"],
+    [["raw"], "other"],
+    [["unknown"], "other"],
+    [["start", "textStart"], "other"],
+    [["reasoning", "text"], "text"],
+    [["text", "reasoning"], "reasoning"],
+    [["reasoning", "toolInput"], "tool"],
+    [["toolCall", "text"], "text"],
+    [
+      ["reasoning", "meta", "start", "raw", "unknown", "textStart"],
+      "reasoning",
+    ],
+    [["toolCall", "meta", "raw", "unknown"], "tool"],
+  ])("reports %j as %s on an idle chunk timeout", async (names, progress) => {
+    const { details, error } = await stallAfter(names);
+    expect(details).toStrictEqual({
+      phase: "chunk",
+      timeoutMs: 1000,
+      modelId: "test-model",
+      chunkProgress: progress,
+    });
+    expect(error.message).toBe("Provider chunk timed out after 1000ms");
+    expect(JSON.stringify(details)).not.toContain(secret);
+    expect(error.message).not.toContain(secret);
+  });
+
+  it.each([{}, { observeChunkProgress: false }])(
+    "leaves chunk timeout details unchanged with %j",
+    async (options) => {
+      const { details } = await stallAfter(["text"], options);
+      expect(details).toStrictEqual({
+        phase: "chunk",
+        timeoutMs: 1000,
+        modelId: "test-model",
+      });
+    },
+  );
+
+  it("omits progress from a total timeout after a delta", async () => {
+    const { details } = await stallAfter(["text"], {
+      observeChunkProgress: true,
+      totalTimeoutMs: 500,
+    });
+    expect(details).toStrictEqual({
+      phase: "total",
+      timeoutMs: 500,
+      modelId: "test-model",
+    });
+  });
+
+  it("omits progress from a response timeout", async () => {
+    const onTimeout = jest.fn();
+    const pending = open(
+      withProviderStreamTimeout(
+        makeModel(jest.fn(() => new Promise(() => {}))),
+        { timeoutMs: 1000, observeChunkProgress: true, onTimeout },
+      ),
+    );
+    const rejected = expect(pending).rejects.toThrow(
+      "Provider response timed out",
+    );
+    await jest.advanceTimersByTimeAsync(1000);
+    await rejected;
+    expect(onTimeout.mock.calls).toStrictEqual([
+      [{ phase: "response", timeoutMs: 1000, modelId: "test-model" }],
+    ]);
+  });
+
+  it("tracks progress separately for each provider request", async () => {
+    const onTimeout = jest.fn();
+    const doStream = jest.fn(async () => ({
+      stream: new ReadableStream({
+        start(c) {
+          if (doStream.mock.calls.length > 1) return;
+          c.enqueue(parts.text);
+          c.close();
+        },
+      }),
+    }));
+    const model = withProviderStreamTimeout(makeModel(doStream), {
+      timeoutMs: 1000,
+      observeChunkProgress: true,
+      onTimeout,
+    });
+    const first = (await open(model)).stream.getReader();
+    expect((await first.read()).value).toBe(parts.text);
+    expect((await first.read()).done).toBe(true);
+    const stalled = (await open(model)).stream.getReader().read();
+    await jest.advanceTimersByTimeAsync(1000);
+    expect((await stalled).value.type).toBe("error");
+    expect(onTimeout.mock.calls).toStrictEqual([
+      [
+        {
+          phase: "chunk",
+          timeoutMs: 1000,
+          modelId: "test-model",
+          chunkProgress: "none",
+        },
+      ],
+    ]);
+  });
+
+  it.each(["reader_cancel", "user_abort"])(
+    "preserves %s after progress without timeout telemetry",
+    async (kind) => {
+      let source!: ReadableStreamDefaultController;
+      const cancel = jest.fn();
+      const onTimeout = jest.fn();
+      const run = new AbortController();
+      const reason = new DOMException("Stopped by user", "AbortError");
+      const response = await open(
+        withProviderStreamTimeout(
+          makeModel(
+            jest.fn(async () => ({
+              stream: new ReadableStream({
+                start(c) {
+                  source = c;
+                },
+                cancel,
+              }),
+            })),
+          ),
+          { timeoutMs: 1000, observeChunkProgress: true, onTimeout },
+        ),
+        run.signal,
+      );
+      const reader = response.stream.getReader();
+      const first = reader.read();
+      source.enqueue(parts.text);
+      expect((await first).value).toBe(parts.text);
+      const pending = reader.read();
+      await jest.advanceTimersByTimeAsync(100);
+      if (kind === "reader_cancel") {
+        await reader.cancel(reason);
+        expect((await pending).done).toBe(true);
+      } else {
+        const rejected = expect(pending).rejects.toBe(reason);
+        run.abort(reason);
+        await rejected;
+      }
+      await jest.advanceTimersByTimeAsync(2000);
+      expect(cancel).toHaveBeenCalledWith(reason);
+      expect(onTimeout).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(0);
+    },
+  );
+});

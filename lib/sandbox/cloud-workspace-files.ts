@@ -42,7 +42,12 @@ export const listingSchema = z.object({
 async function runCloudListReader(
   sandbox: Sandbox,
   command: string,
-  options: { user: "root"; cwd: string; timeoutMs: number },
+  options: {
+    user: "root";
+    cwd: string;
+    timeoutMs: number;
+    requestTimeoutMs: number;
+  },
   progress: WorkspaceAccessProgress,
   targetFingerprint: () => string | null,
 ) {
@@ -134,6 +139,11 @@ export type CloudWorkspaceAccessOptions = {
   signal?: AbortSignal;
 };
 
+const RESUME_OVERALL_DEADLINE_MS = 55_000;
+const LOOKUP_DEFAULT_TIMEOUT_MS = 10_000;
+const RESUME_CONNECT_MAX_TIMEOUT_MS = 30_000;
+const READER_DEFAULT_TIMEOUT_MS = 15_000;
+
 /** Discover only existing owner workspaces. Never invoke acquisition/create or
  * fall back to a different sandbox after the client has pinned its identity. */
 export async function accessCloudWorkspaceFiles(
@@ -143,6 +153,20 @@ export async function accessCloudWorkspaceFiles(
   progress: WorkspaceAccessProgress = {},
   accessOptions?: CloudWorkspaceAccessOptions,
 ) {
+  // Bound the entire resume chain (discovery, getInfo, connect, list reader)
+  // under one overall deadline so slow sequential steps stay inside the route's
+  // 60s maxDuration and return mapped error responses.
+  const resumeDeadlineMs =
+    input.action === "resume" ? Date.now() + RESUME_OVERALL_DEADLINE_MS : null;
+  const remainingResumeBudgetMs = (capMs: number): number => {
+    if (resumeDeadlineMs === null) return capMs;
+    const remaining = resumeDeadlineMs - Date.now();
+    if (remaining <= 0) {
+      throw new WorkspaceFileError("workspace_unavailable", 503);
+    }
+    return Math.min(capMs, remaining);
+  };
+
   progress.step = "lookup";
   const state = await readCloudWorkspaceState(userId);
   if (state && state.phase !== "e2b") {
@@ -150,13 +174,17 @@ export async function accessCloudWorkspaceFiles(
     throw new CloudWorkspaceUnavailableError();
   }
   const cluster = getE2BClusterRouting(state?.region ?? region).createCluster;
-  const options = { ...cluster.connectionOptions, requestTimeoutMs: 10_000 };
+  const options = {
+    ...cluster.connectionOptions,
+    requestTimeoutMs: LOOKUP_DEFAULT_TIMEOUT_MS,
+  };
   let sandboxId = input.sandboxId ?? state?.destinationId;
   if (state && sandboxId !== state.destinationId)
     throw new WorkspaceFileError("workspace_changed", 409);
   if (!sandboxId) {
     const pages = Sandbox.list({
       ...options,
+      requestTimeoutMs: remainingResumeBudgetMs(LOOKUP_DEFAULT_TIMEOUT_MS),
       limit: 100,
       query: {
         metadata: { userID: userId, template: cluster.template },
@@ -182,7 +210,10 @@ export async function accessCloudWorkspaceFiles(
   if (!sandboxId) return { state: "missing" as const };
   let info;
   try {
-    info = await Sandbox.getInfo(sandboxId, options);
+    info = await Sandbox.getInfo(sandboxId, {
+      ...options,
+      requestTimeoutMs: remainingResumeBudgetMs(LOOKUP_DEFAULT_TIMEOUT_MS),
+    });
   } catch (error) {
     if (error instanceof NotFoundError)
       return { state: "missing" as const, sandboxId };
@@ -209,13 +240,25 @@ export async function accessCloudWorkspaceFiles(
     return { state: "missing" as const };
   // Reading files must not shorten a concurrently running Agent's sandbox lease.
   // When resuming a paused workspace solely for Workspace Files, apply the short
-  // idle-release timeout instead of E2B's 5-minute default.
+  // idle-release timeout instead of E2B's 5-minute default, bound the resume RPC
+  // to the remaining overall deadline (capped at 30s), and disable SDK retries
+  // to avoid overlapping 409 conflicts.
   progress.step = "connect";
   const connectId = sandboxId;
   const connectOptions =
     info.state === "paused"
-      ? { ...options, timeoutMs: E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS }
-      : options;
+      ? {
+          ...options,
+          timeoutMs: E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS,
+          requestTimeoutMs: remainingResumeBudgetMs(
+            RESUME_CONNECT_MAX_TIMEOUT_MS,
+          ),
+          retries: 0,
+        }
+      : {
+          ...options,
+          requestTimeoutMs: remainingResumeBudgetMs(LOOKUP_DEFAULT_TIMEOUT_MS),
+        };
   let sandbox: Sandbox;
   try {
     sandbox = await Sandbox.connect(connectId, connectOptions);
@@ -247,10 +290,14 @@ export async function accessCloudWorkspaceFiles(
     "/home/user",
     shouldStreamDownload ? { stageForRead: true } : undefined,
   );
+  const readerTimeoutMs = remainingResumeBudgetMs(READER_DEFAULT_TIMEOUT_MS);
   const commandOptions = {
     user: "root" as const,
     cwd: "/home/user",
-    timeoutMs: 15_000,
+    timeoutMs: readerTimeoutMs,
+    // Keep the start-RPC handshake capped at LOOKUP_DEFAULT_TIMEOUT_MS even when
+    // Sandbox.connect raised connectionConfig.requestTimeoutMs to 30s for resume.
+    requestTimeoutMs: Math.min(LOOKUP_DEFAULT_TIMEOUT_MS, readerTimeoutMs),
   };
   const result =
     request.action === "list"

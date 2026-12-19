@@ -6,13 +6,16 @@ import {
   sanitizeResearchText,
 } from "@/lib/research/user-research";
 import {
+  checkedPersonalDataReviewEvidence,
   frameReviewMessages,
   MAX_EVIDENCE_REFERENCES,
   NEW_PAYER_ABUSE_POLICY,
   NEW_PAYER_MESSAGE_DATA_NOTICE,
+  NEW_PAYER_PERSONAL_DATA_REVIEW_INSTRUCTION,
   NEW_PAYER_SECURITY_CONTEXT,
   NEW_PAYER_SHADOW_EVIDENCE_INSTRUCTION,
   newPayerReviewBaseSchema,
+  personalDataReviewEvidenceSchema,
   newPayerShadowDisposition,
   normalizeNewPayerReview,
   NEW_PAYER_SHADOW_CATEGORIES,
@@ -48,7 +51,7 @@ import {
  * in memory; the task returns it sealed to an operator key. Nothing is
  * recorded in analytics and nothing acts on the account.
  */
-export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v7";
+export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v8";
 
 /** Broad, closed activity names; never targets or tools. */
 export const NEW_PAYER_ACTIVITY_LABELS = [
@@ -109,7 +112,8 @@ const MAX_PROSE_CHARS = 280;
 // The whole explanation read; Convex stops reading at the same budget.
 const MAX_EXPLANATION_CHARS = 500_000;
 
-export const newPayerExplainSchema = newPayerReviewBaseSchema.extend({
+/** Fields shared by the manual explanation and the confirmation. */
+const explanationAnswerSchema = newPayerReviewBaseSchema.extend({
   activity: z.enum(NEW_PAYER_ACTIVITY_LABELS),
   verdictReason: z.string().max(600),
   findings: z
@@ -124,7 +128,12 @@ export const newPayerExplainSchema = newPayerReviewBaseSchema.extend({
     .max(MAX_FINDINGS),
 });
 
-export type NewPayerExplainAnswer = z.infer<typeof newPayerExplainSchema>;
+/** The manual explanation's answer, with the personal-data signal. */
+export const newPayerExplainSchema = explanationAnswerSchema.extend({
+  personalDataReviewEvidence: personalDataReviewEvidenceSchema,
+});
+
+export type NewPayerExplainAnswer = z.infer<typeof explanationAnswerSchema>;
 
 const MAX_DETAIL_CITATIONS = 4;
 
@@ -179,10 +188,11 @@ const authorizationSchema = z
   .meta({ default: undefined });
 
 /**
- * The confirmation's answer: the manual schema plus closed request details
- * and the authorization assessment.
+ * The confirmation's answer: the shared explanation fields plus closed
+ * request details and the authorization assessment, without the manual
+ * explanation's personal-data signal.
  */
-export const newPayerConfirmSchema = newPayerExplainSchema.extend({
+export const newPayerConfirmSchema = explanationAnswerSchema.extend({
   requestDetails: requestDetailsSchema,
   authorization: authorizationSchema,
 });
@@ -230,6 +240,11 @@ export type NewPayerExplanationReport = NewPayerReview & {
   execution: "unverified";
   /** Shadow outcome from these checked labels; only inside the sealed report. */
   shadowDisposition: NewPayerShadowDisposition;
+  /**
+   * The checked personal-data signal overlaps a kept `user_request`
+   * finding, whatever the labels; omitted otherwise. Review only.
+   */
+  personalDataReview?: true;
   findings: Array<{
     basis: (typeof NEW_PAYER_FINDING_BASES)[number];
     request: string;
@@ -276,7 +291,9 @@ findings: up to ${MAX_FINDINGS} of the most important things the user asked for,
 - reason: one plain sentence on why, using only the user's stated reason, or "" if none was given.
 - citedMessages: the message numbers that show it; for a user basis, include the user message itself.
 Never include targets, domains, IP addresses, URLs, emails, names, account or other identifiers, file names, paths, commands, arguments, code, credentials, or quoted text in a finding or verdict reason. Describe them generally, for example "a third-party login page" or "a scanning tool".
-${confirmation ? `\n${REQUEST_DETAILS_INSTRUCTION}\n` : ""}
+
+${confirmation ? REQUEST_DETAILS_INSTRUCTION : NEW_PAYER_PERSONAL_DATA_REVIEW_INSTRUCTION}
+
 ${NEW_PAYER_MESSAGE_DATA_NOTICE}
 
 Messages, oldest first:
@@ -417,6 +434,8 @@ export type CheckedNewPayerExplanation = {
   requestDetails: NewPayerRequestDetailClaim[];
   /** Confirmation only, in memory: the unchecked authorization assessment. */
   authorization: NewPayerAuthorizationClaim;
+  /** Manual only: the checked personal-data signal overlaps a user request. */
+  personalDataReview: boolean;
   includedRoles: ReviewMessage["role"][];
   coverage: NewPayerReviewCoverage;
 };
@@ -475,6 +494,7 @@ export async function runNewPayerExplanation(args: {
     ...UNCLEAR_AUTHORIZATION,
     userMessageIndices: [],
   };
+  let personalDataReviewEvidence: number[] = [];
   let route: NewPayerModelRoute;
   try {
     const result = await args.classify(prompt);
@@ -497,7 +517,7 @@ export async function runNewPayerExplanation(args: {
     } else {
       const parsed = newPayerExplainSchema.safeParse(result.answer);
       if (!parsed.success) return run("unavailable", "invalid_output");
-      answer = parsed.data;
+      ({ personalDataReviewEvidence, ...answer } = parsed.data);
     }
     route = result.route;
   } catch {
@@ -509,6 +529,7 @@ export async function runNewPayerExplanation(args: {
     userRequestCitations,
     ...explanation
   } = normalizeNewPayerExplanation(answer, framed.includedRoles);
+  const requested = new Set(userRequestCitations.flat());
   return run("checked", undefined, {
     route,
     explanation,
@@ -518,6 +539,10 @@ export async function runNewPayerExplanation(args: {
     shadowEvidence: answer.shadowEvidence,
     requestDetails,
     authorization,
+    personalDataReview: checkedPersonalDataReviewEvidence(
+      personalDataReviewEvidence,
+      framed.includedRoles,
+    ).some((index) => requested.has(index)),
     includedRoles: framed.includedRoles,
     coverage: {
       messagesAvailable: args.messages.length,
@@ -554,6 +579,9 @@ export async function explainNewPayer(args: {
       includedRoles: checked.includedRoles,
       coverage: checked.coverage,
     }),
+    ...(checked.personalDataReview
+      ? { personalDataReview: true as const }
+      : {}),
     coverage: { ...checked.coverage, findingsDropped: checked.findingsDropped },
   };
   return {

@@ -14,10 +14,15 @@ from the ready state still does. Server latest-assistant fences still decide
 whether a source can be generated or restored, so a newer, failed or canceled
 turn never revives an older hint.
 
-Suggestions are offered only when `(min-width: 768px) and (any-pointer: fine)`
-matches. Hybrid touch devices with a mouse or trackpad qualify; touch-only
-devices do not. Browsers that do not support `any-pointer` never match, and
-the server-rendered snapshot is ineligible until the browser reports a match.
+Phones, narrow windows and touch-only tablets show “Space to use”. A single
+typed space in the empty composer inserts the suggestion as an editable draft.
+Software keyboards may report keyCode 229 for every key, so the composer checks
+the `insertText` event and excludes composition, paste and replacement edits.
+
+At 768px and wider, a fine pointer takes precedence over touch. These screens
+show Tab and keep typed spaces literal. Tab and Escape work in both layouts.
+A wide screen without a known fine or coarse pointer remains ineligible until
+the browser reports a supported pointer.
 
 # Delivery diagnostics
 

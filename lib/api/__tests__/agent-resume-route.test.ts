@@ -42,6 +42,10 @@ jest.mock("next/server", () => ({
     async json() {
       return this.body;
     }
+
+    async text() {
+      return String(this.body);
+    }
   },
 }));
 
@@ -78,9 +82,9 @@ jest.mock("@/lib/api/agent-run-correlation", () => ({
   createAgentRunCorrelationToken: jest.fn(() => "signed-correlation"),
 }));
 
-const requestFor = (chatId: string) =>
+const requestFor = (chatId: string, headers: Record<string, string> = {}) =>
   ({
-    headers: { get: () => null },
+    headers: { get: (name: string) => headers[name.toLowerCase()] ?? null },
     nextUrl: new URL(`https://hackerai.co/api/agent/resume?chatId=${chatId}`),
   }) as any;
 
@@ -123,6 +127,9 @@ describe("agent resume route", () => {
       context: {
         replay_limit_diagnostic_version: 1,
         replay_accepted_chunk_count: 4096,
+        replay_accepted_tool_chunks_v1: 1200,
+        replay_accepted_step_boundaries_v1: 900,
+        replay_accepted_content_deltas_v1: 800,
         replay_record_count: 100_000,
         replay_bytes: 8_000_000,
         replay_discarded_prefix_bytes: 7_000_000,
@@ -180,9 +187,71 @@ describe("agent resume route", () => {
   );
 
   it.each([
+    ["/api/agent", null, "same-origin", "same-origin"],
+    ["/api/agent-long", "user-other", "cross-site", "cross-site"],
+    ["/api/agent", "user-other", "none", "none"],
+    ["/api/agent-long", null, undefined, "absent"],
+    ["/api/agent", null, "user-1 chat-1", "other"],
+  ] as const)(
+    "%s keeps lookup denials private for owner %s and fetch site %s",
+    async (endpoint, owner, site, expectedSite) => {
+      const { createAgentResumeGet } = await import("../agent-resume-route");
+      mockGetChatById.mockResolvedValueOnce(
+        (owner
+          ? { user_id: owner, active_trigger_run_id: "run-other" }
+          : null) as never,
+      );
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const response = await createAgentResumeGet({ endpoint })(
+          requestFor("chat-1", {
+            "x-request-id": "req-1",
+            ...(site && { "sec-fetch-site": site }),
+          }),
+        );
+        expect(response.status).toBe(403);
+        await expect(response.text()).resolves.toBe("Forbidden");
+        expect(mockRunsRetrieve).not.toHaveBeenCalled();
+        expect(mockCreatePublicToken).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(JSON.parse(warn.mock.calls[0][0] as string)).toEqual({
+          level: "warn",
+          event: "agent_resume_lookup_denied",
+          endpoint,
+          stage: "get_chat",
+          lookup_result_v1: owner ? "owner_mismatch" : "missing",
+          fetch_site_v1: expectedSite,
+        });
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
+  it("keeps the same denial if logging fails", async () => {
+    const { createAgentResumeGet } = await import("../agent-resume-route");
+    mockGetChatById.mockResolvedValueOnce(null as never);
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {
+      throw new Error("logger unavailable");
+    });
+    try {
+      const response = await createAgentResumeGet({ endpoint: "/api/agent" })(
+        requestFor("chat-1"),
+      );
+      expect(warn).toHaveBeenCalled();
+      expect(response.status).toBe(403);
+      await expect(response.text()).resolves.toBe("Forbidden");
+      expect(mockCreatePublicToken).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it.each([
     { activeRun: undefined, owner: "user-1", expectedStatus: 204 },
     { activeRun: "run-new", owner: "user-1", expectedStatus: 409 },
     { activeRun: undefined, owner: "user-other", expectedStatus: 403 },
+    { activeRun: undefined, owner: null, expectedStatus: 403 },
   ])(
     "reconciles a terminal detach race without hiding a replacement run: $expectedStatus",
     async ({ activeRun, owner, expectedStatus }) => {
@@ -192,21 +261,40 @@ describe("agent resume route", () => {
           user_id: "user-1",
           active_trigger_run_id: "run-stopped",
         } as never)
-        .mockResolvedValueOnce({
-          user_id: owner,
-          active_trigger_run_id: activeRun,
-        } as never);
+        .mockResolvedValueOnce(
+          (owner && {
+            user_id: owner,
+            active_trigger_run_id: activeRun,
+          }) as never,
+        );
       mockRunsRetrieve.mockResolvedValueOnce({ status: "CANCELED" } as never);
       mockSetActiveTriggerRun.mockResolvedValueOnce("stale" as never);
-      const response = await createAgentResumeGet({ endpoint: "/api/agent" })(
-        requestFor("chat-1"),
-      );
-      expect(response.status).toBe(expectedStatus);
-      expect(mockSetActiveTriggerRun).toHaveBeenCalledTimes(1);
-      expect(mockSetActiveTriggerRun).toHaveBeenCalledWith(
-        expect.objectContaining({ expectedRunId: "run-stopped" }),
-      );
-      expect(mockCreatePublicToken).not.toHaveBeenCalled();
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const response = await createAgentResumeGet({ endpoint: "/api/agent" })(
+          requestFor("chat-1", { "sec-fetch-site": "same-site" }),
+        );
+        expect(response.status).toBe(expectedStatus);
+        expect(mockSetActiveTriggerRun).toHaveBeenCalledTimes(1);
+        expect(mockSetActiveTriggerRun).toHaveBeenCalledWith(
+          expect.objectContaining({ expectedRunId: "run-stopped" }),
+        );
+        expect(mockCreatePublicToken).not.toHaveBeenCalled();
+        if (expectedStatus === 403) {
+          await expect(response.text()).resolves.toBe("Forbidden");
+          expect(warn).toHaveBeenCalledTimes(1);
+          expect(JSON.parse(warn.mock.calls[0][0] as string)).toEqual({
+            level: "warn",
+            event: "agent_resume_lookup_denied",
+            endpoint: "/api/agent",
+            stage: "reconcile_terminal_trigger_run",
+            lookup_result_v1: owner ? "owner_mismatch" : "missing",
+            fetch_site_v1: "same-site",
+          });
+        } else expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
     },
   );
 

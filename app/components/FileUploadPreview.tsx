@@ -534,7 +534,10 @@ export const FileUploadPreview = ({
                               )}
                             </div>
                             <div className="min-w-0 flex-1 overflow-hidden pb-5">
-                              <div className="truncate font-semibold text-sm">
+                              <div
+                                dir="auto"
+                                className="truncate font-semibold text-sm"
+                              >
                                 {filePreview.file.name}
                               </div>
                             </div>
@@ -621,7 +624,10 @@ export const FileUploadPreview = ({
                                 <X className="h-6 w-6 text-white" />
                               </div>
                               <div className="overflow-hidden flex-1">
-                                <div className="truncate font-semibold text-sm">
+                                <div
+                                  dir="auto"
+                                  className="truncate font-semibold text-sm"
+                                >
                                   {filePreview.file.name}
                                 </div>
                                 <div className="text-red-600 dark:text-red-400 font-medium text-xs">
@@ -689,7 +695,10 @@ export const FileUploadPreview = ({
                               )}
                             </div>
                             <div className="overflow-hidden flex-1">
-                              <div className="truncate font-semibold text-sm">
+                              <div
+                                dir="auto"
+                                className="truncate font-semibold text-sm"
+                              >
                                 {filePreview.file.name}
                               </div>
                               <div
@@ -782,7 +791,10 @@ export const FileUploadPreview = ({
                 <FileText className="size-5" />
               </div>
               <div className="min-w-0">
-                <DialogTitle className="truncate text-sm font-medium leading-5">
+                <DialogTitle
+                  dir="auto"
+                  className="truncate text-sm font-medium leading-5"
+                >
                   {activeTextFile?.file.name}
                 </DialogTitle>
                 <DialogDescription className="truncate text-xs">

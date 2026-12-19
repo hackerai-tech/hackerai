@@ -526,8 +526,10 @@ it.each([
         undefined,
         origin as never,
         probe as never,
+        "path_conversion_file_read_request_path",
       );
     await expect(run("sandbox_setup", "wget_version")).resolves.toBe(result);
+    await run("sandbox_setup", "shell_detection");
     await run("sandbox_setup");
     await run("terminal_tool", "wget_version");
     await run(undefined, "wget_version");
@@ -539,6 +541,14 @@ it.each([
         undefined,
         "sandbox_setup",
         "wget_version",
+      ],
+      [
+        "private command",
+        runOptions,
+        undefined,
+        "sandbox_setup",
+        "shell_detection",
+        "path_conversion_file_read_request_path",
       ],
       // Unaffected calls keep their exact existing arity.
       ["private command", runOptions, undefined, "sandbox_setup"],
@@ -573,6 +583,7 @@ it.each([false, true])(
         copyOwner,
         "sandbox_setup",
         "shell_detection",
+        "path_conversion_file_read_request_path",
       ),
     ).resolves.toEqual(result);
     expect(sandbox.commands.run.mock.calls).toEqual([

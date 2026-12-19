@@ -37,7 +37,7 @@ use windows::Win32::System::Threading::{
     CREATE_SUSPENDED, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::stream_lifecycle::{SpawnFailure, REAP_TIMEOUT};
+use crate::stream_lifecycle::{SpawnFailure, UnexpectedResumeCount, REAP_TIMEOUT};
 
 /// Bounds a stop's confirmation that the Job has no active member.
 const CONFIRM_WAIT: Duration = Duration::from_secs(2);
@@ -139,24 +139,33 @@ pub(crate) struct Unproven {
     child: Child,
     /// Set only once the shell was assigned to it.
     job: Option<StreamJob>,
-    /// The initial thread's suspension was not exactly the one this launch
-    /// created, so the shell may have run before it joined the Job, or
-    /// something else holds it.
-    unexpected_resume: bool,
+    /// Set when the initial thread's suspension was not exactly the one this
+    /// launch created, so the shell may have run before it joined the Job, or
+    /// something else holds it, with its previous suspend count class.
+    unexpected_resume: Option<UnexpectedResumeCount>,
 }
 
 impl Unproven {
     #[cfg(test)]
-    pub(crate) fn with_unexpected_resume(child: Child, job: StreamJob) -> Self {
+    pub(crate) fn with_unexpected_resume(
+        child: Child,
+        job: StreamJob,
+        count: UnexpectedResumeCount,
+    ) -> Self {
         Self {
             child,
             job: Some(job),
-            unexpected_resume: true,
+            unexpected_resume: Some(count),
         }
     }
 
     /// Never provable, whatever its cleanup confirms.
     pub(crate) fn may_have_run(&self) -> bool {
+        self.unexpected_resume.is_some()
+    }
+
+    /// An unexpected resume's previous suspend count class.
+    pub(crate) fn resume_count(&self) -> Option<UnexpectedResumeCount> {
         self.unexpected_resume
     }
 
@@ -183,7 +192,7 @@ impl Unproven {
         };
         let (stopped, waited) =
             tokio::join!(stopped, tokio::time::timeout(REAP_TIMEOUT, child.wait()));
-        stopped && matches!(waited, Ok(Ok(_))) && !unexpected_resume
+        stopped && matches!(waited, Ok(Ok(_))) && unexpected_resume.is_none()
     }
 }
 
@@ -210,16 +219,16 @@ pub(crate) fn spawn(cmd: &mut Command) -> Result<(Child, StreamJob), SpawnFailur
     // this function never starts. The handle, and the PID it pins against
     // reuse, therefore stay valid through every check below.
     let Some(process) = child.raw_handle().map(HANDLE) else {
-        return Err(unproven(child, None, false));
+        return Err(unproven(child, None, None));
     };
     // SAFETY: `process` is the open handle `child` owns, as above.
     if unsafe { AssignProcessToJobObject(job.handle(), process) }.is_err() {
-        return Err(unproven(child, None, false));
+        return Err(unproven(child, None, None));
     }
     match resume_initial_thread(process) {
         Resume::Once => Ok((child, job)),
-        Resume::NotResumed => Err(unproven(child, Some(job), false)),
-        Resume::Unexpected => Err(unproven(child, Some(job), true)),
+        Resume::NotResumed => Err(unproven(child, Some(job), None)),
+        Resume::Unexpected(count) => Err(unproven(child, Some(job), Some(count))),
     }
 }
 
@@ -227,7 +236,7 @@ pub(crate) fn spawn(cmd: &mut Command) -> Result<(Child, StreamJob), SpawnFailur
 enum Resume {
     Once,
     NotResumed,
-    Unexpected,
+    Unexpected(UnexpectedResumeCount),
 }
 
 /// Resume the pinned process's one initial thread exactly once.
@@ -249,7 +258,8 @@ fn resumed(previous: u32) -> Resume {
     match previous {
         1 => Resume::Once,
         u32::MAX => Resume::NotResumed,
-        _ => Resume::Unexpected,
+        0 => Resume::Unexpected(UnexpectedResumeCount::Zero),
+        _ => Resume::Unexpected(UnexpectedResumeCount::Multiple),
     }
 }
 
@@ -315,9 +325,16 @@ mod tests {
         assert_eq!(resumed(1), Resume::Once);
         // A failed call left the thread suspended: never run.
         assert_eq!(resumed(u32::MAX), Resume::NotResumed);
-        // Already running, or held by a suspension this launch never made.
-        for previous in [0, 2, 3, 127] {
-            assert_eq!(resumed(previous), Resume::Unexpected, "{previous}");
+        // Already running.
+        assert_eq!(resumed(0), Resume::Unexpected(UnexpectedResumeCount::Zero));
+        // Held by a suspension this launch never made, up to the largest
+        // count a call can return without failing.
+        for previous in [2, 3, 127, u32::MAX - 1] {
+            assert_eq!(
+                resumed(previous),
+                Resume::Unexpected(UnexpectedResumeCount::Multiple),
+                "{previous}"
+            );
         }
     }
 }

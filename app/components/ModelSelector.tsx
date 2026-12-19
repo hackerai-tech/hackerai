@@ -1,13 +1,6 @@
 "use client";
 
-import {
-  Brain,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Loader2,
-  Lock,
-} from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Loader2, Lock } from "lucide-react";
 import {
   Popover,
   PopoverContent,
@@ -33,7 +26,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
-import { useEffect, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import {
@@ -54,6 +47,7 @@ import { openSettingsDialog } from "@/lib/utils/settings-dialog";
 import { CostIndicator } from "./ModelSelector/CostIndicator";
 import {
   AGENT_MODEL_OPTIONS,
+  AUTO_MODEL_DESCRIPTION,
   type ModelOption,
 } from "./ModelSelector/constants";
 
@@ -65,17 +59,15 @@ interface ModelSelectorProps {
   mode: ChatMode;
 }
 
-const AUTO_MODEL_DESCRIPTION =
-  "Balanced quality and speed, recommended for most tasks";
-
 const isMaxModel = (model: SelectedModel): boolean => model === "hackerai-max";
 
 const canUnlockMaxWithExtraUsage = (subscription: SubscriptionTier): boolean =>
-  subscription !== "free" && subscription !== "ultra";
+  subscription === "pro" || subscription === "team";
 
+// Pro+ and Ultra include Max, so only Pro chooses between Extra Usage and a plan.
 const canChoosePersonalMaxAccessPath = (
   subscription: SubscriptionTier,
-): boolean => subscription === "pro" || subscription === "pro-plus";
+): boolean => subscription === "pro";
 
 const isModelLockedForSubscription = (
   subscription: SubscriptionTier,
@@ -92,7 +84,7 @@ const getLockedModelCta = (
   if (isMaxModel(model) && canUnlockMaxWithExtraUsage(subscription)) {
     return "Set up Extra Usage";
   }
-  return isMaxModel(model) ? "Upgrade to Ultra" : "Upgrade your plan";
+  return isMaxModel(model) ? "Upgrade to Pro+ or Ultra" : "Upgrade your plan";
 };
 
 const getLockedModelAnnouncement = (
@@ -100,7 +92,7 @@ const getLockedModelAnnouncement = (
   subscription: SubscriptionTier,
 ): string => {
   if (isMaxModel(model) && canChoosePersonalMaxAccessPath(subscription)) {
-    return "Use Extra Usage or upgrade to Ultra for Max mode";
+    return "Use Extra Usage or upgrade to Pro+ or Ultra for Max mode";
   }
 
   return `${getLockedModelCta(model, subscription)}${
@@ -108,7 +100,9 @@ const getLockedModelAnnouncement = (
   }`;
 };
 
-const openMaxUltraUpgrade = ({
+const MAX_PLAN_UPGRADE_CTA = "Upgrade plan";
+
+const openMaxPlanUpgrade = ({
   mobile,
   subscription,
 }: {
@@ -119,7 +113,7 @@ const openMaxUltraUpgrade = ({
     surface: mobile ? "model_selector_mobile" : "model_selector",
     source: "max_model_gate",
     from_tier: subscription,
-    cta_text: "Upgrade to Ultra",
+    cta_text: MAX_PLAN_UPGRADE_CTA,
   });
 };
 
@@ -146,6 +140,52 @@ const handleLockedModelCta = ({
   });
 };
 
+const optionRowClassName = (mobile: boolean) =>
+  `group w-full flex items-center gap-2.5 px-2.5 rounded-lg text-left transition-colors select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+    mobile ? "py-3" : "py-2"
+  }`;
+
+const OptionText = ({
+  label,
+  description,
+  descriptionId,
+  isSelected,
+  children,
+}: {
+  label: string;
+  description: string;
+  descriptionId?: string;
+  isSelected: boolean;
+  children?: ReactNode;
+}) => (
+  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+    <div className="flex items-center gap-1.5">
+      <span
+        className={`text-sm font-medium leading-5 transition-colors ${
+          isSelected ? "text-accent-foreground" : "text-popover-foreground"
+        }`}
+      >
+        {label}
+      </span>
+      {children}
+    </div>
+    <span
+      id={descriptionId}
+      className="text-[13px] leading-[18px] text-muted-foreground"
+    >
+      {description}
+    </span>
+  </div>
+);
+
+// A fixed slot keeps names and descriptions aligned whether or not a row shows
+// a check, lock or spinner.
+const OptionStatusSlot = ({ children }: { children?: ReactNode }) => (
+  <span className="flex size-4 shrink-0 items-center justify-center">
+    {children}
+  </span>
+);
+
 const AutoOptionButton = ({
   isSelected,
   onSelect,
@@ -159,23 +199,20 @@ const AutoOptionButton = ({
     type="button"
     onClick={onSelect}
     aria-pressed={isSelected}
-    className={`group w-full flex items-center gap-2.5 px-2.5 rounded-lg text-left transition-colors select-none cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
-      mobile ? "py-2.5" : "py-2"
-    } ${isSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted active:bg-muted"}`}
+    className={`${optionRowClassName(mobile)} cursor-pointer ${
+      isSelected
+        ? "bg-accent text-accent-foreground"
+        : "hover:bg-muted active:bg-muted"
+    }`}
   >
-    <div className="flex-1 min-w-0">
-      <span
-        className={`text-sm font-medium transition-colors ${
-          isSelected ? "text-accent-foreground" : "text-popover-foreground"
-        }`}
-      >
-        Auto
-      </span>
-      <p className="text-xs text-muted-foreground leading-snug mt-0.5">
-        {AUTO_MODEL_DESCRIPTION}
-      </p>
-    </div>
-    {isSelected ? <Check className="h-3.5 w-3.5 shrink-0" /> : null}
+    <OptionText
+      label="Auto"
+      description={AUTO_MODEL_DESCRIPTION}
+      isSelected={isSelected}
+    />
+    <OptionStatusSlot>
+      {isSelected ? <Check className="h-3.5 w-3.5" /> : null}
+    </OptionStatusSlot>
   </button>
 );
 
@@ -196,26 +233,25 @@ const ModelOptionButton = ({
   onSelect: (option: ModelOption) => void;
   mobile?: boolean;
 }) => {
-  const button = (
+  const descriptionId = useId();
+  // Pending and locked rows replace their name with the gate announcement, so
+  // their visible description is attached as the accessible description.
+  const announcement = isPending
+    ? `${option.label}. Checking Extra Usage for Max mode.`
+    : isLocked
+      ? `${option.label}. ${getLockedModelAnnouncement(option.id, subscription)}.`
+      : undefined;
+
+  return (
     <button
       type="button"
       onClick={() => onSelect(option)}
       disabled={isPending}
       aria-busy={isPending || undefined}
       aria-pressed={isSelected}
-      aria-label={
-        isPending
-          ? `${option.label}. Checking Extra Usage for Max mode.`
-          : isLocked
-            ? `${option.label}. ${getLockedModelAnnouncement(
-                option.id,
-                subscription,
-              )}.`
-            : undefined
-      }
-      className={`group w-full flex items-center gap-2.5 px-2.5 rounded-lg text-left transition-colors select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
-        mobile ? "py-2.5" : "py-1.5"
-      } ${
+      aria-label={announcement}
+      aria-describedby={announcement ? descriptionId : undefined}
+      className={`${optionRowClassName(mobile)} ${
         isPending
           ? `cursor-wait opacity-80 ${isSelected ? "bg-accent" : ""}`
           : isSelected
@@ -223,54 +259,24 @@ const ModelOptionButton = ({
             : "cursor-pointer hover:bg-muted active:bg-muted"
       }`}
     >
-      <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-1.5">
-          <span
-            className={`text-sm transition-colors ${
-              isSelected ? "text-accent-foreground" : "text-popover-foreground"
-            }`}
-          >
-            {option.label}
-          </span>
-          {option.thinking && (
-            <Brain className="h-3 w-3 text-muted-foreground/60" />
-          )}
-          {option.id !== "auto" && <CostIndicator modelId={option.id} />}
-        </div>
-      </div>
-      {isPending ? (
-        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
-      ) : isLocked ? (
-        <Lock className="h-3.5 w-3.5 shrink-0 text-muted-foreground group-hover:text-foreground transition-colors" />
-      ) : isSelected ? (
-        <Check className="h-3.5 w-3.5 shrink-0" />
-      ) : null}
-    </button>
-  );
-
-  // Locked options get the upgrade tooltip from the parent ModelOptionList; skipping
-  // the inner one prevents a flicker where both nested tooltips race to render.
-  if (mobile || !option.description || isLocked) return button;
-
-  return (
-    <Tooltip delayDuration={150}>
-      <TooltipTrigger asChild>{button}</TooltipTrigger>
-      <TooltipContent
-        side="right"
-        sideOffset={12}
-        align="start"
-        className="bg-popover text-popover-foreground border border-border shadow-lg rounded-xl px-4 py-3 max-w-[240px] space-y-1.5 [&_svg]:!hidden"
+      <OptionText
+        label={option.label}
+        description={option.description}
+        descriptionId={descriptionId}
+        isSelected={isSelected}
       >
-        <p className="text-sm font-semibold text-foreground leading-snug">
-          {option.description}
-        </p>
-        {option.poweredBy && (
-          <p className="text-xs text-muted-foreground">
-            Powered by {option.poweredBy}
-          </p>
-        )}
-      </TooltipContent>
-    </Tooltip>
+        <CostIndicator modelId={option.id} />
+      </OptionText>
+      <OptionStatusSlot>
+        {isPending ? (
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+        ) : isLocked ? (
+          <Lock className="h-3.5 w-3.5 text-muted-foreground group-hover:text-foreground transition-colors" />
+        ) : isSelected ? (
+          <Check className="h-3.5 w-3.5" />
+        ) : null}
+      </OptionStatusSlot>
+    </button>
   );
 };
 
@@ -282,7 +288,7 @@ const ModelOptionList = ({
   isAuto,
   isFreeUser,
   subscription,
-  maxModelAvailable,
+  maxModelExtraUsageAvailable,
   maxModelEntitlementLoading,
   onAutoSelect,
   onSelect,
@@ -294,8 +300,8 @@ const ModelOptionList = ({
   isAuto: boolean;
   isFreeUser: boolean;
   subscription: SubscriptionTier;
-  /** Extra Usage or the Pro Plus included-Max experiment unlocks Max. */
-  maxModelAvailable: boolean;
+  /** Usable Extra Usage unlocks Max on plans that do not include it. */
+  maxModelExtraUsageAvailable: boolean;
   maxModelEntitlementLoading: boolean;
   onAutoSelect: () => void;
   onSelect: (option: ModelOption) => void;
@@ -342,7 +348,7 @@ const ModelOptionList = ({
       const isLocked = isModelLockedForSubscription(
         subscription,
         option.id,
-        maxModelAvailable,
+        maxModelExtraUsageAvailable,
       );
       const isPending = isMaxModel(option.id) && maxModelEntitlementLoading;
       const showUpgradeTooltip =
@@ -385,23 +391,11 @@ const ModelOptionList = ({
             side="right"
             sideOffset={12}
             align="start"
-            className="bg-popover text-popover-foreground border border-border shadow-lg rounded-xl px-4 py-3 max-w-[240px] space-y-1.5 [&_svg]:!hidden"
+            className="bg-popover text-popover-foreground border border-border shadow-lg rounded-xl px-3 py-2 max-w-[240px] [&_svg]:!hidden"
           >
-            {option.description ? (
-              <p className="text-sm font-semibold text-foreground leading-snug">
-                {option.description}
-              </p>
-            ) : (
-              <p className="text-sm font-semibold text-foreground leading-snug">
-                {option.label}
-              </p>
-            )}
-            {option.poweredBy && (
-              <p className="text-xs text-muted-foreground">
-                Powered by {option.poweredBy}
-              </p>
-            )}
-            <p className="text-xs text-muted-foreground leading-relaxed pt-1">
+            {/* The row already shows its description; this keeps only the
+                upgrade or Extra Usage action. */}
+            <p className="text-xs text-muted-foreground leading-relaxed">
               <a
                 href={
                   isMaxModel(option.id) &&
@@ -432,37 +426,6 @@ const ModelOptionList = ({
   </div>
 );
 
-// ── Pro Plus included-Max experiment ───────────────────────────────
-
-/**
- * One lookup per mounted selector. The lookup records experiment exposure, so
- * it runs only once the selector shows Max access to a Pro Plus user.
- * `undefined` while pending or not yet needed; a failure keeps Max locked.
- */
-const useProPlusMaxIncluded = (enabled: boolean): boolean | undefined => {
-  const [maxIncluded, setMaxIncluded] = useState<boolean>();
-  const shouldFetch = enabled && maxIncluded === undefined;
-  useEffect(() => {
-    if (!shouldFetch) return;
-    const controller = new AbortController();
-    void fetch("/api/experiments/pro-plus-max-included", {
-      cache: "no-store",
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        if (!response.ok) return false;
-        const body = (await response.json()) as { maxIncluded?: unknown };
-        return body.maxIncluded === true;
-      })
-      .catch(() => false)
-      .then((value) => {
-        if (!controller.signal.aborted) setMaxIncluded(value);
-      });
-    return () => controller.abort();
-  }, [shouldFetch]);
-  return maxIncluded;
-};
-
 // ── Main component ─────────────────────────────────────────────────
 
 export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
@@ -474,26 +437,15 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
 
   const isFreeUser = subscription === "free";
   const shouldCheckPersonalMaxExtraUsage =
-    (subscription === "pro" || subscription === "pro-plus") &&
-    (open || value === "hackerai-max");
+    subscription === "pro" && (open || value === "hackerai-max");
   const maxModelEntitlement = useQuery(
     api.extraUsage.getMaxModelExtraUsageEntitlement,
     shouldCheckPersonalMaxExtraUsage ? {} : "skip",
   );
-  const proPlusMaxIncluded = useProPlusMaxIncluded(
-    subscription === "pro-plus" && shouldCheckPersonalMaxExtraUsage,
-  );
   const maxModelExtraUsageAvailable =
     maxModelEntitlement?.extraUsageAvailable ?? false;
-  // Extra Usage already unlocks Max, so only wait on the experiment otherwise.
   const maxModelEntitlementLoading =
-    shouldCheckPersonalMaxExtraUsage &&
-    (maxModelEntitlement === undefined ||
-      (subscription === "pro-plus" &&
-        !maxModelExtraUsageAvailable &&
-        proPlusMaxIncluded === undefined));
-  const maxModelAvailable =
-    maxModelExtraUsageAvailable || proPlusMaxIncluded === true;
+    shouldCheckPersonalMaxExtraUsage && maxModelEntitlement === undefined;
   const subscriptionValue = normalizeSelectedModelForSubscription(
     value,
     subscription,
@@ -502,7 +454,7 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
     value === "hackerai-max" && maxModelEntitlementLoading
       ? subscriptionValue
       : (normalizeMaxModelForSubscription(subscriptionValue, subscription, {
-          extraUsageAvailable: maxModelAvailable,
+          extraUsageAvailable: maxModelExtraUsageAvailable,
         }) ?? "auto");
   const isAuto = displayValue === "auto";
 
@@ -516,7 +468,7 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
           !isModelLockedForSubscription(
             subscription,
             option.id,
-            maxModelAvailable,
+            maxModelExtraUsageAvailable,
           ),
       );
   const showPaidModelsUpsell = isFreeUser && billingEnabled;
@@ -551,7 +503,11 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
     }
 
     if (
-      isModelLockedForSubscription(subscription, option.id, maxModelAvailable)
+      isModelLockedForSubscription(
+        subscription,
+        option.id,
+        maxModelExtraUsageAvailable,
+      )
     ) {
       setOpen(false);
       if (
@@ -596,8 +552,8 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
         <DialogHeader>
           <DialogTitle>Unlock HackerAI Max</DialogTitle>
           <DialogDescription className="leading-relaxed">
-            On Pro and Pro+, use Extra Usage to pay for Max as you go, or
-            upgrade to Ultra to have Max included.
+            Use Extra Usage to pay for Max as you go, or upgrade to Pro+ or
+            Ultra to have Max included.
           </DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-2 pt-2">
@@ -615,13 +571,13 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
             variant="outline"
             onClick={() => {
               setMaxAccessDialogOpen(false);
-              openMaxUltraUpgrade({
+              openMaxPlanUpgrade({
                 mobile: isMobile,
                 subscription,
               });
             }}
           >
-            Upgrade to Ultra
+            {MAX_PLAN_UPGRADE_CTA}
           </Button>
         </div>
       </DialogContent>
@@ -635,10 +591,10 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
         <Sheet open={open} onOpenChange={setOpen}>
           <SheetContent
             side="bottom"
-            className="rounded-t-2xl px-3 pb-8 pt-0 overscroll-contain"
+            className="max-h-[85dvh] overflow-y-auto rounded-t-2xl px-3 pb-[max(2rem,env(safe-area-inset-bottom))] pt-0 overscroll-contain"
           >
             <SheetHeader className="pb-1 pt-4">
-              <SheetTitle className="text-base">Select Model</SheetTitle>
+              <SheetTitle className="text-base">Select model</SheetTitle>
               <SheetDescription className="sr-only">
                 Choose a model
               </SheetDescription>
@@ -649,7 +605,7 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
               isAuto={isAuto}
               isFreeUser={showPaidModelsUpsell}
               subscription={subscription}
-              maxModelAvailable={maxModelAvailable}
+              maxModelExtraUsageAvailable={maxModelExtraUsageAvailable}
               maxModelEntitlementLoading={maxModelEntitlementLoading}
               onAutoSelect={handleAutoSelect}
               onSelect={handleModelSelect}
@@ -667,14 +623,18 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
     <>
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>{trigger}</PopoverTrigger>
-        <PopoverContent className="w-[270px] p-1.5 rounded-xl" align="start">
+        <PopoverContent
+          align="end"
+          collisionPadding={8}
+          className="w-[372px] max-w-(--radix-popover-content-available-width) max-h-(--radix-popover-content-available-height) overflow-y-auto overscroll-contain p-1.5 rounded-xl"
+        >
           <ModelOptionList
             options={listedOptions}
             value={displayValue}
             isAuto={isAuto}
             isFreeUser={showPaidModelsUpsell}
             subscription={subscription}
-            maxModelAvailable={maxModelAvailable}
+            maxModelExtraUsageAvailable={maxModelExtraUsageAvailable}
             maxModelEntitlementLoading={maxModelEntitlementLoading}
             onAutoSelect={handleAutoSelect}
             onSelect={handleModelSelect}

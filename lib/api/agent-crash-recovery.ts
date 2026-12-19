@@ -22,6 +22,28 @@ const MAX_REPLAY_CHUNKS = 4096;
 const MAX_REPLAY_MESSAGES = 16;
 const REPLAY_TIMEOUT_MS = 15_000;
 
+// Scan only on overflow, after coalescing and before inserting the crossing
+// chunk. Read at most MAX_REPLAY_CHUNKS tags across the entire retained prefix.
+function describeReplayPrefix(groups: UIMessageChunk[][]) {
+  let tools = 0;
+  let stepBoundaries = 0;
+  let contentDeltas = 0;
+  for (const group of groups) {
+    for (const { type } of group) {
+      if (type.startsWith("tool-")) tools++;
+      else if (type === "start-step" || type === "finish-step")
+        stepBoundaries++;
+      else if (type === "text-delta" || type === "reasoning-delta")
+        contentDeltas++;
+    }
+  }
+  return {
+    replay_accepted_tool_chunks_v1: tools,
+    replay_accepted_step_boundaries_v1: stepBoundaries,
+    replay_accepted_content_deltas_v1: contentDeltas,
+  };
+}
+
 /** The reducer did not prove that it consumed this exact message to its end. */
 class IncompleteReconstructionError extends Error {}
 
@@ -252,6 +274,7 @@ export async function recoverCrashedAgentRun({
           throw new AgentCrashRecoveryReplayLimitError({
             replay_limit_diagnostic_version: 1,
             replay_accepted_chunk_count: chunkCount - 1,
+            ...describeReplayPrefix(groups),
             replay_record_count: records,
             replay_bytes: bytes,
             replay_discarded_prefix_bytes: discardedBytes,

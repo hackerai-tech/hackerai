@@ -90,8 +90,29 @@ describe("normalizeSelectedModelOverrideForSubscription", () => {
 });
 
 describe("Max model entitlement helpers", () => {
-  it("allows Max for Ultra users", () => {
-    expect(canUseMaxModel("ultra")).toBe(true);
+  it("includes Max for Pro+ and Ultra even without usable Extra Usage", () => {
+    const depletedExtraUsage = {
+      enabled: true,
+      hasBalance: false,
+      balanceDollars: 0,
+      autoReloadEnabled: false,
+    };
+
+    for (const subscription of ["pro-plus", "ultra"] as const) {
+      expect(canUseMaxModel(subscription)).toBe(true);
+      expect(canUseMaxModel(subscription, { extraUsageAvailable: false })).toBe(
+        true,
+      );
+      expect(
+        normalizeMaxModelForSubscription("hackerai-max", subscription, {
+          extraUsageConfig: depletedExtraUsage,
+        }),
+      ).toBe("hackerai-max");
+    }
+  });
+
+  it("keeps Max locked for Free even with Extra Usage", () => {
+    expect(canUseMaxModel("free", { extraUsageAvailable: true })).toBe(false);
   });
 
   it("allows Max for paid users with usable extra usage", () => {
@@ -117,7 +138,7 @@ describe("Max model entitlement helpers", () => {
       "hackerai-pro",
     );
     expect(
-      normalizeMaxModelForSubscription("hackerai-max", "pro-plus", {
+      normalizeMaxModelForSubscription("hackerai-max", "team", {
         extraUsageConfig: {
           enabled: true,
           hasBalance: true,
@@ -129,71 +150,37 @@ describe("Max model entitlement helpers", () => {
     ).toBe("hackerai-pro");
   });
 
-  it("bills Max entirely through Extra Usage outside Ultra", () => {
+  it("bills Max entirely through Extra Usage for Pro and Team only", () => {
     const extraUsageConfig = {
       enabled: true,
       hasBalance: true,
       autoReloadEnabled: false,
     };
 
-    expect(
-      withExtraUsageBillingForModel(
-        extraUsageConfig,
-        "hackerai-max",
-        "pro-plus",
-      ),
-    ).toEqual({
-      ...extraUsageConfig,
-      chargeAllUsage: true,
-    });
-    expect(
-      withExtraUsageBillingForModel(extraUsageConfig, "hackerai-max", "ultra"),
-    ).toBe(extraUsageConfig);
-    expect(
-      withExtraUsageBillingForModel(
-        extraUsageConfig,
-        "hackerai-pro",
-        "pro-plus",
-      ),
-    ).toBe(extraUsageConfig);
-  });
-
-  it("includes Max for the Pro Plus test arm only", () => {
-    const extraUsageConfig = {
-      enabled: true,
-      hasBalance: true,
-      autoReloadEnabled: false,
-    };
-
-    // Test arm: Max is usable without Extra Usage and draws on included usage.
-    expect(
-      normalizeMaxModelForSubscription("hackerai-max", "pro-plus", {
-        extraUsageAvailable: false,
-        maxIncluded: true,
-      }),
-    ).toBe("hackerai-max");
-    expect(
-      withExtraUsageBillingForModel(
-        extraUsageConfig,
-        "hackerai-max",
-        "pro-plus",
-        { maxIncluded: true },
-      ),
-    ).toBe(extraUsageConfig);
-
-    // The assignment never carries over to another plan.
-    for (const subscription of ["free", "pro", "team"] as const) {
+    for (const subscription of ["pro", "team"] as const) {
       expect(
-        canUseMaxModel(subscription, {
-          extraUsageAvailable: false,
-          maxIncluded: true,
-        }),
-      ).toBe(false);
+        withExtraUsageBillingForModel(
+          extraUsageConfig,
+          "hackerai-max",
+          subscription,
+        ),
+      ).toEqual({
+        ...extraUsageConfig,
+        chargeAllUsage: true,
+      });
+    }
+    // Pro+ and Ultra draw Max from included usage first.
+    for (const subscription of ["pro-plus", "ultra"] as const) {
+      expect(
+        withExtraUsageBillingForModel(
+          extraUsageConfig,
+          "hackerai-max",
+          subscription,
+        ),
+      ).toBe(extraUsageConfig);
     }
     expect(
-      withExtraUsageBillingForModel(extraUsageConfig, "hackerai-max", "pro", {
-        maxIncluded: true,
-      }),
-    ).toEqual({ ...extraUsageConfig, chargeAllUsage: true });
+      withExtraUsageBillingForModel(extraUsageConfig, "hackerai-pro", "pro"),
+    ).toBe(extraUsageConfig);
   });
 });

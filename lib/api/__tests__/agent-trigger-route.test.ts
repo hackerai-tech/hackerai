@@ -519,12 +519,18 @@ describe("web request correlation at Agent dispatch", () => {
       });
       const response = await start("/api/agent", mode, requestId, {
         freeQuotaSubject: "untrusted-request-identity",
+        freeAllowanceReset: {
+          version: 2,
+          variant: "test",
+          anchorMs: Date.now() - 8 * 86_400_000,
+        },
         sandboxPreference: "desktop",
       });
       expect(response.status).toBe(200);
       // Desktop runs start an approval session in every mode.
       const payload = sessions.start.mock.calls[0][0].triggerConfig.basePayload;
       expect(payload.freeQuotaSubject).toBe("new-shared-mailbox-quota");
+      expect(payload.freeAllowanceReset).toBeUndefined();
     },
   );
 

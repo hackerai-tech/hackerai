@@ -6,7 +6,11 @@ import {
   beforeEach,
   afterEach,
 } from "@jest/globals";
-import { HACKERAI_PRO_20_MONTHLY_PRICE_ID } from "@/lib/billing/included-usage";
+import {
+  HACKERAI_PRO_20_MONTHLY_PRICE_ID,
+  HACKERAI_PRO_29_MONTHLY_PRICE_ID,
+  PRO_29_MONTHLY_INCLUDED_USAGE_POINTS,
+} from "@/lib/billing/included-usage";
 import {
   PAID_FUNNEL_EVENTS,
   billingPaymentRecoveryInsertId,
@@ -6577,5 +6581,238 @@ describe("POST /api/subscription/webhook", () => {
         completedAt: 1_800_000_000_000,
       }),
     );
+  });
+
+  describe("Pro $29-only included usage allowance", () => {
+    const periodEnd = 1_803_000_000;
+
+    it.each([
+      {
+        label: "live $29/month Pro price ID",
+        price: {
+          id: HACKERAI_PRO_29_MONTHLY_PRICE_ID,
+          lookup_key: "pro-monthly-plan",
+          currency: "usd",
+          unit_amount: 2900,
+          type: "recurring",
+          recurring: {
+            interval: "month",
+            interval_count: 1,
+            usage_type: "licensed",
+          },
+        },
+        amountPaid: 2900,
+        expectedAllocation: PRO_29_MONTHLY_INCLUDED_USAGE_POINTS,
+      },
+      {
+        label: "test-mode $29/month Pro price object",
+        price: {
+          id: "price_test_pro_29",
+          lookup_key: "pro-monthly-plan",
+          currency: "usd",
+          unit_amount: 2900,
+          type: "recurring",
+          recurring: {
+            interval: "month",
+            interval_count: 1,
+            usage_type: "licensed",
+          },
+        },
+        amountPaid: 2900,
+        expectedAllocation: PRO_29_MONTHLY_INCLUDED_USAGE_POINTS,
+      },
+      {
+        label: "grandfathered $25/month Pro price",
+        price: {
+          id: "price_1S0pbLFAn4ulhcn18Ld9qiRm",
+          lookup_key: null,
+          currency: "usd",
+          unit_amount: 2500,
+          type: "recurring",
+          recurring: {
+            interval: "month",
+            interval_count: 1,
+            usage_type: "licensed",
+          },
+          product: {
+            id: "prod_hackerai_pro",
+            name: "HackerAI Pro",
+            metadata: {},
+          },
+        },
+        amountPaid: 2500,
+        expectedAllocation: undefined,
+      },
+      {
+        label: "$288/year ($24/mo) annual Pro price",
+        price: {
+          id: "price_1UNkGkFAn4ulhcn1f5MAsSQJ",
+          lookup_key: "pro-yearly-plan",
+          currency: "usd",
+          unit_amount: 28800,
+          type: "recurring",
+          recurring: {
+            interval: "year",
+            interval_count: 1,
+            usage_type: "licensed",
+          },
+        },
+        amountPaid: 28800,
+        expectedAllocation: undefined,
+      },
+    ])(
+      "resets included usage for $label with allocation=$expectedAllocation",
+      async ({ price, amountPaid, expectedAllocation }) => {
+        mockConstructEvent.mockReturnValue({
+          id: `evt_pro_${price.id}`,
+          type: "invoice.paid",
+          data: {
+            object: {
+              id: `in_${price.id}`,
+              customer: "cus_pro_variant",
+              amount_paid: amountPaid,
+              currency: "usd",
+              billing_reason: "subscription_cycle",
+              parent: {
+                subscription_details: { subscription: "sub_pro_variant" },
+              },
+              lines: {
+                data: [
+                  subscriptionInvoiceLine(
+                    "sub_pro_variant",
+                    price.id,
+                    amountPaid,
+                  ),
+                ],
+              },
+              status_transitions: { paid_at: 1_800_000_000 },
+            },
+          },
+        });
+        mockRetrieveCustomer.mockResolvedValue({
+          deleted: false,
+          id: "cus_pro_variant",
+          metadata: { workOSOrganizationId: "org_pro_variant" },
+        });
+        mockListMemberships.mockResolvedValue({
+          autoPagination: jest
+            .fn()
+            .mockResolvedValue([{ userId: "user_pro_variant" }]),
+        });
+        mockRetrieveSubscription.mockResolvedValue({
+          id: "sub_pro_variant",
+          status: "active",
+          latest_invoice: `in_${price.id}`,
+          metadata: {},
+          items: {
+            data: [
+              {
+                quantity: 1,
+                current_period_end: periodEnd,
+                price,
+              },
+            ],
+          },
+        });
+        mockResetRateLimitBucketAfterPayment.mockResolvedValue({
+          outcome: "applied",
+          recoveredFromPaymentFailure: false,
+        });
+
+        const { POST } = await import("../route");
+        expect((await POST(makeWebhookRequest())).status).toBe(200);
+        expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledWith(
+          "user_pro_variant",
+          "pro",
+          expect.objectContaining({
+            subscriptionId: "sub_pro_variant",
+            invoiceId: `in_${price.id}`,
+          }),
+          price.recurring.interval === "month" ? periodEnd : undefined,
+          expectedAllocation,
+        );
+      },
+    );
+
+    it("stashes $29 oldCycleAllocationPoints when upgrading from $29/mo Pro to Pro+", async () => {
+      mockConstructEvent.mockReturnValue({
+        id: "evt_upgrade_from_pro_29",
+        type: "customer.subscription.updated",
+        created: 1_800_000_050,
+        data: {
+          previous_attributes: {
+            items: {
+              data: [
+                {
+                  price: {
+                    id: "price_test_pro_29",
+                    lookup_key: "pro-monthly-plan",
+                    currency: "usd",
+                    unit_amount: 2900,
+                    type: "recurring",
+                    recurring: {
+                      interval: "month",
+                      interval_count: 1,
+                      usage_type: "licensed",
+                    },
+                  },
+                },
+              ],
+            },
+          },
+          object: {
+            id: "sub_upgrade_29",
+            customer: "cus_upgrade_29",
+            status: "active",
+            latest_invoice: "in_upgrade_29",
+            metadata: {},
+            items: {
+              data: [
+                {
+                  quantity: 1,
+                  current_period_end: periodEnd,
+                  price: {
+                    id: "price_pro_plus_60",
+                    lookup_key: "pro-plus-monthly-plan",
+                    currency: "usd",
+                    unit_amount: 6000,
+                    type: "recurring",
+                    recurring: {
+                      interval: "month",
+                      interval_count: 1,
+                      usage_type: "licensed",
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_upgrade_29",
+        metadata: { workOSOrganizationId: "org_upgrade_29" },
+      });
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([{ userId: "user_upgrade_29" }]),
+      });
+      mockRetrieveInvoice.mockResolvedValue({
+        id: "in_upgrade_29",
+        status: "open",
+      });
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      expect(mockStashTierChangeBucketState).toHaveBeenCalledWith(
+        "user_upgrade_29",
+        "pro",
+        expect.objectContaining({
+          oldCycleAllocationPoints: PRO_29_MONTHLY_INCLUDED_USAGE_POINTS,
+        }),
+      );
+    });
   });
 });

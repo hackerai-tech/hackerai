@@ -77,6 +77,7 @@ type RetentionScan = {
   pathFailures: number;
   laterReads: number;
   laterValidRecords: number;
+  stopReads: AbortController;
   afterStopRefusal?: { reads: number; validRecords: number };
 };
 
@@ -248,16 +249,18 @@ export function createTerminalRecordStore(
   // count, and measuring ends at its first success. Never reset or reassigned.
   type StopObservation = {
     session: string;
+    markedAt: number;
     blockedReported: boolean;
     finished: boolean;
   };
   let afterDesktopStop: StopObservation | undefined;
   const reportAfterDesktopStop = (
     prior: StopObservation | undefined,
-    session: string,
+    snapshot: Pick<TerminalExecutionRecord, "session" | "status">,
+    startedAt: number,
     outcome: "blocked_again" | "saved",
   ) => {
-    if (!prior || prior.finished || prior.session !== session) return;
+    if (!prior || prior.finished || prior.session !== snapshot.session) return;
     if (outcome === "saved") prior.finished = true;
     else if (prior.blockedReported) return;
     else prior.blockedReported = true;
@@ -265,6 +268,8 @@ export function createTerminalRecordStore(
       phLogger.info("terminal_record_after_desktop_stop", {
         diagnostic_version: 1,
         outcome,
+        snapshot_status_v1: snapshot.status,
+        started_within_60s_v1: startedAt - prior.markedAt < 60_000,
       });
     } catch {
       // Optional diagnostics must not change a best-effort save result.
@@ -322,8 +327,11 @@ export function createTerminalRecordStore(
           if (
             !scan.afterStopRefusal &&
             desktopStopUnconfirmedFailure(sandbox, error)
-          )
+          ) {
             scan.afterStopRefusal = { reads: 0, validRecords: 0 };
+            // Only cancel admission to this scan. Sent reads settle normally.
+            scan.stopReads.abort();
+          }
         }
       }
       return null;
@@ -366,11 +374,14 @@ export function createTerminalRecordStore(
       let fileFailure: DesktopFileFailure | undefined;
       let failureOrigin: CheckpointFailureOrigin | undefined;
       const priorStop = afterDesktopStop;
-      let writeSession: string | undefined;
+      // Measure when the follow-up starts. A slow write may finish well
+      // after the session manager's 60-second refresh window.
+      const startedAt = priorStop ? performance.now() : 0;
+      let writeSnapshot: TerminalExecutionRecord | undefined;
       try {
         const validated = recordSchema.parse(record);
         const path = pathFor(record.session);
-        writeSession = validated.session;
+        writeSnapshot = validated;
         const content = JSON.stringify(validated);
         payloadBytes = Buffer.byteLength(content, "utf8");
         if (ownerOnlyPosix) {
@@ -389,7 +400,7 @@ export function createTerminalRecordStore(
         outcome = "success";
         if (lastSaveFailure?.session === record.session)
           lastSaveFailure = undefined;
-        reportAfterDesktopStop(priorStop, validated.session, "saved");
+        reportAfterDesktopStop(priorStop, validated, startedAt, "saved");
         return path;
       } catch (error) {
         failureOrigin = checkpointFailureOrigin(error);
@@ -404,13 +415,19 @@ export function createTerminalRecordStore(
           // Optional adapter context must not change a best-effort save result.
         }
         const stopUnconfirmed = desktopStopUnconfirmedFailure(sandbox, error);
-        if (stopUnconfirmed && writeSession) {
+        if (stopUnconfirmed && writeSnapshot) {
           afterDesktopStop ??= {
-            session: writeSession,
+            session: writeSnapshot.session,
+            markedAt: performance.now(),
             blockedReported: false,
             finished: false,
           };
-          reportAfterDesktopStop(priorStop, writeSession, "blocked_again");
+          reportAfterDesktopStop(
+            priorStop,
+            writeSnapshot,
+            startedAt,
+            "blocked_again",
+          );
         }
         try {
           const local = isCentrifugoSandbox(sandbox);
@@ -452,7 +469,7 @@ export function createTerminalRecordStore(
                       ? ownerContext
                       : {}),
                     ...(stopUnconfirmed &&
-                      session === writeSession && {
+                      session === writeSnapshot?.session && {
                         desktop_stop_unconfirmed: true,
                       }),
                   },
@@ -501,12 +518,13 @@ export function createTerminalRecordStore(
         lastPrunedAt.delete(lastPrunedAt.keys().next().value!);
       pruningDirectories.add(directory);
       const scan: RetentionScan = {
+        stopReads: new AbortController(),
         pathFailures: 0,
         laterReads: 0,
         laterValidRecords: 0,
       };
       let fallbackStarted = false;
-      let fallbackOutcome: "success" | "failure" = "failure";
+      let fallbackOutcome: "success" | "failure" | "incomplete" = "failure";
       try {
         if (
           await withRetentionIo(
@@ -535,6 +553,9 @@ export function createTerminalRecordStore(
               : files.list(directory),
           signal,
         );
+        const readSignal = signal
+          ? AbortSignal.any([signal, scan.stopReads.signal])
+          : scan.stopReads.signal;
         const records = await mapRetentionIo(
           entries,
           async ({ name }) => {
@@ -549,8 +570,11 @@ export function createTerminalRecordStore(
               ? { session: match[1], updatedAt: record.updatedAt }
               : null;
           },
-          signal,
+          readSignal,
         );
+        // A refusal in the last batch leaves no next batch to check the signal.
+        // Never remove records using an incomplete scan.
+        readSignal.throwIfAborted();
         const sorted = records
           .filter((r) => r !== null)
           .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -573,7 +597,8 @@ export function createTerminalRecordStore(
         );
         fallbackOutcome = "success";
       } catch {
-        /* Retention is best effort when the sandbox disconnects. */
+        // Retention is best effort when the sandbox disconnects.
+        if (scan.stopReads.signal.aborted) fallbackOutcome = "incomplete";
       } finally {
         pruningDirectories.delete(directory);
         if (scan.firstCommandId) {

@@ -1,8 +1,4 @@
 import {
-  flashChatDispatch,
-  type FlashExposure,
-} from "@/lib/experiments/deepseek-flash-1214";
-import {
   wrapLanguageModel,
   type LanguageModel,
   type LanguageModelMiddleware,
@@ -12,6 +8,8 @@ import {
   extractOpenRouterMetadataFromError,
   type OpenRouterModelMetadata,
 } from "@/lib/api/openrouter-metadata";
+import type { ProviderCallTagObserver } from "./provider-call-tag";
+import { runWithProviderCallTags } from "./provider-call-tag.node";
 
 type StreamOptions = Parameters<
   NonNullable<LanguageModelMiddleware["wrapStream"]>
@@ -19,6 +17,19 @@ type StreamOptions = Parameters<
 type StreamResult = Awaited<ReturnType<StreamOptions["doStream"]>>;
 type StreamPart =
   StreamResult["stream"] extends ReadableStream<infer T> ? T : never;
+
+// Separate from logged history. Never retain raw usage in the routing log.
+export type ProviderUsageObserver = {
+  generation: (id: string) => void;
+  /** Tags each request this call sends; without it requests are untagged. */
+  call?: ProviderCallTagObserver;
+  /** The `x-request-id` of the Inference response this call received. */
+  inferenceRequest?: (id: string) => void;
+  finish: (
+    usage: Extract<StreamPart, { type: "finish" }>["usage"],
+    metadata: OpenRouterModelMetadata,
+  ) => void;
+};
 
 export interface ProviderModelHistoryEntry {
   // Assigned by the request logger; retries can share a generation step.
@@ -37,7 +48,36 @@ export interface ProviderModelHistoryEntry {
   outcome: "pending" | "completed" | "error" | "aborted" | "incomplete";
   finish_reason?: string;
   duration_ms?: number;
+  // Only recorded for calls observed with `onSettled` or `onFirstChunk`: elapsed from the
+  // adapter call to the first non-empty text/reasoning/tool-input delta or
+  // tool call. Stream setup, metadata, finish and error parts do not count.
+  first_chunk_ms?: number;
 }
+
+const isFirstSubstantivePart = (part: StreamPart): boolean => {
+  switch (part.type) {
+    case "text-delta":
+    case "reasoning-delta":
+    case "tool-input-delta":
+      return part.delta.length > 0;
+    case "tool-call":
+      return true;
+    default:
+      return false;
+  }
+};
+
+const snapshot = (
+  entry: ProviderModelHistoryEntry,
+): ProviderModelHistoryEntry =>
+  entry.openrouter_attempts
+    ? {
+        ...entry,
+        openrouter_attempts: entry.openrouter_attempts.map((attempt) => ({
+          ...attempt,
+        })),
+      }
+    : { ...entry };
 
 const identifier = (value: unknown): string | undefined =>
   typeof value === "string" && value.length > 0 && value.length <= 512
@@ -49,6 +89,10 @@ const identifier = (value: unknown): string | undefined =>
  * retains the entry by reference so terminal logs include its latest state.
  * Only allowlisted routing identifiers are retained, never request/response
  * bodies, headers, tool arguments, or raw errors.
+ *
+ * `onSettled` receives a copy of the entry exactly once, when the call
+ * completes, errors, aborts or ends without a finish part, with the
+ * identifiers observed by then. Providing it also records `first_chunk_ms`.
  */
 export function withProviderModelHistory(
   model: LanguageModel,
@@ -56,7 +100,12 @@ export function withProviderModelHistory(
     configured: string;
     generationStep: number;
     onStart: (entry: ProviderModelHistoryEntry) => void;
-    onFlashDispatch?: (variant: FlashExposure["variant"]) => void;
+    observeUsage?: (
+      entry: ProviderModelHistoryEntry,
+    ) => ProviderUsageObserver | undefined;
+    /** Observe startup before the stream settles, even on the final retry. */
+    onFirstChunk?: (elapsedMs: number) => void;
+    onSettled?: (entry: ProviderModelHistoryEntry) => void;
   },
 ): LanguageModel {
   if (typeof model === "string" || model.specificationVersion !== "v3") {
@@ -77,7 +126,9 @@ export function withProviderModelHistory(
           provider: model.provider,
           outcome: "pending",
         };
+        let usageObserver: ProviderUsageObserver | undefined;
         try {
+          usageObserver = options.observeUsage?.(entry);
           options.onStart(entry);
         } catch {
           // Observability must not interrupt generation.
@@ -103,11 +154,33 @@ export function withProviderModelHistory(
             );
           }
         };
+        // Only transport headers and stream response IDs can authorize a
+        // generation lookup. Error payloads can also contain unrelated IDs.
+        const responseRouting = (metadata: OpenRouterModelMetadata) => {
+          routing(metadata);
+          if (
+            metadata.openrouter_generation_id &&
+            entry.outcome === "pending"
+          ) {
+            try {
+              usageObserver?.generation(metadata.openrouter_generation_id);
+            } catch {
+              // Diagnostics must not interrupt the stream.
+            }
+          }
+        };
         const settle = (outcome: ProviderModelHistoryEntry["outcome"]) => {
           if (entry.outcome !== "pending") return;
           entry.outcome = outcome;
           entry.duration_ms = Date.now() - startedAt;
           params.abortSignal?.removeEventListener("abort", onAbort);
+          if (!options.onSettled) return;
+          try {
+            const pending: unknown = options.onSettled(snapshot(entry));
+            if (pending instanceof Promise) pending.catch(() => {});
+          } catch {
+            // Observability must not interrupt generation.
+          }
         };
         const onAbort = () => settle("aborted");
         params.abortSignal?.addEventListener("abort", onAbort, { once: true });
@@ -119,15 +192,28 @@ export function withProviderModelHistory(
 
         let result: StreamResult;
         try {
-          result = await (isOpenRouter && options.onFlashDispatch
-            ? flashChatDispatch.run(options.onFlashDispatch, doStream)
+          const tagCalls = usageObserver?.call;
+          result = await (tagCalls
+            ? runWithProviderCallTags(tagCalls, doStream)
             : doStream());
         } catch (error) {
           onError(error);
           throw error;
         }
         if (isOpenRouter) {
-          routing(extractOpenRouterMetadata({ response: result.response }));
+          responseRouting(
+            extractOpenRouterMetadata({ response: result.response }),
+          );
+        } else if (model.provider.split(".")[0] === "inference") {
+          // Returned only after a successful HTTP response.
+          const requestId = Object.entries(result.response?.headers ?? {}).find(
+            ([name]) => name.toLowerCase() === "x-request-id",
+          )?.[1];
+          try {
+            if (requestId) usageObserver?.inferenceRequest?.(requestId);
+          } catch {
+            // Diagnostics must not interrupt the stream.
+          }
         }
         const reader = result.stream.getReader();
         return {
@@ -143,21 +229,48 @@ export function withProviderModelHistory(
                     controller.close();
                     return;
                   }
+                  if (
+                    (options.onSettled || options.onFirstChunk) &&
+                    entry.outcome === "pending" &&
+                    entry.first_chunk_ms === undefined &&
+                    isFirstSubstantivePart(value)
+                  ) {
+                    entry.first_chunk_ms = Date.now() - startedAt;
+                    try {
+                      const pending: unknown = options.onFirstChunk?.(
+                        entry.first_chunk_ms,
+                      );
+                      if (pending instanceof Promise) pending.catch(() => {});
+                    } catch {
+                      // Observers must never interrupt delivery.
+                    }
+                  }
                   if (value.type === "response-metadata") {
                     const actual = identifier(value.modelId);
                     const responseId = identifier(value.id);
                     if (actual) entry.actual = actual;
                     if (responseId) entry.response_id = responseId;
                     if (isOpenRouter) {
-                      routing(extractOpenRouterMetadata({ response: value }));
+                      responseRouting(
+                        extractOpenRouterMetadata({ response: value }),
+                      );
                     }
                   } else if (value.type === "finish") {
-                    if (isOpenRouter) {
-                      routing(
-                        extractOpenRouterMetadata({
+                    const metadata = isOpenRouter
+                      ? extractOpenRouterMetadata({
                           providerMetadata: value.providerMetadata,
-                        }),
-                      );
+                        })
+                      : {};
+                    if (isOpenRouter) routing(metadata);
+                    if (
+                      entry.outcome === "pending" &&
+                      value.finishReason.unified !== "error"
+                    ) {
+                      try {
+                        usageObserver?.finish(value.usage, metadata);
+                      } catch {
+                        // Ignore unusable receipts, preserving the actual finish.
+                      }
                     }
                     entry.finish_reason = value.finishReason.unified;
                     settle(

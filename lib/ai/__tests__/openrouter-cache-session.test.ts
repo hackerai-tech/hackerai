@@ -34,7 +34,26 @@ describe("createOpenRouterCacheSessionId", () => {
     ).not.toBe(baseline);
   });
 
-  // Deployed sessions keep their routing identity; only a recovery request
+  it("isolates receipt destinations without changing affinity between steps", () => {
+    const production = { ...input, receiptEnvironment: "production" as const };
+    const id = createOpenRouterCacheSessionId(production);
+    expect(id).toMatch(/^hackerai-production-agent-v1-[A-Za-z0-9_-]{43}$/);
+    expect(createOpenRouterCacheSessionId({ ...production })).toBe(id);
+    expect(
+      createOpenRouterCacheSessionId({
+        ...input,
+        receiptEnvironment: "preview",
+      }),
+    ).toMatch(/^hackerai-preview-agent-v1-/);
+    expect(createOpenRouterCacheSessionId({ ...production, mode: "ask" })).toBe(
+      createOpenRouterCacheSessionId({ ...input, mode: "ask" }),
+    );
+    expect(
+      createOpenRouterCacheSessionId({ ...production, recoveryKey: "retry" }),
+    ).not.toBe(id);
+  });
+
+  // Within each environment, only a recovery request
   // leaves the provider its session is pinned to.
   it("starts a separate session only for a recovery key", () => {
     const baseline = createOpenRouterCacheSessionId(input);

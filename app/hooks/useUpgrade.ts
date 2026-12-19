@@ -19,11 +19,23 @@ import {
   getRecentCheckoutNavigation,
   rememberCheckoutNavigation,
 } from "@/lib/billing/checkout-navigation-guard";
+import { markSubscriptionStatusDirty } from "@/lib/billing/client";
 import { openSubscriptionCheckout } from "./useTauri";
 
 // Keep a tab's upgrade ownership across pricing dialog remounts. Server routes
 // remain authoritative across page loads and tabs, including open-session reuse.
 let upgradeInFlight = false;
+
+/**
+ * `navigationStarted`: this page is leaving for checkout, so keep showing
+ * progress. `authRecoveryStale`: the server refused a checkout-authentication
+ * recovery as no longer safe; nothing was started and no fallback is attempted.
+ */
+export type UpgradeResult = {
+  openedInBrowser: boolean;
+  navigationStarted?: true;
+  authRecoveryStale?: true;
+};
 
 export const useUpgrade = () => {
   const { user, organizationId } = useAuth();
@@ -58,8 +70,10 @@ export const useUpgrade = () => {
       surface?: string;
       reason?: string;
       limit_type?: string;
+      /** Opaque recovery token for /api/subscribe only; never sent to analytics. */
+      authRecoveryAttempt?: string;
     } = {},
-  ): Promise<{ openedInBrowser: boolean }> => {
+  ): Promise<UpgradeResult> => {
     e?.preventDefault();
 
     // Prevent duplicate submits
@@ -77,7 +91,13 @@ export const useUpgrade = () => {
       const recentNavigation = getRecentCheckoutNavigation({
         plan: selectedPlan,
       });
-      if (recentNavigation) {
+      // A confirmed failure can return within the 30-second double-click
+      // window. Only the guarded immediate path can resume that exact open
+      // session, with no fallback to creation. Keep the in-flight lock above.
+      if (
+        recentNavigation &&
+        !analyticsContext.authRecoveryAttempt?.startsWith("i.")
+      ) {
         captureAuthenticatedEvent(
           PAID_FUNNEL_EVENTS.checkoutRedirectSuppressed,
           {
@@ -124,6 +144,7 @@ export const useUpgrade = () => {
         reason?: string;
         limitType?: string;
         fromTier?: string;
+        authRecoveryAttempt?: string;
       } = {
         plan: selectedPlan,
         returnPath: window.location.pathname,
@@ -138,6 +159,9 @@ export const useUpgrade = () => {
       // Add quantity for team plans
       if (quantity && quantity > 1) {
         requestBody.quantity = quantity;
+      }
+      if (analyticsContext.authRecoveryAttempt) {
+        requestBody.authRecoveryAttempt = analyticsContext.authRecoveryAttempt;
       }
 
       // Use regular checkout for new subscriptions (free users)
@@ -193,6 +217,13 @@ export const useUpgrade = () => {
             });
             return { openedInBrowser: false };
           }
+          if (
+            analyticsContext.authRecoveryAttempt &&
+            data?.code === "checkout_auth_recovery_stale"
+          ) {
+            // The caller shows the stale state in place; a toast would repeat it.
+            return { openedInBrowser: false, authRecoveryStale: true };
+          }
           toast.error(
             data?.error || `Something went wrong (HTTP ${res.status})`,
           );
@@ -237,7 +268,7 @@ export const useUpgrade = () => {
             return { openedInBrowser: true };
           }
           navigationStarted = true;
-          return { openedInBrowser: false };
+          return { openedInBrowser: false, navigationStarted: true };
         }
 
         diagnostics.failed("missing_checkout_url", res.status);
@@ -300,6 +331,7 @@ export const useUpgrade = () => {
           navigationStarted = true;
         } else if (result.invoiceUrl) {
           // Payment failed, open hosted invoice payment page (system browser on Desktop)
+          markSubscriptionStatusDirty();
           const openedInBrowser = await openSubscriptionCheckout(
             result.invoiceUrl,
             {

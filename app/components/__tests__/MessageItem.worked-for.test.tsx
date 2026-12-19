@@ -33,14 +33,17 @@ jest.mock("../MessageActions", () => ({
   MessageActions: ({
     canRegenerate,
     existingFeedback,
+    messageCreatedAt,
   }: {
     canRegenerate: boolean;
     existingFeedback?: "positive" | "negative" | null;
+    messageCreatedAt?: number;
   }) => (
     <div
       data-testid="message-actions"
       data-can-regenerate={String(canRegenerate)}
       data-existing-feedback={existingFeedback ?? "none"}
+      data-message-time={String(messageCreatedAt)}
     />
   ),
 }));
@@ -198,6 +201,30 @@ describe("MessageItem WorkedFor rendering", () => {
       );
     },
   );
+
+  it.each([
+    [
+      "assistant",
+      { generationStartedAt: 5_000, generationTimeMs: 2_500 },
+      "7500",
+    ],
+    ["assistant", { generationStartedAt: 5_000, generationTimeMs: -1 }, "1000"],
+    ["assistant", { generationStartedAt: 5_000 }, "1000"],
+    ["user", { generationStartedAt: 5_000, generationTimeMs: 2_500 }, "1000"],
+  ] as const)("times a %s message from %j as %s", (role, timing, expected) => {
+    renderMessageItem({
+      mode: "ask",
+      message: {
+        ...(role === "user" ? createUserMessage("question") : assistantMessage),
+        createdAt: 1_000,
+        metadata: timing,
+      } as unknown as ChatMessage,
+    });
+    expect(screen.getByTestId("message-actions")).toHaveAttribute(
+      "data-message-time",
+      expected,
+    );
+  });
 
   it("shows a saved goal's completion time on its answer", () => {
     renderMessageItem({

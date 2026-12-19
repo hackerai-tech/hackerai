@@ -11,12 +11,14 @@ const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
  * consume up to the remaining balance and receive the exact debit. */
 export const PAID_BUCKET_LIMIT_SCRIPT = `
 local key = KEYS[1]
-local tierMax = tonumber(ARGV[1])
+local defaultAllocation = tonumber(ARGV[1])
 local interval = tonumber(ARGV[2])
 local now = tonumber(ARGV[3])
 local debit = tonumber(ARGV[4])
 local allowPartial = ARGV[5] == "1"
-local allocation = tonumber(redis.call("HGET", key, "cycleAllocation")) or tierMax
+local tierMax = tonumber(ARGV[7]) or defaultAllocation
+if tierMax < defaultAllocation then tierMax = defaultAllocation end
+local allocation = tonumber(redis.call("HGET", key, "cycleAllocation")) or defaultAllocation
 allocation = math.max(0, math.min(tierMax, allocation))
 local tokens = tonumber(redis.call("HGET", key, "tokens"))
 local refilledAt = tonumber(redis.call("HGET", key, "refilledAt")) or now
@@ -61,7 +63,7 @@ else
 end
 -- Payment resets replace the hash. Timer refills clear this field above.
 -- Assign ownership in the debit itself, never from a preceding balance peek.
-if deducted > 0 and ARGV[6] then
+if deducted > 0 and ARGV[6] and ARGV[6] ~= "" then
   local cycleId = redis.call("HGET", key, "debitCycleId")
   if not cycleId then
     cycleId = ARGV[6]
@@ -78,28 +80,31 @@ return {success and 1 or 0, tokens, reset, allocation}
 export async function limitPaidBucket(
   redis: Pick<Redis, "eval">,
   storageKey: string,
-  tierMax: number,
+  defaultAllocation: number,
   debit: number = 0,
   nowMs: number = Date.now(),
   allowPartial: boolean = false,
+  tierMax: number = defaultAllocation,
 ) {
   if (!Number.isFinite(debit) || debit < 0) {
     throw new Error("Invalid paid usage debit");
   }
+  const effectiveTierMax = Math.max(defaultAllocation, tierMax);
   const [success, remaining, reset, limit, deducted, cycleId] =
     await redis.eval<
-      [number, number, number, number, number, string],
+      [number, number, number, number, number?, string?, number?],
       [number, number, number, number, number?, string?]
     >(
       PAID_BUCKET_LIMIT_SCRIPT,
       [storageKey],
       [
-        tierMax,
+        defaultAllocation,
         THIRTY_DAYS_MS,
         nowMs,
         Math.ceil(debit),
         allowPartial ? 1 : 0,
         debit > 0 ? crypto.randomUUID() : "",
+        effectiveTierMax,
       ],
     );
   return {

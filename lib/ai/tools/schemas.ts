@@ -79,7 +79,7 @@ ${commandCompositionGuidance}
 3. For ANY commands that would require user interaction, ASSUME THE USER IS NOT AVAILABLE TO INTERACT and PASS THE NON-INTERACTIVE FLAGS (e.g. --yes for npx).
 ${pagerGuidance}
 ${longRunningGuidance}
-6. Dont include any newlines in the command.
+6. Keep each command on one line, except a quoted heredoc when a tool reads stdin (such as \`agent-browser eval --stdin\`). Never send a multi-line command to Windows cmd.exe.
 ${largeOutputGuidance}
 8. Install missing packages non-interactively when needed: in the Cloud container (running as \`root\` on Kali), use \`apt-get update && apt-get install -y <pkg>\`, or a virtualenv / \`pip3 install --break-system-packages <pkg>\`. On Local/Desktop hosts, respect the host's permissions and user installation rules.
 9. After creating files that the user needs (reports, scan results, generated documents), use the get_terminal_files tool to share them as downloadable attachments.
@@ -247,12 +247,6 @@ export const FILE_ACTIONS_WITH_VIEW = [
   "append",
   "edit",
 ] as const;
-export const FILE_ACTIONS_TEXT_ONLY = [
-  "read",
-  "write",
-  "append",
-  "edit",
-] as const;
 export type FileToolAction = (typeof FILE_ACTIONS_WITH_VIEW)[number];
 
 const fileEditSchema = z.object({
@@ -310,7 +304,7 @@ export const createFileToolSchema = ({
     "If the range parameter is not specified, the entire file will be read by default.",
     "Oversized files are not loaded in full; read will return file metadata and range guidance instead.",
     "Omit range when reading a small file in full; pass a specific line range when inspecting a known region of a large file or following truncation range hints.",
-    "DO NOT read files that were just written, as their content remains in context.",
+    "Do not reread a file right after a confirmed successful write; its content remains in context. After a failed, partial, or unknown-outcome write, read it to verify.",
   ];
   const instructionsDescription = instructions
     .filter((instruction): instruction is string => Boolean(instruction))

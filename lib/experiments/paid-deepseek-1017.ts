@@ -13,8 +13,10 @@ export const DEEPSEEK_1214_CANONICAL_SLUG =
 
 /**
  * Preferred OpenRouter endpoint order for DeepSeek V4.1 Flash within the
- * account's Allowed Providers. Uses exact variant slugs where providers also
- * expose higher-cost `/fast` tiers, keeping `allow_fallbacks: true` for
+ * account's Allowed Providers. Keeps `morph/fp8` first when healthy, puts
+ * fast standard/spot endpoints ahead of high-tail-latency `inference-net` and
+ * `reka` queues, and uses exact variant slugs where providers also expose
+ * higher-cost `/fast` tiers while keeping `allow_fallbacks: true` for
  * resilience and cross-model fallbacks.
  */
 export const DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING: {
@@ -23,9 +25,6 @@ export const DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING: {
 } = {
   order: [
     "morph/fp8",
-    "inference-net/fp8",
-    "inference-net/us",
-    "reka",
     "fireworks/spot",
     "together/spot",
     "modal",
@@ -33,6 +32,9 @@ export const DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING: {
     "baseten",
     "together",
     "google-vertex/global",
+    "inference-net/fp8",
+    "inference-net/us",
+    "reka",
   ],
   allow_fallbacks: true,
 };

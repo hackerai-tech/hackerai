@@ -207,6 +207,10 @@ impl Unproven {
         match *self {}
     }
 
+    fn resume_count(&self) -> Option<UnexpectedResumeCount> {
+        match *self {}
+    }
+
     async fn clean_up(self) -> bool {
         match self {}
     }
@@ -372,6 +376,28 @@ pub(crate) enum UnprovenLaunchPath {
 pub(crate) struct FenceUnprovenLaunchReceipt {
     version: u8,
     path: UnprovenLaunchPath,
+}
+
+/// An unexpected resume's previous suspend count, as a closed class: zero,
+/// so the thread was already running, or more than this launch's one
+/// suspension. Never the number itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+// Only the Windows Job path constructs one outside tests.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum UnexpectedResumeCount {
+    Zero,
+    Multiple,
+}
+
+/// The version 2 unproven launch receipt: an `unexpected_resume` path whose
+/// previous suspend count class was recorded with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct FenceUnprovenLaunchResumeCountReceipt {
+    version: u8,
+    path: UnprovenLaunchPath,
+    #[serde(rename = "resumeCount")]
+    resume_count: UnexpectedResumeCount,
 }
 
 /// Which checks of an explicit stop's or an owner timeout's existing cleanup
@@ -686,6 +712,9 @@ pub(crate) struct FenceReceipts {
     /// Only beside that origin's `unproven_launch` source, why it was
     /// unconfirmed.
     pub(crate) unproven_launch: Option<FenceUnprovenLaunchReceipt>,
+    /// The same path's version 2 receipt, only when it is `unexpected_resume`
+    /// and its resume count class was recorded.
+    pub(crate) unproven_launch_resume_count: Option<FenceUnprovenLaunchResumeCountReceipt>,
 }
 
 /// The first unconfirmed outcome. Its origin, cleanup leg, taskkill failure,
@@ -712,6 +741,8 @@ struct Fence {
     process_error_source: Option<ProcessErrorSource>,
     // Only an unproven launch's process error records why it was unconfirmed.
     unproven_launch: Option<UnprovenLaunchPath>,
+    // Only an `unexpected_resume` path records its resume count class.
+    resume_count: Option<UnexpectedResumeCount>,
 }
 
 impl Fence {
@@ -801,6 +832,16 @@ impl Fence {
         };
         Some(Self::unproven_launch(path))
     }
+
+    /// Record `count` only beside an `unexpected_resume` path; every other
+    /// fence is unchanged.
+    fn with_resume_count(self, count: Option<UnexpectedResumeCount>) -> Self {
+        Self {
+            resume_count: count
+                .filter(|_| self.unproven_launch == Some(UnprovenLaunchPath::UnexpectedResume)),
+            ..self
+        }
+    }
 }
 
 impl From<FenceOrigin> for Fence {
@@ -815,6 +856,7 @@ impl From<FenceOrigin> for Fence {
             owner_phase: None,
             process_error_source: None,
             unproven_launch: None,
+            resume_count: None,
         }
     }
 }
@@ -1015,6 +1057,21 @@ impl StreamLifecycle {
                         && fence.process_error_source == Some(ProcessErrorSource::UnprovenLaunch)
                 })
                 .map(|path| FenceUnprovenLaunchReceipt { version: 1, path }),
+            unproven_launch_resume_count: fence
+                .unproven_launch
+                .filter(|path| {
+                    *path == UnprovenLaunchPath::UnexpectedResume
+                        && fence.origin == FenceOrigin::OwnerProcessError
+                        && fence.process_error_source == Some(ProcessErrorSource::UnprovenLaunch)
+                })
+                .zip(fence.resume_count)
+                .map(
+                    |(path, resume_count)| FenceUnprovenLaunchResumeCountReceipt {
+                        version: 2,
+                        path,
+                        resume_count,
+                    },
+                ),
         })
     }
 
@@ -1138,9 +1195,10 @@ impl StreamLifecycle {
                 // cleaned up.
                 if unproven.may_have_run() {
                     let mut state = self.state();
-                    state.fence.get_or_insert(Fence::unproven_launch(
-                        UnprovenLaunchPath::UnexpectedResume,
-                    ));
+                    state.fence.get_or_insert(
+                        Fence::unproven_launch(UnprovenLaunchPath::UnexpectedResume)
+                            .with_resume_count(unproven.resume_count()),
+                    );
                 }
                 self.reject_unproven(unproven, completion, phase).await
             }
@@ -1234,6 +1292,7 @@ impl StreamLifecycle {
         phase: OwnerPhase,
     ) -> Result<Launch, String> {
         let may_have_run = unproven.may_have_run();
+        let resume_count = unproven.resume_count();
         if may_have_run {
             // Admission was fenced under the launch lock; updates are fenced
             // only after it was released, as every owner's release orders them.
@@ -1241,7 +1300,8 @@ impl StreamLifecycle {
         }
         phase.publish(OwnerPhase::OWNER_CLEANUP);
         let cleaned_up = unproven.clean_up().await;
-        completion.unconfirmed = Fence::after_unproven_cleanup(may_have_run, cleaned_up);
+        completion.unconfirmed = Fence::after_unproven_cleanup(may_have_run, cleaned_up)
+            .map(|fence| fence.with_resume_count(resume_count));
         let confirmed = completion.unconfirmed.is_none();
         // Releases the registration and publishes its outcome to any waiter.
         drop(completion);
@@ -1763,10 +1823,16 @@ impl OwnedCommand {
 
     /// Reap a finished test command, then release ownership as a rejected
     /// unproven launch whose shell `may_have_run` and whose cleanup reported
-    /// `cleaned_up` does.
-    pub(crate) async fn release_unproven_launch(mut self, may_have_run: bool, cleaned_up: bool) {
+    /// `cleaned_up`, with `resume_count` if any, does.
+    pub(crate) async fn release_unproven_launch(
+        mut self,
+        may_have_run: bool,
+        cleaned_up: bool,
+        resume_count: Option<UnexpectedResumeCount>,
+    ) {
         let _ = self.child.wait().await;
-        self.completion.unconfirmed = Fence::after_unproven_cleanup(may_have_run, cleaned_up);
+        self.completion.unconfirmed = Fence::after_unproven_cleanup(may_have_run, cleaned_up)
+            .map(|fence| fence.with_resume_count(resume_count));
     }
 }
 
@@ -2316,6 +2382,7 @@ mod tests {
         // A fence recorded with only its source, as before, reads no path.
         let legacy = receipts(Fence::process_error(ProcessErrorSource::UnprovenLaunch));
         assert_eq!(legacy.unproven_launch, None);
+        assert_eq!(legacy.unproven_launch_resume_count, None);
         // [shell may have run, its cleanup confirmed, expected path]
         for (may_have_run, cleaned_up, expected) in [
             // Never provable, whatever its cleanup confirmed.
@@ -2341,6 +2408,8 @@ mod tests {
                 serde_json::json!({ "version": 1, "path": wire }),
                 "{label}"
             );
+            // A path recorded without a resume count has no version 2 receipt.
+            assert_eq!(recorded.unproven_launch_resume_count, None, "{label}");
             // Every other receipt, its origin and source included, is exactly
             // the source-only fence's.
             assert_eq!(
@@ -2380,6 +2449,77 @@ mod tests {
                     "{origin:?} {label}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn stream_lifecycle_resume_count_is_read_only_beside_its_unexpected_resume_path() {
+        use UnexpectedResumeCount::*;
+        let receipts = |fence: Fence| {
+            let lifecycle = StreamLifecycle::default();
+            lifecycle.state().fence = Some(fence);
+            lifecycle.fence_receipts().expect("fenced")
+        };
+        for (count, wire) in [(Zero, "zero"), (Multiple, "multiple")] {
+            for cleaned_up in [true, false] {
+                let label = format!("{wire} {cleaned_up}");
+                let without = Fence::after_unproven_cleanup(true, cleaned_up).unwrap();
+                let with = without.with_resume_count(Some(count));
+                let recorded = receipts(with);
+                assert_eq!(
+                    serde_json::to_value(recorded.unproven_launch_resume_count).unwrap(),
+                    serde_json::json!({
+                        "version": 2,
+                        "path": "unexpected_resume",
+                        "resumeCount": wire,
+                    }),
+                    "{label}"
+                );
+                // Every other receipt, the v1 path included, is unchanged.
+                assert_eq!(
+                    FenceReceipts {
+                        unproven_launch_resume_count: None,
+                        ..recorded
+                    },
+                    receipts(without),
+                    "{label}"
+                );
+                // A stop request source never drops it.
+                assert_eq!(with.requested_by(StopRequestSource::CancelIpc), with);
+            }
+            // Never recorded beside a cleanup that did not confirm a shell
+            // that never ran, nor added to a fence without that path.
+            let cleanup = Fence::after_unproven_cleanup(false, false).unwrap();
+            assert_eq!(cleanup.with_resume_count(Some(count)), cleanup, "{wire}");
+            for fence in [
+                Fence::process_error(ProcessErrorSource::UnprovenLaunch),
+                Fence::process_error(ProcessErrorSource::ProcessErrorCleanup),
+                FenceOrigin::OwnerTimeout.into(),
+            ] {
+                assert_eq!(fence.with_resume_count(Some(count)), fence, "{wire}");
+            }
+            // Never exposed beside another source or origin, even if recorded.
+            let beside_cleanup = Fence {
+                unproven_launch: Some(UnprovenLaunchPath::UnexpectedResume),
+                resume_count: Some(count),
+                ..Fence::process_error(ProcessErrorSource::ProcessErrorCleanup)
+            };
+            assert_eq!(
+                receipts(beside_cleanup).unproven_launch_resume_count,
+                None,
+                "{wire}"
+            );
+            let misattributed = Fence {
+                process_error_source: Some(ProcessErrorSource::UnprovenLaunch),
+                unproven_launch: Some(UnprovenLaunchPath::UnexpectedResume),
+                resume_count: Some(count),
+                ..FenceOrigin::OwnerOutcomeMissing.into()
+            };
+            assert_eq!(
+                receipts(misattributed).unproven_launch_resume_count,
+                None,
+                "{wire}"
+            );
         }
     }
 
@@ -3406,6 +3546,7 @@ mod unix_tests {
 
     #[tokio::test]
     async fn stream_lifecycle_fence_keeps_the_first_unproven_launch_path_only_with_its_source() {
+        use UnexpectedResumeCount::*;
         use UnprovenLaunchPath::*;
         let scratch = Scratch::new();
         let path = |lifecycle: &StreamLifecycle| {
@@ -3414,17 +3555,28 @@ mod unix_tests {
                 .and_then(|receipts| receipts.unproven_launch)
                 .map(|receipt| receipt.path)
         };
-        // An unproven launch first keeps its own path over a later one's; one
-        // after another process error records none.
-        // [first outcome, a later unproven launch, expected source and path]
-        for (first, later, expected) in [
+        let count = |lifecycle: &StreamLifecycle| {
+            lifecycle
+                .fence_receipts()
+                .and_then(|receipts| receipts.unproven_launch_resume_count)
+                .map(|receipt| receipt.resume_count)
+        };
+        let resumed = |class| {
+            Fence::after_unproven_cleanup(true, false).map(|f| f.with_resume_count(Some(class)))
+        };
+        // An unproven launch first keeps its own path and resume count over a
+        // later one's; one after another process error records neither.
+        // [first outcome, a later unproven launch, expected source and path,
+        // expected resume count]
+        for (first, later, expected, expected_count) in [
             (
                 Fence::after_unproven_cleanup(false, false),
-                Fence::after_unproven_cleanup(true, false),
+                resumed(Multiple),
                 (
                     Some(ProcessErrorSource::UnprovenLaunch),
                     Some(CleanupUnconfirmed),
                 ),
+                None,
             ),
             (
                 Fence::after_unproven_cleanup(true, true),
@@ -3433,13 +3585,24 @@ mod unix_tests {
                     Some(ProcessErrorSource::UnprovenLaunch),
                     Some(UnexpectedResume),
                 ),
+                None,
+            ),
+            (
+                resumed(Zero),
+                resumed(Multiple),
+                (
+                    Some(ProcessErrorSource::UnprovenLaunch),
+                    Some(UnexpectedResume),
+                ),
+                Some(Zero),
             ),
             (
                 Some(Fence::process_error(
                     ProcessErrorSource::ProcessErrorCleanup,
                 )),
-                Fence::after_unproven_cleanup(true, false),
+                resumed(Zero),
                 (Some(ProcessErrorSource::ProcessErrorCleanup), None),
+                None,
             ),
         ] {
             let lifecycle = Arc::new(StreamLifecycle::with_update_gate(private_gate()));
@@ -3476,6 +3639,7 @@ mod unix_tests {
                 Some(STOP_UNCONFIRMED)
             );
             assert_eq!(path(&lifecycle), expected.1);
+            assert_eq!(count(&lifecycle), expected_count);
         }
     }
 
@@ -4484,7 +4648,9 @@ mod windows_tests {
             .launch_with(lifecycle.admit(), "uncertain", || {
                 let (child, job) = spawn_owned(&mut exiting())?;
                 Err(SpawnFailure::Unproven(Unproven::with_unexpected_resume(
-                    child, job,
+                    child,
+                    job,
+                    UnexpectedResumeCount::Multiple,
                 )))
             })
             .await;
@@ -4505,6 +4671,15 @@ mod windows_tests {
         assert_eq!(
             receipts.unproven_launch.unwrap().path,
             UnprovenLaunchPath::UnexpectedResume
+        );
+        // With the class of the resume count that fenced it.
+        assert_eq!(
+            serde_json::to_value(receipts.unproven_launch_resume_count).unwrap(),
+            serde_json::json!({
+                "version": 2,
+                "path": "unexpected_resume",
+                "resumeCount": "multiple",
+            })
         );
     }
 

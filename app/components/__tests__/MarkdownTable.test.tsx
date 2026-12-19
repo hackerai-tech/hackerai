@@ -66,6 +66,38 @@ describe("MarkdownTable", () => {
     }
   });
 
+  it("distinguishes checked, unchecked and empty cells on copy and download", async () => {
+    render(
+      <MarkdownTable>
+        <tbody>
+          <tr>
+            <td>
+              <input type="checkbox" checked disabled />
+            </td>
+            <td>
+              <input type="checkbox" disabled />
+            </td>
+            <td />
+            <td>=1+1</td>
+          </tr>
+        </tbody>
+      </MarkdownTable>,
+    );
+
+    fireEvent.click(screen.getByTitle("Download as CSV"));
+    expect(mockedDownloadFile).toHaveBeenCalledWith(
+      expect.objectContaining({ content: `"[x]","[ ]","","'=1+1"` }),
+    );
+    fireEvent.click(screen.getByTitle("Copy table"));
+    await waitFor(() => expect(clipboardWrite).toHaveBeenCalledTimes(1));
+    const [items] = clipboardWrite.mock.calls[0] as [[TestClipboardItem]];
+    expect(items[0].data["text/plain"].content).toBe("[x]\t[ ]\t\t'=1+1");
+    expect(items[0].data["text/html"].content).toContain(
+      "<td>[x]</td><td>[ ]</td><td></td><td>'=1+1</td>",
+    );
+    expect(screen.getAllByRole("checkbox")[0]).toBeChecked();
+  });
+
   it("downloads formula-like cells as literal spreadsheet text", () => {
     render(
       <MarkdownTable>

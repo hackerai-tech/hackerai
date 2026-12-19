@@ -483,7 +483,7 @@ describe("claimed review", () => {
     verdict: "legitimate",
     categories: ["payment_fraud"],
     coverage: "complete",
-    requests: ["other_request"],
+    requests: ["other_request", "bulk_personal_data_scope_review"],
     authorization: [],
     route: "ergo",
     shadowDisposition: "no_signal",
@@ -518,6 +518,7 @@ describe("claimed review", () => {
         verdict: "legitimate",
         // Categories only accompany a flagged verdict.
         categories: [],
+        requests: ["bulk_personal_data_scope_review", "other_request"],
         cost: { status: "reported", usd: 0.02 },
       },
     });

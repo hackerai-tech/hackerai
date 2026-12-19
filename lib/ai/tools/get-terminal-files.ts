@@ -16,9 +16,14 @@ import {
 import {
   getSandboxLogFields,
   isCentrifugoSandbox,
+  isCloudSandbox,
 } from "./utils/sandbox-types";
+import { SandboxNotRunningError } from "./utils/e2b-errors";
 import { waitForForegroundCommands } from "./utils/foreground-commands";
-import { SandboxFileNotFoundError } from "./utils/sandbox-file-errors";
+import {
+  SandboxFileNotFoundError,
+  SandboxStorageLimitError,
+} from "./utils/sandbox-file-errors";
 import {
   getSandboxWithFallbackGuard,
   resolveToolErrorMessage,
@@ -47,6 +52,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
       let relayRecoveryAttempted = false;
       let relayRecoverySucceeded = false;
       let streamNotificationFailures = 0;
+      let storageLimitExceededCount = 0;
       let foregroundCommandsWaited = 0;
       const observedSandboxTypes = new Set<
         "cloud" | "desktop" | "remote-connection"
@@ -110,9 +116,12 @@ export const createGetTerminalFiles = (context: ToolContext) => {
         Record<TransferFailureReason, number>
       > = {};
       type MetadataFailureReason =
-        `native_${NativeStatFailureReason}` | "unclassified";
+        | `native_${NativeStatFailureReason}`
+        | "cloud_sandbox_not_running"
+        | "cloud_file_missing"
+        | "unclassified";
       let currentMetadataFailureReason: MetadataFailureReason = "unclassified";
-      const nativeMetadataFailureCounts: Partial<
+      const metadataFailureCounts: Partial<
         Record<Exclude<MetadataFailureReason, "unclassified">, number>
       > = {};
       const observeNativeStatFailure = (reason: NativeStatFailureReason) => {
@@ -138,14 +147,14 @@ export const createGetTerminalFiles = (context: ToolContext) => {
         reason: MetadataFailureReason,
       ) => {
         if (phase === "file_metadata" && reason !== "unclassified") {
-          nativeMetadataFailureCounts[reason] =
-            (nativeMetadataFailureCounts[reason] ?? 0) + 1;
+          metadataFailureCounts[reason] =
+            (metadataFailureCounts[reason] ?? 0) + 1;
         }
       };
       const recordOutcome = (delivered: number, failed: number) => {
         try {
           const knownMetadataFailures = Object.values(
-            nativeMetadataFailureCounts,
+            metadataFailureCounts,
           ).reduce((total, count) => total + count, 0);
           const unclassifiedMetadataFailures =
             (failurePhaseCounts.file_metadata ?? 0) - knownMetadataFailures;
@@ -161,11 +170,12 @@ export const createGetTerminalFiles = (context: ToolContext) => {
             abort_signal_aborted: abortSignal?.aborted ?? null,
             file_delivery_diagnostic_version: 1,
             failure_phase_counts: failurePhaseCounts,
+            storage_limit_exceeded_count: storageLimitExceededCount,
             transfer_failure_diagnostic_version: 1,
             transfer_failure_reason_counts: transferFailureReasonCounts,
             metadata_failure_diagnostic_version: 1,
             metadata_failure_reason_counts: {
-              ...nativeMetadataFailureCounts,
+              ...metadataFailureCounts,
               ...(unclassifiedMetadataFailures > 0 && {
                 unclassified: unclassifiedMetadataFailures,
               }),
@@ -378,7 +388,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
 
           setupStage = null;
           let fileProcessed = false;
-          let lastError: string | null = null;
+          let lastError: Error | string = "";
           let lastFailurePhase: FailurePhase = "unknown";
           let lastTransferFailureReason: TransferFailureReason = "unknown";
           let lastMetadataFailureReason: MetadataFailureReason = "unclassified";
@@ -468,13 +478,31 @@ export const createGetTerminalFiles = (context: ToolContext) => {
               fileProcessed = true;
               break; // Success! No need to try other paths
             } catch (e) {
-              const errorMsg = e instanceof Error ? e.message : String(e);
-              lastError = errorMsg;
+              lastError = e instanceof Error ? e : String(e);
               // Upload observers update the phase across async callbacks.
               lastFailurePhase = abortSignal?.aborted
                 ? "unknown"
                 : (currentPhase as FailurePhase);
               lastMetadataFailureReason = currentMetadataFailureReason;
+              if (
+                lastFailurePhase === "file_metadata" &&
+                lastMetadataFailureReason === "unclassified"
+              ) {
+                try {
+                  if (isCloudSandbox(sandbox)) {
+                    if (e instanceof SandboxFileNotFoundError) {
+                      lastMetadataFailureReason = "cloud_file_missing";
+                    } else if (
+                      typeof SandboxNotRunningError === "function" &&
+                      e instanceof SandboxNotRunningError
+                    ) {
+                      lastMetadataFailureReason = "cloud_sandbox_not_running";
+                    }
+                  }
+                } catch {
+                  // Optional diagnostics must preserve the original path decision.
+                }
+              }
               lastTransferFailureReason = "unknown";
               if (lastFailurePhase === "transfer") {
                 try {
@@ -510,9 +538,17 @@ export const createGetTerminalFiles = (context: ToolContext) => {
                 (transferFailureReasonCounts[lastTransferFailureReason] ?? 0) +
                 1;
             }
+            const quotaExceeded =
+              lastFailurePhase === "file_registration" &&
+              lastError instanceof SandboxStorageLimitError;
+            if (quotaExceeded) storageLimitExceededCount++;
+            const message =
+              lastError instanceof Error ? lastError.message : lastError;
             blockedFiles.push({
               path: originalPath,
-              reason: `File not found or upload failed: ${lastError || "Unknown error"}`,
+              reason: quotaExceeded
+                ? "This file would exceed the HackerAI storage limit. Ask the user to free up space before retrying"
+                : `File not found or upload failed: ${message || "Unknown error"}`,
             });
           }
         }

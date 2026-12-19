@@ -332,14 +332,17 @@ export const save = mutation({
 export const setState = mutation({
   args: {
     ...ownerArgs,
-    ...idField,
+    // Let the handler return the same public error for invalid and missing IDs.
+    id: v.string(),
     state: scheduleState,
     confirmedRevision: v.optional(v.number()),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
     await requireOwnerAccess(ctx, args);
-    const row = await getOwnedSchedule(ctx, args.userId, args.id);
+    const id = ctx.db.normalizeId("finding_report_schedules", args.id);
+    if (!id) throw new ConvexError("Schedule not found.");
+    const row = await getOwnedSchedule(ctx, args.userId, id);
     if (row.state === args.state) return null;
     if (row.state === "archived")
       throw new ConvexError("This schedule is archived.");

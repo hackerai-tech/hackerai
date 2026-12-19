@@ -69,4 +69,25 @@ describe("paid bucket adapter", () => {
       ),
     ).rejects.toThrow("Redis unavailable");
   });
+
+  it("forwards a separate tierMax ceiling while keeping the default allocation fail-closed", async () => {
+    const evalMock = jest
+      .fn()
+      .mockResolvedValue([1, 290000, 1790812800000, 290000]);
+    const result = await limitPaidBucket(
+      { eval: evalMock } as unknown as Pick<Redis, "eval">,
+      "usage:monthly:user_29:pro",
+      250000,
+      0,
+      1790700000000,
+      false,
+      290000,
+    );
+    expect(result.limit).toBe(290000);
+    expect(evalMock).toHaveBeenCalledWith(
+      expect.any(String),
+      ["usage:monthly:user_29:pro"],
+      [250000, 30 * 24 * 60 * 60 * 1000, 1790700000000, 0, 0, "", 290000],
+    );
+  });
 });

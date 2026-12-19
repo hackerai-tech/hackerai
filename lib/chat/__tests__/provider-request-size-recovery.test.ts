@@ -254,6 +254,20 @@ describe("provider request size recovery", () => {
     });
   });
 
+  it("does not dispatch a retry if Stop arrives while pricing the replacement", async () => {
+    const h = setup();
+    h.doStream.mockRejectedValueOnce(rejection());
+    h.commit.mockImplementationOnce(async () => {
+      await Promise.resolve();
+      h.controller.abort();
+    });
+    await expect(h.wrap().doStream(params)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(h.doStream).toHaveBeenCalledTimes(1);
+    expect(h.state.firstAttemptStage).toBe("cancelled_before_retry");
+  });
+
   it("honors cancellation during compaction before committing or retrying", async () => {
     const h = setup();
     h.doStream.mockRejectedValueOnce(rejection());

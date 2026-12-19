@@ -52,6 +52,8 @@ type BrowserSession = {
   /** Start of the latest held-browser keepalive, including failed attempts. */
   keepaliveAt?: number;
   keepalive?: Promise<void>;
+  reportedConnectedKeepalive?: boolean;
+  reportedFailedKeepalive?: boolean;
 };
 
 export type ProtectedBrowserAction =
@@ -1061,13 +1063,36 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
           HANDOFF_KEEPALIVE_INTERVAL_MS
       ) {
         session.keepaliveAt = Date.now();
-        const clear = () => {
-          session.keepalive = undefined;
-        };
-        session.keepalive = Promise.all([
+        session.keepalive = Promise.allSettled([
           this.probeHandoffBrowser(session),
           session.isolated ? this.isolatedBrowser?.renewLease() : undefined,
-        ]).then(clear, clear);
+        ]).then(([probe]) => {
+          session.keepalive = undefined;
+          if (probe.status !== "fulfilled") return;
+          const result = probe.value.admission_probe_result;
+          // Admission only observes the start. Sample each outcome class once
+          // per held browser, even when multiple waiters share the probe.
+          const scope = this.handoffScope;
+          const reported =
+            result === "connected"
+              ? "reportedConnectedKeepalive"
+              : "reportedFailedKeepalive";
+          if (!scope || session[reported]) return;
+          session[reported] = true;
+          try {
+            phLogger.info("browser_handoff_keepalive_diagnostics", {
+              diagnostic_version: 1,
+              browser_session_id: diagnosticId(
+                session.sessionId,
+                scope.serviceKey,
+              ),
+              trigger_run_id: diagnosticId(scope.runId, scope.serviceKey),
+              keepalive_result: result,
+            });
+          } catch {
+            // A missing observation must never interrupt a handoff.
+          }
+        });
       }
       return session.keepalive;
     });

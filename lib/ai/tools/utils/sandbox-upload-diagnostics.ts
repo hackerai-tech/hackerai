@@ -21,6 +21,46 @@ const STORAGE_ERROR_MARKER = "__HACKERAI_UPLOAD_STORAGE_CODE__:";
 const CANONICAL_LENGTH_MARKER = "__HACKERAI_UPLOAD_CANONICAL_LENGTH__:";
 const quote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
 
+export type DesktopUploadHttp = "200" | "other_2xx" | "3xx" | "other";
+
+export function isDesktopUploadHttp(
+  value: unknown,
+): value is DesktopUploadHttp {
+  return (
+    value === "200" ||
+    value === "other_2xx" ||
+    value === "3xx" ||
+    value === "other"
+  );
+}
+
+export function desktopUploadEvidence(
+  stdout: string,
+): [http?: DesktopUploadHttp, responseBytesObserved?: boolean] {
+  const observed = /^__HACKERAI_PUT__:200:([01])\r?\n?$/.exec(stdout);
+  if (observed) return ["200", observed[1] === "1"];
+  const value = /^__HACKERAI_PUT__:([a-z0-9_]+)\r?\n?$/.exec(stdout)?.[1];
+  return isDesktopUploadHttp(value) ? [value] : [];
+}
+
+// Classify curl's final response locally. The host's report is only a hint,
+// never a substitute for storage verification. Leave fallback uploads silent.
+// Report only whether the existing bounded sink captured bytes. A failed
+// sink can also leave it empty. Never read or forward a successful body.
+const REPORT_DESKTOP_HTTP = `
+case "$http_status" in
+  200)
+    if [ -s "$response_file" ]; then
+      printf '__HACKERAI_PUT__:200:1\\n'
+    else
+      printf '__HACKERAI_PUT__:200:0\\n'
+    fi
+    ;;
+  2[0-9][0-9]) printf '__HACKERAI_PUT__:other_2xx\\n' ;;
+  3[0-9][0-9]) printf '__HACKERAI_PUT__:3xx\\n' ;;
+  [0-9][0-9][0-9]) printf '__HACKERAI_PUT__:other\\n' ;;
+esac 2>/dev/null || :`;
+
 /** POSIX curl PUT with a private, transient response file. Never print its body.
  * If diagnostic tools/storage are unavailable, preserve the ordinary upload.
  */
@@ -28,9 +68,13 @@ export function buildPosixCurlUploadCommand(
   path: string,
   url: string,
   contentType: string,
-  options: { sslNoRevoke?: boolean; signedContentLength?: number } = {},
+  options: {
+    sslNoRevoke?: boolean;
+    signedContentLength?: number;
+    reportDesktopHttp?: boolean;
+  } = {},
 ): string {
-  const request = `-X PUT -H ${quote(`Content-Type: ${contentType}`)} --data-binary @${quote(path)} ${quote(url)}`;
+  const request = `-X PUT -H ${quote(`Content-Type: ${contentType}`)} --connect-timeout 15 --data-binary @${quote(path)} ${quote(url)}`;
   const tlsFlags = options.sslNoRevoke ? " --ssl-no-revoke" : "";
   const signedLength = options.signedContentLength;
   const signedLengthArgument =
@@ -126,7 +170,7 @@ case "$http_status" in
     report_storage_rejection
     exit 22
     ;;
-esac
+esac${options.reportDesktopHttp ? REPORT_DESKTOP_HTTP : ""}
 )`;
 }
 
@@ -219,4 +263,51 @@ export function getUploadFailureDiagnostics(
   // Negative age can indicate clock skew; remaining time is an observation at
   // failure logging, not an assertion about the remote server's clock/access.
   return fields;
+}
+
+// Treat a single curl exit-7 line as a hint only. A redirect or proxy can
+// change the reported destination. Never retain the host, port or reason text.
+export function desktopUploadConnectEvidence(
+  uploadUrl: string,
+  stderr: string,
+) {
+  const unknown = { desktop_upload_connect_hint_v1: "unclassified" };
+  if (typeof stderr !== "string" || stderr.length > 2048) return unknown;
+  const match =
+    /^curl: \(7\) Failed to connect to (\S{1,255}) port (\d{1,5})(?: after \d{1,8} ms)?: (.+)\r?\n?$/.exec(
+      stderr,
+    );
+  if (!match) return unknown;
+  const [, host, port, reason] = match;
+  if (Number(port) < 1 || Number(port) > 65535) return unknown;
+  try {
+    const url = new URL(uploadUrl);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return unknown;
+    const expectedPort = url.port || (url.protocol === "https:" ? "443" : "80");
+    return {
+      desktop_upload_connect_hint_v1: connectHint(reason),
+      desktop_upload_target_matches_v1:
+        host.toLowerCase() === url.hostname && port === expectedPort,
+    };
+  } catch {
+    return unknown;
+  }
+}
+
+function connectHint(reason: string) {
+  switch (reason) {
+    case "Connection refused":
+      return "refused";
+    case "Network is unreachable":
+    case "No route to host":
+    case "Host is unreachable":
+      return "unreachable";
+    case "Connection timed out":
+      return "timed_out";
+    case "Couldn't connect to server":
+    case "Could not connect to server":
+      return "generic";
+    default:
+      return "unclassified";
+  }
 }

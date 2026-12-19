@@ -27,9 +27,6 @@ const severityDotClasses: Record<FindingSeverity, string> = {
   info: "bg-slate-500",
 };
 
-export const getFindingSeverityClasses = (severity: FindingSeverity) =>
-  severityClasses[severity];
-
 export const getFindingSeverityDotClasses = (severity: FindingSeverity) =>
   severityDotClasses[severity];
 

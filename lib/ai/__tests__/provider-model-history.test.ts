@@ -332,8 +332,11 @@ it("logs an abort while waiting for headers, even if the provider never settles"
   expect(entries[0].duration_ms).toEqual(expect.any(Number));
 });
 
-it("does not interrupt a provider when the history logger fails", async () => {
+it("does not interrupt a provider when the history callbacks fail", async () => {
   const parts = [finish()];
+  const onSettled = jest.fn(() => {
+    throw new Error("logger offline");
+  });
   const model = withProviderModelHistory(
     makeModel(
       "provider",
@@ -346,7 +349,149 @@ it("does not interrupt a provider when the history logger fails", async () => {
       onStart: () => {
         throw new Error("logger offline");
       },
+      onSettled,
     },
   );
   expect(await consume(model)).toEqual(parts);
+  expect(onSettled).toHaveBeenCalledTimes(1);
+});
+
+describe("settlement callback", () => {
+  let now = 0;
+  beforeEach(() => {
+    now = 1_000;
+    jest.spyOn(Date, "now").mockImplementation(() => now);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  // Advances the clock as each part is read so latency is deterministic.
+  const timedResponse = (parts: [number, unknown][]) => ({
+    response: { headers: {} },
+    stream: new ReadableStream(
+      {
+        pull(controller) {
+          const next = parts.shift();
+          if (!next) return controller.close();
+          now = next[0];
+          controller.enqueue(next[1]);
+        },
+      },
+      { highWaterMark: 0 },
+    ),
+  });
+  const observe = (
+    doStream: jest.Mock,
+    onSettled?: (entry: ProviderModelHistoryEntry) => void,
+    onFirstChunk?: (elapsedMs: number) => void,
+  ) => {
+    const entries: ProviderModelHistoryEntry[] = [];
+    const model = withProviderModelHistory(
+      makeModel("openrouter", "requested", doStream),
+      {
+        configured: "configured",
+        generationStep: 1,
+        onStart: (entry) => entries.push(entry),
+        onSettled,
+        onFirstChunk,
+      },
+    );
+    return { model, entries };
+  };
+
+  it("reports first substantive output latency, excluding setup parts, only when opted in", async () => {
+    const parts = (): [number, unknown][] => [
+      [1_100, { type: "stream-start", warnings: [] }],
+      [1_200, { type: "response-metadata", id: "gen-first", modelId: "m" }],
+      [1_300, { type: "tool-input-start", id: "t", toolName: "lookup" }],
+      [1_400, { type: "text-delta", id: "a", delta: "" }],
+      [1_500, { type: "text-delta", id: "a", delta: "Hi" }],
+      [1_700, finish()],
+    ];
+    const onSettled = jest.fn();
+    const onFirstChunk = jest.fn(() => {
+      // A failing observer cannot delay or interrupt the stream.
+      throw new Error("Observer unavailable");
+    });
+    const optedIn = observe(
+      jest.fn(async () => timedResponse(parts())),
+      onSettled,
+      onFirstChunk,
+    );
+    await consume(optedIn.model);
+    expect(onFirstChunk.mock.calls).toEqual([[500]]);
+    expect(onFirstChunk.mock.invocationCallOrder[0]).toBeLessThan(
+      onSettled.mock.invocationCallOrder[0],
+    );
+
+    expect(onSettled).toHaveBeenCalledTimes(1);
+    expect(onSettled.mock.calls[0][0]).toEqual(
+      expect.objectContaining({
+        outcome: "completed",
+        openrouter_generation_id: "gen-first",
+        first_chunk_ms: 500,
+        duration_ms: 700,
+      }),
+    );
+    expect(JSON.stringify(onSettled.mock.calls)).not.toContain("Hi");
+
+    now = 1_000;
+    const defaultCall = observe(jest.fn(async () => timedResponse(parts())));
+    await consume(defaultCall.model);
+    expect(defaultCall.entries[0].outcome).toBe("completed");
+    expect(defaultCall.entries[0]).not.toHaveProperty("first_chunk_ms");
+  });
+
+  it.each([
+    "thrown",
+    "error_then_finish",
+    "abort_then_cancel",
+    "abort_before_headers",
+    "incomplete",
+  ] as const)("fires exactly once when the call ends: %s", async (scenario) => {
+    const onSettled = jest.fn();
+    const controller = new AbortController();
+    const failure = Object.assign(new Error("private"), {
+      responseHeaders: { "x-generation-id": "gen-thrown" },
+    });
+    const doStream = jest.fn(async () => {
+      if (scenario === "thrown") throw failure;
+      if (scenario === "abort_before_headers") return new Promise(() => {});
+      if (scenario === "incomplete") return response([]);
+      if (scenario === "abort_then_cancel") {
+        return { stream: new ReadableStream({ cancel: () => {} }) };
+      }
+      return response([{ type: "error", error: failure }, finish()]);
+    });
+    const { model } = observe(doStream, onSettled);
+
+    if (scenario === "thrown") {
+      await expect(open(model)).rejects.toBe(failure);
+    } else if (scenario === "abort_before_headers") {
+      void open(model, controller.signal);
+      await Promise.resolve();
+      controller.abort();
+    } else if (scenario === "abort_then_cancel") {
+      const result = await open(model, controller.signal);
+      controller.abort();
+      await result.stream.cancel("stop");
+    } else {
+      await consume(model);
+    }
+
+    expect(onSettled).toHaveBeenCalledTimes(1);
+    expect(onSettled.mock.calls[0][0].outcome).toBe(
+      {
+        thrown: "error",
+        error_then_finish: "error",
+        abort_then_cancel: "aborted",
+        abort_before_headers: "aborted",
+        incomplete: "incomplete",
+      }[scenario],
+    );
+    if (scenario === "thrown") {
+      expect(onSettled.mock.calls[0][0].openrouter_generation_id).toBe(
+        "gen-thrown",
+      );
+    }
+  });
 });

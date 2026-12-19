@@ -2,17 +2,19 @@ import { NextRequest, NextResponse } from "next/server";
 import type { PostHog } from "posthog-node";
 import PostHogClient from "@/app/posthog";
 import { api } from "@/convex/_generated/api";
-import { getConvexClient } from "@/lib/db/convex-client";
+import {
+  createIsolatedConvexClient,
+  getConvexClient,
+} from "@/lib/db/convex-client";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { ChatSDKError } from "@/lib/errors";
-import { AUTO_CONTINUE_PROMPT } from "@/lib/chat/agent-auto-continue-policy";
 import {
   AGENT_API_ENDPOINT,
   AGENT_CANCEL_ENDPOINT,
 } from "@/lib/api/agent-endpoints";
 import {
   STOPPED_RUN_ID,
-  localAutoContinueMessageId,
+  localAutoContinueMessage,
   type LocalAutoContinueCancelReason,
   type LocalAutoContinueReason,
   type LocalAutoContinueState,
@@ -84,6 +86,45 @@ function warn(event: string, fields: Record<string, unknown>) {
       ...fields,
     }),
   );
+}
+
+type PostProgress = {
+  stage:
+    | "read_body"
+    | "authenticate_return"
+    | "authenticate_cancel"
+    | "store_cancel"
+    | "observe_return"
+    | "claim_return"
+    | "start_agent"
+    | "settle_start"
+    | "stop_agent"
+    | "flush_telemetry";
+};
+
+// One snapshot halfway to the 90 s platform limit, shared across all pages,
+// starts and retries. The invocation log already carries the request ID.
+function observePendingPost(
+  handle: (req: NextRequest, progress: PostProgress) => Promise<Response>,
+) {
+  return async (req: NextRequest): Promise<Response> => {
+    const progress: PostProgress = { stage: "read_body" };
+    const pending = setTimeout(() => {
+      try {
+        warn("agent_local_auto_continue_pending", {
+          diagnostic_version: 1,
+          stage: progress.stage,
+        });
+      } catch {
+        // Losing a diagnostic must not interrupt a continuation or Stop.
+      }
+    }, 45_000);
+    try {
+      return await handle(req, progress);
+    } finally {
+      clearTimeout(pending);
+    }
+  };
 }
 
 type RunningContinuation = { decision: Decision; continuedRunId: string };
@@ -253,14 +294,7 @@ async function startContinuation(
 > {
   const body = {
     chatId: decision.chatId,
-    messages: [
-      {
-        id: localAutoContinueMessageId(decision.stoppedRunId),
-        role: "user",
-        parts: [{ type: "text", text: AUTO_CONTINUE_PROMPT }],
-        metadata: { isAutoContinue: true },
-      },
-    ],
+    messages: [localAutoContinueMessage(decision.stoppedRunId)],
     todos: [],
     isAutoContinue: true,
     localAutoContinue: { stoppedRunId: decision.stoppedRunId },
@@ -321,6 +355,7 @@ function recordStopFailed(
  * reaches it, and a retry could race the user's next run.
  */
 async function startClaimed({
+  progress,
   req,
   startAgent,
   cancelAgent,
@@ -338,6 +373,7 @@ async function startClaimed({
   decision: Decision;
   settings: ContinuationSettings;
   telemetry: Telemetry;
+  progress: PostProgress;
 }) {
   // Idempotent, so a lost response or a transient failure retries with the
   // run already in hand and never starts another one.
@@ -346,6 +382,7 @@ async function startClaimed({
       | { continuedRunId: string }
       | { failureReason: "admission_refused" | "start_error" },
   ) => {
+    progress.stage = "settle_start";
     let outcome:
       { cancelled: boolean; reason?: LocalAutoContinueReason } | undefined;
     await retryQuickly(async () => {
@@ -363,6 +400,7 @@ async function startClaimed({
     return outcome;
   };
 
+  progress.stage = "start_agent";
   const started = await startContinuation(
     req,
     startAgent,
@@ -398,6 +436,7 @@ async function startClaimed({
       stopped_run_id: decision.stoppedRunId,
       continued_run_id: continuedRunId,
     });
+  progress.stage = "stop_agent";
   const stopped = await stopStartedRun(
     req,
     cancelAgent,
@@ -469,17 +508,16 @@ function parseBody(raw: unknown): ReportBody | undefined {
  * which stops belong to that exact native session, whether each is still
  * eligible, the cap, and the single start.
  */
-export const createLocalAutoContinuePost =
-  ({
-    startAgent,
-    cancelAgent,
-    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  }: {
-    startAgent: RouteHandler;
-    cancelAgent: RouteHandler;
-    sleep?: (ms: number) => Promise<void>;
-  }) =>
-  async (req: NextRequest): Promise<Response> => {
+export const createLocalAutoContinuePost = ({
+  startAgent,
+  cancelAgent,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+}: {
+  startAgent: RouteHandler;
+  cancelAgent: RouteHandler;
+  sleep?: (ms: number) => Promise<void>;
+}) =>
+  observePendingPost(async (req, progress) => {
     let raw: unknown;
     try {
       raw = await req.json();
@@ -488,6 +526,8 @@ export const createLocalAutoContinuePost =
     }
     const body = parseBody(raw);
     if (!body) return new NextResponse("Invalid request", { status: 400 });
+    progress.stage =
+      body.action === "cancel" ? "authenticate_cancel" : "authenticate_return";
     let userId: string;
     // The validated sign-in session reporting a return. Only that session's
     // own stops, on its own connection, can continue.
@@ -510,6 +550,7 @@ export const createLocalAutoContinuePost =
         NextResponse.json({ ok: false, retryable: true }, { status: 503 });
       // This write is the only record of a Stop or an environment switch, so
       // the caller must learn when it was not stored and try again.
+      progress.stage = "store_cancel";
       const running = await storeUserCancel({
         userId,
         chatId: body.chatId,
@@ -522,6 +563,7 @@ export const createLocalAutoContinuePost =
       // computer the user stopped or left. Stop exactly that run; a retry of
       // this request stops it again until it is gone.
       const stopped = await withTelemetry(async (telemetry) => {
+        progress.stage = "stop_agent";
         let all = true;
         for (const { decision, continuedRunId } of running) {
           if (
@@ -540,6 +582,7 @@ export const createLocalAutoContinuePost =
             continuedRunId,
           });
         }
+        progress.stage = "flush_telemetry";
         return all;
       });
       return stopped ? NextResponse.json({ ok: true }) : retry();
@@ -548,10 +591,13 @@ export const createLocalAutoContinuePost =
     // Without a proven session nothing can continue; manual Resume remains.
     if (authSessionBinding === undefined)
       return NextResponse.json({ pending: false });
-    const convex = getConvexClient();
+    // One report can wait on a slow connection. Give its observation pages
+    // their own SDK queue so other reports and Stop writes can still proceed.
+    // Keep claims on the same queue as cancellation and settlement.
+    const observer = createIsolatedConvexClient();
     // Later pages pass back the first page's bound with its cursor.
     const observe = (cursor: string | null, stoppedAfter?: number) =>
-      convex.mutation(api.agentLocalAutoContinues.observeReturn, {
+      observer.mutation(api.agentLocalAutoContinues.observeReturn, {
         serviceKey: serviceKey(),
         userId,
         connectionId: body.connectionId,
@@ -559,6 +605,7 @@ export const createLocalAutoContinuePost =
         cursor,
         ...(stoppedAfter !== undefined && { stoppedAfter }),
       });
+    progress.stage = "observe_return";
     let page = await observe(null);
     if (!page.candidates.length && !page.settled.length && page.isDone)
       return NextResponse.json({ pending: false });
@@ -570,7 +617,8 @@ export const createLocalAutoContinuePost =
         for (const decision of page.settled)
           recordOutcome(telemetry, userId, decision);
         for (const { stoppedRunId } of page.candidates) {
-          const claim = await convex.mutation(
+          progress.stage = "claim_return";
+          const claim = await getConvexClient().mutation(
             api.agentLocalAutoContinues.claimReturn,
             {
               serviceKey: serviceKey(),
@@ -593,6 +641,7 @@ export const createLocalAutoContinuePost =
             continue;
           }
           await startClaimed({
+            progress,
             req,
             startAgent,
             cancelAgent,
@@ -604,8 +653,10 @@ export const createLocalAutoContinuePost =
           });
         }
         if (page.isDone || pages >= RETURN_PAGES) break;
+        progress.stage = "observe_return";
         page = await observe(page.continueCursor, page.stoppedAfter);
       }
+      progress.stage = "flush_telemetry";
       return NextResponse.json({ pending });
     });
-  };
+  });

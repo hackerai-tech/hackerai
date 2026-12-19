@@ -158,3 +158,12 @@ it("leaves the saved attachment usable after cancelling the picker", async () =>
   expect(getLocalFileMetadata).not.toHaveBeenCalled();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
+
+it("sets the direction on the local attachment name without changing the locate button", () => {
+  const name = "تقرير 42.txt";
+  render(<LocalFilePreviewCard fileName={name} />);
+  expect(screen.getByText(name)).toHaveAttribute("dir", "auto");
+  expect(
+    screen.getByRole("button", { name: `Locate ${name} to preview` }),
+  ).not.toHaveAttribute("dir");
+});

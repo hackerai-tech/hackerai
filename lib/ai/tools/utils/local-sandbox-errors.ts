@@ -117,6 +117,26 @@ export const isDesktopStopUnconfirmed = (error: unknown): boolean =>
   error !== null &&
   desktopStopUnconfirmedErrors.has(error);
 
+// Guidance only. Never infer this from arbitrary stderr or expose the cwd.
+const windowsProjectFolderErrors = new WeakSet<object>();
+
+export function markWindowsProjectFolderError(error: Error): void {
+  windowsProjectFolderErrors.add(error);
+}
+
+export const isWindowsProjectFolderError = (error: unknown): boolean =>
+  error instanceof Error && windowsProjectFolderErrors.has(error);
+
+// Only a real Desktop conversion exit qualifies, never a message containing 127.
+const windowsPathConversionErrors = new WeakSet<Error>();
+
+export function markWindowsPathConversionError(error: Error): void {
+  windowsPathConversionErrors.add(error);
+}
+
+export const isWindowsPathConversionError = (error: unknown): boolean =>
+  error instanceof Error && windowsPathConversionErrors.has(error);
+
 export const isLocalCommandDispatchError = (
   error: unknown,
 ): error is LocalCommandDispatchError =>

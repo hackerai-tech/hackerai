@@ -38,6 +38,7 @@ import type {
   Todo,
   UserCustomization,
 } from "@/types";
+import type { FreeAllowancePeriod } from "@/lib/rate-limit/free-allowance-period";
 import {
   GLM_5_3_FLASH_SLUG,
   GLM_5_3_SLUG,
@@ -274,8 +275,8 @@ export function sendRateLimitWarnings(
  */
 export interface TokenBucketEmitContext {
   bucketType?: "daily" | "monthly";
-  /** Free weekly experiment arm. bucketType stays "monthly" for old clients. */
-  allowancePeriod?: "weekly";
+  /** Free experiment policy. bucketType stays "monthly" for old clients. */
+  allowancePeriod?: FreeAllowancePeriod;
   /** Used percentage (0–100+), pre-rounding. */
   usedPercent: number;
   /** Points consumed against the monthly bucket so far. */
@@ -463,6 +464,8 @@ export async function runSummarizationStep(options: {
   ctxMaxTokens: number;
   providerInputTokens?: number;
   preparedInputTokens?: number;
+  /** When true, preparedInputTokens is the projected send and replaces the UI estimate. */
+  preparedInputTokensAuthoritative?: boolean;
   chatSystemPrompt: string;
   tools?: ToolSet;
   providerOptions?: Record<string, Record<string, unknown>>;
@@ -494,6 +497,7 @@ export async function runSummarizationStep(options: {
     systemPromptTokens: options.systemPromptTokens,
     providerInputTokens: options.providerInputTokens ?? 0,
     preparedInputTokens: options.preparedInputTokens,
+    preparedInputTokensAuthoritative: options.preparedInputTokensAuthoritative,
     chatSystemPrompt: options.chatSystemPrompt,
     tools: options.tools,
     providerOptions: options.providerOptions,
@@ -1243,6 +1247,9 @@ export function resolveServedModelForCostAccounting({
   options?: FallbackOptions;
 }): string {
   if (!responseModel) return modelName;
+  // Both Cyber revisions share a billing key. Keep the wire ID in response metadata.
+  if (isInferenceCyberModel(modelName) && isInferenceCyberModel(responseModel))
+    return modelName;
 
   const candidateKeys = [
     modelName as ModelName,

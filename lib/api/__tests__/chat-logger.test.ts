@@ -638,6 +638,8 @@ describe("captureAgentRun", () => {
       configuredModelId: "deepseek/deepseek-v4-pro",
       finishReason: "tool-calls",
       isAutoContinue: true,
+      budgetFinishAssignment: true,
+      budgetFinishResult: "fallback",
       stepLimitTelemetry: {
         version: 2,
         configuredMaxSteps: 300,
@@ -662,6 +664,8 @@ describe("captureAgentRun", () => {
         chat_id: "chat_123",
         finish_reason: "tool-calls",
         is_auto_continue: true,
+        budget_finish_assignment: true,
+        budget_finish_result: "fallback",
         step_limit_telemetry_version: 2,
         configured_max_steps: 300,
         agent_step_count: 300,
@@ -1099,7 +1103,8 @@ describe("resolveAgentAbortSource", () => {
     ["user_wait_failed", { stopSource: "wait_for_user" }],
     ["approval_timeout", { stopSource: "approval_timeout" }],
     ["user_stop", { userStopRequested: true }],
-    ["request_cancel", { requestCancelled: true }],
+    ["request_cancel", { requestCancelled: true, budgetWrapUp: true }],
+    ["budget_wrapup", { budgetWrapUp: true }],
     ["unknown", {}],
   ])("resolves %s without user-content fields", (expected, flags) => {
     expect(resolveAgentAbortSource({ outcome: "aborted", ...flags })).toBe(
@@ -1405,63 +1410,6 @@ describe("captureAgentCompletionAnalytics", () => {
     };
     const named = (events: any[], name: string) =>
       events.filter((event) => event.event === name);
-
-    it.each(["ask", "agent"] as const)(
-      "records one %s Flash outcome after 1214 recovers to 1017, without including chat content",
-      (mode) => {
-        const events = complete({
-          mode,
-          flashExposure: {
-            variant: "test",
-            startedAt: 10,
-            firstChunkMs: 10200,
-          },
-          responseModel: "deepseek/deepseek-v4.1-flash-20261017",
-          fallbackServed: true,
-          finishReason: "stop",
-          usageMeasurement: {
-            usage_observed_model_cost_dollars: 0.02,
-            usage_model_calls_started: 2,
-            usage_model_records: 2,
-            usage_unreported_model_records: 0,
-          } as any,
-        });
-        const receipts = named(events, "deepseek_flash_response_outcome");
-        expect(receipts).toHaveLength(1);
-        expect(receipts[0].properties).toMatchObject({
-          "$feature/deepseek_flash_1214": "test",
-          natural_completion: true,
-          served_snapshot: "1017",
-          fallback_served: true,
-          slow_start: true,
-          cost_recorded: true,
-          model_cost_usd: 0.02,
-        });
-        expect(JSON.stringify(receipts)).not.toContain("private-chat-id");
-      },
-    );
-
-    it("keeps stops and missing cost out of the completion and coverage numerators", () => {
-      const [receipt] = named(
-        complete({
-          flashExposure: { variant: "control", startedAt: 10 },
-          outcome: "aborted",
-          abortSource: "user_stop",
-          finishReason: "stop",
-        }),
-        "deepseek_flash_response_outcome",
-      );
-      expect(receipt.properties).toMatchObject({
-        user_stopped: true,
-        natural_completion: false,
-        cost_recorded: false,
-        timing_recorded: false,
-        served_snapshot: "unknown",
-      });
-      expect(named(complete({}), "deepseek_flash_response_outcome")).toEqual(
-        [],
-      );
-    });
 
     it.each(["ask", "agent"] as const)(
       "a free %s completion emits the canonical event and the legacy event",
@@ -3705,6 +3653,55 @@ describe("createChatLogger OpenRouter metadata", () => {
     },
   );
 
+  it.each([
+    { metadata: undefined, responseModel: undefined },
+    {
+      metadata: { openrouter_selected_model: "retry/served-model" },
+      responseModel: "retry/served-model",
+    },
+  ])(
+    "reports only the failed call's response model on retry: %j",
+    ({ metadata, responseModel }) => {
+      const errorSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const phSpy = jest.spyOn(phLogger, "error").mockImplementation(() => {});
+      try {
+        const logger = createChatLogger({
+          chatId: "retry-response-model",
+          endpoint: "/api/agent",
+        });
+        logger.setModelResponse("previous/actual-model", {
+          provider_name: "PreviousProvider",
+          openrouter_selected_model: "previous/actual-model",
+          openrouter_generation_id: "gen-previous-success",
+        });
+        const error = Object.assign(new Error("Bad gateway"), {
+          statusCode: 502,
+        });
+        logger.recordProviderError(error, {
+          mode: "agent",
+          model: "retry-target",
+          requestedModelSlug: "retry/target-model",
+          openRouterMetadata: metadata,
+        });
+
+        const runtime = JSON.parse(String(errorSpy.mock.calls.at(-1)![0]));
+        const posthog = phSpy.mock.calls.at(-1)![1] as Record<string, unknown>;
+        for (const fields of [runtime, posthog]) {
+          expect(fields.response_model).toBe(responseModel);
+          expect(fields).toMatchObject({
+            configured_model: "retry-target",
+            requested_model_slug: "retry/target-model",
+          });
+        }
+      } finally {
+        errorSpy.mockRestore();
+        phSpy.mockRestore();
+      }
+    },
+  );
+
   it("records request and upstream IDs for failed provider streams", () => {
     const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
     const logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
@@ -4038,7 +4035,7 @@ it.each([
       chatLogger: undefined,
       stepLimitTelemetry: { stepLimitReached } as any,
       experiment: {
-        key: "free_ask_deepseek_1017_conversion_v2",
+        key: "free_ask_deepseek_1214_conversion_v3",
         variant: "test",
         requestId: "original-request",
         startedAt,
@@ -4061,7 +4058,7 @@ it.each([
       fallback_served: true,
       response_model: "z-ai/glm-5.3-flash",
       time_to_first_chunk_ms: 50,
-      $insert_id: "original-request:free-ask-1017-outcome",
+      $insert_id: "original-request:free-ask-1214-outcome",
       $process_person_profile: false,
     });
     expect(events[0].properties.duration_ms).toBeGreaterThanOrEqual(250);
@@ -4085,14 +4082,14 @@ it.each(["success", "error", "aborted"] as const)(
       finishReason: outcome === "success" ? "stop" : "error",
       responseMessageId: "recovered-message",
       selectedModel: "ask-model-free-deepseek-v41",
-      configuredModelId: "deepseek/deepseek-v4.1-flash-1017",
+      configuredModelId: "deepseek/deepseek-v4.1-flash-1214",
       responseModel: "z-ai/glm-5.3-flash",
       fallbackServed: true,
       sandboxInfo: null,
       chatLogger: undefined,
       abliteratedProviderSummary: undefined,
       experiment: {
-        key: "free_ask_deepseek_1017_conversion_v2",
+        key: "free_ask_deepseek_1214_conversion_v3",
         variant: "test",
         requestId: "original-request",
         startedAt,
@@ -4106,7 +4103,7 @@ it.each(["success", "error", "aborted"] as const)(
     expect(terminal).toHaveLength(1);
     expect(terminal[0].properties).toMatchObject({
       experiment_request_id: "original-request",
-      experiment_key: "free_ask_deepseek_1017_conversion_v2",
+      experiment_key: "free_ask_deepseek_1214_conversion_v3",
       experiment_variant: "test",
       message_id: "recovered-message",
       outcome,
@@ -4115,7 +4112,7 @@ it.each(["success", "error", "aborted"] as const)(
       response_model: "z-ai/glm-5.3-flash",
       fallback_served: true,
       time_to_first_chunk_ms: 50,
-      $insert_id: "original-request:free-ask-1017-outcome",
+      $insert_id: "original-request:free-ask-1214-outcome",
     });
     expect(terminal[0].properties.duration_ms).toBeGreaterThanOrEqual(250);
     expect(

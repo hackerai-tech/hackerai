@@ -1,8 +1,4 @@
 import {
-  recordFlashExposure,
-  type FlashExposure,
-} from "@/lib/experiments/deepseek-flash-1214";
-import {
   INFERENCE_MAX_IMAGES_PER_REQUEST,
   isInferenceCyberModel,
 } from "@/lib/ai/inference";
@@ -15,6 +11,19 @@ import {
   AGENT_LIMIT_WRAPUP_NOTE_ID,
   type AgentLimitWrapUp,
 } from "@/lib/chat/agent-limit-wrapup";
+import {
+  BUDGET_FINISH_DELIVERY_TOOL,
+  USAGE_BUDGET_FINISH_REASON,
+  affordableFinishTokens,
+  budgetFinishActiveTools,
+  budgetFinishNotice as formatBudgetFinishNotice,
+  decideBudgetFinish,
+  getBudgetFinishUsage,
+  type AgentBudgetFinishOptions,
+  type AgentBudgetFinishPhase,
+  type AgentBudgetFinishReason,
+  type BudgetFinishDecision,
+} from "@/lib/chat/agent-budget-finish";
 import {
   createAgentSteerPart,
   type AgentSteerInbox,
@@ -65,6 +74,8 @@ import {
   CompactionModelPolicy,
   MAX_CONTEXT_SUMMARY_INPUT_TOKENS,
 } from "@/lib/chat/summarization/compaction-policy";
+import type { createAgentCancellationUsage } from "@/lib/analytics/agent-cancellation-usage";
+import type { FlashAgentStart } from "@/lib/ai/flash-agent-start";
 import { withProviderModelHistory } from "@/lib/ai/provider-model-history";
 import { getProviderRequestMediaCounts } from "@/lib/ai/provider-request-media";
 import { getProviderFailedImageReferenceDiagnostics } from "@/lib/ai/provider-failed-image-reference";
@@ -212,19 +223,18 @@ import {
   type InRunModelCompactionResult,
 } from "@/lib/chat/summarization";
 import {
-  CompactionForecast,
   isPreparedCompactionWindow,
   PreparedRollingCompaction,
   type GeneratePreparedSummary,
   type PreparedCompactionBoundary,
   type PreparedCompactionOutcome,
-  type PreparedCompactionVariant,
 } from "@/lib/chat/summarization/prepared-compaction";
 import { reservePreparedCompactionOpportunity } from "@/lib/rate-limit/prepared-compaction";
 import {
-  exposePreparedCompaction,
-  getPreparationPolicy,
-  getPreparedCompactionVariant,
+  reportPreparedCompactionStart,
+  exposePreparedPrompt,
+  isPreparedCompactionEnabled,
+  getPreparedPromptVariant,
   reportPreparedCompaction,
 } from "@/lib/experiments/prepared-compaction";
 import {
@@ -241,6 +251,7 @@ import {
 } from "@/lib/chat/summarization/rolling-context";
 import {
   buildContextBudgetProjectionDiagnostics,
+  CONTEXT_BUDGET_ANNOTATION_IMAGE_MAX_ANNOTATIONS,
   CONTEXT_BUDGET_DECISION_NOT_EVALUATED,
   projectWithoutOrphanedFileAnnotations,
   type ContextBudgetDecision,
@@ -517,15 +528,22 @@ export const retryUsesDifferentModel = (
   retryModel: string,
 ): boolean => retryModel !== selectedModel;
 
+/** Bounded threshold-relative band for startup summary gate telemetry. */
+const startupSummaryGateBand = (tokens: number, threshold: number) =>
+  tokens <= threshold
+    ? "within"
+    : tokens <= threshold * 1.5
+      ? "over_lt_1_5x"
+      : tokens <= threshold * 2
+        ? "over_1_5x_to_2x"
+        : "over_gte_2x";
+
 // ---------------------------------------------------------------------------
 // Mutable state — the runner updates these in place; callers read them back.
 // ---------------------------------------------------------------------------
 
 export type AgentStreamState = {
-  flashExposure?: FlashExposure;
   compactionPolicy?: CompactionModelPolicy;
-  /** Prepared-compaction experiment decision, evaluated at most once per run. */
-  preparedCompactionVariant?: Promise<PreparedCompactionVariant | undefined>;
   /** Open opportunity; its stream, a replacement stream or demand ends it. */
   preparedCompaction?: PreparedRollingCompaction;
   /** Compaction cycle that already had its one opportunity, across retries. */
@@ -542,6 +560,8 @@ export type AgentStreamState = {
   lastStepInputTokens: number;
   /** One actual context-budget exposure across retries in this run. */
   agentContextBudgetExposed?: boolean;
+  /** One startup summary gate comparison across retries in this run. */
+  startupSummaryGateRecorded?: boolean;
   requestSizeRecovery?: ProviderRequestSizeRecoveryState;
   browserHandoffRecovery?: { attempted?: boolean };
   providerRecoveryContext?: ProviderRecoveryContext;
@@ -572,6 +592,8 @@ export type AgentStreamState = {
   agentStepCount: number;
   /** Whether the latest completed model step produced text, for limit stops. */
   lastStepHasText: boolean;
+  /** Preserve the actual final step across step-limit and billing overrides. */
+  budgetStepFinish?: string;
   /** Provider-only continuation context; never a tool permission or persisted user claim. */
   hasCompletedAbliterationStep: boolean;
   /** Observation history survives provider retries, but never retains tool content. */
@@ -602,6 +624,13 @@ export type AgentStreamState = {
   postSummarizationToolCallCount: number;
   postSummarizationText: string;
   budgetAbortDetails: BudgetAbortDetails | undefined;
+  /**
+   * Latched on dispatch of either protected step, even on a disconnect.
+   * Every later step, including those of
+   * a replacement stream, is the final report. A completed usage finish ends
+   * with USAGE_BUDGET_FINISH_REASON instead of a normal or limit stop.
+   */
+  budgetFinishReason?: AgentBudgetFinishReason;
 };
 
 export function initAgentStreamState(
@@ -659,6 +688,7 @@ export const resetAgentStreamStateForRetry = (
 ): void => {
   state.openRouterMetadata = {};
   state.lastStepInputTokens = 0;
+  state.budgetStepFinish = undefined;
   state.stoppedDueToStepLimit = false;
   state.streamFinishReason = undefined;
   state.providerTerminalFinishReasonBeforeAbort = undefined;
@@ -742,6 +772,86 @@ export const addOpenRouterFileAnnotationsToLastAssistantMessage = (
     },
   } as ModelMessage;
   return nextMessages;
+};
+
+const fileAnnotationHash = (annotation: unknown): string | undefined => {
+  if (
+    !isRecord(annotation) ||
+    annotation.type !== "file" ||
+    !isRecord(annotation.file) ||
+    typeof annotation.file.name !== "string"
+  )
+    return undefined;
+  const { hash } = annotation.file;
+  return typeof hash === "string" && hash.length > 0 ? hash : undefined;
+};
+
+/**
+ * Attach this request's parsed PDFs to its own assistant response, including
+ * the first PDF turn. Leave the cached prefix and original documents intact.
+ * Ambiguous responses fall back to ordinary provider parsing.
+ */
+const attachResponseFileAnnotations = ({
+  sentMessages,
+  trailingMessages,
+  responseAnnotations,
+}: {
+  sentMessages: readonly ModelMessage[];
+  trailingMessages: ModelMessage[];
+  responseAnnotations: unknown[] | undefined;
+}): ModelMessage[] => {
+  try {
+    const response = trailingMessages[0];
+    if (
+      !responseAnnotations?.length ||
+      responseAnnotations.length >
+        CONTEXT_BUDGET_ANNOTATION_IMAGE_MAX_ANNOTATIONS ||
+      response?.role !== "assistant" ||
+      response.providerOptions?.openrouter?.annotations !== undefined ||
+      trailingMessages.some(
+        (message, index) => index > 0 && message.role === "assistant",
+      )
+    )
+      return trailingMessages;
+
+    const files = responseAnnotations.filter(
+      (annotation) => isRecord(annotation) && annotation.type === "file",
+    );
+    if (
+      !files.length ||
+      files.length > getProviderRequestMediaCounts(sentMessages).pdf_file_parts
+    )
+      return trailingMessages;
+
+    const present = new Set<string>();
+    let remaining = CONTEXT_BUDGET_ANNOTATION_IMAGE_MAX_ANNOTATIONS;
+    for (const message of sentMessages) {
+      if (message.role !== "assistant") continue;
+      const stored = message.providerOptions?.openrouter?.annotations;
+      if (!Array.isArray(stored)) continue;
+      remaining -= stored.length;
+      if (remaining < 0) return trailingMessages;
+      for (const annotation of stored) {
+        const hash = fileAnnotationHash(annotation);
+        if (hash) present.add(hash);
+      }
+    }
+    const fresh: unknown[] = [];
+    for (const file of files) {
+      const hash = fileAnnotationHash(file);
+      if (!hash) return trailingMessages;
+      if (present.has(hash)) continue;
+      present.add(hash);
+      fresh.push(file);
+    }
+    if (fresh.length > remaining) return trailingMessages;
+    return addOpenRouterFileAnnotationsToLastAssistantMessage(
+      trailingMessages,
+      fresh,
+    );
+  } catch {
+    return trailingMessages;
+  }
 };
 
 /** Shared by the rolling estimate and the actual provider request. */
@@ -987,9 +1097,17 @@ const reportContextPressure = (
 // ---------------------------------------------------------------------------
 
 export type AgentStreamContext = {
+  cancellationUsage?: ReturnType<typeof createAgentCancellationUsage>;
+  providerReceiptEnvironment?: "production" | "preview";
+  flashStart?: FlashAgentStart;
   runtimeCheckpoint?: import("@/lib/chat/agent-runtime-checkpoint").AgentRuntimeCheckpoint;
   /** Agent only: asks the model to deliver files and report before a stop. */
   limitWrapUp?: AgentLimitWrapUp;
+  /**
+   * Eligible treatment only, with limitWrapUp: plans a delivery step and a
+   * tool-free final report while they still fit before the step or usage stop.
+   */
+  budgetFinish?: AgentBudgetFinishOptions;
   canRecoverBrowserHandoff?: (signal?: AbortSignal) => Promise<boolean>;
   browserHandoffGoalObjective?: string;
   waitForBrowserHandoff?: (signal?: AbortSignal) => Promise<boolean>;
@@ -1126,6 +1244,7 @@ export async function createAgentStream(
   ctx: AgentStreamContext,
   state: AgentStreamState,
 ) {
+  const usageLeg = ctx.cancellationUsage?.beginLeg();
   const reportMemoryActivity = (activity: AgentMemoryActivity) => {
     try {
       ctx.onMemoryActivity?.(activity);
@@ -1304,7 +1423,10 @@ export async function createAgentStream(
   let activeStepRouting: ModelStepRouting = {};
   const assistantContentLoopMonitor = createAssistantContentLoopMonitor();
   const assistantContentLoopAbortController = new AbortController();
+  // A forecast can stop the SDK without claiming a billing or user stop.
+  const forecastPause = ctx.budgetFinish ? new AbortController() : undefined;
   const abortSignal = combineAbortSignals([
+    ...(forecastPause ? [forecastPause.signal] : []),
     ctx.abortController.signal,
     assistantContentLoopAbortController.signal,
   ]);
@@ -1364,13 +1486,15 @@ export async function createAgentStream(
     stepIndex: number,
   ): LanguageModel => {
     const wrapAttempt = (attemptModel: LanguageModel): LanguageModel => {
+      const start =
+        ctx.mode === "agent" && stepIndex === 0 ? ctx.flashStart : undefined;
+      const withHistory = start?.wrap ?? withProviderModelHistory;
       const historyModel =
-        ctx.chatLogger || countMaxAdapterCalls
-          ? withProviderModelHistory(attemptModel, {
+        ctx.chatLogger || countMaxAdapterCalls || start || usageLeg
+          ? withHistory(attemptModel, {
               configured: activeStepModelName,
               generationStep: stepIndex + 1,
-              onFlashDispatch: (variant) =>
-                recordFlashExposure(state, ctx.userId, variant),
+              observeUsage: usageLeg?.observeUsage,
               onStart: (entry) => {
                 ctx.chatLogger?.recordProviderModelCall(entry);
                 if (countMaxAdapterCalls && !abortSignal.aborted) {
@@ -1733,6 +1857,7 @@ export async function createAgentStream(
       mode: ctx.mode,
       requestedModelSlug,
       recoveryKey: ctx.cacheSessionRecoveryKey,
+      receiptEnvironment: ctx.providerReceiptEnvironment,
     });
     return buildProviderOptions(
       ctx.isReasoningModel,
@@ -1782,10 +1907,58 @@ export async function createAgentStream(
   let toolSchemaInputEstimate: Promise<number> | undefined;
   const getToolSchemaInputEstimate = () =>
     (toolSchemaInputEstimate ??= estimateToolSchemaTokens(ctx.tools));
+  const pauseIfUnaffordable = (limit: number) => {
+    if (limit !== 0 || !forecastPause) return;
+    abortSignal.throwIfAborted();
+    state.budgetFinishReason = "usage";
+    state.budgetStepFinish = undefined;
+    forecastPause.abort();
+    abortSignal.throwIfAborted();
+  };
+  // Use the same cumulative cost for settlement and forecasting. A title or
+  // discarded summary can finish while the previous step is settling.
+  const readRunCosts = async () => {
+    const sandboxCostDollars = (await ctx.getSandboxCostDollars?.()) ?? 0;
+    const triggerRunCostDollars = ctx.getTriggerRunCostDollars?.() ?? 0;
+    const currentCostDollars =
+      ctx.usageTracker.computeCostDollars(activeStepModelName) +
+      sandboxCostDollars +
+      triggerRunCostDollars;
+    return { currentCostDollars, sandboxCostDollars, triggerRunCostDollars };
+  };
+  // Keep the decision through a request-size retry. Preparation can cost
+  // points even when the prompt itself did not need compaction.
+  let finishReserve:
+    | {
+        decision: BudgetFinishDecision;
+        inputTokens: number;
+      }
+    | undefined;
+  const repriceFinish = async (modelName: string, inputTokens: number) => {
+    if (!finishReserve) return;
+    const { decision } = finishReserve;
+    const usage = getBudgetFinishUsage(
+      ctx.budgetMonitor,
+      { modelName, inputTokens },
+      (await readRunCosts()).currentCostDollars,
+    );
+    if (usage) {
+      decision.maxOutputTokens = Math.min(
+        decision.maxOutputTokens,
+        affordableFinishTokens(usage, decision.phase),
+      );
+      pauseIfUnaffordable(decision.maxOutputTokens);
+    }
+    return decision.maxOutputTokens;
+  };
   const prepareProviderMessages = async (
     messages: ModelMessage[],
     effectiveModelName = getEffectiveModelName(),
     enforceContextBudget = true,
+    prepareStepNotices?: (
+      messages: ModelMessage[],
+      modelName: string,
+    ) => Promise<ModelMessage[]>,
   ): Promise<ModelMessage[]> => {
     // Held SDK response messages and restored checkpoints can carry a preview
     // URL past its signed lifetime; project a fresh alias for this request.
@@ -1803,9 +1976,21 @@ export async function createAgentStream(
           maxNativeImages: INFERENCE_MAX_IMAGES_PER_REQUEST,
         })
       : toolCallRepair.messages;
-    const providerMessages = providerPdfAttachmentsDisabled
-      ? omitPdfFilePartsFromModelMessages(visionMessages)
+    // Finish asynchronous schema estimation before the last budget check.
+    // All tools conservatively bound requests that activate only a subset.
+    const toolSchemaTokens =
+      (enforceContextBudget && routeAwareContext) ||
+      (ctx.mode === "agent" && compactionAttempts.pendingVerdict)
+        ? await getToolSchemaInputEstimate()
+        : 0;
+    // Resolve the request-only notice after asynchronous preparation (including
+    // any paid image descriptions), before authorization and cache decoration.
+    const stepMessages = prepareStepNotices
+      ? await prepareStepNotices(visionMessages, effectiveModelName)
       : visionMessages;
+    const providerMessages = providerPdfAttachmentsDisabled
+      ? omitPdfFilePartsFromModelMessages(stepMessages)
+      : stepMessages;
     const nonEmptyMessages = filterEmptyAssistantMessages(providerMessages);
     let repairedMessages = nonEmptyMessages;
 
@@ -1877,7 +2062,7 @@ export async function createAgentStream(
         // for steps that activate only a subset.
         compactionAttempts.pendingInputEstimate =
           lastPreparedInputEstimate +
-          (await getToolSchemaInputEstimate()) +
+          toolSchemaTokens +
           safeCountTokens(
             JSON.stringify({
               providerOptions: getStepProviderOptions(effectiveModelName),
@@ -1887,12 +2072,6 @@ export async function createAgentStream(
       }
       lastCompletedResponseMessages = [];
     }
-    // Tool schemas are sent with every request, so the final send guard counts
-    // them (memoized; all tools bound steps that activate only a subset).
-    const toolSchemaTokens =
-      enforceContextBudget && routeAwareContext
-        ? await getToolSchemaInputEstimate()
-        : 0;
     if (
       enforceContextBudget &&
       routeAwareContext &&
@@ -1925,6 +2104,16 @@ export async function createAgentStream(
         "Conversation could not be compacted to fit the selected model. Please retry.",
       );
     }
+    if (finishReserve) {
+      // The normal guard includes every tool schema. The final report
+      // sends none, so reserving all of them can suppress a usable report.
+      const inputTokens = !compactionAttempts.pendingVerdict
+        ? finishReserve.inputTokens
+        : finishReserve.decision.phase === "final"
+          ? lastPreparedInputEstimate
+          : compactionAttempts.pendingInputEstimate;
+      await repriceFinish(effectiveModelName, inputTokens);
+    }
     if (historyEnabled) trustedHistoryPrefix = structuredClone(prepared);
     return prepared;
   };
@@ -1946,7 +2135,13 @@ export async function createAgentStream(
         providerOptions?: Record<string, Record<string, unknown>>;
         handoffNoteIds: Set<string>;
         // Keep the receipt on the request itself. A replacement must not reuse it.
-        usage?: { inputTokens?: number; cacheReadTokens?: number };
+        usage?: {
+          inputTokens?: number;
+          cacheReadTokens?: number;
+          warmProvider?: string;
+        };
+        // Parsed-file annotations from this request's own response only.
+        fileAnnotations?: unknown[];
       }
     | undefined;
   // Draining reports telemetry only; it never delays the model step.
@@ -1967,7 +2162,6 @@ export async function createAgentStream(
     }
     return opportunity;
   };
-  const compactionForecast = new CompactionForecast();
   let ownedPreparedCompaction: PreparedRollingCompaction | undefined;
   const closePreparedCompaction = (
     reason: "finish" | "cancel",
@@ -1987,6 +2181,9 @@ export async function createAgentStream(
   // stays marked, so a provider retry never launches another preparation.
   closePreparedCompaction("cancel", true);
   let limitWrapUpNotice: string | undefined;
+  // Request-only instruction for the current finish phase. Never part of a
+  // replay commit or compaction checkpoint.
+  let budgetFinishNotice: string | undefined;
   const limitWrapUpNotes = () =>
     limitWrapUpNotice
       ? [{ id: AGENT_LIMIT_WRAPUP_NOTE_ID, text: limitWrapUpNotice }]
@@ -2119,13 +2316,16 @@ export async function createAgentStream(
         handoffNotes,
         1,
       );
-      return preparePlatformAuthorizationForModel(
-        rejectedRequestRecoveryMessages,
-        hasPlatformAnnotationContext(),
-        activeStepModelName,
-      )
-        .map((message) => message.content)
-        .join("\n\n");
+      // The retry keeps this step's tools. Repeat the finish
+      // instruction for this request only; the checkpoint above omits it.
+      return [
+        ...preparePlatformAuthorizationForModel(
+          rejectedRequestRecoveryMessages,
+          hasPlatformAnnotationContext(),
+          activeStepModelName,
+        ).map((message) => message.content),
+        ...(budgetFinishNotice ? [budgetFinishNotice] : []),
+      ].join("\n\n");
     } finally {
       diagnostic?.end();
       if (preparedOpportunity)
@@ -2137,7 +2337,7 @@ export async function createAgentStream(
         );
     }
   };
-  const commitRejectedRequestSummary = (
+  const commitRejectedRequestSummary = async (
     summary: string,
     retryParams: ProviderRequestRetryParams,
   ) => {
@@ -2178,6 +2378,15 @@ export async function createAgentStream(
         }),
       );
     compactionAttempts.pendingInputEstimate = lastPreparedInputEstimate;
+    const retryLimit = await repriceFinish(
+      activeStepModelName,
+      lastPreparedInputEstimate,
+    );
+    if (retryLimit !== undefined)
+      retryParams.maxOutputTokens = Math.min(
+        retryParams.maxOutputTokens ?? retryLimit,
+        retryLimit,
+      );
     lastCompletedResponseMessages = [];
     state.ctxUsage = {
       usedTokens: lastPreparedInputEstimate,
@@ -2203,6 +2412,7 @@ export async function createAgentStream(
       $process_person_profile: false,
     });
   };
+  let preparedBudgetFinish: BudgetFinishDecision | undefined;
   let latestProviderRequestDiagnostics: ProviderRequestDiagnostics | undefined;
   /** Snapshot the current request for the shared Ask and Agent diagnostic consumers. */
   const recordProviderRequestDiagnostics = (args: {
@@ -2267,7 +2477,7 @@ export async function createAgentStream(
       availableToolCount: Object.keys(ctx.tools).length,
       contextUsage: state.ctxUsage,
       systemTokens: ctx.systemPromptTokens + runtimePromptTokens,
-      maxOutputTokens,
+      maxOutputTokens: preparedBudgetFinish?.maxOutputTokens ?? maxOutputTokens,
       hasMultimodalToolResults: streamHasImageViewResults,
     });
     latestProviderRequestDiagnostics.tool_call_batches_split =
@@ -2599,6 +2809,15 @@ export async function createAgentStream(
   let preparedRuntimeCheckpoint = false;
   let preparedLimitWrapUp = false;
   let preparedFinalReport = false;
+  // The finish phase of the step in flight, for its stop and attribution.
+  let dispatchedBudgetFinish:
+    | { phase: AgentBudgetFinishPhase; reason: AgentBudgetFinishReason }
+    | undefined;
+  let completedUsageBudgetFinish = false;
+  const budgetFinishEnabled =
+    ctx.mode === "agent" &&
+    ctx.limitWrapUp !== undefined &&
+    ctx.budgetFinish !== undefined;
   return streamText({
     // Step results outlive prompt compaction. Do not retain another serialized
     // copy of every provider request; response messages still drive persistence.
@@ -2615,6 +2834,7 @@ export async function createAgentStream(
     abortSignal,
     providerOptions: initialProviderOptions,
     experimental_onStepStart: ({ model }) => {
+      if (ctx.budgetFinish) state.budgetStepFinish = undefined;
       if (preparedRuntimeCheckpoint && !abortSignal.aborted) {
         ctx.runtimeCheckpoint?.recordExposure();
         preparedRuntimeCheckpoint = false;
@@ -2622,6 +2842,21 @@ export async function createAgentStream(
       if (preparedLimitWrapUp && !abortSignal.aborted) {
         ctx.limitWrapUp?.recordExposure();
         preparedLimitWrapUp = false;
+      }
+      dispatchedBudgetFinish = undefined;
+      if (preparedBudgetFinish && !abortSignal.aborted) {
+        const { phase, reason } = preparedBudgetFinish;
+        preparedBudgetFinish = undefined;
+        dispatchedBudgetFinish = { phase, reason };
+        if (state.budgetFinishReason === undefined) {
+          state.budgetFinishReason = reason;
+          // Optional telemetry must not affect model execution.
+          try {
+            ctx.budgetFinish?.onExposed({ phase, reason });
+          } catch {
+            /* best effort */
+          }
+        }
       }
       if (!abortSignal.aborted && preparedToolCycleRecovery) {
         const recovery = preparedToolCycleRecovery;
@@ -2707,6 +2942,9 @@ export async function createAgentStream(
       contextBudgetDecision = CONTEXT_BUDGET_DECISION_NOT_EVALUATED;
       contextBudgetStepIndex = undefined;
       preparedFinalReport = false;
+      preparedBudgetFinish = undefined;
+      finishReserve = undefined;
+      budgetFinishNotice = undefined;
       reportMemoryActivity({ operation: "prepare_step" });
       await ctx.waitForBrowserHandoff?.(abortSignal);
       // Keep admission outside preparation recovery: an exhausted shared ledger
@@ -2718,6 +2956,22 @@ export async function createAgentStream(
           : steps.length;
       const generationStepIndex =
         generationStepOffset + localGenerationStepIndex;
+      // Pin vision before pricing the first request that needs it.
+      const lastStep = Array.isArray(steps) ? steps.at(-1) : undefined;
+      const toolResults =
+        (lastStep && (lastStep as { toolResults?: unknown[] }).toolResults) ||
+        [];
+      if (
+        !ctx.auxiliaryVisionEnabled &&
+        toolResultsContainImageViewResult(toolResults)
+      ) {
+        streamHasImageViewResults = true;
+        pinMaxVisionRoute();
+      }
+      const forecastCost =
+        budgetFinishEnabled && ctx.budgetMonitor && !abortSignal.aborted
+          ? (await readRunCosts()).currentCostDollars
+          : undefined;
       // Near a step or usage stop, the wrap-up joins the private notes below.
       // It stays where it first appeared, so the model keeps seeing it and later
       // requests reuse the provider's cached prompt prefix.
@@ -2726,10 +2980,51 @@ export async function createAgentStream(
           ? ctx.limitWrapUp?.prepare({
               completedSteps: generationStepIndex,
               maxSteps: configuredMaxSteps,
-              budget: ctx.budgetMonitor?.getStopHeadroom(),
+              budget: ctx.budgetMonitor?.getStopHeadroom(forecastCost),
+              phaseGuided: budgetFinishEnabled,
             })
           : undefined;
       preparedLimitWrapUp = limitWrapUpNotice !== undefined;
+      // Last billed input excludes newly returned tool output. Only
+      // price the new suffix here, never tokenize the whole history.
+      const finishInputTokens =
+        forecastCost === undefined
+          ? 0
+          : Math.max(state.lastStepInputTokens, state.ctxUsage.usedTokens) +
+            (steps.length && messages.at(-1)?.role === "tool"
+              ? estimateSummaryInputTokens(messages.slice(-2) as ModelMessage[])
+              : 0);
+      // Decide before taking the runtime checkpoint, which asks the model to
+      // keep working. A blocked parent gate below cancels the decision.
+      const forecastFinish = (
+        inputTokens: number,
+        cost: number | undefined,
+        modelName?: string,
+      ) =>
+        budgetFinishEnabled && !abortSignal.aborted
+          ? decideBudgetFinish({
+              latchedReason: state.budgetFinishReason,
+              deliveryAvailable:
+                Object.hasOwn(ctx.tools, BUDGET_FINISH_DELIVERY_TOOL) &&
+                (!initialActiveTools ||
+                  initialActiveTools.includes(BUDGET_FINISH_DELIVERY_TOOL)),
+              completedSteps: generationStepIndex,
+              maxSteps: configuredMaxSteps,
+              usage: getBudgetFinishUsage(
+                ctx.budgetMonitor,
+                {
+                  modelName:
+                    modelName ?? getEffectiveModelName(generationStepIndex),
+                  inputTokens,
+                },
+                cost,
+              ),
+            })
+          : undefined;
+      let budgetFinishDecision = forecastFinish(
+        finishInputTokens,
+        forecastCost,
+      );
       // Saved handoff notes can change the user's instructions. If the read
       // fails, retry/fail this step rather than act with silently missing context.
       // Steers are user messages too, replayed at the step where they were read.
@@ -2791,17 +3086,25 @@ export async function createAgentStream(
       // joins an active wrap-up. Append it as a trailing user message rather
       // than mutating the system prompt so prefix caching stays intact, and
       // keep it out of historyReplay commits and saved replay snapshots.
-      const checkpointNotice =
-        ctx.mode === "agent" && !abortSignal.aborted && !limitWrapUpNotice
+      let checkpointNotice =
+        ctx.mode === "agent" &&
+        !abortSignal.aborted &&
+        !limitWrapUpNotice &&
+        !budgetFinishDecision
           ? ctx.runtimeCheckpoint?.takeNotice()?.trim()
           : undefined;
       preparedRuntimeCheckpoint = false;
       const withRuntimeCheckpoint = (
         messages: ModelMessage[],
-      ): ModelMessage[] =>
-        !checkpointNotice
-          ? messages
-          : [...messages, { role: "user", content: checkpointNotice }];
+      ): ModelMessage[] => [
+        ...messages,
+        ...(checkpointNotice
+          ? [{ role: "user" as const, content: checkpointNotice }]
+          : []),
+        ...(budgetFinishNotice
+          ? [{ role: "user" as const, content: budgetFinishNotice }]
+          : []),
+      ];
       preparedToolCycleRecovery = undefined;
       preparedToolFailureRecovery = undefined;
       contextBudgetStepIndex = generationStepIndex;
@@ -2828,24 +3131,88 @@ export async function createAgentStream(
           undefined,
           modelPruneCheckpoint,
         ).messages as ModelMessage[];
-      const lastStep = Array.isArray(steps) ? steps.at(-1) : undefined;
-      const toolResults =
-        (lastStep && (lastStep as { toolResults?: unknown[] }).toolResults) ||
-        [];
       const parentGate = await resolveParentGate(toolResults);
-      // The wrap-up note alone left most step-limit runs ending on a tool call
-      // (HAC-265). On the last allowed step, require text so the run ends with
-      // the report. A blocked parent gate keeps its extra steps and its choice.
-      const toolChoice =
-        parentGate.toolChoice ??
-        (limitWrapUpNotice !== undefined &&
-        generationStepIndex + 1 >= configuredMaxSteps
-          ? ("none" as const)
-          : undefined);
-      preparedFinalReport = toolChoice === "none";
-      const enforceParentGateTool = (
+      // A blocked parent must still call wait_for_agents; finish afterwards.
+      if (parentGate.blocked) budgetFinishDecision = undefined;
+      if (budgetFinishDecision)
+        pauseIfUnaffordable(budgetFinishDecision.maxOutputTokens);
+      // A late transition to delivery must respect the same exclusions even
+      // when ordinary preparation fails and falls back to the initial tools.
+      const loopRecovery = getDoomLoopRecovery(steps, steps.length);
+      const prepareStepNotices = async (
+        input: ModelMessage[],
+        modelName: string,
+      ) => {
+        // Ordinary work had no reserve to reprice. Recheck after handoff,
+        // compaction and vision costs, before choosing a notice or tools.
+        if (
+          !budgetFinishDecision &&
+          forecastCost !== undefined &&
+          !parentGate.blocked &&
+          !abortSignal.aborted
+        ) {
+          const cost = (await readRunCosts()).currentCostDollars;
+          const inputTokens = compactionAttempts.pendingVerdict
+            ? estimateSummaryInputTokens(input) +
+              ctx.systemPromptTokens +
+              runtimePromptTokens
+            : finishInputTokens;
+          budgetFinishDecision = forecastFinish(inputTokens, cost, modelName);
+        }
+        if (budgetFinishDecision) {
+          if (
+            budgetFinishDecision.phase === "delivery" &&
+            loopRecovery.excludedTools?.has(BUDGET_FINISH_DELIVERY_TOOL)
+          ) {
+            budgetFinishDecision = { ...budgetFinishDecision, phase: "final" };
+          }
+          checkpointNotice = undefined;
+          preparedBudgetFinish = budgetFinishDecision;
+          budgetFinishNotice = formatBudgetFinishNotice(budgetFinishDecision);
+          if (ctx.budgetMonitor) {
+            finishReserve = {
+              decision: budgetFinishDecision,
+              inputTokens: finishInputTokens,
+            };
+          }
+        }
+        // Replay commits the unannotated prefix before appending this notice.
+        return historyEnabled ? input : withRuntimeCheckpoint(input);
+      };
+      const finishCallSettings = () => {
+        // A blocked parent keeps its mandatory wait. Preserve the existing
+        // last-step report rule for runs outside the budget treatment.
+        const toolChoice =
+          parentGate.toolChoice ??
+          (budgetFinishDecision
+            ? budgetFinishDecision.phase === "final"
+              ? ("none" as const)
+              : undefined
+            : limitWrapUpNotice !== undefined &&
+                generationStepIndex + 1 >= configuredMaxSteps
+              ? ("none" as const)
+              : undefined);
+        preparedFinalReport =
+          toolChoice === "none" && budgetFinishDecision?.reason !== "usage";
+        preparedRuntimeCheckpoint = Boolean(checkpointNotice);
+        return {
+          ...(toolChoice ? { toolChoice } : {}),
+          ...(budgetFinishDecision
+            ? { maxOutputTokens: budgetFinishDecision.maxOutputTokens }
+            : {}),
+        };
+      };
+      // Without tools the SDK cannot execute a call even if a provider
+      // ignores toolChoice "none"; stopWhen also ends the loop after it.
+      const resolveStepActiveTools = (
         activeTools: Array<keyof typeof ctx.tools> | undefined,
       ): Array<keyof typeof ctx.tools> | undefined => {
+        if (budgetFinishDecision)
+          return budgetFinishActiveTools(
+            budgetFinishDecision.phase,
+            activeTools,
+            Object.keys(ctx.tools),
+          );
         if (!parentGate.blocked || !activeTools) return activeTools;
         return activeTools.includes("wait_for_agents")
           ? activeTools
@@ -2891,16 +3258,8 @@ export async function createAgentStream(
           }
         }
 
-        if (
-          !ctx.auxiliaryVisionEnabled &&
-          toolResultsContainImageViewResult(toolResults)
-        ) {
-          streamHasImageViewResults = true;
-          pinMaxVisionRoute();
-        }
         const effectiveModelInfo = getEffectiveModelInfo(generationStepIndex);
 
-        const loopRecovery = getDoomLoopRecovery(steps, steps.length);
         // Compaction checkpoints are replayed by later steps and replacement
         // streams. Add recovery guidance to this provider request only.
         const withRecoveryNudge = (messages: ModelMessage[]): ModelMessage[] =>
@@ -2917,11 +3276,13 @@ export async function createAgentStream(
             updateResponseCursor?: boolean;
           },
         ): Promise<ModelMessage[]> => {
+          const committedMessages = await prepareProviderMessages(
+            baseMessages,
+            modelName,
+            true,
+            prepareStepNotices,
+          );
           if (historyEnabled) {
-            const committedMessages = await prepareProviderMessages(
-              baseMessages,
-              modelName,
-            );
             if (options?.commitHistory) {
               historyReplay.commit(committedMessages, rawModelMessages.length);
               lastHistoryRequest = structuredClone(committedMessages);
@@ -2932,10 +3293,7 @@ export async function createAgentStream(
             }
             return withRuntimeCheckpoint(committedMessages);
           }
-          return prepareProviderMessages(
-            withRuntimeCheckpoint(baseMessages),
-            modelName,
-          );
+          return committedMessages;
         };
         const providerPromptPressure = getProviderPromptPressure(
           rollingModelMessages,
@@ -2969,6 +3327,13 @@ export async function createAgentStream(
               ? omitPdfFilePartsFromModelMessages(trailingRawMessages)
               : trailingRawMessages,
           ).map((message) => sanitizeToolResultAuthorization(message));
+          const annotatedTrailing = providerPdfAttachmentsDisabled
+            ? sanitizedTrailing
+            : attachResponseFileAnnotations({
+                sentMessages: lastSentCachePrefix.messages,
+                trailingMessages: sanitizedTrailing,
+                responseAnnotations: lastSentCachePrefix.fileAnnotations,
+              });
           const pendingNoteMessages: ModelMessage[] = handoffNotes
             .filter((note) => !lastSentCachePrefix!.handoffNoteIds.has(note.id))
             .map((note) => ({ role: "user", content: note.text }));
@@ -2986,7 +3351,7 @@ export async function createAgentStream(
             systemPrompt: lastSentCachePrefix.systemPrompt,
             messages: [
               ...lastSentCachePrefix.messages,
-              ...sanitizedTrailing,
+              ...annotatedTrailing,
               ...pendingNoteMessages,
             ],
             tools: prefixTools,
@@ -3023,19 +3388,15 @@ export async function createAgentStream(
         const prepareRollingCompaction = async () => {
           const usage = lastSentCachePrefix?.usage;
           const cycle = ctx.summarizationTracker.summarizationCount;
-          const pending = state.preparedCompaction;
           if (
             ctx.mode !== "agent" ||
             contextPolicy !== "paid_480k" ||
-            (pending &&
-              (pending !== ownedPreparedCompaction ||
-                !pending.deferred ||
-                pending.cycle !== cycle)) ||
-            (!pending && state.preparedCompactionCycle === cycle) ||
+            state.preparedCompaction ||
+            state.preparedCompactionCycle === cycle ||
             !canSummarizeAgain() ||
             abortSignal.aborted ||
             limitWrapUpNotice !== undefined ||
-            preparedFinalReport ||
+            budgetFinishDecision !== undefined ||
             providerPromptPressure !== null ||
             steps.length === 0 ||
             toolResults.length === 0 ||
@@ -3046,18 +3407,10 @@ export async function createAgentStream(
           )
             return;
 
-          // Sample the existing pressure estimate before the preparation window.
-          // No extra tokenization and no speculative work outside V2 eligibility.
           const rollingTokens =
             contextBudgetDecision.source === "rolling_check"
               ? contextBudgetDecision.inputTokens
               : 0;
-          const imminent = compactionForecast.observe({
-            tokens: Math.max(rollingTokens, usage.inputTokens ?? 0),
-            threshold: summarizationThreshold,
-            nowMs: Date.now(),
-            cycle,
-          });
           if (
             !isPreparedCompactionWindow({
               inputTokens: usage.inputTokens,
@@ -3068,29 +3421,16 @@ export async function createAgentStream(
           )
             return;
 
-          const shouldLaunch = () => {
-            if (!imminent || generationStepIndex + 2 >= configuredMaxSteps)
-              return false;
-            const todos = ctx.getTodoManager().getAllTodos();
-            return (
-              todos.length === 0 ||
-              todos.some(
-                (todo) =>
-                  todo.status === "pending" || todo.status === "in_progress",
-              )
-            );
-          };
-          if (pending && !shouldLaunch()) return;
-          // Only the first eligible boundary can reserve a daily slot. A deferred
-          // opportunity rechecks the live route, cache and prefix before launch.
+          // Claim this cycle before the first await, including across retries.
           state.preparedCompactionCycle = cycle;
-          const variant =
-            pending?.variant ??
-            (await (state.preparedCompactionVariant ??=
-              getPreparedCompactionVariant(ctx.userId, ctx.subscription).catch(
-                () => undefined,
-              )));
-          if (!variant || abortSignal.aborted) return;
+          if (
+            !(await isPreparedCompactionEnabled(
+              ctx.userId,
+              ctx.subscription,
+            )) ||
+            abortSignal.aborted
+          )
+            return;
           const prefix = buildCacheAlignedPrefix();
           if (
             !prefix ||
@@ -3106,18 +3446,26 @@ export async function createAgentStream(
           const generate: GeneratePreparedSummary = (
             signal,
             onDiscardedUsage,
-          ) =>
-            generatePreparedRollingSummary({
+            promptVariant,
+          ) => {
+            reportPreparedCompactionStart(
+              ctx.userId,
+              telemetryRunId,
+              promptVariant,
+            );
+            if (promptVariant) {
+              exposePreparedPrompt(ctx.userId, promptVariant, telemetryRunId);
+            }
+            return generatePreparedRollingSummary({
               prefix,
+              warmProvider: usage.warmProvider,
               mode: ctx.mode,
               hasExistingSummary: summaryExists,
               abortSignal: signal,
               onDiscardedUsage,
+              ...(promptVariant && { promptVariant }),
             });
-          if (pending) {
-            pending.launch(preparedBoundary(), generate);
-            return;
-          }
+          };
           if (
             !(await reservePreparedCompactionOpportunity(
               ctx.userId,
@@ -3126,47 +3474,71 @@ export async function createAgentStream(
             abortSignal.aborted
           )
             return;
-          const policy =
-            variant === "prepared"
-              ? await getPreparationPolicy(ctx.userId, ctx.subscription).catch(
-                  () => undefined,
-                )
-              : undefined;
+          const promptVariant = await getPreparedPromptVariant(
+            ctx.userId,
+            ctx.subscription,
+          ).catch(() => undefined);
           if (abortSignal.aborted) return;
-          const predictive = policy === "predictive";
           const opportunity = PreparedRollingCompaction.start({
-            variant,
             cycle,
             boundary: preparedBoundary(),
             parentSignal: abortSignal,
-            predictive,
-            defer: predictive && !shouldLaunch(),
             report: (receipt) =>
               reportPreparedCompaction({
                 userId: ctx.userId,
                 runId: telemetryRunId,
-                variant,
-                policy,
                 ...receipt,
               }),
+            promptVariant,
             generate,
           });
           if (!opportunity) return;
           state.preparedCompaction = ownedPreparedCompaction = opportunity;
-          exposePreparedCompaction(ctx.userId, variant, telemetryRunId, policy);
         };
         const shouldCheckDurableSummary =
           ctx.summarizationTracker.summarizationCount === 0 &&
           steps.length === 0;
-        // Records the value only when the existing short-circuited comparison
-        // actually evaluates it; no additional estimate is computed.
+        // The ordinary send prunes old tool outputs from the rolling history.
+        // Compute that projection once per source so the rolling estimate
+        // measures what is actually sent and the batch checkpoint advances
+        // once. Successful compaction replaces the source and resets the
+        // checkpoint, so a projection never outlives its source.
+        let sendPrune:
+          | { source: ModelMessage[]; messages: ModelMessage[]; count: number }
+          | undefined;
+        const prunedSendMessages = (): ModelMessage[] => {
+          if (sendPrune?.source !== rollingModelMessages) {
+            const result = pruneModelMessages(
+              rollingModelMessages as Array<Record<string, unknown>>,
+              undefined,
+              undefined,
+              modelPruneCheckpoint,
+            );
+            sendPrune = {
+              source: rollingModelMessages,
+              messages:
+                result.prunedCount > 0
+                  ? (result.messages as ModelMessage[])
+                  : rollingModelMessages,
+              count: result.prunedCount,
+            };
+          }
+          return sendPrune.messages;
+        };
+        // Records the value only when a gate actually evaluates it: the
+        // short-circuited rolling comparison or the startup durable check.
         const rollingCheckInputTokens = async (): Promise<number> => {
+          // History replay sends its exact unpruned projection unless it
+          // compacts, so only the ordinary send measures the pruned one.
+          const sendMessages = historyEnabled
+            ? rollingModelMessages
+            : prunedSendMessages();
           // The route-aware send guard counts parsed-file annotations attached
           // to the prepared request and the memoized tool schema estimate.
           // Count both here so compaction triggers before that guard fails.
           const decisionProjection = projectOpenRouterFileAnnotationsForRequest(
             {
-              messages: rollingModelMessages,
+              messages: sendMessages,
               annotations: openRouterFileAnnotations,
               routeAwareContext,
               modelId: effectiveModelInfo.requestedSlug,
@@ -3178,7 +3550,7 @@ export async function createAgentStream(
                 decisionProjection.messages,
                 decisionProjection.annotations,
               )
-            : rollingModelMessages;
+            : sendMessages;
           const inputTokens =
             estimateSummaryInputTokens(decisionMessages) +
             ctx.systemPromptTokens +
@@ -3194,15 +3566,153 @@ export async function createAgentStream(
             (ctx.mode === "agent" &&
               (await rollingCheckInputTokens()) > summarizationThreshold));
 
+        // Startup authority is granted only after the exact first provider
+        // request has been projected. The ordinary rolling check intentionally
+        // omits prepareStep additions, so a fit there is not enough to skip a
+        // durable summary. Build the same non-history messages that the normal
+        // prepare path will send, including browser, recovery, parent and
+        // notes reminders. The one-shot runtime checkpoint is added only to
+        // the estimate below, since prepareProviderMessages adds it later.
+        let startupGateMessages: ModelMessage[] | undefined;
+        let startupGateInputTokens: number | undefined;
+        if (
+          routeAwareContext &&
+          shouldCheckDurableSummary &&
+          !shouldCompactInRun &&
+          !historyEnabled &&
+          !providerPromptPressure &&
+          state.lastStepInputTokens <= summarizationThreshold &&
+          !budgetFinishDecision &&
+          forecastCost === undefined
+        ) {
+          let preparedStartupMessages = (await applyPrepareStepReminders(
+            withBrowserGuidance(prunedSendMessages() as ModelMessage[]),
+            {
+              toolResults,
+              noteInjectionOpts: ctx.noteInjectionOpts,
+            },
+          )) as ModelMessage[];
+          if (loopRecovery.nudge) {
+            preparedStartupMessages = [
+              ...preparedStartupMessages,
+              { role: "user", content: loopRecovery.nudge },
+            ];
+          }
+          if (parentGate.reminder) {
+            preparedStartupMessages = [
+              ...preparedStartupMessages,
+              { role: "user", content: parentGate.reminder },
+            ];
+          }
+          startupGateMessages = preparedStartupMessages;
+
+          const startupGateMessagesWithCheckpoint: ModelMessage[] =
+            checkpointNotice
+              ? [
+                  ...preparedStartupMessages,
+                  { role: "user" as const, content: checkpointNotice },
+                ]
+              : preparedStartupMessages;
+          const startupGateProjection =
+            projectOpenRouterFileAnnotationsForRequest({
+              messages: startupGateMessagesWithCheckpoint,
+              annotations: openRouterFileAnnotations,
+              routeAwareContext,
+              modelId: effectiveModelInfo.requestedSlug,
+              rolling: true,
+            });
+          const startupGateMessagesWithFiles =
+            addOpenRouterFileAnnotationsToLastAssistantMessage(
+              startupGateProjection.messages,
+              startupGateProjection.annotations,
+            );
+          const startupGateAuthorizedMessages =
+            preparePlatformAuthorizationForModel(
+              startupGateMessagesWithFiles,
+              hasPlatformAnnotationContext(),
+              effectiveModelInfo.modelName,
+            );
+          startupGateInputTokens =
+            estimateSummaryInputTokens(startupGateAuthorizedMessages) +
+            safeCountTokens(
+              JSON.stringify(requestSystemPrompt(effectiveModelInfo.modelName)),
+            ) +
+            (await getToolSchemaInputEstimate());
+        }
+
         if (
           canSummarizeAgain() &&
           (shouldCheckDurableSummary || shouldCompactInRun)
         ) {
           if (shouldCheckDurableSummary) {
             // Same request overhead as the route-aware send guard.
-            const durablePreparedInputTokens = routeAwareContext
+            const initialPreparedInputTokens = routeAwareContext
               ? lastPreparedInputEstimate + (await getToolSchemaInputEstimate())
               : undefined;
+            // The initial estimate measures the unpruned serialized history,
+            // but the ordinary send prunes old tool outputs first. Gate the
+            // durable summary on that projected send so a tool-heavy history
+            // that fits after pruning starts without a blocking summary.
+            // History replay sends its exact unpruned projection, so it keeps
+            // the initial estimate and its existing gate.
+            const rollingProjectedInputTokens =
+              initialPreparedInputTokens !== undefined
+                ? await rollingCheckInputTokens()
+                : undefined;
+            const projectedInputTokens =
+              startupGateInputTokens ?? rollingProjectedInputTokens;
+            const projectionAuthoritative =
+              routeAwareContext &&
+              !historyEnabled &&
+              projectedInputTokens !== undefined &&
+              (projectedInputTokens > summarizationThreshold ||
+                (startupGateInputTokens !== undefined &&
+                  startupGateInputTokens <= summarizationThreshold));
+            const durablePreparedInputTokens = projectionAuthoritative
+              ? projectedInputTokens
+              : initialPreparedInputTokens;
+            if (
+              initialPreparedInputTokens !== undefined &&
+              projectedInputTokens !== undefined &&
+              !state.startupSummaryGateRecorded
+            ) {
+              state.startupSummaryGateRecorded = true;
+              const projectedWithinThreshold =
+                projectedInputTokens <= summarizationThreshold;
+              // Token counts and bounded enums only: no message content.
+              phLogger.event("agent_startup_summary_gate", {
+                userId: ctx.userId,
+                chat_id: ctx.chatId,
+                run_id: ctx.triggerRunId,
+                initial_input_tokens: initialPreparedInputTokens,
+                projected_input_tokens: projectedInputTokens,
+                threshold_tokens: summarizationThreshold,
+                initial_reason_band: startupSummaryGateBand(
+                  initialPreparedInputTokens,
+                  summarizationThreshold,
+                ),
+                projected_reason_band: startupSummaryGateBand(
+                  projectedInputTokens,
+                  summarizationThreshold,
+                ),
+                startup_guard_input_tokens:
+                  startupGateInputTokens ?? projectedInputTokens,
+                pruned_tool_output_count: historyEnabled
+                  ? 0
+                  : (sendPrune?.count ?? 0),
+                history_replay: historyEnabled,
+                provider_pressure: providerPromptPressure !== null,
+                projection_authoritative: projectionAuthoritative,
+                // The projection alone would skip a summary the initial
+                // estimate starts; it applies only when authoritative.
+                gate_would_skip:
+                  providerPromptPressure === null &&
+                  state.lastStepInputTokens <= summarizationThreshold &&
+                  initialPreparedInputTokens > summarizationThreshold &&
+                  projectedWithinThreshold,
+                $process_person_profile: false,
+              });
+            }
             if (durablePreparedInputTokens !== undefined) {
               contextBudgetDecision = {
                 source: "durable_check",
@@ -3230,6 +3740,7 @@ export async function createAgentStream(
               ctxMaxTokens: activeContextBudget,
               providerInputTokens: state.lastStepInputTokens,
               preparedInputTokens: durablePreparedInputTokens,
+              preparedInputTokensAuthoritative: projectionAuthoritative,
               chatSystemPrompt: historyEnabled
                 ? frozenSystemPrompt
                 : ctx.currentSystemPrompt + cloudNetworkSection,
@@ -3283,9 +3794,8 @@ export async function createAgentStream(
               );
               const continuationModelInfo =
                 getEffectiveModelInfo(generationStepIndex);
-              const activeTools = enforceParentGateTool(
-                await getActiveToolsForRecovery(loopRecovery),
-              );
+              const availableTools =
+                await getActiveToolsForRecovery(loopRecovery);
               const providerOptions = getStepProviderOptions(
                 continuationModelInfo.modelName,
               );
@@ -3320,6 +3830,10 @@ export async function createAgentStream(
                 baseMessages: summarizedModelMessages,
                 rawMessageCursor: rawModelMessages.length,
               };
+              // The startup projection's prune batch belongs to the replaced
+              // source; a retained tail must not inherit it as frozen.
+              modelPruneCheckpoint.prunedToolCallIds.clear();
+              modelPruneCheckpoint.elidedImageKeys.clear();
               // Durable summarization replaced the source UI itself. A run-local
               // checkpoint from the old source must no longer be replayed.
               state.providerRecoveryContext = undefined;
@@ -3344,6 +3858,7 @@ export async function createAgentStream(
                   continuationModelInfo.modelName,
                   { commitHistory: true },
                 );
+              const activeTools = resolveStepActiveTools(availableTools);
               const continuationSystemPrompt = requestSystemPrompt(
                 continuationModelInfo.modelName,
               );
@@ -3361,7 +3876,6 @@ export async function createAgentStream(
                 handoffNoteIds: handoffNotes.map((note) => note.id),
               });
               markRecoveryPrepared(loopRecovery);
-              preparedRuntimeCheckpoint = Boolean(checkpointNotice);
               return {
                 model: getNamespacedLanguageModel(
                   continuationModelInfo.languageModel,
@@ -3371,7 +3885,7 @@ export async function createAgentStream(
                 providerOptions,
                 messages: preparedMessages,
                 system: continuationSystemPrompt,
-                ...(toolChoice ? { toolChoice } : {}),
+                ...finishCallSettings(),
               };
             }
           } else if (
@@ -3423,10 +3937,7 @@ export async function createAgentStream(
             let compactedBase:
               Awaited<ReturnType<typeof buildCompactedRollingBase>> | undefined;
             try {
-              if (
-                preparedOpportunity?.variant === "prepared" &&
-                !preparedOpportunity.deferred
-              ) {
+              if (preparedOpportunity) {
                 const newMessages = preparedOpportunity.newMessages(
                   projectedModelMessages,
                 );
@@ -3486,7 +3997,8 @@ export async function createAgentStream(
                 inRunResult = await compactModelMessagesInRun({
                   ...inRunOptions,
                   cacheAlignedPrefix: buildCacheAlignedPrefix(),
-                  preparedPrimaryTimedOut: preparedOutcome === "timeout",
+                  // Recovery after a prepared attempt keeps the default prompt.
+                  foregroundPromptExperiment: !preparedOpportunity,
                 });
                 if (inRunResult)
                   compactedBase = await buildCompactedRollingBase({
@@ -3605,9 +4117,8 @@ export async function createAgentStream(
                 state.postSummarizationToolCallCount = 0;
                 state.postSummarizationText = "";
 
-                const activeTools = enforceParentGateTool(
-                  await getActiveToolsForRecovery(loopRecovery),
-                );
+                const availableTools =
+                  await getActiveToolsForRecovery(loopRecovery);
                 const providerOptions = getStepProviderOptions(
                   continuationModelInfo.modelName,
                 );
@@ -3636,6 +4147,7 @@ export async function createAgentStream(
                     continuationModelInfo.modelName,
                     { commitHistory: true },
                   );
+                const activeTools = resolveStepActiveTools(availableTools);
                 const continuationSystemPrompt = requestSystemPrompt(
                   continuationModelInfo.modelName,
                 );
@@ -3653,7 +4165,6 @@ export async function createAgentStream(
                   handoffNoteIds: handoffNotes.map((note) => note.id),
                 });
                 markRecoveryPrepared(loopRecovery);
-                preparedRuntimeCheckpoint = Boolean(checkpointNotice);
                 return {
                   model: getNamespacedLanguageModel(
                     continuationModelInfo.languageModel,
@@ -3663,7 +4174,7 @@ export async function createAgentStream(
                   providerOptions,
                   messages: preparedMessages,
                   system: continuationSystemPrompt,
-                  ...(toolChoice ? { toolChoice } : {}),
+                  ...finishCallSettings(),
                 };
               }
             }
@@ -3678,21 +4189,11 @@ export async function createAgentStream(
           }
         }
 
-        let currentMessages = rollingModelMessages as Array<
-          Record<string, unknown>
-        >;
-        const modelPrune =
+        const currentMessages = (
           historyEnabled && !shouldCompactInRun
-            ? { prunedCount: 0, messages: currentMessages }
-            : pruneModelMessages(
-                currentMessages,
-                undefined,
-                undefined,
-                modelPruneCheckpoint,
-              );
-        if (modelPrune.prunedCount > 0) {
-          currentMessages = modelPrune.messages;
-        }
+            ? rollingModelMessages
+            : prunedSendMessages()
+        ) as Array<Record<string, unknown>>;
 
         let updatedMessages = historyEnabled
           ? historyReplay.append(
@@ -3707,7 +4208,8 @@ export async function createAgentStream(
               "sandbox_browser_runtime",
               browserGuidance || undefined,
             )
-          : await applyPrepareStepReminders(
+          : (startupGateMessages ??
+            (await applyPrepareStepReminders(
               withBrowserGuidance(
                 currentMessages as ModelMessage[],
               ) as typeof currentMessages,
@@ -3715,7 +4217,7 @@ export async function createAgentStream(
                 toolResults,
                 noteInjectionOpts: ctx.noteInjectionOpts,
               },
-            );
+            )));
 
         if (loopRecovery.nudge) {
           updatedMessages = historyEnabled
@@ -3724,10 +4226,12 @@ export async function createAgentStream(
                 "recovery",
                 loopRecovery.nudge,
               )
-            : ([
-                ...updatedMessages,
-                { role: "user", content: loopRecovery.nudge },
-              ] as typeof updatedMessages);
+            : startupGateMessages === undefined
+              ? ([
+                  ...updatedMessages,
+                  { role: "user", content: loopRecovery.nudge },
+                ] as typeof updatedMessages)
+              : updatedMessages;
         } else if (historyEnabled && historyReplay.hasEvent("recovery")) {
           updatedMessages = historyReplay.append(
             updatedMessages as ModelMessage[],
@@ -3742,10 +4246,12 @@ export async function createAgentStream(
                 "parent",
                 parentGate.reminder,
               )
-            : ([
-                ...updatedMessages,
-                { role: "user", content: parentGate.reminder },
-              ] as typeof updatedMessages);
+            : startupGateMessages === undefined
+              ? ([
+                  ...updatedMessages,
+                  { role: "user", content: parentGate.reminder },
+                ] as typeof updatedMessages)
+              : updatedMessages;
         } else if (historyEnabled && historyReplay.hasEvent("parent")) {
           updatedMessages = historyReplay.append(
             updatedMessages as ModelMessage[],
@@ -3754,9 +4260,7 @@ export async function createAgentStream(
           );
         }
 
-        const activeTools = enforceParentGateTool(
-          await getActiveToolsForRecovery(loopRecovery),
-        );
+        const availableTools = await getActiveToolsForRecovery(loopRecovery);
         const providerOptions = getStepProviderOptions(
           effectiveModelInfo.modelName,
         );
@@ -3765,6 +4269,7 @@ export async function createAgentStream(
           effectiveModelInfo.modelName,
           { commitHistory: true, updateResponseCursor: true },
         )) as typeof messages;
+        const activeTools = resolveStepActiveTools(availableTools);
         const stepSystemPrompt = requestSystemPrompt(
           effectiveModelInfo.modelName,
         );
@@ -3782,7 +4287,6 @@ export async function createAgentStream(
           handoffNoteIds: handoffNotes.map((note) => note.id),
         });
         markRecoveryPrepared(loopRecovery);
-        preparedRuntimeCheckpoint = Boolean(checkpointNotice);
         return {
           model: getNamespacedLanguageModel(
             effectiveModelInfo.languageModel,
@@ -3792,7 +4296,7 @@ export async function createAgentStream(
           providerOptions,
           messages: preparedMessages,
           system: stepSystemPrompt,
-          ...(toolChoice ? { toolChoice } : {}),
+          ...finishCallSettings(),
         };
       } catch (error) {
         // Do not persist a request assembled through the recovery path as an exact replay.
@@ -3815,9 +4319,15 @@ export async function createAgentStream(
           fallbackModelInfo.modelName,
         );
         const fallbackMessages = (await prepareProviderMessages(
-          withRuntimeCheckpoint(rollingModelMessages),
+          rollingModelMessages,
           fallbackModelInfo.modelName,
+          true,
+          prepareStepNotices,
         )) as typeof messages;
+        // Outside a finish phase, undefined keeps the stream's initial tools.
+        const fallbackActiveTools = budgetFinishDecision
+          ? resolveStepActiveTools(initialActiveTools)
+          : undefined;
         recordProviderRequestDiagnostics({
           modelName: fallbackModelInfo.modelName,
           requestedSlug: lastRequestedSlug,
@@ -3827,17 +4337,17 @@ export async function createAgentStream(
           rawMessages: rawModelMessages,
           rollingMessages: rollingModelMessages,
           providerOptions,
-          activeTools: undefined,
+          activeTools: fallbackActiveTools,
         });
-        preparedRuntimeCheckpoint = Boolean(checkpointNotice);
         return {
           model: getNamespacedLanguageModel(
             fallbackModelInfo.languageModel,
             generationStepIndex,
           ),
+          ...(fallbackActiveTools ? { activeTools: fallbackActiveTools } : {}),
           providerOptions,
           messages: fallbackMessages,
-          ...(toolChoice ? { toolChoice } : {}),
+          ...finishCallSettings(),
           system: buildSystemPrompt(
             ctx.currentSystemPrompt + cloudNetworkSection,
             fallbackModelInfo.modelName,
@@ -3923,6 +4433,9 @@ export async function createAgentStream(
           state.stoppedDueToElapsedTimeout = true;
         },
       }),
+      // The final report has no tools. If a provider still returns a call, it
+      // is never executed and the loop ends here instead of starting a step.
+      () => dispatchedBudgetFinish?.phase === "final",
       () => {
         const cycle = state.toolLoopObserver.getCurrentCycle();
         if (
@@ -3978,15 +4491,6 @@ export async function createAgentStream(
             utf16Units: part.delta.length,
           });
         }
-      }
-      if (
-        state.flashExposure &&
-        state.flashExposure.firstChunkMs === undefined
-      ) {
-        state.flashExposure.firstChunkMs = Math.max(
-          0,
-          Date.now() - state.flashExposure.startedAt,
-        );
       }
       ctx.onModelChunk?.();
       if (chunk.chunk.type === "text-delta") {
@@ -4049,6 +4553,15 @@ export async function createAgentStream(
       if (finishedFinalReport) {
         preparedFinalReport = false;
         state.stoppedDueToStepLimit = true;
+      }
+      if (dispatchedBudgetFinish && !abortSignal.aborted) {
+        // A planned usage finish ends the run before the usage stop: the final
+        // report, or a delivery step that answered without calling a tool.
+        if (
+          dispatchedBudgetFinish.reason === "usage" &&
+          (dispatchedBudgetFinish.phase === "final" || !toolCalls?.length)
+        )
+          completedUsageBudgetFinish = true;
       }
       if (ctx.subscription === "free") {
         ctx.abliteratedTelemetry?.recordToolStep(
@@ -4126,6 +4639,11 @@ export async function createAgentStream(
         });
       }
       state.lastStepHasText = Boolean(text?.trim());
+      if (ctx.budgetFinish) {
+        state.budgetStepFinish = toolCalls?.length
+          ? "tool-calls"
+          : finishReason;
+      }
       // Ledger reporting only: a served model in this step's provider fallback
       // chain is a confirmed fallback; any other served ID is normal routing.
       state.usageModelFallback = observeServedModelFallback(
@@ -4178,9 +4696,13 @@ export async function createAgentStream(
           );
         }
       }
+      const responseFileAnnotations =
+        getOpenRouterFileAnnotations(providerMetadata);
       openRouterFileAnnotations =
-        getOpenRouterFileAnnotations(providerMetadata) ??
-        openRouterFileAnnotations;
+        responseFileAnnotations ?? openRouterFileAnnotations;
+      // The run-level batch above may come from an earlier request.
+      if (lastSentCachePrefix)
+        lastSentCachePrefix.fileAnnotations = responseFileAnnotations;
       let stepUsageCostIndex: number | undefined;
       // A malformed count is unknown: it must not lower context usage or
       // confirm that an earlier compaction recovered the context.
@@ -4200,6 +4722,7 @@ export async function createAgentStream(
           usage as Parameters<typeof ctx.usageTracker.accumulateStep>[0],
           stepAccountingModel,
         );
+        usageLeg?.stepRecorded();
         state.lastStepInputTokens = reportedInputTokens ?? 0;
         if (reportedInputTokens) {
           state.ctxUsage = {
@@ -4208,10 +4731,21 @@ export async function createAgentStream(
           };
         }
       }
+      const stepOpenRouterMetadata = extractOpenRouterMetadata({
+        response,
+        providerMetadata,
+      });
       if (lastSentCachePrefix && paidContext) {
         lastSentCachePrefix.usage = {
           inputTokens: reportedInputTokens,
           cacheReadTokens: usage?.inputTokenDetails?.cacheReadTokens,
+          // Use only this step's provider. A fallback snapshot or a prior
+          // step's merged metadata cannot establish affinity for the primary.
+          warmProvider:
+            response?.modelId &&
+            normalizeFlashSnapshot(response.modelId) === DEEPSEEK_1214_SLUG
+              ? stepOpenRouterMetadata.provider_name
+              : undefined,
         };
       }
       compactionAttempts.confirm(reportedInputTokens, summarizationThreshold);
@@ -4223,10 +4757,6 @@ export async function createAgentStream(
       );
       stepUsageCostIndexes.push(stepUsageCostIndex);
 
-      const stepOpenRouterMetadata = extractOpenRouterMetadata({
-        response,
-        providerMetadata,
-      });
       state.openRouterMetadata = mergeOpenRouterMetadata(
         stepOpenRouterMetadata,
         state.openRouterMetadata,
@@ -4244,12 +4774,8 @@ export async function createAgentStream(
         },
       );
 
-      const sandboxCostDollars = (await ctx.getSandboxCostDollars?.()) ?? 0;
-      const triggerRunCostDollars = ctx.getTriggerRunCostDollars?.() ?? 0;
-      const currentCostDollars =
-        ctx.usageTracker.computeCostDollars(activeStepModelName) +
-        sandboxCostDollars +
-        triggerRunCostDollars;
+      const { currentCostDollars, sandboxCostDollars, triggerRunCostDollars } =
+        await readRunCosts();
       if (isAgentMode(ctx.mode)) {
         try {
           const observation = state.toolLoopObserver.observe(
@@ -4415,6 +4941,12 @@ export async function createAgentStream(
         state.streamFinishReason = hardReason;
       } else if (state.stoppedDueToElapsedTimeout) {
         state.streamFinishReason = PREEMPTIVE_TIMEOUT_FINISH_REASON;
+      } else if (
+        budgetFinishEnabled &&
+        (finishReason === "error" ||
+          isProviderContentFilterFinishReason(finishReason))
+      ) {
+        state.streamFinishReason = finishReason;
       } else if (state.stoppedDueToStepLimit) {
         state.streamFinishReason = STEP_LIMIT_FINISH_REASON;
       } else if (state.stoppedDueToTokenExhaustion) {
@@ -4427,6 +4959,8 @@ export async function createAgentStream(
         state.streamFinishReason = AGENT_RUN_SPEND_CAP_FINISH_REASON;
       } else if (state.stoppedDueToBudgetExhaustion) {
         state.streamFinishReason = BUDGET_EXHAUSTION_FINISH_REASON;
+      } else if (completedUsageBudgetFinish) {
+        state.streamFinishReason = USAGE_BUDGET_FINISH_REASON;
       } else if (state.stoppedDueToPostSummarizationIncomplete) {
         state.streamFinishReason = POST_SUMMARIZATION_INCOMPLETE_FINISH_REASON;
       } else {

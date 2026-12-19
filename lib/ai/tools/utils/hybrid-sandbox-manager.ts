@@ -81,6 +81,7 @@ import {
   resolveEnvironmentConnection,
 } from "@/lib/sandbox/environment";
 import {
+  desktopFileProbeError,
   selectedComputerOfflineError,
   selectedComputerPreferenceKind,
   type SelectedComputerLookup,
@@ -521,6 +522,17 @@ export class HybridSandboxManager implements SandboxManager {
       // its departure stays terminal.
       ...(hostRecoversSession(connection) && {
         desktopSession: {
+          ...(connection.isDesktop && {
+            pageReplaced: () =>
+              getConvexClient(AbortSignal.timeout(3000)).query(
+                api.localSandbox.isDesktopPageReplacedForBackend,
+                {
+                  serviceKey: this.serviceKey,
+                  userId: this.userID,
+                  connectionId,
+                },
+              ),
+          }),
           publishedCommands: () =>
             [...this.gatedSandboxes].flatMap((sandbox) =>
               sandbox.getConnectionId() === connectionId
@@ -1268,7 +1280,7 @@ export class HybridSandboxManager implements SandboxManager {
       // different computer. The caller can retry acquisition after reconnecting.
       await sandbox.close();
       if (error instanceof DesktopFileBridgeError) {
-        throw new ChatSDKError("bad_request:sandbox", error.message);
+        throw desktopFileProbeError(error.message);
       }
       throw error;
     }

@@ -26,6 +26,8 @@ const { ConvexErrorBoundary } =
   require("../ConvexErrorBoundary") as typeof import("../ConvexErrorBoundary");
 const { getReactBoundaryDiagnostics, startReactBoundaryDiagnostics } =
   require("@/lib/posthog/react-boundary-diagnostics") as typeof import("@/lib/posthog/react-boundary-diagnostics");
+const { rehypeMarkdownDirection } =
+  require("@/lib/chat/markdown-direction") as typeof import("@/lib/chat/markdown-direction");
 const errorInfo = { componentStack: "" } as ErrorInfo;
 
 const createBoundary = () => new ConvexErrorBoundary({ children: null });
@@ -401,6 +403,118 @@ describe("ConvexErrorBoundary", () => {
       expect(capture).not.toHaveBeenCalled();
       expect(toast.error).not.toHaveBeenCalled();
     });
+  });
+
+  describe("Markdown direction failure context", () => {
+    const failure = new Error("PRIVATE direction failure /tmp/secret");
+    let failing = false;
+    // A real direction pass over an RTL block whose second child throws while
+    // paths are isolated, so the boundary sees the helper's tagged object.
+    const Markdown = () => {
+      if (failing) {
+        rehypeMarkdownDirection()({
+          type: "root",
+          children: [
+            {
+              type: "element",
+              tagName: "p",
+              properties: {},
+              children: [
+                { type: "text", value: "افتح الملف ثم أكمل" },
+                {
+                  type: "element",
+                  tagName: "span",
+                  children: [],
+                  get properties(): Record<string, unknown> {
+                    throw failure;
+                  },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return <p>Chat ready</p>;
+    };
+    const directionContext = [
+      "react_boundary_failure_context",
+      {
+        version: 1,
+        failure_family: "markdown_direction",
+        boundary_scope: "chat_content",
+        markdown_direction_phase: "isolation",
+        markdown_direction_prose_length: "lt_256",
+        markdown_direction_word_length: "unknown",
+      },
+    ];
+    let consoleError: ReturnType<typeof jest.spyOn>;
+    const renderFailing = () => {
+      failing = true;
+      render(
+        <ConvexErrorBoundary diagnosticScope="chat_content">
+          <Markdown />
+        </ConvexErrorBoundary>,
+      );
+    };
+    const expectOriginalFallback = () => {
+      expect(
+        screen.getByRole("heading", { name: "Something went wrong" }),
+      ).toBeInTheDocument();
+      expect(toast.error).toHaveBeenLastCalledWith("Something went wrong", {
+        description: "Please try refreshing the page.",
+      });
+      expect(consoleError).toHaveBeenLastCalledWith(
+        "ConvexErrorBoundary caught an error:",
+        failure,
+        expect.anything(),
+      );
+    };
+
+    beforeEach(() => {
+      failing = false;
+      consoleError = jest.spyOn(console, "error").mockImplementation(() => {});
+    });
+
+    it("reports only fixed phase and buckets once per caught Error object", () => {
+      renderFailing();
+
+      expectOriginalFallback();
+      expect(capture.mock.calls).toEqual([directionContext]);
+      expect(failure.message).toBe("PRIVATE direction failure /tmp/secret");
+      expect(JSON.stringify(capture.mock.calls)).not.toMatch(
+        /PRIVATE|secret|tmp|افتح/,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+      expectOriginalFallback();
+      expect(capture).toHaveBeenCalledTimes(1);
+
+      failing = false;
+      fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+      expect(screen.getByText("Chat ready")).toBeInTheDocument();
+      expect(capture).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["unidentified", null, OWNER],
+      ["not permitted", OWNER, null],
+      ["a different permitted owner", OWNER, "another-owner"],
+    ])(
+      "sends nothing while the owner is %s, then reports for the identified owner",
+      (_label, identified, allowed) => {
+        identity.mockReturnValue(identified);
+        permitted.mockReturnValue(allowed);
+        renderFailing();
+        expectOriginalFallback();
+        expect(capture).not.toHaveBeenCalled();
+
+        identity.mockReturnValue(OWNER);
+        permitted.mockReturnValue(OWNER);
+        fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+        expectOriginalFallback();
+        expect(capture.mock.calls).toEqual([directionContext]);
+      },
+    );
   });
 
   describe("nearby context for retained exceptions", () => {

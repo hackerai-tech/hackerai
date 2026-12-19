@@ -99,6 +99,8 @@ const TEXT_VIEWABLE_MEDIA_TYPES = new Set([
   "application/vnd.coffeescript",
   "application/json5",
   "application/xml-dtd",
+  "application/x-m4",
+  "application/x-code-workspace",
 ]);
 
 /** File extensions whose content can be shown as plain text */
@@ -159,6 +161,7 @@ const TEXT_VIEWABLE_EXTENSIONS = new Set([
   "coffee",
   "json5",
   "dtd",
+  "m4",
 ]);
 
 /** Lowercase extensionless or conventional file names that hold plain text */
@@ -184,6 +187,53 @@ const TEXT_VIEWABLE_BASENAMES = new Set([
   "go.work",
   ".editorconfig",
   ".gitattributes",
+  ".gitconfig",
+  ".gitmodules",
+  ".git-blame-ignore-revs",
+  "codeowners",
+  ".profile",
+  ".bash_profile",
+  ".bash_login",
+  ".zprofile",
+  ".zshenv",
+  ".zlogin",
+  ".bash_logout",
+  ".zlogout",
+  ".mailmap",
+  "notice",
+  "authors",
+  "contributors",
+  "changelog",
+  ".node-version",
+  ".python-version",
+  ".ruby-version",
+  ".tool-versions",
+  ".java-version",
+  ".go-version",
+  ".terraform-version",
+  "fastfile",
+  "appfile",
+]);
+
+/**
+ * Lowercase extensions that hold plain text but are only trusted when the
+ * media type is missing or generic, so a specific binary type still wins.
+ */
+const GENERIC_TYPE_TEXT_EXTENSIONS = new Set([
+  "rake",
+  "gemspec",
+  "podspec",
+  "tf",
+  "tfvars",
+  "hcl",
+  "proto",
+  "prisma",
+  "bzl",
+  "bazel",
+  "nix",
+  "astro",
+  "erb",
+  "code-workspace",
 ]);
 
 /**
@@ -215,6 +265,7 @@ export function isTextViewableFile(file: File | LocalDesktopFile): boolean {
   if (mediaType && mediaType !== "application/octet-stream") return false;
 
   return (
+    (basename.includes(".") && GENERIC_TYPE_TEXT_EXTENSIONS.has(extension)) ||
     TEXT_VIEWABLE_BASENAMES.has(basename) ||
     /^licen[cs]e(-[a-z0-9]+)*$/.test(basename) ||
     /^\.[a-z]*ignore$/.test(basename) ||

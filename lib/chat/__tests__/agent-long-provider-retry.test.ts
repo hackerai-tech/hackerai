@@ -2,6 +2,8 @@ import {
   AGENT_FINISH_CONTINUATION_LIMIT_MESSAGE,
   appendAgentFinishContinuationLimit,
   classifyAgentRetryFinalization,
+  emptyRetryOutputBucket,
+  emptyRetryReasoningShare,
   appendProviderEmptyResponseFailure,
   prepareAgentFinishContinuation,
   prepareAgentLoopContinuation,
@@ -24,6 +26,118 @@ import {
 } from "../agent-long-provider-retry";
 import { convertToModelMessages, type UIMessage } from "ai";
 import { UsageTracker } from "@/lib/usage-tracker";
+
+describe("empty retry final step output", () => {
+  it.each([
+    [0, "zero"],
+    [1, "lt_1k"],
+    [999, "lt_1k"],
+    [1000, "lt_8k"],
+    [7999, "lt_8k"],
+    [8000, "lt_32k"],
+    [31999, "lt_32k"],
+    [32000, "gte_32k"],
+    [40000, "gte_32k"],
+  ] as const)(
+    "buckets %i SDK output tokens independently of totals",
+    (outputTokens, expected) => {
+      expect(
+        emptyRetryOutputBucket({
+          outputTokens,
+          totalTokens: 120000,
+          raw: "PRIVATE",
+        }),
+      ).toBe(expected);
+    },
+  );
+
+  it("keeps missing or invalid counts distinct from zero and ignores accessors", () => {
+    const get = jest.fn(() => 1);
+    for (const usage of [
+      undefined,
+      { totalTokens: 40000 },
+      ...[-1, 1.5, NaN, Infinity, 2 ** 53, "4000", null].map(
+        (outputTokens) => ({ outputTokens }),
+      ),
+      Object.create({ outputTokens: 1 }),
+      Object.defineProperty({}, "outputTokens", { get }),
+    ])
+      expect(emptyRetryOutputBucket(usage)).toBe("unknown");
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [10, 10, "all"],
+    [10, 3, "some"],
+    [10, 9, "some"],
+    [10, 0, "none"],
+  ] as const)(
+    "reports reasoning share for %i output and %i reasoning tokens",
+    (outputTokens, reasoningTokens, expected) => {
+      expect(
+        emptyRetryReasoningShare({
+          outputTokens,
+          outputTokenDetails: { reasoningTokens, textTokens: 0 },
+          reasoningTokens: 0,
+          raw: "PRIVATE",
+        }),
+      ).toBe(expected);
+    },
+  );
+
+  it("returns unknown for missing, invalid, inconsistent or non-own counts without calling accessors", () => {
+    const get = jest.fn(() => 1);
+    const details = (reasoningTokens: unknown) => ({ reasoningTokens });
+    const invalid = [-1, 1.5, NaN, Infinity, 2 ** 53, "4", null, undefined];
+    for (const usage of [
+      undefined,
+      {},
+      { outputTokens: 10 },
+      { outputTokens: 10, outputTokenDetails: {} },
+      { outputTokens: 10, outputTokenDetails: null },
+      { outputTokens: 10, reasoningTokens: 10 },
+      { outputTokens: 0, outputTokenDetails: details(0) },
+      { outputTokens: 10, outputTokenDetails: details(11) },
+      { outputTokenDetails: details(0) },
+      ...invalid.map((outputTokens) => ({
+        outputTokens,
+        outputTokenDetails: details(0),
+      })),
+      ...invalid.map((reasoningTokens) => ({
+        outputTokens: 10,
+        outputTokenDetails: details(reasoningTokens),
+      })),
+      Object.assign(Object.create({ outputTokens: 10 }), {
+        outputTokenDetails: details(0),
+      }),
+      Object.assign(Object.create({ outputTokenDetails: details(0) }), {
+        outputTokens: 10,
+      }),
+      {
+        outputTokens: 10,
+        outputTokenDetails: Object.create({ reasoningTokens: 0 }),
+      },
+      Object.defineProperty(
+        { outputTokenDetails: details(0) },
+        "outputTokens",
+        { get, enumerable: true },
+      ),
+      Object.defineProperty({ outputTokens: 10 }, "outputTokenDetails", {
+        get,
+        enumerable: true,
+      }),
+      {
+        outputTokens: 10,
+        outputTokenDetails: Object.defineProperty({}, "reasoningTokens", {
+          get,
+          enumerable: true,
+        }),
+      },
+    ])
+      expect(emptyRetryReasoningShare(usage)).toBe("unknown");
+    expect(get).not.toHaveBeenCalled();
+  });
+});
 
 describe("prepareAgentFinishContinuation", () => {
   const completedTool = {
@@ -145,6 +259,271 @@ describe("prepareAgentFinishContinuation", () => {
         aborted: true,
       }),
     ).toBeUndefined();
+  });
+
+  describe("terminal-empty shape diagnostic", () => {
+    const user = { id: "user", role: "user", parts: [] };
+    const finalize = (
+      messages: unknown[],
+      {
+        finishReason = "stop",
+        finishContinuationAttempted = false,
+        aborted = false,
+        onTerminalEmpty = jest.fn(),
+      }: {
+        finishReason?: string;
+        finishContinuationAttempted?: boolean;
+        aborted?: boolean;
+        onTerminalEmpty?: jest.Mock;
+      } = {},
+    ) => ({
+      outcome: classifyAgentRetryFinalization({
+        messages: messages as UIMessage[],
+        finishReason,
+        finishContinuationAttempted,
+        aborted,
+        onTerminalEmpty,
+      }),
+      calls: onTerminalEmpty.mock.calls,
+    });
+
+    it.each([
+      [
+        "reasoning",
+        assistant([
+          { type: "data-agent-heartbeat" },
+          { type: "text", text: "\n" },
+          { type: "reasoning", text: "PRIVATE" },
+        ]),
+      ],
+      [
+        "blank_text",
+        assistant([
+          { type: "step-start" },
+          { type: "text", text: " \n\t" },
+          { type: "data-context-usage" },
+        ]),
+      ],
+      [
+        "metadata_only",
+        assistant([{ type: "step-start" }, { type: "data-agent-heartbeat" }]),
+      ],
+      ["no_parts", assistant([])],
+      ["no_parts", [{ id: "missing-parts", role: "assistant" }]],
+      ["no_assistant", [user]],
+      [
+        "reasoning",
+        [
+          ...assistant([completedTool]),
+          user,
+          ...assistant([{ type: "reasoning", text: "PRIVATE" }]),
+        ],
+      ],
+    ])(
+      "reports one fixed %s shape for the final empty stop",
+      (shape, messages) => {
+        const result = finalize(messages);
+        expect(result).toEqual({ outcome: "terminal_empty", calls: [[shape]] });
+        expect(result.calls[0]).toHaveLength(1);
+      },
+    );
+
+    const restartable = {
+      type: "tool-save",
+      toolCallId: "restartable",
+      state: "input-streaming",
+      input: { path: "PRIVATE" },
+    };
+    const inputAvailable = {
+      type: "tool-run",
+      state: "input-available",
+      input: "PRIVATE",
+    };
+
+    // Without a step-start the diagnostic cannot place the final step.
+    it.each([
+      [
+        "input_streaming",
+        assistant([
+          { type: "reasoning", text: "PRIVATE" },
+          { type: "text", text: " " },
+          {
+            type: "tool-save",
+            toolCallId: "pending",
+            state: "input-streaming",
+          },
+        ]),
+      ],
+      [
+        // The first blocker wins over restartable input and later blockers.
+        "input_available",
+        assistant([
+          completedTool,
+          restartable,
+          inputAvailable,
+          { type: "tool-x", output: { executionOutcome: "unknown" } },
+        ]),
+      ],
+      [
+        "approval_requested",
+        assistant([
+          restartable,
+          { type: "tool-x", state: "approval-requested", input: "PRIVATE" },
+        ]),
+      ],
+      ["other_incomplete", assistant([{ type: "tool-x", input: "PRIVATE" }])],
+      [
+        "execution_unknown",
+        assistant([
+          completedTool,
+          {
+            type: "tool-x",
+            state: "output-available",
+            output: {
+              result: { executionOutcome: "unknown", data: "PRIVATE" },
+            },
+          },
+          inputAvailable,
+        ]),
+      ],
+      [
+        "restartable_input",
+        assistant([
+          completedTool,
+          restartable,
+          { type: "reasoning", text: "PRIVATE" },
+        ]),
+      ],
+      [
+        "completed_only",
+        assistant([
+          completedTool,
+          {
+            type: "tool-x",
+            state: "output-error",
+            input: "PRIVATE",
+            errorText: "PRIVATE",
+          },
+        ]),
+      ],
+      [
+        // Earlier turns cannot describe the final stop.
+        "completed_only",
+        [
+          ...assistant([inputAvailable, restartable]),
+          user,
+          ...assistant([completedTool]),
+        ],
+      ],
+      [
+        // A step-start on an earlier assistant does not describe this one.
+        "completed_only",
+        [
+          ...assistant([{ type: "step-start" }, completedTool]),
+          user,
+          ...assistant([completedTool]),
+        ],
+      ],
+    ])(
+      "adds the fixed %s tool state for a final tool stop",
+      (state, messages) => {
+        const result = finalize(messages);
+        expect(result).toEqual({
+          outcome: "terminal_empty",
+          calls: [["tool", state]],
+        });
+        // toEqual treats a trailing undefined as absent; pin the arity.
+        expect(result.calls[0]).toHaveLength(2);
+        expect(JSON.stringify(result.calls)).not.toContain("PRIVATE");
+      },
+    );
+
+    it.each([
+      [
+        "earlier completed tool, final reasoning-only step",
+        assistant([
+          { type: "step-start" },
+          completedTool,
+          { type: "step-start" },
+          { type: "reasoning", text: "PRIVATE" },
+        ]),
+        "completed_only",
+        false,
+      ],
+      [
+        "final completed tool",
+        assistant([
+          { type: "step-start" },
+          { type: "reasoning", text: "PRIVATE" },
+          { type: "step-start" },
+          completedTool,
+        ]),
+        "completed_only",
+        true,
+      ],
+      [
+        "final streaming tool after blank output",
+        assistant([
+          { type: "step-start" },
+          { type: "reasoning", text: "PRIVATE" },
+          { type: "text", text: " " },
+          {
+            type: "tool-save",
+            toolCallId: "pending",
+            state: "input-streaming",
+          },
+        ]),
+        "input_streaming",
+        true,
+      ],
+    ])(
+      "reports whether the last step has a tool for %s",
+      (_label, messages, state, lastStepHasTool) => {
+        const result = finalize(messages);
+        expect(result).toEqual({
+          outcome: "terminal_empty",
+          calls: [["tool", state, lastStepHasTool]],
+        });
+        expect(JSON.stringify(result.calls)).not.toContain("PRIVATE");
+      },
+    );
+
+    it.each([
+      [
+        "a bounded second stop after repeated completed tools",
+        assistant([{ type: "step-start" }, completedTool, completedTool]),
+        { finishContinuationAttempted: true },
+        "finish_continuation_limit",
+      ],
+      [
+        "a visible answer",
+        assistant([{ type: "text", text: "Done" }]),
+        {},
+        undefined,
+      ],
+      ["an aborted stop", assistant([]), { aborted: true }, undefined],
+      [
+        "a quiet non-stop finish",
+        assistant([{ type: "reasoning", text: "PRIVATE" }]),
+        { finishReason: "length" },
+        undefined,
+      ],
+    ])(
+      "stays silent and keeps the outcome for %s",
+      (_label, messages, options, outcome) => {
+        expect(finalize(messages, options)).toEqual({ outcome, calls: [] });
+      },
+    );
+
+    it("keeps terminal_empty when the diagnostic throws", () => {
+      const onTerminalEmpty = jest.fn(() => {
+        throw new Error("diagnostics unavailable");
+      });
+      expect(finalize(assistant([]), { onTerminalEmpty })).toEqual({
+        outcome: "terminal_empty",
+        calls: [["no_parts"]],
+      });
+    });
   });
 });
 
@@ -1165,6 +1544,7 @@ describe("provider recovery decisions", () => {
       has_step_boundary: true,
       uncertain_tool_outcome: false,
     });
+    expect("first_uncertain_tool_state_v1" in diagnostics).toBe(false);
     expect(JSON.stringify(diagnostics)).not.toContain("private");
   });
   it.each([
@@ -1172,6 +1552,7 @@ describe("provider recovery decisions", () => {
       "unconfirmed execution",
       { state: "input-available", input: "private input" },
       true,
+      "input_available",
     ],
     [
       "nested unknown execution despite an available result",
@@ -1180,28 +1561,86 @@ describe("provider recovery decisions", () => {
         output: { result: { executionOutcome: "unknown" } },
       },
       true,
+      "execution_unknown",
     ],
     [
       "confirmed execution",
       { state: "output-available", output: "private" },
       false,
+      undefined,
     ],
     [
       "interrupted input before execution",
       { state: "input-streaming", input: "private partial input" },
       false,
+      undefined,
     ],
-    ["incomplete tool identity", { state: "input-streaming" }, true],
-  ])("distinguishes %s in output diagnostics", (_name, tool, uncertain) => {
-    const diagnostics = getProviderOutputDiagnostics([
+    [
+      "incomplete tool identity",
+      { state: "input-streaming" },
+      true,
+      "input_streaming",
+    ],
+    [
+      "pending approval",
+      { state: "approval-requested", input: "private input" },
+      true,
+      "approval_requested",
+    ],
+    [
+      "untrusted state",
+      { state: "private-state", input: "private input" },
+      true,
+      "other_incomplete",
+    ],
+    ["missing state", { input: "private input" }, true, "other_incomplete"],
+  ])(
+    "distinguishes %s in output diagnostics",
+    (_name, tool, uncertain, firstUncertainState) => {
+      const parts = [
+        { type: "step-start" },
+        { type: "text", text: "private answer" },
+        { type: "tool-save", ...tool },
+      ];
+      const diagnostics = getProviderOutputDiagnostics(parts);
+      // Durable output and a step boundary alone cannot explain recovery safety.
+      expect(diagnostics.has_durable_output).toBe(true);
+      expect(diagnostics.has_step_boundary).toBe(true);
+      expect(diagnostics.uncertain_tool_outcome).toBe(uncertain);
+      expect(hasUncertainProviderToolOutcome(parts)).toBe(uncertain);
+      // The state names the blocker only when recovery is actually blocked.
+      expect("first_uncertain_tool_state_v1" in diagnostics).toBe(uncertain);
+      expect(diagnostics.first_uncertain_tool_state_v1).toBe(
+        firstUncertainState,
+      );
+      expect(JSON.stringify(diagnostics)).not.toContain("private");
+    },
+  );
+  it("reports the first blocking tool in output diagnostics order", () => {
+    const parts = [
       { type: "step-start" },
-      { type: "text", text: "private answer" },
-      { type: "tool-save", ...tool },
-    ]);
-    // Durable output and a step boundary alone cannot explain recovery safety.
-    expect(diagnostics.has_durable_output).toBe(true);
-    expect(diagnostics.has_step_boundary).toBe(true);
-    expect(diagnostics.uncertain_tool_outcome).toBe(uncertain);
+      { type: "tool-private-read", state: "output-available", output: "ok" },
+      {
+        type: "tool-private-write",
+        state: "input-streaming",
+        input: "private partial input",
+      },
+      {
+        type: "tool-private-save",
+        state: "input-available",
+        input: "private input",
+      },
+      {
+        type: "tool-private-run",
+        state: "output-available",
+        output: { executionOutcome: "unknown", detail: "private output" },
+      },
+    ];
+    const diagnostics = getProviderOutputDiagnostics(parts);
+    expect(diagnostics.uncertain_tool_outcome).toBe(true);
+    expect(hasUncertainProviderToolOutcome(parts)).toBe(true);
+    // Skips completed and restartable parts; a later unknown cannot override.
+    expect(diagnostics.first_uncertain_tool_state_v1).toBe("input_available");
     expect(JSON.stringify(diagnostics)).not.toContain("private");
   });
 });

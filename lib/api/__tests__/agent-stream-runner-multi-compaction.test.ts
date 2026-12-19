@@ -10,6 +10,7 @@ import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
 import { createProviderContentBlockedFinishReasonError } from "@/lib/utils/error-utils";
 import { createAgentRuntimeCheckpoint } from "@/lib/chat/agent-runtime-checkpoint";
 import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
+import { USAGE_BUDGET_FINISH_REASON } from "@/lib/chat/agent-budget-finish";
 import {
   AgentLongMemoryTelemetry,
   type AgentMemoryActivity,
@@ -52,6 +53,10 @@ jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
   hasSavedLoginRuntimeIsolation: () => mockTransitionEnabled,
 }));
 
+jest.mock("@/lib/chat/doom-loop-detection", () => ({
+  ...jest.requireActual("@/lib/chat/doom-loop-detection"),
+}));
+
 const mockStreamText = jest.fn();
 const mockLimitModelImageToolResults = jest.fn();
 const mockSummaryGenerateText = jest.fn();
@@ -65,6 +70,7 @@ const mockPruneToolOutputs = jest.fn((messages: UIMessage[]) => ({
   messages,
   prunedCount: 0,
 }));
+const mockPruneModelMessages = jest.fn();
 const mockLoadHistory = jest.fn();
 const mockSaveHistory = jest.fn();
 const mockNotesUpdate = jest.fn();
@@ -125,9 +131,10 @@ jest.mock("@/lib/api/chat-stream-helpers", () => ({
   runSummarizationStep: mockRunSummarizationStep,
 }));
 const mockGeneratePreparedRollingSummary = jest.fn();
-const mockGetPreparationPolicy = jest.fn();
-const mockGetPreparedCompactionVariant = jest.fn();
-const mockExposePreparedCompaction = jest.fn();
+const mockIsPreparedCompactionEnabled = jest.fn();
+const mockReportPreparedCompactionStart = jest.fn();
+const mockGetPreparedPromptVariant = jest.fn();
+const mockExposePreparedPrompt = jest.fn();
 const mockReportPreparedCompaction = jest.fn();
 jest.mock("@/lib/chat/summarization", () => ({
   compactModelMessagesInRun: mockCompactModelMessagesInRun,
@@ -140,12 +147,14 @@ jest.mock("@/lib/chat/summarization", () => ({
       .finishPreparedInRunCompaction(...args),
 }));
 jest.mock("@/lib/experiments/prepared-compaction", () => ({
-  getPreparationPolicy: (...args: unknown[]) =>
-    mockGetPreparationPolicy(...args),
-  getPreparedCompactionVariant: (...args: unknown[]) =>
-    mockGetPreparedCompactionVariant(...args),
-  exposePreparedCompaction: (...args: unknown[]) =>
-    mockExposePreparedCompaction(...args),
+  isPreparedCompactionEnabled: (...args: unknown[]) =>
+    mockIsPreparedCompactionEnabled(...args),
+  reportPreparedCompactionStart: (...args: unknown[]) =>
+    mockReportPreparedCompactionStart(...args),
+  getPreparedPromptVariant: (...args: unknown[]) =>
+    mockGetPreparedPromptVariant(...args),
+  exposePreparedPrompt: (...args: unknown[]) =>
+    mockExposePreparedPrompt(...args),
   reportPreparedCompaction: (...args: unknown[]) =>
     mockReportPreparedCompaction(...args),
 }));
@@ -170,10 +179,12 @@ jest.mock("@/lib/chat/compaction/prune-tool-outputs", () => ({
     messages,
   }),
   pruneToolOutputs: mockPruneToolOutputs,
-  pruneModelMessages: (messages: ModelMessage[]) => ({
-    messages,
-    prunedCount: 0,
-  }),
+  // Without an implementation the send keeps every tool output.
+  pruneModelMessages: (messages: ModelMessage[], ...rest: unknown[]) =>
+    mockPruneModelMessages(messages, ...rest) ?? {
+      messages,
+      prunedCount: 0,
+    },
   limitModelImageToolResults: (...args: unknown[]) =>
     mockLimitModelImageToolResults(...args),
 }));
@@ -207,7 +218,8 @@ jest.mock("@/lib/ai/tools/prompt-serialization", () => ({
   createPromptSerializationTools: () => ({}),
 }));
 jest.mock("@/lib/api/openrouter-metadata", () => ({
-  extractOpenRouterMetadata: () => ({}),
+  extractOpenRouterMetadata: jest.requireActual("@/lib/api/openrouter-metadata")
+    .extractOpenRouterMetadata,
   extractOpenRouterMetadataFromError: () => ({}),
   fetchOpenRouterGenerationMetadata: async () => ({}),
   mergeOpenRouterMetadata: () => ({}),
@@ -1779,6 +1791,739 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
+  const compactionBudget = (remainingPoints: number) => {
+    const { BudgetMonitor } = jest.requireActual("@/lib/chat/budget-monitor");
+    const { SummarizationTracker } = jest.requireActual(
+      "@/lib/api/chat-stream-helpers",
+    );
+    const { UsageTracker } = jest.requireActual("@/lib/usage-tracker");
+    const usageTracker = new UsageTracker();
+    const monitor = new BudgetMonitor(
+      {
+        monthlyLimitPoints: remainingPoints + 60,
+        monthlyRemainingAtStart: remainingPoints + 60,
+        monthlyResetTime: new Date("2026-12-31T00:00:00Z"),
+        extraUsageEnabledAtStart: false,
+        extraUsageHasBalanceAtStart: false,
+        extraUsageBalanceAtStart: 0,
+        extraUsageAutoReload: false,
+      },
+      { write: jest.fn() },
+      "pro",
+    );
+    // A previous step already cost 60 points. Do not charge it again
+    // when projecting spend that arrived after the check.
+    usageTracker.nonModelCost = 0.005;
+    monitor.checkAfterStep(usageTracker.computeCostDollars("test-model"));
+    // Hold request pricing fixed to isolate compaction spend from prompt shrinkage.
+    monitor.estimateModelRequestPoints = () => ({
+      inputPoints: 50,
+      outputPointsPerToken: 0.01,
+    });
+    return {
+      budgetMonitor: monitor,
+      usageTracker,
+      summarizationTracker: new SummarizationTracker(),
+      budgetFinish: { onExposed: jest.fn() },
+      limitWrapUp: createAgentLimitWrapUp({ onExposed: jest.fn() }),
+    };
+  };
+
+  describe("planned budget finish", () => {
+    const finishTools = {
+      run_terminal_cmd: {},
+      get_terminal_files: {},
+      wait_for_agents: {},
+    };
+    // One finish step prices at 50 + 8000 * 0.01 = 130 points.
+    const createFinishContext = (
+      overrides: Record<string, unknown>,
+      getHeadroom: () => unknown,
+    ) =>
+      createTestStreamContext({
+        tools: finishTools,
+        limitWrapUp: createAgentLimitWrapUp({ onExposed: jest.fn() }),
+        budgetMonitor: {
+          getStopHeadroom: getHeadroom,
+          estimateModelRequestPoints: () => ({
+            inputPoints: 50,
+            outputPointsPerToken: 0.01,
+          }),
+          checkAfterStep: () => ({ type: "continue" }),
+        },
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: () => 0,
+        },
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        ...overrides,
+      }) as any;
+    const headroom = (remainingPoints: number) => ({
+      remainingPoints,
+      recentStepCostPoints: 10,
+      nextStepCostPoints: 10,
+      usedPercent: 97,
+    });
+    const anyStopFires = async (stream: any) =>
+      (
+        await Promise.all(
+          stream.stopWhen.map((condition: any) => condition({ steps: [] })),
+        )
+      ).includes(true);
+
+    it("includes a late title charge before choosing more work or delivery", async () => {
+      // Work + delivery + report need 400 points. A title costs 30 of 410.
+      const budget = compactionBudget(410);
+      budget.usageTracker.addTitleGenerationCost(0.0025);
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({ tools: finishTools, ...budget }) as any,
+        initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: MAX_TOKENS_PAID,
+        }),
+      )) as any;
+      const step = await stream.prepareStep({
+        steps: [],
+        stepNumber: 1,
+        messages: stream.messages,
+      });
+      expect(step.activeTools).toEqual(["get_terminal_files"]);
+      expect(budget.budgetMonitor.getStopHeadroom().remainingPoints).toBe(410);
+    });
+
+    it.each([
+      ["ordinary work", 0.0005, undefined, undefined],
+      ["file delivery", 0.0025, "delivery", 8000],
+      ["a tool-free report", 0.0275, "final", 1400],
+      ["a local handoff", 0.03, "pause", 0],
+    ] as const)(
+      "switches to %s after a charge during ordinary preparation",
+      async (_case, cost, phase, cap) => {
+        // At 410 points the forecast admits ordinary work (400 required).
+        const budget = compactionBudget(410);
+        const checkpoint = {
+          takeNotice: () => "Keep doing useful work.",
+          recordExposure: jest.fn(),
+        };
+        const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: MAX_TOKENS_PAID,
+        });
+        const stream = (await createAgentStream(
+          "test-model",
+          createTestStreamContext({
+            ...budget,
+            tools: finishTools,
+            runtimeCheckpoint: checkpoint,
+            getBrowserHandoffNotes: async () => {
+              budget.usageTracker.addTitleGenerationCost(cost);
+              return [];
+            },
+          }) as any,
+          state,
+        )) as any;
+        const preparation = stream.prepareStep({
+          steps: [],
+          stepNumber: 1,
+          messages: stream.messages,
+        });
+        if (phase === "pause") {
+          await expect(preparation).rejects.toMatchObject({
+            name: "AbortError",
+          });
+          expect(state.budgetFinishReason).toBe("usage");
+          expect(budget.budgetFinish.onExposed).not.toHaveBeenCalled();
+          return;
+        }
+        const step = await preparation;
+        expect(step.maxOutputTokens).toBe(cap);
+        expect(step.toolChoice).toBe(phase === "final" ? "none" : undefined);
+        expect(budget.budgetFinish.onExposed).not.toHaveBeenCalled();
+        stream.experimental_onStepStart({ model: { modelId: "test-model" } });
+        if (!phase) {
+          expect(step.activeTools ?? Object.keys(finishTools)).toContain(
+            "run_terminal_cmd",
+          );
+          expect(step.messages.at(-1).content).toBe(checkpoint.takeNotice());
+          expect(checkpoint.recordExposure).toHaveBeenCalledTimes(1);
+          expect(budget.budgetFinish.onExposed).not.toHaveBeenCalled();
+          return;
+        }
+        expect(step.activeTools).toEqual(
+          phase === "final" ? [] : ["get_terminal_files"],
+        );
+        expect(step.messages.at(-1).content).toContain(
+          `<agent_budget_finish phase="${phase}">`,
+        );
+        expect(JSON.stringify(step.messages)).not.toContain(
+          checkpoint.takeNotice(),
+        );
+        expect(checkpoint.recordExposure).not.toHaveBeenCalled();
+        expect(budget.budgetFinish.onExposed).toHaveBeenCalledWith({
+          phase,
+          reason: "usage",
+        });
+        expect(await anyStopFires(stream)).toBe(phase === "final");
+      },
+    );
+
+    it("counts title and runtime costs accrued during preparation without compaction", async () => {
+      const budget = compactionBudget(140);
+      let runtimeStarted = false;
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          ...budget,
+          tools: finishTools,
+          getBrowserHandoffNotes: async () => {
+            budget.usageTracker.addTitleGenerationCost(0.0025);
+            runtimeStarted = true;
+            return [];
+          },
+          getSandboxCostDollars: async () => (runtimeStarted ? 0.001 : 0),
+          getTriggerRunCostDollars: () => (runtimeStarted ? 0.0015 : 0),
+        }) as any,
+        initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: MAX_TOKENS_PAID,
+        }),
+      )) as any;
+      const step = await stream.prepareStep({
+        steps: [],
+        stepNumber: 1,
+        messages: stream.messages,
+      });
+      // 140 less 30 for the title and 30 for runtime leaves 80.
+      expect(step).toMatchObject({ toolChoice: "none", maxOutputTokens: 1400 });
+      expect(budget.budgetMonitor.getStopHeadroom().remainingPoints).toBe(140);
+    });
+
+    it.each([
+      ["switches from work to delivery", 410, 0.0025, 8000, "delivery"],
+      ["switches from work to a short final", 410, 0.0275, 1400, "final"],
+      ["shrinks the report", 110, 0.0025, 1400, "final"],
+      ["pauses before dispatch", 110, 0.005, 0, "final"],
+      [
+        "keeps a report in reserve during delivery",
+        330,
+        0.005,
+        5800,
+        "delivery",
+      ],
+    ] as const)(
+      "%s when same-step compaction spends the reserve",
+      async (_case, remainingPoints, cost, limit, phase) => {
+        const budget = compactionBudget(remainingPoints);
+        const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: MAX_TOKENS_PAID,
+        });
+        state.lastStepInputTokens = MAX_TOKENS_PAID;
+        mockCompactModelMessagesInRun.mockResolvedValueOnce({
+          summaryMessage: uiMessage("summary", "Retain this progress"),
+          summaryText: "Retain this progress",
+          summarizationUsage: { inputTokens: 100, outputTokens: 20, cost },
+          userMessageContextTokens: 0,
+        });
+        const stream = (await createAgentStream(
+          "test-model",
+          createTestStreamContext({ tools: finishTools, ...budget }) as any,
+          state,
+        )) as any;
+        const step = stream.prepareStep({
+          steps: [{ toolResults: [] }],
+          stepNumber: 1,
+          messages: [
+            { role: "user", content: "Earlier content ".repeat(12000) },
+          ],
+        });
+        if (limit === 0) {
+          await expect(step).rejects.toMatchObject({ name: "AbortError" });
+          expect(stream.abortSignal.aborted).toBe(true);
+          expect(state.budgetFinishReason).toBe("usage");
+          expect(state.stoppedDueToBudgetExhaustion).toBe(false);
+        } else {
+          const prepared = await step;
+          expect(JSON.stringify(prepared.messages)).toContain(
+            "Retain this progress",
+          );
+          expect(prepared.maxOutputTokens).toBe(limit);
+          expect(prepared.activeTools).toEqual(
+            phase === "delivery" ? ["get_terminal_files"] : [],
+          );
+          if (phase === "final") expect(prepared.toolChoice).toBe("none");
+        }
+        expect(
+          budget.usageTracker.computeCostDollars("test-model"),
+        ).toBeCloseTo(0.005 + cost, 8);
+        expect(budget.budgetMonitor.getStopHeadroom().remainingPoints).toBe(
+          remainingPoints,
+        );
+        expect(budget.budgetFinish.onExposed).not.toHaveBeenCalled();
+      },
+    );
+
+    it("reserves the first Max image step at the price of the vision model it dispatches", async () => {
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      const visionModel = "model-grok-4.6-bedrock";
+      // Another working step and two finish steps fit only at text rates.
+      const ctx = createFinishContext(
+        {
+          trackedProvider: {
+            languageModel: (modelId: string) => ({ modelId }),
+          },
+          selectedModelOverride: "hackerai-max",
+          budgetFinish: { onExposed: jest.fn() },
+        },
+        () => headroom(250),
+      );
+      const price = jest.fn(({ modelName }: { modelName: string }) => ({
+        inputPoints: modelName === visionModel ? 90 : 10,
+        outputPointsPerToken: 0.01,
+      }));
+      ctx.budgetMonitor.estimateModelRequestPoints = price;
+      const stream = (await createAgentStream(
+        "model-ergo-1.0-bedrock",
+        ctx,
+        state,
+      )) as any;
+      const step = await stream.prepareStep({
+        steps: [
+          {
+            toolResults: [
+              {
+                toolName: "file",
+                output: {
+                  action: "view",
+                  kind: "image",
+                  mediaType: "image/png",
+                },
+              },
+            ],
+          },
+        ],
+        stepNumber: 1,
+        messages: stream.messages,
+      });
+      expect(step.model.modelId).toBe(visionModel);
+      expect(price).toHaveBeenCalledWith(
+        expect.objectContaining({ modelName: step.model.modelId }),
+      );
+      expect(step).toMatchObject({ activeTools: [], toolChoice: "none" });
+    });
+
+    it.each(["ordinary", "compacted"])(
+      "keeps a repeatedly malformed tool excluded for one %s request",
+      async (kind) => {
+        const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: MAX_TOKENS_PAID,
+        });
+        const compact = kind === "compacted";
+        if (compact) {
+          state.lastStepInputTokens = MAX_TOKENS_PAID;
+          mockCompactModelMessagesInRun.mockResolvedValueOnce({
+            summaryMessage: uiMessage("summary", "Retain this progress"),
+            summaryText: "Retain this progress",
+            summarizationUsage: {
+              inputTokens: 100,
+              outputTokens: 20,
+              cost: 0.0025,
+            },
+            userMessageContextTokens: 0,
+          });
+        }
+        const onAgentGuardrail = jest.fn();
+        const stream = (await createAgentStream(
+          "test-model",
+          createTestStreamContext({
+            ...compactionBudget(10_000),
+            tools: finishTools,
+            onAgentGuardrail,
+          }) as any,
+          state,
+        )) as any;
+        const empty = {
+          toolCalls: [{ toolName: "run_terminal_cmd", input: {} }],
+        };
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+          const restricted = await stream.prepareStep({
+            steps: [empty, empty],
+            stepNumber: 2,
+            messages: compact
+              ? [{ role: "user", content: "Earlier content ".repeat(12000) }]
+              : stream.messages,
+          });
+          const text = JSON.stringify(restricted.messages);
+          if (compact) expect(text).toContain("Retain this progress");
+          expect(text).toContain("[COMMAND SKIPPED]");
+          expect(restricted.activeTools).toContain("get_terminal_files");
+          expect(restricted.activeTools).not.toContain("run_terminal_cmd");
+          expect(onAgentGuardrail).toHaveBeenCalledWith(
+            expect.objectContaining({
+              action: "exclude",
+              tool_names: ["run_terminal_cmd"],
+            }),
+          );
+          expect(warn).toHaveBeenCalledWith(
+            expect.any(String),
+            expect.objectContaining({
+              event: "doom_loop_tool_exclusion_recovery",
+              excludedTools: ["run_terminal_cmd"],
+            }),
+          );
+        } finally {
+          warn.mockRestore();
+        }
+        const recovered = await stream.prepareStep({
+          steps: [empty, empty, { toolCalls: [] }],
+          stepNumber: 3,
+          messages: stream.messages,
+        });
+        expect(recovered.activeTools ?? Object.keys(finishTools)).toContain(
+          "run_terminal_cmd",
+        );
+      },
+    );
+
+    it.each(["durable summary", "preparation fallback"])(
+      "never restores an excluded delivery tool on a late finish during %s",
+      async (path) => {
+        const budget = compactionBudget(410);
+        const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: MAX_TOKENS_PAID,
+        });
+        const stream = (await createAgentStream(
+          "test-model",
+          createTestStreamContext({
+            ...budget,
+            tools: finishTools,
+            getBrowserHandoffNotes: async () => {
+              budget.usageTracker.addTitleGenerationCost(0.0025);
+              return [];
+            },
+          }) as any,
+          state,
+        )) as any;
+        // Inject a delivery exclusion at the detector boundary. The live
+        // malformed-input rules currently target other tools.
+        const detector = jest
+          .spyOn(
+            jest.requireMock<typeof import("@/lib/chat/doom-loop-detection")>(
+              "@/lib/chat/doom-loop-detection",
+            ),
+            "detectDoomLoop",
+          )
+          .mockReturnValueOnce({
+            severity: "warning",
+            reason: "repeated_tool_call",
+            toolNames: ["get_terminal_files"],
+            consecutiveCount: 3,
+            activeToolExclusions: ["get_terminal_files"],
+          });
+        const error = jest.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          const failure = new Error("injected preparation failure");
+          if (path === "preparation fallback") {
+            mockPruneToolOutputs.mockImplementationOnce(() => {
+              throw failure;
+            });
+          } else {
+            mockRunSummarizationStep.mockResolvedValueOnce({
+              summarizationAttempted: true,
+              needsSummarization: true,
+              summarizedMessages: [uiMessage("summary", "Preserve progress")],
+              summarizationUsage: {
+                inputTokens: 10,
+                outputTokens: 2,
+                cost: 0.0001,
+              },
+            });
+          }
+          const step = await stream.prepareStep({
+            steps: [],
+            stepNumber: 0,
+            messages: stream.messages,
+          });
+          if (path === "preparation fallback") {
+            expect(error).toHaveBeenCalledWith(expect.any(String), failure);
+          } else {
+            expect(JSON.stringify(step.messages)).toContain(
+              "Preserve progress",
+            );
+          }
+          expect(step).toMatchObject({
+            activeTools: [],
+            toolChoice: "none",
+            maxOutputTokens: 8000,
+          });
+          expect(step.messages.at(-1).content).toContain(
+            '<agent_budget_finish phase="final">',
+          );
+        } finally {
+          error.mockRestore();
+          detector.mockRestore();
+        }
+      },
+    );
+
+    it("delivers files, then ends with a tool-free usage report that reads as neither exhausted nor complete", async () => {
+      const onExposed = jest.fn();
+      let budget: unknown;
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      state.agentStepCount = 10;
+      const stream = (await createAgentStream(
+        "test-model",
+        createFinishContext({ budgetFinish: { onExposed } }, () => budget),
+        state,
+      )) as any;
+      const step = { steps: [], stepNumber: 0, messages: stream.messages };
+      const working = await stream.prepareStep(step);
+      expect(working.maxOutputTokens).toBeUndefined();
+
+      // Room for delivery and a final report (325), not another work step too.
+      budget = headroom(330);
+      const delivery = await stream.prepareStep(step);
+      expect(delivery.activeTools).toEqual(["get_terminal_files"]);
+      expect(delivery.toolChoice).toBeUndefined();
+      expect(delivery.maxOutputTokens).toBe(8_000);
+      // Only a trailing request message is added: the cached prefix is intact.
+      expect(delivery.system).toBe(working.system);
+      expect(delivery.messages.slice(0, -1)).toEqual(working.messages);
+      expect(delivery.messages.at(-1).content).toContain(
+        '<agent_budget_finish phase="delivery">',
+      );
+      expect(onExposed).not.toHaveBeenCalled();
+      stream.experimental_onStepStart({ model: { modelId: "test-model" } });
+      expect(onExposed).toHaveBeenCalledWith({
+        phase: "delivery",
+        reason: "usage",
+      });
+      expect(await anyStopFires(stream)).toBe(false);
+      await stream.onStepFinish({
+        response: { modelId: "test-model" },
+        text: "",
+        content: [],
+        toolCalls: [{ toolName: "get_terminal_files", toolCallId: "files" }],
+        finishReason: "tool-calls",
+      });
+
+      // A cheap delivery step must not reopen work the model was told is over.
+      budget = headroom(1_000_000);
+      const reply: ModelMessage = { role: "assistant", content: "Delivered." };
+      const final = await stream.prepareStep({
+        ...step,
+        stepNumber: 1,
+        messages: [...stream.messages, reply],
+      });
+      expect(final.activeTools).toEqual([]);
+      expect(final.toolChoice).toBe("none");
+      expect(final.maxOutputTokens).toBe(8_000);
+      expect(final.messages.at(-1).content).toContain(
+        '<agent_budget_finish phase="final">',
+      );
+      // The delivery instruction was request-only, never kept in history.
+      expect(JSON.stringify(final.messages)).not.toContain('phase="delivery"');
+      stream.experimental_onStepStart({ model: { modelId: "test-model" } });
+      expect(onExposed).toHaveBeenCalledTimes(1);
+
+      // A provider that ignores toolChoice still cannot start another step.
+      expect(await anyStopFires(stream)).toBe(true);
+      await stream.onStepFinish({
+        response: { modelId: "test-model" },
+        text: "Done, blocked and next steps.",
+        content: [],
+        toolCalls: [{ toolName: "run_terminal_cmd", toolCallId: "late" }],
+        finishReason: "tool-calls",
+      });
+      await stream.onFinish({
+        finishReason: "tool-calls",
+        usage: {},
+        response: { modelId: "test-model" },
+      });
+      expect(state.budgetFinishReason).toBe("usage");
+      expect(state.streamFinishReason).toBe(USAGE_BUDGET_FINISH_REASON);
+      expect(state.stoppedDueToStepLimit).toBe(false);
+      expect(state.stoppedDueToBudgetExhaustion).toBe(false);
+    });
+
+    it("keeps a step-limit final across a replacement stream and a failed preparation", async () => {
+      const onExposed = jest.fn(() => {
+        throw new Error("telemetry down");
+      });
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      state.agentStepCount = 499;
+      const context = createFinishContext(
+        { budgetFinish: { onExposed } },
+        () => undefined,
+      );
+      const stream = (await createAgentStream(
+        "test-model",
+        context,
+        state,
+      )) as any;
+      const first = await stream.prepareStep({
+        steps: [],
+        stepNumber: 0,
+        messages: stream.messages,
+      });
+      expect(first).toEqual(
+        expect.objectContaining({ activeTools: [], toolChoice: "none" }),
+      );
+      // Failing telemetry never blocks the step.
+      expect(() =>
+        stream.experimental_onStepStart({ model: { modelId: "test-model" } }),
+      ).not.toThrow();
+      expect(onExposed).toHaveBeenCalledWith({
+        phase: "final",
+        reason: "step",
+      });
+      expect(state.budgetFinishReason).toBe("step");
+
+      // The provider failed; its replacement goes straight to the final report.
+      const replacement = (await createAgentStream(
+        "test-model",
+        context,
+        state,
+      )) as any;
+      const errorSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => undefined);
+      try {
+        mockPruneToolOutputs.mockImplementationOnce(() => {
+          throw new Error("transient prepare failure");
+        });
+        const fallback = await replacement.prepareStep({
+          steps: [],
+          stepNumber: 0,
+          messages: replacement.messages,
+        });
+        // Without activeTools the SDK would fall back to the stream's tools.
+        expect(fallback.activeTools).toEqual([]);
+        expect(fallback.toolChoice).toBe("none");
+        expect(fallback.maxOutputTokens).toBe(8_000);
+        expect(fallback.messages.at(-1).content).toContain(
+          '<agent_budget_finish phase="final">',
+        );
+      } finally {
+        errorSpy.mockRestore();
+      }
+      replacement.experimental_onStepStart({
+        model: { modelId: "test-model" },
+      });
+      expect(onExposed).toHaveBeenCalledTimes(1);
+      await replacement.onStepFinish({
+        response: { modelId: "test-model" },
+        text: "Report.",
+        content: [],
+        finishReason: "stop",
+      });
+      // A step-limit final keeps its truthful step-limit attribution.
+      expect(state.stoppedDueToStepLimit).toBe(true);
+    });
+
+    it("lets a waiting parent call wait_for_agents before its latched final", async () => {
+      const onExposed = jest.fn();
+      const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      });
+      state.agentStepCount = 20;
+      state.budgetFinishReason = "usage";
+      const stream = (await createAgentStream(
+        "test-model",
+        createFinishContext(
+          {
+            budgetFinish: { onExposed },
+            subagentCompletionGate: {
+              getState: jest.fn(async () => ({
+                activeCount: 1,
+                unconsumedSubagentIds: [],
+              })),
+              markInjected: jest.fn(async () => undefined),
+              markConsumed: jest.fn(async () => undefined),
+            },
+          },
+          () => headroom(1),
+        ),
+        state,
+      )) as any;
+      const gated = await stream.prepareStep({
+        steps: [],
+        stepNumber: 0,
+        messages: stream.messages,
+      });
+      expect(gated.toolChoice).toEqual({
+        type: "tool",
+        toolName: "wait_for_agents",
+      });
+      expect(gated.maxOutputTokens).toBeUndefined();
+      expect(JSON.stringify(gated.messages)).not.toContain(
+        "<agent_budget_finish",
+      );
+      stream.experimental_onStepStart({ model: { modelId: "test-model" } });
+      expect(await anyStopFires(stream)).toBe(false);
+      expect(onExposed).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["control without budgetFinish", false, true, "agent"],
+      ["a goal run without the wrap-up", true, false, "agent"],
+      ["Ask", true, true, "ask"],
+    ] as const)(
+      "leaves %s unchanged near both limits",
+      async (_label, withBudgetFinish, withWrapUp, mode) => {
+        const onExposed = jest.fn();
+        const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: 128000,
+        });
+        state.agentStepCount = 499;
+        const stream = (await createAgentStream(
+          "test-model",
+          createFinishContext(
+            {
+              mode,
+              ...(withBudgetFinish ? { budgetFinish: { onExposed } } : {}),
+              ...(withWrapUp ? {} : { limitWrapUp: undefined }),
+            },
+            () => headroom(1),
+          ),
+          state,
+        )) as any;
+        const prepared = await stream.prepareStep({
+          steps: [],
+          stepNumber: 0,
+          messages: stream.messages,
+        });
+        // Control keeps HAC-265's text-only last step with its usual tools.
+        expect(prepared.toolChoice).toBe(
+          mode === "agent" && withWrapUp ? "none" : undefined,
+        );
+        expect(prepared.activeTools).not.toEqual([]);
+        expect(prepared.maxOutputTokens).toBeUndefined();
+        expect(JSON.stringify(prepared.messages)).not.toContain(
+          "<agent_budget_finish",
+        );
+        stream.experimental_onStepStart({ model: { modelId: "test-model" } });
+        expect(onExposed).not.toHaveBeenCalled();
+        expect(state.budgetFinishReason).toBeUndefined();
+      },
+    );
+  });
+
   it("wraps up after an exposed runtime checkpoint and then suppresses it", async () => {
     const onRuntimeExposed = jest.fn();
     const onWrapUpExposed = jest.fn();
@@ -2336,6 +3081,9 @@ describe("createAgentStream repeated compaction", () => {
               sourceUiMessages: [saved],
             }),
           );
+          // Request-size recovery keeps the default checkpoint instruction.
+          for (const [options] of mockCompactModelMessagesInRun.mock.calls)
+            expect(options).not.toHaveProperty("foregroundPromptExperiment");
           const next: ModelMessage = {
             role: "assistant",
             content: "new verification after recovery",
@@ -2520,7 +3268,7 @@ describe("createAgentStream repeated compaction", () => {
         usedTokens: 4000,
         maxTokens: 128000,
       });
-      const start = async () => {
+      const start = async (overrides: Record<string, unknown> = {}) => {
         const stream = (await createAgentStream(
           modelName,
           createTestStreamContext({
@@ -2542,6 +3290,7 @@ describe("createAgentStream repeated compaction", () => {
               recordSummarization: jest.fn(),
               recordSummarizationUsage: jest.fn(),
             },
+            ...overrides,
           }) as any,
           state,
         )) as any;
@@ -2555,19 +3304,38 @@ describe("createAgentStream repeated compaction", () => {
           model: prepared.model ?? stream.model,
         });
         return (prepared.model ?? stream.model).doStream({
+          maxOutputTokens: prepared.maxOutputTokens,
           prompt: [
             { role: "system", content: "system" },
             { role: "user", content: [{ type: "text", text: raw[0].content }] },
           ],
         });
       };
-      return { sample, samples, start, rejected };
+      return { sample, samples, start, rejected, doStream };
     };
 
     afterEach(() => {
       jest
         .mocked(require("ai").wrapLanguageModel)
         .mockImplementation(({ model }: any) => model);
+    });
+
+    it("prices the shorter provider retry after paying for its summary", async () => {
+      const { start, doStream } = setup("test-model");
+      mockCompactModelMessagesInRun.mockResolvedValueOnce({
+        summaryMessage: uiMessage("summary", "Saved progress"),
+        summarizationUsage: {
+          inputTokens: 100,
+          outputTokens: 20,
+          cost: 0.0025,
+        },
+      });
+      const budget = compactionBudget(140);
+      budget.usageTracker.addTitleGenerationCost(0.0025);
+      await start(budget);
+      expect(
+        doStream.mock.calls.map(([request]) => request.maxOutputTokens),
+      ).toEqual([3800, 1400]);
     });
 
     it("distinguishes pending stages and receipts, then ignores a late transcript completion", async () => {
@@ -2948,6 +3716,64 @@ describe("createAgentStream repeated compaction", () => {
     expect(state.ctxUsage.maxTokens).toBe(MAX_TOKENS_PAID);
   });
 
+  it("keeps the exact unpruned startup estimate for history replay", async () => {
+    mockGetProviderPromptPressure.mockReturnValue(null);
+    mockHistoryFlag.mockResolvedValue(true);
+    const threshold = getSummarizationThresholdTokens(MAX_TOKENS_PAID);
+    const large = " ordinary".repeat(threshold + 10_000);
+    mockRunSummarizationStep.mockResolvedValue({
+      summarizationAttempted: true,
+      needsSummarization: true,
+      summarizedMessages: [
+        uiMessage(
+          "checkpoint",
+          "<context_summary>Verified checkpoint</context_summary>",
+        ),
+      ],
+      summarizationUsage: {},
+    });
+    const state = initAgentStreamState(
+      [uiMessage("old", large), uiMessage("new", "Next question")],
+      { usedTokens: 100, maxTokens: MAX_TOKENS_PAID },
+    );
+    const stream = (await createAgentStream(
+      "model-deepseek-v4-flash-0731",
+      createTestStreamContext({
+        trackedProvider: {
+          languageModel: () => ({ modelId: "deepseek/deepseek-v4-unverified" }),
+        },
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSummarization: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    const prepared = await stream.prepareStep({
+      steps: [],
+      stepNumber: 0,
+      messages: stream.messages,
+    });
+
+    const options = mockRunSummarizationStep.mock.calls[0][0];
+    expect(options.preparedInputTokensAuthoritative).toBe(false);
+    const [, event] = jest
+      .mocked(phLogger.event)
+      .mock.calls.find(([name]) => name === "agent_startup_summary_gate")!;
+    expect(event).toMatchObject({
+      history_replay: true,
+      projection_authoritative: false,
+      pruned_tool_output_count: 0,
+      gate_would_skip: false,
+      initial_input_tokens: options.preparedInputTokens,
+    });
+    expect(options.preparedInputTokens).toBeGreaterThan(threshold);
+    expect(JSON.stringify(prepared.messages)).toContain("Verified checkpoint");
+  });
+
   it.each(["hackerai-max", "hackerai-pro"] as const)(
     "compacts a new oversized tool result after small input for %s",
     async (selection) => {
@@ -3134,6 +3960,7 @@ describe("createAgentStream repeated compaction", () => {
     const createRouteAwareStream = async (
       original: UIMessage[],
       summarizationCount = 0,
+      extraContext: Record<string, unknown> = {},
     ) => {
       const state = initAgentStreamState(original, {
         usedTokens: 100,
@@ -3153,7 +3980,9 @@ describe("createAgentStream repeated compaction", () => {
           summarizationTracker: {
             hasSummarized: summarizationCount > 0,
             summarizationCount,
+            recordSummarization: jest.fn(),
           },
+          ...extraContext,
         }) as any,
         state,
       )) as any;
@@ -3207,6 +4036,7 @@ describe("createAgentStream repeated compaction", () => {
 
     afterEach(() => {
       warn.mockRestore();
+      mockPruneModelMessages.mockReset();
     });
 
     it("bounds one failed compaction for annotation growth that cannot fit and explains the guard", async () => {
@@ -3328,6 +4158,13 @@ describe("createAgentStream repeated compaction", () => {
       const durableInput =
         mockRunSummarizationStep.mock.calls[0][0].preparedInputTokens;
       expect(Number.isSafeInteger(durableInput)).toBe(true);
+      // Unprunable oversized history: the authoritative projection still
+      // demands a summary, and the unchanged final guard still stops it.
+      expect(
+        mockRunSummarizationStep.mock.calls[0][0]
+          .preparedInputTokensAuthoritative,
+      ).toBe(true);
+      expect(durableInput).toBeGreaterThan(threshold);
       expect(state.finalMessages).toEqual(original);
       const [warning] = budgetWarnings();
       expect(warning).toMatchObject({
@@ -3349,6 +4186,291 @@ describe("createAgentStream repeated compaction", () => {
       expect(warning).not.toHaveProperty(
         "context_budget_annotation_image_url_chars",
       );
+    });
+
+    it("gates the startup summary on the pruned ordinary send and records one bounded comparison", async () => {
+      const startupGateEvents = () =>
+        jest
+          .mocked(phLogger.event)
+          .mock.calls.filter(([name]) => name === "agent_startup_summary_gate")
+          .map(([, properties]) => properties);
+      const toolStep = (id: string, output: string) => [
+        { type: "step-start" as const },
+        {
+          type: "tool-run_terminal_cmd" as const,
+          toolCallId: id,
+          state: "output-available" as const,
+          input: { command: `scan ${id}` },
+          output: { stdout: output },
+        },
+      ];
+      // Tool-heavy history: ~310K unpruned tokens, ~85K once the ordinary send
+      // prunes the three oldest outputs.
+      const original = [
+        uiMessage("request", "Scan the synthetic fixture"),
+        {
+          id: "work",
+          role: "assistant",
+          parts: [
+            ...Array.from({ length: 4 }, (_, n) =>
+              toolStep(
+                `old-${n}`,
+                `OLD_SCAN_${n}${" ordinary".repeat(75_000)}`,
+              ),
+            ).flat(),
+            ...toolStep("recent", `RECENT_SCAN${" ordinary".repeat(10_000)}`),
+          ],
+        } as UIMessage,
+      ];
+      const convert = jest.mocked(require("ai").convertToModelMessages);
+      const previousConvert = convert.getMockImplementation();
+      convert.mockImplementation(
+        jest.requireActual("ai").convertToModelMessages,
+      );
+      mockPruneModelMessages.mockImplementation(
+        jest.requireActual("@/lib/chat/compaction/prune-tool-outputs")
+          .pruneModelMessages,
+      );
+      try {
+        const { state, stream } = await createRouteAwareStream(original);
+        const prepared = await stream.prepareStep({
+          steps: [],
+          stepNumber: 0,
+          messages: stream.messages,
+        });
+
+        expect(mockRunSummarizationStep).toHaveBeenCalledTimes(1);
+        const options = mockRunSummarizationStep.mock.calls[0][0];
+        expect(options.preparedInputTokensAuthoritative).toBe(true);
+        expect(options.preparedInputTokens).toBeLessThanOrEqual(threshold);
+        // The skipped summary sends the same pruned projection that was gated.
+        const sent = JSON.stringify(prepared.messages);
+        expect(sent).toContain("RECENT_SCAN");
+        expect(sent).not.toContain("OLD_SCAN_0");
+
+        const [event] = startupGateEvents();
+        expect(event).toEqual({
+          userId: "user",
+          chat_id: "chat",
+          run_id: undefined,
+          initial_input_tokens: expect.any(Number),
+          projected_input_tokens: options.preparedInputTokens,
+          threshold_tokens: threshold,
+          initial_reason_band: "over_lt_1_5x",
+          projected_reason_band: "within",
+          startup_guard_input_tokens: expect.any(Number),
+          pruned_tool_output_count: 3,
+          history_replay: false,
+          provider_pressure: false,
+          projection_authoritative: true,
+          gate_would_skip: true,
+          $process_person_profile: false,
+        });
+        expect(event!.initial_input_tokens).toBeGreaterThan(threshold);
+        expect(event!.startup_guard_input_tokens).toBeLessThanOrEqual(
+          threshold,
+        );
+        expect(JSON.stringify(event)).not.toMatch(/SCAN|scan|fixture/);
+
+        // A provider retry in the same run checks again but does not record
+        // a second comparison.
+        const retry = (await createAgentStream(
+          "test-model",
+          createTestStreamContext({
+            agentModelContextEnabled: true,
+            trackedProvider: {
+              languageModel: () => ({ modelId: "synthetic/provider-model" }),
+            },
+            usageTracker: {
+              setAuthoritativeModelCostForStep: jest.fn(),
+              computeCostDollars: () => 0,
+            },
+            summarizationTracker: {
+              hasSummarized: false,
+              summarizationCount: 0,
+            },
+          }) as any,
+          state,
+        )) as any;
+        await retry.prepareStep({
+          steps: [],
+          stepNumber: 0,
+          messages: retry.messages,
+        });
+        expect(mockRunSummarizationStep).toHaveBeenCalledTimes(2);
+        expect(startupGateEvents()).toHaveLength(1);
+      } finally {
+        convert.mockImplementation(previousConvert);
+        mockPruneModelMessages.mockReset();
+      }
+    });
+
+    it("keeps a startup notice inside the durable-summary gate projection", async () => {
+      const toolStep = (id: string, output: string) => [
+        { type: "step-start" as const },
+        {
+          type: "tool-run_terminal_cmd" as const,
+          toolCallId: id,
+          state: "output-available" as const,
+          input: { command: `scan ${id}` },
+          output: { stdout: output },
+        },
+      ];
+      // The recent retained history is just under the summary threshold. The
+      // one-shot runtime notice then makes the actual first request exceed the
+      // threshold, which the old projection would have missed.
+      const original = [
+        uiMessage("request", "Scan the synthetic fixture"),
+        {
+          id: "work",
+          role: "assistant",
+          parts: [...toolStep("old", `OLD_SCAN${" ordinary".repeat(40_000)}`)],
+        } as UIMessage,
+        uiMessage("recent", `RECENT_SCAN${" ordinary".repeat(245_000)}`),
+      ];
+      const runtimeNotice = `runtime checkpoint${" ordinary".repeat(25_000)}`;
+      const checkpoint = {
+        takeNotice: jest.fn(() => runtimeNotice),
+        recordExposure: jest.fn(),
+      };
+      mockPruneModelMessages.mockImplementation(
+        jest.requireActual("@/lib/chat/compaction/prune-tool-outputs")
+          .pruneModelMessages,
+      );
+      mockRunSummarizationStep.mockResolvedValue({
+        summarizationAttempted: true,
+        needsSummarization: true,
+        summarizedMessages: [
+          uiMessage(
+            "checkpoint",
+            "<context_summary>Keep the verified checkpoint</context_summary>",
+          ),
+        ],
+        summarizationUsage: {},
+      });
+
+      try {
+        const { stream } = await createRouteAwareStream(original, 0, {
+          runtimeCheckpoint: checkpoint,
+        });
+        const prepared = await stream.prepareStep({
+          steps: [],
+          stepNumber: 0,
+          messages: stream.messages,
+        });
+
+        const options = mockRunSummarizationStep.mock.calls[0][0];
+        expect(options.preparedInputTokensAuthoritative).toBe(true);
+        expect(options.preparedInputTokens).toBeGreaterThan(threshold);
+        expect(JSON.stringify(prepared.messages)).toContain(
+          "Keep the verified checkpoint",
+        );
+
+        const [, event] = jest
+          .mocked(phLogger.event)
+          .mock.calls.find(([name]) => name === "agent_startup_summary_gate")!;
+        expect(event).toMatchObject({
+          projection_authoritative: true,
+          gate_would_skip: false,
+        });
+        expect(event!.startup_guard_input_tokens).toBeGreaterThan(threshold);
+      } finally {
+        mockPruneModelMessages.mockReset();
+      }
+    });
+
+    it("does not grant startup projection authority to Ask", async () => {
+      const original = [
+        uiMessage(
+          "old",
+          `OLD_CONTEXT${" ordinary".repeat(threshold + 10_000)}`,
+        ),
+        uiMessage("new", "Continue"),
+      ];
+      mockPruneModelMessages.mockReturnValue({
+        messages: [{ role: "user", content: "Recent context" }],
+        prunedCount: 1,
+      });
+      const state = initAgentStreamState(original, {
+        usedTokens: 100,
+        maxTokens: MAX_TOKENS_FREE,
+      });
+      const stream = (await createAgentStream(
+        "ask-model-free",
+        createTestStreamContext({
+          mode: "ask",
+          subscription: "free",
+          trackedProvider: {
+            languageModel: () => ({ modelId: "ask-model-free" }),
+          },
+          usageTracker: {},
+          ctxMaxTokens: MAX_TOKENS_FREE,
+          summarizationTracker: {
+            hasSummarized: false,
+            summarizationCount: 0,
+          },
+        }) as any,
+        state,
+      )) as any;
+
+      await stream.prepareStep({
+        steps: [],
+        stepNumber: 0,
+        messages: stream.messages,
+      });
+
+      expect(mockRunSummarizationStep).toHaveBeenCalledTimes(1);
+      expect(mockRunSummarizationStep.mock.calls[0][0]).toMatchObject({
+        preparedInputTokens: undefined,
+        preparedInputTokensAuthoritative: false,
+      });
+    });
+
+    it("does not duplicate startup recovery or parent reminders", async () => {
+      const state = initAgentStreamState([uiMessage("initial", "Continue")], {
+        usedTokens: 100,
+        maxTokens: MAX_TOKENS_PAID,
+      });
+      state.pendingToolCycleRecovery = {
+        toolNames: ["run_terminal_cmd"],
+        repeatCount: 1,
+        cycleLength: 1,
+        confirmedNonExecution: true,
+        toolCallCount: 1,
+      };
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          tools: { wait_for_agents: {} },
+          usageTracker: {},
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+          subagentCompletionGate: {
+            getState: jest.fn(async () => ({
+              activeCount: 1,
+              unconsumedSubagentIds: [],
+            })),
+            markInjected: jest.fn(async () => undefined),
+            markConsumed: jest.fn(async () => undefined),
+          },
+        }) as any,
+        state,
+      )) as any;
+
+      const prepared = await stream.prepareStep({
+        steps: [],
+        stepNumber: 0,
+        messages: stream.messages,
+      });
+      const serialized = JSON.stringify(prepared.messages);
+
+      expect(serialized.match(/The same tool call was rejected/g)).toHaveLength(
+        1,
+      );
+      expect(
+        serialized.match(
+          /A delegated subagent is still active or has an unconsumed result/g,
+        ),
+      ).toHaveLength(1);
     });
 
     describe("paid Auto annotation growth", () => {
@@ -6209,6 +7331,148 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
+  it.each(["usage", "step", "unaffordable"] as const)(
+    "the real SDK cannot execute a disallowed tool or continue after the %s final request",
+    async (reason) => {
+      const sdk = jest.requireActual("ai");
+      const { WritableStream } = await import("node:stream/web");
+      const original = globalThis.WritableStream;
+      Object.defineProperty(globalThis, "WritableStream", {
+        configurable: true,
+        value: WritableStream,
+      });
+      try {
+        mockStreamText.mockImplementationOnce(sdk.streamText);
+        const state = initAgentStreamState(
+          [uiMessage("initial", "Prepare my file")],
+          {
+            usedTokens: 1_000,
+            maxTokens: 128_000,
+          },
+        );
+        // The step case can afford one delivery. The usage case has hundreds
+        // of steps left but cannot afford both another step and the report.
+        const delivery = reason === "step";
+        const unaffordable = reason === "unaffordable";
+        const onExposed = jest.fn();
+        state.agentStepCount = delivery ? 498 : 5;
+        const save = jest.fn(async () => ({ ok: true }));
+        const other = jest.fn(async () => ({ ok: true }));
+        const inputSchema = (await import("zod")).z.object({});
+        let attempts = 0;
+        const doStream = jest.fn(async () => {
+          attempts++;
+          const toolName =
+            delivery && attempts === 1 ? "get_terminal_files" : "other";
+          return {
+            stream: new ReadableStream({
+              start(controller) {
+                // A noncompliant model ignores the tool list and choice.
+                if (attempts <= 2)
+                  controller.enqueue({
+                    type: "tool-call",
+                    toolCallId: "call-" + attempts,
+                    toolName,
+                    input: "{}",
+                  });
+                controller.enqueue({
+                  type: "finish",
+                  finishReason: {
+                    unified: attempts <= 2 ? "tool-calls" : "stop",
+                  },
+                  usage: {
+                    inputTokens: { total: 10 },
+                    outputTokens: { total: 5 },
+                  },
+                });
+                controller.close();
+              },
+            }),
+          };
+        });
+        const stream = await createAgentStream(
+          "test-model",
+          createTestStreamContext({
+            trackedProvider: {
+              languageModel: () => ({
+                specificationVersion: "v3",
+                provider: "test",
+                modelId: "test-model",
+                supportedUrls: {},
+                doGenerate: jest.fn(),
+                doStream,
+              }),
+            },
+            tools: {
+              get_terminal_files: sdk.tool({ inputSchema, execute: save }),
+              other: sdk.tool({ inputSchema, execute: other }),
+            },
+            budgetMonitor: delivery
+              ? null
+              : {
+                  getStopHeadroom: () => ({
+                    remainingPoints: unaffordable ? 1 : 15,
+                    recentStepCostPoints: 10,
+                    usedPercent: 99,
+                  }),
+                  estimateModelRequestPoints: () => ({
+                    inputPoints: 3,
+                    outputPointsPerToken: 0.001,
+                  }),
+                  checkAfterStep: () => ({ type: "continue" }),
+                },
+            budgetFinish: { onExposed },
+            limitWrapUp: createAgentLimitWrapUp({ onExposed: jest.fn() }),
+            summarizationTracker: {
+              hasSummarized: false,
+              summarizationCount: 0,
+            },
+            usageTracker: {
+              accumulateStep: () => 0,
+              setAuthoritativeModelCostForStep: jest.fn(),
+              computeCostDollars: () => 0,
+            },
+          }) as any,
+          state,
+        );
+        const onFinish = jest.fn();
+        const reader = stream
+          .toUIMessageStream({
+            generateMessageId: () => "protected",
+            onFinish,
+          })
+          .getReader();
+        const chunks = [];
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          chunks.push(chunk.value.type);
+        }
+        expect(onFinish).toHaveBeenCalledTimes(1);
+        if (unaffordable) {
+          expect(chunks).toContain("abort");
+          expect(onFinish).toHaveBeenCalledWith(
+            expect.objectContaining({ isAborted: true }),
+          );
+        }
+        expect(other).not.toHaveBeenCalled();
+        expect(save).toHaveBeenCalledTimes(delivery ? 1 : 0);
+        expect(doStream).toHaveBeenCalledTimes(
+          unaffordable ? 0 : delivery ? 2 : 1,
+        );
+        expect(onExposed).toHaveBeenCalledTimes(unaffordable ? 0 : 1);
+        expect(state.budgetFinishReason).toBe(delivery ? "step" : "usage");
+        expect(state.stoppedDueToBudgetExhaustion).toBe(false);
+        if (unaffordable) expect(state.providerError).toBeUndefined();
+      } finally {
+        Object.defineProperty(globalThis, "WritableStream", {
+          configurable: true,
+          value: original,
+        });
+      }
+    },
+  );
+
   it.each([1, 3] as const)(
     "sends %i unannotated Inference steps then annotated baseline in a real SDK tool loop",
     async (generationStepLimit) => {
@@ -8374,17 +9638,21 @@ describe("createAgentStream repeated compaction", () => {
   });
 
   it.each([undefined, "abort", "abort-agent-run-spend-cap"] as const)(
-    "settles all runtime costs and attributes the shared budget stop (%s)",
+    "checks and settles per-step OpenRouter and runtime costs before the shared budget stop (%s)",
     async (decision) => {
       const checkAfterStep = jest.fn(() =>
         decision ? { type: decision, details: {} } : undefined,
       );
       const settleUsageAfterStep = jest.fn(async () => undefined);
-      const usageTracker = {
-        accumulateStep: jest.fn(() => 0),
-        setAuthoritativeModelCostForStep: jest.fn(),
-        computeCostDollars: jest.fn(() => 0.2),
-      };
+      const { UsageTracker } = jest.requireActual<
+        typeof import("@/lib/usage-tracker")
+      >("@/lib/usage-tracker");
+      const usageTracker = new UsageTracker();
+      // The new receipt must apply to this step, not overwrite the prior one.
+      usageTracker.accumulateStep(
+        { raw: { cost_details: { upstream_inference_cost: 0.075 } } },
+        "test-model",
+      );
       const state = initAgentStreamState([uiMessage("initial", "Run a scan")], {
         usedTokens: 1_000,
         maxTokens: 128_000,
@@ -8399,7 +9667,7 @@ describe("createAgentStream repeated compaction", () => {
         createTestStreamContext({
           budgetMonitor: { checkAfterStep },
           abortController: stop.controller,
-          getSandboxCostDollars: () => 0.05,
+          getSandboxCostDollars: async () => 0.05,
           getTriggerRunCostDollars: () => 0.03,
           settleUsageAfterStep,
           summarizationTracker: {
@@ -8413,12 +9681,16 @@ describe("createAgentStream repeated compaction", () => {
       )) as any;
 
       await stream.onStepFinish({
-        usage: { inputTokens: 10, outputTokens: 5 },
+        usage: { inputTokens: 10, outputTokens: 5, raw: { cost: 0.025 } },
         response: { modelId: "test-model" },
-        providerMetadata: undefined,
+        providerMetadata: {
+          openrouter: { is_byok: true, upstream_inference_cost: 0.1 },
+        },
       });
 
-      expect(checkAfterStep).toHaveBeenCalledWith(0.28);
+      // Prior step + BYOK fee + inference + sandbox + Trigger.
+      expect(checkAfterStep.mock.calls).toEqual([[0.28]]);
+      expect(settleUsageAfterStep).toHaveBeenCalledTimes(1);
       expect(settleUsageAfterStep).toHaveBeenCalledWith({
         currentCostDollars: 0.28,
         sandboxCostDollars: 0.05,
@@ -10441,6 +11713,208 @@ describe("cache-aligned rolling compaction prefix capture", () => {
   });
 });
 
+describe("cache-aligned rolling compaction prefix PDF annotation reuse", () => {
+  const parsed = (hash: string | undefined, name: string) => ({
+    type: "file",
+    file: {
+      ...(hash !== undefined && { hash }),
+      name,
+      content: [{ type: "text", text: `PARSED_${name}` }],
+    },
+  });
+  const citation = {
+    type: "url_citation",
+    url_citation: { url: "https://example.test", title: "cited" },
+  };
+  const pdfPart = (filename: string) => ({
+    type: "file" as const,
+    mediaType: "application/pdf",
+    filename,
+    data: `data:application/pdf;base64,${Buffer.from(filename).toString("base64")}`,
+  });
+
+  beforeEach(() => {
+    mockLimitModelImageToolResults.mockImplementation((messages) => ({
+      messages,
+      totalImageCount: 0,
+      elidedImageCount: 0,
+    }));
+    mockHistoryFlag.mockResolvedValue(false);
+    mockAppendAssistantDelta.mockReturnValue({ detected: false });
+    mockStreamText.mockImplementation((options) => options);
+    mockGetProviderPromptPressure.mockReturnValue(null);
+    mockCompactModelMessagesInRun.mockReset();
+    mockCompactModelMessagesInRun.mockResolvedValue({
+      summaryMessage: uiMessage(
+        "sum-pdf",
+        "<context_summary>\nOK\n</context_summary>",
+      ),
+      summaryText: "OK",
+      summarizationUsage: { inputTokens: 100, outputTokens: 20 },
+    });
+  });
+
+  const createPdfStream = async (pdfs = ["a.pdf", "b.pdf"]) => {
+    // The shared conversion mock keeps text only; supply the PDF-bearing turn.
+    jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "Review the attached reports" },
+          ...pdfs.map(pdfPart),
+        ],
+      },
+    ] satisfies ModelMessage[]);
+    const state = initAgentStreamState(
+      [uiMessage("u-pdf", "Review the attached reports")],
+      { usedTokens: 1_000, maxTokens: MAX_TOKENS_PAID },
+    );
+    const stream = (await createAgentStream(
+      "model-deepseek-v4.1-flash-1017-pro",
+      createTestStreamContext({
+        mode: "agent",
+        currentSystemPrompt: "BASE_SYSTEM_PROMPT",
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: () => 0,
+        },
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSummarization: jest.fn(),
+          recordSummarizationUsage: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+    return { state, stream };
+  };
+  const finishStep = (stream: any, annotations?: unknown[]) =>
+    stream.onStepFinish({
+      content: [],
+      response: { modelId: "deepseek/deepseek-v4.1-flash-1017", messages: [] },
+      providerMetadata: annotations ? { openrouter: { annotations } } : {},
+      toolCalls: [],
+      toolResults: [],
+      text: "",
+      finishReason: "tool-calls",
+    });
+  const prefixMessages = (): ModelMessage[] =>
+    mockCompactModelMessagesInRun.mock.calls[0][0].cacheAlignedPrefix.messages;
+  const annotationsOf = (message: ModelMessage | undefined) =>
+    (message?.providerOptions?.openrouter as { annotations?: unknown[] })
+      ?.annotations;
+
+  it("attaches the first PDF turn's own parsed files to its response without changing the sent prefix", async () => {
+    const { state, stream } = await createPdfStream();
+    const initialMessages: ModelMessage[] = structuredClone(stream.messages);
+    const assistant: ModelMessage = {
+      role: "assistant",
+      content: "Reading both reports",
+    };
+    const a = parsed("hash-a", "a.pdf");
+    const b = parsed("hash-b", "b.pdf");
+    await finishStep(stream, [a, citation, b]);
+    state.lastStepInputTokens = MAX_TOKENS_PAID;
+
+    await stream.prepareStep({
+      steps: [{ toolResults: [] }],
+      messages: [...stream.messages, assistant],
+      stepNumber: 1,
+    });
+
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    const messages = prefixMessages();
+    // The cached request bytes and its documents are unchanged.
+    expect(messages.slice(0, initialMessages.length)).toEqual(initialMessages);
+    expect(
+      JSON.stringify(messages.slice(0, initialMessages.length)),
+    ).not.toContain("PARSED_");
+    expect(messages[initialMessages.length]).toEqual({
+      ...assistant,
+      providerOptions: { openrouter: { annotations: [a, b] } },
+    });
+    // History objects are copied, never annotated in place.
+    expect(assistant).toEqual({
+      role: "assistant",
+      content: "Reading both reports",
+    });
+  });
+
+  it.each<[string, string[], unknown[]]>([
+    [
+      "a parsed file without a name",
+      ["a.pdf"],
+      [{ type: "file", file: { hash: "hash-a" } }],
+    ],
+    ["a parsed file without identity", ["a.pdf"], [parsed(undefined, "a.pdf")]],
+    [
+      "more parsed files than the request sent",
+      ["a.pdf"],
+      [parsed("hash-a", "a.pdf"), parsed("hash-b", "b.pdf")],
+    ],
+    ["no PDF in the request", [], [parsed("hash-a", "a.pdf")]],
+    ["only non-file annotations", ["a.pdf"], [citation]],
+  ])(
+    "keeps the documents for reparsing when the response has %s",
+    async (_case, pdfs, annotations) => {
+      const { state, stream } = await createPdfStream(pdfs);
+      await finishStep(stream, annotations);
+      state.lastStepInputTokens = MAX_TOKENS_PAID;
+
+      await stream.prepareStep({
+        steps: [{ toolResults: [] }],
+        messages: [...stream.messages, { role: "assistant", content: "Read" }],
+        stepNumber: 1,
+      });
+
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+      const messages = prefixMessages();
+      expect(messages.some((message) => annotationsOf(message))).toBe(false);
+      expect(
+        JSON.stringify(messages).split('"mediaType":"application/pdf"').length -
+          1,
+      ).toBe(pdfs.length);
+    },
+  );
+
+  it.each<[string, (a: unknown) => unknown[] | undefined]>([
+    ["returned none", () => undefined],
+    ["repeated the parsed file already sent", (a) => [a]],
+  ])(
+    "attaches nothing new when the just-completed response %s",
+    async (_case, laterAnnotations) => {
+      const { state, stream } = await createPdfStream(["a.pdf"]);
+      const a = parsed("hash-a", "a.pdf");
+      const first: ModelMessage = { role: "assistant", content: "Step 0" };
+      const second: ModelMessage = { role: "assistant", content: "Step 1" };
+      await finishStep(stream, [a]);
+      // Below the threshold: the ordinary request carries the earlier batch.
+      state.lastStepInputTokens = 100;
+      const sent = await stream.prepareStep({
+        steps: [{ toolResults: [] }],
+        messages: [...stream.messages, first],
+        stepNumber: 1,
+      });
+      expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+      expect(annotationsOf(sent.messages.at(-1))).toEqual([a]);
+
+      await finishStep(stream, laterAnnotations(a));
+      state.lastStepInputTokens = MAX_TOKENS_PAID;
+      await stream.prepareStep({
+        steps: [{ toolResults: [] }, { toolResults: [] }],
+        messages: [...stream.messages, first, second],
+        stepNumber: 2,
+      });
+
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+      const messages = prefixMessages();
+      expect(messages.at(-1)).toEqual(second);
+      expect(JSON.stringify(messages).split("PARSED_a.pdf").length - 1).toBe(1);
+    },
+  );
+});
+
 describe("prepared rolling compaction", () => {
   const DS = "model-deepseek-v4.1-flash-1017-pro";
   const summaryUsage = { inputTokens: 452_000, outputTokens: 900 };
@@ -10501,8 +11975,8 @@ describe("prepared rolling compaction", () => {
       prunedCount: 0,
     }));
     mockAppendAssistantDelta.mockReturnValue({ detected: false });
-    mockGetPreparationPolicy.mockReset().mockResolvedValue(undefined);
-    mockGetPreparedCompactionVariant.mockResolvedValue("prepared");
+    mockGetPreparedPromptVariant.mockReset().mockResolvedValue(undefined);
+    mockIsPreparedCompactionEnabled.mockResolvedValue(true);
     mockReservePreparedCompactionOpportunity.mockResolvedValue(true);
   });
   afterEach(() => {
@@ -10602,128 +12076,74 @@ describe("prepared rolling compaction", () => {
       userMessageContextTokens: 0,
     });
 
-  const forecastRun = async (overrides = {}) => {
-    mockGetPreparationPolicy.mockResolvedValue("predictive");
-    const run = await setup(overrides);
-    let now = Date.now();
-    jest.spyOn(Date, "now").mockImplementation(() => now);
-    await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
-    const advance = async (name: string, input: number, elapsed = 8000) => {
-      now += elapsed;
-      return run.step(
+  it("uses the pruned paid Agent request for the 480K check but keeps full history for real compaction", async () => {
+    const run = await setup();
+    mockPruneModelMessages.mockImplementation(
+      jest.requireActual("@/lib/chat/compaction/prune-tool-outputs")
+        .pruneModelMessages,
+    );
+    try {
+      const turns = [
+        ...Array.from({ length: 6 }, (_, n) =>
+          toolTurn(`old-${n}`, `OLD_SCAN_${n}` + " ordinary".repeat(90_000)),
+        ).flat(),
+        ...toolTurn("recent", "RECENT_SCAN" + " ordinary".repeat(30_000)),
+      ];
+      const ordinary = await run.step(run.stream, turns, warm(180_000));
+      expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+      expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+      const sent = JSON.stringify(ordinary.messages);
+      expect(sent).toContain("RECENT_SCAN");
+      expect(sent).toContain("[Terminal: ran 'scan old-0'");
+      expect(sent).not.toContain("OLD_SCAN_0");
+      expect(mockPruneModelMessages).toHaveBeenCalledTimes(1);
+
+      // New protected input can still demand a summary even if the preceding
+      // provider usage was low. The summarizer retains the unpruned source.
+      foregroundCompaction();
+      const compacted = await run.step(
         run.stream,
-        toolTurn(name, name + "_RESULT"),
-        warm(input),
+        toolTurn("fresh", " ordinary".repeat(481_000)),
+        warm(180_000),
       );
-    };
-    await advance("first", 441_000);
-    await advance("second", 452_000);
-    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
-    expect(mockExposePreparedCompaction).toHaveBeenCalledWith(
-      "user",
-      "prepared",
-      expect.any(String),
-      "predictive",
-    );
-    return { run, advance };
-  };
-
-  it("defers within a single reservation, then covers the fresh prefix and replays only the remaining tail", async () => {
-    const { run, advance } = await forecastRun();
-    mockGeneratePreparedRollingSummary.mockResolvedValueOnce({
-      text: "FORECAST SUMMARY",
-      usage: summaryUsage,
-    });
-    await advance("third", 463_000);
-    expect(
-      mockGeneratePreparedRollingSummary.mock.calls[0][0].prefix.messages.slice(
-        -2,
-      ),
-    ).toEqual(toolTurn("third", "third_RESULT"));
-    await advance("fourth", 474_000);
-    const next = await advance("fifth", 485_000);
-    await Promise.all(run.background);
-    expect(mockReservePreparedCompactionOpportunity).toHaveBeenCalledTimes(1);
-    expect(mockGetPreparationPolicy).toHaveBeenCalledTimes(1);
-    expect(mockExposePreparedCompaction).toHaveBeenCalledTimes(1);
-    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
-    expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
-    for (const marker of ["FORECAST SUMMARY", "fourth_RESULT", "fifth_RESULT"])
-      expect(count(next.messages, marker)).toBe(1);
-    expect(
-      run.usageTracker.measurementProperties(DS).usage_summary_records,
-    ).toBe(1);
-    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
-      expect.objectContaining({
-        policy: "predictive",
-        outcome: "adopted",
-        required: true,
-      }),
-    );
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+      expect(
+        mockCompactModelMessagesInRun.mock.calls[0][0].modelMessages,
+      ).toEqual(run.history());
+      // An ordinary demand with no preparation may use the foreground arm.
+      expect(
+        mockCompactModelMessagesInRun.mock.calls[0][0]
+          .foregroundPromptExperiment,
+      ).toBe(true);
+      expect(JSON.stringify(compacted.messages)).toContain(
+        "<context_summary>FG",
+      );
+      expect(run.tracker.recordSummarization).toHaveBeenCalledTimes(1);
+    } finally {
+      mockPruneModelMessages.mockReset();
+    }
   });
 
-  it("skips speculative work on a completed plan and still accounts for a demand jump", async () => {
-    const { run, advance } = await forecastRun({
-      getTodoManager: () => ({
-        getAllTodos: () => [
-          { id: "done", content: "Done", status: "completed" },
-        ],
-      }),
-    });
-    await advance("third", 463_000);
-    foregroundCompaction();
-    await advance("jump", 495_000);
-    await Promise.all(run.background);
-    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
-    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
-    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
-      expect.objectContaining({
-        outcome: "skipped",
-        required: true,
-        policy: "predictive",
-      }),
-    );
-  });
-
-  it("keeps zero-cost skipped opportunities in the comparison when a slow session ends", async () => {
-    const { run, advance } = await forecastRun();
-    await advance("slow", 453_000, 60000);
-    await run.stream.onFinish({
-      steps: [],
-      finishReason: "stop",
-      text: "Done",
-      usage: {},
-      totalUsage: {},
-    });
-    await Promise.all(run.background);
-    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
-    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
-      expect.objectContaining({
-        outcome: "skipped",
-        required: false,
-        blockingMs: 0,
-      }),
-    );
-    expect(
-      run.usageTracker.measurementProperties(DS).usage_summary_records,
-    ).toBe(0);
-  });
-
-  it("takes the recovery chain after a predictive timeout and bills only the recovery", async () => {
-    const { run, advance } = await forecastRun();
+  it("reports an immediate provider timeout but still retries Flash and bills only the foreground summary", async () => {
+    mockGetPreparedPromptVariant.mockResolvedValue("concise");
+    const run = await setup();
     mockGeneratePreparedRollingSummary.mockRejectedValueOnce(
       new DOMException("deadline", "TimeoutError"),
     );
-    await advance("third", 463_000);
+    await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
+    await run.step(run.stream, toolTurn("eligible", "A"), warm(450_000));
     foregroundCompaction();
-    await advance("jump", 495_000);
+    await run.step(run.stream, toolTurn("demand", "B"), warm(490_000));
     await Promise.all(run.background);
-    expect(mockCompactModelMessagesInRun).toHaveBeenCalledWith(
-      expect.objectContaining({ preparedPrimaryTimedOut: true }),
-    );
+    expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+    // Recovery after a prepared attempt keeps the default instruction.
+    expect(
+      mockCompactModelMessagesInRun.mock.calls[0][0].foregroundPromptExperiment,
+    ).toBe(false);
     expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
       expect.objectContaining({
-        outcome: "timeout",
+        outcome: "failed",
+        promptVariant: "concise",
         timeoutSource: "provider",
         required: true,
       }),
@@ -10733,22 +12153,135 @@ describe("prepared rolling compaction", () => {
     ).toBe(1);
   });
 
-  it("preserves immediate V2 preparation in the nested control", async () => {
-    mockGetPreparationPolicy.mockResolvedValue("control");
-    mockGeneratePreparedRollingSummary.mockResolvedValueOnce({
-      text: "PREPARED",
-      usage: summaryUsage,
+  it.each(["control", "concise"] as const)(
+    "sends and exposes the assigned %s checkpoint instruction once for an actual preparation",
+    async (promptVariant) => {
+      mockGetPreparedPromptVariant.mockResolvedValue(promptVariant);
+      mockGeneratePreparedRollingSummary.mockResolvedValueOnce({
+        text: "PREPARED",
+        usage: summaryUsage,
+      });
+      const run = await setup();
+      await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
+      await run.step(run.stream, toolTurn("eligible", "A"), warm(450_000));
+      expect(mockGetPreparedPromptVariant).toHaveBeenCalledWith("user", "pro");
+      expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledWith(
+        expect.objectContaining({ promptVariant }),
+      );
+      const [[, runId]] = mockReportPreparedCompactionStart.mock.calls;
+      expect(mockReportPreparedCompactionStart.mock.calls).toEqual([
+        ["user", runId, promptVariant],
+      ]);
+      expect(mockExposePreparedPrompt.mock.calls).toEqual([
+        ["user", promptVariant, runId],
+      ]);
+      await run.step(run.stream, toolTurn("more", "B"), warm(460_000));
+      await run.step(run.stream, toolTurn("demand", "C"), warm(490_000));
+      await Promise.all(run.background);
+      expect(mockExposePreparedPrompt).toHaveBeenCalledTimes(1);
+      expect(mockReportPreparedCompaction.mock.calls).toEqual([
+        [
+          expect.objectContaining({
+            runId,
+            promptVariant,
+            outcome: "adopted",
+          }),
+        ],
+      ]);
+    },
+  );
+
+  it.each(["unassigned", "unavailable"])(
+    "keeps the existing instruction without a prompt exposure when assignment is %s",
+    async (state) => {
+      if (state === "unavailable") {
+        mockGetPreparedPromptVariant.mockRejectedValueOnce(
+          new Error("synthetic flag outage"),
+        );
+      }
+      mockGeneratePreparedRollingSummary.mockResolvedValueOnce({
+        text: "PREPARED",
+        usage: summaryUsage,
+      });
+      const run = await setup();
+      await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
+      await run.step(run.stream, toolTurn("eligible", "A"), warm(450_000));
+      expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+      expect(
+        mockGeneratePreparedRollingSummary.mock.calls[0][0],
+      ).not.toHaveProperty("promptVariant");
+      expect(mockReportPreparedCompactionStart).toHaveBeenCalledTimes(1);
+      expect(mockExposePreparedPrompt).not.toHaveBeenCalled();
+      await run.step(run.stream, toolTurn("demand", "B"), warm(490_000));
+      await Promise.all(run.background);
+      expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
+      expect(mockReportPreparedCompaction.mock.calls[0][0]).toMatchObject({
+        outcome: "adopted",
+      });
+      expect(mockReportPreparedCompaction.mock.calls[0][0]).not.toHaveProperty(
+        "promptVariant",
+      );
+    },
+  );
+
+  it("does not start or expose a generation if stopped while awaiting the prompt", async () => {
+    const prompt = deferred<string>();
+    const lookingUp = deferred<void>();
+    mockGetPreparedPromptVariant.mockImplementationOnce(() => {
+      lookingUp.resolve();
+      return prompt.promise;
     });
     const run = await setup();
     await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
-    await run.step(run.stream, toolTurn("eligible", "A"), warm(450_000));
-    expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
-    await run.step(run.stream, toolTurn("demand", "B"), warm(490_000));
-    await Promise.all(run.background);
-    expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
-      expect.objectContaining({ policy: "control", outcome: "adopted" }),
+    const stepping = run.step(
+      run.stream,
+      toolTurn("eligible", "A"),
+      warm(450_000),
     );
+    await Promise.race([lookingUp.promise, stepping]);
+    expect(mockGetPreparedPromptVariant).toHaveBeenCalledTimes(1);
+    run.abortController.abort();
+    prompt.resolve("concise");
+    await stepping;
+    await run.stream.onAbort({ steps: [] });
+    await Promise.all(run.background);
+    expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+    expect(mockReportPreparedCompactionStart).not.toHaveBeenCalled();
+    expect(mockExposePreparedPrompt).not.toHaveBeenCalled();
+    expect(mockReportPreparedCompaction).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["deepseek/deepseek-v4.1-flash-20261214", "InferenceNet"],
+    [DEEPSEEK_1017_SLUG, undefined],
+  ])(
+    "uses only the preceding warm primary Flash response for cache affinity (%s)",
+    async (modelId, expected) => {
+      const run = await setup();
+      mockGeneratePreparedRollingSummary.mockResolvedValueOnce({
+        text: "summary",
+        usage: summaryUsage,
+      });
+      await run.stream.onStepFinish({
+        usage: {
+          inputTokens: 450_000,
+          outputTokens: 10,
+          inputTokenDetails: { cacheReadTokens: 440_000 },
+        },
+        response: { modelId, messages: [] },
+        providerMetadata: { openrouter: { provider: "InferenceNet" } },
+        toolCalls: [],
+        toolResults: [],
+      });
+      await run.step(run.stream, toolTurn("warm", OLD_OUTPUT));
+      expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
+      expect(
+        mockGeneratePreparedRollingSummary.mock.calls[0][0].warmProvider,
+      ).toBe(expected);
+      run.abortController.abort();
+      await Promise.all(run.background);
+    },
+  );
 
   it("adopts a prepared checkpoint at demand and appends new tool tails exactly once", async () => {
     const run = await setup();
@@ -10758,7 +12291,7 @@ describe("prepared rolling compaction", () => {
     await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
     // Below the window: nothing is prepared or exposed.
     await run.step(run.stream, toolTurn("a", "A_RESULT"), warm(430_000));
-    expect(mockGetPreparedCompactionVariant).not.toHaveBeenCalled();
+    expect(mockIsPreparedCompactionEnabled).not.toHaveBeenCalled();
     const launched = await run.step(
       run.stream,
       toolTurn("b", "NEW_B_RESULT"),
@@ -10774,9 +12307,8 @@ describe("prepared rolling compaction", () => {
     });
     // The ordinary request is unchanged and nothing user-visible happened.
     expect(JSON.stringify(launched.messages)).toContain(OLD_OUTPUT);
-    expect(mockExposePreparedCompaction).toHaveBeenCalledWith(
+    expect(mockReportPreparedCompactionStart).toHaveBeenCalledWith(
       "user",
-      "prepared",
       expect.any(String),
       undefined,
     );
@@ -10828,7 +12360,6 @@ describe("prepared rolling compaction", () => {
     expect(mockReportPreparedCompaction).toHaveBeenCalledWith(
       expect.objectContaining({
         userId: "user",
-        variant: "prepared",
         outcome: "adopted",
         required: true,
         blockingMs: expect.any(Number),
@@ -10837,21 +12368,20 @@ describe("prepared rolling compaction", () => {
     );
   });
 
-  it("records the control arm's foreground blocking without preparing", async () => {
-    mockGetPreparedCompactionVariant.mockResolvedValue("control");
+  it("falls back to ordinary compaction without spending a slot when disabled", async () => {
+    mockIsPreparedCompactionEnabled.mockResolvedValue(false);
     const foregroundUsage = { inputTokens: 470_000, outputTokens: 800 };
     foregroundCompaction(foregroundUsage);
     const run = await setup();
     await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
     await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
-    expect(mockExposePreparedCompaction).toHaveBeenCalledWith(
-      "user",
-      "control",
-      expect.any(String),
-      undefined,
-    );
+    expect(mockIsPreparedCompactionEnabled).toHaveBeenCalledWith("user", "pro");
+    expect(mockReservePreparedCompactionOpportunity).not.toHaveBeenCalled();
+    expect(mockReportPreparedCompactionStart).not.toHaveBeenCalled();
     await run.step(run.stream, toolTurn("b", "B"), warm(490_000));
     expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
+    expect(mockGetPreparedPromptVariant).not.toHaveBeenCalled();
+    expect(mockExposePreparedPrompt).not.toHaveBeenCalled();
     expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
     expect(run.tracker.recordSummarization).toHaveBeenCalledWith(
       expect.any(Number),
@@ -10859,15 +12389,10 @@ describe("prepared rolling compaction", () => {
       run.usageTracker,
     );
     await Promise.all(run.background);
-    expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
-    expect(mockReportPreparedCompaction.mock.calls[0][0]).toEqual({
-      userId: "user",
-      runId: expect.any(String),
-      variant: "control",
-      outcome: "control",
-      required: true,
-      blockingMs: expect.any(Number),
-    });
+    expect(mockReportPreparedCompaction).not.toHaveBeenCalled();
+    expect(
+      run.usageTracker.measurementProperties(DS).usage_summary_records,
+    ).toBe(1);
   });
 
   it.each([
@@ -10929,7 +12454,7 @@ describe("prepared rolling compaction", () => {
     },
   );
 
-  it("aborts and drains on Stop, reporting late usage only to the experiment", async () => {
+  it("aborts and drains on Stop, reporting late usage only on the preparation receipt", async () => {
     const lateUsage = { inputTokens: 448_000, outputTokens: 300 };
     let signal!: AbortSignal;
     mockGeneratePreparedRollingSummary.mockImplementation(
@@ -11028,7 +12553,7 @@ describe("prepared rolling compaction", () => {
     // A denied cycle is not re-admitted on later in-window steps.
     await second.step(second.stream, toolTurn("c", "C"), warm(455_000));
     expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
-    expect(mockExposePreparedCompaction).toHaveBeenCalledTimes(1);
+    expect(mockReportPreparedCompactionStart).toHaveBeenCalledTimes(1);
     expect(
       mockReservePreparedCompactionOpportunity.mock.calls.map(
         ([userId]) => userId,
@@ -11060,16 +12585,14 @@ describe("prepared rolling compaction", () => {
     expect(mockReportPreparedCompaction).toHaveBeenCalledTimes(1);
   });
 
-  it("exposes and reports nothing for a denied control opportunity", async () => {
-    mockGetPreparedCompactionVariant.mockResolvedValue("control");
+  it("exposes and reports nothing for a denied daily opportunity", async () => {
     mockReservePreparedCompactionOpportunity.mockResolvedValueOnce(false);
     foregroundCompaction();
     const run = await setup();
     await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
     await run.step(run.stream, toolTurn("a", "A"), warm(450_000));
     expect(mockReservePreparedCompactionOpportunity).toHaveBeenCalledTimes(1);
-    expect(mockExposePreparedCompaction).not.toHaveBeenCalled();
-    expect(mockGetPreparationPolicy).not.toHaveBeenCalled();
+    expect(mockReportPreparedCompactionStart).not.toHaveBeenCalled();
     await run.step(run.stream, toolTurn("b", "B"), warm(490_000));
     expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
     await Promise.all(run.background);
@@ -11097,8 +12620,8 @@ describe("prepared rolling compaction", () => {
     admission.resolve(true);
     await stepping;
     expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
-    expect(mockExposePreparedCompaction).not.toHaveBeenCalled();
-    expect(mockGetPreparationPolicy).not.toHaveBeenCalled();
+    expect(mockReportPreparedCompactionStart).not.toHaveBeenCalled();
+    expect(mockGetPreparedPromptVariant).not.toHaveBeenCalled();
     expect(run.state.preparedCompaction).toBeUndefined();
     await run.stream.onAbort({ steps: [] });
     await Promise.all(run.background);
@@ -11127,7 +12650,7 @@ describe("prepared rolling compaction", () => {
     const [{ abortSignal }] = mockGeneratePreparedRollingSummary.mock.calls[0];
     expect(abortSignal.aborted).toBe(true);
     expect(run.state.preparedCompaction).toBeUndefined();
-    expect(mockGetPreparedCompactionVariant).toHaveBeenCalledTimes(1);
+    expect(mockIsPreparedCompactionEnabled).toHaveBeenCalledTimes(1);
   });
 
   it.each<
@@ -11146,9 +12669,8 @@ describe("prepared rolling compaction", () => {
     const run = await setup(overrides);
     await run.step(run.stream, toolTurn("old", `OLD ${OLD_OUTPUT}`));
     await run.step(run.stream, toolTurn("a", "A"), usage);
-    expect(mockGetPreparedCompactionVariant).not.toHaveBeenCalled();
-    expect(mockExposePreparedCompaction).not.toHaveBeenCalled();
-    expect(mockGetPreparationPolicy).not.toHaveBeenCalled();
+    expect(mockIsPreparedCompactionEnabled).not.toHaveBeenCalled();
+    expect(mockReportPreparedCompactionStart).not.toHaveBeenCalled();
     expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
     expect(mockReservePreparedCompactionOpportunity).not.toHaveBeenCalled();
   });
@@ -11166,7 +12688,7 @@ describe("prepared rolling compaction", () => {
       [{ role: "assistant", content: "thinking" }],
       warm(450_000),
     );
-    expect(mockGetPreparedCompactionVariant).not.toHaveBeenCalled();
+    expect(mockIsPreparedCompactionEnabled).not.toHaveBeenCalled();
     expect(mockGeneratePreparedRollingSummary).not.toHaveBeenCalled();
     expect(mockReservePreparedCompactionOpportunity).not.toHaveBeenCalled();
   });

@@ -3,6 +3,8 @@ export type OpenRouterAttemptMetadata = {
   model?: string;
   status?: number;
   selected?: boolean;
+  /** Per-hop latency from the generation record; absent on stream metadata. */
+  latency_ms?: number;
 };
 
 export type OpenRouterModelMetadata = {
@@ -253,6 +255,56 @@ const collectErrorRecords = (
   return records;
 };
 
+const pickHttpStatus = (value: unknown): number | undefined =>
+  Number.isInteger(value) &&
+  (value as number) >= 100 &&
+  (value as number) <= 599
+    ? (value as number)
+    : undefined;
+
+/**
+ * Parse the generation record's ordered `provider_responses`. Any malformed
+ * hop or an over-cap list drops the whole list: removing or truncating hops
+ * would shift a later provider into first place or hide the serving hop.
+ */
+const pickProviderResponseAttempts = (
+  payload: Record<string, unknown>,
+): OpenRouterAttemptMetadata[] | undefined => {
+  const responses = payload.provider_responses;
+  if (
+    !Array.isArray(responses) ||
+    responses.length === 0 ||
+    responses.length > MAX_ATTEMPTS_TO_LOG
+  ) {
+    return undefined;
+  }
+
+  const attempts: OpenRouterAttemptMetadata[] = [];
+  for (const response of responses) {
+    if (!isRecord(response)) return undefined;
+    const provider = pickIdentifier(response.provider_name);
+    const status = pickHttpStatus(response.status);
+    if (!provider || status === undefined) return undefined;
+    const attempt: OpenRouterAttemptMetadata = { provider, status };
+    const model = pickIdentifier(response.model_permaslug);
+    const latency = pickNonNegativeNumber(response.latency);
+    if (model) attempt.model = model;
+    if (latency !== undefined) attempt.latency_ms = latency;
+    attempts.push(attempt);
+  }
+
+  // Mark the last successful hop as the serving one, unless the record names a
+  // different serving provider.
+  const servingProvider = pickString(payload.provider_name);
+  const served = attempts.findLast(
+    ({ status }) => status !== undefined && status >= 200 && status < 300,
+  );
+  if (served && (!servingProvider || served.provider === servingProvider)) {
+    served.selected = true;
+  }
+  return attempts;
+};
+
 const metadataFromGenerationPayload = (
   source: unknown,
   options: { includeSelectedModel?: boolean } = {},
@@ -328,13 +380,52 @@ export function extractOpenRouterMetadataFromError(
   return compactOpenRouterMetadata(metadata);
 }
 
-/** Best-effort lookup for IDs OpenRouter only exposes on its generation record. */
+export type OpenRouterGenerationReceipt = OpenRouterModelMetadata & {
+  openrouter_generation_id: string;
+  openrouter_attempts: (OpenRouterAttemptMetadata & {
+    provider: string;
+    status: number;
+    latency_ms: number;
+  })[];
+};
+
+/**
+ * True when metadata carries the requested generation's full ordered hop list
+ * from its generation record, with a provider, status and latency per hop.
+ * Stream-derived attempts never carry latency, so they do not qualify.
+ */
+export function isCompleteOpenRouterGenerationReceipt(
+  metadata: OpenRouterModelMetadata | undefined,
+  generationId: string,
+): metadata is OpenRouterGenerationReceipt {
+  const attempts = metadata?.openrouter_attempts;
+  return (
+    metadata?.openrouter_generation_id === generationId &&
+    Array.isArray(attempts) &&
+    attempts.length > 0 &&
+    attempts.every(
+      (attempt) =>
+        typeof attempt.provider === "string" &&
+        typeof attempt.status === "number" &&
+        typeof attempt.latency_ms === "number",
+    )
+  );
+}
+
+/**
+ * Best-effort lookup for IDs OpenRouter only exposes on its generation record.
+ * A record for another generation is rejected. With `includeAttempts`, also
+ * returns the record's ordered provider hops with per-hop latency.
+ */
 export async function fetchOpenRouterGenerationMetadata(
   generationId: string,
   options: {
     apiKey?: string;
     fetch?: typeof globalThis.fetch;
     timeoutMs?: number;
+    includeAttempts?: boolean;
+    /** Cancellation receipts require a positive match, including for a 200. */
+    requireExactId?: boolean;
   } = {},
 ): Promise<OpenRouterModelMetadata> {
   const apiKey = options.apiKey ?? process.env.OPENROUTER_API_KEY;
@@ -354,16 +445,50 @@ export async function fetchOpenRouterGenerationMetadata(
           `https://openrouter.ai/api/v1/generation?id=${encodeURIComponent(generationId)}`,
           {
             headers: { Authorization: `Bearer ${apiKey}` },
+            // Never forward the bearer token to a redirect target.
+            redirect: "error",
+            cache: "no-store",
             signal: controller.signal,
           },
         );
         if (response.ok) {
           const payload = (await response.json()) as unknown;
+          const data =
+            isRecord(payload) && isRecord(payload.data)
+              ? payload.data
+              : payload;
+          const recordId = isRecord(data) ? pickString(data.id) : undefined;
+          if (
+            options.requireExactId &&
+            (!isRecord(data) ||
+              data.id !== generationId ||
+              data.error ||
+              (isRecord(payload) && payload.error))
+          )
+            return {};
+          if (recordId !== undefined && recordId !== generationId) {
+            console.warn("[openrouter-metadata] generation lookup failed", {
+              event: "openrouter_generation_lookup_failed",
+              generationId,
+              reason: "generation_id_mismatch",
+              attempt,
+            });
+            return {};
+          }
+          const attempts =
+            options.includeAttempts &&
+            recordId === generationId &&
+            isRecord(data)
+              ? pickProviderResponseAttempts(data)
+              : undefined;
           return mergeOpenRouterMetadata(
             metadataFromGenerationPayload(payload, {
               includeSelectedModel: true,
             }),
-            { openrouter_generation_id: generationId },
+            {
+              openrouter_generation_id: generationId,
+              openrouter_attempts: attempts,
+            },
           );
         }
         if (response.status === 404 && attempt === 1) {

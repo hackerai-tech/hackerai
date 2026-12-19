@@ -1,4 +1,3 @@
-import { withFlashRoutingUser } from "@/lib/experiments/deepseek-flash-1214";
 import { idempotencyKeys, logger, schemaTask, tasks } from "@trigger.dev/sdk";
 import { v5 as uuidv5 } from "uuid";
 import { z } from "zod";
@@ -94,8 +93,8 @@ export type NewPayerRiskPayload = z.infer<typeof newPayerRiskPayloadSchema>;
  * Only once this run records that receipt, a flagged paired shadow
  * comparison may add one candidate review of the same prompt to it; see
  * `lib/abuse/new-payer-shadow-comparison.ts`. A recorded review where either
- * model names a shadow category, or no model answered, also queues one
- * sealed explanation for the operator; see
+ * model names a shadow category, a grounded scope concern is present,
+ * or no model answered, also queues one sealed explanation for the operator. See
  * `trigger/new-payer-review-auto-explain.ts`.
  */
 export const newPayerRiskScoreTask = schemaTask({
@@ -170,9 +169,7 @@ export const newPayerRiskScoreTask = schemaTask({
       },
     );
     const incumbent = observeNewPayerReviewClassifier((prompt) =>
-      withFlashRoutingUser(payload.userId, () =>
-        classifyNewPayerReview(prompt),
-      ),
+      classifyNewPayerReview(prompt),
     );
     const review = await reviewNewPayer({
       messages: excerpt.messages,
@@ -193,6 +190,7 @@ export const newPayerRiskScoreTask = schemaTask({
       risk_points: score.points,
       stripe_invoice_id: payload.stripeInvoiceId,
       ...newPayerReviewEventLabels(result),
+      ...incumbent.failureLabels(),
       messages_available: excerpt.messages.length,
       messages_reviewed: messagesIncluded,
       messages_truncated:
@@ -247,10 +245,7 @@ export const newPayerRiskScoreTask = schemaTask({
                   messages: excerpt.messages,
                   readLimitReached: excerpt.truncated,
                   flaggedCategories,
-                  classify: (prompt) =>
-                    withFlashRoutingUser(payload.userId, () =>
-                      classifyNewPayerConfirmation(prompt),
-                    ),
+                  classify: (prompt) => classifyNewPayerConfirmation(prompt),
                 }),
               decide: ({ outcome, modelCost, requestDetails }) =>
                 convex.mutation(api.newPayerEnforcement.recordDecision, {
@@ -304,10 +299,7 @@ export const newPayerRiskScoreTask = schemaTask({
           readLimitReached: excerpt.truncated,
           incumbent: { result, observed: incumbent.observed() },
           remainingMs,
-          createClassifier: (signal) => (prompt) =>
-            withFlashRoutingUser(payload.userId, () =>
-              createNewPayerShadowReviewClassifier(signal)(prompt),
-            ),
+          createClassifier: createNewPayerShadowReviewClassifier,
         }),
       record: async (comparison) => {
         const recorded = await getConvexClient().mutation(
@@ -331,7 +323,14 @@ export const newPayerRiskScoreTask = schemaTask({
     logger.info("New payer shadow comparison", { status: shadowComparison });
 
     let explanation: "queued" | "not_configured" | "unavailable" | undefined;
-    if (wantsNewPayerAutoExplanation(receipt, result, pairedCandidate)) {
+    if (
+      wantsNewPayerAutoExplanation(
+        receipt,
+        result,
+        pairedCandidate,
+        review.facts?.requests,
+      )
+    ) {
       const explainPayload: NewPayerAutoExplainPayload = {
         convexUrl: payload.convexUrl,
         userId: payload.userId,

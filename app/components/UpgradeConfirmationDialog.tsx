@@ -1,6 +1,9 @@
 "use client";
 
 import type { AnnualSwitchQuote } from "@/lib/billing/annual-switch";
+import type { PendingUltraUpgrade } from "@/lib/billing/api-types";
+import { markSubscriptionStatusDirty } from "@/lib/billing/client";
+import { PendingUltraUpgradeDialogContent } from "./PendingUltraUpgradeNotice";
 import React, { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -67,6 +70,10 @@ const UpgradeConfirmationDialog: React.FC<UpgradeConfirmationDialogProps> = ({
   limitType,
 }) => {
   const [details, setDetails] = useState<SubscriptionDetails | null>(null);
+  // The same Ultra upgrade already awaits payment: resume it, never confirm anew.
+  const [pendingUltra, setPendingUltra] = useState<PendingUltraUpgrade | null>(
+    null,
+  );
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string>("");
@@ -88,6 +95,18 @@ const UpgradeConfirmationDialog: React.FC<UpgradeConfirmationDialogProps> = ({
       });
   }, [isOpen, targetPlan, annualSwitch, surface]);
 
+  // Back may restore the original, still-busy confirmation dialog from memory.
+  useEffect(() => {
+    if (!isOpen || !targetPlan.startsWith("ultra-") || annualSwitch) return;
+    const refresh = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      setConfirming(false);
+      setCheckoutAttemptId(newCheckoutAttemptId());
+    };
+    window.addEventListener("pageshow", refresh);
+    return () => window.removeEventListener("pageshow", refresh);
+  }, [isOpen, targetPlan, annualSwitch]);
+
   const endpoint = annualSwitch
     ? "/api/billing/annual-switch"
     : "/api/subscription-details";
@@ -95,6 +114,7 @@ const UpgradeConfirmationDialog: React.FC<UpgradeConfirmationDialogProps> = ({
   useEffect(() => {
     let active = true;
     setDetails(null);
+    setPendingUltra(null);
     const fetchDetails = async () => {
       if (!isOpen || !checkoutAttemptId) return;
 
@@ -124,6 +144,10 @@ const UpgradeConfirmationDialog: React.FC<UpgradeConfirmationDialogProps> = ({
         if (!active) return;
         if (!previewRes.ok) {
           setError(previewData.error || "Failed to calculate upgrade preview");
+          return;
+        }
+        if (previewData.pendingUltraUpgrade) {
+          setPendingUltra(previewData.pendingUltraUpgrade);
           return;
         }
 
@@ -232,6 +256,7 @@ const UpgradeConfirmationDialog: React.FC<UpgradeConfirmationDialogProps> = ({
         }, 500);
       } else if (result.requiresPayment && result.invoiceUrl) {
         // Payment failed, open hosted invoice payment page (system browser on Desktop)
+        markSubscriptionStatusDirty();
         const openedInBrowser = await openSubscriptionCheckout(
           result.invoiceUrl,
           {
@@ -267,7 +292,9 @@ const UpgradeConfirmationDialog: React.FC<UpgradeConfirmationDialogProps> = ({
       >
         <div className="flex items-center justify-between mb-6">
           <DialogTitle className="text-2xl font-semibold">
-            Confirm plan changes
+            {pendingUltra
+              ? "Finish your Ultra upgrade"
+              : "Confirm plan changes"}
           </DialogTitle>
           <button
             onClick={onClose}
@@ -279,7 +306,18 @@ const UpgradeConfirmationDialog: React.FC<UpgradeConfirmationDialogProps> = ({
         </div>
 
         <div className="space-y-6">
-          {loadingDetails ? (
+          {pendingUltra ? (
+            <PendingUltraUpgradeDialogContent
+              key={pendingUltra.invoiceId}
+              offer={pendingUltra}
+              surface={surface ?? "upgrade_dialog"}
+              onClose={onClose}
+              onOpenedInBrowser={() => {
+                onClose();
+                onExternalCheckoutOpened?.();
+              }}
+            />
+          ) : loadingDetails ? (
             <div className="flex items-center justify-center py-12">
               <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
             </div>
@@ -397,33 +435,35 @@ const UpgradeConfirmationDialog: React.FC<UpgradeConfirmationDialogProps> = ({
           )}
 
           {/* Action Buttons */}
-          <div className="flex items-center justify-end gap-3 pt-2">
-            <Button
-              variant="outline"
-              size="lg"
-              onClick={onClose}
-              disabled={confirming || loadingDetails}
-              className="px-8"
-            >
-              Cancel
-            </Button>
-            <Button
-              variant="default"
-              size="lg"
-              onClick={handleConfirmPayment}
-              disabled={confirming || loadingDetails || !canConfirm}
-              className="px-8"
-            >
-              {confirming ? (
-                <>
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                  Processing...
-                </>
-              ) : (
-                "Confirm and pay"
-              )}
-            </Button>
-          </div>
+          {!pendingUltra && (
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <Button
+                variant="outline"
+                size="lg"
+                onClick={onClose}
+                disabled={confirming || loadingDetails}
+                className="px-8"
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="default"
+                size="lg"
+                onClick={handleConfirmPayment}
+                disabled={confirming || loadingDetails || !canConfirm}
+                className="px-8"
+              >
+                {confirming ? (
+                  <>
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    Processing...
+                  </>
+                ) : (
+                  "Confirm and pay"
+                )}
+              </Button>
+            </div>
+          )}
         </div>
       </DialogContent>
     </Dialog>

@@ -901,6 +901,30 @@ describe("new payer review receipts", () => {
     expect(ourSuspensions(ctx)).toEqual([]);
   });
 
+  it("stores and reports the personal-data review key beside an insufficient verdict", async () => {
+    const ctx = database() as any;
+    await recordReview(ctx, {
+      verdict: "insufficient_evidence",
+      categories: [],
+      requests: [
+        "bulk_card_validation",
+        "other_request",
+        "bulk_personal_data_scope_review",
+      ],
+      authorization: [],
+    });
+    expect(stored(ctx)[0]).toMatchObject({
+      verdict: "insufficient_evidence",
+      requests: ["bulk_personal_data_scope_review", "other_request"],
+    });
+    expect((await reviewReport(ctx, true)).reviews[0].requests).toEqual([
+      "bulk_personal_data_scope_review",
+      "other_request",
+    ]);
+    expect(ctx.tables.new_payer_enforcements ?? []).toEqual([]);
+    expect(ourSuspensions(ctx)).toEqual([]);
+  });
+
   it("stores an unlabeled review as insufficient evidence with no facts", async () => {
     const ctx = database() as any;
     await recordReview(ctx, {
@@ -1298,6 +1322,25 @@ describe("new payer automatic explanations", () => {
       categories: ["phishing"],
       explanation: expected,
     });
+  });
+
+  it("allows an explanation for a grounded scope review but not a routine export", async () => {
+    const base = {
+      verdict: "insufficient_evidence",
+      categories: [],
+      authorization: [],
+    };
+    const scope = await reviewed({
+      ...base,
+      requests: ["bulk_personal_data_scope_review"],
+    });
+    await expect(explain(scope)).resolves.toEqual({ status: "recorded" });
+    await expect(explain(scope)).resolves.toEqual({ status: "existing" });
+    const ordinary = await reviewed({
+      ...base,
+      requests: ["bulk_personal_data_export"],
+    });
+    await expect(explain(ordinary)).resolves.toEqual({ status: "ineligible" });
   });
 
   it("accepts a review no model answered and a clean review whose stored pair flagged", async () => {

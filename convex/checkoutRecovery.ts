@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { v, type Infer } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import type { QueryCtx } from "./_generated/server";
@@ -13,12 +13,24 @@ import { notifyMailConfigured } from "../lib/notify-mail";
 /**
  * Abandoned-checkout reminders. The subscription webhook queues one row per
  * expired, unpaid subscription Checkout Session. Delivery is at most one
- * reminder per user per window, never after an unsubscribe or a declined
- * Stripe promotions checkbox, and never to a customer who is already paying
- * (checked by the delivery action against Stripe).
+ * reminder per user per window. A lifecycle unsubscribe or a recorded
+ * promotions decline on any checkout blocks reminders for that account.
+ * The delivery action also checks Stripe for an existing subscription.
+ *
+ * The webhook may also queue an early reminder (`earlyAuth`) right after a
+ * bank verification failure on a still-open session. It shares the session
+ * and account dedupe: whatever its outcome may have sent blocks the expiry
+ * reminder for that session, and one that sent nothing leaves the expiry
+ * reminder unchanged.
  */
 
 export const CHECKOUT_RECOVERY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+// An early reminder goes out this long after the failure, or not at all once
+// the deadline passes, including on a retry.
+const EARLY_SEND_DELAY_MS = 7 * 60 * 1000;
+const EARLY_SEND_DEADLINE_MS = 10 * 60 * 1000;
+// Tolerated difference between Stripe's and Convex's clocks.
+const EARLY_CLOCK_SKEW_MS = 60_000;
 const MAX_ATTEMPTS = 4;
 // Longer than the Stripe, WorkOS and send timeouts together.
 const SEND_LEASE_MS = 120_000;
@@ -47,15 +59,33 @@ function holdsWindow(row: Doc<"checkout_recovery_emails">, now: number) {
   }
 }
 
-async function hasOptedOut(ctx: Pick<QueryCtx, "db">, userId: string) {
-  return (
-    (await ctx.db
-      .query("email_opt_outs")
-      .withIndex("by_user_and_kind", (q) =>
-        q.eq("user_id", userId).eq("kind", "lifecycle"),
-      )
-      .first()) !== null
-  );
+const optOutValidator = v.union(
+  v.literal("unsubscribed"),
+  v.literal("consent_declined"),
+);
+
+/**
+ * A decline outlives the reminder cooldown. A later checkout with opt_in
+ * or no recorded preference does not reset it.
+ */
+async function reminderOptOut(
+  ctx: Pick<QueryCtx, "db">,
+  userId: string,
+): Promise<Infer<typeof optOutValidator> | undefined> {
+  const unsubscribed = await ctx.db
+    .query("email_opt_outs")
+    .withIndex("by_user_and_kind", (q) =>
+      q.eq("user_id", userId).eq("kind", "lifecycle"),
+    )
+    .first();
+  if (unsubscribed) return "unsubscribed";
+  const declined = await ctx.db
+    .query("checkout_recovery_emails")
+    .withIndex("by_user_and_promotions_consent", (q) =>
+      q.eq("user_id", userId).eq("promotions_consent", "opt_out"),
+    )
+    .first();
+  return declined ? "consent_declined" : undefined;
 }
 
 // Any active suspension, including a billing hold, blocks upgrade reminders.
@@ -98,29 +128,73 @@ export const enqueue = mutation({
     promotionsConsent: v.optional(
       v.union(v.literal("opt_in"), v.literal("opt_out")),
     ),
+    // Failure time (epoch ms) and SHA-256 hex digest of the failed attempt.
+    earlyAuth: v.optional(
+      v.object({ failedAt: v.number(), attempt: v.string() }),
+    ),
   },
   returns: v.object({ queued: v.boolean(), reason: v.optional(v.string()) }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-    if (!notifyMailConfigured())
+    const declined = args.promotionsConsent === "opt_out";
+    // A decline is always recorded as a decline, never as an early reminder.
+    const earlyAuth = declined ? undefined : args.earlyAuth;
+    const now = Date.now();
+    if (earlyAuth) {
+      if (args.promotionsConsent !== "opt_in")
+        return { queued: false, reason: "early_consent_required" };
+      if (
+        !Number.isSafeInteger(earlyAuth.failedAt) ||
+        earlyAuth.failedAt <= 0 ||
+        !/^[0-9a-f]{64}$/.test(earlyAuth.attempt)
+      )
+        return { queued: false, reason: "early_invalid" };
+      if (earlyAuth.failedAt > now + EARLY_CLOCK_SKEW_MS)
+        return { queued: false, reason: "early_future" };
+      if (now - earlyAuth.failedAt > EARLY_SEND_DELAY_MS)
+        return { queued: false, reason: "early_stale" };
+    }
+    // Record a decline even without mail, so it applies once mail is set up.
+    if (!declined && !notifyMailConfigured())
       return { queued: false, reason: "not_configured" };
     // A delayed webhook must not recreate rows for a deleted account.
     if (await isBeingDeleted(ctx, args.userId))
       return { queued: false, reason: "account_deleted" };
 
-    const existing = await ctx.db
+    const sessionRows = await ctx.db
       .query("checkout_recovery_emails")
       .withIndex("by_session", (q) =>
         q.eq("stripe_checkout_session_id", args.sessionId),
       )
-      .first();
-    if (existing) return { queued: false, reason: "duplicate_session" };
+      .collect();
+    // A decline at expiry also applies to an early reminder already sent.
+    if (declined)
+      for (const row of sessionRows)
+        if (row.promotions_consent !== "opt_out")
+          await ctx.db.patch(row._id, { promotions_consent: "opt_out" });
+    // One reminder per session. Only an early reminder that has not been
+    // sent and never will leaves room for the expiry reminder.
+    if (earlyAuth && sessionRows.length > 0)
+      return { queued: false, reason: "duplicate_session" };
+    let duplicate = false;
+    for (const row of sessionRows) {
+      if (!row.early_auth || row.status === "sending") duplicate = true;
+      else if (row.status === "pending")
+        // An early reminder needs an open session; it can never send now.
+        await ctx.db.patch(row._id, {
+          status: "canceled",
+          error: declined ? "consent_declined" : "checkout_expired",
+          updated_at: now,
+        });
+      else if (row.status !== "canceled" && row.status !== "failed")
+        duplicate = true; // sent or uncertain
+    }
+    if (duplicate) return { queued: false, reason: "duplicate_session" };
 
-    const now = Date.now();
-    let skipReason: string | undefined;
-    if (args.promotionsConsent === "opt_out") skipReason = "consent_declined";
-    else if (await hasOptedOut(ctx, args.userId)) skipReason = "unsubscribed";
-    else {
+    let skipReason: string | undefined = declined
+      ? "consent_declined"
+      : await reminderOptOut(ctx, args.userId);
+    if (!skipReason) {
       const recent = await ctx.db
         .query("checkout_recovery_emails")
         .withIndex("by_user_and_created", (q) =>
@@ -141,6 +215,14 @@ export const enqueue = mutation({
       app_url: args.appUrl,
       unsubscribe_token: randomToken(),
       promotions_consent: args.promotionsConsent,
+      ...(earlyAuth
+        ? {
+            early_auth: {
+              failed_at: earlyAuth.failedAt,
+              payment_attempt_sha256: earlyAuth.attempt,
+            },
+          }
+        : {}),
       status: skipReason ? "canceled" : "pending",
       attempts: 0,
       error: skipReason,
@@ -149,9 +231,13 @@ export const enqueue = mutation({
     });
     if (skipReason) return { queued: false, reason: skipReason };
 
-    await ctx.scheduler.runAfter(0, internal.checkoutRecoveryActions.deliver, {
-      recoveryId: id,
-    });
+    await ctx.scheduler.runAfter(
+      earlyAuth
+        ? Math.max(0, earlyAuth.failedAt + EARLY_SEND_DELAY_MS - now)
+        : 0,
+      internal.checkoutRecoveryActions.deliver,
+      { recoveryId: id },
+    );
     return { queued: true };
   },
 });
@@ -163,11 +249,16 @@ export const claim = internalMutation({
     v.object({
       userId: v.string(),
       customerId: v.string(),
+      sessionId: v.string(),
       requestedPlan: v.string(),
       appUrl: v.string(),
       unsubscribeToken: v.string(),
       attempt: v.number(),
       variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
+      // Early reminder only: the attempt digest and the latest send time.
+      early: v.optional(
+        v.object({ paymentAttemptSha256: v.string(), sendBy: v.number() }),
+      ),
     }),
   ),
   handler: async (ctx, { recoveryId }) => {
@@ -181,11 +272,14 @@ export const claim = internalMutation({
       });
       return null;
     };
-    if (Date.now() - row.created_at > MAX_DELIVERY_DELAY_MS)
-      return cancel("stale");
-    // The user may unsubscribe, be suspended or start account deletion while
-    // a retry waits.
-    if (await hasOptedOut(ctx, row.user_id)) return cancel("unsubscribed");
+    const sendBy = row.early_auth
+      ? row.early_auth.failed_at + EARLY_SEND_DEADLINE_MS
+      : row.created_at + MAX_DELIVERY_DELAY_MS;
+    if (Date.now() > sendBy) return cancel("stale");
+    // The user may unsubscribe, decline promotions on another checkout, be
+    // suspended or start account deletion while a retry waits.
+    const optOut = await reminderOptOut(ctx, row.user_id);
+    if (optOut) return cancel(optOut);
     if (await isSuspended(ctx, row.user_id)) return cancel("account_suspended");
     if (await isBeingDeleted(ctx, row.user_id))
       return cancel("account_deleted");
@@ -205,29 +299,40 @@ export const claim = internalMutation({
     return {
       userId: row.user_id,
       customerId: row.stripe_customer_id,
+      sessionId: row.stripe_checkout_session_id,
       requestedPlan: row.requested_plan,
       appUrl: row.app_url,
       unsubscribeToken: row.unsubscribe_token,
       attempt,
       variant: row.variant,
+      ...(row.early_auth
+        ? {
+            early: {
+              paymentAttemptSha256: row.early_auth.payment_attempt_sha256,
+              sendBy,
+            },
+          }
+        : {}),
     };
   },
 });
 
 /**
  * Rechecked right before the send, after the Stripe and WorkOS lookups, so an
- * unsubscribe or suspension during those calls still stops this reminder.
+ * unsubscribe, decline or suspension during those calls still stops this
+ * reminder.
  */
 export const sendBlocker = internalQuery({
   args: { userId: v.string() },
   returns: v.union(
     v.null(),
-    v.literal("unsubscribed"),
+    optOutValidator,
     v.literal("account_suspended"),
     v.literal("account_deleted"),
   ),
   handler: async (ctx, { userId }) => {
-    if (await hasOptedOut(ctx, userId)) return "unsubscribed";
+    const optOut = await reminderOptOut(ctx, userId);
+    if (optOut) return optOut;
     if (await isSuspended(ctx, userId)) return "account_suspended";
     if (await isBeingDeleted(ctx, userId)) return "account_deleted";
     return null;
@@ -253,18 +358,27 @@ export const finish = internalMutation({
     const row = await ctx.db.get(recoveryId);
     if (!row || row.status !== "sending" || row.attempts !== attempt)
       return null;
-    const retry = status === "retry" && attempt < MAX_ATTEMPTS;
     const now = Date.now();
+    const retryDelay = 60_000 * 4 ** (attempt - 1);
+    const retry =
+      status === "retry" &&
+      attempt < MAX_ATTEMPTS &&
+      // An early reminder never retries past its deadline.
+      (!row.early_auth ||
+        now + retryDelay < row.early_auth.failed_at + EARLY_SEND_DEADLINE_MS);
     await ctx.db.patch(recoveryId, {
       status: retry ? "pending" : status === "retry" ? "failed" : status,
       error,
       updated_at: now,
       ...(variant ? { variant } : {}),
+      ...(row.early_auth && error === "consent_declined"
+        ? { promotions_consent: "opt_out" as const }
+        : {}),
       ...(status === "sent" ? { sent_at: now } : {}),
     });
     if (retry)
       await ctx.scheduler.runAfter(
-        60_000 * 4 ** (attempt - 1),
+        retryDelay,
         internal.checkoutRecoveryActions.deliver,
         { recoveryId },
       );

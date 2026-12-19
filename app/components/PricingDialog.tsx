@@ -11,6 +11,10 @@ import { useGlobalState } from "../contexts/GlobalState";
 import { useUpgrade } from "../hooks/useUpgrade";
 import { useBillingRecoveryStatus } from "../hooks/useBillingRecoveryStatus";
 import { BillingRecoveryPanel } from "./BillingRecoveryPanel";
+import {
+  CheckoutAuthRecoveryOffer,
+  type CheckoutAuthRecovery,
+} from "./CheckoutAuthRecoveryPanel";
 import { getSubscriptionCancellationStatus } from "@/lib/billing/client";
 import { navigateToAuth } from "../hooks/useTauri";
 import {
@@ -274,6 +278,29 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
     user &&
     (authLoading || billing.isLoading || billing.error || hasBillingIssue),
   );
+  // Checkout-authentication recovery only for a confirmed-healthy personal
+  // free account; any unresolved billing state keeps the current dialog.
+  const authRecoveryScope =
+    isOpen &&
+    user &&
+    subscription === "free" &&
+    !isCheckingProPlan &&
+    !billingBlocked &&
+    billing.data &&
+    !billing.data.hasActiveSubscription &&
+    !billing.data.renewalPaymentRequired
+      ? `${user.id}:${organizationId ?? ""}`
+      : null;
+  const continueAuthRecovery = async (recovery: CheckoutAuthRecovery) => {
+    if (billingBlocked) return undefined;
+    return handleUpgrade(recovery.plan, undefined, undefined, "free", {
+      source: recovery.immediate
+        ? "checkout_auth_immediate"
+        : "checkout_auth_recovery",
+      surface: "pricing_dialog",
+      authRecoveryAttempt: recovery.attempt,
+    });
+  };
   const checkBilling = async () => {
     const status = await getSubscriptionCancellationStatus({ fresh: true });
     await billing.mutate(status, { revalidate: false });
@@ -736,6 +763,16 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
                   <p className="mt-3 text-sm text-muted-foreground">
                     Resolve your billing issue before changing plans.
                   </p>
+                )}
+                {authRecoveryScope && (
+                  <CheckoutAuthRecoveryOffer
+                    key={authRecoveryScope}
+                    hasBillingAccount={Boolean(
+                      billing.data?.billingAccountAvailable,
+                    )}
+                    busy={upgradeLoading}
+                    onContinue={continueAuthRecovery}
+                  />
                 )}
               </div>
             )}

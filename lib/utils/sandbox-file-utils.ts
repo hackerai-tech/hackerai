@@ -50,7 +50,11 @@ import {
 import {
   hasUnknownExecutionOutcome,
   isDesktopStopUnconfirmed,
+  isWindowsPathConversionError,
+  isWindowsProjectFolderError,
   markDesktopStopUnconfirmed,
+  markWindowsPathConversionError,
+  markWindowsProjectFolderError,
 } from "@/lib/ai/tools/utils/local-sandbox-errors";
 
 import { createHash, randomUUID } from "node:crypto";
@@ -189,6 +193,8 @@ type SandboxUploadFailureDetail = {
   acquisitionStage?: CloudAcquisitionStage;
   /** Retrying cannot connect this workspace; it needs the recovery flow. */
   workspaceRecoveryRequired?: true;
+  windowsProjectFolderHint?: true;
+  windowsPathConversionHint?: true;
   /** User guidance only: E2B could not open the null device to start the
    * readiness probe, so retrying the same workspace does not help. */
   readinessStartNullDeviceMissing?: true;
@@ -1713,6 +1719,10 @@ const stageSandboxFile = async (
       // Final attempt only: the first transfer's cause never carries over.
       if (isDesktopStopUnconfirmed(fallbackError))
         markDesktopStopUnconfirmed(combinedError);
+      if (isWindowsPathConversionError(fallbackError))
+        markWindowsPathConversionError(combinedError);
+      if (isWindowsProjectFolderError(fallbackError))
+        markWindowsProjectFolderError(combinedError);
       if (file.kind === "localPath") {
         // Final attempt only: a thrown retry has no returned-copy context.
         copyLocalCopyFailureContext(fallbackError, combinedError);
@@ -1857,7 +1867,11 @@ const summarizeSandboxUploadFailure = (
       }),
   };
 
+  if (phase === "transfer" && isWindowsPathConversionError(error))
+    summary.windowsPathConversionHint = true;
   if (file.kind === "url") {
+    if (phase === "transfer" && isWindowsProjectFolderError(error))
+      summary.windowsProjectFolderHint = true;
     summary.urlLength = file.url.length;
     summary.protocol = file.url.split("://")[0];
   }
@@ -2315,6 +2329,12 @@ export const getSandboxUploadUserMessage = (
   }
 
   const primaryFailure = result.failureDetails?.[0];
+  if (primaryFailure?.windowsProjectFolderHint) {
+    return "Windows could not start the attachment command. In HackerAI Desktop, check that the linked project folder is available on this computer, then try again.";
+  }
+  if (primaryFailure?.windowsPathConversionHint) {
+    return "HackerAI Desktop could not convert the Windows attachment path. Check that Git Bash can run /usr/bin/cygpath, then try again.";
+  }
   const downloadFailure = primaryFailure?.downloadFailureContext;
   if (
     primaryFailure?.kind === "url" &&

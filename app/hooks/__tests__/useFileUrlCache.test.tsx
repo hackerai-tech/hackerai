@@ -376,4 +376,117 @@ describe("on-demand image URL loading", () => {
       log.mockRestore();
     }
   });
+
+  it("caps fallback concurrency to 4 in-flight calls on transient batch failure and aborts fallback on Convex concurrency limit errors", async () => {
+    // Part 1: transient batch failure caps peak concurrent single-file fallbacks to 4 (down from 50).
+    let inFlight = 0;
+    let peakInFlight = 0;
+    mockFetch.mockRejectedValueOnce(new Error("transient gateway error"));
+    mockFetchOne.mockImplementation(async ({ fileId }: { fileId: string }) => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      inFlight -= 1;
+      return `https://single/${fileId}`;
+    });
+
+    const log = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { result, unmount } = renderHook(() => useFileUrlCache(images(20)));
+      const promises = Array.from({ length: 20 }, (_, i) =>
+        result.current.loadImageUrl(`file-${i}`),
+      );
+      await Promise.all(promises);
+      expect(peakInFlight).toBeLessThanOrEqual(4);
+      expect(peakInFlight).toBeGreaterThan(0);
+      unmount();
+
+      // Part 2: Convex concurrency-limit error rejects without launching a 50x single-file storm.
+      mockFetch.mockReset();
+      mockFetchOne.mockReset();
+      mockFetch.mockRejectedValueOnce(
+        new Error(
+          "Too many concurrent requests in a short period of time. Spread your requests out over time.",
+        ),
+      );
+      const second = renderHook(() => useFileUrlCache(images(25)));
+      const settled = await Promise.allSettled(
+        Array.from({ length: 25 }, (_, i) =>
+          second.result.current.loadImageUrl(`file-${i}`),
+        ),
+      );
+      expect(settled.every((r) => r.status === "rejected")).toBe(true);
+      expect(mockFetchOne).not.toHaveBeenCalled();
+      second.unmount();
+
+      // Part 3: an individual fallback concurrency-limit failure stops queued
+      // files from starting new actions while preserving already-resolved URLs.
+      mockFetch.mockReset();
+      mockFetchOne.mockReset();
+      const pending = new Map<
+        string,
+        { resolve: (url: string) => void; reject: (error: Error) => void }
+      >();
+      mockFetch.mockRejectedValueOnce(new Error("transient gateway error"));
+      mockFetchOne.mockImplementation(
+        ({ fileId }: { fileId: string }) =>
+          new Promise<string>((resolve, reject) => {
+            pending.set(fileId, { resolve, reject });
+          }),
+      );
+
+      const third = renderHook(() => useFileUrlCache(images(7)));
+      const thirdPromises = Array.from({ length: 7 }, (_, i) =>
+        third.result.current.loadImageUrl(`file-${i}`),
+      );
+      await waitFor(() => expect(pending.size).toBe(4));
+
+      // Complete one individual fallback successfully so the queue advances normally.
+      pending.get("file-0")!.resolve("https://single/file-0");
+      await waitFor(() => expect(pending.has("file-4")).toBe(true));
+
+      // Reject an in-flight fallback with Convex's concurrency limit error.
+      const concurrencyError = new Error(
+        "Too many concurrent requests in a short period of time.",
+      );
+      pending.get("file-1")!.reject(concurrencyError);
+      await flush();
+
+      // Finish the remaining already-started actions; queued file-5 and file-6 must not start.
+      pending.get("file-2")!.resolve("https://single/file-2");
+      pending.get("file-3")!.resolve("https://single/file-3");
+      pending.get("file-4")!.resolve("https://single/file-4");
+
+      const thirdSettled = await Promise.allSettled(thirdPromises);
+      for (const idx of [0, 2, 3, 4]) {
+        expect(thirdSettled[idx]).toEqual({
+          status: "fulfilled",
+          value: `https://single/file-${idx}`,
+        });
+        expect(third.result.current.getCachedUrl(`file-${idx}`)).toBe(
+          `https://single/file-${idx}`,
+        );
+      }
+      expect(thirdSettled[1].status).toBe("rejected");
+      expect(thirdSettled[5]).toEqual({
+        status: "rejected",
+        reason: concurrencyError,
+      });
+      expect(thirdSettled[6]).toEqual({
+        status: "rejected",
+        reason: concurrencyError,
+      });
+      expect(mockFetchOne).toHaveBeenCalledTimes(5);
+      expect(mockFetchOne.mock.calls.map(([args]) => args.fileId)).toEqual([
+        "file-0",
+        "file-1",
+        "file-2",
+        "file-3",
+        "file-4",
+      ]);
+      third.unmount();
+    } finally {
+      log.mockRestore();
+    }
+  });
 });

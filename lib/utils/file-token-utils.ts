@@ -8,10 +8,7 @@ import { api } from "@/convex/_generated/api";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { UIMessagePart, UIMessage } from "ai";
 import { Id } from "@/convex/_generated/dataModel";
-import {
-  truncateMessagesToTokenLimit,
-  getMaxTokensForSubscription,
-} from "@/lib/token-utils";
+import { truncateMessagesToTokenLimit } from "@/lib/token-utils";
 import type { SubscriptionTier } from "@/types";
 import type { FileMessagePart } from "@/types/file";
 import { logger } from "@/lib/logger";
@@ -125,26 +122,4 @@ export const truncateMessagesWithFileTokens = async (
     messages: truncateMessagesToTokenLimit(messages, fileTokens, maxTokens),
     fileTokens,
   };
-};
-
-/**
- * Truncates messages using precomputed file token map when available
- */
-export const truncateMessagesWithPrecomputedTokens = async (
-  messages: UIMessage[],
-  subscription: SubscriptionTier = "pro",
-  precomputedFileTokens?: Record<Id<"files">, number>,
-  userId?: string,
-): Promise<UIMessage[]> => {
-  const maxTokens = getMaxTokensForSubscription(subscription);
-  const fileTokens =
-    precomputedFileTokens ||
-    (userId
-      ? await getFileTokensByIds(
-          extractAllFileIdsFromMessages(messages),
-          userId,
-        )
-      : {});
-
-  return truncateMessagesToTokenLimit(messages, fileTokens, maxTokens);
 };

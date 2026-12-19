@@ -102,6 +102,13 @@ describe("FileContentViewer", () => {
     );
   }
 
+  it("lets a right-to-left preview title determine its own direction", async () => {
+    const file = makeFile("sample", "تقرير 42.txt", "text/plain");
+    renderViewer(file);
+    expect(await screen.findByText("sample")).toBeVisible();
+    expect(screen.getByText(file.name)).toHaveAttribute("dir", "auto");
+  });
+
   it("reads a metadata-only Desktop attachment locally and escapes its text", async () => {
     const file = makeFile(
       "Local café <script>alert(1)</script>",

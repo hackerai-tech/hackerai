@@ -1973,6 +1973,12 @@ export default defineSchema({
     ),
     // Holdout arm, set once when an eligible reminder is assigned.
     variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
+    // Set only on a reminder queued while the session was still open, after
+    // a bank verification failure: when it failed and a SHA-256 digest of
+    // that payment attempt. Absent on reminders for expired sessions.
+    early_auth: v.optional(
+      v.object({ failed_at: v.number(), payment_attempt_sha256: v.string() }),
+    ),
     status: v.union(
       v.literal("pending"),
       v.literal("sending"),
@@ -1989,7 +1995,8 @@ export default defineSchema({
   })
     .index("by_session", ["stripe_checkout_session_id"])
     .index("by_user_and_created", ["user_id", "created_at"])
-    .index("by_unsubscribe_token", ["unsubscribe_token"]),
+    .index("by_unsubscribe_token", ["unsubscribe_token"])
+    .index("by_user_and_promotions_consent", ["user_id", "promotions_consent"]),
 
   // Users who unsubscribed from lifecycle email such as checkout reminders.
   email_opt_outs: defineTable({

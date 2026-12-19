@@ -22,16 +22,44 @@ export const AGENT_PROVIDER_TOTAL_TIMEOUT_MS =
 
 type ProviderStreamOperation = "response" | "chunk";
 
+type ChunkProgress =
+  "none" | "setup_only" | "other" | "reasoning" | "text" | "tool";
+
+// Keep the last delta or tool call on this adapter invocation. A part type
+// alone never proves visible output, tool execution or safety to retry.
+function observePart(previous: ChunkProgress, part: StreamPart): ChunkProgress {
+  try {
+    switch (Object.getOwnPropertyDescriptor(part, "type")?.value) {
+      case "text-delta":
+        return "text";
+      case "reasoning-delta":
+        return "reasoning";
+      case "tool-input-delta":
+      case "tool-call":
+        return "tool";
+      case "stream-start":
+      case "response-metadata":
+        return previous === "none" ? "setup_only" : previous;
+    }
+  } catch {
+    // An unreadable part must still reach the consumer unmodified.
+  }
+  return previous === "none" || previous === "setup_only" ? "other" : previous;
+}
+
 export type ProviderStreamTimeoutDetails = {
   phase: ProviderStreamOperation | "total";
   timeoutMs: number;
   modelId: string;
+  chunkProgress?: ChunkProgress;
 };
 
 export type ProviderStreamTimeoutOptions = {
   timeoutMs: number;
   /** Accumulated provider I/O time per request; excludes downstream pauses. */
   totalTimeoutMs?: number;
+  /** Include bounded part progress only on a chunk idle timeout. */
+  observeChunkProgress?: boolean;
   onTimeout?: (details: ProviderStreamTimeoutDetails) => void;
 };
 
@@ -70,6 +98,8 @@ export function withProviderStreamTimeout(
         let reader: ReadableStreamDefaultReader<StreamPart> | undefined;
         let disposed = false;
         let providerElapsedMs = 0;
+        let chunkProgress: ChunkProgress | undefined =
+          options.observeChunkProgress ? "none" : undefined;
 
         const dispose = () => {
           disposed = true;
@@ -131,6 +161,9 @@ export function withProviderStreamTimeout(
                   phase,
                   timeoutMs,
                   modelId: provider.modelId,
+                  ...(phase === "chunk" && chunkProgress !== undefined
+                    ? { chunkProgress }
+                    : {}),
                 });
               } catch {
                 // Diagnostics must not prevent recovery from a stalled provider.
@@ -189,6 +222,8 @@ export function withProviderStreamTimeout(
                       output.close();
                     } else {
                       output.enqueue(next.value);
+                      if (chunkProgress !== undefined)
+                        chunkProgress = observePart(chunkProgress, next.value);
                     }
                   } catch (error) {
                     dispose();

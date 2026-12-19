@@ -5,6 +5,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { createAgentCancellationReporting } from "@/lib/analytics/agent-cancellation-reporting";
+import { finishAgentBudgetTurn } from "@/lib/chat/agent-budget-handoff";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
 import { LocalConnectionLostError } from "@/lib/chat/local-connection-stop";
 import {
@@ -14,6 +16,8 @@ import {
 import { getAgentAutoContinueStopSource } from "@/lib/chat/stop-conditions";
 import { resolveGoalOutcome } from "@/lib/goals/contracts";
 import { getResumeSection } from "@/lib/system-prompt/resume";
+
+jest.mock("server-only", () => ({}));
 
 const source = ts.createSourceFile(
   "agent-long.ts",
@@ -25,11 +29,16 @@ const text = (node: ts.Node) => node.getText(source);
 const declares = (statement: ts.Statement, name: string) =>
   ts.isVariableStatement(statement) &&
   statement.declarationList.declarations.some((d) => text(d.name) === name);
+const calls = (statement: ts.Statement, callee: string) =>
+  ts.isExpressionStatement(statement) &&
+  ts.isCallExpression(statement.expression) &&
+  text(statement.expression.expression) === callee;
 
 let stopSetup: ts.Statement[] | undefined;
 let abandonCallback: ts.Expression | undefined;
 let goalCanceled: ts.Expression | undefined;
 let recoveryDecisionLog: ts.CallExpression | undefined;
+const budgetSetup: ts.Statement[] = [];
 const finalizations: Record<string, ts.Statement[]> = {};
 function visit(node: ts.Node) {
   if (ts.isBlock(node)) {
@@ -42,10 +51,20 @@ function visit(node: ts.Node) {
         ts.isIfStatement(s) && text(s.expression) === "triggerSignal.aborted",
     );
     if (start >= 0 && end > start) stopSetup = statements.slice(start, end + 1);
-    // Main and retry finalization: first stop check through billing settlement.
+    for (const statement of statements) {
+      if (
+        declares(statement, "budgetTerminal") ||
+        declares(statement, "publishBudgetHandoff")
+      )
+        budgetSetup.push(statement);
+    }
+    // Main and retry finalization: first stop check through the terminal
+    // outcome, ending before the completion analytics capture.
     for (const marker of ["finalManualResume", "manualResume"]) {
       const from = statements.findIndex((s) => declares(s, marker));
-      const to = statements.findIndex((s) => declares(s, "outcome"));
+      const to = statements.findIndex((s) =>
+        calls(s, "runReporting.captureTerminal"),
+      );
       if (from >= 0 && to > from)
         finalizations[marker] = statements.slice(from, to);
     }
@@ -119,7 +138,7 @@ function startRun() {
   return { ...setup, trigger, onAbandoned };
 }
 
-/** Run one finalization's stop check, settlement and restore with stubs. */
+/** Run one finalization's stop check, settlement, restore and outcome. */
 async function finalize(
   marker: "finalManualResume" | "manualResume",
   run: ReturnType<typeof startRun>,
@@ -127,16 +146,33 @@ async function finalize(
   const statements = finalizations[marker];
   if (!statements) throw new Error(`${marker} finalization not found`);
   const aborted = marker === "manualResume" ? "retryAborted" : "isAborted";
-  const state = { streamFinishReason: "stop" as string | undefined };
+  const state = {
+    streamFinishReason: "stop" as string | undefined,
+    stoppedDueToBudgetExhaustion: false,
+  };
   const deductAccumulatedUsage = jest.fn(async () => {
     // Final billing reconciliation can find a usage limit at the same time.
     state.streamFinishReason = "budget-exhausted";
+    state.stoppedDueToBudgetExhaustion = true;
   });
   const dependencies = {
     manualResumeFinishReason: run.manualResumeFinishReason,
     userStopSignal: run.userStopSignal,
     triggerSignal: run.trigger.signal,
     state,
+    budgetFinish: { onExposed: jest.fn() },
+    finishAgentBudgetTurn,
+    exposeBudgetFinish: jest.fn(),
+    stopSignal: run.stopSignal,
+    isProviderContentFilterFinishReason: () => false,
+    streamError: undefined,
+    isTerminalProviderStreamError: () => false,
+    getFileAccumulator: () => ({ getAll: () => [] }),
+    getTodoManager: () => ({
+      getRunMetrics: () => ({ currentRunUnfinishedTodoCount: 0 }),
+    }),
+    retryProviderErrors: { release: jest.fn() },
+    primaryProviderErrors: { release: jest.fn() },
     deductAccumulatedUsage,
     runCompactionReporter: { flush: jest.fn() },
     drainBackgroundRunWork: jest.fn(async () => undefined),
@@ -166,16 +202,27 @@ async function finalize(
     userId: "user-test",
     mode: "agent",
     ctx: { run: { id: "run-test" } },
+    observeUsageMeasurement: undefined,
+    cancellationReporting: createAgentCancellationReporting({
+      posthog: null,
+      reporting: { finalize: jest.fn() },
+    }),
   };
-  const result = await compile(
+  const result = (await compile(
     `return (async () => {
        let ${aborted} = false;
+       ${budgetSetup.map(text).join("\n")}
        ${statements.map(text).join("\n")}
-       return ${aborted};
+       return { aborted: ${aborted}, outcome };
      })();`,
     Object.keys(dependencies),
-  )(...Object.values(dependencies));
-  return { aborted: result as boolean, state, deductAccumulatedUsage };
+  )(...Object.values(dependencies))) as { aborted: boolean; outcome: string };
+  return {
+    ...result,
+    state,
+    deductAccumulatedUsage,
+    dependencies,
+  };
 }
 
 const goalCanceledFor = (
@@ -247,6 +294,8 @@ describe("a committed parent handoff abandonment in the worker", () => {
       const result = await finalize(marker, run);
       expect(result.deductAccumulatedUsage).toHaveBeenCalledTimes(1);
       expect(result.aborted).toBe(true);
+      expect(result.outcome).toBe("aborted");
+      expect(result.dependencies.writer.write).not.toHaveBeenCalled();
       // A concurrent usage-limit reason cannot replace the manual boundary.
       expect(result.state.streamFinishReason).toBe("browser-handoff-abandoned");
       expect(
@@ -256,6 +305,35 @@ describe("a committed parent handoff abandonment in the worker", () => {
           stoppedDueToPostSummarizationIncomplete: true,
         }),
       ).toBeNull();
+      run.stopSignal.dispose();
+    },
+  );
+
+  it.each(["finalManualResume", "manualResume"] as const)(
+    "publishes one saved handoff when only the final debit reveals a usage stop (%s)",
+    async (marker) => {
+      const run = startRun();
+      const { dependencies } = await finalize(marker, run);
+      const retry = marker === "manualResume";
+      const messages = retry
+        ? dependencies.retryMessages
+        : dependencies.finishedMessages;
+      expect(messages).toEqual([
+        expect.objectContaining({
+          id: retry ? "retry" : "assistant",
+          parts: [
+            expect.objectContaining({
+              text: expect.stringContaining("usage limit"),
+            }),
+          ],
+        }),
+      ]);
+      expect(dependencies.exposeBudgetFinish).toHaveBeenCalledTimes(1);
+      expect(dependencies.writer.write).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "text-delta" }),
+      );
+      expect(dependencies.primaryProviderErrors.release).not.toHaveBeenCalled();
+      expect(dependencies.retryProviderErrors.release).not.toHaveBeenCalled();
       run.stopSignal.dispose();
     },
   );

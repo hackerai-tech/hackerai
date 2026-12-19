@@ -16,7 +16,6 @@ import {
   ERGO_1_SLUG,
   MAX_ERGO_MODEL_KEY,
 } from "@/lib/experiments/max-ergo-keys";
-import { routeFlashSnapshot } from "@/lib/experiments/deepseek-flash-1214";
 import { customProvider } from "ai";
 import { withOpenRouterStreamErrorContext } from "./openrouter-stream-error-context";
 import {
@@ -40,6 +39,10 @@ import {
   type OpenRouterBodyFailurePhase,
 } from "@/lib/utils/openrouter-stream-error-context";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import {
+  OPENROUTER_CALL_TAG_HEADERS,
+  withProviderCallTag,
+} from "./provider-call-tag";
 import type { SelectedModel } from "@/types/chat";
 import { openrouterAttributionHeaders } from "@/lib/ai/openrouter-attribution";
 import {
@@ -1055,6 +1058,33 @@ export const attachOpenRouterStreamErrorMetadata = (
   });
 };
 
+// Keep existing registry keys and persisted histories compatible. Expand
+// Flash only after plan, media and recovery rules select the eligible models.
+function routeFlashSnapshot(
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const isFlash = (slug: unknown) =>
+    typeof slug === "string" && isDeepSeek1017RouteServedModelId(slug);
+  const primary = isFlash(body.model);
+  const models = Array.isArray(body.models) ? body.models : [];
+  const index = models.findIndex(isFlash);
+  if (!primary && index < 0) return body;
+
+  // OpenRouter allows three fallback slots. Reserve adjacent slots for
+  // 1214 and 1017, keeping the remaining alternatives in their original order.
+  const others = models.filter((slug) => !isFlash(slug));
+  if (primary) {
+    return {
+      ...body,
+      model: DEEPSEEK_1214_SLUG,
+      models: [DEEPSEEK_1017_SLUG, ...others.slice(0, 2)],
+    };
+  }
+  const chain = others.slice(0, 1);
+  chain.splice(index, 0, DEEPSEEK_1214_SLUG, DEEPSEEK_1017_SLUG);
+  return { ...body, models: chain };
+}
+
 // Custom fetch for OpenRouter provider-specific request-body repairs.
 //
 // - OpenRouter pins encrypted reasoning blobs to the endpoint that created
@@ -1068,6 +1098,11 @@ export const attachOpenRouterStreamErrorMetadata = (
 export const createOpenRouterPatchFetch =
   (fetchImplementation: typeof fetch = globalThis.fetch): typeof fetch =>
   async (url, init) => {
+    // Each actual request, including a PDF parser recovery, is tagged apart.
+    const sendTagged = withProviderCallTag(
+      OPENROUTER_CALL_TAG_HEADERS,
+      fetchImplementation,
+    );
     // Bind before any await: only the opted-in SDK call's own scope is visible.
     const wireAttempt = claimGrokBedrockWireAttempt();
     let nextInit: RequestInit = {
@@ -1076,7 +1111,6 @@ export const createOpenRouterPatchFetch =
     };
 
     let parsedRequestBody: unknown;
-    let recordDispatch: (() => void) | undefined;
 
     if (nextInit.body && typeof nextInit.body === "string") {
       try {
@@ -1091,11 +1125,9 @@ export const createOpenRouterPatchFetch =
         const zdrRequired = requireOpenRouterZeroDataRetention(
           xaiCompatible.body,
         );
-        const snapshot = isRecord(zdrRequired.body)
-          ? await routeFlashSnapshot(zdrRequired.body).catch(() => undefined)
-          : undefined;
-        parsedRequestBody = snapshot?.body ?? zdrRequired.body;
-        recordDispatch = snapshot?.recordDispatch;
+        parsedRequestBody = isRecord(zdrRequired.body)
+          ? routeFlashSnapshot(zdrRequired.body)
+          : zdrRequired.body;
         if (
           reasoningPatched.changed ||
           xaiCompatible.changed ||
@@ -1138,12 +1170,8 @@ export const createOpenRouterPatchFetch =
         sentBody,
         guarded.bodyBytes,
       );
-      if (recordDispatch && !guarded.init.signal?.aborted) {
-        recordDispatch();
-        recordDispatch = undefined;
-      }
       return {
-        response: await fetchImplementation(url, guarded.init),
+        response: await sendTagged(url, guarded.init),
         shape,
         request: shape
           ? "described"
@@ -1401,7 +1429,7 @@ const buildProviderMap = (
     [DEEPSEEK_1017_MODEL_KEY]: or(DEEPSEEK_1017_SLUG),
     "ask-model-free": or(freeAskModelSlug),
     "ask-model-free-glm": or(GLM_5_3_FLASH_SLUG),
-    "ask-model-free-deepseek-v41": or(DEEPSEEK_V4_FLASH_VISION_SLUG),
+    "ask-model-free-deepseek-v41": or(DEEPSEEK_1214_SLUG),
     "agent-model-free": or(freeAgentModelSlug),
     "model-grok-4.6": or(GROK_4_6_SLUG),
     // Separate internal keys use the same Grok 4.5 provider model while
@@ -1462,7 +1490,7 @@ export const modelCutoffDates: Partial<Record<ModelName, string>> &
 
 export const modelDisplayNames: Record<ModelName, string> &
   Record<string, string> = {
-  [INFERENCE_CYBER_MODEL_KEY]: "Inference DeepSeek V4.1 Flash 1017 Cyber",
+  [INFERENCE_CYBER_MODEL_KEY]: "Inference DeepSeek V4.1 Flash 1214 Cyber",
   "ask-model-free": "Auto, an intelligent model router built by HackerAI",
   "ask-model-free-glm": "Auto, an intelligent model router built by HackerAI",
   "ask-model-free-deepseek-v41":

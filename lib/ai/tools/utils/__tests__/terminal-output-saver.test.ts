@@ -541,8 +541,150 @@ describe("saveFullOutputToFile", () => {
         expect(warn).toHaveBeenCalledTimes(1);
         const logged = JSON.parse(warn.mock.calls[0][0] as string);
         expect(logged).toMatchObject({ desktop_stop_unconfirmed: true });
+        expect(logged).not.toHaveProperty("desktop_output_write_origin_v1");
         expect(JSON.stringify([event.mock.calls, logged])).not.toMatch(
           /PRIVATE|someone|0f8fad5b/,
+        );
+      } finally {
+        event.mockRestore();
+        info.mockRestore();
+        warn.mockRestore();
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  // Only a Desktop write that stays unknown after its retry carries the final
+  // error's bounded origin; the first error and private text never leak.
+  const nativeFilesystemError = () =>
+    new LocalFileRequestError(
+      "native_error",
+      "PRIVATE native write",
+      "filesystem",
+    );
+  const chunkedPathError = () =>
+    new IncompleteFileWriteError(1, 3, "write", {
+      cause: new NativePathResolutionError("command_failed", {
+        commandId: "PRIVATE-command",
+        receiverMode: "desktop_isolated",
+      }),
+    });
+  it.each([
+    [
+      "a direct native_error",
+      chunkedPathError,
+      nativeFilesystemError,
+      "unknown",
+      {
+        desktop_output_write_origin_v1: "local_file_request",
+        desktop_output_chunked_v1: false,
+        desktop_output_file_failure_v1: "filesystem",
+      },
+    ],
+    [
+      "a native_error with an invalid file failure",
+      chunkedPathError,
+      () =>
+        new LocalFileRequestError(
+          "native_error",
+          "PRIVATE native write",
+          "PRIVATE_failure" as any,
+        ),
+      "unknown",
+      {
+        desktop_output_write_origin_v1: "local_file_request",
+        desktop_output_chunked_v1: false,
+      },
+    ],
+    [
+      "a chunk wrapper's own cause",
+      nativeFilesystemError,
+      chunkedPathError,
+      "unknown",
+      {
+        desktop_output_write_origin_v1: "windows_path_command_failed",
+        desktop_output_chunked_v1: true,
+      },
+    ],
+    [
+      "a chunked native refusal",
+      chunkedPathError,
+      () =>
+        new IncompleteFileWriteError(0, 2, "write", {
+          cause: nativeFilesystemError(),
+        }),
+      "unknown",
+      {
+        desktop_output_write_origin_v1: "local_file_request",
+        desktop_output_chunked_v1: true,
+        desktop_output_file_failure_v1: "filesystem",
+      },
+    ],
+    [
+      "an accessor in place of a chunk cause (omitted)",
+      nativeFilesystemError,
+      () =>
+        Object.defineProperty(chunkedPathError(), "cause", {
+          get: nativeFilesystemError,
+        }),
+      "unknown",
+      {},
+    ],
+    [
+      "a non-unknown retry failure (omitted)",
+      chunkedPathError,
+      () => new LocalFileRequestError("dispatch_error", "PRIVATE relay"),
+      "transport",
+      {},
+    ],
+    ["a recovered retry (omitted)", chunkedPathError, null, "unknown", {}],
+  ] as const)(
+    "bounds the final Desktop write origin for %s",
+    async (_case, firstError, retryError, category, expected) => {
+      jest.useFakeTimers();
+      const sandbox = createSandbox({
+        sandboxKind: "centrifugo",
+        nativeFileRelay: true,
+      });
+      sandbox.files.write.mockRejectedValueOnce(firstError());
+      if (retryError) sandbox.files.write.mockRejectedValueOnce(retryError());
+      const event = jest.spyOn(phLogger, "event").mockImplementation(() => {});
+      const info = jest.spyOn(console, "info").mockImplementation(() => {});
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const desktopOutputFields = (fields: object) =>
+        Object.fromEntries(
+          Object.entries(fields).filter(([key]) =>
+            key.startsWith("desktop_output_"),
+          ),
+        );
+      try {
+        const saved = saveFullOutputToFile(
+          sandbox as any,
+          "PRIVATE output",
+          CHAT_ID,
+        );
+        await jest.advanceTimersByTimeAsync(250);
+        const result = await saved;
+        if (retryError) expect(result).toBeNull();
+        else expect(result).not.toBeNull();
+        expect(sandbox.files.write).toHaveBeenCalledTimes(2);
+        expect(event.mock.calls).toHaveLength(1);
+        const fields = event.mock.calls[0][1] as object;
+        expect(fields).toMatchObject({
+          provider: "desktop",
+          result: retryError ? "failed" : "recovered",
+          failure_category: category,
+          failure_stage: "write_output",
+          retry_decision: "retried",
+          attempt_count: 2,
+        });
+        const logs = [...info.mock.calls, ...warn.mock.calls];
+        expect(logs).toHaveLength(1);
+        const logged = JSON.parse(logs[0][0] as string);
+        expect(desktopOutputFields(fields)).toEqual(expected);
+        expect(desktopOutputFields(logged)).toEqual(expected);
+        expect(JSON.stringify([event.mock.calls, logged])).not.toContain(
+          "PRIVATE",
         );
       } finally {
         event.mockRestore();
@@ -686,36 +828,78 @@ describe("saveFullOutputToFile", () => {
     jest.useRealTimers();
   });
 
-  it("tells the agent when truncated output could not be persisted", async () => {
-    const sandbox = createSandbox();
-    sandbox.files.write.mockRejectedValueOnce(new Error("Permission denied"));
-    const terminalWriter = jest.fn(async () => undefined);
-    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
-    const handler = {
-      wasTruncated: () => true,
-      getFullOutput: () => "full output",
-      wasFullOutputCapped: () => false,
-    };
+  it.each([
+    [
+      "a generic write permission failure",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.files.write.mockRejectedValueOnce(
+          new Error("Permission denied"),
+        ),
+      1,
+      "",
+    ],
+    [
+      "an E2B mkdir permission exit",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.commands.run.mockRejectedValueOnce(
+          new CommandExitError({
+            exitCode: 1,
+            error: "exit status 1",
+            stdout: "",
+            stderr:
+              "mkdir: cannot create directory 'PRIVATE': Permission denied",
+          }),
+        ),
+      0,
+      "\n[Cloud workspace permissions blocked creation of the output folder. Tell the user. Do not change permissions or ownership to work around this.]",
+    ],
+    [
+      "an opaque E2B NotEnoughSpaceError write",
+      (sandbox: ReturnType<typeof createSandbox>) =>
+        sandbox.files.write.mockRejectedValueOnce(
+          new NotEnoughSpaceError("PRIVATE opaque envd body"),
+        ),
+      1,
+      "\n[The Cloud workspace is out of storage space. Tell the user before attempting more writes. Do not delete files without their permission.]",
+    ],
+  ] as const)(
+    "tells the agent when truncated output could not be persisted after %s",
+    async (_source, arrange, writeCalls, guidance) => {
+      const sandbox = createSandbox();
+      arrange(sandbox);
+      const terminalWriter = jest.fn(async () => undefined);
+      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const handler = {
+        wasTruncated: () => true,
+        getFullOutput: () => "full output",
+        wasFullOutputCapped: () => false,
+      };
 
-    await expect(
-      saveTruncatedOutput({
-        handler: handler as any,
-        sandbox: sandbox as any,
-        terminalWriter,
-        scopeId: CHAT_ID,
-      }),
-    ).resolves.toBe(FULL_OUTPUT_SAVE_FAILED_MESSAGE);
-    expect(FULL_OUTPUT_SAVE_FAILED_MESSAGE).toContain(
-      "Do not rerun the original command unchanged",
-    );
-    expect(FULL_OUTPUT_SAVE_FAILED_MESSAGE).toContain(
-      "use a safe, read-only follow-up",
-    );
-    expect(terminalWriter).toHaveBeenCalledWith(
-      FULL_OUTPUT_SAVE_FAILED_MESSAGE,
-    );
-    warnSpy.mockRestore();
-  });
+      try {
+        const message = await saveTruncatedOutput({
+          handler: handler as any,
+          sandbox: sandbox as any,
+          terminalWriter,
+          scopeId: CHAT_ID,
+        });
+        expect(message).toBe(FULL_OUTPUT_SAVE_FAILED_MESSAGE + guidance);
+        expect(terminalWriter.mock.calls).toEqual([[message]]);
+        expect(message).not.toMatch(/PRIVATE|exit status|envd|cannot create/);
+        expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+        expect(sandbox.files.write).toHaveBeenCalledTimes(writeCalls);
+        expect(sandbox.files.list).not.toHaveBeenCalled();
+        expect(sandbox.files.remove).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+      expect(FULL_OUTPUT_SAVE_FAILED_MESSAGE).toContain(
+        "Do not rerun the original command unchanged",
+      );
+      expect(FULL_OUTPUT_SAVE_FAILED_MESSAGE).toContain(
+        "use a safe, read-only follow-up",
+      );
+    },
+  );
 
   it.each([
     [true, undefined],

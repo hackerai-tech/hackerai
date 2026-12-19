@@ -630,7 +630,8 @@ const ChatItem: React.FC<ChatItemProps> = ({
                 </TooltipTrigger>
                 <TooltipContent side="right">
                   <p className="text-xs">
-                    Branched from: {formatTaskTitle(branchedFromTitle)}
+                    Branched from:{" "}
+                    <bdi>{formatTaskTitle(branchedFromTitle)}</bdi>
                   </p>
                 </TooltipContent>
               </Tooltip>

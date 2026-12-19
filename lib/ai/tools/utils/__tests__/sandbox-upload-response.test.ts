@@ -72,6 +72,7 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
       path?: string;
       prefix?: string;
       signedContentLength?: number;
+      reportDesktopHttp?: boolean;
     } = {},
   ) {
     return run(
@@ -81,6 +82,7 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
         (options.prefix ?? "") +
           buildPosixCurlUploadCommand(file, endpoint, "text/plain", {
             signedContentLength: options.signedContentLength,
+            reportDesktopHttp: options.reportDesktopHttp,
           }),
       ],
       {
@@ -92,6 +94,58 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
       (error: { stdout: string; stderr: string; code: number }) => error,
     );
   }
+
+  it.each([
+    [200, "200:1"],
+    [201, "other_2xx"],
+    [302, "3xx"],
+  ] as const)(
+    "reports bounded Desktop response evidence for %i",
+    async (code, label) => {
+      status = code;
+      body = "PRIVATE response with 403";
+      const result = await upload(directory, source, {
+        reportDesktopHttp: true,
+      });
+      expect(result).toMatchObject({
+        code: 0,
+        stdout: `__HACKERAI_PUT__:${label}\n`,
+        stderr: "",
+      });
+      expect(requests).toEqual([Buffer.from(payload)]);
+      expect(await readdir(directory)).toEqual([path.basename(source)]);
+    },
+  );
+
+  it.each([
+    ["", "0"],
+    ["PRIVATE".repeat(5000), "1"],
+  ])(
+    "reports captured response bytes for a Desktop 200 (case %#)",
+    async (response, bit) => {
+      body = response;
+      const result = await upload(directory, source, {
+        reportDesktopHttp: true,
+      });
+      expect(result).toMatchObject({
+        code: 0,
+        stdout: `__HACKERAI_PUT__:200:${bit}\n`,
+        stderr: "",
+      });
+      expect(requests).toEqual([Buffer.from(payload)]);
+      expect(await readdir(directory)).toEqual([path.basename(source)]);
+    },
+  );
+
+  it("keeps a rejected Desktop PUT out of the delivered response marker", async () => {
+    status = 403;
+    body = "<Code>AccessDenied</Code>PRIVATE";
+    const result = await upload(directory, source, { reportDesktopHttp: true });
+    expect(result).toMatchObject({ code: 22, stdout: "" });
+    expect(result.stderr).toContain("AccessDenied");
+    expect(result.stderr).not.toContain("PRIVATE");
+    expect(requests).toEqual([Buffer.from(payload)]);
+  });
 
   it("does not create response storage when cleanup is unavailable", async () => {
     const bin = path.join(directory, "bin");

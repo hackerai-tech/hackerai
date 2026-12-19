@@ -20,6 +20,7 @@ jest.mock("@/lib/rate-limit/redis");
 jest.mock("@/lib/rate-limit/paid-bucket");
 jest.mock("@/lib/rate-limit/token-bucket", () => ({
   getBudgetLimits: () => ({ monthly: 1000 }),
+  getMaxMonthlyCredits: () => 1200,
   getMonthlyBucketKey: (id: string, tier: string) => `${id}:${tier}`,
 }));
 jest.mock("@/lib/rate-limit/paid-daily-free-allowance", () => ({
@@ -52,7 +53,15 @@ beforeEach(() => {
 it("uses session identity and a zero-debit monthly check without reserving allowance", async () => {
   const response = await GET(req);
   expect(response.status).toBe(200);
-  expect(monthly).toHaveBeenCalledWith(expect.anything(), "owner:pro", 1000, 0);
+  expect(monthly).toHaveBeenCalledWith(
+    expect.anything(),
+    "owner:pro",
+    1000,
+    0,
+    undefined,
+    false,
+    1200,
+  );
   expect(allowance).toHaveBeenCalledWith({
     userId: "owner",
     subscription: "pro",

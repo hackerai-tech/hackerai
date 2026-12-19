@@ -20,6 +20,7 @@ import {
 import {
   NEW_PAYER_ABUSE_CATEGORIES,
   newPayerReviewFactsFrom,
+  needsPersonalDataExplanation,
 } from "../lib/abuse/new-payer-review-facts";
 import { NEW_PAYER_SCORE_DELAY_MS } from "../lib/abuse/new-payer-risk";
 import {
@@ -355,10 +356,10 @@ const wellFormedSealedReport = (report: ExplanationInput["report"]) =>
  * receipt its scheduled run recorded: the receipt must exist for this
  * invoice, account, payment time and run, be recent, and belong to an
  * account not being deleted. It must also be labeled abuse or suspicious in
- * a shadow category, carry a paired comparison whose candidate named one, or
- * record that no model answered. The report is ciphertext only the operator
- * key opens; a sealed status always carries one and every other status none. It shares
- * the receipt's deletion and retention and never feeds enforcement.
+ * a shadow category, carry a pair whose candidate named one, have a grounded
+ * personal-data scope concern, or record that no model answered. Only the
+ * operator key opens the sealed report. It shares the receipt's deletion
+ * and retention and never feeds enforcement.
  */
 export const recordExplanation = mutation({
   args: {
@@ -418,8 +419,16 @@ export const recordExplanation = mutation({
       namesNewPayerShadowCategory(
         receipt.shadow_comparison?.candidateDisposition,
       );
+    const scopeReview =
+      receipt.status === "labeled" &&
+      needsPersonalDataExplanation(receipt.requests);
     if (
-      !(flagged || pairFlagged || isUnansweredNewPayerReview(receipt.status)) ||
+      !(
+        flagged ||
+        pairFlagged ||
+        scopeReview ||
+        isUnansweredNewPayerReview(receipt.status)
+      ) ||
       now < receipt.reviewed_at - CLOCK_SKEW_MS ||
       now > receipt.reviewed_at + MAX_EXPLANATION_DELAY_MS ||
       (await isUserDeletionFenced(ctx.db, args.userId))

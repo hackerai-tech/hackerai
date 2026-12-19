@@ -26,9 +26,14 @@ import {
   getLocalFileRequestFailure,
   isDesktopStopUnconfirmed,
 } from "./local-sandbox-errors";
-import { SandboxFileNotFoundError } from "./sandbox-file-errors";
+import {
+  SandboxFileNotFoundError,
+  SandboxStorageLimitError,
+} from "./sandbox-file-errors";
 import {
   buildPosixCurlUploadCommand,
+  isDesktopUploadHttp,
+  type DesktopUploadHttp,
   getUploadFailureDiagnostics,
 } from "./sandbox-upload-diagnostics";
 
@@ -273,7 +278,7 @@ async function getSandboxFileSize(
   let statResult: SandboxCommandResult;
   try {
     statResult = await sandbox.commands.run(
-      `if [ ! -e ${quotedPath} ] && [ ! -L ${quotedPath} ]; then stat_error=$(LC_ALL=C stat -L ${quotedPath} 2>&1); stat_code=$?; if [ "$stat_code" -ne 0 ]; then printf '%s\\n' "$stat_error" >&2; case "$stat_error" in *': No such file or directory') exit 66;; esac; exit "$stat_code"; fi; fi; stat -Lc%s ${quotedPath} 2>/dev/null || stat -Lf%z ${quotedPath}`,
+      `if [ ! -e ${quotedPath} ]; then stat_error=$(LC_ALL=C stat -L ${quotedPath} 2>&1); stat_code=$?; if [ "$stat_code" -ne 0 ]; then printf '%s\\n' "$stat_error" >&2; case "$stat_error" in *': No such file or directory') exit 66;; esac; exit "$stat_code"; fi; fi; if [ ! -f ${quotedPath} ]; then exit 67; fi; stat -Lc%s ${quotedPath} 2>/dev/null || stat -Lf%z ${quotedPath}`,
       { ...commandOptions, displayName: "" } as typeof commandOptions & {
         displayName?: string;
       },
@@ -313,9 +318,12 @@ async function getSandboxFileSize(
     stat_stderr: statResult.stderr?.slice(0, 500),
     stat_stdout: statResult.stdout?.slice(0, 500),
   });
-  // The metadata command reserves 66 for stat's explicit ENOENT diagnostic.
+  // The metadata command reserves 66 for stat's explicit ENOENT diagnostic and
+  // 67 for existing non-regular files (directories, FIFOs, sockets, devices).
   // A false shell existence check alone can also mean an inaccessible parent.
   if (statResult.exitCode === 66) throw new SandboxFileNotFoundError(fullPath);
+  if (statResult.exitCode === 67)
+    throw new Error(`Cannot upload ${fullPath}: not a regular file`);
   throw formatFileSizeFailure(fullPath, statResult);
 }
 
@@ -507,6 +515,12 @@ function formatUploadFailure(
   );
 }
 
+type DesktopUploadExit = {
+  route: DesktopUploadExitRoute;
+  http?: DesktopUploadHttp;
+  responseBytesObserved?: boolean;
+};
+
 async function uploadGeneratedFileFromSandboxToUrl(args: {
   sandbox: AnySandbox;
   fullPath: string;
@@ -516,7 +530,7 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
   onFailure?: (
     failure: GeneratedFileTransferAttemptFailure,
   ) => void | Promise<void>;
-}): Promise<DesktopUploadExitRoute | undefined> {
+}): Promise<DesktopUploadExit | undefined> {
   const { sandbox, fullPath, uploadUrl, mediaType, signedContentLength } = args;
   const fileName = getFileNameFromPath(sandbox, fullPath);
   const sandboxType = getSandboxLogFields(sandbox).sandbox_type;
@@ -579,11 +593,25 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
         await sandbox.files.uploadToUrl(...uploadArgs);
         return undefined;
       }
-      let exitRoute: DesktopUploadExitRoute | undefined;
-      await sandbox.files.uploadToUrl(...uploadArgs, (route) => {
-        if (DESKTOP_UPLOAD_EXIT_ROUTES.has(route)) exitRoute = route;
-      });
-      return exitRoute;
+      let exit: DesktopUploadExit | undefined;
+      await sandbox.files.uploadToUrl(
+        ...uploadArgs,
+        (route, http, responseBytesObserved) => {
+          if (DESKTOP_UPLOAD_EXIT_ROUTES.has(route)) {
+            exit = {
+              route,
+              ...(route === "posix_curl" &&
+                isDesktopUploadHttp(http) && { http }),
+              ...(route === "posix_curl" &&
+                http === "200" &&
+                typeof responseBytesObserved === "boolean" && {
+                  responseBytesObserved,
+                }),
+            };
+          }
+        },
+      );
+      return exit;
     } catch (error) {
       reportFailure("native", error);
       logger.warn("sandbox_generated_file_native_upload_failed", {
@@ -951,7 +979,7 @@ export async function uploadSandboxFileToConvex(args: {
   let transferPath = fullPath;
   let snapshot: UploadSnapshot | null = null;
   // Set only by the transfer attempt that succeeded.
-  let desktopUploadExitRoute: DesktopUploadExitRoute | undefined;
+  let desktopUploadExit: DesktopUploadExit | undefined;
   try {
     while (true) {
       try {
@@ -999,7 +1027,7 @@ export async function uploadSandboxFileToConvex(args: {
         if (content) {
           await uploadContentToUrl({ content, uploadUrl, mediaType });
         } else {
-          desktopUploadExitRoute = await uploadGeneratedFileFromSandboxToUrl({
+          desktopUploadExit = await uploadGeneratedFileFromSandboxToUrl({
             sandbox,
             fullPath: transferPath,
             uploadUrl,
@@ -1132,14 +1160,27 @@ export async function uploadSandboxFileToConvex(args: {
         size_bytes: fileSize,
         ...sandboxLogFields,
         error: errorToLog(error),
-        ...(desktopUploadExitRoute &&
+        ...(desktopUploadExit &&
           sandboxLogFields.sandbox_type === "desktop" &&
           isAccessDeniedVerificationFailure(error) && {
-            desktop_upload_exit_route_v1: desktopUploadExitRoute,
+            desktop_upload_exit_route_v1: desktopUploadExit.route,
+            ...(desktopUploadExit.http && {
+              desktop_upload_http_v1: desktopUploadExit.http,
+            }),
+            ...(desktopUploadExit.responseBytesObserved !== undefined && {
+              desktop_upload_response_bytes_observed_v1:
+                desktopUploadExit.responseBytesObserved,
+            }),
           }),
       },
     );
-    // Re-throw with properly extracted error message
-    throw new Error(extractErrorMessage(error));
+    const message = extractErrorMessage(error);
+    if (
+      error instanceof ConvexError &&
+      error.data?.code === "STORAGE_LIMIT_EXCEEDED"
+    ) {
+      throw new SandboxStorageLimitError(message);
+    }
+    throw new Error(message);
   }
 }

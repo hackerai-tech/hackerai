@@ -181,6 +181,7 @@ describe("Cloud list/resume reader SDK timeout", () => {
     user: "root",
     cwd: "/home/user",
     timeoutMs: 15_000,
+    requestTimeoutMs: 10_000,
   };
   const unexpected = (action: string) => ({
     event: "workspace_files_request_rejected",

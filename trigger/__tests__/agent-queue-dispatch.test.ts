@@ -120,12 +120,7 @@ describe("server dispatch of queued follow-ups", () => {
   });
 
   it("starts the next turn as the queued message, with the route's dedupe key", async () => {
-    await expect(
-      dispatch({
-        ...finishedRun,
-        proPlusMaxIncluded: { variant: "test" },
-      }),
-    ).resolves.toEqual({
+    await expect(dispatch(finishedRun)).resolves.toEqual({
       outcome: "started",
       runId: "run-next",
     });
@@ -142,7 +137,6 @@ describe("server dispatch of queued follow-ups", () => {
       }),
     );
     const [, payload, options] = (tasks.trigger as jest.Mock).mock.calls[0];
-    expect(payload.proPlusMaxIncluded).toBeUndefined();
     // A browser sending the same message resolves to this same run.
     expect(options.idempotencyKey).toBe("agent-run|owner|chat|send|queued-1");
     // A new user turn: no stale history, todos, continuation or session.

@@ -1287,23 +1287,21 @@ export const updateChat = mutation({
         active_stream_id?: undefined;
         canceled_at?: undefined;
         update_time?: number;
-      } = {
-        // Always clear stream state when updating chat (stream is finished)
-        active_stream_id: undefined,
-        canceled_at: undefined,
-      };
+      } = {};
 
       if (chat.active_stream_id !== undefined) {
+        updateData.active_stream_id = undefined;
         updateData.last_run_finished_at = Date.now();
+      }
+      if (chat.canceled_at !== undefined) {
+        updateData.canceled_at = undefined;
       }
 
       // A generated title never replaces the owner's rename.
       const title = chat.title_manually_edited ? undefined : args.title;
       const titleChanged = title !== undefined && title !== chat.title;
-      if (title !== undefined) {
-        if (titleChanged) {
-          updateData.title = title;
-        }
+      if (titleChanged) {
+        updateData.title = title;
         await syncFindingSourceChatTitle(ctx, chat.user_id, chat.id, title);
       }
 
@@ -1344,8 +1342,11 @@ export const updateChat = mutation({
         updateData.update_time = Date.now();
       }
 
-      // Update the chat
-      await ctx.db.patch(chat._id, updateData);
+      // Skip no-op patches to avoid unnecessary hot-row writes and reactive
+      // invalidations on chats:getUserChats / chats:getChatByIdFromClient.
+      if (Object.keys(updateData).length > 0) {
+        await ctx.db.patch(chat._id, updateData);
+      }
 
       return null;
     } catch (error) {

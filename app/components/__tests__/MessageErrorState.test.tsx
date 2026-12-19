@@ -753,6 +753,33 @@ describe("MessageErrorState", () => {
     });
   });
 
+  it.each([
+    ["refill", /refill in/i],
+    ["intro", /monthly.*in/i],
+  ] as const)(
+    "labels the %s countdown without promising a reset",
+    (allowancePeriod, label) => {
+      mockSubscription = "free";
+      const error = new ChatSDKError(
+        "rate_limit:chat",
+        "Free allowance used.",
+        {
+          capReason: "free_monthly_exhausted",
+          subscription: "free",
+          allowancePeriod,
+          resetTimestamp: Date.now() + 120_000,
+        },
+      );
+      render(
+        <TestWrapper>
+          <MessageErrorState error={error} onRetry={jest.fn()} />
+        </TestWrapper>,
+      );
+      expect(screen.getByText(label)).toBeVisible();
+      expect(screen.queryByText(/Resets in/i)).not.toBeInTheDocument();
+    },
+  );
+
   it("stops the reset countdown timer once resetTimestamp passes and pauses while hidden", () => {
     jest.useFakeTimers();
     jest.setSystemTime(100_000);

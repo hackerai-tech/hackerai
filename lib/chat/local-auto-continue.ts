@@ -1,3 +1,4 @@
+import { AUTO_CONTINUE_PROMPT } from "./agent-auto-continue-policy";
 import type { LocalStopReason } from "./local-connection-stop";
 import { environmentPreference } from "../sandbox/environment";
 
@@ -126,6 +127,15 @@ export function localAutoContinueMessageId(stoppedRunId: string): string {
   // Never truncated: STOPPED_RUN_ID caps the run ID so this fits 128 chars,
   // and distinct runs always get distinct message IDs.
   return `local-auto-continue-${stoppedRunId}`;
+}
+
+export function localAutoContinueMessage(stoppedRunId: string) {
+  return {
+    id: localAutoContinueMessageId(stoppedRunId),
+    role: "user" as const,
+    parts: [{ type: "text" as const, text: AUTO_CONTINUE_PROMPT }],
+    metadata: { isAutoContinue: true },
+  };
 }
 
 /**

@@ -54,6 +54,10 @@ import {
   createAgentRunReporting,
   agentFailureSignalContext,
 } from "@/lib/analytics/agent-run-reporting";
+import {
+  createAgentCancellationReporting,
+  type AgentCancellationReporting,
+} from "@/lib/analytics/agent-cancellation-reporting";
 import { isInferenceCyberModel } from "@/lib/ai/inference";
 import {
   getLocalStopDiagnostic,
@@ -84,6 +88,8 @@ import {
 } from "@trigger.dev/sdk";
 import * as triggerSdk from "@trigger.dev/sdk";
 import { agentUiStream } from "./streams";
+import { enqueueFlashStartReceipt } from "./flash-start-receipt";
+import { enqueueCanceledCallCostRecovery } from "./agent-canceled-call-cost";
 import { waitForAgentUiStream } from "@/lib/chat/consume-agent-ui-stream";
 import { createAgentUiMessageStream } from "@/lib/chat/agent-ui-message-stream";
 import {
@@ -114,7 +120,7 @@ import {
 import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert";
 
 import { systemPrompt } from "@/lib/system-prompt";
-import { getResumeSection } from "@/lib/system-prompt/resume";
+import { prepareAgentResumeMessages } from "./agent-resume-messages";
 import { createTools } from "@/lib/ai/tools";
 import { createWaitForUserTool } from "@/lib/ai/tools/wait-for-user";
 
@@ -122,6 +128,10 @@ import { ptySessionManager } from "@/lib/ai/tools/utils/pty-session-manager";
 import { generateTitleFromUserMessageWithWriter } from "@/lib/actions";
 import { createTrackedProvider } from "@/lib/ai/providers";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
+import {
+  createFlashAgentStart,
+  type FlashAgentStart,
+} from "@/lib/ai/flash-agent-start";
 import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import {
   getSameCallDeepSeekImageDownloadPriorParts,
@@ -240,6 +250,9 @@ import {
   resolveAgentAbortSource,
   type ChatLogger,
 } from "@/lib/api/chat-logger";
+import { createAgentCancellationUsage } from "@/lib/analytics/agent-cancellation-usage";
+import { recordAgentRunReportsSentBestEffort } from "@/lib/analytics/agent-run-report-receipt";
+import { createAgentUsageLifecycle } from "@/lib/api/agent-usage-lifecycle";
 import {
   createMidRunUsageSettler,
   settleFinalChatUsage,
@@ -256,7 +269,12 @@ import {
   AGENT_RUNTIME_CHECKPOINT_FLAG,
   createAgentRuntimeCheckpoint,
   resolveAgentRuntimeCheckpointEnabled,
+  resolveAgentRunFlag,
 } from "@/lib/chat/agent-runtime-checkpoint";
+import {
+  AGENT_BUDGET_FINISH_FLAG,
+  finishAgentBudgetTurn,
+} from "@/lib/chat/agent-budget-handoff";
 import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
 import {
   evaluateFlashRouting,
@@ -265,11 +283,6 @@ import {
 } from "@/lib/experiments/flash-routing";
 import { isEligibleForDirectGlmVision } from "@/lib/chat/auxiliary-vision-eligibility";
 import type { AgentAutoReviewAssignment } from "@/lib/experiments/agent-auto-review";
-import {
-  evaluateProPlusMaxIncluded,
-  includesMaxForProPlus,
-  type ProPlusMaxIncludedAssignment,
-} from "@/lib/experiments/pro-plus-max-included";
 import type { ExperimentAnalyticsContext } from "@/lib/analytics/experiment-context";
 import type { AnalyticsRequestContext } from "@/lib/analytics/request-context";
 import { buildAgentStepLimitTelemetry } from "@/lib/analytics/agent-step-limit-telemetry";
@@ -329,8 +342,8 @@ import {
 } from "@/lib/ai/tools/utils/sandbox-fallback";
 import { getCloudBackgroundInventoryReminder } from "@/lib/ai/tools/utils/cloud-background-processes";
 import {
-  AGENT_LONG_HEARTBEAT_INTERVAL_MS,
   AGENT_LONG_HEARTBEAT_PART_TYPE,
+  createAgentLongHeartbeatStream,
   stripAgentLongHeartbeatParts,
 } from "@/lib/chat/agent-long-heartbeat";
 import type { PersistedAgentApprovalTargetGrant } from "@/lib/chat/agent-approval-grants";
@@ -364,6 +377,8 @@ import {
   appendAgentFinishContinuationLimit,
   appendProviderEmptyResponseFailure,
   classifyAgentRetryFinalization,
+  emptyRetryOutputBucket,
+  emptyRetryReasoningShare,
   decideProviderRecovery,
   detectAssistantContentLoopFromParts,
   getProviderOutputDiagnostics,
@@ -1395,89 +1410,20 @@ const recordAgentLongHandledToolFailureForDashboard = async (
 const withAgentLongStreamHeartbeat = (
   source: ReadableStream<AgentLongUiStreamPart>,
   signal: AbortSignal,
-): ReadableStream<AgentLongUiStreamPart> => {
-  let reader: ReadableStreamDefaultReader<AgentLongUiStreamPart> | undefined;
-  let stopHeartbeat: (() => void) | undefined;
-
-  return new ReadableStream<AgentLongUiStreamPart>({
-    start(controller) {
-      reader = source.getReader();
-      let stopped = false;
-      const safeEnqueue = (part: AgentLongUiStreamPart) => {
-        try {
-          controller.enqueue(part);
-        } catch {
-          stop();
-        }
-      };
-      const safeClose = () => {
-        try {
-          controller.close();
-        } catch {
-          // The consumer may already have canceled the wrapper stream.
-        }
-      };
-      const safeError = (error: unknown) => {
-        try {
-          controller.error(error);
-        } catch {
-          // The consumer may already have canceled the wrapper stream.
-        }
-      };
-
-      const stop = () => {
-        if (stopped) return;
-        stopped = true;
-        clearInterval(intervalId);
-        signal.removeEventListener("abort", stop);
-      };
-      stopHeartbeat = stop;
-
-      const intervalId = setInterval(() => {
-        if (signal.aborted) {
-          stop();
-          return;
-        }
-
-        safeEnqueue(createAgentLongHeartbeatPart("model_stream"));
-      }, AGENT_LONG_HEARTBEAT_INTERVAL_MS);
-
-      signal.addEventListener("abort", stop, { once: true });
-      if (signal.aborted) stop();
-      if (!stopped) {
-        safeEnqueue(createAgentLongHeartbeatPart("model_stream"));
-      }
-
-      void (async () => {
-        try {
-          while (true) {
-            const { done, value } = await reader!.read();
-            if (done) {
-              safeClose();
-              return;
-            }
-            for (const part of sanitizeAgentLongRealtimeChunk(
-              stripUiStreamProviderMetadata(value) as AgentLongStreamChunk,
-            )) {
-              safeEnqueue(part as AgentLongUiStreamPart);
-            }
-          }
-        } catch (error) {
-          safeError(error);
-        } finally {
-          stop();
-          reader?.releaseLock();
-        }
-      })();
-    },
-    cancel(reason) {
-      stopHeartbeat?.();
-      return reader?.cancel(reason);
-    },
+): ReadableStream<AgentLongUiStreamPart> =>
+  createAgentLongHeartbeatStream({
+    source,
+    signal,
+    createHeartbeat: () => createAgentLongHeartbeatPart("model_stream"),
+    transformChunk: (value) =>
+      sanitizeAgentLongRealtimeChunk(
+        stripUiStreamProviderMetadata(value) as AgentLongStreamChunk,
+      ) as AgentLongUiStreamPart[],
   });
-};
 
 // Shared between run() and onCancel() since onCancel is defined at task scope.
+type CancelUsage = ReturnType<typeof createAgentUsageLifecycle>["cancel"];
+
 type RunCleanupState = {
   usageRefundTracker: UsageRefundTracker;
   hasObservedUsage: () => boolean;
@@ -1490,6 +1436,13 @@ type RunCleanupState = {
   finishCloudSandboxLifecycle: () => Promise<void>;
   cleanupBrowserSessions: () => Promise<void>;
   goalMessageIds: () => string[];
+  /** Delivers the run-local PostHog batch if the run's finally is stuck. */
+  cancellationReporting: AgentCancellationReporting;
+  settleCanceledUsage: () => ReturnType<CancelUsage> | undefined;
+  /** After delivery, tells the canceled-run fallback which reports were sent. */
+  recordSentReports: () => Promise<void>;
+  /** Hands an unresolved canceled call to its delayed lookup before exit. */
+  drainCanceledCallRecovery: () => Promise<void>;
 };
 const runCleanupMap = new Map<string, RunCleanupState>();
 
@@ -1624,7 +1577,10 @@ export type AgentLongPayload = {
   subscription: SubscriptionTier;
   organizationId?: string;
   freeQuotaSubject?: string;
-  /** Free allowance reset experiment arm. Absent (old payloads): monthly. */
+  /**
+   * Free capped-refill experiment arm (version 2), or a legacy weekly arm
+   * (version 1) from a run queued before it. Absent (old payloads): monthly.
+   */
   freeAllowanceReset?: FreeAllowanceResetAssignment;
   regionalSubscriptionCountry?: string;
   messages: UIMessage[];
@@ -1640,8 +1596,6 @@ export type AgentLongPayload = {
   approvalSessionId?: string;
   approvalProtocolVersion?: number;
   selectedModel?: SelectedModel;
-  /** Route-evaluated `pro_plus_max_included_v1` assignment, when Max was requested. */
-  proPlusMaxIncluded?: ProPlusMaxIncludedAssignment;
   autoReviewAssignment?: AgentAutoReviewAssignment;
   userLocation: Geo;
   /** Actual Trigger.dev execution and generated-file storage region. */
@@ -1760,6 +1714,7 @@ export const agentLongTask = task({
   }) => {
     if (isInputlessProviderContinuation(payload)) return;
     const cleanup = runCleanupMap.get(ctx.run.id);
+    cleanup?.cancellationReporting.begin();
     await finishGoalRun(payload, ctx.run.id, {
       messageIds: cleanup?.goalMessageIds(),
       canceled: true,
@@ -1772,10 +1727,11 @@ export const agentLongTask = task({
       });
     });
     if (!cleanup) return;
-    await Promise.race([
-      runPromise.catch(() => undefined),
-      new Promise((r) => setTimeout(r, 5000)),
-    ]);
+    const drainSettlement = (await cleanup.cancellationReporting.waitForRun(
+      runPromise,
+    ))
+      ? undefined
+      : await cleanup.settleCanceledUsage();
     if (!cleanup.hasObservedUsage()) {
       await cleanup.usageRefundTracker.refund().catch(() => {});
       await cleanup.releasePaidDailyFreeAllowanceReservation().catch(() => {});
@@ -1798,11 +1754,21 @@ export const agentLongTask = task({
         cleanup.chatId,
       ).catch(() => undefined);
     }
-    await ptySessionManager.closeAll(cleanup.chatId).catch(() => {});
-    await cleanup.cleanupBrowserSessions();
-    await cleanup.finishCloudSandboxLifecycle();
-    await phLogger.flush().catch(() => {});
-    runCleanupMap.delete(ctx.run.id);
+    try {
+      await ptySessionManager.closeAll(cleanup.chatId).catch(() => {});
+      await cleanup.cleanupBrowserSessions();
+      await cleanup.finishCloudSandboxLifecycle();
+    } finally {
+      await Promise.all([
+        phLogger.flush().catch(() => {}),
+        cleanup.cancellationReporting.finish(drainSettlement),
+      ]);
+      await Promise.all([
+        cleanup.recordSentReports(),
+        cleanup.drainCanceledCallRecovery(),
+      ]);
+      runCleanupMap.delete(ctx.run.id);
+    }
   },
 
   run: async (payload: AgentLongPayload, { ctx, signal: triggerSignal }) => {
@@ -1850,7 +1816,6 @@ export const agentLongTask = task({
       approvalSessionId,
       approvalProtocolVersion,
       selectedModel: rawSelectedModelOverride,
-      proPlusMaxIncluded: payloadProPlusMaxIncluded,
       autoReviewAssignment,
       userLocation,
       isAutoContinue,
@@ -1886,14 +1851,16 @@ export const agentLongTask = task({
     // Count setup toward the runtime cap using the same clock as the active budget.
     const taskStartMonotonicMs = performance.now();
     const taskStartTime = Date.now();
-    // Frozen for this run: every gate, settlement and delegated child uses the
-    // week in which the run started.
+    // Frozen for this run attempt: every gate, settlement and delegated child
+    // uses the capped-refill stage (or a legacy payload's week) in which it
+    // started.
     const freeAllowance = freeAllowancePolicyForAssignment(
       freeAllowanceReset,
       taskStartTime,
     );
     const agentLongMaxDurationMs = getAgentLongMaxDurationMs(subscription);
     const runTimingTracker = new AgentRunTimingTracker();
+    let flashStart: FlashAgentStart | undefined;
     const backgroundRunWork = new Set<Promise<void>>();
     const registerBackgroundRunWork = (work: Promise<void>) => {
       backgroundRunWork.add(work);
@@ -1985,8 +1952,11 @@ export const agentLongTask = task({
       .set("endpoint", endpoint)
       .set("triggerPayloadMessageCount", messages.length);
     if (approvalSessionId) {
+      // sessions.start sets session metadata. A suspended cancellation
+      // can only recover the owner and plan from the run itself.
       metadata
         .set("userId", userId)
+        .set("subscription", subscription)
         .set("approvalSessionId", approvalSessionId)
         .set("approvalProtocolVersion", AGENT_TOOL_APPROVAL_PROTOCOL_VERSION);
     }
@@ -2052,10 +2022,27 @@ export const agentLongTask = task({
     // synthetic error stream so the frontend receives a proper error chunk
     // instead of a silent abort.
     let streamPiped = false;
+    const cancellationUsage = createAgentCancellationUsage({
+      runId: ctx.run.id,
+      requestRecovery: (target) =>
+        enqueueCanceledCallCostRecovery(
+          {
+            ...target,
+            trigger_run_id: ctx.run.id,
+            user_id: userId,
+            chat_id: chatId,
+            subscription,
+            endpoint,
+          },
+          ctx.run,
+        ),
+    });
     let observedUsageTracker: UsageTracker | undefined;
+    let settleCanceledUsage: CancelUsage | undefined;
     // Reads the tracker with the run's current model for terminal reporting.
     let observeUsageMeasurement:
-      (() => ReturnType<UsageTracker["measurementProperties"]>) | undefined;
+      | (() => Promise<ReturnType<UsageTracker["measurementProperties"]>>)
+      | undefined;
     const hasObservedUsage = () => !!observedUsageTracker?.hasUsage;
     let paidDailyFreeAllowanceReservation:
       PaidDailyFreeAllowanceReservation | undefined;
@@ -2094,19 +2081,6 @@ export const agentLongTask = task({
       return cloudSandboxLifecyclePromise;
     };
     const goalRunMessageIds = new Set([ctx.run.id]);
-    runCleanupMap.set(ctx.run.id, {
-      usageRefundTracker,
-      hasObservedUsage,
-      releaseFreeRunLock: releaseFreeRunLockOnce,
-      releasePaidDailyFreeAllowanceReservation,
-      chatLogger,
-      chatId,
-      userId,
-      subagentsEnabled,
-      finishCloudSandboxLifecycle,
-      cleanupBrowserSessions: () => cleanupBrowserSessions(),
-      goalMessageIds: () => [...goalRunMessageIds],
-    });
 
     // Available before the first database read, including failed setup.
     const posthog = PostHogClient();
@@ -2125,6 +2099,34 @@ export const agentLongTask = task({
       setRunMetadata: (key, value) => {
         metadata.set(key, value);
       },
+      onCaptured: () => cancellationReporting.captured(),
+    });
+    const cancellationReporting = createAgentCancellationReporting({
+      posthog,
+      reporting: runReporting,
+      observeUsage: () => observeUsageMeasurement?.(),
+    });
+    runCleanupMap.set(ctx.run.id, {
+      usageRefundTracker,
+      hasObservedUsage,
+      releaseFreeRunLock: releaseFreeRunLockOnce,
+      releasePaidDailyFreeAllowanceReservation,
+      chatLogger,
+      chatId,
+      userId,
+      subagentsEnabled,
+      finishCloudSandboxLifecycle,
+      cleanupBrowserSessions: () => cleanupBrowserSessions(),
+      goalMessageIds: () => [...goalRunMessageIds],
+      cancellationReporting,
+      settleCanceledUsage: () => settleCanceledUsage?.(),
+      recordSentReports: () =>
+        recordAgentRunReportsSentBestEffort(
+          ctx.run.id,
+          runReporting.deliveredReports(),
+        ),
+      drainCanceledCallRecovery: () =>
+        cancellationUsage.drainRecoveryRequests(),
     });
     let taskOutcomeSurvey: Awaited<ReturnType<typeof selectTaskOutcomeSurvey>>;
     let activeRuntimeBudget: ActiveRuntimeBudget | undefined;
@@ -2249,16 +2251,6 @@ export const agentLongTask = task({
           isHidden: true,
         });
       }
-      // Goal and queue dispatches start runs without the route's assignment.
-      const proPlusMaxIncluded =
-        payloadProPlusMaxIncluded ??
-        (selectedModelOverride === "hackerai-max"
-          ? await evaluateProPlusMaxIncluded({ posthog, userId, subscription })
-          : undefined);
-      const maxIncluded = includesMaxForProPlus(
-        proPlusMaxIncluded,
-        subscription,
-      );
       const userCustomizationPromise = getUserCustomization({ userId });
       const maxExtraUsageConfig =
         selectedModelOverride === "hackerai-max"
@@ -2277,7 +2269,6 @@ export const agentLongTask = task({
             subscription,
             {
               extraUsageAvailable: canUseExtraUsage(maxExtraUsageConfig!),
-              maxIncluded,
             },
           ) ?? undefined;
       }
@@ -2417,13 +2408,11 @@ export const agentLongTask = task({
       selectedModelOverride =
         normalizeMaxModelForSubscription(selectedModelOverride, subscription, {
           extraUsageAvailable,
-          maxIncluded,
         }) ?? undefined;
       const extraUsageConfig = withExtraUsageBillingForModel(
         baseExtraUsageConfig,
         selectedModelOverride,
         subscription,
-        { maxIncluded },
       );
       const directGlmVisionEnabled = isEligibleForDirectGlmVision({
         subscription,
@@ -2487,7 +2476,6 @@ export const agentLongTask = task({
         uploadBasePath,
         modelOverride: selectedModelOverride,
         extraUsageAvailable,
-        maxIncluded,
         allowLocalDesktopFiles: isDesktopPreference(sandboxPreference ?? "e2b"),
         directGlmVisionEnabled,
         chatId,
@@ -2705,6 +2693,21 @@ export const agentLongTask = task({
       // Claimed goals checkpoint progress and continue across runs, including
       // past step limits. Do not add time- or limit-pressure prompts to
       // initial, resumed, or automatic goal runs.
+      // Start alongside the independent runtime check. A missing flag or slow
+      // decision must preserve the old loop and remain distinct from control.
+      const budgetFinishDecision =
+        activeGoal || payload.scheduledRun
+          ? undefined
+          : resolveAgentRunFlag({
+              signal: userStopSignal.signal,
+              loadDecision: () =>
+                getPostHogBooleanFlagDecisionForUser(
+                  AGENT_BUDGET_FINISH_FLAG,
+                  userId,
+                  undefined,
+                  { sendFeatureFlagEvents: false },
+                ),
+            });
       const runtimeCheckpoint = createAgentRuntimeCheckpoint({
         enabled:
           !activeGoal &&
@@ -2842,7 +2845,12 @@ export const agentLongTask = task({
             const usageTracker = new UsageTracker();
             observedUsageTracker = usageTracker;
             observeUsageMeasurement = () =>
-              usageTracker.measurementProperties(selectedModel);
+              cancellationUsage.measure(
+                observedUsageTracker ?? usageTracker,
+                selectedModel,
+                cancellationReporting.canceling ||
+                  userStopSignal.signal.aborted,
+              );
             const auxiliaryVision = directGlmVisionEnabled
               ? {
                   isEnabled: visionSummaryRecovery.isEnabled,
@@ -2917,6 +2925,26 @@ export const agentLongTask = task({
               rateLimitInfo = rescue.rateLimitInfo;
             }
 
+            flashStart = createFlashAgentStart({
+              enqueueReceipt: (payload) =>
+                enqueueFlashStartReceipt(payload, ctx.run),
+              userId,
+              runId: ctx.run.id,
+              environment: ctx.environment.id,
+              subscription,
+              selectedModel,
+              interactive:
+                mode === "agent" &&
+                !activeGoal &&
+                !payload.scheduledRun &&
+                !isAutoContinue &&
+                !isAutomaticContinuation &&
+                !regenerate &&
+                !limitRescue &&
+                !paidDailyFreeAllowanceReservation &&
+                !abliteratedExperiment,
+              signal: userStopSignal.signal,
+            });
             const activeFlashRoutingAssignment =
               getActiveFlashRoutingAssignment(
                 flashRoutingAssignment,
@@ -3073,14 +3101,7 @@ export const agentLongTask = task({
               const currentlyAllowedModel = normalizeMaxModelForSubscription(
                 selectedModelOverride,
                 authorization.subscription,
-                {
-                  extraUsageConfig: currentExtraUsageConfig,
-                  // Re-checked against the current plan: a downgrade ends it.
-                  maxIncluded: includesMaxForProPlus(
-                    proPlusMaxIncluded,
-                    authorization.subscription,
-                  ),
-                },
+                { extraUsageConfig: currentExtraUsageConfig },
               );
               if (currentlyAllowedModel !== selectedModelOverride) {
                 throw new AgentApprovalAuthorizationError(
@@ -3093,12 +3114,6 @@ export const agentLongTask = task({
                   currentExtraUsageConfig,
                   currentlyAllowedModel,
                   authorization.subscription,
-                  {
-                    maxIncluded: includesMaxForProPlus(
-                      proPlusMaxIncluded,
-                      authorization.subscription,
-                    ),
-                  },
                 );
 
               await assertResumedAgentRunCapacity({
@@ -3171,14 +3186,7 @@ export const agentLongTask = task({
               const currentlyAllowedModel = normalizeMaxModelForSubscription(
                 selectedModelOverride,
                 currentEntitlement.subscription,
-                {
-                  extraUsageConfig: currentExtraUsageConfig,
-                  // Re-checked against the current plan: a downgrade ends it.
-                  maxIncluded: includesMaxForProPlus(
-                    proPlusMaxIncluded,
-                    currentEntitlement.subscription,
-                  ),
-                },
+                { extraUsageConfig: currentExtraUsageConfig },
               );
               if (currentlyAllowedModel !== selectedModelOverride) {
                 throw new AgentApprovalAuthorizationError(
@@ -3191,12 +3199,6 @@ export const agentLongTask = task({
                   currentExtraUsageConfig,
                   currentlyAllowedModel,
                   currentEntitlement.subscription,
-                  {
-                    maxIncluded: includesMaxForProPlus(
-                      proPlusMaxIncluded,
-                      currentEntitlement.subscription,
-                    ),
-                  },
                 );
               await assertResumedAgentRunCapacity({
                 userId,
@@ -3281,14 +3283,7 @@ export const agentLongTask = task({
               const currentlyAllowedModel = normalizeMaxModelForSubscription(
                 selectedModelOverride,
                 currentEntitlement.subscription,
-                {
-                  extraUsageConfig: currentExtraUsageConfig,
-                  // Re-checked against the current plan: a downgrade ends it.
-                  maxIncluded: includesMaxForProPlus(
-                    proPlusMaxIncluded,
-                    currentEntitlement.subscription,
-                  ),
-                },
+                { extraUsageConfig: currentExtraUsageConfig },
               );
               if (currentlyAllowedModel !== selectedModelOverride) {
                 throw new AgentApprovalAuthorizationError(
@@ -3301,12 +3296,6 @@ export const agentLongTask = task({
                   currentExtraUsageConfig,
                   currentlyAllowedModel,
                   currentEntitlement.subscription,
-                  {
-                    maxIncluded: includesMaxForProPlus(
-                      proPlusMaxIncluded,
-                      currentEntitlement.subscription,
-                    ),
-                  },
                 );
               await assertResumedAgentRunCapacity({
                 userId,
@@ -3677,12 +3666,13 @@ export const agentLongTask = task({
                 s3Key?: string;
                 sizeBytes?: number;
               }>,
+              messageId = assistantMessageId,
             ) => {
               if (!fileMetadata || fileMetadata.length === 0) return;
               writer.write({
                 type: "data-file-metadata",
                 data: {
-                  messageId: assistantMessageId,
+                  messageId,
                   fileDetails: fileMetadata,
                 },
               });
@@ -3855,15 +3845,18 @@ export const agentLongTask = task({
               );
             }
 
-            const resumeContext = regenerate
-              ? ""
-              : getResumeSection(chat?.finish_reason, resumeTrigger);
-            if (resumeContext) {
-              finalMessages = appendSystemReminderToLastUserMessage(
-                finalMessages,
-                resumeContext,
-              );
+            const resumed = await prepareAgentResumeMessages(
+              finalMessages,
+              payload,
+              ctx.run.id,
+              chat?.finish_reason,
+            );
+            if (resumed === null) {
+              // Use the normal preparation cancellation path for refunds and cleanup.
+              stopSignal.abort("local_continuation_superseded");
+              throw userStopSignal.signal.reason;
             }
+            finalMessages = resumed;
 
             const noteInjectionOpts = {
               userId,
@@ -4069,13 +4062,129 @@ export const agentLongTask = task({
                 stopSignal.abort("usage_settlement_uncovered"),
             });
 
-            const deductAccumulatedUsage = async () => {
+            const usageLifecycle = createAgentUsageLifecycle({
+              runId: ctx.run.id,
+              tracker: usageTracker,
+              deductions: usageSettlementState,
+              admissionOperationId:
+                rateLimitInfo.extraUsageAdmissionOperationId,
+              midRunCount: getUsageSettlementMidRunCount,
+              settleStep: settleUsageAfterStep,
+              warn: (reason) =>
+                triggerLogger.warn("[agent-long] usage recovery incomplete", {
+                  event: "agent_usage_recovery_incomplete",
+                  trigger_run_id: ctx.run.id,
+                  reason,
+                }),
+              settleFinal: async (usageTracker, canceled) => {
+                // Cleanup must see the same usage as billing even if a late
+                // provider retry resets the live tracker.
+                observedUsageTracker = usageTracker;
+                const sandboxUsage = await getSandboxSessionUsage();
+                const sandboxCost = sandboxUsage.totalCostDollars;
+                if (sandboxCost > 0) {
+                  usageTracker.providerCost += sandboxCost;
+                  usageTracker.nonModelCost += sandboxCost;
+                  chatLogger?.getBuilder().addToolCost(sandboxCost);
+                }
+                if (!usageTracker.hasUsage) {
+                  // Release an unused rescue lease and refund any preflight
+                  // reservation so a failed or canceled start with no model or
+                  // sandbox work does not consume credits or hold the 6h lease.
+                  if (paidDailyFreeAllowanceReservation) {
+                    await releasePaidDailyFreeAllowanceReservation();
+                    hasRecordedUsage = paidDailyFreeAllowanceFinalized;
+                  }
+                  await usageRefundTracker.refund().catch(() => {});
+                  return undefined;
+                }
+                const triggerRunUsage = getTriggerRunUsage();
+                const triggerRunCost = triggerRunUsage.totalCostDollars;
+                if (triggerRunCost > 0) {
+                  usageTracker.addTriggerRunCost(triggerRunCost);
+                  chatLogger?.getBuilder().addToolCost(triggerRunCost);
+                }
+                hasRecordedUsage = true;
+                const settled = await settleFinalChatUsage({
+                  userId,
+                  organizationId,
+                  chatId,
+                  assistantMessageId,
+                  endpoint,
+                  mode,
+                  subscription,
+                  selectedModel,
+                  selectedModelOverride,
+                  configuredModelId,
+                  activeModelName,
+                  estimatedInputTokens,
+                  extraUsageConfig,
+                  rateLimitInfo,
+                  usageTracker,
+                  usageRefundTracker,
+                  usageSettlementState,
+                  state,
+                  paidDailyFreeAllowanceReservation,
+                  freeUsageSubject,
+                  freeAllowance,
+                });
+                if (paidDailyFreeAllowanceReservation) {
+                  paidDailyFreeAllowanceFinalized =
+                    settled.paidDailyFreeAllowanceFinalized;
+                }
+                runReporting.captureCost(captureUsageCost, {
+                  cacheHistoryTelemetry: state.cacheHistoryTelemetry,
+                  usageMeasurement: await observeUsageMeasurement?.(),
+                  usageSettlementId: usageTracker.usageSettlementId,
+                  usageLog: settled.usageLog,
+                  ...(canceled && { canceledUsageRecovery: true }),
+                  triggerRunId: ctx.run.id,
+                  posthog,
+                  userId,
+                  subscription,
+                  organizationId,
+                  chatId,
+                  endpoint,
+                  mode,
+                  agentPermissionMode,
+                  analyticsRequestContext,
+                  experiment: routingExperimentContext,
+                  usage: settled.usageCostRecord,
+                  ...(sandboxCost > 0 && { sandboxUsage }),
+                  ...(triggerRunCost > 0 && { triggerRunUsage }),
+                  responseModel: state.responseModel,
+                  ...(usageSettlementState && {
+                    usageSettlement: {
+                      id: usageTracker.usageSettlementId,
+                      midRunCount: getUsageSettlementMidRunCount(),
+                    },
+                  }),
+                  ...(paidDailyFreeAllowanceReservation && {
+                    paidDailyFreeAllowance:
+                      createPaidDailyFreeAllowanceUsageLogContext(
+                        paidDailyFreeAllowanceReservation,
+                        state.stoppedDueToBudgetExhaustion,
+                      ),
+                  }),
+                });
+                return settled.usageCostRecord;
+              },
+            });
+            settleCanceledUsage = usageLifecycle.cancel;
+
+            const deductAccumulatedUsage = async (
+              terminalEmptyResponse = false,
+            ) => {
               try {
-                if (hasRecordedUsage) return;
-                // A failed local safety read ended this leg; a stale step
-                // finish reason must not admit it to completion judging.
+                if (hasRecordedUsage) {
+                  await usageLifecycle.finish();
+                  return;
+                }
+                // An empty answer or a failed local safety read can still have
+                // a stale "stop" until settlement resolves the final reason.
                 if (
                   activeGoal &&
+                  !terminalEmptyResponse &&
                   !userStopSignal.signal.aborted &&
                   !isTrustedBrowserHandoffReadFailure(state.providerError) &&
                   ["stop", "tool-calls"].includes(
@@ -4116,93 +4225,7 @@ export const agentLongTask = task({
                 // Title generation starts in parallel with the main run. Wait
                 // for it so its provider cost cannot race final settlement.
                 await titlePromise;
-                const sandboxUsage = await getSandboxSessionUsage();
-                const sandboxCost = sandboxUsage.totalCostDollars;
-                if (sandboxCost > 0) {
-                  usageTracker.providerCost += sandboxCost;
-                  usageTracker.nonModelCost += sandboxCost;
-                  chatLogger?.getBuilder().addToolCost(sandboxCost);
-                }
-                if (!usageTracker.hasUsage) {
-                  // Release an unused rescue lease and refund any preflight
-                  // reservation so a failed or canceled start with no model or
-                  // sandbox work does not consume credits or hold the 6h lease.
-                  if (paidDailyFreeAllowanceReservation) {
-                    await releasePaidDailyFreeAllowanceReservation();
-                    hasRecordedUsage = paidDailyFreeAllowanceFinalized;
-                  }
-                  await usageRefundTracker.refund().catch(() => {});
-                  return;
-                }
-                const triggerRunUsage = getTriggerRunUsage();
-                const triggerRunCost = triggerRunUsage.totalCostDollars;
-                if (triggerRunCost > 0) {
-                  usageTracker.addTriggerRunCost(triggerRunCost);
-                  chatLogger?.getBuilder().addToolCost(triggerRunCost);
-                }
-                hasRecordedUsage = true;
-                const settled = await settleFinalChatUsage({
-                  userId,
-                  organizationId,
-                  chatId,
-                  assistantMessageId,
-                  endpoint,
-                  mode,
-                  subscription,
-                  selectedModel,
-                  selectedModelOverride,
-                  configuredModelId,
-                  activeModelName,
-                  estimatedInputTokens,
-                  extraUsageConfig,
-                  rateLimitInfo,
-                  usageTracker,
-                  usageRefundTracker,
-                  usageSettlementState,
-                  state,
-                  paidDailyFreeAllowanceReservation,
-                  freeUsageSubject,
-                  freeAllowance,
-                });
-                if (paidDailyFreeAllowanceReservation) {
-                  paidDailyFreeAllowanceFinalized =
-                    settled.paidDailyFreeAllowanceFinalized;
-                }
-                runReporting.captureCost(captureUsageCost, {
-                  cacheHistoryTelemetry: state.cacheHistoryTelemetry,
-                  usageMeasurement:
-                    usageTracker.measurementProperties(selectedModel),
-                  usageSettlementId: usageTracker.usageSettlementId,
-                  usageLog: settled.usageLog,
-                  triggerRunId: ctx.run.id,
-                  posthog,
-                  userId,
-                  subscription,
-                  organizationId,
-                  chatId,
-                  endpoint,
-                  mode,
-                  agentPermissionMode,
-                  analyticsRequestContext,
-                  experiment: routingExperimentContext,
-                  usage: settled.usageCostRecord,
-                  ...(sandboxCost > 0 && { sandboxUsage }),
-                  ...(triggerRunCost > 0 && { triggerRunUsage }),
-                  responseModel: state.responseModel,
-                  ...(usageSettlementState && {
-                    usageSettlement: {
-                      id: usageTracker.usageSettlementId,
-                      midRunCount: getUsageSettlementMidRunCount(),
-                    },
-                  }),
-                  ...(paidDailyFreeAllowanceReservation && {
-                    paidDailyFreeAllowance:
-                      createPaidDailyFreeAllowanceUsageLogContext(
-                        paidDailyFreeAllowanceReservation,
-                        state.stoppedDueToBudgetExhaustion,
-                      ),
-                  }),
-                });
+                await usageLifecycle.finish();
               } finally {
                 // Billing still settles normally, but a concurrent usage limit
                 // must not replace the manual-resume boundary for a lost host.
@@ -4397,10 +4420,80 @@ export const agentLongTask = task({
                   followUpIds: steers.map((steer) => steer.id),
                 }),
             });
+            const budgetFinishAssignment = await budgetFinishDecision;
+            let budgetExposed = false;
+            const exposeBudgetFinish = (event: {
+              phase: "delivery" | "final" | "fallback";
+              reason: "step" | "usage";
+            }) => {
+              if (budgetExposed) return;
+              budgetExposed = true;
+              phLogger.event("agent_budget_finish_exposed", {
+                userId,
+                trigger_run_id: ctx.run.id,
+                chat_id: chatId,
+                subscription_tier: subscription,
+                flag_key: AGENT_BUDGET_FINISH_FLAG,
+                ...event,
+                $process_person_profile: false,
+              });
+            };
+            const budgetFinish =
+              budgetFinishAssignment === true
+                ? { onExposed: exposeBudgetFinish }
+                : undefined;
+            const budgetTerminal = () =>
+              !!budgetFinish &&
+              !!(
+                state.budgetFinishReason ||
+                state.stoppedDueToBudgetExhaustion ||
+                state.stoppedDueToStepLimit
+              );
+            // Both primary and recovery streams reconcile usage before publishing
+            // their terminal chunks. A late uncovered debit can also stop the run.
+            const publishBudgetHandoff = (
+              messages: UIMessage[],
+              messageId: string,
+            ) => {
+              if (
+                !budgetTerminal() ||
+                isTrustedBrowserHandoffReadFailure(
+                  streamError,
+                  state.providerError,
+                ) ||
+                isProviderContentFilterFinishReason(state.streamFinishReason) ||
+                isProviderContentFilterFinishReason(state.budgetStepFinish)
+              )
+                return;
+              const result = finishAgentBudgetTurn({
+                state,
+                messages,
+                messageId,
+                writer,
+                stopSource: stopSignal.source,
+                canceled: triggerSignal.aborted || !!manualResumeFinishReason(),
+                providerFailed: isTerminalProviderStreamError(state),
+                savedFiles: getFileAccumulator().getAll().length,
+                unfinishedTodos:
+                  getTodoManager().getRunMetrics()
+                    .currentRunUnfinishedTodoCount,
+              });
+              if (result === "fallback")
+                exposeBudgetFinish({
+                  phase: "fallback",
+                  reason: state.stoppedDueToBudgetExhaustion
+                    ? "usage"
+                    : (state.budgetFinishReason ?? "step"),
+                });
+              return result;
+            };
+
             // Shared runner context — immutable deps + platform hook.
             const streamCtx: AgentStreamContext = {
+              flashStart,
               runtimeCheckpoint,
               limitWrapUp,
+              budgetFinish,
               canRecoverBrowserHandoff,
               browserHandoffGoalObjective: activeGoal?.objective,
               getBrowserHandoffNotes,
@@ -4424,7 +4517,8 @@ export const agentLongTask = task({
               providerStreamTimeout: {
                 timeoutMs: AGENT_PROVIDER_IDLE_TIMEOUT_MS,
                 totalTimeoutMs: AGENT_PROVIDER_TOTAL_TIMEOUT_MS,
-                onTimeout: ({ phase, timeoutMs, modelId }) => {
+                observeChunkProgress: true,
+                onTimeout: ({ phase, timeoutMs, modelId, chunkProgress }) => {
                   triggerLogger.warn("[agent-long] provider stalled", {
                     event:
                       phase === "total"
@@ -4435,6 +4529,9 @@ export const agentLongTask = task({
                     phase,
                     timeout_ms: timeoutMs,
                     model: modelId,
+                    ...(chunkProgress !== undefined
+                      ? { provider_chunk_progress_v1: chunkProgress }
+                      : {}),
                     agent_step_count: state.agentStepCount,
                     active_elapsed_ms: runtimeBudget.getElapsedTimeMs(),
                     remaining_runtime_ms: Math.max(
@@ -4498,6 +4595,13 @@ export const agentLongTask = task({
               getActiveElapsedTimeMs: runtimeBudget.getElapsedTimeMs,
               writer,
               abortController: userStopSignal,
+              cancellationUsage,
+              providerReceiptEnvironment:
+                !ctx.run.isTest && ctx.environment.type === "PRODUCTION"
+                  ? "production"
+                  : ctx.environment.type === "PREVIEW"
+                    ? "preview"
+                    : undefined,
               summarizationTracker,
               usageTracker,
               budgetMonitor,
@@ -4547,7 +4651,7 @@ export const agentLongTask = task({
                   memoryTelemetry.startPeriodicCheckpoints();
                 }
               },
-              settleUsageAfterStep,
+              settleUsageAfterStep: usageLifecycle.afterStep,
               checkBudgetBeforeStep: async () => {
                 if (activeGoal) {
                   const latest = await getGoal(chatId, userId);
@@ -4834,22 +4938,40 @@ export const agentLongTask = task({
                 .set("providerRecoveryErrorCategory", failure.category);
             };
 
+            type RetryDecision = {
+              retry_continuation_v1:
+                | ProviderDisconnectContinuationRejection
+                | "not_evaluated"
+                | "no_next_model";
+              retry_uncertain_tool_outcome_v1: boolean;
+              retry_paid_context_v1?: "estimate_unavailable" | "over_threshold";
+              retry_paid_estimate_v1?: "lt_200k" | "lt_480k" | "gte_480k";
+            };
+
             const finalizeRetryStream = async ({
+              retryDecision,
               retryMessages,
               retryAborted,
               retryMessageId,
               retryStartTime,
+              retryProviderErrors,
             }: {
               retryMessages: UIMessage[];
               retryAborted: boolean;
               retryMessageId: string;
               retryStartTime: number;
+              retryDecision?: RetryDecision;
+              retryProviderErrors: ReturnType<
+                typeof createProviderErrorDeferral
+              >;
             }) => {
-              goalFinalMessages = retainGoalRunMessages(
-                goalFinalMessages,
-                retryMessages,
-                goalRunMessageIds,
-              );
+              if (activeGoal) {
+                goalFinalMessages = retainGoalRunMessages(
+                  goalFinalMessages,
+                  retryMessages,
+                  goalRunMessageIds,
+                );
+              }
               goalFinalMessageId = retryMessageId;
               stopLocalConnectionWatch?.();
               const manualResume = manualResumeFinishReason();
@@ -4859,20 +4981,44 @@ export const agentLongTask = task({
               }
               // A failed local safety read already ended this leg; it is
               // neither a provider empty answer nor a finished continuation.
-              const finalization = isTrustedBrowserHandoffReadFailure(
-                state.providerError,
-              )
-                ? undefined
-                : classifyAgentRetryFinalization({
-                    messages: retryMessages.map((message) =>
-                      message.role === "assistant"
-                        ? stripAgentLongHeartbeatParts(message)
-                        : message,
-                    ),
-                    finishReason: state.streamFinishReason,
-                    finishContinuationAttempted,
-                    aborted: retryAborted || userStopSignal.signal.aborted,
-                  });
+              if (!budgetFinish) retryProviderErrors.release();
+              const finalization =
+                budgetTerminal() ||
+                isTrustedBrowserHandoffReadFailure(state.providerError)
+                  ? undefined
+                  : classifyAgentRetryFinalization({
+                      messages: retryMessages.map((message) =>
+                        message.role === "assistant"
+                          ? stripAgentLongHeartbeatParts(message)
+                          : message,
+                      ),
+                      finishReason: state.streamFinishReason,
+                      finishContinuationAttempted,
+                      onTerminalEmpty: (shape, toolState, finalStepHasTool) => {
+                        triggerLogger.info(
+                          "Agent retry stopped without an answer",
+                          {
+                            event: "agent_retry_terminal_empty",
+                            diagnostic_version: 1,
+                            finish_continuation_attempted:
+                              finishContinuationAttempted,
+                            shape,
+                            ...(toolState && {
+                              final_tool_state_v1: toolState,
+                            }),
+                            ...(finalStepHasTool !== undefined && {
+                              final_step_has_tool_v1: finalStepHasTool,
+                            }),
+                            final_step_output_tokens_v1: emptyRetryOutputBucket(
+                              state.streamUsage,
+                            ),
+                            final_step_sdk_reasoning_share_v1:
+                              emptyRetryReasoningShare(state.streamUsage),
+                          },
+                        );
+                      },
+                      aborted: retryAborted || userStopSignal.signal.aborted,
+                    });
               if (finalization === "finish_continuation_limit") {
                 appendAgentFinishContinuationLimit(
                   retryMessages,
@@ -4919,14 +5065,21 @@ export const agentLongTask = task({
               await deductAccumulatedUsage();
               // Billing settled above; the manual-resume boundary still wins.
               if (manualResume) state.streamFinishReason = manualResume;
-              const outcome = retryAborted
-                ? "aborted"
-                : isTerminalProviderStreamError(state)
-                  ? "error"
-                  : "success";
+              const budgetFinishResult = !finalization
+                ? publishBudgetHandoff(retryMessages, retryMessageId)
+                : undefined;
+              if (!budgetFinishResult) retryProviderErrors.release();
+              const usageMeasurement = await observeUsageMeasurement?.();
+              const { outcome, requestCancelled } =
+                cancellationReporting.terminalOutcome({
+                  streamAborted: retryAborted,
+                  terminalError: isTerminalProviderStreamError(state),
+                  triggerAborted: triggerSignal.aborted,
+                });
               runReporting.captureTerminal(captureAgentCompletionAnalytics, {
-                flashExposure: state.flashExposure,
                 responseMessageId: retryMessageId,
+                budgetFinishAssignment,
+                budgetFinishResult,
                 // The synthesized empty answer and other failures can both
                 // finish as "error". Preserve the final leg's distinction.
                 finishContinuationTerminalEmpty:
@@ -4934,10 +5087,10 @@ export const agentLongTask = task({
                     ? finalization === "terminal_empty"
                     : undefined,
                 cacheHistoryTelemetry: state.cacheHistoryTelemetry,
-                usageMeasurement:
-                  usageTracker.measurementProperties(selectedModel),
+                usageMeasurement,
                 hasResponseContent:
                   outcome === "success" &&
+                  budgetFinishResult !== "fallback" &&
                   hasCompletedAssistantText(retryMessages, retryMessageId),
                 handledToolFailureCount,
                 abliteratedProviderSummary: abliteratedTelemetry?.getSummary(),
@@ -4957,7 +5110,10 @@ export const agentLongTask = task({
                   stoppedDueToAgentRunSpendCap:
                     state.stoppedDueToAgentRunSpendCap,
                   stoppedDueToElapsedTimeout: state.stoppedDueToElapsedTimeout,
-                  requestCancelled: triggerSignal.aborted,
+                  requestCancelled,
+                  budgetWrapUp:
+                    budgetFinishResult === "fallback" &&
+                    state.budgetFinishReason === "usage",
                 }),
                 chatLogger,
                 selectedModel,
@@ -4991,7 +5147,7 @@ export const agentLongTask = task({
               if (!isTerminalProviderStreamError(state)) {
                 chatLogger?.emitSuccess({
                   finishReason: state.streamFinishReason,
-                  wasAborted: retryAborted,
+                  wasAborted: outcome === "aborted",
                   wasPreemptiveTimeout: false,
                   hadSummarization: summarizationTracker.hasSummarized,
                 });
@@ -5067,7 +5223,11 @@ export const agentLongTask = task({
                   generationTimeMs: fallbackGenerationTimeMs,
                 },
               });
-              sendFileMetadataToStream(accumulatedFiles);
+              sendFileMetadataToStream(
+                accumulatedFiles,
+                budgetFinishResult ? retryMessageId : undefined,
+              );
+              retryProviderErrors.release();
               if (providerRecoveryAttempts > 0) {
                 const recoveryFields = {
                   userId,
@@ -5078,6 +5238,7 @@ export const agentLongTask = task({
                   recovery_attempts: providerRecoveryAttempts,
                   recovery_models: providerRecoveryModels,
                   outcome,
+                  ...(outcome === "error" && retryDecision),
                 };
                 phLogger.info(
                   "[agent-long] Provider disconnect recovery completed",
@@ -5110,6 +5271,7 @@ export const agentLongTask = task({
                 );
               if (
                 !isRetryWithFallback &&
+                !budgetTerminal() &&
                 !userStopSignal.signal.aborted &&
                 !isTrustedBrowserHandoffReadFailure(error) &&
                 (shouldRecoverAbliterationApiError ||
@@ -5127,7 +5289,7 @@ export const agentLongTask = task({
                         selectedModelOverride,
                         false,
                         false,
-                        { extraUsageAvailable, maxIncluded },
+                        { extraUsageAvailable },
                       )
                     : fallbackModel;
                 phLogger.error(
@@ -5216,6 +5378,7 @@ export const agentLongTask = task({
             // once its retry is merged; otherwise they are published unchanged.
             // A failed local safety read is never recovered: publish it at once.
             const primaryProviderErrors = createProviderErrorDeferral({
+              deferAbort: budgetTerminal,
               publishImmediately: () =>
                 isTrustedBrowserHandoffReadFailure(state.providerError),
             });
@@ -5242,11 +5405,13 @@ export const agentLongTask = task({
                     messages: finishedMessages,
                     isAborted,
                   }) => {
-                    goalFinalMessages = retainGoalRunMessages(
-                      goalFinalMessages,
-                      finishedMessages,
-                      goalRunMessageIds,
-                    );
+                    if (activeGoal) {
+                      goalFinalMessages = retainGoalRunMessages(
+                        goalFinalMessages,
+                        finishedMessages,
+                        goalRunMessageIds,
+                      );
+                    }
                     const primaryManualResume = manualResumeFinishReason();
                     if (primaryManualResume) {
                       isAborted = true;
@@ -5445,6 +5610,7 @@ export const agentLongTask = task({
                         !isRetryWithFallback &&
                         !hasTerminalProviderStreamError &&
                         !agentLongDurationExceeded &&
+                        !state.budgetFinishReason &&
                         !state.stoppedDueToStepLimit &&
                         !state.stoppedDueToTokenExhaustion &&
                         !state.stoppedDueToElapsedTimeout &&
@@ -5597,6 +5763,7 @@ export const agentLongTask = task({
                         // Provider recovery cannot repair a failed local
                         // browser safety read, whichever error recorded it.
                         hasCandidate:
+                          !budgetTerminal() &&
                           // A rejected context plan cannot fall through to the
                           // ordinary replay path for an empty provider response.
                           (!plannedGrokContextRecovery ||
@@ -5828,7 +5995,7 @@ export const agentLongTask = task({
                                       selectedModelOverride,
                                       false,
                                       false,
-                                      { extraUsageAvailable, maxIncluded },
+                                      { extraUsageAvailable },
                                     )
                                   : shouldRetryWithoutImageToolResults
                                     ? selectedModel
@@ -6070,6 +6237,7 @@ export const agentLongTask = task({
                         // dropped only when the final retry is merged.
                         const retryProviderErrors = createProviderErrorDeferral(
                           {
+                            deferAbort: budgetTerminal,
                             publishImmediately: () =>
                               isTrustedBrowserHandoffReadFailure(
                                 state.providerError,
@@ -6101,11 +6269,13 @@ export const agentLongTask = task({
                           recoveryLeg: number;
                         }) => {
                           // Capture this attempt before it can schedule another retry.
-                          goalFinalMessages = retainGoalRunMessages(
-                            goalFinalMessages,
-                            retryMessages,
-                            goalRunMessageIds,
-                          );
+                          if (activeGoal) {
+                            goalFinalMessages = retainGoalRunMessages(
+                              goalFinalMessages,
+                              retryMessages,
+                              goalRunMessageIds,
+                            );
+                          }
                           let finalRetryScheduled = false;
                           try {
                             const normalizedRetryMessages = retryMessages
@@ -6146,7 +6316,11 @@ export const agentLongTask = task({
                               paidProviderSkip &&
                               recoveryLeg === 1 &&
                               isTerminalProviderStreamError(state);
+                            let retryContinuationRejection:
+                              | ProviderDisconnectContinuationRejection
+                              | "not_evaluated" = "not_evaluated";
                             const nextContinuation =
+                              !budgetTerminal() &&
                               !isTrustedBrowserHandoffReadFailure(
                                 streamError,
                                 state.providerError,
@@ -6167,6 +6341,9 @@ export const agentLongTask = task({
                                       allowEmptyResponse:
                                         selectedModelOverride ===
                                           "hackerai-max" || paidDeepSeekRoute,
+                                      onRejected: (reason) => {
+                                        retryContinuationRejection = reason;
+                                      },
                                     },
                                   )
                                 : undefined;
@@ -6186,6 +6363,9 @@ export const agentLongTask = task({
                                     streamCtx.tools,
                                   )
                                 : undefined;
+                            // A selector can stop without testing context, for example
+                            // after the last model. Only report checks it actually ran.
+                            let checkedPaidContext = false;
                             const finalRetryModel = nextRecoveryMessages
                               ? getNextProviderDisconnectRetryModel({
                                   failedModel: retryModel,
@@ -6210,8 +6390,9 @@ export const agentLongTask = task({
                                           messagesNeedMaxVisionModel(
                                             nextRecoveryMessages,
                                           ),
-                                        fits: (model) =>
-                                          fitsAgentRecoveryContext({
+                                        fits: (model) => {
+                                          checkedPaidContext = true;
+                                          return fitsAgentRecoveryContext({
                                             requiredContextTokens,
                                             policy: agentContextPolicy,
                                             subscription,
@@ -6227,7 +6408,8 @@ export const agentLongTask = task({
                                                 subscription,
                                               },
                                             ),
-                                          }),
+                                          });
+                                        },
                                       }
                                     : undefined,
                                 })
@@ -6304,6 +6486,7 @@ export const agentLongTask = task({
                               );
                               if (userStopSignal.signal.aborted) {
                                 await finalizeRetryStream({
+                                  retryProviderErrors,
                                   retryMessages,
                                   retryAborted: true,
                                   retryMessageId,
@@ -6315,6 +6498,7 @@ export const agentLongTask = task({
                                 await createStream(finalRetryModel);
                               const finalRetryProviderErrors =
                                 createProviderErrorDeferral({
+                                  deferAbort: budgetTerminal,
                                   publishImmediately: () =>
                                     isTrustedBrowserHandoffReadFailure(
                                       state.providerError,
@@ -6361,10 +6545,61 @@ export const agentLongTask = task({
                               return;
                             }
 
-                            retryProviderErrors.release();
+                            // Observe only the final leg. An uncertain tool
+                            // is evidence, not necessarily the gate that fired.
+                            let retryDecision: RetryDecision | undefined;
+                            try {
+                              if (
+                                providerRecoveryAttempts > 0 &&
+                                state.providerError != null &&
+                                !retryAborted &&
+                                !userStopSignal.signal.aborted &&
+                                !budgetTerminal() &&
+                                !isTrustedBrowserHandoffReadFailure(
+                                  streamError,
+                                  state.providerError,
+                                )
+                              ) {
+                                retryDecision = {
+                                  retry_continuation_v1: nextContinuation
+                                    ? "no_next_model"
+                                    : retryContinuationRejection,
+                                  retry_uncertain_tool_outcome_v1:
+                                    hasUncertainProviderToolOutcome(
+                                      retryAssistantParts,
+                                    ),
+                                };
+                                if (checkedPaidContext) {
+                                  if (
+                                    requiredContextTokens === undefined ||
+                                    !Number.isFinite(requiredContextTokens) ||
+                                    requiredContextTokens < 0
+                                  ) {
+                                    retryDecision.retry_paid_context_v1 =
+                                      "estimate_unavailable";
+                                  } else {
+                                    retryDecision.retry_paid_context_v1 =
+                                      "over_threshold";
+                                    // Compare the existing estimate with the Grok price
+                                    // boundary and paid history target. Neither is a fit test.
+                                    retryDecision.retry_paid_estimate_v1 =
+                                      requiredContextTokens < 200_000
+                                        ? "lt_200k"
+                                        : requiredContextTokens < 480_000
+                                          ? "lt_480k"
+                                          : "gte_480k";
+                                  }
+                                }
+                              }
+                            } catch {
+                              // Optional diagnostics cannot interrupt finalization.
+                            }
+
                             await finalizeRetryStream({
+                              retryProviderErrors,
                               retryMessages,
                               retryAborted,
+                              retryDecision,
                               retryMessageId,
                               retryStartTime: fallbackStartTime,
                             });
@@ -6412,34 +6647,14 @@ export const agentLongTask = task({
                         return;
                       }
 
-                      // No recovery (success, declined or Stop): publish the
-                      // held terminal chunks before any trailing writes.
-                      primaryProviderErrors.release();
+                      // A budget handoff must reach the live stream before its terminal chunk.
+                      if (!budgetFinish) primaryProviderErrors.release();
                       stopLocalConnectionWatch?.();
                       const finalManualResume = manualResumeFinishReason();
                       if (finalManualResume) {
                         isAborted = true;
                         state.streamFinishReason = finalManualResume;
                       }
-                      // A failed local safety read is the terminal error; a
-                      // stale "stop" must not replace it with a provider empty answer.
-                      if (
-                        terminalEmptyResponse &&
-                        !isAborted &&
-                        !userStopSignal.signal.aborted &&
-                        !isTrustedBrowserHandoffReadFailure(state.providerError)
-                      ) {
-                        state.streamFinishReason = "error";
-                        state.providerError = new Error(
-                          "Provider completed without a usable answer",
-                        );
-                        appendProviderEmptyResponseFailure(
-                          finishedMessages,
-                          assistantMessageId,
-                          writer,
-                        );
-                      }
-
                       // User-initiated cancel via trigger.dev: clear finish reason
                       // so the client doesn't show spurious "going off course" messages.
                       if (
@@ -6472,26 +6687,55 @@ export const agentLongTask = task({
                       // Final reconciliation can change the finish reason to
                       // budget-exhausted; do it before analytics and
                       // persistence consume state.
-                      await deductAccumulatedUsage();
+                      await deductAccumulatedUsage(terminalEmptyResponse);
                       // Billing settled above; the manual-resume boundary
                       // still wins over a concurrent usage-limit reason.
                       if (finalManualResume)
                         state.streamFinishReason = finalManualResume;
-                      const outcome = isAborted
-                        ? "aborted"
-                        : isTerminalProviderStreamError(state)
-                          ? "error"
-                          : "success";
+                      // A failed local safety read is the terminal error; a
+                      // stale "stop" must not replace it with a provider empty answer.
+                      if (
+                        terminalEmptyResponse &&
+                        !budgetTerminal() &&
+                        !isAborted &&
+                        !userStopSignal.signal.aborted &&
+                        !isTrustedBrowserHandoffReadFailure(state.providerError)
+                      ) {
+                        state.streamFinishReason = "error";
+                        state.providerError = new Error(
+                          "Provider completed without a usable answer",
+                        );
+                        appendProviderEmptyResponseFailure(
+                          finishedMessages,
+                          assistantMessageId,
+                          writer,
+                        );
+                      }
+
+                      const budgetFinishResult = publishBudgetHandoff(
+                        finishedMessages,
+                        assistantMessageId,
+                      );
+                      if (!budgetFinishResult) primaryProviderErrors.release();
+                      const usageMeasurement =
+                        await observeUsageMeasurement?.();
+                      const { outcome, requestCancelled } =
+                        cancellationReporting.terminalOutcome({
+                          streamAborted: isAborted,
+                          terminalError: isTerminalProviderStreamError(state),
+                          triggerAborted: triggerSignal.aborted,
+                        });
                       runReporting.captureTerminal(
                         captureAgentCompletionAnalytics,
                         {
-                          flashExposure: state.flashExposure,
                           responseMessageId: assistantMessageId,
+                          budgetFinishAssignment,
+                          budgetFinishResult,
                           cacheHistoryTelemetry: state.cacheHistoryTelemetry,
-                          usageMeasurement:
-                            usageTracker.measurementProperties(selectedModel),
+                          usageMeasurement,
                           hasResponseContent:
                             outcome === "success" &&
+                            budgetFinishResult !== "fallback" &&
                             hasCompletedAssistantText(
                               finishedMessages,
                               assistantMessageId,
@@ -6516,7 +6760,10 @@ export const agentLongTask = task({
                               state.stoppedDueToAgentRunSpendCap,
                             stoppedDueToElapsedTimeout:
                               state.stoppedDueToElapsedTimeout,
-                            requestCancelled: triggerSignal.aborted,
+                            requestCancelled,
+                            budgetWrapUp:
+                              budgetFinishResult === "fallback" &&
+                              state.budgetFinishReason === "usage",
                           }),
                           chatLogger,
                           selectedModel,
@@ -6551,7 +6798,7 @@ export const agentLongTask = task({
                       if (!isTerminalProviderStreamError(state)) {
                         chatLogger?.emitSuccess({
                           finishReason: state.streamFinishReason,
-                          wasAborted: isAborted,
+                          wasAborted: outcome === "aborted",
                           wasPreemptiveTimeout:
                             state.stoppedDueToElapsedTimeout,
                           hadSummarization: summarizationTracker.hasSummarized,
@@ -6762,6 +7009,7 @@ export const agentLongTask = task({
 
                         sendFileMetadataToStream(accumulatedFiles);
                       }
+                      primaryProviderErrors.release();
 
                       // Don't auto-continue on elapsed timeout. Runs that hit
                       // their plan cap are large enough that the user should
@@ -6778,6 +7026,7 @@ export const agentLongTask = task({
                       goalFinishReason = state.streamFinishReason;
                       if (
                         !activeGoal &&
+                        !budgetTerminal() &&
                         autoContinueStopSource &&
                         !isAutomaticContinuation
                       ) {
@@ -7090,6 +7339,11 @@ export const agentLongTask = task({
       // A stopped stream can stop awaiting a tool callback that still holds a
       // Session waitpoint. Settle every started wait before the task returns.
       await approvalSessionWaits.finish();
+      // The stream can also exit on abort without invoking its finish callback.
+      const drainSettlement =
+        triggerSignal.aborted || cancellationReporting.canceling
+          ? await settleCanceledUsage?.()
+          : undefined;
       // Fill only missing reports; never repeat billing or manufacture a full cost.
       let reportingUsage:
         ReturnType<typeof triggerUsage.getCurrent> | undefined;
@@ -7101,13 +7355,14 @@ export const agentLongTask = task({
       let usageMeasurement:
         ReturnType<UsageTracker["measurementProperties"]> | undefined;
       try {
-        usageMeasurement = observeUsageMeasurement?.();
+        usageMeasurement = await observeUsageMeasurement?.();
       } catch {
         /* Measurement must not block terminal reporting. */
       }
-      runReporting.finalize({
+      const drainCost = runReporting.finalize({
         usageMeasurement,
-        canceled: triggerSignal.aborted,
+        drainSettlement,
+        canceled: triggerSignal.aborted || cancellationReporting.canceling,
         triggerCostDollars:
           typeof reportingUsage?.totalCostInCents === "number"
             ? reportingUsage.totalCostInCents / 100
@@ -7115,8 +7370,25 @@ export const agentLongTask = task({
         triggerDurationMs: reportingUsage?.compute?.total?.durationMs,
         observedAccumulatedCostDollars: observedUsageTracker?.providerCost,
       });
+      // Drain only the enqueue. Receipt lookup runs in a separate task.
+      if (flashStart) {
+        await flashStart.drain().catch(() => undefined);
+        // phLogger has its own buffered client, separate from the run client.
+        await phLogger.flush().catch(() => undefined);
+      }
       // Flush fallback records and quota-check exposure before the worker exits.
+      await drainCost?.();
       await posthog?.shutdown().catch(() => undefined);
+      await Promise.all([
+        // Only a canceled run can get a fallback report.
+        (triggerSignal.aborted || cancellationReporting.canceling) &&
+          recordAgentRunReportsSentBestEffort(
+            ctx.run.id,
+            runReporting.deliveredReports(),
+          ),
+        // A product stop can also leave a canceled call to look up.
+        cancellationUsage.drainRecoveryRequests(),
+      ]);
       stopLocalConnectionWatch?.();
       triggerSignal.removeEventListener("abort", forwardTriggerAbort);
       stopSignal.dispose();

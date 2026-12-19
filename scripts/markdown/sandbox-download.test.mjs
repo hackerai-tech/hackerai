@@ -746,3 +746,29 @@ test("uses the complete prose block when Arabic follows a long English prefix", 
   );
   assert.deepEqual(tagDirections(html, "p"), ["rtl"]);
 });
+
+test("a disclosure after multiline inline code keeps its body collapsed while streaming and when complete", () => {
+  const prefix = "Look at `foo\nbar` <details><summary>More</summary> `baz`\n\n";
+  for (const isAnimating of [true, false]) {
+    const html = renderAssistantMarkdown(
+      prefix + (isAnimating ? "Hidden body" : "Hidden body</details>"),
+      undefined,
+      { isAnimating },
+    );
+    const dom = new JSDOM(html);
+    try {
+      const { document } = dom.window;
+      const summary = document.querySelector("details > summary");
+      const details = summary.parentElement;
+      const body = [...document.querySelectorAll("p")].find(
+        (p) => p.textContent === "Hidden body",
+      );
+      assert.ok(body && details.contains(body) && !summary.contains(body), html);
+      assert.equal(details.open, false);
+      summary.click();
+      assert.equal(details.open, true);
+    } finally {
+      dom.window.close();
+    }
+  }
+});

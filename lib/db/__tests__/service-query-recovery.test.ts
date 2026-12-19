@@ -220,6 +220,34 @@ it("recovers an actual SDK read after a reset, retaining scoped proofs and its r
   ).not.toContain(secret);
 });
 
+it("excludes a recovered status query from first-send socket controls", async () => {
+  const transport = jest
+    .fn()
+    .mockRejectedValueOnce(reset())
+    .mockImplementation(success);
+  const send = createServiceFetch(
+    deployment,
+    transport,
+    "00000000-0000-4000-8000-000000000001",
+    new AbortController().signal,
+  );
+  const response = await runWithServiceQueryRecovery(() =>
+    send(deployment + "/api/query", {
+      method: "POST",
+      body: JSON.stringify({
+        path: "chats:getChatStatusForBackend",
+        format: "convex_encoded_json",
+        args: [{ serviceKey: secret, id: "fixture" }],
+      }),
+    }),
+  );
+  expect(await response.json()).toEqual(await success().json());
+  expect(transport).toHaveBeenCalledTimes(2);
+  expect(info.mock.calls.map(([line]) => JSON.parse(line).event)).toStrictEqual(
+    ["convex_service_query_recovery", "convex_service_query_recovery"],
+  );
+});
+
 // Exact pre-response request timeout admitted only for the signed goal read.
 const timedOut = () =>
   new TypeError("fetch failed", {
@@ -2022,7 +2050,7 @@ describe("the Agent worker's first access check", () => {
       throw unmeasured();
     }));
 
-  describe("on Cloudflare's HTTP 520 page from Production", () => {
+  describe("on Cloudflare error pages from Production", () => {
     const production = "https://convex.haiusercontent.com";
     const TITLE =
       "haiusercontent.com | 520: Web server is returning an unknown error";
@@ -2059,6 +2087,58 @@ describe("the Agent worker's first access check", () => {
       jsonEvents().filter(
         (entry) => entry.event === "convex_service_query_recovery",
       );
+    const OBSERVED = "convex_service_query_520_observed";
+    const DNS_ERROR = "convex_service_query_dns_error";
+    const DNS_TITLE =
+      "DNS resolution error | convex.haiusercontent.com | Cloudflare";
+    type Observed = { retry_after: boolean; suspension_page_matches: boolean };
+    /**
+     * The read's one console.info line for an edge response the fetch did not
+     * retry, with exactly these bounded fields, or no line at all.
+     */
+    const expectObserved = (fields?: Partial<Observed>, event = OBSERVED) => {
+      const lines = (spy: jest.SpyInstance) =>
+        spy.mock.calls.filter(([line]) => {
+          try {
+            return JSON.parse(String(line))?.event === event;
+          } catch {
+            return false;
+          }
+        });
+      expect(lines(warn)).toEqual([]);
+      expect(
+        lines(info).map((args) => args.map((arg) => JSON.parse(String(arg)))),
+      ).toStrictEqual(
+        fields
+          ? [
+              [
+                {
+                  event,
+                  diagnostic_version: 1,
+                  function_name: SUSPENSION_READ,
+                  ...fields,
+                },
+              ],
+            ]
+          : [],
+      );
+    };
+    const matching = { retry_after: false, suspension_page_matches: true };
+    const mismatched = { retry_after: false, suspension_page_matches: false };
+    /** The read's existing 5xx receipt, unchanged by the observation. */
+    const expect520Receipt = () =>
+      expect(
+        jsonEvents().filter(
+          (entry) =>
+            entry.event === "convex_service_rpc_failed" &&
+            entry.function_name === SUSPENSION_READ,
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          reason: "http_5xx",
+          status_code: 520,
+        }),
+      ]);
 
     it("recovers the first check once with a fresh proof and allows startup", async () => {
       const fetch = edge(firstThenValue(null));
@@ -2097,6 +2177,8 @@ describe("the Agent worker's first access check", () => {
       expect(
         JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
       ).not.toContain(secret);
+      // A scheduled recovery is reported by its own events instead.
+      expectObserved();
     });
 
     it("keeps a suspension returned by the recovered read blocked", async () => {
@@ -2133,6 +2215,8 @@ describe("the Agent worker's first access check", () => {
         "scheduled",
         "response_received",
       ]);
+      // Neither the scheduled first 520 nor the retry's own 520.
+      expectObserved();
     });
 
     it("does not retry a 520 that answered a transport recovery", async () => {
@@ -2150,9 +2234,11 @@ describe("the Agent worker's first access check", () => {
         undefined,
         undefined,
       ]);
+      // Only a first response is observed, never a retry's.
+      expectObserved();
     });
 
-    it.each([
+    it.each<[string, () => Response, Observed | undefined]>([
       [
         "HTML without the observed doctype",
         () =>
@@ -2160,12 +2246,19 @@ describe("the Agent worker's first access check", () => {
             status: 520,
             headers: { "content-type": "text/html" },
           }),
+        mismatched,
       ],
-      ["HTTP 502", () => originPage({ status: 502 })],
-      ["HTTP 530", () => originPage({ status: 530 })],
+      ["HTTP 502", () => originPage({ status: 502 }), undefined],
+      ["HTTP 530", () => originPage({ status: 530 }), undefined],
       [
         "a Retry-After header",
         () => originPage({ headers: { "retry-after": "1" } }),
+        { retry_after: true, suspension_page_matches: false },
+      ],
+      [
+        "an empty Retry-After header",
+        () => originPage({ headers: { "retry-after": "" } }),
+        { retry_after: true, suspension_page_matches: false },
       ],
       [
         "another title",
@@ -2173,9 +2266,18 @@ describe("the Agent worker's first access check", () => {
           originPage({
             title: "haiusercontent.com | 521: Web server is down",
           }),
+        mismatched,
       ],
-      ["extra title text", () => originPage({ title: `${TITLE} (cached)` })],
-      ["a second title", () => originPage({ body: `<title>${TITLE}</title>` })],
+      [
+        "extra title text",
+        () => originPage({ title: `${TITLE} (cached)` }),
+        mismatched,
+      ],
+      [
+        "a second title",
+        () => originPage({ body: `<title>${TITLE}</title>` }),
+        mismatched,
+      ],
       [
         "the title outside an HTML document",
         () => {
@@ -2185,43 +2287,77 @@ describe("the Agent worker's first access check", () => {
           response.headers.delete("content-type");
           return response;
         },
+        mismatched,
       ],
       [
         "a JSON content type",
         () => originPage({ headers: { "content-type": "application/json" } }),
+        mismatched,
       ],
       [
         "another server",
         () => originPage({ headers: { server: "convex-backend" } }),
+        mismatched,
       ],
       [
         "a Cloudflare error type header",
         () => originPage({ headers: { "cf-error-type": "1001" } }),
+        mismatched,
       ],
       [
         "an oversized body",
         () => originPage({ body: `<!--${"x".repeat(70_000)}-->` }),
+        mismatched,
       ],
-      [
-        "Cloudflare's 1001 page on HTTP 409",
-        () =>
-          originPage({
-            status: 409,
-            title:
-              "DNS resolution error | convex.haiusercontent.com | Cloudflare",
-            body: "<h1>Error 1001</h1>",
-          }),
-      ],
-    ])("sends the first check once after %s", async (_label, page) => {
-      const fetch = edge(firstThenValue(null, page));
-      let outcome: Awaited<ReturnType<typeof settle>> | undefined;
-      await inRun(async (stop) => {
-        outcome = await settle(firstCheck(stop.controller.signal));
-      });
-      expect(outcome?.status).toBe("rejected");
-      expect(fetch).toHaveBeenCalledTimes(1);
-      expect(recoveries()).toEqual([]);
-    });
+    ])(
+      "sends the first check once after %s",
+      async (_label, page, observed) => {
+        const fetch = edge(firstThenValue(null, page));
+        let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+        await inRun(async (stop) => {
+          outcome = await settle(firstCheck(stop.controller.signal));
+        });
+        expect(outcome?.status).toBe("rejected");
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(recoveries()).toEqual([]);
+        // Only HTTP 520 is observed; a near miss reports the exact matcher.
+        expectObserved(observed);
+      },
+    );
+
+    it.each([
+      ["Cloudflare's DNS 1001 page", {}, true],
+      ["another title", { title: `${DNS_TITLE} (cached)` }, false],
+      ["another heading", { body: "<h1>Error 10010</h1>" }, false],
+    ])(
+      "reports %s on HTTP 409 by name only, without a retry",
+      async (_label, change, reported) => {
+        const { title, body } = {
+          title: DNS_TITLE,
+          body: "<h1>Error 1001</h1>",
+          ...change,
+        };
+        const page = () =>
+          new Response(
+            `<!doctype html><html><title>${title}</title><body>${body}</body></html>`,
+            { status: 409, headers: { "content-type": "text/html" } },
+          );
+        const fetch = edge(firstThenValue(null, page));
+        let outcome: Awaited<ReturnType<typeof settle>> | undefined;
+        await inRun(async (stop) => {
+          outcome = await settle(firstCheck(stop.controller.signal));
+        });
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(recoveries()).toEqual([]);
+        // The SDK still receives the page itself as the failure.
+        expect(outcome).toMatchObject({
+          status: "rejected",
+          reason: { message: await page().text() },
+        });
+        expectObserved();
+        expectObserved(reported ? {} : undefined, DNS_ERROR);
+      },
+    );
 
     it("still accepts the page with Cloudflare's HTML headers", async () => {
       const fetch = edge(
@@ -2241,6 +2377,7 @@ describe("the Agent worker's first access check", () => {
       });
       expect(outcome).toEqual({ status: "fulfilled" });
       expect(fetch).toHaveBeenCalledTimes(2);
+      expectObserved();
     });
 
     it.each([
@@ -2277,6 +2414,57 @@ describe("the Agent worker's first access check", () => {
       const fetch = edge(firstThenValue(null));
       await expect(scope(() => assertAccess("owner"))).rejects.toThrow("520");
       expect(fetch).toHaveBeenCalledTimes(1);
+      // The exact page outside the opted-in check is observed, not retried.
+      expectObserved(matching);
+      expect520Receipt();
+      expect(recoveries()).toEqual([]);
+    });
+
+    it.each([
+      ["live", false, matching],
+      ["aborted by the response", true, undefined],
+    ])(
+      "observes an unretried page only while the reader's signal is %s",
+      async (_label, abort, observed) => {
+        const reader = new AbortController();
+        const fetch = edge(async () => {
+          if (abort) reader.abort(new Error("reader stopped"));
+          return originPage();
+        });
+        await expect(
+          assertAccess("owner", { signal: reader.signal }),
+        ).rejects.toThrow("520");
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expectObserved(observed);
+        expect520Receipt();
+      },
+    );
+
+    it("observes only bounded fields, never the page, ray, user or proof", async () => {
+      const ray = "0123456789abcdef-DFW";
+      const fetch = edge(async () =>
+        originPage({
+          headers: {
+            "content-type": "text/html; charset=UTF-8",
+            server: "cloudflare",
+            "cf-error-type": "520",
+            "cf-ray": ray,
+          },
+          body: "<p>fixture-origin-detail</p>",
+        }),
+      );
+      await expect(assertAccess("owner")).rejects.toThrow("520");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expectObserved(matching);
+      const line = JSON.stringify(
+        info.mock.calls.filter(([entry]) => String(entry).includes(OBSERVED)),
+      );
+      for (const detail of [secret, ray, TITLE, "fixture-origin-detail"])
+        expect(line).not.toContain(detail);
+      expect(line).not.toContain('"owner"');
+      expect(
+        JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
+      ).not.toContain(secret);
     });
 
     it.each([
@@ -2300,6 +2488,8 @@ describe("the Agent worker's first access check", () => {
         ).rejects.toThrow("520");
       });
       expect(sends(fetch, name)).toBe(1);
+      // Only the signed suspension read is observed.
+      expectObserved();
     });
 
     it("does not retry a non-Production deployment", async () => {
@@ -2308,6 +2498,7 @@ describe("the Agent worker's first access check", () => {
         await expect(firstCheck(stop.controller.signal)).rejects.toThrow("520");
       });
       expect(fetch).toHaveBeenCalledTimes(1);
+      expectObserved();
     });
 
     it("does not recover after earlier reads spent the run's budget", async () => {
@@ -2336,6 +2527,9 @@ describe("the Agent worker's first access check", () => {
         status: "rejected",
         reason: { message: expect.stringContaining("520") },
       });
+      // Inside the allowed check, a refused reservation is still observed.
+      expectObserved(matching);
+      expect520Receipt();
     });
 
     it("ends a platform stop during backoff with the platform's own reason", async () => {
@@ -2354,6 +2548,7 @@ describe("the Agent worker's first access check", () => {
         "scheduled",
         "canceled_or_deadline",
       ]);
+      expectObserved();
     });
 
     it("does not continue startup when the retry resolves alongside a platform stop", async () => {
@@ -2479,6 +2674,40 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
         sessionId: "session",
       });
 
+  it("keeps recovered Browser state out of first-attempt latency samples", async () => {
+    let now = 1_800_000_000_000;
+    jest.spyOn(Date, "now").mockImplementation(() => now);
+    const fetch = transport(
+      () => edgePage(),
+      [STATE],
+      () => {
+        now += 3_000;
+        return rpcValue({ state: "agent", runActive: true });
+      },
+    );
+    const samples = () =>
+      jsonEvents().filter(
+        (entry) =>
+          entry.event === "convex_browser_handoff_read_success_sampled",
+      );
+    await agentLong(async () => {
+      const signal = new AbortController().signal;
+      const state = { state: "agent", runActive: true };
+      await expect(stateQuery(signal)).resolves.toEqual(state);
+      expect(sends(fetch, STATE)).toHaveLength(2);
+      expect(samples()).toEqual([]);
+      await expect(stateQuery(signal)).resolves.toEqual(state);
+      expect(sends(fetch, STATE)).toHaveLength(3);
+      expect(samples()).toEqual([
+        expect.objectContaining({
+          read_kind: "state",
+          sample_reason: "slow",
+          headers_ms: 3_000,
+        }),
+      ]);
+    });
+  });
+
   it("recovers a Browser state read before dispatching the guarded tool once", async () => {
     const fetch = transport(() => edgePage());
     let result: unknown;
@@ -2519,6 +2748,12 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
         reason: "cloudflare_1001_http_409",
       }),
     ]);
+    // Browser reads keep their own receipts, without a DNS error line.
+    expect(
+      jsonEvents().filter(
+        (entry) => entry.event === "convex_service_query_dns_error",
+      ),
+    ).toEqual([]);
     expect(
       JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
     ).not.toContain(secret);

@@ -798,6 +798,7 @@ export const Messages = memo(function Messages({
     shouldShowLoadingDots && mode === "agent" && !isAutoResuming;
   const timelineExtraData = useMemo(
     () => ({
+      isMobile,
       editingMessageId,
       feedbackInputMessageId,
       status,
@@ -808,6 +809,7 @@ export const Messages = memo(function Messages({
       onContinue,
     }),
     [
+      isMobile,
       editingMessageId,
       feedbackInputMessageId,
       status,

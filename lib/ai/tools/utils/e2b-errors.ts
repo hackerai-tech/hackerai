@@ -10,6 +10,8 @@ import {
   CommandExitError,
   SandboxNotRunningError,
   SandboxUnreachableError,
+  ServiceBusyError,
+  GuestUnresponsiveError,
 } from "@e2b/code-interpreter";
 
 export {
@@ -24,10 +26,17 @@ export {
   CommandExitError,
   SandboxNotRunningError,
   SandboxUnreachableError,
+  ServiceBusyError,
+  GuestUnresponsiveError,
 };
 
 /** False when the SDK in use (or a test double) predates the error class. */
 function isSdkError(error: unknown, type: unknown): error is Error {
+  return typeof type === "function" && error instanceof type;
+}
+
+/** Runtime-only variant so structurally-equal SDK classes do not narrow `Error` to `never`. */
+function isSdkErrorInstance(error: unknown, type: unknown): boolean {
   return typeof type === "function" && error instanceof type;
 }
 
@@ -114,7 +123,8 @@ export function getE2BErrorKind(error: unknown): E2BErrorKind {
     if (error instanceof RateLimitError) return "rate_limit";
     if (error instanceof NotEnoughSpaceError) return "disk_space";
     if (error instanceof CommandExitError) return "command_exit";
-    if (error instanceof SandboxError) return "sandbox";
+    if (error instanceof SandboxError || isSdkError(error, ServiceBusyError))
+      return "sandbox";
     return error instanceof Error ? "other_error" : "non_error";
   } catch {
     return "unreadable";
@@ -179,6 +189,8 @@ export function getE2BConnectConflictMessageSignal(
   try {
     if (!(error instanceof SandboxError) || error.statusCode !== 409)
       return undefined;
+    if (isSdkError(error, GuestUnresponsiveError))
+      return "guest_agent_unresponsive";
   } catch {
     return undefined;
   }
@@ -228,6 +240,7 @@ export function classifyE2BError(error: unknown): E2BErrorCategory {
     return "transient";
   }
   if (error instanceof SandboxError) return "transient";
+  if (isSdkErrorInstance(error, ServiceBusyError)) return "transient";
 
   // String-based fallback for edge cases
   if (error.message.includes("not running anymore")) return "permanent";
@@ -283,6 +296,9 @@ export function getUserFacingE2BErrorMessage(error: unknown): string | null {
   }
   if (error instanceof InvalidArgumentError) {
     return "Invalid sandbox configuration. Please contact HackerAI support.";
+  }
+  if (isSdkErrorInstance(error, ServiceBusyError)) {
+    return "Sandbox service is temporarily busy. Please try again.";
   }
 
   return null;

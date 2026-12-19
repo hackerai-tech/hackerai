@@ -5,7 +5,11 @@ import {
 } from "@/lib/experiments/agent-model-context";
 import type { PostHog } from "posthog-node";
 import { v5 as uuidv5 } from "uuid";
-import { selectedComputerFailureDiagnostics } from "@/lib/sandbox/selected-computer-diagnostics";
+import { ChatSDKError } from "@/lib/errors";
+import {
+  isDesktopFileProbeError,
+  selectedComputerFailureDiagnostics,
+} from "@/lib/sandbox/selected-computer-diagnostics";
 import { knownIncurredCostLowerBound } from "@/lib/analytics/serving-cost";
 import { sampleDiagnosticOperation } from "@/lib/analytics/diagnostic-sampling";
 import {
@@ -44,6 +48,7 @@ function field(value: unknown, key: string): unknown {
 
 /** Only fixed categories leave this boundary, never arbitrary error content. */
 export function agentFailureCategory(error: unknown): string {
+  const original = error;
   const seen = new Set<unknown>();
   let category = "unknown";
   for (let depth = 0; error != null && depth < 6; depth++) {
@@ -87,7 +92,43 @@ export function agentFailureCategory(error: unknown): string {
       category = providerCategory;
     error = field(error, "cause");
   }
+  // Match the staging error thrown by agent-long only after the entire
+  // cause chain has had a chance to supply a more specific category.
+  if (category === "unknown" && isSandboxUploadFailure(original)) {
+    return "sandbox_upload_failure";
+  }
+  if (category === "unknown" && isDesktopFileProbeError(original)) {
+    return "desktop_file_probe_failed";
+  }
   return category;
+}
+
+function isSandboxUploadFailure(error: unknown): boolean {
+  try {
+    if (
+      !(error instanceof ChatSDKError) ||
+      error.type !== "bad_request" ||
+      error.surface !== "sandbox"
+    )
+      return false;
+    const metadata = error.metadata;
+    if (!metadata) return false;
+    const kind = Object.getOwnPropertyDescriptor(
+      metadata,
+      "upload_failure_kind",
+    )?.value;
+    const phase = Object.getOwnPropertyDescriptor(
+      metadata,
+      "upload_failure_phase",
+    )?.value;
+    return (
+      (kind === "url" || kind === "localPath") &&
+      (phase === "acquisition" || phase === "readiness" || phase === "transfer")
+    );
+  } catch {
+    // Failure attribution must tolerate hostile getters and proxies.
+    return false;
+  }
 }
 
 type FailureSignalContext = {
@@ -128,6 +169,7 @@ const knownAmount = (value: number | undefined) =>
     : null;
 
 const TERMINAL_FINISH_REASONS = [
+  "budget-wrapup",
   "stop",
   "length",
   "content-filter",
@@ -139,6 +181,7 @@ const TERMINAL_FINISH_REASONS = [
   BROWSER_HANDOFF_ABANDONED_FINISH_REASON,
 ];
 const TERMINAL_ABORT_SOURCES = [
+  "budget_wrapup",
   "budget_exhausted",
   "agent_spend_cap",
   "elapsed_timeout",
@@ -269,6 +312,8 @@ export function createAgentRunReporting(context: {
    * COMPLETED only means orchestration settled; these describe the Agent.
    */
   setRunMetadata?: (key: string, value: AgentRunMetadataValue) => void;
+  /** Called after each run event is enqueued, so cancellation can send it. */
+  onCaptured?: () => void;
 }) {
   let stage: FailureStage = "setup";
   let agentModelContextFlag: AgentModelContextFlag = AGENT_MODEL_CONTEXT_FLAG;
@@ -281,6 +326,28 @@ export function createAgentRunReporting(context: {
     ReturnType<typeof selectedComputerFailureDiagnostics> | undefined;
   let failureSignals: FailureSignalContext | undefined;
   const captured = new Set<RunEvent>();
+  // The run owns this PostHog client. A capture queues a message, while the
+  // SDK's flush event identifies the messages in a successful delivery.
+  const delivered = new Set<"terminal" | "cost">();
+  context.posthog?.on?.("flush", (messages: unknown) => {
+    if (!Array.isArray(messages)) return;
+    for (const message of messages) {
+      const event = message?.event;
+      if (
+        (event === "hackerai-agent_run" || event === "hackerai-usage_cost") &&
+        message.uuid === agentRunEventUuid(context.runId, event)
+      ) {
+        delivered.add(event === "hackerai-agent_run" ? "terminal" : "cost");
+        // A second receipt for an abort survives a lost Redis write. Unlike
+        // agentOutcome, this is set only after PostHog accepts the batch.
+        if (
+          event === "hackerai-agent_run" &&
+          message.properties?.outcome === "aborted"
+        )
+          setMetadata({ agentAbortDelivered: true });
+      }
+    }
+  });
   let settlementCostCaptured = false;
   let terminalOutcome: "success" | "error" | "aborted" | undefined;
   let terminalAbortSource: string | undefined;
@@ -312,6 +379,12 @@ export function createAgentRunReporting(context: {
     } catch {
       // A failed analytics enqueue must not turn a settled run into a failure.
       // Leave this event eligible for the outer fallback.
+      return;
+    }
+    try {
+      context.onCaptured?.();
+    } catch {
+      // Delivery scheduling cannot undo an enqueued report.
     }
   }
 
@@ -536,6 +609,7 @@ export function createAgentRunReporting(context: {
           : args,
       );
     },
+    deliveredReports: () => [...delivered],
     captureCost<T>(capture: (args: T) => void, args: T) {
       once(
         "hackerai-usage_cost",
@@ -549,10 +623,25 @@ export function createAgentRunReporting(context: {
     /** Fill missing reports without changing outcomes, settlement or capture identity. */
     finalize(snapshot: {
       canceled: boolean;
+      /** A timed-out cancel hook can report the stop, but settlement may still finish. */
+      terminalOnlyOnCancel?: true;
+      /** If settlement timed out, let it report until the last pre-shutdown drain. */
+      drainSettlement?: () => Promise<void>;
       triggerCostDollars?: number;
       triggerDurationMs?: number;
       /** Legacy: provider-reported cost only; excludes estimates and retries. */
       observedAccumulatedCostDollars?: number;
+      /**
+       * A separate task reporting a canceled run whose worker never reported.
+       * It fills only the named reports, after the run has ended.
+       */
+      cancelFallback?: {
+        reports: readonly ("terminal" | "cost")[];
+        properties: Record<string, string | number | boolean | null>;
+        timestamp?: Date;
+        abortSource?: unknown;
+        finishReason?: unknown;
+      };
       /** UsageTracker measurement, including discarded and estimated steps. */
       usageMeasurement?: {
         usage_known_incurred_cost_dollars?: number;
@@ -568,12 +657,20 @@ export function createAgentRunReporting(context: {
       // Never relabel an authoritative error as the local stop's finish.
       const finishReason =
         terminalFinishReason ??
+        allowed(
+          snapshot.cancelFallback?.finishReason,
+          TERMINAL_FINISH_REASONS,
+        ) ??
         (localStop && outcome === "aborted"
           ? LOCAL_CONNECTION_LOST_FINISH_REASON
           : "unknown");
       const abortSource =
         outcome === "aborted"
           ? (terminalAbortSource ??
+            allowed(
+              snapshot.cancelFallback?.abortSource,
+              TERMINAL_ABORT_SOURCES,
+            ) ??
             (kind === "usage_limit"
               ? "budget_exhausted"
               : kind === "elapsed_timeout"
@@ -583,7 +680,11 @@ export function createAgentRunReporting(context: {
                   ? "unknown"
                   : "request_cancel"))
           : undefined;
-      if (!terminalOutcome)
+      if (
+        !terminalOutcome &&
+        !snapshot.terminalOnlyOnCancel &&
+        !snapshot.cancelFallback
+      )
         setTerminalMetadata("run_finally", outcome, finishReason, abortSource);
       if (!context.posthog) return;
       const costRecorded = settlementCostCaptured;
@@ -646,8 +747,15 @@ export function createAgentRunReporting(context: {
         terminal_reporting_version: 1,
         run_metadata_version: 1,
         is_auto_continue: context.isAutoContinue ?? null,
-        terminal_reporting_source: "run_finally",
-        failure_stage: failure?.stage ?? stage,
+        terminal_reporting_source: snapshot.cancelFallback
+          ? "cancel_fallback"
+          : snapshot.terminalOnlyOnCancel
+            ? "on_cancel"
+            : "run_finally",
+        // The fallback cannot observe where the worker was when it stopped.
+        failure_stage: snapshot.cancelFallback
+          ? "unknown"
+          : (failure?.stage ?? stage),
         failure_category: failure?.category ?? "missing_finalization",
         failure_kind:
           failure?.kind ?? (snapshot.canceled || localStop ? "canceled" : null),
@@ -664,16 +772,14 @@ export function createAgentRunReporting(context: {
         finish_reason: finishReason,
         step_limit_reached: terminalStepLimitReached ?? null,
         ...(abortSource && { abort_source: abortSource }),
+        ...snapshot.cancelFallback?.properties,
         $process_person_profile: false,
       };
       const modelRecoveryProperties = modelRecoveryAnalyticsProperties(
         recoveryHistory(),
         outcome,
       );
-      for (const event of [
-        "hackerai-agent_run",
-        "hackerai-usage_cost",
-      ] as const) {
+      const fill = (event: "hackerai-agent_run" | "hackerai-usage_cost") => {
         once(
           event,
           () =>
@@ -681,9 +787,18 @@ export function createAgentRunReporting(context: {
               distinctId: context.userId,
               uuid: agentRunEventUuid(context.runId, event),
               event,
+              // When the run stopped, so a worker copy with this UUID dedupes.
+              ...(snapshot.cancelFallback?.timestamp && {
+                timestamp: snapshot.cancelFallback.timestamp,
+              }),
               properties: {
                 ...properties,
                 ...(event === "hackerai-agent_run" && {
+                  // The hook must leave the cost UUID free for a late settlement.
+                  ...(snapshot.terminalOnlyOnCancel &&
+                  snapshot.usageMeasurement?.usage_canceled_call_source
+                    ? snapshot.usageMeasurement
+                    : {}),
                   ...(generalDelegationAvailable && {
                     subagent_available: true,
                   }),
@@ -734,7 +849,32 @@ export function createAgentRunReporting(context: {
             }),
           undefined,
         );
+      };
+      const fallback = snapshot.cancelFallback;
+      if (fallback) {
+        if (fallback.reports.includes("terminal")) fill("hackerai-agent_run");
+        if (fallback.reports.includes("cost")) fill("hackerai-usage_cost");
+        return;
       }
+      fill("hackerai-agent_run");
+      // An incomplete cost would claim the UUID of a real, late settlement.
+      if (snapshot.terminalOnlyOnCancel) return;
+      const drain = snapshot.drainSettlement;
+      if (!drain) {
+        fill("hackerai-usage_cost");
+        return;
+      }
+      // The terminal is already queued; settlement may still record the cost.
+      return async () => {
+        try {
+          await drain();
+        } catch {
+          // The incomplete record below still fills a missing cost.
+        }
+        fill("hackerai-usage_cost");
+      };
     },
   };
 }
+
+export type AgentRunReporting = ReturnType<typeof createAgentRunReporting>;

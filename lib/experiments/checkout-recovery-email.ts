@@ -19,6 +19,7 @@ export type CheckoutRecoveryAnalytics = {
   /** "off": flag disabled for this user. "unavailable": evaluation failed. */
   assign(
     userId: string,
+    flag?: string,
   ): Promise<CheckoutRecoveryVariant | "off" | "unavailable">;
   capture(
     userId: string,
@@ -42,11 +43,11 @@ export function checkoutRecoveryAnalytics(): CheckoutRecoveryAnalytics | null {
     featureFlagsRequestTimeoutMs: 3_000,
   });
   return {
-    async assign(userId) {
+    async assign(userId, flag = CHECKOUT_RECOVERY_EMAIL_FLAG) {
       try {
         const variant = await getPostHogFlagWithoutExposure(
           client,
-          CHECKOUT_RECOVERY_EMAIL_FLAG,
+          flag,
           userId,
         );
         if (variant === "control" || variant === "test") return variant;

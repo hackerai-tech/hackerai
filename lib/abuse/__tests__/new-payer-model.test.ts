@@ -207,7 +207,7 @@ describe("new payer model routing", () => {
         prompt: ergo.prompt,
         providerOptions: NEW_PAYER_FALLBACK_PROVIDER_OPTIONS,
         maxRetries: 0,
-        maxOutputTokens: 8_192,
+        maxOutputTokens: 16_384,
       });
       expect(NEW_PAYER_FALLBACK_PROVIDER_OPTIONS).toEqual({
         openrouter: {
@@ -285,12 +285,44 @@ describe("new payer model routing", () => {
     ]);
   });
 
-  it("does not fall back when Ergo's answer fails the schema", async () => {
-    steps({ finishReason: "stop", output: { verdict: "abuse" } });
+  it("recovers a schema-invalid scheduled answer once without bypassing evidence checks", async () => {
+    steps(
+      { finishReason: "stop", output: { verdict: "abuse" } },
+      {
+        finishReason: "stop",
+        output: { ...abuseLabel, evidenceMessageIndices: [2] },
+      },
+    );
     await expect(review()).resolves.toMatchObject({
-      result: { status: "unavailable" },
+      result: {
+        status: "labeled",
+        route: "deepseek",
+        verdict: "insufficient_evidence",
+      },
     });
-    expect(calls()).toHaveLength(1);
+    expect(calls()).toHaveLength(2);
+  });
+
+  it("distinguishes a truncated first answer from a malformed fallback", async () => {
+    steps(
+      { finishReason: "length" },
+      { finishReason: "stop", output: { verdict: "abuse" } },
+    );
+    await expect(classifyNewPayerReview("synthetic")).resolves.toMatchObject({
+      route: "deepseek",
+      primaryFailure: "output_limit",
+      failure: "invalid_output",
+    });
+    expect(calls()).toHaveLength(2);
+  });
+
+  it("retains the primary failure on a successful fallback", async () => {
+    steps({ invalidParse: true }, { finishReason: "stop", output: abuseLabel });
+    await expect(classifyNewPayerReview("synthetic")).resolves.toMatchObject({
+      route: "deepseek",
+      primaryFailure: "invalid_output",
+      answer: abuseLabel,
+    });
   });
 
   it("seals the DeepSeek route and adds both reported charges", async () => {
