@@ -27,6 +27,21 @@ import {
 } from "@/lib/billing/subscription-schedule";
 import { hasActiveSuspensionForUser } from "@/lib/suspensions";
 import { BILLING_ERRORS } from "@/lib/billing/billing-errors";
+import { subscriptionTierFromPrice } from "@/lib/billing/current-subscription";
+import { resolvePendingUltraUpgrade } from "@/lib/billing/pending-ultra-upgrade";
+import {
+  invoicePaymentIntent,
+  stripeObjectId,
+} from "@/lib/billing/subscription-payment-failure";
+
+const unavailable = () =>
+  NextResponse.json(
+    {
+      error:
+        "This plan change is no longer available. Refresh your billing details before trying again.",
+    },
+    { status: 409 },
+  );
 
 const MAX_TEAM_SEATS = 999;
 
@@ -79,6 +94,8 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
     const body = await req.json().catch(() => ({}));
     const requestedPlan = body?.plan;
     const confirm: boolean = body?.confirm === true;
+    // A stale resume must never fall through to the create/update path.
+    const resuming = Object.hasOwn(body ?? {}, "resumeUltra");
     const requestedQuantity: unknown = body?.quantity;
     const checkoutAttemptId =
       normalizeCheckoutAttemptId(body?.checkoutAttemptId) ??
@@ -105,6 +122,10 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
       typeof requestedPlan === "string" && allowedPlans.has(requestedPlan)
         ? requestedPlan
         : "pro-monthly-plan";
+
+    const ultra =
+      targetPlan === "ultra-monthly-plan" || targetPlan === "ultra-yearly-plan";
+    if (resuming && (!ultra || confirm)) return unavailable();
 
     const { userId, organizationId } = await getUserIDAndPro(req);
     if (await hasActiveSuspensionForUser(userId)) {
@@ -154,10 +175,14 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
       limit: 10,
     });
 
-    const matchingCustomer = customers.data.find(
+    const matches = customers.data.filter(
       (c) => c.metadata.workOSOrganizationId === organization.id,
     );
 
+    const matchingCustomer = matches[0];
+    if (ultra && (matches.length > 1 || customers.has_more)) {
+      return unavailable();
+    }
     if (!matchingCustomer) {
       return NextResponse.json(
         { error: "No Stripe customer found" },
@@ -210,12 +235,84 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
     }
     const quantity = quantityResult.value;
 
-    // Get active subscription for prorated calculation
+    // Include overlapping past-due or incomplete subscriptions for Ultra.
     const subscriptions = await stripe.subscriptions.list({
       customer: matchingCustomer.id,
-      status: "active",
-      limit: 1,
+      ...(ultra
+        ? {
+            limit: 2,
+            expand: ["data.latest_invoice", "data.latest_invoice.payments"],
+          }
+        : { status: "active" as const, limit: 1 }),
     });
+    const existing = subscriptions.data[0];
+    if (
+      ultra &&
+      (subscriptions.has_more ||
+        subscriptions.data.length !== 1 ||
+        existing?.status !== "active" ||
+        existing.items.has_more ||
+        existing.items.data.length !== 1 ||
+        existing.items.data[0].price.id === targetPrice.id ||
+        (existing.items.data[0].quantity ?? 1) !== 1 ||
+        existing.pause_collection ||
+        existing.cancel_at ||
+        existing.cancel_at_period_end ||
+        (existing.metadata?.userId && existing.metadata.userId !== userId) ||
+        organization.stripeCustomerId !== matchingCustomer.id)
+    )
+      return unavailable();
+
+    if (existing?.pending_update || resuming) {
+      if (!ultra || !existing?.pending_update) return unavailable();
+      const recovery = await resolvePendingUltraUpgrade(
+        stripe,
+        existing,
+        matchingCustomer,
+        {
+          userId,
+          organizationId,
+          email: user.email,
+        },
+      );
+      if (
+        !recovery ||
+        recovery.offer.plan !== targetPlan ||
+        existing.pending_update.subscription_items?.[0]?.price.id !==
+          targetPrice.id
+      )
+        return unavailable();
+      const { offer, invoiceUrl } = recovery;
+      if (
+        resuming &&
+        (body.resumeUltra?.invoiceId !== offer.invoiceId ||
+          body.resumeUltra?.amountRemaining !== offer.amountRemaining ||
+          body.resumeUltra?.expiresAt !== offer.expiresAt ||
+          body.resumeUltra?.plan !== offer.plan)
+      )
+        return unavailable();
+      if (!confirm && !resuming)
+        return NextResponse.json({ pendingUltraUpgrade: offer });
+      phLogger.event(
+        resuming
+          ? "ultra_upgrade_invoice_resumed"
+          : "ultra_upgrade_duplicate_prevented",
+        {
+          userId,
+          org_id: organizationId,
+          checkout_attempt_id:
+            existing.pending_update.metadata?.checkoutAttemptId,
+          plan: offer.plan,
+          action: offer.action,
+        },
+      );
+      after(() => phLogger.flush());
+      return NextResponse.json({
+        requiresPayment: true,
+        invoiceUrl,
+        pendingUltraUpgrade: offer,
+      });
+    }
 
     let proratedCredit = 0;
     let totalDue = targetAmount * quantity;
@@ -235,9 +332,11 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
       currentPeriodStart = (subscription as any).current_period_start ?? null;
       currentPeriodEnd = (subscription as any).current_period_end ?? null;
 
-      // Determine plan type and interval (same logic as GET)
+      // Product names can be shared by Pro and Pro+. Prefer the price.
+      const priceTier = subscriptionTierFromPrice(currentPrice);
       const productId = currentPrice?.product;
-      if (productId && typeof productId === "string") {
+      if (priceTier) planType = priceTier;
+      else if (productId && typeof productId === "string") {
         try {
           const product = await stripe.products.retrieve(productId);
           const productName = product.name?.toLowerCase() || "";
@@ -404,53 +503,63 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
                 checkoutType: "subscription_change",
               },
             },
+            // Concurrent tabs see the same previous invoice. Stripe accepts
+            // only one mutation even when their checkout attempt IDs differ.
+            {
+              idempotencyKey: ultra
+                ? `ultra:${subscription.id}:${stripeObjectId(subscription.latest_invoice) ?? subscription.items.data[0].id}`
+                : `plan-change:${subscription.id}:${checkoutAttemptId}`,
+            },
           );
 
-          // Get the latest invoice to check payment status
-          const latestInvoiceId =
-            typeof updatedSubscription.latest_invoice === "string"
-              ? updatedSubscription.latest_invoice
-              : updatedSubscription.latest_invoice?.id;
-
-          if (latestInvoiceId) {
-            let invoice = await stripe.invoices.retrieve(latestInvoiceId, {
-              expand: ["payment_intent"],
+          const latestInvoiceId = stripeObjectId(
+            updatedSubscription.latest_invoice,
+          );
+          if (!latestInvoiceId) return unavailable();
+          const expand = ["payments.data.payment.payment_intent"];
+          let invoice = await stripe.invoices.retrieve(latestInvoiceId, {
+            expand,
+          });
+          if (invoice.status === "draft") {
+            invoice = await stripe.invoices.finalizeInvoice(latestInvoiceId, {
+              expand,
             });
-
-            // If invoice is still being processed, finalize it
-            if (invoice.status === "draft") {
-              invoice = await stripe.invoices.finalizeInvoice(latestInvoiceId, {
-                expand: ["payment_intent"],
-              });
-            }
-
-            // Check if invoice needs payment or user action
-            if (invoice.status !== "paid") {
-              // Check if payment requires additional action (e.g., 3D Secure)
-              const paymentIntent =
-                typeof (invoice as any).payment_intent === "object"
-                  ? (invoice as any).payment_intent
-                  : null;
-              if (paymentIntent && paymentIntent.status === "requires_action") {
-                return NextResponse.json({
-                  success: false,
-                  requiresPayment: true,
-                  invoiceUrl: invoice.hosted_invoice_url,
-                  message:
-                    "Payment requires additional authentication. Please complete the verification to activate your new plan.",
-                });
-              }
-
-              // For any other non-paid status
+          }
+          if (invoice.status !== "paid") {
+            if (ultra && (planType === "pro" || planType === "pro-plus")) {
+              const recovery = await resolvePendingUltraUpgrade(
+                stripe,
+                { ...updatedSubscription, latest_invoice: invoice },
+                matchingCustomer,
+                { userId, organizationId, email: user.email },
+              );
+              if (!recovery || recovery.offer.plan !== targetPlan)
+                return unavailable();
               return NextResponse.json({
                 success: false,
                 requiresPayment: true,
-                invoiceUrl: invoice.hosted_invoice_url,
-                message:
-                  "Payment requires attention. Please complete payment to activate your new plan.",
+                invoiceUrl: recovery.invoiceUrl,
+                pendingUltraUpgrade: recovery.offer,
               });
             }
+            if (invoice.status !== "open" || !invoice.hosted_invoice_url)
+              return unavailable();
+            const authenticate =
+              invoicePaymentIntent(invoice)?.status === "requires_action";
+            return NextResponse.json({
+              success: false,
+              requiresPayment: true,
+              invoiceUrl: invoice.hosted_invoice_url,
+              message: authenticate
+                ? "Payment requires additional authentication. Please complete the verification to activate your new plan."
+                : "Payment requires attention. Please complete payment to activate your new plan.",
+            });
           }
+          if (
+            updatedSubscription.pending_update ||
+            updatedSubscription.items.data[0]?.price.id !== targetPrice.id
+          )
+            return unavailable();
 
           phLogger.event(
             PAID_FUNNEL_EVENTS.checkoutSucceeded,
@@ -488,8 +597,28 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
             subscriptionId: updatedSubscription.id,
           });
         } catch (updateError) {
+          if (
+            (updateError as { type?: string })?.type ===
+            "StripeIdempotencyError"
+          ) {
+            return unavailable();
+          }
+          if (ultra) {
+            phLogger.error("ultra_upgrade_update_failed", {
+              event: "ultra_upgrade_update_failed",
+              userId,
+              plan: targetPlan,
+              checkout_attempt_id: checkoutAttemptId,
+            });
+            return NextResponse.json(
+              {
+                error:
+                  "We couldn’t verify the upgrade. Refresh billing before trying again.",
+              },
+              { status: 503 },
+            );
+          }
           console.error("Error updating subscription:", {
-            error: updateError,
             userId,
             subscriptionId: subscription.id,
             targetPlan,
@@ -593,10 +722,14 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
       nextInvoiceAmount: Number(nextInvoiceAmountEstimate.toFixed(2)),
     });
   } catch (error: unknown) {
-    const errorMessage =
-      error instanceof Error ? error.message : "An error occurred";
-    console.error("Error calculating upgrade preview:", errorMessage, error);
-    return NextResponse.json({ error: errorMessage }, { status: 500 });
+    phLogger.error("billing_upgrade_preview_failed", {
+      event: "billing_upgrade_preview_failed",
+      error_type: error instanceof Error ? error.name : "unknown",
+    });
+    return NextResponse.json(
+      { error: "Unable to verify subscription details. Try again shortly." },
+      { status: 500 },
+    );
   }
 };
 

@@ -1,5 +1,7 @@
 "use server";
 
+import { resolvePendingUltraUpgrade } from "@/lib/billing/pending-ultra-upgrade";
+import { hasActiveSuspensionForUser } from "@/lib/suspensions";
 import { annualSwitchTier } from "@/lib/billing/annual-switch";
 import { stripe } from "../../app/api/stripe";
 import { isExpectedBillingContextError } from "@/lib/actions/billing-action-errors";
@@ -148,6 +150,35 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
     };
   }
 
+  // Reuse the existing status lookup. Only an actual pending update warrants
+  // checking the payer and payment attempt. Never cache a hosted payment URL.
+  let pendingUltraUpgrade: SubscriptionCancellationStatus["pendingUltraUpgrade"];
+  if (currentSubscription.pending_update && subscriptions.length === 1) {
+    try {
+      const [customer, suspended] = await Promise.all([
+        stripe.customers.retrieve(stripeCustomerId),
+        hasActiveSuspensionForUser(context.user.id),
+      ]);
+      if (!suspended && !customer.deleted) {
+        const recovery = await resolvePendingUltraUpgrade(
+          stripe,
+          currentSubscription,
+          customer,
+          {
+            userId: context.user.id,
+            email: context.user.email,
+            organizationId: context.organizationId,
+          },
+        );
+        pendingUltraUpgrade = recovery?.offer;
+      }
+    } catch {
+      phLogger.error("billing_upgrade_lookup_failed", {
+        event: "billing_upgrade_lookup_failed",
+        ...billingFields,
+      });
+    }
+  }
   const invoice = currentSubscription.latest_invoice;
   const renewalPaymentRequired =
     ["past_due", "unpaid"].includes(currentSubscription.status) &&
@@ -237,6 +268,7 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
   });
   return {
     billingAccountAvailable: true,
+    ...(pendingUltraUpgrade && { pendingUltraUpgrade }),
     ...(renewalPaymentRequired &&
       typeof invoice === "object" &&
       invoice && {

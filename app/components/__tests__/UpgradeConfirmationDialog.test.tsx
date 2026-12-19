@@ -447,12 +447,127 @@ describe("UpgradeConfirmationDialog", () => {
         expect(mockOnClose).toHaveBeenCalledTimes(1);
         expect(mockOnExternalCheckoutOpened).toHaveBeenCalledTimes(1);
         expect(confirmButton).not.toBeDisabled();
+        // Returning re-reads billing; only an expiry time is stored, never the URL.
+        expect(
+          window.sessionStorage.getItem("hackerai:billing-status-dirty"),
+        ).toMatch(/^\d+$/);
+        expect(JSON.stringify({ ...window.sessionStorage })).not.toContain(
+          "invoice.stripe.com",
+        );
       } finally {
         window.removeEventListener(
           DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT,
           onCheckoutOpened,
         );
       }
+    });
+
+    describe("pending Ultra upgrade", () => {
+      // Synthetic Pro+ to Ultra upgrade whose card payment failed.
+      const pendingUltraUpgrade = {
+        fromTier: "pro-plus",
+        invoiceId: "in_synthetic_ultra",
+        plan: "ultra-yearly-plan",
+        amountRemaining: 14000,
+        expiresAt: Date.now() + 23 * 60 * 60_000,
+        action: "payment_method",
+      };
+      const ultraProps = {
+        ...defaultProps,
+        planName: "Ultra",
+        price: 1699,
+        targetPlan: "ultra-yearly-plan",
+        quantity: undefined,
+      };
+      const preview = () =>
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ pendingUltraUpgrade }),
+        });
+
+      it("replaces confirmation with a resume of the same invoice", async () => {
+        Object.defineProperty(window, "__TAURI_INTERNALS__", {
+          configurable: true,
+          value: {},
+        });
+        mockOpenUrl.mockResolvedValue(undefined);
+        const onClose = jest.fn();
+        const onExternalCheckoutOpened = jest.fn();
+        preview().mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              requiresPayment: true,
+              invoiceUrl: "https://invoice.stripe.com/i/acct/inv_ultra",
+              pendingUltraUpgrade,
+            }),
+        });
+        render(
+          <UpgradeConfirmationDialog
+            {...ultraProps}
+            onClose={onClose}
+            onExternalCheckoutOpened={onExternalCheckoutOpened}
+          />,
+        );
+
+        expect(
+          await screen.findByText("Finish your Ultra upgrade"),
+        ).toBeVisible();
+        expect(screen.getByText("$140.00 USD")).toBeVisible();
+        expect(
+          screen.getByText(
+            /Billed annually\. You stay on Pro\+ until it’s paid\./,
+          ),
+        ).toBeVisible();
+        expect(screen.getByText("Pay by")).toBeVisible();
+        expect(
+          screen.queryByRole("button", { name: /confirm and pay/i }),
+        ).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole("button", { name: "Pay on Stripe" }));
+        await waitFor(() =>
+          expect(mockOpenUrl).toHaveBeenCalledWith(
+            "https://invoice.stripe.com/i/acct/inv_ultra",
+          ),
+        );
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        const body = JSON.parse(
+          (mockFetch.mock.calls[1]?.[1] as RequestInit).body as string,
+        );
+        // No `confirm`: resuming can never start a second upgrade.
+        expect(body).toEqual({
+          plan: "ultra-yearly-plan",
+          resumeUltra: pendingUltraUpgrade,
+        });
+        expect(onClose).toHaveBeenCalledTimes(1);
+        expect(onExternalCheckoutOpened).toHaveBeenCalledTimes(1);
+      });
+
+      it("asks for a refresh when the offer is stale, with no fallback", async () => {
+        preview().mockResolvedValueOnce({
+          ok: false,
+          status: 409,
+          json: () =>
+            Promise.resolve({
+              error: "This plan change is no longer available.",
+            }),
+        });
+        render(<UpgradeConfirmationDialog {...ultraProps} />);
+
+        fireEvent.click(
+          await screen.findByRole("button", { name: "Pay on Stripe" }),
+        );
+        expect(
+          await screen.findByText(/This upgrade changed\. Close and reopen/),
+        ).toBeVisible();
+        expect(
+          screen.getByRole("button", { name: "Pay on Stripe" }),
+        ).toBeDisabled();
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        expect(mockOpenUrl).not.toHaveBeenCalled();
+      });
     });
 
     it("falls back to in-window navigation when not on Desktop", async () => {
