@@ -3566,6 +3566,79 @@ export async function createAgentStream(
             (ctx.mode === "agent" &&
               (await rollingCheckInputTokens()) > summarizationThreshold));
 
+        // Startup authority is granted only after the exact first provider
+        // request has been projected. The ordinary rolling check intentionally
+        // omits prepareStep additions, so a fit there is not enough to skip a
+        // durable summary. Build the same non-history messages that the normal
+        // prepare path will send, including browser, recovery, parent and
+        // notes reminders. The one-shot runtime checkpoint is added only to
+        // the estimate below, since prepareProviderMessages adds it later.
+        let startupGateMessages: ModelMessage[] | undefined;
+        let startupGateInputTokens: number | undefined;
+        if (
+          shouldCheckDurableSummary &&
+          !shouldCompactInRun &&
+          !historyEnabled &&
+          !providerPromptPressure &&
+          state.lastStepInputTokens <= summarizationThreshold &&
+          !budgetFinishDecision &&
+          forecastCost === undefined
+        ) {
+          let preparedStartupMessages = (await applyPrepareStepReminders(
+            withBrowserGuidance(prunedSendMessages() as ModelMessage[]),
+            {
+              toolResults,
+              noteInjectionOpts: ctx.noteInjectionOpts,
+            },
+          )) as ModelMessage[];
+          if (loopRecovery.nudge) {
+            preparedStartupMessages = [
+              ...preparedStartupMessages,
+              { role: "user", content: loopRecovery.nudge },
+            ];
+          }
+          if (parentGate.reminder) {
+            preparedStartupMessages = [
+              ...preparedStartupMessages,
+              { role: "user", content: parentGate.reminder },
+            ];
+          }
+          startupGateMessages = preparedStartupMessages;
+
+          const startupGateMessagesWithCheckpoint: ModelMessage[] =
+            checkpointNotice
+              ? [
+                  ...preparedStartupMessages,
+                  { role: "user" as const, content: checkpointNotice },
+                ]
+              : preparedStartupMessages;
+          const startupGateProjection =
+            projectOpenRouterFileAnnotationsForRequest({
+              messages: startupGateMessagesWithCheckpoint,
+              annotations: openRouterFileAnnotations,
+              routeAwareContext,
+              modelId: effectiveModelInfo.requestedSlug,
+              rolling: true,
+            });
+          const startupGateMessagesWithFiles =
+            addOpenRouterFileAnnotationsToLastAssistantMessage(
+              startupGateProjection.messages,
+              startupGateProjection.annotations,
+            );
+          const startupGateAuthorizedMessages =
+            preparePlatformAuthorizationForModel(
+              startupGateMessagesWithFiles,
+              hasPlatformAnnotationContext(),
+              effectiveModelInfo.modelName,
+            );
+          startupGateInputTokens =
+            estimateSummaryInputTokens(startupGateAuthorizedMessages) +
+            safeCountTokens(
+              JSON.stringify(requestSystemPrompt(effectiveModelInfo.modelName)),
+            ) +
+            (await getToolSchemaInputEstimate());
+        }
+
         if (
           canSummarizeAgain() &&
           (shouldCheckDurableSummary || shouldCompactInRun)
@@ -3581,12 +3654,18 @@ export async function createAgentStream(
             // that fits after pruning starts without a blocking summary.
             // History replay sends its exact unpruned projection, so it keeps
             // the initial estimate and its existing gate.
-            const projectedInputTokens =
+            const rollingProjectedInputTokens =
               initialPreparedInputTokens !== undefined
                 ? await rollingCheckInputTokens()
                 : undefined;
+            const projectedInputTokens =
+              startupGateInputTokens ?? rollingProjectedInputTokens;
             const projectionAuthoritative =
-              projectedInputTokens !== undefined && !historyEnabled;
+              !historyEnabled &&
+              projectedInputTokens !== undefined &&
+              (projectedInputTokens > summarizationThreshold ||
+                (startupGateInputTokens !== undefined &&
+                  startupGateInputTokens <= summarizationThreshold));
             const durablePreparedInputTokens = projectionAuthoritative
               ? projectedInputTokens
               : initialPreparedInputTokens;
@@ -3614,6 +3693,8 @@ export async function createAgentStream(
                   projectedInputTokens,
                   summarizationThreshold,
                 ),
+                startup_guard_input_tokens:
+                  startupGateInputTokens ?? projectedInputTokens,
                 pruned_tool_output_count: historyEnabled
                   ? 0
                   : (sendPrune?.count ?? 0),
@@ -4125,7 +4206,8 @@ export async function createAgentStream(
               "sandbox_browser_runtime",
               browserGuidance || undefined,
             )
-          : await applyPrepareStepReminders(
+          : (startupGateMessages ??
+            (await applyPrepareStepReminders(
               withBrowserGuidance(
                 currentMessages as ModelMessage[],
               ) as typeof currentMessages,
@@ -4133,7 +4215,7 @@ export async function createAgentStream(
                 toolResults,
                 noteInjectionOpts: ctx.noteInjectionOpts,
               },
-            );
+            )));
 
         if (loopRecovery.nudge) {
           updatedMessages = historyEnabled

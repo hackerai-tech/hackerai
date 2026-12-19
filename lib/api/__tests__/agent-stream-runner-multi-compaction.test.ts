@@ -3941,6 +3941,7 @@ describe("createAgentStream repeated compaction", () => {
     const createRouteAwareStream = async (
       original: UIMessage[],
       summarizationCount = 0,
+      extraContext: Record<string, unknown> = {},
     ) => {
       const state = initAgentStreamState(original, {
         usedTokens: 100,
@@ -3960,7 +3961,9 @@ describe("createAgentStream repeated compaction", () => {
           summarizationTracker: {
             hasSummarized: summarizationCount > 0,
             summarizationCount,
+            recordSummarization: jest.fn(),
           },
+          ...extraContext,
         }) as any,
         state,
       )) as any;
@@ -4235,6 +4238,7 @@ describe("createAgentStream repeated compaction", () => {
           threshold_tokens: threshold,
           initial_reason_band: "over_lt_1_5x",
           projected_reason_band: "within",
+          startup_guard_input_tokens: expect.any(Number),
           pruned_tool_output_count: 3,
           history_replay: false,
           provider_pressure: false,
@@ -4243,6 +4247,9 @@ describe("createAgentStream repeated compaction", () => {
           $process_person_profile: false,
         });
         expect(event!.initial_input_tokens).toBeGreaterThan(threshold);
+        expect(event!.startup_guard_input_tokens).toBeLessThanOrEqual(
+          threshold,
+        );
         expect(JSON.stringify(event)).not.toMatch(/SCAN|scan|fixture/);
 
         // A provider retry in the same run checks again but does not record
@@ -4274,6 +4281,80 @@ describe("createAgentStream repeated compaction", () => {
         expect(startupGateEvents()).toHaveLength(1);
       } finally {
         convert.mockImplementation(previousConvert);
+        mockPruneModelMessages.mockReset();
+      }
+    });
+
+    it("keeps a startup notice inside the durable-summary gate projection", async () => {
+      const toolStep = (id: string, output: string) => [
+        { type: "step-start" as const },
+        {
+          type: "tool-run_terminal_cmd" as const,
+          toolCallId: id,
+          state: "output-available" as const,
+          input: { command: `scan ${id}` },
+          output: { stdout: output },
+        },
+      ];
+      // The recent retained history is just under the summary threshold. The
+      // one-shot runtime notice then makes the actual first request exceed the
+      // threshold, which the old projection would have missed.
+      const original = [
+        uiMessage("request", "Scan the synthetic fixture"),
+        {
+          id: "work",
+          role: "assistant",
+          parts: [...toolStep("old", `OLD_SCAN${" ordinary".repeat(40_000)}`)],
+        } as UIMessage,
+        uiMessage("recent", `RECENT_SCAN${" ordinary".repeat(245_000)}`),
+      ];
+      const runtimeNotice = `runtime checkpoint${" ordinary".repeat(25_000)}`;
+      const checkpoint = {
+        takeNotice: jest.fn(() => runtimeNotice),
+        recordExposure: jest.fn(),
+      };
+      mockPruneModelMessages.mockImplementation(
+        jest.requireActual("@/lib/chat/compaction/prune-tool-outputs")
+          .pruneModelMessages,
+      );
+      mockRunSummarizationStep.mockResolvedValue({
+        summarizationAttempted: true,
+        needsSummarization: true,
+        summarizedMessages: [
+          uiMessage(
+            "checkpoint",
+            "<context_summary>Keep the verified checkpoint</context_summary>",
+          ),
+        ],
+        summarizationUsage: {},
+      });
+
+      try {
+        const { stream } = await createRouteAwareStream(original, 0, {
+          runtimeCheckpoint: checkpoint,
+        });
+        const prepared = await stream.prepareStep({
+          steps: [],
+          stepNumber: 0,
+          messages: stream.messages,
+        });
+
+        const options = mockRunSummarizationStep.mock.calls[0][0];
+        expect(options.preparedInputTokensAuthoritative).toBe(true);
+        expect(options.preparedInputTokens).toBeGreaterThan(threshold);
+        expect(JSON.stringify(prepared.messages)).toContain(
+          "Keep the verified checkpoint",
+        );
+
+        const [, event] = jest
+          .mocked(phLogger.event)
+          .mock.calls.find(([name]) => name === "agent_startup_summary_gate")!;
+        expect(event).toMatchObject({
+          projection_authoritative: true,
+          gate_would_skip: false,
+        });
+        expect(event!.startup_guard_input_tokens).toBeGreaterThan(threshold);
+      } finally {
         mockPruneModelMessages.mockReset();
       }
     });
