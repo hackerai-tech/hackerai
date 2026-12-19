@@ -45,6 +45,8 @@ const TOOL_DISPLAY_NAMES: Record<string, string> = {
   "tool-http_request": "HTTP request",
   "tool-web_search": "Web search",
   "tool-open_url": "URL opener",
+  "tool-protected_browser": "Browser",
+  "tool-browser_handoff": "Browser handoff",
   "tool-web": "Web",
   "tool-get_terminal_files": "File sharing",
   "tool-todo_write": "To-do list",

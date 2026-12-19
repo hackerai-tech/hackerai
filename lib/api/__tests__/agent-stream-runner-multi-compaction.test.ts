@@ -34,6 +34,25 @@ import { INFERENCE_MAX_IMAGES_PER_REQUEST } from "@/lib/ai/inference";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { createFileViewPreviewUrlResolver } from "@/lib/ai/tools/utils/file-view-preview-urls";
 
+import { BrowserSessions } from "@/lib/ai/tools/utils/browser-sessions";
+import { IsolatedBrowserSandboxManager } from "@/lib/ai/tools/utils/isolated-browser-sandbox";
+import { getFunctionName } from "convex/server";
+const mockHandoffClient = jest.fn();
+let mockTransitionEnabled = false;
+jest.mock("@/lib/db/convex-client", () => {
+  const actual = jest.requireActual("@/lib/db/convex-client");
+  return {
+    ...actual,
+    getConvexClient: (...args: unknown[]) =>
+      mockTransitionEnabled
+        ? mockHandoffClient(...args)
+        : actual.getConvexClient(...args),
+  };
+});
+jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
+  hasSavedLoginRuntimeIsolation: () => mockTransitionEnabled,
+}));
+
 jest.mock("@/lib/chat/doom-loop-detection", () => ({
   ...jest.requireActual("@/lib/chat/doom-loop-detection"),
 }));
@@ -5421,6 +5440,136 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
+  it.each([
+    "blocked navigation",
+    "failed creation",
+    "take unavailable",
+    "finish unavailable",
+    "finish unavailable for a step",
+  ])(
+    "continues prepareStep after %s during protected sign-in",
+    async (failure) => {
+      mockTransitionEnabled = true;
+      let current = "",
+        pending = true;
+      const finish = jest.fn();
+      const origin = "https://app.example.test";
+      const take = jest.fn(() => {
+        if (failure === "take unavailable") throw new Error("take unavailable");
+        pending = false;
+        return { target_url: origin, origins: [origin], requested_at: 123 };
+      });
+      mockHandoffClient.mockReturnValue({
+        query: async (ref: never, args: { sessionId: string }) =>
+          getFunctionName(ref).endsWith(":getExitNotesForBackend")
+            ? []
+            : args.sessionId === current
+              ? {
+                  runActive: true,
+                  state: "agent",
+                  updatedAt: 1,
+                  protectedSignInPending: pending,
+                  protectedSignInRequestedAt: pending ? 123 : undefined,
+                }
+              : null,
+        mutation: async (ref: never, args: { sessionId: string }) => {
+          const name = getFunctionName(ref);
+          if (name.endsWith(":registerForBackend")) current = args.sessionId;
+          if (name.endsWith(":takeProtectedSignInForWorker")) return take();
+          if (name.endsWith(":finishProtectedSignInForWorker")) {
+            if (
+              (failure === "finish unavailable" && !finish.mock.calls.length) ||
+              (failure === "finish unavailable for a step" &&
+                finish.mock.calls.length < 2)
+            ) {
+              finish(args);
+              throw new Error("finish unavailable");
+            }
+            pending = false;
+            finish(args);
+          }
+          return true;
+        },
+      });
+      const fake = (sandboxId: string) =>
+        ({
+          sandboxId,
+          commands: {
+            run: async (cmd: string) => ({
+              exitCode: 0,
+              stdout: cmd.includes("' 'prepare' '")
+                ? "/bin"
+                : JSON.stringify({ ok: false, blocked: true }),
+            }),
+          },
+          kill: async () => {},
+        }) as never;
+      const manager = new IsolatedBrowserSandboxManager({
+        userId: "owner",
+        createSandbox: async () => {
+          if (failure === "failed creation")
+            throw new Error("provider unavailable");
+          return fake("browser");
+        },
+      });
+      const owner = new BrowserSessions(
+        {
+          serviceKey: "fixture",
+          userId: "owner",
+          chatId: "chat",
+          agentId: "parent",
+          runId: "run",
+        },
+        undefined,
+        undefined,
+        manager,
+      );
+      await owner.prepare(fake("workspace"));
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          waitForBrowserHandoff: () => owner.waitForAgentControl(),
+          getBrowserHandoffNotes: () => owner.getExitNotes(),
+          usageTracker: {},
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        }) as any,
+        initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: 128000,
+        }),
+      )) as any;
+      const step = () =>
+        stream.prepareStep({
+          steps: [],
+          messages: [{ role: "user", content: "Inspect" }],
+        });
+      try {
+        const result = await step();
+        expect(JSON.stringify(result.messages)).toContain("Login not saved");
+        await step();
+        expect(take).toHaveBeenCalledTimes(1);
+        expect(finish).toHaveBeenCalledTimes(
+          failure === "finish unavailable for a step"
+            ? 3
+            : failure === "finish unavailable"
+              ? 2
+              : 1,
+        );
+        expect(manager.active).toBe(false);
+        expect(finish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            sessionId: current,
+            requestedAt: 123,
+            failed: true,
+          }),
+        );
+      } finally {
+        await owner.cleanup();
+        mockTransitionEnabled = false;
+      }
+    },
+  );
+
   it("holds the model boundary until takeover exits, then loads the new private note", async () => {
     let resume!: (waited: boolean) => void;
     const gate = new Promise<boolean>((resolve) => {
@@ -6077,14 +6226,15 @@ describe("createAgentStream repeated compaction", () => {
   );
 
   it.each([
-    ["ask", "/api/chat", true, false],
-    ["agent", "/api/agent-long", true, false],
-    ["ask", "/api/chat", false, false],
-    ["agent", "/api/agent-long", false, false],
-    ["agent", "/api/agent-long", true, true],
+    ["ask", "/api/chat", true, false, "file"],
+    ["agent", "/api/agent-long", true, false, "file"],
+    ["ask", "/api/chat", false, false, "file"],
+    ["agent", "/api/agent-long", false, false, "file"],
+    ["agent", "/api/agent-long", true, true, "file"],
+    ["agent", "/api/agent-long", true, false, "protected_browser"],
   ])(
-    "handles HTTP415 in %s at %s (tool image: %s, cancelled: %s)",
-    async (mode, endpoint, hasToolImage, cancelled) => {
+    "handles HTTP415 in %s at %s (tool image: %s, cancelled: %s, tool: %s)",
+    async (mode, endpoint, hasToolImage, cancelled, tool) => {
       const mediaRecovery = jest.requireActual(
         "@/lib/chat/multimodal-tool-result-recovery",
       );
@@ -6122,17 +6272,30 @@ describe("createAgentStream repeated compaction", () => {
             completedTool,
             ...(hasToolImage
               ? [
-                  {
-                    type: "tool-file",
-                    toolCallId: "completed-image-view",
-                    state: "output-available",
-                    output: {
-                      action: "view",
-                      kind: "image",
-                      mediaType: "image/png",
-                      data: "synthetic-image",
-                    },
-                  },
+                  tool === "protected_browser"
+                    ? {
+                        type: "tool-protected_browser",
+                        toolCallId: "completed-image-view",
+                        state: "output-available",
+                        input: { action: "screenshot" },
+                        output: {
+                          ok: true,
+                          session: "test",
+                          imageBase64:
+                            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=",
+                        },
+                      }
+                    : {
+                        type: "tool-file",
+                        toolCallId: "completed-image-view",
+                        state: "output-available",
+                        output: {
+                          action: "view",
+                          kind: "image",
+                          mediaType: "image/png",
+                          data: "synthetic-image",
+                        },
+                      },
                 ]
               : []),
           ],
@@ -6179,6 +6342,7 @@ describe("createAgentStream repeated compaction", () => {
           state: "output-available",
           output: { imageOmittedAfterProviderRejection: true },
         });
+        expect(JSON.stringify(recovered.messages)).not.toContain("imageBase64");
         expect(
           mediaRecovery.omitImageViewToolResultsForProviderRetry(
             recovered.messages,
@@ -7516,6 +7680,46 @@ describe("createAgentStream repeated compaction", () => {
       );
     },
   );
+
+  it("switches the text route to vision for a protected screenshot step", async () => {
+    const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+      usedTokens: 1000,
+      maxTokens: 128000,
+    });
+    const stream = (await createAgentStream(
+      "model-deepseek-v4-flash-0731",
+      createTestStreamContext({
+        mode: "agent",
+        platformAuthorized: false,
+        trackedProvider: {
+          languageModel: (name: string) => ({ modelId: name }),
+        },
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        usageTracker: {},
+      }) as any,
+      state,
+    )) as any;
+    const prepared = await stream.prepareStep({
+      stepNumber: 1,
+      steps: [
+        {
+          toolResults: [
+            {
+              toolName: "protected_browser",
+              output: {
+                ok: true,
+                session: "test",
+                imageBase64:
+                  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=",
+              },
+            },
+          ],
+        },
+      ],
+      messages: [{ role: "user", content: "Inspect" }],
+    });
+    expect(prepared.model.modelId).toBe("model-deepseek-v4-flash-vision");
+  });
 
   it("does not activate continuation context for a baseline-only vision route", async () => {
     const state = initAgentStreamState(

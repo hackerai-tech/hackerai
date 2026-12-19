@@ -17,13 +17,12 @@ describe("saved test logins flag", () => {
     mockDecision.mockReset();
   });
 
-  it("keeps the current shared runtime off even for a positive rollout assignment", async () => {
+  it("keeps the feature off when runtime isolation is disabled even for a positive rollout assignment", async () => {
     const actual = jest.requireActual<
       typeof import("@/lib/security/saved-login-runtime-isolation")
     >("@/lib/security/saved-login-runtime-isolation");
-    jest
-      .mocked(hasSavedLoginRuntimeIsolation)
-      .mockImplementationOnce(actual.hasSavedLoginRuntimeIsolation);
+    expect(actual.hasSavedLoginRuntimeIsolation()).toBe(true);
+    jest.mocked(hasSavedLoginRuntimeIsolation).mockReturnValueOnce(false);
     mockDecision.mockResolvedValue(true);
 
     await expect(isSavedTestLoginsEnabled("user-1")).resolves.toBe(false);

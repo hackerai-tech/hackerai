@@ -25,6 +25,10 @@ import {
 } from "@/lib/chat/tool-error-display";
 import { parseAgentAutoReviewLifecycle } from "@/types";
 import { extractFileReadContent } from "@/lib/utils/file-read-content";
+import {
+  buildBrowserHandoffSidebarContent,
+  buildProtectedBrowserSidebarContent,
+} from "@/lib/utils/protected-browser-display";
 
 interface MessagePart {
   type: string;
@@ -365,6 +369,28 @@ function extractSidebarContentFromMessageInternal(
             }
           : {}),
       });
+    }
+
+    if (part.type === "tool-protected_browser" && part.input) {
+      const browserContent = buildProtectedBrowserSidebarContent(
+        part,
+        isRunActive,
+      );
+      if (browserContent) {
+        contentList.push(browserContent);
+      }
+      return;
+    }
+
+    if (part.type === "tool-browser_handoff") {
+      const handoffContent = buildBrowserHandoffSidebarContent(
+        part,
+        isRunActive,
+      );
+      if (handoffContent) {
+        contentList.push(handoffContent);
+      }
+      return;
     }
 
     // Shell tool (new interactive PTY-based shell)

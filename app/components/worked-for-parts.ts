@@ -385,6 +385,8 @@ const toolSummaryCategory = (
     case "tool-web":
       return "search";
     case "tool-open_url":
+    case "tool-protected_browser":
+    case "tool-browser_handoff":
       return "browse";
     case "tool-http_request":
     case "tool-send_request":

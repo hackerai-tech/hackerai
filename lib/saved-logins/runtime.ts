@@ -17,6 +17,7 @@ import {
   type SavedLoginCheckStatus,
 } from "./identity-check";
 import { SavedLoginKeysError } from "./keyring";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import { SavedLoginRedactor } from "./shared/redactor";
 import type { SavedLoginBrowser, SavedLoginRunHooks } from "./shared/run-hooks";
 
@@ -157,8 +158,11 @@ export function savedLoginRunContext(
   loaded: LoadedLogin[],
   loggedOut: string[],
   unavailable: number,
+  blocked: string[] = [],
 ): string | undefined {
-  if (!loaded.length && !loggedOut.length && !unavailable) return undefined;
+  if (!loaded.length && !loggedOut.length && !blocked.length && !unavailable)
+    return undefined;
+  const isolated = hasSavedLoginRuntimeIsolation();
   const lines = ["Saved test logins for this run (selected by the user):"];
   for (const login of loaded) {
     lines.push(
@@ -166,17 +170,26 @@ export function savedLoginRunContext(
         (login.status === "verified"
           ? "checked on its page."
           : "not confirmed: check which account is signed in before comparing access.") +
-        ` Use agent-browser --session ${login.sessionName} ...`,
+        (isolated
+          ? ` Use the protected_browser tool with session "${login.sessionName}".`
+          : ` Use agent-browser --session ${login.sessionName} ...`),
     );
   }
   if (loaded.length) {
     lines.push(
-      "These sessions refuse commands that read or export cookies, storage, saved state or request headers. Do not try to extract their values; use the pages as that user.",
+      isolated
+        ? "These sessions only accept typed page actions through protected_browser and only navigate within their allowed sites. Do not try to extract cookies, storage or saved state; use the pages as that user."
+        : "These sessions refuse commands that read or export cookies, storage, saved state or request headers. Do not try to extract their values; use the pages as that user.",
     );
   }
   for (const name of loggedOut) {
     lines.push(
       `- ${quoteName(name)} was not loaded: the site asked to sign in again. Do not test as that account; the user can sign in again from Settings.`,
+    );
+  }
+  for (const name of blocked) {
+    lines.push(
+      `- ${quoteName(name)} was not loaded because the navigation policy blocked the login check. Do not test as that account.`,
     );
   }
   if (unavailable) {
@@ -198,6 +211,7 @@ type SaveOutcome =
 export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
   readonly redactor = new SavedLoginRedactor();
   private readonly settledSaves = new Map<string, SaveOutcome>();
+  private readonly aliases = new Map<string, string>();
 
   constructor(
     private readonly scope: {
@@ -314,13 +328,17 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
   async load(
     browser: SavedLoginBrowser<Sandbox>,
     sandbox: Sandbox,
+    reloadAliases?: ReadonlySet<string>,
   ): Promise<string | undefined> {
     const { userId, serviceKey, chatProjectId } = this.scope;
     const loaded: LoadedLogin[] = [];
     const loggedOut: string[] = [];
+    const blocked: string[] = [];
     let unavailable = 0;
-    const taken = new Set<string>();
+    const taken = new Set(this.aliases.values());
     for (const savedLoginId of this.scope.savedLoginIds) {
+      const alias = this.aliases.get(savedLoginId);
+      if (reloadAliases && (!alias || !reloadAliases.has(alias))) continue;
       let stage: FailureStage = "fetch";
       try {
         const row = await this.convex().query(api.savedLogins.getForWorker, {
@@ -350,9 +368,15 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         const { state } = filterBrowserState(parsed, row.origins);
         // Mask the values before the browser can show them anywhere.
         this.redactor.add(savedLoginValues(state));
-        const sessionName = sessionNameFor(row.name, taken);
+        const sessionName = alias ?? sessionNameFor(row.name, taken);
+        this.aliases.set(savedLoginId, sessionName);
         stage = "load";
-        await browser.loadSessionState(sandbox, sessionName, state);
+        await browser.loadSessionState(
+          sandbox,
+          sessionName,
+          state,
+          row.origins,
+        );
         stage = "check";
         const target = savedLoginCheckUrl(row.origins, row.check_path);
         const check = await browser.checkSession(
@@ -361,27 +385,32 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
           target,
           row.identity_marker,
         );
-        const status = classifySavedLoginCheck({
-          target,
-          finalUrl: check.url ?? undefined,
-          markerFound: check.marker ?? undefined,
-        });
-        await this.convex()
-          .mutation(api.savedLogins.recordUseForWorker, {
-            serviceKey,
-            userId,
-            savedLoginId: row._id,
-            status,
-            ...(row.updated_at !== undefined
-              ? { expectedUpdatedAt: row.updated_at }
-              : {}),
-          })
-          .catch(() => console.warn("[saved-logins] status unavailable"));
-        phLogger.event("saved_login_loaded", { userId, status });
-        if (status === "logged_out") {
+        const status = check.blocked
+          ? "unknown"
+          : classifySavedLoginCheck({
+              target,
+              finalUrl: check.url ?? undefined,
+              markerFound: check.marker ?? undefined,
+            });
+        if (!reloadAliases) {
+          await this.convex()
+            .mutation(api.savedLogins.recordUseForWorker, {
+              serviceKey,
+              userId,
+              savedLoginId: row._id,
+              status,
+              ...(row.updated_at !== undefined
+                ? { expectedUpdatedAt: row.updated_at }
+                : {}),
+            })
+            .catch(() => console.warn("[saved-logins] status unavailable"));
+          phLogger.event("saved_login_loaded", { userId, status });
+        }
+        if (check.blocked || status === "logged_out") {
           try {
             await browser.closeSession(sandbox, sessionName);
-            loggedOut.push(row.name);
+            if (check.blocked) blocked.push(row.name);
+            else loggedOut.push(row.name);
           } catch (closeError) {
             unavailable++;
             reportFailure("load", userId, "close_failed", "close", closeError);
@@ -401,6 +430,6 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         reportFailure("load", userId, code, stage, error);
       }
     }
-    return savedLoginRunContext(loaded, loggedOut, unavailable);
+    return savedLoginRunContext(loaded, loggedOut, unavailable, blocked);
   }
 }
