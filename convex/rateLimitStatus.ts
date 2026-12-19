@@ -4,6 +4,7 @@ import { action } from "./lib/serviceFunctions";
 import { v } from "convex/values";
 import {
   getBudgetLimits,
+  getMaxMonthlyCredits,
   getMonthlyBucketKey,
   POINTS_PER_DOLLAR,
   getSubscriptionPrice,
@@ -120,6 +121,9 @@ export const getAgentRateLimitStatus = action({
         monthlyStorageKey,
         monthlyLimit,
         0,
+        Date.now(),
+        false,
+        getMaxMonthlyCredits(subscription),
       );
       const cycleAllocation = monthlyResult.limit;
       const monthlyRemaining = Math.min(

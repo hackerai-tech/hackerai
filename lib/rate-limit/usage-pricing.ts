@@ -41,7 +41,11 @@ export const usesCanonicalTokenBilling = (modelName?: string): boolean =>
   typeof modelName === "string" &&
   CANONICAL_TOKEN_BILLED_MODEL_IDS.has(modelName);
 
-/** Standard monthly allowances, in points, independent of the billing interval. */
+/**
+ * Default monthly allowances, in points, used whenever a bucket does not
+ * record an explicit price-specific allocation. Keeps grandfathered and annual
+ * Pro buckets fail-closed at $25 instead of silently upgrading them to $29.
+ */
 export const MONTHLY_CREDITS: Record<string, number> = {
   free: 0,
   pro: 250_000,
@@ -49,6 +53,20 @@ export const MONTHLY_CREDITS: Record<string, number> = {
   ultra: 2_000_000,
   team: 400_000,
 };
+
+/**
+ * Maximum monthly allowances, in points, permitted for price-specific tier
+ * variants (currently $29/month Pro). Stored `cycleAllocation` values are
+ * clamped to this ceiling while missing allocations fall back to
+ * `MONTHLY_CREDITS[tier]`.
+ */
+export const MAX_MONTHLY_CREDITS: Record<string, number> = {
+  ...MONTHLY_CREDITS,
+  pro: 290_000,
+};
+
+export const getMaxMonthlyCredits = (subscription: string): number =>
+  MAX_MONTHLY_CREDITS[subscription] ?? MONTHLY_CREDITS[subscription] ?? 0;
 
 /**
  * Request usage pricing multiplier applied to raw provider and tool cost before
