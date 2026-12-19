@@ -240,6 +240,35 @@ export function createServiceFetch(
               )?.[1]
             : undefined;
         const snapshot = observation.snapshot();
+        // The SDK proxy wraps non-Error rejections and may redact an Error.
+        // Compare before that boundary. A concurrent stop alone is not a match.
+        let lookupAbort:
+          | "active"
+          | "different"
+          | "matched_error"
+          | "matched_non_error"
+          | undefined;
+        if (
+          reason === "transport_error" &&
+          stage === "request" &&
+          init.method === "POST" &&
+          url.pathname === "/api/query" &&
+          secret &&
+          clientSignal &&
+          (functionName === "localSandbox:listConnectionsForBackend" ||
+            functionName ===
+              "localSandbox:resolveEnvironmentPreferenceForBackend")
+        ) {
+          try {
+            if (!clientSignal.aborted) lookupAbort = "active";
+            else if (error !== clientSignal.reason) lookupAbort = "different";
+            else
+              lookupAbort =
+                error instanceof Error ? "matched_error" : "matched_non_error";
+          } catch {
+            // An unreadable reason must not suppress the failure receipt.
+          }
+        }
         let statusWaitMs: number | undefined;
         if (
           reason === "transport_error" &&
@@ -272,6 +301,7 @@ export function createServiceFetch(
             stage,
             reason,
             ...snapshot,
+            local_lookup_transport_abort_v1: lookupAbort,
             status_body_sent_wait_ms_v1: statusWaitMs,
             ...query503,
             ...(cfRay ? { cf_ray: cfRay } : {}),
