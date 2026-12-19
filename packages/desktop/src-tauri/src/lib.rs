@@ -1789,6 +1789,10 @@ struct AuthorizedStreamRequest<R: tauri::Runtime> {
     // Only literal `true`, beside the origin and process error source
     // opt-ins, adds why an `unproven_launch` source was unconfirmed.
     include_stream_fence_unproven_launch: Option<serde_json::Value>,
+    // Only literal `true`, beside all three unproven launch opt-ins above,
+    // upgrades an `unexpected_resume` path to its v2 receipt with the closed
+    // resume count class, when recorded.
+    include_stream_fence_resume_count: Option<serde_json::Value>,
 }
 
 impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
@@ -1893,6 +1897,9 @@ impl<R: tauri::Runtime> AuthorizedStreamRequest<R> {
             include_stream_fence_unproven_launch: CommandArg::from_command(item(
                 "includeStreamFenceUnprovenLaunch",
             ))?,
+            include_stream_fence_resume_count: CommandArg::from_command(item(
+                "includeStreamFenceResumeCount",
+            ))?,
         })
     }
 }
@@ -1965,7 +1972,8 @@ fn respond_authorized_stream_command<R: tauri::Runtime>(
 /// opt-ins, an `owner_process_error` origin's recorded path is added as that
 /// origin's sibling. With the unproven launch opt-in as well, an
 /// `unproven_launch` source's recorded path is joined by why it was
-/// unconfirmed.
+/// unconfirmed. With the resume count opt-in too, an `unexpected_resume`
+/// path whose closed resume count class was recorded is its v2 receipt.
 #[allow(clippy::too_many_arguments)]
 fn authorized_stream_rejection(
     state: &StreamCommandState,
@@ -1980,6 +1988,7 @@ fn authorized_stream_rejection(
     include_stream_fence_windows_leader_wait: bool,
     include_stream_fence_process_error_source: bool,
     include_stream_fence_unproven_launch: bool,
+    include_stream_fence_resume_count: bool,
 ) -> tauri::ipc::InvokeError {
     let fence_rejection =
         include_stream_fence_origin && error == stream_lifecycle::STOP_UNCONFIRMED;
@@ -2055,7 +2064,16 @@ fn authorized_stream_rejection(
             .unproven_launch
             .filter(|_| include_stream_fence_unproven_launch)
         {
-            rejection["streamFenceUnprovenLaunch"] = serde_json::json!(unproven);
+            // Only an `unexpected_resume` path with a recorded resume count
+            // has a v2 receipt; every other path, and every request without
+            // the resume count opt-in, keeps v1.
+            rejection["streamFenceUnprovenLaunch"] = match receipts
+                .unproven_launch_resume_count
+                .filter(|_| include_stream_fence_resume_count)
+            {
+                Some(resume_count) => serde_json::json!(resume_count),
+                None => serde_json::json!(unproven),
+            };
         }
     }
     tauri::ipc::InvokeError(rejection)
@@ -2104,6 +2122,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_stream_fence_windows_leader_wait,
         include_stream_fence_process_error_source,
         include_stream_fence_unproven_launch,
+        include_stream_fence_resume_count,
     } = request;
     let webview = || AsRef::<tauri::Webview<R>>::as_ref(&window).clone();
     let response_channel =
@@ -2243,6 +2262,8 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
         include_stream_fence_process_error_source == Some(serde_json::Value::Bool(true));
     let include_stream_fence_unproven_launch =
         include_stream_fence_unproven_launch == Some(serde_json::Value::Bool(true));
+    let include_stream_fence_resume_count =
+        include_stream_fence_resume_count == Some(serde_json::Value::Bool(true));
     let keep_awake = window.try_state::<keep_awake::KeepAwake>();
     let _awake = keep_awake.as_deref().map(keep_awake::KeepAwake::activity);
     execute_stream_command(
@@ -2272,6 +2293,7 @@ async fn execute_authorized_stream_command<R: tauri::Runtime>(
             include_stream_fence_windows_leader_wait,
             include_stream_fence_process_error_source,
             include_stream_fence_unproven_launch,
+            include_stream_fence_resume_count,
         )
     })
 }
@@ -3781,6 +3803,7 @@ mod tests {
                                 body["includeStreamFenceDarwinStop"] = value.clone();
                                 body["includeStreamFenceProcessErrorSource"] = value.clone();
                                 body["includeStreamFenceUnprovenLaunch"] = value.clone();
+                                body["includeStreamFenceResumeCount"] = value.clone();
                                 body["includeResponseReadTimingConnector"] = value.clone();
                                 body["includeConnectorTcpProgress"] = value.clone();
                                 body["includeConnectorTcpTiming"] = value.clone();
@@ -4626,6 +4649,7 @@ mod tests {
                         false,
                         false,
                         false,
+                        false,
                     )
                     .0,
                     *expected,
@@ -4655,6 +4679,7 @@ mod tests {
                     true,
                     true,
                     true,
+                    false,
                     false,
                     false,
                     false,
@@ -4788,6 +4813,7 @@ mod tests {
     async fn unproven_launch_fenced_stream_state(
         may_have_run: bool,
         cleaned_up: bool,
+        resume_count: Option<stream_lifecycle::UnexpectedResumeCount>,
     ) -> StreamCommandState {
         let gate: &'static update_safety::UpdateGate =
             Box::leak(Box::new(update_safety::UpdateGate::default()));
@@ -4801,7 +4827,7 @@ mod tests {
         {
             stream_lifecycle::Launch::Started(owned) => {
                 owned
-                    .release_unproven_launch(may_have_run, cleaned_up)
+                    .release_unproven_launch(may_have_run, cleaned_up, resume_count)
                     .await
             }
             stream_lifecycle::Launch::Canceled => panic!("the owner must launch"),
@@ -4814,6 +4840,7 @@ mod tests {
     #[test]
     fn authorized_stream_command_unproven_launch_fence_carries_its_path_only_when_opted_in() {
         use crate::stream_lifecycle::ProcessErrorSource;
+        use crate::stream_lifecycle::UnexpectedResumeCount::{Multiple, Zero};
         use serde_json::{json, Value};
         use std::sync::atomic::Ordering;
         use tauri::test::{get_ipc_response, mock_builder, INVOKE_KEY};
@@ -4830,20 +4857,43 @@ mod tests {
         with_source["streamFenceProcessErrorSource"] =
             json!({ "version": 1, "source": "unproven_launch" });
         let yes = || Some(json!(true));
-        // [shell may have run, its cleanup confirmed, wire path]
-        for (round, (may_have_run, cleaned_up, wire)) in [
-            // Never provable, whatever its cleanup confirmed.
-            (true, true, "unexpected_resume"),
-            (true, false, "unexpected_resume"),
-            (false, false, "cleanup_unconfirmed"),
+        // [shell may have run, its cleanup confirmed, recorded resume count,
+        // wire path, wire resume count when it has a v2 receipt]
+        for (round, (may_have_run, cleaned_up, resume_count, wire, wire_count)) in [
+            // Never provable, whatever its cleanup confirmed. One recorded
+            // without a resume count keeps v1 whatever the opt-ins.
+            (true, true, None, "unexpected_resume", None),
+            (true, false, None, "unexpected_resume", None),
+            (true, true, Some(Zero), "unexpected_resume", Some("zero")),
+            (
+                true,
+                false,
+                Some(Multiple),
+                "unexpected_resume",
+                Some("multiple"),
+            ),
+            // A resume count never joins another path.
+            (false, false, None, "cleanup_unconfirmed", None),
+            (false, false, Some(Multiple), "cleanup_unconfirmed", None),
         ]
         .into_iter()
         .enumerate()
         {
             let mut with_path = with_source.clone();
             with_path["streamFenceUnprovenLaunch"] = json!({ "version": 1, "path": wire });
-            // [origin, source, path opt-in, every other fence opt-in, expected]
+            let with_count = match wire_count {
+                Some(count) => {
+                    let mut with_count = with_source.clone();
+                    with_count["streamFenceUnprovenLaunch"] =
+                        json!({ "version": 2, "path": wire, "resumeCount": count });
+                    with_count
+                }
+                None => with_path.clone(),
+            };
+            // [origin, source, path opt-in, resume count opt-in, every other
+            // fence opt-in, expected]
             type Case<'a> = (
+                Option<Value>,
                 Option<Value>,
                 Option<Value>,
                 Option<Value>,
@@ -4851,33 +4901,54 @@ mod tests {
                 &'a Value,
             );
             let cases: Vec<Case> = vec![
-                (yes(), yes(), yes(), None, &with_path),
+                (yes(), yes(), yes(), None, None, &with_path),
                 // Independent of every other fence opt-in.
-                (yes(), yes(), yes(), yes(), &with_path),
+                (yes(), yes(), yes(), None, yes(), &with_path),
+                // Only literal `true` beside all three upgrades to v2.
+                (yes(), yes(), yes(), yes(), None, &with_count),
+                (yes(), yes(), yes(), yes(), yes(), &with_count),
+                (yes(), yes(), yes(), Some(json!(false)), yes(), &with_path),
+                (yes(), yes(), yes(), Some(json!("true")), None, &with_path),
+                (yes(), yes(), yes(), Some(json!(1)), None, &with_path),
+                (yes(), yes(), yes(), Some(Value::Null), None, &with_path),
                 // An older frontend keeps exactly the source receipt.
-                (yes(), yes(), None, None, &with_source),
-                (yes(), yes(), None, yes(), &with_source),
-                (yes(), yes(), Some(json!(false)), yes(), &with_source),
-                (yes(), yes(), Some(json!("true")), None, &with_source),
-                (yes(), yes(), Some(json!(1)), None, &with_source),
+                (yes(), yes(), None, None, None, &with_source),
+                (yes(), yes(), None, None, yes(), &with_source),
+                (yes(), yes(), Some(json!(false)), None, yes(), &with_source),
+                (yes(), yes(), Some(json!("true")), None, None, &with_source),
+                (yes(), yes(), Some(json!(1)), None, None, &with_source),
                 (
                     yes(),
                     yes(),
                     Some(json!({ "value": true })),
                     None,
+                    None,
                     &with_source,
                 ),
-                (yes(), yes(), Some(Value::Null), None, &with_source),
+                (yes(), yes(), Some(Value::Null), None, None, &with_source),
+                // The resume count opt-in alone never adds a path.
+                (yes(), yes(), None, yes(), yes(), &with_source),
+                (yes(), yes(), Some(json!(false)), yes(), None, &with_source),
                 // Only beside the source it explains.
-                (yes(), None, yes(), yes(), &process_error),
-                (yes(), Some(json!("true")), yes(), None, &process_error),
+                (yes(), None, yes(), None, yes(), &process_error),
+                (yes(), None, yes(), yes(), yes(), &process_error),
+                (
+                    yes(),
+                    Some(json!("true")),
+                    yes(),
+                    None,
+                    None,
+                    &process_error,
+                ),
                 // Without the origin opt-in, the exact string.
-                (None, yes(), yes(), yes(), &exact),
-                (Some(json!(false)), yes(), yes(), None, &exact),
+                (None, yes(), yes(), None, yes(), &exact),
+                (None, yes(), yes(), yes(), yes(), &exact),
+                (Some(json!(false)), yes(), yes(), None, None, &exact),
             ];
             let state = tauri::async_runtime::block_on(unproven_launch_fenced_stream_state(
                 may_have_run,
                 cleaned_up,
+                resume_count,
             ));
             let (port, approvals) = approve_authorizations(cases.len());
             let app = mock_builder()
@@ -4891,13 +4962,15 @@ mod tests {
                 .build()
                 .unwrap();
             let command = format!("printf 'ran\\n' >> '{}'", marker.display());
-            for (index, (origin_opt_in, source_opt_in, path_opt_in, others, expected)) in
-                cases.iter().enumerate()
+            for (
+                index,
+                (origin_opt_in, source_opt_in, path_opt_in, count_opt_in, others, expected),
+            ) in cases.iter().enumerate()
             {
                 let authorization = format!("{:064x}", 0xe1_0000 + 0x100 * round + index);
                 let label = format!(
-                    "{wire} {may_have_run} {cleaned_up} {origin_opt_in:?} {source_opt_in:?} \
-                     {path_opt_in:?} {others:?}"
+                    "{wire} {may_have_run} {cleaned_up} {resume_count:?} {origin_opt_in:?} \
+                     {source_opt_in:?} {path_opt_in:?} {count_opt_in:?} {others:?}"
                 );
                 let mut body = json!({
                     "authorizationId": authorization,
@@ -4912,6 +4985,9 @@ mod tests {
                 }
                 if let Some(value) = path_opt_in {
                     body["includeStreamFenceUnprovenLaunch"] = value.clone();
+                }
+                if let Some(value) = count_opt_in {
+                    body["includeStreamFenceResumeCount"] = value.clone();
                 }
                 if let Some(value) = others {
                     for key in [
@@ -4949,11 +5025,13 @@ mod tests {
             let state = tauri::async_runtime::block_on(unproven_launch_fenced_stream_state(
                 may_have_run,
                 cleaned_up,
+                resume_count,
             ));
             assert_eq!(
                 authorized_stream_rejection(
                     &state,
                     stream_lifecycle::PRIOR_CLEANUP_UNRESOLVED.into(),
+                    true,
                     true,
                     true,
                     true,
@@ -4986,6 +5064,7 @@ mod tests {
                 authorized_stream_rejection(
                     &state,
                     stream_lifecycle::STOP_UNCONFIRMED.into(),
+                    true,
                     true,
                     true,
                     true,
@@ -5093,6 +5172,7 @@ mod tests {
                         "includeStreamFenceDarwinStop",
                         "includeStreamFenceWindowsLeaderWait",
                         "includeStreamFenceUnprovenLaunch",
+                        "includeStreamFenceResumeCount",
                     ] {
                         body[key] = value.clone();
                     }
@@ -5127,6 +5207,7 @@ mod tests {
                 true,
                 true,
                 false,
+                true,
                 true,
                 true,
                 true,
@@ -5534,6 +5615,7 @@ mod tests {
                             false,
                             false,
                             false,
+                            false,
                         )
                         .0
                     })
@@ -5565,6 +5647,7 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
                 false,
                 false,
                 false,

@@ -675,6 +675,12 @@ const UNPROVEN_LAUNCH_PATHS = [
 export type DesktopStreamFenceUnprovenLaunchPath =
   (typeof UNPROVEN_LAUNCH_PATHS)[number];
 
+// Previous suspend count reported by ResumeThread on an unexpected resume.
+// Only the v2 receipt carries this class. Never send a raw count.
+const STREAM_FENCE_RESUME_COUNTS = ["zero", "multiple"] as const;
+export type DesktopStreamFenceResumeCount =
+  (typeof STREAM_FENCE_RESUME_COUNTS)[number];
+
 /** A closed class of the last step the owner matched by a timed-out explicit
  * cancellation wait had published when that timeout first set the fence, or
  * `released` once that owner's registration was gone. It names the owner's
@@ -826,6 +832,9 @@ export interface NativeStreamFenceRejection {
    * `streamFenceProcessErrorSource` sibling. */
   readonly processErrorSource?: DesktopStreamFenceProcessErrorSource;
   readonly unprovenLaunchPath?: DesktopStreamFenceUnprovenLaunchPath;
+  /** Present only beside an `unexpected_resume` path from the closed v2
+   * `streamFenceUnprovenLaunch` receipt. */
+  readonly unprovenLaunchResumeCount?: DesktopStreamFenceResumeCount;
 }
 
 /** The closed v1 Darwin stop in `receipt`, exactly `{ version: 1, source,
@@ -941,14 +950,31 @@ function nativeTimeoutCleanupUnchanged(
 
 /** Validate the extra receipt independently so a malformed path cannot
  * discard the original rejection or its existing source. */
-function readUnprovenLaunchPath(error: object) {
-  const receipt = readClosedOwnData(
-    readOwnDataValues(error, [UNPROVEN_LAUNCH_KEY])?.[0],
-    ["version", "path"],
-  );
-  if (receipt?.[0] !== 1) return;
-  const path = UNPROVEN_LAUNCH_PATHS.find((value) => value === receipt[1]);
+function readUnprovenLaunchPath(error: object):
+  | {
+      readonly path: DesktopStreamFenceUnprovenLaunchPath;
+      readonly resumeCount?: DesktopStreamFenceResumeCount;
+    }
+  | undefined {
+  const value = readOwnDataValues(error, [UNPROVEN_LAUNCH_KEY])?.[0];
+  const legacy = readClosedOwnData(value, ["version", "path"]);
+  // v2 only ever carries an unexpected resume and its closed count class.
+  const resumed = legacy
+    ? null
+    : readClosedOwnData(value, ["version", "path", "resumeCount"]);
+  const receipt =
+    legacy?.[0] === 1
+      ? legacy
+      : resumed?.[0] === 2 && resumed[1] === "unexpected_resume"
+        ? resumed
+        : null;
+  const path = UNPROVEN_LAUNCH_PATHS.find((known) => known === receipt?.[1]);
   if (!path) return;
+  const resumeCount =
+    receipt === resumed
+      ? STREAM_FENCE_RESUME_COUNTS.find((known) => known === resumed?.[2])
+      : undefined;
+  if (receipt === resumed && !resumeCount) return;
   // A proxy may replace the source while the origin is being rechecked.
   const sameSource = () => {
     const source = readClosedOwnData(
@@ -967,7 +993,7 @@ function readUnprovenLaunchPath(error: object) {
     origin[1] === STREAM_FENCE_PROCESS_ERROR_ORIGIN &&
     sameSource()
   )
-    return path;
+    return Object.freeze({ path, ...(resumeCount && { resumeCount }) });
 }
 
 /** The opted-in authorized stream command's rejection for its exact
@@ -1164,13 +1190,16 @@ export function parseNativeStreamFenceRejection(
           (known) => known === processErrorSourceReceipt?.[1],
         )
       : undefined;
-  const unprovenLaunchPath =
+  const unprovenLaunch =
     launchSibling && processErrorSource === "unproven_launch"
       ? readUnprovenLaunchPath(error as object)
       : undefined;
   return Object.freeze({
     message: STOP_UNCONFIRMED_MESSAGE,
-    ...(unprovenLaunchPath && { unprovenLaunchPath }),
+    ...(unprovenLaunch && { unprovenLaunchPath: unprovenLaunch.path }),
+    ...(unprovenLaunch?.resumeCount && {
+      unprovenLaunchResumeCount: unprovenLaunch.resumeCount,
+    }),
     origin,
     ...(cleanupFailure && { cleanupFailure }),
     ...(windowsTaskkill && { windowsTaskkill }),
@@ -1346,11 +1375,15 @@ const WINDOWS_LEADER_WAIT_PROPERTIES = [
 /** Native process-error source and, when supplied, its first launch path. */
 export interface DesktopStreamFenceProcessErrorSourceDiagnostic {
   readonly desktop_stream_fence_unproven_launch_path_v1?: DesktopStreamFenceUnprovenLaunchPath;
+  /** Only beside an `unexpected_resume` launch path. */
+  readonly desktop_stream_fence_resume_count_v1?: DesktopStreamFenceResumeCount;
   readonly desktop_stream_fence_process_error_source_v1: DesktopStreamFenceProcessErrorSource;
 }
 
 const UNPROVEN_LAUNCH_PROPERTY =
   "desktop_stream_fence_unproven_launch_path_v1" satisfies keyof DesktopStreamFenceProcessErrorSourceDiagnostic;
+const RESUME_COUNT_PROPERTY =
+  "desktop_stream_fence_resume_count_v1" satisfies keyof DesktopStreamFenceProcessErrorSourceDiagnostic;
 const PROCESS_ERROR_SOURCE_PROPERTY =
   "desktop_stream_fence_process_error_source_v1" satisfies keyof DesktopStreamFenceProcessErrorSourceDiagnostic;
 
@@ -1369,6 +1402,7 @@ export const DESKTOP_STREAM_FENCE_PROPERTIES: ReadonlySet<string> = new Set([
   ...WINDOWS_LEADER_WAIT_PROPERTIES,
   PROCESS_ERROR_SOURCE_PROPERTY,
   UNPROVEN_LAUNCH_PROPERTY,
+  RESUME_COUNT_PROPERTY,
 ]);
 
 /** The Windows taskkill group's own properties. Any one present, valid or not,
@@ -2030,6 +2064,7 @@ export function desktopStreamFenceProcessErrorSourceDiagnostic(
   fence: DesktopStreamFenceDiagnostic | null,
   source: unknown,
   launchPath?: unknown,
+  resumeCount?: unknown,
 ): DesktopStreamFenceProcessErrorSourceDiagnostic | null {
   if (fence?.desktop_stream_fence_origin !== STREAM_FENCE_PROCESS_ERROR_ORIGIN)
     return null;
@@ -2040,9 +2075,13 @@ export function desktopStreamFenceProcessErrorSourceDiagnostic(
   const path =
     known === "unproven_launch" &&
     UNPROVEN_LAUNCH_PATHS.find((value) => value === launchPath);
+  const count =
+    path === "unexpected_resume" &&
+    STREAM_FENCE_RESUME_COUNTS.find((value) => value === resumeCount);
   return Object.freeze({
     [PROCESS_ERROR_SOURCE_PROPERTY]: known,
     ...(path && { [UNPROVEN_LAUNCH_PROPERTY]: path }),
+    ...(count && { [RESUME_COUNT_PROPERTY]: count }),
   });
 }
 
@@ -2076,11 +2115,23 @@ export function readDesktopStreamFenceProcessErrorSourceDiagnostic(
       return null;
     // The path is optional. Keep the validated source if the extra read fails.
     let path: unknown;
+    let resumeCount: unknown;
     if (processErrorSource === "unproven_launch") {
       const candidate = readOwnDataValues(source, [
         UNPROVEN_LAUNCH_PROPERTY,
       ])?.[0];
-      if (candidate !== undefined) {
+      // Optional too: a missing or accessor count keeps the path.
+      const countCandidate =
+        candidate === "unexpected_resume"
+          ? readOwnDataValues(source, [RESUME_COUNT_PROPERTY])?.[0]
+          : undefined;
+      // A proxy can replace the launch path while the count is read.
+      if (
+        candidate !== undefined &&
+        (candidate !== "unexpected_resume" ||
+          readOwnDataValues(source, [UNPROVEN_LAUNCH_PROPERTY])?.[0] ===
+            candidate)
+      ) {
         // Require the same source on both sides of the origin read.
         const current = readOwnDataValues(source, [
           PROCESS_ERROR_SOURCE_PROPERTY,
@@ -2093,14 +2144,17 @@ export function readDesktopStreamFenceProcessErrorSourceDiagnostic(
           STREAM_FENCE_PROPERTIES.every(
             (key, index) => current[index + 1] === fence[key],
           )
-        )
+        ) {
           path = candidate;
+          resumeCount = countCandidate;
+        }
       }
     }
     return desktopStreamFenceProcessErrorSourceDiagnostic(
       fence,
       processErrorSource,
       path,
+      resumeCount,
     );
   } catch {
     return null;
