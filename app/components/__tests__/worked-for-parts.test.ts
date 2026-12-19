@@ -607,6 +607,8 @@ describe("projectAgentWorkTimelineItems", () => {
       ["tool-web_search", {}, "search"],
       ["tool-web", {}, "search"],
       ["tool-open_url", {}, "browse"],
+      ["tool-protected_browser", {}, "browse"],
+      ["tool-browser_handoff", {}, "browse"],
       ["tool-http_request", {}, "request"],
       ["tool-send_request", {}, "request"],
       ["tool-todo_write", {}, "tasks"],

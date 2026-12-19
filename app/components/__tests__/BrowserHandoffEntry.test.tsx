@@ -466,3 +466,77 @@ it("short-circuits without scanning messages when there is no active handoff pro
   expect(extractSpy).toHaveBeenCalledTimes(1);
   expect(screen.getByRole("button", { name: "Take control" })).toBeEnabled();
 });
+
+it.each([
+  [
+    "tool-protected_browser",
+    [
+      {
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-protected_browser",
+            toolCallId: "pb-1",
+            state: "output-available",
+            input: {
+              action: "start_sign_in",
+              url: "https://app.example.test/login",
+              allowedOrigins: ["https://app.example.test"],
+            },
+            output: {
+              ok: true,
+              session: "sign-in-1",
+              url: "https://app.example.test/login",
+            },
+          },
+        ],
+      },
+    ],
+    "pb-1",
+    "agent-browser open https://app.example.test/login",
+  ],
+  [
+    "tool-browser_handoff",
+    [
+      {
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-browser_handoff",
+            toolCallId: "bh-1",
+            state: "input-available",
+            input: { reason: "Sign in to save the account" },
+          },
+        ],
+      },
+    ],
+    "bh-1",
+    "agent-browser handoff",
+  ],
+])(
+  "shows Take control and opens the browser preview sidebar for %s without run_terminal_cmd",
+  (_label, toolMessages, expectedCallId, expectedCommand) => {
+    mockSession = {
+      state: "waiting",
+      sessionId: "protected-session",
+      updatedAt: 10,
+      expiresAt: Date.now() + 60_000,
+    };
+
+    render(<BrowserHandoffEntry chatId="chat" messages={toolMessages} />);
+    const button = screen.getByRole("button", { name: "Take control" });
+    expect(button).toBeEnabled();
+
+    fireEvent.click(button);
+    expect(mockOpenSidebar).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolCallId: expectedCallId,
+        command: expectedCommand,
+        browserTakeoverRequest: expect.objectContaining({
+          sessionId: "protected-session",
+          requestId: expect.any(String),
+        }),
+      }),
+    );
+  },
+);
