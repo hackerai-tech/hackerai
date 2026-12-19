@@ -26,7 +26,10 @@ import {
   getLocalFileRequestFailure,
   isDesktopStopUnconfirmed,
 } from "./local-sandbox-errors";
-import { SandboxFileNotFoundError } from "./sandbox-file-errors";
+import {
+  SandboxFileNotFoundError,
+  SandboxStorageLimitError,
+} from "./sandbox-file-errors";
 import {
   buildPosixCurlUploadCommand,
   isDesktopUploadHttp,
@@ -1171,7 +1174,13 @@ export async function uploadSandboxFileToConvex(args: {
           }),
       },
     );
-    // Re-throw with properly extracted error message
-    throw new Error(extractErrorMessage(error));
+    const message = extractErrorMessage(error);
+    if (
+      error instanceof ConvexError &&
+      error.data?.code === "STORAGE_LIMIT_EXCEEDED"
+    ) {
+      throw new SandboxStorageLimitError(message);
+    }
+    throw new Error(message);
   }
 }

@@ -5,3 +5,6 @@ export class SandboxFileNotFoundError extends Error {
     this.name = "SandboxFileNotFoundError";
   }
 }
+
+/** The source transferred, but storage quota prevented registration. */
+export class SandboxStorageLimitError extends Error {}

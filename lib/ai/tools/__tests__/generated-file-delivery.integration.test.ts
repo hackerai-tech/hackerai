@@ -17,6 +17,7 @@ jest.mock("@/lib/posthog/server", () => ({ phLogger: { event: jest.fn() } }));
 jest.mock("pdfjs-serverless", () => ({ getDocument: jest.fn() }));
 jest.mock("isbinaryfile", () => ({ isBinaryFile: jest.fn() }));
 
+import { ConvexError } from "convex/values";
 import { createServer, request, type Server } from "node:http";
 import {
   mkdtemp,
@@ -185,13 +186,7 @@ describe("generated artifact delivery over HTTP", () => {
     await rm(directory, { recursive: true, force: true });
   });
 
-  it("does not send a different same-named source after a real HTTP rejection", async () => {
-    // The command adapter maps the conventional Cloud home into the isolated
-    // fixture filesystem; both candidates exist with deliberately different bytes.
-    const preferred = join(directory, "preferred-report.txt");
-    await writeFile(preferred, "REQUESTED_REPORT\n");
-    await writeFile(join(directory, "report.txt"), "UNRELATED_REPORT\n");
-    rejectNextUpload = true;
+  function cloudContext(preferred: string) {
     const sandbox = {
       sandboxKind: "e2b",
       commands: {
@@ -205,7 +200,7 @@ describe("generated artifact delivery over HTTP", () => {
         }),
       },
     };
-    const context = {
+    return {
       userID: "test-user",
       chatId: "chat-fixture",
       sandboxManager: {
@@ -221,7 +216,69 @@ describe("generated artifact delivery over HTTP", () => {
       fileAccumulator: new FileAccumulator(),
       writer: { write: jest.fn() },
     } as unknown as ToolContext;
+  }
 
+  it("distinguishes a storage limit from another registration failure and preserves delivered files", async () => {
+    const preferred = join(directory, "quota-report.txt");
+    const other = join(directory, "other.txt");
+    const smaller = join(directory, "small.txt");
+    await writeFile(preferred, contents);
+    await writeFile(other, contents);
+    await writeFile(smaller, "ok");
+    const context = cloudContext(preferred);
+    runMutation
+      .mockRejectedValueOnce(
+        new ConvexError({
+          code: "STORAGE_LIMIT_EXCEEDED",
+          message: "PRIVATE usage details",
+        }),
+      )
+      .mockRejectedValueOnce(
+        new ConvexError({
+          code: "GENERATED_FILE_SAVE_FAILED",
+          message: "STORAGE_LIMIT_EXCEEDED",
+        }),
+      );
+
+    const result = await (createGetTerminalFiles(context).execute as any)(
+      { files: ["report.txt", other, smaller] },
+      { toolCallId: "partial-registration" },
+    );
+
+    expect(result.failedFiles).toEqual([
+      {
+        path: "report.txt",
+        reason: expect.stringMatching(/storage limit.*free up space/i),
+      },
+      {
+        path: other,
+        reason: "File not found or upload failed: STORAGE_LIMIT_EXCEEDED",
+      },
+    ]);
+    expect(result.result).not.toContain("PRIVATE");
+    expect(result.files).toEqual([{ path: smaller }]);
+    expect(result.deliveryReceipts).toMatchObject([{ sourcePath: smaller }]);
+    expect(context.fileAccumulator.getAll()).toHaveLength(1);
+    expect(cleanup).toHaveBeenCalledTimes(2);
+    expect(uploadAttempts).toHaveLength(3);
+    expect(phLogger.event).toHaveBeenCalledWith(
+      "agent_file_delivery_completed",
+      expect.objectContaining({
+        delivered_file_count: 1,
+        failure_phase_counts: { file_registration: 2 },
+        storage_limit_exceeded_count: 1,
+      }),
+    );
+  });
+
+  it("does not send a different same-named source after a real HTTP rejection", async () => {
+    // The command adapter maps the conventional Cloud home into the isolated
+    // fixture filesystem; both candidates exist with deliberately different bytes.
+    const preferred = join(directory, "preferred-report.txt");
+    await writeFile(preferred, "REQUESTED_REPORT\n");
+    await writeFile(join(directory, "report.txt"), "UNRELATED_REPORT\n");
+    rejectNextUpload = true;
+    const context = cloudContext(preferred);
     const result = await (createGetTerminalFiles(context).execute as any)(
       { files: ["report.txt"] },
       { toolCallId: "rejected-report" },
