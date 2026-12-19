@@ -3697,6 +3697,64 @@ describe("createAgentStream repeated compaction", () => {
     expect(state.ctxUsage.maxTokens).toBe(MAX_TOKENS_PAID);
   });
 
+  it("keeps the exact unpruned startup estimate for history replay", async () => {
+    mockGetProviderPromptPressure.mockReturnValue(null);
+    mockHistoryFlag.mockResolvedValue(true);
+    const threshold = getSummarizationThresholdTokens(MAX_TOKENS_PAID);
+    const large = " ordinary".repeat(threshold + 10_000);
+    mockRunSummarizationStep.mockResolvedValue({
+      summarizationAttempted: true,
+      needsSummarization: true,
+      summarizedMessages: [
+        uiMessage(
+          "checkpoint",
+          "<context_summary>Verified checkpoint</context_summary>",
+        ),
+      ],
+      summarizationUsage: {},
+    });
+    const state = initAgentStreamState(
+      [uiMessage("old", large), uiMessage("new", "Next question")],
+      { usedTokens: 100, maxTokens: MAX_TOKENS_PAID },
+    );
+    const stream = (await createAgentStream(
+      "model-deepseek-v4-flash-0731",
+      createTestStreamContext({
+        trackedProvider: {
+          languageModel: () => ({ modelId: "deepseek/deepseek-v4-unverified" }),
+        },
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSummarization: jest.fn(),
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    const prepared = await stream.prepareStep({
+      steps: [],
+      stepNumber: 0,
+      messages: stream.messages,
+    });
+
+    const options = mockRunSummarizationStep.mock.calls[0][0];
+    expect(options.preparedInputTokensAuthoritative).toBe(false);
+    const [, event] = jest
+      .mocked(phLogger.event)
+      .mock.calls.find(([name]) => name === "agent_startup_summary_gate")!;
+    expect(event).toMatchObject({
+      history_replay: true,
+      projection_authoritative: false,
+      pruned_tool_output_count: 0,
+      gate_would_skip: false,
+      initial_input_tokens: options.preparedInputTokens,
+    });
+    expect(options.preparedInputTokens).toBeGreaterThan(threshold);
+    expect(JSON.stringify(prepared.messages)).toContain("Verified checkpoint");
+  });
+
   it.each(["hackerai-max", "hackerai-pro"] as const)(
     "compacts a new oversized tool result after small input for %s",
     async (selection) => {
@@ -4077,6 +4135,13 @@ describe("createAgentStream repeated compaction", () => {
       const durableInput =
         mockRunSummarizationStep.mock.calls[0][0].preparedInputTokens;
       expect(Number.isSafeInteger(durableInput)).toBe(true);
+      // Unprunable oversized history: the authoritative projection still
+      // demands a summary, and the unchanged final guard still stops it.
+      expect(
+        mockRunSummarizationStep.mock.calls[0][0]
+          .preparedInputTokensAuthoritative,
+      ).toBe(true);
+      expect(durableInput).toBeGreaterThan(threshold);
       expect(state.finalMessages).toEqual(original);
       const [warning] = budgetWarnings();
       expect(warning).toMatchObject({
@@ -4098,6 +4163,119 @@ describe("createAgentStream repeated compaction", () => {
       expect(warning).not.toHaveProperty(
         "context_budget_annotation_image_url_chars",
       );
+    });
+
+    it("gates the startup summary on the pruned ordinary send and records one bounded comparison", async () => {
+      const startupGateEvents = () =>
+        jest
+          .mocked(phLogger.event)
+          .mock.calls.filter(([name]) => name === "agent_startup_summary_gate")
+          .map(([, properties]) => properties);
+      const toolStep = (id: string, output: string) => [
+        { type: "step-start" as const },
+        {
+          type: "tool-run_terminal_cmd" as const,
+          toolCallId: id,
+          state: "output-available" as const,
+          input: { command: `scan ${id}` },
+          output: { stdout: output },
+        },
+      ];
+      // Tool-heavy history: ~310K unpruned tokens, ~85K once the ordinary send
+      // prunes the three oldest outputs.
+      const original = [
+        uiMessage("request", "Scan the synthetic fixture"),
+        {
+          id: "work",
+          role: "assistant",
+          parts: [
+            ...Array.from({ length: 4 }, (_, n) =>
+              toolStep(
+                `old-${n}`,
+                `OLD_SCAN_${n}${" ordinary".repeat(75_000)}`,
+              ),
+            ).flat(),
+            ...toolStep("recent", `RECENT_SCAN${" ordinary".repeat(10_000)}`),
+          ],
+        } as UIMessage,
+      ];
+      const convert = jest.mocked(require("ai").convertToModelMessages);
+      const previousConvert = convert.getMockImplementation();
+      convert.mockImplementation(
+        jest.requireActual("ai").convertToModelMessages,
+      );
+      mockPruneModelMessages.mockImplementation(
+        jest.requireActual("@/lib/chat/compaction/prune-tool-outputs")
+          .pruneModelMessages,
+      );
+      try {
+        const { state, stream } = await createRouteAwareStream(original);
+        const prepared = await stream.prepareStep({
+          steps: [],
+          stepNumber: 0,
+          messages: stream.messages,
+        });
+
+        expect(mockRunSummarizationStep).toHaveBeenCalledTimes(1);
+        const options = mockRunSummarizationStep.mock.calls[0][0];
+        expect(options.preparedInputTokensAuthoritative).toBe(true);
+        expect(options.preparedInputTokens).toBeLessThanOrEqual(threshold);
+        // The skipped summary sends the same pruned projection that was gated.
+        const sent = JSON.stringify(prepared.messages);
+        expect(sent).toContain("RECENT_SCAN");
+        expect(sent).not.toContain("OLD_SCAN_0");
+
+        const [event] = startupGateEvents();
+        expect(event).toEqual({
+          userId: "user",
+          chat_id: "chat",
+          run_id: undefined,
+          initial_input_tokens: expect.any(Number),
+          projected_input_tokens: options.preparedInputTokens,
+          threshold_tokens: threshold,
+          initial_reason_band: "over_lt_1_5x",
+          projected_reason_band: "within",
+          pruned_tool_output_count: 3,
+          history_replay: false,
+          provider_pressure: false,
+          projection_authoritative: true,
+          gate_would_skip: true,
+          $process_person_profile: false,
+        });
+        expect(event!.initial_input_tokens).toBeGreaterThan(threshold);
+        expect(JSON.stringify(event)).not.toMatch(/SCAN|scan|fixture/);
+
+        // A provider retry in the same run checks again but does not record
+        // a second comparison.
+        const retry = (await createAgentStream(
+          "test-model",
+          createTestStreamContext({
+            agentModelContextEnabled: true,
+            trackedProvider: {
+              languageModel: () => ({ modelId: "synthetic/provider-model" }),
+            },
+            usageTracker: {
+              setAuthoritativeModelCostForStep: jest.fn(),
+              computeCostDollars: () => 0,
+            },
+            summarizationTracker: {
+              hasSummarized: false,
+              summarizationCount: 0,
+            },
+          }) as any,
+          state,
+        )) as any;
+        await retry.prepareStep({
+          steps: [],
+          stepNumber: 0,
+          messages: retry.messages,
+        });
+        expect(mockRunSummarizationStep).toHaveBeenCalledTimes(2);
+        expect(startupGateEvents()).toHaveLength(1);
+      } finally {
+        convert.mockImplementation(previousConvert);
+        mockPruneModelMessages.mockReset();
+      }
     });
 
     describe("paid Auto annotation growth", () => {

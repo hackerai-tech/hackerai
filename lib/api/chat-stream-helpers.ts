@@ -464,6 +464,8 @@ export async function runSummarizationStep(options: {
   ctxMaxTokens: number;
   providerInputTokens?: number;
   preparedInputTokens?: number;
+  /** When true, preparedInputTokens is the projected send and replaces the UI estimate. */
+  preparedInputTokensAuthoritative?: boolean;
   chatSystemPrompt: string;
   tools?: ToolSet;
   providerOptions?: Record<string, Record<string, unknown>>;
@@ -495,6 +497,7 @@ export async function runSummarizationStep(options: {
     systemPromptTokens: options.systemPromptTokens,
     providerInputTokens: options.providerInputTokens ?? 0,
     preparedInputTokens: options.preparedInputTokens,
+    preparedInputTokensAuthoritative: options.preparedInputTokensAuthoritative,
     chatSystemPrompt: options.chatSystemPrompt,
     tools: options.tools,
     providerOptions: options.providerOptions,

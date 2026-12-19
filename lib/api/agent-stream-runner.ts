@@ -528,6 +528,16 @@ export const retryUsesDifferentModel = (
   retryModel: string,
 ): boolean => retryModel !== selectedModel;
 
+/** Bounded threshold-relative band for startup summary gate telemetry. */
+const startupSummaryGateBand = (tokens: number, threshold: number) =>
+  tokens <= threshold
+    ? "within"
+    : tokens <= threshold * 1.5
+      ? "over_lt_1_5x"
+      : tokens <= threshold * 2
+        ? "over_1_5x_to_2x"
+        : "over_gte_2x";
+
 // ---------------------------------------------------------------------------
 // Mutable state — the runner updates these in place; callers read them back.
 // ---------------------------------------------------------------------------
@@ -550,6 +560,8 @@ export type AgentStreamState = {
   lastStepInputTokens: number;
   /** One actual context-budget exposure across retries in this run. */
   agentContextBudgetExposed?: boolean;
+  /** One startup summary gate comparison across retries in this run. */
+  startupSummaryGateRecorded?: boolean;
   requestSizeRecovery?: ProviderRequestSizeRecoveryState;
   browserHandoffRecovery?: { attempted?: boolean };
   providerRecoveryContext?: ProviderRecoveryContext;
@@ -3492,7 +3504,8 @@ export async function createAgentStream(
         // once. Successful compaction replaces the source and resets the
         // checkpoint, so a projection never outlives its source.
         let sendPrune:
-          { source: ModelMessage[]; messages: ModelMessage[] } | undefined;
+          | { source: ModelMessage[]; messages: ModelMessage[]; count: number }
+          | undefined;
         const prunedSendMessages = (): ModelMessage[] => {
           if (sendPrune?.source !== rollingModelMessages) {
             const result = pruneModelMessages(
@@ -3507,12 +3520,13 @@ export async function createAgentStream(
                 result.prunedCount > 0
                   ? (result.messages as ModelMessage[])
                   : rollingModelMessages,
+              count: result.prunedCount,
             };
           }
           return sendPrune.messages;
         };
-        // Records the value only when the existing short-circuited comparison
-        // actually evaluates it; no additional estimate is computed.
+        // Records the value only when a gate actually evaluates it: the
+        // short-circuited rolling comparison or the startup durable check.
         const rollingCheckInputTokens = async (): Promise<number> => {
           // History replay sends its exact unpruned projection unless it
           // compacts, so only the ordinary send measures the pruned one.
@@ -3558,9 +3572,64 @@ export async function createAgentStream(
         ) {
           if (shouldCheckDurableSummary) {
             // Same request overhead as the route-aware send guard.
-            const durablePreparedInputTokens = routeAwareContext
+            const initialPreparedInputTokens = routeAwareContext
               ? lastPreparedInputEstimate + (await getToolSchemaInputEstimate())
               : undefined;
+            // The initial estimate measures the unpruned serialized history,
+            // but the ordinary send prunes old tool outputs first. Gate the
+            // durable summary on that projected send so a tool-heavy history
+            // that fits after pruning starts without a blocking summary.
+            // History replay sends its exact unpruned projection, so it keeps
+            // the initial estimate and its existing gate.
+            const projectedInputTokens =
+              initialPreparedInputTokens !== undefined
+                ? await rollingCheckInputTokens()
+                : undefined;
+            const projectionAuthoritative =
+              projectedInputTokens !== undefined && !historyEnabled;
+            const durablePreparedInputTokens = projectionAuthoritative
+              ? projectedInputTokens
+              : initialPreparedInputTokens;
+            if (
+              initialPreparedInputTokens !== undefined &&
+              projectedInputTokens !== undefined &&
+              !state.startupSummaryGateRecorded
+            ) {
+              state.startupSummaryGateRecorded = true;
+              const projectedWithinThreshold =
+                projectedInputTokens <= summarizationThreshold;
+              // Token counts and bounded enums only: no message content.
+              phLogger.event("agent_startup_summary_gate", {
+                userId: ctx.userId,
+                chat_id: ctx.chatId,
+                run_id: ctx.triggerRunId,
+                initial_input_tokens: initialPreparedInputTokens,
+                projected_input_tokens: projectedInputTokens,
+                threshold_tokens: summarizationThreshold,
+                initial_reason_band: startupSummaryGateBand(
+                  initialPreparedInputTokens,
+                  summarizationThreshold,
+                ),
+                projected_reason_band: startupSummaryGateBand(
+                  projectedInputTokens,
+                  summarizationThreshold,
+                ),
+                pruned_tool_output_count: historyEnabled
+                  ? 0
+                  : (sendPrune?.count ?? 0),
+                history_replay: historyEnabled,
+                provider_pressure: providerPromptPressure !== null,
+                projection_authoritative: projectionAuthoritative,
+                // The projection alone would skip a summary the initial
+                // estimate starts; it applies only when authoritative.
+                gate_would_skip:
+                  providerPromptPressure === null &&
+                  state.lastStepInputTokens <= summarizationThreshold &&
+                  initialPreparedInputTokens > summarizationThreshold &&
+                  projectedWithinThreshold,
+                $process_person_profile: false,
+              });
+            }
             if (durablePreparedInputTokens !== undefined) {
               contextBudgetDecision = {
                 source: "durable_check",
@@ -3588,6 +3657,7 @@ export async function createAgentStream(
               ctxMaxTokens: activeContextBudget,
               providerInputTokens: state.lastStepInputTokens,
               preparedInputTokens: durablePreparedInputTokens,
+              preparedInputTokensAuthoritative: projectionAuthoritative,
               chatSystemPrompt: historyEnabled
                 ? frozenSystemPrompt
                 : ctx.currentSystemPrompt + cloudNetworkSection,
@@ -3677,6 +3747,10 @@ export async function createAgentStream(
                 baseMessages: summarizedModelMessages,
                 rawMessageCursor: rawModelMessages.length,
               };
+              // The startup projection's prune batch belongs to the replaced
+              // source; a retained tail must not inherit it as frozen.
+              modelPruneCheckpoint.prunedToolCallIds.clear();
+              modelPruneCheckpoint.elidedImageKeys.clear();
               // Durable summarization replaced the source UI itself. A run-local
               // checkpoint from the old source must no longer be replayed.
               state.providerRecoveryContext = undefined;
