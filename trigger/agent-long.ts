@@ -1952,8 +1952,11 @@ export const agentLongTask = task({
       .set("endpoint", endpoint)
       .set("triggerPayloadMessageCount", messages.length);
     if (approvalSessionId) {
+      // sessions.start sets session metadata. A suspended cancellation
+      // can only recover the owner and plan from the run itself.
       metadata
         .set("userId", userId)
+        .set("subscription", subscription)
         .set("approvalSessionId", approvalSessionId)
         .set("approvalProtocolVersion", AGENT_TOOL_APPROVAL_PROTOCOL_VERSION);
     }
@@ -2022,14 +2025,17 @@ export const agentLongTask = task({
     const cancellationUsage = createAgentCancellationUsage({
       runId: ctx.run.id,
       requestRecovery: (generationId) =>
-        enqueueCanceledCallCostRecovery({
-          trigger_run_id: ctx.run.id,
-          generation_id: generationId,
-          user_id: userId,
-          chat_id: chatId,
-          subscription,
-          endpoint,
-        }),
+        enqueueCanceledCallCostRecovery(
+          {
+            trigger_run_id: ctx.run.id,
+            generation_id: generationId,
+            user_id: userId,
+            chat_id: chatId,
+            subscription,
+            endpoint,
+          },
+          ctx.run,
+        ),
     });
     let observedUsageTracker: UsageTracker | undefined;
     let settleCanceledUsage: CancelUsage | undefined;
