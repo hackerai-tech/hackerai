@@ -1,10 +1,10 @@
 import type { NextRequest } from "next/server";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { ChatSDKError } from "@/lib/errors";
-import { CURRENT_TERMS_VERSION } from "@/lib/legal/terms-acceptance";
+import { TERMS_RELEASE } from "@/lib/legal/terms-acceptance";
 import {
-  getPendingTermsAcceptanceForUser,
-  getTermsRequirementForUser,
+  getEnforcedTermsStatus,
+  getTermsAcceptanceStatus,
   recordTermsAcceptance,
 } from "@/lib/legal/terms-acceptance.server";
 
@@ -23,17 +23,21 @@ const errorResponse = (error: unknown, event: string) => {
   );
 };
 
-/** `503 { requirement: null }` means unknown; clients must not treat it as accepted. */
+/**
+ * `503 { requirement: null }` means unknown and is never treated as accepted.
+ * `accepted` is true only for a stored receipt of `termsVersion`. Clients
+ * compare `termsVersion` with their own before acting on the result.
+ */
 export async function GET(req: NextRequest) {
   try {
     const { userId, accountCreatedAt } = await getUserIDAndPro(req);
-    const requirement = await getTermsRequirementForUser({
+    const { requirement, accepted } = await getEnforcedTermsStatus({
       userId,
       accountCreatedAt,
       signal: req.signal,
     });
     return Response.json(
-      { requirement, termsVersion: CURRENT_TERMS_VERSION },
+      { requirement, accepted, termsVersion: TERMS_RELEASE.version },
       { headers: NO_STORE },
     );
   } catch (error) {
@@ -54,19 +58,19 @@ export async function POST(req: NextRequest) {
   >;
   try {
     const { userId, accountCreatedAt } = await getUserIDAndPro(req);
-    if (input.termsVersion !== CURRENT_TERMS_VERSION) {
+    if (input.termsVersion !== TERMS_RELEASE.version) {
       // The page showed an older version; the client reloads the current one.
       return Response.json(
-        { code: "stale_terms_version", termsVersion: CURRENT_TERMS_VERSION },
+        { code: "stale_terms_version", termsVersion: TERMS_RELEASE.version },
         { status: 409, headers: NO_STORE },
       );
     }
-    const requirement = await getPendingTermsAcceptanceForUser({
+    const { requirement, accepted } = await getTermsAcceptanceStatus({
       userId,
       accountCreatedAt,
     });
     if (requirement === "none") {
-      return Response.json({ requirement }, { headers: NO_STORE });
+      return Response.json({ requirement, accepted }, { headers: NO_STORE });
     }
     const authorizedTestingConfirmed =
       input.authorizedTestingConfirmed === true;
@@ -82,7 +86,10 @@ export async function POST(req: NextRequest) {
       authorizedTestingConfirmed,
       surface: input.surface === "desktop" ? "desktop" : "web",
     });
-    return Response.json({ requirement: "none" }, { headers: NO_STORE });
+    return Response.json(
+      { requirement: "none", accepted: true },
+      { headers: NO_STORE },
+    );
   } catch (error) {
     return errorResponse(error, "record_failed");
   }
