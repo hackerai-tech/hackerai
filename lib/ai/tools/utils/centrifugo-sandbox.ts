@@ -4855,6 +4855,13 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           }
           // The thrown error retains the existing redacted message. Record the
           // command outcome separately without paths, signed URLs or output.
+          const curlFailure =
+            httpClient === "curl"
+              ? getUploadFailureDiagnostics(uploadUrl, result.stderr)
+              : undefined;
+          const desktopWindowsCurl =
+            this.connectionInfo.isDesktop === true &&
+            (route === "windows_cmd_curl" || route === "windows_bash_curl");
           console.warn(
             "[centrifugo-http]",
             JSON.stringify({
@@ -4863,12 +4870,16 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               sandbox_type: this.connectionInfo.isDesktop ? "desktop" : "local",
               platform: this.isWindows() ? "windows" : "posix",
               http_client: httpClient,
-              ...(httpClient === "curl"
-                ? getUploadFailureDiagnostics(uploadUrl, result.stderr)
-                : {}),
-              ...(result.exitCode === 7 &&
-              this.connectionInfo.isDesktop === true &&
-              (route === "windows_cmd_curl" || route === "windows_bash_curl")
+              ...curlFailure,
+              // cmd uses plain curl. Git Bash can report a storage code, but
+              // its compatibility fallback can also return a bare 403.
+              ...(desktopWindowsCurl &&
+                result.exitCode === 22 &&
+                curlFailure?.upload_reported_http_status === 403 &&
+                !curlFailure.upload_storage_diagnostic_present && {
+                  desktop_upload_exit_route_v1: route,
+                }),
+              ...(result.exitCode === 7 && desktopWindowsCurl
                 ? desktopUploadConnectEvidence(uploadUrl, result.stderr)
                 : {}),
               exit_code: Number.isSafeInteger(result.exitCode)
