@@ -382,16 +382,17 @@ describe("settlement callback", () => {
   const observe = (
     doStream: jest.Mock,
     onSettled?: (entry: ProviderModelHistoryEntry) => void,
-    provider = "openrouter",
+    onFirstChunk?: (elapsedMs: number) => void,
   ) => {
     const entries: ProviderModelHistoryEntry[] = [];
     const model = withProviderModelHistory(
-      makeModel(provider, "requested", doStream),
+      makeModel("openrouter", "requested", doStream),
       {
         configured: "configured",
         generationStep: 1,
         onStart: (entry) => entries.push(entry),
         onSettled,
+        onFirstChunk,
       },
     );
     return { model, entries };
@@ -407,11 +408,20 @@ describe("settlement callback", () => {
       [1_700, finish()],
     ];
     const onSettled = jest.fn();
+    const onFirstChunk = jest.fn(() => {
+      // A failing observer cannot delay or interrupt the stream.
+      throw new Error("Observer unavailable");
+    });
     const optedIn = observe(
       jest.fn(async () => timedResponse(parts())),
       onSettled,
+      onFirstChunk,
     );
     await consume(optedIn.model);
+    expect(onFirstChunk.mock.calls).toEqual([[500]]);
+    expect(onFirstChunk.mock.invocationCallOrder[0]).toBeLessThan(
+      onSettled.mock.invocationCallOrder[0],
+    );
 
     expect(onSettled).toHaveBeenCalledTimes(1);
     expect(onSettled.mock.calls[0][0]).toEqual(

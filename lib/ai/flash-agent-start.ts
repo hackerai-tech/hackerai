@@ -25,13 +25,19 @@ import {
   skipOpenRouterProviderFamily,
   withFlashFirstChunkFailover,
 } from "./flash-first-chunk-failover";
-import { morphBypassActive, recordSlowMorph } from "./flash-provider-health";
+import {
+  morphBypassActive,
+  recordFlashTimeoutRecovery,
+  recordSlowMorph,
+} from "./flash-provider-health";
 import {
   withProviderModelHistory,
   type ProviderModelHistoryEntry,
 } from "./provider-model-history";
 
 export const FLASH_BYPASS_FLAG = "agent-flash-morph-bypass-v1";
+/** Backup startup bound for the observation-only timeout recovery signal. */
+const FLASH_TIMEOUT_RECOVERY_FIRST_CHUNK_MS = 5000;
 
 type Params = Parameters<
   NonNullable<LanguageModelMiddleware["wrapStream"]>
@@ -109,6 +115,34 @@ export function createFlashAgentStart({
     $process_person_profile: false,
   };
 
+  function track(task: Promise<void>) {
+    work.add(task);
+    void task.then(() => work.delete(task));
+  }
+
+  // Observation only: never awaited by the stream and never changes routing.
+  function shadowRecovery(
+    observed: number,
+    phase: "response" | "chunk",
+    backupFirstChunkMs: number,
+  ) {
+    track(
+      Promise.resolve()
+        .then(() => recordFlashTimeoutRecovery(environment, userId, observed))
+        .catch(() => null)
+        .then((opened) => {
+          phLogger.event("agent_flash_timeout_recovery_shadow", {
+            ...base,
+            call_index: 1,
+            backup_first_chunk_ms: backupFirstChunkMs,
+            would_open: typeof opened === "boolean" ? opened : null,
+            phase,
+          });
+        })
+        .catch(() => {}),
+    );
+  }
+
   async function report(
     entry: ProviderModelHistoryEntry,
     call: number,
@@ -180,6 +214,10 @@ export function createFlashAgentStart({
             const bypassed = routed !== params;
             let attemptIndex = 0;
             let lastFailoverAttempt = 0;
+            // Set only when the original, unbypassed first dispatch timed out
+            // on the configured Morph head. The timer firing is the authority.
+            let morphTimeout:
+              { observed: number; phase: "response" | "chunk" } | undefined;
             const observed = withProviderModelHistory(model, {
               ...modelHistory,
               onStart(entry) {
@@ -193,23 +231,44 @@ export function createFlashAgentStart({
                     bypassed,
                   });
               },
+              onFirstChunk(elapsedMs) {
+                const timeout = morphTimeout;
+                morphTimeout = undefined;
+                if (
+                  !timeout ||
+                  attemptIndex !== 2 ||
+                  elapsedMs < 0 ||
+                  elapsedMs > FLASH_TIMEOUT_RECOVERY_FIRST_CHUNK_MS ||
+                  params.abortSignal?.aborted ||
+                  signal.aborted
+                )
+                  return;
+                shadowRecovery(timeout.observed, timeout.phase, elapsedMs);
+              },
               onSettled(entry) {
                 const settledCall = attemptIndex === 1 ? call : ++calls;
                 const failoverAborted = lastFailoverAttempt === attemptIndex;
-                const task = report(
-                  entry,
-                  settledCall,
-                  bypassed || attemptIndex > 1,
-                  failoverAborted,
-                ).catch(() => {});
-                work.add(task);
-                void task.then(() => work.delete(task));
+                track(
+                  report(
+                    entry,
+                    settledCall,
+                    bypassed || attemptIndex > 1,
+                    failoverAborted,
+                  ).catch(() => {}),
+                );
               },
             });
             const resilient = withFlashFirstChunkFailover(observed, {
               beforeRetry,
               onFailover(details) {
                 lastFailoverAttempt = details.attempt;
+                morphTimeout =
+                  call === 1 &&
+                  !bypassed &&
+                  details.attempt === 1 &&
+                  details.skippedProvider === "morph"
+                    ? { observed: Date.now(), phase: details.phase }
+                    : undefined;
                 // Only record Morph health from confirmed OpenRouter receipts
                 // (including failover-aborted generations), never from an
                 // unattributed configured-head guess.
@@ -296,13 +355,11 @@ export async function collectFlashStartReceipt(
     latency >= FLASH_FIRST_CHUNK_TIMEOUT_MS &&
     (receiptFields.first_chunk_ms ?? receiptFields.duration_ms ?? 0) >=
       FLASH_FIRST_CHUNK_TIMEOUT_MS;
+  const observedAt =
+    slow && latency !== undefined ? startedAt + Math.round(latency) : undefined;
   const opened =
-    slow && latency !== undefined
-      ? await recordSlowMorph(
-          environment,
-          userId,
-          startedAt + Math.round(latency),
-        ).catch(() => null)
+    observedAt !== undefined
+      ? await recordSlowMorph(environment, userId, observedAt).catch(() => null)
       : false;
   // One event per generation, including missing receipts. Preserve the order
   // of failed attempts even when the serving provider ultimately changes.
@@ -314,6 +371,7 @@ export async function collectFlashStartReceipt(
     first_latency_ms: latency,
     serving_provider: receipt?.provider_name ?? receiptFields.serving_provider,
     attempts: hops ?? receiptFields.attempts,
+    ...(observedAt !== undefined ? { slow_hop_at_ms: observedAt } : {}),
     opened_bypass: opened,
   });
 }

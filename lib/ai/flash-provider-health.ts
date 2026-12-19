@@ -1,42 +1,75 @@
 import { createHash } from "node:crypto";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 
-// Keep retries from extending a bypass. Only fresh, distinct users in this
-// environment count. Use the time of the slow hop, not when its receipt arrived.
-export const RECORD_SLOW_MORPH = `
+// Receipts can arrive out of order after a stream finishes. Keep 120s of
+// event time plus 60s of grace, without widening the qualifying window.
+const RECORD_CLUSTER = `
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
 local observed = tonumber(ARGV[2])
-if observed <= now - 120000 or observed > now + 5000 or redis.call('EXISTS', KEYS[2]) == 1 then
+local window, grace = 120000, 60000
+local cutoff = now - window - grace
+if observed <= cutoff or observed > now + 5000 or redis.call('EXISTS', KEYS[2]) == 1 then
   return 0
 end
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 120000)
-redis.call('ZADD', KEYS[1], 'GT', math.min(now, observed), ARGV[1])
-redis.call('EXPIRE', KEYS[1], 120)
-if redis.call('ZCARD', KEYS[1]) < 3 then return 0 end
-redis.call('SET', KEYS[2], now + 300000, 'EX', 300)
+-- A user's newer signal must not overwrite one in an earlier cluster.
+-- Bound both memory and work per call during a burst of repeated starts.
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', cutoff)
+redis.call('ZADD', KEYS[1], 'NX', math.min(now, observed), ARGV[1] .. ':' .. ARGV[2])
+redis.call('ZREMRANGEBYRANK', KEYS[1], 0, -257)
+redis.call('PEXPIRE', KEYS[1], window + grace)
+local events = redis.call('ZRANGE', KEYS[1], 0, -1, 'WITHSCORES')
+local counts, distinct, left = {}, 0, 1
+local expires
+for right = 1, #events, 2 do
+  local at = tonumber(events[right + 1])
+  while tonumber(events[left + 1]) <= at - window do
+    local user = string.match(events[left], '^[^:]+')
+    counts[user] = counts[user] - 1
+    if counts[user] == 0 then distinct = distinct - 1 end
+    left = left + 2
+  end
+  local user = string.match(events[right], '^[^:]+')
+  counts[user] = (counts[user] or 0) + 1
+  if counts[user] == 1 then distinct = distinct + 1 end
+  if distinct >= 3 and at >= now - grace then expires = at + 300000 end
+end
+if not expires then return 0 end
+redis.call('SET', KEYS[2], expires, 'PXAT', expires)
 redis.call('DEL', KEYS[1])
 return 1
 `;
 
-const keys = (environment: string) => {
-  const prefix = `flash_morph:v1:{${environment}}`;
-  return [`${prefix}:slow`, `${prefix}:until`];
-};
+const livePrefix = (environment: string) => `flash_morph:v1:{${environment}}`;
+
+async function recordCluster(prefix: string, userId: string, observed: number) {
+  const redis = createRedisClient();
+  if (!redis || !Number.isSafeInteger(observed)) return null;
+  const subject = createHash("sha256").update(userId).digest("hex");
+  // Never mix per-observation members with older workers' per-user :slow set.
+  const keys = [`${prefix}:events`, `${prefix}:until`];
+  return (await redis.eval(RECORD_CLUSTER, keys, [subject, observed])) === 1;
+}
 
 export async function recordSlowMorph(
   environment: string,
   userId: string,
   observed: number,
 ) {
-  const redis = createRedisClient();
-  if (!redis) return null;
-  const subject = createHash("sha256").update(userId).digest("hex");
-  return (
-    (await redis.eval(RECORD_SLOW_MORPH, keys(environment), [
-      subject,
-      observed,
-    ])) === 1
+  return recordCluster(livePrefix(environment), userId, observed);
+}
+
+// A quick backup after a timeout is a route-level observation. Dispatch
+// never consults these keys, even if the shadow detector reaches quorum.
+export async function recordFlashTimeoutRecovery(
+  environment: string,
+  userId: string,
+  observed: number,
+) {
+  return recordCluster(
+    `flash_timeout_shadow:v1:{${environment}}`,
+    userId,
+    observed,
   );
 }
 
@@ -58,7 +91,7 @@ export async function morphBypassActive(
       signal?.addEventListener("abort", stop, { once: true });
     });
     const until = await Promise.race([
-      redis.get<number>(keys(environment)[1]),
+      redis.get<number>(`${livePrefix(environment)}:until`),
       interrupted,
     ]);
     if (until === null) return false;
