@@ -254,11 +254,11 @@ describe("IsolatedBrowserSandboxManager", () => {
     expect(manager.getUsage().runtimeMs).toBe(15 * 60_000);
   });
 
-  it("keeps the pause gate enforced when hasSavedLoginRuntimeIsolation is false", async () => {
+  it("enables runtime isolation by default and still enforces the pause gate when disabled", async () => {
     const actual = jest.requireActual(
       "@/lib/security/saved-login-runtime-isolation",
     ) as { hasSavedLoginRuntimeIsolation: () => boolean };
-    expect(actual.hasSavedLoginRuntimeIsolation()).toBe(false);
+    expect(actual.hasSavedLoginRuntimeIsolation()).toBe(true);
 
     mockIsolation.mockReturnValue(false);
     const createSandbox = jest.fn(async () => makeFakeSandbox());

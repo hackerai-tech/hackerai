@@ -122,6 +122,7 @@ export function createProtectedBrowser(
   sessions: BrowserSessions,
   signal?: AbortSignal,
   reloadSavedLogins?: (aliases: ReadonlySet<string>) => Promise<string | void>,
+  isAuxiliaryVisionEnabled?: () => boolean,
 ) {
   return tool({
     description:
@@ -165,6 +166,13 @@ export function createProtectedBrowser(
     toModelOutput({ output }) {
       if (!output || typeof output !== "object" || !("imageBase64" in output))
         return { type: "json" as const, value: output };
+      if (isAuxiliaryVisionEnabled?.()) {
+        return {
+          type: "text" as const,
+          value:
+            "Protected browser screenshot omitted because image tool results are disabled during vision recovery. Use snapshot or get_text instead.",
+        };
+      }
       const { imageBase64: data } = output;
       if (output.ok && isScreenshotPng(data)) {
         return {

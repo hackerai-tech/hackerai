@@ -1242,6 +1242,51 @@ describe("lazy isolated browser sandbox runtime", () => {
       expect(rejected.type).toBe("text");
       expect(JSON.stringify(rejected).length).toBeLessThan(200);
     }
+
+    let recoveryActive = true;
+    const recoveryTool = createProtectedBrowser(
+      isolatedOwner(makeFakeSandbox("image-recovery")),
+      undefined,
+      undefined,
+      () => recoveryActive,
+    );
+    const formatRecovery = async () => {
+      const history = await convertToModelMessages(
+        [
+          {
+            id: "response-recovery",
+            role: "assistant",
+            parts: [
+              {
+                type: "tool-protected_browser",
+                state: "output-available",
+                toolCallId: "shot-recovery",
+                input: { action: "screenshot", session: "sign-in" },
+                output: { ok: true, session: "sign-in", imageBase64: png },
+              },
+            ],
+          },
+        ],
+        { tools: { protected_browser: recoveryTool } },
+      );
+      const message = history[1];
+      if (message.role !== "tool" || message.content[0].type !== "tool-result")
+        throw new Error("Missing recovery screenshot result");
+      return message.content[0].output;
+    };
+    const omitted = await formatRecovery();
+    expect(omitted).toEqual({
+      type: "text",
+      value: expect.stringContaining("vision recovery"),
+    });
+    expect(JSON.stringify(omitted)).not.toContain(png);
+    recoveryActive = false;
+    expect(await formatRecovery()).toMatchObject({
+      type: "content",
+      value: expect.arrayContaining([
+        { type: "image-data", mediaType: "image/png", data: png },
+      ]),
+    });
   });
 
   function protectedRun(

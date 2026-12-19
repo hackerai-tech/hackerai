@@ -1458,7 +1458,7 @@ describe("saving a login after takeover", () => {
     const actualIsolation = jest.requireActual(
       "../../lib/security/saved-login-runtime-isolation",
     ) as typeof import("../../lib/security/saved-login-runtime-isolation");
-    expect(actualIsolation.hasSavedLoginRuntimeIsolation()).toBe(false);
+    expect(actualIsolation.hasSavedLoginRuntimeIsolation()).toBe(true);
 
     // Pause gate off -> requestProtectedSignInForBackend returns not_taken.
     mockRuntimeIsolation = false;
