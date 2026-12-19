@@ -245,6 +245,65 @@ describe("createSubagentMemoryCheckpoints", () => {
     }
   });
 
+  it("samples progress only while generation is running", () => {
+    let state = runtimeState();
+    const run = start({ readState: () => state });
+    expect(run.last()).toMatchObject({
+      generation_attempt: 1,
+      step_count: 2,
+      provider_call_count: 3,
+      provider_call_in_flight: true,
+    });
+
+    state = runtimeState({
+      generationAttempt: 2,
+      stepCount: 4,
+      providerCallCount: 5,
+      providerCallInFlight: false,
+    });
+    run.setRss(400 * MiB);
+    jest.advanceTimersByTime(SAMPLE);
+    expect(run.last()).toMatchObject({
+      checkpoint_reason: "rss_growth",
+      generation_attempt: 2,
+      step_count: 4,
+      provider_call_count: 5,
+      provider_call_in_flight: false,
+    });
+
+    for (state of [
+      runtimeState({ runtimeStage: "persistence" }),
+      runtimeState({ lifecyclePhase: "cleanup" }),
+    ]) {
+      jest.advanceTimersByTime(SUBAGENT_MEMORY_CHECKPOINT_INTERVAL_MS);
+      expect(run.last()).not.toHaveProperty("generation_attempt");
+      expect(run.last()).not.toHaveProperty("step_count");
+      expect(run.last()).not.toHaveProperty("provider_call_count");
+      expect(run.last()).not.toHaveProperty("provider_call_in_flight");
+    }
+    run.checkpoints.dispose();
+  });
+
+  it("bounds generation counters without serializing invalid state", () => {
+    const run = start({
+      readState: () =>
+        runtimeState({
+          generationAttempt: -1,
+          stepCount: 12_345,
+          providerCallCount: "PRIVATE" as never,
+          providerCallInFlight: "PRIVATE" as never,
+        }),
+    });
+    expect(run.last()).toMatchObject({
+      generation_attempt: 0,
+      step_count: 10_000,
+      provider_call_count: null,
+      provider_call_in_flight: false,
+    });
+    expect(JSON.stringify(run.last())).not.toContain("PRIVATE");
+    run.checkpoints.dispose();
+  });
+
   it("reports only closed lifecycle labels and safe numeric fields", () => {
     let state: SubagentHardCapState = runtimeState({
       runtimeStage: "generation",
@@ -267,7 +326,11 @@ describe("createSubagentMemoryCheckpoints", () => {
         "elapsed_ms",
         "environment",
         "event",
+        "generation_attempt",
         "generation_wait_phase",
+        "provider_call_count",
+        "provider_call_in_flight",
+        "step_count",
         "level",
         "lifecycle_phase",
         "process_array_buffers_bytes",

@@ -102,6 +102,16 @@ const boundedCount = (value: number) =>
     ? Math.min(10_000, Math.max(0, Math.trunc(value)))
     : null;
 
+/** Run totals and the latest provider call's pending state at sample time. */
+export const subagentGenerationProgress = (
+  state: Exclude<SubagentHardCapState, { lifecyclePhase: "setup" }>,
+) => ({
+  provider_call_in_flight: state.providerCallInFlight === true,
+  provider_call_count: boundedCount(state.providerCallCount),
+  step_count: boundedCount(state.stepCount),
+  generation_attempt: boundedCount(state.generationAttempt),
+});
+
 export function createSubagentHardCapMarker({
   context,
   hardCapMs,
@@ -220,10 +230,7 @@ export function createSubagentHardCapMarker({
       active_elapsed_ms: boundedMs(state.activeElapsedMs),
       // Approval, slot and auto-review waits pause the active budget.
       active_budget_paused: state.activeBudgetPaused === true,
-      provider_call_in_flight: state.providerCallInFlight === true,
-      provider_call_count: boundedCount(state.providerCallCount),
-      step_count: boundedCount(state.stepCount),
-      generation_attempt: boundedCount(state.generationAttempt),
+      ...subagentGenerationProgress(state),
       trigger_signal_aborted: state.triggerSignalAborted === true,
       active_abort_aborted: state.activeAbortAborted === true,
     };
