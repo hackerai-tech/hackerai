@@ -6,6 +6,8 @@ jest.mock("@/lib/posthog/server", () => ({
 }));
 
 jest.mock("@/lib/logger", () => ({ logger: { warn: jest.fn() } }));
+// The real SDK error classes load a template builder with an unused ESM parser.
+jest.mock("dockerfile-ast", () => ({}), { virtual: true });
 
 import { logger } from "@/lib/logger";
 import { createGetTerminalFiles } from "../get-terminal-files";
@@ -18,6 +20,7 @@ import {
 } from "../utils/local-sandbox-errors";
 import { trackForegroundCommand } from "../utils/foreground-commands";
 import { SandboxFileNotFoundError } from "../utils/sandbox-file-errors";
+import { SandboxNotRunningError } from "../utils/e2b-errors";
 
 const mockUploadSandboxFileToConvex =
   uploadSandboxFileToConvex as jest.MockedFunction<
@@ -402,6 +405,99 @@ describe("get_terminal_files", () => {
     expect(JSON.stringify(fields)).not.toMatch(
       /PRIVATE|report|other|signed-url|path/,
     );
+  });
+
+  it("classifies final Cloud metadata failures only from real error classes", async () => {
+    const context = makeContext();
+    jest
+      .mocked(context.sandboxManager.getSandboxInfo)
+      .mockReturnValue({ type: "cloud" });
+    const spoof = (name: string) =>
+      Object.assign(new Error(`${name}: PRIVATE /home/user/secret`), { name });
+    mockUploadSandboxFileToConvex.mockImplementation(async (args) => {
+      args.onPhase?.(
+        args.fullPath === "/transfer.txt" ? "transfer" : "file_metadata",
+      );
+      switch (args.fullPath) {
+        case "/home/user/stopped.txt":
+        case "/home/user/recovered.txt":
+        case "/missing.txt":
+          throw new SandboxFileNotFoundError(`PRIVATE ${args.fullPath}`);
+        case "stopped.txt":
+        case "/transfer.txt":
+          throw new SandboxNotRunningError(`PRIVATE ${args.fullPath}`);
+        case "/spoofed-stopped.txt":
+          throw spoof("SandboxNotRunningError");
+        case "/spoofed-missing.txt":
+          throw spoof("SandboxFileNotFoundError");
+      }
+      return {
+        fileId: "stored" as never,
+        url: "https://files.example/private",
+        tokens: 0,
+        name: "recovered.txt",
+        mediaType: "text/plain",
+        sizeBytes: 1,
+      };
+    });
+    const result = await runTool(createGetTerminalFiles(context), {
+      files: [
+        "stopped.txt",
+        "recovered.txt",
+        "/missing.txt",
+        "/spoofed-stopped.txt",
+        "/spoofed-missing.txt",
+        "/transfer.txt",
+      ],
+    });
+    expect(result).toMatchObject({ files: [{ path: "recovered.txt" }] });
+    const [, fields] = jest.mocked(phLogger.event).mock.calls.at(-1)!;
+    expect(fields).toMatchObject({
+      delivered_file_count: 1,
+      failed_file_count: 5,
+      failure_phase_counts: { file_metadata: 4, transfer: 1 },
+      metadata_failure_diagnostic_version: 1,
+    });
+    // The missing first candidate of stopped.txt and recovered.txt add nothing.
+    expect(fields?.metadata_failure_reason_counts).toEqual({
+      cloud_sandbox_not_running: 1,
+      cloud_file_missing: 1,
+      unclassified: 2,
+    });
+    expect(JSON.stringify(fields)).not.toMatch(
+      /PRIVATE|home\/user|secret|stopped|recovered|missing\.txt|spoofed|transfer\.txt/,
+    );
+  });
+
+  it("keeps Desktop metadata failures out of the Cloud reasons", async () => {
+    const context = makeContext();
+    jest.mocked(context.sandboxManager.getSandbox).mockResolvedValue({
+      sandbox: {
+        sandboxKind: "centrifugo",
+        getConnectionInfo: () => ({ isDesktop: true }),
+      },
+    } as never);
+    jest
+      .mocked(context.sandboxManager.getSandboxInfo)
+      .mockReturnValue({ type: "desktop" });
+    mockUploadSandboxFileToConvex.mockImplementation(async (args) => {
+      args.onPhase?.("file_metadata");
+      if (args.fullPath === "/native.txt") {
+        args.onNativeStatFailure?.("file_missing");
+      }
+      if (args.fullPath === "/stopped.txt") {
+        throw new SandboxNotRunningError("PRIVATE stopped");
+      }
+      throw new SandboxFileNotFoundError("PRIVATE missing");
+    });
+    await runTool(createGetTerminalFiles(context), {
+      files: ["/native.txt", "/command.txt", "/stopped.txt"],
+    });
+    const [, fields] = jest.mocked(phLogger.event).mock.calls.at(-1)!;
+    expect(fields?.metadata_failure_reason_counts).toEqual({
+      native_file_missing: 1,
+      unclassified: 2,
+    });
   });
 
   it("reports setup failures for every requested file without invoking uploads", async () => {
