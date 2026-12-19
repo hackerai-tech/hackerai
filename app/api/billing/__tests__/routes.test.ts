@@ -295,12 +295,14 @@ describe("billing API routes", () => {
     expect(response.headers.get("Vary")).toBe("Cookie");
   });
 
-  it("never caches active payment recovery states", async () => {
+  it.each([
+    { subscriptionStatus: "past_due", renewalPaymentRequired: true },
+    { subscriptionStatus: "active", upgradeLookupUnavailable: true },
+  ])("never caches unresolved billing status %j", async (billing) => {
     mockGetSubscriptionCancellationStatus.mockResolvedValue({
       hasActiveSubscription: true,
       cancelAtPeriodEnd: false,
-      subscriptionStatus: "past_due",
-      renewalPaymentRequired: true,
+      ...billing,
     } as never);
     const { GET } = await import("../subscription-status/route");
 

@@ -8,6 +8,7 @@ import type {
   GetRetentionOffersInput,
   KeepSubscriptionResult,
   PauseSubscriptionInput,
+  PendingUltraUpgrade,
   PauseSubscriptionResult,
   ResumeSubscriptionResult,
   RetentionOffers,
@@ -44,6 +45,41 @@ export function invalidateSubscriptionStatusCache(
     ttlMs > 0
       ? Math.max(subscriptionStatusCacheBypassUntil, Date.now() + ttlMs)
       : 0;
+}
+
+/** Holds only an expiry time: no account, invoice, or URL is ever stored. */
+const STATUS_DIRTY_KEY = "hackerai:billing-status-dirty";
+const STATUS_DIRTY_TTL_MS = 10 * 60_000;
+/** Mounted billing hooks drop their focus throttle for the next return. */
+export const BILLING_STATUS_DIRTY_EVENT = "hackerai:billing-status-dirty";
+
+/**
+ * Call before leaving for Stripe or opening it in the system browser, so a
+ * return by Back, reload, or Desktop focus re-reads status past the HTTP cache.
+ */
+export function markSubscriptionStatusDirty(): void {
+  invalidateSubscriptionStatusCache();
+  try {
+    window.sessionStorage.setItem(
+      STATUS_DIRTY_KEY,
+      String(Date.now() + STATUS_DIRTY_TTL_MS),
+    );
+  } catch {}
+  window.dispatchEvent(new Event(BILLING_STATUS_DIRTY_EVENT));
+}
+
+/** One-shot: a reload after the handoff reads fresh status once, then caches. */
+function consumeSubscriptionStatusDirtyHint(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const until = Number(window.sessionStorage.getItem(STATUS_DIRTY_KEY));
+    window.sessionStorage.removeItem(STATUS_DIRTY_KEY);
+    if (!(until > Date.now())) return false;
+  } catch {
+    return false;
+  }
+  invalidateSubscriptionStatusCache();
+  return true;
 }
 
 function billingRequestSignal(
@@ -134,7 +170,9 @@ export async function getSubscriptionCancellationStatus(options?: {
   fresh?: boolean;
 }): Promise<SubscriptionCancellationStatus> {
   const forceFresh =
-    Boolean(options?.fresh) || Date.now() < subscriptionStatusCacheBypassUntil;
+    consumeSubscriptionStatusDirtyHint() ||
+    Boolean(options?.fresh) ||
+    Date.now() < subscriptionStatusCacheBypassUntil;
   const path = forceFresh
     ? "/api/billing/subscription-status?fresh=1"
     : "/api/billing/subscription-status";
@@ -170,6 +208,29 @@ export async function openRenewalInvoice(): Promise<string> {
   if (typeof url !== "string" || !url)
     throw new Error("Failed to open invoice payment page");
   return url;
+}
+
+/**
+ * Reopens the existing Ultra upgrade invoice; never creates or confirms a new
+ * upgrade. A 409 means the offer is stale and must not be retried as-is.
+ */
+export async function resumePendingUltraUpgrade(
+  offer: PendingUltraUpgrade,
+): Promise<string> {
+  const result = await billingFetchJson<{
+    requiresPayment?: unknown;
+    invoiceUrl?: unknown;
+  }>("/api/subscription-details", {
+    method: "POST",
+    body: JSON.stringify({ plan: offer.plan, resumeUltra: offer }),
+  });
+  if (
+    result.requiresPayment !== true ||
+    typeof result.invoiceUrl !== "string" ||
+    !result.invoiceUrl
+  )
+    throw new Error("Failed to open the upgrade invoice");
+  return result.invoiceUrl;
 }
 
 export async function keepSubscription(): Promise<KeepSubscriptionResult> {

@@ -19,6 +19,7 @@ import {
   getRecentCheckoutNavigation,
   rememberCheckoutNavigation,
 } from "@/lib/billing/checkout-navigation-guard";
+import { markSubscriptionStatusDirty } from "@/lib/billing/client";
 import { openSubscriptionCheckout } from "./useTauri";
 
 // Keep a tab's upgrade ownership across pricing dialog remounts. Server routes
@@ -330,6 +331,7 @@ export const useUpgrade = () => {
           navigationStarted = true;
         } else if (result.invoiceUrl) {
           // Payment failed, open hosted invoice payment page (system browser on Desktop)
+          markSubscriptionStatusDirty();
           const openedInBrowser = await openSubscriptionCheckout(
             result.invoiceUrl,
             {

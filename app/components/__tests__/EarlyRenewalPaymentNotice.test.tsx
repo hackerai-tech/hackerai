@@ -6,6 +6,7 @@ import { EarlyRenewalPaymentNotice } from "../EarlyRenewalPaymentNotice";
 import { BlockedChatBillingRecovery } from "../BlockedChatBillingRecovery";
 import {
   getSubscriptionCancellationStatus,
+  markSubscriptionStatusDirty,
   redirectToBillingPortal,
 } from "@/lib/billing/client";
 import {
@@ -369,6 +370,154 @@ it("hides immediately even when session storage rejects writes", async () => {
   } finally {
     setItem.mockRestore();
   }
+});
+
+describe("pending Ultra upgrade", () => {
+  // Synthetic healthy Pro+ subscription with an unpaid Ultra upgrade invoice.
+  const pendingUltra: SubscriptionCancellationStatus = {
+    hasActiveSubscription: true,
+    cancelAtPeriodEnd: false,
+    subscriptionStatus: "active",
+    pendingUltraUpgrade: {
+      fromTier: "pro-plus",
+      invoiceId: "in_synthetic_ultra",
+      plan: "ultra-monthly-plan",
+      amountRemaining: 14000,
+      expiresAt: Date.now() + 23 * 60 * 60_000,
+      action: "authenticate",
+    },
+  };
+  const ultraNotice = () => screen.queryByTestId("ultra-upgrade-notice");
+
+  beforeEach(() => {
+    mockSubscription = "pro-plus";
+    statusMock.mockResolvedValue(pendingUltra);
+  });
+
+  it("shows from the shared lookup even while quota pressure suppresses renewal notices", async () => {
+    setup(notice({ suppressed: true }));
+    expect(await screen.findByTestId("ultra-upgrade-notice")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Verify on Stripe" }),
+    ).toBeEnabled();
+    expect(statusMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("honors in-flight chat work", async () => {
+    setup(notice({ actionDisabled: true }));
+    expect(
+      await screen.findByRole("button", { name: "Verify on Stripe" }),
+    ).toBeDisabled();
+  });
+
+  it("yields to an unpaid renewal", async () => {
+    statusMock.mockResolvedValue({
+      ...failedRenewal,
+      ...pendingUltra,
+      subscriptionStatus: "past_due",
+    });
+    setup();
+    expect(
+      await screen.findByTestId("renewal-payment-notice"),
+    ).toBeInTheDocument();
+    expect(ultraNotice()).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["free", undefined],
+    ["ultra", undefined],
+    ["team", "admin"],
+  ])("is not shown on a %s plan", async (plan, role) => {
+    mockSubscription = plan;
+    if (role) mockAuth = { ...mockAuth, role };
+    setup();
+    await act(async () => {});
+    expect(ultraNotice()).not.toBeInTheDocument();
+  });
+
+  it("stays hidden for that invoice once dismissed, but shows a new one", async () => {
+    const view = setup();
+    await userEvent.click(
+      await screen.findByRole("button", {
+        name: "Hide Ultra upgrade payment notice",
+      }),
+    );
+    expect(ultraNotice()).not.toBeInTheDocument();
+    view.unmount();
+
+    setup();
+    await waitFor(() => expect(statusMock).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(ultraNotice()).not.toBeInTheDocument();
+
+    view.unmount();
+    statusMock.mockResolvedValue({
+      ...pendingUltra,
+      pendingUltraUpgrade: {
+        ...pendingUltra.pendingUltraUpgrade!,
+        invoiceId: "in_synthetic_ultra_next",
+      },
+    });
+    setup();
+    expect(await screen.findByTestId("ultra-upgrade-notice")).toBeVisible();
+  });
+
+  it("never shows the previous account's offer after switching accounts", async () => {
+    const view = setup();
+    await screen.findByTestId("ultra-upgrade-notice");
+    statusMock.mockReturnValue(new Promise(() => {}));
+    mockAuth = {
+      user: { id: "user_b" },
+      organizationId: "org_b",
+      loading: false,
+    };
+    view.rerender(
+      <SWRConfig value={{ provider: () => new Map() }}>{notice({})}</SWRConfig>,
+    );
+    expect(ultraNotice()).not.toBeInTheDocument();
+  });
+
+  it("rechecks fresh on the first return after leaving for Stripe", async () => {
+    setup();
+    await screen.findByTestId("ultra-upgrade-notice");
+    expect(statusMock).toHaveBeenCalledTimes(1);
+    // An ordinary refocus inside the active interval reuses the result.
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await act(async () => {});
+    expect(statusMock).toHaveBeenCalledTimes(1);
+
+    act(() => markSubscriptionStatusDirty());
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(statusMock).toHaveBeenCalledTimes(2));
+    expect(statusMock).toHaveBeenLastCalledWith({ fresh: true });
+  });
+
+  it("withdraws a stale offer and rechecks billing", async () => {
+    const fetchStale = jest.fn(async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({ error: "This plan change is no longer available." }),
+    }));
+    global.fetch = fetchStale as unknown as typeof fetch;
+    try {
+      setup();
+      await userEvent.click(
+        await screen.findByRole("button", { name: "Verify on Stripe" }),
+      );
+      await waitFor(() => expect(statusMock).toHaveBeenCalledTimes(2));
+      expect(statusMock).toHaveBeenLastCalledWith({ fresh: true });
+      // The same invoice stays withdrawn on this page even if still reported.
+      await act(async () => {});
+      expect(ultraNotice()).not.toBeInTheDocument();
+      expect(fetchStale).toHaveBeenCalledTimes(1);
+    } finally {
+      global.fetch = unavailableFetch as unknown as typeof fetch;
+    }
+  });
 });
 
 it("records one exposure once analytics is ready, even if it rendered first", async () => {

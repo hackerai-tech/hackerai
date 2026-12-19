@@ -5,6 +5,7 @@ import { useLatestRef } from "@/app/hooks/useLatestRef";
 import type { SubscriptionCancellationStatus } from "@/lib/billing/api-types";
 import {
   BillingRequestError,
+  BILLING_STATUS_DIRTY_EVENT,
   getSubscriptionCancellationStatus,
 } from "@/lib/billing/client";
 
@@ -29,7 +30,13 @@ function isConfirmedHealthyBillingStatus(
   error: unknown,
 ): boolean {
   return (
-    status !== undefined && !error && !hasActiveBillingRecoveryIssue(status)
+    status !== undefined &&
+    !error &&
+    !hasActiveBillingRecoveryIssue(status) &&
+    // A pending upgrade invoice, or a failed lookup for one, refreshes on the
+    // active-issue interval.
+    !status.pendingUltraUpgrade &&
+    !status.upgradeLookupUnavailable
   );
 }
 
@@ -243,9 +250,24 @@ export function useChatBillingRecoveryStatus(
     if (dataRef.current !== undefined) {
       maybeRevalidate();
     }
+    // Leaving for Stripe: the next return (focus, or Back restoring this page
+    // from the back/forward cache) rechecks fresh instead of waiting.
+    const onDirty = () => {
+      getScopeTimestampMap(cache).delete(trackingKey);
+      getFreshBypassSet(cache).add(trackingKey);
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) maybeRevalidate();
+    };
 
     window.addEventListener("focus", maybeRevalidate);
-    return () => window.removeEventListener("focus", maybeRevalidate);
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener(BILLING_STATUS_DIRTY_EVENT, onDirty);
+    return () => {
+      window.removeEventListener("focus", maybeRevalidate);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener(BILLING_STATUS_DIRTY_EVENT, onDirty);
+    };
   }, [cache, dataRef, errorRef, minIntervalMs, mutateRef, trackingKey]);
 
   return {

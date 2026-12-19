@@ -18,7 +18,19 @@ export type SubscriptionPauseStatusSummary = {
   resumeAt: number;
 };
 
+/** Display only. The server rechecks the current pending update before redirecting. */
+export type PendingUltraUpgrade = {
+  fromTier: "pro" | "pro-plus";
+  invoiceId: string;
+  plan: "ultra-monthly-plan" | "ultra-yearly-plan";
+  amountRemaining: number; // USD cents
+  expiresAt: number; // milliseconds
+  action: "authenticate" | "retry_authentication" | "payment_method";
+};
+
 export type SubscriptionCancellationStatus = {
+  pendingUltraUpgrade?: PendingUltraUpgrade;
+  upgradeLookupUnavailable?: boolean;
   /** Present for former subscribers too; billing management must remain available. */
   billingAccountAvailable?: boolean;
   /** New checkout is blocked by the existing canceled-renewal safety guard. */
