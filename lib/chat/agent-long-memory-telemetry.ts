@@ -16,7 +16,9 @@ import type {
 
 const MEMORY_GROWTH_CHECKPOINT_BYTES = 32 * 1024 * 1024;
 const CHECKPOINT_INTERVAL_MS = 10 * 60 * 1000;
-const PERIODIC_CHECKPOINT_INTERVAL_MS = 2 * 60 * 1000;
+// Keep the last quiet sample close enough to a worker kill to identify the
+// active phase and cgroup pressure without waiting for another provider event.
+const PERIODIC_CHECKPOINT_INTERVAL_MS = 30 * 1000;
 const MEMORY_SAMPLE_INTERVAL_MS = 10 * 1000;
 
 type MemorySnapshot = {
