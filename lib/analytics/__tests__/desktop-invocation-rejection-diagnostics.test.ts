@@ -4098,6 +4098,158 @@ describe("stream fence origin", () => {
       }
       expect(read).not.toHaveBeenCalled();
     });
+
+    const countKey = "desktop_stream_fence_resume_count_v1";
+    const resumed = {
+      version: 2,
+      path: "unexpected_resume",
+      resumeCount: "zero",
+    };
+
+    it.each(["zero", "multiple"])(
+      "keeps the v1 path beside the closed v2 %s resume count",
+      (resumeCount) => {
+        const parsed = parseNativeStreamFenceRejection({
+          ...launchError,
+          streamFenceUnprovenLaunch: { ...resumed, resumeCount },
+        });
+        expect(parsed).toEqual({
+          message: STOP_UNCONFIRMED,
+          origin: "owner_process_error",
+          processErrorSource: "unproven_launch",
+          unprovenLaunchPath: "unexpected_resume",
+          unprovenLaunchResumeCount: resumeCount,
+        });
+        const fence = desktopStreamFenceDiagnostic(
+          authorizedUnknown,
+          stopUnconfirmed,
+          parsed!.origin,
+        );
+        const projected = desktopStreamFenceProcessErrorSourceDiagnostic(
+          fence,
+          parsed!.processErrorSource,
+          parsed!.unprovenLaunchPath,
+          parsed!.unprovenLaunchResumeCount,
+        );
+        expect(projected).toEqual({
+          [sourceKey]: "unproven_launch",
+          [launchKey]: "unexpected_resume",
+          [countKey]: resumeCount,
+        });
+        expect(
+          readDesktopStreamFenceProcessErrorSourceDiagnostic(
+            { ...processErrorGroup, ...projected },
+            fence,
+            true,
+          ),
+        ).toEqual(projected);
+      },
+    );
+
+    it("drops a malformed v2 receipt whole and a v1 receipt never carries a count", () => {
+      const read = jest.fn(() => "zero");
+      for (const receipt of [
+        { ...resumed, resumeCount: 0 },
+        { ...resumed, resumeCount: 2 },
+        { ...resumed, resumeCount: "one" },
+        { ...resumed, path: "cleanup_unconfirmed" },
+        { ...resumed, version: 1 },
+        { ...resumed, version: 3 },
+        { version: 2, path: "unexpected_resume" },
+        { ...resumed, extra: "PRIVATE" },
+        Object.create(resumed),
+        Object.defineProperty(
+          { version: 2, path: "unexpected_resume" },
+          "resumeCount",
+          { get: read, enumerable: true },
+        ),
+      ])
+        expect(
+          parseNativeStreamFenceRejection({
+            ...launchError,
+            streamFenceUnprovenLaunch: receipt,
+          }),
+        ).toEqual({
+          message: STOP_UNCONFIRMED,
+          origin: "owner_process_error",
+          processErrorSource: "unproven_launch",
+        });
+      expect(read).not.toHaveBeenCalled();
+      expect(parseNativeStreamFenceRejection(launchError)).toEqual({
+        message: STOP_UNCONFIRMED,
+        origin: "owner_process_error",
+        processErrorSource: "unproven_launch",
+        unprovenLaunchPath: "unexpected_resume",
+      });
+      // The v2 count needs the same source and origin as its path.
+      expect(
+        parseNativeStreamFenceRejection(
+          switching(
+            { ...launchError, streamFenceUnprovenLaunch: resumed },
+            "streamFenceUnprovenLaunch",
+            "streamFenceProcessErrorSource",
+            { version: 1, source: "process_error_cleanup" },
+          ),
+        ),
+      ).not.toHaveProperty("unprovenLaunchResumeCount");
+    });
+
+    it("reads the resume count only beside an unchanged unexpected resume path", () => {
+      const fence = desktopStreamFenceDiagnostic(
+        authorizedUnknown,
+        stopUnconfirmed,
+        "owner_process_error",
+      );
+      const bag = {
+        ...processErrorGroup,
+        [sourceKey]: "unproven_launch",
+        [launchKey]: "unexpected_resume",
+        [countKey]: "multiple",
+      };
+      const read = (source: unknown) =>
+        readDesktopStreamFenceProcessErrorSourceDiagnostic(source, fence, true);
+      const pathOnly = {
+        [sourceKey]: "unproven_launch",
+        [launchKey]: "unexpected_resume",
+      };
+      expect(read({ ...bag, [countKey]: "PRIVATE" })).toEqual(pathOnly);
+      expect(read({ ...bag, [countKey]: 2 })).toEqual(pathOnly);
+      expect(read({ ...bag, [launchKey]: "cleanup_unconfirmed" })).toEqual({
+        [sourceKey]: "unproven_launch",
+        [launchKey]: "cleanup_unconfirmed",
+      });
+      expect(read({ ...bag, [launchKey]: undefined })).toEqual({
+        [sourceKey]: "unproven_launch",
+      });
+      expect(read({ ...bag, [sourceKey]: "process_error_cleanup" })).toEqual({
+        [sourceKey]: "process_error_cleanup",
+      });
+      expect(
+        read(switching(bag, countKey, sourceKey, "process_error_cleanup")),
+      ).toEqual({ [sourceKey]: "unproven_launch" });
+      expect(
+        read(switching(bag, countKey, launchKey, "cleanup_unconfirmed")),
+      ).toEqual({ [sourceKey]: "unproven_launch" });
+      const getter = jest.fn(() => "zero");
+      expect(
+        read(
+          Object.defineProperty({ ...bag }, countKey, {
+            enumerable: true,
+            get: getter,
+          }),
+        ),
+      ).toEqual(pathOnly);
+      expect(getter).not.toHaveBeenCalled();
+      expect(
+        desktopStreamFenceProcessErrorSourceDiagnostic(
+          fence,
+          "unproven_launch",
+          "cleanup_unconfirmed",
+          "zero",
+        ),
+      ).not.toHaveProperty(countKey);
+    });
+
     it("requires the same unproven launch source and origin after reading the path", () => {
       const other = { version: 1, source: "process_error_cleanup" };
       const timeout = { version: 1, origin: "owner_timeout" };

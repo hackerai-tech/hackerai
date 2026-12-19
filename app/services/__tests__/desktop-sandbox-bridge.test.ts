@@ -15715,6 +15715,105 @@ describe("native authorization send receipt", () => {
         },
       );
 
+      const countKey = "desktop_stream_fence_resume_count_v1";
+      // [os, receipt, path kept, count kept]
+      it.each<["windows" | "darwin", unknown, string | null, string | null]>([
+        [
+          "windows",
+          { version: 2, path: "unexpected_resume", resumeCount: "zero" },
+          "unexpected_resume",
+          "zero",
+        ],
+        [
+          "windows",
+          { version: 2, path: "unexpected_resume", resumeCount: "multiple" },
+          "unexpected_resume",
+          "multiple",
+        ],
+        [
+          "darwin",
+          { version: 2, path: "unexpected_resume", resumeCount: "zero" },
+          null,
+          null,
+        ],
+        [
+          "windows",
+          { version: 2, path: "unexpected_resume", resumeCount: 2 },
+          null,
+          null,
+        ],
+        [
+          "windows",
+          { version: 2, path: "cleanup_unconfirmed", resumeCount: "zero" },
+          null,
+          null,
+        ],
+        [
+          "windows",
+          { version: 1, path: "unexpected_resume", resumeCount: "zero" },
+          null,
+          null,
+        ],
+      ])(
+        "projects the v2 resume count only on Windows (%s, %j)",
+        async (nativeOs, receipt, path, count) => {
+          const { calls, replies } = await run(
+            () =>
+              Promise.reject({
+                ...fenced(processError),
+                streamFenceProcessErrorSource: {
+                  version: 1,
+                  source: "unproven_launch",
+                },
+                streamFenceUnprovenLaunch: receipt,
+              }),
+            { version: "0.0.110", nativeOs },
+          );
+          expect(calls[0].includeStreamFenceResumeCount).toBe(
+            nativeOs === "windows" ? true : undefined,
+          );
+          expect(calls[0].message).not.toHaveProperty(
+            "includeStreamFenceResumeCount",
+          );
+          expect(sequencedFrames(replies[0])).toEqual([
+            expect.objectContaining({
+              type: "error",
+              message: stopUnconfirmed,
+            }),
+          ]);
+          const [final] = finals();
+          // The source always survives a malformed launch receipt.
+          expect(final.properties).toMatchObject({
+            ...processErrorGroup,
+            [sourceKey]: "unproven_launch",
+          });
+          const sanitize = (override: Record<string, unknown>) =>
+            sanitizeDesktopAckEvent({
+              ...final,
+              properties: { ...final.properties, ...override },
+            }).properties;
+          const kept = sanitize({});
+          for (const properties of [final.properties, kept]) {
+            expect(properties?.[launchKey]).toBe(path ?? undefined);
+            expect(properties?.[countKey]).toBe(count ?? undefined);
+          }
+          if (count) {
+            for (const override of [
+              { terminalAcknowledged: false },
+              { [sourceKey]: "process_error_cleanup" },
+              { [launchKey]: "cleanup_unconfirmed" },
+              { [launchKey]: undefined },
+              { [countKey]: "PRIVATE" },
+              { [countKey]: 2 },
+            ])
+              expect(sanitize(override)).not.toHaveProperty(countKey);
+            // A malformed count drops alone.
+            expect(sanitize({ [countKey]: "PRIVATE" })?.[launchKey]).toBe(path);
+          }
+          expect(JSON.stringify([final, kept])).not.toContain("PRIVATE");
+        },
+      );
+
       const sourceGetter = () => {
         const hostile = { ...fenced(processError) } as Record<string, unknown>;
         Object.defineProperty(hostile, "streamFenceProcessErrorSource", {

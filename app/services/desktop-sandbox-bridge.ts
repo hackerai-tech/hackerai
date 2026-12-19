@@ -101,6 +101,7 @@ import {
   type DesktopStreamFenceOrigin,
   type DesktopStreamFenceProcessErrorSource,
   type DesktopStreamFenceUnprovenLaunchPath,
+  type DesktopStreamFenceResumeCount,
   type DesktopStreamFenceStopRequestSource,
   type DesktopStreamFenceWindowsLeaderState,
   type NativeStreamFenceDarwinStop,
@@ -3413,6 +3414,7 @@ export class DesktopSandboxBridge {
     let windowsLeaderState: DesktopStreamFenceWindowsLeaderState | null = null;
     let processErrorSource: DesktopStreamFenceProcessErrorSource | null = null;
     let unprovenLaunchPath: DesktopStreamFenceUnprovenLaunchPath | undefined;
+    let unprovenLaunchResumeCount: DesktopStreamFenceResumeCount | undefined;
     let sendReceipt: NativeAuthorizationSendReceipt | null = null;
     let sendCause: NativeAuthorizationSendCause | null = null;
     let sendTransport: NativeAuthorizationSendTransport | null = null;
@@ -3520,6 +3522,7 @@ export class DesktopSandboxBridge {
             streamFence,
             processErrorSource,
             unprovenLaunchPath,
+            unprovenLaunchResumeCount,
           );
         const rendererCancel =
           cancelAttempts &&
@@ -3906,6 +3909,8 @@ export class DesktopSandboxBridge {
                 includeStreamFenceStopRequestSource: true,
                 includeStreamFenceWindowsLeaderWait: true,
                 includeStreamFenceUnprovenLaunch: true,
+                // An older native app ignores it and keeps the v1 path.
+                includeStreamFenceResumeCount: true,
               }),
               // Only with the origin and cleanup opt-ins, and only to Darwin
               // Desktop. An older native app ignores it and keeps the cleanup.
@@ -3949,6 +3954,9 @@ export class DesktopSandboxBridge {
           processErrorSource = fenceRejection?.processErrorSource ?? null;
           unprovenLaunchPath = streamFenceWindowsOffered
             ? fenceRejection?.unprovenLaunchPath
+            : undefined;
+          unprovenLaunchResumeCount = streamFenceWindowsOffered
+            ? fenceRejection?.unprovenLaunchResumeCount
             : undefined;
           if (invocationTrace.adapter) {
             // One read of the message yields every class.
