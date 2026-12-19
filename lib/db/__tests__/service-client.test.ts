@@ -214,6 +214,56 @@ describe("bounded RPC failure diagnostics", () => {
     expect(JSON.stringify(diagnostics())).not.toContain("PRIVATE");
   });
 
+  it.each([
+    [
+      "localSandbox:listConnectionsForBackend",
+      "string stop",
+      "matched_non_error",
+    ],
+    [
+      "localSandbox:resolveEnvironmentPreferenceForBackend",
+      "error stop",
+      "matched_error",
+    ],
+    [
+      "localSandbox:listConnectionsForBackend",
+      "same message race",
+      "different",
+    ],
+    ["localSandbox:listConnectionsForBackend", "no stop", "active"],
+    ["fixture:accept", "error stop", undefined],
+  ] as const)(
+    "compares the local lookup rejection before SDK wrapping (%s, %s)",
+    async (path, scenario, expected) => {
+      const controller = new AbortController();
+      const reason =
+        scenario === "string stop" ? "PRIVATE_STOP" : new Error("PRIVATE_STOP");
+      const failure =
+        scenario === "same message race" ? new Error("PRIVATE_STOP") : reason;
+      globalThis.fetch = jest.fn(async () => {
+        if (scenario !== "no stop") controller.abort(reason);
+        throw failure;
+      });
+      const client = createServiceConvexClient(deployment, {
+        signal: controller.signal,
+      });
+      const lookup = client.query(makeFunctionReference<"query">(path), {
+        serviceKey: secret,
+      });
+      if (typeof failure === "string") {
+        await expect(lookup).rejects.toThrow("PRIVATE_STOP");
+      } else {
+        await expect(lookup).rejects.toBe(failure);
+      }
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      expect(diagnostics()).toHaveLength(1);
+      expect(diagnostics()[0].local_lookup_transport_abort_v1).toBe(expected);
+      expect(JSON.stringify(diagnostics())).not.toMatch(
+        /PRIVATE|synthetic-credential/,
+      );
+    },
+  );
+
   it("attributes a real SDK failure while preserving signed arguments and redacted errors", async () => {
     let wire: Record<string, unknown> | undefined;
     globalThis.fetch = jest.fn(async (_input, init) => {
