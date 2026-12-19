@@ -15243,7 +15243,7 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
-    describe("Windows upload connect", () => {
+    describe("Windows file upload failures", () => {
       const url =
         "https://storage.example.com/private-key?X-Amz-Signature=secret";
       const refused =
@@ -15378,6 +15378,82 @@ describe("CentrifugoSandbox", () => {
         ["exit 26", { exitCode: 26 }, { ...curlEvent, exit_code: 26 }],
       ])("adds no connect fields for %s", async (_, options, expected) => {
         const { error, event } = await failUpload(refused, options);
+        expect(event).toEqual(expected);
+        expect(error).toMatchObject({ exitCode: expected.exit_code });
+      });
+
+      const forbidden = "curl: (22) The requested URL returned error: 403\r\n";
+      const forbiddenEvent = {
+        ...curlEvent,
+        upload_reported_http_status: 403,
+        exit_code: 22,
+      };
+
+      it.each([
+        ["bash", false, "windows_bash_curl"],
+        ["cmd", true, "windows_cmd_curl"],
+      ])(
+        "labels a Desktop Windows %s curl 403 without a storage diagnostic and keeps the failure",
+        async (_, cmd, route) => {
+          const { error, serialized, event } = await failUpload(forbidden, {
+            cmd,
+            exitCode: 22,
+          });
+          const local = await failUpload(forbidden, {
+            cmd,
+            exitCode: 22,
+            desktop: false,
+          });
+
+          expect(event).toEqual({
+            ...forbiddenEvent,
+            desktop_upload_exit_route_v1: route,
+          });
+          expect(local.event).toEqual({
+            ...forbiddenEvent,
+            sandbox_type: "local",
+          });
+          expect(error).toBeInstanceOf(Error);
+          expect(error).toMatchObject({
+            message: local.error.message,
+            exitCode: 22,
+          });
+          expect(serialized).not.toMatch(
+            /private|secret|example|Amz|requested/,
+          );
+        },
+      );
+
+      it.each([
+        [
+          "POSIX",
+          forbidden,
+          { platform: "linux" },
+          { ...forbiddenEvent, platform: "posix" },
+        ],
+        [
+          "exit 26",
+          forbidden,
+          { exitCode: 26 },
+          { ...forbiddenEvent, exit_code: 26 },
+        ],
+        [
+          "status 404",
+          "curl: (22) The requested URL returned error: 404\r\n",
+          {},
+          { ...forbiddenEvent, upload_reported_http_status: 404 },
+        ],
+        [
+          "a storage diagnostic",
+          `${forbidden}__HACKERAI_UPLOAD_STORAGE_CODE__:Unknown\r\n`,
+          {},
+          { ...forbiddenEvent, upload_storage_diagnostic_present: true },
+        ],
+      ])("adds no exit route for %s", async (_, stderr, options, expected) => {
+        const { error, event } = await failUpload(stderr, {
+          exitCode: 22,
+          ...options,
+        });
         expect(event).toEqual(expected);
         expect(error).toMatchObject({ exitCode: expected.exit_code });
       });
