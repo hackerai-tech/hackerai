@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import {
   morphBypassActive,
   recordFlashTimeoutRecovery,
+  recordFlashStartWait,
   recordSlowMorph,
 } from "../../lib/ai/flash-provider-health";
 
@@ -82,6 +83,7 @@ it("rejects stale clusters, over-wide windows, duplicate users and future timest
   for (const [env, offsets] of [
     ["stale", [90_000, 80_000, 61_000]],
     ["wide", [130_000, 50_000, 10_000]],
+    ["skew-wide", [118_000, 1_000, -4_000]],
     ["future", [20_000, 10_000, -30_000]],
   ] as const) {
     for (const [n, age] of offsets.entries()) {
@@ -91,6 +93,19 @@ it("rejects stale clusters, over-wide windows, duplicate users and future timest
   for (const user of ["a", "a", "b", "a"]) {
     expect(await recordSlowMorph("duplicates", user, Date.now())).toBe(false);
   }
+});
+
+it("tolerates small clock skew without extending the bypass past five minutes", async () => {
+  const now = Date.now();
+  expect(await recordSlowMorph("skew", "a", now - 115_000)).toBe(false);
+  expect(await recordSlowMorph("skew", "b", now - 1_000)).toBe(false);
+  expect(await recordSlowMorph("skew", "c", now + 4_000)).toBe(true);
+  const expiry = await mockCommand(
+    "PEXPIRETIME",
+    "flash_morph:v1:{skew}:until",
+  );
+  expect(expiry).toBeGreaterThanOrEqual(now + 300_000);
+  expect(expiry).toBeLessThanOrEqual(Date.now() + 300_000);
 });
 
 it("finds an out-of-order cluster even with a newer unrelated observation", async () => {
@@ -110,6 +125,10 @@ it("elects a single shadow opening without consuming or enabling a live bypass",
   const now = Date.now();
   await recordSlowMorph("same", "a", now);
   await recordSlowMorph("same", "b", now);
+  expect(await recordFlashStartWait("same", "c", now)).toBe(false);
+  expect(await recordFlashStartWait("same", "d", now)).toBe(false);
+  expect(await recordFlashStartWait("same", "e", now)).toBe(true);
+  expect(await morphBypassActive("same")).toBe(false);
   const votes = await Promise.all(
     Array.from({ length: 8 }, (_, n) =>
       recordFlashTimeoutRecovery("same", String(n), now),

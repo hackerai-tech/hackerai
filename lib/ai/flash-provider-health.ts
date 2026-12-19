@@ -15,7 +15,7 @@ end
 -- A user's newer signal must not overwrite one in an earlier cluster.
 -- Bound both memory and work per call during a burst of repeated starts.
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', cutoff)
-redis.call('ZADD', KEYS[1], 'NX', math.min(now, observed), ARGV[1] .. ':' .. ARGV[2])
+redis.call('ZADD', KEYS[1], 'NX', observed, ARGV[1] .. ':' .. ARGV[2])
 redis.call('ZREMRANGEBYRANK', KEYS[1], 0, -257)
 redis.call('PEXPIRE', KEYS[1], window + grace)
 local events = redis.call('ZRANGE', KEYS[1], 0, -1, 'WITHSCORES')
@@ -32,7 +32,8 @@ for right = 1, #events, 2 do
   local user = string.match(events[right], '^[^:]+')
   counts[user] = (counts[user] or 0) + 1
   if counts[user] == 1 then distinct = distinct + 1 end
-  if distinct >= 3 and at >= now - grace then expires = at + 300000 end
+  -- Tolerate clock skew only for expiry. Never shorten the measured span.
+  if distinct >= 3 and at >= now - grace then expires = math.min(now, at) + 300000 end
 end
 if not expires then return 0 end
 redis.call('SET', KEYS[2], expires, 'PXAT', expires)
@@ -59,8 +60,20 @@ export async function recordSlowMorph(
   return recordCluster(livePrefix(environment), userId, observed);
 }
 
-// A quick backup after a timeout is a route-level observation. Dispatch
-// never consults these keys, even if the shadow detector reaches quorum.
+// Waiting for output and recovering on a fast backup are separate signals.
+// Dispatch never consults either key, even if a shadow reaches quorum.
+export async function recordFlashStartWait(
+  environment: string,
+  userId: string,
+  observed: number,
+) {
+  return recordCluster(
+    `flash_wait_shadow:v1:{${environment}}`,
+    userId,
+    observed,
+  );
+}
+
 export async function recordFlashTimeoutRecovery(
   environment: string,
   userId: string,
