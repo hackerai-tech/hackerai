@@ -4017,6 +4017,7 @@ describe("createAgentStream repeated compaction", () => {
 
     afterEach(() => {
       warn.mockRestore();
+      mockPruneModelMessages.mockReset();
     });
 
     it("bounds one failed compaction for annotation growth that cannot fit and explains the guard", async () => {
@@ -4357,6 +4358,100 @@ describe("createAgentStream repeated compaction", () => {
       } finally {
         mockPruneModelMessages.mockReset();
       }
+    });
+
+    it("does not grant startup projection authority to Ask", async () => {
+      const original = [
+        uiMessage(
+          "old",
+          `OLD_CONTEXT${" ordinary".repeat(threshold + 10_000)}`,
+        ),
+        uiMessage("new", "Continue"),
+      ];
+      mockPruneModelMessages.mockReturnValue({
+        messages: [{ role: "user", content: "Recent context" }],
+        prunedCount: 1,
+      });
+      const state = initAgentStreamState(original, {
+        usedTokens: 100,
+        maxTokens: MAX_TOKENS_FREE,
+      });
+      const stream = (await createAgentStream(
+        "ask-model-free",
+        createTestStreamContext({
+          mode: "ask",
+          subscription: "free",
+          trackedProvider: {
+            languageModel: () => ({ modelId: "ask-model-free" }),
+          },
+          usageTracker: {},
+          ctxMaxTokens: MAX_TOKENS_FREE,
+          summarizationTracker: {
+            hasSummarized: false,
+            summarizationCount: 0,
+          },
+        }) as any,
+        state,
+      )) as any;
+
+      await stream.prepareStep({
+        steps: [],
+        stepNumber: 0,
+        messages: stream.messages,
+      });
+
+      expect(mockRunSummarizationStep).toHaveBeenCalledTimes(1);
+      expect(mockRunSummarizationStep.mock.calls[0][0]).toMatchObject({
+        preparedInputTokens: undefined,
+        preparedInputTokensAuthoritative: false,
+      });
+    });
+
+    it("does not duplicate startup recovery or parent reminders", async () => {
+      const state = initAgentStreamState([uiMessage("initial", "Continue")], {
+        usedTokens: 100,
+        maxTokens: MAX_TOKENS_PAID,
+      });
+      state.pendingToolCycleRecovery = {
+        toolNames: ["run_terminal_cmd"],
+        repeatCount: 1,
+        cycleLength: 1,
+        confirmedNonExecution: true,
+        toolCallCount: 1,
+      };
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          tools: { wait_for_agents: {} },
+          usageTracker: {},
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+          subagentCompletionGate: {
+            getState: jest.fn(async () => ({
+              activeCount: 1,
+              unconsumedSubagentIds: [],
+            })),
+            markInjected: jest.fn(async () => undefined),
+            markConsumed: jest.fn(async () => undefined),
+          },
+        }) as any,
+        state,
+      )) as any;
+
+      const prepared = await stream.prepareStep({
+        steps: [],
+        stepNumber: 0,
+        messages: stream.messages,
+      });
+      const serialized = JSON.stringify(prepared.messages);
+
+      expect(serialized.match(/The same tool call was rejected/g)).toHaveLength(
+        1,
+      );
+      expect(
+        serialized.match(
+          /A delegated subagent is still active or has an unconsumed result/g,
+        ),
+      ).toHaveLength(1);
     });
 
     describe("paid Auto annotation growth", () => {

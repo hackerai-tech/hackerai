@@ -3661,6 +3661,7 @@ export async function createAgentStream(
             const projectedInputTokens =
               startupGateInputTokens ?? rollingProjectedInputTokens;
             const projectionAuthoritative =
+              routeAwareContext &&
               !historyEnabled &&
               projectedInputTokens !== undefined &&
               (projectedInputTokens > summarizationThreshold ||
@@ -4224,10 +4225,12 @@ export async function createAgentStream(
                 "recovery",
                 loopRecovery.nudge,
               )
-            : ([
-                ...updatedMessages,
-                { role: "user", content: loopRecovery.nudge },
-              ] as typeof updatedMessages);
+            : startupGateMessages === undefined
+              ? ([
+                  ...updatedMessages,
+                  { role: "user", content: loopRecovery.nudge },
+                ] as typeof updatedMessages)
+              : updatedMessages;
         } else if (historyEnabled && historyReplay.hasEvent("recovery")) {
           updatedMessages = historyReplay.append(
             updatedMessages as ModelMessage[],
@@ -4242,10 +4245,12 @@ export async function createAgentStream(
                 "parent",
                 parentGate.reminder,
               )
-            : ([
-                ...updatedMessages,
-                { role: "user", content: parentGate.reminder },
-              ] as typeof updatedMessages);
+            : startupGateMessages === undefined
+              ? ([
+                  ...updatedMessages,
+                  { role: "user", content: parentGate.reminder },
+                ] as typeof updatedMessages)
+              : updatedMessages;
         } else if (historyEnabled && historyReplay.hasEvent("parent")) {
           updatedMessages = historyReplay.append(
             updatedMessages as ModelMessage[],
