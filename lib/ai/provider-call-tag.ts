@@ -11,9 +11,12 @@ export const OPENROUTER_CALL_TAG_HEADERS = [
   "x-openrouter-trace-trace-id",
   "x-openrouter-trace-hacall",
 ] as const;
-export const INFERENCE_CALL_TAG_HEADERS = [
-  "x-inference-metadata-hacall",
-] as const;
+/**
+ * Inference.net does not keep `x-inference-metadata-*` on direct API records;
+ * it keeps the task header, so a record canceled before response headers can
+ * still be matched to exactly one attempt. Each attempt is its own task.
+ */
+export const INFERENCE_CALL_TAG_HEADERS = ["x-inference-task-id"] as const;
 
 export type ProviderCallTagObserver = (
   tag: string,

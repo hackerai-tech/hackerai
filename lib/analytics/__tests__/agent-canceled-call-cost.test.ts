@@ -10,6 +10,7 @@ import {
 import {
   canceledCallCostEventUuid,
   canceledInferenceCallCostEventUuid,
+  canceledInferenceCallTagCostEventUuid,
 } from "../agent-cancellation-usage";
 
 jest.mock("@/lib/db/actions", () => ({ logUsageRecord: jest.fn() }));
@@ -216,6 +217,77 @@ describe("direct Inference request", () => {
 
   it("accepts a well-formed request", () => {
     expect(isCanceledCallCostRecovery(inference)).toBe(true);
+  });
+
+  describe("canceled before response headers", () => {
+    const { inference_request_id: __, ...rest } = inference;
+    const tag = "0123456789abcdef0123456789abcdef";
+    const tagged: CanceledCallCostRecovery = {
+      ...rest,
+      inference_call_tag: tag,
+    };
+
+    it("records the cost of the one record carrying the call's task ID under its own identity", async () => {
+      jest.mocked(fetch).mockResolvedValueOnce(
+        page([
+          { ...record, id: "other", taskId: "default" },
+          { ...record, taskId: tag },
+        ]),
+      );
+      await expect(
+        collectCanceledCallCost(tagged, {
+          posthog,
+          attempt: 1,
+          finalAttempt: false,
+          requestedAt,
+        }),
+      ).resolves.toBe("recovered");
+      const uuid = canceledInferenceCallTagCostEventUuid(
+        tagged.trigger_run_id,
+        tag,
+      );
+      expect(capture.mock.calls[0][0]).toMatchObject({
+        uuid,
+        properties: {
+          recovery_source: "inference_call_tag",
+          canceled_call_provider_cost_dollars: 0.02,
+          usage_canceled_call_recovery_id: uuid,
+        },
+      });
+    });
+
+    it("records a record shape without task IDs as unavailable on the last attempt", async () => {
+      jest.mocked(fetch).mockResolvedValue(page([record]));
+      const collectTagged = (attempt: number, finalAttempt: boolean) =>
+        collectCanceledCallCost(tagged, {
+          posthog,
+          attempt,
+          finalAttempt,
+          requestedAt,
+        });
+      await expect(collectTagged(1, false)).rejects.toBeInstanceOf(
+        CanceledCallCostPending,
+      );
+      await expect(collectTagged(3, true)).resolves.toBe("unavailable");
+      expect(capture.mock.calls).toHaveLength(1);
+      expect(capture.mock.calls[0][0].properties).toMatchObject({
+        canceled_call_provider_cost_dollars: null,
+      });
+    });
+
+    it.each([
+      { inference_call_tag: "not-a-tag" },
+      { inference_sent_at: undefined },
+      // One target only: a tag never rides along with a provider ID.
+      { inference_request_id: inference.inference_request_id },
+      { generation_id: "gen-123-abc" },
+    ])("rejects a malformed recovery request %j", (change) => {
+      expect(isCanceledCallCostRecovery({ ...tagged, ...change })).toBe(false);
+    });
+
+    it("accepts a well-formed request", () => {
+      expect(isCanceledCallCostRecovery(tagged)).toBe(true);
+    });
   });
 });
 

@@ -1,3 +1,5 @@
+import { isProviderCallTag } from "@/lib/ai/provider-call-tag";
+
 /** Inference.net's `x-request-id`, which its inference records use as `id`. */
 export const isInferenceRequestId = (value: unknown): value is string =>
   typeof value === "string" &&
@@ -8,6 +10,12 @@ const MAX_RESPONSE_BYTES = 512 * 1024;
 // A retried or fallback request is sent after the adapter call starts.
 const WINDOW_BEFORE_MS = 5_000;
 const WINDOW_AFTER_MS = 20_000;
+
+/**
+ * Which record to read: the request ID the provider returned, or, for a call
+ * canceled before any response headers, the call tag we sent as its task ID.
+ */
+export type InferenceCallMatch = { requestId: string } | { callTag: string };
 
 export type InferenceCallCost =
   | { status: "found"; cost?: number }
@@ -61,13 +69,15 @@ function parseReply(text: string): unknown {
 
 /**
  * The cost Inference.net recorded for exactly one request, matched by its
- * request ID inside a narrow window around when it was sent. Only `id`,
- * `sentAt`, `status`, `isError` and `totalCost` are read; no request or
- * response bodies are requested, and nothing from the provider is logged.
- * A duplicate, a truncated page or any malformed field is `unavailable`.
+ * request ID (or its own task ID) inside a narrow window around when it was
+ * sent. Only `id`, `taskId`, `sentAt`, `status`, `isError` and `totalCost`
+ * are read; no request or response bodies are requested, and nothing from the
+ * provider is logged. A record matches only by its own field, never by the
+ * window alone. A duplicate, a truncated page or any malformed field is
+ * `unavailable`.
  */
 export async function fetchInferenceCallCost(
-  requestId: string,
+  match: InferenceCallMatch,
   sentAt: number,
   options: {
     apiKey?: string;
@@ -76,7 +86,15 @@ export async function fetchInferenceCallCost(
   } = {},
 ): Promise<InferenceCallCost> {
   const apiKey = options.apiKey ?? process.env.INFERENCE_API_KEY?.trim();
-  if (!apiKey || !isInferenceRequestId(requestId) || !Number.isFinite(sentAt))
+  const [field, value, valid] =
+    "requestId" in match
+      ? ([
+          "id",
+          match.requestId,
+          isInferenceRequestId(match.requestId),
+        ] as const)
+      : (["taskId", match.callTag, isProviderCallTag(match.callTag)] as const);
+  if (!apiKey || !valid || !Number.isFinite(sentAt))
     return { status: "unavailable" };
   const from = Math.floor((sentAt - WINDOW_BEFORE_MS) / 1000) * 1000;
   const to = Math.ceil((sentAt + WINDOW_AFTER_MS) / 1000) * 1000;
@@ -149,13 +167,13 @@ export async function fetchInferenceCallCost(
   }
   if (!isRecord(page) || !Array.isArray(page.items) || page.hasMore !== false)
     return { status: "unavailable" };
-  const matches = page.items.filter(
-    (item) => isRecord(item) && item.id === requestId,
+  const found = page.items.filter(
+    (item) => isRecord(item) && item[field] === value,
   );
-  if (matches.length === 0) return { status: "missing" };
-  const [item] = matches;
+  if (found.length === 0) return { status: "missing" };
+  const [item] = found;
   if (
-    matches.length > 1 ||
+    found.length > 1 ||
     !isRecord(item) ||
     typeof item.sentAt !== "number" ||
     item.sentAt < from ||
