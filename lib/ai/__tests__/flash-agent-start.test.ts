@@ -7,7 +7,12 @@ import {
   getPostHogBooleanFlagDecisionForUser,
   phLogger,
 } from "@/lib/posthog/server";
+import {
+  recordFlashTimeoutRecovery,
+  recordFlashStartWait,
+} from "../flash-provider-health";
 import { createRedisClient } from "@/lib/rate-limit/redis";
+import { observeFlashStart, recordRouterRecovery } from "../flash-start-shadow";
 import {
   DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
@@ -29,6 +34,11 @@ jest.mock("@/lib/posthog/server", () => ({
 }));
 jest.mock("@/lib/rate-limit/redis", () => ({ createRedisClient: jest.fn() }));
 
+jest.mock("../flash-provider-health", () => ({
+  ...jest.requireActual("../flash-provider-health"),
+  recordFlashTimeoutRecovery: jest.fn(async () => false),
+  recordFlashStartWait: jest.fn(async () => true),
+}));
 const redis = { get: jest.fn(), eval: jest.fn() };
 const flag = jest.mocked(getPostHogBooleanFlagDecisionForUser);
 const options = {
@@ -210,12 +220,26 @@ it("attributes a delayed rate limit to the first provider on control and keeps t
       first_provider: "Morph",
       first_status: 429,
       first_latency_ms: 21000,
+      slow_hop_at_ms: now - 450,
       serving_provider: "InferenceNet",
       opened_bypass: true,
       attempts: [
         expect.objectContaining({ status: 429 }),
         expect.objectContaining({ latency_ms: 450, selected: true }),
       ],
+    }),
+  );
+  expect(recordFlashTimeoutRecovery).toHaveBeenCalledWith(
+    "test",
+    options.userId,
+    now - 450,
+  );
+  expect(phLogger.event).toHaveBeenCalledWith(
+    "agent_flash_timeout_recovery_shadow",
+    expect.objectContaining({
+      source: "router_receipt",
+      backup_first_chunk_ms: 450,
+      would_open: false,
     }),
   );
   expect(redis.eval).toHaveBeenCalledWith(
@@ -312,6 +336,7 @@ it("does not dispatch if Stop wins the health read", async () => {
   await expect(
     observed.doStream({ prompt: [], abortSignal: stop.signal }),
   ).rejects.toBe(reason);
+  expect(recordFlashStartWait).not.toHaveBeenCalled();
   expect(bodies).toHaveLength(0);
   expect(phLogger.event).not.toHaveBeenCalled();
   expect(globalThis.fetch).not.toHaveBeenCalled();
@@ -351,6 +376,7 @@ it.each([
     await run();
     await monitor.drain();
     expect(redis.eval).toHaveBeenCalledTimes(signal ? 1 : 0);
+    expect(recordFlashTimeoutRecovery).not.toHaveBeenCalled();
   },
 );
 
@@ -392,7 +418,11 @@ it("retries an unpublished generation off the Agent worker and records a single 
   expect(phLogger.event).toHaveBeenCalledTimes(1); // dispatch only
   await collectFlashStartReceipt(payload, "test", false);
   expect(redis.eval).toHaveBeenCalledTimes(1);
-  expect(phLogger.event).toHaveBeenCalledTimes(2);
+  expect(
+    jest
+      .mocked(phLogger.event)
+      .mock.calls.filter(([name]) => name === "agent_flash_provider_attempts"),
+  ).toHaveLength(1);
   expect(phLogger.event).toHaveBeenLastCalledWith(
     "agent_flash_provider_attempts",
     expect.objectContaining({ receipt: "verified", first_status: 429 }),
@@ -545,4 +575,114 @@ it("records slow Morph when a verified OpenRouter receipt confirms Morph stalled
     false,
   );
   expect(redis.eval).toHaveBeenCalledTimes(1);
+});
+
+describe("initial-route shadow signals", () => {
+  const start = {
+    userId: options.userId,
+    trigger_run_id: options.runId,
+    subscription_tier: options.subscription,
+    flag_key: "agent-flash-morph-bypass-v1",
+  };
+  const watch = (signal?: AbortSignal) => {
+    const work = new Set<Promise<void>>();
+    const observer = observeFlashStart(
+      "test",
+      start,
+      options.signal,
+      signal,
+      work,
+    );
+    return { ...observer, done: () => Promise.all(work) };
+  };
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("detects a stall before the receipt without claiming a slow original recovered via a backup", async () => {
+    const observer = watch();
+    await jest.advanceTimersByTimeAsync(14_999);
+    expect(recordFlashStartWait).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(recordFlashStartWait).toHaveBeenCalledTimes(1);
+    expect(phLogger.event).toHaveBeenCalledWith(
+      "agent_flash_start_waiting_shadow",
+      expect.objectContaining({ would_open: true }),
+    );
+    observer.firstChunk(18_000);
+    observer.settled("completed");
+    await observer.done();
+    expect(recordFlashTimeoutRecovery).not.toHaveBeenCalled();
+    expect(redis.eval).not.toHaveBeenCalled();
+  });
+
+  it("ignores early output, a terminal failure and Stop during the wait", async () => {
+    const stop = new AbortController();
+    watch().firstChunk(900);
+    watch().settled("error");
+    watch(stop.signal);
+    stop.abort();
+    await jest.advanceTimersByTimeAsync(15_001);
+    expect(recordFlashStartWait).not.toHaveBeenCalled();
+    expect(recordFlashTimeoutRecovery).not.toHaveBeenCalled();
+  });
+
+  it.each([5000, 5001])(
+    "only observes the immediate fast backup (%i ms)",
+    async (elapsedMs) => {
+      const observer = watch();
+      const stop = new AbortController();
+      const stopped = watch(stop.signal);
+      const later = watch();
+      await jest.advanceTimersByTimeAsync(15_000);
+      stop.abort();
+      stopped.settled("aborted");
+      stopped.firstChunk(200);
+      later.settled("aborted");
+      later.settled("aborted");
+      later.firstChunk(200);
+      expect(recordFlashTimeoutRecovery).not.toHaveBeenCalled();
+      observer.settled("aborted");
+      observer.firstChunk(elapsedMs);
+      await observer.done();
+      expect(recordFlashTimeoutRecovery).toHaveBeenCalledTimes(
+        elapsedMs === 5000 ? 1 : 0,
+      );
+      expect(redis.eval).not.toHaveBeenCalled();
+    },
+  );
+
+  it("reports an unavailable shadow separately from a negative decision", async () => {
+    jest
+      .mocked(recordFlashStartWait)
+      .mockRejectedValueOnce(new Error("offline"));
+    const observer = watch();
+    await jest.advanceTimersByTimeAsync(15_000);
+    await observer.done();
+    expect(phLogger.event).toHaveBeenCalledWith(
+      "agent_flash_start_waiting_shadow",
+      expect.objectContaining({ would_open: null }),
+    );
+  });
+
+  it("rejects a slow second hop, a later success and a same-provider recovery", async () => {
+    const first = { provider: "Morph", status: 504, latency_ms: 23_000 };
+    const backup = {
+      provider: "Other",
+      status: 200,
+      latency_ms: 1000,
+      selected: true,
+    };
+    for (const attempts of [
+      [first, { ...backup, latency_ms: 5001 }],
+      [first, { ...backup, provider: "Morph" }],
+      [first, { ...backup, selected: false, status: 503 }, backup],
+    ]) {
+      await recordRouterRecovery("test", start, now, attempts);
+    }
+    expect(recordFlashTimeoutRecovery).not.toHaveBeenCalled();
+  });
 });

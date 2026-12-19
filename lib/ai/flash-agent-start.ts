@@ -26,6 +26,7 @@ import {
   withFlashFirstChunkFailover,
 } from "./flash-first-chunk-failover";
 import { morphBypassActive, recordSlowMorph } from "./flash-provider-health";
+import { observeFlashStart, recordRouterRecovery } from "./flash-start-shadow";
 import {
   withProviderModelHistory,
   type ProviderModelHistoryEntry,
@@ -176,12 +177,24 @@ export function createFlashAgentStart({
             const decision = assigned;
             if (params.abortSignal?.aborted || signal.aborted)
               throw params.abortSignal?.reason ?? signal.reason;
-            const routed = decision && active ? skipMorph(params) : params;
+            const fallback = call === 1 ? skipMorph(params) : params;
+            const routed = decision && active ? fallback : params;
+            const shadow =
+              routed === params && fallback !== params
+                ? observeFlashStart(
+                    environment,
+                    base,
+                    signal,
+                    params.abortSignal,
+                    work,
+                  )
+                : undefined;
             const bypassed = routed !== params;
             let attemptIndex = 0;
             let lastFailoverAttempt = 0;
             const observed = withProviderModelHistory(model, {
               ...modelHistory,
+              onFirstChunk: shadow?.firstChunk,
               onStart(entry) {
                 attemptIndex += 1;
                 modelHistory.onStart(entry);
@@ -203,6 +216,7 @@ export function createFlashAgentStart({
                   failoverAborted,
                 ).catch(() => {});
                 work.add(task);
+                shadow?.settled(entry.outcome);
                 void task.then(() => work.delete(task));
               },
             });
@@ -283,6 +297,8 @@ export async function collectFlashStartReceipt(
     // Retry only the lookup, before writing health state or emitting a result.
     throw new Error("Flash generation receipt unavailable");
   }
+  const firstHopAt =
+    latency !== undefined ? startedAt + Math.round(latency) : undefined;
   const slow =
     complete &&
     call === 1 &&
@@ -297,13 +313,23 @@ export async function collectFlashStartReceipt(
     (receiptFields.first_chunk_ms ?? receiptFields.duration_ms ?? 0) >=
       FLASH_FIRST_CHUNK_TIMEOUT_MS;
   const opened =
-    slow && latency !== undefined
-      ? await recordSlowMorph(
-          environment,
-          userId,
-          startedAt + Math.round(latency),
-        ).catch(() => null)
+    slow && firstHopAt !== undefined
+      ? await recordSlowMorph(environment, userId, firstHopAt).catch(() => null)
       : false;
+  if (
+    slow &&
+    firstHopAt !== undefined &&
+    receiptFields.outcome === "completed" &&
+    receiptFields.first_chunk_ms !== undefined &&
+    complete
+  ) {
+    await recordRouterRecovery(
+      environment,
+      receiptFields,
+      firstHopAt,
+      receipt.openrouter_attempts,
+    ).catch(() => {});
+  }
   // One event per generation, including missing receipts. Preserve the order
   // of failed attempts even when the serving provider ultimately changes.
   phLogger.event("agent_flash_provider_attempts", {
@@ -314,6 +340,7 @@ export async function collectFlashStartReceipt(
     first_latency_ms: latency,
     serving_provider: receipt?.provider_name ?? receiptFields.serving_provider,
     attempts: hops ?? receiptFields.attempts,
+    ...(slow && firstHopAt !== undefined ? { slow_hop_at_ms: firstHopAt } : {}),
     opened_bypass: opened,
   });
 }

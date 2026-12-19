@@ -42,7 +42,7 @@ export interface ProviderModelHistoryEntry {
   outcome: "pending" | "completed" | "error" | "aborted" | "incomplete";
   finish_reason?: string;
   duration_ms?: number;
-  // Only recorded for calls observed with `onSettled`: elapsed from the
+  // Only recorded for calls observed with `onSettled` or `onFirstChunk`: elapsed from the
   // adapter call to the first non-empty text/reasoning/tool-input delta or
   // tool call. Stream setup, metadata, finish and error parts do not count.
   first_chunk_ms?: number;
@@ -97,6 +97,8 @@ export function withProviderModelHistory(
     observeUsage?: (
       entry: ProviderModelHistoryEntry,
     ) => ProviderUsageObserver | undefined;
+    /** Observe startup before the stream settles, even on the final retry. */
+    onFirstChunk?: (elapsedMs: number) => void;
     onSettled?: (entry: ProviderModelHistoryEntry) => void;
   },
 ): LanguageModel {
@@ -209,12 +211,20 @@ export function withProviderModelHistory(
                     return;
                   }
                   if (
-                    options.onSettled &&
+                    (options.onSettled || options.onFirstChunk) &&
                     entry.outcome === "pending" &&
                     entry.first_chunk_ms === undefined &&
                     isFirstSubstantivePart(value)
                   ) {
                     entry.first_chunk_ms = Date.now() - startedAt;
+                    try {
+                      const pending: unknown = options.onFirstChunk?.(
+                        entry.first_chunk_ms,
+                      );
+                      if (pending instanceof Promise) pending.catch(() => {});
+                    } catch {
+                      // Observers must never interrupt delivery.
+                    }
                   }
                   if (value.type === "response-metadata") {
                     const actual = identifier(value.modelId);
