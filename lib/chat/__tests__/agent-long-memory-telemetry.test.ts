@@ -1558,8 +1558,8 @@ describe("AgentLongMemoryTelemetry", () => {
         retention,
       });
       telemetry.startPeriodicCheckpoints();
-      now += 2 * 60 * 1_000 - 1;
-      jest.advanceTimersByTime(2 * 60 * 1_000 - 1);
+      now += 30 * 1_000 - 1;
+      jest.advanceTimersByTime(30 * 1_000 - 1);
       expect(emit).toHaveBeenCalledTimes(1);
 
       now += 1;
@@ -1574,8 +1574,8 @@ describe("AgentLongMemoryTelemetry", () => {
       });
 
       telemetry.dispose();
-      now += 2 * 60 * 1_000;
-      jest.advanceTimersByTime(2 * 60 * 1_000);
+      now += 30 * 1_000;
+      jest.advanceTimersByTime(30 * 1_000);
       expect(emit).toHaveBeenCalledTimes(2);
     } finally {
       jest.useRealTimers();
@@ -1641,7 +1641,7 @@ describe("AgentLongMemoryTelemetry", () => {
     }
   });
 
-  it("keeps quiet sampling silent and waits two minutes after a growth emission", () => {
+  it("keeps quiet sampling silent and waits 30 seconds after a growth emission", () => {
     jest.useFakeTimers();
     try {
       let heapUsed = 100 * MIB;
@@ -1662,24 +1662,24 @@ describe("AgentLongMemoryTelemetry", () => {
       telemetry.checkpoint({ phase: "provider_request" });
       telemetry.startPeriodicCheckpoints();
       jest.advanceTimersByTime(90_000);
-      expect(emit).toHaveBeenCalledTimes(1);
+      expect(emit).toHaveBeenCalledTimes(4);
 
       heapUsed += 32 * MIB;
       jest.advanceTimersByTime(10_000);
-      expect(emit.mock.calls[1]?.[0]).toMatchObject({
+      expect(emit.mock.calls[4]?.[0]).toMatchObject({
         checkpoint_reason: "heap_growth",
       });
-      jest.advanceTimersByTime(119_999);
-      expect(emit).toHaveBeenCalledTimes(2);
+      jest.advanceTimersByTime(29_999);
+      expect(emit).toHaveBeenCalledTimes(5);
       jest.advanceTimersByTime(1);
-      expect(emit.mock.calls[2]?.[0]).toMatchObject({
+      expect(emit.mock.calls[5]?.[0]).toMatchObject({
         checkpoint_reason: "periodic",
       });
 
-      jest.advanceTimersByTime(110_000);
+      jest.advanceTimersByTime(20_000);
       heapUsed += 32 * MIB;
       jest.advanceTimersByTime(10_000);
-      expect(emit.mock.calls[3]?.[0]).toMatchObject({
+      expect(emit.mock.calls[6]?.[0]).toMatchObject({
         checkpoint_reason: "heap_growth",
         heap_used_bytes: 164 * MIB,
       });
