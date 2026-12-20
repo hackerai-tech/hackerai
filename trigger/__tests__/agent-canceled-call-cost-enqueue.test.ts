@@ -256,7 +256,7 @@ describe("Flash start receipts", () => {
     expect(JSON.parse(first.body.payload).json).toEqual(receipt);
     expect(first.body.options).toMatchObject({
       queue: { name: "flash-start-receipt" },
-      delay: "10s",
+      delay: "2s",
       ttl: "2m",
       idempotencyKeyTTL: "1h",
       lockToVersion: workerEnv.TRIGGER_VERSION,
