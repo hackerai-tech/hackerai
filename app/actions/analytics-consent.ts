@@ -9,12 +9,14 @@ import {
 import { getConvexClient } from "@/lib/db/convex-client";
 import { api } from "@/convex/_generated/api";
 import { withAuth } from "@workos-inc/authkit-nextjs";
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import {
   ANALYTICS_CONSENT_COOKIE_NAME,
   ANALYTICS_CONSENT_MAX_AGE_SECONDS,
   type AnalyticsConsent,
+  countryCodeFromHeaders,
   parseAnalyticsConsent,
+  requiresAnalyticsConsent,
 } from "@/lib/privacy/analytics-consent";
 import { FIRST_TOUCH_ATTRIBUTION_COOKIE_NAME } from "@/lib/analytics/acquisition";
 import {
@@ -31,14 +33,26 @@ export async function saveAnalyticsConsent(
   }
 
   const cookieStore = await cookies();
-  // A failed withdrawal leaves signed visitor IDs for retry. Finish that work
-  // before re-enabling attribution, even if a different account is signed in.
-  if (
-    consent === "accepted" &&
-    cookieStore.get(ANALYTICS_CONSENT_COOKIE_NAME)?.value === "declined"
-  ) {
-    cookieStore.delete(INFLUENCER_VISIT_COOKIE);
-    await withdrawPartnerCookies(cookieStore);
+  if (consent === "accepted") {
+    const previous = parseAnalyticsConsent(
+      cookieStore.get(ANALYTICS_CONSENT_COOKIE_NAME)?.value,
+    );
+    if (previous === "declined") {
+      // Complete a failed withdrawal before re-enabling attribution.
+      cookieStore.delete(INFLUENCER_VISIT_COOKIE);
+      await withdrawPartnerCookies(cookieStore);
+    } else if (
+      previous === null &&
+      requiresAnalyticsConsent({
+        countryCode: countryCodeFromHeaders(await headers()),
+        failClosed: process.env.NODE_ENV === "production",
+      })
+    ) {
+      // First opt-in cannot authorize a prior click. A current referral
+      // will be validated again via /r/[code] after consent is saved.
+      cookieStore.delete(INFLUENCER_VISIT_COOKIE);
+      cookieStore.delete(INFLUENCER_COOKIE);
+    }
   }
   cookieStore.set(ANALYTICS_CONSENT_COOKIE_NAME, consent, {
     httpOnly: true,

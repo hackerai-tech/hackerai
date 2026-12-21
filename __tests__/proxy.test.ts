@@ -814,7 +814,7 @@ describe("proxy", () => {
     );
   });
 
-  it("drops previous partner attribution when explicit consent becomes required", async () => {
+  it("drops the visit handoff but preserves both signed IDs for an anonymous decline", async () => {
     mockAuthkit.mockResolvedValue({
       session: { user: null },
       headers: new Headers(),
@@ -835,8 +835,10 @@ describe("proxy", () => {
         cookieValues,
       }),
     );
-    for (const name of Object.keys(cookieValues))
-      expect(response.cookies.delete).toHaveBeenCalledWith(name);
+    expect(response.cookies.delete.mock.calls).toEqual([
+      ["hackerai_partner_visit"],
+    ]);
+    expect(response.cookies.set).not.toHaveBeenCalled();
   });
 
   it("honors an analytics rejection outside the EU and only deletes present cookies", async () => {

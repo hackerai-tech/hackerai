@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   authorizedPartnerDigest,
   partnerProvisioningUrl,
@@ -50,7 +51,7 @@ it("sends only a scoped proof to an operator-supplied web origin", () => {
   expect(options.redirect).toBe("error");
   expect(
     authorizedPartnerDigest(key, new URL(url), options.headers.Authorization),
-  ).not.toBeNull();
+  ).toBe(createHash("sha256").update(options.body).digest("hex"));
 });
 
 it.each([

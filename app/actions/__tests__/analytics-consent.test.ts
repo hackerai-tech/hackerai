@@ -17,7 +17,11 @@ const mockCookies = jest.fn(async () => ({
   delete: mockCookieDelete,
 }));
 
-jest.mock("next/headers", () => ({ cookies: mockCookies }));
+const mockHeaders = jest.fn(async () => new Headers());
+jest.mock("next/headers", () => ({
+  cookies: mockCookies,
+  headers: mockHeaders,
+}));
 
 const { saveAnalyticsConsent } =
   require("../analytics-consent") as typeof import("../analytics-consent");
@@ -47,6 +51,28 @@ describe("saveAnalyticsConsent", () => {
     expect(mockCookieDelete).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["DE", true],
+    ["US", false],
+  ] as const)(
+    "only clears an earlier click on first opt-in when consent is required in %s",
+    async (country, shouldClear) => {
+      mockHeaders.mockResolvedValueOnce(
+        new Headers({ "x-vercel-ip-country": country }),
+      );
+      mockCookieGet.mockImplementation((name) =>
+        name === "hackerai_partner" ? { value: "earlier-click" } : undefined,
+      );
+      await saveAnalyticsConsent("accepted");
+      expect(
+        mockCookieDelete.mock.calls.some(
+          ([name]) => name === "hackerai_partner",
+        ),
+      ).toBe(shouldClear);
+      expect(mockMutation).not.toHaveBeenCalled();
+    },
+  );
+
   it("withdraws persisted attribution for the authenticated user without browser cookies", async () => {
     mockWithAuth.mockResolvedValue({ user: { id: "user_authenticated" } });
     mockMutation.mockResolvedValueOnce("next-page").mockResolvedValueOnce(null);
@@ -71,14 +97,18 @@ describe("saveAnalyticsConsent", () => {
     expect(mockCookieDelete.mock.calls).toEqual([["hackerai_partner_visit"]]);
   });
 
-  it("finishes a failed visitor withdrawal before accepting again without reviving the click", async () => {
+  it("keeps both anonymous IDs after a partial withdrawal until reacceptance finishes the retry", async () => {
     const previous = process.env.WORKOS_COOKIE_PASSWORD;
     process.env.WORKOS_COOKIE_PASSWORD = "test-only-cookie-signing";
     try {
       const visitorId = "11111111-1111-4111-8111-111111111111";
+      const secondId = "22222222-2222-4222-8222-222222222222";
       const jar = new Map([
         ["hackerai_partner", partnerCookie("demo", Date.now(), visitorId)],
-        ["hackerai_analytics_consent", "accepted"],
+        [
+          "hackerai_partner_visitor",
+          partnerCookie("visitor", Date.now(), secondId),
+        ],
       ]);
       mockCookieGet.mockImplementation((name) => {
         const value = jar.get(name);
@@ -88,24 +118,36 @@ describe("saveAnalyticsConsent", () => {
         jar.set(String(name), String(value)),
       );
       mockCookieDelete.mockImplementation((name) => jar.delete(String(name)));
-      mockMutation.mockRejectedValueOnce(new Error("Unavailable"));
+      mockMutation
+        .mockResolvedValueOnce(null)
+        .mockRejectedValueOnce(new Error("Unavailable"));
       await expect(saveAnalyticsConsent("declined")).rejects.toThrow(
         "Unavailable",
       );
       expect(jar.has("hackerai_partner")).toBe(true);
+      expect(jar.has("hackerai_partner_visitor")).toBe(true);
+      expect(jar.get("hackerai_analytics_consent")).toBe("declined");
+      expect(mockMutation.mock.calls.map(([, args]) => args)).toEqual([
+        expect.objectContaining({ visitorId }),
+        expect.objectContaining({ visitorId: secondId }),
+      ]);
 
       mockMutation.mockRejectedValueOnce(new Error("Still unavailable"));
       await expect(saveAnalyticsConsent("accepted")).rejects.toThrow(
         "Still unavailable",
       );
       expect(jar.get("hackerai_analytics_consent")).toBe("declined");
+      expect(jar.has("hackerai_partner")).toBe(true);
+      expect(jar.has("hackerai_partner_visitor")).toBe(true);
+      mockMutation.mockClear();
       await saveAnalyticsConsent("accepted");
-      expect(mockMutation).toHaveBeenLastCalledWith(
-        expect.anything(),
+      expect(mockMutation.mock.calls.map(([, args]) => args)).toEqual([
         expect.objectContaining({ visitorId }),
-      );
+        expect.objectContaining({ visitorId: secondId }),
+      ]);
       expect(jar.get("hackerai_analytics_consent")).toBe("accepted");
       expect(jar.has("hackerai_partner")).toBe(false);
+      expect(jar.has("hackerai_partner_visitor")).toBe(false);
     } finally {
       mockCookieSet.mockReset();
       mockCookieDelete.mockReset();
