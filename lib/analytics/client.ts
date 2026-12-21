@@ -34,6 +34,7 @@ let posthogClient: PostHogClient | null = null;
 let posthogImportPromise: Promise<PostHogClient> | null = null;
 let authenticatedAnalyticsUserId: string | null = null;
 let identifiedAnalyticsUserId: string | null = null;
+let authenticatedAnalyticsDecision: "pending" | "resolved" = "pending";
 // An opaque lifetime for in-flight diagnostics. A sign-out or account change
 // invalidates pending observations even if the same user signs back in.
 let permittedAnalyticsScope: symbol | null = null;
@@ -174,11 +175,30 @@ function queueAuthenticatedEvent(event: PendingAuthenticatedEvent) {
 }
 
 export function setAuthenticatedAnalyticsUserId(userId: string | null) {
-  if (authenticatedAnalyticsUserId === userId) return;
+  authenticatedAnalyticsDecision = "resolved";
+  if (authenticatedAnalyticsUserId === userId) {
+    if (!userId) {
+      identifiedAnalyticsUserId = null;
+      pendingAuthenticatedEvents.splice(0);
+      notifyAuthenticatedAnalyticsListeners();
+    }
+    return;
+  }
   authenticatedAnalyticsUserId = userId;
   permittedAnalyticsScope = userId ? Symbol() : null;
   identifiedAnalyticsUserId = null;
-  pendingAuthenticatedEvents.splice(0);
+  if (userId) {
+    for (
+      let index = pendingAuthenticatedEvents.length - 1;
+      index >= 0;
+      index--
+    ) {
+      if (pendingAuthenticatedEvents[index].userId !== userId)
+        pendingAuthenticatedEvents.splice(index, 1);
+    }
+  } else {
+    pendingAuthenticatedEvents.splice(0);
+  }
   notifyAuthenticatedAnalyticsListeners();
 }
 
@@ -237,16 +257,34 @@ export function captureQueuedAuthenticatedEvent({
   event,
   properties = {},
   dedupeKey,
+  sendInstantly = false,
+  userId: requestedUserId,
 }: {
   event: string;
   properties?: ClientAnalyticsProperties;
   dedupeKey: string;
+  /** Ask PostHog to send this event immediately before an external navigation. */
+  sendInstantly?: boolean;
+  /** Optional owner used while the provider is still committing identity. */
+  userId?: string;
 }) {
-  const userId = authenticatedAnalyticsUserId;
+  if (
+    requestedUserId &&
+    authenticatedAnalyticsUserId &&
+    requestedUserId !== authenticatedAnalyticsUserId
+  )
+    return false;
+  if (
+    !authenticatedAnalyticsUserId &&
+    authenticatedAnalyticsDecision === "resolved"
+  )
+    return false;
+  const userId = authenticatedAnalyticsUserId ?? requestedUserId;
   if (!userId) return false;
 
   const options = {
     uuid: uuidv5([userId, event, dedupeKey].join(":"), uuidv5.URL),
+    ...(sendInstantly && { send_instantly: true }),
   };
 
   if (

@@ -767,6 +767,7 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
                 {authRecoveryScope && (
                   <CheckoutAuthRecoveryOffer
                     key={authRecoveryScope}
+                    analyticsUserId={user.id}
                     hasBillingAccount={Boolean(
                       billing.data?.billingAccountAvailable,
                     )}
