@@ -103,6 +103,21 @@ const settle = (ctx: any) =>
   run(settleReviewCopies, ctx, ctx.scheduler.runAfter.mock.calls.at(-1)[2]);
 const windowOf = (ctx: any) =>
   ctx.tables.new_payer_enforcements[0].evidence_window;
+const health = (ctx: any) => ctx.tables.new_payer_evidence_health ?? [];
+/** A stored health row: exactly these keys, so no identifier can appear. */
+const counts = (utc_day: string, target: string, fields = {}) => ({
+  _id: expect.any(String),
+  _creationTime: expect.any(Number),
+  utc_day,
+  target,
+  windows_expired: 0,
+  expiry_noops: 0,
+  settlement_pages: 0,
+  settlement_noop_pages: 0,
+  copies_deleted: 0,
+  copies_promoted: 0,
+  ...fields,
+});
 
 it("recovers the deleted request for scoring and the flagged explanation with no suspension", async () => {
   const ctx = await setup();
@@ -227,6 +242,57 @@ it("never extends or rebinds the window, and expires even if the worker never an
   expect(ctx.tables.data_hold_archive).toHaveLength(0);
 });
 
+it("records each expiry attempt as expired or a no-op, by UTC day and the enrollment's target", async () => {
+  const ctx = await setup();
+  const id = ctx.tables.new_payer_enforcements[0]._id;
+  clock.mockReturnValue(paidAt + DAY);
+  await run(expireEvidence, ctx, { id });
+  expect(windowOf(ctx)).toBeDefined();
+  clock.mockReturnValue(paidAt + 2 * DAY);
+  await run(expireEvidence, ctx, { id });
+  expect(windowOf(ctx)).toBeUndefined();
+  // A retry finds nothing, and still counts under the enrollment's target.
+  process.env.NEW_PAYER_ENFORCEMENT_TARGET = "production";
+  await run(expireEvidence, ctx, { id });
+  // An enrollment deleted with its account counts for the deployment.
+  await ctx.db.delete(id);
+  await run(expireEvidence, ctx, { id });
+  // With no target at all the attempt is not attributed anywhere.
+  delete process.env.NEW_PAYER_ENFORCEMENT_TARGET;
+  await run(expireEvidence, ctx, { id });
+  expect(health(ctx)).toEqual([
+    counts("2026-12-02", "preview", { expiry_noops: 1 }),
+    counts("2026-12-03", "preview", { windows_expired: 1, expiry_noops: 1 }),
+    counts("2026-12-03", "production", { expiry_noops: 1 }),
+  ]);
+});
+
+it("counts every settlement page and kept copy once across batches and retries", async () => {
+  const ctx = await setup();
+  for (let i = 0; i < 17; i++) await remove(ctx, `question ${i}`);
+  expect(ctx.tables.data_hold_archive).toHaveLength(17);
+  clock.mockReturnValue(paidAt + DAY);
+  await receipt(ctx, "suspicious");
+  const firstPage = ctx.scheduler.runAfter.mock.calls.at(-1)[2];
+  await settle(ctx);
+  expect(ctx.scheduler.runAfter.mock.calls.at(-1)[2]).toMatchObject({
+    cursor: expect.any(String),
+  });
+  await settle(ctx);
+  expect(
+    ctx.tables.data_hold_archive.filter((row: any) => row.temporary),
+  ).toHaveLength(0);
+  // A repeated page finds its copies already settled.
+  await run(settleReviewCopies, ctx, firstPage);
+  expect(health(ctx)).toEqual([
+    counts("2026-12-02", "preview", {
+      settlement_pages: 3,
+      settlement_noop_pages: 1,
+      copies_promoted: 17,
+    }),
+  ]);
+});
+
 it("releases only this window on a legitimate review, with cleanup respecting an operator hold", async () => {
   const ctx = await setup();
   await remove(ctx, "question");
@@ -242,6 +308,7 @@ it("releases only this window on a legitimate review, with cleanup respecting an
     userId,
     startedAt: paidAt + 1000,
     deadline: paidAt + 2 * DAY,
+    target: "preview",
   });
   await ctx.db.insert("data_holds", {
     user_id: userId,
@@ -314,4 +381,11 @@ it("removes cleared copies without touching unrelated evidence or files", async 
     "notes",
   ]);
   expect(ctx.tables.pendingFileDeletions[0].held_until).toBe(paidAt + 2 * DAY);
+  // The unrelated copy on the same page is neither deleted nor counted.
+  expect(health(ctx)).toEqual([
+    counts("2026-12-02", "preview", {
+      settlement_pages: 1,
+      copies_deleted: 1,
+    }),
+  ]);
 });

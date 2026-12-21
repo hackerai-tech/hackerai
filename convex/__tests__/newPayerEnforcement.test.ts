@@ -747,6 +747,68 @@ describe("new payer enforcement report", () => {
     expect(result.decisions).toHaveLength(report.MAX_REPORT_ROWS);
   });
 
+  it("reads back evidence health only for the UTC days the window touches", async () => {
+    const ctx = database() as any;
+    // Steps written by the real expiry path, oldest first, at day edges.
+    for (const [at, target] of [
+      ["2026-11-30T23:59:59.999Z", "production"],
+      ["2026-12-01T00:00:00.000Z", "preview"],
+      ["2026-12-01T12:00:00.000Z", "production"],
+      ["2026-12-01T23:00:00.000Z", "production"],
+      ["2026-12-02T00:00:00.000Z", "production"],
+    ]) {
+      clock.mockReturnValue(Date.parse(at));
+      process.env.NEW_PAYER_ENFORCEMENT_TARGET = target;
+      await run(enforcement.expireEvidence, ctx, {
+        id: "new_payer_enforcements-absent",
+      });
+    }
+    const noOps = (utcDay: string, target: string, expiryNoOps: number) => ({
+      utcDay,
+      target,
+      windowsExpired: 0,
+      expiryNoOps,
+      settlementPages: 0,
+      settlementNoOpPages: 0,
+      copiesDeleted: 0,
+      copiesPromoted: 0,
+    });
+    const health = async (from: string, to: string) =>
+      (
+        await run(report.daily, ctx, {
+          serviceKey: "report-key",
+          from: Date.parse(from),
+          to: Date.parse(to),
+          includeEvidenceHealth: true,
+        })
+      ).evidenceHealth;
+
+    // A Chicago day spans two UTC days and both targets.
+    await expect(
+      health("2026-12-01T06:00:00Z", "2026-12-02T06:00:00Z"),
+    ).resolves.toEqual([
+      noOps("2026-12-01", "preview", 1),
+      noOps("2026-12-01", "production", 2),
+      noOps("2026-12-02", "production", 1),
+    ]);
+    // The window is half-open: ending at midnight excludes the next day.
+    await expect(
+      health("2026-11-30T23:59:59.999Z", "2026-12-01T00:00:00Z"),
+    ).resolves.toEqual([noOps("2026-11-30", "production", 1)]);
+    // A day with nothing recorded is absent rather than reported as zero.
+    await expect(
+      health("2026-12-05T00:00:00Z", "2026-12-05T01:00:00Z"),
+    ).resolves.toEqual([]);
+    // Without the flag the report is unchanged.
+    await expect(
+      run(report.daily, ctx, {
+        serviceKey: "report-key",
+        from: Date.parse("2026-12-01T00:00:00Z"),
+        to: Date.parse("2026-12-01T01:00:00Z"),
+      }),
+    ).resolves.not.toHaveProperty("evidenceHealth");
+  });
+
   it.each([
     ["more than 26 hours", NOW, NOW + 26 * 60 * 60 * 1000 + 1],
     ["an empty range", NOW, NOW],

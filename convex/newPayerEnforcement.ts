@@ -37,6 +37,7 @@ import {
   parseNewPayerEnforcementTarget,
   targetLivemode,
   type NewPayerEnforcementHold,
+  type NewPayerEnforcementTarget,
   type NewPayerModelCost,
 } from "../lib/abuse/new-payer-enforcement-policy";
 
@@ -252,13 +253,77 @@ export const prepareEvidence = mutation({
   },
 });
 
+export const evidenceHealthDay = (at: number) =>
+  new Date(at).toISOString().slice(0, 10);
+
+type EvidenceHealthCounts = Partial<
+  Record<
+    | "windows_expired"
+    | "expiry_noops"
+    | "settlement_pages"
+    | "settlement_noop_pages"
+    | "copies_deleted"
+    | "copies_promoted",
+    number
+  >
+>;
+
+/**
+ * Add one lifecycle step's counts to today's UTC row for its target, inside
+ * the caller's transaction, so a failed step records nothing. Call once per
+ * mutation. Without the enrollment's target, the deployment's is used; with
+ * neither, nothing is recorded.
+ */
+export async function recordEvidenceHealth(
+  ctx: MutationCtx,
+  enrollmentTarget: NewPayerEnforcementTarget | undefined,
+  counts: EvidenceHealthCounts,
+) {
+  const target = enrollmentTarget ?? configuredTarget();
+  if (!target) return;
+  const utcDay = evidenceHealthDay(Date.now());
+  const row = await ctx.db
+    .query("new_payer_evidence_health")
+    .withIndex("by_day_and_target", (q) =>
+      q.eq("utc_day", utcDay).eq("target", target),
+    )
+    .unique();
+  if (!row) {
+    await ctx.db.insert("new_payer_evidence_health", {
+      utc_day: utcDay,
+      target,
+      windows_expired: 0,
+      expiry_noops: 0,
+      settlement_pages: 0,
+      settlement_noop_pages: 0,
+      copies_deleted: 0,
+      copies_promoted: 0,
+      ...counts,
+    });
+    return;
+  }
+  const totals: EvidenceHealthCounts = {};
+  for (const [field, count] of Object.entries(counts) as Array<
+    [keyof EvidenceHealthCounts, number]
+  >)
+    totals[field] = row[field] + count;
+  await ctx.db.patch(row._id, totals);
+}
+
 export const expireEvidence = internalMutation({
   args: { id: v.id("new_payer_enforcements") },
   returns: v.null(),
   handler: async (ctx, { id }) => {
     const row = await ctx.db.get(id);
-    if (row?.evidence_window && Date.now() >= evidenceDeadline(row.paid_at))
-      await ctx.db.patch(id, { evidence_window: undefined });
+    const expired = Boolean(
+      row?.evidence_window && Date.now() >= evidenceDeadline(row.paid_at),
+    );
+    if (expired) await ctx.db.patch(id, { evidence_window: undefined });
+    await recordEvidenceHealth(
+      ctx,
+      row?.target,
+      expired ? { windows_expired: 1 } : { expiry_noops: 1 },
+    );
     return null;
   },
 });

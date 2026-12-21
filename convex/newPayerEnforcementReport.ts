@@ -17,14 +17,32 @@ import {
 } from "./lib/newPayerEnforcementValidators";
 import { validateNewPayerReportKey } from "./lib/newPayerReportAuth";
 import {
+  NEW_PAYER_ENFORCEMENT_TARGETS,
   newPayerEnforcementSourceId,
   newPayerRequestDetailsFor,
+  parseAdmissionPercent,
+  parseNewPayerEnforcementTarget,
 } from "../lib/abuse/new-payer-enforcement-policy";
+import { evidenceHealthDay } from "./newPayerEnforcement";
 
 /** A Chicago calendar day is at most 25 hours; one hour of slack. */
 export const MAX_REPORT_WINDOW_MS = 26 * 60 * 60 * 1000;
 export const MAX_REPORT_ROWS = 200;
 export const MAX_REPORT_REVIEWS = 500;
+/** A 26-hour window touches at most three UTC days, one row per target. */
+export const MAX_EVIDENCE_HEALTH_ROWS =
+  3 * NEW_PAYER_ENFORCEMENT_TARGETS.length;
+
+const evidenceHealthRow = v.object({
+  utcDay: v.string(),
+  target: newPayerEnforcementTargetValidator,
+  windowsExpired: v.number(),
+  expiryNoOps: v.number(),
+  settlementPages: v.number(),
+  settlementNoOpPages: v.number(),
+  copiesDeleted: v.number(),
+  copiesPromoted: v.number(),
+});
 
 const reviewRow = v.object({
   userId: v.string(),
@@ -112,6 +130,13 @@ const supportBanRow = v.object({
  * manual ban, with `supportBansTruncated`. Identifiers, closed labels and
  * times only; never the operator's reason or source reference.
  * Without the flag the result is unchanged.
+ *
+ * With `includeEvidenceHealth: true`, `evidenceHealth` lists the evidence
+ * window lifecycle counts for each UTC day the window touches, per target:
+ * expiry attempts that ended a live window or found nothing to do, and
+ * settlement pages, empty pages and copies deleted or kept for a hold. Days
+ * run whole, so a row can include steps outside `[from, to)`. A day or
+ * target with no recorded step has no row; that is unknown, not zero.
  */
 export const daily = query({
   args: {
@@ -119,11 +144,17 @@ export const daily = query({
     from: v.number(),
     to: v.number(),
     includeReviews: v.optional(v.boolean()),
+    includeEvidenceHealth: v.optional(v.boolean()),
   },
   returns: v.object({
     from: v.number(),
     to: v.number(),
     truncated: v.boolean(),
+    evidenceHealth: v.optional(v.array(evidenceHealthRow)),
+    evidenceAdmissionPercent: v.optional(v.union(v.number(), v.null())),
+    evidenceTarget: v.optional(
+      v.union(newPayerEnforcementTargetValidator, v.null()),
+    ),
     reviews: v.optional(v.array(reviewRow)),
     reviewsTruncated: v.optional(v.boolean()),
     supportBans: v.optional(v.array(supportBanRow)),
@@ -256,11 +287,43 @@ export const daily = query({
               : { status: "unknown" as const },
       });
     }
+    const health =
+      args.includeEvidenceHealth === true
+        ? {
+            evidenceHealth: (
+              await ctx.db
+                .query("new_payer_evidence_health")
+                .withIndex("by_day_and_target", (q) =>
+                  q
+                    .gte("utc_day", evidenceHealthDay(from))
+                    .lte("utc_day", evidenceHealthDay(to - 1)),
+                )
+                .take(MAX_EVIDENCE_HEALTH_ROWS)
+            ).map((row) => ({
+              utcDay: row.utc_day,
+              target: row.target,
+              windowsExpired: row.windows_expired,
+              expiryNoOps: row.expiry_noops,
+              settlementPages: row.settlement_pages,
+              settlementNoOpPages: row.settlement_noop_pages,
+              copiesDeleted: row.copies_deleted,
+              copiesPromoted: row.copies_promoted,
+            })),
+            evidenceAdmissionPercent: parseAdmissionPercent(
+              process.env.NEW_PAYER_EVIDENCE_PERCENT,
+            ),
+            evidenceTarget:
+              parseNewPayerEnforcementTarget(
+                process.env.NEW_PAYER_ENFORCEMENT_TARGET,
+              ) ?? null,
+          }
+        : {};
     if (args.includeReviews !== true)
       return {
         from,
         to,
         truncated: rows.length > MAX_REPORT_ROWS,
+        ...health,
         decisions,
       };
     const receipts = await ctx.db
@@ -332,6 +395,7 @@ export const daily = query({
       from,
       to,
       truncated: rows.length > MAX_REPORT_ROWS,
+      ...health,
       decisions,
       reviews,
       reviewsTruncated: receipts.length > MAX_REPORT_REVIEWS,

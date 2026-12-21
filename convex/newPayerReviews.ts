@@ -185,6 +185,7 @@ export const record = mutation({
           userId: args.userId,
           startedAt,
           deadline: evidenceDeadline(args.paidAt),
+          target: enrollment.target,
         },
       );
     }
