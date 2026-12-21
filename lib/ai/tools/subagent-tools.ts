@@ -71,6 +71,10 @@ import {
 import type { subagentTask } from "@/trigger/subagent";
 import { resultFromPersistedSubagent } from "@/lib/ai/subagents/persisted-result";
 import { toSubagentHandle } from "@/lib/ai/subagents/agent-handle";
+import {
+  checkWorkDependencyGate,
+  toParentWorkLedgerOutput,
+} from "@/lib/ai/subagents/work-ledger-scheduler";
 import { resolveDelegatedSubagentSkills } from "@/lib/ai/subagents/skills";
 import { cancelAgentTriggerRun } from "@/lib/api/agent-approval-session";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
@@ -131,7 +135,7 @@ export const createDelegateTaskTool = (
 ) =>
   tool({
     description:
-      "Delegate one named, bounded task to an asynchronous child. Up to two siblings may run at once and four may be created per parent run. Choose capability labels that accurately describe the work so routing and task context match it; every child inherits the current permission mode and each sensitive child action uses the same approval boundary as the parent. Give explicit success criteria and continue useful parent work while it runs. Skills are optional methodology and never grant authority. Omit skills unless you have exact ids returned by search_skills; unknown or ambiguous skills are ignored with a warning. For clean-slate validation, set inherit_context=false and provide the bounded candidate without the parent's conclusion or known-working payload. When exact steps are supplied, describe the result as a separately executed reproduction. The child cannot delegate.",
+      "Delegate one named, bounded task to an asynchronous child. Up to two siblings may run at once and four may be created per parent run. Choose capability labels that accurately describe the work so routing and task context match it; every child inherits the current permission mode and each sensitive child action uses the same approval boundary as the parent. Give explicit success criteria and continue useful parent work while it runs. Skills are optional methodology and never grant authority. Omit skills unless you have exact ids returned by search_skills; unknown or ambiguous skills are ignored with a warning. For clean-slate validation, set inherit_context=false and provide the bounded candidate without the parent's conclusion or known-working payload. When exact steps are supplied, describe the result as a separately executed reproduction. The child cannot delegate. Optional dependency_ids name earlier sibling agent_id handles. If any declared dependency is still active, delegate_task returns a waiting result without creating the child. list_agents reports the same readiness state.",
     inputSchema: delegateTaskInputSchema,
     execute: async (input, execution) => {
       const parsed = delegateTaskInputSchema.parse(input);
@@ -169,6 +173,43 @@ export const createDelegateTaskTool = (
           success: false,
           error: "delegate_task is only available inside a durable Agent run.",
         };
+      }
+      if (parsed.dependency_ids && parsed.dependency_ids.length > 0) {
+        const [ledger, siblings] = await Promise.all([
+          listSubagentWorkLedgerForParent({
+            userId: context.userID,
+            chatId: context.chatId,
+            parentTriggerRunId,
+          }),
+          listSubagentsForParent({
+            userId: context.userID,
+            chatId: context.chatId,
+            parentTriggerRunId,
+          }),
+        ]);
+        const gate = checkWorkDependencyGate(
+          ledger.map((item) => ({
+            id: item.subagent_id,
+            status: item.status,
+            dependency_ids: item.dependency_ids,
+            created_at: item.created_at,
+            run_status: siblings.find(
+              (sibling) => sibling.subagent_id === item.subagent_id,
+            )?.status,
+          })),
+          parsed.dependency_ids,
+        );
+        if (!gate.ready) {
+          return {
+            success: false,
+            error:
+              "The task is waiting for its declared dependencies to complete.",
+            dependency_ids: gate.dependency_ids,
+            missing_dependencies: gate.missing,
+            waiting_dependencies: gate.waiting,
+            blocked_dependencies: gate.blocked,
+          };
+        }
       }
       captureSubagentLifecycleEvent("subagent_create_attempted", {
         userId: context.userID,
@@ -277,6 +318,9 @@ export const createDelegateTaskTool = (
         taskComplexity: parsed.complexity,
         expectedDurationMinutes: parsed.expected_duration_minutes,
         outputKind: parsed.output_kind,
+        ...(parsed.dependency_ids && parsed.dependency_ids.length > 0
+          ? { dependencyIds: parsed.dependency_ids }
+          : {}),
         selectedModel: resolvedSubagentModel,
         ...(resolvedSubagentModelOverride && {
           selectedModelOverride: resolvedSubagentModelOverride,
@@ -761,7 +805,7 @@ const activeAgentOutput = (
 export const createListAgentsTool = (context: ToolContext) =>
   tool({
     description:
-      "List this parent run's subagents and their current durable status. Use the returned short agent_id handles for updates, targeted waits, or cancellation.",
+      "List this parent run's subagents and their current durable status. Use the returned short agent_id handles for updates, targeted waits, or cancellation. Each work_ledger entry includes a derived schedule: ready, waiting (dependencies still active), in_progress, completed, or blocked with blocked_reasons such as a missing or cyclic dependency. delegate_task enforces dependency_ids before creating a dependent child.",
     inputSchema: listAgentsInputSchema,
     execute: async (input, execution) => {
       listAgentsInputSchema.parse(input);
@@ -829,18 +873,10 @@ export const createListAgentsTool = (context: ToolContext) =>
           result_available: row.structured_result !== undefined,
         })),
         events,
-        work_ledger: work_ledger.map((item) => ({
-          agent_id: toSubagentHandle(item.subagent_id),
-          owner: item.owner,
-          status: item.status,
-          dependencies: item.dependencies,
-          refs: item.refs,
-          claims: item.claims,
-          assessed_scope: item.assessed_scope,
-          unassessed_scope: item.unassessed_scope,
-          artifacts: item.artifacts,
-          updated_at: item.updated_at,
-        })),
+        work_ledger: toParentWorkLedgerOutput(
+          work_ledger,
+          new Map(agents.map((row) => [row.subagent_id, row.status] as const)),
+        ),
       };
     },
   });

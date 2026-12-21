@@ -2905,7 +2905,11 @@ export default defineSchema({
       v.literal("blocked"),
       v.literal("completed"),
     ),
+    // Free-form dependency notes reported by the child.
     dependencies: v.array(v.string()),
+    // Sibling subagent IDs declared by the parent at delegation. Absent on
+    // legacy rows; unresolved references are kept so they surface as missing.
+    dependency_ids: v.optional(v.array(v.string())),
     refs: v.array(v.string()),
     claims: v.array(v.object({ claim: v.string(), provenance: v.string() })),
     assessed_scope: v.array(v.string()),

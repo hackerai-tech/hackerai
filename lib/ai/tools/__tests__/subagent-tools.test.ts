@@ -254,6 +254,133 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
     );
   });
 
+  it("does not acquire a sandbox or reserve a child while a dependency is active", async () => {
+    const dependencyId = "sa_dependency0000000001";
+    mockConvexQuery
+      .mockResolvedValueOnce([
+        {
+          subagent_id: dependencyId,
+          status: "in_progress",
+          dependency_ids: [],
+          dependencies: [],
+          refs: [],
+          claims: [],
+          assessed_scope: [],
+          unassessed_scope: [],
+          artifacts: [],
+          created_at: 1,
+          updated_at: 1,
+        },
+      ])
+      .mockResolvedValueOnce([
+        { subagent_id: dependencyId, status: "running" },
+      ]);
+
+    const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      sandboxPreference: "e2b",
+      permissionMode: "auto_review",
+      subscription: "pro",
+      parentModel: "model-test",
+      billingPolicy: "included_or_extra",
+      triggerRegion: "us-east-1",
+    });
+
+    const result = await delegateTool.execute!(
+      {
+        name: "Dependent task",
+        task: "Wait for the first task",
+        success_criteria: ["Run after the dependency completes"],
+        inherit_context: false,
+        context_refs: null,
+        skills: null,
+        capabilities: ["code_read"],
+        complexity: "low",
+        expected_duration_minutes: 3,
+        output_kind: "answer",
+        dependency_ids: [dependencyId],
+      },
+      { toolCallId: "tc_dependency_gate", messages: [] },
+    );
+
+    expect(result).toMatchObject({
+      success: false,
+      waiting_dependencies: [dependencyId],
+    });
+    expect(mockGetSandboxWithFallbackGuard).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalled();
+    expect(mockTasksTrigger).not.toHaveBeenCalled();
+  });
+
+  it("forwards completed dependency handles into the durable reservation", async () => {
+    const dependencyId = "sa_dependency0000000001";
+    const dependencyHandle = "sa_dependen";
+    mockConvexQuery
+      .mockResolvedValueOnce([
+        {
+          subagent_id: dependencyId,
+          status: "completed",
+          dependency_ids: [],
+          dependencies: [],
+          refs: [],
+          claims: [],
+          assessed_scope: [],
+          unassessed_scope: [],
+          artifacts: [],
+          created_at: 1,
+          updated_at: 2,
+        },
+      ])
+      .mockResolvedValueOnce([
+        { subagent_id: dependencyId, status: "completed" },
+      ])
+      .mockResolvedValueOnce({
+        subagent_id: "sa_dependent0000000002",
+        parent_message_id: "msg_parent_1",
+        name: "Dependent task",
+        status: "queued",
+        selected_model: "model-test",
+      });
+    mockConvexMutation.mockResolvedValueOnce({
+      outcome: "created",
+      subagentId: "sa_dependent0000000002",
+      status: "queued",
+    });
+
+    const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      sandboxPreference: "e2b",
+      permissionMode: "auto_review",
+      subscription: "pro",
+      parentModel: "model-test",
+      billingPolicy: "included_or_extra",
+      triggerRegion: "us-east-1",
+    });
+
+    const result = await delegateTool.execute!(
+      {
+        name: "Dependent task",
+        task: "Summarize the first task",
+        success_criteria: ["Return a concise summary"],
+        inherit_context: false,
+        context_refs: null,
+        skills: null,
+        capabilities: ["code_read"],
+        complexity: "low",
+        expected_duration_minutes: 3,
+        output_kind: "answer",
+        dependency_ids: [dependencyHandle],
+      },
+      { toolCallId: "tc_dependency_ready", messages: [] },
+    );
+
+    expect(result).toMatchObject({ success: true });
+    expect(mockConvexMutation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ dependencyIds: [dependencyHandle] }),
+    );
+    expect(mockGetSandboxWithFallbackGuard).toHaveBeenCalled();
+    expect(mockTasksTrigger).toHaveBeenCalled();
+  });
+
   it("preserves stored selected_model_override on continue_agent", async () => {
     mockConvexMutation.mockResolvedValueOnce({
       outcome: "resumed",
