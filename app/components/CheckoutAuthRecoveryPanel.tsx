@@ -3,7 +3,10 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { ArrowUpRight, Loader2, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { captureAuthenticatedEvent } from "@/lib/analytics/client";
+import {
+  captureAuthenticatedEvent,
+  captureQueuedAuthenticatedEvent,
+} from "@/lib/analytics/client";
 import { getCheckoutAuthRecovery } from "@/lib/actions/checkout-auth-recovery";
 import type { CheckoutAuthRecoveryView } from "@/lib/billing/checkout-auth-retry";
 import { hasCheckoutNavigationHint } from "@/lib/billing/checkout-navigation-guard";
@@ -70,11 +73,14 @@ export function CheckoutAuthRecoveryOffer({
   hasBillingAccount,
   onContinue,
   busy,
+  analyticsUserId,
 }: {
   onContinue: ContinueRecovery;
   hasBillingAccount: boolean;
   /** Another checkout from this dialog is already starting. */
   busy: boolean;
+  /** Authenticated owner, available before the analytics provider commits it. */
+  analyticsUserId?: string;
 }) {
   // Desktop keeps its current checkout handling.
   const [web] = useState(() => !isTauriEnvironment());
@@ -126,10 +132,12 @@ export function CheckoutAuthRecoveryOffer({
       if (!recovery || exposed.current) return;
       exposed.current = true;
       if (recovery.immediate) {
-        captureAuthenticatedEvent(
-          "checkout_auth_immediate_shown",
-          recoveryEventProperties(recovery),
-        );
+        captureQueuedAuthenticatedEvent({
+          event: "checkout_auth_immediate_shown",
+          properties: recoveryEventProperties(recovery),
+          dedupeKey: `pricing_dialog:${recovery.attempt}`,
+          userId: analyticsUserId,
+        });
         return;
       }
       captureAuthenticatedEvent(
@@ -148,7 +156,7 @@ export function CheckoutAuthRecoveryOffer({
         );
       }
     }
-  }, [recovery]);
+  }, [analyticsUserId, recovery]);
 
   if (!recovery || recovery.variant !== "test") return null;
   return (
@@ -157,6 +165,7 @@ export function CheckoutAuthRecoveryOffer({
       recovery={recovery}
       busy={busy}
       onContinue={onContinue}
+      analyticsUserId={analyticsUserId}
     />
   );
 }
@@ -165,10 +174,12 @@ export function CheckoutAuthRecoveryPanel({
   recovery,
   busy,
   onContinue,
+  analyticsUserId,
 }: {
   recovery: CheckoutAuthRecovery;
   busy: boolean;
   onContinue: ContinueRecovery;
+  analyticsUserId?: string;
 }) {
   const [phase, setPhase] = useState<"idle" | "opening" | "stale">("idle");
   const mounted = useRef(true);
@@ -185,12 +196,20 @@ export function CheckoutAuthRecoveryPanel({
   const continueToStripe = async () => {
     if (phase !== "idle" || busy) return;
     setPhase("opening");
-    captureAuthenticatedEvent(
-      recovery.immediate
-        ? "checkout_auth_immediate_clicked"
-        : "checkout_auth_recovery_clicked",
-      recoveryEventProperties(recovery),
-    );
+    if (recovery.immediate) {
+      captureQueuedAuthenticatedEvent({
+        event: "checkout_auth_immediate_clicked",
+        properties: recoveryEventProperties(recovery),
+        dedupeKey: `pricing_dialog:${recovery.attempt}`,
+        userId: analyticsUserId,
+        sendInstantly: true,
+      });
+    } else {
+      captureAuthenticatedEvent(
+        "checkout_auth_recovery_clicked",
+        recoveryEventProperties(recovery),
+      );
+    }
     try {
       const result = await onContinue(recovery);
       if (!mounted.current) return;
