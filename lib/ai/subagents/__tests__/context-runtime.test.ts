@@ -50,7 +50,7 @@ jest.mock("@/lib/ai/providers", () => ({
 }));
 
 const SYSTEM = "You are a bounded HackerAI worker.";
-const PRIMARY_SUMMARY_MODEL = "model-deepseek-v4.1-flash-1017-pro";
+const PRIMARY_SUMMARY_MODEL = "model-deepseek-v4.1-flash-1214-pro";
 const FALLBACK_SUMMARY_MODEL = "model-glm-5.3-flash";
 // Well above the 256k threshold and 276k budget after tokenization.
 const OVERSIZED = "evidence ".repeat(290_000);

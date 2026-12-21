@@ -1,6 +1,6 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import { createActiveRuntimeBudget } from "@/lib/chat/active-runtime-budget";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { SUBAGENT_RESULT_DEADLINE_SECONDS } from "../contracts";
 import {
   buildSubagentProviderOptions,
@@ -30,7 +30,7 @@ describe("subagent request options and active deadline clock", () => {
     const fast = buildSubagentProviderOptions({
       userId: "user-123",
       subagentId: "subagent-fast",
-      modelName: DEEPSEEK_1017_MODEL_KEY,
+      modelName: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
       requestedModelSlug: "deepseek/deepseek-v4.1-flash-1017",
       subscription: "pro",
       selectedModelOverride: "hackerai-fast",
@@ -43,7 +43,7 @@ describe("subagent request options and active deadline clock", () => {
     const pro = buildSubagentProviderOptions({
       userId: "user-123",
       subagentId: "subagent-pro",
-      modelName: DEEPSEEK_1017_MODEL_KEY,
+      modelName: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
       requestedModelSlug: "deepseek/deepseek-v4.1-flash-1017",
       subscription: "pro",
       selectedModelOverride: "hackerai-pro",

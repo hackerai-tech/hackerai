@@ -3,10 +3,10 @@ import { myProvider, supportsMultimodalToolResults } from "@/lib/ai/providers";
 import { calculateRawModelUsageCostDollars } from "@/lib/rate-limit/token-bucket";
 
 describe("paid daily free allowance rescue model", () => {
-  it("uses the existing V4.1 Flash route for paid Agent rescue", () => {
+  it("uses the current V4.1 Flash route for paid Agent rescue", () => {
     const model = getPaidDailyFreeAllowanceModel("agent");
     expect(myProvider.languageModel(model).modelId).toBe(
-      "deepseek/deepseek-v4.1-flash-1017",
+      "deepseek/deepseek-v4.1-flash-1214",
     );
     expect(supportsMultimodalToolResults(model)).toBe(true);
     expect(

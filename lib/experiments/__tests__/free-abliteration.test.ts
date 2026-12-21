@@ -61,7 +61,7 @@ describe.each(["ask", "agent"] as const)(
       });
       expect(myProvider.languageModel(assignment!.baselineModel).modelId).toBe(
         mode === "agent"
-          ? "deepseek/deepseek-v4.1-flash-1017"
+          ? "deepseek/deepseek-v4.1-flash-1214"
           : "z-ai/glm-5.3-flash",
       );
       expect(

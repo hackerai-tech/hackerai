@@ -52,7 +52,7 @@ import {
   createDelegateTaskTool,
 } from "../subagent-tools";
 import { SUBAGENT_PAID_TEXT_MODEL } from "@/lib/ai/subagents/model-routing";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import type { ToolContext } from "@/types";
 
 const makeToolContext = (): ToolContext =>
@@ -204,14 +204,14 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
       parent_message_id: "msg_parent_1",
       name: "Fast check",
       status: "queued",
-      selected_model: DEEPSEEK_1017_MODEL_KEY,
+      selected_model: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     });
 
     const delegateTool = createDelegateTaskTool(makeToolContext(), {
       sandboxPreference: "e2b",
       permissionMode: "full_access",
       subscription: "pro",
-      parentModel: DEEPSEEK_1017_MODEL_KEY,
+      parentModel: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
       parentSelectedModel: "hackerai-fast",
       billingPolicy: "included_or_extra",
       triggerRegion: "us-east-1",
@@ -237,7 +237,7 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
     expect(mockConvexMutation).toHaveBeenCalledTimes(2);
     expect(mockConvexMutation.mock.calls[0]?.[1]).toEqual(
       expect.objectContaining({
-        selectedModel: DEEPSEEK_1017_MODEL_KEY,
+        selectedModel: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
         selectedModelOverride: "hackerai-fast",
       }),
     );
@@ -392,7 +392,7 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
       name: "Pro worker",
       status: "queued",
       subscription: "pro",
-      selected_model: DEEPSEEK_1017_MODEL_KEY,
+      selected_model: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
       selected_model_override: "hackerai-pro",
       task_complexity: "high",
       continuation_count: 1,
@@ -402,7 +402,7 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
       sandboxPreference: "e2b",
       permissionMode: "full_access",
       subscription: "pro",
-      parentModel: DEEPSEEK_1017_MODEL_KEY,
+      parentModel: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
       parentSelectedModel: "hackerai-pro",
       billingPolicy: "included_or_extra",
       triggerRegion: "us-east-1",

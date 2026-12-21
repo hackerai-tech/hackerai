@@ -1407,7 +1407,7 @@ export const createChatHandler = () => {
               selectedModelOverride !== "hackerai-max" &&
               isPaidDeepSeekRecoveryModel(retrySelectionModel, subscription);
             // A recovery model the user did not pick bills at no more than
-            // DeepSeek 1017's rates.
+            // The canonical DeepSeek Flash rate card.
             usageTracker.setModelBillingRateCap(
               getPaidRecoveryBillingRateCap({
                 routeModel: selectedModel,

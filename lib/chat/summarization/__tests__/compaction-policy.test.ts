@@ -29,7 +29,7 @@ const {
 } = require("../compaction-policy") as typeof import("../compaction-policy");
 const { getCompactionSections, countMissingCompactionSections } =
   require("../structured-summary") as typeof import("../structured-summary");
-const DEEPSEEK_1017 = "model-deepseek-v4.1-flash-1017-pro";
+const DEEPSEEK_1017 = "model-deepseek-v4.1-flash-1214-pro";
 const context = {
   userId: "test-user",
   runId: "run-test",

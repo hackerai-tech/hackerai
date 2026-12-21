@@ -132,7 +132,7 @@ import {
   createFlashAgentStart,
   type FlashAgentStart,
 } from "@/lib/ai/flash-agent-start";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import {
   getSameCallDeepSeekImageDownloadPriorParts,
   getSameCallGrokBedrockPromptContextLimit,
@@ -4021,7 +4021,7 @@ export const agentLongTask = task({
               selectedModelOverride !== "hackerai-max" &&
               isPaidDeepSeekRecoveryModel(retrySelectionModel, subscription);
             // A recovery model the user did not pick bills at no more than
-            // DeepSeek 1017's rates.
+            // The canonical DeepSeek Flash rate card.
             usageTracker.setModelBillingRateCap(
               getPaidRecoveryBillingRateCap({
                 routeModel: selectedModel,
@@ -5981,7 +5981,7 @@ export const agentLongTask = task({
                           ? state.responseModel
                           : undefined;
                         const retryModel = grokContextContinuation
-                          ? DEEPSEEK_1017_MODEL_KEY
+                          ? DEEPSEEK_FLASH_LATEST_MODEL_KEY
                           : shouldRecoverAbliterationStreamError
                             ? fallbackModel
                             : paidProviderSkip

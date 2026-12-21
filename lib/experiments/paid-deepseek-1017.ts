@@ -1,11 +1,21 @@
-/** Stable registry key shared by both Flash snapshots. */
-export const DEEPSEEK_1017_MODEL_KEY = "model-deepseek-v4.1-flash-1017-pro";
+/** The current logical key for new DeepSeek Flash requests. */
+export const DEEPSEEK_FLASH_LATEST_MODEL_KEY =
+  "model-deepseek-v4.1-flash-1214-pro";
+/** Persisted pre-1214 key retained only for history and migration compatibility. */
+export const DEEPSEEK_FLASH_LEGACY_MODEL_KEY =
+  "model-deepseek-v4.1-flash-1017-pro";
+/** @deprecated Use DEEPSEEK_FLASH_LEGACY_MODEL_KEY only for compatibility reads. */
+export const DEEPSEEK_1017_MODEL_KEY = DEEPSEEK_FLASH_LEGACY_MODEL_KEY;
+
+/** Returns whether a registry key is the current or legacy paid Flash key. */
+export const isDeepSeekFlashLogicalModelKey = (modelName?: string): boolean =>
+  modelName === DEEPSEEK_FLASH_LATEST_MODEL_KEY ||
+  modelName === DEEPSEEK_FLASH_LEGACY_MODEL_KEY;
 export const DEEPSEEK_1017_SLUG = "deepseek/deepseek-v4.1-flash-1017";
 export const DEEPSEEK_1017_CANONICAL_SLUG =
   "deepseek/deepseek-v4.1-flash-20261017";
 /**
- * Newer snapshot that the logical 1017 route may serve ahead of 1017. Model
- * keys stay on 1017; these IDs appear only on the wire and in responses.
+ * Current and legacy snapshots. These IDs appear on the wire and in responses.
  */
 export const DEEPSEEK_1214_SLUG = "deepseek/deepseek-v4.1-flash-1214";
 export const DEEPSEEK_1214_CANONICAL_SLUG =
@@ -47,8 +57,9 @@ export function normalizeFlashSnapshot(slug: string) {
   return slug;
 }
 
-const DEEPSEEK_1017_ROUTE_KEYS: ReadonlySet<string> = new Set([
-  DEEPSEEK_1017_MODEL_KEY,
+const DEEPSEEK_FLASH_ROUTE_KEYS: ReadonlySet<string> = new Set([
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+  DEEPSEEK_FLASH_LEGACY_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
   DEEPSEEK_1214_SLUG,
@@ -60,18 +71,26 @@ const DEEPSEEK_1017_ROUTE_KEYS: ReadonlySet<string> = new Set([
   "ask-model-free-deepseek-v41",
 ]);
 
-/** Includes both response snapshots and all logical Flash aliases. */
-export const isDeepSeek1017Route = (modelName?: string): boolean =>
-  typeof modelName === "string" && DEEPSEEK_1017_ROUTE_KEYS.has(modelName);
+/** Returns whether a model key or provider slug belongs to the Flash family. */
+export const isDeepSeekFlashRoute = (modelName?: string): boolean =>
+  typeof modelName === "string" && DEEPSEEK_FLASH_ROUTE_KEYS.has(modelName);
 
-const DEEPSEEK_1017_ROUTE_SERVED_MODEL_IDS: ReadonlySet<string> = new Set([
+/** @deprecated Use isDeepSeekFlashRoute. */
+export const isDeepSeek1017Route = (modelName?: string): boolean =>
+  isDeepSeekFlashRoute(modelName);
+
+const DEEPSEEK_FLASH_ROUTE_SERVED_MODEL_IDS: ReadonlySet<string> = new Set([
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
   DEEPSEEK_1214_SLUG,
   DEEPSEEK_1214_CANONICAL_SLUG,
 ]);
 
-/** Returns whether an OpenRouter model ID can be served by the logical 1017 route. */
-export const isDeepSeek1017RouteServedModelId = (modelId?: string): boolean =>
+/** Returns whether an OpenRouter model ID is a Flash family snapshot. */
+export const isDeepSeekFlashRouteServedModelId = (modelId?: string): boolean =>
   typeof modelId === "string" &&
-  DEEPSEEK_1017_ROUTE_SERVED_MODEL_IDS.has(modelId);
+  DEEPSEEK_FLASH_ROUTE_SERVED_MODEL_IDS.has(modelId);
+
+/** @deprecated Use isDeepSeekFlashRouteServedModelId. */
+export const isDeepSeek1017RouteServedModelId = (modelId?: string): boolean =>
+  isDeepSeekFlashRouteServedModelId(modelId);

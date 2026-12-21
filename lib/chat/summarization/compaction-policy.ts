@@ -6,7 +6,10 @@ import {
   isInferenceConfigured,
   isInferenceCyberModel,
 } from "@/lib/ai/inference";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+  DEEPSEEK_FLASH_LEGACY_MODEL_KEY,
+} from "@/lib/experiments/paid-deepseek-1017";
 import {
   getPostHogBooleanFlagDecisionForUser,
   getPostHogFeatureFlagVariantForUser,
@@ -31,7 +34,8 @@ function historyEstimateBand(tokens: number) {
 export const COMPACTION_POLICY_VERSION = "deepseek_morph_cache_v1";
 export const COMPACTION_FALLBACK_MODEL = "model-glm-5.3-flash";
 /** Primary compaction model: 1M-context DeepSeek V4.1 Flash routed to morph/fp8 first. */
-export const DEEPSEEK_COMPACTION_PRIMARY_MODEL = DEEPSEEK_1017_MODEL_KEY;
+export const DEEPSEEK_COMPACTION_PRIMARY_MODEL =
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY;
 // Keep per-model policy labels so compaction monitoring cannot mix cohorts.
 export const MAX_CONTEXT_COMPACTION_POLICY_VERSION =
   "max_deepseek_morph_cache_v1";
@@ -53,7 +57,8 @@ const FOREGROUND_BRIEF_PLANS: readonly string[] = [
 ];
 export const COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS = 16_384;
 type CompactionModel =
-  | typeof DEEPSEEK_1017_MODEL_KEY
+  | typeof DEEPSEEK_FLASH_LATEST_MODEL_KEY
+  | typeof DEEPSEEK_FLASH_LEGACY_MODEL_KEY
   | typeof INFERENCE_CYBER_MODEL_KEY
   | typeof COMPACTION_FALLBACK_MODEL;
 export type CompactionSelection = {
@@ -311,7 +316,7 @@ export class CompactionModelPolicy {
           attempt_index: attempts,
           served_model: model,
           cache_aligned_prefix: options?.cacheAlignedPrefix === true,
-          ...(model === DEEPSEEK_1017_MODEL_KEY &&
+          ...(model === DEEPSEEK_FLASH_LATEST_MODEL_KEY &&
             history !== undefined &&
             Number.isFinite(history) &&
             history >= 0 && {

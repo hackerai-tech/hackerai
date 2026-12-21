@@ -14,7 +14,7 @@ import {
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import { observeFlashStart, recordRouterRecovery } from "../flash-start-shadow";
 import {
-  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1214_SLUG,
   DEEPSEEK_1214_CANONICAL_SLUG,
@@ -44,7 +44,7 @@ const flag = jest.mocked(getPostHogBooleanFlagDecisionForUser);
 const options = {
   userId: "user-example",
   runId: "run_example",
-  selectedModel: DEEPSEEK_1017_MODEL_KEY,
+  selectedModel: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
   subscription: "pro" as const,
   environment: "test",
   interactive: true,

@@ -1,6 +1,6 @@
 import { generateText, type LanguageModelUsage } from "ai";
 import { ABUSE_REVIEW_MODEL_KEY } from "@/lib/ai/providers";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import {
   classifyNewPayerReview,
   createNewPayerShadowReviewClassifier,
@@ -137,7 +137,7 @@ describe("new payer shadow comparison", () => {
     expect(calls()).toHaveLength(2);
     expect(ergo.modelKey).toBe(ABUSE_REVIEW_MODEL_KEY);
     expect(deepseek).toEqual({
-      modelKey: DEEPSEEK_1017_MODEL_KEY,
+      modelKey: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
       prompt: ergo.prompt,
       providerOptions: NEW_PAYER_FALLBACK_PROVIDER_OPTIONS,
       maxRetries: 0,
