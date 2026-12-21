@@ -174,6 +174,7 @@ export const createDelegateTaskTool = (
           error: "delegate_task is only available inside a durable Agent run.",
         };
       }
+      let dependencyIds: string[] = [];
       if (parsed.dependency_ids && parsed.dependency_ids.length > 0) {
         const [ledger, siblings] = await Promise.all([
           listSubagentWorkLedgerForParent({
@@ -199,11 +200,17 @@ export const createDelegateTaskTool = (
           })),
           parsed.dependency_ids,
         );
+        dependencyIds = gate.dependency_ids;
         if (!gate.ready) {
+          const error =
+            gate.blocked.length > 0
+              ? "The task cannot start because one or more declared dependencies are blocked."
+              : gate.missing.length > 0
+                ? "The task cannot start because one or more declared dependencies are missing."
+                : "The task is waiting for its declared dependencies to complete.";
           return {
             success: false,
-            error:
-              "The task is waiting for its declared dependencies to complete.",
+            error,
             dependency_ids: gate.dependency_ids,
             missing_dependencies: gate.missing,
             waiting_dependencies: gate.waiting,
@@ -275,6 +282,7 @@ export const createDelegateTaskTool = (
         task: parsed.task,
         successCriteria: parsed.success_criteria,
         skills,
+        dependencyIds,
       });
       const proposedSubagentId = createSubagentId();
       const resolvedSubagentModel = resolveInitialSubagentModel({
@@ -318,9 +326,7 @@ export const createDelegateTaskTool = (
         taskComplexity: parsed.complexity,
         expectedDurationMinutes: parsed.expected_duration_minutes,
         outputKind: parsed.output_kind,
-        ...(parsed.dependency_ids && parsed.dependency_ids.length > 0
-          ? { dependencyIds: parsed.dependency_ids }
-          : {}),
+        ...(dependencyIds.length > 0 ? { dependencyIds } : {}),
         selectedModel: resolvedSubagentModel,
         ...(resolvedSubagentModelOverride && {
           selectedModelOverride: resolvedSubagentModelOverride,

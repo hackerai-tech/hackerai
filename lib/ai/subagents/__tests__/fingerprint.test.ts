@@ -13,6 +13,7 @@ describe("subagent coordination fingerprints", () => {
       task: "Trace authorization",
       successCriteria: ["Find the enforcing function"],
       skills: [],
+      dependencyIds: [],
     });
 
     expect(generic).not.toBe(
@@ -22,6 +23,7 @@ describe("subagent coordination fingerprints", () => {
         task: "Trace authorization",
         successCriteria: ["Find the enforcing function"],
         skills: [],
+        dependencyIds: [],
       }),
     );
     expect(generic).not.toBe(
@@ -31,6 +33,17 @@ describe("subagent coordination fingerprints", () => {
         task: "Trace authorization",
         successCriteria: ["Exercise the endpoint"],
         skills: [],
+        dependencyIds: [],
+      }),
+    );
+    expect(generic).not.toBe(
+      createAgentFingerprint({
+        profile: "security_task",
+        name: "Mapper",
+        task: "Trace authorization",
+        successCriteria: ["Find the enforcing function"],
+        skills: [],
+        dependencyIds: ["sa_dependency0000000001"],
       }),
     );
   });

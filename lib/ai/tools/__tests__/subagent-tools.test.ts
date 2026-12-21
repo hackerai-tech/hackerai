@@ -305,13 +305,71 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
     expect(result).toMatchObject({
       success: false,
       waiting_dependencies: [dependencyId],
+      error: "The task is waiting for its declared dependencies to complete.",
     });
     expect(mockGetSandboxWithFallbackGuard).not.toHaveBeenCalled();
     expect(mockConvexMutation).not.toHaveBeenCalled();
     expect(mockTasksTrigger).not.toHaveBeenCalled();
   });
 
-  it("forwards completed dependency handles into the durable reservation", async () => {
+  it("reports blocked dependencies as terminal failures instead of waiting", async () => {
+    const dependencyId = "sa_dependency0000000001";
+    mockConvexQuery
+      .mockResolvedValueOnce([
+        {
+          subagent_id: dependencyId,
+          status: "blocked",
+          dependency_ids: [],
+          dependencies: [],
+          refs: [],
+          claims: [],
+          assessed_scope: [],
+          unassessed_scope: [],
+          artifacts: [],
+          created_at: 1,
+          updated_at: 1,
+        },
+      ])
+      .mockResolvedValueOnce([{ subagent_id: dependencyId, status: "failed" }]);
+
+    const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      sandboxPreference: "e2b",
+      permissionMode: "auto_review",
+      subscription: "pro",
+      parentModel: "model-test",
+      billingPolicy: "included_or_extra",
+      triggerRegion: "us-east-1",
+    });
+
+    const result = await delegateTool.execute!(
+      {
+        name: "Dependent task",
+        task: "Do not run after a failed dependency",
+        success_criteria: ["Return the blocked state"],
+        inherit_context: false,
+        context_refs: null,
+        skills: null,
+        capabilities: ["code_read"],
+        complexity: "low",
+        expected_duration_minutes: 3,
+        output_kind: "answer",
+        dependency_ids: [dependencyId],
+      },
+      { toolCallId: "tc_dependency_blocked", messages: [] },
+    );
+
+    expect(result).toMatchObject({
+      success: false,
+      blocked_dependencies: [dependencyId],
+      error:
+        "The task cannot start because one or more declared dependencies are blocked.",
+    });
+    expect(mockGetSandboxWithFallbackGuard).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalled();
+    expect(mockTasksTrigger).not.toHaveBeenCalled();
+  });
+
+  it("normalizes completed dependency handles before durable reservation", async () => {
     const dependencyId = "sa_dependency0000000001";
     const dependencyHandle = "sa_dependen";
     mockConvexQuery
@@ -375,7 +433,7 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
     expect(result).toMatchObject({ success: true });
     expect(mockConvexMutation).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({ dependencyIds: [dependencyHandle] }),
+      expect.objectContaining({ dependencyIds: [dependencyId] }),
     );
     expect(mockGetSandboxWithFallbackGuard).toHaveBeenCalled();
     expect(mockTasksTrigger).toHaveBeenCalled();
