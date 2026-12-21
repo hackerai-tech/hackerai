@@ -13,6 +13,8 @@ import {
   yearsAfter,
 } from "./lib/evidenceHolds";
 import { validateServiceKey } from "./lib/utils";
+import { recordEvidenceHealth } from "./newPayerEnforcement";
+import { newPayerEnforcementTargetValidator } from "./lib/newPayerEnforcementValidators";
 
 const operatorArgs = { serviceKey: v.string(), actor: v.string() };
 const holdValidator = v.union(
@@ -292,6 +294,7 @@ export const settleReviewCopies = internalMutation({
     userId: v.string(),
     startedAt: v.number(),
     deadline: v.number(),
+    target: newPayerEnforcementTargetValidator,
     cursor: v.optional(v.string()),
   },
   returns: v.null(),
@@ -311,17 +314,25 @@ export const settleReviewCopies = internalMutation({
     const copies = page.page.filter(
       (row) => row.temporary && row.preserve_until === args.deadline,
     );
+    let promoted = 0;
     if (copies.length) {
       const hold = await getEvidenceHold(ctx.db, args.userId);
       for (const row of copies) {
-        if (hold)
+        if (hold) {
           await ctx.db.patch(row._id, {
             temporary: undefined,
             preserve_until: hold.preserveUntil,
           });
-        else await ctx.db.delete(row._id);
+          promoted++;
+        } else await ctx.db.delete(row._id);
       }
     }
+    await recordEvidenceHealth(ctx, args.target, {
+      settlement_pages: 1,
+      settlement_noop_pages: copies.length ? 0 : 1,
+      copies_deleted: copies.length - promoted,
+      copies_promoted: promoted,
+    });
     if (!page.isDone)
       await ctx.scheduler.runAfter(
         0,
