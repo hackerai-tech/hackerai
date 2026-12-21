@@ -31,6 +31,15 @@ export async function saveAnalyticsConsent(
   }
 
   const cookieStore = await cookies();
+  // A failed withdrawal leaves signed visitor IDs for retry. Finish that work
+  // before re-enabling attribution, even if a different account is signed in.
+  if (
+    consent === "accepted" &&
+    cookieStore.get(ANALYTICS_CONSENT_COOKIE_NAME)?.value === "declined"
+  ) {
+    cookieStore.delete(INFLUENCER_VISIT_COOKIE);
+    await withdrawPartnerCookies(cookieStore);
+  }
   cookieStore.set(ANALYTICS_CONSENT_COOKIE_NAME, consent, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
@@ -59,17 +68,7 @@ export async function saveAnalyticsConsent(
     } while (cursor !== null);
   }
 
-  // Only a signed browser cookie may opt out its visitor. Preserve it if persistence fails so retry remains possible.
-  for (const name of [INFLUENCER_COOKIE, INFLUENCER_VISITOR_COOKIE]) {
-    const click = readPartnerCookie(cookieStore.get(name)?.value);
-    if (click?.visitorId)
-      await getConvexClient().mutation(api.influencerAnalytics.optOut, {
-        serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
-        visitorId: click.visitorId,
-      });
-  }
-  cookieStore.delete(INFLUENCER_COOKIE);
-  cookieStore.delete(INFLUENCER_VISITOR_COOKIE);
+  await withdrawPartnerCookies(cookieStore);
   cookieStore.delete(FIRST_TOUCH_ATTRIBUTION_COOKIE_NAME);
   cookieStore.delete(REFERRAL_COOKIE_NAME);
   cookieStore.delete(REFERRAL_COOKIE_CREATED_AT_NAME);
@@ -78,4 +77,23 @@ export async function saveAnalyticsConsent(
   if (postHogKey) {
     cookieStore.delete(`ph_${postHogKey}_posthog`);
   }
+}
+
+async function withdrawPartnerCookies(
+  cookieStore: Awaited<ReturnType<typeof cookies>>,
+) {
+  // Keep signed cookies until every visitor opt-out is durable.
+  const visitors = new Set<string>();
+  for (const name of [INFLUENCER_COOKIE, INFLUENCER_VISITOR_COOKIE]) {
+    const click = readPartnerCookie(cookieStore.get(name)?.value);
+    if (click?.visitorId) visitors.add(click.visitorId);
+  }
+  for (const visitorId of visitors) {
+    await getConvexClient().mutation(api.influencerAnalytics.optOut, {
+      serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+      visitorId,
+    });
+  }
+  cookieStore.delete(INFLUENCER_COOKIE);
+  cookieStore.delete(INFLUENCER_VISITOR_COOKIE);
 }

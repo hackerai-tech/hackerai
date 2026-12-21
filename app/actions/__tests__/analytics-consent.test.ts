@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import { partnerCookie } from "@/lib/influencers/cookie";
 
 const mockWithAuth = jest.fn<() => Promise<{ user: { id: string } | null }>>();
 const mockMutation = jest.fn<(...args: unknown[]) => Promise<string | null>>();
@@ -8,8 +9,10 @@ jest.mock("@/lib/db/convex-client", () => ({
 }));
 const mockCookieSet = jest.fn();
 const mockCookieDelete = jest.fn();
+const mockCookieGet =
+  jest.fn<(name: string) => { value: string } | undefined>();
 const mockCookies = jest.fn(async () => ({
-  get: jest.fn(),
+  get: mockCookieGet,
   set: mockCookieSet,
   delete: mockCookieDelete,
 }));
@@ -22,6 +25,7 @@ const { saveAnalyticsConsent } =
 describe("saveAnalyticsConsent", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockCookieGet.mockReset();
     mockWithAuth.mockResolvedValue({ user: null });
     mockMutation.mockResolvedValue(null);
     process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test";
@@ -65,6 +69,49 @@ describe("saveAnalyticsConsent", () => {
       "Unavailable",
     );
     expect(mockCookieDelete.mock.calls).toEqual([["hackerai_partner_visit"]]);
+  });
+
+  it("finishes a failed visitor withdrawal before accepting again without reviving the click", async () => {
+    const previous = process.env.WORKOS_COOKIE_PASSWORD;
+    process.env.WORKOS_COOKIE_PASSWORD = "test-only-cookie-signing";
+    try {
+      const visitorId = "11111111-1111-4111-8111-111111111111";
+      const jar = new Map([
+        ["hackerai_partner", partnerCookie("demo", Date.now(), visitorId)],
+        ["hackerai_analytics_consent", "accepted"],
+      ]);
+      mockCookieGet.mockImplementation((name) => {
+        const value = jar.get(name);
+        return value ? { value } : undefined;
+      });
+      mockCookieSet.mockImplementation((name, value) =>
+        jar.set(String(name), String(value)),
+      );
+      mockCookieDelete.mockImplementation((name) => jar.delete(String(name)));
+      mockMutation.mockRejectedValueOnce(new Error("Unavailable"));
+      await expect(saveAnalyticsConsent("declined")).rejects.toThrow(
+        "Unavailable",
+      );
+      expect(jar.has("hackerai_partner")).toBe(true);
+
+      mockMutation.mockRejectedValueOnce(new Error("Still unavailable"));
+      await expect(saveAnalyticsConsent("accepted")).rejects.toThrow(
+        "Still unavailable",
+      );
+      expect(jar.get("hackerai_analytics_consent")).toBe("declined");
+      await saveAnalyticsConsent("accepted");
+      expect(mockMutation).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({ visitorId }),
+      );
+      expect(jar.get("hackerai_analytics_consent")).toBe("accepted");
+      expect(jar.has("hackerai_partner")).toBe(false);
+    } finally {
+      mockCookieSet.mockReset();
+      mockCookieDelete.mockReset();
+      if (previous === undefined) delete process.env.WORKOS_COOKIE_PASSWORD;
+      else process.env.WORKOS_COOKIE_PASSWORD = previous;
+    }
   });
 
   it("removes existing optional analytics and attribution cookies on rejection", async () => {
