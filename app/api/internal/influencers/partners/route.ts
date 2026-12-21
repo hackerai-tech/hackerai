@@ -1,10 +1,11 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { api } from "@/convex/_generated/api";
 import { stripe } from "@/app/api/stripe";
 import { getConvexClient, getConvexUrl } from "@/lib/db/convex-client";
 import { createFreeQuotaSubjectWithSecret } from "@/lib/auth/free-quota-subject-core";
 import {
+  authorizedPartnerDigest,
   partnerRequestSchema,
   partnerProvisioningUrl,
 } from "@/lib/influencers/provisioning";
@@ -23,14 +24,15 @@ function json(body: Record<string, unknown>, status: number) {
 export async function POST(request: Request) {
   const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
   const authorization = request.headers.get("authorization") ?? "";
-  if (
-    !serviceKey ||
-    !timingSafeEqual(
-      createHash("sha256").update(authorization).digest(),
-      createHash("sha256").update(`Bearer ${serviceKey}`).digest(),
-    )
-  )
-    return json({ error: "Unauthorized" }, 401);
+  if (!serviceKey) return json({ error: "Unauthorized" }, 401);
+  let base: URL;
+  try {
+    base = partnerProvisioningUrl(process.env.NEXT_PUBLIC_BASE_URL ?? "");
+  } catch {
+    return json({ error: "Partner creation unavailable" }, 503);
+  }
+  const digest = authorizedPartnerDigest(serviceKey, base, authorization);
+  if (!digest) return json({ error: "Unauthorized" }, 401);
 
   // Bound the actual stream, including requests without Content-Length.
   let raw: unknown;
@@ -49,7 +51,10 @@ export async function POST(request: Request) {
       }
       chunks.push(value);
     }
-    raw = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const bytes = Buffer.concat(chunks);
+    if (createHash("sha256").update(bytes).digest("hex") !== digest)
+      return json({ error: "Unauthorized" }, 401);
+    raw = JSON.parse(bytes.toString("utf8"));
   } catch {
     return json({ error: "Invalid JSON" }, 400);
   } finally {
@@ -66,9 +71,7 @@ export async function POST(request: Request) {
       input.email,
       process.env.ACCOUNT_IDENTITY_HMAC_SECRET,
     );
-    if (!identity || !process.env.NEXT_PUBLIC_BASE_URL)
-      return json({ error: "Partner creation unavailable" }, 503);
-    const base = partnerProvisioningUrl(process.env.NEXT_PUBLIC_BASE_URL);
+    if (!identity) return json({ error: "Partner creation unavailable" }, 503);
     const [account, balance] = await Promise.all([
       stripe.accounts.retrieveCurrent(),
       stripe.balance.retrieve(),

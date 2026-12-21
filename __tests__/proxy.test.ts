@@ -814,6 +814,33 @@ describe("proxy", () => {
     );
   });
 
+  it("drops the visit handoff but preserves both signed IDs for an anonymous decline", async () => {
+    mockAuthkit.mockResolvedValue({
+      session: { user: null },
+      headers: new Headers(),
+      authorizationUrl: "https://signin.hackerai.co/login",
+    });
+    const { default: proxy } = await import("../proxy");
+    const cookieValues = {
+      hackerai_partner: "previous-click",
+      hackerai_partner_visitor: "previous-visitor",
+      hackerai_partner_visit: "previous-handoff",
+    };
+    const response = await proxy(
+      createRequest({
+        pathname: "/",
+        accept: "text/html",
+        userAgent: "Mozilla/5.0",
+        headers: { "x-vercel-ip-country": "DE" },
+        cookieValues,
+      }),
+    );
+    expect(response.cookies.delete.mock.calls).toEqual([
+      ["hackerai_partner_visit"],
+    ]);
+    expect(response.cookies.set).not.toHaveBeenCalled();
+  });
+
   it("honors an analytics rejection outside the EU and only deletes present cookies", async () => {
     mockAuthkit.mockResolvedValue({
       session: { user: null },
@@ -844,12 +871,18 @@ describe("proxy", () => {
         cookieValues: {
           hackerai_analytics_consent: "declined",
           hackerai_first_touch_attribution: "existing",
+          hackerai_partner_visit: "handoff",
+          hackerai_partner: "signed-click-for-withdrawal",
+          hackerai_partner_visitor: "signed-visitor-for-withdrawal",
         },
       }),
     );
 
     expect(responseWithCookie.cookies.set).not.toHaveBeenCalled();
-    expect(responseWithCookie.cookies.delete).toHaveBeenCalledTimes(1);
+    expect(responseWithCookie.cookies.delete).toHaveBeenCalledTimes(2);
+    expect(responseWithCookie.cookies.delete).toHaveBeenCalledWith(
+      "hackerai_partner_visit",
+    );
     expect(responseWithCookie.cookies.delete).toHaveBeenCalledWith(
       "hackerai_first_touch_attribution",
     );

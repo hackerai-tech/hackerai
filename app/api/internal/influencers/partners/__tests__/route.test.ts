@@ -18,6 +18,10 @@ jest.mock("next/server", () => ({
   },
 }));
 import { createFreeQuotaSubjectWithSecret } from "@/lib/auth/free-quota-subject-core";
+import {
+  partnerAuthorization,
+  partnerProvisioningUrl,
+} from "@/lib/influencers/provisioning";
 const { POST } = require("../route") as typeof import("../route");
 
 const payload = {
@@ -29,17 +33,21 @@ const payload = {
   email: "owner@example.com",
 };
 function request(body: unknown = payload, token = "operator-secret") {
+  const serialized = typeof body === "string" ? body : JSON.stringify(body);
+  const authorization = partnerAuthorization(
+    token,
+    partnerProvisioningUrl("https://hackerai.co"),
+    serialized,
+  );
   const read = jest
     .fn()
     .mockResolvedValueOnce({
       done: false,
-      value: Buffer.from(
-        typeof body === "string" ? body : JSON.stringify(body),
-      ),
+      value: Buffer.from(serialized),
     })
     .mockResolvedValueOnce({ done: true });
   return {
-    headers: new Headers({ authorization: `Bearer ${token}` }),
+    headers: new Headers({ authorization }),
     body: {
       getReader: () => ({ read, cancel: jest.fn(), releaseLock: jest.fn() }),
     },
@@ -82,6 +90,44 @@ it.each(["", "wrong-secret"])(
     expect(mockMutation).not.toHaveBeenCalled();
   },
 );
+it("rejects the reusable backend credential as web authorization", async () => {
+  const req = request();
+  req.headers.set("authorization", "Bearer operator-secret");
+  expect((await POST(req)).status).toBe(401);
+  expect(mockAccount).not.toHaveBeenCalled();
+  expect(mockMutation).not.toHaveBeenCalled();
+});
+
+it("rejects a changed payload before any provider access", async () => {
+  const req = request({ ...payload, code: "other" });
+  req.headers.set("authorization", request().headers.get("authorization")!);
+  expect((await POST(req)).status).toBe(401);
+  expect(mockAccount).not.toHaveBeenCalled();
+  expect(mockMutation).not.toHaveBeenCalled();
+});
+
+it("rejects authorization made for a different web origin", async () => {
+  const req = request();
+  process.env.NEXT_PUBLIC_BASE_URL = "https://other.example";
+  try {
+    expect((await POST(req)).status).toBe(401);
+    expect(mockAccount).not.toHaveBeenCalled();
+  } finally {
+    process.env.NEXT_PUBLIC_BASE_URL = "https://hackerai.co";
+  }
+});
+
+it("expires an old provisioning request", async () => {
+  jest.useFakeTimers();
+  try {
+    const req = request();
+    jest.advanceTimersByTime(5 * 60_000);
+    expect((await POST(req)).status).toBe(401);
+    expect(mockMutation).not.toHaveBeenCalled();
+  } finally {
+    jest.useRealTimers();
+  }
+});
 it("fails closed when service authentication is not configured", async () => {
   delete process.env.CONVEX_SERVICE_ROLE_KEY;
   expect((await POST(request())).status).toBe(401);
