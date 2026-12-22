@@ -11,6 +11,7 @@
     "allow-desktop-command-bridge",
     "allow-agent-input-notifications",
     "allow-keep-awake-setting",
+    "allow-task-windows",
     "process:default",
     "updater:default",
     "deep-link:default",

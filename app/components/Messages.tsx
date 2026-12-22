@@ -50,6 +50,8 @@ import type { RateLimitWarningData } from "./RateLimitWarning";
 import type { SelectedModel } from "@/types";
 import { cn } from "@/lib/utils";
 import { getChatMessageElementId } from "@/lib/findings/source-message";
+import { useDesktopWorkflow } from "../contexts/DesktopWorkflow";
+import { TaskFind } from "./TaskFind";
 import { useSourceMessageNavigation } from "../hooks/useSourceMessageNavigation";
 import { STICKY_BOTTOM_ESCAPE_EVENT } from "@/lib/utils/scroll-events";
 import { MessageNavigator } from "./MessageNavigator";
@@ -757,8 +759,11 @@ export const Messages = memo(function Messages({
     timelineRows,
   ]);
 
+  const { enabled: desktopWorkflow } = useDesktopWorkflow();
+  const [foundId, setFoundId] = useState<string | null>(null);
   const revealSourceMessage = useCallback(
     (messageId: string) => {
+      setFoundId(null);
       const index = findMessageTimelineAnchorIndex(timelineRows, messageId);
       if (index === undefined || !timelineInstance) return false;
       window.dispatchEvent(new Event(STICKY_BOTTOM_ESCAPE_EVENT));
@@ -772,6 +777,7 @@ export const Messages = memo(function Messages({
     [timelineRows, timelineInstance],
   );
   const sourceMessageId = useSourceMessageNavigation({
+    chatId,
     loadedMessageCount: messages.length,
     paginationStatus,
     loadMore,
@@ -798,6 +804,8 @@ export const Messages = memo(function Messages({
     shouldShowLoadingDots && mode === "agent" && !isAutoResuming;
   const timelineExtraData = useMemo(
     () => ({
+      foundId,
+      sourceMessageId,
       isMobile,
       editingMessageId,
       feedbackInputMessageId,
@@ -809,6 +817,8 @@ export const Messages = memo(function Messages({
       onContinue,
     }),
     [
+      foundId,
+      sourceMessageId,
       isMobile,
       editingMessageId,
       feedbackInputMessageId,
@@ -970,8 +980,12 @@ export const Messages = memo(function Messages({
           className={cn(
             `mx-auto w-full max-w-full sm:max-w-[768px] ${rowClassName}`,
             row.kind === "message" &&
+              !foundId &&
               row.message.id === sourceMessageId &&
               "source-message-highlight",
+            row.kind === "message" &&
+              row.message.id === foundId &&
+              "rounded-xl bg-accent/60 ring-2 ring-ring/60",
           )}
           data-message-id={row.kind === "message" ? row.message.id : undefined}
           data-message-role={
@@ -987,6 +1001,7 @@ export const Messages = memo(function Messages({
       );
     },
     [
+      foundId,
       sourceMessageId,
       agentRunSpendCapWarning,
       branchBoundaryIndex,
@@ -1125,6 +1140,16 @@ export const Messages = memo(function Messages({
       loadImageUrl={loadImageUrl}
     >
       <div className="relative flex-1 min-h-0 chat-view-enter">
+        {desktopWorkflow && (
+          <TaskFind
+            key={chatId}
+            messages={visibleMessages}
+            reveal={revealSourceMessage}
+            highlight={setFoundId}
+            paginationStatus={paginationStatus}
+            loadMore={loadMore}
+          />
+        )}
         <LegendList<ChatTimelineRow>
           ref={handleTimelineRef}
           data={timelineRows}

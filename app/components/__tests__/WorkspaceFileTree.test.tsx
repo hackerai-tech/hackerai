@@ -96,6 +96,37 @@ it("lazily expands folders, preserves sibling branches, paginates and selects an
   ).toBeVisible();
   expect(load).toHaveBeenCalledTimes(2);
 });
+it("reports the exact nested path of a right-clicked file, not of folders", async () => {
+  const onFileContextMenu = jest.fn();
+  render(
+    <WorkspaceFileTree
+      initial={listing([entry("reports", "directory")])}
+      load={jest.fn(async () => listing([entry("scan.txt")]))}
+      onFile={jest.fn()}
+      onFileContextMenu={onFileContextMenu}
+      filter=""
+      busy={false}
+    />,
+  );
+  await act(async () => {
+    fireEvent.click(
+      screen.getByRole("button", { name: "Expand folder reports" }),
+    );
+  });
+  fireEvent.contextMenu(
+    screen.getByRole("button", { name: "Collapse folder reports" }),
+  );
+  expect(onFileContextMenu).not.toHaveBeenCalled();
+  fireEvent.contextMenu(
+    await screen.findByRole("button", { name: "Preview scan.txt" }),
+  );
+  expect(onFileContextMenu).toHaveBeenCalledTimes(1);
+  expect(onFileContextMenu).toHaveBeenCalledWith(
+    expect.objectContaining({ type: "contextmenu" }),
+    expect.objectContaining({ name: "scan.txt" }),
+    "reports/scan.txt",
+  );
+});
 it("cancels a collapsed folder read, ignores its late result and retries on reopening", async () => {
   let resolve: (value: WorkspaceListing) => void = () => {};
   let signal: AbortSignal;

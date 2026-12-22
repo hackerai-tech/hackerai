@@ -54,6 +54,13 @@ jest.mock("../../hooks/useTauri", () => ({
   isTauriEnvironment: () => mockNative,
 }));
 jest.mock("@/lib/utils/file-download", () => ({ downloadFile: jest.fn() }));
+const mockDesktop = { enabled: false, taskWindows: false, dockBadge: false };
+const mockRecordDesktopAction = jest.fn();
+jest.mock("@/app/contexts/DesktopWorkflow", () => ({
+  useDesktopWorkflow: () => mockDesktop,
+  recordDesktopAction: (...args: unknown[]) => mockRecordDesktopAction(...args),
+  openTaskWindow: jest.fn(),
+}));
 let mockActiveSubagents = 0;
 let mockResolveHandles = true;
 // Persisted parent per full id; other children belong to the opening turn.
@@ -173,6 +180,8 @@ beforeEach(() => {
   mockOverlay = false;
   mockPhone = false;
   mockNative = false;
+  mockDesktop.enabled = false;
+  mockRecordDesktopAction.mockReset();
   mockGetUrl.mockReset();
   mockSavedQuery.mockClear();
   mockSavedPage = { results: [], status: "Exhausted", loadMore: () => {} };
@@ -301,6 +310,77 @@ it("keeps two captured versions open, reuses a version, and preserves the select
   rerender(<ComputerWorkspace {...props} selection={null} />);
   expect(screen.getByText("cloud historical version")).toBeVisible();
   expect(global.fetch).not.toHaveBeenCalled();
+});
+
+describe("file preview tab actions", () => {
+  const openBothVersions = async () => {
+    const chatFiles = () =>
+      within(
+        screen.getByRole("navigation", { name: "Files in this chat" }),
+      ).getAllByRole("button", { name: /report.txt/ });
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    fireEvent.click(chatFiles()[0]);
+    await screen.findByText("desktop historical version");
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    fireEvent.click(chatFiles()[1]);
+    await screen.findByText("cloud historical version");
+    return screen.getAllByRole("tab", { name: "report.txt" });
+  };
+
+  it("keeps the native menu and middle click without the Desktop workflow", async () => {
+    render(<ComputerWorkspace {...props} />);
+    const [first] = await openBothVersions();
+    expect(fireEvent.contextMenu(first)).toBe(true);
+    fireEvent(first, new MouseEvent("auxclick", { bubbles: true, button: 1 }));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("tab", { name: "report.txt" })).toHaveLength(2);
+  });
+
+  it("closes others, closes all, and middle-click closes only file tabs", async () => {
+    mockDesktop.enabled = true;
+    render(<ComputerWorkspace {...props} selection={activity} />);
+
+    // Built-in panels keep their native menu and never close.
+    for (const name of ["Activity", "Files"]) {
+      expect(fireEvent.contextMenu(screen.getByRole("tab", { name }))).toBe(
+        true,
+      );
+      fireEvent(
+        screen.getByRole("tab", { name }),
+        new MouseEvent("auxclick", { bubbles: true, button: 1 }),
+      );
+      expect(screen.getByRole("tab", { name })).toBeInTheDocument();
+    }
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    let [first] = await openBothVersions();
+    expect(fireEvent.contextMenu(first, { clientX: 10, clientY: 10 })).toBe(
+      false,
+    );
+    expect(mockRecordDesktopAction).toHaveBeenCalledWith("tab_menu");
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Close other tabs" }),
+    );
+    expect(screen.getAllByRole("tab", { name: "report.txt" })).toHaveLength(1);
+    expect(screen.getByText("desktop historical version")).toBeVisible();
+
+    [first] = await openBothVersions();
+    fireEvent.contextMenu(first, { clientX: 10, clientY: 10 });
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Close all tabs" }),
+    );
+    expect(screen.queryByRole("tab", { name: "report.txt" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "Files" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+
+    const [middle] = await openBothVersions();
+    fireEvent(middle, new MouseEvent("auxclick", { bubbles: true, button: 1 }));
+    expect(screen.getAllByRole("tab", { name: "report.txt" })).toHaveLength(1);
+    expect(mockRecordDesktopAction).toHaveBeenCalledWith("middle_close");
+    expect(screen.getByRole("tab", { name: "Activity" })).toBeInTheDocument();
+  });
 });
 
 it("removes a deleted historical payload immediately instead of retaining cached content", async () => {

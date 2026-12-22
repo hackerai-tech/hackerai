@@ -17,12 +17,15 @@ export const DESKTOP_SUBSCRIPTION_CHECKOUT_OPENED_EVENT =
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: unknown;
+    readonly __HACKERAI_TASK_WINDOW__?: boolean;
   }
 }
 
 function detectTauri(): boolean {
   return (
-    typeof window !== "undefined" && window.__TAURI_INTERNALS__ !== undefined
+    typeof window !== "undefined" &&
+    !window.__HACKERAI_TASK_WINDOW__ &&
+    window.__TAURI_INTERNALS__ !== undefined
   );
 }
 
