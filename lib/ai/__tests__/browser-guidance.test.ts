@@ -4,6 +4,7 @@ import {
   AGENT_BROWSER_EXTENDED_GUIDANCE,
   AGENT_BROWSER_GUIDANCE,
   hasBrowserTaskSignal,
+  messagesContainExtendedBrowserGuidance,
   messagesNeedExtendedBrowserGuidance,
 } from "../browser-guidance";
 
@@ -87,5 +88,16 @@ describe("browser guidance tiering", () => {
         },
       ]),
     ).toBe(true);
+    expect(
+      messagesContainExtendedBrowserGuidance([
+        { role: "user", content: "Inspect target" },
+        { role: "user", content: AGENT_BROWSER_EXTENDED_GUIDANCE },
+      ]),
+    ).toBe(true);
+    expect(
+      messagesContainExtendedBrowserGuidance([
+        { role: "user", content: "Inspect target" },
+      ]),
+    ).toBe(false);
   });
 });

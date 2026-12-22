@@ -72,6 +72,28 @@ export function hasBrowserTaskSignal(
   );
 }
 
+/** Returns true when a user-role message already carries the injected extended browser details block. */
+export function messagesContainExtendedBrowserGuidance(
+  messages: readonly ModelMessage[],
+): boolean {
+  for (const message of messages) {
+    if (message.role !== "user") continue;
+    if (typeof message.content === "string") {
+      if (message.content === AGENT_BROWSER_EXTENDED_GUIDANCE) return true;
+    } else if (Array.isArray(message.content)) {
+      for (const part of message.content) {
+        if (
+          part.type === "text" &&
+          part.text === AGENT_BROWSER_EXTENDED_GUIDANCE
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /** Returns true when model messages request or already invoke browser tooling. */
 export function messagesNeedExtendedBrowserGuidance(
   messages: readonly ModelMessage[],

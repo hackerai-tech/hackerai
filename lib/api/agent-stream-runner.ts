@@ -8,6 +8,7 @@ import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-m
 import {
   AGENT_BROWSER_EXTENDED_GUIDANCE,
   getSandboxBrowserGuidance,
+  messagesContainExtendedBrowserGuidance,
   messagesNeedExtendedBrowserGuidance,
 } from "@/lib/ai/browser-guidance";
 import { createBrowserHandoffNoteProjector } from "@/lib/ai/browser-handoff/context";
@@ -4238,7 +4239,12 @@ export async function createAgentStream(
                   ),
                 ),
                 "extended_browser_guidance",
-                extendedBrowserGuidance || undefined,
+                extendedBrowserGuidance &&
+                  !messagesContainExtendedBrowserGuidance(
+                    currentMessages as ModelMessage[],
+                  )
+                  ? extendedBrowserGuidance
+                  : undefined,
               ),
               "sandbox_browser_runtime",
               browserGuidance || undefined,

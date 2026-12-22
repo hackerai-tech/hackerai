@@ -42,6 +42,7 @@ describe("optional tool relevance", () => {
     "Before any investigative traffic, call start_finding_hunt with this finding_id",
     "Please verify the fix on /api/invoices",
     "Can we hunt for similar issues on sibling surfaces?",
+    "Hunt for variants of this IDOR",
   ])("exposes finding workflow tools for prompt: %s", (text) => {
     expect(
       shouldExposeFindingWorkflowTools([
@@ -66,6 +67,7 @@ describe("optional tool relevance", () => {
     "Set up a recurring weekly findings report",
     "Remind me to retest this next Monday",
     "Run this check every 12 hours",
+    "Set up scheduling for this scan",
   ])("exposes schedule tools for prompt: %s", (text) => {
     expect(
       shouldExposeScheduleTools([

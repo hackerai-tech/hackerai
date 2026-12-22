@@ -1,4 +1,9 @@
-import { getSandboxBrowserGuidance } from "@/lib/ai/browser-guidance";
+import {
+  AGENT_BROWSER_EXTENDED_GUIDANCE,
+  getSandboxBrowserGuidance,
+  messagesContainExtendedBrowserGuidance,
+  messagesNeedExtendedBrowserGuidance,
+} from "@/lib/ai/browser-guidance";
 import { verifySubagentResultAfterHandoff } from "@/lib/ai/subagents/result-handoff";
 import {
   createSubagentModelContext,
@@ -1573,6 +1578,9 @@ export const subagentTask = task({
             const getSystemPrompt = async () =>
               systemPrompt + (await cloudNetworkPrompt());
             let lastSandboxBrowserGuidance = "";
+            let extendedBrowserGuidanceInjected = systemPrompt.includes(
+              "<agent_browser_details>",
+            );
             // Runs before every provider request, including after a summary.
             const fenceProviderRequest = async () => {
               if (
@@ -1856,6 +1864,21 @@ export const subagentTask = task({
                         model_to: activeModelName,
                       },
                     );
+                  }
+                  if (
+                    !extendedBrowserGuidanceInjected &&
+                    messagesNeedExtendedBrowserGuidance(
+                      messages as ModelMessage[],
+                    ) &&
+                    !messagesContainExtendedBrowserGuidance(
+                      messages as ModelMessage[],
+                    )
+                  ) {
+                    extendedBrowserGuidanceInjected = true;
+                    modelContext.inject({
+                      role: "user",
+                      content: AGENT_BROWSER_EXTENDED_GUIDANCE,
+                    });
                   }
                   const sandboxBrowserGuidance = getSandboxBrowserGuidance(
                     sandboxManager.getSandboxInfo(),
