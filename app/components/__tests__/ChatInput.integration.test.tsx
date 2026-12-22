@@ -251,7 +251,7 @@ const SharedChatTab = ({
   );
 };
 
-const AgentApprovalSetter = () => {
+const AgentApprovalSetter = ({ live = true }: { live?: boolean }) => {
   const { setChatMode } = useGlobalState();
   const { setAgentApprovalSession, setActiveToolApprovalRequest } =
     useAgentApproval();
@@ -263,6 +263,7 @@ const AgentApprovalSetter = () => {
       sessionId: "agent-approval-session",
       publicAccessToken: "public-token",
     });
+    if (!live) return;
     setActiveToolApprovalRequest({
       approvalId: "approval-1",
       toolCallId: "tool-1",
@@ -274,7 +275,12 @@ const AgentApprovalSetter = () => {
       kind: "terminal",
       operation: "terminal_execute",
     });
-  }, [setActiveToolApprovalRequest, setAgentApprovalSession, setChatMode]);
+  }, [
+    live,
+    setActiveToolApprovalRequest,
+    setAgentApprovalSession,
+    setChatMode,
+  ]);
 
   return null;
 };
@@ -2520,7 +2526,9 @@ describe("ChatInput - Integration Tests", () => {
     });
 
     it("replaces the composer with an approval selector while awaiting approval", async () => {
-      render(
+      const renderInput = (
+        stored: { approvalId: string; toolCallId: string } | null,
+      ) => (
         <TestWrapper>
           <AgentApprovalSetter />
           <ChatInput
@@ -2529,9 +2537,17 @@ describe("ChatInput - Integration Tests", () => {
             status="streaming"
             chatId="approval-chat"
             hasMessages
+            storedApprovalRequest={
+              stored && {
+                ...stored,
+                title: "Allow HackerAI to run this terminal command?",
+                operation: "terminal_execute" as const,
+              }
+            }
           />
-        </TestWrapper>,
+        </TestWrapper>
       );
+      const { rerender } = render(renderInput(null));
 
       expect(
         await screen.findByTestId("agent-approval-prompt"),
@@ -2539,16 +2555,77 @@ describe("ChatInput - Integration Tests", () => {
       expect(
         screen.getByRole("button", { name: "Allow once" }),
       ).toBeInTheDocument();
-      expect(
-        screen.getByRole("button", { name: "More approval options" }),
-      ).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Deny" })).toBeInTheDocument();
       expect(
         screen.getByText("Check whether the target host is reachable."),
       ).toBeInTheDocument();
       expect(screen.getByText("ping -c 4 hackerone.com")).toBeInTheDocument();
       expect(screen.queryByTestId("chat-input")).not.toBeVisible();
+      // The streamed tool part cannot say whether this is a host safety
+      // check, so reuse waits for the matching server record.
+      expect(
+        screen.queryByRole("button", { name: "More approval options" }),
+      ).not.toBeInTheDocument();
+
+      rerender(
+        renderInput({ approvalId: "older-approval", toolCallId: "tool-1" }),
+      );
+      expect(
+        screen.queryByRole("button", { name: "More approval options" }),
+      ).not.toBeInTheDocument();
+
+      rerender(renderInput({ approvalId: "approval-1", toolCallId: "tool-1" }));
+      expect(
+        screen.getByRole("button", { name: "More approval options" }),
+      ).toBeInTheDocument();
     });
+
+    it.each([true, false])(
+      "keeps a safety check one-time when the live request arrives first: %s",
+      async (liveFirst) => {
+        const view = (live: boolean, stored: boolean) => (
+          <TestWrapper>
+            <AgentApprovalSetter live={live} />
+            <ChatInput
+              onSubmit={mockOnSubmit}
+              onStop={mockOnStop}
+              status="streaming"
+              chatId="approval-chat"
+              hasMessages
+              storedApprovalRequest={
+                stored
+                  ? {
+                      approvalId: "approval-1",
+                      toolCallId: "tool-1",
+                      title: "Allow HackerAI to run this terminal command?",
+                      target: "ping -c 4 hackerone.com",
+                      operation: "terminal_execute",
+                      isHostSafetyCheck: true,
+                      runPermissionMode: "full_access",
+                      justification: "Safety check: synthetic fixture.",
+                    }
+                  : null
+              }
+            />
+          </TestWrapper>
+        );
+        const { rerender } = render(view(liveFirst, !liveFirst));
+        await screen.findByRole("button", { name: "Allow once" });
+        expect(
+          screen.queryByRole("button", { name: "More approval options" }),
+        ).not.toBeInTheDocument();
+        rerender(view(true, true));
+        expect(
+          screen.getByText("Safety check: synthetic fixture."),
+        ).toBeInTheDocument();
+        expect(
+          screen.getByRole("button", { name: "Allow once" }),
+        ).toBeEnabled();
+        expect(
+          screen.queryByRole("button", { name: "More approval options" }),
+        ).not.toBeInTheDocument();
+      },
+    );
 
     it.each(["streaming", "error"] as const)(
       "shows a reply prompt and sends during a paused Agent run with %s status",

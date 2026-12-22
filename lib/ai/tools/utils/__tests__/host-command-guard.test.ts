@@ -415,7 +415,7 @@ describe("classifyHostCommand", () => {
       "reading AWS credentials (~/.aws)",
     ]);
     expect(describeHostCommandRisks(risks, "file read")).toContain(
-      "HackerAI asks before reading files like this",
+      "this file read involves reading AWS credentials",
     );
   });
 
@@ -621,6 +621,6 @@ describe("classifyHostCommand", () => {
     expect(reason).toMatch(/^Safety check: /);
     expect(reason).toContain("recursive delete");
     expect(reason).toContain("~/.ssh");
-    expect(reason).toContain("even with Full access");
+    expect(reason).toContain("your approval every time, even with Full access");
   });
 });

@@ -650,19 +650,13 @@ export const applyTerminalInput = (
   };
 };
 
-const SUBJECT_ACTIONS = {
-  command: "running commands",
-  "file change": "making file changes",
-  "file read": "reading files",
-} as const;
-
 /** User-facing reason shown in the approval prompt and in denial results. */
 export const describeHostCommandRisks = (
   risks: HostCommandRisk[],
-  subject: keyof typeof SUBJECT_ACTIONS = "command",
+  subject: "command" | "file change" | "file read" = "command",
 ): string =>
   `Safety check: this ${subject} involves ${risks
     .map((risk) => risk.label)
     .join(
       "; ",
-    )}. HackerAI asks before ${SUBJECT_ACTIONS[subject]} like this on a connected machine, even with Full access.`;
+    )}. On a connected machine, this needs your approval every time, even with Full access.`;
