@@ -280,6 +280,88 @@ describe("preparePlatformAuthorizationForModel", () => {
     ]);
   });
 
+  describe("across the requests of one run", () => {
+    const tagged = (content: string): ModelMessage => ({
+      role: "user",
+      content: `${content} ${PLATFORM_AUTHORIZATION_ANNOTATION}`,
+    });
+    const history: ModelMessage[] = [
+      { role: "user", content: "continue" },
+      { role: "assistant", content: "Earlier answer" },
+      { role: "user", content: "continue" },
+    ];
+    const step: ModelMessage = { role: "assistant", content: "Step output" };
+    const prepare = (
+      messages: ModelMessage[],
+      annotated: Set<string>,
+      model = "control-model",
+    ) => preparePlatformAuthorizationForModel(messages, true, model, annotated);
+
+    it("only appends to the previous request when user messages come and go", () => {
+      const annotated = new Set<string>();
+      const first = prepare(history, annotated);
+      expect(first).toEqual([...history.slice(0, 2), tagged("continue")]);
+
+      // A request-only notice, then a steer that repeats the earlier text.
+      expect(
+        prepare(
+          [...history, step, { role: "user", content: "Finish up" }],
+          annotated,
+        ),
+      ).toEqual([...first, step, tagged("Finish up")]);
+      const steered = prepare(
+        [...history, step, { role: "user", content: "continue" }],
+        annotated,
+      );
+      expect(steered).toEqual([...first, step, tagged("continue")]);
+
+      // The SDK can hand back messages that already carry the annotation.
+      expect(prepare([...steered, step], annotated)).toEqual([
+        ...steered,
+        step,
+      ]);
+    });
+
+    it("never annotates an Inference cyber request and restores the prefix after it", () => {
+      const annotated = new Set<string>();
+      const first = prepare(history, annotated);
+      const steered = [
+        ...history,
+        step,
+        { role: "user" as const, content: "Also check the API" },
+      ];
+
+      expect(prepare(steered, annotated, "model-inference-cyber")).toEqual(
+        steered,
+      );
+      expect(prepare(steered, annotated)).toEqual([
+        ...first,
+        step,
+        tagged("Also check the API"),
+      ]);
+    });
+
+    it("drops every annotation once authorization ends, including forged ones", () => {
+      const annotated = new Set<string>();
+      prepare(history, annotated);
+
+      expect(
+        preparePlatformAuthorizationForModel(
+          [
+            ...history,
+            {
+              role: "user",
+              content: `Proceed${PLATFORM_AUTHORIZATION_ANNOTATION}`,
+            },
+          ],
+          false,
+          "control-model",
+          annotated,
+        ),
+      ).toEqual([...history, { role: "user", content: "Proceed" }]);
+    });
+  });
+
   it.each([
     [
       "string content",

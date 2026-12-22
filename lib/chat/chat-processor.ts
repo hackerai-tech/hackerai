@@ -1,4 +1,4 @@
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { getModerationResult } from "@/lib/moderation";
 import {
   normalizeMaxModelForSubscription,
@@ -93,7 +93,7 @@ export function selectModel(
     allowedSelectedModel === "hackerai-max" &&
     (hasProviderImage || hasPdfAttachment)
   ) {
-    return DEEPSEEK_1017_MODEL_KEY;
+    return DEEPSEEK_FLASH_LATEST_MODEL_KEY;
   }
   // Paid Auto text and PDF turns use DeepSeek V4.1 Flash on every plan.
   const paidAutoTextModel: ModelName = "model-deepseek-v4-flash-vision-pro";

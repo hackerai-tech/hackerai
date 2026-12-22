@@ -53,12 +53,20 @@ export const createTerminalHandler = (
     maxTokens?: number;
     timeoutSeconds?: number;
     onTimeout?: () => void;
+    /** Called once when the output passes the default limit. */
+    onLargeOutput?: () => void;
   } = {},
 ) => {
-  const { maxTokens = STREAM_MAX_TOKENS, timeoutSeconds, onTimeout } = options;
+  const {
+    maxTokens = STREAM_MAX_TOKENS,
+    timeoutSeconds,
+    onTimeout,
+    onLargeOutput,
+  } = options;
 
   let totalTokens = 0;
   let truncated = false;
+  let largeOutputReported = false;
   let timedOut = false;
   // Use chunks array instead of string concatenation to avoid
   // creating increasingly large intermediate strings on each append
@@ -74,6 +82,12 @@ export const createTerminalHandler = (
       onTimeout();
     }, timeoutSeconds * 1000);
   }
+
+  const reportLargeOutput = () => {
+    if (largeOutputReported) return;
+    largeOutputReported = true;
+    onLargeOutput?.();
+  };
 
   const handleOutput = async (output: string) => {
     // Once the caller has timed out, ignore late output. Some sandbox command
@@ -98,6 +112,11 @@ export const createTerminalHandler = (
 
     const preview = sliceHead(output, MAX_TOKENIZER_INPUT_CHARS);
     const tokens = safeCountTokens(preview);
+    if (
+      preview.length < output.length ||
+      totalTokens + tokens > STREAM_MAX_TOKENS
+    )
+      reportLargeOutput();
     if (preview.length < output.length || totalTokens + tokens > maxTokens) {
       truncated = true;
 
@@ -143,7 +162,7 @@ export const createTerminalHandler = (
       }
 
       const truncatedResult = truncateTerminalOutput(finalOutput, {
-        maxTokens: opts?.maxTokens,
+        maxTokens: opts?.maxTokens ?? maxTokens,
         collapseRepeatedLines: opts?.collapseRepeatedLines,
       });
       return {

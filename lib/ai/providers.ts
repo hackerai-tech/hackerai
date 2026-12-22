@@ -4,11 +4,12 @@ import {
   INFERENCE_CYBER_MODEL_ID,
 } from "./inference";
 import {
-  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+  DEEPSEEK_FLASH_LEGACY_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1214_SLUG,
   FLASH_PRIMARY_HEADER,
-  isDeepSeek1017RouteServedModelId,
+  isDeepSeekFlashRouteServedModelId,
   DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
 } from "@/lib/experiments/paid-deepseek-1017";
 import {
@@ -1064,7 +1065,7 @@ function routeFlashSnapshot(
   body: Record<string, unknown>,
 ): Record<string, unknown> {
   const isFlash = (slug: unknown) =>
-    typeof slug === "string" && isDeepSeek1017RouteServedModelId(slug);
+    typeof slug === "string" && isDeepSeekFlashRouteServedModelId(slug);
   const primary = isFlash(body.model);
   const models = Array.isArray(body.models) ? body.models : [];
   const index = models.findIndex(isFlash);
@@ -1355,8 +1356,12 @@ export const GLM_5_3_SLUG = "z-ai/glm-5.3";
 export const GLM_5_3_FLASH_SLUG = "z-ai/glm-5.3-flash";
 export const GROK_4_5_SLUG = "x-ai/grok-4.5";
 export const GROK_4_6_SLUG = "x-ai/grok-4.6";
-// Preserve persisted route keys while pinning every Flash route to this snapshot.
-export const DEEPSEEK_V4_FLASH_VISION_SLUG = DEEPSEEK_1017_SLUG;
+// Generic vision/free aliases are persisted route keys. Their active provider
+// target is the current snapshot, while the explicit legacy registry key below
+// remains available for old histories and recovery records.
+export const DEEPSEEK_V4_1_FLASH_LATEST_SLUG = DEEPSEEK_1214_SLUG;
+/** @deprecated Use DEEPSEEK_V4_1_FLASH_LATEST_SLUG for new requests. */
+export const DEEPSEEK_V4_FLASH_VISION_SLUG = DEEPSEEK_V4_1_FLASH_LATEST_SLUG;
 export const MINIMAX_M3_SLUG = "minimax/minimax-m3";
 // MiniMax is deliberately isolated to the final text-summary recovery. Normal
 // image turns route the original pixels through GLM Flash and then DeepSeek
@@ -1404,7 +1409,7 @@ export const getOpenRouterProviderRoutingForModel = (
   if (modelName === GROK_4_6_BEDROCK_MODEL_KEY) {
     return AMAZON_BEDROCK_ONLY_ROUTING;
   }
-  if (isDeepSeek1017RouteServedModelId(modelSlug)) {
+  if (isDeepSeekFlashRouteServedModelId(modelSlug)) {
     return DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING;
   }
   if (modelSlug === ERGO_1_SLUG || modelSlug === ERGO_1_CANONICAL_SLUG) {
@@ -1418,15 +1423,17 @@ export const getOpenRouterProviderRoutingForModel = (
 
 const buildProviderMap = (
   provider: OpenRouterInstance,
-  // Preserve the DeepSeek alias used by paid daily free allowance rescue.
-  // Regular free Ask uses ask-model-free-glm with low reasoning per request.
+  // Preserve the generic aliases used by paid daily free allowance rescue and
+  // free Agent. Regular free Ask uses ask-model-free-glm with low reasoning.
   freeAskModelSlug = DEEPSEEK_V4_FLASH_VISION_SLUG,
   freeAgentModelSlug = DEEPSEEK_V4_FLASH_VISION_SLUG,
 ) => {
   const or = (id: Parameters<OpenRouterInstance>[0]) =>
     withOpenRouterStreamErrorContext(provider(id));
   return {
-    [DEEPSEEK_1017_MODEL_KEY]: or(DEEPSEEK_1017_SLUG),
+    [DEEPSEEK_FLASH_LATEST_MODEL_KEY]: or(DEEPSEEK_1214_SLUG),
+    // Keep the pre-1214 registry key for persisted histories and retries.
+    [DEEPSEEK_FLASH_LEGACY_MODEL_KEY]: or(DEEPSEEK_1017_SLUG),
     "ask-model-free": or(freeAskModelSlug),
     "ask-model-free-glm": or(GLM_5_3_FLASH_SLUG),
     "ask-model-free-deepseek-v41": or(DEEPSEEK_1214_SLUG),
@@ -1479,9 +1486,10 @@ export const modelCutoffDates: Partial<Record<ModelName, string>> &
   "model-glm-5.3-flash": "August 2026",
   "model-glm-5.3-flash-pro": "August 2026",
   "model-glm-5.3-flash-agent": "August 2026",
-  [DEEPSEEK_1017_MODEL_KEY]: "August 2026",
-  "model-deepseek-v4-flash-vision": "August 2026",
-  "model-deepseek-v4-flash-vision-pro": "August 2026",
+  [DEEPSEEK_FLASH_LATEST_MODEL_KEY]: "December 2026",
+  [DEEPSEEK_FLASH_LEGACY_MODEL_KEY]: "August 2026",
+  "model-deepseek-v4-flash-vision": "December 2026",
+  "model-deepseek-v4-flash-vision-pro": "December 2026",
   "fallback-agent-model": "August 2026",
   "fallback-ask-model": "August 2026",
   "title-generator-model": "August 2026",
@@ -1505,9 +1513,10 @@ export const modelDisplayNames: Record<ModelName, string> &
   "model-glm-5.3-flash": "Z.ai GLM 5.3 Flash",
   "model-glm-5.3-flash-pro": "Z.ai GLM 5.3 Flash",
   "model-glm-5.3-flash-agent": "Z.ai GLM 5.3 Flash",
-  "model-deepseek-v4-flash-vision": "DeepSeek V4.1 Flash",
-  "model-deepseek-v4-flash-vision-pro": "DeepSeek V4.1 Flash",
-  [DEEPSEEK_1017_MODEL_KEY]: "DeepSeek V4.1 Flash",
+  "model-deepseek-v4-flash-vision": "DeepSeek V4.1 Flash 1214",
+  "model-deepseek-v4-flash-vision-pro": "DeepSeek V4.1 Flash 1214",
+  [DEEPSEEK_FLASH_LATEST_MODEL_KEY]: "DeepSeek V4.1 Flash 1214",
+  [DEEPSEEK_FLASH_LEGACY_MODEL_KEY]: "DeepSeek V4.1 Flash 1017 (legacy)",
   [MAX_ERGO_MODEL_KEY]: "Amazon Ergo",
   "fallback-agent-model": "Auto, an intelligent model router built by HackerAI",
   "fallback-ask-model": "Auto, an intelligent model router built by HackerAI",
@@ -1534,7 +1543,8 @@ export function isAnthropicModel(modelName: string): boolean {
 /** Returns whether a provider key uses a DeepSeek V4 route. */
 export function isDeepSeekModel(modelName: string): boolean {
   return (
-    modelName === DEEPSEEK_1017_MODEL_KEY ||
+    modelName === DEEPSEEK_FLASH_LATEST_MODEL_KEY ||
+    modelName === DEEPSEEK_FLASH_LEGACY_MODEL_KEY ||
     modelName === "ask-model-free" ||
     modelName === "ask-model-free-deepseek-v41" ||
     modelName === "agent-model-free" ||
@@ -1565,8 +1575,9 @@ export function supportsMultimodalToolResults(modelName?: string): boolean {
   const normalized = modelName.toLowerCase();
 
   return (
-    normalized === DEEPSEEK_1017_MODEL_KEY ||
-    isDeepSeek1017RouteServedModelId(normalized) ||
+    normalized === DEEPSEEK_FLASH_LATEST_MODEL_KEY ||
+    normalized === DEEPSEEK_FLASH_LEGACY_MODEL_KEY ||
+    isDeepSeekFlashRouteServedModelId(normalized) ||
     normalized === "model-glm-5.3-flash" ||
     normalized === "ask-model-free-glm" ||
     normalized === "ask-model-free" ||
@@ -1607,9 +1618,9 @@ export function resolveAgentTierToProviderKey(
     case "auto":
       return null;
     case "hackerai-fast":
-      return DEEPSEEK_1017_MODEL_KEY;
+      return DEEPSEEK_FLASH_LATEST_MODEL_KEY;
     case "hackerai-pro":
-      return DEEPSEEK_1017_MODEL_KEY;
+      return DEEPSEEK_FLASH_LATEST_MODEL_KEY;
     case "hackerai-max":
       return GROK_4_6_BEDROCK_MODEL_KEY;
   }

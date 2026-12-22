@@ -9,6 +9,7 @@ import type {
   ToolContext,
 } from "@/types";
 import { createTerminalHandler } from "@/lib/utils/terminal-executor";
+import { CURRENT_TOOL_OUTPUT_LIMITS } from "@/lib/experiments/agent-output-limits";
 import {
   SAVED_TERMINAL_OUTPUT_MAX_TOKENS,
   TIMEOUT_MESSAGE,
@@ -1164,6 +1165,10 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               result: { ...detached.result, ...provenance },
             };
           }
+          const terminalMaxTokens = (
+            (await context.outputLimits?.resolve()) ??
+            CURRENT_TOOL_OUTPUT_LIMITS
+          ).terminalTokens;
           return new Promise<TerminalCommandResult>((resolve, reject) => {
             let resolved = false;
             let execution: any = null;
@@ -1351,6 +1356,9 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             handler = createTerminalHandler(
               (output: string) => createTerminalWriter(output),
               {
+                maxTokens: terminalMaxTokens,
+                onLargeOutput: () =>
+                  context.outputLimits?.recordLargeOutput("terminal"),
                 timeoutSeconds: effectiveStreamTimeout,
                 onTimeout: async () => {
                   if (resolved) {

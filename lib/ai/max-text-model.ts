@@ -2,7 +2,7 @@ import type { UIMessage } from "ai";
 import type { ChatMode, SelectedModel, SubscriptionTier } from "@/types";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { uiMessagesContainImageViewResult } from "@/lib/chat/multimodal-tool-result-recovery";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 
 /**
@@ -44,5 +44,7 @@ export function resolveMaxAgentTextModel(args: {
   )
     return args.selectedModel;
 
-  return args.hasProviderMedia ? DEEPSEEK_1017_MODEL_KEY : MAX_ERGO_MODEL_KEY;
+  return args.hasProviderMedia
+    ? DEEPSEEK_FLASH_LATEST_MODEL_KEY
+    : MAX_ERGO_MODEL_KEY;
 }

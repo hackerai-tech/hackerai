@@ -60,7 +60,7 @@ const {
   generatePreparedRollingSummary,
 } = require("../index") as typeof import("../index");
 
-const DEEPSEEK_1017 = "model-deepseek-v4.1-flash-1017-pro";
+const DEEPSEEK_1017 = "model-deepseek-v4.1-flash-1214-pro";
 const INFERENCE = "model-inference-cyber";
 const enableInference = () => {
   mockInferenceConfigured.mockReturnValue(true);
@@ -171,7 +171,7 @@ describe("startup compaction through the real AI SDK", () => {
     models.set("model-deepseek-v4-flash-vision-pro", fallback);
     models.set("model-glm-5.3", finalFallback);
     models.set(
-      "model-deepseek-v4.1-flash-1017-pro",
+      "model-deepseek-v4.1-flash-1214-pro",
       new MockLanguageModelV3({
         doGenerate: async () => {
           throw new DOMException("Synthetic DeepSeek timeout", "TimeoutError");

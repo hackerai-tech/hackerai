@@ -32,7 +32,7 @@ import {
 } from "../agent-long-provider-retry";
 import { getProviderToolCallDiagnostics } from "../provider-tool-call-batches";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 
 const descriptors = ["WritableStream", "structuredClone"].map(
@@ -303,7 +303,7 @@ it("continues on the fallback model when the provider refuses the next request a
   const request = {
     error: failure,
     failedModel: GROK_4_6_BEDROCK_MODEL_KEY,
-    retryModel: DEEPSEEK_1017_MODEL_KEY,
+    retryModel: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     messages: [refused!],
     cancelled: false,
     alreadyRetried: false,
@@ -426,7 +426,7 @@ it("continues a rate-limited Ergo step on Grok without repeating completed tools
     prepareProviderRequestRejectionContinuation({
       ...request,
       failedModel: GROK_4_6_BEDROCK_MODEL_KEY,
-      retryModel: DEEPSEEK_1017_MODEL_KEY,
+      retryModel: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     }),
   ).toBeUndefined();
   expect(execute).toHaveBeenCalledTimes(1);
@@ -456,7 +456,7 @@ it("does not continue past a refused request while a tool awaits approval", () =
   const request = {
     error: rejection,
     failedModel: GROK_4_6_BEDROCK_MODEL_KEY,
-    retryModel: DEEPSEEK_1017_MODEL_KEY,
+    retryModel: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     cancelled: false,
     alreadyRetried: false,
     competingRecovery: false,

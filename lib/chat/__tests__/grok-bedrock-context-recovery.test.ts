@@ -22,7 +22,7 @@ import { formatToolStreamError } from "@/lib/chat/tool-stream-error";
 import { withOpenRouterStreamErrorContext } from "@/lib/ai/openrouter-stream-error-context";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import {
-  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
 import { classifyProviderOverflowError } from "@/lib/utils/error-utils";
@@ -282,7 +282,7 @@ it("continues a Grok Bedrock prompt rejection once on DeepSeek from the saved to
   // although the same failure after an ordinary first recovery would retry.
   const nextAttempt = {
     recoveryLeg: 1,
-    failedModel: DEEPSEEK_1017_MODEL_KEY,
+    failedModel: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     completedRetryCount: 1,
     selectedModelOverride: "hackerai-max",
     agentModelContextEnabled: true,
@@ -290,7 +290,7 @@ it("continues a Grok Bedrock prompt rejection once on DeepSeek from the saved to
     requiredContextTokens: 10_000,
   };
   expect(getNextProviderDisconnectRetryModel(nextAttempt)).toBe(
-    DEEPSEEK_1017_MODEL_KEY,
+    DEEPSEEK_FLASH_LATEST_MODEL_KEY,
   );
   expect(
     getNextProviderDisconnectRetryModel({

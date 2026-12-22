@@ -181,7 +181,7 @@ describe("provider registry", () => {
     expect(
       (myProvider.languageModel("ask-model-free") as { modelId: string })
         .modelId,
-    ).toBe("deepseek/deepseek-v4.1-flash-1017");
+    ).toBe("deepseek/deepseek-v4.1-flash-1214");
     expect(
       (myProvider.languageModel("ask-model-free-glm") as { modelId: string })
         .modelId,
@@ -203,7 +203,7 @@ describe("provider registry", () => {
     expect(
       (myProvider.languageModel("agent-model-free") as { modelId: string })
         .modelId,
-    ).toBe("deepseek/deepseek-v4.1-flash-1017");
+    ).toBe("deepseek/deepseek-v4.1-flash-1214");
     expect(
       (
         myProvider.languageModel("auxiliary-vision-model") as {
@@ -223,7 +223,7 @@ describe("provider registry", () => {
     ).toBe(GLM_FLASH_IMAGE_DOWNLOAD_SLUG);
     expect(GLM_FLASH_IMAGE_DOWNLOAD_SLUG).toBe(GLM_5_3_FLASH_SLUG);
     expect(DEEPSEEK_V4_FLASH_VISION_SLUG).toBe(
-      "deepseek/deepseek-v4.1-flash-1017",
+      "deepseek/deepseek-v4.1-flash-1214",
     );
     expect(
       (myProvider.languageModel("model-glm-5.3-flash") as { modelId: string })
@@ -250,6 +250,12 @@ describe("provider registry", () => {
         }
       ).modelId,
     ).toBe(DEEPSEEK_V4_FLASH_VISION_SLUG);
+    expect(getModelDisplayName("model-deepseek-v4-flash-vision")).toBe(
+      "DeepSeek V4.1 Flash 1214",
+    );
+    expect(getModelCutoffDate("model-deepseek-v4-flash-vision")).toBe(
+      "December 2026",
+    );
     expect(getModelCutoffDate("auxiliary-vision-model")).toBe("July 2026");
     expect(
       (myProvider.languageModel("model-grok-4.6") as { modelId: string })
@@ -301,7 +307,7 @@ describe("provider registry", () => {
     );
     expect(
       getModelCutoffDate(resolveAgentTierToProviderKey("hackerai-fast")),
-    ).toBe("August 2026");
+    ).toBe("December 2026");
     expect(getModelDisplayName("model-glm-5.3")).toBe("Z.ai GLM 5.3");
     expect(getModelCutoffDate("model-glm-5.3")).toBeUndefined();
     expect(getModelDisplayName("title-generator-model")).toBe("GLM 5.3 Flash");
@@ -321,7 +327,7 @@ describe("provider registry", () => {
   it("resolves Fast to the exact native multimodal Flash snapshot", () => {
     const key = resolveAgentTierToProviderKey("hackerai-fast");
     expect(myProvider.languageModel(key).modelId).toBe(
-      "deepseek/deepseek-v4.1-flash-1017",
+      "deepseek/deepseek-v4.1-flash-1214",
     );
     expect(supportsMultimodalToolResults(key)).toBe(true);
   });
@@ -329,10 +335,20 @@ describe("provider registry", () => {
   it("resolves Agent Pro to V4.1 Flash with native image support", () => {
     const key = resolveAgentTierToProviderKey("hackerai-pro");
     expect(myProvider.languageModel(key).modelId).toBe(
-      "deepseek/deepseek-v4.1-flash-1017",
+      "deepseek/deepseek-v4.1-flash-1214",
     );
     expect(supportsMultimodalToolResults(key)).toBe(true);
-    expect(getModelDisplayName(key)).toBe("DeepSeek V4.1 Flash");
+    expect(getModelDisplayName(key)).toBe("DeepSeek V4.1 Flash 1214");
+  });
+
+  it("keeps the pre-1214 registry key explicit and compatible", () => {
+    const legacyKey = "model-deepseek-v4.1-flash-1017-pro";
+    expect(myProvider.languageModel(legacyKey).modelId).toBe(
+      "deepseek/deepseek-v4.1-flash-1017",
+    );
+    expect(getModelDisplayName(legacyKey)).toBe(
+      "DeepSeek V4.1 Flash 1017 (legacy)",
+    );
   });
 
   it("classifies the active DeepSeek tier routes as DeepSeek", () => {
@@ -349,11 +365,11 @@ describe("provider registry", () => {
     ).toBe("z-ai/glm-5.3-flash");
     expect(
       (provider.languageModel("ask-model-free") as { modelId: string }).modelId,
-    ).toBe("deepseek/deepseek-v4.1-flash-1017");
+    ).toBe("deepseek/deepseek-v4.1-flash-1214");
     expect(
       (provider.languageModel("agent-model-free") as { modelId: string })
         .modelId,
-    ).toBe("deepseek/deepseek-v4.1-flash-1017");
+    ).toBe("deepseek/deepseek-v4.1-flash-1214");
   });
 
   it.each([
@@ -1706,7 +1722,7 @@ describe("supportsMultimodalToolResults", () => {
     expect(supportsMultimodalToolResults("x-ai/grok-4.6")).toBe(true);
   });
 
-  it("accepts the free DeepSeek 1017 Agent and GLM Agent keys", () => {
+  it("accepts the free DeepSeek Flash Agent and GLM Agent keys", () => {
     expect(supportsMultimodalToolResults("agent-model-free")).toBe(true);
     expect(supportsMultimodalToolResults("model-glm-5.3-flash-agent")).toBe(
       true,

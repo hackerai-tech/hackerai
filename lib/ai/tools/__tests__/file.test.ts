@@ -2424,12 +2424,10 @@ describe("file tool image view", () => {
   });
 
   test("preserves complete originalContent for borderline reads where only line-number framing triggers truncation", async () => {
-    const {
-      FILE_READ_TRUNCATION_MESSAGE,
-      TOOL_DEFAULT_MAX_TOKENS,
-      safeCountTokens,
-    } = require("@/lib/token-utils") as typeof import("@/lib/token-utils");
+    const { TOOL_DEFAULT_MAX_TOKENS, safeCountTokens } =
+      require("@/lib/token-utils") as typeof import("@/lib/token-utils");
 
+    const PAGE_NOTICE = /To continue, read range \[\d+, \d+\]\.\]$/;
     // Many short lines: raw text fits inside TOOL_DEFAULT_MAX_TOKENS (4096),
     // but adding "     N|" line prefixes pushes the numbered output over 4096.
     const borderlineLines = Array.from({ length: 1_200 }, (_, i) => `v${i}`);
@@ -2460,9 +2458,7 @@ describe("file tool image view", () => {
     };
 
     const borderlineResult = await makeReadResult(borderlineBody);
-    expect(String(borderlineResult.content)).toContain(
-      FILE_READ_TRUNCATION_MESSAGE,
-    );
+    expect(borderlineResult.content).toMatch(PAGE_NOTICE);
     expect(borderlineResult.originalContent).toBe(borderlineBody);
 
     // When raw text itself exceeds TOOL_DEFAULT_MAX_TOKENS, omit originalContent.
@@ -2474,9 +2470,7 @@ describe("file tool image view", () => {
       TOOL_DEFAULT_MAX_TOKENS,
     );
     const oversizedResult = await makeReadResult(oversizedBody);
-    expect(String(oversizedResult.content)).toContain(
-      FILE_READ_TRUNCATION_MESSAGE,
-    );
+    expect(oversizedResult.content).toMatch(PAGE_NOTICE);
     expect(oversizedResult).not.toHaveProperty("originalContent");
   });
 });

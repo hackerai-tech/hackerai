@@ -31,7 +31,10 @@ import {
 } from "./owner-only-posix-file";
 import { writeE2BTextFile } from "./e2b-file-transfer";
 
-export const MAX_SAVED_TERMINAL_OUTPUT_FILES = 10;
+export const MAX_SAVED_TERMINAL_OUTPUT_FILES = 100;
+/** One output is at most about 5 MB, so ten of the largest still fit. */
+export const MAX_SAVED_TERMINAL_OUTPUT_BYTES = 50 * 1024 * 1024;
+const UNKNOWN_SAVED_OUTPUT_BYTES = 5 * 1024 * 1024;
 const PERSISTENCE_RETRY_DELAY_MS = 250;
 export const FULL_OUTPUT_SAVE_FAILED_MESSAGE =
   "\n[Full terminal output could not be saved. The output below is truncated. Do not rerun the original command unchanged. If the omitted content is necessary, use a safe, read-only follow-up with narrower output, filters, or line ranges. Otherwise, explain the limitation and continue.]";
@@ -277,15 +280,25 @@ const getOutputDirectory = (sandbox: AnySandbox, scopeId?: string): string => {
   return `${baseDirectory}/chat-${scopeKey}`;
 };
 
-/** Deletes the oldest timestamped output files beyond the per-chat limit. */
+/**
+ * The size is part of the file name because the local file transports list
+ * names only. Older files without it count as the largest possible output.
+ */
+const savedOutputBytes = (name: string): number => {
+  const size = /_(\d+)b\.txt$/.exec(name)?.[1];
+  return size ? Number(size) : UNKNOWN_SAVED_OUTPUT_BYTES;
+};
+
+/** Keeps the newest outputs within the per-chat count and size limits. */
 const pruneOldSavedOutputs = async (
   sandbox: AnySandbox,
   root: string,
   directory: string,
+  justSavedPath: string,
 ): Promise<void> => {
   const files = asCommonSandbox(sandbox).files;
   const ownerOnlyPosix = usesOwnerOnlyPosixFileTransport(sandbox);
-  const savedOutputs = (
+  const names = (
     ownerOnlyPosix
       ? await listOwnerOnlyPosixFiles(sandbox, root, directory)
       : await files.list(directory)
@@ -295,7 +308,29 @@ const pruneOldSavedOutputs = async (
     .sort()
     .reverse();
 
-  for (const staleName of savedOutputs.slice(MAX_SAVED_TERMINAL_OUTPUT_FILES)) {
+  // The model is about to be given this path, so it is kept first. Its name can
+  // be older than others when saves overlap, because names hold the start time.
+  const isJustSaved = (name: string) =>
+    name.slice(name.lastIndexOf("/") + 1) ===
+    justSavedPath.slice(directory.length + 1);
+  const savedOutputs = [
+    ...names.filter(isJustSaved),
+    ...names.filter((name) => !isJustSaved(name)),
+  ];
+  let keptCount = 0;
+  let keptBytes = 0;
+  for (const name of savedOutputs) {
+    keptBytes += savedOutputBytes(name);
+    if (
+      keptCount > 0 &&
+      (keptCount >= MAX_SAVED_TERMINAL_OUTPUT_FILES ||
+        keptBytes > MAX_SAVED_TERMINAL_OUTPUT_BYTES)
+    )
+      break;
+    keptCount++;
+  }
+
+  for (const staleName of savedOutputs.slice(keptCount)) {
     const stalePath = staleName.startsWith("/")
       ? staleName
       : `${directory}/${staleName}`;
@@ -337,11 +372,12 @@ async function persistFullOutput(
     .replace(/[T]/g, "_")
     .replace(/[:]/g, "-")
     .replace(/\./, "_");
-  // e.g. 2026-02-17_16-54-34_442Z
+  const sizeBytes = Buffer.byteLength(fullOutput, "utf8");
 
   const dir = getOutputDirectory(sandbox, scopeId);
   const root = dir.slice(0, dir.lastIndexOf("/"));
-  const filePath = `${dir}/${timestamp}.txt`;
+  // e.g. 2026-02-17_16-54-34_442Z_18342b.txt
+  const filePath = `${dir}/${timestamp}_${sizeBytes}b.txt`;
   let failureStage: "ensure_directory" | "write_output" = "ensure_directory";
   const save = async (): Promise<string> => {
     failureStage = "ensure_directory";
@@ -366,7 +402,7 @@ async function persistFullOutput(
     }
 
     try {
-      await pruneOldSavedOutputs(sandbox, root, dir);
+      await pruneOldSavedOutputs(sandbox, root, dir, filePath);
     } catch (err) {
       console.warn(
         JSON.stringify({
@@ -417,7 +453,7 @@ async function persistFullOutput(
         let verificationError: unknown;
         try {
           const metadata = await stat.call(sandbox.files, filePath);
-          if (metadata.sizeBytes === Buffer.byteLength(fullOutput, "utf8")) {
+          if (metadata.sizeBytes === sizeBytes) {
             emitPersistenceFailure({
               sandbox,
               error: firstError,

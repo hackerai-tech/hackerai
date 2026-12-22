@@ -1,5 +1,5 @@
 import type { UIMessage } from "ai";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { ERGO_1_PROVIDER_ROUTING, myProvider } from "@/lib/ai/providers";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
@@ -60,7 +60,7 @@ describe("Max Agent text model", () => {
         ...base,
         hasProviderMedia: messagesNeedMaxVisionModel(history),
       }),
-    ).toBe(DEEPSEEK_1017_MODEL_KEY);
+    ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
   });
 
   it.each([
@@ -137,7 +137,7 @@ describe("Max Ergo routing", () => {
         true,
         "hackerai-max",
       ),
-    ).toBe(DEEPSEEK_1017_MODEL_KEY);
+    ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
     // Non-Max Ergo is a recovery leg after Flash has already failed.
     expect(
       resolveAgentModelForImageToolResults(
