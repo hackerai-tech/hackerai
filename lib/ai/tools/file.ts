@@ -1737,7 +1737,10 @@ async function readSandboxTextFileWithFallback(
         path,
         sizeBytes: Buffer.byteLength(fileContent),
         totalLines: lines.length,
-        content: lines.slice(startIndex, endIndex).join("\n"),
+        // Like the script above, keep the last selected line's own "\n".
+        content:
+          lines.slice(startIndex, endIndex).join("\n") +
+          (endIndex < lines.length ? "\n" : ""),
         startLine: start,
       };
     }

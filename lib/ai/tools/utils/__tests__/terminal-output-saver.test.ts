@@ -992,6 +992,23 @@ describe("saveFullOutputToFile", () => {
     );
   });
 
+  it("keeps the file it just saved when newer overlapping saves fill the size limit", async () => {
+    const newer = [3, 2, 1].map(
+      (day) => `2099-01-0${day}_00-00-00_000Z_${20 * MB}b.txt`,
+    );
+    const sandbox = createSandbox();
+    const written = sandbox.files.write.mock.calls as unknown as string[][];
+    sandbox.files.list.mockImplementation(async () =>
+      [written[0][0].split("/").at(-1)!, ...newer].map((name) => ({ name })),
+    );
+
+    await saveFullOutputToFile(sandbox as any, "full output", CHAT_ID);
+
+    expect(sandbox.files.remove.mock.calls).toEqual([
+      [`/home/user/terminal_full_output/chat-${CHAT_KEY}/${newer[2]}`],
+    ]);
+  });
+
   it("still returns the saved path when retention cleanup fails", async () => {
     jest.useFakeTimers().setSystemTime(new Date("2026-07-16T15:30:45.123Z"));
     const sandbox = createSandbox();

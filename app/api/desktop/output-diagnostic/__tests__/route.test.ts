@@ -180,6 +180,21 @@ it("saves the exact CRLF fixture and rereads the same file on a reconnected sess
     "file_read",
   ]);
 });
+it("still verifies a receipt whose file name was saved without a size", async () => {
+  const proof = await (await post("run")).json();
+  for (const [key, value] of mockStore) {
+    const receipt = value as { file?: string };
+    if (receipt.file)
+      mockStore.set(key, {
+        ...receipt,
+        file: receipt.file.replace(/_\d+b\.txt$/, ".txt"),
+      });
+  }
+  path = path.replace(/_\d+b\.txt$/, ".txt");
+
+  expect(await (await post("status")).json()).toEqual({ previous: proof.id });
+  expect((await post("verify", { id: proof.id })).status).toBe(200);
+});
 it("rejects stale receipts and same-length corruption without exposing the file", async () => {
   const proof = await (await post("run")).json();
   relay.mockClear();

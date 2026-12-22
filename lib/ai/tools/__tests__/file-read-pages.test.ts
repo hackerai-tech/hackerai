@@ -34,14 +34,23 @@ afterAll(() => rmSync(workDir, { recursive: true, force: true }));
 type Read = { content: string; originalContent?: string };
 type Range = [number, number];
 
-/** Reads through the tool's real reader script, run by a local shell. */
-function reader(text: string, limits?: ToolOutputLimits) {
+/**
+ * Reads through the tool's real reader script, run by a local shell. With
+ * `scriptFails`, the tool has to load the file and select the lines itself.
+ */
+function reader(
+  text: string,
+  limits?: ToolOutputLimits,
+  { scriptFails = false } = {},
+) {
   const path = join(workDir, "fixture.txt");
   writeFileSync(path, text);
   const run = async (
     command: string,
     opts?: { envs?: Record<string, string> },
   ) => {
+    if (scriptFails && opts?.envs?.HACKERAI_FILE_READ_PATH)
+      return { stdout: "", stderr: "transient failure", exitCode: 1 };
     const result = spawnSync("bash", ["-c", command], {
       env: { ...process.env, ...opts?.envs },
       encoding: "utf8",
@@ -56,7 +65,9 @@ function reader(text: string, limits?: ToolOutputLimits) {
   const recordLargeOutput = jest.fn();
   const context = {
     sandboxManager: {
-      getSandbox: async () => ({ sandbox: { commands: { run }, files: {} } }),
+      getSandbox: async () => ({
+        sandbox: { commands: { run }, files: { read: async () => text } },
+      }),
       setSandbox: jest.fn(),
       getSandboxType: jest.fn(),
       getSandboxInfo: () => null,
@@ -137,6 +148,20 @@ describe("paged file reads", () => {
       expect(pages.map(bodyOf).join("\n").trimEnd()).toBe(text.trimEnd());
     },
   );
+
+  test("a fallback read keeps an empty last line in the range it advertises", async () => {
+    const lines = numberedLines(2_500);
+    lines[1_999] = "";
+    const { read } = reader(lines.join("\n"), undefined, { scriptFails: true });
+
+    const pages = await readAllPages(read, [1, 2_000]);
+
+    expect(pages.length).toBeGreaterThan(1);
+    expect(nextRange(pages[0].content)?.[1]).toBe(2_000);
+    expect(pages.at(-1)!.content).toContain(
+      "\n  1999|entry 1999 value\n  2000|",
+    );
+  });
 
   test("a paged range stops at the requested end", async () => {
     const lines = numberedLines(3_000);

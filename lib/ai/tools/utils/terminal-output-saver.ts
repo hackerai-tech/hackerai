@@ -294,10 +294,11 @@ const pruneOldSavedOutputs = async (
   sandbox: AnySandbox,
   root: string,
   directory: string,
+  justSavedPath: string,
 ): Promise<void> => {
   const files = asCommonSandbox(sandbox).files;
   const ownerOnlyPosix = usesOwnerOnlyPosixFileTransport(sandbox);
-  const savedOutputs = (
+  const names = (
     ownerOnlyPosix
       ? await listOwnerOnlyPosixFiles(sandbox, root, directory)
       : await files.list(directory)
@@ -307,7 +308,15 @@ const pruneOldSavedOutputs = async (
     .sort()
     .reverse();
 
-  // Always keep the newest file: it is the one just saved for the model.
+  // The model is about to be given this path, so it is kept first. Its name can
+  // be older than others when saves overlap, because names hold the start time.
+  const isJustSaved = (name: string) =>
+    name.slice(name.lastIndexOf("/") + 1) ===
+    justSavedPath.slice(directory.length + 1);
+  const savedOutputs = [
+    ...names.filter(isJustSaved),
+    ...names.filter((name) => !isJustSaved(name)),
+  ];
   let keptCount = 0;
   let keptBytes = 0;
   for (const name of savedOutputs) {
@@ -393,7 +402,7 @@ async function persistFullOutput(
     }
 
     try {
-      await pruneOldSavedOutputs(sandbox, root, dir);
+      await pruneOldSavedOutputs(sandbox, root, dir, filePath);
     } catch (err) {
       console.warn(
         JSON.stringify({
