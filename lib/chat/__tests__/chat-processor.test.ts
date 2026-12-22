@@ -313,7 +313,9 @@ describe("selectModel", () => {
                 },
               ),
             ).toBe(
-              maxAllowed ? "model-grok-4.6-bedrock" : DEEPSEEK_1017_MODEL_KEY,
+              maxAllowed && !hasImage && !hasPdf
+                ? "model-grok-4.6-bedrock"
+                : DEEPSEEK_1017_MODEL_KEY,
             );
           }
           expect(
@@ -329,7 +331,9 @@ describe("selectModel", () => {
               },
             ),
           ).toBe(
-            maxAllowed ? "model-grok-4.6-bedrock" : DEEPSEEK_1017_MODEL_KEY,
+            maxAllowed && !hasPdf
+              ? "model-grok-4.6-bedrock"
+              : DEEPSEEK_1017_MODEL_KEY,
           );
         }
       }

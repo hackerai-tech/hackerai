@@ -280,7 +280,6 @@ describe("resolveAgentModelForImageToolResults", () => {
       for (const modelName of [
         "model-grok-4.6",
         "model-deepseek-v4.1-flash-1017-pro",
-        "model-grok-4.6-bedrock",
         "model-inference-cyber",
       ]) {
         expect(
@@ -2050,7 +2049,7 @@ describe("createAgentStream repeated compaction", () => {
         usedTokens: 1000,
         maxTokens: 128000,
       });
-      const visionModel = "model-grok-4.6-bedrock";
+      const visionModel = "model-deepseek-v4.1-flash-1017-pro";
       // Another working step and two finish steps fit only at text rates.
       const ctx = createFinishContext(
         {
