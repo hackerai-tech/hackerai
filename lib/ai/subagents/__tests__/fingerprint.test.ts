@@ -54,16 +54,23 @@ describe("subagent coordination fingerprints", () => {
         dependencyIds: [],
       }),
     );
-    expect(generic).not.toBe(
+  });
+
+  it("distinguishes dependency identities while reusing reordered dependencies", () => {
+    const fingerprint = (dependencyIds: string[]) =>
       createAgentFingerprint({
-        profile: "security_task",
-        name: "Mapper",
-        task: "Trace authorization",
-        successCriteria: ["Find the enforcing function"],
+        profile: "general",
+        name: "Editor",
+        task: "Summarize the release notes",
+        successCriteria: ["Short summary"],
         skills: [],
-        dependencyIds: ["sa_dependency0000000001"],
-      }),
-    );
+        dependencyIds,
+      });
+    const first = "sa_aaaaaaaa";
+    const second = "sa_bbbbbbbb";
+
+    expect(fingerprint([first])).not.toBe(fingerprint([second]));
+    expect(fingerprint([first, second])).toBe(fingerprint([second, first]));
   });
 
   it("deduplicates retries of one update without collapsing separate tool calls", () => {
