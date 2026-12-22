@@ -816,6 +816,43 @@ describe("token-bucket async functions", () => {
         expect(error.cause).toContain("extra usage balance is empty");
       }
     });
+
+    it("admits a large warm prompt near zero balance using cache-aware preflight instead of blocking on 100% uncached input", async () => {
+      const { checkTokenBucketLimit, calculatePreflightInputCost } =
+        getIsolatedModule();
+      const model = "deepseek/deepseek-v4.1-flash-1214";
+      // 100K tokens is 360 pts at 100% uncached, but 61 pts cache-aware.
+      const expectedPreflight = calculatePreflightInputCost(100_000, model);
+      expect(expectedPreflight).toBe(61);
+
+      // User has 200 points ($0.02) remaining: would fail at 360 pts, succeeds at 61 pts.
+      mockLimitFn
+        .mockResolvedValueOnce({
+          success: true,
+          remaining: 200,
+          reset: Date.now() + 3600000,
+        })
+        .mockResolvedValueOnce({
+          success: true,
+          remaining: 200 - expectedPreflight,
+          reset: Date.now() + 3600000,
+        });
+
+      const result = await checkTokenBucketLimit(
+        "user-123",
+        "pro",
+        100_000,
+        undefined,
+        model,
+      );
+      expect(result.pointsDeducted).toBe(expectedPreflight);
+      expect(result.remaining).toBe(200 - expectedPreflight);
+      expect(mockLimitFn).toHaveBeenNthCalledWith(
+        2,
+        expect.any(String),
+        expect.objectContaining({ rate: expectedPreflight }),
+      );
+    });
   });
 
   describe("deductUsage", () => {
