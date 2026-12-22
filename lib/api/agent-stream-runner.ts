@@ -175,8 +175,11 @@ import {
   generateDoomLoopNudge,
 } from "@/lib/chat/doom-loop-detection";
 import {
+  buildRepeatedToolOutputNotice,
+  RepeatedToolOutputRecovery,
   ToolLoopObserver,
   type AgentGuardrailObservation,
+  type RepeatedToolOutputNotice,
 } from "@/lib/chat/tool-loop-observer";
 import {
   buildToolFailureNotice,
@@ -609,6 +612,8 @@ export type AgentStreamState = {
   toolCycleRecoveryCount: number;
   /** Varied explicit failures of one tool; counts only, shared by replacements. */
   toolFailureRecovery: ToolFailureRecovery;
+  /** Consecutive varied terminal calls returning identical non-empty output. */
+  repeatedToolOutputRecovery: RepeatedToolOutputRecovery;
   /** True only when the final provider attempt stopped at the step condition. */
   stoppedDueToStepLimit: boolean;
   stoppedDueToTokenExhaustion: boolean;
@@ -655,6 +660,7 @@ export function initAgentStreamState(
     toolLoopObserver: new ToolLoopObserver(),
     toolCycleRecoveryCount: 0,
     toolFailureRecovery: new ToolFailureRecovery(),
+    repeatedToolOutputRecovery: new RepeatedToolOutputRecovery(),
     stoppedDueToStepLimit: false,
     stoppedDueToTokenExhaustion: false,
     stoppedDueToElapsedTimeout: false,
@@ -1658,6 +1664,7 @@ export async function createAgentStream(
     nudge?: string;
     excludedTools?: ReadonlySet<string>;
     toolFailure?: ToolFailureNotice;
+    repeatedOutput?: RepeatedToolOutputNotice;
   };
 
   // Repeated results are a reason to inspect progress, not proof of failure.
@@ -1678,6 +1685,7 @@ export async function createAgentStream(
       : toolCycleNudge;
   let preparedToolCycleRecovery: AgentStreamState["pendingToolCycleRecovery"];
   let preparedToolFailureRecovery: ToolFailureNotice | undefined;
+  let preparedRepeatedToolOutputRecovery: RepeatedToolOutputNotice | undefined;
   const markRecoveryPrepared = (recovery: DoomLoopRecovery) => {
     if (
       recovery.nudge?.includes(toolCycleNudge) ||
@@ -1685,6 +1693,7 @@ export async function createAgentStream(
     )
       preparedToolCycleRecovery = state.pendingToolCycleRecovery;
     preparedToolFailureRecovery = recovery.toolFailure;
+    preparedRepeatedToolOutputRecovery = recovery.repeatedOutput;
   };
 
   const getDoomLoopRecovery = (
@@ -1700,14 +1709,20 @@ export async function createAgentStream(
     const toolFailure = isAgentMode(ctx.mode)
       ? state.toolFailureRecovery.getPendingNotice()
       : undefined;
+    const repeatedOutput = isAgentMode(ctx.mode)
+      ? state.repeatedToolOutputRecovery.getPendingNotice()
+      : undefined;
     const pendingNudges = [
       ...(state.pendingToolCycleRecovery ? [pendingToolCycleNudge()] : []),
       ...(toolFailure ? [buildToolFailureNotice(toolFailure)] : []),
+      ...(repeatedOutput
+        ? [buildRepeatedToolOutputNotice(repeatedOutput)]
+        : []),
     ];
 
     if (loopCheck.severity === "none") {
       return pendingNudges.length
-        ? { nudge: pendingNudges.join("\n\n"), toolFailure }
+        ? { nudge: pendingNudges.join("\n\n"), toolFailure, repeatedOutput }
         : {};
     }
 
@@ -1729,6 +1744,7 @@ export async function createAgentStream(
     const recovery: DoomLoopRecovery = {
       nudge: [generateDoomLoopNudge(loopCheck), ...pendingNudges].join("\n\n"),
       toolFailure,
+      repeatedOutput,
     };
     console.log("[doom-loop] Injecting nudge as last user message");
 
@@ -2890,6 +2906,21 @@ export async function createAgentStream(
           { deduplicate: false },
         );
       }
+      if (!abortSignal.aborted && preparedRepeatedToolOutputRecovery) {
+        const notice = preparedRepeatedToolOutputRecovery;
+        preparedRepeatedToolOutputRecovery = undefined;
+        state.repeatedToolOutputRecovery.recordExposure(notice);
+        reportGuardrail(
+          {
+            reason: "repeated_tool_output",
+            action: "nudge",
+            tool_names: [notice.toolName],
+            repeat_count: notice.repeatCount,
+          },
+          // Bounded by MAX_REPEATED_TOOL_OUTPUT_NOTICES actual exposures per request.
+          { deduplicate: false },
+        );
+      }
       if (
         !abortSignal.aborted &&
         !state.agentContextBudgetExposed &&
@@ -3107,6 +3138,7 @@ export async function createAgentStream(
       ];
       preparedToolCycleRecovery = undefined;
       preparedToolFailureRecovery = undefined;
+      preparedRepeatedToolOutputRecovery = undefined;
       contextBudgetStepIndex = generationStepIndex;
       const rawModelMessages = messages as ModelMessage[];
       if (
@@ -4825,6 +4857,28 @@ export async function createAgentStream(
           }
         } catch {
           state.toolFailureRecovery.reset();
+        }
+        try {
+          const repeatedOutput = state.repeatedToolOutputRecovery.observe(
+            toolCalls ?? [],
+            toolResults ?? [],
+            {
+              armNotice:
+                !state.toolLoopObserver.getCurrentCycle() &&
+                !state.toolFailureRecovery.getPendingNotice(),
+            },
+          );
+          if (repeatedOutput) {
+            reportGuardrail({
+              reason: "repeated_tool_output",
+              action: "observe",
+              tool_names: [repeatedOutput.toolName],
+              repeat_count: repeatedOutput.repeatCount,
+              run_cost_dollars: currentCostDollars,
+            });
+          }
+        } catch {
+          state.repeatedToolOutputRecovery.reset();
         }
       }
       const budgetDecision =

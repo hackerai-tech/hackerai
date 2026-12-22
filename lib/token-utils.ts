@@ -80,6 +80,8 @@ export const safeEncode = (
 // Token limits for different contexts
 export const STREAM_MAX_TOKENS = 4096;
 export const TOOL_DEFAULT_MAX_TOKENS = 4096;
+/** Tighter model-context preview cap once full terminal output is saved on disk. */
+export const SAVED_TERMINAL_OUTPUT_MAX_TOKENS = 2048;
 
 // Truncation messages
 export const TRUNCATION_MESSAGE =

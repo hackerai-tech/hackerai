@@ -9,7 +9,10 @@ import type {
   ToolContext,
 } from "@/types";
 import { createTerminalHandler } from "@/lib/utils/terminal-executor";
-import { TIMEOUT_MESSAGE } from "@/lib/token-utils";
+import {
+  SAVED_TERMINAL_OUTPUT_MAX_TOKENS,
+  TIMEOUT_MESSAGE,
+} from "@/lib/token-utils";
 import { saveTruncatedOutput } from "./utils/terminal-output-saver";
 import { terminalExecutionProvenance } from "./utils/terminal-execution-provenance";
 import { BackgroundProcessTracker } from "./utils/background-process-tracker";
@@ -1399,14 +1402,10 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                   });
                   await createTerminalWriter(timeoutMessage);
 
-                  const result = handler
-                    ? handler.getResult(processId ?? undefined, {
-                        timeoutMessage,
-                      })
-                    : { output: "" };
                   if (handler) {
                     handler.cleanup();
                   }
+                  let savedOutputPath: string | undefined;
                   const savedOutput = handler
                     ? await saveTruncatedOutput({
                         handler,
@@ -1415,10 +1414,24 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                         scopeId: chatId,
                         telemetry: buildTerminalOutputPersistenceTelemetry(),
                         onSavedPath: (path) => {
+                          savedOutputPath = path;
                           if (commandSession) commandSession.outputPath = path;
                         },
                       })
                     : "";
+                  const result = handler
+                    ? handler.getResult(processId ?? undefined, {
+                        timeoutMessage,
+                        ...(savedOutputPath
+                          ? {
+                              maxTokens: SAVED_TERMINAL_OUTPUT_MAX_TOKENS,
+                              collapseRepeatedLines: true,
+                            }
+                          : handler.wasTruncated()
+                            ? { collapseRepeatedLines: true }
+                            : {}),
+                      })
+                    : { output: "" };
                   if (commandSession)
                     await ptySessionManager.checkpoint(commandSession);
                   // Read after the last await: the outcome may be lost while
@@ -1694,9 +1707,6 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                   resolved = true;
                   abortSignal?.removeEventListener("abort", onAbort);
                   await forgetUnexposedCommandSession();
-                  const finalResult = handler
-                    ? handler.getResult(processId ?? undefined)
-                    : { output: "" };
                   const sandboxOutput = [exec.stdout, exec.stderr]
                     .filter(Boolean)
                     .join("\n");
@@ -1716,24 +1726,39 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                   }
 
                   // Save full output to file when truncated (show path at top so AI sees it first)
-                  let outputWithSaveInfo =
-                    finalResult.output || sandboxOutput || "";
+                  let savedOutputPath: string | undefined;
+                  let saveMsg = "";
                   if (!is_background && handler) {
-                    const saveMsg = await saveTruncatedOutput({
+                    saveMsg = await saveTruncatedOutput({
                       handler,
                       sandbox: sandboxInstance,
                       terminalWriter: createTerminalWriter,
                       scopeId: chatId,
                       telemetry: buildTerminalOutputPersistenceTelemetry(),
                       onSavedPath: (path) => {
+                        savedOutputPath = path;
                         if (commandSession) commandSession.outputPath = path;
                       },
                     });
-                    if (saveMsg) {
-                      outputWithSaveInfo = saveMsg + "\n" + outputWithSaveInfo;
-                    }
                     if (commandSession)
                       await ptySessionManager.checkpoint(commandSession);
+                  }
+                  const finalResult = handler
+                    ? handler.getResult(processId ?? undefined, {
+                        ...(savedOutputPath
+                          ? {
+                              maxTokens: SAVED_TERMINAL_OUTPUT_MAX_TOKENS,
+                              collapseRepeatedLines: true,
+                            }
+                          : handler.wasTruncated()
+                            ? { collapseRepeatedLines: true }
+                            : {}),
+                      })
+                    : { output: "" };
+                  let outputWithSaveInfo =
+                    finalResult.output || sandboxOutput || "";
+                  if (saveMsg) {
+                    outputWithSaveInfo = saveMsg + "\n" + outputWithSaveInfo;
                   }
 
                   resolve({
@@ -1816,29 +1841,39 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                     if (isE2BSandbox(sandboxInstance)) {
                       markSandboxReady(sandboxInstance);
                     }
-                    const finalResult = handler
-                      ? handler.getResult(processId ?? undefined)
-                      : { output: "" };
-
                     // Save full output to file when truncated (show path at top so AI sees it first)
-                    let outputWithSaveInfo = finalResult.output || "";
+                    let savedOutputPath: string | undefined;
+                    let saveMsg = "";
                     if (handler) {
-                      const saveMsg = await saveTruncatedOutput({
+                      saveMsg = await saveTruncatedOutput({
                         handler,
                         sandbox: sandboxInstance,
                         terminalWriter: createTerminalWriter,
                         scopeId: chatId,
                         telemetry: buildTerminalOutputPersistenceTelemetry(),
                         onSavedPath: (path) => {
+                          savedOutputPath = path;
                           if (commandSession) commandSession.outputPath = path;
                         },
                       });
-                      if (saveMsg) {
-                        outputWithSaveInfo =
-                          saveMsg + "\n" + outputWithSaveInfo;
-                      }
                       if (commandSession)
                         await ptySessionManager.checkpoint(commandSession);
+                    }
+                    const finalResult = handler
+                      ? handler.getResult(processId ?? undefined, {
+                          ...(savedOutputPath
+                            ? {
+                                maxTokens: SAVED_TERMINAL_OUTPUT_MAX_TOKENS,
+                                collapseRepeatedLines: true,
+                              }
+                            : handler.wasTruncated()
+                              ? { collapseRepeatedLines: true }
+                              : {}),
+                        })
+                      : { output: "" };
+                    let outputWithSaveInfo = finalResult.output || "";
+                    if (saveMsg) {
+                      outputWithSaveInfo = saveMsg + "\n" + outputWithSaveInfo;
                     }
 
                     resolve({
@@ -1857,11 +1892,10 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                     isCentrifugoSandbox(sandboxInstance) &&
                     !isLocalCommandRelayUnsubscribedError(error)
                   ) {
-                    let output =
-                      handler?.getResult(processId ?? undefined).output || "";
-                    const processStarted = output ? true : undefined;
+                    let savedOutputPath: string | undefined;
+                    let saveMsg = "";
                     if (handler) {
-                      const saveMsg = await saveTruncatedOutput({
+                      saveMsg = await saveTruncatedOutput({
                         handler,
                         sandbox: sandboxInstance,
                         terminalWriter: async (message) => {
@@ -1874,9 +1908,24 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                         },
                         scopeId: chatId,
                         telemetry: buildTerminalOutputPersistenceTelemetry(),
+                        onSavedPath: (path) => {
+                          savedOutputPath = path;
+                        },
                       });
-                      if (saveMsg) output = saveMsg + "\n" + output;
                     }
+                    let output =
+                      handler?.getResult(processId ?? undefined, {
+                        ...(savedOutputPath
+                          ? {
+                              maxTokens: SAVED_TERMINAL_OUTPUT_MAX_TOKENS,
+                              collapseRepeatedLines: true,
+                            }
+                          : handler.wasTruncated()
+                            ? { collapseRepeatedLines: true }
+                            : {}),
+                      }).output || "";
+                    const processStarted = output ? true : undefined;
+                    if (saveMsg) output = saveMsg + "\n" + output;
                     resolve({
                       result: {
                         status: "failed",
