@@ -259,6 +259,57 @@ describe("usageLogs", () => {
     expect(todayRow?.costDollars).toBeCloseTo(6, 6);
   });
 
+  it("uses deducted included_usage_value_dollars when canonical billing diverges from incurred COGS", async () => {
+    const { logUsage, getDailyUsageSummary } = await import("../usageLogs");
+    const { ctx } = createLedgerCtx();
+
+    // Actual incurred serving COGS is $0.35, while canonical billing deducted $1.20 of included credits (12,000 pts).
+    await (logUsage as any).handler(ctx, {
+      ...includedUsage,
+      cost_dollars: 0.35,
+      model_cost_dollars: 0.25,
+      non_model_cost_dollars: 0.1,
+      included_cost_dollars: 0.35,
+      extra_usage_cost_dollars: 0,
+      included_points_deducted: 12_000,
+      extra_usage_points_deducted: 0,
+    });
+
+    const delta = mockApplyUnitEconomicsDelta.mock.calls[0][1];
+    expect(delta.modelCostDollars).toBeCloseTo(0.25, 8);
+    expect(delta.nonModelCostDollars).toBeCloseTo(0.1, 8);
+    expect(delta.includedUsageCostDollars).toBeCloseTo(0.35, 8);
+    expect(delta.includedUsageValueDollars).toBeCloseTo(1.2, 8);
+
+    const today = new Date().toISOString().slice(0, 10);
+    const summaryCtx: any = {
+      auth: {
+        getUserIdentity: jest.fn(async () => ({ subject: "user_1" })),
+      },
+      db: {
+        query: jest.fn(() => ({
+          withIndex: jest.fn(() => ({
+            collect: jest.fn(async () => [
+              {
+                day: today,
+                included_usage_cost_dollars: 0.35,
+                included_usage_value_dollars: 1.2,
+                extra_usage_cost_dollars: 0,
+              },
+            ]),
+          })),
+        })),
+      },
+    };
+    const summary = await (getDailyUsageSummary as any).handler(summaryCtx, {
+      days: 3,
+    });
+    const todayRow = summary.find(
+      (entry: { date: string; costDollars: number }) => entry.date === today,
+    );
+    expect(todayRow?.costDollars).toBeCloseTo(1.2, 6);
+  });
+
   it("derives redundant display fields when reading usage logs", async () => {
     const { getUserUsageLogs } = await import("../usageLogs");
     const paginate = jest.fn(async () => ({

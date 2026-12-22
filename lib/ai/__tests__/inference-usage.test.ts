@@ -246,18 +246,21 @@ describe("Inference usage accounting through the installed SDK", () => {
     });
     // Canonical token billing prices the DeepSeek V4.1 Flash continuation from
     // its reported tokens (200 uncached @ $0.30/M + 800 cached @ $0.006/M +
-    // 200 output @ $1.20/M = $0.0003048), while observed BYOK provider cost
-    // keeps the exact $0.002 upstream invoice.
+    // 200 output @ $1.20/M = $0.0003048) on billed* fields, while modelCostDollars
+    // and costDollars track actual incurred serving cost (including the $0.002
+    // upstream BYOK invoice).
     const continuationCanonicalCost =
       (200 * 0.3 + 800 * 0.006 + 200 * 1.2) / 1_000_000;
-    expect(record.modelCostDollars).toBeCloseTo(
+    expect(record.billedModelCostDollars).toBeCloseTo(
       cost * 2 + continuationCanonicalCost,
       8,
     );
-    expect(record.costDollars).toBeCloseTo(
+    expect(record.billedCostDollars).toBeCloseTo(
       cost * 2 + continuationCanonicalCost + 0.001,
       8,
     );
+    expect(record.modelCostDollars).toBeCloseTo(cost * 2 + 0.002, 8);
+    expect(record.costDollars).toBeCloseTo(cost * 2 + 0.002 + 0.001, 8);
     expect(tracker.providerCost).toBeCloseTo(0.002, 8);
     expect(
       tracker.measurementProperties("agent-model")

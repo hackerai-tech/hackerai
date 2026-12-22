@@ -2539,6 +2539,7 @@ export default defineSchema({
     total_cost_dollars: v.number(),
     gross_profit_dollars: v.number(),
     included_usage_cost_dollars: v.number(),
+    included_usage_value_dollars: v.optional(v.number()),
     extra_usage_cost_dollars: v.number(),
     usage_request_count: v.number(),
     revenue_event_count: v.number(),

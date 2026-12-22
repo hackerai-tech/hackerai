@@ -1,4 +1,5 @@
 import type { MutationCtx } from "./lib/serviceFunctions";
+import { NORMAL_USAGE_MULTIPLIER } from "../lib/rate-limit/usage-pricing";
 
 export type UnitEconomicsEntityType = "user" | "organization";
 
@@ -153,6 +154,7 @@ export async function applyUnitEconomicsDelta(
     modelCostDollars?: number;
     nonModelCostDollars?: number;
     includedUsageCostDollars?: number;
+    includedUsageValueDollars?: number;
     extraUsageCostDollars?: number;
     usageRequestCount?: number;
     revenueEventCount?: number;
@@ -184,6 +186,16 @@ export async function applyUnitEconomicsDelta(
     finite(existing?.non_model_cost_dollars) + finite(args.nonModelCostDollars);
   const totalCostDollars = modelCostDollars + nonModelCostDollars;
 
+  const includedUsageValueDollars =
+    args.includedUsageValueDollars !== undefined
+      ? (existing?.included_usage_value_dollars !== undefined
+          ? finite(existing.included_usage_value_dollars)
+          : finite(existing?.included_usage_cost_dollars) *
+            NORMAL_USAGE_MULTIPLIER) + finite(args.includedUsageValueDollars)
+      : existing?.included_usage_value_dollars !== undefined
+        ? finite(existing.included_usage_value_dollars)
+        : undefined;
+
   const next = {
     entity_type: args.entityType,
     entity_id: args.entityId,
@@ -200,6 +212,9 @@ export async function applyUnitEconomicsDelta(
     included_usage_cost_dollars:
       finite(existing?.included_usage_cost_dollars) +
       finite(args.includedUsageCostDollars),
+    ...(includedUsageValueDollars !== undefined && {
+      included_usage_value_dollars: includedUsageValueDollars,
+    }),
     extra_usage_cost_dollars:
       finite(existing?.extra_usage_cost_dollars) +
       finite(args.extraUsageCostDollars),
