@@ -1,4 +1,4 @@
-import { AGENT_BROWSER_GUIDANCE } from "./ai/browser-guidance";
+import { AGENT_BROWSER_COMPACT_GUIDANCE } from "./ai/browser-guidance";
 import { TARGET_REQUEST_GUIDANCE } from "./ai/target-request-guidance";
 import {
   HOSTILE_TARGET_CONTENT_RULE,
@@ -422,7 +422,7 @@ Your main goal is to follow the USER's instructions at each message.`;
     sections.push(getAskModeSection(subscription, shouldIncludeNotes));
   } else {
     sections.push(getAgentModeSection(sandboxContext, agentPermissionMode));
-    sections.push(AGENT_BROWSER_GUIDANCE);
+    sections.push(AGENT_BROWSER_COMPACT_GUIDANCE);
     sections.push(AGENT_DELIVERABLE_SECTION);
     if (genericDelegationEnabled) {
       sections.push(getGenericDelegationSection(agentPermissionMode));

@@ -6,6 +6,10 @@ import {
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import { clearFinishedAgentRun } from "@/lib/api/agent-run-cleanup";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
+import {
+  shouldExposeFindingWorkflowTools,
+  shouldExposeScheduleTools,
+} from "@/lib/ai/tools/optional-tool-relevance";
 import { SavedLoginRun } from "@/lib/saved-logins/runtime";
 import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
 import {
@@ -2598,12 +2602,20 @@ export const agentLongTask = task({
       });
       if (flashRoutingAssignment)
         selectedModel = flashRoutingAssignment.modelKey;
-      const findingRetestAssignment = isFindingRetestsEnabled(userId);
-      const findingHuntAssignment = isFindingHuntsEnabled(userId);
+      const findingWorkflowToolsRelevant =
+        shouldExposeFindingWorkflowTools(processedMessages);
+      const findingRetestAssignment = findingWorkflowToolsRelevant
+        ? isFindingRetestsEnabled(userId)
+        : Promise.resolve(false);
+      const findingHuntAssignment = findingWorkflowToolsRelevant
+        ? isFindingHuntsEnabled(userId)
+        : Promise.resolve(false);
       const savedLoginAssignment = isSavedTestLoginsEnabled(userId);
       const findingBountyReportAssignment =
         isFindingBountyReportEnabled(userId);
-      const scheduleToolsEnabled = canUseSchedules(subscription);
+      const scheduleToolsEnabled =
+        canUseSchedules(subscription) &&
+        shouldExposeScheduleTools(processedMessages);
       const notesEnabled = userCustomization?.include_notes ?? true;
       // Evaluated once per task run and shared by the tools and recall.
       const notesRecallAssignment = notesEnabled
