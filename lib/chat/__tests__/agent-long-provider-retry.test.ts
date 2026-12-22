@@ -798,8 +798,8 @@ describe("fitsAgentRecoveryContext", () => {
       expect(fits(modelId, 175_500, fallbacks && [...fallbacks])).toBe(true);
       expect(fits(modelId, 175_501, fallbacks && [...fallbacks])).toBe(false);
     }
-    expect(fits("x-ai/grok-4.5", 448_000)).toBe(true);
-    expect(fits("x-ai/grok-4.5", 448_001)).toBe(false);
+    expect(fits("x-ai/grok-4.5", 416_000)).toBe(true);
+    expect(fits("x-ai/grok-4.5", 416_001)).toBe(false);
     expect(fits("deepseek/deepseek-v4.1-flash-1017", 480_000)).toBe(true);
   });
 
