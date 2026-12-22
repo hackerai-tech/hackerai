@@ -171,9 +171,13 @@ export interface UsageCostRecord {
   totalTokens: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
+  /** Actual incurred serving cost (observed provider + non-model COGS). */
   costDollars: number;
   modelCostDollars: number;
   nonModelCostDollars: number;
+  /** Customer-billed cost base before tier multipliers (canonical rate card when applicable). */
+  billedCostDollars?: number;
+  billedModelCostDollars?: number;
   costSource: UsageCostSource;
 }
 
@@ -693,6 +697,44 @@ export class UsageTracker {
     );
   }
 
+  /**
+   * Actual incurred model serving cost for non-discarded steps (provider
+   * invoices where reported, token estimates otherwise). Unlike
+   * `computeModelCostDollars`, this never substitutes canonical customer-billed
+   * rates or billing caps, so unit economics and cost telemetry track real COGS.
+   */
+  computeObservedModelCostDollars(
+    selectedModel: string,
+    accountingModel?: string,
+  ): number {
+    const modelSteps = this.allModelSteps;
+    const fallbackModel = accountingModel ?? selectedModel;
+    if (modelSteps.length === 0) {
+      return calculateRawModelUsageCostDollars({
+        inputTokens: this.inputTokens,
+        outputTokens: this.outputTokens,
+        cacheReadTokens: this.cacheReadTokens,
+        cacheWriteTokens: this.cacheWriteTokens,
+        modelName: fallbackModel,
+      });
+    }
+    return modelSteps.reduce(
+      (totalCost, stepCost) =>
+        totalCost + this.stepMeasurementCost(stepCost, fallbackModel),
+      0,
+    );
+  }
+
+  computeObservedCostDollars(
+    selectedModel: string,
+    accountingModel?: string,
+  ): number {
+    return (
+      this.computeObservedModelCostDollars(selectedModel, accountingModel) +
+      this.nonModelCost
+    );
+  }
+
   getBillingBreakdown(
     rateLimitInfo: RateLimitInfo,
     billingBreakdown?: UsageBillingBreakdown,
@@ -847,11 +889,16 @@ export class UsageTracker {
       configuredModelId,
       selectedModel,
     });
-    const modelCostDollars = this.computeModelCostDollars(
+    const modelCostDollars = this.computeObservedModelCostDollars(
       selectedModel,
       accountingModel,
     );
     const costDollars = modelCostDollars + this.nonModelCost;
+    const billedModelCostDollars = this.computeModelCostDollars(
+      selectedModel,
+      accountingModel,
+    );
+    const billedCostDollars = billedModelCostDollars + this.nonModelCost;
     const costBreakdown = this.resolveCostBreakdown(
       costDollars,
       rateLimitInfo,
@@ -869,6 +916,8 @@ export class UsageTracker {
       costDollars,
       modelCostDollars,
       nonModelCostDollars: this.nonModelCost,
+      billedCostDollars,
+      billedModelCostDollars,
       costSource: this.hasAuthoritativeModelCost
         ? "provider"
         : this.hasAnyAuthoritativeModelCost

@@ -2399,6 +2399,12 @@ export function captureUsageCost({
       usage_deduction_failure_reason: usage.usageDeductionFailureReason,
       model_cost_dollars: usage.modelCostDollars,
       non_model_cost_dollars: usage.nonModelCostDollars,
+      ...(usage.billedCostDollars !== undefined && {
+        billed_cost_dollars: usage.billedCostDollars,
+      }),
+      ...(usage.billedModelCostDollars !== undefined && {
+        billed_model_cost_dollars: usage.billedModelCostDollars,
+      }),
       ...(sandboxUsage && {
         sandbox_cost_accounting_version: 2,
         sandbox_cost_source: "request_runtime_rate",
