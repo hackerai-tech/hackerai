@@ -100,6 +100,7 @@ import {
 import { hostRecoversSession, type ConnectionInfo } from "./sandbox-types";
 import {
   buildPosixCurlUploadCommand,
+  wrapDesktopPosixUpload,
   desktopUploadConnectEvidence,
   desktopUploadEvidence,
   type DesktopUploadHttp,
@@ -4774,6 +4775,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 reportDesktopHttp:
                   !windows && this.connectionInfo.isDesktop === true,
               });
+        if (!windows && this.connectionInfo.isDesktop === true) {
+          command = wrapDesktopPosixUpload(command);
+        }
       } else if (httpClient === "wget") {
         route = "wget";
         command = `wget -q --method=PUT --header=${escapedContentType} --body-file=${escapedPath} -O - ${escapedUrl}`;
