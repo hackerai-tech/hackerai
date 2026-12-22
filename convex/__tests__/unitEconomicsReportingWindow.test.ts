@@ -351,6 +351,7 @@ describe("unit economics reporting window", () => {
     expect(rollups[0]).toMatchObject({
       total_cost_dollars: 3,
       included_usage_cost_dollars: 2,
+      included_usage_value_dollars: 2,
       extra_usage_cost_dollars: 1,
     });
   });

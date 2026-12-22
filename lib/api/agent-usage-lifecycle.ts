@@ -114,15 +114,20 @@ export function createAgentUsageLifecycle({
         tracker.nonModelCost +
         step.sandboxCostDollars +
         step.triggerRunCostDollars;
+      const observedCostDollars = tracker.hasIncurredMeasurement
+        ? tracker.computeObservedCostDollars(step.model) +
+          step.sandboxCostDollars +
+          step.triggerRunCostDollars
+        : step.currentCostDollars;
       // Redis enforces ordering even when a write completes after the next
       // step. Keep this diagnostic round trip off the inference path.
       void save("step", {
         inputTokens: tracker.inputTokens,
         outputTokens: tracker.outputTokens,
-        costDollars: step.currentCostDollars,
+        costDollars: observedCostDollars,
         modelCostDollars: Math.max(
           0,
-          step.currentCostDollars - nonModelCostDollars,
+          observedCostDollars - nonModelCostDollars,
         ),
         nonModelCostDollars,
         triggerRunCostDollars: step.triggerRunCostDollars,

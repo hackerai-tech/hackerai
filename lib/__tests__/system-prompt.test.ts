@@ -810,7 +810,6 @@ Commands run directly on the host OS "workstation" without Docker isolation. Be 
     expect(prompt).toContain("whois");
     expect(prompt).toContain("Chromium and agent-browser");
     expect(prompt).toContain("agent-browser snapshot -i");
-    expect(prompt).toContain("agent-browser set viewport 1920 1080");
     expect(prompt).toContain("view action on the returned path");
     expect(prompt).toContain("file tool's view action");
     expect(prompt).toContain("Inline image attachments are already visible");
@@ -844,54 +843,22 @@ Commands run directly on the host OS "workstation" without Docker isolation. Be 
     );
 
     expect(cloudPrompt).toContain("<agent_browser>");
-    expect(cloudPrompt).toContain(
-      "For daemon, socket, connection, or browser-not-running failures, run `agent-browser doctor`",
-    );
-    expect(cloudPrompt).toContain(
-      "use `agent-browser doctor --fix` only when the diagnosis identifies a repairable problem",
-    );
-    expect(cloudPrompt).toContain("then reopen the page and retry");
-    expect(cloudPrompt).toContain(
-      "For malformed command syntax, correct the command",
-    );
-    expect(cloudPrompt).toContain(
-      "For stale or invalid element refs, run a fresh `agent-browser snapshot -i`",
-    );
-    expect(cloudPrompt).toContain(
-      "do not blindly retry the same failing action",
-    );
-    expect(cloudPrompt).toContain(
-      "Invoke `agent-browser` directly through the terminal command tool",
-    );
-    expect(cloudPrompt).toContain(
-      "shuts down after 15 minutes without an agent-browser command",
-    );
-    expect(cloudPrompt).toContain(
-      "assume open tabs, in-memory browser state, and element refs are lost",
-    );
-    expect(cloudPrompt).toContain(
-      "reopen the URL and take a fresh snapshot instead of reusing old tabs or refs",
-    );
-    expect(cloudPrompt).toContain(
-      "authenticate again through the user-approved flow",
-    );
-    expect(cloudPrompt).toContain(
-      "Only when HACKERAI_BROWSER_STATE_DIR is set",
-    );
-    expect(cloudPrompt).toContain("runtime encrypts it");
-    expect(cloudPrompt).toContain("Do not promise recovery across Agent runs");
+    expect(cloudPrompt).toContain("agent-browser doctor");
+    expect(cloudPrompt).toContain("`--fix` only if diagnosed");
+    expect(cloudPrompt).toContain("Invoke `agent-browser` directly");
+    expect(cloudPrompt).toContain("shuts down after 15 minutes idle");
+    expect(cloudPrompt).toContain("agent-browser snapshot -i");
     expect(cloudPrompt).not.toContain("npm install -g agent-browser");
+    expect(cloudPrompt).not.toContain("<agent_browser_details>");
     expect(localPrompt).toContain(
-      "On Local, Desktop, and remote hosts, choose a unique session name",
+      "on Local, Desktop, and remote hosts choose a unique session name",
     );
 
     for (const prompt of [askPrompt]) {
       expect(prompt).not.toContain("<agent_browser>");
-      expect(prompt).not.toContain("agent-browser doctor --fix");
+      expect(prompt).not.toContain("agent-browser doctor");
       expect(prompt).not.toContain("authentication state to sandbox files");
-      expect(prompt).not.toContain(
-        "Invoke `agent-browser` directly through the terminal command tool",
-      );
+      expect(prompt).not.toContain("Invoke `agent-browser` directly");
     }
   });
 

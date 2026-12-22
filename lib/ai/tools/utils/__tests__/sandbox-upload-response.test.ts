@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import {
   mkdir,
@@ -14,6 +15,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import {
   buildPosixCurlUploadCommand,
+  wrapDesktopPosixUpload,
   getUploadFailureDiagnostics,
 } from "../sandbox-upload-diagnostics";
 
@@ -71,19 +73,21 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
     options: {
       path?: string;
       prefix?: string;
+      desktopShell?: string;
       signedContentLength?: number;
       reportDesktopHttp?: boolean;
     } = {},
   ) {
+    const program = buildPosixCurlUploadCommand(file, endpoint, "text/plain", {
+      signedContentLength: options.signedContentLength,
+      reportDesktopHttp: options.reportDesktopHttp,
+    });
     return run(
-      "/bin/bash",
+      options.desktopShell ?? "/bin/bash",
       [
         "-c",
         (options.prefix ?? "") +
-          buildPosixCurlUploadCommand(file, endpoint, "text/plain", {
-            signedContentLength: options.signedContentLength,
-            reportDesktopHttp: options.reportDesktopHttp,
-          }),
+          (options.desktopShell ? wrapDesktopPosixUpload(program) : program),
       ],
       {
         env: { PATH: options.path ?? "/usr/bin:/bin", TMPDIR: tempDirectory },
@@ -94,6 +98,45 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
       (error: { stdout: string; stderr: string; code: number }) => error,
     );
   }
+
+  // Always exercise the quoting boundary. Run fish directly where available.
+  const fish = [
+    "/usr/bin/fish",
+    "/opt/homebrew/bin/fish",
+    "/usr/local/bin/fish",
+  ].find((p) => existsSync(p));
+  describe.each(fish ? ["/bin/bash", fish] : ["/bin/bash"])(
+    "Desktop via %s",
+    (desktopShell) => {
+      it.each([200, 403])(
+        "keeps upload arguments literal and propagates HTTP %i",
+        async (code) => {
+          status = code;
+          body =
+            "<Error><Code>AccessDenied</Code><Message>PRIVATE</Message></Error>";
+          const file = path.join(
+            directory,
+            "a'\\\\b $(echo expanded) `echo nope` $HOME.txt",
+          );
+          await writeFile(file, payload);
+          const result = await upload(directory, file, {
+            desktopShell,
+            reportDesktopHttp: true,
+          });
+          expect(requests).toEqual([Buffer.from(payload)]);
+          expect(result.code).toBe(code === 200 ? 0 : 22);
+          expect(result.stdout).toBe(
+            code === 200 ? "__HACKERAI_PUT__:200:1\n" : "",
+          );
+          expect(result.stderr).not.toContain("PRIVATE");
+          if (code === 403)
+            expect(result.stderr).toContain(
+              "__HACKERAI_UPLOAD_STORAGE_CODE__:AccessDenied",
+            );
+        },
+      );
+    },
+  );
 
   it.each([
     [200, "200:1"],

@@ -5,6 +5,7 @@ import Stripe from "stripe";
 import { z } from "zod";
 import { api } from "../convex/_generated/api";
 import {
+  partnerAuthorization,
   partnerRequestSchema,
   partnerProvisioningUrl,
 } from "../lib/influencers/provisioning";
@@ -69,15 +70,20 @@ async function main() {
     console.error(
       `Target: ${payload.targetUrl}; web ${endpoint.origin}; Stripe ${payload.stripeAccountId}; ${payload.live ? "LIVE" : "TEST"}`,
     );
+    const body = JSON.stringify(payload);
     const response = await fetch(endpoint, {
       method: "POST",
       redirect: "error",
       signal: AbortSignal.timeout(30_000),
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${process.env.CONVEX_SERVICE_ROLE_KEY}`,
+        Authorization: partnerAuthorization(
+          process.env.CONVEX_SERVICE_ROLE_KEY,
+          endpoint,
+          body,
+        ),
       },
-      body: JSON.stringify(payload),
+      body,
     });
     if (!response.ok)
       throw new Error(

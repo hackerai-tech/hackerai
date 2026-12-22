@@ -547,6 +547,23 @@ const deleteRedisKeys = async (
 // =============================================================================
 
 /**
+ * Cache hits are unknown at admission. Reserve the highest input rate for
+ * the whole estimate, then release any savings when provider usage settles.
+ */
+export const calculatePreflightInputCost = (
+  tokens: number,
+  modelName?: string,
+): number => {
+  if (tokens <= 0) return 0;
+  const pricing = getModelPricing(modelName, tokens);
+  const rate = Math.max(pricing.input, pricing.cacheWrite, pricing.cacheRead);
+  const cost = (tokens * rate) / 1_000_000;
+  // The settlement converter maps non-finite costs to zero. Admission must fail closed.
+  if (!Number.isFinite(cost)) throw new Error("Invalid paid usage estimate");
+  return billableCostDollarsToPoints(cost);
+};
+
+/**
  * Calculate point cost for tokens.
  * @param tokens - Number of tokens
  * @param type - "input" or "output"
@@ -1106,9 +1123,8 @@ export const checkTokenBucketLimit = async (
       );
     }
 
-    const estimatedCost = calculateTokenCost(
+    const estimatedCost = calculatePreflightInputCost(
       estimatedInputTokens,
-      "input",
       modelName,
     );
 
@@ -1566,9 +1582,8 @@ export const deductUsage = async (
     if (monthlyLimit === 0) return emptyUsageDeductionResult();
 
     // Calculate estimated input cost (already deducted upfront)
-    const estimatedInputCost = calculateTokenCost(
+    const estimatedInputCost = calculatePreflightInputCost(
       estimatedInputTokens,
-      "input",
       modelName,
     );
     const initialIncludedPoints = nonNegativePoints(

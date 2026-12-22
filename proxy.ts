@@ -22,6 +22,7 @@ import {
   createFirstTouchAttribution,
 } from "@/lib/analytics/acquisition";
 import { serializeSignedFirstTouchAttribution } from "@/lib/analytics/acquisition-cookie";
+import { INFLUENCER_VISIT_COOKIE } from "@/lib/influencers/visit-handoff";
 import {
   ANALYTICS_CONSENT_COOKIE_NAME,
   countryCodeFromHeaders,
@@ -214,6 +215,10 @@ function withAttributionCookies(
     failClosed: process.env.NODE_ENV === "production",
   });
   if (!analyticsConsent.analyticsAllowed) {
+    // Drop the analytics handoff only. An anonymous visitor may still need
+    // both signed IDs to decline or retry a partially completed withdrawal.
+    if (request.cookies.has(INFLUENCER_VISIT_COOKIE))
+      response.cookies.delete(INFLUENCER_VISIT_COOKIE);
     if (request.cookies.has(FIRST_TOUCH_ATTRIBUTION_COOKIE_NAME)) {
       response.cookies.delete(FIRST_TOUCH_ATTRIBUTION_COOKIE_NAME);
     }

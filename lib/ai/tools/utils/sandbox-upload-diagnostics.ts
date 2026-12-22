@@ -61,6 +61,20 @@ case "$http_status" in
   [0-9][0-9][0-9]) printf '__HACKERAI_PUT__:other\\n' ;;
 esac 2>/dev/null || :`;
 
+/**
+ * Unix Desktop uses the login shell, which may be fish. Give the entire
+ * generated upload (including any exit marker) to sh as one literal argument.
+ * Escape quotes and backslashes outside single quotes: fish interprets some
+ * backslashes even inside single quotes, unlike POSIX shells.
+ */
+export function wrapDesktopPosixUpload(program: string): string {
+  const literal = program.replace(
+    /['\\]/g,
+    (character) => "'\\" + character + "'",
+  );
+  return `/bin/sh -c '${literal}'`;
+}
+
 /** POSIX curl PUT with a private, transient response file. Never print its body.
  * If diagnostic tools/storage are unavailable, preserve the ordinary upload.
  */

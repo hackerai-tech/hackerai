@@ -1786,11 +1786,14 @@ describe("uploadSandboxFileToConvex", () => {
         if (marked) await expect(pending).rejects.toBe(error);
         else await expect(pending).resolves.toBeDefined();
         expect(sandbox.files.uploadToUrl).toHaveBeenCalledTimes(1);
-        expect(
-          sandbox.commands.run.mock.calls.filter(([cmd]) =>
-            cmd.includes("curl -fsSL -X PUT"),
-          ),
-        ).toHaveLength(marked ? 0 : 1);
+        const uploads = sandbox.commands.run.mock.calls.filter(([cmd]) =>
+          cmd.includes("curl -fsSL -X PUT"),
+        );
+        expect(uploads).toHaveLength(marked ? 0 : 1);
+        if (!marked) {
+          expect(uploads[0][0]).toMatch(/^\/bin\/sh -c /);
+          expect(uploads[0][0]).toContain("__HACKERAI_UPLOAD_EXIT_CODE__:");
+        }
         expect(mockGenerateS3UploadUrl).toHaveBeenCalledTimes(1);
         expect(mockConvexAction).toHaveBeenCalledTimes(marked ? 0 : 1);
       },

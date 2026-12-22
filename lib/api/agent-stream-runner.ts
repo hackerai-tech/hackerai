@@ -5,7 +5,12 @@ import {
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-messages";
-import { getSandboxBrowserGuidance } from "@/lib/ai/browser-guidance";
+import {
+  AGENT_BROWSER_EXTENDED_GUIDANCE,
+  getSandboxBrowserGuidance,
+  messagesContainExtendedBrowserGuidance,
+  messagesNeedExtendedBrowserGuidance,
+} from "@/lib/ai/browser-guidance";
 import { createBrowserHandoffNoteProjector } from "@/lib/ai/browser-handoff/context";
 import {
   AGENT_LIMIT_WRAPUP_NOTE_ID,
@@ -176,8 +181,11 @@ import {
   generateDoomLoopNudge,
 } from "@/lib/chat/doom-loop-detection";
 import {
+  buildRepeatedToolOutputNotice,
+  RepeatedToolOutputRecovery,
   ToolLoopObserver,
   type AgentGuardrailObservation,
+  type RepeatedToolOutputNotice,
 } from "@/lib/chat/tool-loop-observer";
 import {
   buildToolFailureNotice,
@@ -612,6 +620,8 @@ export type AgentStreamState = {
   toolCycleRecoveryCount: number;
   /** Varied explicit failures of one tool; counts only, shared by replacements. */
   toolFailureRecovery: ToolFailureRecovery;
+  /** Consecutive varied terminal calls returning identical non-empty output. */
+  repeatedToolOutputRecovery: RepeatedToolOutputRecovery;
   /** True only when the final provider attempt stopped at the step condition. */
   stoppedDueToStepLimit: boolean;
   stoppedDueToTokenExhaustion: boolean;
@@ -658,6 +668,7 @@ export function initAgentStreamState(
     toolLoopObserver: new ToolLoopObserver(),
     toolCycleRecoveryCount: 0,
     toolFailureRecovery: new ToolFailureRecovery(),
+    repeatedToolOutputRecovery: new RepeatedToolOutputRecovery(),
     stoppedDueToStepLimit: false,
     stoppedDueToTokenExhaustion: false,
     stoppedDueToElapsedTimeout: false,
@@ -1480,6 +1491,8 @@ export async function createAgentStream(
     elidedImageKeys: new Set<string>(),
   };
   let browserGuidanceAnchor: { messageCount: number; text: string } | undefined;
+  let extendedBrowserGuidanceAnchor:
+    { messageCount: number; text: string } | undefined;
   const compactionAttempts = new RollingCompactionAttempts();
   const canSummarizeAgain = () => compactionAttempts.canCompact();
   let toolHistoryRepairReported = false;
@@ -1662,6 +1675,7 @@ export async function createAgentStream(
     nudge?: string;
     excludedTools?: ReadonlySet<string>;
     toolFailure?: ToolFailureNotice;
+    repeatedOutput?: RepeatedToolOutputNotice;
   };
 
   // Repeated results are a reason to inspect progress, not proof of failure.
@@ -1682,6 +1696,7 @@ export async function createAgentStream(
       : toolCycleNudge;
   let preparedToolCycleRecovery: AgentStreamState["pendingToolCycleRecovery"];
   let preparedToolFailureRecovery: ToolFailureNotice | undefined;
+  let preparedRepeatedToolOutputRecovery: RepeatedToolOutputNotice | undefined;
   const markRecoveryPrepared = (recovery: DoomLoopRecovery) => {
     if (
       recovery.nudge?.includes(toolCycleNudge) ||
@@ -1689,6 +1704,7 @@ export async function createAgentStream(
     )
       preparedToolCycleRecovery = state.pendingToolCycleRecovery;
     preparedToolFailureRecovery = recovery.toolFailure;
+    preparedRepeatedToolOutputRecovery = recovery.repeatedOutput;
   };
 
   const getDoomLoopRecovery = (
@@ -1704,14 +1720,20 @@ export async function createAgentStream(
     const toolFailure = isAgentMode(ctx.mode)
       ? state.toolFailureRecovery.getPendingNotice()
       : undefined;
+    const repeatedOutput = isAgentMode(ctx.mode)
+      ? state.repeatedToolOutputRecovery.getPendingNotice()
+      : undefined;
     const pendingNudges = [
       ...(state.pendingToolCycleRecovery ? [pendingToolCycleNudge()] : []),
       ...(toolFailure ? [buildToolFailureNotice(toolFailure)] : []),
+      ...(repeatedOutput
+        ? [buildRepeatedToolOutputNotice(repeatedOutput)]
+        : []),
     ];
 
     if (loopCheck.severity === "none") {
       return pendingNudges.length
-        ? { nudge: pendingNudges.join("\n\n"), toolFailure }
+        ? { nudge: pendingNudges.join("\n\n"), toolFailure, repeatedOutput }
         : {};
     }
 
@@ -1733,6 +1755,7 @@ export async function createAgentStream(
     const recovery: DoomLoopRecovery = {
       nudge: [generateDoomLoopNudge(loopCheck), ...pendingNudges].join("\n\n"),
       toolFailure,
+      repeatedOutput,
     };
     console.log("[doom-loop] Injecting nudge as last user message");
 
@@ -2894,6 +2917,21 @@ export async function createAgentStream(
           { deduplicate: false },
         );
       }
+      if (!abortSignal.aborted && preparedRepeatedToolOutputRecovery) {
+        const notice = preparedRepeatedToolOutputRecovery;
+        preparedRepeatedToolOutputRecovery = undefined;
+        state.repeatedToolOutputRecovery.recordExposure(notice);
+        reportGuardrail(
+          {
+            reason: "repeated_tool_output",
+            action: "nudge",
+            tool_names: [notice.toolName],
+            repeat_count: notice.repeatCount,
+          },
+          // Bounded by MAX_REPEATED_TOOL_OUTPUT_NOTICES actual exposures per request.
+          { deduplicate: false },
+        );
+      }
       if (
         !abortSignal.aborted &&
         !state.agentContextBudgetExposed &&
@@ -3054,37 +3092,61 @@ export async function createAgentStream(
       cloudNetworkSection = nextCloudNetwork;
       runtimePromptTokens = safeCountTokens(cloudNetworkSection);
       // Deliver dynamic sandbox browser guidance (e.g. v12/v13 once E2B boots)
-      // as an anchored user message instead of mutating the system prompt, so
-      // Step 0 -> Step 1 keeps its KV prompt cache prefix intact.
+      // and extended browser details (when browser automation is active) as
+      // independent anchored user messages instead of mutating the system
+      // prompt, so Step 0 -> Step 1 keeps its KV prompt cache prefix intact.
       const browserGuidance = sandboxBrowserPrompt();
-      const withBrowserGuidance = (
-        messages: ModelMessage[],
+      const extendedBrowserGuidance =
+        ctx.mode === "agent" && messagesNeedExtendedBrowserGuidance(messages)
+          ? AGENT_BROWSER_EXTENDED_GUIDANCE
+          : "";
+      const insertAnchoredGuidance = (
+        input: ModelMessage[],
+        anchor: { messageCount: number; text: string },
       ): ModelMessage[] => {
+        let index = Math.min(anchor.messageCount, input.length);
+        // A new handoff note can move an earlier steer past this anchor.
+        // Keep the result batch together without moving the saved anchor.
+        while (input[index]?.role === "tool") index++;
+        return [
+          ...input.slice(0, index),
+          { role: "user", content: anchor.text },
+          ...input.slice(index),
+        ];
+      };
+      const withBrowserGuidance = (input: ModelMessage[]): ModelMessage[] => {
+        let result = input;
+        if (!extendedBrowserGuidance) {
+          extendedBrowserGuidanceAnchor = undefined;
+        } else {
+          if (
+            !extendedBrowserGuidanceAnchor ||
+            extendedBrowserGuidanceAnchor.text !== extendedBrowserGuidance
+          ) {
+            extendedBrowserGuidanceAnchor = {
+              messageCount: result.length,
+              text: extendedBrowserGuidance,
+            };
+          }
+          result = insertAnchoredGuidance(
+            result,
+            extendedBrowserGuidanceAnchor,
+          );
+        }
         if (!browserGuidance) {
           browserGuidanceAnchor = undefined;
-          return messages;
+          return result;
         }
         if (
           !browserGuidanceAnchor ||
           browserGuidanceAnchor.text !== browserGuidance
         ) {
           browserGuidanceAnchor = {
-            messageCount: messages.length,
+            messageCount: result.length,
             text: browserGuidance,
           };
         }
-        let index = Math.min(
-          browserGuidanceAnchor.messageCount,
-          messages.length,
-        );
-        // A new handoff note can move an earlier steer past this anchor.
-        // Keep the result batch together without moving the saved anchor.
-        while (messages[index]?.role === "tool") index++;
-        return [
-          ...messages.slice(0, index),
-          { role: "user", content: browserGuidanceAnchor.text },
-          ...messages.slice(index),
-        ];
+        return insertAnchoredGuidance(result, browserGuidanceAnchor);
       };
       // The runtime checkpoint asks the model to keep working, so it never
       // joins an active wrap-up. Append it as a trailing user message rather
@@ -3111,6 +3173,7 @@ export async function createAgentStream(
       ];
       preparedToolCycleRecovery = undefined;
       preparedToolFailureRecovery = undefined;
+      preparedRepeatedToolOutputRecovery = undefined;
       contextBudgetStepIndex = generationStepIndex;
       const rawModelMessages = messages as ModelMessage[];
       if (
@@ -4099,6 +4162,7 @@ export async function createAgentStream(
                 modelPruneCheckpoint.prunedToolCallIds.clear();
                 modelPruneCheckpoint.elidedImageKeys.clear();
                 browserGuidanceAnchor = undefined;
+                extendedBrowserGuidanceAnchor = undefined;
                 saveProviderRecoveryContext(nextBaseMessages, rawModelMessages);
                 if (historyEnabled) {
                   lastHistoryResponseCursor =
@@ -4205,12 +4269,21 @@ export async function createAgentStream(
         let updatedMessages = historyEnabled
           ? historyReplay.append(
               historyReplay.append(
-                currentMessages as ModelMessage[],
-                "notes",
-                await getAppendedNotesUpdate(
-                  toolResults,
-                  ctx.noteInjectionOpts,
+                historyReplay.append(
+                  currentMessages as ModelMessage[],
+                  "notes",
+                  await getAppendedNotesUpdate(
+                    toolResults,
+                    ctx.noteInjectionOpts,
+                  ),
                 ),
+                "extended_browser_guidance",
+                extendedBrowserGuidance &&
+                  !messagesContainExtendedBrowserGuidance(
+                    currentMessages as ModelMessage[],
+                  )
+                  ? extendedBrowserGuidance
+                  : undefined,
               ),
               "sandbox_browser_runtime",
               browserGuidance || undefined,
@@ -4832,6 +4905,28 @@ export async function createAgentStream(
           }
         } catch {
           state.toolFailureRecovery.reset();
+        }
+        try {
+          const repeatedOutput = state.repeatedToolOutputRecovery.observe(
+            toolCalls ?? [],
+            toolResults ?? [],
+            {
+              armNotice:
+                !state.toolLoopObserver.getCurrentCycle() &&
+                !state.toolFailureRecovery.getPendingNotice(),
+            },
+          );
+          if (repeatedOutput) {
+            reportGuardrail({
+              reason: "repeated_tool_output",
+              action: "observe",
+              tool_names: [repeatedOutput.toolName],
+              repeat_count: repeatedOutput.repeatCount,
+              run_cost_dollars: currentCostDollars,
+            });
+          }
+        } catch {
+          state.repeatedToolOutputRecovery.reset();
         }
       }
       const budgetDecision =

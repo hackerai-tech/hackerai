@@ -243,3 +243,132 @@ export class ToolLoopObserver {
     return undefined;
   }
 }
+
+export type RepeatedToolOutputNotice = {
+  toolName: "run_terminal_cmd";
+  repeatCount: number;
+};
+
+/** Consecutive varied terminal commands returning identical non-empty output. */
+export const REPEATED_TOOL_OUTPUT_THRESHOLD = 4;
+/** Bounded actual exposures per request, shared across fallback streams. */
+export const MAX_REPEATED_TOOL_OUTPUT_NOTICES = 2;
+const MIN_REPEATED_OUTPUT_CHARS = 16;
+
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null &&
+  typeof value === "object" &&
+  Object.getPrototypeOf(value) === Object.prototype;
+
+/**
+ * Detects varied `run_terminal_cmd` commands returning the exact same non-empty
+ * normalized output across consecutive steps (e.g. WAF/403 blocks, rate limits,
+ * or auth redirects with exitCode 0 that escape exact-cycle and non-zero failure
+ * detectors). Retains only a SHA-256 digest and streak count; never raw output.
+ */
+export class RepeatedToolOutputRecovery {
+  private lastOutputDigest: string | undefined;
+  private streak = 0;
+  private pending: RepeatedToolOutputNotice | undefined;
+  private exposures = 0;
+
+  getPendingNotice(): RepeatedToolOutputNotice | undefined {
+    return this.exposures < MAX_REPEATED_TOOL_OUTPUT_NOTICES
+      ? this.pending
+      : undefined;
+  }
+
+  /** Call only when the notice reached an actual provider request. */
+  recordExposure(notice: RepeatedToolOutputNotice): void {
+    this.exposures++;
+    if (this.pending === notice) this.pending = undefined;
+  }
+
+  reset(): void {
+    this.lastOutputDigest = undefined;
+    this.streak = 0;
+    this.pending = undefined;
+  }
+
+  observe(
+    calls: readonly ToolCall[],
+    results: readonly ToolResult[],
+    { armNotice }: { armNotice: boolean },
+  ): RepeatedToolOutputNotice | undefined {
+    if (calls.length !== 1 || results.length > 64) {
+      this.reset();
+      return undefined;
+    }
+    const [call] = calls;
+    if (call.toolName !== "run_terminal_cmd") {
+      this.reset();
+      return undefined;
+    }
+    const resultEntry = results.find(
+      (entry) => entry.toolCallId === call.toolCallId,
+    );
+    if (!resultEntry || !isPlainRecord(resultEntry.output)) {
+      this.reset();
+      return undefined;
+    }
+    const inner = resultEntry.output.result;
+    if (
+      !isPlainRecord(inner) ||
+      (inner.status !== "completed" && inner.status !== "failed") ||
+      inner.approvalDenied === true ||
+      inner.executionOutcome !== undefined ||
+      typeof inner.output !== "string" ||
+      inner.output.trim().length < MIN_REPEATED_OUTPUT_CHARS
+    ) {
+      this.reset();
+      return undefined;
+    }
+
+    const digest = fingerprint([
+      call.toolName,
+      comparisonOutput(call.toolName, resultEntry.output),
+    ]);
+    if (!digest) {
+      this.reset();
+      return undefined;
+    }
+
+    if (digest === this.lastOutputDigest) {
+      this.streak++;
+    } else {
+      this.lastOutputDigest = digest;
+      this.streak = 1;
+      this.pending = undefined;
+    }
+
+    if (!armNotice) {
+      this.pending = undefined;
+      return undefined;
+    }
+    if (
+      this.streak >= REPEATED_TOOL_OUTPUT_THRESHOLD &&
+      this.streak % REPEATED_TOOL_OUTPUT_THRESHOLD === 0
+    ) {
+      const notice: RepeatedToolOutputNotice = {
+        toolName: "run_terminal_cmd",
+        repeatCount: this.streak,
+      };
+      if (this.exposures < MAX_REPEATED_TOOL_OUTPUT_NOTICES) {
+        this.pending = notice;
+      }
+      return notice;
+    }
+    return undefined;
+  }
+}
+
+export function buildRepeatedToolOutputNotice({
+  toolName,
+  repeatCount,
+}: RepeatedToolOutputNotice): string {
+  return (
+    `[REPEATED IDENTICAL OUTPUT] ${toolName} returned the exact same output across ${repeatCount} consecutive commands. ` +
+    "This usually indicates a shared blocker (such as a WAF/403 block, auth redirect, rate limit, or unchanged target state). " +
+    "Stop varying minor parameters; inspect the response or prerequisite directly, pivot to a materially different approach, or explain the blocker and what remains unverified."
+  );
+}

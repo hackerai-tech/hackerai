@@ -11,7 +11,10 @@ import {
   getPublicUsageModelFields,
   usageModelSelectionValidator,
 } from "./lib/usageModelSelection";
-import { NORMAL_USAGE_MULTIPLIER } from "../lib/rate-limit/usage-pricing";
+import {
+  NORMAL_USAGE_MULTIPLIER,
+  POINTS_PER_DOLLAR,
+} from "../lib/rate-limit/usage-pricing";
 
 const typeValidator = v.union(
   v.literal("included"),
@@ -193,11 +196,18 @@ export const logUsage = mutation({
       model_selection: args.model_selection,
     });
 
+    const includedUsageValueDollars = Number.isFinite(
+      args.included_points_deducted,
+    )
+      ? Math.max(0, args.included_points_deducted!) / POINTS_PER_DOLLAR
+      : includedUsageCostDollars * NORMAL_USAGE_MULTIPLIER;
+
     const commonDelta = {
       day: utcDay(now),
       modelCostDollars,
       nonModelCostDollars,
       includedUsageCostDollars,
+      includedUsageValueDollars,
       extraUsageCostDollars,
       usageRequestCount: 1,
       inputTokens: args.input_tokens,
@@ -265,13 +275,13 @@ export const getDailyUsageSummary = query({
       .collect();
 
     for (const row of rollups) {
-      // Scale included raw spend by NORMAL_USAGE_MULTIPLIER to match the
-      // included credit balance unit (1.2x), and exclude Extra Usage spend so
-      // Max/on-demand runs do not make included credits look like they are
-      // draining faster.
+      // Prefer deducted included credit value (stays accurate when canonical
+      // billing diverges from incurred provider COGS); fall back to scaling
+      // historical included cost by NORMAL_USAGE_MULTIPLIER (1.2x).
       dailyMap.set(
         row.day,
-        row.included_usage_cost_dollars * NORMAL_USAGE_MULTIPLIER,
+        row.included_usage_value_dollars ??
+          row.included_usage_cost_dollars * NORMAL_USAGE_MULTIPLIER,
       );
     }
 

@@ -1676,9 +1676,20 @@ describe("canonical model token billing", () => {
         limit: POINTS_PER_DOLLAR,
         pointsDeducted: 0,
       },
+      billingBreakdown: {
+        includedPointsDeducted: 12_000,
+        extraUsagePointsDeducted: 0,
+      },
     });
-    expect(usage.modelCostDollars).toBeCloseTo(0.9, 8);
-    expect(usage.costDollars).toBeCloseTo(1.0, 8);
+    // Usage ledger / cost telemetry tracks actual incurred serving COGS
+    // ($0.25 Morph invoice + $0.10 non-model = $0.35), while canonical billing
+    // ($0.90 + $0.10 = $1.00) stays on billedCostDollars and point deductions.
+    expect(usage.modelCostDollars).toBeCloseTo(0.25, 8);
+    expect(usage.costDollars).toBeCloseTo(0.35, 8);
+    expect(usage.includedCostDollars).toBeCloseTo(0.35, 8);
+    expect(usage.billedModelCostDollars).toBeCloseTo(0.9, 8);
+    expect(usage.billedCostDollars).toBeCloseTo(1.0, 8);
+    expect(usage.includedPointsDeducted).toBe(12_000);
     expect(usage.costSource).toBe("provider");
 
     expect(
