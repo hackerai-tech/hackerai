@@ -5,6 +5,10 @@ import {
 import { optimizeUiStreamForWire } from "@/lib/chat/ui-stream-wire-optimizer";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import {
+  shouldExposeFindingWorkflowTools,
+  shouldExposeScheduleTools,
+} from "@/lib/ai/tools/optional-tool-relevance";
+import {
   getLatestUserTaskText,
   isNotesRelevantRecallEnabled,
 } from "@/lib/notes/recall";
@@ -757,11 +761,14 @@ export const createChatHandler = () => {
       });
       if (flashRoutingAssignment)
         selectedModel = flashRoutingAssignment.modelKey;
-      const findingRetestAssignment = isAgentMode(mode)
+      const findingWorkflowToolsRelevant =
+        isAgentMode(mode) &&
+        shouldExposeFindingWorkflowTools(processedMessages);
+      const findingRetestAssignment = findingWorkflowToolsRelevant
         ? isFindingRetestsEnabled(userId)
         : Promise.resolve(false);
       // Ask never receives hunt tools.
-      const findingHuntAssignment = isAgentMode(mode)
+      const findingHuntAssignment = findingWorkflowToolsRelevant
         ? isFindingHuntsEnabled(userId)
         : Promise.resolve(false);
       // Ask never receives the bug bounty report tool.
@@ -769,7 +776,9 @@ export const createChatHandler = () => {
         ? isFindingBountyReportEnabled(userId)
         : Promise.resolve(false);
       const scheduleToolsEnabled =
-        isAgentMode(mode) && canUseSchedules(subscription);
+        isAgentMode(mode) &&
+        canUseSchedules(subscription) &&
+        shouldExposeScheduleTools(processedMessages);
       const notesEnabled =
         (subscription !== "free" || isAgentMode(mode)) &&
         (userCustomization?.include_notes ?? true);

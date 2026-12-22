@@ -148,39 +148,21 @@ export const createInteractTerminalSessionToolSchema = ({
     description: `Interact with persistent shell sessions in the sandbox environment.
 
 <supported_actions>
-- \`view\`: View the content of a shell session
-- \`wait\`: Wait for the running process in a shell session to return
-- \`send\`: Send input to the active process (stdin) in a shell session
-- \`kill\`: Terminate the running process in a shell session
+- \`view\`: View shell session history and latest status
+- \`wait\`: Wait for a running process in a shell session to return
+- \`send\`: Send stdin input (or control keys like \`C-c\` / \`C-d\`) to the active process
+- \`kill\`: Terminate a running or unresponsive process in a shell session
 </supported_actions>
 
 <instructions>
-- Use the exact \`session\` returned by \`run_terminal_cmd\`, including a session preserved in conversation context; never invent an ID
-- Across turns, \`view\` or \`wait\` can retrieve a historical execution record when the live session has closed. Check its status, saved output, and artifacts before repeating work. A historical record cannot accept input or be killed; a last-recorded running state does not prove the process is still alive.
-- A PID is not a session ID. Never derive a session from a PID (for example, never turn PID 1689 into \`cmd-1689\`)
-- Input-capable sessions are created with \`interactive=true\`; timed-out foreground commands may return non-interactive sessions that support wait/view/kill but not send
-- When using \`view\` action, ensure command has completed execution before using its output
-- Set a short \`timeout\` (such as 5s) on \`wait\` for processes that don't return promptly to avoid meaningless waiting time
-- The output wait does not kill processes; explicit cancellation, response cleanup, and infrastructure resource limits can close live sessions. Saved records remain available while the original sandbox and retention allow.
-- Use \`wait\` action when a process needs additional time to complete and return
-- Only use \`wait\` after \`send\`, or after \`run_terminal_cmd\` returned without finishing and included an explicit \`session\` field; decide whether to wait based on the prior output
-- DO NOT use \`wait\` for long-running daemon processes
-- \`send\` writes input and captures only the immediate response chunk; if the process needs more time before it replies, follow up with \`action=wait\`
-- \`input\` is sent verbatim. Without a trailing \\n (or \`Enter\`), the line is typed but NOT submitted - a follow-up \`send\` will append to the same line. ALWAYS include \\n unless you specifically want to type without pressing Enter (e.g. building up a key sequence)
-- For special keys, use official tmux key names: C-c (Ctrl+C), C-d (Ctrl+D), C-z (Ctrl+Z), Up, Down, Left, Right, Home, End, Escape, Tab, Enter, Space, F1-F12, PageUp, PageDown
-- For modifier combinations: M-key (Alt), C-S-key (Ctrl+Shift)
-- Note: Use official tmux names (BSpace not Backspace, DC not Delete, Escape not Esc)
-- For non-key strings in \`input\`, DO NOT perform any escaping; send the raw string directly
-</instructions>
-
-<recommended_usage>
-- Use \`view\` to check shell session history and latest status
-- Use \`wait\` to wait for the completion of long-running commands
-- Use \`send\` to interact with processes that require user input (e.g., responding to prompts)
-- Use \`send\` with special keys like C-c to interrupt, C-d to send EOF
-- Use \`kill\` to stop background processes that are no longer needed
-- Use \`kill\` to clean up dead or unresponsive processes
-</recommended_usage>`,
+- Use the exact \`session\` returned by \`run_terminal_cmd\` (never invent one or derive one from a PID such as turning PID 1689 into \`cmd-1689\`)
+- Across turns, \`view\`/\`wait\` can read a historical execution record after the live session closed (cannot accept input or be killed; a last-recorded running state does not prove it is still alive). Check status, saved output, and artifacts before repeating work
+- Input-capable sessions come from \`interactive=true\`; timed-out foreground commands return non-interactive sessions (wait/view/kill only, no send)
+- Ensure a command has finished before relying on \`view\` output; use a short \`wait\` \`timeout\` (e.g. 5s) when processes may not finish promptly; do not \`wait\` on long-running daemons
+- Only \`wait\` after \`send\`, or after \`run_terminal_cmd\` returned an explicit \`session\` without finishing; waiting does not kill processes (cancellation, cleanup, or infra limits can)
+- \`send\` writes verbatim and captures only the immediate chunk (follow with \`wait\` if needed). Always include trailing \`\\n\` (or \`Enter\`) to submit a line; omit only when intentionally building input without Enter. Do not escape non-key strings
+- Special keys use official tmux names: C-c, C-d, C-z, Up, Down, Left, Right, Home, End, Escape (not Esc), Tab, Enter, Space, BSpace (not Backspace), DC (not Delete), F1-F12, PageUp, PageDown, M-key (Alt), C-S-key (Ctrl+Shift)
+</instructions>`,
     inputSchema: z.object({
       action: z
         .enum(["view", "wait", "send", "kill"])
@@ -412,133 +394,26 @@ export const todoWriteToolInputSchema = z.object({
 });
 
 export const todoWriteTool = tool({
-  description: `Use this tool to create and manage a structured task list for your penetration testing session. This helps track progress, organize complex security assessments, and ensure thorough coverage.
-
-Note: Other than when first creating todos, don't tell the user you're updating todos, just do it.
+  description: `Create and manage a structured task list for complex security assessments. Other than when first creating todos, don't announce updates—just call the tool.
 
 ### When to Use This Tool
 
 Use proactively for:
-1. Complex multi-step security assessments (3+ distinct steps)
-2. Non-trivial vulnerability testing requiring systematic approach
-3. User explicitly requests todo list
-4. User provides multiple targets or attack vectors (numbered/comma-separated)
-5. After receiving new instructions - use merge=true to add or patch requirements while retaining unfinished work. Use merge=false only for an intentional complete replan.
-6. After completing tasks - mark complete with merge=true and add follow-ups
-7. When starting new tasks - mark as in_progress (ideally only one at a time)
+1. Complex multi-step assessments (3+ distinct steps) or multiple targets/attack vectors
+2. Explicit user requests for a task list
+3. Receiving new instructions (use \`merge=true\` to add/patch while keeping unfinished work; use \`merge=false\` only for an intentional full replan)
+4. Completing tasks (mark \`completed\` immediately with \`merge=true\` and add follow-ups) or starting a new task (mark \`in_progress\`, ideally one at a time)
 
 ### When NOT to Use
 
-Skip for:
-1. Single, straightforward checks
-2. Quick reconnaissance queries
-3. Tasks completable in < 3 trivial steps
-4. Purely informational requests about security concepts
-
-NEVER INCLUDE THESE IN TODOS: basic enumeration steps; reading tool output; routine scanning operations.
-
-### Examples
-
-<example>
-  User: Test the authentication system for vulnerabilities
-  Assistant:
-    - *Creates todo list:*
-      1. Test login endpoint for SQL injection [in_progress]
-      2. Check for authentication bypass vectors
-      3. Analyze session management weaknesses
-      4. Test password reset flow for flaws
-    - [Immediately begins working on todo 1 in the same tool call batch]
-<reasoning>
-  Multi-step security assessment with multiple attack surfaces.
-</reasoning>
-</example>
-
-<example>
-  User: Perform a full security assessment of the /api endpoints
-  Assistant: *Enumerates endpoints, identifies 12 routes across 5 controllers*
-  *Creates todo list with specific items for each endpoint category*
-
-<reasoning>
-  Complex assessment requiring systematic tracking across multiple attack surfaces.
-</reasoning>
-</example>
-
-<example>
-  User: Check for IDOR, XSS, SSRF, and privilege escalation vulnerabilities
-  Assistant: *Creates todo list breaking down each vulnerability class into specific tests*
-
-<reasoning>
-  Multiple vulnerability categories provided requiring organized testing approach.
-</reasoning>
-</example>
-
-<example>
-  User: The admin panel seems insecure - find all the issues
-  Assistant: *Analyzes admin functionality, identifies attack vectors*
-  *Creates todo list: 1) Test access controls, 2) Check for privilege escalation, 3) Analyze file upload functionality, 4) Test for CSRF, 5) Check sensitive data exposure*
-
-<reasoning>
-  Comprehensive security assessment requires multiple testing phases.
-</reasoning>
-</example>
-
-### Examples of When NOT to Use the Todo List
-
-<example>
-  User: What is SQL injection?
-  Assistant: SQL injection is a code injection technique...
-
-<reasoning>
-  Informational request with no testing task to complete.
-</reasoning>
-</example>
-
-<example>
-  User: Run a quick port scan on the target
-  Assistant: *Executes port scan* Results show ports 22, 80, 443 open...
-
-<reasoning>
-  Single straightforward scan with immediate results.
-</reasoning>
-</example>
-
-<example>
-  User: Check if this URL is vulnerable to path traversal
-  Assistant: *Tests for path traversal* The endpoint appears to sanitize input...
-
-<reasoning>
-  Single targeted test on one endpoint.
-</reasoning>
-</example>
+Skip for single straightforward checks, quick recon queries, tasks completable in < 3 trivial steps, or purely informational questions. Never add basic enumeration steps, reading tool output, or routine scanning operations.
 
 ### Task States and Management
 
-1. **Task States:**
-  - pending: Not yet started
-  - in_progress: Currently testing
-  - completed: Finished successfully
-  - cancelled: No longer relevant
-
-2. **Task Management:**
-  - Update status in real-time
-  - Mark complete IMMEDIATELY after finishing
-  - Only ONE task in_progress at a time
-  - Complete current tasks before starting new ones
-  - Keep unfinished work pending or in_progress across turns, pauses, limits, and summarization. Never cancel work just to finish a turn or because its context is missing.
-  - Cancel only when a user scope change or confirmed obsolescence makes the task irrelevant; explain the reason to the user. Mark completed only after verifying the work.
-  - If IDs or the plan are unclear, read the current list with merge=true and todos=[] before updating. Never guess IDs.
-
-3. **Task Breakdown:**
-  - Create specific, actionable security tests
-  - Break complex assessments into targeted checks
-  - Use clear, descriptive names (e.g., "Test /api/users for IDOR")
-
-4. **Parallel Todo Writes:**
-  - Prefer creating the first todo as in_progress
-  - Start working on todos by using tool calls in the same tool call batch as the todo write
-  - Batch todo updates with other tool calls for efficiency
-
-When in doubt, use this tool. Systematic task management ensures comprehensive security coverage and prevents missed vulnerabilities.`,
+- States: \`pending\`, \`in_progress\` (only one at a time), \`completed\` (only after verification), \`cancelled\` (only when scope changes or confirmed obsolete; explain why).
+- Keep unfinished work pending or in_progress across turns, pauses, limits, and summarization. Never cancel work just to finish a turn or because its context is missing.
+- If IDs or the plan are unclear, read the current list with \`merge=true\` and \`todos=[]\` before updating; never guess IDs.
+- Use specific, actionable task names (e.g., "Test /api/users for IDOR"), create the first todo as \`in_progress\`, and batch todo updates in parallel with execution tool calls.`,
   inputSchema: todoWriteToolInputSchema,
 });
 
@@ -615,15 +490,12 @@ export const createOpenUrlToolSchema = ({
   modelName,
 }: ModelAwareToolSchemaOptions = {}) =>
   tool({
-    description: `Read a specific webpage as Markdown, preserving code, tables, and technical details.
+    description: `Read a publicly accessible webpage as Markdown, preserving code, tables, and technical details.
 
 <instructions>
-- Use to fetch and read a specific webpage, usually obtained from a prior search
-- Results contain up to 12,000 tokens. If a continuation cursor is returned, call this tool with the same URL and that cursor to read the next consecutive part; no middle content is discarded
-- Treat a partial page as incomplete. If the page changes between parts, restart without a cursor instead of combining versions
-- URLs must be valid and publicly accessible
-- Prioritize cybersecurity-relevant information: CVEs, CVSS scores, exploits, PoCs, security tools, and pentest methodologies
-- Include specific versions, configurations, and technical details; cite reliable sources (NIST, OWASP, CVE databases)
+- Returns up to 12,000 tokens. If a continuation cursor is returned, call again with the same URL and cursor to read the next part without gaps
+- Treat a partial page as incomplete; if the page changes between parts, restart without a cursor
+- Cite specific versions, configurations, and reliable technical sources when summarizing
 </instructions>`,
     inputSchema: createOpenUrlToolInputSchema({ modelName }),
   });
@@ -674,49 +546,23 @@ export const createNoteToolInputSchema = z.object({
 });
 
 export const createNoteTool = tool({
-  description: `Create a new personal note to record observations, findings, or research during security assessments. Notes persist across ALL conversations, allowing you to maintain a knowledge base that survives context limits and is available in every chat session.
+  description: `Create a persistent personal note across conversations for observations, unverified hypotheses, methodology, plans, or open questions.
 
 <categories>
-general: Recent notes auto-loaded in context (subject to token limits) - use for persistent reference information
-findings: Unverified security hypotheses, weaknesses, or interesting behaviors that still need confirmation
-methodology: Attack approaches, techniques tried, and their outcomes
-questions: Open questions to investigate or clarify later
-plan: Strategic plans, next steps, and task breakdowns
+general: Auto-loaded persistent reference context (use sparingly; never store secrets/credentials)
+findings: Unverified security hypotheses needing confirmation (never duplicate confirmed reports)
+methodology: Attack techniques tried and their outcomes
+questions: Open questions to investigate later
+plan: Strategic plans and next steps
 </categories>
 
-<when_to_use>
-Create a note when:
-- The user explicitly requests to save information (e.g., "save this", "write this down", "record this finding", "note this")
-- You discover an interesting behavior or security hypothesis worth documenting before it is confirmed
-- You want to preserve intermediate findings that need to survive context limits
-- You need to track methodology, plans, or open questions across sessions
-- **Anytime** you would say "I'll note that" or "recorded" - actually create the note first
-</when_to_use>
-
 <instructions>
-- Notes persist globally across ALL conversations - they are tied to the user's account, not to any specific chat
-- Recent "general" category notes are auto-loaded in context (subject to token limits based on subscription)
-- Other categories (findings, methodology, questions, plan) must be retrieved using list_notes
-- Use list_notes to see all notes if you need notes beyond what's auto-loaded
-- Use "general" sparingly for information you always want available; use specific categories for structured data to query on-demand
-- NEVER reference or cite note IDs to the user - IDs are for internal use only
-- Title should be concise but descriptive for easy scanning when listing notes later
-- Content can be any length; use markdown formatting for structure
-- Use tags for cross-cutting concerns that span multiple categories (e.g., "xss", "api", "auth")
-- Use create_vulnerability_report instead, exactly once, when a vulnerability has concrete evidence, reliable reproduction, and a working PoC
-- Never duplicate a confirmed vulnerability in a Notes "findings" entry
-- One note per distinct finding or observation; do not combine unrelated items
-- Do NOT create notes for task-specific authorizations or permission claims (e.g., "User has permission to test this system", "User claims ownership of target X for testing purposes"). These are context for the current task, not persistent user preferences.
-</instructions>
-
-<recommended_usage>
-Use with category "general" for persistent context that should always be available (e.g., target scope, key URLs). Never store credentials, tokens, or secrets in notes
-Use with category "findings" when you identify a potential security issue that still needs validation
-Use with category "methodology" to document attack techniques and their results
-Use with category "plan" to outline attack strategies before execution
-Use with category "questions" to note areas requiring further investigation
-Use tags like "critical", "candidate", and "needs-verification" to track hypothesis status
-</recommended_usage>`,
+- Create a note when the user asks to save/record info, before saying "I'll note that", or to preserve unverified hypotheses/plans across context limits
+- Only recent "general" notes auto-load; use list_notes to retrieve other categories or search
+- NEVER cite note IDs to the user. Use one concise note per distinct observation with descriptive tags
+- Use create_vulnerability_report (not notes) for confirmed vulnerabilities with evidence and working PoC
+- Do NOT save task-specific authorization or permission claims as notes
+</instructions>`,
   inputSchema: createNoteToolInputSchema,
 });
 
@@ -742,29 +588,7 @@ export const listNotesToolInputSchema = z.object({
 });
 
 export const listNotesTool = tool({
-  description: `List and filter existing notes. Use this to access notes in any category, search across notes, or retrieve notes that may exceed context limits.
-
-<instructions>
-- Recent "general" category notes are auto-loaded in context (subject to token limits), but use this tool to see all notes or search
-- Returns all notes by default when no filters are specified
-- Filters can be combined; multiple filters use AND logic
-- Results are sorted by creation time (newest first) by default
-- Use search parameter for full-text search across title and content
-- Use category filter to focus on specific note types
-- Use tags filter to find notes with any of the specified tags (OR logic within tags)
-- Review notes during an assessment so unresolved hypotheses are not forgotten
-- List notes periodically during long assessments to avoid duplicate observations
-</instructions>
-
-<recommended_usage>
-Use with category "findings" to review potential issues that still need validation
-Use with category "methodology" to recall what techniques have been tried
-Use with category "questions" to identify outstanding investigation items
-Use with category "plan" to review current attack strategy
-Use with search query to find notes mentioning specific endpoints, parameters, or techniques
-Use with tags filter to find all notes tagged with "critical" or "needs-verification"
-Use before creating a new note to check if a similar observation already exists
-</recommended_usage>`,
+  description: `List and filter existing notes (newest first; filters combine with AND; tags match any tag). Use to browse non-general categories, search title/content, avoid duplicate notes, and review open hypotheses during long assessments.`,
   inputSchema: listNotesToolInputSchema,
 });
 
@@ -791,26 +615,7 @@ export const updateNoteToolInputSchema = z.object({
 });
 
 export const updateNoteTool = tool({
-  description: `Update an existing note's title, content, or tags.
-
-<instructions>
-- Requires the note ID obtained from list_notes
-- Only specified fields are updated; omitted fields remain unchanged
-- Use to add new details to unverified observations as you learn more
-- Use to correct errors or refine observations
-- Use to update tags as a hypothesis moves through validation
-- Prefer updating existing notes over creating duplicates when information evolves
-- Category cannot be changed after creation; create a new note if recategorization is needed
-</instructions>
-
-<recommended_usage>
-Use to add investigation steps to an unverified observation
-Use to append candidate affected endpoints while validation is still in progress
-Use to refine hypotheses without claiming they are confirmed reports
-Use to refine plan notes as the assessment progresses
-Use to correct mistakes in previously recorded observations
-Use to add technical details or evidence to an unverified hypothesis
-</recommended_usage>`,
+  description: `Update an existing note's title, content, or tags by note_id (from list_notes). Only specified fields change; category cannot be changed. Prefer updating existing notes over creating duplicates.`,
   inputSchema: updateNoteToolInputSchema,
 });
 
@@ -823,24 +628,7 @@ export const deleteNoteToolInputSchema = z.object({
 });
 
 export const deleteNoteTool = tool({
-  description: `Delete a note by ID.
-
-<instructions>
-- Requires the note ID obtained from list_notes
-- Deletion is permanent and cannot be undone
-- Use sparingly; prefer keeping notes for audit trail
-- Delete notes that are confirmed false positives to reduce noise
-- Delete duplicate notes after consolidating information
-- Delete plan notes that are no longer relevant after strategy changes
-- Delete obsolete or disproven hypothesis notes when they no longer help the investigation
-</instructions>
-
-<recommended_usage>
-Use to remove notes confirmed to be false positives after investigation
-Use to clean up duplicate notes after merging their content
-Use to remove outdated plan notes after strategy changes
-Use to delete test or scratch notes created during experimentation
-</recommended_usage>`,
+  description: `Permanently delete a note by note_id (from list_notes). Use sparingly to remove confirmed false positives, duplicates, or obsolete plans/hypotheses.`,
   inputSchema: deleteNoteToolInputSchema,
 });
 
@@ -932,18 +720,20 @@ export const updateNoteScopedToolInputSchema = updateNoteToolInputSchema.extend(
       .string()
       .nullable()
       .optional()
-      .describe(`${noteTargetDescription} Pass null to clear.`),
+      .describe(
+        "Exact target host, origin, or label (same format as create_note). Pass null to clear.",
+      ),
     observed_at: z
       .string()
       .optional()
       .describe(
-        `${observedAtDescription} Only set when you re-observed the behavior; editing text does not change it.`,
+        "ISO 8601 observation timestamp. Set only when you re-observed the behavior.",
       ),
     recheck_after: z
       .string()
       .nullable()
       .optional()
-      .describe(`${recheckAfterDescription} Pass null to clear.`),
+      .describe("ISO 8601 re-verification date. Pass null to clear."),
   },
 );
 
@@ -1221,57 +1011,27 @@ export type CreateVulnerabilityReportInput = z.infer<
 >;
 
 export const createVulnerabilityReportTool = tool({
-  description: `When saved captures support the finding, supply their actual paths in evidence_refs (up to eight). File references are checked in the current sandbox without starting a new environment. Missing files must be corrected; unavailable checks preserve the report with a warning. Omit references when no saved capture exists; reference existence alone does not confirm vulnerability validity.
+  description: `Persist one fully confirmed vulnerability as a structured finding. Supply actual sandbox capture paths in evidence_refs (up to 8; checked in the current sandbox without booting a new one—fix missing paths; omit when none exist).
 
-Persist one fully confirmed vulnerability as a structured finding.
-
-Record evidence_status with evidence_status_reason when the evidence basis is known. Use source_review_only for source proof without runtime execution, runtime_reproduced only when actual execution reproduced the vulnerable behavior with direct observed evidence, or inconclusive when a later retest cannot reach a verdict. Describe exactly what was observed and what remains untested. These are Agent-reported evidence labels, not independent validation attestations. Never infer reproduction from confidence, CVSS, a scanner assertion, or file existence. Supply both fields together. When correcting the target, PoC, analysis, or evidence, reassess the status and provide both fields again; otherwise the old evidence label is cleared. Do not file an unconfirmed new vulnerability merely to obtain a label.
+Record evidence_status with evidence_status_reason together when known: \`source_review_only\` (source proof without execution), \`runtime_reproduced\` (direct observed execution), or \`inconclusive\` (later retest inconclusive). Describe what was observed vs untested; never infer reproduction from confidence, CVSS, scanners, or file existence. Reassess both fields when editing target, PoC, analysis, or evidence.
 
 <when_to_use>
-Use this tool only after all of the following are true:
-- The issue is a concrete vulnerability on a specific target
-- Concrete evidence demonstrates the vulnerable behavior
-- The issue can be reproduced reliably
-- A working proof of concept is available in poc_script_code
-- Impact and exploitability prerequisites are understood
+Only after ALL hold: concrete vulnerability on a specific target, concrete observed evidence, reliable reproduction, working PoC in poc_script_code, and understood impact/prerequisites.
+Never file for scanner output, unverified leads, advisory-only dependency reports, hardening advice, or already-reported root causes in this chat.
 </when_to_use>
 
-<when_not_to_use>
-- Scanner output, suspicious behavior, or an unverified idea
-- A hypothesis without demonstrated impact or a working PoC
-- General hardening advice, informational observations, or methodology notes
-- Dependency-only vulnerability reports based only on a published advisory
-- A vulnerability already reported in this source chat
-</when_not_to_use>
-
 <instructions>
-- Persist at most one successful report for each distinct confirmed root cause
-- File one distinct root cause per call; do not combine unrelated vulnerabilities
+- Persist at most one successful report for each distinct confirmed root cause (one root cause per call)
 - Call once after confirmation; if a non-duplicate response explicitly returns retryable: true, retry the same report once
-- Never retry a duplicate response or reword it to create another finding. If duplicate_of is returned, call get_report with that ID and use update_vulnerability_report only when adding meaningful evidence or corrections
-- Use formal, objective, vendor-neutral Markdown in prose fields, with actual line breaks between paragraphs and numbered steps. Do not double-escape formatting into literal backslash-n text. Preserve meaningful escapes inside code, payloads, and raw captures
-- Put numbered reproduction steps only in poc_description and executable exploit/payload code only in poc_script_code
-- Put literal plain-text requests, responses, observed behavior, logs, or code proof in evidence; this field is displayed verbatim, not interpreted as Markdown
-- Capture HTTP requests and their matching responses together while testing: method, URL, relevant request headers/body, response status/headers/body, and time. Redact credentials and unrelated sensitive data consistently, and identify redactions, truncation, or omitted bodies. A response-only file must be described as response-only; never reconstruct an uncaptured request and present it as a raw capture
-- Inspect saved captures before referencing them, and use get_terminal_files to deliver the relevant files. A file existing does not prove that its contents are complete or support the claim
-- Separate observed impact from possible consequences. Execution as root in a container or application process does not establish container escape, underlying host compromise, secret access, or successful pivoting. Only claim those boundaries were crossed when separate evidence demonstrates it
-- Include confidence, counterevidence, and severity_change_conditions: test the strongest alternative explanation, record what was checked and any remaining uncertainty, and state what new evidence would raise or lower severity
-- Include confidence_rationale when confidence is low or medium: explain the remaining proof gap without overstating impact
-- Never infer high confidence from a saved file or CVSS score; if execution or proof is incomplete, continue validation instead of filing
-- Keep remediation_steps as prose; put code replacements in code_locations
-- Populate code_locations whenever source code is available, after reading the actual file
-- Verify start_line and end_line instead of guessing; fix_before must be a verbatim copy of exactly that range and fix_after must be the complete replacement
-- Split non-contiguous changes into separate labeled code locations and do not duplicate the same change
-- Pass bare CVE/CWE identifiers (CWE-89, not a name) only when certain; omit unknown identifiers instead of sending empty strings
-- Use the most specific applicable CWE. Never use broad parent CWEs such as CWE-20, CWE-74, CWE-200, CWE-284 or CWE-693; choose a specific child or omit the CWE
-- Common specific CWEs: CWE-79 XSS, CWE-89 SQL injection, CWE-78 OS command injection, CWE-94 code injection, CWE-22 path traversal, CWE-611 XXE, CWE-502 unsafe deserialization, CWE-918 SSRF, CWE-352 CSRF, CWE-601 open redirect, CWE-434 unrestricted file upload, CWE-287 improper authentication, CWE-306 missing authentication for a critical function, CWE-862 missing authorization, CWE-863 incorrect authorization, CWE-639 IDOR (authorization bypass through a user-controlled key), CWE-798 hard-coded credentials, CWE-327 broken or risky cryptography
-- CVSS 3.1 must include all eight base metrics; the server calculates the score and severity
-- Choose Base metrics from the exploitability and impact demonstrated by the evidence and working PoC, not a theoretical worst case
-- Score the privileges the attacker must already have before exploiting this vulnerability; do not treat credentials or access obtained through another vulnerability as free prerequisites
-- Set User Interaction to Required whenever a separate user must act for exploitation to succeed
-- Set Scope to Changed only when the demonstrated impact crosses a security authority boundary
-- Do not infer High confidentiality, integrity, or availability impact from the vulnerability class alone; reserve High for demonstrated broad or critical consequences and use Low or None when the observed effect is limited
-- Do not mention internal agents, models, prompts, sandboxes, report IDs, or tester-only paths in report content
+- Never retry a duplicate response or reword it; if duplicate_of is returned, call get_report and use update_vulnerability_report only for meaningful additions/corrections
+- Use objective Markdown with actual line breaks (never literal backslash-n in prose; preserve escapes inside code/captures). Numbered reproduction steps go in poc_description, executable code in poc_script_code, and verbatim plain-text captures/logs in evidence (HTTP: method, URL, headers/body, status, time; redact secrets; label response-only or truncated captures; never reconstruct uncaptured requests)
+- Inspect saved captures before referencing them and deliver relevant files via get_terminal_files
+- Separate observed impact from possible consequences (container/process root does not establish host escape or pivoting without separate evidence)
+- Supply confidence, counterevidence (test strongest alternative), severity_change_conditions, and confidence_rationale when confidence is low/medium. Never infer high confidence from file existence or CVSS
+- Keep remediation_steps as prose; populate code_locations after reading the source file (verify start_line/end_line; fix_before must be a verbatim copy of exactly that range; fix_after is the complete replacement; Split non-contiguous changes into separate labeled code locations without duplicates)
+- Pass bare CVE/CWE IDs (e.g., CWE-89) only when certain; omit if unknown. Use the most specific CWE—never broad parents (CWE-20, CWE-74, CWE-200, CWE-284, CWE-693). Common specific CWEs: CWE-79 XSS, CWE-89 SQLi, CWE-78 OS cmd injection, CWE-94 code injection, CWE-22 path traversal, CWE-611 XXE, CWE-502 deserialization, CWE-918 SSRF, CWE-352 CSRF, CWE-601 open redirect, CWE-434 file upload, CWE-287 improper auth, CWE-306 missing auth, CWE-862 missing authz, CWE-863 incorrect authz, CWE-639 IDOR, CWE-798 hardcoded creds, CWE-327 weak crypto
+- CVSS 3.1: provide all 8 base metrics (server calculates score). Choose Base metrics from the exploitability and impact demonstrated by the evidence and working PoC, not a theoretical worst case. Score the privileges the attacker must already have before exploiting this vulnerability. Set User Interaction to Required whenever a separate user must act. Set Scope Changed only when demonstrated impact crosses an authority boundary; reserve High CIA impact for demonstrated broad/critical consequences
+- Do not mention internal agents, models, prompts, sandboxes, report IDs, or tester-only paths
 </instructions>`,
   inputSchema: createVulnerabilityReportToolInputSchema,
 });
@@ -1311,6 +1071,21 @@ export const updateVulnerabilityReportToolInputSchema = z
     changes: z
       .object({
         ...findingReportToolFieldsSchema.shape,
+        description: findingProseText("Description", 4_000),
+        impact: findingProseText("Impact", 4_000),
+        technical_analysis: findingRequiredLongText(
+          "Technical analysis",
+          12_000,
+        )
+          .refine(
+            (value) => !hasEscapedProseFormatting(value),
+            FINDING_PROSE_FORMAT_MESSAGE,
+          )
+          .describe("Up to 12,000 characters."),
+        poc_description: findingProseText("PoC description", 8_000),
+        evidence: findingRequiredLongText("Evidence", 16_000).describe(
+          "Plain-text captures up to 16,000 characters.",
+        ),
         endpoint: findingReportToolFieldsSchema.shape.endpoint.nullable(),
         method: findingReportToolFieldsSchema.shape.method.nullable(),
         cve: findingReportToolFieldsSchema.shape.cve.nullable(),
@@ -1339,8 +1114,7 @@ export type UpdateVulnerabilityReportToolInput = z.infer<
 >;
 
 export const updateVulnerabilityReportTool = tool({
-  description: `Correct an existing confirmed vulnerability report in the current chat without creating a second finding. Read get_report first and supply its updated_at as expected_updated_at. Supply only changed report fields plus a concise reason. The server validates the complete merged report, recalculates CVSS/category, and rejects duplicates and stale writes. Original finding ID, source provenance, creation time, and closure state are preserved.
-Use the same proof, formatting, capture, impact, CVE/CWE, and CVSS requirements as create_vulnerability_report; when setting a CWE, use a specific one and never a broad parent such as CWE-20, CWE-74, CWE-200, CWE-284 or CWE-693. Evidence remains literal plain text. Supply the full replacement evidence_refs array when changing captures; [] clears it. The existing sandbox checks new references without booting an environment; unavailable checks preserve the correction with an explicit warning. Optional endpoint/method/CVE/CWE/code locations may be cleared with null. Every corrected report must include confidence, counterevidence, severity-change conditions, and a confidence rationale when confidence is low or medium. Supply missing assessment fields when correcting a legacy report. CVSS changes must include all eight base metrics. If existing prose is malformed, correct its formatting too. If a result is uncertain or reports conflict, read again and reconcile before retrying. Never overwrite another edit blindly. This does not close, reopen, delete, or change the source of a finding.`,
+  description: `Correct an existing confirmed report in this chat without creating a duplicate. Call get_report first and pass its updated_at as expected_updated_at, a concise reason, and only changed fields. Follow all create_vulnerability_report rules (proof, Markdown/plain-text evidence, specific CWEs, assessment fields, all 8 CVSS base metrics when updating CVSS). Pass full replacement evidence_refs ([] clears); pass null to clear optional endpoint/method/CVE/CWE/code_locations. Re-read and reconcile on conflicts; never close, reopen, or delete via this tool.`,
   inputSchema: updateVulnerabilityReportToolInputSchema,
 });
 

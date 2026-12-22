@@ -2842,6 +2842,60 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
+  it("injects extended browser guidance on demand without mutating system or shifting prior anchors when E2B boots", async () => {
+    let version: string | undefined;
+    const state = initAgentStreamState(
+      [uiMessage("initial", "Open the login page and test for DOM XSS")],
+      { usedTokens: 100, maxTokens: 128_000 },
+    );
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        sandboxManager: {
+          getSandboxType: () => "cloud",
+          getSandboxInfo: () => ({
+            type: "cloud",
+            provider: "e2b",
+            sandboxVersion: version,
+          }),
+          supportsInteractivePty: async () => true,
+        },
+        usageTracker: {},
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+      }) as any,
+      state,
+    )) as any;
+
+    expect(stream.system).not.toContain("<agent_browser_details>");
+    const step0 = await stream.prepareStep({
+      steps: [],
+      stepNumber: 0,
+      messages: stream.messages,
+    });
+    expect(step0.system).toBe(stream.system);
+    expect(JSON.stringify(step0.messages)).toContain("<agent_browser_details>");
+    expect(JSON.stringify(step0.messages)).not.toContain(
+      "<agent_browser_runtime>",
+    );
+
+    // E2B v13 boots at step 1: the step 0 prefix stays intact and runtime
+    // guidance appends at its own later anchor.
+    version = "v13";
+    const step1 = await stream.prepareStep({
+      steps: [],
+      stepNumber: 1,
+      messages: [
+        ...stream.messages,
+        { role: "assistant", content: [{ type: "text", text: "booted" }] },
+      ],
+    });
+    expect(step1.system).toBe(stream.system);
+    expect(step1.messages.slice(0, step0.messages.length)).toEqual(
+      step0.messages,
+    );
+    expect(JSON.stringify(step1.messages)).toContain("<agent_browser_runtime>");
+  });
+
   it("compacts free Ask history with the context meter disabled", async () => {
     const { generateSummaryText, buildSummaryMessage } = jest.requireActual(
       "@/lib/chat/summarization/helpers",
