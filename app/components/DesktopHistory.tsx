@@ -20,6 +20,7 @@ export function DesktopHistory() {
   const history = useRef({ items: [] as string[], cursor: -1 });
   const requestedId = useRef<string | null>(null);
 
+  // Record only route changes, so a pending Previous/Next keeps its cursor.
   useEffect(() => {
     const stack = history.current;
     if (id && stack.items[stack.cursor] !== id) {
@@ -29,6 +30,10 @@ export function DesktopHistory() {
       stack.cursor = stack.items.length - 1;
     }
     requestedId.current = id;
+  }, [id]);
+
+  useEffect(() => {
+    const stack = history.current;
     const navigate = (event: KeyboardEvent) => {
       const step = matchesShortcut(event, "previousTask")
         ? -1
@@ -38,12 +43,11 @@ export function DesktopHistory() {
       if (!step || isShortcutTargetBlocked(event) || hasOpenShortcutOverlay())
         return;
       event.preventDefault();
+      // The cursor marks the shown or pending task. A task can appear more
+      // than once, so searching the stack for its id could pick another visit.
       const currentId = requestedId.current ?? id;
-      const currentIndex = currentId
-        ? stack.items.indexOf(currentId)
-        : stack.cursor;
       const index =
-        !currentId && step === -1 ? stack.cursor : currentIndex + step;
+        !currentId && step === -1 ? stack.cursor : stack.cursor + step;
       const target = stack.items[index];
       if (!target || (target === id && currentId === id)) return;
       stack.cursor = index;

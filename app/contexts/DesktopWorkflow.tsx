@@ -3,7 +3,10 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { toast } from "sonner";
-import { captureAuthenticatedEvent } from "@/lib/analytics/client";
+import {
+  captureAuthenticatedEvent,
+  subscribeAuthenticatedAnalytics,
+} from "@/lib/analytics/client";
 import { isTauriEnvironment } from "@/app/hooks/useTauri";
 
 type DesktopAction =
@@ -97,14 +100,24 @@ export function DesktopWorkflowProvider({
   }, [owner]);
   const value =
     owner && assignment?.owner === owner ? assignment.value : disabled;
+  // PostHog can load and identify after the assignment arrives; an exposure
+  // that was not captured is retried when that readiness changes.
+  const [analyticsRevision, setAnalyticsRevision] = useState(0);
+  useEffect(
+    () =>
+      subscribeAuthenticatedAnalytics(() => setAnalyticsRevision((n) => n + 1)),
+    [],
+  );
   useEffect(() => {
     if (!value.enabled) {
       exposed.current = undefined;
-    } else if (exposed.current !== owner) {
+    } else if (
+      exposed.current !== owner &&
+      captureAuthenticatedEvent("desktop_workflow_exposed")
+    ) {
       exposed.current = owner;
-      captureAuthenticatedEvent("desktop_workflow_exposed");
     }
-  }, [owner, value.enabled]);
+  }, [owner, value.enabled, analyticsRevision]);
   return (
     <DesktopWorkflow.Provider value={value}>
       {children}

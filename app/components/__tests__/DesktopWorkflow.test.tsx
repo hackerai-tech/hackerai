@@ -9,10 +9,13 @@ import { isTauriEnvironment } from "../../hooks/useTauri";
 import { DesktopHistory } from "../DesktopHistory";
 import { TaskFind } from "../TaskFind";
 import type { ChatMessage } from "@/types";
+import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 
 const mockPush = jest.fn();
 let mockPath = "/c/a";
 const mockInitialize = jest.fn();
+let mockAnalyticsListener: (() => void) | undefined;
+let mockAnalyticsUser: string | null = null;
 jest.mock("next/navigation", () => ({
   useRouter: () => ({ push: mockPush }),
   usePathname: () => mockPath,
@@ -29,11 +32,20 @@ jest.mock("@workos-inc/authkit-nextjs/components", () => ({
 jest.mock("@tauri-apps/api/core", () => ({ invoke: jest.fn() }));
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: jest.fn(),
+  getIdentifiedAnalyticsUserId: jest.fn(() => mockAnalyticsUser),
+  subscribeAuthenticatedAnalytics: (listener: () => void) => {
+    mockAnalyticsListener = listener;
+    return () => {
+      if (mockAnalyticsListener === listener) mockAnalyticsListener = undefined;
+    };
+  },
 }));
 
 const originalFetch = global.fetch;
 afterEach(() => {
   jest.resetAllMocks();
+  mockAnalyticsListener = undefined;
+  mockAnalyticsUser = null;
   global.fetch = originalFetch;
   delete window.__TAURI_INTERNALS__;
   Reflect.deleteProperty(window, "__HACKERAI_TASK_WINDOW__");
@@ -105,6 +117,33 @@ it("enables native actions only on a supported build with an affirmative assignm
   expect(invoke).toHaveBeenCalledWith("desktop_workflow_capabilities");
 });
 
+it("retries workflow exposure after analytics becomes ready", async () => {
+  window.__TAURI_INTERNALS__ = {};
+  global.fetch = jest
+    .fn()
+    .mockResolvedValue({ ok: true, json: async () => ({ enabled: true }) });
+  (invoke as jest.Mock).mockResolvedValue({
+    taskWindows: true,
+    dockBadge: true,
+  });
+  const capture = jest.mocked(captureAuthenticatedEvent);
+  capture.mockReturnValueOnce(false).mockReturnValue(true);
+
+  render(
+    <DesktopWorkflowProvider>
+      <Capabilities />
+    </DesktopWorkflowProvider>,
+  );
+  await screen.findByText("native");
+  expect(capture).toHaveBeenCalledWith("desktop_workflow_exposed");
+  expect(capture).toHaveBeenCalledTimes(1);
+
+  mockAnalyticsUser = "owner";
+  mockAnalyticsListener?.();
+  await waitFor(() => expect(capture).toHaveBeenCalledTimes(2));
+  expect(capture).toHaveBeenLastCalledWith("desktop_workflow_exposed");
+});
+
 it("navigates tasks only, discards the forward branch on a new visit and respects the terminal", () => {
   const view = render(<DesktopHistory />);
   const visit = (path: string) => {
@@ -132,6 +171,39 @@ it("navigates tasks only, discards the forward branch on a new visit and respect
   );
   fireEvent.keyDown(screen.getByRole("textbox"), { key: "[", ctrlKey: true });
   expect(mockPush).not.toHaveBeenCalled();
+});
+
+it("uses the history cursor when a task appears more than once", () => {
+  mockPath = "/c/a";
+  const view = render(<DesktopHistory />);
+  const visit = (path: string) => {
+    mockPath = path;
+    view.rerender(<DesktopHistory />);
+  };
+
+  visit("/c/b");
+  visit("/c/a");
+  mockPush.mockClear();
+  fireEvent.keyDown(window, { key: "[", ctrlKey: true });
+
+  expect(mockPush).toHaveBeenLastCalledWith("/c/b");
+});
+
+it("keeps rapid Previous and Next navigation anchored to the pending task", () => {
+  mockPath = "/c/a";
+  const view = render(<DesktopHistory />);
+  const visit = (path: string) => {
+    mockPath = path;
+    view.rerender(<DesktopHistory />);
+  };
+
+  visit("/c/b");
+  mockPush.mockClear();
+  fireEvent.keyDown(window, { key: "[", ctrlKey: true });
+  fireEvent.keyDown(window, { key: "]", ctrlKey: true });
+
+  expect(mockPush).toHaveBeenNthCalledWith(1, "/c/a");
+  expect(mockPush).toHaveBeenNthCalledWith(2, "/c/b");
 });
 
 it("finds off-screen messages, wraps, searches older pages on demand and closes without stopping a run", () => {

@@ -176,6 +176,21 @@ describe("workspace file context menu", () => {
     },
   );
 
+  it("returns focus to the file control after a context menu closes", async () => {
+    render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+    const target = await screen.findByRole("button", {
+      name: "Preview report.txt",
+    });
+    fireEvent.contextMenu(target, { clientX: 20, clientY: 30 });
+    const menu = await screen.findByRole("menu");
+
+    fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+    );
+    expect(target).toHaveFocus();
+  });
+
   it("keeps the native menu for folders", async () => {
     render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
     fireEvent.click(screen.getByRole("button", { name: "List view" }));

@@ -247,8 +247,16 @@ const handleSidebarTaskLastVisitedAtStorage = (event: StorageEvent): void => {
       SIDEBAR_TASK_MANUAL_UNREAD_STORAGE_PREFIX,
     );
     if (!manualTaskId) return;
-    if (event.newValue === null)
-      sidebarTaskManualUnreadMemory.delete(manualTaskId);
+    let hasMarker = event.newValue !== null;
+    try {
+      // Storage events can be queued behind a visit in this window. Read the
+      // current value so a stale event cannot restore an already-cleared dot.
+      hasMarker = window.localStorage.getItem(event.key) !== null;
+    } catch {
+      // Keep the event value as the best available fallback when storage is
+      // unavailable.
+    }
+    if (!hasMarker) sidebarTaskManualUnreadMemory.delete(manualTaskId);
     else sidebarTaskManualUnreadMemory.add(manualTaskId);
     notifySidebarTaskLastVisitedAt(manualTaskId);
     return;
@@ -454,6 +462,7 @@ export const clearSidebarTaskLastVisitedAt = (): void => {
   const taskIds = new Set([
     ...Object.keys(sidebarTaskLastVisitedAtMemory),
     ...sidebarTaskManualUnreadMemory,
+    ...sidebarTaskLastVisitedAtListeners.keys(),
   ]);
   sidebarTaskLastVisitedAtMemory = {};
   sidebarTaskManualUnreadMemory = new Set();

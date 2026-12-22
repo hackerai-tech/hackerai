@@ -44,7 +44,12 @@ function storeWidth(width: number | null) {
 export function SidebarResizer() {
   const { enabled } = useDesktopWorkflow();
   const { isMobile, state, width, setWidth, setResizing } = useSidebar();
-  const drag = useRef<{ startX: number; startWidth: number } | null>(null);
+  // Only the pointer that started a drag can move, finish or cancel it.
+  const drag = useRef<{
+    pointerId: number;
+    startX: number;
+    startWidth: number;
+  } | null>(null);
   const active = enabled && !isMobile && state === "expanded";
 
   // Apply the saved width only while the feature is on; otherwise the
@@ -82,32 +87,37 @@ export function SidebarResizer() {
       data-testid="sidebar-resizer"
       className="group/resizer absolute inset-y-0 right-0 z-30 flex w-2 translate-x-1/2 cursor-col-resize touch-none justify-center outline-none"
       onPointerDown={(event) => {
-        if (event.button !== 0) return;
+        if (event.button !== 0 || drag.current) return;
         event.preventDefault();
         event.currentTarget.setPointerCapture?.(event.pointerId);
-        drag.current = { startX: event.clientX, startWidth: current };
+        drag.current = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startWidth: current,
+        };
         setResizing(true);
       }}
       onPointerMove={(event) => {
         const start = drag.current;
-        if (!start) return;
+        if (!start || start.pointerId !== event.pointerId) return;
         setWidth(
           clampSidebarWidth(start.startWidth + event.clientX - start.startX),
         );
       }}
       onPointerUp={(event) => {
         const start = drag.current;
-        if (!start) return;
+        if (!start || start.pointerId !== event.pointerId) return;
         drag.current = null;
         setResizing(false);
         const next = commit(start.startWidth + event.clientX - start.startX);
         if (next !== start.startWidth) recordDesktopAction("sidebar_resize");
       }}
-      onPointerCancel={() => {
+      onPointerCancel={(event) => {
         const start = drag.current;
+        if (!start || start.pointerId !== event.pointerId) return;
         drag.current = null;
         setResizing(false);
-        if (start) setWidth(start.startWidth);
+        setWidth(start.startWidth);
       }}
       onDoubleClick={() => {
         setWidth(null);

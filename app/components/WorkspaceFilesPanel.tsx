@@ -756,7 +756,17 @@ export function LiveWorkspaceFilesPanel({
   ) => {
     if (!fileMenuEnabled || entry.kind !== "file") return;
     event.preventDefault();
-    fileMenuAnchor.current = event.currentTarget as HTMLElement;
+    // The row itself cannot take focus; return it to the control that was
+    // right-clicked, or else the row's first enabled control.
+    const row = event.currentTarget as HTMLElement;
+    const clicked =
+      event.target instanceof Element
+        ? event.target.closest<HTMLElement>("button:not(:disabled)")
+        : null;
+    fileMenuAnchor.current =
+      (clicked && row.contains(clicked) ? clicked : null) ??
+      row.querySelector<HTMLElement>("button:not(:disabled)") ??
+      row;
     setFileMenu({
       point: contextMenuPoint(event),
       entry,
