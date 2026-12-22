@@ -129,7 +129,12 @@ export const createCreateVulnerabilityReport = (
               userId: context.userID,
             });
           } else if (result.success) {
-            phLogger.event("finding_created", { userId: context.userID });
+            phLogger.event(
+              "occurrence_recorded" in result && result.occurrence_recorded
+                ? "finding_occurrence_recorded"
+                : "finding_created",
+              { userId: context.userID },
+            );
           }
 
           return result;
@@ -254,6 +259,18 @@ export const createUpdateVulnerabilityReport = (
             findingId: input.finding_id,
           });
           if (!current.success) return current;
+          if (
+            current.report.chat_id &&
+            current.report.chat_id !== context.chatId
+          ) {
+            return {
+              success: false as const,
+              error: "validation" as const,
+              retryable: false as const,
+              message:
+                "Findings created in another scan of this project are read-only here. Open the original chat to edit this report.",
+            };
+          }
           if (current.report.updated_at !== input.expected_updated_at)
             return {
               success: false as const,

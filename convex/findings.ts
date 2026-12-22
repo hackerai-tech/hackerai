@@ -4,6 +4,8 @@ import {
   FINDING_DEDUPE_GROUP_MAX_BYTES,
   FINDING_DEDUPE_LIMIT,
   FINDING_DEDUPE_RECENT_MAX_BYTES,
+  FINDING_DEDUPE_RELEVANT_LIMIT,
+  FINDING_DEDUPE_RELEVANT_MAX_BYTES,
   findingComparisonSummary,
   findingDedupeVersions,
   mergeFindingDedupeCandidates,
@@ -20,7 +22,7 @@ import { evidenceVerificationSchema } from "../lib/ai/subagents/contracts";
 import { internal } from "./_generated/api";
 import { EVIDENCE_BASIS_FIELDS } from "../lib/findings/evidence-status";
 import { internalMutation, mutation, query } from "./lib/serviceFunctions";
-import type { QueryCtx } from "./lib/serviceFunctions";
+import type { MutationCtx, QueryCtx } from "./lib/serviceFunctions";
 import { paginationOptsValidator } from "convex/server";
 import type { PaginationResult } from "convex/server";
 import { ConvexError, getConvexSize, v } from "convex/values";
@@ -44,9 +46,13 @@ import {
   type FindingStatus,
 } from "../lib/findings/lifecycle";
 import { getFindingDisposition } from "../lib/findings/disposition";
-import type { Doc } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 
 const MAX_FINDING_SOURCE_CHATS = 500;
+const MAX_FINDING_OCCURRENCES_LIST = 50;
+const MAX_DEDUPE_ALIASES_PER_FINDING = 10;
+const OCCURRENCE_CLEANUP_BATCH_SIZE = 25;
+const REATTACH_CHILD_BATCH_SIZE = 10;
 // Count reads stay well inside one query's read budget. The row bound is also
 // below the search index's maximum result set.
 const MAX_FINDING_COUNT_ROWS = 1_000;
@@ -410,6 +416,15 @@ const toFindingSummary = (finding: Doc<"findings">, chatTitle: string) => {
     chat_id: finding.chat_id,
     chat_title: chatTitle,
     created_at: finding.created_at,
+    ...(finding.first_seen_at !== undefined
+      ? { first_seen_at: finding.first_seen_at }
+      : {}),
+    ...(finding.last_seen_at !== undefined
+      ? { last_seen_at: finding.last_seen_at }
+      : {}),
+    ...(finding.seen_count !== undefined
+      ? { seen_count: finding.seen_count }
+      : {}),
     ...(finding.project_id ? { project_id: finding.project_id } : {}),
     ...(finding.evidence_status
       ? { evidence_status: finding.evidence_status }
@@ -479,20 +494,26 @@ async function recentDedupeFindings(
   ctx: FindingReadCtx,
   userId: string,
   chatId: string,
+  projectId?: Id<"projects">,
 ) {
   // Findings include captures, code and correction history. Bound bytes as well
   // as rows so unusually large reports cannot exhaust Convex's read budget.
-  const result = await ctx.db
-    .query("findings")
-    .withIndex("by_user_chat_created", (q) =>
-      q.eq("user_id", userId).eq("chat_id", chatId),
-    )
-    .order("desc")
-    .paginate({
-      numItems: FINDING_DEDUPE_LIMIT,
-      cursor: null,
-      maximumBytesRead: FINDING_DEDUPE_RECENT_MAX_BYTES,
-    });
+  const baseQuery = projectId
+    ? ctx.db
+        .query("findings")
+        .withIndex("by_user_project_created", (q) =>
+          q.eq("user_id", userId).eq("project_id", projectId),
+        )
+    : ctx.db
+        .query("findings")
+        .withIndex("by_user_chat_created", (q) =>
+          q.eq("user_id", userId).eq("chat_id", chatId),
+        );
+  const result = await baseQuery.order("desc").paginate({
+    numItems: FINDING_DEDUPE_LIMIT,
+    cursor: null,
+    maximumBytesRead: FINDING_DEDUPE_RECENT_MAX_BYTES,
+  });
   return result.page;
 }
 
@@ -511,15 +532,31 @@ async function dedupeGroupFindings(
   userId: string,
   chatId: string,
   dedupeKey: string,
+  projectId?: Id<"projects">,
 ) {
   const group: Doc<"findings">[] = [];
+  const seen = new Set<string>();
   let bytes = 0;
-  for await (const finding of ctx.db
-    .query("findings")
-    .withIndex("by_user_chat_dedupe", (q) =>
-      q.eq("user_id", userId).eq("chat_id", chatId).eq("dedupe_key", dedupeKey),
-    )) {
+  const baseQuery = projectId
+    ? ctx.db
+        .query("findings")
+        .withIndex("by_user_project_dedupe", (q) =>
+          q
+            .eq("user_id", userId)
+            .eq("project_id", projectId)
+            .eq("dedupe_key", dedupeKey),
+        )
+    : ctx.db
+        .query("findings")
+        .withIndex("by_user_chat_dedupe", (q) =>
+          q
+            .eq("user_id", userId)
+            .eq("chat_id", chatId)
+            .eq("dedupe_key", dedupeKey),
+        );
+  for await (const finding of baseQuery) {
     group.push(finding);
+    seen.add(finding.finding_id);
     bytes += getConvexSize(finding);
     if (
       group.length >= FINDING_DEDUPE_GROUP_LIMIT ||
@@ -527,7 +564,82 @@ async function dedupeGroupFindings(
     )
       break;
   }
+  if (
+    projectId &&
+    group.length < FINDING_DEDUPE_GROUP_LIMIT &&
+    bytes < FINDING_DEDUPE_GROUP_MAX_BYTES
+  ) {
+    const aliases = await ctx.db
+      .query("finding_dedupe_aliases")
+      .withIndex("by_user_project_dedupe", (q) =>
+        q
+          .eq("user_id", userId)
+          .eq("project_id", projectId)
+          .eq("dedupe_key", dedupeKey),
+      )
+      .take(FINDING_DEDUPE_GROUP_LIMIT);
+    for (const alias of aliases) {
+      if (seen.has(alias.finding_id)) continue;
+      const finding = await getFindingByPublicId(ctx, alias.finding_id);
+      if (
+        !finding ||
+        finding.user_id !== userId ||
+        finding.project_id !== projectId
+      ) {
+        continue;
+      }
+      group.push(finding);
+      seen.add(finding.finding_id);
+      bytes += getConvexSize(finding);
+      if (
+        group.length >= FINDING_DEDUPE_GROUP_LIMIT ||
+        bytes >= FINDING_DEDUPE_GROUP_MAX_BYTES
+      )
+        break;
+    }
+  }
   return group;
+}
+
+/** Convex search uses at most 16 terms, so each field gets a fixed share. */
+const dedupeSearchText = (
+  report: Pick<FindingIdentitySource, "title" | "endpoint" | "cwe">,
+) => {
+  const terms = (value: string | null | undefined, limit: number) =>
+    (value ?? "")
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter(Boolean)
+      .slice(0, limit);
+  return [
+    ...terms(report.title, 8),
+    ...terms(report.endpoint, 6),
+    ...terms(report.cwe, 2),
+  ].join(" ");
+};
+
+/** Best text matches in the project, whatever their age. */
+async function relevantDedupeFindings(
+  ctx: FindingReadCtx,
+  userId: string,
+  projectId: Id<"projects">,
+  report: FindingIdentitySource,
+) {
+  const matches: Doc<"findings">[] = [];
+  const search = dedupeSearchText(report);
+  if (!search) return matches;
+  let bytes = 0;
+  for await (const finding of getFindingsBySearch(ctx, userId, search, {
+    projectId,
+  })) {
+    matches.push(finding);
+    bytes += getConvexSize(finding);
+    if (
+      matches.length >= FINDING_DEDUPE_RELEVANT_LIMIT ||
+      bytes >= FINDING_DEDUPE_RELEVANT_MAX_BYTES
+    )
+      break;
+  }
+  return matches;
 }
 
 /** Shared by the context query and create mutation so their snapshots agree. */
@@ -536,12 +648,250 @@ async function dedupeCandidates(
   userId: string,
   chatId: string,
   dedupeKey: string,
+  projectId?: Id<"projects">,
+  report?: FindingIdentitySource,
 ) {
-  const [recent, group] = await Promise.all([
-    recentDedupeFindings(ctx, userId, chatId),
-    dedupeGroupFindings(ctx, userId, chatId, dedupeKey),
+  const [recent, group, relevant] = await Promise.all([
+    recentDedupeFindings(ctx, userId, chatId, projectId),
+    dedupeGroupFindings(ctx, userId, chatId, dedupeKey, projectId),
+    projectId && report
+      ? relevantDedupeFindings(ctx, userId, projectId, report)
+      : [],
   ]);
-  return mergeFindingDedupeCandidates(recent, group);
+  return mergeFindingDedupeCandidates(
+    mergeFindingDedupeCandidates(recent, group),
+    relevant,
+  );
+}
+
+async function ensureFindingSourceIncremented(
+  ctx: MutationCtx,
+  userId: string,
+  chatId: string,
+  chatTitle: string,
+  timestamp: number,
+) {
+  const source = await getFindingSource(ctx, userId, chatId);
+  if (source) {
+    await ctx.db.patch(source._id, {
+      chat_title: chatTitle,
+      finding_count: source.finding_count + 1,
+      latest_finding_at: Math.max(source.latest_finding_at, timestamp),
+    });
+  } else {
+    await ctx.db.insert("finding_sources", {
+      user_id: userId,
+      chat_id: chatId,
+      chat_title: chatTitle,
+      finding_count: 1,
+      latest_finding_at: timestamp,
+    });
+  }
+}
+
+async function reconcileFindingSourceAfterRemoval(
+  ctx: MutationCtx,
+  userId: string,
+  chatId: string,
+) {
+  const source = await getFindingSource(ctx, userId, chatId);
+  if (!source) return;
+  const latestRemaining = await ctx.db
+    .query("findings")
+    .withIndex("by_user_chat_created", (q) =>
+      q.eq("user_id", userId).eq("chat_id", chatId),
+    )
+    .order("desc")
+    .first();
+  if (latestRemaining) {
+    await ctx.db.patch(source._id, {
+      finding_count: Math.max(1, source.finding_count - 1),
+      latest_finding_at: latestRemaining.created_at,
+    });
+  } else {
+    await ctx.db.delete(source._id);
+  }
+}
+
+/** Aliases only serve project scans, so a detached finding drops them. */
+async function moveDedupeAliases(
+  ctx: MutationCtx,
+  finding: Doc<"findings">,
+  projectId: Id<"projects"> | undefined,
+) {
+  const aliases = await ctx.db
+    .query("finding_dedupe_aliases")
+    .withIndex("by_finding_id", (q) => q.eq("finding_id", finding.finding_id))
+    .collect();
+  for (const alias of aliases) {
+    if (alias.user_id !== finding.user_id) continue;
+    if (projectId) await ctx.db.patch(alias._id, { project_id: projectId });
+    else await ctx.db.delete(alias._id);
+  }
+}
+
+/** Oldest other scan that can own the finding once `leavingChatId` is gone. */
+async function findNextOwner(
+  ctx: MutationCtx,
+  finding: Doc<"findings">,
+  leavingChatId: string,
+  canOwn: (chat: Doc<"chats">) => boolean = () => true,
+) {
+  for await (const occurrence of ctx.db
+    .query("finding_occurrences")
+    .withIndex("by_finding_seen", (q) =>
+      q.eq("finding_id", finding.finding_id),
+    )) {
+    if (
+      occurrence.user_id !== finding.user_id ||
+      occurrence.chat_id === leavingChatId
+    )
+      continue;
+    const chat = await getChat(ctx, occurrence.chat_id);
+    if (chat && chat.user_id === finding.user_id && canOwn(chat))
+      return { occurrence, chat };
+  }
+  return null;
+}
+
+/**
+ * Update a surviving finding after one of its occurrences was deleted. Reads
+ * only the ends of the history: a daily scan can leave hundreds of rows.
+ * Never changes updated_at.
+ */
+async function settleRemovedOccurrence(
+  ctx: MutationCtx,
+  finding: Doc<"findings">,
+  nextOwner: Awaited<ReturnType<typeof findNextOwner>>,
+) {
+  const history = () =>
+    ctx.db
+      .query("finding_occurrences")
+      .withIndex("by_finding_seen", (q) =>
+        q.eq("finding_id", finding.finding_id),
+      );
+  const oldest = await history().order("asc").first();
+  const newest = await history().order("desc").first();
+  if (!oldest || !newest) return;
+  await ctx.db.patch(finding._id, {
+    first_seen_at: oldest.seen_at,
+    last_seen_at: newest.seen_at,
+    seen_count: Math.max(1, (finding.seen_count ?? 1) - 1),
+    ...(nextOwner
+      ? {
+          chat_id: nextOwner.occurrence.chat_id,
+          message_id: nextOwner.occurrence.message_id,
+          tool_call_id: nextOwner.occurrence.tool_call_id,
+        }
+      : {}),
+  });
+  if (nextOwner)
+    await ensureFindingSourceIncremented(
+      ctx,
+      finding.user_id,
+      nextOwner.chat.id,
+      nextOwner.chat.title,
+      finding.created_at,
+    );
+}
+
+async function recordProjectOccurrence(
+  ctx: MutationCtx,
+  {
+    existing,
+    chat,
+    userId,
+    messageId,
+    toolCallId,
+    severity,
+    evidenceStatus,
+    now,
+  }: {
+    existing: Doc<"findings">;
+    chat: Doc<"chats">;
+    userId: string;
+    messageId: string;
+    toolCallId: string;
+    severity: Doc<"findings">["severity"];
+    evidenceStatus?: Doc<"findings">["evidence_status"];
+    now: number;
+  },
+) {
+  if (existing.chat_id === chat.id) {
+    return { duplicate: true as const };
+  }
+  const existingInChat = await ctx.db
+    .query("finding_occurrences")
+    .withIndex("by_finding_chat", (q) =>
+      q.eq("finding_id", existing.finding_id).eq("chat_id", chat.id),
+    )
+    .first();
+  if (existingInChat) {
+    return { duplicate: true as const };
+  }
+
+  // Backfill the original occurrence row when collapsing onto a legacy finding
+  // or a standalone finding that was later moved into a project.
+  const originOccurrence = await ctx.db
+    .query("finding_occurrences")
+    .withIndex("by_finding_chat", (q) =>
+      q.eq("finding_id", existing.finding_id).eq("chat_id", existing.chat_id),
+    )
+    .first();
+  if (!originOccurrence) {
+    const originChat = await getChat(ctx, existing.chat_id);
+    const originSource = originChat
+      ? null
+      : await getFindingSource(ctx, userId, existing.chat_id);
+    await ctx.db.insert("finding_occurrences", {
+      finding_id: existing.finding_id,
+      user_id: userId,
+      ...(existing.project_id ? { project_id: existing.project_id } : {}),
+      chat_id: existing.chat_id,
+      chat_title:
+        originChat?.title ?? originSource?.chat_title ?? "Deleted chat",
+      message_id: existing.message_id,
+      tool_call_id: existing.tool_call_id,
+      seen_at: existing.first_seen_at ?? existing.created_at,
+      severity: existing.severity,
+      ...(existing.evidence_status
+        ? { evidence_status: existing.evidence_status }
+        : {}),
+    });
+  }
+
+  await ctx.db.insert("finding_occurrences", {
+    finding_id: existing.finding_id,
+    user_id: userId,
+    ...(chat.project_id ? { project_id: chat.project_id } : {}),
+    chat_id: chat.id,
+    chat_title: chat.title,
+    message_id: messageId,
+    tool_call_id: toolCallId,
+    seen_at: now,
+    severity,
+    ...(evidenceStatus ? { evidence_status: evidenceStatus } : {}),
+  });
+
+  const firstSeenAt = existing.first_seen_at ?? existing.created_at;
+  const lastSeenAt = Math.max(
+    existing.last_seen_at ?? existing.created_at,
+    now,
+  );
+  const seenCount = (existing.seen_count ?? 1) + 1;
+  // Never modify updated_at, text, severity, or status on rescan.
+  await ctx.db.patch(existing._id, {
+    first_seen_at: firstSeenAt,
+    last_seen_at: lastSeenAt,
+    seen_count: seenCount,
+  });
+
+  return {
+    duplicate: false as const,
+    firstSeenAt,
+    lastSeenAt,
+    seenCount,
+  };
 }
 
 const findStrictDuplicate = (
@@ -593,6 +943,8 @@ export const getFindingDedupeContextForBackend = query({
       args.userId,
       args.chatId,
       report ? createFindingDedupeKey(report) : args.dedupeKey,
+      chat.project_id,
+      report,
     );
     const exact = report ? findStrictDuplicate(report, findings) : undefined;
     return {
@@ -634,6 +986,10 @@ export const createFindingForBackend = mutation({
       severity: findingSeverityArgValidator,
       cvss_score: v.number(),
       warning: v.optional(v.string()),
+      occurrence_recorded: v.optional(v.literal(true)),
+      seen_count: v.optional(v.number()),
+      first_seen_at: v.optional(v.number()),
+      last_seen_at: v.optional(v.number()),
     }),
     v.object({
       success: v.literal(false),
@@ -683,6 +1039,8 @@ export const createFindingForBackend = mutation({
       : undefined;
     const input = parsed.data;
     const dedupeKey = createFindingDedupeKey(input);
+    const cvss = calculateCvss31(input.cvss_breakdown);
+    const now = Date.now();
     // These indexed reads participate in Convex OCC: a concurrent create,
     // correction or deletion invalidates the model's comparison before commit.
     const current = await dedupeCandidates(
@@ -690,10 +1048,42 @@ export const createFindingForBackend = mutation({
       args.userId,
       args.chatId,
       dedupeKey,
+      chat.project_id,
+      input,
     );
     const duplicate = findStrictDuplicate(input, current);
 
     if (duplicate) {
+      if (chat.project_id && duplicate.project_id === chat.project_id) {
+        const occ = await recordProjectOccurrence(ctx, {
+          existing: duplicate,
+          chat,
+          userId: args.userId,
+          messageId: args.messageId,
+          toolCallId: args.toolCallId,
+          severity: cvss.severity,
+          evidenceStatus: input.evidence_status,
+          now,
+        });
+        if (!occ.duplicate) {
+          return {
+            success: true as const,
+            occurrence_recorded: true as const,
+            ...(evidenceVerification?.warning
+              ? { warning: evidenceVerification.warning }
+              : {}),
+            finding_id: duplicate.finding_id,
+            title: duplicate.title,
+            target: duplicate.target,
+            ...(duplicate.endpoint ? { endpoint: duplicate.endpoint } : {}),
+            severity: duplicate.severity,
+            cvss_score: duplicate.cvss_score,
+            seen_count: occ.seenCount,
+            first_seen_at: occ.firstSeenAt,
+            last_seen_at: occ.lastSeenAt,
+          };
+        }
+      }
       return {
         success: false as const,
         error: "duplicate" as const,
@@ -723,6 +1113,36 @@ export const createFindingForBackend = mutation({
             message: "The duplicate comparison is invalid.",
           };
         }
+        if (chat.project_id && match.project_id === chat.project_id) {
+          const occ = await recordProjectOccurrence(ctx, {
+            existing: match,
+            chat,
+            userId: args.userId,
+            messageId: args.messageId,
+            toolCallId: args.toolCallId,
+            severity: cvss.severity,
+            evidenceStatus: input.evidence_status,
+            now,
+          });
+          if (!occ.duplicate) {
+            return {
+              success: true as const,
+              occurrence_recorded: true as const,
+              ...(evidenceVerification?.warning
+                ? { warning: evidenceVerification.warning }
+                : {}),
+              finding_id: match.finding_id,
+              title: match.title,
+              target: match.target,
+              ...(match.endpoint ? { endpoint: match.endpoint } : {}),
+              severity: match.severity,
+              cvss_score: match.cvss_score,
+              seen_count: occ.seenCount,
+              first_seen_at: occ.firstSeenAt,
+              last_seen_at: occ.lastSeenAt,
+            };
+          }
+        }
         return {
           success: false as const,
           error: "duplicate" as const,
@@ -740,8 +1160,6 @@ export const createFindingForBackend = mutation({
     }
 
     const findingId = crypto.randomUUID();
-    const now = Date.now();
-    const cvss = calculateCvss31(input.cvss_breakdown);
     const method = input.method?.toUpperCase();
     const category = deriveFindingCategory({
       cwe: input.cwe,
@@ -805,24 +1223,35 @@ export const createFindingForBackend = mutation({
       ),
       created_at: now,
       updated_at: now,
+      first_seen_at: now,
+      last_seen_at: now,
+      seen_count: 1,
     });
 
-    const source = await getFindingSource(ctx, args.userId, args.chatId);
-    if (source) {
-      await ctx.db.patch(source._id, {
-        chat_title: chat.title,
-        finding_count: source.finding_count + 1,
-        latest_finding_at: now,
-      });
-    } else {
-      await ctx.db.insert("finding_sources", {
+    if (chat.project_id) {
+      await ctx.db.insert("finding_occurrences", {
+        finding_id: findingId,
         user_id: args.userId,
+        project_id: chat.project_id,
         chat_id: args.chatId,
         chat_title: chat.title,
-        finding_count: 1,
-        latest_finding_at: now,
+        message_id: args.messageId,
+        tool_call_id: args.toolCallId,
+        seen_at: now,
+        severity: cvss.severity,
+        ...(input.evidence_status
+          ? { evidence_status: input.evidence_status }
+          : {}),
       });
     }
+
+    await ensureFindingSourceIncremented(
+      ctx,
+      args.userId,
+      args.chatId,
+      chat.title,
+      now,
+    );
 
     return {
       success: true as const,
@@ -851,6 +1280,96 @@ export const getFinding = query({
 
     const chat = await getChat(ctx, finding.chat_id);
     return toFindingDetail(finding, chat?.title ?? "Deleted chat");
+  },
+});
+
+export const listFindingOccurrences = query({
+  args: { findingId: v.string() },
+  returns: v.array(
+    v.object({
+      occurrence_id: v.string(),
+      finding_id: v.string(),
+      chat_id: v.string(),
+      chat_title: v.string(),
+      chat_deleted: v.boolean(),
+      message_id: v.string(),
+      seen_at: v.number(),
+      severity: v.optional(findingSeverityArgValidator),
+      evidence_status: v.optional(
+        v.union(
+          v.literal("source_review_only"),
+          v.literal("runtime_reproduced"),
+          v.literal("inconclusive"),
+        ),
+      ),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return [];
+    await assertUserCanAccessChatHistory(ctx, identity.subject);
+
+    const finding = await getFindingByPublicId(ctx, args.findingId);
+    if (!finding || finding.user_id !== identity.subject) return [];
+
+    const rows = await ctx.db
+      .query("finding_occurrences")
+      .withIndex("by_finding_seen", (q) =>
+        q.eq("finding_id", finding.finding_id),
+      )
+      .order("desc")
+      .take(MAX_FINDING_OCCURRENCES_LIST);
+    const owned = rows.filter((row) => row.user_id === identity.subject);
+
+    if (owned.length === 0) {
+      const chat = await getChat(ctx, finding.chat_id);
+      const chatDeleted = !chat || Boolean(chat.deletion_started_at);
+      return [
+        {
+          occurrence_id: `origin:${finding.finding_id}`,
+          finding_id: finding.finding_id,
+          chat_id: finding.chat_id,
+          chat_title: chatDeleted ? "Deleted chat" : chat.title,
+          chat_deleted: chatDeleted,
+          message_id: finding.message_id,
+          seen_at: finding.first_seen_at ?? finding.created_at,
+          severity: finding.severity,
+          ...(finding.evidence_status
+            ? { evidence_status: finding.evidence_status }
+            : {}),
+        },
+      ];
+    }
+
+    const uniqueChatIds = Array.from(new Set(owned.map((row) => row.chat_id)));
+    const chatsById = new Map(
+      await Promise.all(
+        uniqueChatIds.map(
+          async (chatId) => [chatId, await getChat(ctx, chatId)] as const,
+        ),
+      ),
+    );
+
+    return owned.map((row) => {
+      const chat = chatsById.get(row.chat_id);
+      const chatDeleted =
+        !chat ||
+        chat.user_id !== identity.subject ||
+        Boolean(chat.deletion_started_at);
+      return {
+        occurrence_id: row._id as string,
+        finding_id: row.finding_id,
+        chat_id: row.chat_id,
+        chat_title: chatDeleted ? "Deleted chat" : chat.title,
+        chat_deleted: chatDeleted,
+        message_id: row.message_id,
+        seen_at: row.seen_at,
+        ...(row.severity ? { severity: row.severity } : {}),
+        ...(row.evidence_status
+          ? { evidence_status: row.evidence_status }
+          : {}),
+      };
+    });
   },
 });
 
@@ -1170,33 +1689,189 @@ export const deleteFinding = mutation({
       internal.findingBountyReports.deleteForFinding,
       { findingId: finding.finding_id, userId: identity.subject },
     );
+    await ctx.scheduler.runAfter(
+      0,
+      internal.findings.deleteOccurrencesForFinding,
+      { findingId: finding.finding_id, userId: identity.subject },
+    );
 
-    const source = await getFindingSource(
+    await reconcileFindingSourceAfterRemoval(
       ctx,
       identity.subject,
       finding.chat_id,
     );
-    if (source) {
-      const latestRemaining = await ctx.db
-        .query("findings")
-        .withIndex("by_user_chat_created", (q) =>
-          q.eq("user_id", identity.subject).eq("chat_id", finding.chat_id),
-        )
-        .order("desc")
-        .first();
-
-      if (latestRemaining) {
-        await ctx.db.patch(source._id, {
-          finding_count: Math.max(1, source.finding_count - 1),
-          latest_finding_at: latestRemaining.created_at,
-        });
-      } else {
-        await ctx.db.delete(source._id);
-      }
-    }
     return { deleted: true };
   },
 });
+
+/** Clean up occurrences, scrubbed tool cards, and dedupe aliases for a deleted finding. */
+export const deleteOccurrencesForFinding = internalMutation({
+  args: { findingId: v.string(), userId: v.string() },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const occurrences = await ctx.db
+      .query("finding_occurrences")
+      .withIndex("by_finding_seen", (q) => q.eq("finding_id", args.findingId))
+      .take(OCCURRENCE_CLEANUP_BATCH_SIZE + 1);
+    const ownedOccurrences = occurrences
+      .slice(0, OCCURRENCE_CLEANUP_BATCH_SIZE)
+      .filter((row) => row.user_id === args.userId);
+    for (const occ of ownedOccurrences) {
+      const message = await ctx.db
+        .query("messages")
+        .withIndex("by_message_id", (q) => q.eq("id", occ.message_id))
+        .first();
+      if (
+        message &&
+        message.user_id === args.userId &&
+        message.chat_id === occ.chat_id
+      ) {
+        const scrubbedParts = message.parts.filter(
+          (part: any) => part?.toolCallId !== occ.tool_call_id,
+        );
+        if (scrubbedParts.length !== message.parts.length) {
+          await ctx.db.patch(message._id, {
+            parts: scrubbedParts,
+            update_time: Date.now(),
+          });
+        }
+      }
+      await ctx.db.delete(occ._id);
+    }
+
+    const aliases = await ctx.db
+      .query("finding_dedupe_aliases")
+      .withIndex("by_finding_id", (q) => q.eq("finding_id", args.findingId))
+      .take(OCCURRENCE_CLEANUP_BATCH_SIZE + 1);
+    const ownedAliases = aliases
+      .slice(0, OCCURRENCE_CLEANUP_BATCH_SIZE)
+      .filter((row) => row.user_id === args.userId);
+    for (const alias of ownedAliases) {
+      await ctx.db.delete(alias._id);
+    }
+
+    if (
+      (ownedOccurrences.length > 0 &&
+        occurrences.length > OCCURRENCE_CLEANUP_BATCH_SIZE) ||
+      (ownedAliases.length > 0 &&
+        aliases.length > OCCURRENCE_CLEANUP_BATCH_SIZE)
+    ) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.findings.deleteOccurrencesForFinding,
+        args,
+      );
+    }
+    return null;
+  },
+});
+
+const REATTACHED_CHILD_TABLES = [
+  "finding_bounty_reports",
+  "finding_variant_hunts",
+  "finding_agent_retest_runs",
+] as const;
+
+/** Reattach finding child records after a surviving canonical finding changes owning chat. */
+export const reattachFindingChildChats = internalMutation({
+  args: {
+    findingId: v.string(),
+    userId: v.string(),
+    fromChatId: v.string(),
+    toChatId: v.string(),
+    // Position of the continuation: one table and page per transaction.
+    tableIndex: v.optional(v.number()),
+    cursor: v.optional(v.string()),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const finding = await getFindingByPublicId(ctx, args.findingId);
+    if (
+      !finding ||
+      finding.user_id !== args.userId ||
+      finding.chat_id !== args.toChatId
+    ) {
+      return null;
+    }
+
+    const tableIndex = args.tableIndex ?? 0;
+    const table = REATTACHED_CHILD_TABLES[tableIndex];
+    if (!table) return null;
+    const rows =
+      table === "finding_bounty_reports"
+        ? ctx.db
+            .query(table)
+            .withIndex("by_finding_and_version", (q) =>
+              q.eq("finding_id", args.findingId),
+            )
+        : ctx.db
+            .query(table)
+            .withIndex("by_finding_and_started", (q) =>
+              q.eq("finding_id", args.findingId),
+            );
+    const batch = await rows.paginate({
+      numItems: REATTACH_CHILD_BATCH_SIZE,
+      cursor: args.cursor ?? null,
+      // A bounty report row can be near 1 MiB.
+      maximumBytesRead: 4_000_000,
+    });
+    for (const row of batch.page) {
+      if (row.user_id === args.userId && row.chat_id === args.fromChatId)
+        await ctx.db.patch(row._id, { chat_id: args.toChatId });
+    }
+
+    if (!batch.isDone || tableIndex + 1 < REATTACHED_CHILD_TABLES.length)
+      await ctx.scheduler.runAfter(
+        0,
+        internal.findings.reattachFindingChildChats,
+        {
+          findingId: args.findingId,
+          userId: args.userId,
+          fromChatId: args.fromChatId,
+          toChatId: args.toChatId,
+          ...(batch.isDone
+            ? { tableIndex: tableIndex + 1 }
+            : { tableIndex, cursor: batch.continueCursor }),
+        },
+      );
+    return null;
+  },
+});
+
+/**
+ * Remove one bounded batch of finding_occurrences for a chat being deleted.
+ * When a canonical finding still has occurrences in other chats, reattach
+ * its chat_id/message_id/tool_call_id to the oldest remaining occurrence so
+ * the finding survives deletion of its origin chat without modifying updated_at.
+ */
+export async function deleteFindingOccurrencesForChatBatch(
+  ctx: MutationCtx,
+  chat: Doc<"chats">,
+): Promise<boolean> {
+  const occurrences = await ctx.db
+    .query("finding_occurrences")
+    .withIndex("by_user_chat", (q) =>
+      q.eq("user_id", chat.user_id).eq("chat_id", chat.id),
+    )
+    .take(OCCURRENCE_CLEANUP_BATCH_SIZE);
+  if (occurrences.length === 0) return false;
+
+  for (const occ of occurrences) {
+    await ctx.db.delete(occ._id);
+    const finding = await getFindingByPublicId(ctx, occ.finding_id);
+    if (!finding || finding.user_id !== chat.user_id) continue;
+    if (finding.chat_id !== chat.id) {
+      await settleRemovedOccurrence(ctx, finding, null);
+      continue;
+    }
+    // The next owner may itself be waiting for deletion: its own batches then
+    // move the finding on, or delete it with the last chat that saw it.
+    const nextOwner = await findNextOwner(ctx, finding, chat.id);
+    if (nextOwner) await settleRemovedOccurrence(ctx, finding, nextOwner);
+  }
+
+  return true;
+}
 
 const reportErrorFields = {
   success: v.literal(false),
@@ -1223,6 +1898,9 @@ const reportSummaryFields = {
   chat_title: v.string(),
   created_at: v.number(),
   updated_at: v.number(),
+  first_seen_at: v.optional(v.number()),
+  last_seen_at: v.optional(v.number()),
+  seen_count: v.optional(v.number()),
   project_id: v.optional(v.id("projects")),
   evidence_status: v.optional(
     v.union(
@@ -1400,17 +2078,18 @@ export const listReportsForBackend = query({
       };
     }
     const search = args.search?.trim();
+    const projectId = chat.project_id;
     const reportQuery = search
       ? ctx.db.query("findings").withSearchIndex("search_findings", (q) => {
-          let b = q
-            .search("search_text", search)
-            .eq("user_id", args.userId)
-            .eq("chat_id", args.chatId);
+          let b = q.search("search_text", search).eq("user_id", args.userId);
+          b = projectId
+            ? b.eq("project_id", projectId)
+            : b.eq("chat_id", args.chatId);
           if (args.status) b = b.eq("status", args.status);
           return b;
         })
       : getFindingsByFacets(ctx, args.userId, {
-          chatId: args.chatId,
+          ...(projectId ? { projectId } : { chatId: args.chatId }),
           status: args.status,
         }).order("desc");
     let page;
@@ -1436,12 +2115,48 @@ export const listReportsForBackend = query({
       }
       throw error;
     }
-    return {
-      success: true as const,
-      reports: page.page.map((f) => ({
+    let reports: Array<
+      ReturnType<typeof toFindingSummary> & { updated_at: number }
+    >;
+    if (projectId) {
+      const uniqueChatIds = Array.from(
+        new Set(page.page.map((f) => f.chat_id)),
+      );
+      const chatsById = new Map(
+        await Promise.all(
+          uniqueChatIds.map(async (chatId) =>
+            chatId === chat.id
+              ? ([chatId, chat] as const)
+              : ([chatId, await getChat(ctx, chatId)] as const),
+          ),
+        ),
+      );
+      reports = page.page
+        .map((f) => {
+          const sourceChat = chatsById.get(f.chat_id);
+          if (
+            !sourceChat ||
+            sourceChat.user_id !== args.userId ||
+            sourceChat.deletion_started_at ||
+            sourceChat.project_id !== projectId
+          ) {
+            return null;
+          }
+          return {
+            ...toFindingSummary(f, sourceChat.title),
+            updated_at: f.updated_at,
+          };
+        })
+        .filter((item) => item !== null);
+    } else {
+      reports = page.page.map((f) => ({
         ...toFindingSummary(f, chat.title),
         updated_at: f.updated_at,
-      })),
+      }));
+    }
+    return {
+      success: true as const,
+      reports,
       is_done: page.isDone,
       next_cursor: page.isDone ? null : page.continueCursor,
     };
@@ -1466,15 +2181,26 @@ export const getReportForBackend = query({
     if (!chat || chat.user_id !== args.userId || chat.deletion_started_at)
       return reportNotFound();
     const finding = await getFindingByPublicId(ctx, args.findingId);
-    if (
-      !finding ||
-      finding.user_id !== args.userId ||
-      finding.chat_id !== args.chatId
-    )
-      return reportNotFound();
+    if (!finding || finding.user_id !== args.userId) return reportNotFound();
+    let chatTitle = chat.title;
+    if (finding.chat_id !== args.chatId) {
+      if (!chat.project_id || finding.project_id !== chat.project_id) {
+        return reportNotFound();
+      }
+      const sourceChat = await getChat(ctx, finding.chat_id);
+      if (
+        !sourceChat ||
+        sourceChat.user_id !== args.userId ||
+        sourceChat.deletion_started_at ||
+        sourceChat.project_id !== chat.project_id
+      ) {
+        return reportNotFound();
+      }
+      chatTitle = sourceChat.title;
+    }
     return {
       success: true as const,
-      report: toFindingDetail(finding, chat.title),
+      report: toFindingDetail(finding, chatTitle),
     };
   },
 });
@@ -1533,12 +2259,18 @@ export const updateFindingForBackend = mutation({
       };
     const update = parsed.data;
     const finding = await getFindingByPublicId(ctx, update.finding_id);
-    if (
-      !finding ||
-      finding.user_id !== args.userId ||
-      finding.chat_id !== args.chatId
-    )
+    if (!finding || finding.user_id !== args.userId) return reportNotFound();
+    if (finding.chat_id !== args.chatId) {
+      if (chat.project_id && finding.project_id === chat.project_id) {
+        return {
+          success: false as const,
+          error: "validation" as const,
+          message:
+            "Findings created in another scan of this project are read-only here. Open the original chat to edit this report.",
+        };
+      }
       return reportNotFound();
+    }
     if (finding.updated_at !== update.expected_updated_at)
       return {
         success: false as const,
@@ -1579,6 +2311,7 @@ export const updateFindingForBackend = mutation({
       args.userId,
       args.chatId,
       dedupeKey,
+      chat.project_id,
     );
     if (
       findStrictDuplicate(
@@ -1589,7 +2322,9 @@ export const updateFindingForBackend = mutation({
       return {
         success: false as const,
         error: "duplicate" as const,
-        message: "These changes would duplicate another finding in this chat.",
+        message: chat.project_id
+          ? "These changes would duplicate another finding in this project."
+          : "These changes would duplicate another finding in this chat.",
       };
     const cvss = calculateCvss31(input.cvss_breakdown);
     const category = deriveFindingCategory({
@@ -1602,6 +2337,7 @@ export const updateFindingForBackend = mutation({
         ? evidenceVerificationSchema.parse(args.evidenceVerification)
         : undefined
       : finding.evidence_verification;
+    const previousDedupeKey = finding.dedupe_key;
     await ctx.db.patch(finding._id, {
       ...input,
       method: input.method?.toUpperCase(),
@@ -1668,6 +2404,35 @@ export const updateFindingForBackend = mutation({
         reason: update.reason,
       },
     });
+    if (chat.project_id && previousDedupeKey !== dedupeKey) {
+      const existingAliases = await ctx.db
+        .query("finding_dedupe_aliases")
+        .withIndex("by_finding_id", (q) =>
+          q.eq("finding_id", finding.finding_id),
+        )
+        .collect();
+      const alreadyAliased = existingAliases.some(
+        (alias) =>
+          alias.user_id === args.userId &&
+          alias.project_id === chat.project_id &&
+          alias.dedupe_key === previousDedupeKey,
+      );
+      if (!alreadyAliased) {
+        if (existingAliases.length >= MAX_DEDUPE_ALIASES_PER_FINDING) {
+          const oldestAlias = existingAliases.reduce((oldest, currentAlias) =>
+            currentAlias.created_at < oldest.created_at ? currentAlias : oldest,
+          );
+          await ctx.db.delete(oldestAlias._id);
+        }
+        await ctx.db.insert("finding_dedupe_aliases", {
+          user_id: args.userId,
+          project_id: chat.project_id,
+          dedupe_key: previousDedupeKey,
+          finding_id: finding.finding_id,
+          created_at: now,
+        });
+      }
+    }
     return {
       success: true as const,
       finding_id: finding.finding_id,
@@ -1797,6 +2562,87 @@ export const syncChatFindingProject = internalMutation({
   handler: async (ctx, args) => {
     const chat = await getChat(ctx, args.chatId);
     if (!chat || chat.user_id !== args.userId) return null;
+
+    if (args.cursor === null) {
+      const chatOccurrences = await ctx.db
+        .query("finding_occurrences")
+        .withIndex("by_user_chat", (q) =>
+          q.eq("user_id", args.userId).eq("chat_id", args.chatId),
+        )
+        .collect();
+      const mismatched = chatOccurrences.filter(
+        (occ) => occ.project_id !== chat.project_id,
+      );
+      const batchOccurrences = mismatched.slice(0, 20);
+      for (const occ of batchOccurrences) {
+        const finding = await getFindingByPublicId(ctx, occ.finding_id);
+        if (!finding || finding.user_id !== args.userId) {
+          await ctx.db.delete(occ._id);
+          continue;
+        }
+        if (finding.project_id === chat.project_id) {
+          await ctx.db.patch(occ._id, { project_id: chat.project_id });
+          continue;
+        }
+        const project = finding.project_id
+          ? await ctx.db.get(finding.project_id)
+          : null;
+        // Deleting a project detaches every chat, so no scan is left behind.
+        const projectEnded =
+          !project || project.deletion_started_at !== undefined;
+
+        if (finding.chat_id !== args.chatId) {
+          if (projectEnded && !chat.project_id) {
+            // The finding is detached with its own chat; keep its history.
+            await ctx.db.patch(occ._id, { project_id: undefined });
+          } else {
+            await ctx.db.delete(occ._id);
+            await settleRemovedOccurrence(ctx, finding, null);
+          }
+          continue;
+        }
+
+        const nextOwner = projectEnded
+          ? null
+          : await findNextOwner(
+              ctx,
+              finding,
+              args.chatId,
+              (other) => other.project_id === finding.project_id,
+            );
+        if (!nextOwner) {
+          // No other scan of the old project saw it: it follows its chat.
+          await ctx.db.patch(finding._id, { project_id: chat.project_id });
+          await ctx.db.patch(occ._id, { project_id: chat.project_id });
+          await moveDedupeAliases(ctx, finding, chat.project_id);
+          continue;
+        }
+
+        // Canonical finding stays in its original project when other scans saw it.
+        await ctx.db.delete(occ._id);
+        await settleRemovedOccurrence(ctx, finding, nextOwner);
+        await reconcileFindingSourceAfterRemoval(ctx, args.userId, args.chatId);
+        await ctx.scheduler.runAfter(
+          0,
+          internal.findings.reattachFindingChildChats,
+          {
+            findingId: finding.finding_id,
+            userId: args.userId,
+            fromChatId: args.chatId,
+            toChatId: nextOwner.chat.id,
+          },
+        );
+      }
+      if (mismatched.length > batchOccurrences.length) {
+        await ctx.scheduler.runAfter(
+          0,
+          internal.findings.syncChatFindingProject,
+          { ...args, cursor: null },
+        );
+        return null;
+      }
+    }
+
     const batch = await ctx.db
       .query("findings")
       .withIndex("by_user_chat_created", (q) =>
@@ -1807,9 +2653,36 @@ export const syncChatFindingProject = internalMutation({
         cursor: args.cursor,
         maximumBytesRead: 1_000_000,
       });
-    for (const finding of batch.page)
-      if (finding.project_id !== chat.project_id)
+    for (const finding of batch.page) {
+      if (finding.project_id !== chat.project_id) {
         await ctx.db.patch(finding._id, { project_id: chat.project_id });
+        await moveDedupeAliases(ctx, finding, chat.project_id);
+      }
+      if (chat.project_id) {
+        const existingOcc = await ctx.db
+          .query("finding_occurrences")
+          .withIndex("by_finding_chat", (q) =>
+            q.eq("finding_id", finding.finding_id).eq("chat_id", args.chatId),
+          )
+          .first();
+        if (!existingOcc) {
+          await ctx.db.insert("finding_occurrences", {
+            finding_id: finding.finding_id,
+            user_id: args.userId,
+            project_id: chat.project_id,
+            chat_id: args.chatId,
+            chat_title: chat.title,
+            message_id: finding.message_id,
+            tool_call_id: finding.tool_call_id,
+            seen_at: finding.first_seen_at ?? finding.created_at,
+            severity: finding.severity,
+            ...(finding.evidence_status
+              ? { evidence_status: finding.evidence_status }
+              : {}),
+          });
+        }
+      }
+    }
     if (!batch.isDone)
       await ctx.scheduler.runAfter(
         0,

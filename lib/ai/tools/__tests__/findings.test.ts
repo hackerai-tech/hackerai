@@ -458,4 +458,62 @@ describe("Agent report read/update tools", () => {
     ).toMatchObject({ success: false, retryable: false });
     expect(mockUpdateFinding).not.toHaveBeenCalled();
   });
+  it("rejects updating a cross-chat project finding before touching the sandbox", async () => {
+    const { createUpdateVulnerabilityReport } = await import("../findings");
+    mockGetReport.mockResolvedValueOnce({
+      success: true,
+      report: {
+        finding_id: "finding-1",
+        chat_id: "chat-other",
+        updated_at: 10,
+      },
+    });
+    const getSandbox = jest.fn(() => {
+      throw new Error("Must not inspect sandbox for read-only project finding");
+    });
+    const result = await (
+      createUpdateVulnerabilityReport(context, getSandbox) as any
+    ).execute(
+      {
+        finding_id: "finding-1",
+        expected_updated_at: 10,
+        reason: "Attempt cross-chat edit",
+        changes: { evidence_refs: ["/capture.txt"] },
+      },
+      { toolCallId: "update-1" },
+    );
+    expect(result).toMatchObject({
+      success: false,
+      error: "validation",
+      retryable: false,
+      message: expect.stringContaining("read-only"),
+    });
+    expect(mockUpdateFinding).not.toHaveBeenCalled();
+  });
+  it("tracks finding_occurrence_recorded when create collapses onto a project finding", async () => {
+    const { createCreateVulnerabilityReport } = await import("../findings");
+    mockCreateFinding.mockResolvedValueOnce({
+      success: true,
+      occurrence_recorded: true,
+      finding_id: "finding-1",
+      title: input.title,
+      target: input.target,
+      severity: "high",
+      cvss_score: 7.1,
+      seen_count: 2,
+      first_seen_at: 100,
+      last_seen_at: 200,
+    });
+    const result = await (
+      createCreateVulnerabilityReport(context) as any
+    ).execute(input, { toolCallId: "create-occ-1" });
+    expect(result).toMatchObject({
+      success: true,
+      occurrence_recorded: true,
+      seen_count: 2,
+    });
+    expect(mockEvent).toHaveBeenCalledWith("finding_occurrence_recorded", {
+      userId: "user-1",
+    });
+  });
 });

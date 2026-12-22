@@ -36,6 +36,8 @@ type FindingOutput = {
   validation_kind?: "evidence";
   message?: string;
   warning?: string;
+  occurrence_recorded?: boolean;
+  seen_count?: number;
 };
 
 export const SavedFindingCard = ({
@@ -48,7 +50,10 @@ export const SavedFindingCard = ({
       "finding_id" | "title" | "target" | "severity" | "cvss_score"
     >
   > &
-    Pick<FindingOutput, "endpoint" | "warning">;
+    Pick<
+      FindingOutput,
+      "endpoint" | "warning" | "occurrence_recorded" | "seen_count"
+    >;
   toolCallId: string;
 }) => {
   const queries = useMemo(
@@ -123,6 +128,15 @@ export const SavedFindingCard = ({
         }
         onClick={handleOpen}
       />
+      {output.occurrence_recorded && (
+        <p role="note" className="text-xs text-muted-foreground">
+          Seen again in this scan
+          {(finding?.seen_count ?? output.seen_count)
+            ? ` (${finding?.seen_count ?? output.seen_count} occurrences in project).`
+            : "."}{" "}
+          Recorded on the existing finding without overwriting it.
+        </p>
+      )}
       {queryFailed && (
         <p role="alert" className="text-xs text-muted-foreground">
           Saved report temporarily unavailable. Open the report to retry.
@@ -246,6 +260,8 @@ export const FindingToolHandler = memo(function FindingToolHandler({
             endpoint: result.endpoint,
             severity: result.severity,
             cvss_score: result.cvss_score,
+            occurrence_recorded: result.occurrence_recorded,
+            seen_count: result.seen_count,
           }}
           toolCallId={toolCallId}
         />

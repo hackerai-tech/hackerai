@@ -4,13 +4,17 @@ import {
 } from "./validation";
 
 // Bound both the database read and model input. Semantic comparison covers the
-// most recent findings plus a bounded group sharing the stored coarse key.
+// most recent findings plus a bounded group sharing the stored coarse key. In a
+// project it also covers the best text matches, so an older finding reported
+// again under another title is still compared.
 export const FINDING_DEDUPE_LIMIT = 25;
 export const FINDING_DEDUPE_RECENT_MAX_BYTES = 2_000_000;
 export const FINDING_DEDUPE_GROUP_LIMIT = 10;
 // Soft cap: the group read stops once this is reached, so the last loaded
 // document may cross it.
 export const FINDING_DEDUPE_GROUP_MAX_BYTES = 1_000_000;
+export const FINDING_DEDUPE_RELEVANT_LIMIT = 10;
+export const FINDING_DEDUPE_RELEVANT_MAX_BYTES = 1_000_000;
 export type FindingDedupeVersion = { finding_id: string; updated_at: number };
 export type FindingDedupeCandidate = FindingDedupeVersion & { summary: string };
 export type FindingDedupeContext = {
