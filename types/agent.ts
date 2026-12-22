@@ -798,6 +798,8 @@ export interface ToolContext {
   autoReviewEvidenceEnabled?: boolean;
   /** Aggregates active wall time for cost attribution in Trigger-hosted Agent runs. */
   measureAgentActiveTime?: AgentActiveTimeMeasurer;
+  /** Terminal and file-read limits for this run; absent keeps the defaults. */
+  outputLimits?: import("@/lib/experiments/agent-output-limits").RunToolOutputLimits;
   /** Observes resource metrics already fetched by E2B health checks. */
   onSandboxResourceMetrics?: SandboxResourceMetricsObserver;
   /** Optional Hermes-style image descriptor for text-only active models. */

@@ -41,7 +41,7 @@ export function checkTerminalOutput({ directory, file, job, started, count }) {
   if (
     !isAbsolute(directory) ||
     !file.startsWith(directory + "/") ||
-    !/^chat-[a-f0-9]{16}\/\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_\d{3}Z\.txt$/.test(
+    !/^chat-[a-f0-9]{16}\/\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_\d{3}Z(?:_\d+b)?\.txt$/.test(
       file.slice(directory.length + 1),
     ) ||
     !Number.isSafeInteger(started) ||

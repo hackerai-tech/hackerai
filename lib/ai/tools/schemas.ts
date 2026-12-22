@@ -283,9 +283,9 @@ export const createFileToolSchema = ({
         ]),
     "Under read action, the range parameter represents line number ranges (1-indexed, -1 for end of file).",
     "Text content returned by this tool may prefix each line using the right-aligned, six-character LINE_NUMBER|LINE_CONTENT format. Treat LINE_NUMBER| as metadata, not as part of the file content.",
-    "If the range parameter is not specified, the entire file will be read by default.",
+    "If the range parameter is not specified, reading starts at the first line. A long read returns one page and ends with the exact range that continues it; request that range only if you need the rest.",
     "Oversized files are not loaded in full; read will return file metadata and range guidance instead.",
-    "Omit range when reading a small file in full; pass a specific line range when inspecting a known region of a large file or following truncation range hints.",
+    "Omit range when reading a small file in full; pass a specific line range when inspecting a known region of a large file or continuing a paged read.",
     "Do not reread a file right after a confirmed successful write; its content remains in context. After a failed, partial, or unknown-outcome write, read it to verify.",
   ];
   const instructionsDescription = instructions

@@ -193,6 +193,41 @@ describe("FileHandler & file read deduplication", () => {
     });
   });
 
+  it.each([
+    "[Showing lines 1-2 of 40. To continue, read range [3, 40].]",
+    "[Showing only the start of line 1 of 40, which is too long to show in full. Use a terminal command such as cut or grep for the rest. To continue, read range [2, 40].]",
+  ])("strips the page notice and marks the capture partial: %s", (notice) => {
+    const paged = {
+      content: `Text file: doc.md\nLatest content with line numbers:\n     1|first\n     2|${notice}\n\n${notice}`,
+    };
+    const capture = (output: Record<string, unknown>) =>
+      collectChatFiles([
+        {
+          id: "m-page",
+          role: "assistant",
+          parts: [
+            {
+              type: "tool-file",
+              toolCallId: "read-page",
+              state: "output-available",
+              input: { action: "read", path: "/app/doc.md" },
+              output,
+            },
+          ],
+        } as any,
+      ])[0];
+
+    expect(capture(paged)).toMatchObject({
+      text: `first\n${notice}`,
+      partial: true,
+    });
+    // The complete source was kept beside the page, so nothing is missing.
+    expect(capture({ ...paged, originalContent: "whole file" })).toMatchObject({
+      text: "whole file",
+      partial: false,
+    });
+  });
+
   it("preserves digit-pipe source text on a partial tail line after the token-truncation marker", () => {
     const marker =
       "\n\n[Content truncated due to size limit. Use line ranges to read in chunks]\n\n";
