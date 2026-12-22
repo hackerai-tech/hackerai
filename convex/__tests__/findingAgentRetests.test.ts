@@ -498,4 +498,26 @@ describe("Agent finding retest records", () => {
     });
     expect(afterDelete.retests[0].source_chat_id).toBeUndefined();
   });
+
+  it("interrupts a running retest when reattaching it during origin chat deletion", async () => {
+    tables.findings[0].chat_id = "chat-rescan";
+    runs().push({
+      _id: "retest-running",
+      user_id: "user-1",
+      chat_id: "chat-1",
+      finding_id: "finding-1",
+      assistant_message_id: "msg-run",
+      started_at: 100,
+      status: "running",
+    });
+    await mod.deleteFindingAgentRetestsForChatBatch(ctx, "user-1", "chat-1");
+    expect(runs()[0]).toMatchObject({
+      chat_id: "chat-rescan",
+      source_chat_id: "chat-1",
+      status: "finished",
+      interrupted: true,
+      outcome: "inconclusive",
+    });
+    expect(typeof runs()[0].finished_at).toBe("number");
+  });
 });

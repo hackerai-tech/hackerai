@@ -600,4 +600,26 @@ describe("Finding variant hunt records", () => {
     });
     expect(afterDelete.hunts[0].source_chat_id).toBeUndefined();
   });
+
+  it("interrupts a running hunt when reattaching it during origin chat deletion", async () => {
+    tables.findings[0].chat_id = "chat-rescan";
+    hunts().push({
+      _id: "hunt-running",
+      user_id: "user-1",
+      chat_id: "chat-1",
+      finding_id: "finding-1",
+      assistant_message_id: "msg-run",
+      started_at: 100,
+      status: "running",
+      candidates: [],
+    });
+    await mod.deleteFindingHuntsForChatBatch(ctx, "user-1", "chat-1");
+    expect(hunts()[0]).toMatchObject({
+      chat_id: "chat-rescan",
+      source_chat_id: "chat-1",
+      status: "finished",
+      interrupted: true,
+    });
+    expect(typeof hunts()[0].finished_at).toBe("number");
+  });
 });

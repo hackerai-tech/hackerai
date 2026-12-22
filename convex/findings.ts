@@ -1827,6 +1827,16 @@ export const reattachFindingChildChats = internalMutation({
           await ctx.db.patch(sourceRow._id, {
             chat_id: finding.chat_id,
             source_chat_id: sourceRow.source_chat_id ?? sourceRow.chat_id,
+            ...(sourceRow.status === "running"
+              ? {
+                  status: "finished" as const,
+                  interrupted: true,
+                  finished_at: Date.now(),
+                  ...(table === "finding_agent_retest_runs"
+                    ? { outcome: "inconclusive" as const }
+                    : {}),
+                }
+              : {}),
           });
         }
       }

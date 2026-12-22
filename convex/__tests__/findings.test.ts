@@ -3769,6 +3769,7 @@ describe("project finding occurrences", () => {
         finding_id: "finding-chain",
         user_id: "user-1",
         chat_id: "chat-1",
+        status: "running",
       },
     ];
     tables.finding_agent_retest_runs = [
@@ -3777,6 +3778,7 @@ describe("project finding occurrences", () => {
         finding_id: "finding-chain",
         user_id: "user-1",
         chat_id: "chat-1",
+        status: "running",
       },
     ];
     const { ctx } = createMockCtx(tables);
@@ -3800,10 +3802,19 @@ describe("project finding occurrences", () => {
     expect(tables.finding_variant_hunts[0]).toMatchObject({
       chat_id: "chat-3",
       source_chat_id: "chat-1",
+      status: "finished",
+      interrupted: true,
     });
+    expect(typeof tables.finding_variant_hunts[0].finished_at).toBe("number");
     expect(tables.finding_agent_retest_runs[0]).toMatchObject({
       chat_id: "chat-3",
       source_chat_id: "chat-1",
+      status: "finished",
+      interrupted: true,
+      outcome: "inconclusive",
     });
+    expect(typeof tables.finding_agent_retest_runs[0].finished_at).toBe(
+      "number",
+    );
   });
 });

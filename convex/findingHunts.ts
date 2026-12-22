@@ -712,6 +712,13 @@ export async function deleteFindingHuntsForChatBatch(
       await ctx.db.patch(row._id, {
         chat_id: finding.chat_id,
         source_chat_id: row.source_chat_id ?? row.chat_id,
+        ...(row.status === "running"
+          ? {
+              status: "finished" as const,
+              interrupted: true,
+              finished_at: Date.now(),
+            }
+          : {}),
       });
     } else {
       await ctx.db.delete(row._id);
