@@ -545,6 +545,51 @@ const deleteRedisKeys = async (
 // =============================================================================
 
 /**
+ * Minimum uncached prompt floor and conservative uncached share used for
+ * upfront preflight reservations. Warm multi-turn prompts achieve ~88–94% KV
+ * cache hit rates; pricing 100% of estimatedInputTokens at full uncached input
+ * rates prematurely blocks users near zero balance even when they can afford
+ * the actual cached step. Final settlement still reconciles exact usage.
+ */
+export const PREFLIGHT_MIN_UNCACHED_TOKENS = 4_000;
+export const PREFLIGHT_UNCACHED_SHARE = 0.15;
+
+/**
+ * Calculate cache-aware upfront preflight point reservation for estimated input
+ * tokens. Small prompts (<= PREFLIGHT_MIN_UNCACHED_TOKENS) and models without a
+ * cache-read discount reserve 100% uncached input cost; larger prompts reserve
+ * max(4K, 15%) at the uncached input rate and the remaining prefix at the
+ * model's cacheRead rate.
+ */
+export const calculatePreflightInputCost = (
+  tokens: number,
+  modelName?: string,
+): number => {
+  if (tokens <= 0) return 0;
+  const pricing = getModelPricing(modelName, tokens);
+  if (
+    tokens <= PREFLIGHT_MIN_UNCACHED_TOKENS ||
+    !(pricing.cacheRead < pricing.input)
+  ) {
+    return calculateTokenCost(tokens, "input", modelName);
+  }
+  const uncachedTokens = Math.min(
+    tokens,
+    Math.max(
+      PREFLIGHT_MIN_UNCACHED_TOKENS,
+      Math.ceil(tokens * PREFLIGHT_UNCACHED_SHARE),
+    ),
+  );
+  const cachedTokens = tokens - uncachedTokens;
+  const rawCostDollars =
+    (uncachedTokens * pricing.input + cachedTokens * pricing.cacheRead) /
+    1_000_000;
+  const costPoints =
+    rawCostDollars * POINTS_PER_DOLLAR * NORMAL_USAGE_MULTIPLIER;
+  return Math.ceil(Number(costPoints.toFixed(6)));
+};
+
+/**
  * Calculate point cost for tokens.
  * @param tokens - Number of tokens
  * @param type - "input" or "output"
@@ -1104,9 +1149,8 @@ export const checkTokenBucketLimit = async (
       );
     }
 
-    const estimatedCost = calculateTokenCost(
+    const estimatedCost = calculatePreflightInputCost(
       estimatedInputTokens,
-      "input",
       modelName,
     );
 
@@ -1564,9 +1608,8 @@ export const deductUsage = async (
     if (monthlyLimit === 0) return emptyUsageDeductionResult();
 
     // Calculate estimated input cost (already deducted upfront)
-    const estimatedInputCost = calculateTokenCost(
+    const estimatedInputCost = calculatePreflightInputCost(
       estimatedInputTokens,
-      "input",
       modelName,
     );
     const initialIncludedPoints = nonNegativePoints(

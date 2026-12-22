@@ -6,6 +6,7 @@ import {
 
 import {
   billableCostDollarsToPoints,
+  calculatePreflightInputCost,
   calculateRawModelUsageCostDollars,
   calculateTokenCost,
   calculateRawTokenCost,
@@ -839,6 +840,56 @@ describe("token-bucket", () => {
       const teamMax = getBudgetLimits("team").monthly;
       const debit = Math.min(orgDebt, teamMax);
       expect(debit).toBe(0);
+    });
+  });
+
+  // ==========================================================================
+  // calculatePreflightInputCost - Cache-aware upfront reservation
+  // ==========================================================================
+  describe("calculatePreflightInputCost", () => {
+    it("keeps 100% uncached reservation for small prompts <= 4K tokens", () => {
+      expect(
+        calculatePreflightInputCost(0, "deepseek/deepseek-v4.1-flash-1214"),
+      ).toBe(0);
+      expect(
+        calculatePreflightInputCost(4_000, "deepseek/deepseek-v4.1-flash-1214"),
+      ).toBe(
+        calculateTokenCost(4_000, "input", "deepseek/deepseek-v4.1-flash-1214"),
+      );
+    });
+
+    it("applies conservative 15% uncached + 85% cacheRead pricing on large warm prompts", () => {
+      // 100K DeepSeek 1214 ($0.30 in / $0.006 cacheRead, 1.2x):
+      // 15K * $0.30/M + 85K * $0.006/M = $0.00501 -> * 10000 * 1.2 = 60.12 -> 61 pts
+      // vs 360 pts at 100% uncached.
+      const preflight = calculatePreflightInputCost(
+        100_000,
+        "deepseek/deepseek-v4.1-flash-1214",
+      );
+      const uncached = calculateTokenCost(
+        100_000,
+        "input",
+        "deepseek/deepseek-v4.1-flash-1214",
+      );
+      expect(preflight).toBe(61);
+      expect(uncached).toBe(360);
+      expect(preflight).toBeLessThan(uncached);
+
+      // 150K Grok 4.6 ($2.00 in / $0.50 cacheRead, 1.2x):
+      // 22.5K * $2/M + 127.5K * $0.50/M = $0.10875 -> * 10000 * 1.2 = 1,305 pts
+      // vs 3,600 pts at 100% uncached.
+      expect(calculatePreflightInputCost(150_000, "x-ai/grok-4.6")).toBe(1_305);
+      expect(calculateTokenCost(150_000, "input", "x-ai/grok-4.6")).toBe(3_600);
+    });
+
+    it("enforces the 4K uncached floor on medium prompts (10K tokens)", () => {
+      // 10K DeepSeek 1214: 4K uncached + 6K cacheRead = $0.001236 * 10000 * 1.2 = 14.832 -> 15 pts
+      expect(
+        calculatePreflightInputCost(
+          10_000,
+          "deepseek/deepseek-v4.1-flash-1214",
+        ),
+      ).toBe(15);
     });
   });
 });
