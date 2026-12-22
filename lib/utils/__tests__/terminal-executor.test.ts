@@ -1,8 +1,13 @@
 import {
+  collapseRepeatedOutputLines,
   createTerminalHandler,
   truncateTerminalOutput,
 } from "../terminal-executor";
-import { safeCountTokens, TOOL_DEFAULT_MAX_TOKENS } from "@/lib/token-utils";
+import {
+  safeCountTokens,
+  SAVED_TERMINAL_OUTPUT_MAX_TOKENS,
+  TOOL_DEFAULT_MAX_TOKENS,
+} from "@/lib/token-utils";
 import * as tokenUtils from "@/lib/token-utils";
 
 jest.mock("@/lib/token-utils", () => {
@@ -235,5 +240,45 @@ describe("createTerminalHandler", () => {
     expect(handler.getFullOutput()).toBe("");
 
     handler.cleanup();
+  });
+
+  test("collapses consecutive repeated scanner lines and caps saved previews at SAVED_TERMINAL_OUTPUT_MAX_TOKENS without altering getFullOutput", async () => {
+    const repeated = Array.from(
+      { length: 25 },
+      () => "[403] Forbidden - Cloudflare WAF blocked request",
+    ).join("\n");
+    const uniqueTail = Array.from(
+      { length: 400 },
+      (_, i) => `unique line ${i} payload=${i * 17} status=200 ok`,
+    ).join("\n");
+    const content = `header\n${repeated}\n${uniqueTail}\nfooter`;
+    const handler = createTerminalHandler(() => {});
+    try {
+      handler.stdout(content);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(handler.getFullOutput()).toBe(content);
+      const savedPreview = handler.getResult(undefined, {
+        maxTokens: SAVED_TERMINAL_OUTPUT_MAX_TOKENS,
+        collapseRepeatedLines: true,
+      });
+      expect(savedPreview.output).toContain("header");
+      expect(savedPreview.output).toContain(
+        "[... repeated 24 more identical lines omitted ...]",
+      );
+      expect(savedPreview.output).toContain("footer");
+      expect(safeCountTokens(savedPreview.output!)).toBeLessThanOrEqual(
+        SAVED_TERMINAL_OUTPUT_MAX_TOKENS,
+      );
+    } finally {
+      handler.cleanup();
+    }
+  });
+
+  test("leaves non-repeated and <4 repeated lines unchanged", () => {
+    const three = "dup\ndup\ndup\nother";
+    expect(collapseRepeatedOutputLines(three)).toBe(three);
+    const blanks = "a\n\n\n\n\nb";
+    expect(collapseRepeatedOutputLines(blanks)).toBe(blanks);
   });
 });

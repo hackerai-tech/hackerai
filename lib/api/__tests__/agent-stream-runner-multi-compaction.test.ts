@@ -8875,6 +8875,65 @@ describe("createAgentStream repeated compaction", () => {
       );
     });
 
+    it("nudges when varied exitCode-0 terminal commands return identical WAF/403 output 4 times", async () => {
+      const onAgentGuardrail = jest.fn();
+      const state = newState();
+      const context = failureContext({ onAgentGuardrail });
+      const stream = (await createAgentStream(
+        "test-model",
+        context,
+        state,
+      )) as any;
+      const wafOutput = "HTTP/2 403 Forbidden - Blocked by Cloudflare WAF";
+      const finishProbe = (i: number) =>
+        stream.onStepFinish({
+          toolCalls: [
+            {
+              toolCallId: `waf-${i}`,
+              toolName: "run_terminal_cmd",
+              input: { command: `curl -s https://target.example/path-${i}` },
+            },
+          ],
+          toolResults: [
+            {
+              toolCallId: `waf-${i}`,
+              toolName: "run_terminal_cmd",
+              output: {
+                result: {
+                  status: "completed",
+                  exitCode: 0,
+                  output: wafOutput,
+                  session: `s-${i}`,
+                },
+              },
+            },
+          ],
+        });
+
+      await finishProbe(1);
+      await finishProbe(2);
+      await finishProbe(3);
+      expect(await requestText(stream)).not.toContain(
+        "[REPEATED IDENTICAL OUTPUT]",
+      );
+      await finishProbe(4);
+      expect(await requestText(stream)).toContain(
+        "[REPEATED IDENTICAL OUTPUT] run_terminal_cmd returned the exact same output across 4 consecutive commands.",
+      );
+      stream.experimental_onStepStart({ model: { modelId: "test-model" } });
+      expect(onAgentGuardrail).toHaveBeenLastCalledWith({
+        reason: "repeated_tool_output",
+        action: "nudge",
+        tool_names: ["run_terminal_cmd"],
+        repeat_count: 4,
+        step_count: 4,
+        configured_max_steps: 500,
+      });
+      expect(await requestText(stream)).not.toContain(
+        "[REPEATED IDENTICAL OUTPUT]",
+      );
+    });
+
     it.each([
       [
         "a successful command",

@@ -28,7 +28,7 @@ export const createToolBriefSchema = ({
 
 export const toolBriefSchema = createToolBriefSchema();
 
-export const RUN_TERMINAL_DEFAULT_STREAM_TIMEOUT_SECONDS = 60;
+export const RUN_TERMINAL_DEFAULT_STREAM_TIMEOUT_SECONDS = 30;
 export const RUN_TERMINAL_MAX_TIMEOUT_SECONDS = 600;
 
 export const createRunTerminalCmdToolSchema = ({
