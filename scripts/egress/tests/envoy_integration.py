@@ -93,7 +93,8 @@ class TestEnvoyGuard(unittest.TestCase):
         ], check=True, stderr=subprocess.DEVNULL)
         self.target = http.server.HTTPServer(("127.0.0.1", 0), Target)
         self.target.hits = []
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.load_cert_chain(cert, key)
         self.target.socket = tls.wrap_socket(self.target.socket, server_side=True)
         self.serve(self.target)
