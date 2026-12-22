@@ -3025,7 +3025,7 @@ describe("project finding occurrences", () => {
     const originalTitle = tables.findings[0].title;
     const originalUpdatedAt = tables.findings[0].updated_at;
 
-    // Rename the canonical finding in chat-1, changing its dedupe_key.
+    // Rename the canonical finding in chat-1, changing its dedupe_key and search_text.
     const updated = await (updateFindingForBackend as any).handler(ctx, {
       serviceKey: "service-key",
       userId: "user-1",
@@ -3036,13 +3036,35 @@ describe("project finding occurrences", () => {
         finding_id: first.finding_id,
         expected_updated_at: originalUpdatedAt,
         reason: "Clarify title",
-        changes: { title: "Invoice endpoint lacks tenant authorization check" },
+        changes: {
+          title: "Unrelated renamed security defect",
+          endpoint: "/v2/renamed-path",
+          cwe: "CWE-862",
+        },
       },
     });
     expect(updated).toMatchObject({ success: true });
     expect(tables.finding_dedupe_aliases).toHaveLength(1);
 
-    // Even when a later scan uses the original title (old dedupe_key), dedupe context surfaces the edited canonical finding.
+    // Push the edited finding out of the 25-row recent window and scrub its
+    // search_text so neither recentDedupeFindings nor relevantDedupeFindings
+    // can supply it; only finding_dedupe_aliases resolves it.
+    tables.findings[0].created_at = 1;
+    tables.findings[0].search_text = "completely disjoint search payload";
+    for (let i = 0; i < 26; i++) {
+      tables.findings.push({
+        ...tables.findings[0],
+        _id: `filler-${i}`,
+        finding_id: `filler-${i}`,
+        title: `Filler issue ${i}`,
+        dedupe_key: `filler-key-${i}`,
+        search_text: `filler issue ${i}`,
+        created_at: 1000 + i,
+        updated_at: 1000 + i,
+      });
+    }
+
+    // Even when a later scan uses the original title (old dedupe_key), dedupe context surfaces the edited canonical finding via its alias.
     const rescanReport = report({
       title: originalTitle,
       description: "Reproduced again in weekly scan with different phrasing.",
@@ -3080,13 +3102,12 @@ describe("project finding occurrences", () => {
       success: true,
       occurrence_recorded: true,
       finding_id: first.finding_id,
-      title: "Invoice endpoint lacks tenant authorization check",
+      title: "Unrelated renamed security defect",
       seen_count: 2,
     });
-    // Edited report text and updated_at are preserved.
-    expect(tables.findings[0].title).toBe(
-      "Invoice endpoint lacks tenant authorization check",
-    );
+    // Edited report text and updated_at are preserved; no extra finding row was created.
+    expect(tables.findings).toHaveLength(27);
+    expect(tables.findings[0].title).toBe("Unrelated renamed security defect");
     expect(tables.findings[0].updated_at).toBe(editedUpdatedAt);
   });
 
@@ -3660,4 +3681,129 @@ describe("project finding occurrences", () => {
       expect(tables.finding_occurrences.every((o) => !o.project_id)).toBe(true);
     },
   );
+
+  it("reconciles project_id and dedupe aliases when ownership transfers to a chat outside the current project", async () => {
+    const {
+      createFindingForBackend,
+      syncChatFindingProject,
+      deleteFindingOccurrencesForChatBatch,
+    } = await import("../findings");
+    const tables = seedProjectTables();
+    const { ctx } = createMockCtx(tables);
+
+    // 1. Create finding in A/proj-1 and record occurrence in B/proj-1.
+    const created = await (createFindingForBackend as any).handler(
+      ctx,
+      createArgs({ chatId: "chat-1" }),
+    );
+    await (createFindingForBackend as any).handler(
+      ctx,
+      createArgs({
+        chatId: "chat-2",
+        messageId: "message-2",
+        toolCallId: "tool-2",
+      }),
+    );
+
+    // 2. Delete proj-1: both chats detach and keep their occurrences without project_id.
+    tables.projects[0].deletion_started_at = 1;
+    for (const chatId of ["chat-1", "chat-2"]) {
+      tables.chats.find((c) => c.id === chatId)!.project_id = undefined;
+      await (syncChatFindingProject as any).handler(ctx, {
+        chatId,
+        userId: "user-1",
+        cursor: null,
+      });
+    }
+
+    // 3. Move chat-1 into proj-2 (finding moves to proj-2, chat-2 remains standalone) and add an alias under proj-2.
+    tables.chats[0].project_id = "proj-2";
+    await (syncChatFindingProject as any).handler(ctx, {
+      chatId: "chat-1",
+      userId: "user-1",
+      cursor: null,
+    });
+    tables.finding_dedupe_aliases.push({
+      _id: "alias-proj2",
+      user_id: "user-1",
+      project_id: "proj-2",
+      dedupe_key: "old-proj2-key",
+      finding_id: created.finding_id,
+      created_at: 10,
+    });
+    expect(tables.findings[0].project_id).toBe("proj-2");
+
+    // 4. Delete chat-1: ownership transfers to standalone chat-2; project_id and proj-2 aliases must reconcile.
+    tables.chats[0].deletion_started_at = 20;
+    await deleteFindingOccurrencesForChatBatch(ctx, tables.chats[0] as any);
+    expect(tables.findings[0]).toMatchObject({
+      chat_id: "chat-2",
+      project_id: undefined,
+      seen_count: 1,
+    });
+    expect(tables.finding_dedupe_aliases).toHaveLength(0);
+  });
+
+  it("reattaches child rows to the current canonical owner even after chained A -> B -> C transfers and preserves source_chat_id", async () => {
+    const { reattachFindingChildChats } = await import("../findings");
+    const tables = seedProjectTables();
+    tables.findings.push({
+      _id: "finding-doc-chain",
+      finding_id: "finding-chain",
+      user_id: "user-1",
+      chat_id: "chat-3", // Already moved from chat-1 -> chat-2 -> chat-3 before A->B job ran.
+      created_at: 1,
+      updated_at: 1,
+    });
+    tables.finding_bounty_reports = [
+      {
+        _id: "bounty-a",
+        finding_id: "finding-chain",
+        user_id: "user-1",
+        chat_id: "chat-1",
+      },
+    ];
+    tables.finding_variant_hunts = [
+      {
+        _id: "hunt-a",
+        finding_id: "finding-chain",
+        user_id: "user-1",
+        chat_id: "chat-1",
+      },
+    ];
+    tables.finding_agent_retest_runs = [
+      {
+        _id: "retest-a",
+        finding_id: "finding-chain",
+        user_id: "user-1",
+        chat_id: "chat-1",
+      },
+    ];
+    const { ctx } = createMockCtx(tables);
+    const pending: any[] = [
+      {
+        findingId: "finding-chain",
+        userId: "user-1",
+        fromChatId: "chat-1",
+        toChatId: "chat-2",
+      },
+    ];
+    ctx.scheduler.runAfter.mockImplementation(
+      async (_delay: number, name: string, args: any) => {
+        if (name === "reattachFindingChildChats") pending.push(args);
+      },
+    );
+    for (let i = 0; pending.length > 0 && i < 20; i++) {
+      await (reattachFindingChildChats as any).handler(ctx, pending.shift());
+    }
+    expect(tables.finding_bounty_reports[0].chat_id).toBe("chat-3");
+    expect(tables.finding_variant_hunts[0]).toMatchObject({
+      chat_id: "chat-3",
+      source_chat_id: "chat-1",
+    });
+    expect(tables.finding_agent_retest_runs[0]).toMatchObject({
+      chat_id: "chat-3",
+      source_chat_id: "chat-1",
+    });
+  });
 });

@@ -88,6 +88,8 @@ export interface FindingDetailRecord extends FindingSummary {
 export type FindingAgentRetestView = {
   retest_id: string;
   chat_id: string;
+  source_chat_id?: string;
+  source_chat_deleted?: boolean;
   assistant_message_id: string;
   status: "running" | "finished";
   started_at: number;
@@ -140,6 +142,8 @@ export type FindingHuntCandidateView = {
 export type FindingHuntView = {
   hunt_id: string;
   chat_id: string;
+  source_chat_id?: string;
+  source_chat_deleted?: boolean;
   assistant_message_id: string;
   status: "running" | "finished";
   started_at: number;

@@ -773,6 +773,8 @@ async function settleRemovedOccurrence(
   const oldest = await history().order("asc").first();
   const newest = await history().order("desc").first();
   if (!oldest || !newest) return;
+  const projectChanged =
+    nextOwner !== null && nextOwner.chat.project_id !== finding.project_id;
   await ctx.db.patch(finding._id, {
     first_seen_at: oldest.seen_at,
     last_seen_at: newest.seen_at,
@@ -782,9 +784,13 @@ async function settleRemovedOccurrence(
           chat_id: nextOwner.occurrence.chat_id,
           message_id: nextOwner.occurrence.message_id,
           tool_call_id: nextOwner.occurrence.tool_call_id,
+          ...(projectChanged ? { project_id: nextOwner.chat.project_id } : {}),
         }
       : {}),
   });
+  if (projectChanged) {
+    await moveDedupeAliases(ctx, finding, nextOwner.chat.project_id);
+  }
   if (nextOwner)
     await ensureFindingSourceIncremented(
       ctx,
@@ -1786,11 +1792,7 @@ export const reattachFindingChildChats = internalMutation({
   returns: v.null(),
   handler: async (ctx, args) => {
     const finding = await getFindingByPublicId(ctx, args.findingId);
-    if (
-      !finding ||
-      finding.user_id !== args.userId ||
-      finding.chat_id !== args.toChatId
-    ) {
+    if (!finding || finding.user_id !== args.userId) {
       return null;
     }
 
@@ -1816,8 +1818,18 @@ export const reattachFindingChildChats = internalMutation({
       maximumBytesRead: 4_000_000,
     });
     for (const row of batch.page) {
-      if (row.user_id === args.userId && row.chat_id === args.fromChatId)
-        await ctx.db.patch(row._id, { chat_id: args.toChatId });
+      if (row.user_id === args.userId && row.chat_id !== finding.chat_id) {
+        if (table === "finding_bounty_reports") {
+          await ctx.db.patch(row._id, { chat_id: finding.chat_id });
+        } else {
+          const sourceRow = row as
+            Doc<"finding_variant_hunts"> | Doc<"finding_agent_retest_runs">;
+          await ctx.db.patch(sourceRow._id, {
+            chat_id: finding.chat_id,
+            source_chat_id: sourceRow.source_chat_id ?? sourceRow.chat_id,
+          });
+        }
+      }
     }
 
     if (!batch.isDone || tableIndex + 1 < REATTACHED_CHILD_TABLES.length)
@@ -1828,7 +1840,7 @@ export const reattachFindingChildChats = internalMutation({
           findingId: args.findingId,
           userId: args.userId,
           fromChatId: args.fromChatId,
-          toChatId: args.toChatId,
+          toChatId: finding.chat_id,
           ...(batch.isDone
             ? { tableIndex: tableIndex + 1 }
             : { tableIndex, cursor: batch.continueCursor }),
@@ -1864,9 +1876,17 @@ export async function deleteFindingOccurrencesForChatBatch(
       await settleRemovedOccurrence(ctx, finding, null);
       continue;
     }
-    // The next owner may itself be waiting for deletion: its own batches then
-    // move the finding on, or delete it with the last chat that saw it.
-    const nextOwner = await findNextOwner(ctx, finding, chat.id);
+    // Prefer another scan in the finding's current project before falling back
+    // to an occurrence outside it (which reconciles project_id and aliases).
+    const nextOwner =
+      (finding.project_id
+        ? await findNextOwner(
+            ctx,
+            finding,
+            chat.id,
+            (other) => other.project_id === finding.project_id,
+          )
+        : null) ?? (await findNextOwner(ctx, finding, chat.id));
     if (nextOwner) await settleRemovedOccurrence(ctx, finding, nextOwner);
   }
 

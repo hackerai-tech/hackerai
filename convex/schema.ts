@@ -1035,6 +1035,9 @@ export default defineSchema({
   finding_agent_retest_runs: defineTable({
     user_id: v.string(),
     chat_id: v.string(),
+    // Original chat that produced assistant_message_id when finding ownership
+    // later transfers to another scan's chat.
+    source_chat_id: v.optional(v.string()),
     finding_id: v.string(),
     assistant_message_id: v.string(),
     // The active run that started this retest: a Trigger run, or the chat's
@@ -1072,6 +1075,9 @@ export default defineSchema({
   finding_variant_hunts: defineTable({
     user_id: v.string(),
     chat_id: v.string(),
+    // Original chat that produced assistant_message_id when finding ownership
+    // later transfers to another scan's chat.
+    source_chat_id: v.optional(v.string()),
     finding_id: v.string(),
     assistant_message_id: v.string(),
     // The active run that started this hunt: a Trigger run, or the chat's
