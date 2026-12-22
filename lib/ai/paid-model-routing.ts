@@ -1,5 +1,5 @@
 import type { ModelName } from "@/lib/ai/providers";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import type { SelectedModel, SubscriptionTier } from "@/types";
 
 /** Resolve the shipped paid Pro/Auto route after moderation and rescue gates. */
@@ -32,7 +32,7 @@ export function resolvePaidProAutoModel({
       "model-grok-4.5",
     ].includes(selectedModel)
   ) {
-    return DEEPSEEK_1017_MODEL_KEY;
+    return DEEPSEEK_FLASH_LATEST_MODEL_KEY;
   }
   return selectedModel;
 }

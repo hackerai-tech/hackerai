@@ -11,6 +11,7 @@ import {
 import { validateServiceKey } from "./lib/utils";
 import {
   MAX_ACTIVE_SUBAGENTS_PER_PARENT_RUN,
+  MAX_SUBAGENT_DEPENDENCY_IDS,
   MAX_SUBAGENTS_PER_PARENT_RUN,
   SUBAGENT_MAX_COST_DOLLARS,
   SUBAGENT_MAX_DURATION_SECONDS,
@@ -21,6 +22,7 @@ import {
 } from "../lib/ai/subagents/contracts";
 import { SUBAGENT_PARENT_DELIVERY_CLAIM_TTL_MS } from "../lib/ai/subagents/parent-delivery";
 import { toSubagentHandle } from "../lib/ai/subagents/agent-handle";
+import { resolveWorkItemDependencyIds } from "../lib/ai/subagents/work-ledger-scheduler";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { isUserBlockedFromChatHistory } from "./lib/suspensionGuards";
 
@@ -163,6 +165,7 @@ const workLedgerSummaryValidator = v.object({
     v.literal("completed"),
   ),
   dependencies: v.array(v.string()),
+  dependency_ids: v.array(v.string()),
   refs: v.array(v.string()),
   claims: v.array(v.object({ claim: v.string(), provenance: v.string() })),
   assessed_scope: v.array(v.string()),
@@ -170,6 +173,7 @@ const workLedgerSummaryValidator = v.object({
   artifacts: v.array(
     v.object({ path: v.string(), description: v.optional(v.string()) }),
   ),
+  created_at: v.number(),
   updated_at: v.number(),
 });
 const isActiveStatus = (status: string): boolean =>
@@ -377,6 +381,7 @@ export const reserveForBackend = mutation({
     taskComplexity: v.optional(v.string()),
     expectedDurationMinutes: v.optional(v.number()),
     outputKind: v.optional(v.string()),
+    dependencyIds: v.optional(v.array(v.string())),
     candidate: v.optional(candidateValidator),
     candidateFingerprint: v.string(),
     contextRefs: v.optional(v.array(v.any())),
@@ -514,6 +519,12 @@ export const reserveForBackend = mutation({
       }
     }
 
+    // Store full sibling IDs so later handle collisions cannot retarget them.
+    const dependencyIds = resolveWorkItemDependencyIds(
+      args.dependencyIds ?? [],
+      parentRuns.map((row) => row.subagent_id),
+    ).slice(0, MAX_SUBAGENT_DEPENDENCY_IDS);
+
     const now = Date.now();
     await ctx.db.insert("subagent_runs", {
       subagent_id: args.subagentId,
@@ -562,6 +573,7 @@ export const reserveForBackend = mutation({
       owner: args.name ?? "Subagent",
       status: "pending",
       dependencies: [],
+      ...(dependencyIds.length > 0 && { dependency_ids: dependencyIds }),
       refs: [],
       claims: [],
       assessed_scope: [],
@@ -2160,11 +2172,13 @@ export const listWorkLedgerForParentBackend = query({
         objective_checkpoint: item.objective_checkpoint,
         status: item.status,
         dependencies: item.dependencies,
+        dependency_ids: item.dependency_ids ?? [],
         refs: item.refs,
         claims: item.claims,
         assessed_scope: item.assessed_scope,
         unassessed_scope: item.unassessed_scope,
         artifacts: item.artifacts,
+        created_at: item.created_at,
         updated_at: item.updated_at,
       }));
   },

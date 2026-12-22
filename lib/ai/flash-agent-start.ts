@@ -10,9 +10,9 @@ import {
 import { resolveAgentRunFlag } from "@/lib/chat/agent-runtime-checkpoint";
 import { drainBackgroundWork } from "@/lib/chat/background-work-drain";
 import {
-  DEEPSEEK_1017_MODEL_KEY,
   DEEPSEEK_1214_SLUG,
-  isDeepSeek1017RouteServedModelId,
+  isDeepSeekFlashLogicalModelKey,
+  isDeepSeekFlashRouteServedModelId,
   normalizeFlashSnapshot,
 } from "@/lib/experiments/paid-deepseek-1017";
 import {
@@ -79,7 +79,7 @@ export function createFlashAgentStart({
     signal.aborted ||
     !userId ||
     !environment ||
-    selectedModel !== DEEPSEEK_1017_MODEL_KEY ||
+    !isDeepSeekFlashLogicalModelKey(selectedModel) ||
     !["pro", "pro-plus", "ultra", "team"].includes(subscription)
   )
     return;
@@ -150,8 +150,8 @@ export function createFlashAgentStart({
         typeof model === "string" ||
         model.specificationVersion !== "v3" ||
         model.provider.split(".")[0] !== "openrouter" ||
-        !isDeepSeek1017RouteServedModelId(model.modelId) ||
-        modelHistory.configured !== DEEPSEEK_1017_MODEL_KEY ||
+        !isDeepSeekFlashRouteServedModelId(model.modelId) ||
+        !isDeepSeekFlashLogicalModelKey(modelHistory.configured) ||
         modelHistory.generationStep !== 1
       )
         return withProviderModelHistory(model, modelHistory);

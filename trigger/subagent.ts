@@ -715,7 +715,7 @@ export const subagentTask = task({
           ) ?? undefined);
     let activeModelName = selectedModel;
     // A recovery model the user did not pick bills at no more than
-    // DeepSeek 1017's rates.
+    // The canonical DeepSeek Flash rate card.
     usageTracker.setModelBillingRateCap(
       getPaidRecoveryBillingRateCap({
         routeModel: selectedModel,

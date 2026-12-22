@@ -197,7 +197,7 @@ const rejectFetchedImageUrls =
   };
 
 describe("default compaction policy pipeline", () => {
-  const DEEPSEEK_1017 = "model-deepseek-v4.1-flash-1017-pro";
+  const DEEPSEEK_1017 = "model-deepseek-v4.1-flash-1214-pro";
   const STARTUP_FALLBACK = "model-deepseek-v4-flash-vision-pro";
   const summary =
     AGENT_SUMMARIZATION_PROMPT.match(/^## .+$/gm)!.join("\n(none)\n");

@@ -27,15 +27,21 @@ import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
 import {
-  DEEPSEEK_1017_MODEL_KEY,
-  DEEPSEEK_1017_SLUG,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+  DEEPSEEK_1214_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
 import { inference, INFERENCE_CYBER_MODEL_ID } from "@/lib/ai/inference";
 
+const DEEPSEEK_1017_SLUG = DEEPSEEK_1214_SLUG;
+
 it("bounds expanded Pro input for its real transparent fallback chain", () => {
-  const fallbackModelIds = getFallbackSlugs(DEEPSEEK_1017_MODEL_KEY, "agent", {
-    selectedModelOverride: "hackerai-pro",
-  });
+  const fallbackModelIds = getFallbackSlugs(
+    DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+    "agent",
+    {
+      selectedModelOverride: "hackerai-pro",
+    },
+  );
   const budget = getAgentContextBudget({
     enabled: true,
     mode: "agent",
@@ -46,7 +52,11 @@ it("bounds expanded Pro input for its real transparent fallback chain", () => {
   expect(budget).toBe(496_000);
   expect(getSummarizationThresholdTokens(budget)).toBe(476_000);
   expect(
-    getRetryFallbackModel(DEEPSEEK_1017_MODEL_KEY, "agent", "hackerai-pro"),
+    getRetryFallbackModel(
+      DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+      "agent",
+      "hackerai-pro",
+    ),
   ).toBe("model-ergo-1.0-bedrock");
 });
 
@@ -141,7 +151,7 @@ const GROK_4_5_SLUG = "x-ai/grok-4.5";
 const GROK_SLUG = "x-ai/grok-4.6";
 const GLM_SLUG = "z-ai/glm-5.3";
 const GLM_FLASH_SLUG = "z-ai/glm-5.3-flash";
-const DEEPSEEK_VISION_SLUG = "deepseek/deepseek-v4.1-flash-1017";
+const DEEPSEEK_VISION_SLUG = "deepseek/deepseek-v4.1-flash-1214";
 const DEEPSEEK_FLASH_SLUG = "deepseek/deepseek-v4-flash-0731";
 const DEEPSEEK_FLASH_CANONICAL_SLUG = "deepseek/deepseek-v4-flash-20260731";
 const DEEPSEEK_FLASH_PREVIOUS_SLUG = "deepseek/deepseek-v4-flash";
@@ -263,7 +273,7 @@ describe("buildProviderOptions fallback chain", () => {
   });
 
   it.each([
-    DEEPSEEK_1017_MODEL_KEY,
+    DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     "model-deepseek-v4-flash-vision-pro",
     "model-deepseek-v4-flash-vision",
     "model-deepseek-v4-pro-0813",
@@ -498,7 +508,7 @@ describe("buildProviderOptions fallback chain", () => {
 
   it("keeps paid transparent fallbacks off GLM for every paid route", () => {
     expect(
-      getFallbackSlugs(DEEPSEEK_1017_MODEL_KEY, "agent", {
+      getFallbackSlugs(DEEPSEEK_FLASH_LATEST_MODEL_KEY, "agent", {
         subscription: "pro",
       }),
     ).toEqual([DEEPSEEK_V4_PRO_0813_SLUG]);
@@ -894,7 +904,7 @@ describe("buildProviderOptions fallback chain", () => {
         getRetryFallbackModel("model-grok-4.6", "agent", "hackerai-max", {
           hasImageInputs: true,
         }),
-      ).toBe(DEEPSEEK_1017_MODEL_KEY);
+      ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
     },
   );
 
@@ -1152,13 +1162,13 @@ describe("getRetryFallbackModel", () => {
 
   it("retries the Grok 4.5 Standard vision route with DeepSeek 1017", () => {
     expect(getRetryFallbackModel("model-grok-4.5", "ask")).toBe(
-      DEEPSEEK_1017_MODEL_KEY,
+      DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     );
   });
 
   it("retries the Grok 4.5 Pro vision route with DeepSeek 1017", () => {
     expect(getRetryFallbackModel("model-grok-4.5-pro", "agent")).toBe(
-      DEEPSEEK_1017_MODEL_KEY,
+      DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     );
   });
 
@@ -1177,7 +1187,7 @@ describe("getRetryFallbackModel", () => {
 
   // Paid DeepSeek switches to Ergo for text, Grok 4.6 on Bedrock with media.
   it.each([
-    [DEEPSEEK_1017_MODEL_KEY, undefined],
+    [DEEPSEEK_FLASH_LATEST_MODEL_KEY, undefined],
     ["model-deepseek-v4-flash-vision-pro", undefined],
     ["model-deepseek-v4-flash-vision", "pro"],
     ["model-deepseek-v4-pro-0813", "ultra"],
@@ -1198,7 +1208,7 @@ describe("getRetryFallbackModel", () => {
       getRetryFallbackModel("model-grok-4.6", "ask", undefined, {
         subscription: "pro",
       }),
-    ).toBe(DEEPSEEK_1017_MODEL_KEY);
+    ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
     expect(
       getRetryFallbackModel("model-glm-5.3-flash", "ask", undefined, {
         subscription: "pro",
@@ -1208,10 +1218,15 @@ describe("getRetryFallbackModel", () => {
 
   it("keeps the Max Agent DeepSeek recovery", () => {
     expect(
-      getRetryFallbackModel(DEEPSEEK_1017_MODEL_KEY, "agent", "hackerai-max", {
-        subscription: "ultra",
-      }),
-    ).toBe(DEEPSEEK_1017_MODEL_KEY);
+      getRetryFallbackModel(
+        DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+        "agent",
+        "hackerai-max",
+        {
+          subscription: "ultra",
+        },
+      ),
+    ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
   });
 
   it("retries DeepSeek V4 Pro 0813 with GLM 5.3", () => {
@@ -1222,7 +1237,7 @@ describe("getRetryFallbackModel", () => {
 
   it("retries the Grok-backed Ask route with DeepSeek 1017", () => {
     expect(getRetryFallbackModel("model-grok-4.6", "ask")).toBe(
-      DEEPSEEK_1017_MODEL_KEY,
+      DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     );
   });
 });
@@ -1311,7 +1326,7 @@ describe("getContentFilterRetryModel", () => {
   it("skips GLM for a paid route", () => {
     expect(
       getContentFilterRetryModel(
-        DEEPSEEK_1017_MODEL_KEY,
+        DEEPSEEK_FLASH_LATEST_MODEL_KEY,
         "agent",
         DEEPSEEK_VISION_SLUG,
         undefined,
@@ -1438,7 +1453,7 @@ describe("resolveServedModelForCostAccounting", () => {
         responseModel: DEEPSEEK_1017_SLUG,
         mode: "agent",
       }),
-    ).toBe(DEEPSEEK_1017_MODEL_KEY);
+    ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
   });
 
   it("maps Standard Agent Grok 4.5 primary and fallback usage to exact cost keys", () => {
@@ -1462,7 +1477,7 @@ describe("resolveServedModelForCostAccounting", () => {
         responseModel: DEEPSEEK_1017_SLUG,
         mode: "agent",
       }),
-    ).toBe(DEEPSEEK_1017_MODEL_KEY);
+    ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
   });
 
   it("maps GLM 5.3 provider response slugs back to the active cost key", () => {
@@ -1493,7 +1508,7 @@ describe("resolveServedModelForCostAccounting", () => {
 });
 
 describe("Agent Max explicit provider recovery", () => {
-  const snapshot = "model-deepseek-v4.1-flash-1017-pro";
+  const snapshot = DEEPSEEK_FLASH_LATEST_MODEL_KEY;
   it.each([
     ["Grok text", "model-grok-4.6", false],
     ["Grok with images", "model-grok-4.6", true],
@@ -1512,16 +1527,16 @@ describe("Agent Max explicit provider recovery", () => {
   );
   it("keeps Ask Max and non-Max Agent recovery aligned with DeepSeek 1017", () => {
     expect(getRetryFallbackModel("model-grok-4.6", "ask", "hackerai-max")).toBe(
-      DEEPSEEK_1017_MODEL_KEY,
+      DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     );
     expect(getRetryFallbackModel("model-glm-5.3", "ask", "hackerai-max")).toBe(
-      DEEPSEEK_1017_MODEL_KEY,
+      DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     );
     expect(getRetryFallbackModel("model-grok-4.6", "agent")).toBe(
-      DEEPSEEK_1017_MODEL_KEY,
+      DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     );
     expect(getRetryFallbackModel("model-glm-5.3", "agent")).toBe(
-      DEEPSEEK_1017_MODEL_KEY,
+      DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     );
     expect(getRetryFallbackModel(snapshot, "agent", "hackerai-pro")).not.toBe(
       snapshot,
@@ -1599,7 +1614,7 @@ describe("Agent Max explicit provider recovery", () => {
 });
 
 describe("explicit paid Flash tier reasoning", () => {
-  const routes = [DEEPSEEK_1017_MODEL_KEY];
+  const routes = [DEEPSEEK_FLASH_LATEST_MODEL_KEY];
 
   it.each(routes)(
     "uses the explicit tier rather than shared alias %s",
@@ -1644,10 +1659,16 @@ describe("explicit paid Flash tier reasoning", () => {
       ["agent", "deepseek/deepseek-v4.1-flash-1017:nitro"],
     ] as const) {
       expect(
-        buildProviderOptions(true, "user", DEEPSEEK_1017_MODEL_KEY, mode, {
-          selectedModelOverride: "hackerai-fast",
-          requestedModelSlug,
-        }).openrouter.reasoning,
+        buildProviderOptions(
+          true,
+          "user",
+          DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+          mode,
+          {
+            selectedModelOverride: "hackerai-fast",
+            requestedModelSlug,
+          },
+        ).openrouter.reasoning,
       ).toEqual({ enabled: true, effort: "low" });
     }
   });
@@ -1685,10 +1706,16 @@ describe("explicit paid Flash tier reasoning", () => {
 
   it("keeps Free Ask low and preserves recovery models' own policies", () => {
     expect(
-      buildProviderOptions(true, "user", DEEPSEEK_1017_MODEL_KEY, "ask", {
-        selectedModelOverride: "hackerai-pro",
-        isFreeAskRequest: true,
-      }).openrouter.reasoning,
+      buildProviderOptions(
+        true,
+        "user",
+        DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+        "ask",
+        {
+          selectedModelOverride: "hackerai-pro",
+          isFreeAskRequest: true,
+        },
+      ).openrouter.reasoning,
     ).toEqual({ enabled: true, effort: "low" });
     expect(
       buildProviderOptions(true, "user", "model-glm-5.3-flash", "agent", {

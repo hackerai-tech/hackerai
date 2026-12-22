@@ -50,10 +50,11 @@ import {
   type AgentModelContextVariant,
 } from "@/lib/experiments/agent-model-context";
 import {
-  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+  isDeepSeekFlashLogicalModelKey,
   DEEPSEEK_1017_SLUG,
-  isDeepSeek1017Route,
-  isDeepSeek1017RouteServedModelId,
+  isDeepSeekFlashRoute,
+  isDeepSeekFlashRouteServedModelId,
   FLASH_PRIMARY_HEADER,
   DEEPSEEK_1214_SLUG,
   normalizeFlashSnapshot,
@@ -443,10 +444,10 @@ const isSameHistoryRouteModel = (
 ): boolean => {
   if (responseModelId === historyRoute) return true;
   if (responseModelId.startsWith(`${historyRoute}-`)) return true;
-  // The logical 1017 route may be served by either DeepSeek snapshot.
+  // The logical Flash route may be served by either DeepSeek snapshot.
   return (
-    isDeepSeek1017RouteServedModelId(historyRoute) &&
-    isDeepSeek1017RouteServedModelId(responseModelId)
+    isDeepSeekFlashRouteServedModelId(historyRoute) &&
+    isDeepSeekFlashRouteServedModelId(responseModelId)
   );
 };
 
@@ -467,7 +468,9 @@ export const resolveAgentModelForImageToolResults = (
   // restored runs and keep explicitly selected recovery models unchanged.
   if (selectedModelOverride === "hackerai-max") {
     if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
-    return modelName === "model-glm-5.3" ? DEEPSEEK_1017_MODEL_KEY : modelName;
+    return modelName === "model-glm-5.3"
+      ? DEEPSEEK_FLASH_LATEST_MODEL_KEY
+      : modelName;
   }
   // Paid recovery legs stay off the failed DeepSeek route; text-only Ergo
   // continues on Grok 4.6 on Bedrock.
@@ -477,7 +480,7 @@ export const resolveAgentModelForImageToolResults = (
   // Standard vision alias also stays on GLM after compaction removes images
   // from the context.
   if (
-    modelName === DEEPSEEK_1017_MODEL_KEY ||
+    isDeepSeekFlashLogicalModelKey(modelName) ||
     modelName === "agent-model-free" ||
     modelName === "model-glm-5.3-flash-agent" ||
     modelName === PRO_AGENT_DEEPSEEK_VISION_MODEL
@@ -882,7 +885,8 @@ export const projectOpenRouterFileAnnotationsForRequest = ({
   modelId: string;
   rolling?: boolean;
 }) =>
-  routeAwareContext && modelId === DEEPSEEK_1017_SLUG
+  routeAwareContext &&
+  (modelId === DEEPSEEK_1017_SLUG || modelId === DEEPSEEK_1214_SLUG)
     ? projectWithoutOrphanedFileAnnotations(messages, annotations, rolling)
     : { messages, annotations };
 
@@ -1427,8 +1431,8 @@ export async function createAgentStream(
   const requestedLanguageModel = ctx.trackedProvider.languageModel(modelName);
   const requestedSlug = requestedLanguageModel.modelId;
   let lastRequestedSlug = requestedSlug;
-  // The provider adapter keeps the registry's logical ID. Attribute a 1017
-  // recovery only when the actual request started with 1214.
+  // The provider adapter keeps the registry's logical ID. Attribute a legacy
+  // recovery only when the actual request started with the latest snapshot.
   const wirePrimary = (headers: unknown) =>
     getResponseHeader(headers, FLASH_PRIMARY_HEADER) === DEEPSEEK_1214_SLUG
       ? DEEPSEEK_1214_SLUG
@@ -3373,7 +3377,7 @@ export async function createAgentStream(
           if (
             steps.length === 0 ||
             !lastSentCachePrefix ||
-            !isDeepSeek1017Route(lastSentCachePrefix.modelName) ||
+            !isDeepSeekFlashRoute(lastSentCachePrefix.modelName) ||
             providerPromptPressure?.reason === "provider_request_rejected" ||
             rawModelMessages.length < lastSentCachePrefix.rawMessageCount ||
             (!ctx.auxiliaryVisionEnabled &&
@@ -3449,7 +3453,7 @@ export async function createAgentStream(
         });
         /**
          * Hermes-style preparation: near the paid 480K threshold, while a warm
-         * DeepSeek 1017 tool continuation proceeds, summarize the exact cached
+         * DeepSeek Flash tool continuation proceeds, summarize the exact cached
          * prefix once per compaction cycle. Nothing here changes the request.
          */
         const prepareRollingCompaction = async () => {
@@ -3467,8 +3471,9 @@ export async function createAgentStream(
             providerPromptPressure !== null ||
             steps.length === 0 ||
             toolResults.length === 0 ||
-            effectiveModelInfo.modelName !== DEEPSEEK_1017_MODEL_KEY ||
-            lastSentCachePrefix?.modelName !== DEEPSEEK_1017_MODEL_KEY ||
+            !isDeepSeekFlashLogicalModelKey(effectiveModelInfo.modelName) ||
+            !lastSentCachePrefix ||
+            !isDeepSeekFlashLogicalModelKey(lastSentCachePrefix.modelName) ||
             !lastSentCachePrefix.providerOptions ||
             !usage
           )
@@ -3505,7 +3510,9 @@ export async function createAgentStream(
             hasUnsafePreparedMedia(projectedModelMessages) ||
             estimateSummaryInputTokens(prefix.messages) >
               MAX_CONTEXT_SUMMARY_INPUT_TOKENS ||
-            (await compactionPolicy.resolve()).model !== DEEPSEEK_1017_MODEL_KEY
+            !isDeepSeekFlashLogicalModelKey(
+              (await compactionPolicy.resolve()).model,
+            )
           )
             return;
           if (abortSignal.aborted) return;

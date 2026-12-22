@@ -15,8 +15,8 @@ describe("ModelSelector tier provider drift", () => {
   });
 
   it.each([
-    ["hackerai-fast", "model-deepseek-v4.1-flash-1017-pro"],
-    ["hackerai-pro", "model-deepseek-v4.1-flash-1017-pro"],
+    ["hackerai-fast", "model-deepseek-v4.1-flash-1214-pro"],
+    ["hackerai-pro", "model-deepseek-v4.1-flash-1214-pro"],
     ["hackerai-max", "model-grok-4.6-bedrock"],
   ] as const)("resolves the Agent provider for %s", (tier, model) => {
     expect(resolveAgentTierToProviderKey(tier)).toBe(model);

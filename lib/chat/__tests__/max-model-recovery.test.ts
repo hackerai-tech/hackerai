@@ -1,4 +1,4 @@
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import {
   getRetryFallbackModel,
   buildProviderOptions,
@@ -20,8 +20,8 @@ describe("Max model recovery policy", () => {
       "hackerai-max",
       { hasImageInputs: true },
     );
-    expect(text).toBe(DEEPSEEK_1017_MODEL_KEY);
-    expect(image).toBe(DEEPSEEK_1017_MODEL_KEY);
+    expect(text).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
+    expect(image).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
     expect(
       buildProviderOptions(true, "user", image, "agent", {
         selectedModelOverride: "hackerai-max",
@@ -45,7 +45,7 @@ describe("Max model recovery policy", () => {
           ...recovery,
           requiredContextTokens: 10_000,
         }),
-      ).toBe(DEEPSEEK_1017_MODEL_KEY);
+      ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
       // Beyond DeepSeek's 488,288-token compaction threshold.
       expect(
         getNextProviderDisconnectRetryModel({

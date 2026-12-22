@@ -706,7 +706,7 @@ describe("prepareProviderDisconnectContinuation", () => {
 });
 
 describe("getNextProviderDisconnectRetryModel", () => {
-  const deepSeek = "model-deepseek-v4.1-flash-1017-pro";
+  const deepSeek = "model-deepseek-v4.1-flash-1214-pro";
   const paid = (
     failedModel: string,
     recovery: {
@@ -1646,7 +1646,7 @@ describe("provider recovery decisions", () => {
 });
 
 describe("Agent Max final recovery admission", () => {
-  const deepSeek = "model-deepseek-v4.1-flash-1017-pro";
+  const deepSeek = "model-deepseek-v4.1-flash-1214-pro";
   // Expanded Max context on the 1M DeepSeek route (no transparent fallbacks)
   // compacts at 488,288 tokens; the baseline subscription budget at 256,000.
   it.each([

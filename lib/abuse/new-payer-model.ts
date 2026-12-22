@@ -7,7 +7,7 @@ import {
 } from "ai";
 import type { z } from "zod";
 import { ABUSE_REVIEW_MODEL_KEY, myProvider } from "@/lib/ai/providers";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { getProviderUsageRawModelCost } from "@/lib/provider-usage-cost";
 import {
   NEW_PAYER_REVIEW_MAX_OUTPUT_TOKENS,
@@ -81,7 +81,8 @@ type FallbackPolicy = "any_failure" | "content_filter";
 async function attempt(
   prompt: string,
   options: ClassificationOptions & {
-    modelKey: typeof ABUSE_REVIEW_MODEL_KEY | typeof DEEPSEEK_1017_MODEL_KEY;
+    modelKey:
+      typeof ABUSE_REVIEW_MODEL_KEY | typeof DEEPSEEK_FLASH_LATEST_MODEL_KEY;
     providerOptions:
       | typeof NEW_PAYER_REVIEW_PROVIDER_OPTIONS
       | typeof NEW_PAYER_FALLBACK_PROVIDER_OPTIONS;
@@ -187,7 +188,7 @@ async function classifyWithFallback(
     // Give the recovery request room for reasoning and the structured
     // answer. The primary and paired comparison keep their original cap.
     maxOutputTokens: options.scheduledReview ? 16_384 : options.maxOutputTokens,
-    modelKey: DEEPSEEK_1017_MODEL_KEY,
+    modelKey: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     providerOptions: NEW_PAYER_FALLBACK_PROVIDER_OPTIONS,
     maxRetries: 0,
   });
@@ -240,7 +241,7 @@ export const createNewPayerShadowReviewClassifier =
         maxRetries: 0,
         scheduledReview: true,
         abortSignal,
-        modelKey: DEEPSEEK_1017_MODEL_KEY,
+        modelKey: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
         providerOptions: NEW_PAYER_FALLBACK_PROVIDER_OPTIONS,
       }),
       "deepseek",

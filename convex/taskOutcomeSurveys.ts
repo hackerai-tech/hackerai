@@ -5,7 +5,7 @@ import {
   MAX_ERGO_MODEL_KEY,
 } from "../lib/experiments/max-ergo-keys";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "../lib/ai/grok-bedrock";
-import { DEEPSEEK_1017_MODEL_KEY } from "../lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "../lib/experiments/paid-deepseek-1017";
 import { paginationOptsValidator } from "convex/server";
 import { type MutationCtx, mutation, query } from "./lib/serviceFunctions";
 import type { QueryCtx } from "./_generated/server";
@@ -217,7 +217,7 @@ export const reserveExperiment = mutation({
       (args.experiment_key === MAX_GROK_46_KEY &&
         (args.mode !== "agent" ||
           args.selected_model_override !== "hackerai-max" ||
-          !["model-glm-5.3", DEEPSEEK_1017_MODEL_KEY].includes(
+          !["model-glm-5.3", DEEPSEEK_FLASH_LATEST_MODEL_KEY].includes(
             args.baseline_model,
           ) ||
           args.assigned_model !==
