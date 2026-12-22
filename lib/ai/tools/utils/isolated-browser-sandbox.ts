@@ -347,10 +347,31 @@ export class IsolatedBrowserSandboxManager {
     this.sandbox = null;
     this.cluster = null;
     if (!activeSandbox || !activeCluster) return;
+    let result: "killed" | "failed" = "killed";
     try {
       await this.killSandboxFn(activeSandbox, activeCluster);
     } catch {
+      result = "failed";
       console.warn("[isolated-browser-sandbox] kill incomplete");
+    } finally {
+      try {
+        console.info(
+          JSON.stringify({
+            event: "isolated_browser_sandbox_killed",
+            diagnostic_version: 1,
+            result,
+            runtime_ms: Math.round(this.settledRuntimeMs),
+            ...(this.options.runId
+              ? { trigger_run_id: this.options.runId }
+              : {}),
+            ...(activeSandbox.sandboxId
+              ? { sandbox_id: activeSandbox.sandboxId }
+              : {}),
+          }),
+        );
+      } catch {
+        // Diagnostics never change kill settlement.
+      }
     }
   }
 }

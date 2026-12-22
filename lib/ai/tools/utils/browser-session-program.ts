@@ -207,7 +207,7 @@ def hold_gate():
     return fd
 
 def current_url(name):
-    return cli(name, 'get', 'url', capture=True, timeout=8).stdout.decode('utf-8', 'replace').strip()
+    return cli(name, 'get', 'url', capture=True, timeout=15).stdout.decode('utf-8', 'replace').strip()
 
 def daemon_generation(name):
     sock = (root / 'sockets' / (name + '.sock')).lstat()
@@ -267,25 +267,38 @@ def navigation_policy(name, origins, resumed_daemon=None):
         if ready.read_text() != f'{digest}:{resumed_daemon}':
             raise RuntimeError('Browser session changed during handoff')
         return allowed
-    if current_url(name) == 'about:blank' or not ready.exists() or ready.read_text() != generation():
+    def policy_ready():
+        if not ready.exists():
+            return False
+        try:
+            if ready.read_text() != generation():
+                return False
+        except OSError:
+            return False
+        return current_url(name) != 'about:blank'
+    if not policy_ready():
         ready.unlink(missing_ok=True)
         # Chromium derives the ID of an unpacked extension from its path.
         digits = hashlib.sha256(str(ext).encode()).hexdigest()[:32]
         extension_id = ''.join(chr(97 + int(d, 16)) for d in digits)
         document = 'chrome-extension://' + extension_id + '/ready.html'
         # On cold start Chromium can open the URL before registering the
-        # extension. Retry only its local document, never a site request.
-        for attempt in range(2):
+        # extension or finishing async ruleset activation. Retry only its local
+        # document, never a site request, and fail closed if it never settles.
+        last_error = 'Navigation policy unavailable'
+        for attempt in range(3):
             if attempt:
                 time.sleep(0.2)
-            cli(name, 'open', document)
+            cli(name, 'open', document, timeout=45)
             if current_url(name) != document:
-                raise RuntimeError('Unexpected policy document')
-            if cli(name, 'get', 'title', capture=True).stdout.strip() == b'Policy ready':
+                last_error = 'Unexpected policy document'
+                continue
+            if cli(name, 'get', 'title', capture=True, timeout=15).stdout.strip() == b'Policy ready':
                 break
+            last_error = 'Navigation policy unavailable'
         else:
-            raise RuntimeError('Navigation policy unavailable')
-        cli(name, 'open', 'about:blank')
+            raise RuntimeError(last_error)
+        cli(name, 'open', 'about:blank', timeout=15)
         ready.write_text(generation())
     return allowed
 

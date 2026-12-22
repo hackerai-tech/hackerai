@@ -415,6 +415,28 @@ export function claimSavedLoginReauthForBrowserSession(
   return true;
 }
 
+/**
+ * Moves a chat's Sign in again claim from an ordinary browser session to its
+ * replacement protected viewer so save completion clears the target cleanly.
+ */
+export function transferSavedLoginReauthToBrowserSession(
+  chatId: string,
+  fromSessionId: string,
+  toSessionId: string,
+): boolean {
+  const current = loadReauthTarget();
+  if (
+    !current ||
+    current.chatId !== chatId ||
+    (current.browserSessionId && current.browserSessionId !== fromSessionId)
+  )
+    return false;
+  reauthTarget = { ...current, browserSessionId: toSessionId };
+  persistReauthTarget(reauthTarget);
+  notifyReauth();
+  return true;
+}
+
 export function clearSavedLoginReauth() {
   pendingReauthHandoff = false;
   if (reauthTarget === null) {
@@ -437,11 +459,15 @@ export function useSavedLoginReauth(): SavedLoginReauthTarget | null {
   );
 }
 
-/** Editable Cloud takeover prompt for refreshing an existing saved login. */
+/** Editable prompt for refreshing an existing saved login in a protected session. */
 export function savedLoginReauthPrompt(
   login: Pick<SavedLoginSummary, "name" | "origins" | "check_path">,
 ): string {
   const origin = login.origins[0] ?? "";
   const url = login.check_path ? `${origin}${login.check_path}` : origin;
-  return `Open ${url} in the Cloud browser and hand over browser control to me so I can sign in again for ${JSON.stringify(login.name)}. Do not enter credentials yourself and do not close the browser.`;
+  const extraOrigins = login.origins.slice(1).filter(Boolean);
+  const sites = extraOrigins.length
+    ? ` (allowed sites: ${extraOrigins.join(", ")})`
+    : "";
+  return `Open ${url}${sites} to refresh my saved login ${JSON.stringify(login.name)} and hand over browser control to me so I can sign in again and save it. Do not enter credentials yourself and do not close the browser.`;
 }

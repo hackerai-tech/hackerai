@@ -1290,6 +1290,23 @@ if (typeof it !== "undefined") {
     });
   });
   linux(
+    "cold-start policy opens the extension document before querying get url",
+    () => {
+      withHarness((h) => {
+        assert.equal(
+          broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok,
+          true,
+        );
+        const calls = h.calls();
+        assert.equal(calls[0]?.args[2], "open");
+        assert.match(
+          calls[0]?.args[3] ?? "",
+          /^chrome-extension:\/\/.+\/ready\.html$/,
+        );
+      });
+    },
+  );
+  linux(
     "a cold policy retries the local document before any site request",
     () => {
       withHarness((h) => {

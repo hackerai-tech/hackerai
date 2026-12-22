@@ -223,6 +223,9 @@ it("starts Sign in again for a personal login in a new Cloud Agent chat", async 
   expect(mockSetInput).toHaveBeenCalledWith(
     expect.stringContaining("https://staging.example.test/secure"),
   );
+  const prompt = mockSetInput.mock.calls[0]?.[0] as string;
+  expect(prompt).toContain("refresh my saved login");
+  expect(prompt).not.toContain("in the Cloud browser");
   expect(mockUpsertDraft).toHaveBeenCalledWith(
     "new",
     expect.stringContaining("https://staging.example.test/secure"),
@@ -264,6 +267,27 @@ it("records the created chat id on the Sign in again target when initializeNewCh
     screen.getByRole("button", { name: "Sign in again for Staging admin" }),
   );
   expect(getSavedLoginReauth()?.chatId).toBe("chat-created-1");
+});
+
+it("includes extra allowed sites in the Sign in again prompt when a login has multiple origins", async () => {
+  const user = userEvent.setup();
+  mockState = {
+    enabled: true,
+    logins: [
+      login({
+        origins: ["https://staging.example.test", "https://auth.example.test"],
+        check_path: "/login",
+      }),
+    ],
+  };
+  render(<SavedLoginsTab />);
+  await user.click(
+    screen.getByRole("button", { name: "Sign in again for Staging admin" }),
+  );
+  const prompt = mockSetInput.mock.calls[0]?.[0] as string;
+  expect(prompt).toContain("https://staging.example.test/login");
+  expect(prompt).toContain("https://auth.example.test");
+  expect(prompt).toContain("refresh my saved login");
 });
 
 it("explains how to add the first login", () => {

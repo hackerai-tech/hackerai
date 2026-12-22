@@ -46,6 +46,7 @@ import {
   clearSavedLoginReauth,
   getSavedLoginReauth,
   savedLoginReauthBelongsTo,
+  transferSavedLoginReauthToBrowserSession,
 } from "@/app/hooks/useSavedLogins";
 import {
   isVisuallyActive,
@@ -473,6 +474,13 @@ export function AgentBrowserPreview({
       pending.fromSessionId !== sessionId
         ? pending.draft
         : null;
+    if (transferredDraft && pending && sessionId) {
+      transferSavedLoginReauthToBrowserSession(
+        chatId,
+        pending.fromSessionId,
+        sessionId,
+      );
+    }
     // Replacement prefills belong to one browser session. Only an explicit
     // protected sign-in transition carries them to a new viewer.
     setSaveLoginDraft((draft) => {
@@ -520,6 +528,7 @@ export function AgentBrowserPreview({
     touchRef.current = null;
     setTouchMode("scroll");
   }, [
+    chatId,
     sessionId,
     noteStorageKey,
     scope,

@@ -3988,6 +3988,92 @@ describe("saving the login on exit", () => {
     },
   );
 
+  it("transfers and clears a Sign in again reauth claim across a protected sign-in transition", async () => {
+    mockBrowserIsolation = true;
+    mockSavedLoginsEnabled = true;
+    mockSession = { sessionId: "session-a", runId: "run-a", state: "agent" };
+    startSavedLoginReauth(
+      {
+        _id: "saved_logins:1" as SavedLoginSummary["_id"],
+        scope: "personal",
+        name: "Staging admin",
+        account_role: "admin",
+        origins: ["https://staging.example.test"],
+        check_path: "/secure",
+      },
+      "chat",
+    );
+    handleAction = async (body) =>
+      body.action === "resume"
+        ? response({
+            state: "agent",
+            frame,
+            protectedSignInTransition: true,
+          })
+        : response({ grant: "grant-a", frame });
+
+    const view = render(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />,
+    );
+    await act(async () => {});
+    await takeControl();
+    fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+    expect(
+      screen.getByRole("checkbox", { name: /Save this login/ }),
+    ).toBeChecked();
+    expect(getSavedLoginReauth()?.browserSessionId).toBe("session-a");
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+    await replaceSession(view);
+    expect(getSavedLoginReauth()?.browserSessionId).toBe("session-b");
+
+    await takeControl();
+    fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+    handleAction = async () => response({ state: "agent", frame });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+    expect(actions.at(-1)).toMatchObject({
+      action: "resume",
+      grant: "grant-b",
+      saveLogin: expect.objectContaining({
+        replaceSavedLoginId: "saved_logins:1",
+      }),
+    });
+    expect(getSavedLoginReauth()?.browserSessionId).toBe("session-b");
+
+    mockSession = {
+      sessionId: "session-b",
+      runId: "run-a",
+      state: "agent",
+      isolatedBrowser: true,
+      loginSave: { status: "saved", savedLoginId: "saved_logins:1" },
+    };
+    view.rerender(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />,
+    );
+    await act(async () => {});
+    expect(getSavedLoginReauth()).toBeNull();
+  });
+
   it.each(["save refused", "ordinary completion", "different run"])(
     "does not transfer a pending draft on %s",
     async (outcome) => {

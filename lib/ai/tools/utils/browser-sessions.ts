@@ -904,7 +904,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
           ...env,
           HACKERAI_BROWSER_BROKER_ACTION: payload,
         }),
-        timeoutMs: 60_000,
+        timeoutMs: normalizedAction.action === "open" ? 90_000 : 60_000,
       },
     );
     if (result.exitCode !== 0) {
@@ -1353,7 +1353,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
               key,
             ).toString("base64"),
           }),
-          timeoutMs: 60_000,
+          timeoutMs: 90_000,
         },
       );
       if (result.exitCode !== 0) throw result;
