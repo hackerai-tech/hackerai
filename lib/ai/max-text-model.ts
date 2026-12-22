@@ -2,11 +2,12 @@ import type { UIMessage } from "ai";
 import type { ChatMode, SelectedModel, SubscriptionTier } from "@/types";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { uiMessagesContainImageViewResult } from "@/lib/chat/multimodal-tool-result-recovery";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 
 /**
  * Ergo accepts text only. Uploaded images and PDFs, or image tool results
- * anywhere in the history, keep the whole request on Grok 4.6.
+ * anywhere in the history, require a vision-capable route.
  */
 export function messagesNeedMaxVisionModel(messages: UIMessage[]): boolean {
   return (
@@ -22,10 +23,9 @@ export function messagesNeedMaxVisionModel(messages: UIMessage[]): boolean {
 }
 
 /**
- * Max Agent serves text on Amazon Ergo through OpenRouter's zero-data-retention
- * providers. Media requests stay on Grok 4.6, which is also Ergo's recovery
- * model. Routes that already replaced
- * the Max Grok baseline, such as moderation or limit rescue, are kept.
+ * Check both histories before starting a durable Max run. File processing
+ * can remove a media part before selectModel sees it. Preserve any route
+ * already chosen by moderation, rescue or attachment handling.
  */
 export function resolveMaxAgentTextModel(args: {
   mode: ChatMode;
@@ -35,12 +35,16 @@ export function resolveMaxAgentTextModel(args: {
   hasProviderMedia: boolean;
   limitRescue?: boolean;
 }): string {
-  return args.mode === "agent" &&
-    args.subscription !== "free" &&
-    args.selectedModelOverride === "hackerai-max" &&
-    args.selectedModel === GROK_4_6_BEDROCK_MODEL_KEY &&
-    !args.limitRescue &&
-    !args.hasProviderMedia
-    ? MAX_ERGO_MODEL_KEY
-    : args.selectedModel;
+  if (
+    args.mode !== "agent" ||
+    args.subscription === "free" ||
+    args.selectedModelOverride !== "hackerai-max" ||
+    args.selectedModel !== GROK_4_6_BEDROCK_MODEL_KEY ||
+    args.limitRescue
+  )
+    return args.selectedModel;
+
+  return args.hasProviderMedia
+    ? DEEPSEEK_FLASH_LATEST_MODEL_KEY
+    : MAX_ERGO_MODEL_KEY;
 }

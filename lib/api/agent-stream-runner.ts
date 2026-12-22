@@ -463,12 +463,12 @@ export const resolveAgentModelForImageToolResults = (
   if (mode !== "agent" || !hasImageToolResults || auxiliaryVisionEnabled) {
     return modelName;
   }
-  // Grok Max handles images natively. Text-only Max Ergo switches to
-  // Grok for the rest of the run. Preserve the legacy GLM promotion for
-  // restored runs and keep explicitly selected recovery models unchanged.
+  // Durable Max text starts on Ergo and inline Max text on Bedrock.
+  // Keep the legacy GLM promotion and independent model policies intact.
   if (selectedModelOverride === "hackerai-max") {
-    if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
-    return modelName === "model-glm-5.3"
+    return modelName === MAX_ERGO_MODEL_KEY ||
+      modelName === GROK_4_6_BEDROCK_MODEL_KEY ||
+      modelName === "model-glm-5.3"
       ? DEEPSEEK_FLASH_LATEST_MODEL_KEY
       : modelName;
   }
@@ -1793,11 +1793,20 @@ export async function createAgentStream(
   let streamHasImageViewResults =
     !ctx.auxiliaryVisionEnabled &&
     uiMessagesContainImageViewResult(state.finalMessages);
-  // Ergo is text-only: once a run has an image result it stays on Grok, even
-  // after compaction removes the image from context.
+  // Keep the chosen vision model after compaction removes the image.
+  // Non-Max Ergo recovery must stay off the failed Flash route.
   const pinMaxVisionRoute = () => {
-    if (streamHasImageViewResults && routeModelName === MAX_ERGO_MODEL_KEY)
-      routeModelName = GROK_4_6_BEDROCK_MODEL_KEY;
+    if (
+      routeModelName === MAX_ERGO_MODEL_KEY ||
+      ctx.selectedModelOverride === "hackerai-max"
+    ) {
+      routeModelName = resolveAgentModelForImageToolResults(
+        routeModelName,
+        ctx.mode,
+        streamHasImageViewResults,
+        ctx.selectedModelOverride,
+      );
+    }
   };
   pinMaxVisionRoute();
   let streamHasPdfAttachments = state.finalMessages.some((message) =>

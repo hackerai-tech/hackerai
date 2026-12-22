@@ -37,7 +37,7 @@ const client = (variant: unknown) => ({
 
 describe("paid DeepSeek Flash routing", () => {
   it.each([false, true])(
-    "pins Max text, uploads and image tool results to Bedrock-only Grok 4.6 high (direct vision=%s)",
+    "uses native Flash with max reasoning for Max uploads and image tool results (direct vision=%s)",
     (directGlmVisionEnabled) => {
       const attachmentModel = selectModel(
         "agent",
@@ -60,7 +60,7 @@ describe("paid DeepSeek Flash routing", () => {
       );
       for (const modelKey of [attachmentModel, toolImageModel]) {
         expect(myProvider.languageModel(modelKey).modelId).toBe(
-          "x-ai/grok-4.6",
+          DEEPSEEK_1214_SLUG,
         );
         expect(supportsMultimodalToolResults(modelKey)).toBe(true);
         const options = buildProviderOptions(
@@ -76,13 +76,10 @@ describe("paid DeepSeek Flash routing", () => {
         );
         expect(options.openrouter.reasoning).toEqual({
           enabled: true,
-          effort: "high",
+          effort: "max",
         });
         expect(options.openrouter.models).toBeUndefined();
-        expect(options.openrouter.provider).toEqual({
-          only: ["amazon-bedrock"],
-          allow_fallbacks: false,
-        });
+        expect(options.openrouter.provider).not.toHaveProperty("only");
         expect(
           isAutoModelSelectionForRetry({
             selectedModel: modelKey,
@@ -99,7 +96,6 @@ describe("paid DeepSeek Flash routing", () => {
       for (const modelKey of [
         DEEPSEEK_FLASH_LATEST_MODEL_KEY,
         "model-grok-4.6",
-        "model-grok-4.6-bedrock",
         "model-inference-cyber",
       ]) {
         expect(

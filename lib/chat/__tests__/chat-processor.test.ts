@@ -313,7 +313,7 @@ describe("selectModel", () => {
                 },
               ),
             ).toBe(
-              maxAllowed
+              maxAllowed && !hasImage && !hasPdf
                 ? "model-grok-4.6-bedrock"
                 : DEEPSEEK_FLASH_LATEST_MODEL_KEY,
             );
@@ -331,7 +331,7 @@ describe("selectModel", () => {
               },
             ),
           ).toBe(
-            maxAllowed
+            maxAllowed && !hasPdf
               ? "model-grok-4.6-bedrock"
               : DEEPSEEK_FLASH_LATEST_MODEL_KEY,
           );

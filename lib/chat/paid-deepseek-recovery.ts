@@ -17,7 +17,7 @@ import type { SelectedModel, SubscriptionTier } from "@/types";
  * 1. the same model, skipping the upstream that failed (or on a fresh
  *    OpenRouter session when the upstream is unknown);
  * 2. Ergo (any ZDR OpenRouter provider) for text, or Grok 4.6 on Bedrock
- *    when the request has images or PDFs (the Max text/vision split);
+ *    when the request has images or PDFs;
  * 3. Grok 4.6 on Bedrock when a text Ergo leg fails.
  *
  * Paid recovery never uses GLM 5.3 or GLM 5.3 Flash; free recovery keeps its
