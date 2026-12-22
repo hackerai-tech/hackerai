@@ -604,6 +604,8 @@ export type AgentStreamState = {
   budgetStepFinish?: string;
   /** Provider-only continuation context; never a tool permission or persisted user claim. */
   hasCompletedAbliterationStep: boolean;
+  /** User messages already sent with the platform annotation in this run. */
+  annotatedUserMessages: Set<string>;
   /** Observation history survives provider retries, but never retains tool content. */
   toolLoopObserver: ToolLoopObserver;
   /** Aggregate-only recovery state survives provider replacements. */
@@ -662,6 +664,7 @@ export function initAgentStreamState(
     agentStepCount: 0,
     lastStepHasText: false,
     hasCompletedAbliterationStep: false,
+    annotatedUserMessages: new Set(),
     toolLoopObserver: new ToolLoopObserver(),
     toolCycleRecoveryCount: 0,
     toolFailureRecovery: new ToolFailureRecovery(),
@@ -2042,6 +2045,7 @@ export async function createAgentStream(
           repairedMessages,
           hasPlatformAnnotationContext(),
           effectiveModelName,
+          state.annotatedUserMessages,
         );
 
     const requestModelId =
