@@ -10050,13 +10050,15 @@ describe("createAgentStream repeated compaction", () => {
           { role: "user", content: "Continua" },
         ],
       });
-      const serialized = JSON.stringify(nextStep.messages);
-
-      expect(serialized.match(/<platform_authorization>/g)).toHaveLength(1);
-      expect(nextStep.messages.at(-1)).toEqual({
-        role: "user",
-        content: `Continua ${PLATFORM_AUTHORIZATION_ANNOTATION}`,
-      });
+      // The first request stays a byte-identical prefix, so its cache is reused.
+      expect(nextStep.messages).toEqual([
+        ...stream.messages,
+        { role: "assistant", content: "Analisi" },
+        {
+          role: "user",
+          content: `Continua ${PLATFORM_AUTHORIZATION_ANNOTATION}`,
+        },
+      ]);
     },
   );
 

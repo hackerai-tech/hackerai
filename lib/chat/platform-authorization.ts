@@ -235,8 +235,30 @@ const removeEmptyAssistantMessages = (
   return filtered.length === messages.length ? messages : filtered;
 };
 
+/** Text plus its repeat number, so an equal earlier message stays distinct. */
+const userMessageKey = (
+  message: Extract<ModelMessage, { role: "user" }>,
+  repeats: Map<string, number>,
+): string => {
+  const text = (
+    typeof message.content === "string"
+      ? message.content
+      : message.content
+          .map((part) => (part.type === "text" ? part.text : ""))
+          .join("")
+  ).trim();
+  const repeat = (repeats.get(text) ?? 0) + 1;
+  repeats.set(text, repeat);
+  return `${repeat}:${text}`;
+};
+
 /**
  * Adds trusted authorization and posture activation at the final provider boundary.
+ *
+ * A run can append user-role messages between steps (steers, handoff and limit
+ * notes). `annotatedInRun` keeps the annotation on every message that already
+ * carried it, because removing it would invalidate the cached prompt from
+ * there on. Without it, only the latest user message is annotated.
  *
  * The caller's UI messages remain unchanged, so this annotation cannot be
  * persisted in UI history, displayed, titled, or summarized as user-authored content.
@@ -245,6 +267,7 @@ const removeEmptyAssistantMessages = (
 export const appendPlatformAuthorizationToLatestUserMessage = (
   messages: ModelMessage[],
   platformAuthorized: boolean,
+  annotatedInRun?: Set<string>,
 ): ModelMessage[] => {
   const cleanedMessages = stripPlatformAuthorization(messages);
   if (!platformAuthorized) return cleanedMessages;
@@ -254,8 +277,12 @@ export const appendPlatformAuthorizationToLatestUserMessage = (
   );
   if (lastUserIndex === -1) return cleanedMessages;
 
+  const repeats = new Map<string, number>();
   return cleanedMessages.map((message, index) => {
-    if (index !== lastUserIndex || message.role !== "user") return message;
+    if (message.role !== "user") return message;
+    const key = userMessageKey(message, repeats);
+    if (index === lastUserIndex) annotatedInRun?.add(key);
+    else if (!annotatedInRun?.has(key)) return message;
 
     if (typeof message.content === "string") {
       const content = message.content.trimEnd();
@@ -281,10 +308,12 @@ export const preparePlatformAuthorizationForModel = (
   messages: ModelMessage[],
   platformAuthorized: boolean,
   modelName: string,
+  annotatedInRun?: Set<string>,
 ): ModelMessage[] => {
   const prepared = appendPlatformAuthorizationToLatestUserMessage(
     messages,
     platformAuthorized && !isInferenceCyberModel(modelName),
+    annotatedInRun,
   );
   return removeEmptyAssistantMessages(prepared);
 };
