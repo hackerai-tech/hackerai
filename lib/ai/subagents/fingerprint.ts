@@ -27,7 +27,10 @@ export const createAgentFingerprint = ({
     task: normalize(task),
     successCriteria: successCriteria.map(normalize),
     skills: skills.map(normalize).sort(),
-    dependencyIds: dependencyIds.map(normalize).sort(),
+    // Preserve fingerprints already stored for dependency-free tasks.
+    ...(dependencyIds.length > 0 && {
+      dependencyIds: dependencyIds.map(normalize).sort(),
+    }),
   });
   return createHash("sha256").update(canonical).digest("hex");
 };
