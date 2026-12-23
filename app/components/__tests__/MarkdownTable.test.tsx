@@ -105,6 +105,14 @@ describe("MarkdownTable", () => {
     expect(items[0].data["text/plain"].content).toBe(
       "12[1]\t10⁹\tH₂O\tx⁻¹²\tx₊₃\t1st\t⁻²",
     );
+    const copied = new DOMParser().parseFromString(
+      items[0].data["text/html"].content,
+      "text/html",
+    );
+    expect(copied.querySelector("sup > a")?.getAttribute("href")).toBe(
+      "#user-content-fn-1",
+    );
+    expect(copied.querySelector("sub")?.textContent).toBe("2");
     expect(items[0].data["text/html"].content).toContain("10<sup>9</sup>");
     expect(items[0].data["text/html"].content).toContain(
       "<td>'<sup>-2</sup></td>",
