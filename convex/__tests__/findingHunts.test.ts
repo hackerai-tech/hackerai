@@ -550,4 +550,76 @@ describe("Finding variant hunt records", () => {
     await (mod.deleteForFinding as any).handler(ctx, args);
     expect(hunts()).toHaveLength(0);
   });
+
+  it("preserves source_chat_id when reattaching a hunt and marks source_chat_deleted once its origin chat is gone", async () => {
+    const finding = tables.findings[0];
+    finding.chat_id = "chat-rescan";
+    tables.chats.push({
+      _id: "chat-doc-rescan",
+      id: "chat-rescan",
+      user_id: "user-1",
+      title: "Rescan chat",
+    });
+    hunts().push({
+      _id: "hunt-moved",
+      user_id: "user-1",
+      chat_id: "chat-1",
+      finding_id: "finding-1",
+      assistant_message_id: "msg-orig",
+      started_at: 100,
+      status: "finished",
+      candidates: [],
+    });
+
+    await mod.deleteFindingHuntsForChatBatch(ctx, "user-1", "chat-1");
+    expect(hunts()[0]).toMatchObject({
+      chat_id: "chat-rescan",
+      source_chat_id: "chat-1",
+    });
+
+    const live = await (mod.getHistoryForBackend as any).handler(ctx, {
+      serviceKey: "k",
+      userId: "user-1",
+      findingId: "finding-1",
+    });
+    expect(live.hunts[0]).toMatchObject({
+      chat_id: "chat-rescan",
+      source_chat_id: "chat-1",
+    });
+    expect(live.hunts[0].source_chat_deleted).toBeUndefined();
+
+    tables.chats = tables.chats.filter((c: any) => c.id !== "chat-1");
+    const afterDelete = await (mod.getHistoryForBackend as any).handler(ctx, {
+      serviceKey: "k",
+      userId: "user-1",
+      findingId: "finding-1",
+    });
+    expect(afterDelete.hunts[0]).toMatchObject({
+      chat_id: "chat-rescan",
+      source_chat_deleted: true,
+    });
+    expect(afterDelete.hunts[0].source_chat_id).toBeUndefined();
+  });
+
+  it("interrupts a running hunt when reattaching it during origin chat deletion", async () => {
+    tables.findings[0].chat_id = "chat-rescan";
+    hunts().push({
+      _id: "hunt-running",
+      user_id: "user-1",
+      chat_id: "chat-1",
+      finding_id: "finding-1",
+      assistant_message_id: "msg-run",
+      started_at: 100,
+      status: "running",
+      candidates: [],
+    });
+    await mod.deleteFindingHuntsForChatBatch(ctx, "user-1", "chat-1");
+    expect(hunts()[0]).toMatchObject({
+      chat_id: "chat-rescan",
+      source_chat_id: "chat-1",
+      status: "finished",
+      interrupted: true,
+    });
+    expect(typeof hunts()[0].finished_at).toBe("number");
+  });
 });

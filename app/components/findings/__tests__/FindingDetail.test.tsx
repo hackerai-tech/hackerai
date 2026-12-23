@@ -1099,3 +1099,53 @@ describe("finding query recovery", () => {
     expect(onNext).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("finding occurrences display", () => {
+  afterEach(() => resetMockConvexQueries());
+
+  it("renders occurrence summary and scan links when seen_count > 1", () => {
+    setMockQueryResult([
+      {
+        occurrence_id: "occ-2",
+        finding_id: "finding-1",
+        chat_id: "chat-2",
+        chat_title: "Weekly rescan",
+        chat_deleted: false,
+        message_id: "message-2",
+        seen_at: 2_000,
+      },
+      {
+        occurrence_id: "occ-1",
+        finding_id: "finding-1",
+        chat_id: "chat-1",
+        chat_title: "Deleted chat",
+        chat_deleted: true,
+        message_id: "message-1",
+        seen_at: 1_000,
+      },
+    ]);
+    render(
+      <FindingDetail
+        finding={{
+          ...finding,
+          seen_count: 2,
+          first_seen_at: 1_000,
+          last_seen_at: 2_000,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Seen 2 times")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Occurrences" })).toBeVisible();
+    const scanLink = screen.getByRole("link", { name: "Weekly rescan" });
+    expect(scanLink).toHaveAttribute("href", "/c/chat-2#message=message-2");
+    expect(screen.getByText("Deleted chat")).toBeVisible();
+  });
+
+  it("omits the occurrences section for single-occurrence findings", () => {
+    render(<FindingDetail finding={{ ...finding, seen_count: 1 }} />);
+    expect(
+      screen.queryByRole("heading", { name: "Occurrences" }),
+    ).not.toBeInTheDocument();
+  });
+});

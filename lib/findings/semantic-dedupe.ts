@@ -114,6 +114,7 @@ export async function createFindingWithDedupe(
       chatId: args.chatId,
       dedupeKey: createFindingDedupeKey(args.report),
       report: args.report,
+      ...(args.projectFindings ? { projectFindings: true as const } : {}),
     });
     const duplicateId = await compareFindingDuplicate(
       args.report,

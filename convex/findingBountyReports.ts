@@ -442,7 +442,17 @@ export async function deleteFindingBountyReportsForChatBatch(
       q.eq("user_id", userId).eq("chat_id", chatId),
     )
     .take(BOUNTY_REPORT_DELETE_BATCH_ROWS);
-  for (const row of rows) await ctx.db.delete(row._id);
+  for (const row of rows) {
+    const finding = await ctx.db
+      .query("findings")
+      .withIndex("by_finding_id", (q) => q.eq("finding_id", row.finding_id))
+      .unique();
+    if (finding && finding.user_id === userId && finding.chat_id !== chatId) {
+      await ctx.db.patch(row._id, { chat_id: finding.chat_id });
+    } else {
+      await ctx.db.delete(row._id);
+    }
+  }
   return rows.length > 0;
 }
 

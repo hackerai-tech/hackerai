@@ -445,4 +445,79 @@ describe("Agent finding retest records", () => {
     ).toBe(false);
     expect(runs().map((row) => row._id)).toEqual(["other"]);
   });
+
+  it("preserves source_chat_id when reattaching a retest and marks source_chat_deleted once its origin chat is gone", async () => {
+    // Reattach finding-1 to chat-rescan while a retest row is still on chat-1.
+    const finding = tables.findings[0];
+    finding.chat_id = "chat-rescan";
+    tables.chats.push({
+      _id: "chat-doc-rescan",
+      id: "chat-rescan",
+      user_id: "user-1",
+      title: "Rescan chat",
+    });
+    runs().push({
+      _id: "retest-moved",
+      user_id: "user-1",
+      chat_id: "chat-1",
+      finding_id: "finding-1",
+      assistant_message_id: "msg-orig",
+      started_at: 100,
+      status: "finished",
+      outcome: "reproduced",
+    });
+
+    await mod.deleteFindingAgentRetestsForChatBatch(ctx, "user-1", "chat-1");
+    expect(runs()[0]).toMatchObject({
+      chat_id: "chat-rescan",
+      source_chat_id: "chat-1",
+    });
+
+    // While chat-1 is still live, history reports source_chat_id: "chat-1".
+    const live = await (mod.getHistoryForBackend as any).handler(ctx, {
+      serviceKey: "k",
+      userId: "user-1",
+      findingId: "finding-1",
+    });
+    expect(live.retests[0]).toMatchObject({
+      chat_id: "chat-rescan",
+      source_chat_id: "chat-1",
+    });
+    expect(live.retests[0].source_chat_deleted).toBeUndefined();
+
+    // Once chat-1 is deleted, history marks source_chat_deleted instead of pointing at chat-rescan.
+    tables.chats = tables.chats.filter((c: any) => c.id !== "chat-1");
+    const afterDelete = await (mod.getHistoryForBackend as any).handler(ctx, {
+      serviceKey: "k",
+      userId: "user-1",
+      findingId: "finding-1",
+    });
+    expect(afterDelete.retests[0]).toMatchObject({
+      chat_id: "chat-rescan",
+      source_chat_deleted: true,
+    });
+    expect(afterDelete.retests[0].source_chat_id).toBeUndefined();
+  });
+
+  it("interrupts a running retest when reattaching it during origin chat deletion", async () => {
+    tables.findings[0].chat_id = "chat-rescan";
+    runs().push({
+      _id: "retest-running",
+      user_id: "user-1",
+      chat_id: "chat-1",
+      finding_id: "finding-1",
+      assistant_message_id: "msg-run",
+      started_at: 100,
+      status: "running",
+    });
+    await mod.deleteFindingAgentRetestsForChatBatch(ctx, "user-1", "chat-1");
+    expect(runs()[0]).toMatchObject({
+      chat_id: "chat-rescan",
+      source_chat_id: "chat-1",
+      status: "finished",
+      interrupted: true,
+      outcome: "inconclusive",
+    });
+    expect(typeof runs()[0].finished_at).toBe("number");
+  });
 });

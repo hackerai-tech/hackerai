@@ -89,6 +89,7 @@ import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 import { captureFindingEvent } from "@/lib/findings/client-telemetry";
 import { FindingFeedback } from "./FindingFeedback";
 import { FindingHistory } from "./FindingHistory";
+import { FindingOccurrences } from "./FindingOccurrences";
 
 const CVSS_METRICS: Array<{
   key: keyof Cvss31Breakdown;
@@ -899,6 +900,9 @@ export function FindingDetail({
                 <span className="sr-only">Evidence basis: </span>
                 {findingEvidenceLabel(finding.evidence_status)}
               </MetaItem>
+              {(finding.seen_count ?? 1) > 1 ? (
+                <MetaItem>Seen {finding.seen_count} times</MetaItem>
+              ) : null}
             </p>
             <h2
               ref={titleHeading}
@@ -1044,6 +1048,7 @@ export function FindingDetail({
               title="Impact"
               value={finding.impact}
             />
+            <FindingOccurrences finding={finding} />
             {retestState?.enabled || huntState?.enabled ? (
               <section
                 className="space-y-1"
@@ -1147,6 +1152,25 @@ export function FindingDetail({
                     <FindingDiscoveredAt timestamp={finding.created_at} />
                   </dd>
                 </div>
+                {(finding.seen_count ?? 1) > 1 ? (
+                  <div className="min-w-0">
+                    <dt className="text-[13px] text-muted-foreground">
+                      Occurrences
+                    </dt>
+                    <dd className="mt-1 text-sm text-foreground">
+                      Seen {finding.seen_count} times
+                      {finding.last_seen_at ? (
+                        <span className="text-muted-foreground">
+                          {" "}
+                          · Last seen{" "}
+                          <FindingDiscoveredAt
+                            timestamp={finding.last_seen_at}
+                          />
+                        </span>
+                      ) : null}
+                    </dd>
+                  </div>
+                ) : null}
                 {surface === "findings_page" ? (
                   <div className="min-w-0">
                     <dt className="text-[13px] text-muted-foreground">

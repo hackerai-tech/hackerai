@@ -136,6 +136,9 @@ export type CreateToolsRuntimePolicy = {
   /** Expose compose_bounty_report only when the caller already evaluated the
    * bug bounty report rollout for this user. The tool re-checks the flag. */
   findingBountyReportToolsEnabled?: boolean;
+  /** finding_project_occurrences_v1 decision for this run. Off keeps finding
+   * comparison and report access inside the current chat. */
+  projectFindingsEnabled?: boolean;
   /** Present only when the caller already found Schedules available for this
    * user; carries the request's organization for saved schedules. The tool
    * re-checks access on every call. */
@@ -392,6 +395,7 @@ export const createTools = (
     chatId,
     ptyScopeId: runtimePolicy.ptyScopeId,
     assistantMessageId,
+    projectFindingsEnabled: runtimePolicy.projectFindingsEnabled,
     triggerRunId,
     triggerRegion: runtimePolicy.triggerRegion,
     fileAccumulator,

@@ -821,6 +821,9 @@ export default defineSchema({
     closure_reason: v.optional(findingClosureReasonValidator),
     closure_context: v.optional(v.string()),
     closed_at: v.optional(v.number()),
+    first_seen_at: v.optional(v.number()),
+    last_seen_at: v.optional(v.number()),
+    seen_count: v.optional(v.number()),
     created_at: v.number(),
     updated_at: v.number(),
   })
@@ -903,6 +906,7 @@ export default defineSchema({
       "created_at",
     ])
     .index("by_user_chat_dedupe", ["user_id", "chat_id", "dedupe_key"])
+    .index("by_user_project_dedupe", ["user_id", "project_id", "dedupe_key"])
     .index("by_user_project_created", ["user_id", "project_id", "created_at"])
     .index("by_user_project_status_created", [
       "user_id",
@@ -988,12 +992,52 @@ export default defineSchema({
     .index("by_user_and_latest", ["user_id", "latest_finding_at"])
     .index("by_user_chat", ["user_id", "chat_id"]),
 
+  // Lightweight scan occurrences for project-deduplicated canonical findings.
+  // Keeps history unbounded by the 1 MiB document cap on `findings` without
+  // duplicating full PoC/evidence payloads.
+  finding_occurrences: defineTable({
+    finding_id: v.string(),
+    user_id: v.string(),
+    project_id: v.optional(v.id("projects")),
+    chat_id: v.string(),
+    chat_title: v.string(),
+    message_id: v.string(),
+    tool_call_id: v.string(),
+    seen_at: v.number(),
+    severity: v.optional(findingSeverityValidator),
+    evidence_status: v.optional(
+      v.union(
+        v.literal("source_review_only"),
+        v.literal("runtime_reproduced"),
+        v.literal("inconclusive"),
+      ),
+    ),
+  })
+    .index("by_finding_seen", ["finding_id", "seen_at"])
+    .index("by_finding_chat", ["finding_id", "chat_id"])
+    .index("by_user_chat", ["user_id", "chat_id"]),
+
+  // Retained prior dedupe keys for edited project findings so rescans still
+  // resolve the canonical finding after title/endpoint/CWE corrections.
+  finding_dedupe_aliases: defineTable({
+    user_id: v.string(),
+    project_id: v.id("projects"),
+    dedupe_key: v.string(),
+    finding_id: v.string(),
+    created_at: v.number(),
+  })
+    .index("by_user_project_dedupe", ["user_id", "project_id", "dedupe_key"])
+    .index("by_finding_id", ["finding_id"]),
+
   // One Agent retest attempt for a finding. Provenance (message, run, stream)
   // is server-supplied; the result is the Agent's own assessment and is
   // immutable once finished. A record never changes the finding itself.
   finding_agent_retest_runs: defineTable({
     user_id: v.string(),
     chat_id: v.string(),
+    // Original chat that produced assistant_message_id when finding ownership
+    // later transfers to another scan's chat.
+    source_chat_id: v.optional(v.string()),
     finding_id: v.string(),
     assistant_message_id: v.string(),
     // The active run that started this retest: a Trigger run, or the chat's
@@ -1031,6 +1075,9 @@ export default defineSchema({
   finding_variant_hunts: defineTable({
     user_id: v.string(),
     chat_id: v.string(),
+    // Original chat that produced assistant_message_id when finding ownership
+    // later transfers to another scan's chat.
+    source_chat_id: v.optional(v.string()),
     finding_id: v.string(),
     assistant_message_id: v.string(),
     // The active run that started this hunt: a Trigger run, or the chat's

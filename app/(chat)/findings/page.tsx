@@ -1478,6 +1478,22 @@ function FindingsPageContent() {
                                     >
                                       {finding.target}
                                     </span>
+                                    {(finding.seen_count ?? 1) > 1 ? (
+                                      <>
+                                        <span
+                                          className="text-muted-foreground/50"
+                                          aria-hidden="true"
+                                        >
+                                          ·
+                                        </span>
+                                        <span
+                                          className="shrink-0 tabular-nums text-foreground/80"
+                                          title={`Seen ${finding.seen_count} times across project scans`}
+                                        >
+                                          Seen {finding.seen_count}×
+                                        </span>
+                                      </>
+                                    ) : null}
                                   </div>
                                   {finding.disposition?.reason && (
                                     <p

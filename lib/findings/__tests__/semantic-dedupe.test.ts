@@ -97,6 +97,11 @@ it("sends the report so the backend can prove a strict match", async () => {
     report,
   });
 });
+it("compares and saves in the same scope when the project rollout is on", async () => {
+  await createFindingWithDedupe({ ...args, projectFindings: true });
+  expect(load.mock.calls[0][0]).toMatchObject({ projectFindings: true });
+  expect(save.mock.calls[0][0]).toMatchObject({ projectFindings: true });
+});
 it.each([
   { success: false, error: "duplicate", duplicate_of: "older-match" },
   { success: true, finding_id: "new" },

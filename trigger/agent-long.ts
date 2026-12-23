@@ -18,6 +18,7 @@ import {
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
 import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
+import { isFindingProjectOccurrencesEnabled } from "@/lib/findings/project-occurrences-policy";
 import { canUseSchedules } from "@/lib/schedules/access";
 import {
   scheduledRunModel,
@@ -2613,6 +2614,8 @@ export const agentLongTask = task({
       const savedLoginAssignment = isSavedTestLoginsEnabled(userId);
       const findingBountyReportAssignment =
         isFindingBountyReportEnabled(userId);
+      const projectFindingsAssignment =
+        isFindingProjectOccurrencesEnabled(userId);
       const scheduleToolsEnabled =
         canUseSchedules(subscription) &&
         shouldExposeScheduleTools(processedMessages);
@@ -3508,6 +3511,7 @@ export const agentLongTask = task({
                   }),
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
+                projectFindingsEnabled: await projectFindingsAssignment,
                 localConnectionPin,
                 ...(scheduleToolsEnabled && {
                   scheduleTools: {

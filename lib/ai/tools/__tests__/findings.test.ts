@@ -458,4 +458,103 @@ describe("Agent report read/update tools", () => {
     ).toMatchObject({ success: false, retryable: false });
     expect(mockUpdateFinding).not.toHaveBeenCalled();
   });
+  it("rejects updating a cross-chat project finding before touching the sandbox", async () => {
+    const { createUpdateVulnerabilityReport } = await import("../findings");
+    mockGetReport.mockResolvedValueOnce({
+      success: true,
+      report: {
+        finding_id: "finding-1",
+        chat_id: "chat-other",
+        updated_at: 10,
+      },
+    });
+    const getSandbox = jest.fn(() => {
+      throw new Error("Must not inspect sandbox for read-only project finding");
+    });
+    const result = await (
+      createUpdateVulnerabilityReport(context, getSandbox) as any
+    ).execute(
+      {
+        finding_id: "finding-1",
+        expected_updated_at: 10,
+        reason: "Attempt cross-chat edit",
+        changes: { evidence_refs: ["/capture.txt"] },
+      },
+      { toolCallId: "update-1" },
+    );
+    expect(result).toMatchObject({
+      success: false,
+      error: "validation",
+      retryable: false,
+      message: expect.stringContaining("read-only"),
+    });
+    expect(mockUpdateFinding).not.toHaveBeenCalled();
+  });
+  it("tracks finding_occurrence_recorded when create collapses onto a project finding", async () => {
+    const { createCreateVulnerabilityReport } = await import("../findings");
+    mockCreateFinding.mockResolvedValueOnce({
+      success: true,
+      occurrence_recorded: true,
+      finding_id: "finding-1",
+      title: input.title,
+      target: input.target,
+      severity: "high",
+      cvss_score: 7.1,
+      seen_count: 2,
+      first_seen_at: 100,
+      last_seen_at: 200,
+    });
+    const result = await (
+      createCreateVulnerabilityReport(context) as any
+    ).execute(input, { toolCallId: "create-occ-1" });
+    expect(result).toMatchObject({
+      success: true,
+      occurrence_recorded: true,
+      seen_count: 2,
+    });
+    expect(mockEvent).toHaveBeenCalledWith("finding_occurrence_recorded", {
+      userId: "user-1",
+    });
+  });
+  it.each([true, false])(
+    "sends project scope on every report call only when the run enabled it (%s)",
+    async (projectFindingsEnabled) => {
+      const api = (await import("../findings")) as any;
+      const scoped = { ...context, projectFindingsEnabled };
+      const options = { toolCallId: "scope-1" };
+      mockCreateFinding.mockResolvedValue({ success: true });
+      mockListReports.mockResolvedValue({ success: true, reports: [] });
+      mockGetReport.mockResolvedValue({
+        success: true,
+        report: { finding_id: "finding-1", updated_at: 10 },
+      });
+      mockUpdateFinding.mockResolvedValue({ success: true });
+
+      await api.createCreateVulnerabilityReport(scoped).execute(input, options);
+      await api.createListReports(scoped).execute({ limit: 10 }, options);
+      await api
+        .createGetReport(scoped)
+        .execute({ finding_id: "finding-1" }, options);
+      await api.createUpdateVulnerabilityReport(scoped).execute(
+        {
+          finding_id: "finding-1",
+          expected_updated_at: 10,
+          reason: "Clarify impact",
+          changes: { impact: "Clarified." },
+        },
+        options,
+      );
+
+      for (const call of [
+        ...mockCreateFinding.mock.calls,
+        ...mockListReports.mock.calls,
+        ...mockGetReport.mock.calls,
+        ...mockUpdateFinding.mock.calls,
+      ])
+        expect(call[0].projectFindings).toBe(
+          projectFindingsEnabled ? true : undefined,
+        );
+      expect(mockGetReport).toHaveBeenCalledTimes(2);
+    },
+  );
 });

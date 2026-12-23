@@ -14,6 +14,7 @@ import {
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
 import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
+import { isFindingProjectOccurrencesEnabled } from "@/lib/findings/project-occurrences-policy";
 import { createChatFinishObserver } from "@/lib/api/chat-finish-observer";
 import { markLoopRecoveryCheckpoint } from "@/lib/chat/message-reconciliation";
 import { resolvePaidProAutoModel } from "@/lib/ai/paid-model-routing";
@@ -775,6 +776,9 @@ export const createChatHandler = () => {
       const findingBountyReportAssignment = isAgentMode(mode)
         ? isFindingBountyReportEnabled(userId)
         : Promise.resolve(false);
+      const projectFindingsAssignment = isAgentMode(mode)
+        ? isFindingProjectOccurrencesEnabled(userId)
+        : Promise.resolve(false);
       const scheduleToolsEnabled =
         isAgentMode(mode) &&
         canUseSchedules(subscription) &&
@@ -1062,6 +1066,7 @@ export const createChatHandler = () => {
                 findingHuntToolsEnabled: await findingHuntAssignment,
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
+                projectFindingsEnabled: await projectFindingsAssignment,
                 ...(scheduleToolsEnabled && {
                   scheduleTools: { organizationId },
                 }),

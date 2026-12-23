@@ -33,6 +33,8 @@ export const PROTECTED_CONTENT_TABLES = [
   "projects",
   "findings",
   "finding_sources",
+  "finding_occurrences",
+  "finding_dedupe_aliases",
   "finding_agent_retest_runs",
   "finding_variant_hunts",
   "finding_bounty_reports",

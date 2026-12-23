@@ -15,6 +15,7 @@ import { deleteFindingRetestsForChatBatch } from "./findingRetests";
 import { deleteFindingAgentRetestsForChatBatch } from "./findingAgentRetests";
 import { deleteFindingHuntsForChatBatch } from "./findingHunts";
 import { deleteFindingBountyReportsForChatBatch } from "./findingBountyReports";
+import { deleteFindingOccurrencesForChatBatch } from "./findings";
 import { query, mutation, internalMutation } from "./lib/serviceFunctions";
 import type { MutationCtx } from "./lib/serviceFunctions";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -322,6 +323,13 @@ async function deleteFindingsForChatBatch(
     0,
     DELETE_ALL_CHATS_FINDING_BATCH_SIZE,
   )) {
+    const aliases = await ctx.db
+      .query("finding_dedupe_aliases")
+      .withIndex("by_finding_id", (q) => q.eq("finding_id", finding.finding_id))
+      .take(20);
+    for (const alias of aliases) {
+      if (alias.user_id === chat.user_id) await ctx.db.delete(alias._id);
+    }
     await ctx.db.delete(finding._id);
   }
 
@@ -446,6 +454,9 @@ async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
   }
 
   if (
+    // Remove occurrences and reattach surviving canonical findings before
+    // child-table batches run in their own transactions.
+    (await deleteFindingOccurrencesForChatBatch(ctx, chat)) ||
     // First, in a transaction that has deleted nothing else.
     (await deleteFindingBountyReportsForChatBatch(
       ctx,
@@ -539,6 +550,9 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
   }
 
   if (
+    // Remove occurrences and reattach surviving canonical findings before
+    // child-table batches run in their own transactions.
+    (await deleteFindingOccurrencesForChatBatch(ctx, chat)) ||
     // First, in a transaction that has deleted nothing else.
     (await deleteFindingBountyReportsForChatBatch(
       ctx,

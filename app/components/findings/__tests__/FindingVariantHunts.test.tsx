@@ -261,6 +261,38 @@ it("keeps earlier hunts behind one disclosure and explains the empty state", () 
   expect(screen.queryByRole("button")).toBeNull();
 });
 
+it("links to source_chat_id when preserved and hides broken task links when source_chat_deleted is true", () => {
+  const { rerender } = render(
+    <FindingVariantHunts
+      state={state([
+        hunt({
+          chat_id: "chat-new-owner",
+          source_chat_id: "chat-origin",
+          assistant_message_id: "msg-origin",
+        }),
+      ])}
+    />,
+  );
+  expect(screen.getByRole("link", { name: /Open in task/ })).toHaveAttribute(
+    "href",
+    "/c/chat-origin#message=msg-origin",
+  );
+
+  rerender(
+    <FindingVariantHunts
+      state={state([
+        hunt({
+          chat_id: "chat-new-owner",
+          source_chat_deleted: true,
+          assistant_message_id: "msg-origin",
+        }),
+      ])}
+    />,
+  );
+  expect(screen.queryByRole("link", { name: /Open in task/ })).toBeNull();
+  expect(screen.getByText("Source task unavailable")).toBeVisible();
+});
+
 describe("useFindingHuntState", () => {
   const response = (body: unknown, ok = true) =>
     Promise.resolve({ ok, json: async () => body } as Response);
