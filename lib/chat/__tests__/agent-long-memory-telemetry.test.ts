@@ -230,6 +230,7 @@ describe("AgentLongMemoryTelemetry", () => {
 
   it("reports the last major GC delivery on ordinary checkpoints and releases the observer", () => {
     const emit = jest.fn();
+    const clock = jest.spyOn(perfHooks.performance, "now").mockReturnValue(150);
     let deliver!: perfHooks.PerformanceObserverCallback;
     const observer = {
       observe: jest.fn(),
@@ -258,8 +259,8 @@ describe("AgentLongMemoryTelemetry", () => {
           getEntries: () =>
             kinds.map((kind) => ({
               detail: { kind },
-              startTime: 0,
-              duration: 0,
+              startTime: 100,
+              duration: 20,
             })),
         } as unknown as perfHooks.PerformanceObserverEntryList,
         observer,
@@ -279,6 +280,7 @@ describe("AgentLongMemoryTelemetry", () => {
       notify(minor);
       expect(checkpoint()).not.toHaveProperty("v8_major_gc_v1");
       notify(major, minor);
+      clock.mockReturnValue(200);
       bytes = 33 * MIB;
       notify(minor);
       expect(emit).toHaveBeenCalledTimes(1);
@@ -286,9 +288,13 @@ describe("AgentLongMemoryTelemetry", () => {
         v8_large_object_space_used_bytes: 33 * MIB,
         v8_major_gc_v1: {
           large_object_space_used_bytes: 12 * MIB,
-          delivery_lag_ms: expect.any(Number),
-          sample_age_ms: expect.any(Number),
+          delivery_lag_ms: 30,
+          sample_age_ms: 50,
         },
+      });
+      clock.mockReturnValue(250);
+      expect(checkpoint()).toMatchObject({
+        v8_major_gc_v1: { delivery_lag_ms: 30, sample_age_ms: 100 },
       });
       bytes = NaN;
       notify(major);
