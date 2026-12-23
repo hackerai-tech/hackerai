@@ -1,0 +1,8 @@
+[[permission]]
+identifier = "allow-task-windows"
+description = "Allows the trusted main HackerAI page to open its chats in same-origin task windows, which get no Desktop permissions, and to set the macOS Dock pending-input badge."
+commands.allow = [
+  "desktop_workflow_capabilities",
+  "open_task_window",
+  "set_task_badge",
+]

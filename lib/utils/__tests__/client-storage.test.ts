@@ -28,8 +28,11 @@ import {
   writeAgentPermissionMode,
   SIDEBAR_OPEN_PROJECT_IDS_STORAGE_KEY,
   SIDEBAR_TASK_LAST_VISITED_AT_STORAGE_PREFIX,
+  SIDEBAR_TASK_MANUAL_UNREAD_STORAGE_PREFIX,
   getSidebarTaskLastVisitedAtStorageKey,
   markSidebarTaskVisited,
+  markSidebarTaskUnread,
+  readSidebarTaskManualUnread,
   parseSidebarTaskLastVisitedAt,
   readSidebarTaskLastVisitedAt,
   subscribeSidebarTaskLastVisitedAt,
@@ -369,6 +372,38 @@ describe("client-storage sidebar task last-visited times", () => {
         getSidebarTaskLastVisitedAtStorageKey("chat-1"),
       ),
     ).toBeNull();
+  });
+
+  it("does not restore a manual unread marker from a stale storage event", () => {
+    const taskId = "chat-manual";
+    const key = `${SIDEBAR_TASK_MANUAL_UNREAD_STORAGE_PREFIX}${encodeURIComponent(taskId)}`;
+    markSidebarTaskUnread(taskId);
+    const unsubscribe = subscribeSidebarTaskLastVisitedAt(taskId, jest.fn());
+    window.localStorage.removeItem(key);
+
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key,
+        newValue: String(Date.now()),
+        storageArea: window.localStorage,
+      }),
+    );
+
+    expect(readSidebarTaskManualUnread(taskId)).toBe(false);
+    unsubscribe();
+  });
+
+  it("notifies a subscribed task when all sidebar storage is cleared", () => {
+    const listener = jest.fn();
+    const unsubscribe = subscribeSidebarTaskLastVisitedAt(
+      "chat-subscribed",
+      listener,
+    );
+
+    clearSidebarTaskLastVisitedAt();
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    unsubscribe();
   });
 });
 

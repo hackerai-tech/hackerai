@@ -1,6 +1,11 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -51,6 +56,12 @@ type TreeProps = {
     signal: AbortSignal,
   ) => Promise<WorkspaceListing | null>;
   onFile: (entry: WorkspaceEntry, path: string, download: boolean) => void;
+  /** Desktop file menu; omitted elsewhere so the native menu stays. */
+  onFileContextMenu?: (
+    event: ReactMouseEvent,
+    entry: WorkspaceEntry,
+    path: string,
+  ) => void;
   selected?: string;
   filter: string;
   busy: boolean;
@@ -192,6 +203,12 @@ function Directory({
                 <li
                   key={entryPath}
                   className={`flex min-w-0 flex-wrap items-center rounded ${props.selected === entryPath ? "bg-muted" : "hover:bg-muted/50"}`}
+                  onContextMenu={
+                    props.onFileContextMenu
+                      ? (event) =>
+                          props.onFileContextMenu?.(event, entry, entryPath)
+                      : undefined
+                  }
                 >
                   <button
                     type="button"

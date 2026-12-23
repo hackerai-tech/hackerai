@@ -40,6 +40,9 @@ export const SIDEBAR_OPEN_PROJECT_IDS_STORAGE_KEY =
   "hackerai:sidebar:open-projects:v1";
 export const SIDEBAR_TASK_LAST_VISITED_AT_STORAGE_PREFIX =
   "hackerai:sidebar:task-last-visited-at:v1:";
+/** A task the user marked unread; removed when the task is next opened. */
+export const SIDEBAR_TASK_MANUAL_UNREAD_STORAGE_PREFIX =
+  "hackerai:sidebar:task-manual-unread:v1:";
 export const CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY =
   "hackerai:chat:computer-sidebar:v1";
 const MAX_CHAT_COMPUTER_SIDEBAR_ENTRIES = 50;
@@ -56,6 +59,8 @@ let openSidebarProjectIdsMemorySnapshot =
 const sidebarTaskLastVisitedAtListeners = new Map<string, Set<() => void>>();
 let sidebarTaskLastVisitedAtMemory: Record<string, number> = {};
 let sidebarTaskLastVisitedAtSubscriberCount = 0;
+// Fallback when storage is unavailable; storage stays the source of truth.
+let sidebarTaskManualUnreadMemory = new Set<string>();
 let draftStoreMemory:
   { raw: string | null; store: ConversationDraftStore } | undefined;
 let chatComputerSidebarStoreMemory:
@@ -156,22 +161,27 @@ export const parseSidebarTaskLastVisitedAt = (
 export const getSidebarTaskLastVisitedAtStorageKey = (taskId: string): string =>
   `${SIDEBAR_TASK_LAST_VISITED_AT_STORAGE_PREFIX}${encodeURIComponent(taskId)}`;
 
-const getTaskIdFromSidebarTaskLastVisitedAtStorageKey = (
+const getTaskIdFromStorageKey = (
   key: string,
+  prefix: string,
 ): string | undefined => {
-  if (!key.startsWith(SIDEBAR_TASK_LAST_VISITED_AT_STORAGE_PREFIX)) {
-    return undefined;
-  }
+  if (!key.startsWith(prefix)) return undefined;
 
   try {
-    const taskId = decodeURIComponent(
-      key.slice(SIDEBAR_TASK_LAST_VISITED_AT_STORAGE_PREFIX.length),
-    );
+    const taskId = decodeURIComponent(key.slice(prefix.length));
     return taskId.length > 0 ? taskId : undefined;
   } catch {
     return undefined;
   }
 };
+
+const getTaskIdFromSidebarTaskLastVisitedAtStorageKey = (
+  key: string,
+): string | undefined =>
+  getTaskIdFromStorageKey(key, SIDEBAR_TASK_LAST_VISITED_AT_STORAGE_PREFIX);
+
+const getSidebarTaskManualUnreadStorageKey = (taskId: string): string =>
+  `${SIDEBAR_TASK_MANUAL_UNREAD_STORAGE_PREFIX}${encodeURIComponent(taskId)}`;
 
 const notifySidebarTaskLastVisitedAt = (taskId: string): void => {
   sidebarTaskLastVisitedAtListeners
@@ -220,9 +230,35 @@ const handleSidebarTaskLastVisitedAtStorage = (event: StorageEvent): void => {
   if (event.storageArea !== window.localStorage) return;
 
   if (event.key === null) {
-    const taskIds = Object.keys(sidebarTaskLastVisitedAtMemory);
+    const taskIds = new Set([
+      ...Object.keys(sidebarTaskLastVisitedAtMemory),
+      ...sidebarTaskManualUnreadMemory,
+      ...sidebarTaskLastVisitedAtListeners.keys(),
+    ]);
     sidebarTaskLastVisitedAtMemory = {};
+    sidebarTaskManualUnreadMemory = new Set();
     taskIds.forEach(notifySidebarTaskLastVisitedAt);
+    return;
+  }
+
+  if (event.key.startsWith(SIDEBAR_TASK_MANUAL_UNREAD_STORAGE_PREFIX)) {
+    const manualTaskId = getTaskIdFromStorageKey(
+      event.key,
+      SIDEBAR_TASK_MANUAL_UNREAD_STORAGE_PREFIX,
+    );
+    if (!manualTaskId) return;
+    let hasMarker = event.newValue !== null;
+    try {
+      // Storage events can be queued behind a visit in this window. Read the
+      // current value so a stale event cannot restore an already-cleared dot.
+      hasMarker = window.localStorage.getItem(event.key) !== null;
+    } catch {
+      // Keep the event value as the best available fallback when storage is
+      // unavailable.
+    }
+    if (!hasMarker) sidebarTaskManualUnreadMemory.delete(manualTaskId);
+    else sidebarTaskManualUnreadMemory.add(manualTaskId);
+    notifySidebarTaskLastVisitedAt(manualTaskId);
     return;
   }
 
@@ -292,9 +328,13 @@ export const markSidebarTaskVisited = (
     return;
   }
 
+  const clearedManualUnread = clearSidebarTaskManualUnread(taskId);
   const current = readSidebarTaskLastVisitedAt(taskId);
   const nextVisitedAt = Math.max(current ?? 0, visitedAt);
-  if (current === nextVisitedAt) return;
+  if (current === nextVisitedAt) {
+    if (clearedManualUnread) notifySidebarTaskLastVisitedAt(taskId);
+    return;
+  }
   sidebarTaskLastVisitedAtMemory[taskId] = nextVisitedAt;
 
   try {
@@ -311,6 +351,75 @@ export const markSidebarTaskVisited = (
 };
 
 export const getServerSidebarTaskLastVisitedAt = (): undefined => undefined;
+
+export const readSidebarTaskManualUnread = (taskId: string): boolean => {
+  if (!isBrowser() || taskId.length === 0) return false;
+  try {
+    return (
+      window.localStorage.getItem(
+        getSidebarTaskManualUnreadStorageKey(taskId),
+      ) !== null || sidebarTaskManualUnreadMemory.has(taskId)
+    );
+  } catch {
+    return sidebarTaskManualUnreadMemory.has(taskId);
+  }
+};
+
+/** Shows the unread dot until the task is next opened, with or without a run. */
+export const markSidebarTaskUnread = (taskId: string): void => {
+  if (!isBrowser() || taskId.length === 0) return;
+  sidebarTaskManualUnreadMemory.add(taskId);
+  try {
+    window.localStorage.setItem(
+      getSidebarTaskManualUnreadStorageKey(taskId),
+      String(Date.now()),
+    );
+    pruneSidebarTaskManualUnread();
+  } catch {
+    // Keep the in-memory marker when storage is unavailable.
+  }
+  notifySidebarTaskLastVisitedAt(taskId);
+};
+
+/** Returns whether a marker was removed; callers notify listeners. */
+function clearSidebarTaskManualUnread(taskId: string): boolean {
+  const hadMemory = sidebarTaskManualUnreadMemory.delete(taskId);
+  try {
+    const key = getSidebarTaskManualUnreadStorageKey(taskId);
+    if (window.localStorage.getItem(key) === null) return hadMemory;
+    window.localStorage.removeItem(key);
+    return true;
+  } catch {
+    return hadMemory;
+  }
+}
+
+/** Markers for deleted or never-reopened tasks must not accumulate. */
+function pruneSidebarTaskManualUnread(): void {
+  const entries: Array<{ key: string; markedAt: number }> = [];
+  for (let index = 0; index < window.localStorage.length; index += 1) {
+    const key = window.localStorage.key(index);
+    if (!key?.startsWith(SIDEBAR_TASK_MANUAL_UNREAD_STORAGE_PREFIX)) continue;
+    entries.push({
+      key,
+      markedAt: Number(window.localStorage.getItem(key)) || 0,
+    });
+  }
+  entries
+    .sort((left, right) => right.markedAt - left.markedAt)
+    .slice(MAX_SIDEBAR_TASK_LAST_VISITED_AT_ENTRIES)
+    .forEach(({ key }) => {
+      window.localStorage.removeItem(key);
+      const taskId = getTaskIdFromStorageKey(
+        key,
+        SIDEBAR_TASK_MANUAL_UNREAD_STORAGE_PREFIX,
+      );
+      if (taskId) {
+        sidebarTaskManualUnreadMemory.delete(taskId);
+        notifySidebarTaskLastVisitedAt(taskId);
+      }
+    });
+}
 
 export const subscribeSidebarTaskLastVisitedAt = (
   taskId: string,
@@ -350,17 +459,24 @@ export const subscribeSidebarTaskLastVisitedAt = (
 export const clearSidebarTaskLastVisitedAt = (): void => {
   if (!isBrowser()) return;
 
-  const taskIds = new Set(Object.keys(sidebarTaskLastVisitedAtMemory));
+  const taskIds = new Set([
+    ...Object.keys(sidebarTaskLastVisitedAtMemory),
+    ...sidebarTaskManualUnreadMemory,
+    ...sidebarTaskLastVisitedAtListeners.keys(),
+  ]);
   sidebarTaskLastVisitedAtMemory = {};
+  sidebarTaskManualUnreadMemory = new Set();
   try {
     const keysToRemove: string[] = [];
     for (let index = 0; index < window.localStorage.length; index += 1) {
       const key = window.localStorage.key(index);
-      if (!key?.startsWith(SIDEBAR_TASK_LAST_VISITED_AT_STORAGE_PREFIX)) {
-        continue;
-      }
+      const prefix = [
+        SIDEBAR_TASK_LAST_VISITED_AT_STORAGE_PREFIX,
+        SIDEBAR_TASK_MANUAL_UNREAD_STORAGE_PREFIX,
+      ].find((candidate) => key?.startsWith(candidate));
+      if (!key || !prefix) continue;
       keysToRemove.push(key);
-      const taskId = getTaskIdFromSidebarTaskLastVisitedAtStorageKey(key);
+      const taskId = getTaskIdFromStorageKey(key, prefix);
       if (taskId) taskIds.add(taskId);
     }
     keysToRemove.forEach((key) => window.localStorage.removeItem(key));

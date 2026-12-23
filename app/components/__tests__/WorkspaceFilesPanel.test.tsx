@@ -26,12 +26,26 @@ jest.mock("../AllFilesDialog", () => ({
   AllFilesDialog: () => <div>Saved artifacts dialog</div>,
 }));
 jest.mock("../ChatFilesPanel", () => ({ ChatFilesPanel: () => null }));
+let mockLocalConnections: unknown[] = [];
+const mockDesktop = { enabled: false, taskWindows: false, dockBadge: false };
+const mockRecordDesktopAction = jest.fn();
+const mockRevealFileInDir = jest.fn();
 jest.mock("../../contexts/GlobalState", () => ({
-  useGlobalState: () => ({ sandboxPreference: "desktop-environment:qa" }),
+  useGlobalState: () => ({
+    sandboxPreference: "desktop-environment:qa",
+    desktopEnvironmentId: "qa",
+    localConnections: mockLocalConnections,
+  }),
+}));
+jest.mock("@/app/contexts/DesktopWorkflow", () => ({
+  useDesktopWorkflow: () => mockDesktop,
+  recordDesktopAction: (...args: unknown[]) => mockRecordDesktopAction(...args),
+  openTaskWindow: jest.fn(),
 }));
 jest.mock("@/lib/utils/file-download", () => ({ downloadFile: jest.fn() }));
 jest.mock("../../hooks/useTauri", () => ({
   isTauriEnvironment: () => mockNative,
+  revealFileInDir: (...args: unknown[]) => mockRevealFileInDir(...args),
 }));
 
 const fetchMock = jest.fn();
@@ -47,9 +61,161 @@ const folder = { name: "reports", kind: "directory", size: 0, modified: 1000 };
 const file = { name: "report.txt", kind: "file", size: 5, modified: 1000 };
 beforeEach(() => {
   mockNative = false;
+  mockDesktop.enabled = false;
+  mockLocalConnections = [];
+  mockRecordDesktopAction.mockReset();
+  mockRevealFileInDir.mockReset();
   global.fetch = fetchMock;
   fetchMock.mockReset();
   (downloadFile as jest.Mock).mockReset();
+});
+
+describe("workspace file context menu", () => {
+  const thisDesktop = {
+    connectionId: "owned",
+    environmentId: "qa",
+    isDesktop: true,
+  };
+  const writeText = jest.fn();
+  const revealItem = () =>
+    screen.queryByRole("menuitem", { name: /Reveal in Finder|Show in folder/ });
+  const openMenu = async (view?: string) => {
+    if (view) fireEvent.click(screen.getByRole("button", { name: view }));
+    const target = await screen.findByRole("button", {
+      name: "Preview report.txt",
+    });
+    return fireEvent.contextMenu(target, { clientX: 20, clientY: 30 });
+  };
+
+  beforeEach(() => {
+    mockDesktop.enabled = true;
+    mockNative = true;
+    writeText.mockReset().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    fetchMock.mockImplementation(async (_url, options) =>
+      JSON.parse(options.body).action === "download"
+        ? response({
+            data: btoa("hello"),
+            size: 5,
+            revision: "r1",
+            sandboxId: "owned",
+          })
+        : response({ ...listing([file, folder]), root: "/Users/qa/work" }),
+    );
+  });
+
+  it.each(["Tree view", "List view", "Grid view"])(
+    "copies the absolute path, downloads, and reveals a file on this Desktop in %s",
+    async (view) => {
+      mockLocalConnections = [thisDesktop];
+      (downloadFile as jest.Mock).mockResolvedValue({ outcome: "saved" });
+      render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+
+      expect(await openMenu(view)).toBe(false);
+      expect(mockRecordDesktopAction).toHaveBeenCalledWith("file_menu");
+      fireEvent.click(
+        await screen.findByRole("menuitem", { name: "Copy path" }),
+      );
+      await waitFor(() =>
+        expect(writeText).toHaveBeenCalledWith("/Users/qa/work/report.txt"),
+      );
+
+      await openMenu();
+      fireEvent.click(
+        await screen.findByRole("menuitem", { name: "Download" }),
+      );
+      await waitFor(() =>
+        expect(downloadFile).toHaveBeenCalledWith(
+          expect.objectContaining({ filename: "report.txt" }),
+        ),
+      );
+
+      await openMenu();
+      fireEvent.click(revealItem()!);
+      expect(mockRevealFileInDir).toHaveBeenCalledWith(
+        "/Users/qa/work/report.txt",
+      );
+    },
+  );
+
+  it.each([
+    [
+      "another computer's connection",
+      { connectionId: "other" },
+      true,
+      undefined,
+    ],
+    [
+      "a connection that is not this Desktop",
+      { isDesktop: false },
+      true,
+      undefined,
+    ],
+    ["the browser", {}, false, undefined],
+    ["Cloud", {}, true, "cloud"],
+  ])(
+    "never offers Reveal for %s",
+    async (_case, connection, native, environment) => {
+      mockNative = native;
+      mockLocalConnections = [{ ...thisDesktop, ...connection }];
+      render(
+        <WorkspaceFilesPanel
+          chatId="chat"
+          messages={[]}
+          environment={environment}
+        />,
+      );
+      await openMenu();
+      expect(
+        await screen.findByRole("menuitem", { name: "Copy path" }),
+      ).toBeInTheDocument();
+      expect(revealItem()).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(["Tree view", "List view", "Grid view"])(
+    "returns focus to the file control after a context menu closes in %s",
+    async (view) => {
+      render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+      await screen.findByRole("button", { name: "Preview report.txt" });
+      fireEvent.click(screen.getByRole("button", { name: view }));
+      // Each view renders its own file control; query it after switching.
+      const target = await screen.findByRole("button", {
+        name: "Preview report.txt",
+      });
+      fireEvent.contextMenu(target, { clientX: 20, clientY: 30 });
+      const menu = await screen.findByRole("menu");
+
+      fireEvent.keyDown(menu, { key: "Escape" });
+      await waitFor(() =>
+        expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+      );
+      expect(target).toBeInTheDocument();
+      expect(target).toHaveFocus();
+    },
+  );
+
+  it("keeps the native menu for folders", async () => {
+    render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+    fireEvent.click(screen.getByRole("button", { name: "List view" }));
+    expect(
+      fireEvent.contextMenu(
+        await screen.findByRole("button", { name: "Open folder reports" }),
+      ),
+    ).toBe(true);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("keeps the native menu when the Desktop workflow is off", async () => {
+    mockDesktop.enabled = false;
+    render(<WorkspaceFilesPanel chatId="chat" messages={[]} />);
+    expect(await openMenu("List view")).toBe(true);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(mockRecordDesktopAction).not.toHaveBeenCalled();
+  });
 });
 
 it("navigates, searches and refreshes the pinned live workspace, then previews escaped text", async () => {

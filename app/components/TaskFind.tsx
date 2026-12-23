@@ -1,0 +1,181 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
+import { recordDesktopAction } from "../contexts/DesktopWorkflow";
+import { extractMessageText } from "@/lib/utils/message-utils";
+import {
+  hasOpenShortcutOverlay,
+  isShortcutTargetBlocked,
+  matchesShortcut,
+} from "@/lib/keyboard-shortcuts";
+import type { ChatMessage } from "@/types";
+
+interface TaskFindProps {
+  messages: ChatMessage[];
+  reveal: (id: string) => boolean;
+  highlight: (id: string | null) => void;
+  paginationStatus?:
+    "LoadingFirstPage" | "CanLoadMore" | "LoadingMore" | "Exhausted";
+  loadMore?: (count: number) => void;
+}
+
+// The timeline is virtualized. Search message data, including rows outside the
+// DOM, and ask the existing timeline navigator to mount the selected result.
+export function TaskFind({
+  messages,
+  reveal,
+  highlight,
+  paginationStatus,
+  loadMore,
+}: TaskFindProps) {
+  const [query, setQuery] = useState<string | null>(null);
+  const [selection, setSelection] = useState<string | undefined>(undefined);
+  const [navigation, setNavigation] = useState(0);
+  const input = useRef<HTMLInputElement>(null);
+  const restore = useRef<HTMLElement | null>(null);
+  const lastShown = useRef<string | undefined>(undefined);
+  const term = query?.trim().toLocaleLowerCase();
+  const results = useMemo(
+    () =>
+      term
+        ? messages
+            .filter((message) =>
+              extractMessageText(message.parts)
+                .toLocaleLowerCase()
+                .includes(term),
+            )
+            .map((message) => message.id)
+        : [],
+    [messages, term],
+  );
+  const selected =
+    selection && results.includes(selection) ? selection : results.at(-1);
+  const index = selected ? results.indexOf(selected) : -1;
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (
+        !matchesShortcut(event, "find") ||
+        isShortcutTargetBlocked(event) ||
+        hasOpenShortcutOverlay()
+      )
+        return;
+      event.preventDefault();
+      if (input.current) {
+        input.current.select();
+        return;
+      }
+      restore.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      setQuery("");
+      recordDesktopAction("find");
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    const revealKey = selected ? `${selected}:${navigation}` : undefined;
+    if (revealKey === lastShown.current) return;
+    if (selected && !reveal(selected)) return;
+    lastShown.current = revealKey;
+    highlight(selected ?? null);
+  }, [selected, navigation, reveal, highlight]);
+  useEffect(() => () => highlight(null), [highlight]);
+
+  if (query === null) return null;
+  const close = () => {
+    setQuery(null);
+    setSelection(undefined);
+    restore.current?.focus({ preventScroll: true });
+  };
+  const move = (step: number) => {
+    if (!results.length) return;
+    setNavigation((value) => value + 1);
+    setSelection(results[(index + step + results.length) % results.length]);
+    input.current?.focus();
+  };
+  return (
+    <div
+      role="search"
+      aria-label="Find in task"
+      className="absolute end-3 top-2 z-30 flex max-w-[calc(100%-1.5rem)] flex-wrap items-center gap-1 rounded-xl border bg-popover p-1.5 text-sm text-popover-foreground shadow-lg"
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          close();
+        } else if (event.key === "Enter" && event.target === input.current) {
+          event.preventDefault();
+          move(event.shiftKey ? -1 : 1);
+        }
+      }}
+    >
+      <Search className="ms-1.5 size-4 text-muted-foreground" aria-hidden />
+      <input
+        autoFocus
+        ref={input}
+        type="text"
+        aria-label="Find in task"
+        placeholder="Find in task"
+        className="h-7 w-40 min-w-0 flex-1 bg-transparent px-1 outline-none focus-visible:ring-1 focus-visible:ring-ring rounded-sm"
+        value={query}
+        onChange={(event) => {
+          setSelection(undefined);
+          setNavigation((value) => value + 1);
+          setQuery(event.target.value);
+        }}
+      />
+      <span
+        role="status"
+        className="px-1 text-xs tabular-nums text-muted-foreground"
+      >
+        {term &&
+          (results.length ? `${index + 1} of ${results.length}` : "No matches")}
+      </span>
+      {term &&
+        loadMore &&
+        (paginationStatus === "CanLoadMore" ||
+          paginationStatus === "LoadingMore") && (
+          <button
+            type="button"
+            className="rounded px-1.5 py-1 text-xs hover:bg-accent"
+            disabled={paginationStatus === "LoadingMore"}
+            onClick={() => loadMore(28)}
+          >
+            {paginationStatus === "LoadingMore" ? "Loading…" : "Search older"}
+          </button>
+        )}
+      <button
+        type="button"
+        aria-label="Previous match"
+        disabled={!results.length}
+        className="rounded p-1.5 hover:bg-accent disabled:opacity-40"
+        onClick={() => move(-1)}
+      >
+        <ChevronUp className="size-4" />
+      </button>
+      <button
+        type="button"
+        aria-label="Next match"
+        disabled={!results.length}
+        className="rounded p-1.5 hover:bg-accent disabled:opacity-40"
+        onClick={() => move(1)}
+      >
+        <ChevronDown className="size-4" />
+      </button>
+      <button
+        type="button"
+        aria-label="Close find"
+        className="rounded p-1.5 hover:bg-accent"
+        onClick={close}
+      >
+        <X className="size-4" />
+      </button>
+    </div>
+  );
+}
