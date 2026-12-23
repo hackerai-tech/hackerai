@@ -115,6 +115,7 @@ export function reserveServiceQueryRecovery(
     );
 }
 
+export const CONVEX_INTERNAL_ERROR_REPLY = `{"code":"InternalServerError","message":"Your request couldn't be completed. Try again later."}`;
 const PRODUCTION_ORIGIN = "https://convex.haiusercontent.com";
 const EDGE_DNS_TITLE =
   "DNS resolution error | convex.haiusercontent.com | Cloudflare";
@@ -341,8 +342,7 @@ export function reserveEdgeResponseRecovery(
     // Compare the entire reply so other 5xxs and richer error bodies pass through.
     if (
       (response.status === 503 || (stateRead && response.status === 500)) &&
-      text ===
-        `{"code":"InternalServerError","message":"Your request couldn't be completed. Try again later."}`
+      text === CONVEX_INTERNAL_ERROR_REPLY
     ) {
       try {
         if (

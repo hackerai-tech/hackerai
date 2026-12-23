@@ -1,4 +1,5 @@
 import {
+  CONVEX_INTERNAL_ERROR_REPLY,
   reportQueryDnsError,
   reportUnrecoveredQuery520,
   reserveEdgeResponseRecovery,
@@ -93,21 +94,63 @@ export type ServiceQueryResponseObserver = (response: {
   hasRetryAfter: boolean;
 }) => void;
 
-// Record only the presence of guidance or mitigation. Omit both fields
+// Record only the presence of guidance or mitigation. Return neither value
 // when headers are unreadable so missing evidence never looks like "false".
-function query503Fields(response: Response) {
+function edgeHeaderPresence(response: Response) {
   try {
     const headers = response.headers;
     const retryAfter = headers.has("retry-after");
     const mitigated = headers.has("cf-mitigated");
     if (typeof retryAfter !== "boolean" || typeof mitigated !== "boolean")
-      return {};
-    return {
-      query_503_retry_after_v1: retryAfter,
-      query_503_cf_mitigated_v1: mitigated,
-    };
+      return;
+    return { retryAfter, mitigated };
   } catch {
-    return {};
+    return;
+  }
+}
+
+function query503Fields(response: Response) {
+  const presence = edgeHeaderPresence(response);
+  return presence
+    ? {
+        query_503_retry_after_v1: presence.retryAfter,
+        query_503_cf_mitigated_v1: presence.mitigated,
+      }
+    : {};
+}
+
+/**
+ * Classify HTTP 500 for opted-in list and history reads, including GET Schedules.
+ * Only signed, observed reads reach this helper. It cannot authorize a retry.
+ */
+function reportSchedulesRead500(
+  url: URL,
+  functionName: string | undefined,
+  { response, text }: { response: Response; text: string },
+) {
+  if (
+    url.pathname !== "/api/query" ||
+    (functionName !== "userSuspensions:getActiveChatAccessBlockByUser" &&
+      functionName !== "findingReports:list")
+  )
+    return;
+  try {
+    const presence = edgeHeaderPresence(response);
+    console.info(
+      JSON.stringify({
+        event: "convex_service_query_500_observed",
+        diagnostic_version: 1,
+        function_name: functionName,
+        response_kind:
+          text === CONVEX_INTERNAL_ERROR_REPLY
+            ? "convex_internal_error"
+            : "other",
+        retry_after: presence?.retryAfter,
+        cf_mitigated: presence?.mitigated,
+      }),
+    );
+  } catch {
+    // A failed log must not change the error delivered to the SDK.
   }
 }
 
@@ -537,6 +580,8 @@ export function createServiceFetch(
         if (recovery) received = await retry(recovery.attempt, recovery.reason);
         else if (statusCode === 520 && secret)
           reportUnrecoveredQuery520(url, functionName, received);
+        else if (statusCode === 500 && secret && onServiceQueryResponse)
+          reportSchedulesRead500(url, functionName, received);
         // Browser reads already emit a named 4xx receipt at headers.
         else if (statusCode === 409 && secret && !browserHandoffRead)
           reportQueryDnsError(url, functionName, received);
