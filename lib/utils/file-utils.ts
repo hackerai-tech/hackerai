@@ -213,6 +213,23 @@ const TEXT_VIEWABLE_BASENAMES = new Set([
   ".terraform-version",
   "fastfile",
   "appfile",
+  ".bazelversion",
+  ".php-version",
+  ".swift-version",
+  ".bun-version",
+  ".deno-version",
+  "rust-toolchain",
+  ".clang-format",
+  ".clang-tidy",
+  ".flake8",
+  ".htaccess",
+  ".clangd",
+  ".swift-format",
+  ".yamllint",
+  ".bash_aliases",
+  ".login",
+  ".logout",
+  "build.zig.zon",
 ]);
 
 /**
@@ -234,6 +251,15 @@ const GENERIC_TYPE_TEXT_EXTENSIONS = new Set([
   "astro",
   "erb",
   "code-workspace",
+  "nuspec",
+  "har",
+  "bicep",
+  "http",
+  "iml",
+  "graphqls",
+  "dbml",
+  "bicepparam",
+  "rest",
 ]);
 
 /**
