@@ -1,8 +1,9 @@
 import { isValidTokenCount } from "@/lib/token-usage";
 import { hasMeaningfulToolInput } from "@/lib/chat/tool-abort-utils";
 import {
-  DEEPSEEK_1017_MODEL_KEY,
-  DEEPSEEK_1017_SLUG,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+  isDeepSeekFlashLogicalModelKey,
+  DEEPSEEK_1214_SLUG,
 } from "@/lib/experiments/paid-deepseek-1017";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
 import {
@@ -214,8 +215,8 @@ export type ProviderDisconnectContinuationRejection =
 
 /**
  * First recovery for a durable Max Agent run: Grok 4.6 on Amazon Bedrock
- * before DeepSeek 1017. It serves legacy xAI-direct Grok runs, since Bedrock
- * can answer requests xAI refuses, and text-only Max Ergo.
+ * before the current DeepSeek Flash route. It serves legacy xAI-direct Grok
+ * runs, since Bedrock can answer requests xAI refuses, and text-only Max Ergo.
  */
 export const getMaxAgentFirstRecoveryModel = ({
   mode,
@@ -266,8 +267,8 @@ export const fitsAgentRecoveryContext = ({
   return requiredContextTokens <= getSummarizationThresholdTokens(budget);
 };
 
-/** {@link fitsAgentRecoveryContext} for a Max DeepSeek 1017 recovery. */
-export const fitsDeepSeek1017RecoveryContext = ({
+/** {@link fitsAgentRecoveryContext} for a Max DeepSeek Flash recovery. */
+export const fitsDeepSeekFlashRecoveryContext = ({
   requiredContextTokens,
   agentModelContextEnabled,
   subscription,
@@ -280,8 +281,11 @@ export const fitsDeepSeek1017RecoveryContext = ({
     requiredContextTokens,
     policy: agentModelContextEnabled ? "expanded" : "baseline",
     subscription,
-    modelId: DEEPSEEK_1017_SLUG,
+    modelId: DEEPSEEK_1214_SLUG,
   });
+
+/** @deprecated Use fitsDeepSeekFlashRecoveryContext for new code. */
+export const fitsDeepSeek1017RecoveryContext = fitsDeepSeekFlashRecoveryContext;
 
 /**
  * Return the next bounded app-side recovery after a failed recovery leg.
@@ -326,14 +330,15 @@ export const getNextProviderDisconnectRetryModel = ({
     // (a content-filter retry records no disconnect attempt).
     const isFirstRecovery =
       failedModel === GROK_4_6_BEDROCK_MODEL_KEY ||
-      (completedRetryCount === 1 && failedModel === DEEPSEEK_1017_MODEL_KEY);
+      (completedRetryCount === 1 &&
+        isDeepSeekFlashLogicalModelKey(failedModel));
     return isFirstRecovery &&
-      fitsDeepSeek1017RecoveryContext({
+      fitsDeepSeekFlashRecoveryContext({
         requiredContextTokens,
         agentModelContextEnabled,
         subscription,
       })
-      ? DEEPSEEK_1017_MODEL_KEY
+      ? DEEPSEEK_FLASH_LATEST_MODEL_KEY
       : undefined;
   }
   return paidDeepSeekRecovery
@@ -535,8 +540,8 @@ export type GrokBedrockContextRecoveryReason =
   | "oversize";
 
 /**
- * One DeepSeek 1017 continuation after Grok 4.6 on Bedrock rejected a Max
- * Agent step's prompt as over its window. DeepSeek 1017 has a larger window,
+ * One DeepSeek Flash continuation after Grok 4.6 on Bedrock rejected a Max
+ * Agent step's prompt as over its window. DeepSeek Flash has a larger window,
  * but the rejected prompt is replayed, not shrunk, so admission depends on
  * the actual continuation's size under DeepSeek's own compaction threshold.
  * Grok's reported count is not a DeepSeek size: Bedrock counts an image as
@@ -610,7 +615,7 @@ export const prepareGrokBedrockContextRecovery = async ({
   }
   if (requiredContextTokens === undefined) return decline("size_unknown");
   if (
-    !fitsDeepSeek1017RecoveryContext({
+    !fitsDeepSeekFlashRecoveryContext({
       requiredContextTokens,
       agentModelContextEnabled,
       subscription,

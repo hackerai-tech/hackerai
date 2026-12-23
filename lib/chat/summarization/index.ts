@@ -1,8 +1,9 @@
 import "server-only";
 import {
-  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING,
+  isDeepSeekFlashLogicalModelKey,
 } from "@/lib/experiments/paid-deepseek-1017";
 
 import {
@@ -111,6 +112,7 @@ const SUMMARIZATION_RETRY_MODEL_BY_MODE: Record<ChatMode, string> = {
   ask: "fallback-ask-model",
   agent: "fallback-agent-model",
 };
+// Keep the adjacent legacy wire fallback after the current logical primary.
 const SUMMARIZATION_RETRY_FALLBACK_MODEL_SLUGS = [DEEPSEEK_1017_SLUG] as const;
 const SUMMARIZATION_ATTEMPT_ERROR_KEY = "__hackeraiSummarizationAttempt";
 // Final summary-only recovery for a rolling Grok Bedrock checkpoint whose
@@ -670,7 +672,7 @@ const generateSummaryTextWithRetry = async ({
   persistence?: "durable" | "run_scoped";
   /** Set only by the ordinary rolling continuation; see compactModelMessagesInRun. */
   nextStepModelName?: string;
-  /** Exact cached prompt prefix from the preceding DeepSeek 1017 step. */
+  /** Exact cached prompt prefix from the preceding DeepSeek Flash step. */
   cacheAlignedPrefix?: CacheAlignedCompactionPrefix;
   foregroundAssignment?: Promise<PreparedPromptVariant | undefined>;
 }): Promise<
@@ -685,7 +687,7 @@ const generateSummaryTextWithRetry = async ({
     const assignment = await compactionPolicy?.resolve();
     abortSignal?.throwIfAborted();
     if (assignment && compactionPolicy) {
-      const deepSeekPrimary = assignment.model === DEEPSEEK_1017_MODEL_KEY;
+      const deepSeekPrimary = isDeepSeekFlashLogicalModelKey(assignment.model);
       // Started by compactModelMessagesInRun; settles before compaction telemetry.
       const foregroundVariant =
         foregroundAssignment &&
@@ -700,7 +702,7 @@ const generateSummaryTextWithRetry = async ({
       const models = deepSeekPrimary
         ? [
             ...new Set([
-              DEEPSEEK_1017_MODEL_KEY,
+              DEEPSEEK_FLASH_LATEST_MODEL_KEY,
               ...(assignment.fallbackModel ? [assignment.fallbackModel] : []),
               COMPACTION_FALLBACK_MODEL,
             ]),
@@ -708,7 +710,7 @@ const generateSummaryTextWithRetry = async ({
         : [
             ...new Set([
               assignment.model,
-              ...(inferencePrimary ? [DEEPSEEK_1017_MODEL_KEY] : []),
+              ...(inferencePrimary ? [DEEPSEEK_FLASH_LATEST_MODEL_KEY] : []),
               ...(inferencePrimary
                 ? [COMPACTION_FALLBACK_MODEL]
                 : assignment.fallbackModel
@@ -717,7 +719,7 @@ const generateSummaryTextWithRetry = async ({
               ...(inferencePrimary
                 ? []
                 : assignment.expandedAgentContext
-                  ? [DEEPSEEK_1017_MODEL_KEY]
+                  ? [DEEPSEEK_FLASH_LATEST_MODEL_KEY]
                   : STARTUP_COMPACTION_FALLBACK_MODELS),
             ]),
           ];
@@ -736,7 +738,7 @@ const generateSummaryTextWithRetry = async ({
           abortSignal?.throwIfAborted();
           const languageModel = myProvider.languageModel(modelName);
           const attemptStartedAt = Date.now();
-          const isDeepSeek = modelName === DEEPSEEK_1017_MODEL_KEY;
+          const isDeepSeek = isDeepSeekFlashLogicalModelKey(modelName);
           const useCacheAlignedPrefix =
             index === 0 &&
             isDeepSeek &&
@@ -1135,7 +1137,7 @@ export interface CompactModelMessagesInRunOptions {
    * in a GLM Flash timeout gets one final DeepSeek V4 Pro attempt.
    */
   nextStepModelName?: string;
-  /** Exact cached prefix from the preceding DeepSeek 1017 step for KV cache reuse. */
+  /** Exact cached prefix from the preceding DeepSeek Flash step for KV cache reuse. */
   cacheAlignedPrefix?: CacheAlignedCompactionPrefix;
   /**
    * Set only by the top-level Agent runner for an ordinary demand compaction
@@ -1210,7 +1212,7 @@ export const generatePreparedRollingSummary = ({
 }): Promise<{ text: string; usage: SummarizationUsage }> =>
   generateSummaryText(
     [],
-    myProvider.languageModel(DEEPSEEK_1017_MODEL_KEY),
+    myProvider.languageModel(DEEPSEEK_FLASH_LATEST_MODEL_KEY),
     mode,
     prefix.systemPrompt,
     hasExistingSummary,

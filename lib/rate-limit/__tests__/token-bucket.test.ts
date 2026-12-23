@@ -6,6 +6,7 @@ import {
 
 import {
   billableCostDollarsToPoints,
+  calculatePreflightInputCost,
   calculateRawModelUsageCostDollars,
   calculateTokenCost,
   calculateRawTokenCost,
@@ -840,5 +841,28 @@ describe("token-bucket", () => {
       const debit = Math.min(orgDebt, teamMax);
       expect(debit).toBe(0);
     });
+  });
+
+  // ==========================================================================
+  // calculatePreflightInputCost - Conservative input reservation
+  // ==========================================================================
+  describe("calculatePreflightInputCost", () => {
+    it.each([
+      ["deepseek/deepseek-v4.1-flash-1214", 0, 0],
+      ["deepseek/deepseek-v4.1-flash-1214", 4_000, 15],
+      ["deepseek/deepseek-v4.1-flash-1214", 10_000, 36],
+      ["deepseek/deepseek-v4.1-flash-1214", 100_000, 360],
+      ["x-ai/grok-4.6", 150_000, 3_600],
+      ["x-ai/grok-4.6", 200_000, 9_600],
+      ["unknown-model", 100_000, 600],
+      // Opus cache writes cost $6.25/M, above the $5/M uncached rate.
+      ["anthropic/claude-opus-4.6", 100_000, 7_500],
+      ["anthropic/claude-4.6-opus-20260205", 1_000, 75],
+    ] as const)(
+      "covers cold input or cache writes for %s at %i tokens",
+      (model, tokens, points) => {
+        expect(calculatePreflightInputCost(tokens, model)).toBe(points);
+      },
+    );
   });
 });

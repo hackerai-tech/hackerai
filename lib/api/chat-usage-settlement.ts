@@ -118,17 +118,18 @@ export async function settleFinalChatUsage({
     rateLimitInfo,
   };
   let usageCostRecord = usageTracker.createUsageCostRecord(usageRecordArgs);
-  // Use the same resolved provider/hybrid total that powers mid-run settlement.
-  // This preserves authoritative step costs and estimates only the individual
-  // steps missing provider cost.
-  const settledCostDollars = usageCostRecord.costDollars;
+  // Use the same billable total (canonical rate card when applicable) that
+  // powers mid-run settlement and BudgetMonitor; `usageCostRecord.costDollars`
+  // keeps actual incurred provider COGS for unit economics and cost telemetry.
+  const settledCostDollars =
+    usageCostRecord.billedCostDollars ?? usageCostRecord.costDollars;
   let usageLog: UsageLogPersistence | "not_applicable" = "not_applicable";
   let paidDailyFreeAllowanceFinalized = false;
 
   if (paidDailyFreeAllowanceReservation) {
     const allowanceCostRecord = await recordPaidDailyFreeAllowanceCost(
       userId,
-      usageCostRecord.costDollars,
+      settledCostDollars,
       paidDailyFreeAllowanceReservation,
     );
     paidDailyFreeAllowanceFinalized = allowanceCostRecord.recorded;
@@ -141,6 +142,7 @@ export async function settleFinalChatUsage({
         subscription,
         selected_model: selectedModel,
         cost_dollars: usageCostRecord.costDollars,
+        billed_cost_dollars: settledCostDollars,
         cost_record_failure_reason: allowanceCostRecord.unavailableReason,
       });
     }
@@ -175,6 +177,7 @@ export async function settleFinalChatUsage({
         cost_dollars: usageCostRecord.costDollars,
         model_cost_dollars: usageCostRecord.modelCostDollars,
         non_model_cost_dollars: usageCostRecord.nonModelCostDollars,
+        billed_cost_dollars: settledCostDollars,
         selected_model: selectedModel,
         response_model: state.responseModel,
         cost_source: usageCostRecord.costSource,
@@ -192,7 +195,7 @@ export async function settleFinalChatUsage({
   } else if (subscription === "free") {
     await recordFreeMonthlyCost(
       freeUsageSubject,
-      usageCostRecord.costDollars,
+      settledCostDollars,
       freeAllowance,
     );
   } else {

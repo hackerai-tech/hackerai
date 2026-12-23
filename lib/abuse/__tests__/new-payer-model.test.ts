@@ -6,7 +6,7 @@ import {
   type LanguageModelUsage,
 } from "ai";
 import { ABUSE_REVIEW_MODEL_KEY } from "@/lib/ai/providers";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import {
   classifyNewPayerConfirmation,
   classifyNewPayerExplanation,
@@ -203,7 +203,7 @@ describe("new payer model routing", () => {
       expect(calls()).toHaveLength(2);
       expect(ergo.modelKey).toBe(ABUSE_REVIEW_MODEL_KEY);
       expect(deepseek).toEqual({
-        modelKey: DEEPSEEK_1017_MODEL_KEY,
+        modelKey: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
         prompt: ergo.prompt,
         providerOptions: NEW_PAYER_FALLBACK_PROVIDER_OPTIONS,
         maxRetries: 0,
@@ -256,7 +256,7 @@ describe("new payer model routing", () => {
       const [ergo, deepseek] = calls();
       expect(calls()).toHaveLength(2);
       expect(deepseek).toMatchObject({
-        modelKey: DEEPSEEK_1017_MODEL_KEY,
+        modelKey: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
         prompt: ergo.prompt,
         maxRetries: 0,
       });
@@ -281,7 +281,7 @@ describe("new payer model routing", () => {
     });
     expect(calls().map(({ modelKey }) => modelKey)).toEqual([
       ABUSE_REVIEW_MODEL_KEY,
-      DEEPSEEK_1017_MODEL_KEY,
+      DEEPSEEK_FLASH_LATEST_MODEL_KEY,
     ]);
   });
 

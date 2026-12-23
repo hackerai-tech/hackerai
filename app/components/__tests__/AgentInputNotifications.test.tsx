@@ -11,6 +11,10 @@ import {
 
 type Pending = Array<{ chatId: string; requestId: string }> | undefined;
 
+let mockDockBadge = false;
+jest.mock("@/app/contexts/DesktopWorkflow", () => ({
+  useDesktopWorkflow: () => ({ dockBadge: mockDockBadge }),
+}));
 let mockPending: Pending;
 let mockReportPosts: Pending;
 const mockPush = jest.fn();
@@ -131,6 +135,7 @@ function renderTab() {
 
 describe("AgentInputNotifications", () => {
   beforeEach(() => {
+    mockDockBadge = false;
     localStorage.clear();
     mockPending = undefined;
     mockReportPosts = undefined;
@@ -155,6 +160,25 @@ describe("AgentInputNotifications", () => {
     jest.spyOn(window, "focus").mockImplementation(() => undefined);
     delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
     writeAgentInputNotificationsEnabled("user-1", true);
+  });
+
+  it("counts one Dock badge per waiting task and clears it when auth is lost", async () => {
+    window.__TAURI_INTERNALS__ = {};
+    mockDockBadge = true;
+    mockPending = [
+      { chatId: "a", requestId: "1" },
+      { chatId: "a", requestId: "2" },
+      { chatId: "b", requestId: "3" },
+    ];
+    const view = renderTab();
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("set_task_badge", { count: 2 }),
+    );
+    mockConvexAuthenticated = false;
+    view.update(mockPending);
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("set_task_badge", { count: 0 }),
+    );
   });
 
   afterEach(() => {

@@ -4,9 +4,12 @@ import { useMemo, useSyncExternalStore } from "react";
 import {
   getServerSidebarTaskLastVisitedAt,
   readSidebarTaskLastVisitedAt,
+  readSidebarTaskManualUnread,
   subscribeSidebarTaskLastVisitedAt,
 } from "@/lib/utils/client-storage";
 import { isReportChatId } from "@/lib/schedules/report-chat";
+
+const getServerManualUnread = () => false;
 
 export function useSidebarTaskUnreadCompletion({
   taskId,
@@ -20,6 +23,7 @@ export function useSidebarTaskUnreadCompletion({
   const store = useMemo(
     () => ({
       getSnapshot: () => readSidebarTaskLastVisitedAt(taskId),
+      getManualUnread: () => readSidebarTaskManualUnread(taskId),
       subscribe: (onStoreChange: () => void) =>
         subscribeSidebarTaskLastVisitedAt(taskId, onStoreChange),
     }),
@@ -30,8 +34,16 @@ export function useSidebarTaskUnreadCompletion({
     store.getSnapshot,
     getServerSidebarTaskLastVisitedAt,
   );
+  const manualUnread = useSyncExternalStore(
+    store.subscribe,
+    store.getManualUnread,
+    getServerManualUnread,
+  );
 
-  if (isActive || lastRunFinishedAt === undefined) return false;
+  if (isActive) return false;
+  // Marked unread by the user; cleared when the task is next opened.
+  if (manualUnread) return true;
+  if (lastRunFinishedAt === undefined) return false;
   // This browser never opened the chat. Only a server-created report chat is
   // news in that case; other chats may simply have been opened elsewhere.
   if (lastVisitedAt === undefined) return isReportChatId(taskId);

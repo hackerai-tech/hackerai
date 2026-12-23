@@ -2,6 +2,10 @@ import { mutation, query } from "./lib/serviceFunctions";
 import { v } from "convex/values";
 import { validateServiceKey } from "./lib/utils";
 import {
+  NORMAL_USAGE_MULTIPLIER,
+  POINTS_PER_DOLLAR,
+} from "../lib/rate-limit/usage-pricing";
+import {
   applyPaidStartMixDelta,
   applyUnitEconomicsDelta,
   LEGACY_USAGE_COST_MULTIPLIER,
@@ -427,6 +431,11 @@ export const rebuildEntityDailyRollups = mutation({
       const includedUsageCostDollars =
         log.included_cost_dollars ??
         (log.type === "included" ? costDollars : 0);
+      const includedUsageValueDollars =
+        typeof log.included_points_deducted === "number" &&
+        Number.isFinite(log.included_points_deducted)
+          ? Math.max(0, log.included_points_deducted) / POINTS_PER_DOLLAR
+          : includedUsageCostDollars * NORMAL_USAGE_MULTIPLIER;
       const extraUsageCostDollars =
         log.extra_usage_cost_dollars ??
         (log.type === "extra" ? costDollars : 0);
@@ -442,6 +451,7 @@ export const rebuildEntityDailyRollups = mutation({
         modelCostDollars,
         nonModelCostDollars,
         includedUsageCostDollars,
+        includedUsageValueDollars,
         extraUsageCostDollars,
         usageRequestCount: 1,
         inputTokens: log.input_tokens,

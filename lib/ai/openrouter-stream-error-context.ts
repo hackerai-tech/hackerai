@@ -8,7 +8,7 @@ import {
   recordOpenRouterStreamErrorContext,
   type OpenRouterStreamErrorContext,
 } from "@/lib/utils/openrouter-stream-error-context";
-import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
+import { isDeepSeekFlashRouteServedModelId } from "@/lib/experiments/paid-deepseek-1017";
 import {
   DEEPSEEK_IMAGE_DOWNLOAD_MARKER,
   MAX_INSPECTED_REJECTION_CHARS,
@@ -81,7 +81,7 @@ function ownValue(value: object, key: string): unknown {
   return descriptor && "value" in descriptor ? descriptor.value : undefined;
 }
 
-/** The exact DeepSeek 1017 in-band 413 that carries the fixed download marker. */
+/** A DeepSeek Flash in-band 413 that carries the fixed download marker. */
 function isDeepSeekImageDownloadErrorPart(error: unknown): boolean {
   if (error === null || typeof error !== "object") return false;
   try {
@@ -114,7 +114,7 @@ export function withOpenRouterStreamErrorContext(
 ): LanguageModel {
   if (typeof model === "string" || model.specificationVersion !== "v3")
     return model;
-  const deepSeek1017 = model.modelId === DEEPSEEK_1017_SLUG;
+  const deepSeekFlash = isDeepSeekFlashRouteServedModelId(model.modelId);
   return wrapLanguageModel({
     model,
     middleware: {
@@ -179,7 +179,7 @@ export function withOpenRouterStreamErrorContext(
                         ? wire?.snapshot()
                         : undefined,
                       // Measured before this part updates the call's history.
-                      deepSeek1017 &&
+                      deepSeekFlash &&
                         isDeepSeekImageDownloadErrorPart(part.error)
                         ? priorNonMetadataPart
                           ? "nonmetadata"
@@ -187,7 +187,7 @@ export function withOpenRouterStreamErrorContext(
                         : undefined,
                     );
                     if (
-                      deepSeek1017 &&
+                      deepSeekFlash &&
                       !jsonEscapeReported &&
                       isOpenRouterJsonEscapeRejection(part.error)
                     ) {
@@ -218,7 +218,7 @@ export function withOpenRouterStreamErrorContext(
                   // Diagnostics must not interfere with forwarding the original part.
                 }
                 // Unknown, unreadable and error parts conservatively count.
-                if (deepSeek1017 && !metadataPart) priorNonMetadataPart = true;
+                if (deepSeekFlash && !metadataPart) priorNonMetadataPart = true;
                 controller.enqueue(part);
               },
             }),

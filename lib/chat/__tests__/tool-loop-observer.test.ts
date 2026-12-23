@@ -1,4 +1,10 @@
-import { ToolLoopObserver } from "../tool-loop-observer";
+import {
+  buildRepeatedToolOutputNotice,
+  MAX_REPEATED_TOOL_OUTPUT_NOTICES,
+  REPEATED_TOOL_OUTPUT_THRESHOLD,
+  RepeatedToolOutputRecovery,
+  ToolLoopObserver,
+} from "../tool-loop-observer";
 
 const tools = new Set([
   "file",
@@ -346,5 +352,103 @@ describe("ToolLoopObserver", () => {
     for (let i = 0; i < 15; i++)
       expect(observer.shouldReport(`reason-${i}`, "halt", 1)).toBe(true);
     expect(observer.shouldReport("last", "halt", 1)).toBe(false);
+  });
+});
+
+describe("RepeatedToolOutputRecovery", () => {
+  const terminalStep = (id: string, command: string, output: string) => ({
+    calls: [
+      { toolCallId: id, toolName: "run_terminal_cmd", input: { command } },
+    ],
+    results: [
+      {
+        toolCallId: id,
+        output: {
+          result: {
+            status: "completed",
+            exitCode: 0,
+            output,
+            session: `sess-${id}`,
+            pid: Number(id.replace(/\D/g, "")) || 1,
+          },
+        },
+      },
+    ],
+  });
+
+  it("nudges at 4 and 8 consecutive varied commands returning the same WAF/403 output, then stops", () => {
+    const recovery = new RepeatedToolOutputRecovery();
+    const wafBody = "HTTP/2 403 Forbidden - Access denied by Cloudflare WAF";
+    for (let i = 1; i <= 12; i++) {
+      const step = terminalStep(
+        `c${i}`,
+        `curl -s https://target/p${i}`,
+        wafBody,
+      );
+      const notice = recovery.observe(step.calls, step.results, {
+        armNotice: true,
+      });
+      if (i === REPEATED_TOOL_OUTPUT_THRESHOLD || i === 8) {
+        expect(notice).toEqual({
+          toolName: "run_terminal_cmd",
+          repeatCount: i,
+        });
+        expect(recovery.getPendingNotice()).toEqual(notice);
+        expect(buildRepeatedToolOutputNotice(notice!)).toContain(
+          "[REPEATED IDENTICAL OUTPUT]",
+        );
+        recovery.recordExposure(notice!);
+      } else if (i === 12) {
+        expect(notice).toEqual({
+          toolName: "run_terminal_cmd",
+          repeatCount: 12,
+        });
+        expect(recovery.getPendingNotice()).toBeUndefined();
+      } else {
+        expect(notice).toBeUndefined();
+      }
+    }
+    expect(MAX_REPEATED_TOOL_OUTPUT_NOTICES).toBe(2);
+  });
+
+  it("ignores empty or trivial outputs and resets when output changes", () => {
+    const recovery = new RepeatedToolOutputRecovery();
+    for (let i = 1; i <= 5; i++) {
+      const step = terminalStep(`e${i}`, `mkdir -p /tmp/d${i}`, "");
+      expect(
+        recovery.observe(step.calls, step.results, { armNotice: true }),
+      ).toBeUndefined();
+    }
+    const body = "HTTP/2 403 Forbidden - Cloudflare challenge";
+    for (let i = 1; i <= 3; i++) {
+      const step = terminalStep(`w${i}`, `curl https://target/${i}`, body);
+      expect(
+        recovery.observe(step.calls, step.results, { armNotice: true }),
+      ).toBeUndefined();
+    }
+    const changed = terminalStep(
+      "ok",
+      "curl https://target/health",
+      "200 OK - healthy response",
+    );
+    expect(
+      recovery.observe(changed.calls, changed.results, { armNotice: true }),
+    ).toBeUndefined();
+    const after = terminalStep("w4", "curl https://target/4", body);
+    expect(
+      recovery.observe(after.calls, after.results, { armNotice: true }),
+    ).toBeUndefined();
+  });
+
+  it("defers arming when another detector already owns the step", () => {
+    const recovery = new RepeatedToolOutputRecovery();
+    const body = "HTTP/2 429 Too Many Requests - Rate limit exceeded";
+    for (let i = 1; i <= 4; i++) {
+      const step = terminalStep(`r${i}`, `curl https://target/a${i}`, body);
+      expect(
+        recovery.observe(step.calls, step.results, { armNotice: false }),
+      ).toBeUndefined();
+    }
+    expect(recovery.getPendingNotice()).toBeUndefined();
   });
 });

@@ -11,6 +11,12 @@ import { useState } from "react";
 import { ChatLayoutListsProvider } from "@/app/contexts/ChatLayoutLists";
 import { MessageSearchDialog } from "../MessageSearchDialog";
 
+let mockDesktop = false;
+jest.mock("@/app/contexts/DesktopWorkflow", () => ({
+  useDesktopWorkflow: () => ({ enabled: mockDesktop }),
+  recordDesktopAction: jest.fn(),
+}));
+
 const mockRouterPush = jest.fn();
 const mockMarkChatNavigationStarted = jest.fn();
 
@@ -73,6 +79,7 @@ const runDebounce = async () => {
 
 describe("MessageSearchDialog", () => {
   beforeEach(() => {
+    mockDesktop = false;
     jest.useFakeTimers();
     (useConvex().query as jest.Mock).mockReset();
     mockRouterPush.mockReset();
@@ -162,6 +169,35 @@ describe("MessageSearchDialog", () => {
 
     expect(mockRouterPush).toHaveBeenCalledWith("/c/chat-destination");
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("selects the matching message with the keyboard, ignoring IME and a pending query change", async () => {
+    mockDesktop = true;
+    (useConvex().query as jest.Mock).mockResolvedValue({
+      page: [
+        makeSearchResult("first", "demo"),
+        { ...makeSearchResult("m#2", "demo"), chat_id: "second" },
+      ],
+      isDone: true,
+      continueCursor: "",
+    });
+    render(<MessageSearchDialog isOpen onClose={jest.fn()} />);
+    const field = screen.getByRole("combobox");
+    fireEvent.change(field, { target: { value: "demo" } });
+    await runDebounce();
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+    expect(screen.getAllByRole("option")[1]).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+    fireEvent.change(field, { target: { value: "next" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(mockRouterPush).not.toHaveBeenCalled();
+    await runDebounce();
+    fireEvent.keyDown(field, { key: "ArrowUp" });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(mockRouterPush).toHaveBeenCalledWith("/c/second#message=m%232");
   });
 
   it("keeps a clipped search excerpt from splitting an emoji", async () => {

@@ -583,6 +583,81 @@ describe("client analytics", () => {
     );
   });
 
+  it("queues immediate recovery funnel events until the identified client is ready", () => {
+    mockPostHog.__loaded = false;
+
+    expect(
+      captureQueuedAuthenticatedEvent({
+        event: "checkout_auth_immediate_clicked",
+        properties: {
+          surface: "pricing_dialog",
+          requested_plan: "pro-monthly-plan",
+        },
+        dedupeKey: "i.synthetic_attempt",
+        sendInstantly: true,
+      }),
+    ).toBe(true);
+    expect(mockCapture).not.toHaveBeenCalled();
+
+    mockPostHog.__loaded = true;
+    expect(flushPendingAuthenticatedEvents("user_123")).toBe(true);
+    expect(mockCapture).toHaveBeenCalledWith(
+      "checkout_auth_immediate_clicked",
+      {
+        surface: "pricing_dialog",
+        requested_plan: "pro-monthly-plan",
+      },
+      {
+        uuid: expect.stringMatching(/^[0-9a-f-]{36}$/i),
+        send_instantly: true,
+      },
+    );
+  });
+
+  it("rejects a caller-bound event after analytics consent is denied", () => {
+    mockPostHog.__loaded = false;
+    setAuthenticatedAnalyticsUserId(null);
+
+    expect(
+      captureQueuedAuthenticatedEvent({
+        event: "checkout_auth_immediate_shown",
+        properties: { surface: "chat_notice" },
+        dedupeKey: "i.early_attempt",
+        userId: "user_early",
+      }),
+    ).toBe(false);
+    expect(mockCapture).not.toHaveBeenCalled();
+  });
+
+  it("rejects a caller-bound event for a different committed owner", () => {
+    expect(
+      captureQueuedAuthenticatedEvent({
+        event: "checkout_auth_immediate_shown",
+        properties: { surface: "chat_notice" },
+        dedupeKey: "i.mismatched_attempt",
+        userId: "user_other",
+      }),
+    ).toBe(false);
+    expect(mockCapture).not.toHaveBeenCalled();
+  });
+
+  it("keeps a confirmed owner identified across repeated provider updates", () => {
+    setAuthenticatedAnalyticsUserId("user_123");
+
+    expect(
+      captureQueuedAuthenticatedEvent({
+        event: "checkout_auth_immediate_shown",
+        properties: { surface: "chat_notice" },
+        dedupeKey: "i.repeated_provider_update",
+      }),
+    ).toBe(true);
+    expect(mockCapture).toHaveBeenCalledWith(
+      "checkout_auth_immediate_shown",
+      { surface: "chat_notice" },
+      { uuid: expect.stringMatching(/^[0-9a-f-]{36}$/i) },
+    );
+  });
+
   it("discards queued feedback across logout and identity changes", () => {
     mockPostHog.__loaded = false;
     setAuthenticatedAnalyticsUserId("user_a");

@@ -27,6 +27,11 @@ import {
   isThisMonth,
 } from "date-fns";
 import { useGlobalStateActions } from "../contexts/GlobalState";
+import {
+  recordDesktopAction,
+  useDesktopWorkflow,
+} from "../contexts/DesktopWorkflow";
+import { getSourceMessageHref } from "@/lib/findings/source-message";
 import { useSharedChatList } from "../contexts/ChatLayoutLists";
 import { useOptionalChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -57,6 +62,14 @@ interface MessageSearchDialogProps {
 type DateCategory =
   "Today" | "Yesterday" | "Previous 7 Days" | "Previous 30 Days" | "Older";
 
+const categories: DateCategory[] = [
+  "Today",
+  "Yesterday",
+  "Previous 7 Days",
+  "Previous 30 Days",
+  "Older",
+];
+
 const resolveNextCursor = (result: {
   isDone: boolean;
   continueCursor?: string | null;
@@ -67,6 +80,9 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
   onClose,
 }) => {
   const { user } = useAuth();
+  const { enabled } = useDesktopWorkflow();
+  const resultsId = React.useId();
+  const [activeIndex, setActiveIndex] = useState(0);
   const router = useRouter();
   const convex = useConvex();
   const {
@@ -118,9 +134,35 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
     return "Older";
   };
 
-  const getChatsByCategory = (category: DateCategory) => {
-    return chats.filter((chat) => getChatDateCategory(chat) === category);
-  };
+  const groups =
+    !isOpen || trimmedDebouncedQuery
+      ? []
+      : categories.map((category) => ({
+          category,
+          chats: chats.filter((chat) => getChatDateCategory(chat) === category),
+        }));
+  // Match the visual order, including the date groups in the empty-query state.
+  const recent =
+    enabled && !trimmedDebouncedQuery
+      ? groups.flatMap((group) => group.chats)
+      : [];
+  const count =
+    !enabled || searchQuery.trim() !== trimmedDebouncedQuery || isSearching
+      ? 0
+      : trimmedDebouncedQuery
+        ? allResults.length
+        : recent.length;
+  const selected = count ? Math.min(activeIndex, count - 1) : -1;
+  const optionId = (index: number) => resultsId + "-option-" + index;
+  const optionProps = (index: number) =>
+    enabled
+      ? {
+          id: optionId(index),
+          role: "option",
+          "aria-selected": index === selected,
+          onMouseMove: () => setActiveIndex(index),
+        }
+      : {};
 
   // Debounce search query
   useEffect(() => {
@@ -135,6 +177,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
   // when the always-mounted sidebar header renders again.
   useEffect(() => {
     if (isOpen) return;
+    setActiveIndex(0);
     setSearchQuery("");
     setDebouncedQuery("");
   }, [isOpen]);
@@ -316,7 +359,28 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
     chatsLoaderEl,
   ]);
 
-  const handleChatClick = (chatId: string, chatTitle?: string) => {
+  const handleChatClick = (
+    chatId: string,
+    chatTitle?: string,
+    messageId?: string,
+  ) => {
+    // App Router hash-only pushes do not fire hashchange. Keep this task's
+    // live state and explicitly notify the existing source-message navigator.
+    if (
+      enabled &&
+      messageId &&
+      window.location.pathname === "/c/" + encodeURIComponent(chatId)
+    ) {
+      window.history.pushState(
+        null,
+        "",
+        getSourceMessageHref(chatId, messageId),
+      );
+      window.dispatchEvent(new Event("hashchange"));
+      recordDesktopAction("search_result");
+      onClose();
+      return;
+    }
     // Keep the split panel open when the destination chat also remembers it open.
     if (!hasOpenChatComputerSidebarState(chatId, user?.id)) {
       closeSidebar({ preserveForChat: true });
@@ -336,8 +400,46 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
     } else {
       markChatNavigationStarted();
     }
-    router.push(`/c/${chatId}`);
+    const href =
+      enabled && messageId
+        ? getSourceMessageHref(chatId, messageId)
+        : "/c/" + encodeURIComponent(chatId);
+    if (enabled) recordDesktopAction("search_result");
+    router.push(href);
     onClose();
+  };
+
+  const openResult = (result: MessageSearchResult) =>
+    handleChatClick(
+      result.chat_id,
+      result.chat_title,
+      result.match_type === "title" ? undefined : result.id,
+    );
+
+  const onSearchKey = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (
+      selected < 0 ||
+      event.nativeEvent.isComposing ||
+      event.keyCode === 229 ||
+      event.ctrlKey ||
+      event.altKey ||
+      event.metaKey ||
+      event.shiftKey
+    )
+      return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (trimmedDebouncedQuery) openResult(allResults[selected]);
+      else handleChatClick(recent[selected].id, recent[selected].title);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const next =
+        (selected + (event.key === "ArrowDown" ? 1 : -1) + count) % count;
+      setActiveIndex(next);
+      document
+        .getElementById(optionId(next))
+        ?.scrollIntoView?.({ block: "nearest" });
+    }
   };
 
   // During text composition, Escape belongs to the input method.
@@ -419,13 +521,22 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
               <Search size={20} className="text-muted-foreground shrink-0" />
               <Input
                 placeholder="Search messages..."
+                aria-label="Search messages"
+                role={enabled ? "combobox" : undefined}
+                aria-controls={enabled ? resultsId : undefined}
+                aria-expanded={enabled ? true : undefined}
+                aria-activedescendant={
+                  selected >= 0 ? optionId(selected) : undefined
+                }
+                onKeyDown={enabled ? onSearchKey : undefined}
                 value={searchQuery}
                 maxLength={MAX_MESSAGE_SEARCH_QUERY_LENGTH}
-                onChange={(e) =>
+                onChange={(e) => {
+                  setActiveIndex(0);
                   setSearchQuery(
                     e.target.value.slice(0, MAX_MESSAGE_SEARCH_QUERY_LENGTH),
-                  )
-                }
+                  );
+                }}
                 className="border-0 bg-transparent focus-visible:ring-0 focus-visible:ring-offset-0 text-base placeholder:text-muted-foreground"
                 autoFocus
               />
@@ -442,7 +553,12 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
         </DialogHeader>
 
         <div className="flex-1 overflow-hidden">
-          <div className="h-full overflow-y-auto">
+          <div
+            id={resultsId}
+            role={enabled ? "listbox" : undefined}
+            aria-label={enabled ? "Tasks" : undefined}
+            className="h-full overflow-y-auto"
+          >
             {!trimmedDebouncedQuery ? (
               chats.length === 0 ? (
                 <div className="flex items-center justify-center py-12 text-muted-foreground">
@@ -459,17 +575,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
                 </div>
               ) : (
                 <div className="py-2">
-                  {(
-                    [
-                      "Today",
-                      "Yesterday",
-                      "Previous 7 Days",
-                      "Previous 30 Days",
-                      "Older",
-                    ] as DateCategory[]
-                  ).map((category) => {
-                    const categoryChats = getChatsByCategory(category);
-
+                  {groups.map(({ category, chats: categoryChats }) => {
                     if (categoryChats.length === 0) return null;
 
                     return (
@@ -480,7 +586,8 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
                         {categoryChats.map((chat) => (
                           <div
                             key={chat.id}
-                            className="px-6 py-3 hover:bg-muted/50 cursor-pointer transition-colors border-b border-border/50 last:border-b-0"
+                            {...optionProps(recent.indexOf(chat))}
+                            className="px-6 py-3 hover:bg-muted/50 aria-selected:bg-accent cursor-pointer transition-colors border-b border-border/50 last:border-b-0"
                             onClick={() => handleChatClick(chat.id, chat.title)}
                           >
                             <div className="flex items-center gap-3">
@@ -561,10 +668,9 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
                 {allResults.map((message, index) => (
                   <div
                     key={`${message.id}-${index}`}
-                    className="px-6 py-3 hover:bg-muted/50 cursor-pointer transition-colors border-b border-border/50 last:border-b-0"
-                    onClick={() =>
-                      handleChatClick(message.chat_id, message.chat_title)
-                    }
+                    {...optionProps(index)}
+                    className="px-6 py-3 hover:bg-muted/50 aria-selected:bg-accent cursor-pointer transition-colors border-b border-border/50 last:border-b-0"
+                    onClick={() => openResult(message)}
                   >
                     <div className="flex items-start justify-between gap-3 mb-2">
                       <div className="flex items-center gap-3 min-w-0">

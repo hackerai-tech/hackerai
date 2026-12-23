@@ -20,6 +20,7 @@ import {
   saveTruncatedOutput,
 } from "../terminal-output-saver";
 
+const MB = 1024 * 1024;
 const CHAT_ID = "chat_123";
 const CHAT_KEY = createHash("sha256")
   .update(CHAT_ID)
@@ -279,7 +280,7 @@ describe("saveFullOutputToFile", () => {
     );
 
     expect(savedPath).toBe(
-      `/home/user/terminal_full_output/chat-${CHAT_KEY}/2026-07-16_15-30-45_123Z.txt`,
+      `/home/user/terminal_full_output/chat-${CHAT_KEY}/2026-07-16_15-30-45_123Z_11b.txt`,
     );
     expect(sandbox.commands.run).toHaveBeenCalledWith(
       `mkdir -p /home/user/terminal_full_output/chat-${CHAT_KEY}`,
@@ -819,7 +820,7 @@ describe("saveFullOutputToFile", () => {
     const savedPath = await saveFullOutputToFile(sandbox as any, "full output");
 
     expect(savedPath).toBe(
-      "/home/user/terminal_full_output/chat-unscoped/2026-07-16_15-30-45_123Z.txt",
+      "/home/user/terminal_full_output/chat-unscoped/2026-07-16_15-30-45_123Z_11b.txt",
     );
     expect(sandbox.commands.run).toHaveBeenCalledWith(
       "mkdir -p /home/user/terminal_full_output/chat-unscoped",
@@ -946,35 +947,66 @@ describe("saveFullOutputToFile", () => {
     },
   );
 
-  it("removes saved outputs beyond the per-chat retention limit", async () => {
-    jest.useFakeTimers().setSystemTime(new Date("2026-07-16T15:30:45.123Z"));
-    const listedFiles = [
-      ...Array.from(
+  it.each([
+    {
+      label: "the oldest files beyond the count limit",
+      sizes: Array.from(
         { length: MAX_SAVED_TERMINAL_OUTPUT_FILES + 2 },
-        (_, index) => ({
-          name: `2026-07-${String(index + 1).padStart(2, "0")}_00-00-00_000Z.txt`,
-        }),
+        () => 10,
       ),
-      { name: "2026-07-16_15-30-45_123Z.txt" },
-    ];
-    const sandbox = createSandbox({ listedFiles });
+      removed: [101, 102],
+    },
+    {
+      label: "everything older once the size limit is reached",
+      // 20 + 20 MB fit, 15 MB does not, and the small older one goes with it.
+      sizes: [20 * MB, 20 * MB, 15 * MB, 10],
+      removed: [3, 4],
+    },
+    {
+      label: "nothing newer than a single file over the size limit",
+      sizes: [60 * MB, 10],
+      removed: [2],
+    },
+    {
+      label: "files saved before names carried a size, as before",
+      sizes: Array.from({ length: 12 }, () => undefined),
+      removed: [11, 12],
+    },
+  ])("removes $label", async ({ sizes, removed }) => {
+    // Index 1 is the newest file. List them shuffled, as a directory can be.
+    const names = sizes.map((size, index) => {
+      const day = new Date(Date.UTC(2026, 6, 16) - index * 86_400_000);
+      const stamp = `${day.toISOString().slice(0, 10)}_00-00-00_000Z`;
+      return size === undefined ? `${stamp}.txt` : `${stamp}_${size}b.txt`;
+    });
+    const sandbox = createSandbox({
+      listedFiles: names.toReversed().map((name) => ({ name })),
+    });
 
     await saveFullOutputToFile(sandbox as any, "full output", CHAT_ID);
 
-    expect(sandbox.files.remove).toHaveBeenCalledTimes(3);
-    expect(sandbox.files.remove).toHaveBeenNthCalledWith(
-      1,
-      `/home/user/terminal_full_output/chat-${CHAT_KEY}/2026-07-03_00-00-00_000Z.txt`,
+    expect(sandbox.files.remove.mock.calls).toEqual(
+      removed.map((position) => [
+        `/home/user/terminal_full_output/chat-${CHAT_KEY}/${names[position - 1]}`,
+      ]),
     );
-    expect(sandbox.files.remove).toHaveBeenNthCalledWith(
-      2,
-      `/home/user/terminal_full_output/chat-${CHAT_KEY}/2026-07-02_00-00-00_000Z.txt`,
+  });
+
+  it("keeps the file it just saved when newer overlapping saves fill the size limit", async () => {
+    const newer = [3, 2, 1].map(
+      (day) => `2099-01-0${day}_00-00-00_000Z_${20 * MB}b.txt`,
     );
-    expect(sandbox.files.remove).toHaveBeenNthCalledWith(
-      3,
-      `/home/user/terminal_full_output/chat-${CHAT_KEY}/2026-07-01_00-00-00_000Z.txt`,
+    const sandbox = createSandbox();
+    const written = sandbox.files.write.mock.calls as unknown as string[][];
+    sandbox.files.list.mockImplementation(async () =>
+      [written[0][0].split("/").at(-1)!, ...newer].map((name) => ({ name })),
     );
-    jest.useRealTimers();
+
+    await saveFullOutputToFile(sandbox as any, "full output", CHAT_ID);
+
+    expect(sandbox.files.remove.mock.calls).toEqual([
+      [`/home/user/terminal_full_output/chat-${CHAT_KEY}/${newer[2]}`],
+    ]);
   });
 
   it("still returns the saved path when retention cleanup fails", async () => {

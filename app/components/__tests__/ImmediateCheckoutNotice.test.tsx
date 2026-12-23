@@ -6,6 +6,7 @@ import { SWRConfig } from "swr";
 import type { SubscriptionCancellationStatus } from "@/lib/billing/api-types";
 
 const mockCapture = jest.fn<(...args: unknown[]) => void>();
+const mockQueued = jest.fn();
 const mockGetImmediate = jest.fn<() => Promise<unknown>>();
 const mockHandleUpgrade =
   jest.fn<(...args: unknown[]) => Promise<Record<string, unknown>>>();
@@ -29,6 +30,16 @@ jest.mock("@/lib/actions/checkout-auth-recovery", () => ({
 }));
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: (...args: unknown[]) => mockCapture(...args),
+  captureQueuedAuthenticatedEvent: (args: {
+    event: string;
+    properties: Record<string, unknown>;
+    dedupeKey: string;
+    userId?: string;
+    sendInstantly?: boolean;
+  }) => {
+    mockQueued(args);
+    return mockCapture(args.event, args.properties);
+  },
 }));
 jest.mock("@/app/hooks/useTauri", () => ({
   isTauriEnvironment: () => mockTauri,
@@ -175,6 +186,31 @@ describe("ImmediateCheckoutNotice", () => {
     ]);
     expect(events("checkout_auth_immediate_clicked")).toEqual([
       ["checkout_auth_immediate_clicked", props],
+    ]);
+    expect(mockQueued.mock.calls.map(([args]) => args)).toEqual([
+      {
+        event: "checkout_auth_immediate_return",
+        properties: {
+          "$feature/checkout-auth-immediate": "test",
+          variant: "test",
+          ...props,
+        },
+        dedupeKey: `chat_notice:${offer.attempt}`,
+        userId: mockAuth.user?.id,
+      },
+      {
+        event: "checkout_auth_immediate_shown",
+        properties: props,
+        dedupeKey: `chat_notice:${offer.attempt}`,
+        userId: mockAuth.user?.id,
+      },
+      {
+        event: "checkout_auth_immediate_clicked",
+        properties: props,
+        dedupeKey: `chat_notice:${offer.attempt}`,
+        sendInstantly: true,
+        userId: mockAuth.user?.id,
+      },
     ]);
     expect(JSON.stringify(mockCapture.mock.calls)).not.toContain(
       "synthetic_attempt",

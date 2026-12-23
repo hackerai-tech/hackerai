@@ -1,5 +1,8 @@
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+  DEEPSEEK_FLASH_LEGACY_MODEL_KEY,
+} from "@/lib/experiments/paid-deepseek-1017";
 import {
   ERGO_1_CANONICAL_SLUG,
   ERGO_1_SLUG,
@@ -14,17 +17,18 @@ import type { SelectedModel, SubscriptionTier } from "@/types";
  * 1. the same model, skipping the upstream that failed (or on a fresh
  *    OpenRouter session when the upstream is unknown);
  * 2. Ergo (any ZDR OpenRouter provider) for text, or Grok 4.6 on Bedrock
- *    when the request has images or PDFs (the Max text/vision split);
+ *    when the request has images or PDFs;
  * 3. Grok 4.6 on Bedrock when a text Ergo leg fails.
  *
  * Paid recovery never uses GLM 5.3 or GLM 5.3 Flash; free recovery keeps its
- * chains. A paid, non-Max run pays at most DeepSeek 1017's rates for an
+ * chains. A paid, non-Max run pays at most the canonical DeepSeek Flash rates for an
  * Ergo or Bedrock recovery step it did not pick.
  */
 
 /** Keys that only paid routes select. */
 const PAID_ONLY_DEEPSEEK_MODEL_KEYS: ReadonlySet<string> = new Set([
-  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+  DEEPSEEK_FLASH_LEGACY_MODEL_KEY,
   "model-deepseek-v4-flash-vision-pro",
 ]);
 
@@ -42,7 +46,7 @@ export const GLM_RECOVERY_MODEL_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Recovery models priced above DeepSeek 1017, by registry key and by the
+ * Recovery models priced above the canonical DeepSeek Flash rate card, by registry key and by the
  * OpenRouter id a subagent step records.
  */
 const PAID_RATE_CAPPED_RECOVERY_MODEL_IDS: ReadonlySet<string> = new Set([
@@ -128,7 +132,7 @@ export type ModelBillingRateCap = {
 };
 
 /**
- * A paid, non-Max run pays at most DeepSeek 1017's rates for a recovery step
+ * A paid, non-Max run pays at most the canonical DeepSeek Flash rates for a recovery step
  * served by Ergo or Grok 4.6, unless that model is the route the run selected.
  */
 export const getPaidRecoveryBillingRateCap = ({
@@ -145,7 +149,7 @@ export const getPaidRecoveryBillingRateCap = ({
   selectedModelOverride !== "hackerai-max" &&
   !PAID_RATE_CAPPED_RECOVERY_MODEL_IDS.has(routeModel)
     ? {
-        rateModel: DEEPSEEK_1017_MODEL_KEY,
+        rateModel: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
         appliesTo: PAID_RATE_CAPPED_RECOVERY_MODEL_IDS,
       }
     : undefined;

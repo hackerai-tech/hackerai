@@ -66,6 +66,12 @@ describe("useSourceMessageNavigation", () => {
     });
     expect(requestAnimationFrame).toHaveBeenCalledTimes(2);
 
+    // Choosing the same result after scrolling away must reveal it again.
+    act(() => {
+      window.dispatchEvent(new Event("hashchange"));
+    });
+    expect(scrollIntoView).toHaveBeenCalledTimes(2);
+
     window.removeEventListener(STICKY_BOTTOM_ESCAPE_EVENT, escapeStickyBottom);
   });
 

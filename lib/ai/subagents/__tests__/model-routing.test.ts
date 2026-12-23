@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@jest/globals";
 import { myProvider, supportsMultimodalToolResults } from "@/lib/ai/providers";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { calculateRawModelUsageCostDollars } from "@/lib/rate-limit/token-bucket";
 
 import {
@@ -78,15 +78,15 @@ describe("subagent model routing", () => {
   it("preserves parent tier overrides for Fast, Pro, Auto, and non-low Max children", () => {
     expect(
       resolveInitialSubagentModel({
-        parentModel: DEEPSEEK_1017_MODEL_KEY,
+        parentModel: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
         parentSelectedModel: "hackerai-fast",
         subscription: "pro",
         complexity: "low",
       }),
-    ).toBe(DEEPSEEK_1017_MODEL_KEY);
+    ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
     expect(
       resolveInitialSubagentModelOverride({
-        parentModel: DEEPSEEK_1017_MODEL_KEY,
+        parentModel: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
         parentSelectedModel: "hackerai-fast",
         subscription: "pro",
         complexity: "low",
@@ -94,7 +94,7 @@ describe("subagent model routing", () => {
     ).toBe("hackerai-fast");
     expect(
       resolveInitialSubagentModelOverride({
-        parentModel: DEEPSEEK_1017_MODEL_KEY,
+        parentModel: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
         parentSelectedModel: "hackerai-pro",
         subscription: "pro",
         complexity: "medium",
@@ -139,7 +139,7 @@ describe("subagent model routing", () => {
   it("executes the paid fallback on V4.1 with matching cached-token pricing", () => {
     const model = resolveSubagentTextModel("pro");
     expect(myProvider.languageModel(model).modelId).toBe(
-      "deepseek/deepseek-v4.1-flash-1017",
+      "deepseek/deepseek-v4.1-flash-1214",
     );
     expect(
       calculateRawModelUsageCostDollars({

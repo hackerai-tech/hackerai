@@ -32,6 +32,7 @@ import {
 } from "./sandbox-file-errors";
 import {
   buildPosixCurlUploadCommand,
+  wrapDesktopPosixUpload,
   isDesktopUploadHttp,
   type DesktopUploadHttp,
   getUploadFailureDiagnostics,
@@ -641,9 +642,14 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
     mediaType,
     { signedContentLength },
   );
+  const program = `${uploadCommand}; status=$?; printf '\\n${SANDBOX_UPLOAD_STATUS_MARKER}%s\\n' "$status"; exit 0`;
   try {
     result = await sandbox.commands.run(
-      `${uploadCommand}; status=$?; printf '\\n${SANDBOX_UPLOAD_STATUS_MARKER}%s\\n' "$status"; exit 0`,
+      sandboxType === "desktop" &&
+        isCentrifugoSandbox(sandbox) &&
+        !sandbox.isWindows()
+        ? wrapDesktopPosixUpload(program)
+        : program,
       {
         ...buildSandboxCommandOptions(sandbox),
         timeoutMs: SANDBOX_UPLOAD_TIMEOUT_MS,

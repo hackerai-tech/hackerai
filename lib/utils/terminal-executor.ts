@@ -53,12 +53,20 @@ export const createTerminalHandler = (
     maxTokens?: number;
     timeoutSeconds?: number;
     onTimeout?: () => void;
+    /** Called once when the output passes the default limit. */
+    onLargeOutput?: () => void;
   } = {},
 ) => {
-  const { maxTokens = STREAM_MAX_TOKENS, timeoutSeconds, onTimeout } = options;
+  const {
+    maxTokens = STREAM_MAX_TOKENS,
+    timeoutSeconds,
+    onTimeout,
+    onLargeOutput,
+  } = options;
 
   let totalTokens = 0;
   let truncated = false;
+  let largeOutputReported = false;
   let timedOut = false;
   // Use chunks array instead of string concatenation to avoid
   // creating increasingly large intermediate strings on each append
@@ -74,6 +82,12 @@ export const createTerminalHandler = (
       onTimeout();
     }, timeoutSeconds * 1000);
   }
+
+  const reportLargeOutput = () => {
+    if (largeOutputReported) return;
+    largeOutputReported = true;
+    onLargeOutput?.();
+  };
 
   const handleOutput = async (output: string) => {
     // Once the caller has timed out, ignore late output. Some sandbox command
@@ -98,6 +112,11 @@ export const createTerminalHandler = (
 
     const preview = sliceHead(output, MAX_TOKENIZER_INPUT_CHARS);
     const tokens = safeCountTokens(preview);
+    if (
+      preview.length < output.length ||
+      totalTokens + tokens > STREAM_MAX_TOKENS
+    )
+      reportLargeOutput();
     if (preview.length < output.length || totalTokens + tokens > maxTokens) {
       truncated = true;
 
@@ -128,7 +147,11 @@ export const createTerminalHandler = (
     stderr: (output: string) => void handleOutput(output),
     getResult: (
       pid?: number,
-      opts?: { timeoutMessage?: string },
+      opts?: {
+        timeoutMessage?: string;
+        maxTokens?: number;
+        collapseRepeatedLines?: boolean;
+      },
     ): TerminalResult => {
       const timeoutMsg = timedOut
         ? (opts?.timeoutMessage ?? TIMEOUT_MESSAGE(timeoutSeconds || 0, pid))
@@ -138,7 +161,10 @@ export const createTerminalHandler = (
         finalOutput += timeoutMsg;
       }
 
-      const truncatedResult = truncateTerminalOutput(finalOutput);
+      const truncatedResult = truncateTerminalOutput(finalOutput, {
+        maxTokens: opts?.maxTokens ?? maxTokens,
+        collapseRepeatedLines: opts?.collapseRepeatedLines,
+      });
       return {
         output: truncatedResult.output,
       };
@@ -160,10 +186,53 @@ export const createTerminalHandler = (
   };
 };
 
+const MIN_REPEATED_LINES_TO_COLLAPSE = 4;
+
+/**
+ * Collapses runs of >= 4 consecutive identical non-empty lines so noisy scanner
+ * or WAF error floods do not crowd out useful head/tail output in model context.
+ * Full verbatim output remains untouched in `handler.getFullOutput()`.
+ */
+export function collapseRepeatedOutputLines(output: string): string {
+  if (!output.includes("\n")) return output;
+  const lines = output.split("\n");
+  if (lines.length < MIN_REPEATED_LINES_TO_COLLAPSE) return output;
+
+  const out: string[] = [];
+  let changed = false;
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.trim().length === 0) {
+      out.push(line);
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    while (j < lines.length && lines[j] === line) j++;
+    const runLength = j - i;
+    if (runLength >= MIN_REPEATED_LINES_TO_COLLAPSE) {
+      out.push(line);
+      out.push(
+        `[... repeated ${runLength - 1} more identical lines omitted ...]`,
+      );
+      changed = true;
+    } else {
+      for (let k = i; k < j; k++) out.push(lines[k]);
+    }
+    i = j;
+  }
+  return changed ? out.join("\n") : output;
+}
+
 /**
  * Truncates terminal output to fit within token limits
  */
-export function truncateTerminalOutput(output: string): TerminalResult {
+export function truncateTerminalOutput(
+  output: string,
+  options?: { maxTokens?: number; collapseRepeatedLines?: boolean },
+): TerminalResult {
+  const maxTokens = options?.maxTokens ?? TOOL_DEFAULT_MAX_TOKENS;
   // Preserve the same 25% head / 75% tail policy before expensive BPE work.
   // The marker makes this character bound explicit even for highly compressible output.
   let preview = output;
@@ -176,8 +245,11 @@ export function truncateTerminalOutput(output: string): TerminalResult {
       TRUNCATION_MESSAGE +
       sliceTail(output, tailChars);
   }
-  if (safeCountTokens(preview) <= TOOL_DEFAULT_MAX_TOKENS) {
+  if (options?.collapseRepeatedLines) {
+    preview = collapseRepeatedOutputLines(preview);
+  }
+  if (safeCountTokens(preview) <= maxTokens) {
     return { output: preview };
   }
-  return { output: truncateContent(preview) };
+  return { output: truncateContent(preview, TRUNCATION_MESSAGE, maxTokens) };
 }

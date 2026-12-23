@@ -14,6 +14,11 @@ import Loading from "@/components/ui/loading";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useCompactTaskSidebar } from "@/hooks/use-workspace-layout";
 import { useGlobalState } from "../contexts/GlobalState";
+import { DesktopHistory } from "./DesktopHistory";
+import {
+  DesktopWorkflowProvider,
+  useDesktopWorkflow,
+} from "../contexts/DesktopWorkflow";
 import { ChatLayoutListsProvider } from "../contexts/ChatLayoutLists";
 import { FindingsListProvider } from "../contexts/FindingsList";
 import { useOptionalChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
@@ -75,9 +80,11 @@ export function ChatLayout({
 }) {
   return (
     <ConvexErrorBoundary diagnosticScope="chat_layout">
-      <ChatLayoutContent persistChatRoute={persistChatRoute}>
-        {children}
-      </ChatLayoutContent>
+      <DesktopWorkflowProvider>
+        <ChatLayoutContent persistChatRoute={persistChatRoute}>
+          {children}
+        </ChatLayoutContent>
+      </DesktopWorkflowProvider>
     </ConvexErrorBoundary>
   );
 }
@@ -89,6 +96,7 @@ function ChatLayoutContent({
   children: React.ReactNode;
   persistChatRoute?: boolean;
 }) {
+  const { enabled: desktopWorkflow } = useDesktopWorkflow();
   const isMobile = useIsMobile();
   const pathname = usePathname();
   const compactTaskSidebar = useCompactTaskSidebar();
@@ -304,6 +312,7 @@ function ChatLayoutContent({
         projectListData={projectListData}
       >
         <div className="flex min-h-0 flex-1 w-full overflow-hidden">
+          {desktopWorkflow && <DesktopHistory />}
           <KeyboardShortcuts
             onToggleMobileSidebar={() => setChatSidebarOpen(!chatSidebarOpen)}
           />

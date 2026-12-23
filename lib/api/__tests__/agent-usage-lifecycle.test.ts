@@ -395,3 +395,70 @@ it("keeps the Trigger compute share in step receipts so a fallback cannot count 
     }),
   );
 });
+
+it("settles canonical-billed DeepSeek at canonical points while recording actual provider COGS in checkpoints, ledger, and PostHog", async () => {
+  const canonicalModel = "model-deepseek-v4.1-flash-1017-pro";
+  const run = setup();
+  // 1M uncached input + 500K output => $0.90 canonical base ($1.08 included credits at 1.2x),
+  // while Morph wholesale invoice is $0.25 (+ $0.10 Trigger/E2B non-model = $0.35 incurred).
+  run.tracker.accumulateStep(
+    { inputTokens: 1_000_000, outputTokens: 500_000, raw: { cost: 0.25 } },
+    canonicalModel,
+  );
+  const canonicalPoints = billableCostDollarsToPoints(1.0);
+  await run.afterStep({
+    model: canonicalModel,
+    currentCostDollars: run.tracker.computeCostDollars(canonicalModel) + 0.1,
+    sandboxCostDollars: 0.05,
+    triggerRunCostDollars: 0.05,
+    force: true,
+  });
+
+  // Mid-run wallet deduction uses canonical rate ($1.00 -> 12,000 pts),
+  // while Redis checkpoint records actual incurred serving cost ($0.35).
+  expect(jest.mocked(deductUsageDelta)).toHaveBeenCalledWith(
+    "owner",
+    "pro",
+    canonicalPoints,
+    undefined,
+    undefined,
+    run.tracker.usageSettlementId,
+    1,
+  );
+  expect(save).toHaveBeenLastCalledWith(
+    "run_test",
+    expect.objectContaining({
+      phase: "step",
+      costDollars: expect.closeTo(0.35, 8),
+      modelCostDollars: expect.closeTo(0.25, 8),
+      nonModelCostDollars: expect.closeTo(0.1, 8),
+    }),
+  );
+
+  run.tracker.nonModelCost = 0.1;
+  await run.finish();
+
+  // Final deductUsage settles canonical $1.00 base, while logUsageRecord and
+  // PostHog hackerai-usage_cost record actual incurred COGS ($0.35) and true margin.
+  expect(jest.mocked(deductUsage).mock.calls[0][6]).toBeCloseTo(1.0, 8);
+  expect(logUsageRecord).toHaveBeenCalledWith(
+    expect.objectContaining({
+      costDollars: expect.closeTo(0.35, 8),
+      modelCostDollars: expect.closeTo(0.25, 8),
+      nonModelCostDollars: expect.closeTo(0.1, 8),
+      includedCostDollars: expect.closeTo(0.35, 8),
+      includedPointsDeducted: canonicalPoints,
+    }),
+  );
+  const costEvent = run.events("hackerai-usage_cost")[0]?.properties;
+  expect(costEvent).toMatchObject({
+    cost_dollars: expect.closeTo(0.35, 8),
+    model_cost_dollars: expect.closeTo(0.25, 8),
+    billed_cost_dollars: expect.closeTo(1.0, 8),
+    billed_model_cost_dollars: expect.closeTo(0.9, 8),
+    included_usage_value_dollars: expect.closeTo(1.2, 8),
+    covered_usage_cost_dollars: expect.closeTo(0.35, 8),
+    covered_usage_contribution_dollars: expect.closeTo(0.85, 8),
+    covered_usage_margin_ratio: expect.closeTo(0.85 / 1.2, 8),
+  });
+});

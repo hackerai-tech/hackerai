@@ -8,7 +8,7 @@ import {
 import { evaluateFlashRouting } from "../flash-routing";
 
 it.each([false, true])(
-  "keeps Free Agent on DeepSeek 1017 without a routing flag lookup (PDF=%s)",
+  "keeps Free Agent on DeepSeek 1214 without a routing flag lookup (PDF=%s)",
   async (hasPdf) => {
     const posthog = {
       evaluateFlags: jest.fn(),
@@ -29,7 +29,7 @@ it.each([false, true])(
 
     expect(
       myProvider.languageModel(assignment?.modelKey ?? baseline).modelId,
-    ).toBe("deepseek/deepseek-v4.1-flash-1017");
+    ).toBe("deepseek/deepseek-v4.1-flash-1214");
     expect(assignment).toBeUndefined();
     expect(posthog.getFeatureFlagResult).not.toHaveBeenCalled();
     expect(posthog.evaluateFlags).not.toHaveBeenCalled();

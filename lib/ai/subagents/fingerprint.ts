@@ -12,12 +12,14 @@ export const createAgentFingerprint = ({
   task,
   successCriteria,
   skills,
+  dependencyIds,
 }: {
   profile: SubagentProfile;
   name: string;
   task: string;
   successCriteria: string[];
   skills: string[];
+  dependencyIds: string[];
 }): string => {
   const canonical = JSON.stringify({
     profile,
@@ -25,6 +27,10 @@ export const createAgentFingerprint = ({
     task: normalize(task),
     successCriteria: successCriteria.map(normalize),
     skills: skills.map(normalize).sort(),
+    // Preserve fingerprints already stored for dependency-free tasks.
+    ...(dependencyIds.length > 0 && {
+      dependencyIds: dependencyIds.map(normalize).sort(),
+    }),
   });
   return createHash("sha256").update(canonical).digest("hex");
 };

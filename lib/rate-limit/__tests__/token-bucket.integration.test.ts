@@ -816,6 +816,87 @@ describe("token-bucket async functions", () => {
         expect(error.cause).toContain("extra usage balance is empty");
       }
     });
+
+    it("fails closed instead of converting an invalid reservation to a free request", async () => {
+      const { checkTokenBucketLimit } = getIsolatedModule();
+      await expect(
+        checkTokenBucketLimit("user-123", "pro", Infinity),
+      ).rejects.toMatchObject({ type: "rate_limit" });
+      expect(mockLimitFn).not.toHaveBeenCalled();
+    });
+
+    it("rejects a large prompt when only an assumed cache hit would fit", async () => {
+      const { checkTokenBucketLimit } = getIsolatedModule();
+      mockLimitFn.mockResolvedValueOnce({
+        success: true,
+        remaining: 200,
+        reset: Date.now() + 3600000,
+      });
+
+      await expect(
+        checkTokenBucketLimit(
+          "user-123",
+          "pro",
+          100_000,
+          undefined,
+          "deepseek/deepseek-v4.1-flash-1214",
+        ),
+      ).rejects.toMatchObject({
+        type: "rate_limit",
+        metadata: { capReason: "monthly_exhausted" },
+      });
+      expect(mockLimitFn).toHaveBeenCalledTimes(1);
+    });
+
+    it("returns the unused reservation only after provider pricing confirms a cheaper prompt", async () => {
+      const { checkTokenBucketLimit, deductUsage } = getIsolatedModule();
+      const model = "deepseek/deepseek-v4.1-flash-1214";
+      const reset = Date.now() + 3600000;
+      mockLimitFn
+        .mockResolvedValueOnce({ success: true, remaining: 360, reset })
+        .mockResolvedValueOnce({
+          success: true,
+          remaining: 0,
+          reset,
+          includedUsageDebit: held(360),
+        });
+      const reservation = await checkTokenBucketLimit(
+        "user-123",
+        "pro",
+        100_000,
+        undefined,
+        model,
+      );
+      expect(reservation.pointsDeducted).toBe(360);
+
+      // A measured 85K cache read and 15K uncached input cost 61 points.
+      const settled = await deductUsage(
+        "user-123",
+        "pro",
+        100_000,
+        100_000,
+        0,
+        undefined,
+        0.00501,
+        model,
+        0,
+        undefined,
+        reservation,
+        undefined,
+        "warm",
+      );
+      expect(settled).toMatchObject({
+        includedPointsDeducted: 61,
+        includedUsageDebit: held(61),
+        uncoveredPoints: 0,
+        usageDeductionFailed: false,
+      });
+      expect(mockEvalFn).toHaveBeenCalledWith(
+        expect.any(String),
+        ["usage:monthly:user-123:pro"],
+        ["usage-refund:warm:settlement-refund", 299, 250000, "cycle"],
+      );
+    });
   });
 
   describe("deductUsage", () => {
@@ -2771,58 +2852,42 @@ describe("token-bucket async functions", () => {
       expect(mockDeductFromTeamBalance).not.toHaveBeenCalled();
     });
 
-    it("should reject a concurrent check when its final deduction fails", async () => {
+    it("admits only one concurrent cold prompt when both see the same 360 points", async () => {
       const { checkTokenBucketLimit } = getIsolatedModule();
-
-      // Simulate two concurrent requests seeing the same bucket state
-      let deductionCalls = 0;
-      let callCount = 0;
+      let remaining = 360;
+      // Both peeks see the same snapshot. Only the atomic debit can spend it.
       mockLimitFn.mockImplementation(
-        async (_key: string, opts: { rate: number }) => {
-          callCount++;
-          // Peek calls (rate: 0) return enough remaining for one request.
-          if (opts.rate === 0) {
-            return {
-              success: true,
-              remaining: 8,
-              reset: Date.now() + 3600000,
-              limit: 250000,
-            };
-          }
-
-          deductionCalls++;
-          if (deductionCalls === 1) {
-            return {
-              success: true,
-              remaining: 0,
-              reset: Date.now() + 3600000,
-              limit: 250000,
-            };
-          }
-
-          return {
-            success: false,
-            remaining: 0,
-            reset: Date.now() + 3600000,
-            limit: 250000,
-          };
+        async (_key: string, { rate }: { rate: number }) => {
+          const reset = Date.now() + 3600000;
+          if (rate === 0) return { success: true, remaining: 360, reset };
+          const success = rate <= remaining;
+          if (success) remaining -= rate;
+          return { success, remaining, reset };
         },
       );
 
-      // Run two concurrent checks
-      const results = await Promise.allSettled([
-        checkTokenBucketLimit("user-123", "pro", 1000),
-        checkTokenBucketLimit("user-123", "pro", 1000),
-      ]);
-
-      expect(
-        results.filter((result) => result.status === "fulfilled"),
-      ).toHaveLength(1);
-      expect(
-        results.filter((result) => result.status === "rejected"),
-      ).toHaveLength(1);
-      // Limiter was called for both requests (peek + deduct each)
-      expect(callCount).toBeGreaterThanOrEqual(4);
+      const admit = () =>
+        checkTokenBucketLimit(
+          "user-123",
+          "pro",
+          100_000,
+          undefined,
+          "deepseek/deepseek-v4.1-flash-1214",
+        );
+      const results = await Promise.allSettled([admit(), admit()]);
+      expect(results).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            status: "fulfilled",
+            value: expect.objectContaining({ pointsDeducted: 360 }),
+          }),
+          expect.objectContaining({
+            status: "rejected",
+            reason: expect.objectContaining({ type: "rate_limit" }),
+          }),
+        ]),
+      );
+      expect(remaining).toBe(0);
     });
   });
 

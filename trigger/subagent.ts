@@ -1,4 +1,9 @@
-import { getSandboxBrowserGuidance } from "@/lib/ai/browser-guidance";
+import {
+  AGENT_BROWSER_EXTENDED_GUIDANCE,
+  getSandboxBrowserGuidance,
+  messagesContainExtendedBrowserGuidance,
+  messagesNeedExtendedBrowserGuidance,
+} from "@/lib/ai/browser-guidance";
 import { verifySubagentResultAfterHandoff } from "@/lib/ai/subagents/result-handoff";
 import {
   createSubagentModelContext,
@@ -710,7 +715,7 @@ export const subagentTask = task({
           ) ?? undefined);
     let activeModelName = selectedModel;
     // A recovery model the user did not pick bills at no more than
-    // DeepSeek 1017's rates.
+    // The canonical DeepSeek Flash rate card.
     usageTracker.setModelBillingRateCap(
       getPaidRecoveryBillingRateCap({
         routeModel: selectedModel,
@@ -840,21 +845,27 @@ export const subagentTask = task({
           .set("triggerRunCostDollars", triggerRunUsage.totalCostDollars)
           .set("triggerUsageDurationMs", triggerRunUsage.durationMs);
       }
-      const costDollars = usageTracker.computeCostDollars(
+      const billedCostDollars = usageTracker.computeCostDollars(
         selectedModel,
         responseModel,
       );
-      if (usageSettled) return { costDollars, billingFailure: false };
-      if (!usageTracker.hasUsage && costDollars === 0) {
+      const observedCostDollars = usageTracker.computeObservedCostDollars(
+        selectedModel,
+        responseModel,
+      );
+      if (usageSettled) {
+        return { costDollars: observedCostDollars, billingFailure: false };
+      }
+      if (!usageTracker.hasUsage && billedCostDollars === 0) {
         if (usageTracker.hasReaderMeasurement) reportIncompleteUsageCost();
-        return { costDollars, billingFailure: false };
+        return { costDollars: observedCostDollars, billingFailure: false };
       }
       if (row.subscription === "free") {
         try {
           await recordFreeMonthlySubagentCost(
             row.free_quota_subject ?? row.user_id,
             ctx.run.id,
-            costDollars,
+            billedCostDollars,
             undefined,
             freeAllowance,
           );
@@ -863,24 +874,21 @@ export const subagentTask = task({
           throw error;
         }
         usageSettled = true;
-        reportRecordedUsageCost(
-          usageTracker.createUsageCostRecord({
-            selectedModel,
-            selectedModelOverride: selectedModelOverride ?? selectedModel,
-            responseModel,
-            configuredModelId: selectedModel,
-            accountingModel: responseModel ?? selectedModel,
-            // Free monthly cost has no point deductions.
-            rateLimitInfo: { remaining: 0, resetTime: new Date(0), limit: 0 },
-          }),
-          "not_applicable",
-          triggerRunUsage,
-        );
-        return { costDollars, billingFailure: false };
+        const usageRecord = usageTracker.createUsageCostRecord({
+          selectedModel,
+          selectedModelOverride: selectedModelOverride ?? selectedModel,
+          responseModel,
+          configuredModelId: selectedModel,
+          accountingModel: responseModel ?? selectedModel,
+          // Free monthly cost has no point deductions.
+          rateLimitInfo: { remaining: 0, resetTime: new Date(0), limit: 0 },
+        });
+        reportRecordedUsageCost(usageRecord, "not_applicable", triggerRunUsage);
+        return { costDollars: usageRecord.costDollars, billingFailure: false };
       }
       if (!rateLimitInfo) {
         reportIncompleteUsageCost();
-        return { costDollars, billingFailure: true };
+        return { costDollars: observedCostDollars, billingFailure: true };
       }
 
       const deduction = await deductUsage(
@@ -890,7 +898,7 @@ export const subagentTask = task({
         usageTracker.inputTokens,
         usageTracker.outputTokens,
         extraUsageConfig,
-        costDollars,
+        billedCostDollars,
         selectedModel,
         usageTracker.nonModelCost,
         row.organization_id,
@@ -916,13 +924,10 @@ export const subagentTask = task({
         billingBreakdown: deduction,
       };
       const usageLog = await usageTracker.log(usageLogArgs);
-      reportRecordedUsageCost(
-        usageTracker.createUsageCostRecord(usageLogArgs),
-        usageLog,
-        triggerRunUsage,
-      );
+      const usageRecord = usageTracker.createUsageCostRecord(usageLogArgs);
+      reportRecordedUsageCost(usageRecord, usageLog, triggerRunUsage);
       return {
-        costDollars,
+        costDollars: usageRecord.costDollars,
         billingFailure:
           deduction.uncoveredPoints > 0 || deduction.usageDeductionFailed,
       };
@@ -1573,6 +1578,9 @@ export const subagentTask = task({
             const getSystemPrompt = async () =>
               systemPrompt + (await cloudNetworkPrompt());
             let lastSandboxBrowserGuidance = "";
+            let extendedBrowserGuidanceInjected = systemPrompt.includes(
+              "<agent_browser_details>",
+            );
             // Runs before every provider request, including after a summary.
             const fenceProviderRequest = async () => {
               if (
@@ -1856,6 +1864,21 @@ export const subagentTask = task({
                         model_to: activeModelName,
                       },
                     );
+                  }
+                  if (
+                    !extendedBrowserGuidanceInjected &&
+                    messagesNeedExtendedBrowserGuidance(
+                      messages as ModelMessage[],
+                    ) &&
+                    !messagesContainExtendedBrowserGuidance(
+                      messages as ModelMessage[],
+                    )
+                  ) {
+                    extendedBrowserGuidanceInjected = true;
+                    modelContext.inject({
+                      role: "user",
+                      content: AGENT_BROWSER_EXTENDED_GUIDANCE,
+                    });
                   }
                   const sandboxBrowserGuidance = getSandboxBrowserGuidance(
                     sandboxManager.getSandboxInfo(),
@@ -2494,7 +2517,7 @@ export const subagentTask = task({
                         "Subagent failed before producing a structured result.",
                     };
       const fallbackCostDollars =
-        usageTracker.computeCostDollars(selectedModel, responseModel) +
+        usageTracker.computeObservedCostDollars(selectedModel, responseModel) +
         (triggerRunCostRecorded
           ? 0
           : resolveTriggerRunCost(triggerUsage.getCurrent()).totalCostDollars);

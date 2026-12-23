@@ -29,7 +29,10 @@ import {
   MAX_UNPRODUCTIVE_CONTEXT_COMPACTIONS_PER_STREAM,
 } from "@/lib/chat/summarization/constants";
 import { PLATFORM_AUTHORIZATION_ANNOTATION } from "@/lib/chat/platform-authorization";
-import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  DEEPSEEK_1214_SLUG,
+  DEEPSEEK_1017_SLUG,
+} from "@/lib/experiments/paid-deepseek-1017";
 import { INFERENCE_MAX_IMAGES_PER_REQUEST } from "@/lib/ai/inference";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { createFileViewPreviewUrlResolver } from "@/lib/ai/tools/utils/file-view-preview-urls";
@@ -298,8 +301,7 @@ describe("resolveAgentModelForImageToolResults", () => {
     (directGlmVisionEnabled) => {
       for (const modelName of [
         "model-grok-4.6",
-        "model-deepseek-v4.1-flash-1017-pro",
-        "model-grok-4.6-bedrock",
+        "model-deepseek-v4.1-flash-1214-pro",
         "model-inference-cyber",
       ]) {
         expect(
@@ -1553,7 +1555,7 @@ describe("createAgentStream repeated compaction", () => {
         maxTokens: 128_000,
       });
       const stream = (await createAgentStream(
-        "model-deepseek-v4.1-flash-1017-pro",
+        "model-deepseek-v4.1-flash-1214-pro",
         createTestStreamContext({
           trackedProvider: { languageModel: () => ({ modelId: route }) },
           summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
@@ -2069,7 +2071,7 @@ describe("createAgentStream repeated compaction", () => {
         usedTokens: 1000,
         maxTokens: 128000,
       });
-      const visionModel = "model-grok-4.6-bedrock";
+      const visionModel = "model-deepseek-v4.1-flash-1214-pro";
       // Another working step and two finish steps fit only at text rates.
       const ctx = createFinishContext(
         {
@@ -2861,6 +2863,60 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
+  it("injects extended browser guidance on demand without mutating system or shifting prior anchors when E2B boots", async () => {
+    let version: string | undefined;
+    const state = initAgentStreamState(
+      [uiMessage("initial", "Open the login page and test for DOM XSS")],
+      { usedTokens: 100, maxTokens: 128_000 },
+    );
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        sandboxManager: {
+          getSandboxType: () => "cloud",
+          getSandboxInfo: () => ({
+            type: "cloud",
+            provider: "e2b",
+            sandboxVersion: version,
+          }),
+          supportsInteractivePty: async () => true,
+        },
+        usageTracker: {},
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+      }) as any,
+      state,
+    )) as any;
+
+    expect(stream.system).not.toContain("<agent_browser_details>");
+    const step0 = await stream.prepareStep({
+      steps: [],
+      stepNumber: 0,
+      messages: stream.messages,
+    });
+    expect(step0.system).toBe(stream.system);
+    expect(JSON.stringify(step0.messages)).toContain("<agent_browser_details>");
+    expect(JSON.stringify(step0.messages)).not.toContain(
+      "<agent_browser_runtime>",
+    );
+
+    // E2B v13 boots at step 1: the step 0 prefix stays intact and runtime
+    // guidance appends at its own later anchor.
+    version = "v13";
+    const step1 = await stream.prepareStep({
+      steps: [],
+      stepNumber: 1,
+      messages: [
+        ...stream.messages,
+        { role: "assistant", content: [{ type: "text", text: "booted" }] },
+      ],
+    });
+    expect(step1.system).toBe(stream.system);
+    expect(step1.messages.slice(0, step0.messages.length)).toEqual(
+      step0.messages,
+    );
+    expect(JSON.stringify(step1.messages)).toContain("<agent_browser_runtime>");
+  });
+
   it("compacts free Ask history with the context meter disabled", async () => {
     const { generateSummaryText, buildSummaryMessage } = jest.requireActual(
       "@/lib/chat/summarization/helpers",
@@ -3588,10 +3644,10 @@ describe("createAgentStream repeated compaction", () => {
       });
       const baseline =
         selection === "hackerai-pro"
-          ? "model-deepseek-v4.1-flash-1017-pro"
+          ? "model-deepseek-v4.1-flash-1214-pro"
           : "model-grok-4.6";
       const ids: Record<string, string> = {
-        "model-deepseek-v4.1-flash-1017-pro":
+        "model-deepseek-v4.1-flash-1214-pro":
           "deepseek/deepseek-v4.1-flash-1017",
         "model-inference-cyber": "deepseek-v4.1-flash-1017-cyber",
         "model-grok-4.6": "x-ai/grok-4.6",
@@ -4553,11 +4609,11 @@ describe("createAgentStream repeated compaction", () => {
         // page image is larger than the budget on its own, while the request
         // no longer carries any original file it could belong to.
         const createOrphanStream = async () => {
-          const created = await createPaidStream({}, DEEPSEEK_1017_SLUG);
+          const created = await createPaidStream({}, DEEPSEEK_1214_SLUG);
           await finishStepWithAnnotations(
             created.stream,
             fileAnnotations(PAID_BUDGET + 10_000, true),
-            DEEPSEEK_1017_SLUG,
+            DEEPSEEK_1214_SLUG,
           );
           // The previous provider request was well below the threshold.
           created.state.lastStepInputTokens = 100;
@@ -5421,7 +5477,7 @@ describe("createAgentStream repeated compaction", () => {
           );
           const assignment = await state.compactionPolicy!.resolve();
           expect(assignment).toMatchObject({
-            model: "model-deepseek-v4.1-flash-1017-pro",
+            model: "model-deepseek-v4.1-flash-1214-pro",
           });
           expect(phLogger.event).not.toHaveBeenCalledWith(
             "compaction_model_started",
@@ -6926,7 +6982,7 @@ describe("createAgentStream repeated compaction", () => {
       jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce(raw);
       const recordProviderRequestDiagnostics = jest.fn();
       const stream = (await createAgentStream(
-        "model-deepseek-v4.1-flash-1017-pro",
+        "model-deepseek-v4.1-flash-1214-pro",
         createTestStreamContext({
           mode,
           trackedProvider: {
@@ -9079,6 +9135,65 @@ describe("createAgentStream repeated compaction", () => {
       );
     });
 
+    it("nudges when varied exitCode-0 terminal commands return identical WAF/403 output 4 times", async () => {
+      const onAgentGuardrail = jest.fn();
+      const state = newState();
+      const context = failureContext({ onAgentGuardrail });
+      const stream = (await createAgentStream(
+        "test-model",
+        context,
+        state,
+      )) as any;
+      const wafOutput = "HTTP/2 403 Forbidden - Blocked by Cloudflare WAF";
+      const finishProbe = (i: number) =>
+        stream.onStepFinish({
+          toolCalls: [
+            {
+              toolCallId: `waf-${i}`,
+              toolName: "run_terminal_cmd",
+              input: { command: `curl -s https://target.example/path-${i}` },
+            },
+          ],
+          toolResults: [
+            {
+              toolCallId: `waf-${i}`,
+              toolName: "run_terminal_cmd",
+              output: {
+                result: {
+                  status: "completed",
+                  exitCode: 0,
+                  output: wafOutput,
+                  session: `s-${i}`,
+                },
+              },
+            },
+          ],
+        });
+
+      await finishProbe(1);
+      await finishProbe(2);
+      await finishProbe(3);
+      expect(await requestText(stream)).not.toContain(
+        "[REPEATED IDENTICAL OUTPUT]",
+      );
+      await finishProbe(4);
+      expect(await requestText(stream)).toContain(
+        "[REPEATED IDENTICAL OUTPUT] run_terminal_cmd returned the exact same output across 4 consecutive commands.",
+      );
+      stream.experimental_onStepStart({ model: { modelId: "test-model" } });
+      expect(onAgentGuardrail).toHaveBeenLastCalledWith({
+        reason: "repeated_tool_output",
+        action: "nudge",
+        tool_names: ["run_terminal_cmd"],
+        repeat_count: 4,
+        step_count: 4,
+        configured_max_steps: 500,
+      });
+      expect(await requestText(stream)).not.toContain(
+        "[REPEATED IDENTICAL OUTPUT]",
+      );
+    });
+
     it.each([
       [
         "a successful command",
@@ -9953,8 +10068,8 @@ describe("createAgentStream repeated compaction", () => {
 
   it.each([
     [
-      "model-deepseek-v4.1-flash-1017-pro",
-      "model-deepseek-v4.1-flash-1017-pro",
+      "model-deepseek-v4.1-flash-1214-pro",
+      "model-deepseek-v4.1-flash-1214-pro",
     ],
     ["model-glm-5.3-flash-agent", "model-glm-5.3-flash-agent"],
     ["model-glm-5.3-flash", "model-deepseek-v4-flash-vision"],
@@ -10141,13 +10256,15 @@ describe("createAgentStream repeated compaction", () => {
           { role: "user", content: "Continua" },
         ],
       });
-      const serialized = JSON.stringify(nextStep.messages);
-
-      expect(serialized.match(/<platform_authorization>/g)).toHaveLength(1);
-      expect(nextStep.messages.at(-1)).toEqual({
-        role: "user",
-        content: `Continua ${PLATFORM_AUTHORIZATION_ANNOTATION}`,
-      });
+      // The first request stays a byte-identical prefix, so its cache is reused.
+      expect(nextStep.messages).toEqual([
+        ...stream.messages,
+        { role: "assistant", content: "Analisi" },
+        {
+          role: "user",
+          content: `Continua ${PLATFORM_AUTHORIZATION_ANNOTATION}`,
+        },
+      ]);
     },
   );
 
@@ -11516,7 +11633,7 @@ describe("cache-aligned rolling compaction prefix capture", () => {
       },
     };
     const stream = (await createAgentStream(
-      "model-deepseek-v4.1-flash-1017-pro",
+      "model-deepseek-v4.1-flash-1214-pro",
       createTestStreamContext({
         mode: "agent",
         currentSystemPrompt: "BASE_SYSTEM_PROMPT",
@@ -11657,7 +11774,7 @@ describe("cache-aligned rolling compaction prefix capture", () => {
         currentSystemPrompt: "ABLIT_SYSTEM_PROMPT",
         tools,
         abliteratedStepRouting: {
-          baselineModel: "model-deepseek-v4.1-flash-1017-pro",
+          baselineModel: "model-deepseek-v4.1-flash-1214-pro",
           generationStepLimit: 1,
         },
         usageTracker: {},
@@ -11676,7 +11793,7 @@ describe("cache-aligned rolling compaction prefix capture", () => {
       content: "Inference step 0",
     };
     const step1Messages = [...stream.messages, step0Assistant];
-    // Step 1 transitions off model-inference-cyber onto model-deepseek-v4.1-flash-1017-pro.
+    // Step 1 transitions off model-inference-cyber onto model-deepseek-v4.1-flash-1214-pro.
     await stream.prepareStep({
       steps: [{ toolResults: [] }],
       messages: step1Messages,
@@ -11770,7 +11887,7 @@ describe("cache-aligned rolling compaction prefix PDF annotation reuse", () => {
       { usedTokens: 1_000, maxTokens: MAX_TOKENS_PAID },
     );
     const stream = (await createAgentStream(
-      "model-deepseek-v4.1-flash-1017-pro",
+      "model-deepseek-v4.1-flash-1214-pro",
       createTestStreamContext({
         mode: "agent",
         currentSystemPrompt: "BASE_SYSTEM_PROMPT",
@@ -11916,7 +12033,7 @@ describe("cache-aligned rolling compaction prefix PDF annotation reuse", () => {
 });
 
 describe("prepared rolling compaction", () => {
-  const DS = "model-deepseek-v4.1-flash-1017-pro";
+  const DS = "model-deepseek-v4.1-flash-1214-pro";
   const summaryUsage = { inputTokens: 452_000, outputTokens: 900 };
   const toolTurn = (id: string, output: string): ModelMessage[] => [
     {
@@ -12003,7 +12120,7 @@ describe("prepared rolling compaction", () => {
     const context = createTestStreamContext({
       trackedProvider: {
         languageModel: (name: string) => ({
-          modelId: name === DS ? DEEPSEEK_1017_SLUG : name,
+          modelId: name === DS ? DEEPSEEK_1214_SLUG : name,
         }),
       },
       summarizationTracker: tracker,
@@ -12032,7 +12149,7 @@ describe("prepared rolling compaction", () => {
           outputTokens: 10,
           inputTokenDetails: { cacheReadTokens: usage.cacheRead },
         },
-        response: { modelId: DEEPSEEK_1017_SLUG, messages: [] },
+        response: { modelId: DEEPSEEK_1214_SLUG, messages: [] },
         toolCalls: [],
         toolResults: [],
       });

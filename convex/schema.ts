@@ -2051,6 +2051,22 @@ export default defineSchema({
     .index("by_decided_at", ["decided_at"])
     .index("by_state_qualified_at", ["state", "qualified_at"]),
 
+  // Evidence-window lifecycle counts per UTC day and target, written in the
+  // same transaction as each expiry or settlement page so they outlive
+  // scheduled-function history. Counts only; never an account, payment or
+  // content reference. A day with no attempts has no row.
+  new_payer_evidence_health: defineTable({
+    // YYYY-MM-DD in UTC.
+    utc_day: v.string(),
+    target: newPayerEnforcementTargetValidator,
+    windows_expired: v.number(),
+    expiry_noops: v.number(),
+    settlement_pages: v.number(),
+    settlement_noop_pages: v.number(),
+    copies_deleted: v.number(),
+    copies_promoted: v.number(),
+  }).index("by_day_and_target", ["utc_day", "target"]),
+
   // One private receipt per scheduled new-payer review, for the daily
   // report. Closed labels, grounded closed facts and counts only; never
   // message text, citations or model prose. Expired by `crons.ts`.
@@ -2534,6 +2550,7 @@ export default defineSchema({
     total_cost_dollars: v.number(),
     gross_profit_dollars: v.number(),
     included_usage_cost_dollars: v.number(),
+    included_usage_value_dollars: v.optional(v.number()),
     extra_usage_cost_dollars: v.number(),
     usage_request_count: v.number(),
     revenue_event_count: v.number(),
@@ -2900,7 +2917,11 @@ export default defineSchema({
       v.literal("blocked"),
       v.literal("completed"),
     ),
+    // Free-form dependency notes reported by the child.
     dependencies: v.array(v.string()),
+    // Sibling subagent IDs declared by the parent at delegation. Absent on
+    // legacy rows; unresolved references are kept so they surface as missing.
+    dependency_ids: v.optional(v.array(v.string())),
     refs: v.array(v.string()),
     claims: v.array(v.object({ claim: v.string(), provenance: v.string() })),
     assessed_scope: v.array(v.string()),

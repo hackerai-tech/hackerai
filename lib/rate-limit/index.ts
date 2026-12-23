@@ -51,6 +51,7 @@ export {
   calculateRawModelUsageCostDollars,
   usesCanonicalTokenBilling,
   calculateTokenCost,
+  calculatePreflightInputCost,
   calculateRawTokenCost,
   getBudgetLimits,
   getMaxMonthlyCredits,

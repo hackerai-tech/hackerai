@@ -6,6 +6,10 @@ import {
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import { clearFinishedAgentRun } from "@/lib/api/agent-run-cleanup";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
+import {
+  shouldExposeFindingWorkflowTools,
+  shouldExposeScheduleTools,
+} from "@/lib/ai/tools/optional-tool-relevance";
 import { SavedLoginRun } from "@/lib/saved-logins/runtime";
 import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
 import {
@@ -132,7 +136,7 @@ import {
   createFlashAgentStart,
   type FlashAgentStart,
 } from "@/lib/ai/flash-agent-start";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import {
   getSameCallDeepSeekImageDownloadPriorParts,
   getSameCallGrokBedrockPromptContextLimit,
@@ -2495,7 +2499,7 @@ export const agentLongTask = task({
         );
       }
 
-      // Max text runs on Ergo; media and recovery stay on Grok 4.6.
+      // Include media from before file processing and prior tool results.
       selectedModel = resolveMaxAgentTextModel({
         subscription,
         mode,
@@ -2598,12 +2602,20 @@ export const agentLongTask = task({
       });
       if (flashRoutingAssignment)
         selectedModel = flashRoutingAssignment.modelKey;
-      const findingRetestAssignment = isFindingRetestsEnabled(userId);
-      const findingHuntAssignment = isFindingHuntsEnabled(userId);
+      const findingWorkflowToolsRelevant =
+        shouldExposeFindingWorkflowTools(processedMessages);
+      const findingRetestAssignment = findingWorkflowToolsRelevant
+        ? isFindingRetestsEnabled(userId)
+        : Promise.resolve(false);
+      const findingHuntAssignment = findingWorkflowToolsRelevant
+        ? isFindingHuntsEnabled(userId)
+        : Promise.resolve(false);
       const savedLoginAssignment = isSavedTestLoginsEnabled(userId);
       const findingBountyReportAssignment =
         isFindingBountyReportEnabled(userId);
-      const scheduleToolsEnabled = canUseSchedules(subscription);
+      const scheduleToolsEnabled =
+        canUseSchedules(subscription) &&
+        shouldExposeScheduleTools(processedMessages);
       const notesEnabled = userCustomization?.include_notes ?? true;
       // Evaluated once per task run and shared by the tools and recall.
       const notesRecallAssignment = notesEnabled
@@ -4021,7 +4033,7 @@ export const agentLongTask = task({
               selectedModelOverride !== "hackerai-max" &&
               isPaidDeepSeekRecoveryModel(retrySelectionModel, subscription);
             // A recovery model the user did not pick bills at no more than
-            // DeepSeek 1017's rates.
+            // The canonical DeepSeek Flash rate card.
             usageTracker.setModelBillingRateCap(
               getPaidRecoveryBillingRateCap({
                 routeModel: selectedModel,
@@ -4553,11 +4565,11 @@ export const agentLongTask = task({
               onProviderRequestStart: (configuredModel, hasImageInputs) => {
                 recordFlashRoutingExposure(configuredModel);
                 requestHasImages ||= Boolean(hasImageInputs);
-                // Once images move an Ergo run to Grok, Grok's own recovery
-                // applies; retrying the same Grok route would be redundant.
+                // A Max tool image switches the text baseline to Flash.
+                // Use its recovery policy for the rest of the run.
                 if (hasImageInputs && maxBaselineModel === MAX_ERGO_MODEL_KEY)
                   fallbackModel = getRetryFallbackModel(
-                    GROK_4_6_BEDROCK_MODEL_KEY,
+                    DEEPSEEK_FLASH_LATEST_MODEL_KEY,
                     mode,
                     selectedModelOverride,
                   );
@@ -5981,7 +5993,7 @@ export const agentLongTask = task({
                           ? state.responseModel
                           : undefined;
                         const retryModel = grokContextContinuation
-                          ? DEEPSEEK_1017_MODEL_KEY
+                          ? DEEPSEEK_FLASH_LATEST_MODEL_KEY
                           : shouldRecoverAbliterationStreamError
                             ? fallbackModel
                             : paidProviderSkip

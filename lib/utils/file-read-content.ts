@@ -2,8 +2,9 @@ const NUMBERED_FILE_HEADER_RE =
   /^Text file: [^\n]*\nLatest content with line numbers:\n/;
 const TOO_LARGE_FILE_HEADER_RE =
   /^Text file: [^\n]*\nFile is too large to read in full\b/;
+// The page notice from a current read, or the older range-size notice.
 const RANGE_TRUNCATED_NOTICE_RE =
-  /\n\n\[Range output truncated at [^\n\]]+\. Request a narrower line range to continue\.\]$/;
+  /\n\n\[(?:Showing (?:lines \d+-|only the start of line )\d+[^\n]*|Range output truncated at [^\n\]]+\. Request a narrower line range to continue\.)\]$/;
 const TOKEN_TRUNCATION_MARKER =
   "\n\n[Content truncated due to size limit. Use line ranges to read in chunks]\n\n";
 const LINE_NUMBER_PREFIX_RE = /^[ \t]*\d+\|/;
@@ -72,12 +73,14 @@ function stripNumberedReadBody(body: string): string {
 
 /**
  * Reports whether a `file` `read` output carries the producer's unnumbered
- * range-truncation notice (distinct from numbered source lines).
+ * truncation notice (distinct from numbered source lines) and no complete
+ * `originalContent` to show instead.
  */
 export function isRangeTruncatedFileReadOutput(output: unknown): boolean {
   if (typeof output !== "object" || output === null) return false;
-  const content = (output as Record<string, unknown>).content;
+  const { content, originalContent } = output as Record<string, unknown>;
   return (
+    typeof originalContent !== "string" &&
     typeof content === "string" &&
     NUMBERED_FILE_HEADER_RE.test(content) &&
     RANGE_TRUNCATED_NOTICE_RE.test(content)

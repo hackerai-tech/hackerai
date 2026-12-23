@@ -1,6 +1,13 @@
 import "@testing-library/jest-dom";
-import { describe, expect, it, jest } from "@jest/globals";
-import { render, screen } from "@testing-library/react";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from "@jest/globals";
+import { fireEvent, render, screen } from "@testing-library/react";
 
 let mockSidebarState: "expanded" | "collapsed" = "expanded";
 const mockUseProjects = jest.fn(() => ({
@@ -9,12 +16,25 @@ const mockUseProjects = jest.fn(() => ({
   loadMore: jest.fn(),
 }));
 
+let mockUseRealSidebar = false;
+const mockDesktop = { enabled: false, taskWindows: false, dockBadge: false };
+const mockRecordDesktopAction = jest.fn();
+
+jest.mock("@/app/contexts/DesktopWorkflow", () => ({
+  useDesktopWorkflow: () => mockDesktop,
+  recordDesktopAction: (...args: unknown[]) => mockRecordDesktopAction(...args),
+  openTaskWindow: jest.fn(),
+}));
 jest.mock("@/components/ui/sidebar", () => {
+  const actual = jest.requireActual(
+    "@/components/ui/sidebar",
+  ) as typeof import("@/components/ui/sidebar");
   const Wrapper = ({ children }: { children: React.ReactNode }) => (
     <div>{children}</div>
   );
 
   return {
+    ...actual,
     Sidebar: Wrapper,
     SidebarContent: Wrapper,
     SidebarFooter: Wrapper,
@@ -22,7 +42,16 @@ jest.mock("@/components/ui/sidebar", () => {
     SidebarGroupContent: Wrapper,
     SidebarHeader: Wrapper,
     SidebarRail: () => null,
-    useSidebar: () => ({ state: mockSidebarState }),
+    useSidebar: () =>
+      mockUseRealSidebar
+        ? actual.useSidebar()
+        : {
+            state: mockSidebarState,
+            isMobile: false,
+            width: null,
+            setWidth: () => {},
+            setResizing: () => {},
+          },
   };
 });
 jest.mock("@/hooks/use-mobile", () => ({
@@ -152,5 +181,71 @@ describe("MainSidebar", () => {
       "data-project-count",
       "0",
     );
+  });
+
+  it("has no resize handle unless the Desktop workflow is enabled", () => {
+    mockSidebarState = "expanded";
+    render(<MainSidebar chatListData={chatListData} />);
+    expect(screen.queryByTestId("sidebar-resizer")).not.toBeInTheDocument();
+  });
+});
+
+describe("SidebarResizer", () => {
+  const { SidebarProvider } = jest.requireActual(
+    "@/components/ui/sidebar",
+  ) as typeof import("@/components/ui/sidebar");
+  const { SidebarResizer, SIDEBAR_WIDTH_STORAGE_KEY } =
+    require("../SidebarResizer") as typeof import("../SidebarResizer");
+
+  const renderResizer = () => {
+    const view = render(
+      // With nothing saved, the provider restores a collapsed sidebar.
+      <SidebarProvider open data-testid="wrapper">
+        <SidebarResizer />
+      </SidebarProvider>,
+    );
+    return {
+      ...view,
+      handle: () => screen.getByRole("separator", { name: "Resize sidebar" }),
+      width: () =>
+        screen.getByTestId("wrapper").style.getPropertyValue("--sidebar-width"),
+    };
+  };
+
+  beforeEach(() => {
+    mockUseRealSidebar = true;
+    mockDesktop.enabled = true;
+    mockRecordDesktopAction.mockClear();
+    window.localStorage.clear();
+  });
+  afterEach(() => {
+    mockUseRealSidebar = false;
+    mockDesktop.enabled = false;
+  });
+
+  it("restores a persisted width clamped to the allowed range", () => {
+    window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, "9999");
+    const { width, handle } = renderResizer();
+    expect(width()).toBe("480px");
+    expect(handle()).toHaveAttribute("aria-valuenow", "480");
+  });
+
+  it("resizes from the keyboard, persists, and resets on double-click", () => {
+    const { width, handle } = renderResizer();
+    expect(width()).toBe("300px");
+
+    fireEvent.keyDown(handle(), { key: "ArrowRight" });
+    expect(width()).toBe("316px");
+    expect(window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY)).toBe("316");
+    fireEvent.keyDown(handle(), { key: "Home" });
+    expect(width()).toBe("240px");
+    fireEvent.keyDown(handle(), { key: "ArrowLeft" });
+    expect(width()).toBe("240px");
+    expect(mockRecordDesktopAction).toHaveBeenCalledTimes(2);
+
+    fireEvent.doubleClick(handle());
+    expect(width()).toBe("300px");
+    expect(window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY)).toBeNull();
+    expect(mockRecordDesktopAction).toHaveBeenLastCalledWith("sidebar_resize");
   });
 });

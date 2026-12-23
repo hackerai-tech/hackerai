@@ -75,6 +75,7 @@ import type {
   ReaderUsageReporter,
 } from "@/types";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
+import { createRunToolOutputLimits } from "@/lib/experiments/agent-output-limits";
 import type { Geo } from "@vercel/functions";
 import { FileAccumulator } from "./utils/file-accumulator";
 import { BackgroundProcessTracker } from "./utils/background-process-tracker";
@@ -435,6 +436,13 @@ export const createTools = (
     requestHostCommandApproval: runtimePolicy.requestHostCommandApproval,
     autoReviewEvidenceEnabled,
     measureAgentActiveTime,
+    outputLimits: createRunToolOutputLimits({
+      userId: userID,
+      chatId,
+      triggerRunId,
+      subscription,
+      signal: runtimePolicy.signal,
+    }),
     onSandboxResourceMetrics,
     auxiliaryVision,
   };

@@ -7,8 +7,9 @@ import { phLogger } from "@/lib/posthog/server";
 
 const TASK_ID = "flash-start-receipt";
 
-// OpenRouter can still return 404 after a successful stream closes. Give it
-// time to publish the record without keeping an Agent worker or stream open.
+// OpenRouter can still return 404 after a successful stream closes. Give it a
+// short grace period to publish the record, then use the task retry for a
+// second lookup without keeping an Agent worker or stream open.
 export const flashStartReceiptTask = task({
   id: TASK_ID,
   queue: { name: TASK_ID, concurrencyLimit: 4 },
@@ -16,8 +17,9 @@ export const flashStartReceiptTask = task({
   maxDuration: 20,
   retry: {
     maxAttempts: 2,
-    minTimeoutInMs: 15_000,
-    maxTimeoutInMs: 15_000,
+    // Preserve the prior roughly 25-second publication window after enqueue.
+    minTimeoutInMs: 23_000,
+    maxTimeoutInMs: 23_000,
     randomize: false,
   },
   run: async (payload: FlashStartReceipt, { ctx }) => {
@@ -44,7 +46,7 @@ export async function enqueueFlashStartReceipt(
   return client.tasks.trigger<typeof flashStartReceiptTask>(TASK_ID, payload, {
     queue: TASK_ID,
     version: process.env.TRIGGER_VERSION,
-    delay: "10s",
+    delay: "2s",
     ttl: "2m",
     idempotencyKey,
     idempotencyKeyTTL: "1h",

@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 
 const mockCapture = jest.fn();
+const mockQueued = jest.fn();
 const mockGetCheckoutAuthRecovery = jest.fn<() => Promise<unknown>>();
 
 jest.mock("@/lib/actions/checkout-auth-recovery", () => ({
@@ -11,6 +12,16 @@ jest.mock("@/lib/actions/checkout-auth-recovery", () => ({
 }));
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: (...args: unknown[]) => mockCapture(...args),
+  captureQueuedAuthenticatedEvent: (args: {
+    event: string;
+    properties: Record<string, unknown>;
+    dedupeKey: string;
+    userId?: string;
+    sendInstantly?: boolean;
+  }) => {
+    mockQueued(args);
+    return mockCapture(args.event, args.properties);
+  },
 }));
 jest.mock("@/app/hooks/useTauri", () => ({
   isTauriEnvironment: () => false,
@@ -85,6 +96,27 @@ describe("CheckoutAuthRecoveryOffer", () => {
     expect(mockCapture.mock.calls.map(([event]) => event)).toEqual([
       "checkout_auth_immediate_shown",
       "checkout_auth_immediate_clicked",
+    ]);
+    expect(mockQueued.mock.calls.map(([args]) => args)).toEqual([
+      {
+        event: "checkout_auth_immediate_shown",
+        properties: {
+          surface: "pricing_dialog",
+          requested_plan: "pro-monthly-plan",
+          checkout_status: "open",
+        },
+        dedupeKey: "pricing_dialog:attempt_fake_token",
+      },
+      {
+        event: "checkout_auth_immediate_clicked",
+        properties: {
+          surface: "pricing_dialog",
+          requested_plan: "pro-monthly-plan",
+          checkout_status: "open",
+        },
+        dedupeKey: "pricing_dialog:attempt_fake_token",
+        sendInstantly: true,
+      },
     ]);
   });
 

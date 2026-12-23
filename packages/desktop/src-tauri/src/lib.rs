@@ -22,6 +22,7 @@ mod platform;
 mod pty;
 mod stream_lifecycle;
 mod stream_utf8;
+mod task_windows;
 mod update_safety;
 #[cfg(test)]
 mod update_safety_tests;
@@ -6603,7 +6604,10 @@ pub fn run() {
             notifications::agent_notification_permission,
             notifications::show_agent_input_notification,
             keep_awake::get_keep_awake_enabled,
-            keep_awake::set_keep_awake_enabled
+            keep_awake::set_keep_awake_enabled,
+            task_windows::desktop_workflow_capabilities,
+            task_windows::open_task_window,
+            task_windows::set_task_badge
         ]))
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -6614,6 +6618,7 @@ pub fn run() {
         .manage(StreamCommandState::default())
         // Started is emitted when a main-frame document commits, not for
         // same-document route changes, so client navigation keeps its commands.
+        // Task window loads never reach this branch, so they cannot stop main's work.
         .on_page_load(|webview, payload| {
             if webview.label() == "main" {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -6625,7 +6630,13 @@ pub fn run() {
                 }
                 if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                     invalidate_page_generation(webview.app_handle(), "main page load");
+                    task_windows::clear_badge(webview);
                 }
+            }
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                task_windows::close_for_main(window.app_handle());
             }
         })
         .manage(PendingDesktopAuthStates(std::sync::Mutex::new(

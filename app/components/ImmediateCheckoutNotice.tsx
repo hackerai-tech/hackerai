@@ -19,7 +19,7 @@ import {
 import { useCommittedRef } from "@/app/hooks/useLatestRef";
 import { useUpgrade } from "@/app/hooks/useUpgrade";
 import { isTauriEnvironment } from "@/app/hooks/useTauri";
-import { captureAuthenticatedEvent } from "@/lib/analytics/client";
+import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import { getImmediateCheckoutAuthRecovery } from "@/lib/actions/checkout-auth-recovery";
 import { hasCheckoutNavigationHint } from "@/lib/billing/checkout-navigation-guard";
 import {
@@ -143,6 +143,7 @@ export function ImmediateCheckoutNotice({
   suppressed: boolean;
 }) {
   const { user, organizationId, loading } = useAuth();
+  const analyticsUserId = user?.id;
   const {
     subscription,
     chatModeAccessResolved,
@@ -300,17 +301,24 @@ export function ImmediateCheckoutNotice({
     if (!encountered || !pageVisible || !offerKey || !recovery) return;
     if (exposedOffers.has(offerKey)) return;
     exposedOffers.add(offerKey);
-    captureAuthenticatedEvent("checkout_auth_immediate_return", {
-      [`$feature/${IMMEDIATE_FLAG}`]: recovery.variant,
-      variant: recovery.variant,
-      ...offerProperties(recovery),
+    captureQueuedAuthenticatedEvent({
+      event: "checkout_auth_immediate_return",
+      properties: {
+        [`$feature/${IMMEDIATE_FLAG}`]: recovery.variant,
+        variant: recovery.variant,
+        ...offerProperties(recovery),
+      },
+      dedupeKey: `${SURFACE}:${recovery.attempt}`,
+      userId: analyticsUserId,
     });
     if (recovery.variant === "test")
-      captureAuthenticatedEvent(
-        "checkout_auth_immediate_shown",
-        offerProperties(recovery),
-      );
-  }, [encountered, offerKey, pageVisible, recovery]);
+      captureQueuedAuthenticatedEvent({
+        event: "checkout_auth_immediate_shown",
+        properties: offerProperties(recovery),
+        dedupeKey: `${SURFACE}:${recovery.attempt}`,
+        userId: analyticsUserId,
+      });
+  }, [analyticsUserId, encountered, offerKey, pageVisible, recovery]);
 
   if (
     !encountered ||
@@ -328,6 +336,7 @@ export function ImmediateCheckoutNotice({
       key={offerKey}
       recovery={recovery}
       actionDisabled={actionDisabled}
+      analyticsUserId={analyticsUserId}
       onStale={() => forgetLookup(lookupScope)}
       onDismiss={() => {
         // Hidden for this tab session only, for this exact offer.
@@ -343,11 +352,13 @@ export function ImmediateCheckoutNotice({
 function ImmediateCheckoutNoticePanel({
   recovery,
   actionDisabled,
+  analyticsUserId,
   onStale,
   onDismiss,
 }: {
   recovery: CheckoutAuthRecovery;
   actionDisabled: boolean;
+  analyticsUserId?: string;
   onStale: () => void;
   onDismiss: () => void;
 }) {
@@ -373,10 +384,13 @@ function ImmediateCheckoutNoticePanel({
   const continueToStripe = async () => {
     if (phase !== "idle" || actionDisabled || upgradeLoading) return;
     setPhase("opening");
-    captureAuthenticatedEvent(
-      "checkout_auth_immediate_clicked",
-      offerProperties(recovery),
-    );
+    captureQueuedAuthenticatedEvent({
+      event: "checkout_auth_immediate_clicked",
+      properties: offerProperties(recovery),
+      dedupeKey: `${SURFACE}:${recovery.attempt}`,
+      sendInstantly: true,
+      userId: analyticsUserId,
+    });
     try {
       const result = await handleUpgrade(
         recovery.plan,
