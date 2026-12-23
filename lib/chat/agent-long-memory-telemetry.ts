@@ -1,3 +1,9 @@
+import {
+  constants,
+  performance,
+  PerformanceObserver,
+  type PerformanceNodeEntry,
+} from "node:perf_hooks";
 import { getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
 import { openSync, readSync, closeSync } from "node:fs";
 import {
@@ -295,6 +301,11 @@ type MemoryCheckpointEvent = V8MemoryFields &
     operation_age_ms?: number;
     last_tool_start_family_v1?: ToolStartFamily;
     terminal_output_v1?: TerminalOutputCounters;
+    v8_major_gc_v1?: {
+      large_object_space_used_bytes: number;
+      delivery_lag_ms: number;
+      sample_age_ms: number;
+    };
     stream_chunk_count: number;
     stream_text_utf16_units: number;
     stream_reasoning_utf16_units: number;
@@ -506,6 +517,8 @@ export class AgentLongMemoryTelemetry {
   private heapUsedHighWater = 0;
   private latestInput: MemoryCheckpointInput | undefined;
   private periodicTimer: ReturnType<typeof setInterval> | undefined;
+  private gcObserver?: PerformanceObserver;
+  private lastMajorGc?: { sampledAt: number; bytes: number; lag: number };
   private activeOperation: "unobserved" | MemoryOperation = "unobserved";
   private operationStartedAt: number | undefined;
   private lastToolStartFamily: ToolStartFamily | undefined;
@@ -571,10 +584,53 @@ export class AgentLongMemoryTelemetry {
       this.captureCheckpoint(this.latestInput, true);
     }, MEMORY_SAMPLE_INTERVAL_MS);
     this.periodicTimer.unref?.();
+
+    // Process-wide, sampled when Node delivers the batch. Other allocations
+    // can intervene, so report delivery lag and never call this live heap.
+    try {
+      this.gcObserver = new PerformanceObserver((list, observer) => {
+        if (observer !== this.gcObserver) return;
+        try {
+          const major = list
+            .getEntries()
+            .findLast(
+              (entry) =>
+                (entry as PerformanceNodeEntry).detail?.kind ===
+                constants.NODE_PERFORMANCE_GC_MAJOR,
+            );
+          if (!major) return;
+          this.lastMajorGc = undefined;
+          const sampledAt = performance.now();
+          const lag = sampledAt - major.startTime - major.duration;
+          if (!Number.isFinite(lag) || lag < 0) return;
+          const bytes = readV8HeapSpaceFields(
+            this.readV8HeapSpaces,
+          ).v8_large_object_space_used_bytes;
+          if (bytes !== undefined) this.lastMajorGc = { sampledAt, bytes, lag };
+        } catch {
+          // Optional telemetry cannot fail a run from an async callback.
+        }
+      });
+      this.gcObserver.observe({ entryTypes: ["gc"] });
+    } catch {
+      this.stopObservingGc();
+    }
+  }
+
+  private stopObservingGc(): void {
+    const observer = this.gcObserver;
+    this.gcObserver = undefined;
+    this.lastMajorGc = undefined;
+    try {
+      observer?.disconnect();
+    } catch {
+      // Preserve normal cleanup even if the runtime rejects disconnect.
+    }
   }
 
   dispose(): void {
     if (!this.periodicTimer) return;
+    this.stopObservingGc();
     clearInterval(this.periodicTimer);
     this.periodicTimer = undefined;
   }
@@ -816,6 +872,15 @@ export class AgentLongMemoryTelemetry {
         array_buffer_bytes: arrayBuffers,
         ...readV8MemoryFields(this.readV8Memory),
         ...readV8HeapSpaceFields(this.readV8HeapSpaces),
+        ...(this.lastMajorGc && {
+          v8_major_gc_v1: {
+            large_object_space_used_bytes: this.lastMajorGc.bytes,
+            delivery_lag_ms: Math.round(this.lastMajorGc.lag),
+            sample_age_ms: finiteNonNegative(
+              performance.now() - this.lastMajorGc.sampledAt,
+            ),
+          },
+        }),
         ...readProcessRssFields(),
         ...cgroupMemory,
         provider_request: input.providerRequest,
