@@ -428,6 +428,17 @@ describe("agent tool schemas — Head Start bundle boundary", () => {
       /\.\.\.\(runtimePolicy\.findingBountyReportToolsEnabled && \{\s*compose_bounty_report: createComposeBountyReport\(context\),\s*\}\)/,
     );
   });
+
+  test("normal and durable Agent both resolve project finding scope once per run", () => {
+    for (const source of [chatHandlerSrc, taskSrc]) {
+      expect(
+        source.match(/isFindingProjectOccurrencesEnabled\(/g),
+      ).toHaveLength(1);
+      expect(source).toMatch(
+        /projectFindingsEnabled:\s*await projectFindingsAssignment/,
+      );
+    }
+  });
 });
 
 describe("agent-long-transport — direct UI stream reader", () => {

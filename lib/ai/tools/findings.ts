@@ -12,15 +12,13 @@ import { listReports, getReport, updateFinding } from "@/lib/db/actions";
 import { phLogger } from "@/lib/posthog/server";
 import {
   listReportsTool,
-  listProjectReportsTool,
   getReportTool,
-  getProjectReportTool,
   updateVulnerabilityReportTool,
   type ListReportsInput,
   type GetReportInput,
   type UpdateVulnerabilityReportToolInput,
   createVulnerabilityReportTool,
-  createProjectVulnerabilityReportTool,
+  projectFindingToolDescriptions,
   type CreateVulnerabilityReportInput,
 } from "./schemas";
 
@@ -77,15 +75,21 @@ export async function prepareFindingEvidence<
 /** Present only when this run's rollout decision enabled project scope. */
 const projectFindingsScope = (context: ToolContext) =>
   context.projectFindingsEnabled ? { projectFindings: true as const } : {};
+const projectFindingsDescription = (
+  context: ToolContext,
+  name: keyof typeof projectFindingToolDescriptions,
+) =>
+  context.projectFindingsEnabled
+    ? { description: projectFindingToolDescriptions[name] }
+    : {};
 
 export const createCreateVulnerabilityReport = (
   context: ToolContext,
   getCurrentSandbox: () => AnySandbox | null = () => null,
 ) =>
   tool({
-    ...(context.projectFindingsEnabled
-      ? createProjectVulnerabilityReportTool
-      : createVulnerabilityReportTool),
+    ...createVulnerabilityReportTool,
+    ...projectFindingsDescription(context, "create"),
     execute: observeFindingTool(
       context,
       "create",
@@ -170,9 +174,8 @@ export const createCreateVulnerabilityReport = (
 
 export const createListReports = (context: ToolContext) =>
   tool({
-    ...(context.projectFindingsEnabled
-      ? listProjectReportsTool
-      : listReportsTool),
+    ...listReportsTool,
+    ...projectFindingsDescription(context, "list"),
     execute: observeFindingTool(
       context,
       "list",
@@ -211,7 +214,8 @@ export const createListReports = (context: ToolContext) =>
 
 export const createGetReport = (context: ToolContext) =>
   tool({
-    ...(context.projectFindingsEnabled ? getProjectReportTool : getReportTool),
+    ...getReportTool,
+    ...projectFindingsDescription(context, "get"),
     execute: observeFindingTool(
       context,
       "get",
