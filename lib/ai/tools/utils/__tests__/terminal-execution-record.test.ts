@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import {
   createTerminalRecordStore,
   terminalSandboxInstance,
@@ -151,7 +152,7 @@ function record(
     status: "completed",
     exitCode: 0,
     exitReason: "process_exit",
-    createdAt: Date.now(),
+    createdAt: 1_700_000_000_000, // Fixed: a session keeps one creation time.
     updatedAt: Date.now(),
     output: "final result",
     outputTruncated: false,
@@ -794,7 +795,113 @@ describe("terminal execution records", () => {
       diagnostic_version: 1,
       snapshot_status_v1: "completed",
       started_within_60s_v1: true,
+      snapshot_changed_since_stop_v1: false,
     };
+
+    it.each<[string, Partial<TerminalExecutionRecord>, boolean]>([
+      ["only the timestamp", {}, false],
+      ["output under the same status", { output: "more output" }, true],
+      ["status", { status: "completed" }, true],
+    ])(
+      "compares follow-ups with the refused snapshot when %s changes",
+      async (_label, change, changed) => {
+        const { store, writes, followUps } = desktopStoreFixture();
+        const refused = record({ status: "running", updatedAt: 1 });
+        const first = store.save(refused);
+        writes.shift()!.reject(stopUnconfirmed());
+        expect(await first).toBeNull();
+        const blocked = store.save({ ...refused, updatedAt: 2, ...change });
+        writes.shift()!.reject(stopUnconfirmed());
+        expect(await blocked).toBeNull();
+        const saved = store.save({ ...refused, updatedAt: 3, ...change });
+        writes.shift()!.resolve();
+        expect(await saved).toMatch(/\/abcdef12\.json$/);
+        expect(followUps().map(([, fields]) => fields)).toEqual(
+          ["blocked_again", "saved"].map((outcome) => ({
+            diagnostic_version: 1,
+            outcome,
+            snapshot_status_v1: change.status ?? "running",
+            started_within_60s_v1: true,
+            snapshot_changed_since_stop_v1: changed,
+          })),
+        );
+      },
+    );
+
+    it("compares with the first refused snapshot, not an intermediate one", async () => {
+      const { store, writes, followUps } = desktopStoreFixture();
+      for (const output of ["original", "intermediate"]) {
+        const blocked = store.save(record({ output }));
+        writes.shift()!.reject(stopUnconfirmed());
+        expect(await blocked).toBeNull();
+      }
+      const saved = store.save(record({ output: "original" }));
+      writes.shift()!.resolve();
+      expect(await saved).toMatch(/\/abcdef12\.json$/);
+      expect(followUps().map(([, fields]) => fields)).toEqual([
+        {
+          ...completedSnapshot,
+          outcome: "blocked_again",
+          snapshot_changed_since_stop_v1: true,
+        },
+        { ...completedSnapshot, outcome: "saved" },
+      ]);
+    });
+
+    it("hashes only the first refusal and reported follow-ups", async () => {
+      const { store, writes, followUps } = desktopStoreFixture();
+      const hash = jest.spyOn(crypto, "createHash");
+      const save = async (blocked: boolean, session = "abcdef12") => {
+        const pending = store.save(record({ session }));
+        if (blocked) writes.shift()!.reject(stopUnconfirmed());
+        else writes.shift()!.resolve();
+        await pending;
+        return hash.mock.calls.length;
+      };
+      expect(await save(false)).toBe(0); // Ordinary save.
+      expect(await save(true)).toBe(1); // First refusal.
+      expect(await save(true, "12345678")).toBe(1); // Another session.
+      expect(await save(false, "12345678")).toBe(1);
+      expect(await save(true)).toBe(2); // Reported blocked_again.
+      expect(await save(true)).toBe(2);
+      expect(await save(false)).toBe(3); // Reported saved.
+      expect(await save(true)).toBe(3);
+      expect(await save(false)).toBe(3);
+      expect(followUps()).toHaveLength(2);
+    });
+
+    it.each([
+      ["the first refusal", 1],
+      ["a follow-up", 2],
+    ])(
+      "omits the comparison and keeps the save when hashing fails for %s",
+      async (_label, failingCall) => {
+        const { store, writes, followUps } = desktopStoreFixture();
+        const createHash = crypto.createHash;
+        let calls = 0;
+        jest.spyOn(crypto, "createHash").mockImplementation((...args) => {
+          if (++calls === failingCall) throw new Error("hash unavailable");
+          return createHash(...args);
+        });
+        const first = store.save(record());
+        writes.shift()!.reject(stopUnconfirmed());
+        expect(await first).toBeNull();
+        const saved = store.save(record());
+        writes.shift()!.resolve();
+        expect(await saved).toMatch(/\/abcdef12\.json$/);
+        expect(followUps()).toStrictEqual([
+          [
+            FOLLOW_UP_EVENT,
+            {
+              diagnostic_version: 1,
+              outcome: "saved",
+              snapshot_status_v1: "completed",
+              started_within_60s_v1: true,
+            },
+          ],
+        ]);
+      },
+    );
 
     it("measures the validated snapshot at save start relative to the first refusal", async () => {
       jest.useFakeTimers();
@@ -827,6 +934,7 @@ describe("terminal execution records", () => {
             outcome: "blocked_again",
             snapshot_status_v1: "running",
             started_within_60s_v1: true,
+            snapshot_changed_since_stop_v1: true,
           },
         ],
         [
@@ -836,6 +944,7 @@ describe("terminal execution records", () => {
             outcome: "saved",
             snapshot_status_v1: "stopped",
             started_within_60s_v1: false,
+            snapshot_changed_since_stop_v1: true,
           },
         ],
       ]);

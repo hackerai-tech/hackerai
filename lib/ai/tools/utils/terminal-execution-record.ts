@@ -202,6 +202,22 @@ export function terminalSandboxInstance(sandbox: AnySandbox): string {
 }
 
 /**
+ * Digest the evidence in a validated snapshot, ignoring observation time as
+ * the session manager does. Optional context: undefined when unavailable.
+ */
+function snapshotEvidenceDigest(
+  snapshot: TerminalExecutionRecord,
+): string | undefined {
+  try {
+    return createHash("sha256")
+      .update(JSON.stringify({ ...snapshot, updatedAt: 0 }))
+      .digest("hex");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Persist best-effort terminal recovery artifacts within one user/sandbox scope.
  * Keep failed-write diagnostics bounded and attributable to the same session.
  */
@@ -250,13 +266,15 @@ export function createTerminalRecordStore(
   type StopObservation = {
     session: string;
     markedAt: number;
+    /** Compared in memory only; never log it or keep the snapshot itself. */
+    evidenceDigest: string | undefined;
     blockedReported: boolean;
     finished: boolean;
   };
   let afterDesktopStop: StopObservation | undefined;
   const reportAfterDesktopStop = (
     prior: StopObservation | undefined,
-    snapshot: Pick<TerminalExecutionRecord, "session" | "status">,
+    snapshot: TerminalExecutionRecord,
     startedAt: number,
     outcome: "blocked_again" | "saved",
   ) => {
@@ -264,12 +282,16 @@ export function createTerminalRecordStore(
     if (outcome === "saved") prior.finished = true;
     else if (prior.blockedReported) return;
     else prior.blockedReported = true;
+    const digest = prior.evidenceDigest && snapshotEvidenceDigest(snapshot);
     try {
       phLogger.info("terminal_record_after_desktop_stop", {
         diagnostic_version: 1,
         outcome,
         snapshot_status_v1: snapshot.status,
         started_within_60s_v1: startedAt - prior.markedAt < 60_000,
+        ...(digest && {
+          snapshot_changed_since_stop_v1: digest !== prior.evidenceDigest,
+        }),
       });
     } catch {
       // Optional diagnostics must not change a best-effort save result.
@@ -419,6 +441,7 @@ export function createTerminalRecordStore(
           afterDesktopStop ??= {
             session: writeSnapshot.session,
             markedAt: performance.now(),
+            evidenceDigest: snapshotEvidenceDigest(writeSnapshot),
             blockedReported: false,
             finished: false,
           };
