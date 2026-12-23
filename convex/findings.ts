@@ -900,6 +900,16 @@ async function recordProjectOccurrence(
   };
 }
 
+/**
+ * Project scope is opt-in per call: the caller owns the rollout decision, and
+ * a caller that omits it keeps chat-scoped comparison and report access.
+ */
+const projectFindingsArg = v.optional(v.boolean());
+const findingProjectScope = (
+  chat: Doc<"chats">,
+  args: { projectFindings?: boolean },
+) => (args.projectFindings ? chat.project_id : undefined);
+
 const findStrictDuplicate = (
   report: FindingIdentitySource,
   candidates: Doc<"findings">[],
@@ -914,6 +924,7 @@ export const getFindingDedupeContextForBackend = query({
     // Optional for older callers. Without a valid report, no exact match is
     // claimed and every candidate goes to semantic comparison.
     report: v.optional(v.any()),
+    projectFindings: projectFindingsArg,
   },
   returns: v.object({
     exact_duplicate_id: v.union(v.string(), v.null()),
@@ -949,7 +960,7 @@ export const getFindingDedupeContextForBackend = query({
       args.userId,
       args.chatId,
       report ? createFindingDedupeKey(report) : args.dedupeKey,
-      chat.project_id,
+      findingProjectScope(chat, args),
       report,
     );
     const exact = report ? findStrictDuplicate(report, findings) : undefined;
@@ -981,6 +992,7 @@ export const createFindingForBackend = mutation({
         warning: v.optional(v.string()),
       }),
     ),
+    projectFindings: projectFindingsArg,
   },
   returns: v.union(
     v.object({
@@ -1047,6 +1059,7 @@ export const createFindingForBackend = mutation({
     const dedupeKey = createFindingDedupeKey(input);
     const cvss = calculateCvss31(input.cvss_breakdown);
     const now = Date.now();
+    const projectId = findingProjectScope(chat, args);
     // These indexed reads participate in Convex OCC: a concurrent create,
     // correction or deletion invalidates the model's comparison before commit.
     const current = await dedupeCandidates(
@@ -1054,13 +1067,13 @@ export const createFindingForBackend = mutation({
       args.userId,
       args.chatId,
       dedupeKey,
-      chat.project_id,
+      projectId,
       input,
     );
     const duplicate = findStrictDuplicate(input, current);
 
     if (duplicate) {
-      if (chat.project_id && duplicate.project_id === chat.project_id) {
+      if (projectId && duplicate.project_id === projectId) {
         const occ = await recordProjectOccurrence(ctx, {
           existing: duplicate,
           chat,
@@ -1119,7 +1132,7 @@ export const createFindingForBackend = mutation({
             message: "The duplicate comparison is invalid.",
           };
         }
-        if (chat.project_id && match.project_id === chat.project_id) {
+        if (projectId && match.project_id === projectId) {
           const occ = await recordProjectOccurrence(ctx, {
             existing: match,
             chat,
@@ -1234,11 +1247,11 @@ export const createFindingForBackend = mutation({
       seen_count: 1,
     });
 
-    if (chat.project_id) {
+    if (projectId) {
       await ctx.db.insert("finding_occurrences", {
         finding_id: findingId,
         user_id: args.userId,
-        project_id: chat.project_id,
+        project_id: projectId,
         chat_id: args.chatId,
         chat_title: chat.title,
         message_id: args.messageId,
@@ -2078,6 +2091,7 @@ export const listReportsForBackend = query({
     paginationOpts: paginationOptsValidator,
     search: v.optional(v.string()),
     status: v.optional(findingStatusArgValidator),
+    projectFindings: projectFindingsArg,
   },
   returns: v.union(
     reportErrorValidator,
@@ -2108,7 +2122,7 @@ export const listReportsForBackend = query({
       };
     }
     const search = args.search?.trim();
-    const projectId = chat.project_id;
+    const projectId = findingProjectScope(chat, args);
     const reportQuery = search
       ? ctx.db.query("findings").withSearchIndex("search_findings", (q) => {
           let b = q.search("search_text", search).eq("user_id", args.userId);
@@ -2199,6 +2213,7 @@ export const getReportForBackend = query({
     userId: v.string(),
     chatId: v.string(),
     findingId: v.string(),
+    projectFindings: projectFindingsArg,
   },
   returns: v.union(
     reportErrorValidator,
@@ -2214,7 +2229,8 @@ export const getReportForBackend = query({
     if (!finding || finding.user_id !== args.userId) return reportNotFound();
     let chatTitle = chat.title;
     if (finding.chat_id !== args.chatId) {
-      if (!chat.project_id || finding.project_id !== chat.project_id) {
+      const projectId = findingProjectScope(chat, args);
+      if (!projectId || finding.project_id !== projectId) {
         return reportNotFound();
       }
       const sourceChat = await getChat(ctx, finding.chat_id);
@@ -2222,7 +2238,7 @@ export const getReportForBackend = query({
         !sourceChat ||
         sourceChat.user_id !== args.userId ||
         sourceChat.deletion_started_at ||
-        sourceChat.project_id !== chat.project_id
+        sourceChat.project_id !== projectId
       ) {
         return reportNotFound();
       }
@@ -2250,6 +2266,7 @@ export const updateFindingForBackend = mutation({
         warning: v.optional(v.string()),
       }),
     ),
+    projectFindings: projectFindingsArg,
   },
   returns: v.union(
     reportErrorValidator,
@@ -2290,8 +2307,9 @@ export const updateFindingForBackend = mutation({
     const update = parsed.data;
     const finding = await getFindingByPublicId(ctx, update.finding_id);
     if (!finding || finding.user_id !== args.userId) return reportNotFound();
+    const projectId = findingProjectScope(chat, args);
     if (finding.chat_id !== args.chatId) {
-      if (chat.project_id && finding.project_id === chat.project_id) {
+      if (projectId && finding.project_id === projectId) {
         return {
           success: false as const,
           error: "validation" as const,
@@ -2341,7 +2359,7 @@ export const updateFindingForBackend = mutation({
       args.userId,
       args.chatId,
       dedupeKey,
-      chat.project_id,
+      projectId,
     );
     if (
       findStrictDuplicate(
@@ -2352,7 +2370,7 @@ export const updateFindingForBackend = mutation({
       return {
         success: false as const,
         error: "duplicate" as const,
-        message: chat.project_id
+        message: projectId
           ? "These changes would duplicate another finding in this project."
           : "These changes would duplicate another finding in this chat.",
       };
@@ -2434,7 +2452,7 @@ export const updateFindingForBackend = mutation({
         reason: update.reason,
       },
     });
-    if (chat.project_id && previousDedupeKey !== dedupeKey) {
+    if (projectId && previousDedupeKey !== dedupeKey) {
       const existingAliases = await ctx.db
         .query("finding_dedupe_aliases")
         .withIndex("by_finding_id", (q) =>
@@ -2444,7 +2462,7 @@ export const updateFindingForBackend = mutation({
       const alreadyAliased = existingAliases.some(
         (alias) =>
           alias.user_id === args.userId &&
-          alias.project_id === chat.project_id &&
+          alias.project_id === projectId &&
           alias.dedupe_key === previousDedupeKey,
       );
       if (!alreadyAliased) {
@@ -2456,7 +2474,7 @@ export const updateFindingForBackend = mutation({
         }
         await ctx.db.insert("finding_dedupe_aliases", {
           user_id: args.userId,
-          project_id: chat.project_id,
+          project_id: projectId,
           dedupe_key: previousDedupeKey,
           finding_id: finding.finding_id,
           created_at: now,

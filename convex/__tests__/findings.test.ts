@@ -2897,6 +2897,8 @@ describe("finding totals, severity sort and rank backfill", () => {
 });
 
 describe("project finding occurrences", () => {
+  const projectArgs = (overrides: Record<string, unknown> = {}) =>
+    createArgs({ projectFindings: true, ...overrides });
   const seedProjectTables = (): Tables => {
     const tables = seedTables();
     tables.projects = [
@@ -2941,7 +2943,7 @@ describe("project finding occurrences", () => {
 
     const first = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-1",
         messageId: "message-1",
         toolCallId: "tool-1",
@@ -2961,7 +2963,7 @@ describe("project finding occurrences", () => {
 
     const second = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-2",
         messageId: "message-2",
         toolCallId: "tool-2",
@@ -2990,7 +2992,7 @@ describe("project finding occurrences", () => {
     // A second report in the same scan (chat-2) is still rejected as a duplicate and does not inflate seen_count.
     const sameChatRepeat = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-2",
         messageId: "message-2",
         toolCallId: "tool-2-dup",
@@ -3005,6 +3007,98 @@ describe("project finding occurrences", () => {
     expect(tables.finding_occurrences).toHaveLength(2);
   });
 
+  it("keeps a project's chats separate while the rollout is off", async () => {
+    const {
+      createFindingForBackend,
+      getFindingDedupeContextForBackend,
+      getReportForBackend,
+      listReportsForBackend,
+      updateFindingForBackend,
+    } = (await import("../findings")) as any;
+    const tables = seedProjectTables();
+    const { ctx } = createMockCtx(tables);
+
+    const first = await createFindingForBackend.handler(ctx, createArgs());
+    const read = { serviceKey: "service-key", userId: "user-1" };
+    await expect(
+      getFindingDedupeContextForBackend.handler(ctx, {
+        ...read,
+        chatId: "chat-2",
+        dedupeKey: tables.findings[0].dedupe_key,
+        report: report(),
+      }),
+    ).resolves.toEqual({ exact_duplicate_id: null, candidates: [] });
+    await expect(
+      getReportForBackend.handler(ctx, {
+        ...read,
+        chatId: "chat-2",
+        findingId: first.finding_id,
+      }),
+    ).resolves.toMatchObject({ success: false, error: "not_found" });
+    await expect(
+      updateFindingForBackend.handler(ctx, {
+        ...read,
+        chatId: "chat-2",
+        messageId: "message-2",
+        toolCallId: "update-x",
+        update: {
+          finding_id: first.finding_id,
+          expected_updated_at: tables.findings[0].updated_at,
+          reason: "Cross-chat edit",
+          changes: { impact: "Changed from chat-2" },
+        },
+      }),
+    ).resolves.toMatchObject({ success: false, error: "not_found" });
+
+    const second = await createFindingForBackend.handler(
+      ctx,
+      createArgs({
+        chatId: "chat-2",
+        messageId: "message-2",
+        toolCallId: "tool-2",
+      }),
+    );
+    expect(second).toMatchObject({ success: true });
+    expect(second.finding_id).not.toBe(first.finding_id);
+    expect(tables.findings.map((row) => row.seen_count)).toEqual([1, 1]);
+    const listed = await listReportsForBackend.handler(ctx, {
+      ...read,
+      chatId: "chat-2",
+      paginationOpts: { cursor: null, numItems: 10 },
+    });
+    expect(listed.reports.map((row: any) => row.finding_id)).toEqual([
+      second.finding_id,
+    ]);
+  });
+
+  it("collapses onto a finding saved while the rollout was off", async () => {
+    const { createFindingForBackend } = (await import("../findings")) as any;
+    const tables = seedProjectTables();
+    const { ctx } = createMockCtx(tables);
+    const before = await createFindingForBackend.handler(ctx, createArgs());
+
+    const after = await createFindingForBackend.handler(
+      ctx,
+      projectArgs({
+        chatId: "chat-2",
+        messageId: "message-2",
+        toolCallId: "tool-2",
+      }),
+    );
+
+    expect(after).toMatchObject({
+      occurrence_recorded: true,
+      finding_id: before.finding_id,
+      seen_count: 2,
+    });
+    expect(
+      tables.finding_occurrences.map((row) => [row.chat_id, row.message_id]),
+    ).toEqual([
+      ["chat-1", "message-1"],
+      ["chat-2", "message-2"],
+    ]);
+  });
+
   it("collapses semantic cross-chat project matches and retains edited finding identity via dedupe aliases", async () => {
     const {
       createFindingForBackend,
@@ -3016,7 +3110,7 @@ describe("project finding occurrences", () => {
 
     const first = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-1",
         messageId: "message-1",
         toolCallId: "tool-1",
@@ -3028,6 +3122,7 @@ describe("project finding occurrences", () => {
     // Rename the canonical finding in chat-1, changing its dedupe_key and search_text.
     const updated = await (updateFindingForBackend as any).handler(ctx, {
       serviceKey: "service-key",
+      projectFindings: true,
       userId: "user-1",
       chatId: "chat-1",
       messageId: "message-1",
@@ -3073,6 +3168,7 @@ describe("project finding occurrences", () => {
       ctx,
       {
         serviceKey: "service-key",
+        projectFindings: true,
         userId: "user-1",
         chatId: "chat-2",
         dedupeKey: tables.finding_dedupe_aliases[0].dedupe_key,
@@ -3086,7 +3182,7 @@ describe("project finding occurrences", () => {
     const editedUpdatedAt = tables.findings[0].updated_at;
     const second = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-2",
         messageId: "message-2",
         toolCallId: "tool-2",
@@ -3118,11 +3214,11 @@ describe("project finding occurrences", () => {
 
     const first = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({ chatId: "chat-1" }),
+      projectArgs({ chatId: "chat-1" }),
     );
     const second = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-2",
         messageId: "message-2",
         toolCallId: "tool-2",
@@ -3166,7 +3262,7 @@ describe("project finding occurrences", () => {
 
     const res = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-2",
         messageId: "message-2",
         toolCallId: "tool-2",
@@ -3199,10 +3295,11 @@ describe("project finding occurrences", () => {
 
     const created = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({ chatId: "chat-1" }),
+      projectArgs({ chatId: "chat-1" }),
     );
     const listed = await (listReportsForBackend as any).handler(ctx, {
       serviceKey: "service-key",
+      projectFindings: true,
       userId: "user-1",
       chatId: "chat-2",
       paginationOpts: { cursor: null, numItems: 10 },
@@ -3215,6 +3312,7 @@ describe("project finding occurrences", () => {
 
     const fetched = await (getReportForBackend as any).handler(ctx, {
       serviceKey: "service-key",
+      projectFindings: true,
       userId: "user-1",
       chatId: "chat-2",
       findingId: created.finding_id,
@@ -3224,6 +3322,7 @@ describe("project finding occurrences", () => {
 
     const rejected = await (updateFindingForBackend as any).handler(ctx, {
       serviceKey: "service-key",
+      projectFindings: true,
       userId: "user-1",
       chatId: "chat-2",
       messageId: "message-2",
@@ -3250,13 +3349,13 @@ describe("project finding occurrences", () => {
 
     const first = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({ chatId: "chat-1" }),
+      projectArgs({ chatId: "chat-1" }),
     );
     // Ensure distinct seen_at timestamps.
     tables.finding_occurrences[0].seen_at = 1_000;
     await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-2",
         messageId: "message-2",
         toolCallId: "tool-2",
@@ -3308,7 +3407,7 @@ describe("project finding occurrences", () => {
 
     const first = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-1",
         messageId: "message-1",
         toolCallId: "tool-1",
@@ -3316,7 +3415,7 @@ describe("project finding occurrences", () => {
     );
     await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-2",
         messageId: "message-2",
         toolCallId: "tool-2",
@@ -3367,7 +3466,7 @@ describe("project finding occurrences", () => {
     // Multi-occurrence finding in chat-1 and chat-2 (proj-1).
     const multi = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-1",
         messageId: "message-1",
         toolCallId: "tool-1",
@@ -3375,7 +3474,7 @@ describe("project finding occurrences", () => {
     );
     await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-2",
         messageId: "message-2",
         toolCallId: "tool-2",
@@ -3392,7 +3491,7 @@ describe("project finding occurrences", () => {
     // Single-occurrence finding only in chat-1.
     const solo = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-1",
         messageId: "message-1",
         toolCallId: "tool-solo",
@@ -3456,7 +3555,7 @@ describe("project finding occurrences", () => {
 
     const created = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-1",
         messageId: "message-1",
         toolCallId: "tool-1",
@@ -3465,7 +3564,7 @@ describe("project finding occurrences", () => {
     tables.finding_occurrences[0].seen_at = 1_000;
     await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-2",
         messageId: "message-2",
         toolCallId: "tool-2",
@@ -3519,7 +3618,7 @@ describe("project finding occurrences", () => {
     const { ctx } = createMockCtx(tables);
     const old = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs(),
+      projectArgs(),
     );
     const base = tables.findings[0];
     base.created_at = 1;
@@ -3541,6 +3640,7 @@ describe("project finding occurrences", () => {
       ctx,
       {
         serviceKey: "service-key",
+        projectFindings: true,
         userId: "user-1",
         chatId: "chat-2",
         dedupeKey: "unused",
@@ -3561,7 +3661,7 @@ describe("project finding occurrences", () => {
       const { ctx } = createMockCtx(tables);
       const created = await (createFindingForBackend as any).handler(
         ctx,
-        createArgs(),
+        projectArgs(),
       );
       tables.finding_occurrences[0].seen_at = 1;
       for (let i = 0; i < scans; i++) {
@@ -3654,10 +3754,10 @@ describe("project finding occurrences", () => {
         await import("../findings");
       const tables = seedProjectTables();
       const { ctx } = createMockCtx(tables);
-      await (createFindingForBackend as any).handler(ctx, createArgs());
+      await (createFindingForBackend as any).handler(ctx, projectArgs());
       await (createFindingForBackend as any).handler(
         ctx,
-        createArgs({
+        projectArgs({
           chatId: "chat-2",
           messageId: "message-2",
           toolCallId: "tool-2",
@@ -3694,11 +3794,11 @@ describe("project finding occurrences", () => {
     // 1. Create finding in A/proj-1 and record occurrence in B/proj-1.
     const created = await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({ chatId: "chat-1" }),
+      projectArgs({ chatId: "chat-1" }),
     );
     await (createFindingForBackend as any).handler(
       ctx,
-      createArgs({
+      projectArgs({
         chatId: "chat-2",
         messageId: "message-2",
         toolCallId: "tool-2",

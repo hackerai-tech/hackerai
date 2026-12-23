@@ -12,12 +12,15 @@ import { listReports, getReport, updateFinding } from "@/lib/db/actions";
 import { phLogger } from "@/lib/posthog/server";
 import {
   listReportsTool,
+  listProjectReportsTool,
   getReportTool,
+  getProjectReportTool,
   updateVulnerabilityReportTool,
   type ListReportsInput,
   type GetReportInput,
   type UpdateVulnerabilityReportToolInput,
   createVulnerabilityReportTool,
+  createProjectVulnerabilityReportTool,
   type CreateVulnerabilityReportInput,
 } from "./schemas";
 
@@ -71,12 +74,18 @@ export async function prepareFindingEvidence<
   return { accepted: true as const, report, evidenceVerification };
 }
 
+/** Present only when this run's rollout decision enabled project scope. */
+const projectFindingsScope = (context: ToolContext) =>
+  context.projectFindingsEnabled ? { projectFindings: true as const } : {};
+
 export const createCreateVulnerabilityReport = (
   context: ToolContext,
   getCurrentSandbox: () => AnySandbox | null = () => null,
 ) =>
   tool({
-    ...createVulnerabilityReportTool,
+    ...(context.projectFindingsEnabled
+      ? createProjectVulnerabilityReportTool
+      : createVulnerabilityReportTool),
     execute: observeFindingTool(
       context,
       "create",
@@ -120,6 +129,7 @@ export const createCreateVulnerabilityReport = (
               toolCallId,
               report,
               ...(evidenceVerification ? { evidenceVerification } : {}),
+              ...projectFindingsScope(context),
             },
             { abortSignal, onCost: context.onToolCost },
           );
@@ -160,7 +170,9 @@ export const createCreateVulnerabilityReport = (
 
 export const createListReports = (context: ToolContext) =>
   tool({
-    ...listReportsTool,
+    ...(context.projectFindingsEnabled
+      ? listProjectReportsTool
+      : listReportsTool),
     execute: observeFindingTool(
       context,
       "list",
@@ -178,6 +190,7 @@ export const createListReports = (context: ToolContext) =>
             cursor: cursor ?? null,
             search,
             status,
+            ...projectFindingsScope(context),
           });
           abortSignal?.throwIfAborted();
           return result;
@@ -198,7 +211,7 @@ export const createListReports = (context: ToolContext) =>
 
 export const createGetReport = (context: ToolContext) =>
   tool({
-    ...getReportTool,
+    ...(context.projectFindingsEnabled ? getProjectReportTool : getReportTool),
     execute: observeFindingTool(
       context,
       "get",
@@ -210,6 +223,7 @@ export const createGetReport = (context: ToolContext) =>
             userId: context.userID,
             chatId: context.chatId,
             findingId: finding_id,
+            ...projectFindingsScope(context),
           });
           abortSignal?.throwIfAborted();
           return result;
@@ -257,6 +271,7 @@ export const createUpdateVulnerabilityReport = (
             userId: context.userID,
             chatId: context.chatId,
             findingId: input.finding_id,
+            ...projectFindingsScope(context),
           });
           if (!current.success) return current;
           if (
@@ -317,6 +332,7 @@ export const createUpdateVulnerabilityReport = (
             toolCallId,
             update: { ...input, changes },
             ...(evidenceVerification ? { evidenceVerification } : {}),
+            ...projectFindingsScope(context),
           });
           if (result.success)
             phLogger.event("finding_updated", { userId: context.userID });

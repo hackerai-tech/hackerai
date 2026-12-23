@@ -760,6 +760,9 @@ export interface ToolContext {
   /** Isolates child-agent PTYs without changing chat ownership/billing scope. */
   ptyScopeId?: string;
   assistantMessageId?: string;
+  /** finding_project_occurrences_v1 decision for this run: findings are
+   * compared and read across the chat's project instead of the chat alone. */
+  projectFindingsEnabled?: boolean;
   /** Trigger.dev run ID when tools execute inside a durable Agent task. */
   triggerRunId?: string;
   /** Trigger.dev placement region, reused for generated-file storage. */

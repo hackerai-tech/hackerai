@@ -516,4 +516,45 @@ describe("Agent report read/update tools", () => {
       userId: "user-1",
     });
   });
+  it.each([true, false])(
+    "sends project scope on every report call only when the run enabled it (%s)",
+    async (projectFindingsEnabled) => {
+      const api = (await import("../findings")) as any;
+      const scoped = { ...context, projectFindingsEnabled };
+      const options = { toolCallId: "scope-1" };
+      mockCreateFinding.mockResolvedValue({ success: true });
+      mockListReports.mockResolvedValue({ success: true, reports: [] });
+      mockGetReport.mockResolvedValue({
+        success: true,
+        report: { finding_id: "finding-1", updated_at: 10 },
+      });
+      mockUpdateFinding.mockResolvedValue({ success: true });
+
+      await api.createCreateVulnerabilityReport(scoped).execute(input, options);
+      await api.createListReports(scoped).execute({ limit: 10 }, options);
+      await api
+        .createGetReport(scoped)
+        .execute({ finding_id: "finding-1" }, options);
+      await api.createUpdateVulnerabilityReport(scoped).execute(
+        {
+          finding_id: "finding-1",
+          expected_updated_at: 10,
+          reason: "Clarify impact",
+          changes: { impact: "Clarified." },
+        },
+        options,
+      );
+
+      for (const call of [
+        ...mockCreateFinding.mock.calls,
+        ...mockListReports.mock.calls,
+        ...mockGetReport.mock.calls,
+        ...mockUpdateFinding.mock.calls,
+      ])
+        expect(call[0].projectFindings).toBe(
+          projectFindingsEnabled ? true : undefined,
+        );
+      expect(mockGetReport).toHaveBeenCalledTimes(2);
+    },
+  );
 });
