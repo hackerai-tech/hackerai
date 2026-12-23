@@ -1242,106 +1242,53 @@ describe("lazy isolated browser sandbox runtime", () => {
     expect(created.map((vm) => vm.kill.mock.calls.length)).toEqual([1, 1]);
   });
 
-  it("formats validated protected screenshots as bounded model images", async () => {
+  it("does not offer page images in protected sessions", () => {
     const tool = createProtectedBrowser(
-      isolatedOwner(makeFakeSandbox("image")),
+      isolatedOwner(makeFakeSandbox("no-image")),
+    );
+    const accepts = (action: string) =>
+      (
+        tool.inputSchema as {
+          safeParse: (input: unknown) => { success: boolean };
+        }
+      ).safeParse({ action, session: "sign-in" }).success;
+    expect(accepts("get_text")).toBe(true);
+    expect(accepts("snapshot")).toBe(true);
+    expect(accepts("screenshot")).toBe(false);
+    expect(tool.description).not.toMatch(/screenshot/i);
+  });
+
+  it("keeps an image saved in an older chat out of the model history", async () => {
+    const tool = createProtectedBrowser(
+      isolatedOwner(makeFakeSandbox("old-image")),
     );
     const png =
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
-    const format = async (data: string) => {
-      const history = await convertToModelMessages(
-        [
-          {
-            id: "response",
-            role: "assistant",
-            parts: [
-              {
-                type: "tool-protected_browser",
-                state: "output-available",
-                toolCallId: "shot",
-                input: { action: "screenshot", session: "sign-in" },
-                output: { ok: true, session: "sign-in", imageBase64: data },
-              },
-            ],
-          },
-        ],
-        { tools: { protected_browser: tool } },
-      );
-      const message = history[1];
-      if (message.role !== "tool" || message.content[0].type !== "tool-result")
-        throw new Error("Missing screenshot result");
-      return message.content[0].output;
-    };
-    const output = await format(png);
-    expect(output).toMatchObject({
-      type: "content",
-      value: expect.arrayContaining([
-        { type: "image-data", mediaType: "image/png", data: png },
-      ]),
-    });
-    const { limitModelImageToolResults } =
-      await import("@/lib/chat/compaction/prune-tool-outputs");
-    const bounded = limitModelImageToolResults(
+    const history = await convertToModelMessages(
       [
         {
-          role: "tool",
-          content: [{ type: "tool-result", toolCallId: "shot", output }],
+          id: "response",
+          role: "assistant",
+          parts: [
+            {
+              type: "tool-protected_browser",
+              state: "output-available",
+              toolCallId: "shot",
+              input: { action: "screenshot", session: "sign-in" },
+              output: { ok: true, session: "sign-in", imageBase64: png },
+            },
+          ],
         },
       ],
-      0,
+      { tools: { protected_browser: tool } },
     );
-    expect(bounded.elidedImageCount).toBe(1);
-    expect(JSON.stringify(bounded.messages)).not.toContain(png);
-    for (const bad of ["invalid-image", "a".repeat(14_000_000)]) {
-      const rejected = await format(bad);
-      expect(rejected.type).toBe("text");
-      expect(JSON.stringify(rejected).length).toBeLessThan(200);
-    }
-
-    let recoveryActive = true;
-    const recoveryTool = createProtectedBrowser(
-      isolatedOwner(makeFakeSandbox("image-recovery")),
-      undefined,
-      undefined,
-      () => recoveryActive,
-    );
-    const formatRecovery = async () => {
-      const history = await convertToModelMessages(
-        [
-          {
-            id: "response-recovery",
-            role: "assistant",
-            parts: [
-              {
-                type: "tool-protected_browser",
-                state: "output-available",
-                toolCallId: "shot-recovery",
-                input: { action: "screenshot", session: "sign-in" },
-                output: { ok: true, session: "sign-in", imageBase64: png },
-              },
-            ],
-          },
-        ],
-        { tools: { protected_browser: recoveryTool } },
-      );
-      const message = history[1];
-      if (message.role !== "tool" || message.content[0].type !== "tool-result")
-        throw new Error("Missing recovery screenshot result");
-      return message.content[0].output;
-    };
-    const omitted = await formatRecovery();
-    expect(omitted).toEqual({
-      type: "text",
-      value: expect.stringContaining("vision recovery"),
+    expect(history[1]).toMatchObject({
+      role: "tool",
+      content: [
+        { output: { type: "json", value: { ok: true, session: "sign-in" } } },
+      ],
     });
-    expect(JSON.stringify(omitted)).not.toContain(png);
-    recoveryActive = false;
-    expect(await formatRecovery()).toMatchObject({
-      type: "content",
-      value: expect.arrayContaining([
-        { type: "image-data", mediaType: "image/png", data: png },
-      ]),
-    });
+    expect(JSON.stringify(history)).not.toContain(png);
   });
 
   function protectedRun(

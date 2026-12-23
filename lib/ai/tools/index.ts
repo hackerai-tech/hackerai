@@ -518,10 +518,6 @@ export const createTools = (
             browserSessions,
             runtimePolicy.signal,
             loadSavedLogins,
-            () =>
-              Boolean(
-                auxiliaryVision && auxiliaryVision.isEnabled?.() !== false,
-              ),
           ),
         }),
       run_terminal_cmd: createRunTerminalCmd(context),

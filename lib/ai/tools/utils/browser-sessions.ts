@@ -93,8 +93,7 @@ export type ProtectedBrowserAction =
       action: "back" | "forward" | "reload" | "get_url" | "get_title" | "close";
     }
   | { action: "get_text"; target?: string }
-  | { action: "get_value"; target: string }
-  | { action: "screenshot"; full?: boolean };
+  | { action: "get_value"; target: string };
 
 export type ProtectedBrowserActionResult = {
   ok: boolean;
@@ -102,7 +101,6 @@ export type ProtectedBrowserActionResult = {
   url?: string;
   reloadContext?: string;
   output?: string;
-  imageBase64?: string;
   closed?: boolean;
   blocked?: boolean;
   blockedOrigin?: string | null;

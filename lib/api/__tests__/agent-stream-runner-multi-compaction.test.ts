@@ -6289,15 +6289,14 @@ describe("createAgentStream repeated compaction", () => {
   );
 
   it.each([
-    ["ask", "/api/chat", true, false, "file"],
-    ["agent", "/api/agent-long", true, false, "file"],
-    ["ask", "/api/chat", false, false, "file"],
-    ["agent", "/api/agent-long", false, false, "file"],
-    ["agent", "/api/agent-long", true, true, "file"],
-    ["agent", "/api/agent-long", true, false, "protected_browser"],
+    ["ask", "/api/chat", true, false],
+    ["agent", "/api/agent-long", true, false],
+    ["ask", "/api/chat", false, false],
+    ["agent", "/api/agent-long", false, false],
+    ["agent", "/api/agent-long", true, true],
   ])(
-    "handles HTTP415 in %s at %s (tool image: %s, cancelled: %s, tool: %s)",
-    async (mode, endpoint, hasToolImage, cancelled, tool) => {
+    "handles HTTP415 in %s at %s (tool image: %s, cancelled: %s)",
+    async (mode, endpoint, hasToolImage, cancelled) => {
       const mediaRecovery = jest.requireActual(
         "@/lib/chat/multimodal-tool-result-recovery",
       );
@@ -6335,30 +6334,17 @@ describe("createAgentStream repeated compaction", () => {
             completedTool,
             ...(hasToolImage
               ? [
-                  tool === "protected_browser"
-                    ? {
-                        type: "tool-protected_browser",
-                        toolCallId: "completed-image-view",
-                        state: "output-available",
-                        input: { action: "screenshot" },
-                        output: {
-                          ok: true,
-                          session: "test",
-                          imageBase64:
-                            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=",
-                        },
-                      }
-                    : {
-                        type: "tool-file",
-                        toolCallId: "completed-image-view",
-                        state: "output-available",
-                        output: {
-                          action: "view",
-                          kind: "image",
-                          mediaType: "image/png",
-                          data: "synthetic-image",
-                        },
-                      },
+                  {
+                    type: "tool-file",
+                    toolCallId: "completed-image-view",
+                    state: "output-available",
+                    output: {
+                      action: "view",
+                      kind: "image",
+                      mediaType: "image/png",
+                      data: "synthetic-image",
+                    },
+                  },
                 ]
               : []),
           ],
@@ -6405,7 +6391,6 @@ describe("createAgentStream repeated compaction", () => {
           state: "output-available",
           output: { imageOmittedAfterProviderRejection: true },
         });
-        expect(JSON.stringify(recovered.messages)).not.toContain("imageBase64");
         expect(
           mediaRecovery.omitImageViewToolResultsForProviderRetry(
             recovered.messages,
@@ -7743,46 +7728,6 @@ describe("createAgentStream repeated compaction", () => {
       );
     },
   );
-
-  it("switches the text route to vision for a protected screenshot step", async () => {
-    const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
-      usedTokens: 1000,
-      maxTokens: 128000,
-    });
-    const stream = (await createAgentStream(
-      "model-deepseek-v4-flash-0731",
-      createTestStreamContext({
-        mode: "agent",
-        platformAuthorized: false,
-        trackedProvider: {
-          languageModel: (name: string) => ({ modelId: name }),
-        },
-        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
-        usageTracker: {},
-      }) as any,
-      state,
-    )) as any;
-    const prepared = await stream.prepareStep({
-      stepNumber: 1,
-      steps: [
-        {
-          toolResults: [
-            {
-              toolName: "protected_browser",
-              output: {
-                ok: true,
-                session: "test",
-                imageBase64:
-                  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=",
-              },
-            },
-          ],
-        },
-      ],
-      messages: [{ role: "user", content: "Inspect" }],
-    });
-    expect(prepared.model.modelId).toBe("model-deepseek-v4-flash-vision");
-  });
 
   it("does not activate continuation context for a baseline-only vision route", async () => {
     const state = initAgentStreamState(

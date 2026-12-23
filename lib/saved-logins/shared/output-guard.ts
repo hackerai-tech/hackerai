@@ -1,6 +1,5 @@
 import type { ToolSet, UIMessageStreamWriter } from "ai";
 import { copyBrowserHandoffReadBrand } from "@/lib/ai/browser-handoff/read-error";
-import { isScreenshotPng } from "@/lib/utils/image-validation";
 import type { RedactionStream, SavedLoginRedactor } from "./redactor";
 
 type TerminalPart = {
@@ -22,6 +21,13 @@ const isAsyncIterable = (value: unknown): value is AsyncIterable<unknown> =>
   typeof value === "object" &&
   value !== null &&
   Symbol.asyncIterator in (value as object);
+
+/** Masking covers text only, so no page image may leave a protected session. */
+const PROTECTED_IMAGE_REJECTED = {
+  ok: false,
+  error:
+    "Page images are not available in a protected browser session. Use snapshot or get_text.",
+};
 
 /**
  * Applies the run's saved login redaction to what tools send out: every part
@@ -180,19 +186,12 @@ export function guardSavedLoginOutput(
                 return redactIterable(result, toolCallId);
               flush(toolCallId);
               if (
-                redactor.active &&
                 name === "protected_browser" &&
-                args[0]?.action === "screenshot" &&
                 result &&
                 typeof result === "object" &&
-                "ok" in result &&
-                result.ok === true &&
-                "imageBase64" in result &&
-                isScreenshotPng(result.imageBase64)
-              ) {
-                const { imageBase64, ...text } = result;
-                return { ...redactor.redactValue(text), imageBase64 };
-              }
+                "imageBase64" in result
+              )
+                return { ...PROTECTED_IMAGE_REJECTED };
               return redactor.redactValue(result);
             },
           },

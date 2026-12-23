@@ -8,17 +8,8 @@ import {
 const isImageToolResult = (
   name: unknown,
   output: unknown,
-): output is Record<string, unknown> => {
-  if (name === "file") return isImageViewToolOutput(output);
-  return (
-    name === "protected_browser" &&
-    isRecord(output) &&
-    output.ok === true &&
-    typeof output.imageBase64 === "string" &&
-    output.imageBase64.length > 0 &&
-    output.imageOmittedAfterProviderRejection !== true
-  );
-};
+): output is Record<string, unknown> =>
+  name === "file" && isImageViewToolOutput(output);
 
 const isImageToolPart = (
   part: unknown,
@@ -78,15 +69,10 @@ export function omitImageViewToolResultsForProviderRetry(
 
       omittedCount++;
       changed = true;
-      const output =
-        part.type === "tool-protected_browser"
-          ? { ok: false, session: part.output.session }
-          : part.output;
-
       return {
         ...part,
         output: {
-          ...output,
+          ...part.output,
           error: IMAGE_TOOL_RESULT_OMITTED_TEXT,
           content: IMAGE_TOOL_RESULT_OMITTED_TEXT,
           previewFiles: undefined,

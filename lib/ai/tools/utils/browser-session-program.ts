@@ -366,7 +366,7 @@ if protected.exists() and name in protected.read_text().split('\\n'):
     # passed through. Anything not listed (a future command, flag or variable
     # included) is refused or dropped.
     def refuse():
-        print('This browser session holds a saved login, so this command was not executed. Only page commands run in it: open, snapshot, click, fill, type, press, get text, screenshot and similar, with their basic flags. Commands and options that read cookies, storage or saved state, run scripts, record network data, or change or attach the browser are refused.', file=sys.stderr)
+        print('This browser session holds a saved login, so this command was not executed. Only page commands run in it: open, snapshot, click, fill, type, press, get text and similar, with their basic flags. Page images are refused because a saved value cannot be masked in them: use snapshot or get text. Commands and options that read cookies, storage or saved state, run scripts, record network data, or change or attach the browser are refused.', file=sys.stderr)
         sys.exit(75)
     def before_path(value):
         for stop in '/?#':
@@ -420,8 +420,6 @@ if protected.exists() and name in protected.read_text().split('\\n'):
         'scrollintoview': no_flags, 'scrollinto': no_flags,
         'wait': {'--timeout': True, '-u': True, '--url': True, '-l': True, '--load': True,
                  '-t': True, '--text': True},
-        'screenshot': {'-f': False, '--full': False, '--if-changed': False, '--threshold': True},
-        'pdf': no_flags,
         'snapshot': {'-i': False, '--interactive': False, '-c': False, '--compact': False,
                      '-C': False, '-u': False, '-d': True, '--depth': True, '-s': True,
                      '--selector': True, '--delta': False, '--full': False},
@@ -1158,6 +1156,10 @@ elif action == 'broker-action':
     name = session_name(sys.argv[3])
     spec = json.loads(os.environ['HACKERAI_BROWSER_BROKER_ACTION'])
     op = spec.get('action')
+    if op == 'screenshot':
+        # Saved values are masked in text only, so no page image may leave.
+        print(json.dumps({'ok': False, 'error': 'Page images are not available in a protected browser session. Use snapshot or get_text.'}))
+        sys.exit(0)
     gate = hold_gate()
     # The CLI recognizes flags anywhere in argv, even in a selector or value.
     # Only the broker may add flags. Reject ambiguous input before any CLI call.
@@ -1251,20 +1253,6 @@ elif action == 'broker-action':
         output = cli(name, 'get', 'title', capture=True, timeout=10).stdout.decode('utf-8', 'replace').strip()
     elif op == 'get_value':
         output = cli(name, 'get', 'value', str(spec['target']), capture=True, timeout=10).stdout.decode('utf-8', 'replace')
-    elif op == 'screenshot':
-        directory = transfer_directory()
-        try:
-            shot = directory / 'shot.png'
-            argv = ['screenshot']
-            if spec.get('full'): argv.append('--full')
-            argv.append(str(shot))
-            cli(name, *argv, timeout=30)
-            if shot.stat().st_size > 10 * 1024 * 1024:
-                print(json.dumps({'ok':False,'error':'Screenshot too large. Capture a smaller image.'}))
-                sys.exit(0)
-            output = __import__('base64').b64encode(shot.read_bytes()).decode()
-        finally:
-            shutil.rmtree(directory, ignore_errors=True)
     else:
         raise RuntimeError('Unsupported protected browser action')
     after_url = current_url(name)
@@ -1280,8 +1268,7 @@ elif action == 'broker-action':
         else:
             # A recovery navigation succeeded. Inspect its new page before acting.
             verify.write_text('')
-    field = 'imageBase64' if op == 'screenshot' else 'output'
-    print(json.dumps({'ok': True, 'url': page_location(after_url), field: output}))
+    print(json.dumps({'ok': True, 'url': page_location(after_url), 'output': output}))
 else:
     raise RuntimeError('Unknown browser session action')
 `;
