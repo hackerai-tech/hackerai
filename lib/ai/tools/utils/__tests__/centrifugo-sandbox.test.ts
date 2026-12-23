@@ -6813,6 +6813,7 @@ describe("CentrifugoSandbox", () => {
                 outcome: "blocked_again",
                 snapshot_status_v1: "running",
                 started_within_60s_v1: true,
+                snapshot_changed_since_stop_v1: false,
               },
             ],
           ]);
