@@ -62,7 +62,7 @@ describe("IsolatedBrowserSandboxManager", () => {
     });
   });
 
-  it("applies the owner's offline policy and regional proxy at creation", async () => {
+  it("applies the owner's restricted policy and regional proxy at creation", async () => {
     const proxy = {
       address: "proxy.example.test:1080",
       username: "fixture",
@@ -78,7 +78,7 @@ describe("IsolatedBrowserSandboxManager", () => {
       E2B_MANAGED_EGRESS_DESTINATIONS: "*",
     });
     jest.mocked(readNetworkSettings).mockResolvedValueOnce({
-      policy: { mode: "offline", allow: [] },
+      policy: { mode: "restricted", allow: ["app.example.test"] },
       revision: 1,
       status: "ready",
     });
@@ -97,7 +97,7 @@ describe("IsolatedBrowserSandboxManager", () => {
       expect.objectContaining({
         metadata: expect.objectContaining({ template: "browser-eu:stable" }),
         network: {
-          allowOut: [],
+          allowOut: ["app.example.test"],
           denyOut: ["0.0.0.0/0"],
           egressProxy: proxy,
           exposeLocalhostPorts: false,

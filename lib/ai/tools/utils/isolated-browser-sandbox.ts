@@ -6,7 +6,10 @@ import {
   managedEgressForCluster,
   resolveManagedEgress,
 } from "@/lib/cloud-network/managed-egress";
-import { DEFAULT_NETWORK_POLICY } from "@/lib/cloud-network/policy";
+import {
+  CloudNetworkOfflineError,
+  DEFAULT_NETWORK_POLICY,
+} from "@/lib/cloud-network/policy";
 import { readNetworkSettings } from "@/lib/cloud-network/service";
 import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import { getE2BClusterRouting, type E2BClusterConfig } from "./e2b-cluster";
@@ -79,6 +82,8 @@ async function prepareSandboxCreation(
     args.cluster.cluster,
   );
   const settings = await readNetworkSettings(args.userId);
+  // Every page would only time out, so refuse before paying for a VM.
+  if (settings?.policy.mode === "offline") throw new CloudNetworkOfflineError();
   const { template } = await resolveBuild(
     args.template,
     args.cluster.connectionOptions,

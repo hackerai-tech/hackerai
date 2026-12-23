@@ -22,8 +22,9 @@ jest.mock("@/lib/suspensions", () => ({
 jest.mock("@/lib/cloud-recovery/store", () => ({
   readFailures: async () => null,
 }));
+const mockNetworkSettings = jest.fn();
 jest.mock("@/lib/cloud-network/service", () => ({
-  readNetworkSettings: async () => null,
+  readNetworkSettings: async () => mockNetworkSettings(),
   ensureCloudNetwork: async () => {},
 }));
 jest.mock("../cloud-workspace-routing", () => ({
@@ -76,6 +77,8 @@ import {
   SavedLoginStateError,
   openAgentBrowserState,
 } from "@/lib/saved-logins/browser-state";
+import { encryptSavedLogin } from "@/lib/saved-logins/crypto";
+import { SavedLoginRun } from "@/lib/saved-logins/runtime";
 import { SavedLoginRedactor } from "@/lib/saved-logins/shared/redactor";
 import { ProtectedNavigationBlockedError } from "@/lib/saved-logins/shared/navigation-lock";
 import { e2bCostPerMs } from "../e2b-cost";
@@ -181,6 +184,7 @@ describe("lazy isolated browser sandbox runtime", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockIsolation.mockReturnValue(true);
+    mockNetworkSettings.mockReturnValue(null);
     jest.spyOn(console, "info").mockImplementation(() => {});
     jest.spyOn(console, "warn").mockImplementation(() => {});
   });
@@ -515,6 +519,57 @@ describe("lazy isolated browser sandbox runtime", () => {
         .success,
     ).toBe(false);
 
+    await owner.cleanup();
+  });
+
+  it("names the No internet setting for a sign-in and a saved login without starting a VM", async () => {
+    jest.replaceProperty(process, "env", {
+      ...process.env,
+      SAVED_LOGIN_KEYS: JSON.stringify({
+        active: "k1",
+        keys: { k1: "3".repeat(64) },
+      }),
+    });
+    mockNetworkSettings.mockReturnValue({
+      policy: { mode: "offline", allow: [] },
+      revision: 1,
+      status: "ready",
+    });
+    const origins = ["https://app.example.test"];
+    const mutation = jest.fn();
+    const owner = new BrowserSessions(
+      undefined,
+      undefined,
+      undefined,
+      new IsolatedBrowserSandboxManager({ userId: scope.userId }),
+    );
+    await expect(
+      owner.startProtectedSignIn("https://app.example.test/login"),
+    ).rejects.toThrow("Cloud network is set to No internet");
+
+    const run = new SavedLoginRun<AnySandbox>(
+      { userId: scope.userId, serviceKey: "key", savedLoginIds: ["a"] },
+      () =>
+        ({
+          query: async () => ({
+            _id: "a",
+            name: "alice",
+            account_role: "viewer",
+            origins,
+            envelope: encryptSavedLogin(
+              { userId: scope.userId, name: "alice", origins },
+              JSON.stringify(STATE),
+            ),
+          }),
+          mutation,
+        }) as never,
+    );
+    await expect(
+      run.load(owner, makeFakeSandbox("agent") as unknown as AnySandbox),
+    ).resolves.toContain("Cloud network is set to No internet");
+    // An unreachable site says nothing about whether the login still works.
+    expect(mutation).not.toHaveBeenCalled();
+    expect(E2BSandbox.create).not.toHaveBeenCalled();
     await owner.cleanup();
   });
 

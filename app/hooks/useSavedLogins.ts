@@ -469,5 +469,5 @@ export function savedLoginReauthPrompt(
   const sites = extraOrigins.length
     ? ` (allowed sites: ${extraOrigins.join(", ")})`
     : "";
-  return `Open ${url}${sites} to refresh my saved login ${JSON.stringify(login.name)} and hand over browser control to me so I can sign in again and save it. Do not enter credentials yourself and do not close the browser.`;
+  return `Open ${url}${sites} to refresh my saved login ${JSON.stringify(login.name)} and hand over browser control to me so I can sign in again and save it. Use the protected_browser tool's start_sign_in action to open it, then call browser_handoff. Do not enter credentials yourself and do not close the browser.`;
 }

@@ -24,6 +24,7 @@ import {
   ProtectedNavigationBlockedError,
 } from "@/lib/saved-logins/shared/navigation-lock";
 import type { IsolatedBrowserSandboxManager } from "./isolated-browser-sandbox";
+import { CloudNetworkOfflineError } from "@/lib/cloud-network/policy";
 import { phLogger } from "@/lib/posthog/server";
 import {
   SavedLoginStateError,
@@ -1362,7 +1363,11 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
         this.protectedSessionOrigins.set(sessionName, allowedOrigins);
       }
     } catch (error) {
-      if (error instanceof SavedLoginStateError) throw error;
+      if (
+        error instanceof SavedLoginStateError ||
+        error instanceof CloudNetworkOfflineError
+      )
+        throw error;
       throw new SavedLoginStateError("failed", commandExitCode(error));
     } finally {
       if (allowedOrigins) this.pendingProtectedOpens--;
@@ -1537,7 +1542,9 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       reason =
         error instanceof ProtectedNavigationBlockedError
           ? "The navigation policy blocked the sign-in page."
-          : "The protected browser could not open the sign-in page.";
+          : error instanceof CloudNetworkOfflineError
+            ? error.message
+            : "The protected browser could not open the sign-in page.";
       if (!wasActive) await this.releaseFailedTransition(session, signal);
     }
 

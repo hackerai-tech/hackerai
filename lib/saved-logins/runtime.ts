@@ -1,6 +1,7 @@
 import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
+import { CloudNetworkOfflineError } from "@/lib/cloud-network/policy";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { phLogger } from "@/lib/posthog/server";
 import {
@@ -159,8 +160,15 @@ export function savedLoginRunContext(
   loggedOut: string[],
   unavailable: number,
   blocked: string[] = [],
+  offline = 0,
 ): string | undefined {
-  if (!loaded.length && !loggedOut.length && !blocked.length && !unavailable)
+  if (
+    !loaded.length &&
+    !loggedOut.length &&
+    !blocked.length &&
+    !unavailable &&
+    !offline
+  )
     return undefined;
   const isolated = hasSavedLoginRuntimeIsolation();
   const lines = ["Saved test logins for this run (selected by the user):"];
@@ -190,6 +198,11 @@ export function savedLoginRunContext(
   for (const name of blocked) {
     lines.push(
       `- ${quoteName(name)} was not loaded because the navigation policy blocked the login check. Do not test as that account.`,
+    );
+  }
+  if (offline) {
+    lines.push(
+      `- ${offline} selected login(s) were not loaded because Cloud network is set to No internet. The user can change this in Settings > Agents.`,
     );
   }
   if (unavailable) {
@@ -335,6 +348,7 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
     const loggedOut: string[] = [];
     const blocked: string[] = [];
     let unavailable = 0;
+    let offline = 0;
     const taken = new Set(this.aliases.values());
     for (const savedLoginId of this.scope.savedLoginIds) {
       const alias = this.aliases.get(savedLoginId);
@@ -352,6 +366,18 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
           reportFailure("load", userId, "not_found", stage);
           continue;
         }
+        const recordStatus = (status: SavedLoginCheckStatus) =>
+          this.convex()
+            .mutation(api.savedLogins.recordUseForWorker, {
+              serviceKey,
+              userId,
+              savedLoginId: row._id,
+              status,
+              ...(row.updated_at !== undefined
+                ? { expectedUpdatedAt: row.updated_at }
+                : {}),
+            })
+            .catch(() => console.warn("[saved-logins] status unavailable"));
         stage = "open";
         const plaintext = decryptSavedLogin(
           {
@@ -365,7 +391,19 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         const parsed: unknown = JSON.parse(plaintext);
         stage = "filter";
         // Re-filter what was stored, in case the rules tightened since.
-        const { state } = filterBrowserState(parsed, row.origins);
+        let state;
+        try {
+          ({ state } = filterBrowserState(parsed, row.origins));
+        } catch (error) {
+          // It was not empty when saved, so its cookies have expired since.
+          if (
+            !reloadAliases &&
+            error instanceof SavedLoginStateError &&
+            error.code === "nothing_to_save"
+          )
+            await recordStatus("logged_out");
+          throw error;
+        }
         // Mask the values before the browser can show them anywhere.
         this.redactor.add(savedLoginValues(state));
         const sessionName = alias ?? sessionNameFor(row.name, taken);
@@ -393,17 +431,7 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
               markerFound: check.marker ?? undefined,
             });
         if (!reloadAliases) {
-          await this.convex()
-            .mutation(api.savedLogins.recordUseForWorker, {
-              serviceKey,
-              userId,
-              savedLoginId: row._id,
-              status,
-              ...(row.updated_at !== undefined
-                ? { expectedUpdatedAt: row.updated_at }
-                : {}),
-            })
-            .catch(() => console.warn("[saved-logins] status unavailable"));
+          await recordStatus(status);
           phLogger.event("saved_login_loaded", { userId, status });
         }
         if (check.blocked || status === "logged_out") {
@@ -424,12 +452,23 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
           });
         }
       } catch (error) {
+        if (error instanceof CloudNetworkOfflineError) {
+          offline++;
+          reportFailure("load", userId, "offline", stage);
+          continue;
+        }
         unavailable++;
         const code =
           error instanceof SavedLoginStateError ? error.code : "failed";
         reportFailure("load", userId, code, stage, error);
       }
     }
-    return savedLoginRunContext(loaded, loggedOut, unavailable, blocked);
+    return savedLoginRunContext(
+      loaded,
+      loggedOut,
+      unavailable,
+      blocked,
+      offline,
+    );
   }
 }

@@ -64,6 +64,39 @@ describe("protected_browser and browser_handoff sidebar extraction", () => {
     expect(JSON.stringify(items)).not.toContain("SECRET_SID");
   });
 
+  it("lists protected sessions by name", () => {
+    const [item] = extractSidebarContentFromMessage(
+      {
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-protected_browser",
+            toolCallId: "pb-list",
+            state: "output-available",
+            input: { action: "list_sessions" },
+            output: {
+              ok: true,
+              sessions: [
+                {
+                  sessionName: "saved-admin",
+                  allowedOrigins: ["https://app.example.test"],
+                },
+                {
+                  sessionName: "sign-in",
+                  allowedOrigins: ["https://auth.example.test"],
+                },
+              ],
+            },
+          },
+        ],
+      },
+      false,
+    );
+    expect(isSidebarTerminal(item) && item.output).toBe(
+      "Protected browser sessions: saved-admin, sign-in",
+    );
+  });
+
   it("never exposes fill/type values or raw screenshot base64 in sidebar content", () => {
     const fakePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
     const items = extractSidebarContentFromMessage(

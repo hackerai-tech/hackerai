@@ -597,6 +597,56 @@ describe("loading the chat's logins", () => {
     expect(context).not.toContain("Browser session");
   });
 
+  it("records that a login needs a new sign-in when every cookie has expired, without loading it", async () => {
+    const convex = fakeConvex({
+      "savedLogins:getForWorker": () =>
+        row("a", "alice", {
+          envelope: encryptSavedLogin(
+            { userId: "user_1", name: "alice", origins: [ORIGIN] },
+            JSON.stringify({
+              cookies: [
+                { ...cookie("sid", COOKIE, "app.example.test"), expires: 1 },
+              ],
+              origins: [],
+            }),
+          ),
+        }),
+      "savedLogins:recordUseForWorker": () => null,
+    });
+    const run = new runtime.SavedLoginRun<string>(
+      { ...scope, savedLoginIds: ["a"] },
+      convex.client,
+    );
+    const fake = fakeBrowser(`${ORIGIN}/account`, true);
+    fake.bind(run);
+    const checkSession = jest.spyOn(fake.browser, "checkSession");
+    const context = await run.load(fake.browser, "sandbox");
+    expect(
+      convex.calls
+        .filter((c) => c.name === "savedLogins:recordUseForWorker")
+        .map((c) => c.args),
+    ).toEqual([
+      {
+        serviceKey: "PRIVATE_SERVICE_KEY",
+        userId: "user_1",
+        savedLoginId: "a",
+        status: "logged_out",
+        expectedUpdatedAt: 777,
+      },
+    ]);
+    // Either browser call would boot the protected VM.
+    expect(fake.loads).toEqual([]);
+    expect(checkSession).not.toHaveBeenCalled();
+    expect(context).toContain("1 selected login(s) could not be loaded");
+    expect(events()).toEqual([
+      [
+        "saved_login_load_failed",
+        { userId: "user_1", code: "nothing_to_save", stage: "filter" },
+      ],
+    ]);
+    expectNoValueLogged();
+  });
+
   it("closes a policy-blocked login and records its status as unknown", async () => {
     const convex = fakeConvex({
       "savedLogins:getForWorker": () => row("a", "alice"),

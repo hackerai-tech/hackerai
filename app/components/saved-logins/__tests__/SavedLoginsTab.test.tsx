@@ -225,6 +225,8 @@ it("starts Sign in again for a personal login in a new Cloud Agent chat", async 
   );
   const prompt = mockSetInput.mock.calls[0]?.[0] as string;
   expect(prompt).toContain("refresh my saved login");
+  expect(prompt).toContain("protected_browser tool's start_sign_in action");
+  expect(prompt).toContain("browser_handoff");
   expect(prompt).not.toContain("in the Cloud browser");
   expect(mockUpsertDraft).toHaveBeenCalledWith(
     "new",

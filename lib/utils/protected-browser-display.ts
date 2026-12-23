@@ -120,7 +120,9 @@ function formatProtectedBrowserOutput(part: BrowserToolPartLike): string {
     }
     if (Array.isArray(output.sessions)) {
       return output.sessions.length
-        ? `Protected browser sessions: ${output.sessions.join(", ")}`
+        ? `Protected browser sessions: ${output.sessions
+            .map((session: { sessionName: string }) => session.sessionName)
+            .join(", ")}`
         : "No active protected browser sessions.";
     }
     if (typeof output.url === "string" && output.url.trim()) {

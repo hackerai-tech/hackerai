@@ -39,6 +39,7 @@ import { createFileViewPreviewUrlResolver } from "@/lib/ai/tools/utils/file-view
 
 import { BrowserSessions } from "@/lib/ai/tools/utils/browser-sessions";
 import { IsolatedBrowserSandboxManager } from "@/lib/ai/tools/utils/isolated-browser-sandbox";
+import { CloudNetworkOfflineError } from "@/lib/cloud-network/policy";
 import { getFunctionName } from "convex/server";
 const mockHandoffClient = jest.fn();
 let mockTransitionEnabled = false;
@@ -5499,6 +5500,7 @@ describe("createAgentStream repeated compaction", () => {
   it.each([
     "blocked navigation",
     "failed creation",
+    "No internet",
     "take unavailable",
     "finish unavailable",
     "finish unavailable for a step",
@@ -5565,6 +5567,7 @@ describe("createAgentStream repeated compaction", () => {
         createSandbox: async () => {
           if (failure === "failed creation")
             throw new Error("provider unavailable");
+          if (failure === "No internet") throw new CloudNetworkOfflineError();
           return fake("browser");
         },
       });
@@ -5602,6 +5605,10 @@ describe("createAgentStream repeated compaction", () => {
       try {
         const result = await step();
         expect(JSON.stringify(result.messages)).toContain("Login not saved");
+        if (failure === "No internet")
+          expect(JSON.stringify(result.messages)).toContain(
+            "Cloud network is set to No internet",
+          );
         await step();
         expect(take).toHaveBeenCalledTimes(1);
         expect(finish).toHaveBeenCalledTimes(
