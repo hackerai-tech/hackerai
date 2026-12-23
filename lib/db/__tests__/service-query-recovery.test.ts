@@ -3921,10 +3921,15 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
     });
   });
 
-  describe("on Convex's InternalServerError 503 during a Browser handoff read", () => {
+  describe("on Convex's InternalServerError during a Browser handoff read", () => {
     const REASON = "convex_internal_http_503";
     const BODY =
       '{"code":"InternalServerError","message":"Your request couldn\'t be completed. Try again later."}';
+    /** The state read also recovers from the same body on HTTP 500; notes do not. */
+    const stateReasons = [
+      [503, REASON],
+      [500, "convex_internal_http_500"],
+    ] as const;
     /** The measured body, byte for byte, with only the headers a case supplies. */
     const internal503 = ({
       status = 503,
@@ -3962,46 +3967,46 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
       expect(proofs[0].serviceKey).not.toEqual(proofs[1].serviceKey);
     };
 
-    it("rechecks state once after the backoff, then dispatches the guarded tool once", async () => {
-      const sentAt: number[] = [];
-      const fetch = transport(
-        () => {
-          sentAt.push(performance.now());
-          return internal503();
-        },
-        [STATE],
-        (path) => {
-          if (path !== STATE) return rpcValue(true);
-          sentAt.push(performance.now());
-          return rpcValue({ state: "agent", runActive: true });
-        },
-      );
-      let tool!: ReturnType<typeof guardedTool>;
-      await agentLong(async () => {
-        const sessions = await owner();
-        tool = guardedTool(sessions);
-        await expect(tool.run()).resolves.toBe("dispatched");
-        await sessions.cleanup();
-      });
-      expect(tool.execute).toHaveBeenCalledTimes(1);
-      await expectFreshProofs(fetch, STATE);
-      expect(sentAt[1] - sentAt[0]).toBeGreaterThanOrEqual(95);
-      expect(recoveries()).toEqual([
-        expect.objectContaining({
-          function_name: STATE,
-          outcome: "scheduled",
-          reason: REASON,
-          remaining_scope_retries: 1,
-        }),
-        expect.objectContaining({
-          outcome: "response_received",
-          reason: REASON,
-        }),
-      ]);
-      expect(
-        JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
-      ).not.toContain(secret);
-    });
+    it.each(stateReasons)(
+      "rechecks state once after HTTP %i and the backoff, then dispatches the guarded tool once",
+      async (status, reason) => {
+        const sentAt: number[] = [];
+        const fetch = transport(
+          () => {
+            sentAt.push(performance.now());
+            return internal503({ status });
+          },
+          [STATE],
+          (path) => {
+            if (path !== STATE) return rpcValue(true);
+            sentAt.push(performance.now());
+            return rpcValue({ state: "agent", runActive: true });
+          },
+        );
+        let tool!: ReturnType<typeof guardedTool>;
+        await agentLong(async () => {
+          const sessions = await owner();
+          tool = guardedTool(sessions);
+          await expect(tool.run()).resolves.toBe("dispatched");
+          await sessions.cleanup();
+        });
+        expect(tool.execute).toHaveBeenCalledTimes(1);
+        await expectFreshProofs(fetch, STATE);
+        expect(sentAt[1] - sentAt[0]).toBeGreaterThanOrEqual(95);
+        expect(recoveries()).toEqual([
+          expect.objectContaining({
+            function_name: STATE,
+            outcome: "scheduled",
+            reason,
+            remaining_scope_retries: 1,
+          }),
+          expect.objectContaining({ outcome: "response_received", reason }),
+        ]);
+        const logs = JSON.stringify([...warn.mock.calls, ...info.mock.calls]);
+        expect(logs).not.toContain(secret);
+        expect(logs).not.toContain("InternalServerError");
+      },
+    );
 
     it("returns saved instructions after one freshly signed exit-notes retry", async () => {
       const fetch = transport(() => internal503(), [NOTES]);
@@ -4024,28 +4029,33 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
       ]);
     });
 
-    it("blocks the tool if ownership ended during the failed read", async () => {
-      const fetch = transport(
-        () => internal503(),
-        [STATE],
-        (path) =>
-          rpcValue(
-            path === STATE ? { state: "agent", runActive: false } : true,
-          ),
-      );
-      await agentLong(async () => {
-        const sessions = await owner();
-        const tool = guardedTool(sessions);
-        await expect(tool.run()).rejects.toThrow(
-          "Browser session ownership has ended.",
+    it.each([503, 500])(
+      "blocks the tool if ownership ended during the read that got HTTP %i",
+      async (status) => {
+        const fetch = transport(
+          () => internal503({ status }),
+          [STATE],
+          (path) =>
+            rpcValue(
+              path === STATE ? { state: "agent", runActive: false } : true,
+            ),
         );
-        expect(tool.execute).not.toHaveBeenCalled();
-        await sessions.cleanup();
-      });
-      expect(sends(fetch, STATE)).toHaveLength(2);
-    });
+        await agentLong(async () => {
+          const sessions = await owner();
+          const tool = guardedTool(sessions);
+          await expect(tool.run()).rejects.toThrow(
+            "Browser session ownership has ended.",
+          );
+          expect(tool.execute).not.toHaveBeenCalled();
+          await sessions.cleanup();
+        });
+        expect(sends(fetch, STATE)).toHaveLength(2);
+      },
+    );
 
-    it.each([
+    const nearMisses: Array<
+      [string, { body?: string; headers?: Record<string, string> }]
+    > = [
       ["an extra key", { body: BODY.replace(/}$/, ',"retryable":true}') }],
       ["malformed JSON", { body: BODY.slice(0, -1) }],
       [
@@ -4065,14 +4075,21 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
       ],
       ["a near-miss message", { body: BODY.replace("later.", "later") }],
       ["a typographic apostrophe", { body: BODY.replace("'", "’") }],
-      ["HTTP 500", { status: 500 }],
-      ["HTTP 502", { status: 502 }],
-      ["HTTP 504", { status: 504 }],
       ["a Retry-After header", { headers: { "retry-after": "120" } }],
       ["an empty Retry-After header", { headers: { "retry-after": "" } }],
       ["a challenge", { headers: { "cf-mitigated": "challenge" } }],
       ["an empty cf-mitigated header", { headers: { "cf-mitigated": "" } }],
-    ])("does not retry %s", async (_label, failure) => {
+    ];
+    it.each([
+      ...[503, 500].flatMap((status) =>
+        nearMisses.map(
+          ([label, change]) => [status, label, { status, ...change }] as const,
+        ),
+      ),
+      ...[501, 502, 504].map(
+        (status) => [status, "the exact body", { status }] as const,
+      ),
+    ])("does not retry HTTP %i with %s", async (_status, _label, failure) => {
       const fetch = transport(() => internal503(failure), [STATE, NOTES]);
       await agentLong(async () => {
         await expect(stateQuery()).rejects.toThrow();
@@ -4085,20 +4102,43 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
       expect(recoveries()).toEqual([]);
     });
 
-    it("does not retry when the retry guidance cannot be read", async () => {
-      const fetch = transport(() => {
-        const response = internal503();
-        jest.spyOn(response.headers, "has").mockImplementation(() => {
-          throw new Error("unreadable headers");
+    it.each([503, 500])(
+      "does not retry HTTP %i when the retry guidance cannot be read",
+      async (status) => {
+        const fetch = transport(() => {
+          const response = internal503({ status });
+          jest.spyOn(response.headers, "has").mockImplementation(() => {
+            throw new Error("unreadable headers");
+          });
+          return response;
+        }, [STATE]);
+        await agentLong(async () => {
+          await expect(stateQuery()).rejects.toThrow(BODY);
         });
-        return response;
-      }, [STATE]);
-      await agentLong(async () => {
-        await expect(stateQuery()).rejects.toThrow(BODY);
-      });
-      expect(sends(fetch, STATE)).toHaveLength(1);
-      expect(recoveries()).toEqual([]);
-    });
+        expect(sends(fetch, STATE)).toHaveLength(1);
+        expect(recoveries()).toEqual([]);
+      },
+    );
+
+    it.each([500, 503])(
+      "fails closed without stacking when a state 500's retry gets HTTP %i",
+      async (status) => {
+        const fetch = transport(
+          () => internal503({ status: 500 }),
+          [STATE],
+          (path) => (path === STATE ? internal503({ status }) : rpcValue(true)),
+        );
+        await agentLong(async () => {
+          const sessions = await owner();
+          const tool = guardedTool(sessions);
+          await expect(tool.run()).rejects.toThrow();
+          expect(tool.execute).not.toHaveBeenCalled();
+          await sessions.cleanup();
+        });
+        expect(sends(fetch, STATE)).toHaveLength(2);
+        expect(outcomes()).toEqual(["scheduled", "response_received"]);
+      },
+    );
 
     it("fails closed without stacking when each retry also gets the 503", async () => {
       const fetch = transport(
@@ -4141,25 +4181,31 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
       expect(outcomes()).toEqual(["scheduled", "exhausted"]);
     });
 
-    it("does not retry a 503 that answered a transport recovery", async () => {
-      const fetch = transport(
-        () => internal503(),
-        [],
-        (path, attempt) => {
-          if (path !== NOTES) return rpcValue(true);
-          if (attempt === 1) throw reset();
-          return internal503();
-        },
-      );
-      await agentLong(async () => {
-        await expect(notesQuery()).rejects.toThrow();
-      });
-      expect(sends(fetch, NOTES)).toHaveLength(2);
-      expect(recoveries().map((entry) => entry.reason)).toEqual([
-        undefined,
-        undefined,
-      ]);
-    });
+    it.each([
+      [503, NOTES, () => notesQuery()],
+      [500, STATE, () => stateQuery()],
+    ] as const)(
+      "does not retry an HTTP %i that answered a transport recovery of %s",
+      async (status, name, read) => {
+        const fetch = transport(
+          () => internal503({ status }),
+          [],
+          (path, attempt) => {
+            if (path !== name) return rpcValue(true);
+            if (attempt === 1) throw reset();
+            return internal503({ status });
+          },
+        );
+        await agentLong(async () => {
+          await expect(read()).rejects.toThrow();
+        });
+        expect(sends(fetch, name)).toHaveLength(2);
+        expect(recoveries().map((entry) => entry.reason)).toEqual([
+          undefined,
+          undefined,
+        ]);
+      },
+    );
 
     it("shares the run's two extra reads across concurrent state and notes reads", async () => {
       const fetch = transport(
@@ -4191,49 +4237,64 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
       ).toEqual([0, 1]);
     });
 
-    it("leaves the notes read unchanged after a reset spent the other retry", async () => {
-      const goal = makeFunctionReference<"query">("agentGoals:getForBackend");
-      const fetch = transport(() => internal503(), [STATE, NOTES]);
-      fetch.mockImplementationOnce(async () => {
-        throw reset();
-      });
-      await agentLong(async () => {
-        await convexClient
-          .getConvexClient()
-          .query(goal, { serviceKey: secret });
-        await expect(stateQuery()).resolves.toMatchObject({ state: "agent" });
-        await expect(notesQuery()).rejects.toThrow();
-      });
-      expect(sends(fetch, STATE)).toHaveLength(2);
-      expect(sends(fetch, NOTES)).toHaveLength(1);
-      expect(recoveries().map((entry) => entry.reason)).toEqual([
-        undefined,
-        undefined,
-        REASON,
-        REASON,
-      ]);
-    });
-
-    it("does not recover after earlier reads spent the run's budget", async () => {
-      const goal = makeFunctionReference<"query">("agentGoals:getForBackend");
-      const fetch = transport(() => internal503(), [STATE]);
-      fetch
-        .mockImplementationOnce(async () => {
-          throw reset();
-        })
-        .mockImplementationOnce(async () => rpcValue(null))
-        .mockImplementationOnce(async () => {
+    it.each(stateReasons)(
+      "leaves the notes 503 unchanged after a reset and a state %i spent both retries",
+      async (status, reason) => {
+        const goal = makeFunctionReference<"query">("agentGoals:getForBackend");
+        const fetch = transport(
+          () => internal503({ status }),
+          [STATE],
+          (path) =>
+            path === NOTES
+              ? internal503()
+              : rpcValue({ state: "agent", runActive: true }),
+        );
+        fetch.mockImplementationOnce(async () => {
           throw reset();
         });
-      await agentLong(async () => {
-        const client = convexClient.getConvexClient();
-        await client.query(goal, { serviceKey: secret });
-        await client.query(goal, { serviceKey: secret });
-        await expect(stateQuery()).rejects.toThrow();
-      });
-      expect(sends(fetch, STATE)).toHaveLength(1);
-      expect(recoveries().some((entry) => entry.reason === REASON)).toBe(false);
-    });
+        await agentLong(async () => {
+          await convexClient
+            .getConvexClient()
+            .query(goal, { serviceKey: secret });
+          await expect(stateQuery()).resolves.toMatchObject({ state: "agent" });
+          await expect(notesQuery()).rejects.toThrow();
+        });
+        expect(sends(fetch, STATE)).toHaveLength(2);
+        expect(sends(fetch, NOTES)).toHaveLength(1);
+        expect(recoveries().map((entry) => entry.reason)).toEqual([
+          undefined,
+          undefined,
+          reason,
+          reason,
+        ]);
+      },
+    );
+
+    it.each(stateReasons)(
+      "does not recover a state %i after earlier reads spent the run's budget",
+      async (status, reason) => {
+        const goal = makeFunctionReference<"query">("agentGoals:getForBackend");
+        const fetch = transport(() => internal503({ status }), [STATE]);
+        fetch
+          .mockImplementationOnce(async () => {
+            throw reset();
+          })
+          .mockImplementationOnce(async () => rpcValue(null))
+          .mockImplementationOnce(async () => {
+            throw reset();
+          });
+        await agentLong(async () => {
+          const client = convexClient.getConvexClient();
+          await client.query(goal, { serviceKey: secret });
+          await client.query(goal, { serviceKey: secret });
+          await expect(stateQuery()).rejects.toThrow();
+        });
+        expect(sends(fetch, STATE)).toHaveLength(1);
+        expect(recoveries().some((entry) => entry.reason === reason)).toBe(
+          false,
+        );
+      },
+    );
 
     it.each([
       ["state", STATE, () => stateQuery()],
@@ -4285,11 +4346,12 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
 
     it.each(
       outsideAgentLong.flatMap(([label, scope]) => [
-        [`state in ${label}`, STATE, scope] as const,
-        [`exit notes in ${label}`, NOTES, scope] as const,
+        [`state in ${label}`, STATE, scope, 503] as const,
+        [`state on HTTP 500 in ${label}`, STATE, scope, 500] as const,
+        [`exit notes in ${label}`, NOTES, scope, 503] as const,
       ]),
-    )("does not retry %s", async (_label, name, scope) => {
-      const fetch = transport(() => internal503(), [name]);
+    )("does not retry %s", async (_label, name, scope, status) => {
+      const fetch = transport(() => internal503({ status }), [name]);
       await expect(
         scope(() => (name === STATE ? stateQuery() : notesQuery())),
       ).rejects.toThrow();
@@ -4335,41 +4397,65 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
           ),
         SUSPENSION,
       ],
-    ])("does not retry %s", async (_label, read, name) => {
-      const fetch = transport(() => internal503(), [name]);
-      await agentLong(async () => {
-        await expect(read()).rejects.toThrow();
-      });
-      expect(sends(fetch, name)).toHaveLength(1);
+    ])("does not retry %s on HTTP 503 or 500", async (_label, read, name) => {
+      for (const status of [503, 500]) {
+        const fetch = transport(() => internal503({ status }), [name]);
+        await agentLong(async () => {
+          await expect(read()).rejects.toThrow();
+        });
+        expect(sends(fetch, name)).toHaveLength(1);
+      }
       expect(recoveries()).toEqual([]);
     });
 
-    it("does not retry a non-Production deployment", async () => {
-      const fetch = transport(() => internal503(), [STATE]);
-      convexClient.setConvexUrl(deployment);
+    it("does not retry an exit-notes read on HTTP 500", async () => {
+      const fetch = transport(() => internal503({ status: 500 }), [NOTES]);
       await agentLong(async () => {
-        await expect(stateQuery()).rejects.toThrow();
+        const sessions = await owner();
+        await expect(sessions.getExitNotes()).rejects.toThrow();
+        await sessions.cleanup();
       });
-      expect(sends(fetch, STATE)).toHaveLength(1);
+      expect(sends(fetch, NOTES)).toHaveLength(1);
+      expect(recoveries()).toEqual([]);
     });
 
-    it("does not retry a request using a method other than POST", async () => {
-      const http = jest.fn(async () => internal503());
-      const fetch = createServiceFetch(production, http);
-      await agentLong(async () => {
-        const response = await fetch(`${production}/api/query`, {
-          method: "PUT",
-          body: JSON.stringify({
-            path: NOTES,
-            format: "convex_encoded_json",
-            args: [
-              { serviceKey: secret, userId: "owner", sessionId: "session" },
-            ],
-          }),
+    it.each([503, 500])(
+      "does not retry HTTP %i from a non-Production deployment",
+      async (status) => {
+        const fetch = transport(() => internal503({ status }), [STATE]);
+        convexClient.setConvexUrl(deployment);
+        await agentLong(async () => {
+          await expect(stateQuery()).rejects.toThrow();
         });
-        expect(response.status).toBe(503);
-      });
-      expect(http).toHaveBeenCalledTimes(1);
-    });
+        expect(sends(fetch, STATE)).toHaveLength(1);
+      },
+    );
+
+    it.each([
+      ["PUT", "query", NOTES, 503],
+      ["PUT", "query", STATE, 500],
+      ["POST", "mutation", STATE, 500],
+      ["POST", "action", STATE, 500],
+    ])(
+      "does not retry a %s to /api/%s for %s on HTTP %i",
+      async (method, endpoint, name, status) => {
+        const http = jest.fn(async () => internal503({ status }));
+        const fetch = createServiceFetch(production, http);
+        await agentLong(async () => {
+          const response = await fetch(`${production}/api/${endpoint}`, {
+            method,
+            body: JSON.stringify({
+              path: name,
+              format: "convex_encoded_json",
+              args: [
+                { serviceKey: secret, userId: "owner", sessionId: "session" },
+              ],
+            }),
+          });
+          expect(response.status).toBe(status);
+        });
+        expect(http).toHaveBeenCalledTimes(1);
+      },
+    );
   });
 });
