@@ -17,6 +17,7 @@ import { phLogger } from "@/lib/posthog/server";
 import {
   LocalCommandRelayUnsubscribedError,
   LocalFileRequestError,
+  markDesktopStopUnconfirmed,
 } from "../utils/local-sandbox-errors";
 import { trackForegroundCommand } from "../utils/foreground-commands";
 import { SandboxFileNotFoundError } from "../utils/sandbox-file-errors";
@@ -500,6 +501,103 @@ describe("get_terminal_files", () => {
     });
   });
 
+  it("counts typed Desktop stop refusals once per finally failed file", async () => {
+    const context = makeContext();
+    jest
+      .mocked(context.sandboxManager.getSandboxInfo)
+      .mockReturnValue({ type: "cloud" });
+    const text = "PRIVATE stop unconfirmed";
+    mockUploadSandboxFileToConvex.mockImplementation(async (args) => {
+      const path = args.fullPath;
+      args.onPhase?.(
+        path.includes("metadata")
+          ? "file_metadata"
+          : path.includes("signing")
+            ? "upload_url"
+            : "transfer",
+      );
+      // A missing source is the only failure that tries another candidate.
+      if (path.endsWith("twice.txt") || path === "/home/user/recovered.txt") {
+        throw markDesktopStopUnconfirmed(new SandboxFileNotFoundError(text));
+      }
+      if (path.includes("marked-")) {
+        throw markDesktopStopUnconfirmed(new Error(text));
+      }
+      if (path.includes("plain-")) throw new Error(text);
+      return {
+        fileId: "stored" as never,
+        url: "https://files.example/private",
+        tokens: 0,
+        name: "stored.txt",
+        mediaType: "text/plain",
+        sizeBytes: 1,
+      };
+    });
+    const result = await runTool(createGetTerminalFiles(context), {
+      files: [
+        "/marked-metadata.txt",
+        "/marked-transfer.txt",
+        "twice.txt",
+        "/marked-signing.txt",
+        "/plain-metadata.txt",
+        "/plain-transfer.txt",
+        "recovered.txt",
+        "/delivered.txt",
+      ],
+    });
+    const reason = `File not found or upload failed: ${text}`;
+    expect(result).toMatchObject({
+      files: [{ path: "recovered.txt" }, { path: "/delivered.txt" }],
+      failedFiles: [
+        { path: "/marked-metadata.txt", reason },
+        { path: "/marked-transfer.txt", reason },
+        { path: "twice.txt" },
+        { path: "/marked-signing.txt", reason },
+        { path: "/plain-metadata.txt", reason },
+        { path: "/plain-transfer.txt", reason },
+      ],
+    });
+    expect(phLogger.event).toHaveBeenCalledTimes(1);
+    const [event, fields] = jest.mocked(phLogger.event).mock.calls[0];
+    expect(event).toBe("agent_file_delivery_completed");
+    expect(fields).toMatchObject({
+      delivered_file_count: 2,
+      failed_file_count: 6,
+      failure_phase_counts: { file_metadata: 2, transfer: 3, upload_url: 1 },
+      metadata_failure_reason_counts: { unclassified: 2 },
+      transfer_failure_reason_counts: { unknown: 3 },
+      desktop_stop_unconfirmed_metadata_count_v1: 1,
+      desktop_stop_unconfirmed_transfer_count_v1: 2,
+    });
+    expect(JSON.stringify(fields)).not.toMatch(
+      /PRIVATE|stop unconfirmed|\.txt|marked|plain-|files\.example/,
+    );
+  });
+
+  it("excludes canceled and unattempted files from Desktop stop refusals", async () => {
+    const controller = new AbortController();
+    mockUploadSandboxFileToConvex.mockImplementation(async (args) => {
+      args.onPhase?.("transfer");
+      if (args.fullPath === "/canceled.txt") controller.abort();
+      throw markDesktopStopUnconfirmed(new Error("PRIVATE"));
+    });
+    await runTool(
+      createGetTerminalFiles(makeContext()),
+      { files: ["/refused.txt", "/canceled.txt", "/unattempted.txt"] },
+      controller.signal,
+    );
+    expect(mockUploadSandboxFileToConvex).toHaveBeenCalledTimes(2);
+    expect(phLogger.event).toHaveBeenLastCalledWith(
+      "agent_file_delivery_completed",
+      expect.objectContaining({
+        failed_file_count: 3,
+        failure_phase_counts: { transfer: 1, unknown: 2 },
+        desktop_stop_unconfirmed_metadata_count_v1: 0,
+        desktop_stop_unconfirmed_transfer_count_v1: 1,
+      }),
+    );
+  });
+
   it("reports setup failures for every requested file without invoking uploads", async () => {
     const context = makeContext();
     jest
@@ -514,6 +612,8 @@ describe("get_terminal_files", () => {
       expect.objectContaining({
         failed_file_count: 2,
         failure_phase_counts: { sandbox_setup: 2 },
+        desktop_stop_unconfirmed_metadata_count_v1: 0,
+        desktop_stop_unconfirmed_transfer_count_v1: 0,
         observed_sandbox_types: [],
       }),
     );

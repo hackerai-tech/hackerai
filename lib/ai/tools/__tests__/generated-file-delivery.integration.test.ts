@@ -44,6 +44,7 @@ import {
 import {
   LocalCommandRelayUnsubscribedError,
   LocalFileRequestError,
+  markDesktopStopUnconfirmed,
 } from "../utils/local-sandbox-errors";
 import { saveSandboxGeneratedFile } from "@/convex/fileActions";
 import { getConvexClient } from "@/lib/db/convex-client";
@@ -447,6 +448,29 @@ describe("generated artifact delivery over HTTP", () => {
     );
     return { source, context, result, sandbox: connected };
   }
+
+  it("counts a Desktop stop refusal after reconnect without sending another upload", async () => {
+    const { result, sandbox } = await deliverAfterReconnect(
+      false,
+      false,
+      true,
+      false,
+      { nativeUploadError: markDesktopStopUnconfirmed(new Error("refused")) },
+    );
+    expect(sandbox.commands.run).not.toHaveBeenCalled();
+    expect(uploadAttempts).toEqual([]);
+    expect(runMutation).not.toHaveBeenCalled();
+    expect(result.deliveryReceipts).toEqual([]);
+    expect(phLogger.event).toHaveBeenLastCalledWith(
+      "agent_file_delivery_completed",
+      expect.objectContaining({
+        failed_file_count: 1,
+        relay_recovery_attempted: true,
+        desktop_stop_unconfirmed_metadata_count_v1: 0,
+        desktop_stop_unconfirmed_transfer_count_v1: 1,
+      }),
+    );
+  });
 
   it("retains a Windows native transfer failure after reconnect without a shell retry or stored receipt", async () => {
     const { context, result, sandbox } = await deliverAfterReconnect(

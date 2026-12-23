@@ -11,6 +11,7 @@ import {
 } from "./utils/sandbox-file-uploader";
 import {
   getLocalFileRequestFailure,
+  isDesktopStopUnconfirmed,
   isLocalCommandRelayUnsubscribedError,
 } from "./utils/local-sandbox-errors";
 import {
@@ -53,6 +54,8 @@ export const createGetTerminalFiles = (context: ToolContext) => {
       let relayRecoverySucceeded = false;
       let streamNotificationFailures = 0;
       let storageLimitExceededCount = 0;
+      let desktopStopUnconfirmedMetadataCount = 0;
+      let desktopStopUnconfirmedTransferCount = 0;
       let foregroundCommandsWaited = 0;
       const observedSandboxTypes = new Set<
         "cloud" | "desktop" | "remote-connection"
@@ -180,6 +183,10 @@ export const createGetTerminalFiles = (context: ToolContext) => {
                 unclassified: unclassifiedMetadataFailures,
               }),
             },
+            desktop_stop_unconfirmed_metadata_count_v1:
+              desktopStopUnconfirmedMetadataCount,
+            desktop_stop_unconfirmed_transfer_count_v1:
+              desktopStopUnconfirmedTransferCount,
             relay_recovery_attempted: relayRecoveryAttempted,
             relay_recovery_succeeded: relayRecoverySucceeded,
             sandbox_type: sandboxManager.getSandboxInfo()?.type ?? "unknown",
@@ -537,6 +544,14 @@ export const createGetTerminalFiles = (context: ToolContext) => {
               transferFailureReasonCounts[lastTransferFailureReason] =
                 (transferFailureReasonCounts[lastTransferFailureReason] ?? 0) +
                 1;
+            }
+            // Typed receipt identity on the final error, never its text.
+            if (isDesktopStopUnconfirmed(lastError)) {
+              if (lastFailurePhase === "file_metadata") {
+                desktopStopUnconfirmedMetadataCount++;
+              } else if (lastFailurePhase === "transfer") {
+                desktopStopUnconfirmedTransferCount++;
+              }
             }
             const quotaExceeded =
               lastFailurePhase === "file_registration" &&
