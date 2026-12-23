@@ -5,6 +5,7 @@ import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { toast } from "sonner";
 import {
   captureAuthenticatedEvent,
+  getIdentifiedAnalyticsUserId,
   subscribeAuthenticatedAnalytics,
 } from "@/lib/analytics/client";
 import { isTauriEnvironment } from "@/app/hooks/useTauri";
@@ -101,7 +102,8 @@ export function DesktopWorkflowProvider({
   const value =
     owner && assignment?.owner === owner ? assignment.value : disabled;
   // PostHog can load and identify after the assignment arrives; an exposure
-  // that was not captured is retried when that readiness changes.
+  // is captured only for the identified owner and retried when that readiness
+  // changes. captureAuthenticatedEvent does not check ownership itself.
   const [analyticsRevision, setAnalyticsRevision] = useState(0);
   useEffect(
     () =>
@@ -113,6 +115,7 @@ export function DesktopWorkflowProvider({
       exposed.current = undefined;
     } else if (
       exposed.current !== owner &&
+      getIdentifiedAnalyticsUserId() === owner &&
       captureAuthenticatedEvent("desktop_workflow_exposed")
     ) {
       exposed.current = owner;

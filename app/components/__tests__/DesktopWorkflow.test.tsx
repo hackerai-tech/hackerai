@@ -1,5 +1,11 @@
 import "@testing-library/jest-dom";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   DesktopWorkflowProvider,
@@ -32,7 +38,8 @@ jest.mock("@workos-inc/authkit-nextjs/components", () => ({
 jest.mock("@tauri-apps/api/core", () => ({ invoke: jest.fn() }));
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: jest.fn(),
-  getIdentifiedAnalyticsUserId: jest.fn(() => mockAnalyticsUser),
+  // Plain function so resetAllMocks cannot drop the identity implementation.
+  getIdentifiedAnalyticsUserId: () => mockAnalyticsUser,
   subscribeAuthenticatedAnalytics: (listener: () => void) => {
     mockAnalyticsListener = listener;
     return () => {
@@ -117,7 +124,7 @@ it("enables native actions only on a supported build with an affirmative assignm
   expect(invoke).toHaveBeenCalledWith("desktop_workflow_capabilities");
 });
 
-it("retries workflow exposure after analytics becomes ready", async () => {
+it("captures workflow exposure only once analytics identifies the owner", async () => {
   window.__TAURI_INTERNALS__ = {};
   global.fetch = jest
     .fn()
@@ -127,6 +134,7 @@ it("retries workflow exposure after analytics becomes ready", async () => {
     dockBadge: true,
   });
   const capture = jest.mocked(captureAuthenticatedEvent);
+  // The SDK can still be loading when identity first matches.
   capture.mockReturnValueOnce(false).mockReturnValue(true);
 
   render(
@@ -135,13 +143,19 @@ it("retries workflow exposure after analytics becomes ready", async () => {
     </DesktopWorkflowProvider>,
   );
   await screen.findByText("native");
-  expect(capture).toHaveBeenCalledWith("desktop_workflow_exposed");
-  expect(capture).toHaveBeenCalledTimes(1);
+  expect(capture).not.toHaveBeenCalled();
+  mockAnalyticsUser = "someone-else";
+  act(() => mockAnalyticsListener?.());
+  expect(capture).not.toHaveBeenCalled();
 
   mockAnalyticsUser = "owner";
-  mockAnalyticsListener?.();
-  await waitFor(() => expect(capture).toHaveBeenCalledTimes(2));
+  act(() => mockAnalyticsListener?.());
+  expect(capture).toHaveBeenCalledTimes(1);
+  act(() => mockAnalyticsListener?.());
+  expect(capture).toHaveBeenCalledTimes(2);
   expect(capture).toHaveBeenLastCalledWith("desktop_workflow_exposed");
+  act(() => mockAnalyticsListener?.());
+  expect(capture).toHaveBeenCalledTimes(2);
 });
 
 it("navigates tasks only, discards the forward branch on a new visit and respects the terminal", () => {
