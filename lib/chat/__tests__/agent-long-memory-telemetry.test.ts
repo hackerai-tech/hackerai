@@ -7,6 +7,7 @@ import {
   jest,
 } from "@jest/globals";
 import fs from "node:fs";
+import perfHooks from "node:perf_hooks";
 import type { AgentCgroupMemoryFields } from "../agent-cgroup-memory";
 
 import {
@@ -225,6 +226,87 @@ describe("AgentLongMemoryTelemetry", () => {
       rss_bytes: expect.any(Number),
     });
     expect(JSON.stringify(emit.mock.calls)).not.toContain("private-kernel");
+  });
+
+  it("reports the last major GC delivery on ordinary checkpoints and releases the observer", () => {
+    const emit = jest.fn();
+    const clock = jest.spyOn(perfHooks.performance, "now").mockReturnValue(150);
+    let deliver!: perfHooks.PerformanceObserverCallback;
+    const observer = {
+      observe: jest.fn(),
+      disconnect: jest.fn(),
+      takeRecords: () => [],
+    };
+    jest
+      .spyOn(perfHooks, "PerformanceObserver")
+      .mockImplementation((callback) => {
+        deliver = callback;
+        return observer;
+      });
+    let bytes = 12 * MIB;
+    const telemetry = new AgentLongMemoryTelemetry({
+      runId: "run_gc",
+      chatId: "chat_gc",
+      userId: "user_gc",
+      emit,
+      readV8HeapSpaces: () => [
+        { space_name: "large_object_space", space_used_size: bytes },
+      ],
+    });
+    const notify = (...kinds: number[]) =>
+      deliver(
+        {
+          getEntries: () =>
+            kinds.map((kind) => ({
+              detail: { kind },
+              startTime: 100,
+              duration: 20,
+            })),
+        } as unknown as perfHooks.PerformanceObserverEntryList,
+        observer,
+      );
+    const checkpoint = () => {
+      telemetry.checkpoint({ phase: "provider_request", force: true });
+      return emit.mock.calls.at(-1)?.[0];
+    };
+    try {
+      telemetry.startPeriodicCheckpoints();
+      telemetry.startPeriodicCheckpoints();
+      expect(observer.observe).toHaveBeenCalledTimes(1);
+      const {
+        NODE_PERFORMANCE_GC_MINOR: minor,
+        NODE_PERFORMANCE_GC_MAJOR: major,
+      } = perfHooks.constants;
+      notify(minor);
+      expect(checkpoint()).not.toHaveProperty("v8_major_gc_v1");
+      notify(major, minor);
+      clock.mockReturnValue(200);
+      bytes = 33 * MIB;
+      notify(minor);
+      expect(emit).toHaveBeenCalledTimes(1);
+      expect(checkpoint()).toMatchObject({
+        v8_large_object_space_used_bytes: 33 * MIB,
+        v8_major_gc_v1: {
+          large_object_space_used_bytes: 12 * MIB,
+          delivery_lag_ms: 30,
+          sample_age_ms: 50,
+        },
+      });
+      clock.mockReturnValue(250);
+      expect(checkpoint()).toMatchObject({
+        v8_major_gc_v1: { delivery_lag_ms: 30, sample_age_ms: 100 },
+      });
+      bytes = NaN;
+      notify(major);
+      expect(checkpoint()).not.toHaveProperty("v8_major_gc_v1");
+      bytes = 2 * MIB;
+      notify(major);
+    } finally {
+      telemetry.dispose();
+    }
+    expect(observer.disconnect).toHaveBeenCalledTimes(1);
+    notify(perfHooks.constants.NODE_PERFORMANCE_GC_MAJOR);
+    expect(checkpoint()).not.toHaveProperty("v8_major_gc_v1");
   });
 
   it("reports current lifecycle and cumulative widths on existing quiet-stream checkpoints", () => {
