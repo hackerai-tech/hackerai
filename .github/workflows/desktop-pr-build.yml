@@ -111,7 +111,7 @@ jobs:
           cache: pnpm
       - name: Install Rust stable (Linux, Windows)
         if: runner.os != 'macOS'
-        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
           target: ${{ matrix.target }}
