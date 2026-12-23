@@ -9,29 +9,43 @@ type MessagePaginationStatus =
   "LoadingFirstPage" | "CanLoadMore" | "LoadingMore" | "Exhausted";
 
 export function useSourceMessageNavigation({
+  chatId,
   loadedMessageCount,
   paginationStatus,
   loadMore,
   revealMessage,
 }: {
+  chatId?: string;
   loadedMessageCount: number;
   revealMessage?: (messageId: string) => boolean;
   paginationStatus?: MessagePaginationStatus;
   loadMore?: (numItems: number) => void;
 }) {
-  const [sourceMessageId, setSourceMessageId] = useState<string | null>(null);
+  const [destination, setDestination] = useState<{
+    chatId?: string;
+    messageId: string | null;
+  }>();
+  const sourceMessageId =
+    destination?.chatId === chatId ? (destination?.messageId ?? null) : null;
   const scrolledMessageIdRef = useRef<string | null>(null);
   const requestedPageAtMessageCountRef = useRef<number | null>(null);
 
   useEffect(() => {
     const syncSourceMessage = () => {
-      setSourceMessageId(getSourceMessageIdFromHash(window.location.hash));
+      // A second search for the same result should scroll back to it even
+      // when the URL fragment hasn't changed.
+      scrolledMessageIdRef.current = null;
+      requestedPageAtMessageCountRef.current = null;
+      setDestination({
+        chatId,
+        messageId: getSourceMessageIdFromHash(window.location.hash),
+      });
     };
 
     syncSourceMessage();
     window.addEventListener("hashchange", syncSourceMessage);
     return () => window.removeEventListener("hashchange", syncSourceMessage);
-  }, []);
+  }, [chatId]);
 
   useEffect(() => {
     if (!sourceMessageId) {
@@ -100,6 +114,7 @@ export function useSourceMessageNavigation({
       loadMore(28);
     }
   }, [
+    destination,
     loadMore,
     loadedMessageCount,
     paginationStatus,

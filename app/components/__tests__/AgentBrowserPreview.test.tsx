@@ -23,6 +23,10 @@ jest.mock("@/convex/_generated/api", () => ({
   },
 }));
 let mockSavedLoginsEnabled = false;
+let mockBrowserIsolation = false;
+jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
+  hasSavedLoginRuntimeIsolation: () => mockBrowserIsolation,
+}));
 jest.mock("@/app/hooks/useSavedLogins", () => ({
   ...jest.requireActual("@/app/hooks/useSavedLogins"),
   useSavedLoginsEnabled: () => mockSavedLoginsEnabled,
@@ -3482,7 +3486,7 @@ describe("capture GET activation diagnostics", () => {
 describe("saving the login on exit", () => {
   async function exitWithSave(fields: Record<string, string>) {
     mockSavedLoginsEnabled = true;
-    render(
+    const view = render(
       <AgentBrowserPreview
         chatId="chat"
         agentId="parent"
@@ -3502,6 +3506,7 @@ describe("saving the login on exit", () => {
         screen.getByRole("button", { name: "Send and continue" }),
       );
     });
+    return view;
   }
 
   it("sends the login details with the resume", async () => {
@@ -3827,6 +3832,276 @@ describe("saving the login on exit", () => {
     expect(actions.at(-1)).not.toHaveProperty("saveLogin");
     expect(actions.at(-1)?.requestId).not.toBe(rejectedRequestId);
   });
+
+  const fields = {
+    Name: "Staging admin",
+    "Account role": "admin",
+    Sites: "https://staging.example.test",
+  };
+
+  async function replaceSession(
+    view: ReturnType<typeof render>,
+    runId = "run-a",
+    isolatedBrowser = true,
+  ) {
+    handleAction = async (body) =>
+      response(
+        body.action === "take"
+          ? { grant: "grant-b", frame }
+          : { state: "agent", frame },
+      );
+    mockSession = {
+      sessionId: "session-b",
+      runId,
+      isolatedBrowser,
+      state: "waiting",
+    };
+    view.rerender(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />,
+    );
+    await act(async () => {});
+  }
+
+  afterEach(() => {
+    mockBrowserIsolation = false;
+  });
+
+  it("preserves an ordinary unsent draft when the viewer changes with isolation disabled", async () => {
+    mockSession = { sessionId: "session-a", runId: "run-a", state: "agent" };
+    mockSavedLoginsEnabled = true;
+    const view = render(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />,
+    );
+    await act(async () => {});
+    await takeControl();
+    fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Save this login/ }));
+    fireEvent.change(screen.getByLabelText("Name"), {
+      target: { value: "Unsent draft" },
+    });
+    await replaceSession(view, "run-a", false);
+    await takeControl();
+    fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+    expect(screen.getByLabelText("Name")).toHaveValue("Unsent draft");
+  });
+
+  it.each([true, false])(
+    "does not invite sign-in on an ordinary replacement during an in-flight save (isolation %s)",
+    async (enabled) => {
+      mockBrowserIsolation = enabled;
+      mockSession = { sessionId: "session-a", runId: "run-a", state: "agent" };
+      const resume = Promise.withResolvers<Response>();
+      handleAction = async (body) =>
+        body.action === "resume"
+          ? resume.promise
+          : response({ grant: "grant-a", frame });
+      const view = await exitWithSave(fields);
+      await replaceSession(view, "run-a", false);
+      expect(
+        screen.queryByText(/Sign in once on this page/),
+      ).not.toBeInTheDocument();
+      await act(async () =>
+        resume.resolve(response({ state: "agent", frame })),
+      );
+    },
+  );
+
+  it.each(["HTTP first", "replacement first"])(
+    "preserves save fields across a protected sign-in transition (%s)",
+    async (order) => {
+      mockBrowserIsolation = true;
+      mockSession = { sessionId: "session-a", runId: "run-a", state: "agent" };
+      let finishResume!: (response: Response) => void;
+      handleAction = async (body) =>
+        body.action === "resume"
+          ? new Promise<Response>((resolve) => {
+              finishResume = resolve;
+            })
+          : response({ grant: "grant-a", frame });
+
+      const view = await exitWithSave(fields);
+      const finish = () =>
+        act(async () => {
+          finishResume(
+            response({
+              state: "agent",
+              frame,
+              protectedSignInTransition: true,
+            }),
+          );
+        });
+      if (order === "HTTP first") {
+        await finish();
+        expect(
+          screen.queryByText(/Sign in once on this page/),
+        ).not.toBeInTheDocument();
+      }
+      await replaceSession(view);
+
+      expect(
+        screen.getByText("Sign in once on this page to save this login."),
+      ).toBeVisible();
+      expect(document.body.textContent ?? "").not.toMatch(
+        /\b(sandbox|virtual machine|container|isolated)\b/i,
+      );
+
+      await takeControl();
+      fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+      expect(
+        screen.getByRole("checkbox", { name: /Save this login/ }),
+      ).toBeChecked();
+      for (const [label, value] of Object.entries(fields))
+        expect(screen.getByLabelText(label)).toHaveValue(value);
+
+      // A late completion cannot replace edits in the new takeover.
+      fireEvent.change(screen.getByLabelText("Name"), {
+        target: { value: "Edited login" },
+      });
+      if (order === "replacement first") await finish();
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Send and continue" }),
+        );
+      });
+      expect(actions.at(-1)).toMatchObject({
+        action: "resume",
+        grant: "grant-b",
+        saveLogin: {
+          name: "Edited login",
+          accountRole: "admin",
+          origins: ["https://staging.example.test"],
+          scope: "personal",
+        },
+      });
+    },
+  );
+
+  it("transfers and clears a Sign in again reauth claim across a protected sign-in transition", async () => {
+    mockBrowserIsolation = true;
+    mockSavedLoginsEnabled = true;
+    mockSession = { sessionId: "session-a", runId: "run-a", state: "agent" };
+    startSavedLoginReauth(
+      {
+        _id: "saved_logins:1" as SavedLoginSummary["_id"],
+        scope: "personal",
+        name: "Staging admin",
+        account_role: "admin",
+        origins: ["https://staging.example.test"],
+        check_path: "/secure",
+      },
+      "chat",
+    );
+    handleAction = async (body) =>
+      body.action === "resume"
+        ? response({
+            state: "agent",
+            frame,
+            protectedSignInTransition: true,
+          })
+        : response({ grant: "grant-a", frame });
+
+    const view = render(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />,
+    );
+    await act(async () => {});
+    await takeControl();
+    fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+    expect(
+      screen.getByRole("checkbox", { name: /Save this login/ }),
+    ).toBeChecked();
+    expect(getSavedLoginReauth()?.browserSessionId).toBe("session-a");
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+    await replaceSession(view);
+    expect(getSavedLoginReauth()?.browserSessionId).toBe("session-b");
+
+    await takeControl();
+    fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+    handleAction = async () => response({ state: "agent", frame });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Send and continue" }),
+      );
+    });
+    expect(actions.at(-1)).toMatchObject({
+      action: "resume",
+      grant: "grant-b",
+      saveLogin: expect.objectContaining({
+        replaceSavedLoginId: "saved_logins:1",
+      }),
+    });
+    expect(getSavedLoginReauth()?.browserSessionId).toBe("session-b");
+
+    mockSession = {
+      sessionId: "session-b",
+      runId: "run-a",
+      state: "agent",
+      isolatedBrowser: true,
+      loginSave: { status: "saved", savedLoginId: "saved_logins:1" },
+    };
+    view.rerender(
+      <AgentBrowserPreview
+        chatId="chat"
+        agentId="parent"
+        liveSelection
+        browserRequested
+        runActive
+      />,
+    );
+    await act(async () => {});
+    expect(getSavedLoginReauth()).toBeNull();
+  });
+
+  it.each(["save refused", "ordinary completion", "different run"])(
+    "does not transfer a pending draft on %s",
+    async (outcome) => {
+      mockBrowserIsolation = true;
+      mockSession = { sessionId: "session-a", runId: "run-a", state: "agent" };
+      handleAction = async (body) => {
+        if (body.action !== "resume")
+          return response({ grant: "grant-a", frame });
+        if (outcome === "save refused")
+          return response({ saveLoginRejected: true }, false, 409);
+        return response({
+          state: "agent",
+          frame,
+          protectedSignInTransition: outcome === "different run",
+        });
+      };
+      const view = await exitWithSave(fields);
+      await replaceSession(
+        view,
+        outcome === "different run" ? "run-b" : "run-a",
+      );
+      await takeControl();
+      fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
+      expect(
+        screen.getByRole("checkbox", { name: /Save this login/ }),
+      ).not.toBeChecked();
+    },
+  );
 
   it("keeps a Sign in again prefill with the browser session that first used it, across retries and remounts", async () => {
     mockSavedLoginsEnabled = true;

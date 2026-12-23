@@ -8,7 +8,7 @@ import {
   phLogger,
 } from "@/lib/posthog/server";
 import { calculateRawModelUsageCostDollars } from "@/lib/rate-limit/token-bucket";
-import { DEEPSEEK_1017_MODEL_KEY } from "./paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "./paid-deepseek-1017";
 
 // Operational switch only. Missing or unavailable configuration keeps ordinary
 // on-demand compaction and spends no daily preparation slot.
@@ -108,7 +108,7 @@ export function reportPreparedCompaction({
     (usage?.inputTokensReported
       ? calculateRawModelUsageCostDollars({
           ...usage,
-          modelName: DEEPSEEK_1017_MODEL_KEY,
+          modelName: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
         })
       : null);
   phLogger.event(

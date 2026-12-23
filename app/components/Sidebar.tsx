@@ -15,6 +15,7 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar";
 import SidebarUserNav from "./SidebarUserNav";
+import { SidebarResizer } from "./SidebarResizer";
 import SidebarHeaderContent from "./SidebarHeader";
 import { SidebarChatSections } from "./SidebarChatSections";
 import { useProjects } from "../hooks/useProjects";
@@ -65,7 +66,8 @@ const ChatListContent: FC<{
   return (
     <div
       className={`sidebar-chat-scroll h-full min-w-0 overflow-y-auto overflow-x-hidden ${
-        fixedDesktopWidth ? "w-[284px]" : ""
+        // Follows the sidebar width so a resized sidebar keeps its 8px gutters.
+        fixedDesktopWidth ? "w-[calc(var(--sidebar-width)-16px)]" : ""
       }`}
       ref={scrollContainerRef}
       data-testid="sidebar-chat-list-scroll-container"
@@ -103,7 +105,7 @@ const DesktopSidebarContent: FC<{
     <Sidebar
       side="left"
       collapsible="icon"
-      className={`${isMobile ? "w-full" : "w-[300px]"}`}
+      className={isMobile ? "w-full" : "w-(--sidebar-width)"}
     >
       <SidebarHeader>
         <SidebarHeaderContent
@@ -143,6 +145,7 @@ const DesktopSidebarContent: FC<{
         <SidebarUserNav isCollapsed={isCollapsed} />
       </SidebarFooter>
       <SidebarRail />
+      <SidebarResizer />
     </Sidebar>
   );
 };

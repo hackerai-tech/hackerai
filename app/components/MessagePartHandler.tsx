@@ -48,6 +48,7 @@ import { isToolInputValidationError } from "@/lib/chat/tool-error-display";
 import { SubagentToolHandler } from "./tools/SubagentToolHandler";
 import { SubagentSkillToolHandler } from "./tools/SubagentSkillToolHandler";
 import { WaitForUserToolHandler } from "./tools/WaitForUserToolHandler";
+import { BrowserToolHandler } from "./tools/BrowserToolHandler";
 
 interface MessagePartHandlerProps {
   message: UIMessage;
@@ -433,6 +434,10 @@ export const MessagePartHandler = memo(function MessagePartHandler({
 
     case "tool-wait_for_user":
       return <WaitForUserToolHandler part={part} status={status} />;
+
+    case "tool-protected_browser":
+    case "tool-browser_handoff":
+      return <BrowserToolHandler part={part} status={status} />;
 
     case "tool-delegate_task":
     case "tool-create_agent":

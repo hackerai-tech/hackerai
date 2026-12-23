@@ -7,11 +7,14 @@ import type {
 } from "@/types";
 import {
   FILE_READ_TRUNCATION_MESSAGE,
+  TOOL_DEFAULT_MAX_TOKENS,
   safeCountTokens,
   sliceByTokens,
   truncateContent,
   truncateOutput,
 } from "@/lib/token-utils";
+import { sliceHead } from "@/lib/utils/terminal-executor";
+import { CURRENT_TOOL_OUTPUT_LIMITS } from "@/lib/experiments/agent-output-limits";
 import { supportsMultimodalToolResults } from "@/lib/ai/providers";
 import { buildSandboxCommandOptions } from "./utils/sandbox-command-options";
 import {
@@ -26,7 +29,10 @@ import {
 import type { Id } from "@/convex/_generated/dataModel";
 import { logger } from "@/lib/logger";
 import { phLogger } from "@/lib/posthog/server";
-import { validateImageBytes } from "@/lib/utils/image-validation";
+import {
+  MAX_VIEW_IMAGE_BYTES as MAX_VIEW_FILE_BYTES,
+  validateImageBytes,
+} from "@/lib/utils/image-validation";
 import { validateDownloadUrl } from "./utils/path-validation";
 import type { FileViewPreviewUrlResolver } from "./utils/file-view-preview-urls";
 import { IncompleteFileWriteError } from "./utils/incomplete-file-write";
@@ -46,9 +52,9 @@ import {
   type FileToolAction,
 } from "./schemas";
 
-const MAX_VIEW_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_TEXT_FILE_READ_BYTES = 1024 * 1024;
 const MAX_TEXT_READ_RESULT_BYTES = 1024 * 1024;
+const MAX_FILE_READ_PAGE_CHARS = 128 * 1024;
 const MAX_AUTO_REVIEW_FILE_CHANGE_CHARS = 24 * 1024;
 // Below 4 KiB, direct read+write uses fewer wire bytes than an inline Python
 // patch script + JSON envelope. Above 4 KiB (up to 1 MiB), patching inside E2B
@@ -324,7 +330,9 @@ def add_text(text):
     selected_bytes += len(encoded)
     return True
 
-with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
+# Only "\n" ends a line here, as in total_lines and the numbers shown, so a
+# requested range returns the lines carrying those numbers.
+with open(path, "r", encoding="utf-8", errors="replace", newline="\n") as f:
     for line_no, line in enumerate(f, 1):
         if range_start > 0 and line_no < range_start:
             continue
@@ -1525,42 +1533,85 @@ async function getSandboxFileState(
   };
 }
 
+/**
+ * Numbers one page of a read. A page ends on a whole line within the token
+ * limit and names the exact range that continues it, so nothing is skipped.
+ */
 function buildNumberedFileContent(args: {
   filename: string;
-  content: string;
-  startLineNumber?: number;
-  truncated?: boolean;
+  payload: SandboxTextReadPayload & { content: string };
+  requestedEndLine?: number;
+  maxTokens: number;
 }): {
-  content: string;
-  originalContent?: string;
+  output: { content: string; originalContent?: string };
+  /** The full result is over the default limit, so the page size matters. */
+  isLarge: boolean;
 } {
-  const { filename, content, startLineNumber = 1, truncated } = args;
+  const { filename, payload, requestedEndLine, maxTokens } = args;
+  const { content, totalLines, startLine = 1 } = payload;
+  const header = `Text file: ${filename}\nLatest content with line numbers:\n`;
   const lines = content.split("\n");
-  const numberedLines = lines.map((line, index) => {
-    const lineNumber = startLineNumber + index;
-    return `${lineNumber.toString().padStart(6)}|${line}`;
-  });
 
-  const truncatedNotice = truncated
-    ? `\n\n[Range output truncated at ${formatBytes(MAX_TEXT_READ_RESULT_BYTES)}. Request a narrower line range to continue.]`
-    : "";
-  const numberedContent = numberedLines.join("\n");
-  const result = `Text file: ${filename}\nLatest content with line numbers:\n${numberedContent}${truncatedNotice}`;
+  // Tokenizing allocates before it can enforce a limit, so bound its input.
+  let numbered = "";
+  let fitsPageChars = true;
+  for (const [index, line] of lines.entries()) {
+    const separator = index === 0 ? "" : "\n";
+    numbered += `${separator}${(startLine + index).toString().padStart(6)}|${line}`;
+    if (numbered.length > MAX_FILE_READ_PAGE_CHARS) {
+      numbered = sliceHead(numbered, MAX_FILE_READ_PAGE_CHARS);
+      fitsPageChars = false;
+      break;
+    }
+  }
+  const tokenCount = safeCountTokens(numbered);
+  if (fitsPageChars && tokenCount <= maxTokens) {
+    return {
+      output: { content: `${header}${numbered}` },
+      isLarge: tokenCount > TOOL_DEFAULT_MAX_TOKENS,
+    };
+  }
 
-  const truncatedNumbered = truncateOutput({
-    content: result,
-    mode: "read-file",
-  }) as string;
+  let page = sliceByTokens(numbered, maxTokens);
+  // A cut inside a multi-token character decodes to replacement characters.
+  while (!numbered.startsWith(page)) page = page.slice(0, -1);
+  const endsOnWholeLine = numbered[page.length] === "\n";
+  const lastBreak = page.lastIndexOf("\n");
+  const showsPartialLine = !endsOnWholeLine && lastBreak === -1;
+  if (!endsOnWholeLine && lastBreak !== -1) page = page.slice(0, lastBreak);
+
+  const lastShownLine = startLine + page.split("\n").length - 1;
+  // A final newline leaves an empty last element that is not a line.
+  const lastReadLine =
+    startLine + lines.length - 1 - (content.endsWith("\n") ? 1 : 0);
+  const lastLine = payload.truncated
+    ? requestedEndLine && requestedEndLine !== -1
+      ? requestedEndLine
+      : totalLines || -1
+    : lastReadLine;
+  const total = totalLines > 0 ? ` of ${totalLines}` : "";
+  const next =
+    lastLine === -1 || lastShownLine < lastLine
+      ? ` To continue, read range [${lastShownLine + 1}, ${lastLine}].`
+      : "";
+  const notice = showsPartialLine
+    ? `\n\n[Showing only the start of line ${lastShownLine}${total}, which is too long to show in full. Use a terminal command such as cut or grep for the rest.${next}]`
+    : next
+      ? `\n\n[Showing lines ${startLine}-${lastShownLine}${total}.${next}]`
+      : "";
 
   // Omit duplicate raw text unless line-number framing alone pushed a file
-  // whose raw source fits the read budget over the truncation threshold.
+  // whose raw source fits the read budget over the page limit.
   const preserveCompleteRaw =
-    truncatedNumbered !== result &&
-    truncateOutput({ content, mode: "read-file" }) === content;
+    content.length <= MAX_FILE_READ_PAGE_CHARS &&
+    safeCountTokens(content) <= maxTokens;
 
   return {
-    content: truncatedNumbered,
-    ...(preserveCompleteRaw ? { originalContent: content } : {}),
+    output: {
+      content: `${header}${page}${notice}`,
+      ...(preserveCompleteRaw ? { originalContent: content } : {}),
+    },
+    isLarge: true,
   };
 }
 
@@ -1688,7 +1739,10 @@ async function readSandboxTextFileWithFallback(
         path,
         sizeBytes: Buffer.byteLength(fileContent),
         totalLines: lines.length,
-        content: lines.slice(startIndex, endIndex).join("\n"),
+        // Like the script above, keep the last selected line's own "\n".
+        content:
+          lines.slice(startIndex, endIndex).join("\n") +
+          (endIndex < lines.length ? "\n" : ""),
         startLine: start,
       };
     }
@@ -2728,12 +2782,17 @@ export const createFile = (
               }
 
               // Return numbered content once; UI readers strip line prefixes on demand.
-              return buildNumberedFileContent({
+              const limits =
+                (await context.outputLimits?.resolve()) ??
+                CURRENT_TOOL_OUTPUT_LIMITS;
+              const { output, isLarge } = buildNumberedFileContent({
                 filename,
-                content: readPayload.content,
-                startLineNumber: readPayload.startLine,
-                truncated: readPayload.truncated,
+                payload: { ...readPayload, content: readPayload.content },
+                requestedEndLine: range?.[1],
+                maxTokens: limits.fileReadTokens,
               });
+              if (isLarge) context.outputLimits?.recordLargeOutput("file_read");
+              return output;
             }
 
             case "write": {

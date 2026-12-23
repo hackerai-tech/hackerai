@@ -18,6 +18,7 @@ import {
   type GetReportInput,
   type UpdateVulnerabilityReportToolInput,
   createVulnerabilityReportTool,
+  projectFindingToolDescriptions,
   type CreateVulnerabilityReportInput,
 } from "./schemas";
 
@@ -71,12 +72,24 @@ export async function prepareFindingEvidence<
   return { accepted: true as const, report, evidenceVerification };
 }
 
+/** Present only when this run's rollout decision enabled project scope. */
+const projectFindingsScope = (context: ToolContext) =>
+  context.projectFindingsEnabled ? { projectFindings: true as const } : {};
+const projectFindingsDescription = (
+  context: ToolContext,
+  name: keyof typeof projectFindingToolDescriptions,
+) =>
+  context.projectFindingsEnabled
+    ? { description: projectFindingToolDescriptions[name] }
+    : {};
+
 export const createCreateVulnerabilityReport = (
   context: ToolContext,
   getCurrentSandbox: () => AnySandbox | null = () => null,
 ) =>
   tool({
     ...createVulnerabilityReportTool,
+    ...projectFindingsDescription(context, "create"),
     execute: observeFindingTool(
       context,
       "create",
@@ -120,6 +133,7 @@ export const createCreateVulnerabilityReport = (
               toolCallId,
               report,
               ...(evidenceVerification ? { evidenceVerification } : {}),
+              ...projectFindingsScope(context),
             },
             { abortSignal, onCost: context.onToolCost },
           );
@@ -129,7 +143,12 @@ export const createCreateVulnerabilityReport = (
               userId: context.userID,
             });
           } else if (result.success) {
-            phLogger.event("finding_created", { userId: context.userID });
+            phLogger.event(
+              "occurrence_recorded" in result && result.occurrence_recorded
+                ? "finding_occurrence_recorded"
+                : "finding_created",
+              { userId: context.userID },
+            );
           }
 
           return result;
@@ -156,6 +175,7 @@ export const createCreateVulnerabilityReport = (
 export const createListReports = (context: ToolContext) =>
   tool({
     ...listReportsTool,
+    ...projectFindingsDescription(context, "list"),
     execute: observeFindingTool(
       context,
       "list",
@@ -173,6 +193,7 @@ export const createListReports = (context: ToolContext) =>
             cursor: cursor ?? null,
             search,
             status,
+            ...projectFindingsScope(context),
           });
           abortSignal?.throwIfAborted();
           return result;
@@ -194,6 +215,7 @@ export const createListReports = (context: ToolContext) =>
 export const createGetReport = (context: ToolContext) =>
   tool({
     ...getReportTool,
+    ...projectFindingsDescription(context, "get"),
     execute: observeFindingTool(
       context,
       "get",
@@ -205,6 +227,7 @@ export const createGetReport = (context: ToolContext) =>
             userId: context.userID,
             chatId: context.chatId,
             findingId: finding_id,
+            ...projectFindingsScope(context),
           });
           abortSignal?.throwIfAborted();
           return result;
@@ -252,8 +275,21 @@ export const createUpdateVulnerabilityReport = (
             userId: context.userID,
             chatId: context.chatId,
             findingId: input.finding_id,
+            ...projectFindingsScope(context),
           });
           if (!current.success) return current;
+          if (
+            current.report.chat_id &&
+            current.report.chat_id !== context.chatId
+          ) {
+            return {
+              success: false as const,
+              error: "validation" as const,
+              retryable: false as const,
+              message:
+                "Findings created in another scan of this project are read-only here. Open the original chat to edit this report.",
+            };
+          }
           if (current.report.updated_at !== input.expected_updated_at)
             return {
               success: false as const,
@@ -300,6 +336,7 @@ export const createUpdateVulnerabilityReport = (
             toolCallId,
             update: { ...input, changes },
             ...(evidenceVerification ? { evidenceVerification } : {}),
+            ...projectFindingsScope(context),
           });
           if (result.success)
             phLogger.event("finding_updated", { userId: context.userID });

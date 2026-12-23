@@ -14,7 +14,9 @@ import {
 export const outputReceipt = z
   .object({
     id: z.string().regex(/^[a-f0-9]{24}$/),
-    file: z.string().regex(/^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_\d{3}Z\.txt$/),
+    file: z
+      .string()
+      .regex(/^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_\d{3}Z(?:_\d+b)?\.txt$/),
   })
   .strict();
 type Receipt = z.infer<typeof outputReceipt>;

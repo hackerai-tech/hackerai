@@ -5,7 +5,10 @@ import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { stepCountIs, streamText, tool, type ModelMessage } from "ai";
 import { z } from "zod";
 import { withOpenRouterStreamErrorContext } from "@/lib/ai/openrouter-stream-error-context";
-import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  DEEPSEEK_1017_SLUG,
+  DEEPSEEK_1214_SLUG,
+} from "@/lib/experiments/paid-deepseek-1017";
 import {
   DEEPSEEK_IMAGE_OMITTED_TEXT,
   getProviderRequestSizeRecoveryDiagnostics,
@@ -218,7 +221,22 @@ const imageUrls = (body: Body) =>
   );
 const placeholder = { type: "text", text: DEEPSEEK_IMAGE_OMITTED_TEXT };
 
-describe("DeepSeek 1017 downloaded-image recovery through the OpenRouter SDK", () => {
+describe("DeepSeek Flash downloaded-image recovery through the OpenRouter SDK", () => {
+  it("applies the same bounded recovery to the current 1214 snapshot", async () => {
+    const h = await run({
+      modelId: DEEPSEEK_1214_SLUG,
+      replies: [imageRejection(), textTurn()],
+    });
+
+    expect(h.errors).toEqual([]);
+    expect(h.text).toBe("Reviewed images.");
+    expect(h.requests).toHaveLength(2);
+    expect(imageUrls(h.requests[0].body)).toEqual(
+      [1, 2, 3, 4, 5, 6].map(imageUrl),
+    );
+    expect(imageUrls(h.requests[1].body)).toEqual([3, 4, 5, 6].map(imageUrl));
+  });
+
   it("keeps the four newest user images after a later tool step returns an image", async () => {
     const h = await run({
       replies: [imageRejection(), toolCallTurn(), textTurn()],

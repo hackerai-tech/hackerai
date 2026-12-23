@@ -47,9 +47,11 @@ export function getAgentContextPolicy({
 // Conservative operating budget, inspired by Hermes's half-window default.
 // The existing compaction reserve is applied on top of this budget. This is
 // not a promise that the independent serialized-byte guard will allow it all.
-export const MAX_AGENT_CONTEXT_TOKENS = Math.floor(
-  (1_048_576 - MAX_OUTPUT_TOKENS) * 0.5,
-);
+const halfWindowTokens = (capacity: number) =>
+  // Half a window already leaves room for several responses, so this fixed
+  // allowance does not follow MAX_OUTPUT_TOKENS and move the compaction point.
+  Math.floor((capacity - 32_000) * 0.5);
+export const MAX_AGENT_CONTEXT_TOKENS = halfWindowTokens(1_048_576);
 
 // Paid Auto/Fast target: compaction triggers at exactly 480K after the existing 20K
 // reserve. It is capped by verified route capacity minus the output reserve and
@@ -171,11 +173,10 @@ export function getAgentContextBudget({
   // smallest member before sending, rather than learning about it on overflow.
   const capacity = getVerifiedRouteCapacity(modelId, fallbackModelIds);
   if (capacity === undefined) return applyPriceCliffCap(baseline);
-  const usable = capacity - MAX_OUTPUT_TOKENS;
   const computed =
     resolved === "paid_480k"
-      ? Math.min(PAID_AGENT_CONTEXT_MAX_TOKENS, usable)
-      : Math.min(MAX_AGENT_CONTEXT_TOKENS, Math.floor(usable * 0.5));
+      ? Math.min(PAID_AGENT_CONTEXT_MAX_TOKENS, capacity - MAX_OUTPUT_TOKENS)
+      : Math.min(MAX_AGENT_CONTEXT_TOKENS, halfWindowTokens(capacity));
   return applyPriceCliffCap(computed);
 }
 

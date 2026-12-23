@@ -29,6 +29,8 @@ export const USER_DELETION_TABLE_POLICY = {
     "findings",
     "finding_report_schedules",
     "finding_sources",
+    "finding_occurrences",
+    "finding_dedupe_aliases",
     "finding_agent_retest_runs",
     "finding_variant_hunts",
     "finding_bounty_reports",
@@ -548,6 +550,16 @@ async function cleanupUserDataForUser(
     "by_user_and_latest",
     (q) => q.eq("user_id", userId),
   );
+  const findingOccurrencesBatch = await collectByIndexBatch<
+    Doc<"finding_occurrences">
+  >(ctx, budget, "finding_occurrences", "by_user_chat", (q) =>
+    q.eq("user_id", userId),
+  );
+  const findingDedupeAliasesBatch = await collectByIndexBatch<
+    Doc<"finding_dedupe_aliases">
+  >(ctx, budget, "finding_dedupe_aliases", "by_user_project_dedupe", (q) =>
+    q.eq("user_id", userId),
+  );
   const findingAgentRetestsBatch = await collectByIndexBatch<
     Doc<"finding_agent_retest_runs">
   >(ctx, budget, "finding_agent_retest_runs", "by_user_and_started", (q) =>
@@ -750,6 +762,8 @@ async function cleanupUserDataForUser(
     findingsBatch,
     findingReportSchedulesBatch,
     findingSourcesBatch,
+    findingOccurrencesBatch,
+    findingDedupeAliasesBatch,
     findingAgentRetestsBatch,
     findingVariantHuntsBatch,
     findingBountyReportsBatch,
@@ -922,6 +936,20 @@ async function cleanupUserDataForUser(
     mode,
   );
   await deleteDocs(ctx, stats, "finding_sources", findingSources, mode);
+  await deleteDocs(
+    ctx,
+    stats,
+    "finding_occurrences",
+    findingOccurrencesBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "finding_dedupe_aliases",
+    findingDedupeAliasesBatch.docs,
+    mode,
+  );
   await deleteDocs(
     ctx,
     stats,

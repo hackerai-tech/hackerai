@@ -48,8 +48,9 @@ describe("browser preparation attribution", () => {
     mutation = jest.fn(async () => true);
     jest.mocked(getConvexClient).mockReturnValue({ mutation } as never);
     jest.spyOn(console, "info").mockImplementation(() => {});
+    jest.spyOn(console, "warn").mockImplementation(() => {});
   });
-  afterEach(() => jest.mocked(console.info).mockRestore());
+  afterEach(() => jest.restoreAllMocks());
 
   it.each([
     "gate_only",
@@ -73,6 +74,7 @@ describe("browser preparation attribution", () => {
         ),
       ]);
       expect(first).toEqual(reused);
+      expect(mutation).toHaveBeenCalledTimes(1);
       expect(phLogger.info).toHaveBeenCalledTimes(1);
       expect(phLogger.info).toHaveBeenCalledWith(
         "browser_session_preparation_diagnostics",
@@ -90,27 +92,40 @@ describe("browser preparation attribution", () => {
     },
   );
 
-  it("reports only after successful registration without replacing the creation reason", async () => {
-    const target = sandbox();
-    target.commands.run.mockImplementation(async () => ({
-      exitCode: 0,
-      stdout: "/usr/bin",
-    }));
-    mutation.mockResolvedValueOnce(false);
-    const owner = new BrowserSessions(scope);
-    await owner.prepare(target as unknown as AnySandbox, "gate_only");
-    expect(phLogger.info).not.toHaveBeenCalled();
-    await owner.prepare(
-      target as unknown as AnySandbox,
-      "recognized_browser_command",
-    );
-    expect(phLogger.info).toHaveBeenCalledWith(
-      "browser_session_preparation_diagnostics",
-      expect.objectContaining({ preparation_reason: "gate_only" }),
-    );
-    expect(target.commands.run).toHaveBeenCalledTimes(1);
-    await owner.cleanup();
-  });
+  it.each(["declined", "rejected"])(
+    "shares one %s viewer registration across concurrent callers and retries on a later prepare",
+    async (outcome) => {
+      const target = sandbox();
+      target.commands.run.mockImplementation(async () => ({
+        exitCode: 0,
+        stdout: "/usr/bin",
+      }));
+      if (outcome === "declined") mutation.mockResolvedValueOnce(false);
+      else mutation.mockRejectedValueOnce(new Error("Viewer unavailable"));
+      const owner = new BrowserSessions(scope);
+      const [first, reused] = await Promise.all([
+        owner.prepare(target as unknown as AnySandbox, "gate_only"),
+        owner.prepare(
+          target as unknown as AnySandbox,
+          "recognized_browser_command",
+        ),
+      ]);
+      expect(first).toEqual(reused);
+      expect(mutation).toHaveBeenCalledTimes(1);
+      expect(phLogger.info).not.toHaveBeenCalled();
+      await owner.prepare(
+        target as unknown as AnySandbox,
+        "recognized_browser_command",
+      );
+      expect(mutation).toHaveBeenCalledTimes(2);
+      expect(phLogger.info).toHaveBeenCalledWith(
+        "browser_session_preparation_diagnostics",
+        expect.objectContaining({ preparation_reason: "gate_only" }),
+      );
+      expect(target.commands.run).toHaveBeenCalledTimes(1);
+      await owner.cleanup();
+    },
+  );
 
   it("cannot leak arbitrary reasons or scope contents, and delivery failure leaves setup usable", async () => {
     const target = sandbox();

@@ -39,7 +39,7 @@ const MAX_CHAT_ID_BYTES: usize = 256;
 
 /// One safe `/c/<id>` path segment, matching `isAgentInputChatId` in the web
 /// app. Legacy slugs are allowed; delimiters, controls and dot segments are not.
-fn is_chat_id(value: &str) -> bool {
+pub(crate) fn is_chat_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_CHAT_ID_BYTES
         && value != "."
@@ -49,7 +49,7 @@ fn is_chat_id(value: &str) -> bool {
             .any(|c| c.is_control() || matches!(c, '/' | '\\' | '?' | '#'))
 }
 
-fn is_trusted_url(url: &url::Url) -> bool {
+pub(crate) fn is_trusted_url(url: &url::Url) -> bool {
     crate::validate_origin(&url.origin().ascii_serialization())
 }
 

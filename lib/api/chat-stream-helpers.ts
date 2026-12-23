@@ -1,11 +1,13 @@
 import { isInferenceCyberModel } from "@/lib/ai/inference";
 import {
-  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+  DEEPSEEK_FLASH_LEGACY_MODEL_KEY,
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
   DEEPSEEK_1214_SLUG,
   DEEPSEEK_1214_CANONICAL_SLUG,
-  isDeepSeek1017RouteServedModelId,
+  isDeepSeekFlashRouteServedModelId,
+  isDeepSeekFlashLogicalModelKey,
 } from "@/lib/experiments/paid-deepseek-1017";
 /**
  * Chat Stream Helpers
@@ -803,12 +805,12 @@ export function createAgentCompactionReporter({
  * with the registry.
  */
 const GROK_4_6_FALLBACK_CHAIN = [
-  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
   "model-glm-5.3",
 ] as const satisfies readonly ModelName[];
 
 const PRO_TEXT_FALLBACK_CHAIN = [
-  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
   "model-glm-5.3",
 ] as const satisfies readonly ModelName[];
 
@@ -828,8 +830,8 @@ const GLM_FLASH_AGENT_FALLBACK_CHAIN = [
   "model-glm-5.3",
 ] as const satisfies readonly ModelName[];
 
-// Free Agent runs DeepSeek 1017 at max reasoning and falls back only to the
-// GLM Flash Agent route.
+// Free Agent runs the current DeepSeek Flash snapshot at max reasoning and
+// falls back only to the GLM Flash Agent route.
 const FREE_AGENT_FALLBACK_CHAIN = [
   "model-glm-5.3-flash-agent",
 ] as const satisfies readonly ModelName[];
@@ -837,7 +839,7 @@ const FREE_AGENT_FALLBACK_CHAIN = [
 const GLM_FLASH_RECOVERY_FALLBACK_CHAIN = [
   "model-deepseek-v4-pro-0813",
   "model-glm-5.3",
-  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
 ] as const satisfies readonly ModelName[];
 
 const DEEPSEEK_V4_PRO_0813_FALLBACK_CHAIN = [
@@ -852,14 +854,15 @@ const MODEL_FALLBACK_CHAIN: Partial<Record<ModelName, readonly ModelName[]>> = {
   "model-glm-5.3-flash-agent": GLM_FLASH_AGENT_FALLBACK_CHAIN,
   "model-deepseek-v4-pro-0813": DEEPSEEK_V4_PRO_0813_FALLBACK_CHAIN,
   "model-grok-4.6": GROK_4_6_FALLBACK_CHAIN,
-  "model-grok-4.5": [DEEPSEEK_1017_MODEL_KEY],
-  "model-grok-4.5-pro": [DEEPSEEK_1017_MODEL_KEY],
-  "model-glm-5.3": [DEEPSEEK_1017_MODEL_KEY],
+  "model-grok-4.5": [DEEPSEEK_FLASH_LATEST_MODEL_KEY],
+  "model-grok-4.5-pro": [DEEPSEEK_FLASH_LATEST_MODEL_KEY],
+  "model-glm-5.3": [DEEPSEEK_FLASH_LATEST_MODEL_KEY],
   "model-glm-5.3-flash": GLM_FLASH_RECOVERY_FALLBACK_CHAIN,
   "model-glm-5.3-flash-pro": GLM_FLASH_RECOVERY_FALLBACK_CHAIN,
   "model-deepseek-v4-flash-vision": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
   "model-deepseek-v4-flash-vision-pro": DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
-  [DEEPSEEK_1017_MODEL_KEY]: DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
+  [DEEPSEEK_FLASH_LATEST_MODEL_KEY]: DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
+  [DEEPSEEK_FLASH_LEGACY_MODEL_KEY]: DEEPSEEK_V4_1_FLASH_FALLBACK_CHAIN,
   "fallback-agent-model": GROK_4_6_FALLBACK_CHAIN,
   "fallback-ask-model": GROK_4_6_FALLBACK_CHAIN,
 };
@@ -891,7 +894,7 @@ export function isAutoModelSelectionForRetry({
     !selectedModelOverride ||
     selectedModelOverride === "auto" ||
     (selectedModelOverride === "hackerai-max" &&
-      selectedModel === DEEPSEEK_1017_MODEL_KEY) ||
+      isDeepSeekFlashLogicalModelKey(selectedModel)) ||
     AUTO_MODEL_KEYS.has(selectedModel) ||
     EXPLICIT_RETRY_MODEL_KEYS.has(selectedModel)
   );
@@ -908,7 +911,7 @@ export function isExplicitDeepSeekProSelectionForRetry({
 }): boolean {
   return (
     selectedModelOverride === "hackerai-pro" &&
-    (selectedModel === DEEPSEEK_1017_MODEL_KEY ||
+    (isDeepSeekFlashLogicalModelKey(selectedModel) ||
       EXPLICIT_DEEPSEEK_PRO_RETRY_MODEL_KEYS.has(selectedModel) ||
       (mode === "agent" &&
         selectedModel === "model-deepseek-v4-flash-vision-pro"))
@@ -916,7 +919,7 @@ export function isExplicitDeepSeekProSelectionForRetry({
 }
 
 const HIGH_REASONING_MODELS = [
-  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
   "model-grok-4.5-pro",
   "model-grok-4.6",
   "model-deepseek-v4-pro-0813",
@@ -1003,12 +1006,12 @@ export function getRetryFallbackModel(
   if (!usesPaidRecoveryPolicy(modelName, options.subscription)) return fallback;
   if (
     isPaidDeepSeekRecoveryModel(modelName, options.subscription) &&
-    fallback !== DEEPSEEK_1017_MODEL_KEY
+    !isDeepSeekFlashLogicalModelKey(fallback)
   ) {
     return getPaidModelSwitchRecoveryModel(options.hasImageInputs === true);
   }
   return GLM_RECOVERY_MODEL_KEYS.has(fallback)
-    ? DEEPSEEK_1017_MODEL_KEY
+    ? DEEPSEEK_FLASH_LATEST_MODEL_KEY
     : fallback;
 }
 
@@ -1020,12 +1023,12 @@ function getRouteRetryFallbackModel(
   // Text-only Max Ergo keeps Grok 4.6 on Bedrock as its fallback.
   if (modelName === MAX_ERGO_MODEL_KEY) return GROK_4_6_BEDROCK_MODEL_KEY;
   // Max serves Grok 4.6 only through Amazon Bedrock. Every Max route recovers
-  // on DeepSeek 1017 with its own literal max reasoning.
+  // on the current DeepSeek Flash snapshot with its own literal max reasoning.
   if (
     (mode === "agent" && selectedModelOverride === "hackerai-max") ||
     modelName === GROK_4_6_BEDROCK_MODEL_KEY
   )
-    return DEEPSEEK_1017_MODEL_KEY;
+    return DEEPSEEK_FLASH_LATEST_MODEL_KEY;
   if (
     modelName === "model-glm-5.3-flash-agent" ||
     modelName === "ask-model-free-glm"
@@ -1034,7 +1037,7 @@ function getRouteRetryFallbackModel(
   }
   if (modelName === "agent-model-free") return "model-glm-5.3-flash-agent";
   if (
-    modelName === DEEPSEEK_1017_MODEL_KEY ||
+    isDeepSeekFlashLogicalModelKey(modelName) ||
     modelName === "ask-model-free" ||
     modelName === "ask-model-free-deepseek-v41" ||
     modelName === "model-deepseek-v4-flash-vision" ||
@@ -1053,7 +1056,7 @@ function getRouteRetryFallbackModel(
     modelName === "fallback-ask-model" ||
     modelName === "model-glm-5.3"
   ) {
-    return DEEPSEEK_1017_MODEL_KEY;
+    return DEEPSEEK_FLASH_LATEST_MODEL_KEY;
   }
   if (
     modelName === "model-glm-5.3-flash" ||
@@ -1079,7 +1082,7 @@ export function shouldRetryAbliterationError(
 
 const CONTENT_FILTER_RETRY_CANDIDATES = [
   "model-glm-5.3",
-  DEEPSEEK_1017_MODEL_KEY,
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
   "model-grok-4.6",
 ] as const satisfies readonly ModelName[];
 
@@ -1188,11 +1191,10 @@ function resolveFallbackSlugs(
 }
 
 const OPENROUTER_RESPONSE_MODEL_COST_KEYS: Record<string, string> = {
-  [DEEPSEEK_1017_SLUG]: DEEPSEEK_1017_MODEL_KEY,
-  [DEEPSEEK_1017_CANONICAL_SLUG]: DEEPSEEK_1017_MODEL_KEY,
-  // Keep the served snapshot visible while using the same rate card.
-  [DEEPSEEK_1214_SLUG]: DEEPSEEK_1214_SLUG,
-  [DEEPSEEK_1214_CANONICAL_SLUG]: DEEPSEEK_1214_SLUG,
+  [DEEPSEEK_1017_SLUG]: DEEPSEEK_FLASH_LEGACY_MODEL_KEY,
+  [DEEPSEEK_1017_CANONICAL_SLUG]: DEEPSEEK_FLASH_LEGACY_MODEL_KEY,
+  [DEEPSEEK_1214_SLUG]: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+  [DEEPSEEK_1214_CANONICAL_SLUG]: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
   "deepseek/deepseek-v4-flash": "deepseek/deepseek-v4-flash",
   "deepseek/deepseek-v4-flash-20260423": "deepseek/deepseek-v4-flash",
   // Historical provider responses keep their original rates even though the
@@ -1209,7 +1211,7 @@ const OPENROUTER_RESPONSE_MODEL_COST_KEYS: Record<string, string> = {
   "z-ai/glm-5.3": "model-glm-5.3",
   "z-ai/glm-5.3-20260816": "model-glm-5.3",
   [GLM_5_3_FLASH_SLUG]: "model-glm-5.3-flash",
-  // Keep historical responses separate from the active 1017 snapshot above.
+  // Keep historical responses separate from the active generic vision alias.
   "deepseek/deepseek-v4.1-flash": "model-deepseek-v4-flash-vision",
   "deepseek/deepseek-v4.1-flash-20260910": "model-deepseek-v4-flash-vision",
 };
@@ -1228,8 +1230,8 @@ function areEquivalentProviderModelIds(
   // The transport expands the logical route. Exclude it as a unit so a
   // content-filter retry cannot reintroduce the snapshot that just refused.
   if (
-    isDeepSeek1017RouteServedModelId(firstModelId) &&
-    isDeepSeek1017RouteServedModelId(secondModelId)
+    isDeepSeekFlashRouteServedModelId(firstModelId) &&
+    isDeepSeekFlashRouteServedModelId(secondModelId)
   )
     return true;
   const firstKey = resolveOpenRouterResponseModelCostKey(firstModelId);
@@ -1305,7 +1307,7 @@ export function buildProviderOptions(
   const isGrok45 = modelId === GROK_4_5_SLUG;
   const isGrok46 = modelId === GROK_4_6_SLUG;
   // Agent DeepSeek routes default to high; paid Auto and free Agent opt into
-  // max below and explicit Fast uses low on the 1017 snapshot.
+  // max below and explicit Fast uses low on the current Flash snapshot.
   const isAgentDeepSeekV4 = mode === "agent" && isDeepSeekV4;
   const usesMaxDeepSeekReasoning =
     isAgentDeepSeekV4 &&
@@ -1338,8 +1340,8 @@ export function buildProviderOptions(
   // vision aliases also serve allowance rescue and retain their own defaults.
   const isExplicitPaidFlashTier =
     mode === "agent" &&
-    modelName === DEEPSEEK_1017_MODEL_KEY &&
-    isDeepSeek1017RouteServedModelId(modelId) &&
+    isDeepSeekFlashLogicalModelKey(modelName) &&
+    isDeepSeekFlashRouteServedModelId(modelId) &&
     (options.selectedModelOverride === "hackerai-fast" ||
       options.selectedModelOverride === "hackerai-pro");
   const baseProviderRouting = modelId
@@ -1383,7 +1385,7 @@ export function buildProviderOptions(
             effort:
               options.selectedModelOverride === "hackerai-pro" ? "max" : "low",
           }
-        : modelName === DEEPSEEK_1017_MODEL_KEY
+        : isDeepSeekFlashLogicalModelKey(modelName)
           ? {
               enabled: true,
               effort:

@@ -350,7 +350,7 @@ describe("scheduled Agent run start", () => {
         extraUsagePointsToDollars,
       } = require("@/convex/lib/extraUsagePricing");
       const {
-        DEEPSEEK_1017_MODEL_KEY: model,
+        DEEPSEEK_FLASH_LATEST_MODEL_KEY: model,
       } = require("@/lib/experiments/paid-deepseek-1017");
       const history = [
         {

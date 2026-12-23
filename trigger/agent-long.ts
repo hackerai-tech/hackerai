@@ -18,6 +18,7 @@ import {
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
 import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
+import { isFindingProjectOccurrencesEnabled } from "@/lib/findings/project-occurrences-policy";
 import { canUseSchedules } from "@/lib/schedules/access";
 import {
   scheduledRunModel,
@@ -136,7 +137,7 @@ import {
   createFlashAgentStart,
   type FlashAgentStart,
 } from "@/lib/ai/flash-agent-start";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import {
   getSameCallDeepSeekImageDownloadPriorParts,
   getSameCallGrokBedrockPromptContextLimit,
@@ -2499,7 +2500,7 @@ export const agentLongTask = task({
         );
       }
 
-      // Max text runs on Ergo; media and recovery stay on Grok 4.6.
+      // Include media from before file processing and prior tool results.
       selectedModel = resolveMaxAgentTextModel({
         subscription,
         mode,
@@ -2613,6 +2614,8 @@ export const agentLongTask = task({
       const savedLoginAssignment = isSavedTestLoginsEnabled(userId);
       const findingBountyReportAssignment =
         isFindingBountyReportEnabled(userId);
+      const projectFindingsAssignment =
+        isFindingProjectOccurrencesEnabled(userId);
       const scheduleToolsEnabled =
         canUseSchedules(subscription) &&
         shouldExposeScheduleTools(processedMessages);
@@ -3508,6 +3511,7 @@ export const agentLongTask = task({
                   }),
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
+                projectFindingsEnabled: await projectFindingsAssignment,
                 localConnectionPin,
                 ...(scheduleToolsEnabled && {
                   scheduleTools: {
@@ -4033,7 +4037,7 @@ export const agentLongTask = task({
               selectedModelOverride !== "hackerai-max" &&
               isPaidDeepSeekRecoveryModel(retrySelectionModel, subscription);
             // A recovery model the user did not pick bills at no more than
-            // DeepSeek 1017's rates.
+            // The canonical DeepSeek Flash rate card.
             usageTracker.setModelBillingRateCap(
               getPaidRecoveryBillingRateCap({
                 routeModel: selectedModel,
@@ -4565,11 +4569,11 @@ export const agentLongTask = task({
               onProviderRequestStart: (configuredModel, hasImageInputs) => {
                 recordFlashRoutingExposure(configuredModel);
                 requestHasImages ||= Boolean(hasImageInputs);
-                // Once images move an Ergo run to Grok, Grok's own recovery
-                // applies; retrying the same Grok route would be redundant.
+                // A Max tool image switches the text baseline to Flash.
+                // Use its recovery policy for the rest of the run.
                 if (hasImageInputs && maxBaselineModel === MAX_ERGO_MODEL_KEY)
                   fallbackModel = getRetryFallbackModel(
-                    GROK_4_6_BEDROCK_MODEL_KEY,
+                    DEEPSEEK_FLASH_LATEST_MODEL_KEY,
                     mode,
                     selectedModelOverride,
                   );
@@ -5993,7 +5997,7 @@ export const agentLongTask = task({
                           ? state.responseModel
                           : undefined;
                         const retryModel = grokContextContinuation
-                          ? DEEPSEEK_1017_MODEL_KEY
+                          ? DEEPSEEK_FLASH_LATEST_MODEL_KEY
                           : shouldRecoverAbliterationStreamError
                             ? fallbackModel
                             : paidProviderSkip

@@ -104,18 +104,23 @@ function RetestDetails({ retest }: { retest: FindingAgentRetestView }) {
       value: <TextList items={retest.limitations} />,
     });
   const environment = environmentLabel(retest.environment);
+  const sourceChatId = retest.source_chat_id ?? retest.chat_id;
   fields.push({
     label: "Source",
     value: (
       <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <TaskLink
-          href={getSourceMessageHref(
-            retest.chat_id,
-            retest.assistant_message_id,
-          )}
-        >
-          Open in task
-        </TaskLink>
+        {retest.source_chat_deleted ? (
+          <span className="text-muted-foreground">Source task unavailable</span>
+        ) : (
+          <TaskLink
+            href={getSourceMessageHref(
+              sourceChatId,
+              retest.assistant_message_id,
+            )}
+          >
+            Open in task
+          </TaskLink>
+        )}
         {environment ? (
           <span className="text-muted-foreground">{environment}</span>
         ) : null}
@@ -156,8 +161,14 @@ function RetestRow({ retest }: { retest: FindingAgentRetestView }) {
             },
             {
               label: "Source",
-              value: (
-                <TaskLink href={`/c/${encodeURIComponent(retest.chat_id)}`}>
+              value: retest.source_chat_deleted ? (
+                <span className="text-muted-foreground">
+                  Source task unavailable
+                </span>
+              ) : (
+                <TaskLink
+                  href={`/c/${encodeURIComponent(retest.source_chat_id ?? retest.chat_id)}`}
+                >
                   Watch in task
                 </TaskLink>
               ),

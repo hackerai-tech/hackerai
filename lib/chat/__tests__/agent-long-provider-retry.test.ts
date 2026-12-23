@@ -706,7 +706,7 @@ describe("prepareProviderDisconnectContinuation", () => {
 });
 
 describe("getNextProviderDisconnectRetryModel", () => {
-  const deepSeek = "model-deepseek-v4.1-flash-1017-pro";
+  const deepSeek = "model-deepseek-v4.1-flash-1214-pro";
   const paid = (
     failedModel: string,
     recovery: {
@@ -798,8 +798,8 @@ describe("fitsAgentRecoveryContext", () => {
       expect(fits(modelId, 175_500, fallbacks && [...fallbacks])).toBe(true);
       expect(fits(modelId, 175_501, fallbacks && [...fallbacks])).toBe(false);
     }
-    expect(fits("x-ai/grok-4.5", 448_000)).toBe(true);
-    expect(fits("x-ai/grok-4.5", 448_001)).toBe(false);
+    expect(fits("x-ai/grok-4.5", 416_000)).toBe(true);
+    expect(fits("x-ai/grok-4.5", 416_001)).toBe(false);
     expect(fits("deepseek/deepseek-v4.1-flash-1017", 480_000)).toBe(true);
   });
 
@@ -1646,7 +1646,7 @@ describe("provider recovery decisions", () => {
 });
 
 describe("Agent Max final recovery admission", () => {
-  const deepSeek = "model-deepseek-v4.1-flash-1017-pro";
+  const deepSeek = "model-deepseek-v4.1-flash-1214-pro";
   // Expanded Max context on the 1M DeepSeek route (no transparent fallbacks)
   // compacts at 488,288 tokens; the baseline subscription budget at 256,000.
   it.each([

@@ -760,6 +760,9 @@ export interface ToolContext {
   /** Isolates child-agent PTYs without changing chat ownership/billing scope. */
   ptyScopeId?: string;
   assistantMessageId?: string;
+  /** finding_project_occurrences_v1 decision for this run: findings are
+   * compared and read across the chat's project instead of the chat alone. */
+  projectFindingsEnabled?: boolean;
   /** Trigger.dev run ID when tools execute inside a durable Agent task. */
   triggerRunId?: string;
   /** Trigger.dev placement region, reused for generated-file storage. */
@@ -798,6 +801,8 @@ export interface ToolContext {
   autoReviewEvidenceEnabled?: boolean;
   /** Aggregates active wall time for cost attribution in Trigger-hosted Agent runs. */
   measureAgentActiveTime?: AgentActiveTimeMeasurer;
+  /** Terminal and file-read limits for this run; absent keeps the defaults. */
+  outputLimits?: import("@/lib/experiments/agent-output-limits").RunToolOutputLimits;
   /** Observes resource metrics already fetched by E2B health checks. */
   onSandboxResourceMetrics?: SandboxResourceMetricsObserver;
   /** Optional Hermes-style image descriptor for text-only active models. */

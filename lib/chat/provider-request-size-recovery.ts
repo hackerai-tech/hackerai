@@ -4,7 +4,7 @@ import {
   type LanguageModel,
   type LanguageModelMiddleware,
 } from "ai";
-import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
+import { isDeepSeekFlashRouteServedModelId } from "@/lib/experiments/paid-deepseek-1017";
 import { getSameCallDeepSeekImageDownloadPriorParts } from "@/lib/utils/openrouter-stream-error-context";
 import {
   classifyProviderOverflowError,
@@ -41,9 +41,9 @@ export type ProviderRequestSizeRecoveryState = {
       | "retry_rejected";
     /** Omitted parts in the one retry. Also marks that the run spent its retry. */
     omittedCount?: number;
-    /** Set only for Agent GLM Flash; absent (including older state) means DeepSeek 1017. */
+    /** Set only for Agent GLM Flash. Absent older state means DeepSeek Flash. */
     model?: typeof GLM_FLASH_IMAGE_DOWNLOAD_MODEL;
-    /** Set only when a DeepSeek 1017 in-band error part spent the retry. */
+    /** Set only when a DeepSeek Flash in-band error part spent the retry. */
     source?: "stream_error_part";
   };
 };
@@ -96,10 +96,12 @@ export const MAX_INSPECTED_REJECTION_CHARS = 16_384;
 export const DEEPSEEK_IMAGE_OMITTED_TEXT =
   "[An earlier image attachment was left out of this model request because the model provider rejected the combined size of the images it had to download. The original file is still attached. If a sandbox path is available, inspect the file there.]";
 
-const isDeepSeek1017OpenRouter = (model: {
+const isDeepSeekFlashOpenRouter = (model: {
   provider: string;
   modelId: string;
-}) => model.provider === "openrouter" && model.modelId === DEEPSEEK_1017_SLUG;
+}) =>
+  model.provider === "openrouter" &&
+  isDeepSeekFlashRouteServedModelId(model.modelId);
 
 /** Agent's configured GLM Flash key; Pro and auto-review share the slug but not this opt-in. */
 export const GLM_FLASH_IMAGE_DOWNLOAD_MODEL = "model-glm-5.3-flash";
@@ -419,7 +421,7 @@ export function withProviderRequestSizeRecovery(
       specificationVersion: "v3",
       wrapStream: async ({ params: requestedParams }) => {
         const state = options.state;
-        const deepSeek = isDeepSeek1017OpenRouter(model);
+        const deepSeek = isDeepSeekFlashOpenRouter(model);
         const glm = isGlmFlashAgentOpenRouter(
           model,
           options.configuredModelName,
@@ -600,7 +602,7 @@ export function withProviderRequestSizeRecovery(
             throw retryError;
           }
         }
-        // DeepSeek 1017 can also return a stream whose first output is the
+        // DeepSeek Flash can also return a stream whose first output is the
         // downloaded-image 413. Peek only when an unspent retry could help.
         const inBandOmitted =
           deepSeek && state.imageDownload?.omittedCount === undefined

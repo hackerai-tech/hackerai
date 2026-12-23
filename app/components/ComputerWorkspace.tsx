@@ -72,6 +72,16 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import {
+  PointMenu,
+  contextMenuPoint,
+  isContextMenuKey,
+  type MenuPoint,
+} from "@/components/ui/task-context-menu";
+import {
+  recordDesktopAction,
+  useDesktopWorkflow,
+} from "@/app/contexts/DesktopWorkflow";
 
 // Below Tailwind `sm`, previews replace the tab strip with back navigation.
 const PHONE_QUERY = "(width < 40rem)";
@@ -286,6 +296,7 @@ export function ComputerWorkspace({
   const fullscreen = expanded && !overlay;
   const frame = useRef<HTMLDivElement>(null);
   const tabStrip = useRef<HTMLDivElement>(null);
+  const tabMenuAnchor = useRef<HTMLElement | null>(null);
   const [tabScroll, setTabScroll] = useState({ left: false, right: false });
   const expandButton = useRef<HTMLButtonElement>(null);
   const backButton = useRef<HTMLButtonElement>(null);
@@ -344,6 +355,11 @@ export function ComputerWorkspace({
     return null;
   }, [open, activity, activityExecutions, messages, restoredActivityTarget]);
 
+  const { enabled: desktopEnabled } = useDesktopWorkflow();
+  const [tabMenu, setTabMenu] = useState<{
+    id: string;
+    point: MenuPoint;
+  } | null>(null);
   const openFiles = useCallback(() => {
     setFilesVisited(true);
     setActive("files");
@@ -808,6 +824,21 @@ export function ComputerWorkspace({
     setTabs((current) => current.filter((tab) => tab.id !== id));
     focusTab(active === id ? visibleTabs[Math.max(0, index - 1)].id : active);
   };
+  // Desktop tab actions apply to file previews only; built-in panels and
+  // subagent tabs keep their existing controls.
+  const fileTabIds = new Set(tabs.map((tab) => tab.id));
+  const fileTabActions = desktopEnabled && !phone;
+  const closeFileTabs = (ids: string[], focusId: string) => {
+    const closing = new Set(ids.filter((tabId) => fileTabIds.has(tabId)));
+    if (!closing.size) return;
+    for (const tabId of closing) {
+      const url = ownedUrls.current.get(tabId);
+      if (url) URL.revokeObjectURL(url);
+      ownedUrls.current.delete(tabId);
+    }
+    setTabs((current) => current.filter((tab) => !closing.has(tab.id)));
+    focusTab(closing.has(active) ? focusId : active);
+  };
 
   return (
     <div
@@ -822,6 +853,7 @@ export function ComputerWorkspace({
       onKeyDown={(event) => {
         if (event.key === "Escape") {
           event.stopPropagation();
+          if (event.defaultPrevented) return;
           if (fullscreen) setExpanded(false);
           else onClose();
         }
@@ -879,7 +911,39 @@ export function ComputerWorkspace({
               {stripTabs.map((tab, index) => (
                 <div
                   key={tab.id}
-                  className={`flex max-w-[min(12rem,100%)] shrink-0 items-center rounded-t-lg border border-b-0 ${active === tab.id ? "border-border bg-background" : "border-transparent text-muted-foreground hover:bg-muted/60"}`}
+                  className={`flex max-w-[min(12rem,100%)] shrink-0 items-center rounded-t-lg border border-b-0 ${active === tab.id ? "border-border bg-background" : "border-transparent text-muted-foreground hover:bg-muted/60"} ${tabMenu?.id === tab.id ? "ring-1 ring-inset ring-ring" : ""}`}
+                  onContextMenu={
+                    fileTabActions && fileTabIds.has(tab.id)
+                      ? (event) => {
+                          event.preventDefault();
+                          tabMenuAnchor.current =
+                            event.currentTarget.querySelector("button");
+                          setTabMenu({
+                            id: tab.id,
+                            point: contextMenuPoint(event),
+                          });
+                          recordDesktopAction("tab_menu");
+                        }
+                      : undefined
+                  }
+                  onMouseDown={
+                    fileTabActions && fileTabIds.has(tab.id)
+                      ? (event) => {
+                          // Stops middle-click autoscroll so auxclick closes.
+                          if (event.button === 1) event.preventDefault();
+                        }
+                      : undefined
+                  }
+                  onAuxClick={
+                    fileTabActions && fileTabIds.has(tab.id)
+                      ? (event) => {
+                          if (event.button !== 1) return;
+                          event.preventDefault();
+                          closeTab(tab.id);
+                          recordDesktopAction("middle_close");
+                        }
+                      : undefined
+                  }
                 >
                   <button
                     role="tab"
@@ -907,6 +971,21 @@ export function ComputerWorkspace({
                         event.preventDefault();
                         closeTab(tab.id);
                       }
+                      if (
+                        fileTabActions &&
+                        fileTabIds.has(tab.id) &&
+                        isContextMenuKey(event)
+                      ) {
+                        event.preventDefault();
+                        tabMenuAnchor.current = event.currentTarget;
+                        const rect =
+                          event.currentTarget.getBoundingClientRect();
+                        setTabMenu({
+                          id: tab.id,
+                          point: { x: rect.left + 8, y: rect.bottom },
+                        });
+                        recordDesktopAction("tab_menu");
+                      }
                     }}
                   >
                     <span className="flex shrink-0 max-sm:hidden" aria-hidden>
@@ -926,6 +1005,44 @@ export function ComputerWorkspace({
                   )}
                 </div>
               ))}
+              <PointMenu
+                point={tabMenu?.point ?? null}
+                onClose={() => setTabMenu(null)}
+                returnFocusRef={tabMenuAnchor}
+                className="min-w-48"
+                label="Tab options"
+              >
+                {tabMenu ? (
+                  <>
+                    <DropdownMenuItem onSelect={() => closeTab(tabMenu.id)}>
+                      Close tab
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      disabled={tabs.length < 2}
+                      onSelect={() =>
+                        closeFileTabs(
+                          tabs
+                            .map((tab) => tab.id)
+                            .filter((tabId) => tabId !== tabMenu.id),
+                          tabMenu.id,
+                        )
+                      }
+                    >
+                      Close other tabs
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onSelect={() =>
+                        closeFileTabs(
+                          tabs.map((tab) => tab.id),
+                          "files",
+                        )
+                      }
+                    >
+                      Close all tabs
+                    </DropdownMenuItem>
+                  </>
+                ) : null}
+              </PointMenu>
             </div>
           )}
           {!phone && (tabScroll.left || tabScroll.right) && (

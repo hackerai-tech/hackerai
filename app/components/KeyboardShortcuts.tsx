@@ -19,9 +19,19 @@ import {
   spokenShortcutKey,
   type ShortcutId,
 } from "@/lib/keyboard-shortcuts";
+import {
+  useDesktopWorkflow,
+  recordDesktopAction,
+} from "../contexts/DesktopWorkflow";
+import { openSettingsDialog } from "@/lib/utils/settings-dialog";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { MessageSearchDialog } from "./MessageSearchDialog";
 import { useStartNewChat } from "../hooks/useStartNewChat";
+
+const desktopGroup: { label: string; shortcuts: ShortcutId[] } = {
+  label: "Desktop",
+  shortcuts: ["settings", "previousTask", "nextTask", "find"],
+};
 
 const groups: { label: string; shortcuts: ShortcutId[] }[] = [
   {
@@ -37,6 +47,7 @@ export function KeyboardShortcuts({
   onToggleMobileSidebar?: () => void;
 }) {
   const isMobile = useIsMobile();
+  const { enabled } = useDesktopWorkflow();
   const sectionId = useId();
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [open, setOpen] = useState(false);
@@ -61,6 +72,16 @@ export function KeyboardShortcuts({
         event.preventDefault();
         if (open) setOpen(false);
         else show();
+        return;
+      }
+      if (
+        enabled &&
+        matchesShortcut(event, "settings", isMac) &&
+        !hasOpenShortcutOverlay()
+      ) {
+        event.preventDefault();
+        openSettingsDialog();
+        recordDesktopAction("settings");
         return;
       }
       // On narrow screens the sidebar (and its search listener) is unmounted.
@@ -95,7 +116,7 @@ export function KeyboardShortcuts({
       window.removeEventListener(OPEN_SHORTCUTS_EVENT, show);
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [isMac, open, startNewChat, isMobile, onToggleMobileSidebar]);
+  }, [enabled, isMac, open, startNewChat, isMobile, onToggleMobileSidebar]);
 
   return (
     <>
@@ -130,42 +151,44 @@ export function KeyboardShortcuts({
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-6 px-6 py-5">
-            {groups.map((group, index) => (
-              <section
-                key={group.label}
-                aria-labelledby={`${sectionId}-${index}`}
-              >
-                <h3
-                  id={`${sectionId}-${index}`}
-                  className="mb-2 text-xs font-medium text-muted-foreground"
+            {(enabled ? [...groups, desktopGroup] : groups).map(
+              (group, index) => (
+                <section
+                  key={group.label}
+                  aria-labelledby={`${sectionId}-${index}`}
                 >
-                  {group.label}
-                </h3>
-                <dl className="divide-y divide-border/60">
-                  {group.shortcuts.map((id) => (
-                    <div
-                      key={id}
-                      className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2.5 text-sm"
-                    >
-                      <dt>{SHORTCUTS[id].label}</dt>
-                      <dd className="flex shrink-0 gap-1">
-                        {shortcutKeys(id, isMac).map((key) => (
-                          <kbd
-                            key={key}
-                            className={`inline-flex h-6 min-w-6 items-center justify-center rounded-md border bg-muted/60 px-1.5 font-sans text-foreground/80 ${key === "/" ? "text-sm font-medium" : "text-xs"}`}
-                          >
-                            <span aria-hidden="true">{key}</span>
-                            <span className="sr-only">
-                              {spokenShortcutKey(key)}
-                            </span>
-                          </kbd>
-                        ))}
-                      </dd>
-                    </div>
-                  ))}
-                </dl>
-              </section>
-            ))}
+                  <h3
+                    id={`${sectionId}-${index}`}
+                    className="mb-2 text-xs font-medium text-muted-foreground"
+                  >
+                    {group.label}
+                  </h3>
+                  <dl className="divide-y divide-border/60">
+                    {group.shortcuts.map((id) => (
+                      <div
+                        key={id}
+                        className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2.5 text-sm"
+                      >
+                        <dt>{SHORTCUTS[id].label}</dt>
+                        <dd className="flex shrink-0 gap-1">
+                          {shortcutKeys(id, isMac).map((key) => (
+                            <kbd
+                              key={key}
+                              className={`inline-flex h-6 min-w-6 items-center justify-center rounded-md border bg-muted/60 px-1.5 font-sans text-foreground/80 ${key === "/" ? "text-sm font-medium" : "text-xs"}`}
+                            >
+                              <span aria-hidden="true">{key}</span>
+                              <span className="sr-only">
+                                {spokenShortcutKey(key)}
+                              </span>
+                            </kbd>
+                          ))}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </section>
+              ),
+            )}
           </div>
         </DialogContent>
       </Dialog>

@@ -1,4 +1,5 @@
 import type { UIMessage } from "ai";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { ERGO_1_PROVIDER_ROUTING, myProvider } from "@/lib/ai/providers";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
@@ -41,8 +42,28 @@ describe("Max Agent text model", () => {
       );
   });
 
+  it("uses Flash for media retained in the original or processed history", () => {
+    const history = [
+      message([
+        {
+          type: "tool-file",
+          toolCallId: "view",
+          state: "output-available",
+          input: { action: "view" },
+          output: { action: "view", kind: "image", mediaType: "image/png" },
+        },
+      ]),
+      message([{ type: "text", text: "What color was it?" }]),
+    ];
+    expect(
+      resolveMaxAgentTextModel({
+        ...base,
+        hasProviderMedia: messagesNeedMaxVisionModel(history),
+      }),
+    ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
+  });
+
   it.each([
-    { hasProviderMedia: true },
     { mode: "ask" as const },
     { subscription: "free" as const },
     { selectedModelOverride: "hackerai-pro" as const },
@@ -108,13 +129,22 @@ describe("Max Ergo routing", () => {
     ).not.toBe(GROK_4_6_BEDROCK_MODEL_KEY);
   });
 
-  it("moves an Ergo run to Grok once a tool returns an image", () => {
+  it("moves a Max Ergo run to Flash once a tool returns an image", () => {
     expect(
       resolveAgentModelForImageToolResults(
         MAX_ERGO_MODEL_KEY,
         "agent",
         true,
         "hackerai-max",
+      ),
+    ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
+    // Non-Max Ergo is a recovery leg after Flash has already failed.
+    expect(
+      resolveAgentModelForImageToolResults(
+        MAX_ERGO_MODEL_KEY,
+        "agent",
+        true,
+        "hackerai-pro",
       ),
     ).toBe(GROK_4_6_BEDROCK_MODEL_KEY);
     expect(

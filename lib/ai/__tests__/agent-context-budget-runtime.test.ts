@@ -329,7 +329,7 @@ describe("paid 480K context through the shared Agent runner", () => {
   );
 
   it.each([
-    ["a smaller transparent fallback", ["x-ai/grok-4.5"], 468_000],
+    ["a smaller transparent fallback", ["x-ai/grok-4.5"], 436_000],
     ["a price-cliff transparent fallback", ["x-ai/grok-4.6"], 195_000],
     ["an unverified fallback", ["vendor/unknown-model"], 276_000],
   ])("bounds the budget by %s", async (_label, fallbacks, budget) => {
@@ -364,7 +364,7 @@ describe("paid 480K context through the shared Agent runner", () => {
     );
   });
 
-  it("counts tool schemas in the final send guard near the 468K route edge", async () => {
+  it("counts tool schemas in the final send guard near the 436K route edge", async () => {
     mockRunSummarizationStep.mockResolvedValue({
       summarizationAttempted: true,
       needsSummarization: false,
@@ -381,8 +381,8 @@ describe("paid 480K context through the shared Agent runner", () => {
         }),
       },
     };
-    // Messages plus system stay below 468K on their own.
-    const messages = [{ role: "user", content: " ordinary".repeat(458_000) }];
+    // Messages plus system stay below 436K on their own.
+    const messages = [{ role: "user", content: " ordinary".repeat(426_000) }];
     const fits = await start(createContext({ tools }), newState());
     await expect(
       fits.prepareStep({ steps: [], stepNumber: 0, messages }),
@@ -391,7 +391,7 @@ describe("paid 480K context through the shared Agent runner", () => {
     mockFallbackSlugs.mockReturnValue([...FULL_ROUTE, "x-ai/grok-4.5"]);
     const state = newState();
     const overflow = await start(createContext({ tools }), state);
-    expect(state.ctxUsage.maxTokens).toBe(468_000);
+    expect(state.ctxUsage.maxTokens).toBe(436_000);
     await expect(
       overflow.prepareStep({ steps: [], stepNumber: 0, messages }),
     ).rejects.toThrow(

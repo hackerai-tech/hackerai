@@ -50,6 +50,14 @@ const mockInitializeNewChat = jest.fn(() => {
   mockChatNavigationRevision += 1;
 });
 
+const mockDesktop = { enabled: false, taskWindows: false, dockBadge: false };
+const mockRecordDesktopAction = jest.fn();
+const mockOpenTaskWindow = jest.fn();
+jest.mock("@/app/contexts/DesktopWorkflow", () => ({
+  useDesktopWorkflow: () => mockDesktop,
+  recordDesktopAction: (...args: unknown[]) => mockRecordDesktopAction(...args),
+  openTaskWindow: (...args: unknown[]) => mockOpenTaskWindow(...args),
+}));
 jest.mock("next/navigation", () => ({
   useRouter: () => ({ push: mockRouterPush }),
   usePathname: () => mockPathname,
@@ -752,6 +760,181 @@ describe("ChatItem project actions", () => {
     expect(
       await screen.findByRole("menuitem", { name: "Unpin" }),
     ).toBeInTheDocument();
+  });
+});
+
+describe("ChatItem desktop interactions", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockUseIsMobile.mockReturnValue(false);
+    mockRenameChat.mockResolvedValue(null);
+    mockProjects = undefined;
+    mockPathname = "/c/chat-active";
+    mockDesktop.enabled = true;
+    mockDesktop.taskWindows = false;
+    clearSidebarTaskLastVisitedAt();
+  });
+  afterEach(() => {
+    mockDesktop.enabled = false;
+    mockPathname = "/";
+  });
+
+  const row = () => screen.getByTestId("chat-item-chat-1");
+
+  it("keeps the native menu and original items when the flag is off", async () => {
+    mockDesktop.enabled = false;
+    const user = userEvent.setup();
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    expect(fireEvent.contextMenu(row(), { clientX: 40, clientY: 50 })).toBe(
+      true,
+    );
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    fireEvent.focus(row());
+    await user.click(screen.getByRole("button", { name: "Open task options" }));
+    await screen.findByRole("menuitem", { name: "Rename" });
+    expect(
+      screen.queryByRole("menuitem", { name: "Copy private link" }),
+    ).not.toBeInTheDocument();
+    expect(mockRecordDesktopAction).not.toHaveBeenCalled();
+  });
+
+  it("opens the task menu at the pointer without navigating, and marks an inactive task unread", async () => {
+    const user = userEvent.setup();
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    expect(fireEvent.contextMenu(row(), { clientX: 40, clientY: 50 })).toBe(
+      false,
+    );
+    const menu = await screen.findByRole("menu");
+    for (const name of ["Share", "Copy private link", "Rename", "Pin"]) {
+      expect(within(menu).getByRole("menuitem", { name })).toBeInTheDocument();
+    }
+    expect(
+      within(menu).queryByRole("menuitem", { name: "Open in new window" }),
+    ).not.toBeInTheDocument();
+    expect(mockRouterPush).not.toHaveBeenCalled();
+    expect(mockRecordDesktopAction).toHaveBeenCalledWith("task_menu");
+
+    // No lastRunFinishedAt: the manual marker alone makes the task unread.
+    await user.click(
+      within(menu).getByRole("menuitem", { name: "Mark as unread" }),
+    );
+    expect(mockRecordDesktopAction).toHaveBeenCalledWith("mark_unread");
+    expect(
+      await screen.findByRole("button", { name: /with unread result/ }),
+    ).toBe(row());
+    expect(mockRouterPush).not.toHaveBeenCalled();
+
+    fireEvent.click(row());
+    expect(mockRouterPush).toHaveBeenCalledWith("/c/chat-1");
+    await waitFor(() =>
+      expect(row()).not.toHaveAccessibleName(/with unread result/),
+    );
+  });
+
+  it("does not reopen the menu from a portaled dialog", async () => {
+    const user = userEvent.setup();
+    render(<ChatItem id="chat-1" title="Target notes" />);
+    fireEvent.contextMenu(row(), { clientX: 40, clientY: 50 });
+    await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+
+    const input = await screen.findByLabelText("Task name");
+    expect(fireEvent.contextMenu(input, { clientX: 5, clientY: 5 })).toBe(true);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(mockRouterPush).not.toHaveBeenCalled();
+  });
+
+  it("copies the private task link from the current origin", async () => {
+    const user = userEvent.setup();
+    const writeText = jest
+      .spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValue(undefined);
+    render(<ChatItem id="chat 1/x" title="Target notes" />);
+
+    fireEvent.contextMenu(screen.getByTestId("chat-item-chat 1/x"), {
+      clientX: 40,
+      clientY: 50,
+    });
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Copy private link" }),
+    );
+
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        `${window.location.origin}/c/chat%201%2Fx`,
+      ),
+    );
+    expect(mockToastSuccess).toHaveBeenCalledWith("Link copied");
+    expect(mockRecordDesktopAction).toHaveBeenCalledWith("copy_link");
+  });
+
+  it("offers a new window only when supported, and hides Mark as unread on the open task", async () => {
+    mockDesktop.taskWindows = true;
+    mockPathname = "/c/chat-1";
+    const user = userEvent.setup();
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    fireEvent.keyDown(row(), { key: "ContextMenu" });
+    await screen.findByRole("menu");
+    expect(
+      screen.queryByRole("menuitem", { name: "Mark as unread" }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      screen.getByRole("menuitem", { name: "Open in new window" }),
+    );
+    expect(mockOpenTaskWindow).toHaveBeenCalledWith("chat-1");
+    await waitFor(() =>
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("renames inline on double-click, saving on Enter", async () => {
+    const user = userEvent.setup();
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    await user.dblClick(screen.getByText("Target notes"));
+    // Only the first click of the double-click navigates.
+    expect(mockRouterPush).toHaveBeenCalledTimes(1);
+    const input = screen.getByRole("textbox", { name: "Task name" });
+    expect(input).toHaveFocus();
+    expect(input).toHaveValue("Target notes");
+
+    await user.clear(input);
+    await user.type(input, "  Exploit chain {Enter}");
+
+    await waitFor(() =>
+      expect(mockRenameChat).toHaveBeenCalledWith({
+        chatId: "chat-1",
+        newTitle: "Exploit chain",
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("textbox", { name: "Task name" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(row()).toHaveFocus();
+    expect(mockRecordDesktopAction).toHaveBeenCalledWith("rename");
+    expect(mockRouterPush).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels inline rename on Escape without saving or navigating", async () => {
+    const user = userEvent.setup();
+    render(<ChatItem id="chat-1" title="Target notes" />);
+
+    fireEvent.focus(row());
+    fireEvent.keyDown(row(), { key: "F2" });
+    const input = screen.getByRole("textbox", { name: "Task name" });
+    await user.type(input, " draft");
+    await user.keyboard("{Escape}");
+
+    expect(
+      screen.queryByRole("textbox", { name: "Task name" }),
+    ).not.toBeInTheDocument();
+    expect(mockRenameChat).not.toHaveBeenCalled();
+    expect(mockRouterPush).not.toHaveBeenCalled();
+    expect(row()).toHaveFocus();
   });
 });
 

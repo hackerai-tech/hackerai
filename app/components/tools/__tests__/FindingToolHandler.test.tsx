@@ -381,3 +381,33 @@ it("keeps the saved card and surrounding chat visible when its live query fails"
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   resetMockConvexQueries();
 });
+
+it("shows a rescan occurrence note when occurrence_recorded is true", () => {
+  setMockQueryResult({
+    finding_id: "finding-1",
+    title: "Confirmed IDOR",
+    target: "app.example.test",
+    endpoint: "/api/invoices/other",
+    severity: "high",
+    cvss_score: 7.1,
+    status: "active",
+    seen_count: 3,
+  });
+  render(
+    <FindingToolHandler
+      status="ready"
+      part={{
+        ...successPart,
+        output: {
+          ...successPart.output,
+          occurrence_recorded: true,
+          seen_count: 3,
+        },
+      }}
+    />,
+  );
+  expect(screen.getByRole("note")).toHaveTextContent(
+    /Seen again in this scan \(3 occurrences in project\)/,
+  );
+  resetMockConvexQueries();
+});

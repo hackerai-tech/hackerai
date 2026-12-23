@@ -1,3 +1,4 @@
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { getModerationResult } from "@/lib/moderation";
 import {
   normalizeMaxModelForSubscription,
@@ -48,7 +49,8 @@ export const getMaxStepsForUser = (mode: ChatMode): number => {
  *   Every paid Auto route (Pro, Pro Plus, Ultra, Team) and Agent Pro use
  *   DeepSeek V4.1 Flash. Paid Fast uses the same snapshot with low
  *   reasoning; explicit Pro uses max reasoning, including images.
- *   Entitled Max requests use Grok 4.6 for text, PDFs and native images.
+ *   Max uses DeepSeek for native images and parsed PDFs. The durable
+ *   worker resolves its text baseline separately.
  *   Free Agent uses the same DeepSeek V4.1 Flash snapshot with max reasoning
  *   for every attachment type, falling back to GLM 5.3 Flash.
  *   Pro/Pro+ Auto image turns also use GLM 5.3 Flash; other eligible
@@ -60,7 +62,7 @@ export function selectModel(
   subscription: SubscriptionTier,
   selectedModel?: SelectedModel,
   hasImageAttachment?: boolean,
-  _hasPdfAttachment?: boolean,
+  hasPdfAttachment?: boolean,
   options: {
     extraUsageAvailable?: boolean;
     auxiliaryVisionEnabled?: boolean;
@@ -87,6 +89,12 @@ export function selectModel(
   // PDFs remain on DeepSeek via OpenRouter's file parser in both routes.
   const hasProviderImage =
     !!hasImageAttachment && !options.auxiliaryVisionEnabled;
+  if (
+    allowedSelectedModel === "hackerai-max" &&
+    (hasProviderImage || hasPdfAttachment)
+  ) {
+    return DEEPSEEK_FLASH_LATEST_MODEL_KEY;
+  }
   // Paid Auto text and PDF turns use DeepSeek V4.1 Flash on every plan.
   const paidAutoTextModel: ModelName = "model-deepseek-v4-flash-vision-pro";
   // Paid Agent Pro accepts original images without a separate vision route.

@@ -215,15 +215,24 @@ function HuntBody({ hunt }: { hunt: FindingHuntView }) {
               {environment ? ` · ${environment}` : null}
             </span>
           </p>
-          <TaskLink
-            href={
-              phase === "running"
-                ? `/c/${encodeURIComponent(hunt.chat_id)}`
-                : getSourceMessageHref(hunt.chat_id, hunt.assistant_message_id)
-            }
-          >
-            {phase === "running" ? "Watch in task" : "Open in task"}
-          </TaskLink>
+          {hunt.source_chat_deleted ? (
+            <span className="text-xs text-muted-foreground">
+              Source task unavailable
+            </span>
+          ) : (
+            <TaskLink
+              href={
+                phase === "running"
+                  ? `/c/${encodeURIComponent(hunt.source_chat_id ?? hunt.chat_id)}`
+                  : getSourceMessageHref(
+                      hunt.source_chat_id ?? hunt.chat_id,
+                      hunt.assistant_message_id,
+                    )
+              }
+            >
+              {phase === "running" ? "Watch in task" : "Open in task"}
+            </TaskLink>
+          )}
         </div>
         {/* A completed hunt leads with its candidates; its summary follows. */}
         {description && phase !== "complete" ? (

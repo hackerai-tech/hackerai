@@ -11,6 +11,7 @@ import {
 import { validateServiceKey } from "./lib/utils";
 import {
   MAX_ACTIVE_SUBAGENTS_PER_PARENT_RUN,
+  MAX_SUBAGENT_DEPENDENCY_IDS,
   MAX_SUBAGENTS_PER_PARENT_RUN,
   SUBAGENT_MAX_COST_DOLLARS,
   SUBAGENT_MAX_DURATION_SECONDS,
@@ -21,6 +22,7 @@ import {
 } from "../lib/ai/subagents/contracts";
 import { SUBAGENT_PARENT_DELIVERY_CLAIM_TTL_MS } from "../lib/ai/subagents/parent-delivery";
 import { toSubagentHandle } from "../lib/ai/subagents/agent-handle";
+import { resolveWorkItemDependencyIds } from "../lib/ai/subagents/work-ledger-scheduler";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { isUserBlockedFromChatHistory } from "./lib/suspensionGuards";
 
@@ -163,6 +165,7 @@ const workLedgerSummaryValidator = v.object({
     v.literal("completed"),
   ),
   dependencies: v.array(v.string()),
+  dependency_ids: v.array(v.string()),
   refs: v.array(v.string()),
   claims: v.array(v.object({ claim: v.string(), provenance: v.string() })),
   assessed_scope: v.array(v.string()),
@@ -170,6 +173,7 @@ const workLedgerSummaryValidator = v.object({
   artifacts: v.array(
     v.object({ path: v.string(), description: v.optional(v.string()) }),
   ),
+  created_at: v.number(),
   updated_at: v.number(),
 });
 const isActiveStatus = (status: string): boolean =>
@@ -177,19 +181,21 @@ const isActiveStatus = (status: string): boolean =>
 /**
  * Child spend already used or still committed under a parent run. An active
  * child may spend up to its current cap on top of any prior continuation cost,
- * which finalization adds to cost_dollars when it finishes.
+ * measured at the same rates used to enforce the live child cap. Older rows
+ * only have cost_dollars, which newer workers use for provider cost.
  */
 const committedChildCostDollars = (
   rows: Array<{
     status: string;
     cost_dollars?: number;
+    budget_cost_dollars?: number;
     cost_limit_dollars: number;
   }>,
 ): number =>
   rows.reduce(
     (total, row) =>
       total +
-      (row.cost_dollars ?? 0) +
+      (row.budget_cost_dollars ?? row.cost_dollars ?? 0) +
       (isActiveStatus(row.status) ? row.cost_limit_dollars : 0),
     0,
   );
@@ -377,6 +383,7 @@ export const reserveForBackend = mutation({
     taskComplexity: v.optional(v.string()),
     expectedDurationMinutes: v.optional(v.number()),
     outputKind: v.optional(v.string()),
+    dependencyIds: v.optional(v.array(v.string())),
     candidate: v.optional(candidateValidator),
     candidateFingerprint: v.string(),
     contextRefs: v.optional(v.array(v.any())),
@@ -514,6 +521,12 @@ export const reserveForBackend = mutation({
       }
     }
 
+    // Store full sibling IDs so later handle collisions cannot retarget them.
+    const dependencyIds = resolveWorkItemDependencyIds(
+      args.dependencyIds ?? [],
+      parentRuns.map((row) => row.subagent_id),
+    ).slice(0, MAX_SUBAGENT_DEPENDENCY_IDS);
+
     const now = Date.now();
     await ctx.db.insert("subagent_runs", {
       subagent_id: args.subagentId,
@@ -562,6 +575,7 @@ export const reserveForBackend = mutation({
       owner: args.name ?? "Subagent",
       status: "pending",
       dependencies: [],
+      ...(dependencyIds.length > 0 && { dependency_ids: dependencyIds }),
       refs: [],
       claims: [],
       assessed_scope: [],
@@ -1520,6 +1534,7 @@ export const finishForBackend = mutation({
     failureReason: v.optional(v.string()),
     cancelReason: v.optional(v.string()),
     costDollars: v.optional(v.number()),
+    budgetCostDollars: v.optional(v.number()),
     stepCount: v.optional(v.number()),
   },
   returns: v.union(
@@ -1544,6 +1559,7 @@ export const finishForBackend = mutation({
     if (!isActiveStatus(row.status) && !isCanceledUsageFinalization) {
       return "stale" as const;
     }
+    const budgetCost = args.budgetCostDollars ?? args.costDollars;
     await ctx.db.patch(row._id, {
       status: args.status,
       summary: isCanceledUsageFinalization
@@ -1565,6 +1581,12 @@ export const finishForBackend = mutation({
       cancel_reason: isCanceledUsageFinalization
         ? (row.cancel_reason ?? args.cancelReason)
         : args.cancelReason,
+      budget_cost_dollars:
+        budgetCost === undefined
+          ? row.budget_cost_dollars
+          : (row.continuation_count ?? 0) > 0
+            ? (row.budget_cost_dollars ?? row.cost_dollars ?? 0) + budgetCost
+            : budgetCost,
       cost_dollars:
         args.costDollars === undefined
           ? row.cost_dollars
@@ -2160,11 +2182,13 @@ export const listWorkLedgerForParentBackend = query({
         objective_checkpoint: item.objective_checkpoint,
         status: item.status,
         dependencies: item.dependencies,
+        dependency_ids: item.dependency_ids ?? [],
         refs: item.refs,
         claims: item.claims,
         assessed_scope: item.assessed_scope,
         unassessed_scope: item.unassessed_scope,
         artifacts: item.artifacts,
+        created_at: item.created_at,
         updated_at: item.updated_at,
       }));
   },

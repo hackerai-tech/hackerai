@@ -106,6 +106,7 @@ export const reserveSubagent = async (args: {
   taskComplexity?: "low" | "medium" | "high";
   expectedDurationMinutes?: number;
   outputKind?: string;
+  dependencyIds?: string[];
   candidate?: SecurityValidationCandidate;
   candidateFingerprint: string;
   contextRefs?: SubagentContextRef[];
@@ -123,30 +124,39 @@ export const reserveSubagent = async (args: {
   freeQuotaSubject?: string;
   userLocation?: unknown;
 }) => {
-  try {
-    return await getConvexClient().mutation(api.subagents.reserveForBackend, {
-      serviceKey,
-      ...args,
-    });
-  } catch (error) {
-    const message =
-      error instanceof Error
-        ? error.message
-        : typeof error === "string"
-          ? error
-          : "";
-    if (
-      args.selectedModelOverride !== undefined &&
-      message.includes("selectedModelOverride") &&
-      /ArgumentValidationError|extra field/i.test(message)
-    ) {
-      const { selectedModelOverride: _ignored, ...legacyArgs } = args;
+  // Optional arguments a not-yet-redeployed Convex backend may reject. Each
+  // retry drops only the field the validator named, so newer fields the
+  // backend already accepts are preserved.
+  const deploySkewOptionalFields = [
+    "selectedModelOverride",
+    "dependencyIds",
+  ] as const;
+  let attemptArgs: typeof args = args;
+  for (;;) {
+    try {
       return await getConvexClient().mutation(api.subagents.reserveForBackend, {
         serviceKey,
-        ...legacyArgs,
+        ...attemptArgs,
       });
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : typeof error === "string"
+            ? error
+            : "";
+      const rejectedField = deploySkewOptionalFields.find(
+        (field) => attemptArgs[field] !== undefined && message.includes(field),
+      );
+      if (
+        !rejectedField ||
+        !/ArgumentValidationError|extra field/i.test(message)
+      ) {
+        throw error;
+      }
+      const { [rejectedField]: _ignored, ...legacyArgs } = attemptArgs;
+      attemptArgs = legacyArgs;
     }
-    throw error;
   }
 };
 
@@ -313,6 +323,7 @@ export const finishSubagent = async (args: {
   failureReason?: string;
   cancelReason?: string;
   costDollars?: number;
+  budgetCostDollars?: number;
   stepCount?: number;
 }) =>
   await getConvexClient().mutation(api.subagents.finishForBackend, {

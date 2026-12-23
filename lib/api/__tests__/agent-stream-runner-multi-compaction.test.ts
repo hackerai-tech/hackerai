@@ -29,10 +29,33 @@ import {
   MAX_UNPRODUCTIVE_CONTEXT_COMPACTIONS_PER_STREAM,
 } from "@/lib/chat/summarization/constants";
 import { PLATFORM_AUTHORIZATION_ANNOTATION } from "@/lib/chat/platform-authorization";
-import { DEEPSEEK_1017_SLUG } from "@/lib/experiments/paid-deepseek-1017";
+import {
+  DEEPSEEK_1214_SLUG,
+  DEEPSEEK_1017_SLUG,
+} from "@/lib/experiments/paid-deepseek-1017";
 import { INFERENCE_MAX_IMAGES_PER_REQUEST } from "@/lib/ai/inference";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { createFileViewPreviewUrlResolver } from "@/lib/ai/tools/utils/file-view-preview-urls";
+
+import { BrowserSessions } from "@/lib/ai/tools/utils/browser-sessions";
+import { IsolatedBrowserSandboxManager } from "@/lib/ai/tools/utils/isolated-browser-sandbox";
+import { CloudNetworkOfflineError } from "@/lib/cloud-network/policy";
+import { getFunctionName } from "convex/server";
+const mockHandoffClient = jest.fn();
+let mockTransitionEnabled = false;
+jest.mock("@/lib/db/convex-client", () => {
+  const actual = jest.requireActual("@/lib/db/convex-client");
+  return {
+    ...actual,
+    getConvexClient: (...args: unknown[]) =>
+      mockTransitionEnabled
+        ? mockHandoffClient(...args)
+        : actual.getConvexClient(...args),
+  };
+});
+jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
+  hasSavedLoginRuntimeIsolation: () => mockTransitionEnabled,
+}));
 
 jest.mock("@/lib/chat/doom-loop-detection", () => ({
   ...jest.requireActual("@/lib/chat/doom-loop-detection"),
@@ -279,8 +302,7 @@ describe("resolveAgentModelForImageToolResults", () => {
     (directGlmVisionEnabled) => {
       for (const modelName of [
         "model-grok-4.6",
-        "model-deepseek-v4.1-flash-1017-pro",
-        "model-grok-4.6-bedrock",
+        "model-deepseek-v4.1-flash-1214-pro",
         "model-inference-cyber",
       ]) {
         expect(
@@ -1534,7 +1556,7 @@ describe("createAgentStream repeated compaction", () => {
         maxTokens: 128_000,
       });
       const stream = (await createAgentStream(
-        "model-deepseek-v4.1-flash-1017-pro",
+        "model-deepseek-v4.1-flash-1214-pro",
         createTestStreamContext({
           trackedProvider: { languageModel: () => ({ modelId: route }) },
           summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
@@ -2050,7 +2072,7 @@ describe("createAgentStream repeated compaction", () => {
         usedTokens: 1000,
         maxTokens: 128000,
       });
-      const visionModel = "model-grok-4.6-bedrock";
+      const visionModel = "model-deepseek-v4.1-flash-1214-pro";
       // Another working step and two finish steps fit only at text rates.
       const ctx = createFinishContext(
         {
@@ -3623,10 +3645,10 @@ describe("createAgentStream repeated compaction", () => {
       });
       const baseline =
         selection === "hackerai-pro"
-          ? "model-deepseek-v4.1-flash-1017-pro"
+          ? "model-deepseek-v4.1-flash-1214-pro"
           : "model-grok-4.6";
       const ids: Record<string, string> = {
-        "model-deepseek-v4.1-flash-1017-pro":
+        "model-deepseek-v4.1-flash-1214-pro":
           "deepseek/deepseek-v4.1-flash-1017",
         "model-inference-cyber": "deepseek-v4.1-flash-1017-cyber",
         "model-grok-4.6": "x-ai/grok-4.6",
@@ -4588,11 +4610,11 @@ describe("createAgentStream repeated compaction", () => {
         // page image is larger than the budget on its own, while the request
         // no longer carries any original file it could belong to.
         const createOrphanStream = async () => {
-          const created = await createPaidStream({}, DEEPSEEK_1017_SLUG);
+          const created = await createPaidStream({}, DEEPSEEK_1214_SLUG);
           await finishStepWithAnnotations(
             created.stream,
             fileAnnotations(PAID_BUDGET + 10_000, true),
-            DEEPSEEK_1017_SLUG,
+            DEEPSEEK_1214_SLUG,
           );
           // The previous provider request was well below the threshold.
           created.state.lastStepInputTokens = 100;
@@ -5456,7 +5478,7 @@ describe("createAgentStream repeated compaction", () => {
           );
           const assignment = await state.compactionPolicy!.resolve();
           expect(assignment).toMatchObject({
-            model: "model-deepseek-v4.1-flash-1017-pro",
+            model: "model-deepseek-v4.1-flash-1214-pro",
           });
           expect(phLogger.event).not.toHaveBeenCalledWith(
             "compaction_model_started",
@@ -5471,6 +5493,142 @@ describe("createAgentStream repeated compaction", () => {
           );
           jest.mocked(phLogger.event).mockClear();
         }
+      }
+    },
+  );
+
+  it.each([
+    "blocked navigation",
+    "failed creation",
+    "No internet",
+    "take unavailable",
+    "finish unavailable",
+    "finish unavailable for a step",
+  ])(
+    "continues prepareStep after %s during protected sign-in",
+    async (failure) => {
+      mockTransitionEnabled = true;
+      let current = "",
+        pending = true;
+      const finish = jest.fn();
+      const origin = "https://app.example.test";
+      const take = jest.fn(() => {
+        if (failure === "take unavailable") throw new Error("take unavailable");
+        pending = false;
+        return { target_url: origin, origins: [origin], requested_at: 123 };
+      });
+      mockHandoffClient.mockReturnValue({
+        query: async (ref: never, args: { sessionId: string }) =>
+          getFunctionName(ref).endsWith(":getExitNotesForBackend")
+            ? []
+            : args.sessionId === current
+              ? {
+                  runActive: true,
+                  state: "agent",
+                  updatedAt: 1,
+                  protectedSignInPending: pending,
+                  protectedSignInRequestedAt: pending ? 123 : undefined,
+                }
+              : null,
+        mutation: async (ref: never, args: { sessionId: string }) => {
+          const name = getFunctionName(ref);
+          if (name.endsWith(":registerForBackend")) current = args.sessionId;
+          if (name.endsWith(":takeProtectedSignInForWorker")) return take();
+          if (name.endsWith(":finishProtectedSignInForWorker")) {
+            if (
+              (failure === "finish unavailable" && !finish.mock.calls.length) ||
+              (failure === "finish unavailable for a step" &&
+                finish.mock.calls.length < 2)
+            ) {
+              finish(args);
+              throw new Error("finish unavailable");
+            }
+            pending = false;
+            finish(args);
+          }
+          return true;
+        },
+      });
+      const fake = (sandboxId: string) =>
+        ({
+          sandboxId,
+          commands: {
+            run: async (cmd: string) => ({
+              exitCode: 0,
+              stdout: cmd.includes("' 'prepare' '")
+                ? "/bin"
+                : JSON.stringify({ ok: false, blocked: true }),
+            }),
+          },
+          kill: async () => {},
+        }) as never;
+      const manager = new IsolatedBrowserSandboxManager({
+        userId: "owner",
+        createSandbox: async () => {
+          if (failure === "failed creation")
+            throw new Error("provider unavailable");
+          if (failure === "No internet") throw new CloudNetworkOfflineError();
+          return fake("browser");
+        },
+      });
+      const owner = new BrowserSessions(
+        {
+          serviceKey: "fixture",
+          userId: "owner",
+          chatId: "chat",
+          agentId: "parent",
+          runId: "run",
+        },
+        undefined,
+        undefined,
+        manager,
+      );
+      await owner.prepare(fake("workspace"));
+      const stream = (await createAgentStream(
+        "test-model",
+        createTestStreamContext({
+          waitForBrowserHandoff: () => owner.waitForAgentControl(),
+          getBrowserHandoffNotes: () => owner.getExitNotes(),
+          usageTracker: {},
+          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        }) as any,
+        initAgentStreamState([uiMessage("initial", "Inspect")], {
+          usedTokens: 1000,
+          maxTokens: 128000,
+        }),
+      )) as any;
+      const step = () =>
+        stream.prepareStep({
+          steps: [],
+          messages: [{ role: "user", content: "Inspect" }],
+        });
+      try {
+        const result = await step();
+        expect(JSON.stringify(result.messages)).toContain("Login not saved");
+        if (failure === "No internet")
+          expect(JSON.stringify(result.messages)).toContain(
+            "Cloud network is set to No internet",
+          );
+        await step();
+        expect(take).toHaveBeenCalledTimes(1);
+        expect(finish).toHaveBeenCalledTimes(
+          failure === "finish unavailable for a step"
+            ? 3
+            : failure === "finish unavailable"
+              ? 2
+              : 1,
+        );
+        expect(manager.active).toBe(false);
+        expect(finish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            sessionId: current,
+            requestedAt: 123,
+            failed: true,
+          }),
+        );
+      } finally {
+        await owner.cleanup();
+        mockTransitionEnabled = false;
       }
     },
   );
@@ -6131,14 +6289,15 @@ describe("createAgentStream repeated compaction", () => {
   );
 
   it.each([
-    ["ask", "/api/chat", true, false],
-    ["agent", "/api/agent-long", true, false],
-    ["ask", "/api/chat", false, false],
-    ["agent", "/api/agent-long", false, false],
-    ["agent", "/api/agent-long", true, true],
+    ["ask", "/api/chat", true, false, "file"],
+    ["agent", "/api/agent-long", true, false, "file"],
+    ["ask", "/api/chat", false, false, "file"],
+    ["agent", "/api/agent-long", false, false, "file"],
+    ["agent", "/api/agent-long", true, true, "file"],
+    ["agent", "/api/agent-long", true, false, "protected_browser"],
   ])(
-    "handles HTTP415 in %s at %s (tool image: %s, cancelled: %s)",
-    async (mode, endpoint, hasToolImage, cancelled) => {
+    "handles HTTP415 in %s at %s (tool image: %s, cancelled: %s, tool: %s)",
+    async (mode, endpoint, hasToolImage, cancelled, tool) => {
       const mediaRecovery = jest.requireActual(
         "@/lib/chat/multimodal-tool-result-recovery",
       );
@@ -6176,17 +6335,30 @@ describe("createAgentStream repeated compaction", () => {
             completedTool,
             ...(hasToolImage
               ? [
-                  {
-                    type: "tool-file",
-                    toolCallId: "completed-image-view",
-                    state: "output-available",
-                    output: {
-                      action: "view",
-                      kind: "image",
-                      mediaType: "image/png",
-                      data: "synthetic-image",
-                    },
-                  },
+                  tool === "protected_browser"
+                    ? {
+                        type: "tool-protected_browser",
+                        toolCallId: "completed-image-view",
+                        state: "output-available",
+                        input: { action: "screenshot" },
+                        output: {
+                          ok: true,
+                          session: "test",
+                          imageBase64:
+                            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=",
+                        },
+                      }
+                    : {
+                        type: "tool-file",
+                        toolCallId: "completed-image-view",
+                        state: "output-available",
+                        output: {
+                          action: "view",
+                          kind: "image",
+                          mediaType: "image/png",
+                          data: "synthetic-image",
+                        },
+                      },
                 ]
               : []),
           ],
@@ -6233,6 +6405,7 @@ describe("createAgentStream repeated compaction", () => {
           state: "output-available",
           output: { imageOmittedAfterProviderRejection: true },
         });
+        expect(JSON.stringify(recovered.messages)).not.toContain("imageBase64");
         expect(
           mediaRecovery.omitImageViewToolResultsForProviderRetry(
             recovered.messages,
@@ -6816,7 +6989,7 @@ describe("createAgentStream repeated compaction", () => {
       jest.requireMock("ai").convertToModelMessages.mockResolvedValueOnce(raw);
       const recordProviderRequestDiagnostics = jest.fn();
       const stream = (await createAgentStream(
-        "model-deepseek-v4.1-flash-1017-pro",
+        "model-deepseek-v4.1-flash-1214-pro",
         createTestStreamContext({
           mode,
           trackedProvider: {
@@ -7570,6 +7743,46 @@ describe("createAgentStream repeated compaction", () => {
       );
     },
   );
+
+  it("switches the text route to vision for a protected screenshot step", async () => {
+    const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
+      usedTokens: 1000,
+      maxTokens: 128000,
+    });
+    const stream = (await createAgentStream(
+      "model-deepseek-v4-flash-0731",
+      createTestStreamContext({
+        mode: "agent",
+        platformAuthorized: false,
+        trackedProvider: {
+          languageModel: (name: string) => ({ modelId: name }),
+        },
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        usageTracker: {},
+      }) as any,
+      state,
+    )) as any;
+    const prepared = await stream.prepareStep({
+      stepNumber: 1,
+      steps: [
+        {
+          toolResults: [
+            {
+              toolName: "protected_browser",
+              output: {
+                ok: true,
+                session: "test",
+                imageBase64:
+                  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=",
+              },
+            },
+          ],
+        },
+      ],
+      messages: [{ role: "user", content: "Inspect" }],
+    });
+    expect(prepared.model.modelId).toBe("model-deepseek-v4-flash-vision");
+  });
 
   it("does not activate continuation context for a baseline-only vision route", async () => {
     const state = initAgentStreamState(
@@ -9862,8 +10075,8 @@ describe("createAgentStream repeated compaction", () => {
 
   it.each([
     [
-      "model-deepseek-v4.1-flash-1017-pro",
-      "model-deepseek-v4.1-flash-1017-pro",
+      "model-deepseek-v4.1-flash-1214-pro",
+      "model-deepseek-v4.1-flash-1214-pro",
     ],
     ["model-glm-5.3-flash-agent", "model-glm-5.3-flash-agent"],
     ["model-glm-5.3-flash", "model-deepseek-v4-flash-vision"],
@@ -10050,13 +10263,15 @@ describe("createAgentStream repeated compaction", () => {
           { role: "user", content: "Continua" },
         ],
       });
-      const serialized = JSON.stringify(nextStep.messages);
-
-      expect(serialized.match(/<platform_authorization>/g)).toHaveLength(1);
-      expect(nextStep.messages.at(-1)).toEqual({
-        role: "user",
-        content: `Continua ${PLATFORM_AUTHORIZATION_ANNOTATION}`,
-      });
+      // The first request stays a byte-identical prefix, so its cache is reused.
+      expect(nextStep.messages).toEqual([
+        ...stream.messages,
+        { role: "assistant", content: "Analisi" },
+        {
+          role: "user",
+          content: `Continua ${PLATFORM_AUTHORIZATION_ANNOTATION}`,
+        },
+      ]);
     },
   );
 
@@ -11425,7 +11640,7 @@ describe("cache-aligned rolling compaction prefix capture", () => {
       },
     };
     const stream = (await createAgentStream(
-      "model-deepseek-v4.1-flash-1017-pro",
+      "model-deepseek-v4.1-flash-1214-pro",
       createTestStreamContext({
         mode: "agent",
         currentSystemPrompt: "BASE_SYSTEM_PROMPT",
@@ -11566,7 +11781,7 @@ describe("cache-aligned rolling compaction prefix capture", () => {
         currentSystemPrompt: "ABLIT_SYSTEM_PROMPT",
         tools,
         abliteratedStepRouting: {
-          baselineModel: "model-deepseek-v4.1-flash-1017-pro",
+          baselineModel: "model-deepseek-v4.1-flash-1214-pro",
           generationStepLimit: 1,
         },
         usageTracker: {},
@@ -11585,7 +11800,7 @@ describe("cache-aligned rolling compaction prefix capture", () => {
       content: "Inference step 0",
     };
     const step1Messages = [...stream.messages, step0Assistant];
-    // Step 1 transitions off model-inference-cyber onto model-deepseek-v4.1-flash-1017-pro.
+    // Step 1 transitions off model-inference-cyber onto model-deepseek-v4.1-flash-1214-pro.
     await stream.prepareStep({
       steps: [{ toolResults: [] }],
       messages: step1Messages,
@@ -11679,7 +11894,7 @@ describe("cache-aligned rolling compaction prefix PDF annotation reuse", () => {
       { usedTokens: 1_000, maxTokens: MAX_TOKENS_PAID },
     );
     const stream = (await createAgentStream(
-      "model-deepseek-v4.1-flash-1017-pro",
+      "model-deepseek-v4.1-flash-1214-pro",
       createTestStreamContext({
         mode: "agent",
         currentSystemPrompt: "BASE_SYSTEM_PROMPT",
@@ -11825,7 +12040,7 @@ describe("cache-aligned rolling compaction prefix PDF annotation reuse", () => {
 });
 
 describe("prepared rolling compaction", () => {
-  const DS = "model-deepseek-v4.1-flash-1017-pro";
+  const DS = "model-deepseek-v4.1-flash-1214-pro";
   const summaryUsage = { inputTokens: 452_000, outputTokens: 900 };
   const toolTurn = (id: string, output: string): ModelMessage[] => [
     {
@@ -11912,7 +12127,7 @@ describe("prepared rolling compaction", () => {
     const context = createTestStreamContext({
       trackedProvider: {
         languageModel: (name: string) => ({
-          modelId: name === DS ? DEEPSEEK_1017_SLUG : name,
+          modelId: name === DS ? DEEPSEEK_1214_SLUG : name,
         }),
       },
       summarizationTracker: tracker,
@@ -11941,7 +12156,7 @@ describe("prepared rolling compaction", () => {
           outputTokens: 10,
           inputTokenDetails: { cacheReadTokens: usage.cacheRead },
         },
-        response: { modelId: DEEPSEEK_1017_SLUG, messages: [] },
+        response: { modelId: DEEPSEEK_1214_SLUG, messages: [] },
         toolCalls: [],
         toolResults: [],
       });

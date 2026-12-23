@@ -71,6 +71,8 @@ export const huntCandidateViewValidator = v.object(candidateFields);
 export const huntViewValidator = v.object({
   hunt_id: v.string(),
   chat_id: v.string(),
+  source_chat_id: v.optional(v.string()),
+  source_chat_deleted: v.optional(v.boolean()),
   assistant_message_id: v.string(),
   status: v.union(v.literal("running"), v.literal("finished")),
   started_at: v.number(),

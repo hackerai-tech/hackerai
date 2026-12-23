@@ -27,11 +27,13 @@ function findLatestBrowserTool(
       }
       const hasTerminalPart = message.parts.some(
         (part) =>
-          (part.type === "tool-run_terminal_cmd" ||
+          part.type === "tool-browser_handoff" ||
+          ((part.type === "tool-run_terminal_cmd" ||
             part.type === "tool-interact_terminal_session" ||
             part.type === "tool-shell" ||
-            part.type === "tool-http_request") &&
-          Boolean(part.input),
+            part.type === "tool-http_request" ||
+            part.type === "tool-protected_browser") &&
+            Boolean(part.input)),
       );
       if (!hasTerminalPart) continue;
       const items = extractSidebarContentFromMessage(message);

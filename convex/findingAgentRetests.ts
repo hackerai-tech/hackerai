@@ -80,13 +80,26 @@ const interruptedPatch = (now: number) => ({
 function toView(
   run: Run,
   chat: Doc<"chats">,
+  sourceChat?: Doc<"chats"> | null,
 ): Infer<typeof agentRetestViewValidator> {
+  const movedSource =
+    run.source_chat_id !== undefined && run.source_chat_id !== run.chat_id;
+  const liveChat = movedSource ? sourceChat : chat;
+  const sourceDeleted =
+    movedSource &&
+    (!liveChat ||
+      liveChat.user_id !== run.user_id ||
+      liveChat.deletion_started_at !== undefined);
   const interrupted =
     run.interrupted === true ||
-    (run.status === "running" && !isRunLive(run, chat));
+    (run.status === "running" && (!liveChat || !isRunLive(run, liveChat)));
   return {
     retest_id: run._id as string,
     chat_id: run.chat_id,
+    ...(movedSource && !sourceDeleted && run.source_chat_id
+      ? { source_chat_id: run.source_chat_id }
+      : {}),
+    ...(sourceDeleted ? { source_chat_deleted: true } : {}),
     assistant_message_id: run.assistant_message_id,
     status: interrupted ? ("finished" as const) : run.status,
     started_at: run.started_at,
@@ -193,6 +206,34 @@ export const getHistoryForBackend = query({
       )
       .order("desc")
       .take(limit);
+    const ownedRuns = runs.filter(
+      (run) => run.user_id === args.userId && run.chat_id === access.chat.id,
+    );
+    const movedSourceIds = Array.from(
+      new Set(
+        ownedRuns
+          .map((run) =>
+            run.source_chat_id && run.source_chat_id !== run.chat_id
+              ? run.source_chat_id
+              : null,
+          )
+          .filter((id): id is string => id !== null),
+      ),
+    );
+    const sourceChats = new Map(
+      await Promise.all(
+        movedSourceIds.map(
+          async (chatId) =>
+            [
+              chatId,
+              await ctx.db
+                .query("chats")
+                .withIndex("by_chat_id", (q) => q.eq("id", chatId))
+                .unique(),
+            ] as const,
+        ),
+      ),
+    );
     return {
       available: true as const,
       finding: {
@@ -201,12 +242,13 @@ export const getHistoryForBackend = query({
         chat_title: access.chat.title,
         updated_at: access.finding.updated_at,
       },
-      retests: runs
-        .filter(
-          (run) =>
-            run.user_id === args.userId && run.chat_id === access.chat.id,
-        )
-        .map((run) => toView(run, access.chat)),
+      retests: ownedRuns.map((run) =>
+        toView(
+          run,
+          access.chat,
+          run.source_chat_id ? sourceChats.get(run.source_chat_id) : undefined,
+        ),
+      ),
     };
   },
 });
@@ -518,8 +560,28 @@ export async function deleteFindingAgentRetestsForChatBatch(
       q.eq("user_id", userId).eq("chat_id", chatId),
     )
     .take(DELETE_BATCH_SIZE + 1);
-  for (const row of rows.slice(0, DELETE_BATCH_SIZE))
-    await ctx.db.delete(row._id);
+  for (const row of rows.slice(0, DELETE_BATCH_SIZE)) {
+    const finding = await ctx.db
+      .query("findings")
+      .withIndex("by_finding_id", (q) => q.eq("finding_id", row.finding_id))
+      .unique();
+    if (finding && finding.user_id === userId && finding.chat_id !== chatId) {
+      await ctx.db.patch(row._id, {
+        chat_id: finding.chat_id,
+        source_chat_id: row.source_chat_id ?? row.chat_id,
+        ...(row.status === "running"
+          ? {
+              status: "finished" as const,
+              interrupted: true,
+              finished_at: Date.now(),
+              outcome: "inconclusive" as const,
+            }
+          : {}),
+      });
+    } else {
+      await ctx.db.delete(row._id);
+    }
+  }
   return rows.length > DELETE_BATCH_SIZE;
 }
 

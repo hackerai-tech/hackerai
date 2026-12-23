@@ -1,8 +1,12 @@
 import { createCloudNetworkPrompt } from "@/lib/cloud-network/prompt";
 import { BrowserSessions } from "./utils/browser-sessions";
+import { IsolatedBrowserSandboxManager } from "./utils/isolated-browser-sandbox";
+import { createRunTemplateResolver } from "./utils/e2b-template-build";
 import { guardSavedLoginOutput } from "@/lib/saved-logins/shared/output-guard";
 import type { SavedLoginRunHooks } from "@/lib/saved-logins/shared/run-hooks";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import { createBrowserHandoff } from "./browser-handoff";
+import { createProtectedBrowser } from "./protected-browser";
 import { DefaultSandboxManager } from "./utils/sandbox-manager";
 import {
   HybridSandboxManager,
@@ -71,6 +75,7 @@ import type {
   ReaderUsageReporter,
 } from "@/types";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
+import { createRunToolOutputLimits } from "@/lib/experiments/agent-output-limits";
 import type { Geo } from "@vercel/functions";
 import { FileAccumulator } from "./utils/file-accumulator";
 import { BackgroundProcessTracker } from "./utils/background-process-tracker";
@@ -135,6 +140,9 @@ export type CreateToolsRuntimePolicy = {
   /** Expose compose_bounty_report only when the caller already evaluated the
    * bug bounty report rollout for this user. The tool re-checks the flag. */
   findingBountyReportToolsEnabled?: boolean;
+  /** finding_project_occurrences_v1 decision for this run. Off keeps finding
+   * comparison and report access inside the current chat. */
+  projectFindingsEnabled?: boolean;
   /** Present only when the caller already found Schedules available for this
    * user; carries the request's organization for saved schedules. The tool
    * re-checks access on every call. */
@@ -154,6 +162,8 @@ export type CreateToolsRuntimePolicy = {
   savedLogins?: SavedLoginRunHooks<AnySandbox>;
   /** Scheduled runs load selected logins unattended and never accept saves. */
   allowSavedLoginSaves?: boolean;
+  /** Test hook: inject a custom isolated browser sandbox manager. */
+  isolatedBrowserSandbox?: IsolatedBrowserSandboxManager;
 };
 
 export type SandboxSessionUsage = {
@@ -220,7 +230,13 @@ export const createTools = (
     onSandboxBoot?.(info);
   };
 
+  const isolatedRuntime = hasSavedLoginRuntimeIsolation();
+  const resolveTemplateBuild =
+    triggerRunId && runtimePolicy.savedLogins && isolatedRuntime
+      ? createRunTemplateResolver()
+      : undefined;
   const cloudSandboxContext: CloudSandboxAcquisitionContext = {
+    resolveTemplateBuild,
     signal: runtimePolicy.signal,
     onTimeout: () =>
       writer.write({
@@ -352,6 +368,15 @@ export const createTools = (
     triggerRunId,
   });
 
+  const isolatedBrowserSandbox = resolveTemplateBuild
+    ? (runtimePolicy.isolatedBrowserSandbox ??
+      new IsolatedBrowserSandboxManager({
+        userId: userID,
+        runId: triggerRunId,
+        triggerRegion: runtimePolicy.triggerRegion,
+        resolveTemplateBuild,
+      }))
+    : undefined;
   const browserSessions = triggerRunId
     ? new BrowserSessions(
         serviceKey
@@ -366,6 +391,7 @@ export const createTools = (
           : undefined,
         runtimePolicy.onBrowserOwnershipLost,
         runtimePolicy.onBrowserHandoffAbandoned,
+        isolatedBrowserSandbox,
       )
     : undefined;
   const savedLogins = browserSessions ? runtimePolicy.savedLogins : undefined;
@@ -391,6 +417,7 @@ export const createTools = (
     chatId,
     ptyScopeId: runtimePolicy.ptyScopeId,
     assistantMessageId,
+    projectFindingsEnabled: runtimePolicy.projectFindingsEnabled,
     triggerRunId,
     triggerRegion: runtimePolicy.triggerRegion,
     fileAccumulator,
@@ -413,6 +440,13 @@ export const createTools = (
     requestHostCommandApproval: runtimePolicy.requestHostCommandApproval,
     autoReviewEvidenceEnabled,
     measureAgentActiveTime,
+    outputLimits: createRunToolOutputLimits({
+      userId: userID,
+      chatId,
+      triggerRunId,
+      subscription,
+      signal: runtimePolicy.signal,
+    }),
     onSandboxResourceMetrics,
     auxiliaryVision,
   };
@@ -446,6 +480,26 @@ export const createTools = (
     fileViewPreviewUrls?.rememberUserImage(fileId, url);
   }
 
+  /** Loads the chat's selected logins in a Cloud sandbox; returns run context. */
+  const loadSavedLogins = async (
+    reloadAliases?: ReadonlySet<string>,
+  ): Promise<string | undefined> => {
+    if (!savedLogins || !browserSessions) return undefined;
+    if (hasSavedLoginRuntimeIsolation()) {
+      if (sandboxManager.getEffectivePreference() !== "e2b")
+        return "The saved logins selected for this chat were not loaded: they work in Cloud runs only.";
+      return savedLogins.load(
+        browserSessions,
+        undefined as unknown as AnySandbox,
+        reloadAliases,
+      );
+    }
+    const current = await ensureSandbox();
+    if (!isE2BSandbox(current))
+      return "The saved logins selected for this chat were not loaded: they work in Cloud runs only.";
+    return savedLogins.load(browserSessions, current);
+  };
+
   const buildTools = (): ToolSet => {
     // Create all available tools. This is intentionally a factory rather than a
     // one-time object so model-specific tool schemas can be rebuilt for
@@ -457,6 +511,19 @@ export const createTools = (
           runtimePolicy.signal,
         ),
       }),
+      ...(browserSessions &&
+        savedLogins &&
+        isolatedRuntime && {
+          protected_browser: createProtectedBrowser(
+            browserSessions,
+            runtimePolicy.signal,
+            loadSavedLogins,
+            () =>
+              Boolean(
+                auxiliaryVision && auxiliaryVision.isEnabled?.() !== false,
+              ),
+          ),
+        }),
       run_terminal_cmd: createRunTerminalCmd(context),
       interact_terminal_session: createInteractTerminalSession(context),
       get_terminal_files: createGetTerminalFiles(context),
@@ -627,6 +694,11 @@ export const createTools = (
       if (sandboxCostProvider === "e2b")
         e2bCostDollars += e2bCostOf(elapsedMs, lastE2BSandbox);
     }
+    const browserUsage = isolatedBrowserSandbox?.getUsage();
+    if (browserUsage && browserUsage.runtimeMs > 0) {
+      runtimeMs.e2b += browserUsage.runtimeMs;
+      e2bCostDollars += browserUsage.costDollars;
+    }
     return {
       totalCostDollars: e2bCostDollars,
       e2bRuntimeMs: runtimeMs.e2b,
@@ -723,14 +795,7 @@ export const createTools = (
       Promise.resolve([]),
     cleanupBrowserSessions: () =>
       browserSessions?.cleanup() ?? Promise.resolve(),
-    /** Loads the chat's selected logins in a Cloud sandbox; returns run context. */
-    loadSavedLogins: async (): Promise<string | undefined> => {
-      if (!savedLogins || !browserSessions) return undefined;
-      const current = await ensureSandbox();
-      if (!isE2BSandbox(current))
-        return "The saved logins selected for this chat were not loaded: they work in Cloud runs only.";
-      return savedLogins.load(browserSessions, current);
-    },
+    loadSavedLogins,
     getSandbox,
     ensureSandbox,
     getTodoManager,

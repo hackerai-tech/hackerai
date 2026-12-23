@@ -1,7 +1,7 @@
 import { getIncompleteToolErrorText } from "../tool-abort-utils";
 import { describe, it, expect } from "@jest/globals";
 import { UIMessage } from "ai";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import {
   limitImageParts,
   selectModel,
@@ -242,7 +242,7 @@ describe("selectModel", () => {
               hasPdf,
               options,
             ),
-          ).toBe(DEEPSEEK_1017_MODEL_KEY);
+          ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
           expect(
             selectModel(
               "agent",
@@ -252,7 +252,7 @@ describe("selectModel", () => {
               hasPdf,
               options,
             ),
-          ).toBe(DEEPSEEK_1017_MODEL_KEY);
+          ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
         }
       }
     });
@@ -313,7 +313,9 @@ describe("selectModel", () => {
                 },
               ),
             ).toBe(
-              maxAllowed ? "model-grok-4.6-bedrock" : DEEPSEEK_1017_MODEL_KEY,
+              maxAllowed && !hasImage && !hasPdf
+                ? "model-grok-4.6-bedrock"
+                : DEEPSEEK_FLASH_LATEST_MODEL_KEY,
             );
           }
           expect(
@@ -329,7 +331,9 @@ describe("selectModel", () => {
               },
             ),
           ).toBe(
-            maxAllowed ? "model-grok-4.6-bedrock" : DEEPSEEK_1017_MODEL_KEY,
+            maxAllowed && !hasPdf
+              ? "model-grok-4.6-bedrock"
+              : DEEPSEEK_FLASH_LATEST_MODEL_KEY,
           );
         }
       }

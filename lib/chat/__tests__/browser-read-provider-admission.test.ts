@@ -701,7 +701,7 @@ describe("Agent onFinish provider recovery admission", () => {
     expect(
       agentRetryModel({
         grokContextContinuation: eligible.continuation,
-        DEEPSEEK_1017_MODEL_KEY: "deepseek-1017",
+        DEEPSEEK_FLASH_LATEST_MODEL_KEY: "deepseek-1017",
       }),
     ).toBe("deepseek-1017");
   });
@@ -854,7 +854,7 @@ describe("Agent final Pro/Max disconnect continuation", () => {
     };
     const retryAssistantParts = retryMessages()[0].parts;
     const bedrockRecoveryFailed = agentBedrockRecoveryFailed({
-      retryModel: "model-deepseek-v4.1-flash-1017-pro",
+      retryModel: "model-deepseek-v4.1-flash-1214-pro",
       GROK_4_6_BEDROCK_MODEL_KEY: "model-grok-4.6-bedrock",
       MAX_ERGO_MODEL_KEY: "model-ergo-1.0-bedrock",
       isTerminalProviderStreamError,
@@ -1927,7 +1927,7 @@ describe("Agent recovery leg provider terminal diagnostic", () => {
       retryAborted = false,
       providerError,
       outcome = "error",
-      retryModel = "model-deepseek-v4.1-flash-1017-pro",
+      retryModel = "model-deepseek-v4.1-flash-1214-pro",
       getNextProviderDisconnectRetryModel = jest.fn(() => undefined),
       ...overrides
     } = { providerError: providerFailures.provider_disconnect, ...options };

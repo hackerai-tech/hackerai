@@ -4,7 +4,13 @@ import type { CapturedFile } from "@/lib/workspace-preview/chat-files";
 import { FileSourceDetails } from "./FileSourceDetails";
 import { ChatFilesPanel } from "./ChatFilesPanel";
 import { useGlobalState } from "../contexts/GlobalState";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import {
   ArrowLeft,
   ChevronRight,
@@ -56,6 +62,16 @@ import { AllFilesDialog } from "./AllFilesDialog";
 import type { FilePart } from "@/types/file";
 import { downloadFile } from "@/lib/utils/file-download";
 import { isTauriEnvironment } from "../hooks/useTauri";
+import { useIsMobile } from "@/hooks/use-mobile";
+import { contextMenuPoint } from "@/components/ui/task-context-menu";
+import {
+  recordDesktopAction,
+  useDesktopWorkflow,
+} from "@/app/contexts/DesktopWorkflow";
+import {
+  WorkspaceFileMenu,
+  type WorkspaceFileMenuTarget,
+} from "./WorkspaceFileMenu";
 
 const errors: Record<string, string> = {
   rate_limited: "Too many file requests. Wait a minute, then refresh.",
@@ -272,6 +288,14 @@ export function LiveWorkspaceFilesPanel({
     new Map(),
   );
   const previewCacheBytesRef = useRef(0);
+  const [fileMenu, setFileMenu] = useState<WorkspaceFileMenuTarget | null>(
+    null,
+  );
+  const fileMenuAnchor = useRef<HTMLElement | null>(null);
+  const { localConnections, desktopEnvironmentId } = useGlobalState();
+  const { enabled: desktopEnabled } = useDesktopWorkflow();
+  const isMobile = useIsMobile();
+  const fileMenuEnabled = desktopEnabled && !isMobile;
   const savedFiles = messages.flatMap((message) =>
     (message.fileDetails ?? []).map((file: any, index: number) => ({
       part: { ...file, filename: file.name, size: file.sizeBytes } as FilePart,
@@ -708,6 +732,50 @@ export function LiveWorkspaceFilesPanel({
     }
   };
 
+  // Native reveal only for a running listing served by this Desktop's own
+  // connection; cloud, other computers and unknown owners never qualify.
+  const listedSandboxId =
+    status?.state === "running" ? status.sandboxId : undefined;
+  const revealOnThisDevice =
+    isTauriEnvironment() &&
+    environment !== "cloud" &&
+    environment !== "e2b" &&
+    Boolean(desktopEnvironmentId) &&
+    Boolean(listedSandboxId) &&
+    listedSandboxId === sandboxId.current &&
+    (localConnections ?? []).some(
+      (connection) =>
+        connection.isDesktop &&
+        connection.environmentId === desktopEnvironmentId &&
+        connection.connectionId === listedSandboxId,
+    );
+  const openFileMenu = (
+    event: ReactMouseEvent,
+    entry: WorkspaceEntry,
+    filePath: string,
+  ) => {
+    if (!fileMenuEnabled || entry.kind !== "file") return;
+    event.preventDefault();
+    // The row itself cannot take focus; return it to the control that was
+    // right-clicked, or else the row's first enabled control.
+    const row = event.currentTarget as HTMLElement;
+    const clicked =
+      event.target instanceof Element
+        ? event.target.closest<HTMLElement>("button:not(:disabled)")
+        : null;
+    fileMenuAnchor.current =
+      (clicked && row.contains(clicked) ? clicked : null) ??
+      row.querySelector<HTMLElement>("button:not(:disabled)") ??
+      row;
+    setFileMenu({
+      point: contextMenuPoint(event),
+      entry,
+      path: filePath,
+      returnFocusRef: fileMenuAnchor,
+    });
+    recordDesktopAction("file_menu");
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 pt-3">
       <FileSourceDetails
@@ -983,6 +1051,7 @@ export function LiveWorkspaceFilesPanel({
               onFile={(entry, filePath, download) =>
                 void readFile(entry, download, filePath)
               }
+              onFileContextMenu={fileMenuEnabled ? openFileMenu : undefined}
             />
           ) : (
             <>
@@ -1012,6 +1081,16 @@ export function LiveWorkspaceFilesPanel({
                     <li
                       key={entry.name}
                       className={`group flex min-w-0 gap-2 rounded-lg p-2 hover:bg-muted ${grid ? "flex-col border" : "items-center"}`}
+                      onContextMenu={
+                        fileMenuEnabled
+                          ? (event) =>
+                              openFileMenu(
+                                event,
+                                entry,
+                                path ? `${path}/${entry.name}` : entry.name,
+                              )
+                          : undefined
+                      }
                     >
                       <button
                         disabled={
@@ -1142,6 +1221,14 @@ export function LiveWorkspaceFilesPanel({
           files={savedFiles}
         />
       )}
+      <WorkspaceFileMenu
+        target={fileMenu}
+        onClose={() => setFileMenu(null)}
+        root={status?.root}
+        revealOnThisDevice={revealOnThisDevice}
+        busy={busy || fileBusy}
+        onDownload={(entry, filePath) => void readFile(entry, true, filePath)}
+      />
     </div>
   );
 }

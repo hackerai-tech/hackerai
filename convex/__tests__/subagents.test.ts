@@ -502,6 +502,77 @@ describe("subagent reservation", () => {
     expect(insert.mock.calls[0]?.[1].cost_limit_dollars).toBeCloseTo(0.6);
   });
 
+  it.each([
+    { priorBudget: undefined, cumulativeBudget: 1.7, remaining: 0.3 },
+    { priorBudget: 1, cumulativeBudget: 1.9, remaining: 0.1 },
+  ])(
+    "keeps provider discounts out of new and resumed child budgets with prior budget $priorBudget",
+    async ({ priorBudget, cumulativeBudget, remaining }) => {
+      const child = {
+        _id: "run-1",
+        subagent_id: "sa_first",
+        profile: "general",
+        status: "finalizing",
+        trigger_run_id: "child-run",
+        continuation_count: 1,
+        cost_dollars: 0.8,
+        // Legacy workers recorded only cost_dollars.
+        budget_cost_dollars: priorBudget,
+      };
+      const patch = jest.fn<any>().mockResolvedValue(undefined);
+      const db = {
+        query: () => ({ withIndex: () => ({ first: async () => child }) }),
+        patch,
+      };
+      await expect(
+        finishForBackend.handler({ db } as any, {
+          serviceKey: "service-key",
+          subagentId: child.subagent_id,
+          triggerRunId: child.trigger_run_id,
+          status: "completed",
+          summary: "Done",
+          costDollars: 0.25,
+          budgetCostDollars: 0.9,
+        }),
+      ).resolves.toBe("updated");
+      const completed = { ...child, ...patch.mock.calls[0][1] };
+      expect(completed.cost_dollars).toBeCloseTo(1.05);
+      expect(completed.budget_cost_dollars).toBeCloseTo(cumulativeBudget);
+      const {
+        ctx,
+        insert,
+        patch: resume,
+      } = makeCtx({
+        parentRuns: [
+          completed,
+          {
+            subagent_id: "sa_sibling",
+            status: "running",
+            cost_limit_dollars: 1,
+          },
+        ],
+      });
+      // Both admission paths share the $3 cap and a $1 sibling reservation.
+      await expect(reserveForBackend.handler(ctx, args)).resolves.toMatchObject(
+        {
+          outcome: "created",
+        },
+      );
+      expect(insert.mock.calls[0][1].cost_limit_dollars).toBeCloseTo(remaining);
+      await expect(
+        resumeForBackend.handler(ctx, {
+          serviceKey: args.serviceKey,
+          userId: args.userId,
+          chatId: args.chatId,
+          parentTriggerRunId: args.parentTriggerRunId,
+          targetAgentId: child.subagent_id,
+          followUp: "Continue",
+        }),
+      ).resolves.toMatchObject({ outcome: "resumed" });
+      expect(resume.mock.calls[0][1].cost_limit_dollars).toBeCloseTo(remaining);
+    },
+  );
+
   it("counts active siblings' caps toward the parent budget", async () => {
     const { ctx, insert } = makeCtx({
       parentRuns: [
@@ -1355,6 +1426,7 @@ describe("subagent finalization", () => {
         failureCode: "parent_or_user_canceled",
         cancelReason: "parent_or_user_canceled",
         costDollars: 0.12,
+        budgetCostDollars: 0.08,
         stepCount: 3,
       }),
     ).resolves.toBe("updated");
@@ -1371,6 +1443,7 @@ describe("subagent finalization", () => {
         structured_result: { verdict: "inconclusive" },
         completed_at: 1234,
         cost_dollars: 0.12,
+        budget_cost_dollars: 0.08,
         step_count: 3,
       }),
     );

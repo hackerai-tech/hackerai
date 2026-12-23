@@ -6,7 +6,7 @@ import {
   type FinishReason,
 } from "ai";
 import { myProvider } from "@/lib/ai/providers";
-import { DEEPSEEK_1017_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { getProviderUsageRawModelCost } from "@/lib/provider-usage-cost";
 import {
   predictedNextActionSchema,
@@ -121,7 +121,7 @@ export async function generateNextActions(
     if (!hasExplicitPredictionStop(sources)) {
       attempted = true;
       const result = await generateText({
-        model: myProvider.languageModel(DEEPSEEK_1017_MODEL_KEY),
+        model: myProvider.languageModel(DEEPSEEK_FLASH_LATEST_MODEL_KEY),
         providerOptions: {
           openrouter: {
             reasoning: { enabled: false },

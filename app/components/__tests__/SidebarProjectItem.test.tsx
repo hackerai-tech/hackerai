@@ -1,6 +1,13 @@
 import "@testing-library/jest-dom";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { Doc } from "@/convex/_generated/dataModel";
 import {
@@ -19,6 +26,14 @@ const mockPinProject = jest.fn<any>().mockResolvedValue(null);
 const mockUnpinProject = jest.fn<any>().mockResolvedValue(null);
 let mockProjectDropData: SidebarChatDropData;
 let mockProjectIsOver = false;
+
+const mockDesktop = { enabled: false, taskWindows: false, dockBadge: false };
+const mockRecordDesktopAction = jest.fn();
+jest.mock("@/app/contexts/DesktopWorkflow", () => ({
+  useDesktopWorkflow: () => mockDesktop,
+  recordDesktopAction: (...args: unknown[]) => mockRecordDesktopAction(...args),
+  openTaskWindow: jest.fn(),
+}));
 
 jest.mock("@dnd-kit/core", () => ({
   useDroppable: ({ data }: { data: SidebarChatDropData }) => {
@@ -65,6 +80,7 @@ describe("SidebarProjectItem", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockProjectIsOver = false;
+    mockDesktop.enabled = false;
   });
 
   it("lets the project name determine its own direction within the row", () => {
@@ -250,6 +266,58 @@ describe("SidebarProjectItem", () => {
     expect(screen.getByTestId("project-delete-dialog")).toHaveAttribute(
       "data-open",
       "true",
+    );
+  });
+
+  it("opens the same project actions at the pointer on Desktop", async () => {
+    const user = userEvent.setup();
+    const props = {
+      project,
+      open: true,
+      onOpenChange: jest.fn(),
+      onNewThread: jest.fn(),
+      onDropChat: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
+    };
+    const { rerender } = render(<SidebarProjectItem {...props} />);
+
+    // Flag off: the native menu stays.
+    expect(
+      fireEvent.contextMenu(screen.getByText("Acme"), {
+        clientX: 30,
+        clientY: 40,
+      }),
+    ).toBe(true);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    mockDesktop.enabled = true;
+    rerender(<SidebarProjectItem {...props} />);
+    // Right-clicking a task inside the project leaves the project menu closed.
+    fireEvent.contextMenu(screen.getByTestId("nested-project-task"), {
+      clientX: 30,
+      clientY: 80,
+    });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+    expect(
+      fireEvent.contextMenu(screen.getByText("Acme"), {
+        clientX: 30,
+        clientY: 40,
+      }),
+    ).toBe(false);
+    const menu = await screen.findByRole("menu");
+    for (const name of ["Pin", "Edit", "Delete"]) {
+      expect(within(menu).getByRole("menuitem", { name })).toBeInTheDocument();
+    }
+    expect(mockRecordDesktopAction).toHaveBeenCalledWith("project_menu");
+    expect(props.onOpenChange).not.toHaveBeenCalled();
+
+    await user.click(within(menu).getByRole("menuitem", { name: "Edit" }));
+    expect(screen.getByTestId("project-edit-dialog")).toHaveAttribute(
+      "data-open",
+      "true",
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
     );
   });
 

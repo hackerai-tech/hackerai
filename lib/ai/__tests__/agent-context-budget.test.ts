@@ -137,14 +137,14 @@ describe("paid 480K treatment budget", () => {
     ).toBe(496_000);
   });
 
-  it("caps at the smallest verified member minus the 32K output reserve", () => {
+  it("caps at the smallest verified member minus the output reserve", () => {
     const budget = getAgentContextBudget({
       ...treatment,
       modelId: "x-ai/grok-4.5",
       fallbackModelIds: ["deepseek/deepseek-v4.1-flash-1017"],
     });
     expect(budget).toBe(500_000 - MAX_OUTPUT_TOKENS);
-    expect(getSummarizationThresholdTokens(budget)).toBe(448_000);
+    expect(getSummarizationThresholdTokens(budget)).toBe(416_000);
   });
 
   it.each([

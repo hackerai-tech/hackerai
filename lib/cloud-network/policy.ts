@@ -85,6 +85,16 @@ export function e2bNetwork(policy: NetworkPolicy) {
   };
 }
 
+/** The protected browser has nothing to open while the user's policy is offline. */
+export class CloudNetworkOfflineError extends Error {
+  constructor() {
+    super(
+      "Cloud network is set to No internet, so the protected browser cannot open any site. Do not retry; the user can change this in Settings > Agents.",
+    );
+    this.name = "CloudNetworkOfflineError";
+  }
+}
+
 export type NetworkSettings = {
   policy: NetworkPolicy;
   revision: number;

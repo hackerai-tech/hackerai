@@ -560,6 +560,9 @@ export function useSandboxPreference(
 
   const initialStoredPreference = (): SandboxPreference => {
     if (typeof window === "undefined") return "e2b";
+    // The main window owns the local bridge. A secondary window must not
+    // inherit a remembered "this computer" default or change the main one.
+    if (window.__HACKERAI_TASK_WINDOW__) return "e2b";
     const stored = localStorage.getItem("sandbox-preference");
     if (stored)
       return stored === "tauri" ? "desktop" : (stored as SandboxPreference);
@@ -582,6 +585,7 @@ export function useSandboxPreference(
     useState(
       () =>
         typeof window !== "undefined" &&
+        !window.__HACKERAI_TASK_WINDOW__ &&
         Boolean(localStorage.getItem("sandbox-preference")),
     );
   const resolvedPreference = useQuery(
@@ -1162,7 +1166,8 @@ export function useSandboxPreference(
       if (remember) {
         setHasExplicitSandboxPreference(true);
         newChatPreferenceRef.current = preference;
-        localStorage.setItem("sandbox-preference", preference);
+        if (!window.__HACKERAI_TASK_WINDOW__)
+          localStorage.setItem("sandbox-preference", preference);
       }
     },
     [],

@@ -153,3 +153,38 @@ it("presents an interrupted run as inconclusive, never as fixed", () => {
   // The interrupted warning is announced, not just painted.
   expect(row).toHaveAccessibleDescription(/doesn't show the issue is fixed/);
 });
+
+it("links to source_chat_id when preserved and hides broken task links when source_chat_deleted is true", () => {
+  const { rerender } = render(
+    <FindingAgentRetests
+      state={state([
+        retest({
+          chat_id: "chat-new-owner",
+          source_chat_id: "chat-origin",
+          assistant_message_id: "msg-origin",
+        }),
+      ])}
+    />,
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Reproduced retest details" }),
+  );
+  expect(screen.getByRole("link", { name: /Open in task/ })).toHaveAttribute(
+    "href",
+    "/c/chat-origin#message=msg-origin",
+  );
+
+  rerender(
+    <FindingAgentRetests
+      state={state([
+        retest({
+          chat_id: "chat-new-owner",
+          source_chat_deleted: true,
+          assistant_message_id: "msg-origin",
+        }),
+      ])}
+    />,
+  );
+  expect(screen.queryByRole("link", { name: /Open in task/ })).toBeNull();
+  expect(screen.getByText("Source task unavailable")).toBeVisible();
+});

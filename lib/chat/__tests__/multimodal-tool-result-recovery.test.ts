@@ -29,6 +29,47 @@ const makeImageViewMessage = (): UIMessage =>
   }) as unknown as UIMessage;
 
 describe("multimodal tool result recovery", () => {
+  it("routes protected screenshots from steps and history and removes the PNG on provider retry", () => {
+    const png =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+    const output = { ok: true, session: "test", imageBase64: png };
+    const step = { toolName: "protected_browser", output };
+    const message = {
+      id: "res",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-protected_browser",
+          state: "output-available",
+          toolCallId: "shot",
+          input: { action: "screenshot" },
+          output,
+        },
+      ],
+    } as UIMessage;
+    expect(toolResultsContainImageViewResult([step])).toBe(true);
+    expect(uiMessagesContainImageViewResult([message])).toBe(true);
+    const retry = omitImageViewToolResultsForProviderRetry([message]);
+    expect(retry.omittedCount).toBe(1);
+    expect(uiMessagesContainImageViewResult(retry.messages)).toBe(false);
+    expect(JSON.stringify(retry.messages)).not.toContain(png);
+    expect(JSON.stringify(retry.messages)).toContain(
+      getImageToolResultOmittedText(),
+    );
+    expect(
+      omitImageViewToolResultsForProviderRetry(retry.messages).omittedCount,
+    ).toBe(0);
+    expect(output.imageBase64).toBe(png);
+    expect(
+      toolResultsContainImageViewResult([
+        { ...step, output: { ...output, ok: false } },
+      ]),
+    ).toBe(false);
+    expect(
+      toolResultsContainImageViewResult([{ ...step, toolName: "other" }]),
+    ).toBe(false);
+  });
+
   it("detects image view tool results in UI messages and tool results", () => {
     const message = makeImageViewMessage();
 

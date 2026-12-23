@@ -27,6 +27,9 @@ export interface FindingSummary {
   chat_id: string;
   chat_title: string;
   created_at: number;
+  first_seen_at?: number;
+  last_seen_at?: number;
+  seen_count?: number;
   project_id?: string;
   evidence_status?: import("@/lib/findings/evidence-status").FindingEvidenceStatus;
   /** Saved closure or latest material correction; absent when none was recorded. */
@@ -85,6 +88,8 @@ export interface FindingDetailRecord extends FindingSummary {
 export type FindingAgentRetestView = {
   retest_id: string;
   chat_id: string;
+  source_chat_id?: string;
+  source_chat_deleted?: boolean;
   assistant_message_id: string;
   status: "running" | "finished";
   started_at: number;
@@ -137,6 +142,8 @@ export type FindingHuntCandidateView = {
 export type FindingHuntView = {
   hunt_id: string;
   chat_id: string;
+  source_chat_id?: string;
+  source_chat_deleted?: boolean;
   assistant_message_id: string;
   status: "running" | "finished";
   started_at: number;
@@ -156,6 +163,18 @@ export type FindingHuntState =
       chat_title: string;
       hunts: FindingHuntView[];
     };
+
+export interface FindingOccurrenceRecord {
+  occurrence_id: string;
+  finding_id: string;
+  chat_id: string;
+  chat_title: string;
+  message_id: string;
+  seen_at: number;
+  severity?: FindingSeverity;
+  evidence_status?: import("@/lib/findings/evidence-status").FindingEvidenceStatus;
+  chat_deleted?: boolean;
+}
 
 export interface FindingSourceChat {
   chat_id: string;

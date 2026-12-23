@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import Link from "next/link";
 import { useDroppable } from "@dnd-kit/core";
 import {
@@ -37,6 +37,18 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import {
+  PointMenu,
+  contextMenuPoint,
+  isContextMenuKey,
+  isOwnDomEvent,
+  type MenuPoint,
+} from "@/components/ui/task-context-menu";
+import {
+  recordDesktopAction,
+  useDesktopWorkflow,
+} from "@/app/contexts/DesktopWorkflow";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { usePinProject, useUnpinProject } from "@/app/hooks/useProjects";
 import { ProjectDeleteDialog } from "./ProjectDeleteDialog";
 import { ProjectEditDialog } from "./ProjectEditDialog";
@@ -65,6 +77,11 @@ export function SidebarProjectItem({
   const [isEditOpen, setIsEditOpen] = useState(false);
   const [isDeleteOpen, setIsDeleteOpen] = useState(false);
   const [isPinning, setIsPinning] = useState(false);
+  const [menuPoint, setMenuPoint] = useState<MenuPoint | null>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const isMobile = useIsMobile();
+  const { enabled: desktopEnabled } = useDesktopWorkflow();
+  const desktopInteractions = desktopEnabled && !isMobile;
   const pinProject = usePinProject();
   const unpinProject = useUnpinProject();
   const dropData: SidebarChatDropData = {
@@ -130,6 +147,61 @@ export function SidebarProjectItem({
     </span>
   );
 
+  // The ellipsis and pointer menus render these same items and dialogs.
+  const menuItems = (
+    <>
+      {project.folder_path ? (
+        <>
+          <DropdownMenuLabel className="flex max-w-72 items-center gap-2 font-normal text-muted-foreground">
+            <Laptop className="size-4 shrink-0" aria-hidden="true" />
+            <span className="truncate" title={project.folder_path}>
+              {project.folder_path}
+            </span>
+          </DropdownMenuLabel>
+          <DropdownMenuSeparator />
+        </>
+      ) : null}
+      <DropdownMenuItem
+        disabled={isPinning}
+        onSelect={() => void handleTogglePinned()}
+      >
+        {project.pinned_at !== undefined ? (
+          <PinOff className="mr-2 size-4" />
+        ) : (
+          <Pin className="mr-2 size-4" />
+        )}
+        {project.pinned_at !== undefined ? "Unpin" : "Pin"}
+      </DropdownMenuItem>
+      <DropdownMenuItem onSelect={() => setIsEditOpen(true)}>
+        <Pencil className="mr-2 size-4" />
+        Edit
+      </DropdownMenuItem>
+      <DropdownMenuItem asChild>
+        <Link
+          href={`/findings?project=${encodeURIComponent(project._id)}`}
+          prefetch={false}
+        >
+          <ShieldAlert className="mr-2 size-4" aria-hidden="true" />
+          View findings
+        </Link>
+      </DropdownMenuItem>
+      <DropdownMenuSeparator />
+      <DropdownMenuItem
+        className="text-destructive focus:text-destructive"
+        onSelect={() => setIsDeleteOpen(true)}
+      >
+        <Trash2 className="mr-2 size-4" />
+        Delete
+      </DropdownMenuItem>
+    </>
+  );
+
+  const openMenuAt = (point: MenuPoint) => {
+    setIsMenuOpen(false);
+    setMenuPoint(point);
+    recordDesktopAction("project_menu");
+  };
+
   return (
     <Collapsible
       ref={setNodeRef}
@@ -140,10 +212,32 @@ export function SidebarProjectItem({
       data-drop-active={isOver ? "true" : undefined}
     >
       <div
-        className={`group/project sticky top-9 z-[1] flex h-9 items-center gap-3 bg-sidebar ps-2 pe-0.5 hover:rounded-[10px] hover:bg-sidebar-accent/50 ${isOver ? "rounded-[10px] bg-sidebar-accent ring-1 ring-sidebar-ring" : ""}`}
+        className={`group/project sticky top-9 z-[1] flex h-9 items-center gap-3 bg-sidebar ps-2 pe-0.5 hover:rounded-[10px] hover:bg-sidebar-accent/50 ${isOver ? "rounded-[10px] bg-sidebar-accent ring-1 ring-sidebar-ring" : ""} ${menuPoint ? "rounded-[10px] ring-1 ring-inset ring-sidebar-ring" : ""}`}
+        onContextMenu={
+          desktopInteractions
+            ? (event) => {
+                // Portaled menus and dialogs keep their native behavior.
+                if (!isOwnDomEvent(event)) return;
+                event.preventDefault();
+                if (isEditOpen || isDeleteOpen) return;
+                openMenuAt(contextMenuPoint(event));
+              }
+            : undefined
+        }
       >
         <CollapsibleTrigger asChild>
           <button
+            ref={toggleRef}
+            onKeyDown={
+              desktopInteractions
+                ? (event) => {
+                    if (!isContextMenuKey(event)) return;
+                    event.preventDefault();
+                    const rect = event.currentTarget.getBoundingClientRect();
+                    openMenuAt({ x: rect.left + 8, y: rect.bottom });
+                  }
+                : undefined
+            }
             type="button"
             className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-lg text-left text-sm text-sidebar-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
             aria-label={`${open ? "Collapse" : "Expand"} project ${project.name}`}
@@ -181,51 +275,17 @@ export function SidebarProjectItem({
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" side="bottom" sideOffset={5}>
-            {project.folder_path ? (
-              <>
-                <DropdownMenuLabel className="flex max-w-72 items-center gap-2 font-normal text-muted-foreground">
-                  <Laptop className="size-4 shrink-0" aria-hidden="true" />
-                  <span className="truncate" title={project.folder_path}>
-                    {project.folder_path}
-                  </span>
-                </DropdownMenuLabel>
-                <DropdownMenuSeparator />
-              </>
-            ) : null}
-            <DropdownMenuItem
-              disabled={isPinning}
-              onSelect={() => void handleTogglePinned()}
-            >
-              {project.pinned_at !== undefined ? (
-                <PinOff className="mr-2 size-4" />
-              ) : (
-                <Pin className="mr-2 size-4" />
-              )}
-              {project.pinned_at !== undefined ? "Unpin" : "Pin"}
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => setIsEditOpen(true)}>
-              <Pencil className="mr-2 size-4" />
-              Edit
-            </DropdownMenuItem>
-            <DropdownMenuItem asChild>
-              <Link
-                href={`/findings?project=${encodeURIComponent(project._id)}`}
-                prefetch={false}
-              >
-                <ShieldAlert className="mr-2 size-4" aria-hidden="true" />
-                View findings
-              </Link>
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              className="text-destructive focus:text-destructive"
-              onSelect={() => setIsDeleteOpen(true)}
-            >
-              <Trash2 className="mr-2 size-4" />
-              Delete
-            </DropdownMenuItem>
+            {menuItems}
           </DropdownMenuContent>
         </DropdownMenu>
+        <PointMenu
+          point={menuPoint}
+          onClose={() => setMenuPoint(null)}
+          returnFocusRef={toggleRef}
+          label={`Project options for ${project.name}`}
+        >
+          {menuItems}
+        </PointMenu>
 
         <Button
           type="button"
