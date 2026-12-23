@@ -2599,6 +2599,65 @@ export const backfillFindingSeverityRank = internalMutation({
   },
 });
 
+/**
+ * Settle a moved chat's occurrence: the finding stays in its old project while
+ * another scan there still references it, and otherwise follows the chat.
+ */
+async function settleMovedChatOccurrence(
+  ctx: MutationCtx,
+  chat: Doc<"chats">,
+  finding: Doc<"findings">,
+  occurrence: Doc<"finding_occurrences">,
+) {
+  if (finding.project_id === chat.project_id) {
+    await ctx.db.patch(occurrence._id, { project_id: chat.project_id });
+    return;
+  }
+  const project = finding.project_id
+    ? await ctx.db.get(finding.project_id)
+    : null;
+  // Deleting a project detaches every chat, so no scan is left behind.
+  const projectEnded = !project || project.deletion_started_at !== undefined;
+
+  if (finding.chat_id !== chat.id) {
+    if (projectEnded && !chat.project_id) {
+      // The finding is detached with its own chat; keep its history.
+      await ctx.db.patch(occurrence._id, { project_id: undefined });
+    } else {
+      await ctx.db.delete(occurrence._id);
+      await settleRemovedOccurrence(ctx, finding, null);
+    }
+    return;
+  }
+
+  const nextOwner = projectEnded
+    ? null
+    : await findNextOwner(
+        ctx,
+        finding,
+        chat.id,
+        (other) => other.project_id === finding.project_id,
+      );
+  if (!nextOwner) {
+    // No other scan of the old project saw it: it follows its chat.
+    await ctx.db.patch(finding._id, { project_id: chat.project_id });
+    await ctx.db.patch(occurrence._id, { project_id: chat.project_id });
+    await moveDedupeAliases(ctx, finding, chat.project_id);
+    return;
+  }
+
+  // Canonical finding stays in its original project when other scans saw it.
+  await ctx.db.delete(occurrence._id);
+  await settleRemovedOccurrence(ctx, finding, nextOwner);
+  await reconcileFindingSourceAfterRemoval(ctx, finding.user_id, chat.id);
+  await ctx.scheduler.runAfter(0, internal.findings.reattachFindingChildChats, {
+    findingId: finding.finding_id,
+    userId: finding.user_id,
+    fromChatId: chat.id,
+    toChatId: nextOwner.chat.id,
+  });
+}
+
 /** Follow current chat membership, never a captured project ID from an old job. */
 export const syncChatFindingProject = internalMutation({
   args: {
@@ -2628,58 +2687,7 @@ export const syncChatFindingProject = internalMutation({
           await ctx.db.delete(occ._id);
           continue;
         }
-        if (finding.project_id === chat.project_id) {
-          await ctx.db.patch(occ._id, { project_id: chat.project_id });
-          continue;
-        }
-        const project = finding.project_id
-          ? await ctx.db.get(finding.project_id)
-          : null;
-        // Deleting a project detaches every chat, so no scan is left behind.
-        const projectEnded =
-          !project || project.deletion_started_at !== undefined;
-
-        if (finding.chat_id !== args.chatId) {
-          if (projectEnded && !chat.project_id) {
-            // The finding is detached with its own chat; keep its history.
-            await ctx.db.patch(occ._id, { project_id: undefined });
-          } else {
-            await ctx.db.delete(occ._id);
-            await settleRemovedOccurrence(ctx, finding, null);
-          }
-          continue;
-        }
-
-        const nextOwner = projectEnded
-          ? null
-          : await findNextOwner(
-              ctx,
-              finding,
-              args.chatId,
-              (other) => other.project_id === finding.project_id,
-            );
-        if (!nextOwner) {
-          // No other scan of the old project saw it: it follows its chat.
-          await ctx.db.patch(finding._id, { project_id: chat.project_id });
-          await ctx.db.patch(occ._id, { project_id: chat.project_id });
-          await moveDedupeAliases(ctx, finding, chat.project_id);
-          continue;
-        }
-
-        // Canonical finding stays in its original project when other scans saw it.
-        await ctx.db.delete(occ._id);
-        await settleRemovedOccurrence(ctx, finding, nextOwner);
-        await reconcileFindingSourceAfterRemoval(ctx, args.userId, args.chatId);
-        await ctx.scheduler.runAfter(
-          0,
-          internal.findings.reattachFindingChildChats,
-          {
-            findingId: finding.finding_id,
-            userId: args.userId,
-            fromChatId: args.chatId,
-            toChatId: nextOwner.chat.id,
-          },
-        );
+        await settleMovedChatOccurrence(ctx, chat, finding, occ);
       }
       if (mismatched.length > batchOccurrences.length) {
         await ctx.scheduler.runAfter(
@@ -2702,33 +2710,37 @@ export const syncChatFindingProject = internalMutation({
         maximumBytesRead: 1_000_000,
       });
     for (const finding of batch.page) {
+      const existingOcc = await ctx.db
+        .query("finding_occurrences")
+        .withIndex("by_finding_chat", (q) =>
+          q.eq("finding_id", finding.finding_id).eq("chat_id", args.chatId),
+        )
+        .first();
       if (finding.project_id !== chat.project_id) {
+        if (existingOcc) {
+          // Another scan matched this finding after the pass above, which
+          // recorded this chat's occurrence in the old project.
+          await settleMovedChatOccurrence(ctx, chat, finding, existingOcc);
+          continue;
+        }
         await ctx.db.patch(finding._id, { project_id: chat.project_id });
         await moveDedupeAliases(ctx, finding, chat.project_id);
       }
-      if (chat.project_id) {
-        const existingOcc = await ctx.db
-          .query("finding_occurrences")
-          .withIndex("by_finding_chat", (q) =>
-            q.eq("finding_id", finding.finding_id).eq("chat_id", args.chatId),
-          )
-          .first();
-        if (!existingOcc) {
-          await ctx.db.insert("finding_occurrences", {
-            finding_id: finding.finding_id,
-            user_id: args.userId,
-            project_id: chat.project_id,
-            chat_id: args.chatId,
-            chat_title: chat.title,
-            message_id: finding.message_id,
-            tool_call_id: finding.tool_call_id,
-            seen_at: finding.first_seen_at ?? finding.created_at,
-            severity: finding.severity,
-            ...(finding.evidence_status
-              ? { evidence_status: finding.evidence_status }
-              : {}),
-          });
-        }
+      if (chat.project_id && !existingOcc) {
+        await ctx.db.insert("finding_occurrences", {
+          finding_id: finding.finding_id,
+          user_id: args.userId,
+          project_id: chat.project_id,
+          chat_id: args.chatId,
+          chat_title: chat.title,
+          message_id: finding.message_id,
+          tool_call_id: finding.tool_call_id,
+          seen_at: finding.first_seen_at ?? finding.created_at,
+          severity: finding.severity,
+          ...(finding.evidence_status
+            ? { evidence_status: finding.evidence_status }
+            : {}),
+        });
       }
     }
     if (!batch.isDone)

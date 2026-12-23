@@ -3744,6 +3744,86 @@ describe("project finding occurrences", () => {
       expect(tables[table].filter((r) => r.chat_id !== "chat-2")).toEqual([]);
   });
 
+  it("keeps a finding in the old project when another scan sees it between pages of a chat move", async () => {
+    const {
+      createFindingForBackend,
+      getReportForBackend,
+      syncChatFindingProject,
+    } = await import("../findings");
+    const tables = seedProjectTables();
+    const { ctx } = createMockCtx(tables);
+    // Saved with the flag off, so it has no occurrence rows yet.
+    const saved = await (createFindingForBackend as any).handler(
+      ctx,
+      createArgs(),
+    );
+    expect(tables.finding_occurrences).toHaveLength(0);
+    // Twenty more fill the first page, leaving the saved one for the second.
+    tables.findings.unshift(
+      ...Array.from({ length: 20 }, (_, i) => ({
+        ...tables.findings[0],
+        _id: `older-${i}`,
+        finding_id: `older-${i}`,
+        title: `Unrelated ${i}`,
+        endpoint: `/unrelated/${i}`,
+        dedupe_key: `unrelated-${i}`,
+        search_text: `Unrelated ${i}`,
+      })),
+    );
+
+    tables.chats[0].project_id = "proj-2";
+    await (syncChatFindingProject as any).handler(ctx, {
+      chatId: "chat-1",
+      userId: "user-1",
+      cursor: null,
+    });
+    const [, , continuation] = ctx.scheduler.runAfter.mock.calls.find(
+      ([, name]: [number, string]) => name === "syncChatFindingProject",
+    );
+    expect(continuation.cursor).not.toBeNull();
+
+    const rescan = await (createFindingForBackend as any).handler(
+      ctx,
+      projectArgs({
+        chatId: "chat-2",
+        messageId: "message-2",
+        toolCallId: "tool-2",
+      }),
+    );
+    expect(rescan).toMatchObject({
+      occurrence_recorded: true,
+      finding_id: saved.finding_id,
+    });
+    await (syncChatFindingProject as any).handler(ctx, continuation);
+
+    const finding = tables.findings.find(
+      (row) => row.finding_id === saved.finding_id,
+    )!;
+    expect(finding).toMatchObject({
+      project_id: "proj-1",
+      chat_id: "chat-2",
+      seen_count: 1,
+    });
+    expect(
+      tables.finding_occurrences
+        .filter((row) => row.finding_id === saved.finding_id)
+        .map((row) => [row.chat_id, row.project_id]),
+    ).toEqual([["chat-2", "proj-1"]]);
+    expect(
+      await (getReportForBackend as any).handler(ctx, {
+        serviceKey: "service-key",
+        projectFindings: true,
+        userId: "user-1",
+        chatId: "chat-2",
+        findingId: saved.finding_id,
+      }),
+    ).toMatchObject({ success: true });
+    // Findings no other scan saw still follow their chat.
+    expect(
+      tables.findings.filter((row) => row.project_id === "proj-2"),
+    ).toHaveLength(20);
+  });
+
   it.each([
     ["origin first", ["chat-1", "chat-2"]],
     ["rescan first", ["chat-2", "chat-1"]],
