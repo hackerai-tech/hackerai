@@ -3,7 +3,23 @@ import { inflateSync } from "node:zlib";
 const PNG_SIGNATURE = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
 ]);
+export const MAX_VIEW_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_PNG_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+
+/** Only canonical, bounded PNGs qualify as binary screenshot payloads. */
+export function isScreenshotPng(data: unknown): data is string {
+  if (
+    typeof data !== "string" ||
+    data.length > 4 * Math.ceil(MAX_VIEW_IMAGE_BYTES / 3)
+  )
+    return false;
+  const bytes = Buffer.from(data, "base64");
+  return (
+    bytes.length <= MAX_VIEW_IMAGE_BYTES &&
+    bytes.toString("base64") === data &&
+    validateImageBytes(bytes, "image/png").valid
+  );
+}
 
 export type ImageValidationResult =
   | { valid: true; mediaType: string }

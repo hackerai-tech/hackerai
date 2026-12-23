@@ -1,5 +1,6 @@
 import type { ToolSet, UIMessageStreamWriter } from "ai";
 import { copyBrowserHandoffReadBrand } from "@/lib/ai/browser-handoff/read-error";
+import { isScreenshotPng } from "@/lib/utils/image-validation";
 import type { RedactionStream, SavedLoginRedactor } from "./redactor";
 
 type TerminalPart = {
@@ -178,6 +179,20 @@ export function guardSavedLoginOutput(
               if (isAsyncIterable(result))
                 return redactIterable(result, toolCallId);
               flush(toolCallId);
+              if (
+                redactor.active &&
+                name === "protected_browser" &&
+                args[0]?.action === "screenshot" &&
+                result &&
+                typeof result === "object" &&
+                "ok" in result &&
+                result.ok === true &&
+                "imageBase64" in result &&
+                isScreenshotPng(result.imageBase64)
+              ) {
+                const { imageBase64, ...text } = result;
+                return { ...redactor.redactValue(text), imageBase64 };
+              }
               return redactor.redactValue(result);
             },
           },

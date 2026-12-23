@@ -16,6 +16,9 @@ jest.mock("@/lib/db/convex-client", () => ({
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { info: jest.fn() },
 }));
+jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
+  hasSavedLoginRuntimeIsolation: () => false,
+}));
 
 const VALUE = "synthetic-cookie-value-3d9a";
 const STATE = {

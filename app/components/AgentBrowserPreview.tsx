@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { api } from "@/convex/_generated/api";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import { normalizeBrowserInputBatch } from "@/lib/ai/browser-handoff/input";
 import {
   previewActivationMask,
@@ -45,6 +46,7 @@ import {
   clearSavedLoginReauth,
   getSavedLoginReauth,
   savedLoginReauthBelongsTo,
+  transferSavedLoginReauthToBrowserSession,
 } from "@/app/hooks/useSavedLogins";
 import {
   isVisuallyActive,
@@ -301,6 +303,14 @@ export function AgentBrowserPreview({
   const [exitOpen, setExitOpen] = useState(false);
   const [note, setNote] = useState("");
   const [saveLoginDraft, setSaveLoginDraft] = useState(EMPTY_SAVE_LOGIN_DRAFT);
+  const [signInToSaveNotice, setSignInToSaveNotice] = useState(false);
+  const isolationEnabled = hasSavedLoginRuntimeIsolation();
+  const pendingSignInDraft = useRef<{
+    scope: string;
+    runId: string;
+    fromSessionId: string;
+    draft: typeof EMPTY_SAVE_LOGIN_DRAFT;
+  } | null>(null);
   const [hasTakenControl, setHasTakenControl] = useState(false);
   const exitRequestId = useRef<string | null>(null);
   const continuing = useRef<{
@@ -308,7 +318,11 @@ export function AgentBrowserPreview({
     started: Promise<void>;
   } | null>(null);
   const [exitRetryAvailable, setExitRetryAvailable] = useState(false);
-  const lastSession = useRef<{ scope: string; id: string } | null>(null);
+  const lastSession = useRef<{
+    scope: string;
+    id: string;
+    runId: string;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [takingControl, setTakingControl] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -345,11 +359,17 @@ export function AgentBrowserPreview({
   const resumingRef = useRef(false);
   const scope = `${chatId}:${agentId}`;
   if (session?.sessionId)
-    lastSession.current = { scope, id: session.sessionId };
-  const sessionId =
-    session?.sessionId ??
-    (lastSession.current?.scope === scope ? lastSession.current.id : undefined);
+    lastSession.current = {
+      scope,
+      id: session.sessionId,
+      runId: session.runId,
+    };
+  const currentSession =
+    lastSession.current?.scope === scope ? lastSession.current : null;
+  const sessionId = currentSession?.id;
+  const runId = currentSession?.runId;
   const activeSessionId = session?.sessionId;
+  const protectedViewer = isolationEnabled && session?.isolatedBrowser === true;
   const noteStorageKey = sessionId
     ? `hackerai:browser-handoff-note:${scope}:${sessionId}`
     : null;
@@ -425,6 +445,11 @@ export function AgentBrowserPreview({
     sessionIdRef.current = sessionId ?? null;
   }, [sessionId]);
 
+  // An ordinary viewer change in the same run must not erase an unsent draft.
+  useEffect(() => {
+    setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
+  }, [scope, runId]);
+
   useEffect(() => {
     setFullScreen(false);
     setFrame(null);
@@ -439,7 +464,32 @@ export function AgentBrowserPreview({
     setPreviewState("loading");
     setRefreshDeferred(null);
     setExitOpen(false);
-    setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
+    const pending = pendingSignInDraft.current;
+    pendingSignInDraft.current = null;
+    const transferredDraft =
+      protectedViewer &&
+      pending &&
+      pending.scope === scope &&
+      pending.runId === runId &&
+      pending.fromSessionId !== sessionId
+        ? pending.draft
+        : null;
+    if (transferredDraft && pending && sessionId) {
+      transferSavedLoginReauthToBrowserSession(
+        chatId,
+        pending.fromSessionId,
+        sessionId,
+      );
+    }
+    // Replacement prefills belong to one browser session. Only an explicit
+    // protected sign-in transition carries them to a new viewer.
+    setSaveLoginDraft((draft) => {
+      if (transferredDraft) return transferredDraft;
+      return isolationEnabled || draft.replaceSavedLoginId
+        ? EMPTY_SAVE_LOGIN_DRAFT
+        : draft;
+    });
+    setSignInToSaveNotice(!!transferredDraft);
     let savedRequestId: string | null = null;
     try {
       savedRequestId = noteStorageKey
@@ -477,7 +527,15 @@ export function AgentBrowserPreview({
     mouseRef.current = null;
     touchRef.current = null;
     setTouchMode("scroll");
-  }, [sessionId, noteStorageKey]);
+  }, [
+    chatId,
+    sessionId,
+    noteStorageKey,
+    scope,
+    runId,
+    isolationEnabled,
+    protectedViewer,
+  ]);
 
   const post = useCallback(
     async (
@@ -1231,6 +1289,16 @@ export function AgentBrowserPreview({
       } catch {
         // Retain the in-memory retry key when storage is unavailable.
       }
+      // The worker can register a replacement before the HTTP response arrives.
+      pendingSignInDraft.current =
+        isolationEnabled && !protectedViewer && saveLogin.request && session
+          ? {
+              scope,
+              runId: session.runId,
+              fromSessionId: session.sessionId,
+              draft: saveLoginDraft,
+            }
+          : null;
       const data = await post({
         action: "resume",
         grant: activeGrant,
@@ -1240,6 +1308,8 @@ export function AgentBrowserPreview({
         ...(saveLogin.request && { saveLogin: saveLogin.request }),
       });
       if (!mountedRef.current || sessionIdRef.current !== sessionId) return;
+      if (data.protectedSignInTransition !== true)
+        pendingSignInDraft.current = null;
       grantRef.current = null;
       setGrant(null);
       if (data.restart) {
@@ -1266,7 +1336,12 @@ export function AgentBrowserPreview({
       setFullScreen(false);
       setExitOpen(false);
       setNote("");
-      setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
+      if (data.protectedSignInTransition === true && isolationEnabled) {
+        setPreviewState("loading");
+      } else {
+        setSaveLoginDraft(EMPTY_SAVE_LOGIN_DRAFT);
+        setSignInToSaveNotice(false);
+      }
       try {
         if (noteStorageKey) {
           sessionStorage.removeItem(noteStorageKey);
@@ -1280,11 +1355,12 @@ export function AgentBrowserPreview({
       setExitRetryAvailable(false);
       setError(null);
       setHasTakenControl(false);
-      if (data.frame) {
+      if (data.frame && data.protectedSignInTransition !== true) {
         acceptFrame(data.frame, true);
       }
     } catch (cause) {
       if (!mountedRef.current || sessionIdRef.current !== sessionId) return;
+      pendingSignInDraft.current = null;
       if (cause instanceof BrowserRequestError && cause.saveLoginRejected) {
         // Nothing was resumed or saved: keep control and note, but remove this
         // attempt's persisted retry key so reopening the sidebar does not
@@ -2097,6 +2173,16 @@ export function AgentBrowserPreview({
         {session?.loginSave && (
           <SavedLoginSaveResult result={session.loginSave} />
         )}
+        {signInToSaveNotice &&
+          protectedViewer &&
+          !session?.loginSave &&
+          (session?.state === "waiting" ||
+            session?.state === "claiming" ||
+            session?.state === "human") && (
+            <p role="status" className="text-sm text-muted-foreground">
+              Sign in once on this page to save this login.
+            </p>
+          )}
         {(error || pasteError) && (
           <span
             role="alert"

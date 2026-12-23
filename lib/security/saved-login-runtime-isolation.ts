@@ -1,7 +1,7 @@
 /**
  * Saved credentials require a browser runtime isolated from arbitrary Agent
- * commands. The current shared sandbox cannot enforce that boundary.
+ * commands. Ephemeral isolated browser sandboxes enforce that boundary.
  */
 export function hasSavedLoginRuntimeIsolation(): boolean {
-  return false;
+  return true;
 }

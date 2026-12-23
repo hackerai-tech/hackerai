@@ -709,13 +709,12 @@ describe("saved logins", () => {
         { serviceKey: "service-key", userId: "user-1", ...args } as any,
       );
 
-    it("withholds an existing envelope from an authenticated worker while the runtime shares the Agent sandbox", async () => {
+    it("withholds an existing envelope from an authenticated worker when runtime isolation is disabled", async () => {
       const actual = jest.requireActual<
         typeof import("@/lib/security/saved-login-runtime-isolation")
       >("@/lib/security/saved-login-runtime-isolation");
-      jest
-        .mocked(hasSavedLoginRuntimeIsolation)
-        .mockImplementationOnce(actual.hasSavedLoginRuntimeIsolation);
+      expect(actual.hasSavedLoginRuntimeIsolation()).toBe(true);
+      jest.mocked(hasSavedLoginRuntimeIsolation).mockReturnValueOnce(false);
       const db = setup();
 
       await expect(

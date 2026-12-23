@@ -5,7 +5,28 @@ import {
   getProviderStatusCode,
 } from "@/lib/utils/error-utils";
 
-const TOOL_FILE_PART_TYPE = "tool-file";
+const isImageToolResult = (
+  name: unknown,
+  output: unknown,
+): output is Record<string, unknown> => {
+  if (name === "file") return isImageViewToolOutput(output);
+  return (
+    name === "protected_browser" &&
+    isRecord(output) &&
+    output.ok === true &&
+    typeof output.imageBase64 === "string" &&
+    output.imageBase64.length > 0 &&
+    output.imageOmittedAfterProviderRejection !== true
+  );
+};
+
+const isImageToolPart = (
+  part: unknown,
+): part is Record<string, unknown> & { output: Record<string, unknown> } =>
+  isRecord(part) &&
+  typeof part.type === "string" &&
+  part.type.startsWith("tool-") &&
+  isImageToolResult(part.type.slice(5), part.output);
 
 const IMAGE_TOOL_RESULT_OMITTED_TEXT =
   "[Image view omitted because the model provider rejected image tool output. Continue without visual inspection. Use text extraction, browser snapshot refs, or ask the user to switch to a vision-capable model if visual inspection is required.]";
@@ -35,21 +56,15 @@ export const isImageViewToolOutput = (
 
 export const uiMessagesContainImageViewResult = (
   messages: UIMessage[],
-): boolean =>
-  messages.some((message) =>
-    message.parts?.some((part) => {
-      if (!isRecord(part) || part.type !== TOOL_FILE_PART_TYPE) return false;
-      return isImageViewToolOutput(part.output);
-    }),
-  );
+): boolean => messages.some((message) => message.parts?.some(isImageToolPart));
 
 export const toolResultsContainImageViewResult = (
   toolResults: unknown[],
 ): boolean =>
-  toolResults.some((toolResult) => {
-    if (!isRecord(toolResult) || toolResult.toolName !== "file") return false;
-    return isImageViewToolOutput(toolResult.output);
-  });
+  toolResults.some(
+    (result) =>
+      isRecord(result) && isImageToolResult(result.toolName, result.output),
+  );
 
 export function omitImageViewToolResultsForProviderRetry(
   messages: UIMessage[],
@@ -59,12 +74,14 @@ export function omitImageViewToolResultsForProviderRetry(
   const nextMessages = messages.map((message) => {
     let changed = false;
     const parts = message.parts?.map((part) => {
-      if (!isRecord(part) || part.type !== TOOL_FILE_PART_TYPE) return part;
-      if (!isImageViewToolOutput(part.output)) return part;
+      if (!isImageToolPart(part)) return part;
 
       omittedCount++;
       changed = true;
-      const output = part.output;
+      const output =
+        part.type === "tool-protected_browser"
+          ? { ok: false, session: part.output.session }
+          : part.output;
 
       return {
         ...part,
