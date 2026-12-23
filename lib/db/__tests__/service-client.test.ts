@@ -607,6 +607,171 @@ describe("bounded RPC failure diagnostics", () => {
     });
   });
 
+  describe("observed Schedules read HTTP 500", () => {
+    const accessPath = "userSuspensions:getActiveChatAccessBlockByUser";
+    const listPath = "findingReports:list";
+    const internalError = `{"code":"InternalServerError","message":"Your request couldn't be completed. Try again later."}`;
+    const both = {
+      "retry-after": "PRIVATE_RETRY_AFTER",
+      "cf-mitigated": "PRIVATE_MITIGATION",
+    };
+    /** One real wrapped RPC; asserts the unchanged outcome and first receipt. */
+    const observe = async ({
+      endpoint = "query",
+      init = request(listPath),
+      status = 500,
+      headers = {},
+      body = internalError,
+      observed = true,
+      unreadable = false,
+      loggerFails = false,
+    }: {
+      endpoint?: string;
+      init?: RequestInit;
+      status?: number;
+      headers?: Record<string, string>;
+      body?: string;
+      observed?: boolean;
+      unreadable?: boolean;
+      loggerFails?: boolean;
+    } = {}) => {
+      const info = jest.spyOn(console, "info").mockImplementation(() => {
+        if (loggerFails) throw new Error("PRIVATE_LOGGER");
+      });
+      const upstream = new Response(body, { status, headers });
+      const readBody = jest.spyOn(upstream, "text");
+      if (unreadable)
+        jest.spyOn(upstream.headers, "has").mockImplementation((name) => {
+          if (name === "cf-mitigated") throw new Error("PRIVATE_HEADER");
+          return false;
+        });
+      const transport = jest.fn().mockResolvedValue(upstream);
+      const response = await createServiceFetch(
+        deployment,
+        transport,
+        undefined,
+        undefined,
+        observed ? () => undefined : undefined,
+      )(`${deployment}/api/${endpoint}`, init);
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(readBody).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(status);
+      expect(await response.text()).toBe(body);
+      expect(diagnostics()).toHaveLength(1);
+      expect(JSON.stringify([warning.mock.calls, info.mock.calls])).not.toMatch(
+        /PRIVATE|synthetic-credential/,
+      );
+      return info.mock.calls.map(([line]) => JSON.parse(line));
+    };
+    const observation = {
+      event: "convex_service_query_500_observed",
+      diagnostic_version: 1,
+      function_name: listPath,
+      response_kind: "convex_internal_error",
+      retry_after: false,
+      cf_mitigated: false,
+    };
+
+    it.each([accessPath, listPath])(
+      "records the exact internal reply on %s without retrying",
+      async (path) => {
+        expect(await observe({ init: request(path) })).toStrictEqual([
+          { ...observation, function_name: path },
+        ]);
+      },
+    );
+
+    it.each([
+      [{ "retry-after": "" }, true, false],
+      [{ "cf-mitigated": "" }, false, true],
+      [both, true, true],
+    ])(
+      "keeps only guidance and mitigation presence (%j)",
+      async (headers, retryAfter, mitigated) => {
+        expect(await observe({ headers })).toStrictEqual([
+          { ...observation, retry_after: retryAfter, cf_mitigated: mitigated },
+        ]);
+      },
+    );
+
+    it.each([
+      ["another body", "PRIVATE_BODY"],
+      ["an empty body", ""],
+      [
+        "a richer JSON body",
+        `{"code":"InternalServerError","message":"Your request couldn't be completed. Try again later.","detail":"PRIVATE_DETAIL"}`,
+      ],
+      ["surrounding text", `${internalError}\nPRIVATE_SUFFIX`],
+    ])("classifies %s only as other", async (_label, body) => {
+      expect(await observe({ body })).toStrictEqual([
+        { ...observation, response_kind: "other" },
+      ]);
+    });
+
+    it("omits both presence fields when either header is unreadable", async () => {
+      const {
+        retry_after: _retryAfter,
+        cf_mitigated: _mitigated,
+        ...rest
+      } = observation;
+      expect(await observe({ unreadable: true })).toStrictEqual([rest]);
+    });
+
+    it("preserves the 500 when the diagnostic sink fails", async () => {
+      expect(await observe({ loggerFails: true })).toHaveLength(1);
+    });
+
+    it.each([
+      ["a read without an observer", { observed: false }],
+      ["another function", { init: request("findingReports:readRun") }],
+      [
+        "the other suspension read",
+        { init: request("userSuspensions:getActiveByUser") },
+      ],
+      ["a mutation", { endpoint: "mutation" }],
+      ["a timestamped query", { endpoint: "query_at_ts" }],
+      ["a non-POST query", { init: { ...request(listPath), method: "PUT" } }],
+      ["another status", { status: 503 }],
+      [
+        "an unsigned query",
+        {
+          init: {
+            method: "POST",
+            body: JSON.stringify({
+              format: "convex_encoded_json",
+              path: listPath,
+              args: [{}],
+            }),
+          },
+        },
+      ],
+    ])("omits the observation for %s", async (_label, options) => {
+      expect(await observe(options)).toEqual([]);
+    });
+
+    it("keeps the failure receipt and error when the body is unreadable", async () => {
+      const info = jest.spyOn(console, "info").mockImplementation(() => {});
+      const failure = new TypeError("terminated");
+      const upstream = new Response(internalError, { status: 500 });
+      jest.spyOn(upstream, "text").mockRejectedValue(failure);
+      const transport = jest.fn().mockResolvedValue(upstream);
+      await expect(
+        createServiceFetch(
+          deployment,
+          transport,
+          undefined,
+          undefined,
+          () => undefined,
+        )(`${deployment}/api/query`, request(listPath)),
+      ).rejects.toBe(failure);
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(diagnostics()).toMatchObject([
+        { reason: "http_5xx", status_code: 500, function_name: listPath },
+      ]);
+      expect(info).not.toHaveBeenCalled();
+    });
+  });
+
   describe("signed query HTTP 503 edge header presence", () => {
     const keys = ["query_503_retry_after_v1", "query_503_cf_mitigated_v1"];
     const both = {
