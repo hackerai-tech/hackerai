@@ -1,3 +1,4 @@
+import type { UsageTracker } from "@/lib/usage-tracker";
 import type { FreeLimitPolicy } from "@/lib/rate-limit/free-config";
 import type { FreeAllowancePolicy } from "@/lib/rate-limit/free-allowance-period";
 import {
@@ -10,6 +11,21 @@ import type {
   SubscriptionTier,
 } from "@/types";
 import { canUseExtraUsage } from "@/types";
+
+/** Keep parent reservations on the live child's rate card even if the provider invoice differs. */
+export const subagentSettlementCosts = (
+  tracker: UsageTracker,
+  selectedModel: string,
+  responseModel?: string,
+  pendingTriggerCost = 0,
+) => ({
+  costDollars:
+    tracker.computeObservedCostDollars(selectedModel, responseModel) +
+    pendingTriggerCost,
+  budgetCostDollars:
+    tracker.computeCostDollars(selectedModel, responseModel) +
+    pendingTriggerCost,
+});
 
 export type SubagentBillingPolicy = "included_or_extra" | "extra_only";
 

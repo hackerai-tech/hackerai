@@ -13,6 +13,7 @@ export type HandledRateLimitFinishInput = {
   failureCode: string;
   failureReason?: string;
   costDollars: number;
+  budgetCostDollars: number;
   stepCount: number;
 };
 

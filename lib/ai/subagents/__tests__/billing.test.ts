@@ -4,8 +4,29 @@ import {
   applySubagentBillingPolicy,
   checkSubagentBillingCapacity,
   subagentBillingPolicyFromParent,
+  subagentSettlementCosts,
   type SubagentBillingCapacityDependencies,
 } from "../billing";
+
+import { UsageTracker } from "@/lib/usage-tracker";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
+
+jest.mock("@/lib/db/actions", () => ({ logUsageRecord: jest.fn() }));
+
+it("reserves canonical Flash spend while retaining provider cost on settlement failure", () => {
+  const tracker = new UsageTracker();
+  const model = DEEPSEEK_FLASH_LATEST_MODEL_KEY;
+  tracker.accumulateStep(
+    { inputTokens: 100_000, outputTokens: 50_000, raw: { cost: 0.025 } },
+    model,
+  );
+  // If settlement throws, Trigger compute may not have been added to the tracker yet.
+  const fallback = subagentSettlementCosts(tracker, model, undefined, 0.01);
+  expect(fallback.costDollars).toBeCloseTo(0.035, 8);
+  expect(fallback.budgetCostDollars).toBeCloseTo(0.1, 8);
+  tracker.addTriggerRunCost(0.01);
+  expect(subagentSettlementCosts(tracker, model)).toEqual(fallback);
+});
 
 describe("subagent billing policy", () => {
   it("freezes Max billing as extra-only for the child", () => {
