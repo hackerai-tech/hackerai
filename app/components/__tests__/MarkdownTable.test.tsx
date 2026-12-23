@@ -66,6 +66,69 @@ describe("MarkdownTable", () => {
     }
   });
 
+  it("keeps footnotes and numeric scripts distinct in plain text and CSV", async () => {
+    render(
+      <MarkdownTable>
+        <tbody>
+          <tr>
+            <td>
+              12
+              <sup>
+                <a href="#user-content-fn-1">1</a>
+              </sup>
+            </td>
+            <td>
+              10<sup>9</sup>
+            </td>
+            <td>
+              H<sub>2</sub>O
+            </td>
+            <td>
+              x<sup>−12</sup>
+            </td>
+            <td>
+              x<sub>+3</sub>
+            </td>
+            <td>
+              1<sup>st</sup>
+            </td>
+            <td>
+              <sup>-2</sup>
+            </td>
+          </tr>
+        </tbody>
+      </MarkdownTable>,
+    );
+    fireEvent.click(screen.getByTitle("Copy table"));
+    await waitFor(() => expect(clipboardWrite).toHaveBeenCalledTimes(1));
+    const [items] = clipboardWrite.mock.calls[0] as [[TestClipboardItem]];
+    expect(items[0].data["text/plain"].content).toBe(
+      "12[1]\t10⁹\tH₂O\tx⁻¹²\tx₊₃\t1st\t⁻²",
+    );
+    const copied = new DOMParser().parseFromString(
+      items[0].data["text/html"].content,
+      "text/html",
+    );
+    expect(copied.querySelector("sup > a")?.getAttribute("href")).toBe(
+      "#user-content-fn-1",
+    );
+    expect(copied.querySelector("sub")?.textContent).toBe("2");
+    expect(items[0].data["text/html"].content).toContain("10<sup>9</sup>");
+    expect(items[0].data["text/html"].content).toContain(
+      "<td>'<sup>-2</sup></td>",
+    );
+    expect(screen.getByRole("link", { name: "1" })).toHaveAttribute(
+      "href",
+      "#user-content-fn-1",
+    );
+    fireEvent.click(screen.getByTitle("Download as CSV"));
+    expect(mockedDownloadFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: '"12[1]","10⁹","H₂O","x⁻¹²","x₊₃","1st","⁻²"',
+      }),
+    );
+  });
+
   it("distinguishes checked, unchecked and empty cells on copy and download", async () => {
     render(
       <MarkdownTable>

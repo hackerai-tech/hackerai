@@ -18,11 +18,35 @@ function replaceCheckboxesWithText(root: Element): void {
   }
 }
 
+// Flatten only for formats that cannot carry the original markup. Otherwise
+// a footnoted 12 becomes 121 and 10 raised to the ninth power becomes 109.
+function preserveNumericAnnotations(root: Element): void {
+  // MarkdownLink retains the GFM fragment but drops data-footnote-ref.
+  for (const ref of root.querySelectorAll(
+    'sup > a[href^="#user-content-fn-"]',
+  )) {
+    ref.replaceWith("[" + ref.textContent + "]");
+  }
+
+  for (const script of root.querySelectorAll("sup, sub")) {
+    const text = script.textContent ?? "";
+    if (script.childElementCount || !/^[+−-]?\d+$/.test(text)) continue;
+
+    const glyphs = script.tagName === "SUP" ? "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻" : "₀₁₂₃₄₅₆₇₈₉₊₋";
+    script.replaceWith(
+      text.replace(/[0-9+−-]/g, (ch) =>
+        glyphs.charAt("0123456789+-".indexOf(ch === "−" ? "-" : ch)),
+      ),
+    );
+  }
+}
+
 // Read a cell with each line break as a space: textContent drops <br>
 // entirely, which would glue "line 1<br>line 2" into "line 1line 2".
 // Other spacing is kept, since inline code can show repeated spaces.
-function cellText(cell: Element): string {
+function cellText(cell: Element, format: "plain" | "html"): string {
   const clone = cell.cloneNode(true) as Element;
+  if (format === "plain") preserveNumericAnnotations(clone);
   replaceCheckboxesWithText(clone);
   for (const br of Array.from(clone.querySelectorAll("br"))) {
     br.replaceWith(" ");
@@ -35,7 +59,7 @@ function extractTableData(tableEl: HTMLTableElement): string[][] {
   for (const row of Array.from(tableEl.rows)) {
     const cells: string[] = [];
     for (const cell of Array.from(row.cells)) {
-      cells.push(cellText(cell));
+      cells.push(cellText(cell, "plain"));
     }
     rows.push(cells);
   }
@@ -47,7 +71,7 @@ function serializeSpreadsheetTableHtml(tableEl: HTMLTableElement): string {
   replaceCheckboxesWithText(clone);
 
   for (const cell of Array.from(clone.querySelectorAll("th, td"))) {
-    const value = cellText(cell);
+    const value = cellText(cell, "html");
     if (neutralizeSpreadsheetFormula(value) !== value) {
       cell.insertBefore(document.createTextNode("'"), cell.firstChild);
     }
