@@ -1,5 +1,6 @@
 import { tool } from "ai";
 import { z } from "zod";
+import { createProtectedBrowserModelOutput } from "./prompt-serialization";
 import type {
   BrowserSessions,
   ProtectedBrowserAction,
@@ -157,11 +158,6 @@ export function createProtectedBrowser(
       );
     },
     // Chats saved before page images were refused can still hold one.
-    toModelOutput({ output }) {
-      if (!output || typeof output !== "object" || !("imageBase64" in output))
-        return { type: "json" as const, value: output };
-      const { imageBase64: _image, ...value } = output;
-      return { type: "json" as const, value };
-    },
+    toModelOutput: createProtectedBrowserModelOutput,
   });
 }

@@ -146,6 +146,42 @@ describe("createPromptSerializationTools", () => {
     });
   });
 
+  it("strips legacy protected_browser imageBase64 even when the tool is unavailable", async () => {
+    const png =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII=";
+    const history = historyWithToolOutput("protected_browser", {
+      ok: true,
+      session: "saved-admin",
+      url: "https://app.example.test/cookies",
+      imageBase64: png,
+    });
+
+    for (const tools of [
+      createPromptSerializationTools({}),
+      createPromptSerializationTools({}, { onFormatterFailure: jest.fn() }),
+    ]) {
+      const result = await convertToModelMessages(history, { tools });
+      expect(result[1]).toMatchObject({
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            output: {
+              type: "json",
+              value: {
+                ok: true,
+                session: "saved-admin",
+                url: "https://app.example.test/cookies",
+              },
+            },
+          },
+        ],
+      });
+      expect(JSON.stringify(result)).not.toContain(png);
+      expect(JSON.stringify(result)).not.toContain("imageBase64");
+    }
+  });
+
   describe("with a formatter failure observer", () => {
     it("reports a synchronous get_note rejection by shape and rethrows the original error", async () => {
       const onFormatterFailure = jest.fn();
