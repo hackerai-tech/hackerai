@@ -12,6 +12,7 @@ const finishInput: HandledRateLimitFinishInput = {
   failureCode: "rate_limit",
   failureReason: "You have no weighted tokens left",
   costDollars: 0.02,
+  budgetCostDollars: 0.05,
   stepCount: 3,
 };
 
@@ -47,6 +48,8 @@ describe("finalizeHandledSubagentRateLimit", () => {
         status: "failed",
         failureCode: "rate_limit",
         failureReason: "You have no weighted tokens left",
+        costDollars: 0.02,
+        budgetCostDollars: 0.05,
       }),
     );
     expect(dependencies.captureTerminalOutcome).toHaveBeenCalledTimes(1);

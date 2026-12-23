@@ -2768,6 +2768,7 @@ export default defineSchema({
     failure_reason: v.optional(v.string()),
     cancel_reason: v.optional(v.string()),
     cost_limit_dollars: v.number(),
+    budget_cost_dollars: v.optional(v.number()),
     cost_dollars: v.optional(v.number()),
     step_count: v.optional(v.number()),
     provider_retry_count: v.optional(v.number()),

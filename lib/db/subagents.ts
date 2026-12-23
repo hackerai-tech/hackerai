@@ -323,6 +323,7 @@ export const finishSubagent = async (args: {
   failureReason?: string;
   cancelReason?: string;
   costDollars?: number;
+  budgetCostDollars?: number;
   stepCount?: number;
 }) =>
   await getConvexClient().mutation(api.subagents.finishForBackend, {

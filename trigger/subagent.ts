@@ -156,6 +156,7 @@ import {
 import {
   applySubagentBillingPolicy,
   checkSubagentBillingCapacity,
+  subagentSettlementCosts,
 } from "@/lib/ai/subagents/billing";
 import {
   finalizeHandledSubagentRateLimit,
@@ -835,6 +836,7 @@ export const subagentTask = task({
 
     const settleUsage = async (): Promise<{
       costDollars: number;
+      budgetCostDollars: number;
       billingFailure: boolean;
     }> => {
       const triggerRunUsage = resolveTriggerRunCost(triggerUsage.getCurrent());
@@ -845,27 +847,24 @@ export const subagentTask = task({
           .set("triggerRunCostDollars", triggerRunUsage.totalCostDollars)
           .set("triggerUsageDurationMs", triggerRunUsage.durationMs);
       }
-      const billedCostDollars = usageTracker.computeCostDollars(
-        selectedModel,
-        responseModel,
-      );
-      const observedCostDollars = usageTracker.computeObservedCostDollars(
+      const costs = subagentSettlementCosts(
+        usageTracker,
         selectedModel,
         responseModel,
       );
       if (usageSettled) {
-        return { costDollars: observedCostDollars, billingFailure: false };
+        return { ...costs, billingFailure: false };
       }
-      if (!usageTracker.hasUsage && billedCostDollars === 0) {
+      if (!usageTracker.hasUsage && costs.budgetCostDollars === 0) {
         if (usageTracker.hasReaderMeasurement) reportIncompleteUsageCost();
-        return { costDollars: observedCostDollars, billingFailure: false };
+        return { ...costs, billingFailure: false };
       }
       if (row.subscription === "free") {
         try {
           await recordFreeMonthlySubagentCost(
             row.free_quota_subject ?? row.user_id,
             ctx.run.id,
-            billedCostDollars,
+            costs.budgetCostDollars,
             undefined,
             freeAllowance,
           );
@@ -884,11 +883,11 @@ export const subagentTask = task({
           rateLimitInfo: { remaining: 0, resetTime: new Date(0), limit: 0 },
         });
         reportRecordedUsageCost(usageRecord, "not_applicable", triggerRunUsage);
-        return { costDollars: usageRecord.costDollars, billingFailure: false };
+        return { ...costs, billingFailure: false };
       }
       if (!rateLimitInfo) {
         reportIncompleteUsageCost();
-        return { costDollars: observedCostDollars, billingFailure: true };
+        return { ...costs, billingFailure: true };
       }
 
       const deduction = await deductUsage(
@@ -898,7 +897,7 @@ export const subagentTask = task({
         usageTracker.inputTokens,
         usageTracker.outputTokens,
         extraUsageConfig,
-        billedCostDollars,
+        costs.budgetCostDollars,
         selectedModel,
         usageTracker.nonModelCost,
         row.organization_id,
@@ -927,7 +926,7 @@ export const subagentTask = task({
       const usageRecord = usageTracker.createUsageCostRecord(usageLogArgs);
       reportRecordedUsageCost(usageRecord, usageLog, triggerRunUsage);
       return {
-        costDollars: usageRecord.costDollars,
+        ...costs,
         billingFailure:
           deduction.uncoveredPoints > 0 || deduction.usageDeductionFailed,
       };
@@ -2239,7 +2238,8 @@ export const subagentTask = task({
       );
 
       runtimeStage = "usage_settlement";
-      const { costDollars, billingFailure } = await settleUsage();
+      const { costDollars, budgetCostDollars, billingFailure } =
+        await settleUsage();
 
       const terminalFailure = activeTimedOut
         ? {
@@ -2328,6 +2328,7 @@ export const subagentTask = task({
             ? { cancelReason: terminalFailure.code }
             : {}),
           costDollars,
+          budgetCostDollars,
           stepCount,
         });
         if (finishOutcome !== "updated") {
@@ -2426,6 +2427,7 @@ export const subagentTask = task({
           : {}),
         structuredResult: completedResult,
         costDollars,
+        budgetCostDollars,
         stepCount,
       });
       if (finishOutcome !== "updated") {
@@ -2516,15 +2518,18 @@ export const subagentTask = task({
                       summary:
                         "Subagent failed before producing a structured result.",
                     };
-      const fallbackCostDollars =
-        usageTracker.computeObservedCostDollars(selectedModel, responseModel) +
-        (triggerRunCostRecorded
+      const fallbackCosts = subagentSettlementCosts(
+        usageTracker,
+        selectedModel,
+        responseModel,
+        triggerRunCostRecorded
           ? 0
-          : resolveTriggerRunCost(triggerUsage.getCurrent()).totalCostDollars);
+          : resolveTriggerRunCost(triggerUsage.getCurrent()).totalCostDollars,
+      );
       const settlement = await settleUsage().catch(() => {
         reportIncompleteUsageCost();
         return {
-          costDollars: fallbackCostDollars,
+          ...fallbackCosts,
           billingFailure: true,
         };
       });
@@ -2560,6 +2565,7 @@ export const subagentTask = task({
               failureReason: handledRateLimitFailureReason,
             }),
             costDollars: settlement.costDollars,
+            budgetCostDollars: settlement.budgetCostDollars,
             stepCount,
           },
           {
@@ -2623,6 +2629,7 @@ export const subagentTask = task({
           ? { cancelReason: terminalFailure.code }
           : {}),
         costDollars: settlement.costDollars,
+        budgetCostDollars: settlement.budgetCostDollars,
         stepCount,
       }).catch(() => null);
       if (finishOutcome === "updated") {

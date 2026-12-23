@@ -181,19 +181,21 @@ const isActiveStatus = (status: string): boolean =>
 /**
  * Child spend already used or still committed under a parent run. An active
  * child may spend up to its current cap on top of any prior continuation cost,
- * which finalization adds to cost_dollars when it finishes.
+ * measured at the same rates used to enforce the live child cap. Older rows
+ * only have cost_dollars, which newer workers use for provider cost.
  */
 const committedChildCostDollars = (
   rows: Array<{
     status: string;
     cost_dollars?: number;
+    budget_cost_dollars?: number;
     cost_limit_dollars: number;
   }>,
 ): number =>
   rows.reduce(
     (total, row) =>
       total +
-      (row.cost_dollars ?? 0) +
+      (row.budget_cost_dollars ?? row.cost_dollars ?? 0) +
       (isActiveStatus(row.status) ? row.cost_limit_dollars : 0),
     0,
   );
@@ -1532,6 +1534,7 @@ export const finishForBackend = mutation({
     failureReason: v.optional(v.string()),
     cancelReason: v.optional(v.string()),
     costDollars: v.optional(v.number()),
+    budgetCostDollars: v.optional(v.number()),
     stepCount: v.optional(v.number()),
   },
   returns: v.union(
@@ -1556,6 +1559,7 @@ export const finishForBackend = mutation({
     if (!isActiveStatus(row.status) && !isCanceledUsageFinalization) {
       return "stale" as const;
     }
+    const budgetCost = args.budgetCostDollars ?? args.costDollars;
     await ctx.db.patch(row._id, {
       status: args.status,
       summary: isCanceledUsageFinalization
@@ -1577,6 +1581,12 @@ export const finishForBackend = mutation({
       cancel_reason: isCanceledUsageFinalization
         ? (row.cancel_reason ?? args.cancelReason)
         : args.cancelReason,
+      budget_cost_dollars:
+        budgetCost === undefined
+          ? row.budget_cost_dollars
+          : (row.continuation_count ?? 0) > 0
+            ? (row.budget_cost_dollars ?? row.cost_dollars ?? 0) + budgetCost
+            : budgetCost,
       cost_dollars:
         args.costDollars === undefined
           ? row.cost_dollars
