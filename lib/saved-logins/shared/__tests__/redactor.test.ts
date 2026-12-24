@@ -265,4 +265,34 @@ describe("saved login redaction", () => {
       expect(out).toBe(chainedExpected);
     }
   });
+
+  it("handles long near-matches and long overlaps without quadratic blowup", () => {
+    const nearMatch = "a".repeat(32_000) + "b";
+    const overlapTail = "b" + "c".repeat(16_000);
+    const redactor = withValues(nearMatch, overlapTail);
+    const haystack = "a".repeat(128_000);
+
+    const startedAt = performance.now();
+    expect(redactor.redact(haystack)).toBe(haystack);
+
+    const stream = redactor.stream();
+    let streamed = "";
+    for (let i = 0; i < haystack.length; i += 16_384) {
+      streamed += stream.push(haystack.slice(i, i + 16_384));
+    }
+    streamed += stream.flush();
+    expect(streamed).toBe(haystack);
+
+    expect(redactor.redact(haystack + "b" + "c".repeat(16_000) + "!")).toBe(
+      "a".repeat(128_000 - 32_000) + SAVED_LOGIN_REDACTION + "!",
+    );
+
+    const splitStream = redactor.stream();
+    const splitOut =
+      splitStream.push("x" + "a".repeat(31_999)) +
+      splitStream.push("ab" + "c".repeat(16_000) + "y") +
+      splitStream.flush();
+    expect(splitOut).toBe(`x${SAVED_LOGIN_REDACTION}y`);
+    expect(performance.now() - startedAt).toBeLessThan(1_000);
+  });
 });

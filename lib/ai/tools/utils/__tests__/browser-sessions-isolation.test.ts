@@ -71,6 +71,7 @@ import {
   ISOLATED_BROWSER_SANDBOX_PURPOSE,
   IsolatedBrowserSandboxManager,
 } from "../isolated-browser-sandbox";
+import { BROWSER_STATE_UNCHECKED } from "../browser-session-program";
 import { createProtectedBrowser } from "../../protected-browser";
 import { createTools } from "../../index";
 import {
@@ -1606,6 +1607,66 @@ describe("lazy isolated browser sandbox runtime", () => {
       expect(seen).toEqual([true, true, true, true, true, false, false, false]);
       await run.cleanupBrowserSessions();
     });
+
+    it.each([
+      [
+        "broker reports unchecked state",
+        { ok: false, error: BROWSER_STATE_UNCHECKED },
+      ],
+      ["worker rejects missing state", { ok: true, url, output: page }],
+    ])(
+      "closes an opened sign-in session cleanly when %s",
+      async (_label, openReply) => {
+        const vm = makeFakeSandbox("sbx_signin_unchecked");
+        const actions: string[] = [];
+        vm.commands.run.mockImplementation(async (command, options) => {
+          if (command.includes("' 'prepare' '")) {
+            return { exitCode: 0, stdout: "/usr/bin\n" };
+          }
+          if (command.includes("' 'cleanup' '")) {
+            return {
+              exitCode: 0,
+              stdout: "hackerai-browser-root-removed-v1\n",
+            };
+          }
+          if (command.includes("' 'broker-action' '")) {
+            const spec = JSON.parse(
+              options?.envs?.HACKERAI_BROWSER_BROKER_ACTION ?? "{}",
+            ) as { action?: string };
+            actions.push(spec.action ?? "");
+            if (spec.action === "open") {
+              return { exitCode: 0, stdout: JSON.stringify(openReply) };
+            }
+            if (spec.action === "close") {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({ ok: true, closed: true }),
+              };
+            }
+          }
+          return { exitCode: 0, stdout: "" };
+        });
+        const run = protectedRun(
+          "run_signin_unchecked",
+          new IsolatedBrowserSandboxManager({
+            userId: scope.userId,
+            createSandbox: async () => vm,
+          }),
+        );
+        const exec = run.tools.protected_browser.execute as (
+          i: unknown,
+          o: { toolCallId: string; messages: unknown[] },
+        ) => Promise<unknown>;
+        await expect(
+          exec(
+            { action: "start_sign_in", url },
+            { toolCallId: "start-1", messages: [] },
+          ),
+        ).rejects.toThrow(/session was closed\. Start sign-in again/i);
+        expect(actions).toEqual(["open", "close"]);
+        await run.cleanupBrowserSessions();
+      },
+    );
   });
 
   it("wires isolated browser cost into e2bCostDollars, keeps regular browsing at zero extra cost, and respects the pause gate", async () => {
