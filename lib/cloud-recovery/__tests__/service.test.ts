@@ -43,6 +43,7 @@ import {
   confirmRecovery,
   executeCustomerRecovery,
   reopenRecovery,
+  RecoveryUnavailable,
 } from "../service";
 
 // This SDK-only transitive dependency has no root pnpm link. Template parsing
@@ -1345,6 +1346,7 @@ describe("recovery status analytics", () => {
         recovery_view_status: "support",
         recovery_view_reason: "ineligible",
         recovery_eligibility_stage: "provider_identity",
+        recovery_provider_identity_check: "metadata",
       },
     ],
     [
@@ -1374,6 +1376,10 @@ describe("recovery status analytics", () => {
           "recovery_view_reason",
           "recovery_eligibility_stage",
           "recovery_failure_reason",
+          // Present only when the provider identity stage refused.
+          ...("recovery_provider_identity_check" in expected
+            ? ["recovery_provider_identity_check"]
+            : []),
         ].sort(),
       );
       const serialized = JSON.stringify({ ...fields, userId: undefined });
@@ -1386,6 +1392,211 @@ describe("recovery status analytics", () => {
         expect(serialized).not.toContain(identifier);
     },
   );
+
+  describe("provider identity check", () => {
+    const expectNothingPrivate = (view: unknown) =>
+      expect(
+        JSON.stringify([
+          view,
+          jest.mocked(phLogger.event).mock.calls,
+          jest.mocked(claimRecoveryViewEvent).mock.calls,
+        ]),
+      ).not.toMatch(/private/i);
+
+    const { metadata } = info;
+    it.each([
+      ["sandbox_id", { sandboxId: "private-workspace" }],
+      ["paused_state", { state: "running" }],
+      ["owner", { metadata: { ...metadata, userID: "private-user" } }],
+      ["cluster", { metadata: { ...metadata, e2bCluster: "private-cluster" } }],
+      ["template", { metadata: { ...metadata, template: "private-template" } }],
+      [
+        "version",
+        { metadata: { ...metadata, sandboxVersion: "private-version" } },
+      ],
+      ["lifecycle", { lifecycle: { autoResume: false, onTimeout: "kill" } }],
+      ["lifecycle", { lifecycle: { onTimeout: "pause" } }],
+      ["metadata", { metadata: { ...metadata, privateHold: "private-hold" } }],
+    ])("names a %s mismatch: %j", async (check, change) => {
+      jest
+        .mocked(Sandbox.getInfo)
+        .mockResolvedValue({ ...info, ...change } as never);
+      const view = await recoveryView("owner");
+      expect(view).toEqual({ status: "support", reference: "CR-7ad19af5" });
+      expect(reported()).toEqual([
+        expect.objectContaining({
+          recovery_view_status: "support",
+          recovery_eligibility_stage: "provider_identity",
+          recovery_provider_identity_check: check,
+        }),
+      ]);
+      expectNothingPrivate(view);
+      expect(Sandbox.list).not.toHaveBeenCalled();
+      expect(offerConsent).not.toHaveBeenCalled();
+    });
+
+    it("names only the first of several mismatches, in evaluation order", async () => {
+      const wrong = {
+        sandboxId: "other",
+        state: "running",
+        metadata: {
+          userID: "other",
+          e2bCluster: "eu",
+          template: "other",
+          sandboxVersion: "v11",
+          preservationHold: "true",
+        },
+        lifecycle: { autoResume: false, onTimeout: "kill" },
+      };
+      jest.mocked(Sandbox.getInfo).mockResolvedValue(wrong as never);
+      // Correct each reported mismatch in turn to reveal the next one.
+      const corrections: [string, () => void][] = [
+        ["sandbox_id", () => (wrong.sandboxId = info.sandboxId)],
+        ["paused_state", () => (wrong.state = info.state)],
+        ["owner", () => (wrong.metadata.userID = metadata.userID)],
+        ["cluster", () => (wrong.metadata.e2bCluster = metadata.e2bCluster)],
+        ["template", () => (wrong.metadata.template = metadata.template)],
+        [
+          "version",
+          () => (wrong.metadata.sandboxVersion = metadata.sandboxVersion),
+        ],
+        ["lifecycle", () => (wrong.lifecycle = info.lifecycle)],
+        ["metadata", () => {}],
+      ];
+      for (const [, correct] of corrections) {
+        await recoveryView("owner");
+        correct();
+      }
+      expect(
+        reported().map((fields) => fields?.recovery_provider_identity_check),
+      ).toEqual(corrections.map(([check]) => check));
+    });
+
+    it.each([
+      ["waiting", new DOMException("private-timeout", "TimeoutError")],
+      ["support", new NotFoundError("private-provider-text")],
+    ])(
+      "separates a failed lookup from a mismatch while staying %s",
+      async (status, error) => {
+        jest.mocked(Sandbox.getInfo).mockRejectedValueOnce(error);
+        const view = await recoveryView("owner");
+        expect(view).toEqual({ status, reference: "CR-7ad19af5" });
+        expect(reported()).toEqual([
+          expect.objectContaining({
+            recovery_view_status: status,
+            recovery_eligibility_stage: "provider_identity",
+            recovery_provider_identity_check: "lookup",
+          }),
+        ]);
+        expectNothingPrivate(view);
+      },
+    );
+
+    it("names routing when the region becomes unavailable before the lookup", async () => {
+      const { "us-east-1": manifest } = JSON.parse(
+        process.env.CLOUD_DISK_RECOVERY_TARGETS!,
+      );
+      process.env.E2B_EU_API_KEY = "synthetic-key";
+      delete process.env.E2B_EU_DOMAIN;
+      delete process.env.E2B_EU_TEMPLATE;
+      process.env.CLOUD_DISK_RECOVERY_TARGETS = JSON.stringify({
+        "eu-central-1": { ...manifest, expectedDomain: "e2b-juliett.dev" },
+      });
+      jest
+        .mocked(readFailures)
+        .mockResolvedValue({ ...target, region: "eu-central-1" });
+      // The last read before provider identity.
+      jest.mocked(listActiveSubagentsForUser).mockImplementation(async () => {
+        delete process.env.E2B_EU_API_KEY;
+        return { runs: [], hasMore: false };
+      });
+      expect(await recoveryView("owner")).toEqual({
+        status: "support",
+        reference: "CR-7ad19af5",
+      });
+      expect(reported()).toEqual([
+        expect.objectContaining({
+          recovery_eligibility_stage: "provider_identity",
+          recovery_provider_identity_check: "routing",
+        }),
+      ]);
+      expect(Sandbox.getInfo).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        "an inventory refusal",
+        () =>
+          jest.mocked(Sandbox.list).mockReturnValue({
+            hasNext: false,
+            nextItems: async () => [info, { ...info, sandboxId: "other" }],
+          } as never),
+        {
+          recovery_view_status: "support",
+          recovery_view_reason: "ineligible",
+          recovery_eligibility_stage: "provider_inventory",
+          recovery_failure_reason: "other",
+        },
+      ],
+      [
+        "an offer",
+        () => {},
+        { recovery_view_status: "offered", recovery_failure_reason: "other" },
+      ],
+    ])(
+      "is absent from %s, whose deduplication state is unchanged",
+      async (_label, arrange, state) => {
+        arrange();
+        await recoveryView("owner");
+        expect(reported()).toHaveLength(1);
+        expect(reported()[0]).not.toHaveProperty(
+          "recovery_provider_identity_check",
+        );
+        expect(claimRecoveryViewEvent).toHaveBeenCalledWith(
+          "owner",
+          JSON.stringify(state),
+        );
+      },
+    );
+
+    it("stays out of consent errors and the worker outcome, which still fail closed", async () => {
+      jest
+        .mocked(Sandbox.getInfo)
+        .mockResolvedValue({ ...info, state: "running" } as never);
+      jest.mocked(readConsent).mockResolvedValue(consent);
+      const refusal = await confirmRecovery(
+        "owner",
+        token,
+        true,
+        "org-owner",
+      ).catch((error) => error);
+      expect(refusal).toBeInstanceOf(RecoveryUnavailable);
+      expect(refusal.message).toBe("");
+      expect(Object.keys(refusal)).toEqual([]);
+      expect(decideConsent).not.toHaveBeenCalled();
+
+      jest
+        .mocked(readConsent)
+        .mockResolvedValue({ ...consent, status: "confirmed" });
+      await expect(
+        executeCustomerRecovery("owner", token, "us-east-1"),
+      ).rejects.toThrow("Recovery requires support reconciliation");
+      expect(recoverE2BDiskOnly).not.toHaveBeenCalled();
+      expect(failConsent).toHaveBeenCalledWith("owner", token);
+      expect(jest.mocked(phLogger.event).mock.calls).toEqual([
+        [
+          "cloud_workspace_customer_recovery_completed",
+          {
+            userId: "owner",
+            outcome: "support_required",
+            recovery_failure_reason: "other",
+            recovery_stage: "provider_identity",
+            recovery_reason: "ineligible",
+          },
+        ],
+      ]);
+    });
+  });
 
   it("labels an existing offer with the refusal that now permits it", async () => {
     // The consent still holds the ordinary failures it was issued for.
