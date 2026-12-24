@@ -475,6 +475,25 @@ test("on touch, one typed space adds the suggestion for editing without sending"
   expect(send).not.toHaveBeenCalled();
 });
 
+// Japanese and Chinese keyboards insert U+3000 for the Space key.
+test("on touch, a full-width space adds the suggestion", async () => {
+  const textarea = await setup({ acceptKey: "space" });
+  typeSpace(textarea, { target: { value: "\u3000" }, data: "\u3000" });
+  expect(textarea).toHaveValue(suggestions[0]);
+  expect(send).not.toHaveBeenCalled();
+});
+
+test("a full-width space stays literal while an IME is composing", async () => {
+  const textarea = await setup({ acceptKey: "space" });
+  typeSpace(textarea, {
+    target: { value: "\u3000" },
+    data: "\u3000",
+    isComposing: true,
+  });
+  expect(textarea).toHaveValue("\u3000");
+  expect(send).not.toHaveBeenCalled();
+});
+
 test.each([
   ["a desktop", "tab", {}],
   ["a pasted", "space", { inputType: "insertFromPaste" }],

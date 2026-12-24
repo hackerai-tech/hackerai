@@ -390,11 +390,14 @@ export function ChatInputTextarea({
             // Software keyboards can report keyCode 229 for every key.
             // Check the insertion itself so paste and IME stay literal.
             const inserted = e.nativeEvent as Partial<InputEvent>;
+            // Japanese and Chinese keyboards insert U+3000 for the Space key.
+            const typedSpace =
+              e.target.value === " " || e.target.value === "\u3000";
             if (
               predictionAcceptKey === "space" &&
               activePrediction &&
               getInput() === "" &&
-              e.target.value === " " &&
+              typedSpace &&
               inserted.inputType === "insertText" &&
               !inserted.isComposing &&
               acceptPrediction()
