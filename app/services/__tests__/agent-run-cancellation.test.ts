@@ -351,36 +351,43 @@ describe("Agent cloud cancellation recovery", () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  it("records that a Stop during sign-out never started delivery", async () => {
+  it("counts a same-turn Retry during sign-out only for the shared delivery", async () => {
     // Signing out is permanent for a page, so keep it out of the shared module.
-    let rejected: Promise<unknown> | undefined;
-    let receiptOf: ((error: unknown) => unknown) | undefined;
-    jest.isolateModules(() => {
-      const intent =
-        require("@/lib/utils/sign-out-intent") as typeof import("@/lib/utils/sign-out-intent");
-      const service =
-        require("../agent-run-cancellation") as typeof import("../agent-run-cancellation");
-      receiptOf = (
-        require("@/lib/agent-cancellation-response") as typeof import("@/lib/agent-cancellation-response")
-      ).getCancellationDeliveryReceipt;
-      intent.markSigningOut();
-      rejected = service
-        .cancelAgentRunWithRetry("late-chat", "late-run")
-        .catch((error: unknown) => error);
+    await jest.isolateModulesAsync(async () => {
+      const { markSigningOut } = await import("@/lib/utils/sign-out-intent");
+      const { cancelAgentRunWithRetry: cancel } =
+        await import("../agent-run-cancellation");
+      const { getCancellationDeliveryReceipt: receiptOf } =
+        await import("@/lib/agent-cancellation-response");
+      markSigningOut();
+      const stop = cancel("late-chat", "late-run");
+      const retry = cancel("late-chat", "late-run");
+      expect(retry).toBe(stop);
+      const error = await stop.catch((reason: unknown) => reason);
+      expect((error as Error).message).toBe(
+        "Agent cancellation aborted due to sign-out",
+      );
+      const expected = {
+        cancellation_delivery_diagnostic_version: 1,
+        cancellation_delivery_end: "sign_out",
+        cancellation_delivery_phase: "not_started",
+        cancellation_delivery_last_outcome: "none",
+        cancellation_delivery_request_count: 0,
+      };
+      expect(receiptOf(error)).toEqual({
+        ...expected,
+        cancellation_delivery_coalesced: true,
+      });
+
+      const next = cancel("late-chat", "late-run");
+      expect(next).not.toBe(stop);
+      const nextError = await next.catch((reason: unknown) => reason);
+      expect(receiptOf(nextError)).toEqual({
+        ...expected,
+        cancellation_delivery_coalesced: false,
+      });
+      expect(fetch).not.toHaveBeenCalled();
     });
-    const error = await rejected;
-    expect((error as Error).message).toBe(
-      "Agent cancellation aborted due to sign-out",
-    );
-    expect(receiptOf!(error)).toEqual({
-      cancellation_delivery_diagnostic_version: 1,
-      cancellation_delivery_end: "sign_out",
-      cancellation_delivery_phase: "not_started",
-      cancellation_delivery_last_outcome: "none",
-      cancellation_delivery_request_count: 0,
-      cancellation_delivery_coalesced: false,
-    });
-    expect(fetch).not.toHaveBeenCalled();
   });
 
   it("stops retrying after the 15-minute maximum retry window", async () => {

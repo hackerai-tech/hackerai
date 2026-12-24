@@ -2,6 +2,7 @@ import {
   recordCancellationDelivery,
   recordCancellationResponse,
   type CancellationDeliveryProgress,
+  type CancellationDeliveryReceipt,
 } from "@/lib/agent-cancellation-response";
 import { AGENT_CANCEL_ENDPOINT } from "@/lib/api/agent-endpoints";
 import { isSigningOut, onSignOut } from "@/lib/utils/sign-out-intent";
@@ -96,22 +97,29 @@ function waitToRetry(
   });
 }
 
+type DeliveryState = CancellationDeliveryProgress & {
+  rejection?: {
+    error: Error;
+    end: CancellationDeliveryReceipt["cancellation_delivery_end"];
+  };
+};
+
 async function deliverCancellation(
   chatId: string,
   runId: string,
-  progress: CancellationDeliveryProgress,
+  progress: DeliveryState,
   onRetry?: () => void,
 ): Promise<AgentRunCancellationResult> {
   const signedOut = () => {
     const error = new CancellationRejected(
       "Agent cancellation aborted due to sign-out",
     );
-    recordCancellationDelivery(error, "sign_out", progress);
+    progress.rejection = { error, end: "sign_out" };
     return error;
   };
   const expired = () => {
     const error = new Error("Agent cancellation retry window exceeded");
-    recordCancellationDelivery(error, "retry_window_expired", progress);
+    progress.rejection = { error, end: "retry_window_expired" };
     return error;
   };
   if (isSigningOut()) throw signedOut();
@@ -269,7 +277,7 @@ export function cancelAgentRunWithRetry(
     existing.progress.coalesced = true;
     return existing.delivery;
   }
-  const progress: CancellationDeliveryProgress = {
+  const progress: DeliveryState = {
     phase: "not_started",
     lastOutcome: "none",
     requestCount: 0,
@@ -282,6 +290,10 @@ export function cancelAgentRunWithRetry(
     onRetry,
   ).finally(() => {
     if (pending.get(key)?.delivery === delivery) pending.delete(key);
+    // A caller can still join after rejection until this entry is removed.
+    const { rejection } = progress;
+    if (rejection)
+      recordCancellationDelivery(rejection.error, rejection.end, progress);
   });
   pending.set(key, { delivery, progress });
   return delivery;
