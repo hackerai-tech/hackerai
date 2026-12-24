@@ -1959,4 +1959,42 @@ describe("raw HTTP and curl", () => {
       "GET / HTTP/1.1\nHost: app.example.test\nX-Empty: \nX-Tab: a\tb\n\n",
     );
   });
+
+  it("preserves earlier kept-redacted prefix when restoring a later low-confidence secret in the same field", () => {
+    const opaque = "AbCdEfGh12345678IjKlMnOp90QrStUv";
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sigValue123";
+    const report: BountyReport = {
+      ...draftsIdor(),
+      impact: `prefix ${jwt} middle ${opaque} suffix`,
+    };
+    const secrets = findBountyReportSecrets(report);
+    const low = secrets.find((s) => s.kind === "high_entropy");
+    expect(low).toBeDefined();
+    const markdown = renderBountyReportMarkdown(report, { [low!.id]: "keep" });
+    expect(markdown).toContain(
+      `prefix &lt;REDACTED_JWT_1&gt; middle ${opaque} suffix`,
+    );
+    expect(markdown).not.toContain(jwt);
+  });
+
+  it("still redacts header-embedded Authorization credentials when scanning fields", () => {
+    const base = draftsIdor();
+    const token = "embedded_hdr_secret_99123";
+    const markdown = renderBountyReportMarkdown({
+      ...base,
+      steps: [
+        {
+          ...base.steps[0],
+          response: {
+            ...base.steps[0].response!,
+            headers: [
+              ...base.steps[0].response!.headers,
+              ["X-Note", `Authorization: Bearer ${token}`],
+            ],
+          },
+        },
+      ],
+    });
+    expect(markdown).not.toContain(token);
+  });
 });
