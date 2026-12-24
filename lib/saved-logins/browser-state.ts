@@ -215,9 +215,22 @@ const MAX_JSON_PARSE_DEPTH = 6;
 const JSON_CANDIDATE = /^\s*[[{"]/;
 const MIN_SECRET_LENGTH = 4;
 
+// Literal sentinel strings that appear when an app clears or flags a storage
+// key (e.g. localStorage.setItem("token", "null"), auth: "true"); never mask
+// these globally even under a secret key name.
+const SENTINEL_NON_SECRETS = new Set([
+  "empty",
+  "false",
+  "none",
+  "null",
+  "true",
+  "undefined",
+]);
+
 // Ordinary words that appear in app state and tool results; never mask them
-// globally even if stored under a credential-like key.
+// when there is no explicit credential key or HttpOnly cookie context.
 const NON_SECRET_WORDS = new Set([
+  ...SENTINEL_NON_SECRETS,
   "active",
   "admin",
   "anonymous",
@@ -230,12 +243,10 @@ const NON_SECRET_WORDS = new Set([
   "default",
   "digest",
   "disabled",
-  "empty",
   "enabled",
   "error",
   "expired",
   "failed",
-  "false",
   "guest",
   "inactive",
   "invalid",
@@ -244,8 +255,6 @@ const NON_SECRET_WORDS = new Set([
   "logged_out",
   "member",
   "missing",
-  "none",
-  "null",
   "open",
   "owner",
   "paid",
@@ -258,8 +267,6 @@ const NON_SECRET_WORDS = new Set([
   "success",
   "system",
   "token",
-  "true",
-  "undefined",
   "unknown",
   "unpaid",
   "user",
@@ -485,11 +492,13 @@ const isUsableSecret = (
 ): boolean => {
   const trimmed = value.trim();
   if (trimmed.length < MIN_SECRET_LENGTH) return false;
-  if (NON_SECRET_WORDS.has(trimmed.toLowerCase())) return false;
+  const lower = trimmed.toLowerCase();
+  if (SENTINEL_NON_SECRETS.has(lower)) return false;
   if (forceSecret || isSecretKeyName(key)) return true;
   if (parentSecret && key && VALUE_HOLDER_CHILD_KEYS.has(key.toLowerCase())) {
     return true;
   }
+  if (NON_SECRET_WORDS.has(lower)) return false;
   return looksLikeSecretValue(trimmed);
 };
 
@@ -519,6 +528,15 @@ function secretLeaves(
         try {
           const parsed: unknown = JSON.parse(value);
           if (parsed !== null && typeof parsed === "object") {
+            // Keep the raw top-level HttpOnly cookie value as well so cookies
+            // containing non-string JSON payloads (e.g. "[123456789]") stay masked.
+            if (
+              item.forceSecret &&
+              parseDepth === 0 &&
+              isUsableSecret(value, item.key, true, false)
+            ) {
+              into.push(value);
+            }
             pending.push({
               value: parsed,
               key: item.key,

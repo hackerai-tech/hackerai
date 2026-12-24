@@ -441,4 +441,34 @@ describe("values a saved login puts in the redactor", () => {
       "User Alice Smith (USR-42, alice@example.com, 550e8400-e29b-41d4-a716-446655440000) viewed INV-2026-0042 for Acme Corp: status paid, result success, theme dark, Bearer.";
     expect(redactor.redact(normalOutput)).toBe(normalOutput);
   });
+
+  it("masks dictionary words in explicit credential fields and non-string JSON HttpOnly cookies while skipping sentinels", () => {
+    const values = savedLoginValues({
+      cookies: [
+        cookie({ name: "role_cookie", value: "admin", httpOnly: true }),
+        cookie({
+          name: "numeric_json",
+          value: "[123456789]",
+          httpOnly: true,
+        }),
+      ],
+      origins: [
+        {
+          origin: "https://app.example.test",
+          localStorage: [
+            { name: "saved_password", value: "password" },
+            { name: "access_token", value: "null" },
+            { name: "session_flag", value: "true" },
+          ],
+          sessionStorage: [],
+        },
+      ],
+    });
+
+    expect(values).toEqual(
+      expect.arrayContaining(["admin", "[123456789]", "password"]),
+    );
+    expect(values).not.toContain("null");
+    expect(values).not.toContain("true");
+  });
 });
