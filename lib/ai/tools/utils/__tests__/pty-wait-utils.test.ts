@@ -2,6 +2,7 @@ import {
   capOutput,
   peekExited,
   stripAnsi,
+  stripTerminalControls,
   waitForOutput,
 } from "../pty-wait-utils";
 import type { PtySession } from "../pty-session-manager";
@@ -212,6 +213,12 @@ describe("pty-wait-utils", () => {
     ["a title cut off at the end of the excerpt", "ok\n\x1b]0;tit", "ok\n"],
     ["a color cut off at the end of the excerpt", "ok\x1b[3", "ok"],
     ["a lone trailing ESC", "ok\x1b", "ok"],
+  ])("strips %s without leaking control text", (_label, input, expected) => {
+    expect(stripAnsi(input)).toBe(expected);
+    expect(stripTerminalControls(input)).toBe(expected);
+  });
+
+  it.each([
     ["an inline image", "ok\x1bPq#0;2;0;0;0~~@@\n-vv\x1b\\red", "okred"],
     [
       "a chunked image",
@@ -228,8 +235,19 @@ describe("pty-wait-utils", () => {
       "okred",
     ],
     ["an image cut off at the end of the excerpt", "ok\n\x1b_Gm=1;QUJ", "ok\n"],
-  ])("strips %s without leaking control text", (_label, input, expected) => {
-    expect(stripAnsi(input)).toBe(expected);
+    // Output after the string must survive.
+    [
+      "a string ended by U+009C",
+      "\x1bPq~~\u009cline1\nline2\x1b\\",
+      "line1\nline2",
+    ],
+    [
+      "an unterminated string",
+      "\x1bPq~~\noutput \x1b[31mred",
+      "q~~\noutput red",
+    ],
+  ])("drops %s from output the agent reads", (_label, input, expected) => {
+    expect(stripTerminalControls(input)).toBe(expected);
   });
 
   it("keeps printed text that only resembles terminal controls", () => {
@@ -240,10 +258,6 @@ describe("pty-wait-utils", () => {
     // An unterminated title must not hide later lines of command output.
     expect(stripAnsi("\x1b]0;title\ncommand output")).toBe(
       "0;title\ncommand output",
-    );
-    // Neither must an unterminated device string.
-    expect(stripAnsi("\x1bPq~~\ncommand output \x1b[31mred\x1b[0m")).toBe(
-      "q~~\ncommand output red",
     );
   });
 

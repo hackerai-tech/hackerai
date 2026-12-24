@@ -17,6 +17,7 @@ import {
   waitForOutput,
   capOutput,
   stripAnsi,
+  stripTerminalControls,
   peekExited,
   terminalExitFields,
   TERMINAL_OUTCOME_UNKNOWN_ERROR,
@@ -579,7 +580,9 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           buildPtyParserLogContext(session.sessionId),
           context.redactSavedLoginText,
         );
-        const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
+        const decodedDelta = stripTerminalControls(
+          new TextDecoder().decode(delta),
+        );
         return {
           result: {
             output: capOutput(
@@ -626,7 +629,9 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           context.redactSavedLoginText,
         );
         const exited = alreadyExited ?? (await peekExited(session));
-        const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
+        const decodedDelta = stripTerminalControls(
+          new TextDecoder().decode(delta),
+        );
         const out: Record<string, unknown> = {
           output: capOutput(
             context.redactSavedLoginText
@@ -654,7 +659,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         const redactedRaw = context.redactSavedLoginText
           ? context.redactSavedLoginText(rawText)
           : rawText;
-        const strippedRaw = stripAnsi(redactedRaw);
+        const strippedRaw = stripTerminalControls(redactedRaw);
         const persistedRaw = formatPersistedRawSnapshot(redactedRaw);
         return {
           result: {
@@ -798,7 +803,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
                 exitReason: record.exitReason,
                 sandboxInstance: record.sandboxInstance,
                 updatedAt: record.updatedAt,
-                output: capOutput(stripAnsi(record.output)),
+                output: capOutput(stripTerminalControls(record.output)),
                 outputTruncated: record.outputTruncated,
                 ...(record.outputIncomplete && {
                   outputIncomplete: true as const,

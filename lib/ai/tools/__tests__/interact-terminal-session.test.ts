@@ -1000,6 +1000,49 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     );
   });
 
+  // Hiding device strings from the reviewer would also hide a large image that
+  // must send the decision to the user, or a prompt the string never closed.
+  test.each([
+    ["a large image", `\x1bPq${"~".repeat(9_000)}\x1b\\Proceed? [y/N] `, false],
+    ["an unclosed string", "\x1bPq~~user@host:/w$ ", true],
+  ])(
+    "keeps %s in the approval check but out of the agent's output",
+    async (_label, output, outputComplete) => {
+      const handle = makeFakeHandle();
+      const requestToolApproval = jest.fn(async () => ({
+        approved: true as const,
+        approvalId: "approval-1",
+        sandboxIdentity: "e2b" as const,
+      }));
+      const { context } = makeContext({
+        sandbox: makeFakeE2BSandbox(),
+        requestToolApproval,
+      });
+      const sessionId = await createSession(context, handle);
+      requestToolApproval.mockClear();
+      handle.emit(new TextEncoder().encode(output));
+      const tool = createInteractTerminalSession(context);
+      const viewed = (await runTool(tool, {
+        action: "view",
+        session: sessionId,
+      })) as { result: { output: string } };
+      expect(viewed.result.output).not.toContain("q~~");
+
+      await runTool(tool, { action: "send", session: sessionId, input: "y\n" });
+      expect(requestToolApproval).toHaveBeenCalledWith(
+        expect.objectContaining({
+          autoReviewContext: expect.objectContaining({
+            recentOutput: output
+              .replace("\x1bP", "")
+              .replace("\x1b\\", "")
+              .slice(-6_000),
+            outputComplete,
+          }),
+        }),
+      );
+    },
+  );
+
   test("does not send automatically reviewed input if terminal state changes during review", async () => {
     const e2b = makeFakeE2BSandbox();
     const handle = makeFakeHandle();

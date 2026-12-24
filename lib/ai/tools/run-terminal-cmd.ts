@@ -77,7 +77,7 @@ import {
 import {
   waitForOutput,
   capOutput,
-  stripAnsi,
+  stripTerminalControls,
   peekExited,
   terminalExitFields,
   TERMINAL_OUTCOME_UNKNOWN_ERROR,
@@ -699,7 +699,9 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           // `interact_terminal_session send` against a dead session. Read it
           // after the checkpoint, during which the outcome may be lost.
           const exited = await peekExited(session);
-          const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
+          const decodedDelta = stripTerminalControls(
+            new TextDecoder().decode(delta),
+          );
           return {
             result: {
               ...recoveryFields(session),
