@@ -1003,11 +1003,16 @@ describe("interact_terminal_session — PTY action dispatch", () => {
   // Hiding device strings from the reviewer would also hide a large image that
   // must send the decision to the user, or a prompt the string never closed.
   test.each([
-    ["a large image", `\x1bPq${"~".repeat(9_000)}\x1b\\Proceed? [y/N] `, false],
-    ["an unclosed string", "\x1bPq~~user@host:/w$ ", true],
+    [
+      "a large image",
+      `\x1bPq${"~".repeat(9_000)}\x1b\\Proceed? [y/N] `,
+      "Proceed? [y/N] ",
+      false,
+    ],
+    ["an unclosed string", "\x1bPq~~user@host:/w$ ", "", true],
   ])(
     "keeps %s in the approval check but out of the agent's output",
-    async (_label, output, outputComplete) => {
+    async (_label, output, agentOutput, outputComplete) => {
       const handle = makeFakeHandle();
       const requestToolApproval = jest.fn(async () => ({
         approved: true as const,
@@ -1026,7 +1031,7 @@ describe("interact_terminal_session — PTY action dispatch", () => {
         action: "view",
         session: sessionId,
       })) as { result: { output: string } };
-      expect(viewed.result.output).not.toContain("q~~");
+      expect(viewed.result.output).toBe(agentOutput);
 
       await runTool(tool, { action: "send", session: sessionId, input: "y\n" });
       expect(requestToolApproval).toHaveBeenCalledWith(
