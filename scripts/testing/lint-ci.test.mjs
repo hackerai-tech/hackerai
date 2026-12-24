@@ -119,3 +119,44 @@ test("shared runtime PR edits lint only changed files while config changes still
   f.commit();
   assert.equal(f.run(next).status, 1);
 });
+
+test("multithreaded cached full lint matches violations and reuses .eslintcache on warm runs", async (t) => {
+  const { existsSync } = await import("node:fs");
+  const { lintConcurrency } = await import("./lint-ci.mjs");
+  assert.equal(lintConcurrency(50, 8), "off");
+  assert.equal(lintConcurrency(51, 8), 4);
+  assert.equal(lintConcurrency(51, 2), 2);
+
+  const f = fixture(t);
+  for (let i = 0; i < 55; i++) {
+    f.put(`lib/file-${i}.js`, `export const n${i} = ${i};\n`);
+  }
+  const base = f.commit();
+  const runCached = () =>
+    spawnSync(process.execPath, [script], {
+      cwd: f.root,
+      env: {
+        ...cleanEnv,
+        GITHUB_EVENT_NAME: "push",
+        CI_BASE_SHA: base,
+        CI_ESLINT_CACHE: "1",
+      },
+      encoding: "utf8",
+    });
+
+  const first = runCached();
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stdout, /Linted 56 source files/);
+  assert.equal(existsSync(join(f.root, ".eslintcache")), true);
+
+  const warm = runCached();
+  assert.equal(warm.status, 0, warm.stderr);
+  assert.match(warm.stdout, /Linted 56 source files/);
+
+  // Content strategy catches an edit even if cache already exists.
+  f.put("lib/file-10.js", "debugger;\n");
+  f.commit();
+  const broken = runCached();
+  assert.equal(broken.status, 1);
+  assert.match(broken.stdout, /no-debugger/);
+});

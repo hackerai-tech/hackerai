@@ -154,7 +154,19 @@ test("components, hooks, snapshots, scripts, and inert README/doc assets avoid u
   assert.equal(testOnly.lint, true);
   assert.equal(testOnly.lintFull, false);
   assert.deepEqual(testOnly.integrations, ["redis"]);
+  assert.deepEqual(testOnly.tooling, []);
   assert.deepEqual(testOnly.languages, []);
+
+  const triggerRuntimeDep = selectPlan(["lib/chat/consume-agent-ui-stream.ts"]);
+  assert.deepEqual(triggerRuntimeDep.tooling, ["trigger-runtime"]);
+  assert.equal(planOutputs(triggerRuntimeDep).tooling_needs_node, "true");
+
+  const desktopOnly = selectPlan(["scripts/desktop-qa/qa.mjs"]);
+  assert.deepEqual(desktopOnly.tooling, ["desktop"]);
+  assert.equal(planOutputs(desktopOnly).tooling_needs_node, "false");
+  assert.deepEqual(JSON.parse(planOutputs(desktopOnly).integration_matrix), [
+    "docker",
+  ]);
 
   const withProd = selectPlan([
     "lib/sandbox/__tests__/cloud-workspace-files.test.ts",
@@ -284,7 +296,11 @@ test("main and nightly retain full coverage; manual runs retain the complete PR 
   }
   assert.deepEqual(
     JSON.parse(planOutputs(planForEvent({ GITHUB_EVENT_NAME: "push" })).shards),
-    [1],
+    [1, 2, 3, 4],
+  );
+  assert.equal(
+    planOutputs(planForEvent({ GITHUB_EVENT_NAME: "push" })).shard_count,
+    "4",
   );
   assert.deepEqual(JSON.parse(planOutputs(all).shards), [1, 2, 3, 4]);
   assert.throws(() => jestArgs({ mode: "related", shard: "1/4", paths: [] }));
@@ -362,4 +378,82 @@ test("workflow fetch-depth expressions use truthy string '0' instead of falsy nu
   );
   assert.doesNotMatch(workflow, /fetch-depth:.*&&\s*0\s*\|\|/);
   assert.match(workflow, /fetch-depth:.*&&\s*'0'\s*\|\|\s*'1'/);
+});
+
+test("BalancedTestSequencer partitions every test losslessly, deterministically, and balances heavy suites", async () => {
+  const { createRequire } = await import("node:module");
+  const Sequencer = createRequire(import.meta.url)("./jest-sequencer.cjs");
+  const sizes = new Map([
+    [
+      "lib/ai/tools/utils/__tests__/browser-saved-login-program.test.ts",
+      50_000,
+    ],
+    ["lib/ai/tools/utils/__tests__/browser-wrapper-receipt.test.ts", 45_000],
+    ["app/services/__tests__/desktop-sandbox-bridge.test.ts", 674_000],
+    ["app/components/__tests__/ChatInput.integration.test.tsx", 195_000],
+    ["lib/fast-a.test.ts", 4_000],
+    ["lib/fast-b.test.ts", 4_000],
+    ["lib/fast-c.test.ts", 4_000],
+    ["lib/fast-d.test.ts", 4_000],
+    ["lib/large-fast.test.ts", 250_000],
+  ]);
+  const makeTests = (paths) =>
+    paths.map((rel) => ({
+      path: join(root, rel),
+      context: {
+        config: {
+          rootDir: root,
+          cache: false,
+          cacheDirectory: tmpdir(),
+          id: "t",
+        },
+        hasteFS: {
+          getSize: (p) => sizes.get(p.slice(root.length + 1)) ?? 1_000,
+        },
+      },
+    }));
+  const paths = [...sizes.keys()];
+  const forward = makeTests(paths);
+  const reversed = makeTests([...paths].reverse());
+
+  const seen = new Set();
+  const shardTops = [];
+  for (let shardIndex = 1; shardIndex <= 4; shardIndex++) {
+    const a = Sequencer.partitionShard(forward, { shardIndex, shardCount: 4 });
+    const b = Sequencer.partitionShard(reversed, { shardIndex, shardCount: 4 });
+    assert.deepEqual(
+      a.map((t) => t.path),
+      b.map((t) => t.path),
+      `shard ${shardIndex} must be input-order independent`,
+    );
+    shardTops.push(a[0].path.slice(root.length + 1));
+    for (const t of a) {
+      assert.equal(seen.has(t.path), false, `duplicate test ${t.path}`);
+      seen.add(t.path);
+    }
+  }
+  assert.equal(seen.size, paths.length);
+  // Top 4 heaviest suites must land on 4 distinct shards.
+  assert.deepEqual(
+    new Set(shardTops),
+    new Set([
+      "lib/ai/tools/utils/__tests__/browser-saved-login-program.test.ts",
+      "lib/ai/tools/utils/__tests__/browser-wrapper-receipt.test.ts",
+      "app/services/__tests__/desktop-sandbox-bridge.test.ts",
+      "app/components/__tests__/ChatInput.integration.test.tsx",
+    ]),
+  );
+
+  // Cold sort places medium-sized heavy suites ahead of larger fast suites.
+  const seq = new Sequencer();
+  const sorted = seq.sort(reversed).map((t) => t.path.slice(root.length + 1));
+  assert.equal(
+    sorted[0],
+    "lib/ai/tools/utils/__tests__/browser-saved-login-program.test.ts",
+  );
+  assert.ok(
+    sorted.indexOf(
+      "lib/ai/tools/utils/__tests__/browser-wrapper-receipt.test.ts",
+    ) < sorted.indexOf("lib/large-fast.test.ts"),
+  );
 });

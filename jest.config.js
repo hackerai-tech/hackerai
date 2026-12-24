@@ -12,6 +12,7 @@ const customJestConfig = {
   // the shared host. CI also uses two workers; focused runs can use --runInBand.
   maxWorkers: 2,
   workerIdleMemoryLimit: "1GB",
+  testSequencer: "<rootDir>/scripts/testing/jest-sequencer.cjs",
   testEnvironment: "jest-environment-jsdom",
   moduleNameMapper: {
     // Exercise the real Markdown parser with Jest's CommonJS runtime.

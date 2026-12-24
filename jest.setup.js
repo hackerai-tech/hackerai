@@ -1,7 +1,10 @@
-// Learn more: https://github.com/testing-library/jest-dom
-import "@testing-library/jest-dom";
 import { TextDecoder, TextEncoder } from "util";
 import { ReadableStream, TransformStream } from "stream/web";
+
+// Learn more: https://github.com/testing-library/jest-dom
+if (typeof window !== "undefined") {
+  require("@testing-library/jest-dom");
+}
 
 // Mock environment variables
 process.env.NEXT_PUBLIC_CONVEX_URL = "https://test.convex.cloud";
