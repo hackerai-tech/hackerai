@@ -4,6 +4,7 @@ import type Stripe from "stripe";
 import { checkoutRecoveryRequest } from "../checkout-recovery";
 import { buildCheckoutRecoveryEmail } from "../../checkout-recovery-mail";
 
+const EXPIRES_AT = 1_790_000_000;
 const expired = (overrides: Partial<Stripe.Checkout.Session> = {}) =>
   ({
     id: "cs_test_1",
@@ -11,6 +12,7 @@ const expired = (overrides: Partial<Stripe.Checkout.Session> = {}) =>
     status: "expired",
     payment_status: "unpaid",
     customer: "cus_1",
+    expires_at: EXPIRES_AT,
     success_url: "https://preview.example.test/c/chat_1?refresh=entitlements",
     consent: { promotions: "opt_in", terms_of_service: null },
     consent_collection: {
@@ -28,7 +30,7 @@ const expired = (overrides: Partial<Stripe.Checkout.Session> = {}) =>
 
 describe("checkoutRecoveryRequest", () => {
   it("links the reminder to the deployment that created the session", () => {
-    expect(checkoutRecoveryRequest(expired())).toEqual({
+    expect(checkoutRecoveryRequest(expired(), EXPIRES_AT)).toEqual({
       sessionId: "cs_test_1",
       userId: "user_1",
       customerId: "cus_1",
@@ -62,8 +64,28 @@ describe("checkoutRecoveryRequest", () => {
     expect(
       checkoutRecoveryRequest(
         expired(overrides as Partial<Stripe.Checkout.Session>),
+        EXPIRES_AT,
       ),
     ).toBeNull();
+  });
+
+  it("does not remind about a checkout closed early, but keeps its promotions decline", () => {
+    const closedAt = EXPIRES_AT - 60;
+    for (const consent of [null, { promotions: "opt_in" }])
+      expect(
+        checkoutRecoveryRequest(
+          expired({ consent } as Partial<Stripe.Checkout.Session>),
+          closedAt,
+        ),
+      ).toBeNull();
+    expect(
+      checkoutRecoveryRequest(
+        expired({
+          consent: { promotions: "opt_out" },
+        } as Partial<Stripe.Checkout.Session>),
+        closedAt,
+      ),
+    ).toMatchObject({ userId: "user_1", promotionsConsent: "opt_out" });
   });
 });
 
