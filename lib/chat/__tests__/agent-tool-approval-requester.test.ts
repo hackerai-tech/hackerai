@@ -1223,6 +1223,55 @@ describe("host command guard approvals", () => {
     },
   );
 
+  it.each(["ask_approval", "auto_review", "full_access"] as const)(
+    "marks %s host checks as one-time even if an older client requests reuse",
+    async (agentPermissionMode) => {
+      const persistTargetGrant = jest.fn(async () => undefined);
+      const { requestHostCommandApproval, requestToolApproval } =
+        buildAgentApprovalRequesters(
+          requesterOptions({ agentPermissionMode, persistTargetGrant }),
+        );
+      const plain = {
+        ...request,
+        target: "printf example",
+        prefixRule: ["printf"],
+      };
+      const grant = deriveAgentApprovalTargetGrant(plain);
+      if (!grant) throw new Error("Expected a reusable terminal grant");
+
+      const guarded = track(
+        requestHostCommandApproval!({
+          ...plain,
+          hostCommandGuard: "Safety check: synthetic fixture.",
+        }),
+      );
+      await flush();
+      expect(pendingRequest().isHostSafetyCheck).toBe(true);
+      mockSessionWaits[0].resolve({
+        ok: true,
+        output: signAgentToolApprovalInput(
+          {
+            ...signedDecision(pendingApprovalId(), "approve"),
+            grant: "target_prefix",
+            targetPrefix: grant.targetPrefix,
+            targetKind: grant.kind,
+          },
+          { secret: SECRET },
+        ),
+      });
+      await flush();
+      expect(guarded.value).toMatchObject({ approved: true });
+      expect(persistTargetGrant).not.toHaveBeenCalled();
+
+      if (requestToolApproval) {
+        const later = track(requestToolApproval(plain));
+        await flush();
+        expect(slotClaims()).toBe(2);
+        expect(later.settled).toBe(false);
+      }
+    },
+  );
+
   it("asks again for a flagged host command that a saved grant covers", async () => {
     const { requestToolApproval } = buildAgentApprovalRequesters(
       requesterOptions({ agentPermissionMode: "ask_approval" }),

@@ -9,6 +9,7 @@ import {
   computeShellTerminalBlock,
   getTerminalExecutionPhase,
   getTerminalFailureAction,
+  getSessionApprovalTarget,
   getShellDisplayCommand,
   getStreamingTerminalOutput,
   type ShellToolInput,
@@ -212,20 +213,25 @@ export const TerminalToolHandler = memo(function TerminalToolHandler({
           onKeyDown={handleKeyDown}
         />
       );
-    case "approval-requested":
+    case "approval-requested": {
+      const sessionTarget = getSessionApprovalTarget(input);
       return (
         <ToolApprovalControls
           canRequestApproval={canRequestApproval}
           key={toolCallId}
           approvalId={part.approval?.id}
           toolCallId={toolCallId}
-          title="Allow HackerAI to run this terminal command?"
-          target={blockTarget}
+          title={
+            sessionTarget
+              ? "Allow HackerAI to interact with this terminal session?"
+              : "Allow HackerAI to run this terminal command?"
+          }
+          target={sessionTarget ?? blockTarget}
           justification={terminalInput?.justification}
           prefixRule={terminalInput?.prefix_rule}
           detail="Approve to continue, or deny to stop this command."
           kind="terminal"
-          operation="terminal_execute"
+          operation={sessionTarget ? "terminal_interact" : "terminal_execute"}
           autoReview={autoReview}
         >
           {(sendState) => {
@@ -252,6 +258,7 @@ export const TerminalToolHandler = memo(function TerminalToolHandler({
           }}
         </ToolApprovalControls>
       );
+    }
     case "output-available":
       return (
         <ToolBlock

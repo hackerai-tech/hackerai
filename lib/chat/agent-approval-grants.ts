@@ -302,6 +302,19 @@ export const parseStaticCommandArgv = (command: string): string[] | null => {
   return argv;
 };
 
+/**
+ * The exact session action a person approves. The worker's record and the live
+ * approval card both use it, and parseTerminalInteraction reads it back.
+ */
+export const formatTerminalInteraction = (
+  interaction:
+    | { action: "send"; sessionId: string; input: string }
+    | { action: "kill"; sessionId: string },
+): string =>
+  interaction.action === "send"
+    ? `send to ${interaction.sessionId}: ${interaction.input}`
+    : `kill ${interaction.sessionId}`;
+
 const parseTerminalInteraction = (
   target: string,
 ): Pick<

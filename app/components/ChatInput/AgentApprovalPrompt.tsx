@@ -39,6 +39,11 @@ type AgentApprovalPromptProps = {
   request: ActiveAgentToolApprovalRequest;
   /** The composer selector's mode, which applies to the next message. */
   selectedPermissionMode?: AgentPermissionMode;
+  /**
+   * False while the request lacks its server record, which alone says
+   * whether it is a host safety check that the worker approves only once.
+   */
+  canOfferReusableApproval?: boolean;
   hasConnectionError?: boolean;
   onRetryConnection?: () => void;
   onStop: () => void;
@@ -152,6 +157,7 @@ export const getApprovalPurpose = (
 export function AgentApprovalPrompt({
   request,
   selectedPermissionMode,
+  canOfferReusableApproval = true,
   hasConnectionError = false,
   onRetryConnection,
   onStop,
@@ -167,7 +173,11 @@ export function AgentApprovalPrompt({
     session?.sessionId.trim() && session.publicAccessToken.trim(),
   );
   const canSubmit = hasSessionCredentials && !isSending && !isSettled;
-  const targetGrant = deriveAgentApprovalTargetGrant(request);
+  // A host safety check is always approved once; the worker ignores reuse.
+  const targetGrant =
+    canOfferReusableApproval && !request.isHostSafetyCheck
+      ? deriveAgentApprovalTargetGrant(request)
+      : null;
   const reusableApprovalLabel =
     targetGrant?.kind === "terminal_interaction"
       ? "Allow for this run"
