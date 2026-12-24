@@ -298,6 +298,11 @@ import {
   releasePaidDailyFreeAllowanceLease,
 } from "@/lib/api/paid-daily-free-allowance-rescue";
 import {
+  clearAgentContinuationStrikes,
+  isPreModelMonthlyExhaustion,
+  recordAgentContinuationEarlyFailure,
+} from "@/lib/api/agent-continuation-guard";
+import {
   extractErrorDetails,
   getProviderErrorCategory,
   getUserFriendlyProviderError,
@@ -1623,6 +1628,8 @@ export type AgentLongPayload = {
   regenerate?: boolean;
   isNewChat?: boolean;
   limitRescue?: LimitRescueRequest;
+  /** Set by the start route for a guarded paid Continue only. */
+  continuationGuardKey?: string;
   endpoint?: AgentApiEndpoint;
   analyticsRequestContext?: AnalyticsRequestContext;
   genericDelegationEnabled?: boolean;
@@ -1830,6 +1837,7 @@ export const agentLongTask = task({
       regenerate,
       isNewChat,
       limitRescue,
+      continuationGuardKey,
       endpoint: payloadEndpoint,
       analyticsRequestContext,
       genericDelegationEnabled = false,
@@ -2489,6 +2497,16 @@ export const agentLongTask = task({
       });
 
       if (!processedMessages.length) {
+        if (
+          continuationGuardKey &&
+          !messagesForProcessing.length &&
+          !userStopSignal.signal.aborted &&
+          !triggerSignal.aborted
+        )
+          await recordAgentContinuationEarlyFailure(
+            continuationGuardKey,
+            ctx.run.id,
+          );
         throw new ChatSDKError(
           "bad_request:api",
           getEmptyProcessedMessagesCause(messagesForProcessing),
@@ -2827,6 +2845,8 @@ export const agentLongTask = task({
       let rateLimitInfo: RateLimitInfo;
 
       let streamError: unknown;
+      // The pre-model limit error itself, to tell a declined rescue apart.
+      let rateLimitCheckError: unknown;
       let preparationCanceled = false;
       const visionSummaryRecovery = createVisionSummaryRecoveryController({
         available: directGlmVisionEnabled,
@@ -2923,6 +2943,7 @@ export const agentLongTask = task({
                 freeQuotaSubject,
               );
             } catch (error) {
+              rateLimitCheckError = error;
               const rescue = await attemptPaidDailyFreeAllowanceRescue({
                 error,
                 userId,
@@ -7181,6 +7202,19 @@ export const agentLongTask = task({
           ));
       if (terminalStreamError) {
         if (isHandledUserRateLimitError(terminalStreamError)) {
+          if (
+            continuationGuardKey &&
+            !triggerSignal.aborted &&
+            !userStopSignal.signal.aborted &&
+            isPreModelMonthlyExhaustion(
+              terminalStreamError,
+              rateLimitCheckError,
+            )
+          )
+            await recordAgentContinuationEarlyFailure(
+              continuationGuardKey,
+              ctx.run.id,
+            );
           goalUsageExhausted = true;
           await recordAgentLongHandledRateLimitForDashboard(
             terminalStreamError,
@@ -7210,6 +7244,13 @@ export const agentLongTask = task({
         });
       }
 
+      // The run reached the model and settled: the Continue made progress.
+      if (
+        continuationGuardKey &&
+        !preparationCanceled &&
+        !userStopSignal.signal.aborted
+      )
+        await clearAgentContinuationStrikes(continuationGuardKey);
       metadata.set(
         "status",
         preparationCanceled || userStopSignal.signal.aborted

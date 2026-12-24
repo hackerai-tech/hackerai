@@ -78,6 +78,7 @@ const finishedRun = {
   messages: [{ id: "old", role: "user", parts: [] }],
   baseTodos: [{ id: "t" }],
   isAutoContinue: true,
+  continuationGuardKey: "previous-scope",
   approvalSessionId: undefined,
 } as unknown as AgentLongPayload;
 
@@ -145,6 +146,7 @@ describe("server dispatch of queued follow-ups", () => {
         messages: [],
         baseTodos: [],
         isAutoContinue: false,
+        continuationGuardKey: undefined,
         approvalSessionId: undefined,
         selectedModel: "auto",
         sandboxPreference: "e2b",

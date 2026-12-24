@@ -148,6 +148,7 @@ describe("NBR message wire-byte reductions", () => {
               ? { first: jest.fn<any>().mockResolvedValue(ownedChat) }
               : {
                   order: jest.fn<any>(() => ({
+                    filter: jest.fn().mockReturnThis(),
                     paginate: jest.fn<any>().mockResolvedValue({
                       page: [persistedMessage],
                       isDone: true,

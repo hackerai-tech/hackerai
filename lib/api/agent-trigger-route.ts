@@ -82,6 +82,11 @@ import type {
 } from "@/types";
 import { isLimitRescueRequest } from "@/types";
 import { resolveAgentRunSpendCapContinuationModel } from "@/lib/chat/agent-run-spend-cap";
+import {
+  buildAgentContinuationGuardKey,
+  readAgentContinuationPause,
+  rejectPausedAgentContinue,
+} from "@/lib/api/agent-continuation-guard";
 import { HybridSandboxManager } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
 import {
   assertLocalSandboxFallbackAllowed,
@@ -897,6 +902,35 @@ export const createAgentTriggerPost = ({
         selectedModelOverride,
         extraUsageConfig,
       });
+      // Persistence uses the top-level Continue flag to mark hidden turns.
+      // Client message IDs and optional metadata can change on every retry.
+      const continuationGuardKey =
+        existingChat &&
+        subscription !== "free" &&
+        isAutoContinue &&
+        !isAutomaticContinuation &&
+        !localAutoContinue &&
+        !goalRequest &&
+        !limitRescue &&
+        !regenerate &&
+        !requiresManualAgentResume(existingChat.finish_reason) &&
+        !requestMessages.some((message) =>
+          message.parts.some((part) => part?.type === "file"),
+        )
+          ? buildAgentContinuationGuardKey({
+              userId,
+              chatId,
+              chatUpdateTime: existingChat.update_time,
+              subscription,
+              selectedModel: selectedModelOverride,
+              extraUsageConfig,
+            })
+          : undefined;
+      if (continuationGuardKey) {
+        const pausedMs = await readAgentContinuationPause(continuationGuardKey);
+        if (pausedMs > 0)
+          return rejectPausedAgentContinue({ endpoint, remainingMs: pausedMs });
+      }
       let messagesForPersistence =
         stripLocalDesktopSourcePaths(requestMessages);
       let messagesForTrigger = messagesForPersistence;
@@ -1265,6 +1299,8 @@ export const createAgentTriggerPost = ({
         }),
         regenerate,
         limitRescue,
+        // Server-derived only; the worker records early failures against it.
+        ...(continuationGuardKey && { continuationGuardKey }),
         isNewChat,
         endpoint,
         analyticsRequestContext,
