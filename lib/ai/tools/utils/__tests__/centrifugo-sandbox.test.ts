@@ -15248,7 +15248,7 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
-    describe("Windows file upload failures", () => {
+    describe("File upload failures", () => {
       const url =
         "https://storage.example.com/private-key?X-Amz-Signature=secret";
       const refused =
@@ -15539,6 +15539,144 @@ describe("CentrifugoSandbox", () => {
         expect(event).toEqual(expected);
         expect(error).toMatchObject({ exitCode: 35 });
       });
+
+      const curlMissing = "/bin/sh: line 107: curl: command not found";
+      const otherMissing = "/bin/sh: line 9: private-tool: command not found";
+      const missingEvent = { ...curlEvent, platform: "posix", exit_code: 127 };
+
+      it.each([
+        ["bash", `${curlMissing}\n`, "selected_client_not_found"],
+        [
+          "dash",
+          "/bin/sh: 107: curl: not found\n",
+          "selected_client_not_found",
+        ],
+        ["another command", `${otherMissing}\n`, "other_command_not_found"],
+        ["conflicting", `${otherMissing}\n${curlMissing}\n`, "multiple"],
+        [
+          "a missing shell",
+          "zsh:1: no such file or directory: /bin/sh\n",
+          "unclassified",
+        ],
+        ["unknown", `private stderr ${url}`, "unclassified"],
+        // The scanned prefix alone would look like a complete shell line.
+        [
+          "truncated",
+          `${"x".repeat(8191 - curlMissing.length)}\n${curlMissing} private suffix`,
+          "unclassified",
+        ],
+        [
+          "past the limit",
+          `${"x".repeat(8192)}\n${curlMissing}\n`,
+          "unclassified",
+        ],
+      ])(
+        "reports only the Desktop POSIX curl 127 command hint (%s)",
+        async (_, stderr, hint) => {
+          const options = { platform: "linux", exitCode: 127 };
+          const { error, serialized, event } = await failUpload(
+            stderr,
+            options,
+          );
+          const local = await failUpload(stderr, {
+            ...options,
+            desktop: false,
+          });
+          expect(event).toEqual({
+            ...missingEvent,
+            desktop_upload_command_hint_v1: hint,
+          });
+          expect(local.event).toEqual({
+            ...missingEvent,
+            sandbox_type: "local",
+          });
+          expect(error).toMatchObject({
+            message: local.error.message,
+            exitCode: 127,
+          });
+          expect(serialized).not.toMatch(
+            /private|secret|example|Amz|\/bin|line|not found|zsh/,
+          );
+        },
+      );
+
+      it.each([
+        [
+          "Windows Git Bash",
+          { platform: "win32" },
+          { ...missingEvent, platform: "windows" },
+        ],
+        [
+          "Windows cmd",
+          { platform: "win32", cmd: true },
+          { ...missingEvent, platform: "windows" },
+        ],
+        [
+          "another POSIX client",
+          { client: "powershell" },
+          {
+            ...commandFailed,
+            platform: "posix",
+            http_client: "powershell",
+            exit_code: 127,
+          },
+        ],
+        ["exit 126", { exitCode: 126 }, { ...missingEvent, exit_code: 126 }],
+      ])("adds no command hint for %s", async (_, options, expected) => {
+        const { error, event } = await failUpload(curlMissing, {
+          platform: "linux",
+          exitCode: 127,
+          ...options,
+        });
+        expect(event).toEqual(expected);
+        expect(error).toMatchObject({ exitCode: expected.exit_code });
+      });
+
+      const posixTest = process.platform === "win32" ? it.skip : it;
+      posixTest(
+        "recognizes missing curl in the generated upload command",
+        async () => {
+          const { spawnSync } = jest.requireActual("node:child_process");
+          const { mkdtempSync, rmSync } = jest.requireActual("node:fs");
+          const { tmpdir } = jest.requireActual("node:os");
+          const emptyPath = mkdtempSync(`${tmpdir()}/hackerai-upload-no-curl-`);
+          const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+          try {
+            const sandbox = createDesktopSandbox();
+            (sandbox as any).connectionInfo.osInfo.platform = "linux";
+            (sandbox as any).httpClient = "curl";
+            // No program is on PATH, so nothing can be uploaded.
+            (sandbox as any).commands.run = jest.fn(async (command: string) => {
+              const { stdout, stderr, status } = spawnSync(
+                "/bin/sh",
+                ["-c", command],
+                {
+                  encoding: "utf8",
+                  cwd: emptyPath,
+                  timeout: 5000,
+                  env: { PATH: emptyPath, LC_ALL: "C" },
+                },
+              );
+              return { stdout, stderr, exitCode: status };
+            });
+            await expect(
+              sandbox.files.uploadToUrl(
+                "/private/report.txt",
+                "https://storage.invalid/private-key",
+                "text/plain",
+              ),
+            ).rejects.toMatchObject({ exitCode: 127 });
+            expect(warn).toHaveBeenCalledTimes(1);
+            expect(JSON.parse(warn.mock.calls[0][1] as string)).toEqual({
+              ...missingEvent,
+              desktop_upload_command_hint_v1: "selected_client_not_found",
+            });
+          } finally {
+            warn.mockRestore();
+            rmSync(emptyPath, { recursive: true, force: true });
+          }
+        },
+      );
     });
 
     it.each([6, 28, 35, 124, -1])(

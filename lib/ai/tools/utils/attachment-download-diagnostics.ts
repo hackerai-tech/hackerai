@@ -434,6 +434,13 @@ function commandHint(
     : (hints.values().next().value ?? "unclassified");
 }
 
+/** Use the same scan budget and whole-line rules for a failed curl upload.
+ * Only the closed hint belongs on the upload event. */
+export function curlCommandHint(stderr: unknown) {
+  if (typeof stderr !== "string") return "unclassified";
+  return commandHint(stderr.slice(0, 8192), stderr.length > 8192, "curl");
+}
+
 /** One complete own flag line. cmd.exe keeps the space echoed before `||`;
  * conflicting or missing lines stay unknown and one flag never implies another. */
 function directoryFlag(lines: string[], pattern: RegExp) {
