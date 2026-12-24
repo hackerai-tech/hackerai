@@ -2816,7 +2816,7 @@ describe("createChatLogger provider stream termination", () => {
   });
 });
 
-describe("createChatLogger provider image diagnostic", () => {
+describe("createChatLogger provider diagnostics", () => {
   const CANARY = "CANARY_IMAGE_DIAGNOSTIC_FIXTURE";
   const imageUrl = `https://fixture-bucket.s3.amazonaws.com/${CANARY}.png`;
   const mediaCounts = {
@@ -2951,6 +2951,7 @@ describe("createChatLogger provider image diagnostic", () => {
   // Exercise the real phLogger and OTLP encoder; only the network is faked.
   const exportProviderErrorAttributes = async (
     extraContext: Record<string, unknown> = {},
+    error: Error = imageFetchError(),
   ) => {
     const originalFetch = global.fetch;
     const originalToken = process.env.POSTHOG_PROJECT_TOKEN;
@@ -2972,7 +2973,7 @@ describe("createChatLogger provider image diagnostic", () => {
           chatId: "chat_image_fetch_403",
           endpoint: "/api/agent-long",
         })
-        .recordProviderError(imageFetchError(), {
+        .recordProviderError(error, {
           mode: "agent",
           model: providerRequest.model,
           requestedModelSlug: providerRequest.requested_model_slug,
@@ -3014,6 +3015,97 @@ describe("createChatLogger provider image diagnostic", () => {
       errorSpy.mockRestore();
     }
   };
+
+  const openRouter403 = (
+    responseHeaders?: Record<string, string>,
+    url = "https://openrouter.ai/api/v1/chat/completions",
+  ) =>
+    new (jest.requireActual<typeof import("ai")>("ai").APICallError)({
+      message: "Forbidden",
+      statusCode: 403,
+      url,
+      requestBodyValues: {},
+      responseHeaders,
+      responseBody: "PRIVATE_RESPONSE_FIXTURE",
+    });
+
+  it.each([
+    [
+      {
+        "content-type": "text/html; charset=utf-8",
+        "cf-mitigated": "challenge",
+      },
+      "challenge",
+    ],
+    [{ "content-type": "TEXT/HTML; private=PRIVATE_PARAMETER" }, "html"],
+    [{ "content-type": "application/json" }, "json"],
+    [
+      { "content-type": "PRIVATE_TYPE", "cf-mitigated": "PRIVATE_MITIGATION" },
+      "other",
+    ],
+    [undefined, "unknown"],
+  ] as const)(
+    "projects only a fixed OpenRouter 403 response class into a crowded log (%s)",
+    async (headers, expected) => {
+      const attributes = await exportProviderErrorAttributes(
+        Object.fromEntries(
+          Array.from({ length: 100 }, (_, i) => [`extra_${i}`, i]),
+        ),
+        openRouter403(headers),
+      );
+      expect(attributes.size).toBe(80);
+      expect(attributes.has("provider_request")).toBe(false);
+      expect(attributes.get("openrouter_403_response_v1")).toEqual({
+        stringValue: expected,
+      });
+      expect(JSON.stringify([...attributes])).not.toContain("PRIVATE_");
+    },
+  );
+
+  it("accepts the US endpoint but never borrows headers from wrapped attempts", async () => {
+    const error = openRouter403(
+      { "content-type": "text/html" },
+      "https://us.openrouter.ai/api/v1/chat/completions",
+    );
+    expect(
+      (await exportProviderErrorAttributes({}, error)).get(
+        "openrouter_403_response_v1",
+      ),
+    ).toEqual({ stringValue: "html" });
+    const serverError = Object.assign(new Error("Failed"), { statusCode: 500 });
+    for (const errors of [
+      [error, serverError],
+      [serverError, error],
+    ]) {
+      const wrapper = Object.assign(new Error("Retry failed"), {
+        name: "AI_RetryError",
+        errors,
+      });
+      const attributes = await exportProviderErrorAttributes({}, wrapper);
+      expect(attributes.get("provider_error_category")).toEqual({
+        stringValue: errors[0] === error ? "provider_4xx" : "provider_5xx",
+      });
+      expect(attributes.has("openrouter_403_response_v1")).toBe(false);
+    }
+  });
+
+  it("does not attribute other origins or a nested image refusal to OpenRouter", async () => {
+    const other = Object.assign(
+      openRouter403({ "content-type": "text/html" }),
+      { url: "https://openrouter.ai.example.org/api/v1/chat/completions" },
+    );
+    for (const error of [
+      other,
+      imageFetchError(),
+      Object.assign(openRouter403(), { statusCode: 502 }),
+    ]) {
+      expect(
+        (await exportProviderErrorAttributes({}, error)).has(
+          "openrouter_403_response_v1",
+        ),
+      ).toBe(false);
+    }
+  });
 
   it("exports parseable image evidence when the provider_request export is truncated", async () => {
     const attributes = await exportProviderErrorAttributes();
