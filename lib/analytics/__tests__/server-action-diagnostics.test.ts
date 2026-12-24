@@ -211,6 +211,62 @@ describe("server action diagnostics", () => {
     ]);
   });
 
+  it("distinguishes stale recovery from concurrent calls and ordinary refreshes", () => {
+    const token = (retry = false) =>
+      beginServerActionDiagnostic("convex_auth_token", retry);
+    const concurrent = token(true);
+    token()(unavailable());
+    concurrent(unavailable());
+    token()(unavailable());
+    token(true)(new Error("network"));
+    token(true)(new Error('Server Action "other" was not found on the server'));
+    expect(contexts()).toHaveLength(1);
+    token(true)(unavailable());
+    token(true)(unavailable());
+    expect(contexts()).toEqual([
+      expect.objectContaining({ caller_settled_attempt_count: 1 }),
+      expect.objectContaining({
+        caller_settled_attempt_count: 6,
+        auth_recovery_repeat_v1: true,
+      }),
+    ]);
+  });
+
+  it("drops late recovery and forgets previous rejections when consent changes", () => {
+    const token = () => beginServerActionDiagnostic("convex_auth_token", true);
+    token()(unavailable());
+    const late = token();
+    identify(null);
+    identify("user-a");
+    late(unavailable());
+    token()(unavailable());
+    expect(contexts().map((e) => e.auth_recovery_repeat_v1)).toEqual([
+      undefined,
+      undefined,
+    ]);
+    token()(unavailable());
+    expect(contexts()[2]).toMatchObject({
+      auth_recovery_repeat_v1: true,
+      caller_settled_attempt_count: 2,
+    });
+  });
+
+  it("keeps the original event after declined capture and drops overflowed counts", () => {
+    const token = () => beginServerActionDiagnostic("convex_auth_token", true);
+    delete process.env.NEXT_PUBLIC_POSTHOG_KEY;
+    token()(unavailable());
+    process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test";
+    token()(unavailable());
+    expect(contexts()[0]).not.toHaveProperty("auth_recovery_repeat_v1");
+    for (let i = 0; i < 9998; i++) token()();
+    token()(unavailable());
+    expect(contexts()[1]).toMatchObject({
+      attempt_denominator_kind: "unmeasured",
+      auth_recovery_repeat_v1: true,
+    });
+    expect(contexts()[1]).not.toHaveProperty("caller_settled_attempt_count");
+  });
+
   it("reports an overflowed prefix as unmeasured", () => {
     for (let attempt = 0; attempt < 10_000; attempt += 1) settleConsent();
     settleConsent(unavailable());

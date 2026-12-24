@@ -27,7 +27,12 @@ let documentNonce: string | null = null;
 const emitted = new Set<string>();
 const counters = new Map<
   ServerActionLocalCaller,
-  { settled: number; recognized: number; overflowed: boolean }
+  {
+    settled: number;
+    recognized: number;
+    overflowed: boolean;
+    sawStale?: boolean;
+  }
 >();
 
 type OwnerSnapshot = { owner: string; epoch: number };
@@ -79,9 +84,10 @@ function emit(
   decision: "locally_handled_no_reload" | ServerActionGlobalDecision,
   match: ServerActionUnavailableMatch,
   denominator: Record<string, unknown>,
+  repeatedRecovery = false,
 ) {
   const build = getServerActionBuildContext();
-  const dedupeKey = [
+  const firstKey = [
     caller,
     build.build_state === "measured"
       ? build.hackerai_frontend_build_commit
@@ -89,6 +95,10 @@ function emit(
     decision,
     expected.epoch,
   ].join(":");
+  // Never replace the original report, even if an earlier capture was
+  // declined. At most one follow-up per document, build and owner epoch.
+  const repeat = repeatedRecovery && emitted.has(firstKey);
+  const dedupeKey = repeat ? `${firstKey}:recovery-repeat` : firstKey;
   if (emitted.has(dedupeKey)) return;
   // Unique per document so the queue's deterministic UUID cannot merge reloads.
   documentNonce ??= globalThis.crypto?.randomUUID?.() ?? null;
@@ -104,6 +114,7 @@ function emit(
       recovery_decision: decision,
       ...build,
       ...denominator,
+      ...(repeat && { auth_recovery_repeat_v1: true }),
     },
     dedupeKey: `${documentNonce}:${dedupeKey}`,
   });
@@ -121,11 +132,17 @@ function emit(
  */
 export function beginServerActionDiagnostic(
   caller: ServerActionLocalCaller,
+  staleRecovery = false,
 ): (error?: unknown) => void {
   let settled = false;
   try {
     const expected = snapshotOwner();
     if (!expected) return () => {};
+    // A concurrent failure cannot turn an already-started call into a retry.
+    const repeatCandidate =
+      staleRecovery &&
+      caller === "convex_auth_token" &&
+      counters.get(caller)?.sawStale === true;
     return (error?: unknown) => {
       if (settled) return;
       settled = true;
@@ -148,6 +165,11 @@ export function beginServerActionDiagnostic(
           if (match) counter.recognized += 1;
         }
         if (!match) return;
+        const stale =
+          caller === "convex_auth_token" &&
+          match.matched_pattern === "next_unrecognized_action_message" &&
+          match.reference_shape === "hex42";
+        if (stale) counter.sawStale = true;
         emit(
           expected,
           caller,
@@ -160,6 +182,7 @@ export function beginServerActionDiagnostic(
                 caller_settled_attempt_count: counter.settled,
                 caller_recognized_rejection_count: counter.recognized,
               },
+          repeatCandidate && stale,
         );
       } catch {
         // Optional diagnostics never change the caller's result or UI.
