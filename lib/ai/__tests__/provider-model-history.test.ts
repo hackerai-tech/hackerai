@@ -224,8 +224,19 @@ it("records failed attempts before the successful retry without guessing a respo
       onStart: (entry) => entries.push(entry),
     },
   );
-  const result = streamText({ model, prompt: "private prompt", maxRetries: 1 });
-  await result.consumeStream();
+  jest.useFakeTimers();
+  try {
+    const result = streamText({
+      model,
+      prompt: "private prompt",
+      maxRetries: 1,
+    });
+    const consumed = result.consumeStream();
+    await jest.runAllTimersAsync();
+    await consumed;
+  } finally {
+    jest.useRealTimers();
+  }
   expect(doStream).toHaveBeenCalledTimes(2);
   expect(
     entries.map(({ outcome, actual, generation_step }) => ({

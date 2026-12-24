@@ -1,55 +1,79 @@
-import { afterEach, describe, expect, it, jest } from "@jest/globals";
+/** @jest-environment node */
+import { afterEach, describe, expect, it } from "@jest/globals";
 import type { UIMessage } from "ai";
 import { MAX_TOKENS_PAID } from "@/lib/token-limits";
 
+process.env.NEXT_PUBLIC_CONVEX_URL = "https://example.convex.cloud";
+
+const sharedMutation = jest.fn();
+const sharedQuery = jest.fn();
+const sharedAction = jest.fn();
+const sharedPhEvent = jest.fn();
+const sharedModerate = jest.fn();
+const sharedCompactMessageForStorage = jest.fn();
+
+jest.mock("server-only", () => ({}), { virtual: true });
+jest.mock("@/lib/moderation", () => ({
+  getModerationResult: (...args: unknown[]) => sharedModerate(...args),
+}));
+jest.mock("convex/browser", () => ({
+  ConvexHttpClient: class {
+    mutation = (...args: unknown[]) => sharedMutation(...args);
+    query = (...args: unknown[]) => sharedQuery(...args);
+    action = (...args: unknown[]) => sharedAction(...args);
+  },
+}));
+jest.mock("@/lib/posthog/server", () => ({
+  phLogger: {
+    event: (...args: unknown[]) => sharedPhEvent(...args),
+    error: jest.fn(),
+    warn: jest.fn(),
+    info: jest.fn(),
+    flush: jest.fn(),
+  },
+}));
+jest.mock("@/lib/chat/compaction/prune-tool-outputs", () => ({
+  compactMessageForStorage: (...args: unknown[]) =>
+    sharedCompactMessageForStorage(...args),
+}));
+
+const UNLOADED_SERVICE_KEY = Symbol("unloaded-service-key");
+let actionsModule: typeof import("../actions") | undefined;
+let loadedServiceKey: string | undefined | typeof UNLOADED_SERVICE_KEY =
+  UNLOADED_SERVICE_KEY;
+
 const loadSaveMessageWithMocks = async () => {
-  jest.resetModules();
   process.env.NEXT_PUBLIC_CONVEX_URL = "https://example.convex.cloud";
 
-  const mockMutation = jest.fn().mockResolvedValue({ id: "message-1" });
-  const mockQuery = jest.fn();
-  const mockPhEvent = jest.fn();
-  const mockModerate = jest.fn().mockResolvedValue({
+  sharedMutation.mockReset().mockResolvedValue({ id: "message-1" });
+  sharedQuery.mockReset();
+  sharedAction.mockReset();
+  sharedPhEvent.mockReset();
+  sharedModerate.mockReset().mockResolvedValue({
     shouldUncensorResponse: false,
     allowsFreeAbliteration: false,
     moderationText: "",
   });
-  const mockCompactMessageForStorage = jest.fn((message: any) => {
-    const sizeBytes = JSON.stringify(message.parts).length;
-    return {
-      message,
-      compacted: false,
-      beforeSizeBytes: sizeBytes,
-      afterSizeBytes: sizeBytes,
-      strippedUiOnlyFields: false,
-      prunedCount: 0,
-    };
-  });
+  sharedCompactMessageForStorage
+    .mockReset()
+    .mockImplementation((message: any) => {
+      const sizeBytes = JSON.stringify(message.parts).length;
+      return {
+        message,
+        compacted: false,
+        beforeSizeBytes: sizeBytes,
+        afterSizeBytes: sizeBytes,
+        strippedUiOnlyFields: false,
+        prunedCount: 0,
+      };
+    });
 
-  jest.doMock("server-only", () => ({}), { virtual: true });
-  jest.doMock("@/lib/moderation", () => ({
-    getModerationResult: mockModerate,
-  }));
-  jest.doMock("convex/browser", () => ({
-    ConvexHttpClient: class {
-      mutation = mockMutation;
-      query = mockQuery;
-      action = jest.fn();
-    },
-  }));
-  jest.doMock("@/lib/posthog/server", () => ({
-    phLogger: {
-      event: mockPhEvent,
-      error: jest.fn(),
-      warn: jest.fn(),
-      info: jest.fn(),
-      flush: jest.fn(),
-    },
-  }));
-  jest.doMock("@/lib/chat/compaction/prune-tool-outputs", () => ({
-    compactMessageForStorage: mockCompactMessageForStorage,
-  }));
-
+  const currentServiceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
+  if (!actionsModule || loadedServiceKey !== currentServiceKey) {
+    jest.resetModules();
+    actionsModule = await import("../actions");
+    loadedServiceKey = currentServiceKey;
+  }
   const {
     commitFreeAskRegenerateChain,
     deleteAllChatsForBackend,
@@ -66,7 +90,7 @@ const loadSaveMessageWithMocks = async () => {
     updateChat,
     updateChatTitle,
     validateFreeAskRegenerateChain,
-  } = await import("../actions");
+  } = actionsModule;
   return {
     commitFreeAskRegenerateChain,
     deleteAllChatsForBackend,
@@ -78,11 +102,11 @@ const loadSaveMessageWithMocks = async () => {
     getMessagesByChatId,
     getNotes,
     handleInitialChatAndUserMessage,
-    mockCompactMessageForStorage,
-    mockMutation,
-    mockPhEvent,
-    mockModerate,
-    mockQuery,
+    mockCompactMessageForStorage: sharedCompactMessageForStorage,
+    mockMutation: sharedMutation,
+    mockPhEvent: sharedPhEvent,
+    mockModerate: sharedModerate,
+    mockQuery: sharedQuery,
     saveChat,
     saveMessage,
     setActiveTriggerRun,

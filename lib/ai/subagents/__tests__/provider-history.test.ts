@@ -1,3 +1,4 @@
+/** @jest-environment node */
 import { APICallError, streamText, type LanguageModel } from "ai";
 import { WritableStream } from "node:stream/web";
 import {
@@ -95,11 +96,18 @@ it("records SDK retry attempts, provider IDs and model promotion without private
       generationStep: 1,
       onStart: (call) => history.record(call, attempt),
     });
-  await streamText({
-    model: observe("text-model", 1),
-    prompt: "private prompt",
-    maxRetries: 1,
-  }).consumeStream();
+  jest.useFakeTimers();
+  try {
+    const first = streamText({
+      model: observe("text-model", 1),
+      prompt: "private prompt",
+      maxRetries: 1,
+    }).consumeStream();
+    await jest.runAllTimersAsync();
+    await first;
+  } finally {
+    jest.useRealTimers();
+  }
   await streamText({
     model: observe("vision-model", 2),
     prompt: "private prompt",

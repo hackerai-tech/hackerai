@@ -9,6 +9,7 @@ import type {
   ToolContext,
 } from "@/types";
 import { createTerminalHandler } from "@/lib/utils/terminal-executor";
+import { abortableDelay } from "@/lib/utils/abortable-delay";
 import { CURRENT_TOOL_OUTPUT_LIMITS } from "@/lib/experiments/agent-output-limits";
 import {
   SAVED_TERMINAL_OUTPUT_MAX_TOKENS,
@@ -870,7 +871,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                 : undefined,
               initialFailureReason,
             });
-            await new Promise((resolve) => setTimeout(resolve, 2000));
+            await abortableDelay(2000, abortSignal);
 
             // Reset only the cached SDK instance.
             await sandboxManager.resetSandbox?.("terminal_health_check_failed");

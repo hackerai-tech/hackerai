@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import http from "node:http";
 import { createRequire } from "node:module";
 import { readFileSync, realpathSync } from "node:fs";
@@ -81,8 +82,32 @@ globalThis.fetch = (input, init) => {
   }
   return realFetch(input, init);
 };
+
+// Record each concurrent test's retry backoff delays while collapsing the
+// retry-sleep timers (anonymous Promise resolve callbacks) to 0ms so real
+// loopback retries stay sub-second without disturbing undici's named timers.
+const retryDelaysStorage = new AsyncLocalStorage();
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, delay, ...args) => {
+  const recorded = retryDelaysStorage.getStore();
+  if (
+    recorded &&
+    typeof fn === "function" &&
+    fn.name === "" &&
+    args.length === 0 &&
+    typeof delay === "number" &&
+    delay >= 250 &&
+    delay <= 10_000
+  ) {
+    recorded.push(delay);
+    return realSetTimeout(fn, 0);
+  }
+  return realSetTimeout(fn, delay, ...args);
+};
+
 after(() => {
   globalThis.fetch = realFetch;
+  globalThis.setTimeout = realSetTimeout;
   assert.equal(refusedFetches, 0);
 });
 
@@ -147,11 +172,15 @@ describe("attempt completion acknowledgement", { concurrency: true }, () => {
       `${format} client is acknowledged after five 503 responses`,
       { timeout: 90_000 },
       async (t) => {
+        const delays = [];
         const supervisor = await startSupervisor(t, { failures: 5 });
-        const result = await complete(Client, supervisor.origin);
+        const result = await retryDelaysStorage.run(delays, () =>
+          complete(Client, supervisor.origin),
+        );
         assert.equal(result.success, true);
         assert.equal(result.data.result.attemptStatus, "RUN_FINISHED");
         assert.equal(supervisor.requests.length, 6);
+        assert.deepEqual(delays, [500, 1000, 2000, 4000, 5000]);
         assertSameCompletion(supervisor.requests);
       },
     );
@@ -160,11 +189,15 @@ describe("attempt completion acknowledgement", { concurrency: true }, () => {
       `${format} client stops after eight 503 responses`,
       { timeout: 90_000 },
       async (t) => {
+        const delays = [];
         const supervisor = await startSupervisor(t, { failures: Infinity });
-        const result = await complete(Client, supervisor.origin);
+        const result = await retryDelaysStorage.run(delays, () =>
+          complete(Client, supervisor.origin),
+        );
         assert.equal(result.success, false);
         assert.equal(result.statusCode, 503);
         assert.equal(supervisor.requests.length, 8);
+        assert.deepEqual(delays, [500, 1000, 2000, 4000, 5000, 5000, 5000]);
         assertSameCompletion(supervisor.requests);
       },
     );
@@ -210,14 +243,18 @@ describe("attempt completion acknowledgement", { concurrency: true }, () => {
     "the default request budget gives up before a recovering supervisor acknowledges",
     { timeout: 90_000 },
     async (t) => {
+      const delays = [];
       const supervisor = await startSupervisor(t, { failures: 5 });
-      const result = await wrapZodFetch(
-        esm.WorkloadRunAttemptCompleteResponseBody,
-        `${supervisor.origin}${COMPLETE_PATH}`,
-        { method: "POST", body: JSON.stringify(COMPLETION) },
+      const result = await retryDelaysStorage.run(delays, () =>
+        wrapZodFetch(
+          esm.WorkloadRunAttemptCompleteResponseBody,
+          `${supervisor.origin}${COMPLETE_PATH}`,
+          { method: "POST", body: JSON.stringify(COMPLETION) },
+        ),
       );
       assert.equal(result.success, false);
       assert.equal(supervisor.requests.length, 5);
+      assert.equal(delays.length, 4);
       assertSameCompletion(supervisor.requests);
     },
   );

@@ -1768,13 +1768,21 @@ exit 7
 
     // Sandbox dies before dispatch on third command: resets, reconnects, runs on replacement.
     failFirstSandbox = true;
-    const third = await runTool(tool, {
-      command: "echo three",
-      brief: "third command after sandbox pause",
-      is_background: false,
-      timeout: 5,
-      interactive: false,
-    });
+    jest.useFakeTimers();
+    let third: Awaited<ReturnType<typeof runTool>>;
+    try {
+      const pending = runTool(tool, {
+        command: "echo three",
+        brief: "third command after sandbox pause",
+        is_background: false,
+        timeout: 5,
+        interactive: false,
+      });
+      await jest.advanceTimersByTimeAsync(2_000);
+      third = await pending;
+    } finally {
+      jest.useRealTimers();
+    }
     expect(sandboxManager.resetSandbox).toHaveBeenCalledWith(
       "terminal_health_check_failed",
     );
@@ -1871,21 +1879,26 @@ exit 7
     // Dead sandbox throws SandboxNotRunningError: must fail fast after 1 attempt
     // (not 7 attempts / 31.5s backoff) and recover on replacement sandbox.
     failFirstSandbox = true;
-    const startedAt = Date.now();
-    const recovered = await runTool(tool, {
-      command: "echo after-death",
-      brief: "after death",
-      is_background: false,
-      timeout: 5,
-      interactive: false,
-    });
-    const elapsedMs = Date.now() - startedAt;
+    jest.useFakeTimers();
+    let recovered: Awaited<ReturnType<typeof runTool>>;
+    try {
+      const pending = runTool(tool, {
+        command: "echo after-death",
+        brief: "after death",
+        is_background: false,
+        timeout: 5,
+        interactive: false,
+      });
+      await jest.advanceTimersByTimeAsync(2_000);
+      recovered = await pending;
+    } finally {
+      jest.useRealTimers();
+    }
 
     const failedAttempts = firstSandbox.commands.run.mock.calls.filter(
       ([cmd]) => String(cmd).includes("echo after-death"),
     );
     expect(failedAttempts).toHaveLength(1);
-    expect(elapsedMs).toBeLessThan(5_000);
     expect(sandboxManager.resetSandbox).toHaveBeenCalledWith(
       "terminal_health_check_failed",
     );
@@ -1895,6 +1908,117 @@ exit 7
         output: expect.stringContaining("recovered-fast"),
       },
     });
+  });
+
+  test("aborts the 2s readiness-recovery wait immediately when abortSignal fires", async () => {
+    const { SandboxNotRunningError } = jest.requireMock<
+      typeof import("@e2b/code-interpreter")
+    >("@e2b/code-interpreter");
+    let failFirstSandbox = false;
+    const sandbox = makeFakeE2BSandbox();
+    sandbox.sandboxId = "sandbox-abort-wait";
+    sandbox.commands.run = jest.fn(async (cmd: string, opts?: any) => {
+      if (cmd === "echo ready")
+        return { stdout: "ready\n", stderr: "", exitCode: 0 };
+      if (failFirstSandbox) {
+        throw new SandboxNotRunningError(
+          "502: The sandbox was killed or reached its timeout",
+        );
+      }
+      if (opts?.background) {
+        return {
+          pid: 1201,
+          wait: async () => ({ stdout: "ok\n", stderr: "", exitCode: 0 }),
+          kill: async () => true,
+        };
+      }
+      return { stdout: "ok\n", stderr: "", exitCode: 0 };
+    });
+
+    const { context, sandboxManager } = makeContext({ sandbox });
+    sandboxManager.resetSandbox = jest.fn(async () => {});
+    const tool = createRunTerminalCmd(context);
+    await runTool(tool, {
+      command: "echo warm",
+      brief: "warm",
+      is_background: false,
+      timeout: 5,
+      interactive: false,
+    });
+
+    failFirstSandbox = true;
+    jest.useFakeTimers();
+    let markRecoveryStarted!: () => void;
+    const recoveryStarted = new Promise<void>((resolve) => {
+      markRecoveryStarted = resolve;
+    });
+    const recoveryEvents: string[] = [];
+    const recordRecovery = (message?: unknown) => {
+      if (
+        typeof message === "string" &&
+        message.includes('"event":"e2b_sandbox_readiness_recovery"')
+      ) {
+        recoveryEvents.push(message);
+        if (message.includes('"outcome":"started"')) {
+          markRecoveryStarted();
+        }
+      }
+    };
+    const warnSpy = jest
+      .spyOn(console, "warn")
+      .mockImplementation(recordRecovery);
+    const infoSpy = jest
+      .spyOn(console, "info")
+      .mockImplementation(recordRecovery);
+    const errorSpy = jest
+      .spyOn(console, "error")
+      .mockImplementation(recordRecovery);
+    try {
+      const ac = new AbortController();
+      let settled = false;
+      const pending = tool.execute!(
+        {
+          command: "echo canceled-during-recovery",
+          brief: "canceled during recovery",
+          is_background: false,
+          timeout: 5,
+          interactive: false,
+        },
+        { toolCallId: "tc-abort-wait", messages: [], abortSignal: ac.signal },
+      ).finally(() => {
+        settled = true;
+      });
+
+      await recoveryStarted;
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      expect(jest.getTimerCount()).toBeGreaterThan(0);
+
+      // Abort must settle immediately without advancing the 2000ms recovery delay.
+      ac.abort(new DOMException("Canceled by user", "AbortError"));
+      const aborted = await pending;
+      expect(settled).toBe(true);
+      expect(aborted).toMatchObject({
+        result: {
+          exitCode: 1,
+          output: "",
+          error: expect.stringContaining("Canceled by user"),
+        },
+      });
+      expect(sandboxManager.resetSandbox).not.toHaveBeenCalled();
+      expect(
+        recoveryEvents.some(
+          (line) =>
+            line.includes('"outcome":"reconnected"') ||
+            line.includes('"outcome":"failed"'),
+        ),
+      ).toBe(false);
+    } finally {
+      warnSpy.mockRestore();
+      infoSpy.mockRestore();
+      errorSpy.mockRestore();
+      jest.useRealTimers();
+    }
   });
 
   test("retries transient e2b 2.67 SandboxUnreachableError without tearing down a running sandbox", async () => {
@@ -1934,13 +2058,21 @@ exit 7
     sandboxManager.resetSandbox = jest.fn(async () => {});
     const tool = createRunTerminalCmd(context);
 
-    const res = await runTool(tool, {
-      command: "echo transient-ok",
-      brief: "transient blip",
-      is_background: false,
-      timeout: 5,
-      interactive: false,
-    });
+    jest.useFakeTimers();
+    let res: Awaited<ReturnType<typeof runTool>>;
+    try {
+      const pending = runTool(tool, {
+        command: "echo transient-ok",
+        brief: "transient blip",
+        is_background: false,
+        timeout: 5,
+        interactive: false,
+      });
+      await jest.runAllTimersAsync();
+      res = await pending;
+    } finally {
+      jest.useRealTimers();
+    }
 
     expect(dispatchCount).toBe(2);
     expect(sandboxManager.resetSandbox).not.toHaveBeenCalled();
