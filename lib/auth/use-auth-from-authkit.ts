@@ -66,9 +66,13 @@ function observeAuthKitTokenCall<T>(
   call: () => Promise<T>,
   isCurrent: () => boolean,
   onStale: () => void,
+  staleRecovery = false,
 ): Promise<T> {
   if (!isCurrent()) return call();
-  const settleDiagnostic = beginServerActionDiagnostic("convex_auth_token");
+  const settleDiagnostic = beginServerActionDiagnostic(
+    "convex_auth_token",
+    staleRecovery,
+  );
   const settle = (error?: unknown) => {
     if (!isCurrent()) return;
     settleDiagnostic(error);
@@ -354,6 +358,7 @@ export function useAuthFromAuthKit(
             authContextRef.current === recovery?.context &&
             tokenDecisions.context === requestContext,
           () => setStale(true),
+          tokenDecisions.staleServerActionContext === requestContext,
         );
         if (cancelled || authContextRef.current !== recovery?.context) {
           settle("context_superseded");

@@ -158,6 +158,18 @@ function projectSchema(
   )
     return null;
 
+  const repeat = read("auth_recovery_repeat_v1");
+  if (
+    repeat !== undefined &&
+    (repeat !== true ||
+      caller !== "convex_auth_token" ||
+      matchedPattern !== "next_unrecognized_action_message" ||
+      referenceShape !== "hex42" ||
+      (denominatorKind === "caller_settled_prefix" &&
+        (!isAttemptCount(recognizedCount) || recognizedCount < 2)))
+  )
+    return null;
+
   const build =
     buildState === "measured" &&
     typeof buildCommit === "string" &&
@@ -195,6 +207,7 @@ function projectSchema(
     recovery_decision: decision,
     ...build,
     ...denominator,
+    ...(repeat === true && { auth_recovery_repeat_v1: true }),
   };
 }
 
