@@ -442,7 +442,7 @@ describe("values a saved login puts in the redactor", () => {
     expect(redactor.redact(normalOutput)).toBe(normalOutput);
   });
 
-  it("masks dictionary words in explicit credential fields and non-string JSON HttpOnly cookies while skipping sentinels", () => {
+  it("masks dictionary words in explicit credential fields and non-string JSON HttpOnly cookies while skipping sentinels and metadata keys", () => {
     const values = savedLoginValues({
       cookies: [
         cookie({ name: "role_cookie", value: "admin", httpOnly: true }),
@@ -451,6 +451,11 @@ describe("values a saved login puts in the redactor", () => {
           value: "[123456789]",
           httpOnly: true,
         }),
+        cookie({
+          name: "cookie_consent",
+          value: "accepted",
+          httpOnly: false,
+        }),
       ],
       origins: [
         {
@@ -458,7 +463,7 @@ describe("values a saved login puts in the redactor", () => {
           localStorage: [
             { name: "saved_password", value: "password" },
             { name: "access_token", value: "null" },
-            { name: "session_flag", value: "true" },
+            { name: "session_flag", value: "enabled" },
           ],
           sessionStorage: [],
         },
@@ -469,6 +474,7 @@ describe("values a saved login puts in the redactor", () => {
       expect.arrayContaining(["admin", "[123456789]", "password"]),
     );
     expect(values).not.toContain("null");
-    expect(values).not.toContain("true");
+    expect(values).not.toContain("accepted");
+    expect(values).not.toContain("enabled");
   });
 });
