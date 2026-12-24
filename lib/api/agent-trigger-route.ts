@@ -87,6 +87,7 @@ import {
   readAgentContinuationPause,
   rejectPausedAgentContinue,
 } from "@/lib/api/agent-continuation-guard";
+import { findContinueUsageRefusal } from "@/lib/api/agent-continue-usage-refusal";
 import { HybridSandboxManager } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
 import {
   assertLocalSandboxFallbackAllowed,
@@ -930,6 +931,16 @@ export const createAgentTriggerPost = ({
         const pausedMs = await readAgentContinuationPause(continuationGuardKey);
         if (pausedMs > 0)
           return rejectPausedAgentContinue({ endpoint, remainingMs: pausedMs });
+        const usageRefusal = await findContinueUsageRefusal({
+          userId,
+          chatId,
+          endpoint,
+          subscription,
+          organizationId,
+          selectedModel: selectedModelOverride,
+          extraUsageConfig,
+        });
+        if (usageRefusal) throw usageRefusal;
       }
       let messagesForPersistence =
         stripLocalDesktopSourcePaths(requestMessages);

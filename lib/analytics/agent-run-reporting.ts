@@ -100,7 +100,24 @@ export function agentFailureCategory(error: unknown): string {
   if (category === "unknown" && isDesktopFileProbeError(original)) {
     return "desktop_file_probe_failed";
   }
+  if (category === "unknown") return emptyInputCategory(original) ?? category;
   return category;
+}
+
+/**
+ * A run that had nothing to send to the model. No saved messages at all means
+ * the chat's history did not load, which is ours to fix; messages without any
+ * usable content are usually an attachment that is no longer available.
+ */
+function emptyInputCategory(
+  error: unknown,
+): "empty_history" | "unusable_input" | undefined {
+  if (!(error instanceof ChatSDKError)) return undefined;
+  const metadata = field(error, "metadata");
+  if (field(metadata, "empty_after_processing") !== true) return undefined;
+  return field(metadata, "processing_input_message_count") === 0
+    ? "empty_history"
+    : "unusable_input";
 }
 
 function isSandboxUploadFailure(error: unknown): boolean {
