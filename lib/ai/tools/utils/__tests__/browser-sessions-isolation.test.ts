@@ -1480,7 +1480,10 @@ describe("lazy isolated browser sandbox runtime", () => {
         {
           origin: "https://app.example.test",
           localStorage: [
-            { name: "auth", value: JSON.stringify({ user: { t: NESTED } }) },
+            {
+              name: "auth",
+              value: JSON.stringify({ user: { token: NESTED } }),
+            },
           ],
           sessionStorage: [],
         },
@@ -1593,7 +1596,10 @@ describe("lazy isolated browser sandbox runtime", () => {
             {
               origin: "https://app.example.test",
               localStorage: [
-                { name: "blob", value: index + "z".repeat(3 * 1024 * 1024) },
+                {
+                  name: "session_token",
+                  value: index + "z".repeat(3 * 1024 * 1024),
+                },
               ],
               sessionStorage: [],
             },
@@ -1605,6 +1611,59 @@ describe("lazy isolated browser sandbox runtime", () => {
       for (let index = 0; index < results.length; index++)
         seen.push(((await act("get_text")) as { ok: boolean }).ok);
       expect(seen).toEqual([true, true, true, true, true, false, false, false]);
+      await run.cleanupBrowserSessions();
+    });
+
+    it("keeps normal app data and field names readable while masking rotated secrets", async () => {
+      const randomSecret = "Zt4Kq9Lm2Np7Rs1Vx8Wb3Yc6Hd0Jf5Gk2Mn9Pq4";
+      const normalState = {
+        cookies: [
+          { name: "session_id", value: COOKIE, httpOnly: true },
+          { name: "theme", value: "dark", httpOnly: false },
+        ],
+        origins: [
+          {
+            origin: "https://app.example.test",
+            localStorage: [
+              {
+                name: "invoices",
+                value: JSON.stringify([
+                  {
+                    invoiceId: "INV-2026-0042",
+                    customer: "Alice Smith",
+                    status: "paid",
+                    result: "success",
+                  },
+                ]),
+              },
+              {
+                name: "auth",
+                value: JSON.stringify({
+                  token: NESTED,
+                  token_type: "Bearer",
+                  status: "success",
+                }),
+              },
+              { name: "opaque_value", value: randomSecret },
+            ],
+            sessionStorage: [],
+          },
+        ],
+      };
+      const pageText =
+        `Invoice INV-2026-0042 for Alice Smith is paid (success, dark, Bearer). ` +
+        `Secrets: ${COOKIE} ${NESTED} ${randomSecret}`;
+      const { run, act } = await siteRun([
+        { ok: true, url, output: pageText, state: normalState },
+      ]);
+      expect(await act("get_text")).toEqual({
+        ok: true,
+        session: "sign-in",
+        url,
+        output:
+          "Invoice INV-2026-0042 for Alice Smith is paid (success, dark, Bearer). " +
+          "Secrets: [saved login value] [saved login value] [saved login value]",
+      });
       await run.cleanupBrowserSessions();
     });
 

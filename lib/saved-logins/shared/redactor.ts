@@ -328,8 +328,8 @@ export class SavedLoginRedactor {
   }
 
   /**
-   * Masks every string, keys included, inside plain and null-prototype
-   * objects and arrays; other values pass through.
+   * Masks every string value inside plain and null-prototype objects and
+   * arrays while keeping field names intact; other values pass through.
    */
   redactValue<T>(value: T): T {
     if (!this.active) return value;
@@ -339,7 +339,7 @@ export class SavedLoginRedactor {
     if (isPlainObject(value)) {
       return Object.fromEntries(
         Object.entries(value).map(([key, item]) => [
-          this.redact(key),
+          key,
           this.redactValue(item),
         ]),
       ) as T;

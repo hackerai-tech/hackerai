@@ -1378,9 +1378,9 @@ if (typeof it !== "undefined") {
         {
           origin: "https://app.example.test",
           local: { auth: JSON.stringify({ user: { token: NESTED } }) },
-          session: { tab: TAB },
+          session: { tab_token: TAB },
         },
-        { origin: "https://login.example.test", local: { idp: FRAME } },
+        { origin: "https://login.example.test", local: { idp_session: FRAME } },
         { origin: "https://ads.example.test", local: { ad: "third-party-ad" } },
       ],
     };

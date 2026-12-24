@@ -159,25 +159,26 @@ describe("saved login redaction", () => {
     expect(out + stream.flush()).toBe(expected);
   });
 
-  it("masks object keys and null-prototype objects", () => {
+  it("preserves object field names while masking values inside plain and null-prototype objects", () => {
     const redactor = new SavedLoginRedactor();
-    redactor.add(["synthetic-key-value-8e1f"]);
+    redactor.add(["synthetic-key-value-8e1f", "status", "paid"]);
     const bare = Object.assign(Object.create(null), {
-      note: "synthetic-key-value-8e1f",
+      status: "synthetic-key-value-8e1f",
       nested: Object.assign(Object.create(null), {
-        "synthetic-key-value-8e1f": 1,
+        paid: "synthetic-key-value-8e1f",
       }),
     });
     const out = redactor.redactValue({
+      status: "ok",
       "synthetic-key-value-8e1f": "v",
       bare,
     });
-    expect(JSON.stringify(out)).not.toContain("synthetic-key-value-8e1f");
     expect(out).toEqual({
-      [SAVED_LOGIN_REDACTION]: "v",
+      status: "ok",
+      "synthetic-key-value-8e1f": "v",
       bare: {
-        note: SAVED_LOGIN_REDACTION,
-        nested: { [SAVED_LOGIN_REDACTION]: 1 },
+        status: SAVED_LOGIN_REDACTION,
+        nested: { paid: SAVED_LOGIN_REDACTION },
       },
     });
   });
