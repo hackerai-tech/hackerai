@@ -479,6 +479,10 @@ const getRetryableSaveChatErrorReason = (
   const retryReason = getRetryableDatabaseErrorReason(error);
   if (retryReason) return retryReason;
 
+  if (isConvexWriteRateLimitError(stringifyError(error), getErrorData(error))) {
+    return "convex_write_rate_limited";
+  }
+
   // Older deployed Convex functions can flatten transient failures to this
   // generic shape before richer error data reaches the Next.js worker.
   if (/\[Request ID:\s*[^\]]+\]\s+Server Error/i.test(stringifyError(error))) {
