@@ -212,6 +212,22 @@ describe("pty-wait-utils", () => {
     ["a title cut off at the end of the excerpt", "ok\n\x1b]0;tit", "ok\n"],
     ["a color cut off at the end of the excerpt", "ok\x1b[3", "ok"],
     ["a lone trailing ESC", "ok\x1b", "ok"],
+    ["an inline image", "ok\x1bPq#0;2;0;0;0~~@@\n-vv\x1b\\red", "okred"],
+    [
+      "a chunked image",
+      "ok\x1b_Gm=1;QUJD\x1b\\\x1b_Gm=0;REVG\x1b\\red",
+      "okred",
+    ],
+    ["a privacy message", "ok\x1b^note\x1b\\red", "okred"],
+    ["a start-of-string message", "ok\x1bXnote\x1b\\red", "okred"],
+    ["a device string holding BEL", "ok\x1bPa\x07b\x1b\\red", "okred"],
+    ["a device string cancelled by CAN", "ok\x1bPq~~\x18red", "okred"],
+    [
+      "a wrapped clipboard sequence",
+      "ok\x1bPtmux;\x1b\x1b]52;c;QUJD\x07\x1b\\red",
+      "okred",
+    ],
+    ["an image cut off at the end of the excerpt", "ok\n\x1b_Gm=1;QUJ", "ok\n"],
   ])("strips %s without leaking control text", (_label, input, expected) => {
     expect(stripAnsi(input)).toBe(expected);
   });
@@ -224,6 +240,10 @@ describe("pty-wait-utils", () => {
     // An unterminated title must not hide later lines of command output.
     expect(stripAnsi("\x1b]0;title\ncommand output")).toBe(
       "0;title\ncommand output",
+    );
+    // Neither must an unterminated device string.
+    expect(stripAnsi("\x1bPq~~\ncommand output \x1b[31mred\x1b[0m")).toBe(
+      "q~~\ncommand output red",
     );
   });
 
