@@ -20,6 +20,24 @@ import { recordTeamHistoryWrite } from "@/lib/posthog/team-history-write-diagnos
 // Next's router, which may also write when it commits a URL change.
 const URL_SYNC_INTERVAL_MS = 500;
 
+function replaceTeamUrl(
+  url: URL,
+  site: "team_seat_sync" | "team_close_cleanup",
+) {
+  recordTeamHistoryWrite(site, url.href === window.location.href);
+  try {
+    window.history.replaceState({}, "", url.toString());
+  } catch (error) {
+    // A shared History budget can still be exhausted on close. Report the
+    // rejection without blocking checkout or the dialog's state reset.
+    if (!(error instanceof DOMException && error.name === "SecurityError")) {
+      throw error;
+    }
+    if (typeof window.reportError === "function") window.reportError(error);
+    else console.error("Team seat URL update rejected", error);
+  }
+}
+
 interface TeamPricingDialogProps {
   isOpen: boolean;
   onClose: () => void;
@@ -129,23 +147,7 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
         billingPeriod === "yearly" ? "yearly" : "monthly",
       );
       url.hash = "team-pricing-seat-selection";
-      recordTeamHistoryWrite(
-        "team_seat_sync",
-        url.href === window.location.href,
-      );
-      try {
-        window.history.replaceState({}, "", url.toString());
-      } catch (error) {
-        // History is shared. Report a rejected write without breaking the
-        // controls or preventing checkout, which reads React state directly.
-        if (!(
-          error instanceof DOMException && error.name === "SecurityError"
-        )) {
-          throw error;
-        }
-        if (typeof window.reportError === "function") window.reportError(error);
-        else console.error("Team seat URL update rejected", error);
-      }
+      replaceTeamUrl(url, "team_seat_sync");
     };
 
     const lastSyncAt = lastUrlSyncAtRef.current;
@@ -214,11 +216,7 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
       url.searchParams.delete("numSeats");
       url.searchParams.delete("selectedPlan");
       url.hash = "";
-      recordTeamHistoryWrite(
-        "team_close_cleanup",
-        url.href === window.location.href,
-      );
-      window.history.replaceState({}, "", url.toString());
+      replaceTeamUrl(url, "team_close_cleanup");
       setIsInitialized(false);
     }
   }, [isOpen, isInitialized, initialSeats, initialPlan, minSeats, maxSeats]);

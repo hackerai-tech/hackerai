@@ -233,6 +233,33 @@ test("a rejected URL write cannot block checkout", async () => {
   );
 });
 
+test("closing while History rejects writes still resets the next selection", () => {
+  setUrl("/?numSeats=4");
+  const reported = jest.spyOn(console, "error").mockImplementation(() => {});
+  const dialog = (isOpen: boolean) => (
+    <TeamPricingDialog isOpen={isOpen} onClose={jest.fn()} />
+  );
+  const { rerender } = render(dialog(true));
+  expect(seatInput()).toHaveValue(4);
+  replaceState.mockImplementation(() => {
+    throw new DOMException("History budget exhausted", "SecurityError");
+  });
+  addSeat();
+  advance(SETTLE_MS);
+  reported.mockClear();
+  rerender(dialog(false));
+  expect(reported).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({ name: "SecurityError" }),
+  );
+
+  replaceState.mockRestore();
+  setUrl(`/?numSeats=9&selectedPlan=yearly${TEAM_HASH}`);
+  rerender(dialog(true));
+  expect(seatInput()).toHaveValue(9);
+  expect(screen.getByRole("radio", { name: /Yearly/ })).toBeChecked();
+});
+
 test("subscriber confirmation uses the latest seats before the URL catches up", () => {
   setUrl("/");
   mockSubscription = "pro";
