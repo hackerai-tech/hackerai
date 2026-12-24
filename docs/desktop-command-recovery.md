@@ -200,6 +200,8 @@ holds that terminal, so its presence there means the terminal is still open.
 Input waits for that answer and is then sent once. If the host no longer holds
 the terminal, or the worker cannot reconnect in about two minutes, the terminal
 is settled as an unknown outcome as above, and the input is never sent.
+A resumed worker may not have noticed yet that its connection died, so input
+also asks first whenever the connection has been silent for 30 seconds.
 
 Output printed during the interruption is lost. The terminal's results are then
 marked as truncated, and the next one says why. While a terminal waits for an

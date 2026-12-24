@@ -157,6 +157,19 @@ class Relay {
       if (!socket.connInfo) socket.drop(1006);
   }
 
+  /**
+   * The relay dropped the worker, whose sockets still look open to it: frames
+   * go nowhere until the returned function lets it notice.
+   */
+  loseWorkerUnnoticed() {
+    const lost = [...this.sockets].filter((socket) => !socket.connInfo);
+    for (const socket of lost) {
+      socket.unnoticed = true;
+      this.detach(socket);
+    }
+    return () => lost.forEach((socket) => socket.drop(1006));
+  }
+
   observer() {
     return [...this.sockets].find((socket) => socket.channels.get(CHANNEL));
   }
@@ -177,6 +190,7 @@ class RelaySocket extends EventTarget {
   connInfo?: Frame;
   readonly channels = new Map<string, boolean>();
   closed = false;
+  unnoticed = false;
   #onclose?: (event: Event) => void;
 
   constructor(readonly url: string) {
@@ -208,6 +222,7 @@ class RelaySocket extends EventTarget {
   }
 
   send(data: string) {
+    if (this.unnoticed) return;
     for (const line of data.split("\n"))
       if (line) relay.handle(this, JSON.parse(line) as Command);
   }
@@ -829,6 +844,22 @@ describe("an open terminal when only the run's own connection drops, as while it
       expect(run.onLost).not.toHaveBeenCalled();
     },
   );
+
+  test("input approved before the paused worker notices its dead sockets is not sent into them", async () => {
+    const run = await startRun();
+    const { handle } = await openTerminal(run);
+    await jest.advanceTimersByTimeAsync(60_000);
+    const notice = relay.loseWorkerUnnoticed();
+    const approved = handle.sendInput(input("whoami\n"));
+    void approved.catch(() => {});
+    await settle();
+    expect(run.watch.isReady()).toBe(true);
+    notice();
+    await until(() => run.host.terminalInputs.length > 0);
+    await expect(approved).resolves.toBeUndefined();
+    expect(run.host.terminalInputs).toEqual(["whoami\n"]);
+    expect(run.sandbox.getUnknownOperations()).toEqual([]);
+  });
 
   test("refuses the input when the terminal ended meanwhile, and the run continues", async () => {
     const run = await startRun();

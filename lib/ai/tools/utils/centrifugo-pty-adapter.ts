@@ -127,6 +127,12 @@ const IGNORE_CLIENT_ERROR = () => {};
  */
 const REATTACH_ATTEMPTS = 20;
 const REATTACH_RETRY_MS = 1_000;
+/**
+ * A connection silent for this long may be dead without this process knowing,
+ * as when its worker just resumed from a pause. Asking the host about the
+ * terminal can be repeated; input cannot, so input asks first.
+ */
+const CONNECTION_STALE_MS = 30_000;
 
 function parsePtyMessage(data: unknown): PtyIncomingMsg | null {
   if (typeof data !== "object" || data === null) return null;
@@ -231,6 +237,8 @@ export async function createCentrifugoPtyHandle(
   let reattachment: Promise<void> | undefined;
   // Bumped by each interruption: a lookup answers only for its own.
   let interruptions = 0;
+  // Wall time, which also passes while the worker is paused.
+  let lastHeardAt = Date.now();
   // PTY output is unsequenced and has no replay, so an active session can
   // never be reconciled after its host leaves: the returning session settles
   // it as an unknown outcome. The client stays connected so a later kill
@@ -300,6 +308,7 @@ export async function createCentrifugoPtyHandle(
       const asked = interruptions;
       try {
         const presence = await subscription!.presence();
+        lastHeardAt = Date.now();
         if (asked === interruptions)
           return presenceHasConnectionId(presence, connectionId);
       } catch {
@@ -308,8 +317,13 @@ export async function createCentrifugoPtyHandle(
     }
     return undefined;
   };
+  // The SDK reports each failed attempt to reconnect or renew a token as an
+  // error and then retries. A run that can ask its host about the terminal
+  // afterwards lets it: reattach() bounds the wait.
+  const outlastsInterruptions = () =>
+    continuesPastUnknown && isolated && settled;
   const reattach = (): boolean => {
-    if (!isolated || !settled || cleanedUp || outcomeKnown || outcomeUnknown)
+    if (!outlastsInterruptions() || cleanedUp || outcomeKnown || outcomeUnknown)
       return false;
     reattachment ??= hostHoldsTerminal().then((held) => {
       reattachment = undefined;
@@ -385,6 +399,7 @@ export async function createCentrifugoPtyHandle(
     let publishing = false;
     try {
       if (input && outcomeUnknown) throw new TerminalInputRefusedError();
+      if (input && Date.now() - lastHeardAt > CONNECTION_STALE_MS) reattach();
       // Before authorizing, so a long wait cannot outlast the authorization.
       if (gated)
         for (let wait = blocker(input); wait; wait = blocker(input)) await wait;
@@ -409,6 +424,7 @@ export async function createCentrifugoPtyHandle(
         ...payload,
         ...(authorizationId ? { authorizationId } : {}),
       });
+      lastHeardAt = Date.now();
     } catch (err) {
       // Input that may have reached the shell, unconfirmed, is an unknown
       // execution. A failure before publication never is.
@@ -537,6 +553,7 @@ export async function createCentrifugoPtyHandle(
     subscription = client.newSubscription(channel);
 
     subscription.on("publication", (ctx) => {
+      lastHeardAt = Date.now();
       if (ctx.data?.type === "operation_ready") return;
       const payloadBytes = estimateRelayPayloadBytes(ctx.data);
       receivedPayloadBytesEstimate += payloadBytes;
@@ -621,20 +638,15 @@ export async function createCentrifugoPtyHandle(
       }
     });
 
-    // The SDK reports each failed attempt to reconnect or renew a token as an
-    // error and then retries. A run that can ask its host about the terminal
-    // afterwards lets it: reattach() bounds the wait.
-    const retriedBySdk = () => continuesPastUnknown && isolated && settled;
-
     subscription.on("subscribing", () => {
-      if (!retriedBySdk() || cleanedUp) return;
+      if (!outlastsInterruptions() || cleanedUp) return;
       interruptions++;
       for (const listener of [...missedListeners]) listener();
       reattach();
     });
 
     subscription.on("error", (ctx) => {
-      if (retriedBySdk()) return;
+      if (outlastsInterruptions()) return;
       failTransport(
         `subscription error: ${ctx.error?.message ?? "unknown"}`,
         true,
@@ -682,7 +694,7 @@ export async function createCentrifugoPtyHandle(
     client.connect();
 
     client.on("error", (ctx) => {
-      if (retriedBySdk()) return;
+      if (outlastsInterruptions()) return;
       failTransport(`client error: ${ctx.error?.message ?? "unknown"}`);
     });
 
