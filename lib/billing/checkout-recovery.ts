@@ -17,13 +17,26 @@ export type CheckoutRecoveryRequest = {
 };
 
 /**
+ * True when the session was closed on request, not by reaching its expiry.
+ * Stripe keeps the original `expires_at`, so the event time tells them apart.
+ */
+export function closedBeforeExpiry(
+  session: Stripe.Checkout.Session,
+  eventCreated: number,
+): boolean {
+  return eventCreated < session.expires_at;
+}
+
+/**
  * The reminder for a `checkout.session.expired` event, or null when the
  * session is not an unpaid new subscription started from /api/subscribe.
  * The app URL is the success URL's origin, so each deployment links back to
- * itself.
+ * itself. A session closed early was replaced or withdrawn, not abandoned: it
+ * only passes on a promotions decline, which applies to the whole account.
  */
 export function checkoutRecoveryRequest(
   session: Stripe.Checkout.Session,
+  eventCreated: number,
 ): CheckoutRecoveryRequest | null {
   const metadata = session.metadata ?? {};
   const customerId =
@@ -53,6 +66,8 @@ export function checkoutRecoveryRequest(
     return null;
   }
   const consent = session.consent?.promotions;
+  if (closedBeforeExpiry(session, eventCreated) && consent !== "opt_out")
+    return null;
   return {
     sessionId: session.id,
     userId: metadata.userId,

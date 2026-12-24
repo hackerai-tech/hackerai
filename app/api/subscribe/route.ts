@@ -106,6 +106,7 @@ function isReusableCheckoutSession(
     organizationId,
     requestedPlan,
     resolvedPriceLookupKey,
+    priceId,
     quantity,
     successUrl,
     cancelUrl,
@@ -115,6 +116,7 @@ function isReusableCheckoutSession(
     organizationId: string;
     requestedPlan: string;
     resolvedPriceLookupKey: string;
+    priceId: string;
     quantity: number;
     successUrl: string;
     cancelUrl: string;
@@ -123,12 +125,17 @@ function isReusableCheckoutSession(
   },
 ): boolean {
   if (!session.url) return false;
-  // A lookup key can move while an open Pro or Pro+ session keeps its old Price.
+  // Leave the buyer enough time to finish paying.
+  if (session.expires_at * 1000 - Date.now() < MIN_REUSABLE_CHECKOUT_MS)
+    return false;
+  // A lookup key can move to a new Price while an open session keeps the old
+  // one, so compare the Price itself. Metadata only records the lookup key.
+  const items = session.line_items;
   if (
-    requestedPlan === PRO_MONTHLY_PRICE_LOOKUP_KEY ||
-    requestedPlan === PRO_YEARLY_PRICE_LOOKUP_KEY ||
-    requestedPlan === "pro-plus-monthly-plan" ||
-    requestedPlan === "pro-plus-yearly-plan"
+    !items ||
+    items.has_more ||
+    items.data.length !== 1 ||
+    items.data[0].price?.id !== priceId
   )
     return false;
   // Stripe doesn't let us update the submit text on an open session.
@@ -171,6 +178,36 @@ function isPromotionsConsentUnavailable(error: unknown): boolean {
 
 function getEnvironment(): string {
   return process.env.VERCEL_ENV ?? process.env.NODE_ENV ?? "unknown";
+}
+
+const MIN_REUSABLE_CHECKOUT_MS = 30 * 60_000;
+// Bounds the Stripe writes for a customer with an old backlog; the next
+// checkout closes more.
+const MAX_SUPERSEDED_CHECKOUTS = 25;
+const PERSONAL_PLANS = new Set([
+  "pro-monthly-plan",
+  "pro-yearly-plan",
+  "pro-plus-monthly-plan",
+  "pro-plus-yearly-plan",
+  "ultra-monthly-plan",
+  "ultra-yearly-plan",
+]);
+
+/** An unpaid personal plan checkout this user opened for this organization. */
+function isOwnPersonalCheckout(
+  session: Stripe.Checkout.Session,
+  userId: string,
+  organizationId: string,
+): boolean {
+  const metadata = session.metadata;
+  return (
+    session.mode === "subscription" &&
+    session.payment_status === "unpaid" &&
+    metadata?.checkoutType === "new_subscription" &&
+    metadata.userId === userId &&
+    metadata.workOSOrganizationId === organizationId &&
+    PERSONAL_PLANS.has(metadata.requestedPlan)
+  );
 }
 
 const CHECKOUT_SESSION_PAGE_SIZE = 100;
@@ -267,27 +304,10 @@ async function retrieveStripeCustomer({
   throw new Error("Stripe customer retrieval exhausted without a result");
 }
 
-async function findReusableCheckoutSession({
-  customerId,
-  organizationId,
-  requestedPlan,
-  resolvedPriceLookupKey,
-  quantity,
-  successUrl,
-  cancelUrl,
-  renewalMessage,
-  requireTaxIdCollection,
-}: {
-  customerId: string;
-  organizationId: string;
-  requestedPlan: string;
-  resolvedPriceLookupKey: string;
-  quantity: number;
-  successUrl: string;
-  cancelUrl: string;
-  renewalMessage: string;
-  requireTaxIdCollection: boolean;
-}): Promise<Stripe.Checkout.Session | undefined> {
+async function listOpenCheckoutSessions(
+  customerId: string,
+): Promise<Stripe.Checkout.Session[]> {
+  const open: Stripe.Checkout.Session[] = [];
   let startingAfter: string | undefined;
 
   for (let page = 0; page < MAX_CHECKOUT_SESSION_PAGES; page += 1) {
@@ -295,29 +315,15 @@ async function findReusableCheckoutSession({
       customer: customerId,
       status: "open",
       limit: CHECKOUT_SESSION_PAGE_SIZE,
+      expand: ["data.line_items"],
       ...(startingAfter && { starting_after: startingAfter }),
     });
-    const reusableSession = sessions.data.find((candidate) =>
-      isReusableCheckoutSession(candidate, {
-        organizationId,
-        requestedPlan,
-        resolvedPriceLookupKey,
-        quantity,
-        successUrl,
-        cancelUrl,
-        renewalMessage,
-        requireTaxIdCollection,
-      }),
-    );
-
-    if (reusableSession) return reusableSession;
-    if (!sessions.has_more) return undefined;
-
+    open.push(...sessions.data);
     startingAfter = sessions.data.at(-1)?.id;
-    if (!startingAfter) return undefined;
+    if (!sessions.has_more || !startingAfter) break;
   }
 
-  return undefined;
+  return open;
 }
 
 const handleSubscribe = async (req: NextRequest) => {
@@ -798,21 +804,27 @@ const handleSubscribe = async (req: NextRequest) => {
         })
       : null;
     if (isAuthRetry && !recovery) return staleRecovery();
+    // A verified retry already proved it holds the customer's only open session.
+    const openSessions = recovery
+      ? []
+      : await listOpenCheckoutSessions(customer.id);
     let session = recovery
       ? recovery.status === "open"
         ? recovery.session
         : undefined
-      : await findReusableCheckoutSession({
-          customerId: customer.id,
-          organizationId: organization.id,
-          requestedPlan: subscriptionLevel,
-          resolvedPriceLookupKey,
-          quantity,
-          successUrl: successUrl.toString(),
-          cancelUrl: cancelUrl.toString(),
-          renewalMessage,
-          requireTaxIdCollection: isTeamPlan,
-        });
+      : openSessions.find((candidate) =>
+          isReusableCheckoutSession(candidate, {
+            organizationId: organization.id,
+            requestedPlan: subscriptionLevel,
+            resolvedPriceLookupKey,
+            priceId: selectedPrice.id,
+            quantity,
+            successUrl: successUrl.toString(),
+            cancelUrl: cancelUrl.toString(),
+            renewalMessage,
+            requireTaxIdCollection: isTeamPlan,
+          }),
+        );
     const reusedCheckoutSession = Boolean(session);
 
     if (!session) {
@@ -969,6 +981,41 @@ const handleSubscribe = async (req: NextRequest) => {
     if (resumeConflict) {
       await stripe.checkout.sessions.expire(session.id);
       return json(RESUME_PURCHASE_CONFLICT, { status: 409 });
+    }
+
+    // Keep one payable personal checkout per customer. Leftover sessions could
+    // each be paid, and bank verification recovery needs exactly one. Only
+    // close sessions listed before this one existed, so two concurrent requests
+    // never close each other's checkout. The buyer already has a working URL,
+    // so a failure here is logged and Stripe still expires the session itself.
+    const currentSessionId = session.id;
+    const superseded = PERSONAL_PLANS.has(subscriptionLevel)
+      ? openSessions
+          .filter(
+            (candidate) =>
+              candidate.id !== currentSessionId &&
+              isOwnPersonalCheckout(candidate, userId, organization.id),
+          )
+          .slice(0, MAX_SUPERSEDED_CHECKOUTS)
+      : [];
+    if (superseded.length > 0) {
+      after(async () => {
+        const results = await Promise.allSettled(
+          superseded.map(({ id }) => stripe.checkout.sessions.expire(id)),
+        );
+        const failed = results.filter(
+          ({ status }) => status === "rejected",
+        ).length;
+        if (failed > 0)
+          logger.warn("Could not expire superseded Checkout Sessions", {
+            event: "billing.checkout_superseded_expire_failed",
+            request_id: requestId,
+            route: "/api/subscribe",
+            stripe_checkout_session_id: currentSessionId,
+            superseded_count: superseded.length,
+            failed_count: failed,
+          });
+      });
     }
 
     if (
