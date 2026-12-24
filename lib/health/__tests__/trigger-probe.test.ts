@@ -211,7 +211,6 @@ describe("unavailable request observer", () => {
     ["http_4xx", http(400), "other"],
     ["http_4xx", http(401), "access_denied"],
     ["http_4xx", http(403), "access_denied"],
-    ["http_4xx", http(404), "not_found"],
     ["http_4xx", http(499), "other"],
     ["http_429", http(429), null],
     ["http_5xx", http(500), null],
@@ -234,29 +233,29 @@ describe("unavailable request observer", () => {
   };
 
   describe.each(["dispatch", "status"])("%s request", (stage) => {
-    it.each(failures)(
-      "reports %s once without retrying (%#)",
-      async (kind, f, reason) => {
-        failAt(stage, f);
-        const onUnavailable = jest.fn();
-        expect(await runProbe(config, onUnavailable)).toStrictEqual(
-          unavailable,
-        );
-        expect(onUnavailable.mock.calls).toStrictEqual([
-          [
-            {
-              probe_request_stage_v1: stage,
-              probe_failure_kind_v1: kind,
-              ...(stage === "status" && reason
-                ? { probe_status_poll_v1: "first", probe_status_4xx_v1: reason }
-                : {}),
-            },
-          ],
-        ]);
-        expect(mockFetch).toHaveBeenCalledTimes(stage === "dispatch" ? 1 : 2);
-        expect(errorBody).not.toHaveBeenCalled();
-      },
-    );
+    // A first status 404 is the one failure that gets a repeat read, below.
+    it.each(
+      stage === "dispatch"
+        ? [...failures, ["http_4xx", http(404), null] as const]
+        : failures,
+    )("reports %s once without retrying (%#)", async (kind, f, reason) => {
+      failAt(stage, f);
+      const onUnavailable = jest.fn();
+      expect(await runProbe(config, onUnavailable)).toStrictEqual(unavailable);
+      expect(onUnavailable.mock.calls).toStrictEqual([
+        [
+          {
+            probe_request_stage_v1: stage,
+            probe_failure_kind_v1: kind,
+            ...(stage === "status" && reason
+              ? { probe_status_poll_v1: "first", probe_status_4xx_v1: reason }
+              : {}),
+          },
+        ],
+      ]);
+      expect(mockFetch).toHaveBeenCalledTimes(stage === "dispatch" ? 1 : 2);
+      expect(errorBody).not.toHaveBeenCalled();
+    });
 
     it("contains a throwing observer", async () => {
       failAt(stage, http(503));
@@ -295,6 +294,94 @@ describe("unavailable request observer", () => {
     ]);
     expect(mockFetch).toHaveBeenCalledTimes(3);
     expect(errorBody).not.toHaveBeenCalled();
+  });
+
+  describe("first status read 404", () => {
+    const run = (overrides: object) => () =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "run_probe123",
+          taskIdentifier: "agent-health-probe",
+          status: "COMPLETED",
+          output: { nonce },
+          ...overrides,
+        }),
+      });
+    const missing = {
+      probe_request_stage_v1: "status",
+      probe_failure_kind_v1: "http_4xx",
+      probe_status_poll_v1: "later",
+      probe_status_4xx_v1: "not_found",
+    };
+
+    it.each([
+      ["matching completion", {}, "healthy", undefined],
+      [
+        "mismatched nonce",
+        { output: { nonce: "wrong" } },
+        "unknown",
+        "trigger_probe_invalid_output",
+      ],
+      ["other run", { id: "run_other" }, "unknown", "trigger_probe_invalid"],
+    ])(
+      "rereads the same run once and validates a %s",
+      async (_name, overrides, expected, error) => {
+        // The default dispatch response records the nonce the run must return.
+        const dispatch = mockFetch.getMockImplementation()!;
+        mockFetch
+          .mockImplementationOnce(dispatch)
+          .mockImplementationOnce(http(404))
+          .mockImplementationOnce(run(overrides));
+        const onUnavailable = jest.fn();
+        const pending = runProbe(config, onUnavailable);
+        await jest.advanceTimersByTimeAsync(1_999);
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        await jest.advanceTimersByTimeAsync(1);
+        const result = await pending;
+        expect([result.status, result.error]).toEqual([expected, error]);
+        expect(
+          mockFetch.mock.calls.map(([url, { method }]) => [
+            method,
+            url.pathname,
+          ]),
+        ).toEqual([
+          ["POST", "/api/v1/tasks/agent-health-probe/trigger"],
+          ["GET", "/api/v3/runs/run_probe123"],
+          ["GET", "/api/v3/runs/run_probe123"],
+        ]);
+        expect(onUnavailable).not.toHaveBeenCalled();
+        expect(errorBody).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ["persistent 404", [http(404)], missing],
+      [
+        "404 after the run was found",
+        [run({ status: "QUEUED" }), http(404)],
+        missing,
+      ],
+      [
+        "different failure",
+        [http(503)],
+        { probe_request_stage_v1: "status", probe_failure_kind_v1: "http_5xx" },
+      ],
+    ])(
+      "reports a %s once without another retry",
+      async (_name, reads, failure) => {
+        for (const read of [submitted, http(404), ...reads])
+          mockFetch.mockImplementationOnce(read);
+        const onUnavailable = jest.fn();
+        const pending = runProbe(config, onUnavailable);
+        await jest.advanceTimersByTimeAsync(10_000);
+        expect(await pending).toStrictEqual(unavailable);
+        expect(onUnavailable.mock.calls).toStrictEqual([[failure]]);
+        expect(mockFetch).toHaveBeenCalledTimes(2 + reads.length);
+        expect(errorBody).not.toHaveBeenCalled();
+      },
+    );
   });
 
   it.each([
@@ -347,6 +434,26 @@ describe("unavailable request observer", () => {
       "status fetch",
       () => {
         mockFetch.mockImplementationOnce(submitted);
+        mockFetch.mockImplementationOnce(hang);
+      },
+    ],
+    [
+      "wait after a first status 404",
+      () => {
+        mockFetch.mockImplementationOnce(submitted);
+        mockFetch.mockImplementationOnce(
+          () =>
+            new Promise((resolve) =>
+              setTimeout(() => resolve(http(404)()), 39_000),
+            ),
+        );
+      },
+    ],
+    [
+      "reread after a first status 404",
+      () => {
+        mockFetch.mockImplementationOnce(submitted);
+        mockFetch.mockImplementationOnce(http(404));
         mockFetch.mockImplementationOnce(hang);
       },
     ],

@@ -146,9 +146,16 @@ export async function refreshTriggerHealth(): Promise<{
       ? previousSnapshot!.reportAttemptAt
       : new Date().toISOString();
     let requestFailure: ProbeRequestFailure | undefined;
-    const probePromise = runProbe(config, (failure) => {
-      requestFailure = failure;
-    });
+    let firstStatusNotFound: true | undefined;
+    const probePromise = runProbe(
+      config,
+      (failure) => {
+        requestFailure = failure;
+      },
+      () => {
+        firstStatusNotFound = true;
+      },
+    );
     const [probe, report] = reuseCachedReport
       ? [await probePromise, previousSnapshot!.report]
       : await Promise.all([probePromise, getReport(config)]);
@@ -181,6 +188,7 @@ export async function refreshTriggerHealth(): Promise<{
         probe_status: probe.status,
         probe_error: probe.error,
         ...requestFailure,
+        probe_first_status_404_v1: firstStatusNotFound,
         report_status: snapshot.report.status,
         report_error: reuseCachedReport ? undefined : report.error,
         report_reused: reuseCachedReport,
