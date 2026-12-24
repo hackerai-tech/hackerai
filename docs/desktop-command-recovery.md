@@ -210,3 +210,12 @@ approval its idle limit does not run; its lifetime limit still does.
 The relay SDK reports every failed reconnect or expired token as an error and
 then retries, so those errors do not end a terminal on a host that can prove its
 session. Only a final disconnect does.
+
+A cloud terminal has no relay, but the same pause breaks its output stream while
+the shell keeps running in the workspace. The terminal reconnects to that shell
+by its process ID. It first waits until no request to the user is pending, since
+contacting a paused workspace wakes it, unless input for the terminal has
+already been approved. It also checks that the run still uses the same
+workspace. Input waits for the reconnection and is sent once. If the shell is
+gone the terminal has exited. If the reconnection fails three times, input is
+refused.

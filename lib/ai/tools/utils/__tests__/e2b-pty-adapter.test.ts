@@ -11,9 +11,14 @@
  *   (or `{exitCode: null}` if `wait()` rejects, with a logged error)
  */
 
-import type { Sandbox } from "@e2b/code-interpreter";
+import {
+  CommandExitError,
+  NotFoundError,
+  type Sandbox,
+} from "@e2b/code-interpreter";
 import { createE2BPtyHandle, type CreatePtyOptions } from "../e2b-pty-adapter";
 import { DEFAULT_PTY_COLS, DEFAULT_PTY_ROWS } from "../pty-session-manager";
+import { TerminalInputRefusedError } from "../pty-exited-promise";
 
 // ── Mock helpers ─────────────────────────────────────────────────────
 
@@ -316,4 +321,192 @@ describe("createE2BPtyHandle", () => {
     const mockHandle = handleReturn as MockHandle;
     expect(mockHandle.wait).toHaveBeenCalledTimes(1);
   });
+});
+
+describe("a cloud terminal whose output stream breaks", () => {
+  const text = (value: string) => new TextEncoder().encode(value);
+
+  /** Each connection to the shell is one stream the test can end. */
+  function buildReconnectingSandbox() {
+    const streams: Array<{
+      emit: OnDataCb;
+      exit: (exitCode: number) => void;
+      fail: (error: Error) => void;
+    }> = [];
+    const open = async (opts: { onData: OnDataCb }) => {
+      let exit!: (exitCode: number) => void;
+      let fail!: (error: Error) => void;
+      const ended = new Promise<{ exitCode: number }>((resolve, reject) => {
+        // As the SDK does: every non-zero exit rejects.
+        exit = (exitCode) =>
+          exitCode === 0
+            ? resolve({ exitCode })
+            : reject(
+                new CommandExitError({ exitCode, stdout: "", stderr: "" }),
+              );
+        fail = reject;
+      });
+      streams.push({ emit: opts.onData, exit, fail });
+      return { pid: 4242, wait: () => ended };
+    };
+    const pty = {
+      create: jest.fn(open),
+      connect: jest.fn((_pid: number, opts: { onData: OnDataCb }) =>
+        open(opts),
+      ),
+      sendInput: jest.fn().mockResolvedValue(undefined),
+      resize: jest.fn(),
+      kill: jest.fn().mockResolvedValue(true),
+    };
+    return { sandbox: { pty } as unknown as Sandbox, pty, streams };
+  }
+
+  const flush = () => jest.advanceTimersByTimeAsync(0);
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+    jest.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  it("returns to the same shell, sends waiting input once and still sees its output and exit", async () => {
+    const { sandbox, pty, streams } = buildReconnectingSandbox();
+    let allow!: () => void;
+    const handle = await createE2BPtyHandle(sandbox, {
+      ...defaultOpts,
+      beforeReconnect: () => new Promise((resolve) => (allow = resolve)),
+    });
+    const output = jest.fn();
+    const missed = jest.fn();
+    handle.onData(output);
+    handle.onOutputMissed!(missed);
+
+    streams[0].fail(new Error("stream closed"));
+    await flush();
+    const sent = handle.sendInput(text("id\n"));
+    await flush();
+    expect(missed).toHaveBeenCalledTimes(1);
+    expect(pty.connect).not.toHaveBeenCalled();
+    expect(pty.sendInput).not.toHaveBeenCalled();
+
+    allow();
+    await sent;
+    expect(pty.connect).toHaveBeenCalledWith(4242, expect.anything());
+    expect(pty.create).toHaveBeenCalledTimes(1);
+    expect(pty.sendInput).toHaveBeenCalledTimes(1);
+
+    streams[1].emit(text("uid=0"));
+    expect(output).toHaveBeenCalledWith(text("uid=0"));
+    streams[1].exit(3);
+    await expect(handle.exited).resolves.toEqual({ exitCode: 3 });
+  });
+
+  it("says when input is waiting, so an unrelated wait does not hold it", async () => {
+    const { sandbox, pty, streams } = buildReconnectingSandbox();
+    const handle = await createE2BPtyHandle(sandbox, {
+      ...defaultOpts,
+      beforeReconnect: (needed) => needed,
+    });
+    streams[0].fail(new Error("stream closed"));
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(pty.connect).not.toHaveBeenCalled();
+
+    await handle.sendInput(text("id\n"));
+    expect(pty.sendInput).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports an exit when the shell ended while the stream was down", async () => {
+    const { sandbox, pty, streams } = buildReconnectingSandbox();
+    pty.connect.mockRejectedValue(
+      new NotFoundError("process with pid 4242 not found"),
+    );
+    const handle = await createE2BPtyHandle(sandbox, {
+      ...defaultOpts,
+      beforeReconnect: async () => {},
+    });
+    streams[0].fail(new Error("stream closed"));
+
+    await expect(handle.exited).resolves.toEqual({ exitCode: null });
+    expect(pty.connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses input, without sending it, once it cannot reconnect", async () => {
+    const { sandbox, pty, streams } = buildReconnectingSandbox();
+    const beforeReconnect = jest
+      .fn()
+      .mockRejectedValue(new Error("workspace was replaced"));
+    const handle = await createE2BPtyHandle(sandbox, {
+      ...defaultOpts,
+      beforeReconnect,
+    });
+    streams[0].fail(new Error("stream closed"));
+    await flush();
+    const refused = expect(
+      handle.sendInput(text("id\n")),
+    ).rejects.toBeInstanceOf(TerminalInputRefusedError);
+    await jest.advanceTimersByTimeAsync(5_000);
+
+    await refused;
+    await expect(handle.exited).resolves.toEqual({
+      exitCode: null,
+      observationFailed: true,
+    });
+    expect(beforeReconnect).toHaveBeenCalledTimes(3);
+    expect(pty.connect).not.toHaveBeenCalled();
+    expect(pty.sendInput).not.toHaveBeenCalled();
+  });
+
+  it("gives up on a stream that keeps breaking, but not on breaks far apart", async () => {
+    const { sandbox, pty, streams } = buildReconnectingSandbox();
+    const handle = await createE2BPtyHandle(sandbox, {
+      ...defaultOpts,
+      beforeReconnect: async () => {},
+    });
+    for (let waits = 0; waits < 5; waits++) {
+      await jest.advanceTimersByTimeAsync(120_000);
+      streams.at(-1)!.fail(new Error("stream closed"));
+      await flush();
+      expect(streams).toHaveLength(waits + 2);
+    }
+
+    for (let breaks = 0; breaks < 3; breaks++) {
+      streams.at(-1)!.fail(new Error("stream closed"));
+      await jest.advanceTimersByTimeAsync(1_000);
+    }
+    await expect(handle.exited).resolves.toMatchObject({
+      observationFailed: true,
+    });
+    expect(pty.connect).toHaveBeenCalledTimes(7);
+  });
+
+  it.each([
+    ["stops the shell", async () => true],
+    ["finds no shell", async () => false],
+  ])(
+    "never reconnects after a kill that %s, and settles",
+    async (_, killResult) => {
+      const { sandbox, pty, streams } = buildReconnectingSandbox();
+      pty.kill.mockImplementation(killResult);
+      let allow!: () => void;
+      const handle = await createE2BPtyHandle(sandbox, {
+        ...defaultOpts,
+        beforeReconnect: () => new Promise((resolve) => (allow = resolve)),
+      });
+      streams[0].fail(new Error("stream closed"));
+      await flush();
+
+      await handle.kill().catch(() => {});
+      await expect(handle.exited).resolves.toEqual({
+        exitCode: null,
+        observationFailed: true,
+      });
+      allow();
+      await jest.advanceTimersByTimeAsync(5_000);
+      expect(pty.connect).not.toHaveBeenCalled();
+    },
+  );
 });

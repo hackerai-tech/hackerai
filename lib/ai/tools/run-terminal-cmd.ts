@@ -639,6 +639,18 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                 cols,
                 rows,
                 envs: agentBrowserEnv,
+                beforeReconnect: async (needed) => {
+                  await Promise.race([needed, context.whenNoHumanWait?.()]);
+                  // Renews the lease, and refuses a workspace that has since
+                  // been replaced: this terminal is not in the new one.
+                  const { sandbox: current } =
+                    await context.sandboxManager.getSandbox();
+                  if (
+                    !isE2BSandbox(current) ||
+                    current.sandboxId !== sandbox.sandboxId
+                  )
+                    throw new Error("The terminal's workspace was replaced");
+                },
               });
             },
           });

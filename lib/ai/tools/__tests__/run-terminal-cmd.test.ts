@@ -2109,6 +2109,45 @@ exit 7
     },
   );
 
+  test("a cloud terminal reconnects after the wait for the user, or for its input, and only to its own workspace", async () => {
+    const fakeHandle = makeFakeHandle();
+    const e2b = { ...makeFakeE2BSandbox(), sandboxId: "workspace-1" };
+    mockCreateE2BPtyHandle.mockResolvedValue(fakeHandle);
+    const { context } = makeContext({ sandbox: e2b });
+    let endWait!: () => void;
+    context.whenNoHumanWait = () =>
+      new Promise((resolve) => (endWait = resolve));
+
+    await runTool(createRunTerminalCmd(context), {
+      command: "bash",
+      brief: "open a shell",
+      is_background: false,
+      timeout: 0.1,
+      interactive: true,
+    });
+    const { beforeReconnect } = mockCreateE2BPtyHandle.mock.lastCall![1];
+    const getSandbox = jest.mocked(context.sandboxManager.getSandbox);
+    getSandbox.mockClear();
+    const notNeeded = new Promise<void>(() => {});
+
+    const afterWait = beforeReconnect!(notNeeded);
+    await new Promise((resolve) => setImmediate(resolve));
+    // Contacting the paused workspace here would wake it.
+    expect(getSandbox).not.toHaveBeenCalled();
+    endWait();
+    await afterWait;
+    expect(getSandbox).toHaveBeenCalledTimes(1);
+
+    await beforeReconnect!(Promise.resolve());
+
+    getSandbox.mockResolvedValue({
+      sandbox: { ...e2b, sandboxId: "workspace-2" },
+    } as never);
+    await expect(beforeReconnect!(Promise.resolve())).rejects.toThrow(
+      "replaced",
+    );
+  });
+
   test("injects the idle timeout into cloud interactive browser shells", async () => {
     const fakeHandle = makeFakeHandle();
     const e2b = makeFakeE2BSandbox();

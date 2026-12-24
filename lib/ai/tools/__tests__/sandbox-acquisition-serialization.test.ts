@@ -757,8 +757,14 @@ describe("sandbox acquisition serialization", () => {
 
     mockTrackSandboxUsage?.(e2bSandbox);
     expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(1);
+    // What background work, such as a terminal's reconnect, waits for.
+    const { whenNoHumanWait } =
+      jest.mocked(createRunTerminalCmd).mock.lastCall![0];
+    await whenNoHumanWait!();
 
     await created.suspendE2BSandboxLeaseForWait();
+    const waitsOver = jest.fn();
+    void whenNoHumanWait!().then(waitsOver);
     expect(stopFirst).toHaveBeenCalledTimes(1);
     expect(mockReleaseIdleLease).toHaveBeenCalledWith(e2bSandbox);
 
@@ -766,12 +772,20 @@ describe("sandbox acquisition serialization", () => {
     await created.suspendE2BSandboxLeaseForWait();
     created.resumeE2BSandboxLeaseAfterWait();
     expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(waitsOver).not.toHaveBeenCalled();
 
     created.resumeE2BSandboxLeaseAfterWait();
     expect(mockStartLeaseHeartbeat).toHaveBeenCalledTimes(2);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(waitsOver).toHaveBeenCalledTimes(1);
 
+    // A run that ends during a wait must not wake the sandbox afterwards.
+    await created.suspendE2BSandboxLeaseForWait();
+    const lateWork = expect(whenNoHumanWait!()).rejects.toThrow("ended");
     await created.stopE2BSandboxRunLeaseHeartbeat();
     expect(stopSecond).toHaveBeenCalledTimes(1);
+    await lateWork;
   });
 
   it("releases a late-published E2B client during a wait and joins an in-flight suspension heartbeat stop at run end", async () => {
