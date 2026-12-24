@@ -141,7 +141,17 @@ jest.mock("@/convex/_generated/api", () => ({
   },
 }));
 
+const mockPostHogCapture = jest.fn();
+jest.mock("posthog-js", () => ({
+  __esModule: true,
+  default: {
+    __loaded: true,
+    capture: (...args: unknown[]) => mockPostHogCapture(...args),
+  },
+}));
+
 jest.mock("convex/react", () => ({
+  useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
   useMutation: (mutation: string) => {
     switch (mutation) {
       case "cancelStreamFromClient":
@@ -1517,6 +1527,192 @@ describe("useChatHandlers steer todo handoff", () => {
         expect.anything(),
       );
       toastError.mockRestore();
+    });
+
+    describe("missing-identity diagnostics", () => {
+      const actualClient = jest.requireActual<
+        typeof import("@/lib/analytics/client")
+      >("@/lib/analytics/client");
+      const GUARD = "Unauthorized: User not authenticated";
+      const refused = () =>
+        new ConvexError({ code: "UNAUTHORIZED", message: GUARD });
+      const originalKey = process.env.NEXT_PUBLIC_POSTHOG_KEY;
+      const originalBuild = process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+      let warn: ReturnType<typeof jest.spyOn>;
+      const spyToastError = () => jest.spyOn(toast, "error").mockReturnValue(0);
+      let toastError: ReturnType<typeof spyToastError>;
+
+      beforeEach(async () => {
+        process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test";
+        process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = "A".repeat(40);
+        await actualClient.loadPostHogClient();
+        actualClient.setAuthenticatedAnalyticsUserId("user-a");
+        actualClient.confirmAuthenticatedAnalyticsUserId("user-a");
+        mockGetPermittedAnalyticsScope =
+          actualClient.getPermittedAnalyticsScope;
+        // Deliver through the real capture, up to the SDK call.
+        mockCaptureCancellationEvent.mockImplementation((input) =>
+          actualClient.captureQueuedAuthenticatedEvent(
+            input as Parameters<
+              typeof actualClient.captureQueuedAuthenticatedEvent
+            >[0],
+          ),
+        );
+        warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        toastError = spyToastError();
+      });
+      afterEach(() => {
+        warn.mockRestore();
+        toastError.mockRestore();
+        mockCaptureCancellationEvent.mockReset();
+        mockGetPermittedAnalyticsScope = () => mockStableAnalyticsScope;
+        actualClient.setAuthenticatedAnalyticsUserId(null);
+        for (const [name, value] of [
+          ["NEXT_PUBLIC_POSTHOG_KEY", originalKey],
+          ["NEXT_PUBLIC_HACKERAI_BUILD_COMMIT", originalBuild],
+        ] as const) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      });
+
+      const ORIGINS = [
+        ["composer", "agent_steer_create_auth_diagnostic"],
+        ["queue", "queued_message_steer_auth_diagnostic"],
+      ] as const;
+      type Origin = (typeof ORIGINS)[number][0];
+
+      /** Steers once from `origin`, then rejects that write with `error`. */
+      const steerRejected = async (
+        origin: Origin,
+        error: unknown,
+        between: () => void = () => {},
+      ) => {
+        if (origin === "queue")
+          mockMessageQueue = [
+            { id: "queued-1", text: "Change direction", timestamp: 1 },
+          ];
+        let reject!: (error: unknown) => void;
+        mockCreateAgentSteer.mockImplementationOnce(
+          () => new Promise((_resolve, fail) => (reject = fail)),
+        );
+        const { result } = renderSummarySteer(false);
+        let steering!: Promise<unknown>;
+        act(() => {
+          steering =
+            origin === "queue"
+              ? result.current.handleSendNow("queued-1")
+              : result.current.handleSubmit({
+                  preventDefault: jest.fn(),
+                } as any);
+        });
+        await waitFor(() =>
+          expect(mockCreateAgentSteer).toHaveBeenCalledTimes(1),
+        );
+        between();
+        await act(async () => {
+          reject(error);
+          await steering;
+        });
+      };
+      /** The write is never repeated and each origin keeps its fallback. */
+      const expectFallback = (origin: Origin, error: unknown) => {
+        expect(mockCreateAgentSteer).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith(
+          "Could not steer the Agent run; queueing instead",
+          error,
+        );
+        if (origin === "queue") {
+          expect(toastError).toHaveBeenCalledWith(
+            "Could not steer the Agent run",
+            { description: "Your message is still queued." },
+          );
+          expect(mockQueueMessage).not.toHaveBeenCalled();
+        } else {
+          expect(mockQueueMessage.mock.calls).toEqual([
+            ["Use the staging host", []],
+          ]);
+          expect(toastError).not.toHaveBeenCalled();
+        }
+        expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
+        expect(mockStop).not.toHaveBeenCalled();
+        expect(mockSendMessage).not.toHaveBeenCalled();
+      };
+
+      it.each(ORIGINS)(
+        "reports a refused %s steer once as %s and keeps its fallback",
+        async (origin, event) => {
+          const error = refused();
+          await steerRejected(origin, error);
+          expectFallback(origin, error);
+          // Exact fields: no text, IDs, settings or error reaches the SDK.
+          expect(
+            mockPostHogCapture.mock.calls.map(([name, properties]) => [
+              name,
+              properties,
+            ]),
+          ).toEqual([
+            [
+              event,
+              {
+                [`${event}_version`]: 1,
+                request_convex_auth_state: "authenticated",
+                convex_auth_state: "authenticated",
+                request_provider_state: "unavailable",
+                provider_state: "unavailable",
+                request_token_mode: "unavailable",
+                request_token_outcome: "unavailable",
+                request_token_result: "unavailable",
+                request_token_age: "unavailable",
+                request_token_context: "unavailable",
+                token_attempt: "unavailable",
+                hackerai_frontend_build_commit: "a".repeat(40),
+              },
+            ],
+          ]);
+        },
+      );
+
+      it.each(
+        ORIGINS.flatMap(([origin]) =>
+          (
+            [
+              [
+                "another chat's ACCESS_DENIED",
+                new ConvexError({
+                  code: "ACCESS_DENIED",
+                  message: "Unauthorized: Chat not found",
+                }),
+              ],
+              [
+                "a steer limit",
+                new ConvexError({ code: "STEER_LIMIT", message: "Wait" }),
+              ],
+              ["a plain error with the guard text", new Error(GUARD)],
+            ] as [string, Error][]
+          ).map(([name, error]) => [origin, name, error] as const),
+        ),
+      )(
+        "reports nothing when a %s steer fails with %s",
+        async (origin, _name, error) => {
+          await steerRejected(origin, error);
+          expectFallback(origin, error);
+          expect(mockCaptureCancellationEvent).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each(ORIGINS)(
+        "reports nothing for a %s steer refused after its owner changed",
+        async (origin) => {
+          const error = refused();
+          await steerRejected(origin, error, () => {
+            actualClient.setAuthenticatedAnalyticsUserId("user-b");
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          });
+          expectFallback(origin, error);
+          expect(mockCaptureCancellationEvent).not.toHaveBeenCalled();
+        },
+      );
     });
 
     it("never steers when the rollout is off, even with Cmd/Ctrl+Enter", async () => {

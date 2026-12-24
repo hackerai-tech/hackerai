@@ -27,6 +27,7 @@ jest.mock("@/convex/_generated/api", () => ({
 // Every Convex mutation (including deleteLastAssistantMessage) lands here.
 const mockMutation = jest.fn(async (_args?: unknown) => null);
 jest.mock("convex/react", () => ({
+  useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
   useMutation: () => mockMutation,
 }));
 

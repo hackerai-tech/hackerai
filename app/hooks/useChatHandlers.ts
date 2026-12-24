@@ -15,6 +15,11 @@ import { getConvexSize, type Value } from "convex/values";
 import { api } from "@/convex/_generated/api";
 import { useGlobalState } from "../contexts/GlobalState";
 import { useCommittedRef, useLatestRef } from "@/app/hooks/useLatestRef";
+import { useMutationAuthDiagnostic } from "@/app/hooks/useMutationAuthDiagnostic";
+import {
+  AGENT_STEER_CREATE_AUTH_DIAGNOSTIC,
+  QUEUED_MESSAGE_STEER_AUTH_DIAGNOSTIC,
+} from "@/lib/analytics/agent-follow-up-auth-diagnostics";
 import { cancelDesktopRunLocally } from "@/app/services/desktop-command-cancellation";
 import { cancelAgentRunWithRetry } from "@/app/services/agent-run-cancellation";
 import { isTauriEnvironment } from "@/app/hooks/useTauri";
@@ -927,7 +932,16 @@ export const useChatHandlers = ({
     return true;
   };
 
+  // One write either way; only a missing-identity report differs by origin.
   const createAgentSteer = useMutation(api.agentSteers.create);
+  const steerFromComposer = useMutationAuthDiagnostic(
+    createAgentSteer,
+    AGENT_STEER_CREATE_AUTH_DIAGNOSTIC,
+  );
+  const steerFromQueue = useMutationAuthDiagnostic(
+    createAgentSteer,
+    QUEUED_MESSAGE_STEER_AUTH_DIAGNOSTIC,
+  );
   /**
    * Send text into the running Agent's next step. Returns the steer's ID, or
    * undefined when it could not steer (no Trigger run yet or any more, too
@@ -952,7 +966,8 @@ export const useChatHandlers = ({
     // Before the write: the run can end and recovery start while it is pending.
     rememberSteerSentHere(id);
     try {
-      const outcome = await createAgentSteer({
+      const steer = queuedId ? steerFromQueue : steerFromComposer;
+      const outcome = await steer({
         chatId,
         id,
         text: trimmed,

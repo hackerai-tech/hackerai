@@ -809,6 +809,24 @@ describe("PostHogProvider", () => {
       { feedback_create_auth_diagnostic_version: 1, ...mutationAuthFields },
     ],
     [
+      "agent_steer_create_auth_diagnostic",
+      { agent_steer_create_auth_diagnostic_version: 1, ...mutationAuthFields },
+    ],
+    [
+      "queued_message_steer_auth_diagnostic",
+      {
+        queued_message_steer_auth_diagnostic_version: 1,
+        ...mutationAuthFields,
+      },
+    ],
+    [
+      "queued_message_enqueue_auth_diagnostic",
+      {
+        queued_message_enqueue_auth_diagnostic_version: 1,
+        ...mutationAuthFields,
+      },
+    ],
+    [
       "remote_control_get_token_auth_diagnostic",
       {
         remote_control_get_token_auth_diagnostic_version: 1,
