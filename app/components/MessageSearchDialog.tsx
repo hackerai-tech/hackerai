@@ -595,7 +595,10 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
                                 size={16}
                                 className="text-muted-foreground shrink-0"
                               />
-                              <span className="text-sm font-medium truncate">
+                              <span
+                                dir="auto"
+                                className="text-sm font-medium truncate"
+                              >
                                 {formatTaskTitle(chat.title)}
                               </span>
                             </div>
@@ -675,7 +678,10 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
                     <div className="flex items-start justify-between gap-3 mb-2">
                       <div className="flex items-center gap-3 min-w-0">
                         {getMatchIcon()}
-                        <span className="text-sm font-medium truncate">
+                        <span
+                          dir="auto"
+                          className="text-sm font-medium truncate"
+                        >
                           {highlightSearchTerm(
                             message.chat_title
                               ? formatTaskTitle(message.chat_title)

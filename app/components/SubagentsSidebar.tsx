@@ -237,6 +237,7 @@ const ChildRow = ({
         {childTitle(child)}
       </div>
       <p
+        dir="auto"
         className="mt-1 truncate text-sm text-muted-foreground"
         title={childDescription(child)}
       >

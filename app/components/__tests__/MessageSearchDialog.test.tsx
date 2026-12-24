@@ -221,6 +221,33 @@ describe("MessageSearchDialog", () => {
     expect(screen.getByText(`${"a".repeat(192)}...`)).toBeVisible();
   });
 
+  it("isolates right-to-left titles in recent tasks and search results", async () => {
+    const title = "בדיקת קבצים 42!";
+    const chatList = {
+      results: [{ id: "chat-rtl", title, update_time: Date.now() }],
+      status: "Exhausted" as const,
+      loadMore: jest.fn(),
+      isLoading: false,
+    };
+    (useConvex().query as jest.Mock).mockResolvedValue({
+      page: [{ ...makeSearchResult("rtl", "report 42"), chat_title: title }],
+      isDone: true,
+      continueCursor: "",
+    });
+    render(
+      <ChatLayoutListsProvider chatListData={chatList as any}>
+        <MessageSearchDialog isOpen={true} onClose={jest.fn()} />
+      </ChatLayoutListsProvider>,
+    );
+    expect(screen.getByText(title)).toHaveAttribute("dir", "auto");
+
+    fireEvent.change(screen.getByPlaceholderText("Search messages..."), {
+      target: { value: "report" },
+    });
+    await runDebounce();
+    expect(await screen.findByText(title)).toHaveAttribute("dir", "auto");
+  });
+
   it("ignores stale results when the query changes", async () => {
     const query = useConvex().query as jest.Mock;
     let resolveFirstSearch!: (value: {

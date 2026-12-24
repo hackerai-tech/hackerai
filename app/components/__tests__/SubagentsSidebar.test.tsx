@@ -262,6 +262,24 @@ describe("SubagentsSidebar", () => {
     },
   );
 
+  it("isolates a right-to-left task summary in the task list", () => {
+    const child = { ...activeChild, summary: "הבדיקה הושלמה 42!" };
+    mockUseQuery.mockImplementation((query) =>
+      query === "listForParentMessage" ? [child, doneChild] : [],
+    );
+    render(
+      <SubagentsSidebar
+        content={{
+          kind: "subagents",
+          parentMessageId: "parent-message",
+          toolCallId: "tool-1",
+        }}
+        closeSidebar={jest.fn()}
+      />,
+    );
+    expect(screen.getByText(child.summary)).toHaveAttribute("dir", "auto");
+  });
+
   it("updates only elapsed labels while the sidebar and its queries stay idle", () => {
     jest.useFakeTimers();
     jest.setSystemTime(activeChild.started_at + 4_000);
