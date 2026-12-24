@@ -98,6 +98,7 @@ export const TodoPanel = ({ status, placement = "chat" }: TodoPanelProps) => {
           </span>
         ) : null}
         <h3
+          dir="auto"
           className="text-muted-foreground text-sm font-medium truncate text-left flex-1 min-w-0"
           title={headerText}
         >
