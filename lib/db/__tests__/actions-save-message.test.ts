@@ -1121,9 +1121,12 @@ describe("fenceAndGetActiveAgentResourcesForUser", () => {
 });
 
 describe("saveChat", () => {
-  it("retries generic Convex server errors before saving a new chat", async () => {
+  it.each([
+    ["[Request ID: abc] Server Error", "convex_server_error"],
+    ["Too many writes per second", "convex_write_rate_limited"],
+  ])("retries '%s' before saving a new chat", async (message, retryReason) => {
     const { saveChat, mockMutation } = await loadSaveMessageWithMocks();
-    const convexError = new Error("[Request ID: abc] Server Error");
+    const convexError = new Error(message);
     mockMutation
       .mockRejectedValueOnce(convexError as never)
       .mockRejectedValueOnce(convexError as never)
@@ -1141,13 +1144,17 @@ describe("saveChat", () => {
       ).resolves.toBe("chat-doc-1");
 
       expect(mockMutation).toHaveBeenCalledTimes(3);
+      // The backend returns the existing chat only for the same id and owner.
+      expect(
+        mockMutation.mock.calls.map(([, args]) => [args.id, args.userId]),
+      ).toEqual(Array(3).fill(["chat-1", "user-1"]));
       const retryEvents = warnSpy.mock.calls
         .map(([line]) => JSON.parse(String(line)))
         .filter((payload) => payload.event === "chat_save_retry_scheduled");
 
       expect(retryEvents).toHaveLength(2);
       expect(retryEvents[0]).toMatchObject({
-        retry_reason: "convex_server_error",
+        retry_reason: retryReason,
         attempt: 1,
         next_attempt: 2,
         retry_delay_ms: 0,
@@ -1160,11 +1167,109 @@ describe("saveChat", () => {
     }
   });
 
-  it("classifies exhausted generic Convex server errors as transient database failures", async () => {
-    const { saveChat, mockMutation, mockPhEvent } =
-      await loadSaveMessageWithMocks();
-    const convexError = new Error("[Request ID: abc] Server Error");
-    mockMutation.mockRejectedValue(convexError as never);
+  it.each([
+    {
+      label: "generic Convex server errors",
+      message: "[Request ID: abc] Server Error",
+      data: undefined,
+      requestId: "abc",
+      retryReason: "convex_server_error",
+    },
+    {
+      label: "generic write limits",
+      message: "Too many writes per second",
+      data: undefined,
+      requestId: undefined,
+      retryReason: "convex_write_rate_limited",
+    },
+    {
+      label: "write limits wrapped by the chat mutation",
+      message: "[Request ID: abc] Server Error",
+      data: {
+        code: "CHAT_SAVE_FAILED",
+        causeMessage: "Too many writes per second",
+      },
+      requestId: "abc",
+      retryReason: "convex_write_rate_limited",
+    },
+  ])(
+    "classifies exhausted $label as transient database failures",
+    async ({ message, data, requestId, retryReason }) => {
+      const { saveChat, mockMutation, mockPhEvent } =
+        await loadSaveMessageWithMocks();
+      const convexError = Object.assign(new Error(message), data && { data });
+      mockMutation.mockRejectedValue(convexError as never);
+
+      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const errorSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+
+      try {
+        const thrown = await saveChat({
+          id: "chat-1",
+          userId: "user-1",
+          title: "hello",
+        }).catch((error) => error);
+
+        expect(thrown).toMatchObject({
+          type: "offline",
+          surface: "database",
+          statusCode: 503,
+          metadata: expect.objectContaining({
+            db_operation: "chats.saveChat",
+            db_error_name: "Error",
+            db_error_message: message,
+            db_request_id: requestId,
+            db_retry_reason: retryReason,
+            chat_id: "chat-1",
+            user_id: "user-1",
+            title_length: 5,
+          }),
+        });
+        expect(mockMutation).toHaveBeenCalledTimes(3);
+        expect(mockPhEvent).toHaveBeenCalledWith(
+          "database_operation_failed",
+          expect.objectContaining({
+            db_operation: "chats.saveChat",
+            db_retry_reason: retryReason,
+            chat_id: "chat-1",
+            user_id: "user-1",
+            userId: "user-1",
+          }),
+        );
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        warnSpy.mockRestore();
+        errorSpy.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    {
+      label: "chat ownership denials",
+      message: "Chat id belongs to another user",
+      data: { code: "CHAT_UNAUTHORIZED" },
+      statusCode: 403,
+    },
+    {
+      label: "invalid arguments",
+      message: "ArgumentValidationError: Value does not match validator",
+      data: undefined,
+      statusCode: 400,
+    },
+    {
+      label: "document size limits",
+      message: "Value is too large (1.5 MiB > maximum size 1 MiB)",
+      data: undefined,
+      statusCode: 400,
+    },
+  ])("does not retry $label", async ({ message, data, statusCode }) => {
+    const { saveChat, mockMutation } = await loadSaveMessageWithMocks();
+    mockMutation.mockRejectedValue(
+      Object.assign(new Error(message), data && { data }) as never,
+    );
 
     const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
     const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
@@ -1176,33 +1281,9 @@ describe("saveChat", () => {
         title: "hello",
       }).catch((error) => error);
 
-      expect(thrown).toMatchObject({
-        type: "offline",
-        surface: "database",
-        statusCode: 503,
-        metadata: expect.objectContaining({
-          db_operation: "chats.saveChat",
-          db_error_name: "Error",
-          db_error_message: "[Request ID: abc] Server Error",
-          db_request_id: "abc",
-          db_retry_reason: "convex_server_error",
-          chat_id: "chat-1",
-          user_id: "user-1",
-          title_length: 5,
-        }),
-      });
-      expect(mockMutation).toHaveBeenCalledTimes(3);
-      expect(mockPhEvent).toHaveBeenCalledWith(
-        "database_operation_failed",
-        expect.objectContaining({
-          db_operation: "chats.saveChat",
-          db_retry_reason: "convex_server_error",
-          chat_id: "chat-1",
-          user_id: "user-1",
-          userId: "user-1",
-        }),
-      );
-      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(thrown).toMatchObject({ statusCode });
+      expect(thrown.metadata.db_retry_reason).toBeUndefined();
+      expect(mockMutation).toHaveBeenCalledTimes(1);
     } finally {
       warnSpy.mockRestore();
       errorSpy.mockRestore();
