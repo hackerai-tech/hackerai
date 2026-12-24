@@ -337,17 +337,19 @@ describe("ShareDialog", () => {
       };
       expect(rejections()).toEqual([automatic]);
 
-      // Recovering auth must not share again; only the button does.
+      // Retry during recovery, then restore auth while the retry is in flight.
+      expect(mockShareChatFn).toHaveBeenCalledTimes(1);
+      const retry = deferredShare();
+      fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+      expect(mockShareChatFn).toHaveBeenCalledTimes(2);
+
       mockConvexAuth = { isLoading: false, isAuthenticated: true };
       unpublish();
       unpublish = publishConvexAuthProviderState("ready");
       view.rerender(<ShareDialog {...defaultProps} open={true} />);
-      expect(mockShareChatFn).toHaveBeenCalledTimes(1);
+      expect(mockShareChatFn).toHaveBeenCalledTimes(2);
 
-      mockShareChatFn.mockRejectedValueOnce(serverError());
-      await act(async () => {
-        fireEvent.click(screen.getByText("Try again"));
-      });
+      await act(async () => retry.reject(serverError()));
       expect(screen.getByText(FAILED)).toBeInTheDocument();
       expect(mockShareChatFn).toHaveBeenCalledTimes(2);
       expect(rejections()).toEqual([
@@ -355,6 +357,8 @@ describe("ShareDialog", () => {
         {
           ...automatic,
           caller: "manual_retry",
+          request_convex_auth_state: "loading",
+          request_provider_state: "token_recovery",
           convex_auth_state: "authenticated",
           provider_state: "ready",
         },
