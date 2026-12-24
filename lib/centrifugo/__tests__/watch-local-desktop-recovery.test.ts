@@ -67,6 +67,8 @@ class Relay {
   /** Centrifugo attaches the publisher's signed ClientInfo to publications. */
   publisherInfo = true;
   presenceReplies = 0;
+  /** Worker connects refused as expired; the SDK then renews and retries. */
+  expiredWorkerConnects = 0;
   private clients = 0;
 
   handle(socket: RelaySocket, { id, ...command }: Command) {
@@ -77,6 +79,11 @@ class Relay {
       const connectionId = HOST_TOKENS[String(command.connect.token)];
       if (connectionId && this.refused.has(connectionId)) {
         void Promise.resolve().then(() => socket.drop(1006));
+        return;
+      }
+      if (!connectionId && this.expiredWorkerConnects > 0) {
+        this.expiredWorkerConnects--;
+        reply({ error: { code: 109, message: "token expired" } });
         return;
       }
       socket.client = `client-${++this.clients}`;
@@ -241,6 +248,7 @@ function startHost({
 } = {}) {
   const executions: string[] = [];
   const terminals: string[] = [];
+  const terminalInputs: string[] = [];
   const outputs = new Map<string, AcknowledgedCommandOutput>();
   const native = {
     lifecycle: (startup ?? undefined) as DesktopSessionIdentity | undefined,
@@ -282,6 +290,10 @@ function startHost({
             : { type: "pty_ready", sessionId, pid: 7 },
         )
         .catch(() => {});
+      return;
+    }
+    if (message.type === "pty_input") {
+      terminalInputs.push(String(message.data));
       return;
     }
     const commandId = String(message.commandId);
@@ -326,6 +338,7 @@ function startHost({
   return {
     executions,
     terminals,
+    terminalInputs,
     native,
     output: (commandId: string) => outputs.get(commandId)!,
     /**
@@ -343,6 +356,16 @@ function startHost({
           commandId,
           message: "Command output recovery failed",
         })
+        .catch(() => {});
+    },
+    writeTerminal(sessionId: string, data: string) {
+      void router
+        .publish({ type: "pty_data", sessionId, data })
+        .catch(() => {});
+    },
+    exitTerminal(sessionId: string) {
+      void router
+        .publish({ type: "pty_exit", sessionId, exitCode: 0 })
         .catch(() => {});
     },
     reportTerminalError(sessionId: string) {
@@ -734,6 +757,145 @@ test("an open interactive terminal does not stop a returning session: it becomes
   expect(run.onLost).not.toHaveBeenCalled();
 });
 
+describe("an open terminal when only the run's own connection drops, as while its worker is paused for an approval", () => {
+  const input = (text: string) => new TextEncoder().encode(text);
+
+  async function openTerminal(run: Awaited<ReturnType<typeof startRun>>) {
+    const handle = await createCentrifugoPtyHandle(run.sandbox, {
+      command: "bounded-shell",
+      cols: 80,
+      rows: 24,
+    });
+    const received: string[] = [];
+    handle.onData((bytes) => received.push(new TextDecoder().decode(bytes)));
+    const missed = jest.fn();
+    handle.onOutputMissed!(missed);
+    let exited = false;
+    void handle.exited.then(() => (exited = true));
+    const [terminal] = run.host.terminals;
+    return { handle, received, missed, terminal, exited: () => exited };
+  }
+
+  test.each([
+    { name: "reconnects at once", unreachableMs: 0, expiredWorkerConnects: 0 },
+    {
+      name: "fails to reconnect at first",
+      unreachableMs: 10_000,
+      expiredWorkerConnects: 0,
+    },
+    {
+      // Both the observer's and the terminal's client present old tokens.
+      name: "must renew expired tokens",
+      unreachableMs: 0,
+      expiredWorkerConnects: 2,
+    },
+  ])(
+    "accepts the approved input exactly once when the worker $name",
+    async ({ unreachableMs, expiredWorkerConnects }) => {
+      const run = await startRun();
+      const { handle, received, missed, terminal, exited } =
+        await openTerminal(run);
+
+      relay.accepting = unreachableMs === 0;
+      relay.expiredWorkerConnects = expiredWorkerConnects;
+      relay.dropWorker();
+      run.host.writeTerminal(terminal, "printed while away");
+      const approved = handle.sendInput(input("whoami\n"));
+      void approved.catch(() => {});
+      await jest.advanceTimersByTimeAsync(unreachableMs);
+      expect(run.host.terminalInputs).toEqual([]);
+      relay.accepting = true;
+
+      await until(() => run.host.terminalInputs.length > 0);
+      await expect(approved).resolves.toBeUndefined();
+      expect(run.host.terminalInputs).toEqual(["whoami\n"]);
+      expect(missed).toHaveBeenCalledTimes(1);
+
+      // Still the same live terminal: output and later input keep flowing.
+      run.host.writeTerminal(terminal, "root");
+      await until(() => received.length > 0);
+      expect(received).toEqual(["root"]);
+      await handle.sendInput(input("exit\n"));
+      expect(run.host.terminalInputs).toEqual(["whoami\n", "exit\n"]);
+      expect(exited()).toBe(false);
+      run.host.exitTerminal(terminal);
+      await expect(handle.exited).resolves.toEqual({ exitCode: 0 });
+
+      expect(run.sandbox.getUnknownOperations()).toEqual([]);
+      expect(run.watch.recoverySummary().unknownOutcomeOperations).toBe(
+        undefined,
+      );
+      expect(relay.published("pty_create")).toHaveLength(1);
+      expect(run.onLost).not.toHaveBeenCalled();
+    },
+  );
+
+  test("refuses the input when the terminal ended meanwhile, and the run continues", async () => {
+    const run = await startRun();
+    const { handle, terminal } = await openTerminal(run);
+    relay.dropWorker();
+    // Its exit reaches no receiver and the host closes the terminal's channel.
+    run.host.exitTerminal(terminal);
+    const approved = handle.sendInput(input("whoami\n"));
+    await Promise.all([
+      expect(approved).rejects.toBeInstanceOf(TerminalInputRefusedError),
+      until(() => run.sandbox.getUnknownOperations().length > 0),
+      jest.advanceTimersByTimeAsync(5_000),
+    ]);
+    expect(relay.published("pty_input")).toEqual([]);
+    await expect(handle.exited).resolves.toMatchObject({
+      outcomeUnknown: true,
+    });
+    expect(run.watch.recoverySummary().unknownOutcomeOperations).toBe(1);
+
+    const next = run.sandbox.commands.run("printf next");
+    await until(() => run.host.executions.length === 1);
+    run.host
+      .output(run.host.executions[0])
+      .append({ type: "exit", exitCode: 0 });
+    await expect(next).resolves.toMatchObject({ exitCode: 0 });
+    expect(run.onLost).not.toHaveBeenCalled();
+  });
+
+  test("a kill approved after the connection returned observes the real exit", async () => {
+    const run = await startRun();
+    const { handle, terminal } = await openTerminal(run);
+    relay.dropWorker();
+    await until(() => !run.watch.isReady());
+    await until(() => run.watch.isReady());
+    const killed = handle.kill();
+    await until(() => relay.published("pty_kill").length === 1);
+    run.host.exitTerminal(terminal);
+    await jest.advanceTimersByTimeAsync(2_000);
+    await killed;
+    await expect(handle.exited).resolves.toEqual({ exitCode: 0 });
+    expect(run.sandbox.getUnknownOperations()).toEqual([]);
+  });
+
+  test("a terminal whose own connection never returns stops holding input", async () => {
+    const run = await startRun();
+    const { handle } = await openTerminal(run);
+    // Only the terminal's client is cut off; the run's observer stays up.
+    const observer = relay.observer()!;
+    relay.accepting = false;
+    for (const socket of [...relay.sockets])
+      if (!socket.connInfo && socket !== observer) socket.drop(1006);
+    const approved = handle.sendInput(input("whoami\n"));
+    await Promise.all([
+      expect(approved).rejects.toBeInstanceOf(TerminalInputRefusedError),
+      jest.advanceTimersByTimeAsync(180_000),
+    ]);
+    expect(run.host.terminalInputs).toEqual([]);
+    await expect(handle.exited).resolves.toMatchObject({
+      outcomeUnknown: true,
+    });
+    expect(run.sandbox.getUnknownOperations()).toEqual([
+      expect.objectContaining({ kind: "pty", cause: "transport_failed" }),
+    ]);
+    expect(run.onLost).not.toHaveBeenCalled();
+  });
+});
+
 test("a host that never returns, or returns as a replacement connection, expires at the fixed window", async () => {
   const run = await startRun();
   const interruptedAt = jest.now();
@@ -1021,7 +1183,7 @@ describe("a published execution whose outcome becomes unknown", () => {
     expect(run.onLost).not.toHaveBeenCalled();
   });
 
-  test("a terminal torn down during a whole outage is never forgotten before the session proof", async () => {
+  test("a terminal whose host is still away when the run returns is never forgotten", async () => {
     const run = await startRun();
     const handle = await createCentrifugoPtyHandle(run.sandbox, {
       command: "bounded-shell",
@@ -1033,6 +1195,10 @@ describe("a published execution whose outcome becomes unknown", () => {
     relay.accepting = false;
     relay.dropWorker();
     relay.dropHost();
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(exitedAt).toBeUndefined();
+    // The host stays refused: the run returns alone and finds it gone.
+    relay.accepting = true;
     await until(() => exitedAt !== undefined);
     // Recorded as unknown before any recovery proof could see an empty
     // in-flight list, and never offered for reconciliation again.
@@ -1041,10 +1207,12 @@ describe("a published execution whose outcome becomes unknown", () => {
     });
     expect(run.sandbox.getPublishedCommands()).toEqual([]);
     expect(run.sandbox.getUnknownOperations()).toEqual([
-      expect.objectContaining({ kind: "pty", cause: "transport_failed" }),
+      expect.objectContaining({
+        kind: "pty",
+        cause: "host_returned_unretained",
+      }),
     ]);
     expect(relay.published("desktop_session_proof")).toHaveLength(1);
-    relay.accepting = true;
     relay.refused.clear();
     await until(() => run.watch.isReady());
     await jest.advanceTimersByTimeAsync(30_000);

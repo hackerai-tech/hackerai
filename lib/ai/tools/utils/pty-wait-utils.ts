@@ -10,6 +10,10 @@ export const TERMINAL_OUTCOME_UNKNOWN_ERROR =
 export const TERMINAL_OUTPUT_INCOMPLETE_ERROR =
   "Terminal output may be incomplete: this process exited while the connection to it was interrupted, so some of its output may be missing. It already ran; rerunning it would run it again.";
 
+/** A live terminal whose connection was interrupted, for example by a pause. */
+export const TERMINAL_OUTPUT_GAP_WARNING =
+  "The connection to this terminal was interrupted. Anything it printed during the interruption is missing here.";
+
 /**
  * Model-facing exit fields. A terminal whose outcome is unknown never reads
  * as exited: it carries the unknown outcome and its do-not-rerun guidance.

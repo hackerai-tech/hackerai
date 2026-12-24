@@ -20,6 +20,7 @@ import {
   peekExited,
   terminalExitFields,
   TERMINAL_OUTCOME_UNKNOWN_ERROR,
+  TERMINAL_OUTPUT_GAP_WARNING,
   TERMINAL_OUTPUT_INCOMPLETE_ERROR,
 } from "./utils/pty-wait-utils";
 import { TerminalInputRefusedError } from "./utils/pty-exited-promise";
@@ -304,28 +305,32 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             },
           };
         }
-        const approval = await requestApproval?.({
-          toolCallId,
-          toolName: "interact_terminal_session",
-          operation: "terminal_interact",
-          target,
-          brief,
-          autoReviewContext: {
-            type: "terminal_interaction",
-            interaction: target,
-            action,
-            sessionId: session.sessionId,
-            ...(inputToSend === undefined ? {} : { input: inputToSend }),
-            ...(translatedInput === undefined ? {} : { translatedInput }),
-            originalCommand: session.originalCommand,
-            ...(session.workingDirectory
-              ? { workingDirectory: session.workingDirectory }
-              : {}),
-            recentOutput: reviewState.recentOutput,
-            outputComplete: reviewState.outputComplete,
-          },
-          ...(hostCommandGuard ? { hostCommandGuard } : {}),
-        });
+        const approval =
+          requestApproval &&
+          (await ptySessionManager.holdOpenWhile(session, () =>
+            requestApproval({
+              toolCallId,
+              toolName: "interact_terminal_session",
+              operation: "terminal_interact",
+              target,
+              brief,
+              autoReviewContext: {
+                type: "terminal_interaction",
+                interaction: target,
+                action,
+                sessionId: session.sessionId,
+                ...(inputToSend === undefined ? {} : { input: inputToSend }),
+                ...(translatedInput === undefined ? {} : { translatedInput }),
+                originalCommand: session.originalCommand,
+                ...(session.workingDirectory
+                  ? { workingDirectory: session.workingDirectory }
+                  : {}),
+                recentOutput: reviewState.recentOutput,
+                outputComplete: reviewState.outputComplete,
+              },
+              ...(hostCommandGuard ? { hostCommandGuard } : {}),
+            }),
+          ));
         if (!approval || approval.approved) {
           return {
             autoReviewed:
@@ -831,6 +836,14 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             result.result.error === undefined
           )
             Object.assign(result.result, terminalExitFields(exitedNow));
+          // Said once, on the first result that is not itself an error.
+          if (
+            session.outputGapUnreported &&
+            result.result.error === undefined
+          ) {
+            session.outputGapUnreported = false;
+            result.result.warning = TERMINAL_OUTPUT_GAP_WARNING;
+          }
           Object.assign(
             result.result,
             terminalExecutionProvenance(

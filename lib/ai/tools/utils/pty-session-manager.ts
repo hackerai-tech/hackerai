@@ -78,8 +78,13 @@ export interface PtySession {
    * `bufferTruncated` is set to `true`.
    */
   readCursor: number;
-  /** Flipped once when the ring first drops any bytes. Never reset. */
+  /**
+   * Flipped once when any output is first missing: dropped by the ring, or
+   * printed while the connection to the terminal was down. Never reset.
+   */
   bufferTruncated: boolean;
+  /** Output was missed while disconnected and no result has said so yet. */
+  outputGapUnreported?: boolean;
   recordPath?: string;
   /** Latest checkpoint write; pending does not invalidate an earlier recordPath. */
   recordPersistenceStatus?: "pending" | "saved" | "failed";
@@ -146,6 +151,8 @@ interface InternalSession extends PtySession {
   receivedChunks: number;
   /** idle-timeout timer — reset on every input/output byte. */
   idleTimer: ReturnType<typeof setTimeout> | null;
+  /** Approvals now waiting on this session; it is not idle meanwhile. */
+  idleHolds: number;
   /** hard cap timer — set at create, never reset. */
   lifetimeTimer: ReturnType<typeof setTimeout> | null;
   /** bounded retry timer after command transport termination fails. */
@@ -325,6 +332,7 @@ export class PtySessionManager {
         receivedBytes: 0,
         receivedChunks: 0,
         idleTimer: null,
+        idleHolds: 0,
         lifetimeTimer: null,
         cleanupRetryTimer: null,
         cleanupFailureCount: 0,
@@ -350,9 +358,17 @@ export class PtySessionManager {
       };
 
       // Subscribe to handle output
-      session.unsubscribe = handle.onData((bytes) => {
+      const unsubscribeData = handle.onData((bytes) => {
         this.onData(session, bytes);
       });
+      const unsubscribeMissed = handle.onOutputMissed?.(() => {
+        session.bufferTruncated = true;
+        session.outputGapUnreported = true;
+      });
+      session.unsubscribe = () => {
+        unsubscribeData();
+        unsubscribeMissed?.();
+      };
 
       // idle + lifetime timers
       this.armIdleTimer(session);
@@ -747,8 +763,33 @@ export class PtySessionManager {
     }
   }
 
+  /**
+   * Keep a terminal open while the user decides about it: closing it as idle
+   * would discard the very action they are about to approve. The idle period
+   * starts again afterwards; the lifetime cap still applies.
+   */
+  async holdOpenWhile<T>(
+    session: PtySession,
+    wait: () => Promise<T>,
+  ): Promise<T> {
+    const internal = session as InternalSession;
+    internal.idleHolds++;
+    if (internal.idleTimer) clearTimeout(internal.idleTimer);
+    try {
+      return await wait();
+    } finally {
+      internal.idleHolds--;
+      if (
+        !internal.closing &&
+        this.get(internal.chatId, internal.sessionId) === internal
+      )
+        this.armIdleTimer(internal);
+    }
+  }
+
   private armIdleTimer(session: InternalSession): void {
     if (session.idleTimer) clearTimeout(session.idleTimer);
+    if (session.idleHolds > 0) return;
     session.idleTimer = setTimeout(() => {
       void this.killAndRemove(session, "idle").catch(() => {});
     }, SESSION_IDLE_TIMEOUT_MS);

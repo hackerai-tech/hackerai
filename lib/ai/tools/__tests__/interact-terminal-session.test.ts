@@ -34,6 +34,7 @@ import type { PtyHandle } from "../utils/e2b-pty-adapter";
 import {
   DEFAULT_PTY_COLS,
   PtySessionManager,
+  SESSION_IDLE_TIMEOUT_MS,
 } from "../utils/pty-session-manager";
 import { guardSavedLoginOutput } from "@/lib/saved-logins/shared/output-guard";
 import {
@@ -70,7 +71,10 @@ jest.mock("../utils/pty-wait-utils", () => {
   };
 });
 
-import { waitForOutput } from "../utils/pty-wait-utils";
+import {
+  TERMINAL_OUTPUT_GAP_WARNING,
+  waitForOutput,
+} from "../utils/pty-wait-utils";
 import { getAgentApprovalSandboxIdentity } from "../utils/sandbox-fallback";
 
 const realWaitForOutput = jest.requireActual("../utils/pty-wait-utils")
@@ -392,6 +396,72 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     expect(waited.result.exited).toEqual({ exitCode: 0 });
 
     ptySessionManager.forget("chat-1", session.sessionId);
+  });
+
+  test("a late approval still reaches a terminal that is neither idle nor silent about missed output", async () => {
+    jest.useFakeTimers();
+    try {
+      let approve!: () => void;
+      const { context, ptySessionManager } = makeContext({
+        sandbox: makeFakeE2BSandbox(),
+        requestToolApproval: () =>
+          new Promise((resolve) => {
+            approve = () => resolve({ approved: true });
+          }),
+      });
+      let missOutput!: () => void;
+      const handle = Object.assign(makeFakeHandle(), {
+        onOutputMissed: (cb: () => void) => {
+          missOutput = cb;
+          return () => {};
+        },
+      });
+      const session = await ptySessionManager.create("chat-1", {
+        cols: 120,
+        rows: 30,
+        sandboxIdentity: "e2b",
+        originalCommand: "bash",
+        createHandle: async () => handle,
+      });
+      const tool = createInteractTerminalSession(context);
+
+      const sent = runTool(tool, {
+        action: "send",
+        session: session.sessionId,
+        input: "whoami\n",
+      }) as Promise<{ result: Record<string, unknown> }>;
+      await jest.advanceTimersByTimeAsync(SESSION_IDLE_TIMEOUT_MS - 1_000);
+      // Output restarts the idle period, but not while the user decides.
+      handle.emit(new TextEncoder().encode("still running\n"));
+      missOutput();
+      await jest.advanceTimersByTimeAsync(SESSION_IDLE_TIMEOUT_MS * 2);
+      expect(handle.killed).toBe(false);
+
+      approve();
+      await jest.advanceTimersByTimeAsync(0);
+      const { result } = await sent;
+      expect(handle.sendInputCalls).toHaveLength(1);
+      expect(result.error).toBeUndefined();
+      expect(result).toMatchObject({
+        bufferTruncated: true,
+        warning: TERMINAL_OUTPUT_GAP_WARNING,
+      });
+
+      const view = runTool(tool, {
+        action: "view",
+        session: session.sessionId,
+      }) as Promise<{ result: Record<string, unknown> }>;
+      await jest.advanceTimersByTimeAsync(100);
+      const viewed = (await view).result;
+      expect(viewed).toMatchObject({ bufferTruncated: true });
+      expect(viewed.warning).toBeUndefined();
+
+      // Once decided, an unused terminal is closed as before.
+      await jest.advanceTimersByTimeAsync(SESSION_IDLE_TIMEOUT_MS);
+      expect(handle.killed).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("non-interactive command sessions support view and confirmed kill", async () => {
