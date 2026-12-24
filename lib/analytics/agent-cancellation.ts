@@ -1,5 +1,8 @@
 import { v4 as uuidv4 } from "uuid";
-import { getCancellationResponseReceipt } from "@/lib/agent-cancellation-response";
+import {
+  getCancellationDeliveryReceipt,
+  getCancellationResponseReceipt,
+} from "@/lib/agent-cancellation-response";
 import {
   captureQueuedAuthenticatedEvent,
   getIdentifiedAnalyticsUserId,
@@ -60,8 +63,12 @@ export function prepareAgentCancellationTelemetry(
       capture("agent_run_cancellation_settled", {
         outcome,
         durationMs: Math.max(0, Date.now() - startedAt),
-        // Only a terminal HTTP rejection carries a bounded response receipt.
-        ...(outcome === "error" && getCancellationResponseReceipt(error)),
+        // A terminal HTTP rejection carries a bounded response receipt; a
+        // delivery that gave up without one carries its delivery state instead.
+        ...(outcome === "error" && {
+          ...getCancellationResponseReceipt(error),
+          ...getCancellationDeliveryReceipt(error),
+        }),
       });
     };
   };

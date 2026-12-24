@@ -351,6 +351,38 @@ describe("Agent cloud cancellation recovery", () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
+  it("records that a Stop during sign-out never started delivery", async () => {
+    // Signing out is permanent for a page, so keep it out of the shared module.
+    let rejected: Promise<unknown> | undefined;
+    let receiptOf: ((error: unknown) => unknown) | undefined;
+    jest.isolateModules(() => {
+      const intent =
+        require("@/lib/utils/sign-out-intent") as typeof import("@/lib/utils/sign-out-intent");
+      const service =
+        require("../agent-run-cancellation") as typeof import("../agent-run-cancellation");
+      receiptOf = (
+        require("@/lib/agent-cancellation-response") as typeof import("@/lib/agent-cancellation-response")
+      ).getCancellationDeliveryReceipt;
+      intent.markSigningOut();
+      rejected = service
+        .cancelAgentRunWithRetry("late-chat", "late-run")
+        .catch((error: unknown) => error);
+    });
+    const error = await rejected;
+    expect((error as Error).message).toBe(
+      "Agent cancellation aborted due to sign-out",
+    );
+    expect(receiptOf!(error)).toEqual({
+      cancellation_delivery_diagnostic_version: 1,
+      cancellation_delivery_end: "sign_out",
+      cancellation_delivery_phase: "not_started",
+      cancellation_delivery_last_outcome: "none",
+      cancellation_delivery_request_count: 0,
+      cancellation_delivery_coalesced: false,
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("stops retrying after the 15-minute maximum retry window", async () => {
     const fetchMock = jest.mocked(fetch);
     fetchMock.mockRejectedValue(new TypeError("still offline"));

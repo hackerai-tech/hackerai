@@ -191,7 +191,134 @@ export function getCancellationResponseReceipt(
   return receipts.get(error as object);
 }
 
+const DELIVERY_ENDS = ["sign_out", "retry_window_expired"] as const;
+const DELIVERY_PHASES = [
+  "not_started",
+  "in_flight",
+  "waiting_offline",
+  "waiting_backoff",
+] as const;
+const DELIVERY_OUTCOMES = [
+  "none",
+  "timeout",
+  "network_error",
+  "http_408",
+  "http_429",
+  "http_5xx",
+] as const;
+const MAX_REPORTED_REQUESTS = 100;
+
+/** What one client delivery has observed so far, shared by coalesced callers. */
+export type CancellationDeliveryProgress = {
+  phase: (typeof DELIVERY_PHASES)[number];
+  lastOutcome: (typeof DELIVERY_OUTCOMES)[number];
+  requestCount: number;
+  coalesced: boolean;
+};
+
+/**
+ * Client-side delivery state when an Agent cancellation gave up without a
+ * terminal response. `in_flight` depends on how the delivery ended:
+ * - `sign_out`: a request was still pending when it was aborted, and
+ *   `last_outcome` describes the request before it, if any.
+ * - `retry_window_expired`: the final request ran through the deadline, and
+ *   `last_outcome` includes that request's own observed failure.
+ *
+ * None of this says whether the server received or applied the cancellation.
+ */
+export type CancellationDeliveryReceipt = {
+  cancellation_delivery_diagnostic_version: 1;
+  cancellation_delivery_end: (typeof DELIVERY_ENDS)[number];
+  cancellation_delivery_phase: CancellationDeliveryProgress["phase"];
+  cancellation_delivery_last_outcome: CancellationDeliveryProgress["lastOutcome"];
+  /** Requests started, saturating at 100. */
+  cancellation_delivery_request_count: number;
+  /** Whether more than one caller shared this delivery. */
+  cancellation_delivery_coalesced: boolean;
+};
+
+const deliveryReceipts = new WeakMap<object, CancellationDeliveryReceipt>();
+
+/** Snapshot delivery progress onto the error that ends the delivery. */
+export function recordCancellationDelivery(
+  error: object,
+  end: CancellationDeliveryReceipt["cancellation_delivery_end"],
+  progress: Readonly<CancellationDeliveryProgress>,
+): void {
+  try {
+    deliveryReceipts.set(
+      error,
+      Object.freeze({
+        cancellation_delivery_diagnostic_version: 1,
+        cancellation_delivery_end: end,
+        cancellation_delivery_phase: progress.phase,
+        cancellation_delivery_last_outcome: progress.lastOutcome,
+        cancellation_delivery_request_count: Math.min(
+          progress.requestCount,
+          MAX_REPORTED_REQUESTS,
+        ),
+        cancellation_delivery_coalesced: progress.coalesced,
+      }),
+    );
+  } catch {
+    // Diagnostics must never replace the delivery error.
+  }
+}
+
+/** Look up a delivery receipt by identity; never reads properties of `error`. */
+export function getCancellationDeliveryReceipt(
+  error: unknown,
+): CancellationDeliveryReceipt | undefined {
+  return deliveryReceipts.get(error as object);
+}
+
 const MISSING = Symbol("missing");
+
+/** Read an own data property without invoking accessors. */
+function readOwn(properties: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(properties, key);
+  if (!descriptor) return MISSING;
+  if (!("value" in descriptor)) throw new Error("accessor");
+  return descriptor.value;
+}
+
+/** Re-validate a serialized v1 delivery receipt; all fields or nothing. */
+export function projectCancellationDeliveryReceipt(
+  properties: object,
+): CancellationDeliveryReceipt | undefined {
+  try {
+    const own = (key: keyof CancellationDeliveryReceipt) =>
+      readOwn(properties, key);
+    const version = own("cancellation_delivery_diagnostic_version");
+    const end = own("cancellation_delivery_end");
+    const phase = own("cancellation_delivery_phase");
+    const lastOutcome = own("cancellation_delivery_last_outcome");
+    const requestCount = own("cancellation_delivery_request_count");
+    const coalesced = own("cancellation_delivery_coalesced");
+    if (
+      version !== 1 ||
+      !isOneOf(DELIVERY_ENDS, end) ||
+      !isOneOf(DELIVERY_PHASES, phase) ||
+      !isOneOf(DELIVERY_OUTCOMES, lastOutcome) ||
+      typeof requestCount !== "number" ||
+      !Number.isInteger(requestCount) ||
+      requestCount < 0 ||
+      requestCount > MAX_REPORTED_REQUESTS ||
+      typeof coalesced !== "boolean"
+    )
+      return undefined;
+    return {
+      cancellation_delivery_diagnostic_version: 1,
+      cancellation_delivery_end: end,
+      cancellation_delivery_phase: phase,
+      cancellation_delivery_last_outcome: lastOutcome,
+      cancellation_delivery_request_count: requestCount,
+      cancellation_delivery_coalesced: coalesced,
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Re-validate a serialized v1 receipt from outbound event properties. Reads
@@ -202,12 +329,8 @@ export function projectCancellationResponseReceipt(
   properties: object,
 ): CancellationResponseReceipt | undefined {
   try {
-    const own = (key: keyof CancellationResponseReceipt) => {
-      const descriptor = Object.getOwnPropertyDescriptor(properties, key);
-      if (!descriptor) return MISSING;
-      if (!("value" in descriptor)) throw new Error("accessor");
-      return descriptor.value as unknown;
-    };
+    const own = (key: keyof CancellationResponseReceipt) =>
+      readOwn(properties, key);
     const version = own("cancellation_response_diagnostic_version");
     const status = own("cancellation_response_http_status");
     const type = own("cancellation_response_type");

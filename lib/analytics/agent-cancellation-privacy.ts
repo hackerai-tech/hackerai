@@ -1,4 +1,7 @@
-import { projectCancellationResponseReceipt } from "@/lib/agent-cancellation-response";
+import {
+  projectCancellationDeliveryReceipt,
+  projectCancellationResponseReceipt,
+} from "@/lib/agent-cancellation-response";
 import {
   isProviderState,
   type ConvexClientAuthState,
@@ -65,27 +68,39 @@ const STOP_SAVE_AUTH_FIELDS: readonly [string, (value: unknown) => boolean][] =
     ["save_auth_v1_provider_state", isProviderState],
   ];
 
+function readDataProperty(
+  properties: Record<string, unknown>,
+  key: string,
+): unknown {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(properties, key);
+    if (descriptor?.enumerable && "value" in descriptor)
+      return descriptor.value;
+  } catch {
+    // Unreadable SDK property.
+  }
+  return undefined;
+}
+
 // Read the allowlist once, without enumerating SDK additions or invoking
 // getters. A bad descriptor omits just that property from the baseline event.
+function projectAllowed(
+  properties: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+): Record<string, unknown> {
+  const base: Record<string, unknown> = {};
+  for (const key of allowed) {
+    const value = readDataProperty(properties, key);
+    if (value !== undefined) base[key] = value;
+  }
+  return base;
+}
+
 function projectStopSnapshot(
   properties: Record<string, unknown>,
   resolveOwner?: () => string | null,
 ): Record<string, unknown> {
-  const read = (key: string): unknown => {
-    try {
-      const descriptor = Object.getOwnPropertyDescriptor(properties, key);
-      if (descriptor?.enumerable && "value" in descriptor)
-        return descriptor.value;
-    } catch {
-      // Unreadable SDK property.
-    }
-    return undefined;
-  };
-  const base: Record<string, unknown> = {};
-  for (const key of STOP_SNAPSHOT_PROPERTIES) {
-    const value = read(key);
-    if (value !== undefined) base[key] = value;
-  }
+  const base = projectAllowed(properties, STOP_SNAPSHOT_PROPERTIES);
   if (
     base.save_outcome !== "rejected" ||
     typeof base.convex_request_id !== "string" ||
@@ -96,7 +111,7 @@ function projectStopSnapshot(
   // Only export the complete group, still bound to the committed owner.
   const group: Record<string, unknown> = {};
   for (const [key, isKnown] of STOP_SAVE_AUTH_FIELDS) {
-    const value = read(key);
+    const value = readDataProperty(properties, key);
     if (!isKnown(value)) return base;
     group[key] = value;
   }
@@ -126,20 +141,16 @@ export function sanitizeAgentCancellationEvent<
     event.event === "agent_run_cancellation_settled"
   ) {
     if (event.properties) {
-      const receipt =
+      const base = projectAllowed(event.properties, ALLOWED_PROPERTIES);
+      const receipts =
         event.event === "agent_run_cancellation_settled" &&
-        Object.getOwnPropertyDescriptor(event.properties, "outcome")?.value ===
-          "error"
-          ? projectCancellationResponseReceipt(event.properties)
+        base.outcome === "error"
+          ? {
+              ...projectCancellationResponseReceipt(event.properties),
+              ...projectCancellationDeliveryReceipt(event.properties),
+            }
           : undefined;
-      event.properties = {
-        ...Object.fromEntries(
-          Object.entries(event.properties).filter(([key]) =>
-            ALLOWED_PROPERTIES.has(key),
-          ),
-        ),
-        ...receipt,
-      };
+      event.properties = { ...base, ...receipts };
     }
   } else return event;
   delete event.$set;
