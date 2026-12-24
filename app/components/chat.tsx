@@ -2781,8 +2781,12 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         );
       }, delayMs);
     };
+    // A send that has no run yet has nothing to detach from. Without the run
+    // check, "no saved run" equals "no tracked run" on the first send after a
+    // page load, which stops the request before its reply arrives.
     const persistedRunDetached =
       !activeTriggerRunId &&
+      Boolean(trackedAgentLongRunId) &&
       lastPersistedAgentRunRef.current.chatId === chatId &&
       lastPersistedAgentRunRef.current.runId === trackedAgentLongRunId;
     if (persistedRunDetached) {

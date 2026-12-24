@@ -169,6 +169,7 @@ jest.mock("@trigger.dev/sdk", () => ({
 jest.mock("@/lib/db/actions", () => ({
   getChatById: jest.fn(),
   getUserCustomization: jest.fn(),
+  readUserCustomization: jest.fn(),
   handleInitialChatAndUserMessage: mockHandleInitialChatAndUserMessage,
   setActiveTriggerRun: mockSetActiveTriggerRun,
   replaceActiveTriggerRun: mockReplaceActiveTriggerRun,
@@ -5098,6 +5099,38 @@ describe("agent_run_admitted at Agent start", () => {
         update_time: 2000,
       });
       expect((await start(retry)).status).toBe(200);
+    });
+
+    it("refuses a Continue on an empty plan before persistence or dispatch, until usage returns", async () => {
+      const { PAID_BUCKET_LIMIT_SCRIPT } =
+        require("@/lib/rate-limit/paid-bucket") as typeof import("@/lib/rate-limit/paid-bucket");
+      let remaining = 0;
+      mockSharedRedis = {
+        pttl: async () => -2,
+        get: async () => null,
+        eval: async (script: string) =>
+          script === PAID_BUCKET_LIMIT_SCRIPT
+            ? [1, remaining, Date.now() + 86_400_000, 250_000]
+            : script.includes("cycleAllocation")
+              ? [-1, -1, 0]
+              : 1,
+      };
+
+      const refused = await start({ isAutoContinue: true });
+      expect(refused.status).toBe(429);
+      expect(await refused.json()).toMatchObject({
+        code: "rate_limit:chat",
+        metadata: { capReason: "monthly_exhausted" },
+      });
+      expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+      expect(admittedEvents()).toHaveLength(0);
+
+      // A new message keeps the normal worker admission.
+      expect((await start()).status).toBe(200);
+      remaining = 50_000;
+      expect((await start({ isAutoContinue: true })).status).toBe(200);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(2);
     });
 
     it.each<[string, Record<string, unknown>]>([

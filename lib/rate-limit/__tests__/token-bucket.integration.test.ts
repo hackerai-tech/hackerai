@@ -580,6 +580,41 @@ describe("token-bucket async functions", () => {
       }
     });
 
+    it.each([
+      undefined,
+      { enabled: true, hasBalance: false, autoReloadEnabled: false },
+    ])(
+      "finds an empty plan's exact refusal without a debit (extra usage %j)",
+      async (extraUsageConfig) => {
+        const { checkTokenBucketLimit, findExhaustedPlanError } =
+          getIsolatedModule();
+        const reset = Date.now() + 3600000;
+        mockLimitFn.mockImplementation(async (_key: any, { rate }: any) => ({
+          success: rate === 0,
+          remaining: 0,
+          reset,
+          limit: 250000,
+        }));
+
+        const found = await findExhaustedPlanError(
+          "user-123",
+          "pro",
+          extraUsageConfig,
+        );
+        expect(
+          mockLimitFn.mock.calls.map(([, options]: any) => options),
+        ).toEqual([{ rate: 0 }, { rate: 0 }]);
+        const refused: any = await checkTokenBucketLimit(
+          "user-123",
+          "pro",
+          1000,
+          extraUsageConfig,
+        ).catch((error: unknown) => error);
+        expect(found?.cause).toBe(refused.cause);
+        expect(found?.metadata).toEqual(refused.metadata);
+      },
+    );
+
     it("uses extra usage when the exhausted allowance peek is unsuccessful", async () => {
       const { checkTokenBucketLimit } = getIsolatedModule();
 
