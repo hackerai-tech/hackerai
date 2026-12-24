@@ -7,6 +7,7 @@ import type { AgentApiEndpoint } from "@/lib/api/agent-endpoints";
 import { createChatLogger } from "@/lib/api/chat-logger";
 import { capturePaidDailyFreeAllowanceServerEvent } from "@/lib/api/paid-daily-free-allowance-rescue";
 import { PAID_FUNNEL_EVENTS } from "@/lib/analytics/paid-funnel";
+import { readUserCustomization } from "@/lib/db/actions";
 import type { ChatSDKError } from "@/lib/errors";
 import { phLogger } from "@/lib/posthog/server";
 import {
@@ -55,6 +56,14 @@ async function lookUpRefusal({
     organizationId,
   );
   if (!error) return undefined;
+  // The route's settings read reports a failure as Extra Usage being off.
+  // Confirm it is off before refusing someone who may have credits.
+  if (
+    !extraUsageConfig &&
+    subscription !== "team" &&
+    (await readUserCustomization({ userId }))?.extra_usage_enabled
+  )
+    return undefined;
 
   const allowance = await getPaidDailyFreeAllowanceStatus({
     userId,

@@ -169,6 +169,7 @@ jest.mock("@trigger.dev/sdk", () => ({
 jest.mock("@/lib/db/actions", () => ({
   getChatById: jest.fn(),
   getUserCustomization: jest.fn(),
+  readUserCustomization: jest.fn(),
   handleInitialChatAndUserMessage: mockHandleInitialChatAndUserMessage,
   setActiveTriggerRun: mockSetActiveTriggerRun,
   replaceActiveTriggerRun: mockReplaceActiveTriggerRun,

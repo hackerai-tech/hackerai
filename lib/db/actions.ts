@@ -2608,16 +2608,20 @@ export async function getMessagesByChatId({
   };
 }
 
+/** Unlike `getUserCustomization`, a failed read throws instead of looking unset. */
+export async function readUserCustomization({ userId }: { userId: string }) {
+  return getConvexClient().query(
+    api.userCustomization.getUserCustomizationForBackend,
+    {
+      serviceKey,
+      userId,
+    },
+  );
+}
+
 export async function getUserCustomization({ userId }: { userId: string }) {
   try {
-    const userCustomization = await getConvexClient().query(
-      api.userCustomization.getUserCustomizationForBackend,
-      {
-        serviceKey,
-        userId,
-      },
-    );
-    return userCustomization;
+    return await readUserCustomization({ userId });
   } catch {
     // If no customization found or error, return null
     return null;

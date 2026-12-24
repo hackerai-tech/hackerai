@@ -29,6 +29,11 @@ jest.mock("@/lib/posthog/server", () => ({
   },
 }));
 
+const mockReadSettings = jest.fn<any>();
+jest.mock("@/lib/db/actions", () => ({
+  readUserCustomization: (...args: unknown[]) => mockReadSettings(...args),
+}));
+
 const { findContinueUsageRefusal } =
   require("../agent-continue-usage-refusal") as typeof import("../agent-continue-usage-refusal");
 const { PAID_BUCKET_LIMIT_SCRIPT } =
@@ -62,6 +67,7 @@ beforeEach(() => {
   allowance = {};
   mockAfter.mockReset();
   mockEvent.mockReset();
+  mockReadSettings.mockReset().mockResolvedValue(null);
   mockStore.eval
     .mockReset()
     .mockImplementation(async (script: string) =>
@@ -169,6 +175,20 @@ describe("a Continue the worker might admit", () => {
     [
       "auto-reload may buy credits",
       () => ({ extraUsageConfig: extra({ autoReloadEnabled: true }) }),
+    ],
+    [
+      "the route missed that Extra Usage is on",
+      () => {
+        mockReadSettings.mockResolvedValue({ extra_usage_enabled: true });
+        return {};
+      },
+    ],
+    [
+      "the Extra Usage setting cannot be read",
+      () => {
+        mockReadSettings.mockRejectedValue(new Error("down"));
+        return {};
+      },
     ],
     [
       // The worker explains this with the spending-limit message instead.
