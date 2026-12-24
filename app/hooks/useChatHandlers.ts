@@ -23,6 +23,7 @@ import {
 import {
   STREAM_CANCEL_WITH_SNAPSHOT_AUTH_DIAGNOSTIC,
   STREAM_CANCEL_WITHOUT_SNAPSHOT_AUTH_DIAGNOSTIC,
+  STREAM_STOP_MARKER_AUTH_DIAGNOSTIC,
 } from "@/lib/analytics/stream-cancel-auth-diagnostics";
 import { cancelDesktopRunLocally } from "@/app/services/desktop-command-cancellation";
 import { cancelAgentRunWithRetry } from "@/app/services/agent-run-cancellation";
@@ -552,8 +553,9 @@ export const useChatHandlers = ({
     cancelStreamMutation,
     STREAM_CANCEL_WITHOUT_SNAPSHOT_AUTH_DIAGNOSTIC,
   );
-  const markMessageUserStopped = useMutation(
-    api.chatStreams.markMessageUserStopped,
+  const markMessageUserStopped = useMutationAuthDiagnostic(
+    useMutation(api.chatStreams.markMessageUserStopped),
+    STREAM_STOP_MARKER_AUTH_DIAGNOSTIC,
   );
   /** Prepare storage-only parts without awaiting code needed by backend Stop. */
   const getStopSnapshot = (message: ChatMessage): StopSnapshot => {

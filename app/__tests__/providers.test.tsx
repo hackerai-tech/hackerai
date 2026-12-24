@@ -843,6 +843,14 @@ describe("PostHogProvider", () => {
       },
     ],
     [
+      "stream_stop_marker_auth_diagnostic",
+      {
+        stream_stop_marker_auth_diagnostic_version: 1,
+        ...mutationAuthFields,
+        hackerai_frontend_build_commit: "a".repeat(40),
+      },
+    ],
+    [
       "remote_control_get_token_auth_diagnostic",
       {
         remote_control_get_token_auth_diagnostic_version: 1,
@@ -922,6 +930,10 @@ describe("PostHogProvider", () => {
     expect(JSON.stringify(sanitized)).not.toContain("private");
     expect(
       beforeSend(enriched({ ...retained, distinct_id: "user-other" })),
+    ).toBeNull();
+    // A malformed diagnostic is dropped whole, never passed through.
+    expect(
+      beforeSend(enriched({ ...retained, [`${event}_version`]: 2 })),
     ).toBeNull();
     view.unmount();
   });
