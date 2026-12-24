@@ -18,7 +18,13 @@ describe("Trigger runtime packages", () => {
     // ensure createRequire can resolve it from an isolated deployed bundle.
     await extension.onBuildStart({
       target: "deploy",
-      resolvePath: async (name) => require.resolve(name),
+      resolvePath: async (name) => {
+        try {
+          return require.resolve(name);
+        } catch {
+          return undefined;
+        }
+      },
       logger: { debug: jest.fn(), warn: jest.fn() },
       addLayer,
     });

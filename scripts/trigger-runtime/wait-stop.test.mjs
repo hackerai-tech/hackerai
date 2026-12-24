@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -163,45 +163,47 @@ const expected = {
 const pick = (result, keys) =>
   Object.fromEntries(keys.map((key) => [key, result[key]]));
 
-for (const format of ["esm", "cjs"])
-  test(
-    `installed SDK ${format}: a stop wakes the original wait and throws the first reason`,
-    { timeout: 90_000 },
-    async (t) => {
-      const report = await runFixture(format);
-      assert.equal(report.format, format);
-      assert.deepEqual(
-        report.results.map((r) => r.name),
-        Object.keys(expected),
-      );
-      for (const r of report.results)
-        await t.test(r.name, () => {
-          assert.equal(r.harnessError, null);
-          assert.equal(r.unhandled, 0);
-          assert.equal(r.deliveryFailed, false);
-          assert.deepEqual(
-            pick(r, Object.keys(expected[r.name])),
-            expected[r.name],
-          );
-          if (r.callbackAttempts === 0) return;
-          // One bounded, untraced POST of the closed marker on its own signal.
-          assert.deepEqual(r.callback, {
-            method: "POST",
-            redirect: "error",
-            contentType: "application/json",
-            bodyIsMarker: true,
-            bodyBytes: report.markerBytes,
-            suppressed: true,
-            signalIsProduct: false,
-            signalAbortedAtCall: false,
-            // Only a request still open when the wait settles, or one past its
-            // deadline, is aborted.
-            abortedWhileOpen: [
-              "stalled_headers_reply_settles",
-              "unknown_completion_deadline",
-            ].includes(r.name),
-            bodyCancelled: r.name === "response_body_discarded",
+describe("installed SDK wait-for-user stop", { concurrency: true }, () => {
+  for (const format of ["esm", "cjs"])
+    test(
+      `installed SDK ${format}: a stop wakes the original wait and throws the first reason`,
+      { timeout: 90_000 },
+      async (t) => {
+        const report = await runFixture(format);
+        assert.equal(report.format, format);
+        assert.deepEqual(
+          report.results.map((r) => r.name),
+          Object.keys(expected),
+        );
+        for (const r of report.results)
+          await t.test(r.name, () => {
+            assert.equal(r.harnessError, null);
+            assert.equal(r.unhandled, 0);
+            assert.equal(r.deliveryFailed, false);
+            assert.deepEqual(
+              pick(r, Object.keys(expected[r.name])),
+              expected[r.name],
+            );
+            if (r.callbackAttempts === 0) return;
+            // One bounded, untraced POST of the closed marker on its own signal.
+            assert.deepEqual(r.callback, {
+              method: "POST",
+              redirect: "error",
+              contentType: "application/json",
+              bodyIsMarker: true,
+              bodyBytes: report.markerBytes,
+              suppressed: true,
+              signalIsProduct: false,
+              signalAbortedAtCall: false,
+              // Only a request still open when the wait settles, or one past its
+              // deadline, is aborted.
+              abortedWhileOpen: [
+                "stalled_headers_reply_settles",
+                "unknown_completion_deadline",
+              ].includes(r.name),
+              bodyCancelled: r.name === "response_body_discarded",
+            });
           });
-        });
-    },
-  );
+      },
+    );
+});

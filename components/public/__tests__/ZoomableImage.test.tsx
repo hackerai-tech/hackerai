@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom";
-import { describe, expect, it, jest } from "@jest/globals";
+import { describe, expect, it } from "@jest/globals";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ZoomableImage } from "../ZoomableImage";

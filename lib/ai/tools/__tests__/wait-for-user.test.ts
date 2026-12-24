@@ -226,24 +226,31 @@ describe("wait_for_user", () => {
   it.each([false, true])(
     "aborts on persistent release failure without masking an existing error (%s)",
     async (alreadyFailed) => {
-      const abortRun = jest.fn();
-      const originalError = new Error("waitpoint unavailable");
-      if (alreadyFailed) forToken.mockRejectedValue(originalError);
-      setActiveWait
-        .mockResolvedValueOnce("acquired")
-        .mockRejectedValue(new Error("database unavailable"));
-      const result = execute({}, { abortRun });
-      if (alreadyFailed) await expect(result).rejects.toBe(originalError);
-      else
-        await expect(result).rejects.toThrow(
-          "Could not release the Agent reply wait",
-        );
-      expect(abortRun).toHaveBeenCalled();
-      const releases = setActiveWait.mock.calls.slice(1);
-      expect(releases.length).toBeGreaterThan(1);
-      expect(releases.length).toBeLessThanOrEqual(3);
-      for (const [identity] of releases)
-        expect(identity).toEqual(contextToIdentity("tool-1"));
+      jest.useFakeTimers();
+      try {
+        const abortRun = jest.fn();
+        const originalError = new Error("waitpoint unavailable");
+        if (alreadyFailed) forToken.mockRejectedValue(originalError);
+        setActiveWait
+          .mockResolvedValueOnce("acquired")
+          .mockRejectedValue(new Error("database unavailable"));
+        const result = execute({}, { abortRun });
+        const expectation = alreadyFailed
+          ? expect(result).rejects.toBe(originalError)
+          : expect(result).rejects.toThrow(
+              "Could not release the Agent reply wait",
+            );
+        await jest.runAllTimersAsync();
+        await expectation;
+        expect(abortRun).toHaveBeenCalled();
+        const releases = setActiveWait.mock.calls.slice(1);
+        expect(releases.length).toBeGreaterThan(1);
+        expect(releases.length).toBeLessThanOrEqual(3);
+        for (const [identity] of releases)
+          expect(identity).toEqual(contextToIdentity("tool-1"));
+      } finally {
+        jest.useRealTimers();
+      }
     },
   );
 
@@ -767,10 +774,17 @@ describe("wait_for_user product stop", () => {
       .mockRejectedValue(new Error("database unavailable"));
     const result = execute({}, { signal: stop.signal });
     await until(() => forToken.mock.calls.length === 1);
-    stop.abort(reason);
-    engine.notify();
-    await expect(result).rejects.toBe(reason);
-    expect(setActiveWait).toHaveBeenCalledTimes(4);
+    jest.useFakeTimers();
+    try {
+      stop.abort(reason);
+      engine.notify();
+      const expectation = expect(result).rejects.toBe(reason);
+      await jest.runAllTimersAsync();
+      await expectation;
+      expect(setActiveWait).toHaveBeenCalledTimes(4);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("throws the first stop when it fires while revalidating a reply", async () => {
@@ -911,14 +925,21 @@ describe("wait_for_user product stop", () => {
       .mockRejectedValue(unavailable);
     const result = execute({}, { signal: stop.signal, abortRun });
     await until(() => forToken.mock.calls.length === 1);
-    engine.complete({ ok: true, output: reply });
-    engine.notify();
-    await expect(result).rejects.toBe(reason);
-    // The existing three fenced release attempts still run.
-    expect(setActiveWait.mock.calls.slice(1)).toEqual(
-      Array(3).fill([contextToIdentity("tool-1")]),
-    );
-    expect(abortRun).not.toHaveBeenCalled();
+    jest.useFakeTimers();
+    try {
+      engine.complete({ ok: true, output: reply });
+      engine.notify();
+      const expectation = expect(result).rejects.toBe(reason);
+      await jest.runAllTimersAsync();
+      await expectation;
+      // The existing three fenced release attempts still run.
+      expect(setActiveWait.mock.calls.slice(1)).toEqual(
+        Array(3).fill([contextToIdentity("tool-1")]),
+      );
+      expect(abortRun).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("still returns a timeout whose own abort lands before the release", async () => {

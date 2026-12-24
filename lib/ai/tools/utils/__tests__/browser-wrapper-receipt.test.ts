@@ -1,10 +1,17 @@
-import { execFileSync } from "node:child_process";
+/** @jest-environment node */
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -138,6 +145,35 @@ type SocketFixture =
   | "public_parent"
   | "parent_symlink";
 
+// Extract the generated wrapper template once via AST rather than re-parsing
+// the 1,340-line Python program in a fresh interpreter on every exercise() call.
+const WRAPPER_TEMPLATE = execFileSync(
+  "python3",
+  [
+    "-c",
+    "import ast,sys; tree=ast.parse(sys.stdin.read()); a=next(n for n in ast.walk(tree) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='wrapper' for t in n.targets)); sys.stdout.write(a.value.left.value)",
+  ],
+  { input: BROWSER_SESSION_PROGRAM, encoding: "utf8" },
+);
+
+function renderWrapper(root: string, real: string): string {
+  const values = [root, real, real];
+  let idx = 0;
+  return WRAPPER_TEMPLATE.replace(/%[%sr]/g, (token) => {
+    if (token === "%%") return "%";
+    const value = values[idx++];
+    return token === "%r" ? JSON.stringify(value) : value;
+  });
+}
+
+const isRegularFile = (filePath: string) => {
+  try {
+    return lstatSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+};
+
 /** Execute the generated wrapper with a controlled CLI, without a browser or watchdog. */
 const exercise = (
   root: string,
@@ -160,84 +196,158 @@ const exercise = (
     atDigits?: number;
     monotonic?: string;
   } = {},
-) =>
-  JSON.parse(
-    execFileSync(
-      "python3",
-      [
-        "-c",
-        `import ast,json,os,pathlib,subprocess,sys
-x=json.load(sys.stdin)
-os.environ.pop('AGENT_BROWSER_IDLE_TIMEOUT_MS',None)
-if x.get('idleEnv') is not None: os.environ['AGENT_BROWSER_IDLE_TIMEOUT_MS']=x['idleEnv']
-root=pathlib.Path(x['root'])
-if x['initializeHistory'] and not x['blocked'] and not (root/'wrapper-receipt.json').exists():
-    (root/'wrapper-receipt.json').write_text(json.dumps({'history':[1,False,False]}))
-    (root/'wrapper-receipt.json').chmod(0o600)
-real=root/'fake-browser'
-real.write_text(x['fake'].replace('{root}',repr(str(root))).replace('{exit}',str(x['exit'])))
-real.chmod(0o700)
-mode=x.get('socket') or ''
-sockets=root/'sockets'
-if mode: (root/'socket-fixture').write_text(mode)
-else: (root/'socket-fixture').unlink(missing_ok=True)
-if 'symlink' in mode: (root/'real-sockets').mkdir(mode=0o700,exist_ok=True)
-if mode=='parent_symlink':
-    if not sockets.is_symlink(): sockets.symlink_to(root/'real-sockets')
-elif mode:
-    sockets.mkdir(mode=0o700,exist_ok=True)
-    sockets.chmod(0o755 if mode=='public_parent' else 0o700)
-if x['blocked']: (root/'wrapper-receipt.json').mkdir()
-tree=ast.parse(x['program'])
-assignment=next(n for n in ast.walk(tree) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='wrapper' for t in n.targets))
-wrapper=assignment.value.left.value % (str(root),str(real),str(real))
-script=root/'wrapper'
-script.write_text(wrapper)
-env={**os.environ,'AGENT_BROWSER_SESSION':'default','AGENT_BROWSER_SOCKET_DIR':str(root/'sockets'),'AGENT_BROWSER_CONFIG':str(root/'config.json')}
-if x['verify']:
-    # Resume verification follows a successful call in the same browser environment.
-    subprocess.run([sys.executable,str(script),'snapshot','-i'],env=env,capture_output=True,check=True)
-    (root/'observed.json').unlink()
-    (root/'verify-required').touch()
-command=[sys.executable,str(script),*x['args']]
-if x.get('procStat') is not None: command=[sys.executable,'-c',x['bootstrap'],str(script),x['procStat'] or '','1' if x['procStatCloseFails'] else '',*x['args']]
-if x.get('lstatFault'): command=[sys.executable,'-c',x['lstatBootstrap'],str(script),x['lstatFault'],*x['args']]
-if x.get('atDigits'): command=[sys.executable,'-c',x['clockBootstrap'],str(script),str(x['atDigits']),'1' if x.get('procStat') is False else '0',*x['args']]
-if x.get('monotonic'): command=[sys.executable,'-c',x['monotonicBootstrap'],str(script),x['monotonic'],*x['args']]
-result=subprocess.run(command,env=env,capture_output=True)
-if mode=='socket_removed':
-    for path in sockets.glob('*.sock'): path.unlink()
-receipt=root/'wrapper-receipt.json'
-observed=root/'observed.json'
-observed_open=root/'observed-open.json'
-print(json.dumps({'status':result.returncode,'stdout':result.stdout.decode(),'stderr':result.stderr.decode(),'started_open':json.loads(observed_open.read_text()) if observed_open.exists() else None,'socket_count':len(list(sockets.glob('*.sock'))) if sockets.is_dir() else None,'started':json.loads(observed.read_text()) if observed.exists() else None,'started_bytes':len(observed.read_bytes()) if observed.exists() else None,'wrapper_pid':int((root/'wrapper-pid').read_text()) if (root/'wrapper-pid').exists() else None,'finished':json.loads(receipt.read_text()) if receipt.is_file() else None,'open':json.loads((root/'open-receipt.json').read_text()) if (root/'open-receipt.json').is_file() else None,'close':json.loads((root/'close-receipt.json').read_text()) if (root/'close-receipt.json').is_file() else None,'leftovers':len(list(root.glob('.wrapper-receipt-*'))),'verify_required':(root/'verify-required').exists()}))`,
-      ],
-      {
-        input: JSON.stringify({
-          root,
-          exit: exitCode,
-          blocked: blockedReceipt,
-          args,
-          verify,
-          idleEnv,
-          initializeHistory,
-          procStat,
-          procStatCloseFails,
-          bootstrap: PROC_STAT_BOOTSTRAP,
-          socket,
-          lstatFault,
-          lstatBootstrap: LSTAT_FAULT_BOOTSTRAP,
-          atDigits,
-          clockBootstrap: CLOCK_BOOTSTRAP,
-          monotonic,
-          monotonicBootstrap: MONOTONIC_BOOTSTRAP,
-          fake: FAKE_BROWSER,
-          program: BROWSER_SESSION_PROGRAM,
-        }),
-        encoding: "utf8",
-      },
+) => {
+  const receiptPath = path.join(root, "wrapper-receipt.json");
+  if (initializeHistory && !blockedReceipt && !existsSync(receiptPath)) {
+    writeFileSync(receiptPath, JSON.stringify({ history: [1, false, false] }));
+    chmodSync(receiptPath, 0o600);
+  }
+  const realPath = path.join(root, "fake-browser");
+  writeFileSync(
+    realPath,
+    FAKE_BROWSER.replaceAll("{root}", JSON.stringify(root)).replaceAll(
+      "{exit}",
+      String(exitCode),
     ),
   );
+  chmodSync(realPath, 0o700);
+
+  const mode = socket ?? "";
+  const socketsDir = path.join(root, "sockets");
+  const fixtureFile = path.join(root, "socket-fixture");
+  if (mode) {
+    writeFileSync(fixtureFile, mode);
+  } else if (existsSync(fixtureFile)) {
+    unlinkSync(fixtureFile);
+  }
+  if (mode.includes("symlink")) {
+    mkdirSync(path.join(root, "real-sockets"), {
+      recursive: true,
+      mode: 0o700,
+    });
+  }
+  if (mode === "parent_symlink") {
+    let isSym = false;
+    try {
+      isSym = lstatSync(socketsDir).isSymbolicLink();
+    } catch {
+      isSym = false;
+    }
+    if (!isSym) symlinkSync(path.join(root, "real-sockets"), socketsDir);
+  } else if (mode) {
+    mkdirSync(socketsDir, { recursive: true, mode: 0o700 });
+    chmodSync(socketsDir, mode === "public_parent" ? 0o755 : 0o700);
+  }
+  if (blockedReceipt) mkdirSync(receiptPath);
+
+  const scriptPath = path.join(root, "wrapper");
+  writeFileSync(scriptPath, renderWrapper(root, realPath));
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    AGENT_BROWSER_SESSION: "default",
+    AGENT_BROWSER_SOCKET_DIR: socketsDir,
+    AGENT_BROWSER_CONFIG: path.join(root, "config.json"),
+  };
+  delete env.AGENT_BROWSER_IDLE_TIMEOUT_MS;
+  if (idleEnv !== undefined) env.AGENT_BROWSER_IDLE_TIMEOUT_MS = idleEnv;
+
+  if (verify) {
+    // Resume verification follows a successful call in the same browser environment.
+    const pre = spawnSync("python3", [scriptPath, "snapshot", "-i"], {
+      env,
+      encoding: "utf8",
+    });
+    if (pre.status !== 0) {
+      throw new Error(`verify pre-call failed: ${pre.stderr}`);
+    }
+    unlinkSync(path.join(root, "observed.json"));
+    writeFileSync(path.join(root, "verify-required"), "");
+  }
+
+  let pyArgs = [scriptPath, ...args];
+  if (procStat !== undefined) {
+    pyArgs = [
+      "-c",
+      PROC_STAT_BOOTSTRAP,
+      scriptPath,
+      procStat || "",
+      procStatCloseFails ? "1" : "",
+      ...args,
+    ];
+  }
+  if (lstatFault) {
+    pyArgs = ["-c", LSTAT_FAULT_BOOTSTRAP, scriptPath, lstatFault, ...args];
+  }
+  if (atDigits) {
+    pyArgs = [
+      "-c",
+      CLOCK_BOOTSTRAP,
+      scriptPath,
+      String(atDigits),
+      procStat === false ? "1" : "0",
+      ...args,
+    ];
+  }
+  if (monotonic) {
+    pyArgs = ["-c", MONOTONIC_BOOTSTRAP, scriptPath, monotonic, ...args];
+  }
+
+  const result = spawnSync("python3", pyArgs, { env, encoding: "utf8" });
+  if (mode === "socket_removed" && existsSync(socketsDir)) {
+    for (const entry of readdirSync(socketsDir)) {
+      if (entry.endsWith(".sock")) unlinkSync(path.join(socketsDir, entry));
+    }
+  }
+
+  const observedPath = path.join(root, "observed.json");
+  const observedOpenPath = path.join(root, "observed-open.json");
+  const openReceiptPath = path.join(root, "open-receipt.json");
+  const closeReceiptPath = path.join(root, "close-receipt.json");
+  const wrapperPidPath = path.join(root, "wrapper-pid");
+  let socketCount: number | null = null;
+  try {
+    if (existsSync(socketsDir) && readdirSync(socketsDir)) {
+      socketCount = readdirSync(socketsDir).filter((e) =>
+        e.endsWith(".sock"),
+      ).length;
+    }
+  } catch {
+    socketCount = null;
+  }
+
+  return {
+    status: result.status,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+    started_open: existsSync(observedOpenPath)
+      ? JSON.parse(readFileSync(observedOpenPath, "utf8"))
+      : null,
+    socket_count: socketCount,
+    started: existsSync(observedPath)
+      ? JSON.parse(readFileSync(observedPath, "utf8"))
+      : null,
+    started_bytes: existsSync(observedPath)
+      ? readFileSync(observedPath).length
+      : null,
+    wrapper_pid: existsSync(wrapperPidPath)
+      ? Number(readFileSync(wrapperPidPath, "utf8"))
+      : null,
+    finished: isRegularFile(receiptPath)
+      ? JSON.parse(readFileSync(receiptPath, "utf8"))
+      : null,
+    open: isRegularFile(openReceiptPath)
+      ? JSON.parse(readFileSync(openReceiptPath, "utf8"))
+      : null,
+    close: isRegularFile(closeReceiptPath)
+      ? JSON.parse(readFileSync(closeReceiptPath, "utf8"))
+      : null,
+    leftovers: readdirSync(root).filter((e) =>
+      e.startsWith(".wrapper-receipt-"),
+    ).length,
+    verify_required: existsSync(path.join(root, "verify-required")),
+  };
+};
 
 let root: string;
 beforeEach(() => {
