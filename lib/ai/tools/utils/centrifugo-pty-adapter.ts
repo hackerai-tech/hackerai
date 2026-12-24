@@ -19,12 +19,10 @@
 import { sandboxOperationChannel } from "@/packages/local/src/operation-channels";
 import { dispatchIsolatedOperation } from "@/lib/centrifugo/dispatch-operation";
 import { authorizeDesktopOperation } from "@/lib/desktop/authorized-operation";
-import {
-  awaitDispatchReadiness,
-  continuesPastUnknownOutcome,
-} from "@/lib/centrifugo/desktop-session";
+import { continuesPastUnknownOutcome } from "@/lib/centrifugo/desktop-session";
 import { Centrifuge, type Subscription } from "centrifuge";
 
+import { presenceHasConnectionId } from "@/lib/centrifugo/presence";
 import { sandboxConnectionChannel } from "@/lib/centrifugo/types";
 import {
   estimateRelayPayloadBytes,
@@ -121,6 +119,20 @@ type PtyIncomingMsg = PtyReadyMsg | PtyDataMsg | PtyExitMsg | PtyErrorMsg;
 
 const LOG_PREFIX = "[centrifugo-pty]";
 const IGNORE_CLIENT_ERROR = () => {};
+/**
+ * How long an interrupted terminal waits for its own connection to return.
+ * Counted in attempts, not wall time, which also passes while the worker is
+ * paused. A disconnected lookup times out in the SDK after 5 s, so this is
+ * about the two minutes a run waits for its host.
+ */
+const REATTACH_ATTEMPTS = 20;
+const REATTACH_RETRY_MS = 1_000;
+/**
+ * A connection silent for this long may be dead without this process knowing,
+ * as when its worker just resumed from a pause. Asking the host about the
+ * terminal can be repeated; input cannot, so input asks first.
+ */
+const CONNECTION_STALE_MS = 30_000;
 
 function parsePtyMessage(data: unknown): PtyIncomingMsg | null {
   if (typeof data !== "object" || data === null) return null;
@@ -197,6 +209,7 @@ export async function createCentrifugoPtyHandle(
   const token = await sandbox.issueToken(tokenExpSeconds);
 
   const listeners = new Set<(bytes: Uint8Array) => void>();
+  const missedListeners = new Set<() => void>();
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
@@ -219,6 +232,13 @@ export async function createCentrifugoPtyHandle(
   // Ends readiness waits on kill or teardown; never a published operation.
   const dispatchAbort = new AbortController();
   let registration: PublishedOperationRegistration | undefined;
+  // Pending while the host has yet to confirm that it still holds this
+  // terminal after an interruption; input waits for it.
+  let reattachment: Promise<void> | undefined;
+  // Bumped by each interruption: a lookup answers only for its own.
+  let interruptions = 0;
+  // Wall time, which also passes while the worker is paused.
+  let lastHeardAt = Date.now();
   // PTY output is unsequenced and has no replay, so an active session can
   // never be reconciled after its host leaves: the returning session settles
   // it as an unknown outcome. The client stays connected so a later kill
@@ -230,6 +250,7 @@ export async function createCentrifugoPtyHandle(
       outputComplete: () => false,
       resumeOutput: () => {},
       abandon: () => loseOutcome("host_returned_unretained", true),
+      reattach,
     });
   };
 
@@ -275,6 +296,44 @@ export async function createCentrifugoPtyHandle(
       ...(continuesPastUnknown && { outcomeUnknown: true as const }),
     });
   };
+  // The host stays subscribed to a terminal's own channel exactly as long as
+  // it holds that terminal, so its presence there answers whether an
+  // interrupted terminal is still open. Undefined if it could not be asked.
+  const hostHoldsTerminal = async (): Promise<boolean | undefined> => {
+    for (let attempt = 0; attempt < REATTACH_ATTEMPTS; attempt++) {
+      if (attempt > 0)
+        await new Promise((resolve) => setTimeout(resolve, REATTACH_RETRY_MS));
+      // A kill or teardown settles the outcome itself.
+      if (dispatchAbort.signal.aborted || outcomeUnknown) return undefined;
+      const asked = interruptions;
+      try {
+        const presence = await subscription!.presence();
+        lastHeardAt = Date.now();
+        if (asked === interruptions)
+          return presenceHasConnectionId(presence, connectionId);
+      } catch {
+        // Not connected yet: the SDK keeps retrying on its own.
+      }
+    }
+    return undefined;
+  };
+  // The SDK reports each failed attempt to reconnect or renew a token as an
+  // error and then retries. A run that can ask its host about the terminal
+  // afterwards lets it: reattach() bounds the wait.
+  const outlastsInterruptions = () =>
+    continuesPastUnknown && isolated && settled;
+  const reattach = (): boolean => {
+    if (!outlastsInterruptions() || cleanedUp || outcomeKnown || outcomeUnknown)
+      return false;
+    reattachment ??= hostHoldsTerminal().then((held) => {
+      reattachment = undefined;
+      if (held || dispatchAbort.signal.aborted) return;
+      loseOutcome(
+        held === false ? "host_returned_unretained" : "transport_failed",
+      );
+    });
+    return true;
+  };
   // A creation that was published but never confirmed may have started.
   const creationFailure = (message: string) => {
     const error = new Error(`${LOG_PREFIX} ${message}`);
@@ -288,6 +347,7 @@ export async function createCentrifugoPtyHandle(
     if (onSandboxClose) sandbox.off("close", onSandboxClose);
     unregisterClient();
     listeners.clear();
+    missedListeners.clear();
     dispatchAbort.abort();
     // The shell may still run, or (with an exit seen while the host is
     // unverified) unsequenced output may be missing: keep it recorded as
@@ -319,6 +379,14 @@ export async function createCentrifugoPtyHandle(
     }
   };
 
+  // What a publication still has to wait for: a verified host and, for input,
+  // that host's answer about this terminal after an interruption.
+  const blocker = (input: boolean): Promise<void> | undefined => {
+    if (gate && !gate.isReady())
+      return gate.waitUntilReady(dispatchAbort.signal);
+    return input ? reattachment : undefined;
+  };
+
   // Helper to publish a message on the subscription. Wraps Centrifuge
   // errors (which may be plain objects) as Error instances so callers
   // don't see "[object Object]" from String(err).
@@ -331,7 +399,10 @@ export async function createCentrifugoPtyHandle(
     let publishing = false;
     try {
       if (input && outcomeUnknown) throw new TerminalInputRefusedError();
-      if (gated) await awaitDispatchReadiness(gate, dispatchAbort.signal);
+      if (input && Date.now() - lastHeardAt > CONNECTION_STALE_MS) reattach();
+      // Before authorizing, so a long wait cannot outlast the authorization.
+      if (gated)
+        for (let wait = blocker(input); wait; wait = blocker(input)) await wait;
       const authorizationId = desktop
         ? await authorizeDesktopOperation(
             userId,
@@ -342,8 +413,7 @@ export async function createCentrifugoPtyHandle(
       if (gated) {
         // Readiness may have lapsed during authorization: read it again in
         // the tick that publishes.
-        while (gate && !gate.isReady())
-          await gate.waitUntilReady(dispatchAbort.signal);
+        for (let wait = blocker(input); wait; wait = blocker(input)) await wait;
         dispatchAbort.signal.throwIfAborted();
         if (payload.type === "pty_create") markPublished();
       }
@@ -354,6 +424,7 @@ export async function createCentrifugoPtyHandle(
         ...payload,
         ...(authorizationId ? { authorizationId } : {}),
       });
+      lastHeardAt = Date.now();
     } catch (err) {
       // Input that may have reached the shell, unconfirmed, is an unknown
       // execution. A failure before publication never is.
@@ -432,6 +503,13 @@ export async function createCentrifugoPtyHandle(
       };
     },
 
+    onOutputMissed(cb: () => void): () => void {
+      missedListeners.add(cb);
+      return () => {
+        missedListeners.delete(cb);
+      };
+    },
+
     get exited() {
       return exited;
     },
@@ -475,6 +553,7 @@ export async function createCentrifugoPtyHandle(
     subscription = client.newSubscription(channel);
 
     subscription.on("publication", (ctx) => {
+      lastHeardAt = Date.now();
       if (ctx.data?.type === "operation_ready") return;
       const payloadBytes = estimateRelayPayloadBytes(ctx.data);
       receivedPayloadBytesEstimate += payloadBytes;
@@ -559,7 +638,15 @@ export async function createCentrifugoPtyHandle(
       }
     });
 
+    subscription.on("subscribing", () => {
+      if (!outlastsInterruptions() || cleanedUp) return;
+      interruptions++;
+      for (const listener of [...missedListeners]) listener();
+      reattach();
+    });
+
     subscription.on("error", (ctx) => {
+      if (outlastsInterruptions()) return;
       failTransport(
         `subscription error: ${ctx.error?.message ?? "unknown"}`,
         true,
@@ -607,6 +694,7 @@ export async function createCentrifugoPtyHandle(
     client.connect();
 
     client.on("error", (ctx) => {
+      if (outlastsInterruptions()) return;
       failTransport(`client error: ${ctx.error?.message ?? "unknown"}`);
     });
 

@@ -54,6 +54,12 @@ export interface PtyHandle {
   kill(): Promise<void>;
   /** Returns an unsubscribe function. */
   onData(cb: (bytes: Uint8Array) => void): () => void;
+  /**
+   * The connection to a live terminal was interrupted, so output it prints
+   * until the connection returns is lost. Only for transports that keep the
+   * terminal across an interruption. Returns an unsubscribe function.
+   */
+  onOutputMissed?(cb: () => void): () => void;
   readonly exited: Promise<PtyExitResult>;
 }
 

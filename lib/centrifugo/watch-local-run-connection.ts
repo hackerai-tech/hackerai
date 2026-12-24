@@ -526,10 +526,12 @@ export function watchLocalRunConnection({
     // Re-verification alone interrupted no stream: only the reporting
     // operation's outcome was lost, and its owner already recorded it.
     const reconcile = recovery.phase !== "reverification";
-    // The same session cannot account for the rest (an open terminal, or a
-    // command whose output it no longer retains). Each is settled as an
-    // unknown outcome, refuses further execution and stays recorded, before
-    // any dispatch is admitted again; nothing is published twice.
+    const hostStayed = !recovery.hostDeparted;
+    // The same session cannot account for the rest (a terminal open when the
+    // host left, or a command whose output it no longer retains). Each is
+    // settled as an unknown outcome, refuses further execution and stays
+    // recorded, before any dispatch is admitted again; nothing is published
+    // twice. A terminal the host never left settles itself instead.
     for (const command of current) {
       let complete = false;
       try {
@@ -541,6 +543,7 @@ export function watchLocalRunConnection({
       const namedInChallenge = named.has(command.commandId);
       if (namedInChallenge && retained.has(command.commandId)) continue;
       try {
+        if (hostStayed && namedInChallenge && command.reattach?.()) continue;
         command.abandon(namedInChallenge);
       } catch {
         unreconciled("settle_failed", command.kind);
