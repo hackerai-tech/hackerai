@@ -3,6 +3,7 @@ import { SECURITY_TASK_RESULT_MAX_BYTES } from "../contracts";
 import {
   addPartialResultLimitations,
   buildPartialSubagentResult,
+  formatDroppedEvidenceLimitations,
 } from "../partial-result";
 
 const bytes = (value: unknown) =>
@@ -88,5 +89,41 @@ describe("partial subagent result", () => {
       },
     ]);
     expect(result).not.toHaveProperty("evidence_verification");
+  });
+
+  it("budgets verification metadata and keeps a nonempty summary under 8 KiB", async () => {
+    const refs = Array.from(
+      { length: 8 },
+      (_, i) => `file:/${i}${"\u20ac".repeat(230)}${"a".repeat(263)}`,
+    );
+    const full = await build([{ summary: "Finding.", evidence_refs: refs }]);
+    const withVerification = {
+      ...full!,
+      evidence_refs: [],
+      evidence_verification: {
+        checked_refs: [],
+        unavailable_refs: refs,
+        warning:
+          "Evidence references could not be verified because the sandbox was unavailable.",
+      },
+    };
+    const bounded = addPartialResultLimitations(
+      withVerification,
+      [],
+      SECURITY_TASK_RESULT_MAX_BYTES,
+    );
+    expect(bytes(bounded)).toBeLessThanOrEqual(SECURITY_TASK_RESULT_MAX_BYTES);
+    expect(bounded.summary.trim().length).toBeGreaterThan(0);
+    expect(bounded.limitations[0]).toMatch(/did not submit an accepted/);
+  });
+
+  it("splits dropped evidence references on reference boundaries without truncating paths", () => {
+    const refA = `/tmp/captures/${"a".repeat(240)}.txt`;
+    const refB = `/tmp/captures/${"b".repeat(240)}.txt`;
+    const entries = formatDroppedEvidenceLimitations([refA, refB]);
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toContain(refA);
+    expect(entries[1]).toContain(refB);
+    expect(entries.every((entry) => entry.length <= 500)).toBe(true);
   });
 });

@@ -1,8 +1,14 @@
 import { parsePartialJson } from "ai";
-import type { SubagentProfile, SubagentStructuredResult } from "./contracts";
+import type {
+  EvidenceVerification,
+  SubagentProfile,
+  SubagentStructuredResult,
+} from "./contracts";
 import { resultFromPersistedSubagent } from "./persisted-result";
 
 const MAX_LIMITATIONS = 8;
+const MAX_LIMITATION_CHARS = 500;
+const MIN_SUMMARY = "Partial result.";
 const PARTIAL_NOTICE =
   "The subagent did not submit an accepted final result. This was recovered from its last answer and may be incomplete.";
 
@@ -58,8 +64,54 @@ const fitToBytes = <T extends SubagentStructuredResult>(
   for (const [list, keep] of lists) {
     while (list.length > keep && tooLarge()) list.pop();
   }
-  while (result.summary && tooLarge()) {
-    result.summary = cut(result.summary, result.summary.length - 100);
+  while (result.summary.length > MIN_SUMMARY.length && tooLarge()) {
+    const nextLength = Math.max(
+      MIN_SUMMARY.length,
+      result.summary.length - 100,
+    );
+    result.summary = cut(result.summary, nextLength).trimEnd() || MIN_SUMMARY;
+  }
+  if (!result.summary.trim()) {
+    result.summary = MIN_SUMMARY;
+  }
+  if (tooLarge() && "evidence_verification" in result) {
+    const record = result as T & {
+      evidence_verification?: EvidenceVerification;
+    };
+    const verification = record.evidence_verification;
+    if (verification) {
+      const nextVerification: EvidenceVerification = {
+        ...verification,
+        checked_refs: [...verification.checked_refs],
+        unavailable_refs: [...verification.unavailable_refs],
+      };
+      record.evidence_verification = nextVerification;
+      while (nextVerification.checked_refs.length > 0 && tooLarge()) {
+        nextVerification.checked_refs.pop();
+      }
+      while (nextVerification.unavailable_refs.length > 0 && tooLarge()) {
+        nextVerification.unavailable_refs.pop();
+      }
+      while (
+        nextVerification.warning &&
+        nextVerification.warning.length > 40 &&
+        tooLarge()
+      ) {
+        nextVerification.warning = cut(
+          nextVerification.warning,
+          Math.max(40, nextVerification.warning.length - 100),
+        );
+      }
+      if (tooLarge()) {
+        delete nextVerification.warning;
+      }
+      if (tooLarge()) {
+        delete record.evidence_verification;
+      }
+    }
+  }
+  while (result.limitations.length > 1 && tooLarge()) {
+    result.limitations.pop();
   }
   return result;
 };
@@ -132,6 +184,40 @@ export const buildPartialSubagentResult = async ({
   );
 };
 
+/**
+ * Pack dropped evidence references into bounded limitation entries at whole
+ * reference boundaries so no reference is truncated mid-path.
+ */
+export const formatDroppedEvidenceLimitations = (
+  droppedRefs: readonly string[],
+): string[] => {
+  if (droppedRefs.length === 0) return [];
+  const entries: string[] = [];
+  const firstPrefix = "Evidence references dropped as missing or unreadable: ";
+  const nextPrefix = "Dropped evidence references: ";
+  const shortPrefix = "Dropped: ";
+  let current = "";
+  for (const rawRef of droppedRefs) {
+    const ref = cut(rawRef.trim(), MAX_LIMITATION_CHARS);
+    if (!ref) continue;
+    if (current && current.length + 2 + ref.length <= MAX_LIMITATION_CHARS) {
+      current = `${current}, ${ref}`;
+      continue;
+    }
+    if (current) entries.push(current);
+    const preferredPrefix = entries.length === 0 ? firstPrefix : nextPrefix;
+    if (preferredPrefix.length + ref.length <= MAX_LIMITATION_CHARS) {
+      current = `${preferredPrefix}${ref}`;
+    } else if (shortPrefix.length + ref.length <= MAX_LIMITATION_CHARS) {
+      current = `${shortPrefix}${ref}`;
+    } else {
+      current = ref;
+    }
+  }
+  if (current) entries.push(current);
+  return entries;
+};
+
 /** Record further gaps right after the partial notice, within the byte limit. */
 export const addPartialResultLimitations = <T extends SubagentStructuredResult>(
   result: T,
@@ -139,15 +225,17 @@ export const addPartialResultLimitations = <T extends SubagentStructuredResult>(
   maxBytes: number,
 ): T => {
   const [notice, ...rest] = result.limitations;
+  const boundedGaps = gaps.map((gap) => cut(gap, MAX_LIMITATION_CHARS));
+  const limitations = [notice, ...boundedGaps, ...rest].slice(
+    0,
+    MAX_LIMITATIONS,
+  );
   return fitToBytes(
     {
       ...result,
-      limitations: [notice, ...gaps.map((gap) => cut(gap, 500)), ...rest].slice(
-        0,
-        MAX_LIMITATIONS,
-      ),
+      limitations,
     },
     maxBytes,
-    1 + gaps.length,
+    Math.min(limitations.length, 1 + boundedGaps.length),
   );
 };

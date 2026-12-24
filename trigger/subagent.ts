@@ -13,6 +13,7 @@ import { formatToolStreamError } from "@/lib/chat/tool-stream-error";
 import {
   addPartialResultLimitations,
   buildPartialSubagentResult,
+  formatDroppedEvidenceLimitations,
 } from "@/lib/ai/subagents/partial-result";
 import {
   verifyResultEvidence,
@@ -708,6 +709,12 @@ export const subagentTask = task({
     let resultRecoveryRetriesUsed = 0;
     let resultSubmissionAttempts = 0;
     let partialResultReturned = false;
+    let partialResultLog:
+      | {
+          recoveredFailureCode: string;
+          droppedEvidenceRefCount: number;
+        }
+      | undefined;
     // Final submissions and concluding text, kept in case none is accepted.
     const finalAnswers: unknown[] = [];
     let generationAttempt = 0;
@@ -1170,7 +1177,7 @@ export const subagentTask = task({
               const gaps: string[] = [];
               if (evidence.dropped_refs) {
                 gaps.push(
-                  `Evidence references dropped as missing or unreadable: ${evidence.dropped_refs.join(", ")}`,
+                  ...formatDroppedEvidenceLimitations(evidence.dropped_refs),
                 );
               }
               runtimeStage = "result_finalization";
@@ -1195,21 +1202,11 @@ export const subagentTask = task({
                 profile.finalResultTool.maxBytes,
               );
               partialResultReturned = true;
-              triggerLogger.warn("[subagent] partial result returned", {
-                event: "subagent_partial_result_returned",
-                service: "hackerai-subagent",
-                environment:
-                  process.env.TRIGGER_ENV ?? process.env.NODE_ENV ?? "unknown",
-                subagent_id: row.subagent_id,
-                parent_trigger_run_id: row.parent_trigger_run_id,
-                trigger_run_id: ctx.run.id,
-                recovered_failure_code:
+              partialResultLog = {
+                recoveredFailureCode:
                   runtimeFailureCode ?? "structured_result_missing",
-                model: activeModelName,
-                step_count: stepCount,
-                result_submission_count: resultSubmissionAttempts,
-                dropped_evidence_ref_count: evidence.dropped_refs?.length ?? 0,
-              });
+                droppedEvidenceRefCount: evidence.dropped_refs?.length ?? 0,
+              };
               runtimeFailure = undefined;
               runtimeFailureCode = undefined;
               runtimeFailureStage = undefined;
@@ -2414,9 +2411,19 @@ export const subagentTask = task({
       await waitForAgentUiStream(agentUiStream.pipe(sanitizeStream(uiStream)));
       generationWaitPhase = undefined;
       runtimeStage = "result_finalization";
-      await observeFinalization("stream_completion", Boolean(resultValue), () =>
-        markSubagentFinalizing(row.subagent_id, ctx.run.id),
+      const streamFinalizing = await observeFinalization(
+        "stream_completion",
+        Boolean(resultValue),
+        () => markSubagentFinalizing(row.subagent_id, ctx.run.id),
       );
+      if (
+        partialResultReturned &&
+        streamFinalizing === "pending_browser_handoff"
+      ) {
+        resultValue = undefined;
+        partialResultReturned = false;
+        partialResultLog = undefined;
+      }
 
       runtimeStage = "usage_settlement";
       const { costDollars, budgetCostDollars, billingFailure } =
@@ -2624,6 +2631,22 @@ export const subagentTask = task({
           return persistedOutput;
         }
         throw new Error(`Subagent finalization failed: ${finishOutcome}`);
+      }
+      if (partialResultReturned && partialResultLog) {
+        triggerLogger.warn("[subagent] partial result returned", {
+          event: "subagent_partial_result_returned",
+          service: "hackerai-subagent",
+          environment:
+            process.env.TRIGGER_ENV ?? process.env.NODE_ENV ?? "unknown",
+          subagent_id: row.subagent_id,
+          parent_trigger_run_id: row.parent_trigger_run_id,
+          trigger_run_id: ctx.run.id,
+          recovered_failure_code: partialResultLog.recoveredFailureCode,
+          model: activeModelName,
+          step_count: stepCount,
+          result_submission_count: resultSubmissionAttempts,
+          dropped_evidence_ref_count: partialResultLog.droppedEvidenceRefCount,
+        });
       }
       metadata
         .set("status", "completed")

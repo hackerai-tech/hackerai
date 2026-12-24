@@ -131,6 +131,50 @@ describe("subagent finalization during browser handoff", () => {
       expect(child.status).toBe("finalizing");
     },
   );
+
+  it("reports pending_browser_handoff before pending_messages when both are active", async () => {
+    const child = {
+      _id: "row-both",
+      subagent_id: "child",
+      user_id: "user",
+      chat_id: "chat",
+      trigger_run_id: "run",
+      status: "running",
+    };
+    const handoff = {
+      user_id: "user",
+      run_id: "run",
+      expires_at: Date.now() + 60_000,
+      state: "user",
+      exit_note_ids: [] as string[],
+    };
+    const patch = jest.fn<any>();
+    const ctx = {
+      db: {
+        patch,
+        query: (table: string) => ({
+          withIndex: () => ({
+            first: async () =>
+              table === "subagent_runs"
+                ? child
+                : table === "subagent_messages"
+                  ? { _id: "pending-msg" }
+                  : null,
+            order: () => ({ first: async () => handoff }),
+          }),
+        }),
+      },
+    } as any;
+    await expect(
+      markFinalizingForBackend.handler(ctx, {
+        serviceKey: "key",
+        subagentId: "child",
+        triggerRunId: "run",
+        modelHandoffNoteIds: [],
+      }),
+    ).resolves.toBe("pending_browser_handoff");
+    expect(patch).not.toHaveBeenCalled();
+  });
 });
 
 const args = {

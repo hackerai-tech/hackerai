@@ -506,6 +506,20 @@ describe("subagent result handoff", () => {
       );
     });
 
+    it("does not complete a partial result if browser takeover owns the child at stream completion", async () => {
+      mockMarkFinalizing
+        .mockResolvedValueOnce("pending_messages")
+        .mockResolvedValueOnce("pending_messages")
+        .mockResolvedValueOnce("pending_messages")
+        .mockResolvedValueOnce("pending_browser_handoff");
+      const answer = text(JSON.stringify(taskResult()));
+      const { finished } = await start([text("I am done."), answer, answer]);
+      expect(finished).toMatchObject({
+        status: "failed",
+        failureCode: "structured_result_missing",
+      });
+    });
+
     it("never presents a recovered validation as confirmed", async () => {
       const refused = text(
         JSON.stringify(validationResult({ evidence_refs: [MISSING] })),
