@@ -148,6 +148,7 @@ import {
   isHandledUserRateLimitError,
   recordFreeMonthlySubagentCost,
 } from "@/lib/rate-limit";
+import { resolveUsageRateCard } from "@/lib/rate-limit/usage-pricing";
 import {
   describeFreeAllowanceUsage,
   parseFreeAllowancePolicy,
@@ -715,6 +716,9 @@ export const subagentTask = task({
               null,
           ) ?? undefined);
     let activeModelName = selectedModel;
+    usageTracker.setRateCard(
+      resolveUsageRateCard({ subscription: row.subscription }),
+    );
     // A recovery model the user did not pick bills at no more than
     // The canonical DeepSeek Flash rate card.
     usageTracker.setModelBillingRateCap(

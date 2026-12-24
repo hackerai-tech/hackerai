@@ -116,7 +116,7 @@ import {
 
 export const USAGE_SETTLEMENT_SUCCESS_SAMPLE_RATE = 0.005;
 export const AGENT_PERFORMANCE_LOG_SAMPLE_RATE = 0.01;
-export const USAGE_PRICING_VERSION = `request-${NORMAL_USAGE_MULTIPLIER.toFixed(2)}-extra-${EXTRA_USAGE_REQUEST_MULTIPLIER.toFixed(2)}-v2`;
+export const USAGE_PRICING_VERSION = `request-${NORMAL_USAGE_MULTIPLIER.toFixed(2)}-extra-${EXTRA_USAGE_REQUEST_MULTIPLIER.toFixed(2)}-v3`;
 
 const usagePricingAnalyticsProperties = {
   usage_pricing_version: USAGE_PRICING_VERSION,

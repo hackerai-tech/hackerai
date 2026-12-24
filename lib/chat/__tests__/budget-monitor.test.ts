@@ -588,6 +588,22 @@ it("cuts off a weekly Free response with the week's reset in old and new clients
   ).toMatchObject({ allowancePeriod: "weekly", resetTime: weeklyReset });
 });
 
+it("projects the next request at the same rate card settlement charges", () => {
+  const request = {
+    modelName: "deepseek/deepseek-v4.1-flash-1214",
+    inputTokens: 100_000,
+  };
+  const project = (rateCard: "standard" | "paid") =>
+    new BudgetMonitor(baseSnapshot, makeWriter(), "pro", {
+      rateCard,
+    }).estimateModelRequestPoints(request);
+
+  // 100K input at $0.15/M, then 1.2x: the 180 points admission reserves.
+  expect(project("paid").inputPoints).toBeCloseTo(180);
+  expect(project("paid").outputPointsPerToken).toBeCloseTo(0.0072);
+  expect(project("standard").inputPoints).toBeCloseTo(360);
+});
+
 describe("BudgetMonitor stop headroom", () => {
   const noExtraUsage = {
     ...baseSnapshot,

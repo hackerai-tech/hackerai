@@ -5,7 +5,10 @@ import {
   isPositiveFiniteNumber,
 } from "@/lib/provider-usage-cost";
 import { calculateRawModelUsageCostDollars } from "@/lib/rate-limit";
-import { usesCanonicalTokenBilling } from "@/lib/rate-limit/usage-pricing";
+import {
+  usesCanonicalTokenBilling,
+  type UsageRateCard,
+} from "@/lib/rate-limit/usage-pricing";
 import type { ModelBillingRateCap } from "@/lib/chat/paid-deepseek-recovery";
 import { isValidTokenCount } from "@/lib/token-usage";
 import type { UsageDeductionFailureReason } from "@/lib/rate-limit";
@@ -210,6 +213,8 @@ export class UsageTracker {
   private modelLegStartStep?: number;
   /** Billing only: measurement and provider cost keep the actual spend. */
   private modelBillingRateCap?: ModelBillingRateCap;
+  /** Billing only, like the cap above. */
+  private rateCard: UsageRateCard = "standard";
 
   // Jina Reader requests actually sent by this run's own tools. Measurement
   // only: no rate is known, so these never enter cost or deductions, and model
@@ -319,6 +324,11 @@ export class UsageTracker {
    */
   setModelBillingRateCap(cap: ModelBillingRateCap | undefined): void {
     this.modelBillingRateCap = cap;
+  }
+
+  /** Selects the rates that price billed usage. Measured cost is unchanged. */
+  setRateCard(rateCard: UsageRateCard): void {
+    this.rateCard = rateCard;
   }
 
   /** Starts a model leg whose usage discardModelLeg() can remove on its own. */
@@ -656,6 +666,7 @@ export class UsageTracker {
         cacheReadTokens: this.cacheReadTokens,
         cacheWriteTokens: this.cacheWriteTokens,
         modelName: accountingModel ?? selectedModel,
+        rateCard: this.rateCard,
       });
     }
 
@@ -667,6 +678,7 @@ export class UsageTracker {
         cacheReadTokens: stepCost.cacheReadTokens,
         cacheWriteTokens: stepCost.cacheWriteTokens,
         modelName,
+        rateCard: this.rateCard,
       });
     const cappedModelSteps = new Set(this.modelStepCosts);
     return modelSteps.reduce((totalCost, stepCost) => {

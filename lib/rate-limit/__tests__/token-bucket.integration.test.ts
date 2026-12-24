@@ -829,7 +829,7 @@ describe("token-bucket async functions", () => {
       const { checkTokenBucketLimit } = getIsolatedModule();
       mockLimitFn.mockResolvedValueOnce({
         success: true,
-        remaining: 200,
+        remaining: 100,
         reset: Date.now() + 3600000,
       });
 
@@ -853,12 +853,12 @@ describe("token-bucket async functions", () => {
       const model = "deepseek/deepseek-v4.1-flash-1214";
       const reset = Date.now() + 3600000;
       mockLimitFn
-        .mockResolvedValueOnce({ success: true, remaining: 360, reset })
+        .mockResolvedValueOnce({ success: true, remaining: 180, reset })
         .mockResolvedValueOnce({
           success: true,
           remaining: 0,
           reset,
-          includedUsageDebit: held(360),
+          includedUsageDebit: held(180),
         });
       const reservation = await checkTokenBucketLimit(
         "user-123",
@@ -867,9 +867,9 @@ describe("token-bucket async functions", () => {
         undefined,
         model,
       );
-      expect(reservation.pointsDeducted).toBe(360);
+      expect(reservation.pointsDeducted).toBe(180);
 
-      // A measured 85K cache read and 15K uncached input cost 61 points.
+      // A measured 85K cache read and 15K uncached input cost 31 points.
       const settled = await deductUsage(
         "user-123",
         "pro",
@@ -877,7 +877,7 @@ describe("token-bucket async functions", () => {
         100_000,
         0,
         undefined,
-        0.00501,
+        0.002505,
         model,
         0,
         undefined,
@@ -886,15 +886,15 @@ describe("token-bucket async functions", () => {
         "warm",
       );
       expect(settled).toMatchObject({
-        includedPointsDeducted: 61,
-        includedUsageDebit: held(61),
+        includedPointsDeducted: 31,
+        includedUsageDebit: held(31),
         uncoveredPoints: 0,
         usageDeductionFailed: false,
       });
       expect(mockEvalFn).toHaveBeenCalledWith(
         expect.any(String),
         ["usage:monthly:user-123:pro"],
-        ["usage-refund:warm:settlement-refund", 299, 250000, "cycle"],
+        ["usage-refund:warm:settlement-refund", 149, 250000, "cycle"],
       );
     });
   });
@@ -1368,7 +1368,7 @@ describe("token-bucket async functions", () => {
         servedModel,
       );
 
-      expect(expectedAdditional).toBe(25_200);
+      expect(expectedAdditional).toBe(27_000);
       expect(mockLimitFn).toHaveBeenCalledWith(
         expect.any(String),
         expect.objectContaining({ rate: expectedAdditional }),
@@ -1427,7 +1427,7 @@ describe("token-bucket async functions", () => {
         servedModel,
       );
 
-      expect(expectedAdditional).toBe(1_440);
+      expect(expectedAdditional).toBe(3_240);
       expect(mockLimitFn).toHaveBeenCalledWith(
         expect.any(String),
         expect.objectContaining({ rate: expectedAdditional }),
@@ -2852,14 +2852,14 @@ describe("token-bucket async functions", () => {
       expect(mockDeductFromTeamBalance).not.toHaveBeenCalled();
     });
 
-    it("admits only one concurrent cold prompt when both see the same 360 points", async () => {
+    it("admits only one concurrent cold prompt when both see the same 180 points", async () => {
       const { checkTokenBucketLimit } = getIsolatedModule();
-      let remaining = 360;
+      let remaining = 180;
       // Both peeks see the same snapshot. Only the atomic debit can spend it.
       mockLimitFn.mockImplementation(
         async (_key: string, { rate }: { rate: number }) => {
           const reset = Date.now() + 3600000;
-          if (rate === 0) return { success: true, remaining: 360, reset };
+          if (rate === 0) return { success: true, remaining: 180, reset };
           const success = rate <= remaining;
           if (success) remaining -= rate;
           return { success, remaining, reset };
@@ -2879,7 +2879,7 @@ describe("token-bucket async functions", () => {
         expect.arrayContaining([
           expect.objectContaining({
             status: "fulfilled",
-            value: expect.objectContaining({ pointsDeducted: 360 }),
+            value: expect.objectContaining({ pointsDeducted: 180 }),
           }),
           expect.objectContaining({
             status: "rejected",

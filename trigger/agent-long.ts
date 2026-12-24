@@ -199,6 +199,7 @@ import {
   type PaidDailyFreeAllowanceReservation,
   UsageRefundTracker,
 } from "@/lib/rate-limit";
+import { resolveUsageRateCard } from "@/lib/rate-limit/usage-pricing";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
 import { runWithStartupSuspensionReadRecovery } from "@/lib/db/service-query-recovery.node";
 import {
@@ -3994,6 +3995,11 @@ export const agentLongTask = task({
             const streamStartTime = taskStartTime;
             const configuredModelId =
               trackedProvider.languageModel(selectedModel).modelId;
+            const rateCard = resolveUsageRateCard({
+              subscription,
+              usesPaidDailyFreeAllowance: !!paidDailyFreeAllowanceReservation,
+            });
+            usageTracker.setRateCard(rateCard);
             const budgetMonitor = effectiveBudgetSnapshot
               ? new BudgetMonitor(
                   effectiveBudgetSnapshot,
@@ -4001,6 +4007,7 @@ export const agentLongTask = task({
                   subscription,
                   {
                     extraUsageConfig,
+                    rateCard,
                     ...(payload.scheduledRun && {
                       agentRunSpendCap: {
                         capDollars: payload.scheduledRun.capDollars,

@@ -51,6 +51,7 @@ import {
   POINTS_PER_DOLLAR,
   includedPointsToExtraUsagePoints,
   extraUsagePointsToIncludedPoints,
+  type UsageRateCard,
 } from "./usage-pricing";
 
 export { isUserRateLimitKey } from "./key-cleanup";
@@ -161,6 +162,17 @@ const DEEPSEEK_V4_1_FLASH_PRICING: ModelPricing = {
   cacheWrite: 0.3,
 };
 
+// Half the ceiling, equal to Fireworks' standard list rate. It covers cost only
+// while DEEPSEEK_V4_1_FLASH_PROVIDER_ROUTING prefers providers at or below it.
+// Baseten and Together's standard endpoint list above it. Recheck this rate when
+// that order or the snapshot changes.
+const PAID_DEEPSEEK_V4_1_FLASH_PRICING: ModelPricing = {
+  input: 0.15,
+  output: 0.6,
+  cacheRead: 0.003,
+  cacheWrite: 0.15,
+};
+
 /** Model pricing: $/1M tokens per model, including provider cache rates. */
 const MODEL_PRICING_MAP: Record<string, ModelPricing> = {
   default: DEFAULT_PRICING,
@@ -234,6 +246,7 @@ const GROK_4_6_MODEL_IDS = new Set([
 const getModelPricing = (
   modelName?: string,
   inputTokens?: number,
+  rateCard: UsageRateCard = "standard",
 ): ModelPricing => {
   if (!modelName) return DEFAULT_PRICING;
 
@@ -245,6 +258,9 @@ const getModelPricing = (
   }
 
   const exactPricing = MODEL_PRICING_MAP[modelName];
+  if (rateCard === "paid" && exactPricing === DEEPSEEK_V4_1_FLASH_PRICING) {
+    return PAID_DEEPSEEK_V4_1_FLASH_PRICING;
+  }
   if (exactPricing) return exactPricing;
 
   if (/^anthropic\/claude-4\.6-opus-\d{8}$/.test(modelName)) {
@@ -555,7 +571,7 @@ export const calculatePreflightInputCost = (
   modelName?: string,
 ): number => {
   if (tokens <= 0) return 0;
-  const pricing = getModelPricing(modelName, tokens);
+  const pricing = getModelPricing(modelName, tokens, "paid");
   const rate = Math.max(pricing.input, pricing.cacheWrite, pricing.cacheRead);
   const cost = (tokens * rate) / 1_000_000;
   // The settlement converter maps non-finite costs to zero. Admission must fail closed.
@@ -564,7 +580,7 @@ export const calculatePreflightInputCost = (
 };
 
 /**
- * Calculate point cost for tokens.
+ * Calculate the points a paid plan is charged for tokens.
  * @param tokens - Number of tokens
  * @param type - "input" or "output"
  * @param modelName - Optional model name for model-specific pricing
@@ -579,6 +595,7 @@ export const calculateTokenCost = (
   const pricing = getModelPricing(
     modelName,
     type === "input" ? tokens : promptTokens,
+    "paid",
   );
   const price = type === "input" ? pricing.input : pricing.output;
   const costPoints =
@@ -618,12 +635,14 @@ export const calculateRawModelUsageCostDollars = ({
   cacheReadTokens = 0,
   cacheWriteTokens = 0,
   modelName,
+  rateCard,
 }: {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   modelName?: string;
+  rateCard?: UsageRateCard;
 }): number => {
   const normalizedInput = normalizeTokenCount(inputTokens);
   const normalizedOutput = normalizeTokenCount(outputTokens);
@@ -637,7 +656,7 @@ export const calculateRawModelUsageCostDollars = ({
   );
   const uncachedInput =
     normalizedInput - normalizedCacheRead - normalizedCacheWrite;
-  const pricing = getModelPricing(modelName, normalizedInput);
+  const pricing = getModelPricing(modelName, normalizedInput, rateCard);
 
   return (
     (uncachedInput * pricing.input +

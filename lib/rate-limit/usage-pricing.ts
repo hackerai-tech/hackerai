@@ -11,6 +11,7 @@ import {
   ERGO_1_SLUG,
   MAX_ERGO_MODEL_KEY,
 } from "../experiments/max-ergo-keys";
+import type { SubscriptionTier } from "@/types";
 
 /** Points per dollar (1 point = $0.0001). */
 export const POINTS_PER_DOLLAR = 10_000;
@@ -42,6 +43,23 @@ const CANONICAL_TOKEN_BILLED_MODEL_IDS: ReadonlySet<string> = new Set([
 export const usesCanonicalTokenBilling = (modelName?: string): boolean =>
   typeof modelName === "string" &&
   CANONICAL_TOKEN_BILLED_MODEL_IDS.has(modelName);
+
+/**
+ * Which DeepSeek V4.1 Flash rates price a run. `paid` is the lower rate that
+ * draws down subscription allowances and Extra Usage. `standard` is the peak
+ * provider ceiling. It meters free allowances and estimates unreported costs.
+ */
+export type UsageRateCard = "standard" | "paid";
+
+/** The paid daily free allowance is a free allowance, so it stays standard. */
+export const resolveUsageRateCard = ({
+  subscription,
+  usesPaidDailyFreeAllowance = false,
+}: {
+  subscription: SubscriptionTier;
+  usesPaidDailyFreeAllowance?: boolean;
+}): UsageRateCard =>
+  subscription === "free" || usesPaidDailyFreeAllowance ? "standard" : "paid";
 
 /**
  * Default monthly allowances, in points, used whenever a bucket does not

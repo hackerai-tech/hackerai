@@ -1603,6 +1603,33 @@ describe("canonical model token billing", () => {
     },
   );
 
+  it("charges paid runs the lower DeepSeek rate, including capped recovery, without changing observed cost", () => {
+    const model = "model-deepseek-v4.1-flash-1017-pro";
+    const usage = { inputTokens: 1_000_000, outputTokens: 100_000 };
+    const billed = (rateCard?: "paid") => {
+      const tracker = new UsageTracker();
+      if (rateCard) tracker.setRateCard(rateCard);
+      tracker.setModelBillingRateCap(
+        getPaidRecoveryBillingRateCap({
+          routeModel: model,
+          subscription: "pro",
+        }),
+      );
+      tracker.accumulateStep({ ...usage, raw: { cost: 0.1 } }, model);
+      tracker.accumulateStep(
+        { ...usage, raw: { cost: 4.5 } },
+        "model-grok-4.6-bedrock",
+      );
+      expect(
+        tracker.measurementProperties(model).usage_observed_model_cost_dollars,
+      ).toBeCloseTo(4.6, 8);
+      return tracker.computeModelCostDollars(model);
+    };
+
+    expect(billed()).toBeCloseTo(0.42 * 2, 8);
+    expect(billed("paid")).toBeCloseTo(0.21 * 2, 8);
+  });
+
   it("falls back to authoritative provider cost when canonical-billed model omits or zeroes billable tokens", () => {
     const omittedInput = new UsageTracker();
     omittedInput.accumulateStep(

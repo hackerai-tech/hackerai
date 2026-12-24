@@ -651,18 +651,21 @@ describe("token-bucket", () => {
       "deepseek/deepseek-v4.1-flash",
       "deepseek/deepseek-v4.1-flash-20260910",
     ])(
-      "should use the DeepSeek V4.1 Flash peak ceiling for %s ($0.30/$1.20)",
+      "charges paid plans half the DeepSeek V4.1 Flash peak ceiling for %s",
       (modelName) => {
-        expect(calculateTokenCost(1_000_000, "input", modelName)).toBe(3600);
-        expect(calculateTokenCost(1_000_000, "output", modelName)).toBe(14400);
+        const usage = {
+          inputTokens: 1_000_000,
+          outputTokens: 1_000_000,
+          cacheReadTokens: 500_000,
+          modelName,
+        };
+        // Peak ceiling: $0.30 input, $0.006 cached input, $1.20 output.
+        expect(calculateRawModelUsageCostDollars(usage)).toBeCloseTo(1.353);
         expect(
-          calculateRawModelUsageCostDollars({
-            inputTokens: 1_000_000,
-            outputTokens: 1_000_000,
-            cacheReadTokens: 500_000,
-            modelName,
-          }),
-        ).toBeCloseTo(1.353);
+          calculateRawModelUsageCostDollars({ ...usage, rateCard: "paid" }),
+        ).toBeCloseTo(0.6765);
+        expect(calculateTokenCost(1_000_000, "input", modelName)).toBe(1800);
+        expect(calculateTokenCost(1_000_000, "output", modelName)).toBe(7200);
       },
     );
 
@@ -849,9 +852,9 @@ describe("token-bucket", () => {
   describe("calculatePreflightInputCost", () => {
     it.each([
       ["deepseek/deepseek-v4.1-flash-1214", 0, 0],
-      ["deepseek/deepseek-v4.1-flash-1214", 4_000, 15],
-      ["deepseek/deepseek-v4.1-flash-1214", 10_000, 36],
-      ["deepseek/deepseek-v4.1-flash-1214", 100_000, 360],
+      ["deepseek/deepseek-v4.1-flash-1214", 4_000, 8],
+      ["deepseek/deepseek-v4.1-flash-1214", 10_000, 18],
+      ["deepseek/deepseek-v4.1-flash-1214", 100_000, 180],
       ["x-ai/grok-4.6", 150_000, 3_600],
       ["x-ai/grok-4.6", 200_000, 9_600],
       ["unknown-model", 100_000, 600],

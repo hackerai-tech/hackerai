@@ -91,6 +91,7 @@ import {
   type PaidDailyFreeAllowanceReservation,
   UsageRefundTracker,
 } from "@/lib/rate-limit";
+import { resolveUsageRateCard } from "@/lib/rate-limit/usage-pricing";
 import {
   BudgetMonitor,
   captureBudgetSnapshot,
@@ -1377,6 +1378,11 @@ export const createChatHandler = () => {
             const configuredModelId =
               trackedProvider.languageModel(selectedModel).modelId;
             const streamStartTime = Date.now();
+            const rateCard = resolveUsageRateCard({
+              subscription,
+              usesPaidDailyFreeAllowance: !!paidDailyFreeAllowanceReservation,
+            });
+            usageTracker.setRateCard(rateCard);
             const budgetMonitor = effectiveBudgetSnapshot
               ? new BudgetMonitor(
                   effectiveBudgetSnapshot,
@@ -1384,6 +1390,7 @@ export const createChatHandler = () => {
                   subscription,
                   {
                     extraUsageConfig,
+                    rateCard,
                   },
                 )
               : null;

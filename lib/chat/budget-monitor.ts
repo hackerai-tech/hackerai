@@ -12,7 +12,10 @@ import {
   calculateRawModelUsageCostDollars,
   POINTS_PER_DOLLAR,
 } from "@/lib/rate-limit";
-import { includedPointsToExtraUsagePoints } from "@/lib/rate-limit/usage-pricing";
+import {
+  includedPointsToExtraUsagePoints,
+  type UsageRateCard,
+} from "@/lib/rate-limit/usage-pricing";
 import {
   extraUsageDollarsToPoints,
   extraUsagePointsToDollars,
@@ -182,6 +185,8 @@ export class BudgetMonitor {
     private readonly options: {
       agentRunSpendCap?: AgentRunSpendCap | null;
       extraUsageConfig?: ExtraUsageConfig;
+      /** Must match the usage tracker's, which prices completed steps. */
+      rateCard?: UsageRateCard;
       onAgentRunSpendCapHit?: (hit: AgentRunSpendCapHit) => void;
     } = {},
   ) {
@@ -376,12 +381,14 @@ export class BudgetMonitor {
     inputTokens: number;
   }): { inputPoints: number; outputPointsPerToken: number } {
     const PER_MILLION = 1_000_000;
+    const { rateCard } = this.options;
     return {
       inputPoints: this.costDollarsToBudgetPoints(
         calculateRawModelUsageCostDollars({
           inputTokens,
           outputTokens: 0,
           modelName,
+          rateCard,
         }),
       ),
       outputPointsPerToken:
@@ -390,11 +397,13 @@ export class BudgetMonitor {
             inputTokens,
             outputTokens: PER_MILLION,
             modelName,
+            rateCard,
           }) -
             calculateRawModelUsageCostDollars({
               inputTokens,
               outputTokens: 0,
               modelName,
+              rateCard,
             }),
         ) / PER_MILLION,
     };
