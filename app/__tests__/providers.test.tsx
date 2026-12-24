@@ -830,6 +830,15 @@ describe("PostHogProvider", () => {
         convex_request_id: "0123456789abcdef",
       },
     ],
+    [
+      "chat_share_rejected",
+      {
+        chat_share_rejected_version: 1,
+        caller: "manual_retry",
+        convex_request_id: "0123456789abcdef",
+        hackerai_frontend_build_commit: "a".repeat(40),
+      },
+    ],
   ])("exports only the committed owner's strict %s", async (event, fields) => {
     const posthog = {
       __loaded: false,

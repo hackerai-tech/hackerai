@@ -1,6 +1,26 @@
 import "@testing-library/jest-dom";
-import { describe, it, expect, beforeEach } from "@jest/globals";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+} from "@jest/globals";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
+import {
+  confirmAuthenticatedAnalyticsUserId,
+  loadPostHogClient,
+  setAuthenticatedAnalyticsUserId,
+} from "@/lib/analytics/client";
+import { publishConvexAuthProviderState } from "@/lib/auth/convex-auth-diagnostics";
 import { ShareDialog } from "../ShareDialog";
 
 // Create mocks that will be properly hoisted (uses global jest, not @jest/globals)
@@ -9,6 +29,16 @@ const mockUpdateShareDateFn = jest.fn();
 const mockUseQueryFn = jest.fn();
 const mockToastSuccess = jest.fn();
 const mockToastError = jest.fn();
+const mockCapture = jest.fn();
+let mockConvexAuth = { isLoading: false, isAuthenticated: true };
+
+jest.mock("posthog-js", () => ({
+  __esModule: true,
+  default: {
+    __loaded: true,
+    capture: (...args: unknown[]) => mockCapture(...args),
+  },
+}));
 
 // Mock sonner
 jest.mock("sonner", () => ({
@@ -51,6 +81,7 @@ jest.mock("convex/react", () => ({
       : mockShareChatFn,
   ),
   useQuery: jest.fn(() => mockUseQueryFn()),
+  useConvexAuth: () => mockConvexAuth,
 }));
 
 // Mock clipboard
@@ -217,6 +248,188 @@ describe("ShareDialog", () => {
       } finally {
         errorSpy.mockRestore();
       }
+    });
+  });
+
+  describe("Rejection diagnostic", () => {
+    const REQUEST_ID = "0123456789abcdef";
+    const FAILED = "Failed to generate share link. Please try again.";
+    /** What ConvexReactClient.mutation rejects with in production. */
+    const serverError = (fn = "sharedChats:shareChat") =>
+      new Error(
+        `[CONVEX M(${fn})] [Request ID: ${REQUEST_ID}] Server Error\n  Called by client`,
+      );
+    const deferredShare = () => {
+      let reject!: (error: unknown) => void;
+      const promise = new Promise((_, fail) => {
+        reject = fail;
+      });
+      mockShareChatFn.mockReturnValueOnce(promise);
+      return { reject };
+    };
+    const rejections = () =>
+      mockCapture.mock.calls
+        .filter(([event]) => event === "chat_share_rejected")
+        .map(([, properties]) => properties);
+    const setOwner = (owner: string | null) => {
+      setAuthenticatedAnalyticsUserId(owner);
+      if (owner) confirmAuthenticatedAnalyticsUserId(owner);
+    };
+
+    const originalKey = process.env.NEXT_PUBLIC_POSTHOG_KEY;
+    const originalBuild = process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT;
+    const restoreEnv = (name: string, value: string | undefined) => {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    };
+    let unpublish: () => void;
+    let errorSpy: jest.SpyInstance;
+
+    beforeAll(async () => {
+      process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test";
+      process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = "a".repeat(40);
+      await loadPostHogClient();
+    });
+
+    beforeEach(() => {
+      mockCapture.mockReset();
+      mockConvexAuth = { isLoading: false, isAuthenticated: true };
+      setOwner("user_a");
+      unpublish = publishConvexAuthProviderState("ready");
+      errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      errorSpy.mockRestore();
+      unpublish();
+      setOwner(null);
+      mockConvexAuth = { isLoading: false, isAuthenticated: true };
+    });
+
+    afterAll(() => {
+      restoreEnv("NEXT_PUBLIC_POSTHOG_KEY", originalKey);
+      restoreEnv("NEXT_PUBLIC_HACKERAI_BUILD_COMMIT", originalBuild);
+    });
+
+    it("records the automatic share and each manual retry with their own auth states", async () => {
+      const share = deferredShare();
+      const view = render(<ShareDialog {...defaultProps} open={true} />);
+
+      // Auth starts token recovery while the automatic share is in flight.
+      mockConvexAuth = { isLoading: true, isAuthenticated: false };
+      unpublish();
+      unpublish = publishConvexAuthProviderState("token_recovery");
+      view.rerender(<ShareDialog {...defaultProps} open={true} />);
+      const error = serverError();
+      await act(async () => share.reject(error));
+
+      expect(screen.getByText(FAILED)).toBeInTheDocument();
+      expect(errorSpy).toHaveBeenCalledWith("Share error:", error);
+      const automatic = {
+        chat_share_rejected_version: 1,
+        caller: "automatic",
+        convex_request_id: REQUEST_ID,
+        request_convex_auth_state: "authenticated",
+        convex_auth_state: "loading",
+        request_provider_state: "ready",
+        provider_state: "token_recovery",
+        hackerai_frontend_build_commit: "a".repeat(40),
+      };
+      expect(rejections()).toEqual([automatic]);
+
+      // Recovering auth must not share again; only the button does.
+      mockConvexAuth = { isLoading: false, isAuthenticated: true };
+      unpublish();
+      unpublish = publishConvexAuthProviderState("ready");
+      view.rerender(<ShareDialog {...defaultProps} open={true} />);
+      expect(mockShareChatFn).toHaveBeenCalledTimes(1);
+
+      mockShareChatFn.mockRejectedValueOnce(serverError());
+      await act(async () => {
+        fireEvent.click(screen.getByText("Try again"));
+      });
+      expect(screen.getByText(FAILED)).toBeInTheDocument();
+      expect(mockShareChatFn).toHaveBeenCalledTimes(2);
+      expect(rejections()).toEqual([
+        automatic,
+        {
+          ...automatic,
+          caller: "manual_retry",
+          convex_auth_state: "authenticated",
+          provider_state: "ready",
+        },
+      ]);
+    });
+
+    it.each<[string, () => void]>([
+      ["another account", () => setOwner("user_b")],
+      [
+        "an A→B→A switch",
+        () => {
+          setOwner("user_b");
+          setOwner("user_a");
+        },
+      ],
+      ["withdrawn consent", () => setOwner(null)],
+    ])(
+      "still shows the failure but records nothing after %s",
+      async (_, change) => {
+        const share = deferredShare();
+        render(<ShareDialog {...defaultProps} open={true} />);
+        change();
+        await act(async () => share.reject(serverError()));
+        expect(screen.getByText(FAILED)).toBeInTheDocument();
+        expect(rejections()).toEqual([]);
+      },
+    );
+
+    it("records nothing after the dialog unmounts", async () => {
+      const share = deferredShare();
+      const view = render(<ShareDialog {...defaultProps} open={true} />);
+      view.unmount();
+      await act(async () => share.reject(serverError()));
+      expect(rejections()).toEqual([]);
+    });
+
+    it("ignores other share failures and a failed refresh of an existing share", async () => {
+      mockShareChatFn.mockRejectedValueOnce(new Error("Network error"));
+      const view = render(<ShareDialog {...defaultProps} open={true} />);
+      expect(await screen.findByText(FAILED)).toBeInTheDocument();
+      view.unmount();
+
+      mockUpdateShareDateFn.mockRejectedValue(
+        serverError("sharedChats:updateShareDate"),
+      );
+      render(
+        <ShareDialog
+          {...defaultProps}
+          open={true}
+          existingShareId="existing-share-123"
+        />,
+      );
+      expect(await screen.findByText(FAILED)).toBeInTheDocument();
+      await act(async () => {
+        fireEvent.click(screen.getByText("Try again"));
+      });
+      expect(mockUpdateShareDateFn).toHaveBeenCalledTimes(2);
+      expect(rejections()).toEqual([]);
+    });
+
+    it("keeps the retry working when analytics capture throws", async () => {
+      mockCapture.mockImplementation(() => {
+        throw new Error("analytics failure");
+      });
+      mockShareChatFn.mockRejectedValueOnce(serverError());
+      render(<ShareDialog {...defaultProps} open={true} />);
+      expect(await screen.findByText(FAILED)).toBeInTheDocument();
+      expect(mockCapture).toHaveBeenCalled();
+
+      await act(async () => {
+        fireEvent.click(screen.getByText("Try again"));
+      });
+      expect(screen.queryByText(FAILED)).not.toBeInTheDocument();
+      expect(screen.getByText("Copy link")).toBeInTheDocument();
+      expect(mockShareChatFn).toHaveBeenCalledTimes(2);
     });
   });
 
