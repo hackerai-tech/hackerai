@@ -30,6 +30,8 @@ export function useQuestionAnswers(
   key: string | undefined,
   questions: UserInputQuestion[],
   claimed = false,
+  /** Receives typed text that choosing an option is about to clear. */
+  onTypedAnswerReplaced?: (text: string) => void,
 ) {
   const [openedAt] = useState(Date.now);
   const snapshot = useCallback(() => {
@@ -183,7 +185,9 @@ export function useQuestionAnswers(
     },
     setCustomAnswer: (customAnswer: string) =>
       update({ ...answer, customAnswer }),
-    select: (value: string) =>
+    select: (value: string) => {
+      const typed = answer.customAnswer.trim();
+      if (typed && key && !locked) onTypedAnswerReplaced?.(typed);
       update({
         customAnswer: "",
         selectedValues: question?.multiSelect
@@ -191,7 +195,8 @@ export function useQuestionAnswers(
             ? answer.selectedValues.filter((item) => item !== value)
             : [...answer.selectedValues, value]
           : [value],
-      }),
+      });
+    },
     go: (index: number) =>
       save({
         ...draft,

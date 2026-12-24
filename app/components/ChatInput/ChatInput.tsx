@@ -41,11 +41,13 @@ import {
 import {
   EMPTY_DRAFT_SNAPSHOT,
   getDraftAttachmentsById,
+  getDraftContentById,
   isDraftGoalModeById,
   removeDraft,
   removeDraftAttachments,
   replaceDraftIfCurrent,
   setDraftGoalMode,
+  upsertDraft,
   upsertDraftAttachments,
   type ConversationDraftAttachment,
 } from "@/lib/utils/client-storage";
@@ -510,6 +512,11 @@ const ChatInputContent = ({
     questionKey,
     answerQuestions,
     pendingUserWait?.status === "submitting",
+    // The composer restores this draft once the question closes.
+    (text) => {
+      const draft = getDraftContentById(draftId)?.trimEnd();
+      upsertDraft(draftId, draft ? `${draft}\n\n${text}` : text);
+    },
   );
   const hasQuestionPanel = !!questionKey && questions.length > 0;
   const exposedQuestionPanelsRef = useRef<Set<string>>(new Set());
