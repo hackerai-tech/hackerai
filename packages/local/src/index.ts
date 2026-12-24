@@ -32,6 +32,7 @@ import {
   truncateOutput,
   getDefaultShell,
   buildShellSpawn,
+  untrustedCertificateCode,
   windowsSystemExecutable,
 } from "./utils";
 import {
@@ -658,6 +659,14 @@ export class LocalSandboxClient {
         errorMessage.includes("token")
       ) {
         console.error(chalk.yellow("Please regenerate your token in Settings"));
+      }
+      const certificateCode = untrustedCertificateCode(error);
+      if (certificateCode) {
+        console.error(
+          chalk.yellow(
+            `This computer does not trust the server's certificate (${certificateCode}). If your network inspects HTTPS traffic, set NODE_EXTRA_CA_CERTS to your organization's CA certificate file (PEM), then connect again.`,
+          ),
+        );
       }
       await this.cleanup().catch((cleanupError: unknown) => {
         const detail =
