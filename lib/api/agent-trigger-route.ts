@@ -758,7 +758,8 @@ export const createAgentTriggerPost = ({
       }
 
       const requestMessages = Array.isArray(messages) ? messages : [];
-      if (!regenerate && !isAutoContinue && requestMessages.length === 0) {
+      const hasNoRequestMessages = requestMessages.length === 0;
+      const rejectEmptyPrompt = (reason?: "regenerate_missing_chat") => {
         console.warn(
           JSON.stringify({
             level: "warn",
@@ -766,12 +767,11 @@ export const createAgentTriggerPost = ({
             service: "chat-handler",
             endpoint,
             timestamp: new Date().toISOString(),
-            chat_id: chatId,
-            user_id: userId,
+            ...(reason ? { reason } : { chat_id: chatId, user_id: userId }),
             subscription,
           }),
         );
-        throw new ChatSDKError(
+        return new ChatSDKError(
           "bad_request:api",
           "No message content was found for this request. Please send a new message and try again.",
           {
@@ -779,7 +779,9 @@ export const createAgentTriggerPost = ({
             new_messages_count: 0,
           },
         );
-      }
+      };
+      if (!regenerate && !isAutoContinue && hasNoRequestMessages)
+        throw rejectEmptyPrompt();
 
       // These independent authorization/config reads used to run serially
       // before Trigger was called. Overlap them so the worker starts booting as
@@ -821,6 +823,17 @@ export const createAgentTriggerPost = ({
       }
       if (existingChat?.deletion_started_at !== undefined)
         throw unavailableAgentChat();
+      // Regenerate reads its prompt from saved history and never saves one, so
+      // without a chat it would create an empty one and a run that must fail.
+      // Goal runs and continuations keep their own admission.
+      if (
+        regenerate &&
+        !existingChat &&
+        hasNoRequestMessages &&
+        !isAutoContinue &&
+        !goalRequest
+      )
+        throw rejectEmptyPrompt("regenerate_missing_chat");
 
       stage = "reconcile_goal";
       const existingGoal = existingChat
