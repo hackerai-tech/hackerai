@@ -43,6 +43,7 @@ import {
   describeHostCommandRisks,
 } from "./utils/host-command-guard";
 import { terminalExecutionProvenance } from "./utils/terminal-execution-provenance";
+import { formatTerminalInteraction } from "@/lib/chat/agent-approval-grants";
 
 // ─── Interactive PTY constants ──────────────────────────────────────────
 const MAX_INPUT_BYTES_PER_SEND = 8 * 1024;
@@ -446,7 +447,11 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         }
         const reviewState = captureTerminalReviewState(session);
         const approvalResult = await requestTerminalInteractionApproval({
-          target: `send to ${sessionId}: ${input}`,
+          target: formatTerminalInteraction({
+            action: "send",
+            sessionId,
+            input,
+          }),
           session,
           action: "send",
           inputToSend: input,
@@ -680,7 +685,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
 
         const reviewState = captureTerminalReviewState(session);
         const approvalResult = await requestTerminalInteractionApproval({
-          target: `kill ${sessionId}`,
+          target: formatTerminalInteraction({ action: "kill", sessionId }),
           session,
           action: "kill",
           reviewState,

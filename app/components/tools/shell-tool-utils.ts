@@ -18,6 +18,7 @@ import {
   isUserStoppedToolError,
   LOCAL_CONNECTION_LOST_TOOL_ERROR_TEXT,
 } from "@/lib/chat/tool-abort-utils";
+import { formatTerminalInteraction } from "@/lib/chat/agent-approval-grants";
 import { CLOUD_UNAVAILABLE_AGENT_GUIDANCE } from "@/lib/ai/tools/utils/cloud-unavailability-message";
 
 // ---------------------------------------------------------------------------
@@ -292,6 +293,29 @@ export function getShellDisplayTarget(
     return input.brief || "";
   }
   return getShellDisplayCommand(input);
+}
+
+/**
+ * What approving a session action would do, or undefined for anything else.
+ * Unlike the display target, this never uses the model-authored `brief`: the
+ * person approving must see the action itself.
+ */
+export function getSessionApprovalTarget(
+  input: ShellToolInput | undefined,
+): string | undefined {
+  if (!input?.session) return undefined;
+  const sessionId = input.session;
+  if (input.action === "kill") {
+    return formatTerminalInteraction({ action: "kill", sessionId });
+  }
+  if (input.action === "send" && typeof input.input === "string") {
+    return formatTerminalInteraction({
+      action: "send",
+      sessionId,
+      input: input.input,
+    });
+  }
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
