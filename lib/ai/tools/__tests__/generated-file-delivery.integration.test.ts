@@ -36,6 +36,7 @@ import { promisify } from "node:util";
 import { FileAccumulator } from "../utils/file-accumulator";
 import { createGetTerminalFiles } from "../get-terminal-files";
 import { phLogger } from "@/lib/posthog/server";
+import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 import { SandboxFileNotFoundError } from "../utils/sandbox-file-errors";
 import {
   uploadSandboxFileToConvex,
@@ -450,13 +451,21 @@ describe("generated artifact delivery over HTTP", () => {
   }
 
   it("counts a Desktop stop refusal after reconnect without sending another upload", async () => {
-    const { result, sandbox } = await deliverAfterReconnect(
+    const { source, result, sandbox } = await deliverAfterReconnect(
       false,
       false,
       true,
       false,
       { nativeUploadError: markDesktopStopUnconfirmed(new Error("refused")) },
     );
+    expect(result.failedFiles).toEqual([
+      { path: source, reason: STOP_UNCONFIRMED_MESSAGE },
+    ]);
+    expect(result.result).toContain(STOP_UNCONFIRMED_MESSAGE);
+    expect(result.result).toMatch(
+      /Do not tell the user failed files were sent.*do not retry those files until Desktop is reopened/,
+    );
+    expect(result.result).not.toMatch(/refused|not found|verify the paths/);
     expect(sandbox.commands.run).not.toHaveBeenCalled();
     expect(uploadAttempts).toEqual([]);
     expect(runMutation).not.toHaveBeenCalled();

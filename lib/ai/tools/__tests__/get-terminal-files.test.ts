@@ -14,6 +14,7 @@ import { createGetTerminalFiles } from "../get-terminal-files";
 import { uploadSandboxFileToConvex } from "../utils/sandbox-file-uploader";
 import type { ToolContext } from "@/types";
 import { phLogger } from "@/lib/posthog/server";
+import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 import {
   LocalCommandRelayUnsubscribedError,
   LocalFileRequestError,
@@ -533,7 +534,7 @@ describe("get_terminal_files", () => {
         sizeBytes: 1,
       };
     });
-    const result = await runTool(createGetTerminalFiles(context), {
+    const result = (await runTool(createGetTerminalFiles(context), {
       files: [
         "/marked-metadata.txt",
         "/marked-transfer.txt",
@@ -544,19 +545,28 @@ describe("get_terminal_files", () => {
         "recovered.txt",
         "/delivered.txt",
       ],
-    });
+    })) as { result: string };
     const reason = `File not found or upload failed: ${text}`;
     expect(result).toMatchObject({
       files: [{ path: "recovered.txt" }, { path: "/delivered.txt" }],
       failedFiles: [
-        { path: "/marked-metadata.txt", reason },
-        { path: "/marked-transfer.txt", reason },
-        { path: "twice.txt" },
+        { path: "/marked-metadata.txt", reason: STOP_UNCONFIRMED_MESSAGE },
+        { path: "/marked-transfer.txt", reason: STOP_UNCONFIRMED_MESSAGE },
+        { path: "twice.txt", reason: STOP_UNCONFIRMED_MESSAGE },
         { path: "/marked-signing.txt", reason },
         { path: "/plain-metadata.txt", reason },
         { path: "/plain-transfer.txt", reason },
       ],
     });
+    expect(result.result).toContain("Partially provided 2 of 8 file(s)");
+    expect(result.result).toContain(
+      `/marked-transfer.txt: ${STOP_UNCONFIRMED_MESSAGE}`,
+    );
+    expect(result.result).toContain(`/plain-transfer.txt: ${reason}`);
+    expect(result.result).toMatch(
+      /Do not tell the user failed files were sent.*do not retry those files until Desktop is reopened/,
+    );
+    expect(result.result).not.toContain("retry only the failed file paths");
     expect(phLogger.event).toHaveBeenCalledTimes(1);
     const [event, fields] = jest.mocked(phLogger.event).mock.calls[0];
     expect(event).toBe("agent_file_delivery_completed");
@@ -581,11 +591,24 @@ describe("get_terminal_files", () => {
       if (args.fullPath === "/canceled.txt") controller.abort();
       throw markDesktopStopUnconfirmed(new Error("PRIVATE"));
     });
-    await runTool(
+    const result = await runTool(
       createGetTerminalFiles(makeContext()),
       { files: ["/refused.txt", "/canceled.txt", "/unattempted.txt"] },
       controller.signal,
     );
+    expect(result).toMatchObject({
+      failedFiles: [
+        { path: "/refused.txt", reason: STOP_UNCONFIRMED_MESSAGE },
+        {
+          path: "/canceled.txt",
+          reason: "File not found or upload failed: PRIVATE",
+        },
+        {
+          path: "/unattempted.txt",
+          reason: "File delivery canceled before this file was retrieved",
+        },
+      ],
+    });
     expect(mockUploadSandboxFileToConvex).toHaveBeenCalledTimes(2);
     expect(phLogger.event).toHaveBeenLastCalledWith(
       "agent_file_delivery_completed",

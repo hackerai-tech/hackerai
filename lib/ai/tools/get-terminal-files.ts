@@ -2,6 +2,7 @@ import { tool } from "ai";
 import type { AnySandbox, SandboxType, ToolContext } from "@/types";
 import { phLogger } from "@/lib/posthog/server";
 import { logger } from "@/lib/logger";
+import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 import {
   uploadSandboxFileToConvex,
   type GeneratedFileUploadPhase,
@@ -546,12 +547,21 @@ export const createGetTerminalFiles = (context: ToolContext) => {
                 1;
             }
             // Typed receipt identity on the final error, never its text.
-            if (isDesktopStopUnconfirmed(lastError)) {
+            if (
+              (lastFailurePhase === "file_metadata" ||
+                lastFailurePhase === "transfer") &&
+              isDesktopStopUnconfirmed(lastError)
+            ) {
               if (lastFailurePhase === "file_metadata") {
                 desktopStopUnconfirmedMetadataCount++;
-              } else if (lastFailurePhase === "transfer") {
+              } else {
                 desktopStopUnconfirmedTransferCount++;
               }
+              blockedFiles.push({
+                path: originalPath,
+                reason: STOP_UNCONFIRMED_MESSAGE,
+              });
+              continue;
             }
             const quotaExceeded =
               lastFailurePhase === "file_registration" &&
@@ -570,13 +580,28 @@ export const createGetTerminalFiles = (context: ToolContext) => {
 
         let result = "";
         if (blockedFiles.length > 0) {
-          const blockedDetails = blockedFiles
-            .map((f) => `${f.path}: ${f.reason}`)
-            .join("; ");
-          result =
-            providedFiles.length > 0
-              ? `Partially provided ${providedFiles.length} of ${files.length} file(s) to the user. ${blockedFiles.length} file(s) could not be retrieved: ${blockedDetails}. Do not tell the user failed files were sent; retry only the failed file paths if the error is transient, otherwise explain the upload problem.`
-              : `Failed to provide ${blockedFiles.length} file(s) to the user: ${blockedDetails}. Do not tell the user these files were sent; verify the paths or explain the upload problem before retrying.`;
+          const blockedDetails = blockedFiles.map(
+            (f) => `${f.path}: ${f.reason}`,
+          );
+          const partial = providedFiles.length > 0;
+          const summary = partial
+            ? `Partially provided ${providedFiles.length} of ${files.length} file(s) to the user. ${blockedFiles.length} file(s) could not be retrieved`
+            : `Failed to provide ${blockedFiles.length} file(s) to the user`;
+          if (
+            desktopStopUnconfirmedMetadataCount ||
+            desktopStopUnconfirmedTransferCount
+          ) {
+            result = [
+              summary,
+              ...blockedDetails,
+              "Do not tell the user failed files were sent. Explain why Desktop blocked delivery and do not retry those files until Desktop is reopened.",
+            ].join("\n");
+          } else {
+            const guidance = partial
+              ? "Do not tell the user failed files were sent; retry only the failed file paths if the error is transient, otherwise explain the upload problem."
+              : "Do not tell the user these files were sent; verify the paths or explain the upload problem before retrying.";
+            result = `${summary}: ${blockedDetails.join("; ")}. ${guidance}`;
+          }
         } else if (providedFiles.length > 0) {
           result = `Successfully provided ${providedFiles.length} file(s) to the user`;
         }
