@@ -15462,6 +15462,83 @@ describe("CentrifugoSandbox", () => {
         expect(event).toEqual(expected);
         expect(error).toMatchObject({ exitCode: expected.exit_code });
       });
+
+      const illegalMessage =
+        "curl: (35) schannel: next InitializeSecurityContext failed: SEC_E_ILLEGAL_MESSAGE (0x80090326) - private detail";
+      const opensslSyscall =
+        "curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to storage.example.com:443 ";
+      const tlsEvent = { ...curlEvent, exit_code: 35 };
+
+      it.each<[string, boolean, string, string]>([
+        [
+          "Git Bash",
+          false,
+          `${illegalMessage}\r\n`,
+          "schannel_illegal_message",
+        ],
+        ["cmd", true, opensslSyscall, "openssl_syscall"],
+        [
+          "conflicting",
+          false,
+          `${illegalMessage}\n${opensslSyscall}`,
+          "multiple",
+        ],
+        ["unknown", true, `private stderr ${url}`, "unclassified"],
+        // The scanned prefix alone would look like a complete public error.
+        [
+          "truncated",
+          false,
+          `${"x".repeat(8191 - opensslSyscall.length)}\n${opensslSyscall}private suffix`,
+          "unclassified",
+        ],
+        [
+          "past the limit",
+          true,
+          `${"x".repeat(8192)}\n${illegalMessage}`,
+          "unclassified",
+        ],
+      ])(
+        "reports only the Desktop Windows curl 35 hint (%s)",
+        async (_, cmd, stderr, hint) => {
+          const options = { cmd, exitCode: 35 };
+          const { error, serialized, event } = await failUpload(
+            stderr,
+            options,
+          );
+          const local = await failUpload(stderr, {
+            ...options,
+            desktop: false,
+          });
+          expect(event).toEqual({
+            ...tlsEvent,
+            desktop_upload_curl35_hint_v1: hint,
+          });
+          expect(local.event).toEqual({ ...tlsEvent, sandbox_type: "local" });
+          expect(error).toMatchObject({
+            message: local.error.message,
+            exitCode: 35,
+          });
+          expect(serialized).not.toMatch(
+            /private|secret|example|443|Amz|SEC_E|0x|Initialize|SSL_/,
+          );
+        },
+      );
+
+      it.each([
+        ["POSIX", { platform: "linux" }, { ...tlsEvent, platform: "posix" }],
+        [
+          "PowerShell",
+          { client: "powershell" },
+          { ...commandFailed, http_client: "powershell", exit_code: 35 },
+        ],
+      ])("adds no TLS hint for %s exit 35", async (_, options, expected) => {
+        const { error, event } = await failUpload(illegalMessage, {
+          exitCode: 35,
+          ...options,
+        });
+        expect(event).toEqual(expected);
+        expect(error).toMatchObject({ exitCode: 35 });
+      });
     });
 
     it.each([6, 28, 35, 124, -1])(
