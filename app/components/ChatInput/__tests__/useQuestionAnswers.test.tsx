@@ -107,3 +107,25 @@ it("keeps a valid draft editable if its retry snapshot is corrupt", () => {
   expect(restored.result.current.text).toBe("Keep this answer");
   expect(restored.result.current.locked).toBe(false);
 });
+
+it("reports typed text an option replaces, but not while a claimed reply is locked", () => {
+  const onReplaced = jest.fn();
+  const { result, rerender } = renderHook(
+    ({ claimed }) =>
+      useQuestionAnswers("replaced", [questions[0]], claimed, onReplaced),
+    { initialProps: { claimed: false } },
+  );
+  act(() => result.current.select("a"));
+  expect(onReplaced).not.toHaveBeenCalled();
+  act(() => result.current.setCustomAnswer("  Only staging  "));
+  act(() => result.current.select("a"));
+  expect(onReplaced.mock.calls).toEqual([["Only staging"]]);
+  expect(result.current.text).toBe("Alpha");
+
+  act(() => result.current.setCustomAnswer("Production too"));
+  act(() => result.current.markSubmitted());
+  rerender({ claimed: true });
+  act(() => result.current.select("a"));
+  expect(onReplaced).toHaveBeenCalledTimes(1);
+  expect(result.current.text).toBe("Production too");
+});

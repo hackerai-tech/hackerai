@@ -2454,6 +2454,73 @@ describe("ChatInput - Integration Tests", () => {
       );
     });
 
+    // A typed answer replaces the options, so choosing one has to clear it.
+    // The text must survive in the chat's draft rather than disappear.
+    it.each([false, true])(
+      "returns a typed answer to the chat draft when an option replaces it (multi-select %s)",
+      async (multiSelect) => {
+        mockOnSubmit.mockResolvedValue(true);
+        const ui = (waiting: boolean) => (
+          <TestWrapper>
+            <AgentModeSetter />
+            <ChatInput
+              chatId={`replaced-answer-${multiSelect}`}
+              onSubmit={mockOnSubmit}
+              onStop={mockOnStop}
+              status="ready"
+              pendingUserWait={
+                waiting
+                  ? {
+                      runId: "replaced-run",
+                      toolCallId: "replaced-tool",
+                      status: "waiting",
+                      questions: [
+                        {
+                          id: "scope",
+                          header: "Scope",
+                          question: "Which scope?",
+                          options: [
+                            { label: "Alpha", value: "a" },
+                            { label: "Beta", value: "b" },
+                          ],
+                          multiSelect,
+                        },
+                      ],
+                    }
+                  : undefined
+              }
+            />
+          </TestWrapper>
+        );
+        const view = render(ui(false));
+        fireEvent.change(await screen.findByRole("textbox"), {
+          target: { value: "Keep my ordinary draft" },
+        });
+        view.rerender(ui(true));
+        fireEvent.change(screen.getByRole("textbox"), {
+          target: { value: "A long typed answer" },
+        });
+        fireEvent.click(screen.getByRole("button", { name: /Alpha/ }));
+        expect(screen.getByRole("textbox")).toHaveValue("");
+        // A second choice has no typed text left to move.
+        fireEvent.click(screen.getByRole("button", { name: /Beta/ }));
+        fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+        await waitFor(() =>
+          expect(mockOnSubmit).toHaveBeenCalledWith(
+            expect.anything(),
+            multiSelect ? "Alpha, Beta" : "Beta",
+            true,
+          ),
+        );
+        view.rerender(ui(false));
+        await waitFor(() =>
+          expect(screen.getByRole("textbox")).toHaveValue(
+            "Keep my ordinary draft\n\nA long typed answer",
+          ),
+        );
+      },
+    );
+
     it("allows a claimed structured reply to retry after failed delivery and reload", async () => {
       mockOnSubmit.mockResolvedValue(false);
       const ui = (status: "waiting" | "submitting") => (
