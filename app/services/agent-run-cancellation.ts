@@ -1,4 +1,9 @@
-import { recordCancellationResponse } from "@/lib/agent-cancellation-response";
+import {
+  recordCancellationDelivery,
+  recordCancellationResponse,
+  type CancellationDeliveryProgress,
+  type CancellationDeliveryReceipt,
+} from "@/lib/agent-cancellation-response";
 import { AGENT_CANCEL_ENDPOINT } from "@/lib/api/agent-endpoints";
 import { isSigningOut, onSignOut } from "@/lib/utils/sign-out-intent";
 
@@ -13,7 +18,13 @@ export type AgentRunCancellationResult =
 // A Stop intent belongs to the run, not the mounted chat. Coalesce duplicate
 // clicks and keep retrying across client navigation for this WebView lifetime,
 // bounded by MAX_RETRY_WINDOW_MS and aborted on sign-out.
-const pending = new Map<string, Promise<AgentRunCancellationResult>>();
+const pending = new Map<
+  string,
+  {
+    delivery: Promise<AgentRunCancellationResult>;
+    progress: CancellationDeliveryProgress;
+  }
+>();
 const activeCancellations = new Set<AbortController>();
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_RETRY_WINDOW_MS = 15 * 60_000;
@@ -31,6 +42,7 @@ function waitToRetry(
   wakeOnReconnect: boolean,
   deadline: number,
   signal: AbortSignal,
+  progress: CancellationDeliveryProgress,
 ): Promise<"retry" | "aborted" | "expired"> {
   return new Promise((resolve) => {
     if (signal.aborted) {
@@ -66,12 +78,14 @@ function waitToRetry(
     signal.addEventListener("abort", onAbort, { once: true });
 
     if (offline && typeof window !== "undefined") {
+      progress.phase = "waiting_offline";
       // Wait event-driven for `"online"` instead of polling every 5s while offline.
       window.addEventListener("online", onOnline, { once: true });
       deadlineTimer = setTimeout(() => finish("expired"), remainingToDeadline);
       return;
     }
 
+    progress.phase = "waiting_backoff";
     const waitMs = Math.min(delay, remainingToDeadline);
     timer = setTimeout(
       () => finish(Date.now() >= deadline ? "expired" : "retry"),
@@ -83,27 +97,39 @@ function waitToRetry(
   });
 }
 
+type DeliveryState = CancellationDeliveryProgress & {
+  rejection?: {
+    error: Error;
+    end: CancellationDeliveryReceipt["cancellation_delivery_end"];
+  };
+};
+
 async function deliverCancellation(
   chatId: string,
   runId: string,
+  progress: DeliveryState,
   onRetry?: () => void,
 ): Promise<AgentRunCancellationResult> {
-  if (isSigningOut()) {
-    throw new CancellationRejected(
+  const signedOut = () => {
+    const error = new CancellationRejected(
       "Agent cancellation aborted due to sign-out",
     );
-  }
+    progress.rejection = { error, end: "sign_out" };
+    return error;
+  };
+  const expired = () => {
+    const error = new Error("Agent cancellation retry window exceeded");
+    progress.rejection = { error, end: "retry_window_expired" };
+    return error;
+  };
+  if (isSigningOut()) throw signedOut();
   const lifecycleController = new AbortController();
   activeCancellations.add(lifecycleController);
   const deadline = Date.now() + MAX_RETRY_WINDOW_MS;
   let attempt = 0;
   try {
     for (;;) {
-      if (lifecycleController.signal.aborted) {
-        throw new CancellationRejected(
-          "Agent cancellation aborted due to sign-out",
-        );
-      }
+      if (lifecycleController.signal.aborted) throw signedOut();
       if (typeof navigator !== "undefined" && navigator.onLine === false) {
         if (attempt === 0) onRetry?.();
         attempt += 1;
@@ -112,15 +138,10 @@ async function deliverCancellation(
           true,
           deadline,
           lifecycleController.signal,
+          progress,
         );
-        if (waited === "aborted") {
-          throw new CancellationRejected(
-            "Agent cancellation aborted due to sign-out",
-          );
-        }
-        if (waited === "expired") {
-          throw new Error("Agent cancellation retry window exceeded");
-        }
+        if (waited === "aborted") throw signedOut();
+        if (waited === "expired") throw expired();
         continue;
       }
       const controller = new AbortController();
@@ -132,6 +153,10 @@ async function deliverCancellation(
       let timeout: ReturnType<typeof setTimeout> | undefined;
       let retryAfter = 0;
       let rateLimited = false;
+      let failure: CancellationDeliveryProgress["lastOutcome"] =
+        "network_error";
+      progress.phase = "in_flight";
+      progress.requestCount += 1;
       try {
         // Bound hung requests as well as network rejections. The immutable body
         // and server-side expected-run check make uncertain delivery safe to retry.
@@ -171,6 +196,11 @@ async function deliverCancellation(
               response.status >= 500
             ) {
               rateLimited = response.status === 429;
+              failure = rateLimited
+                ? "http_429"
+                : response.status === 408
+                  ? "http_408"
+                  : "http_5xx";
               const value = response.headers?.get("Retry-After");
               if (value) {
                 const seconds = Number(value);
@@ -190,15 +220,11 @@ async function deliverCancellation(
           })(),
           new Promise<never>((_, reject) => {
             timeout = setTimeout(() => {
+              failure = "timeout";
               controller.abort();
               reject(new Error("Agent cancellation request timed out"));
             }, REQUEST_TIMEOUT_MS);
-            onRaceAbort = () =>
-              reject(
-                new CancellationRejected(
-                  "Agent cancellation aborted due to sign-out",
-                ),
-              );
+            onRaceAbort = () => reject(signedOut());
             lifecycleController.signal.addEventListener("abort", onRaceAbort, {
               once: true,
             });
@@ -206,11 +232,9 @@ async function deliverCancellation(
         ]);
       } catch (error) {
         if (error instanceof CancellationRejected) throw error;
-        if (lifecycleController.signal.aborted) {
-          throw new CancellationRejected(
-            "Agent cancellation aborted due to sign-out",
-          );
-        }
+        // An aborted request's own failure is not an observed outcome.
+        if (lifecycleController.signal.aborted) throw signedOut();
+        progress.lastOutcome = failure;
       } finally {
         clearTimeout(timeout);
         lifecycleController.signal.removeEventListener(
@@ -221,9 +245,7 @@ async function deliverCancellation(
           lifecycleController.signal.removeEventListener("abort", onRaceAbort);
         }
       }
-      if (Date.now() >= deadline) {
-        throw new Error("Agent cancellation retry window exceeded");
-      }
+      if (Date.now() >= deadline) throw expired();
       if (attempt === 0) onRetry?.();
       const delay = Math.max(
         retryAfter,
@@ -234,15 +256,10 @@ async function deliverCancellation(
         !rateLimited,
         deadline,
         lifecycleController.signal,
+        progress,
       );
-      if (waited === "aborted") {
-        throw new CancellationRejected(
-          "Agent cancellation aborted due to sign-out",
-        );
-      }
-      if (waited === "expired") {
-        throw new Error("Agent cancellation retry window exceeded");
-      }
+      if (waited === "aborted") throw signedOut();
+      if (waited === "expired") throw expired();
     }
   } finally {
     activeCancellations.delete(lifecycleController);
@@ -256,10 +273,28 @@ export function cancelAgentRunWithRetry(
 ): Promise<AgentRunCancellationResult> {
   const key = JSON.stringify([chatId, runId]);
   const existing = pending.get(key);
-  if (existing) return existing;
-  const delivery = deliverCancellation(chatId, runId, onRetry).finally(() => {
-    if (pending.get(key) === delivery) pending.delete(key);
+  if (existing) {
+    existing.progress.coalesced = true;
+    return existing.delivery;
+  }
+  const progress: DeliveryState = {
+    phase: "not_started",
+    lastOutcome: "none",
+    requestCount: 0,
+    coalesced: false,
+  };
+  const delivery = deliverCancellation(
+    chatId,
+    runId,
+    progress,
+    onRetry,
+  ).finally(() => {
+    if (pending.get(key)?.delivery === delivery) pending.delete(key);
+    // A caller can still join after rejection until this entry is removed.
+    const { rejection } = progress;
+    if (rejection)
+      recordCancellationDelivery(rejection.error, rejection.end, progress);
   });
-  pending.set(key, delivery);
+  pending.set(key, { delivery, progress });
   return delivery;
 }

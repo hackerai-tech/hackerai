@@ -1,7 +1,9 @@
+import { cancelAgentRunWithRetry } from "@/app/services/agent-run-cancellation";
 import {
   projectCancellationResponseReceipt,
   recordCancellationResponse,
 } from "@/lib/agent-cancellation-response";
+import { runSignOutHandlers } from "@/lib/utils/sign-out-intent";
 import {
   prepareAgentCancellationTelemetry,
   type AgentCancellationAction,
@@ -541,6 +543,261 @@ it.each([
       key.startsWith("cancellation_response_"),
     ),
   ).toEqual([]);
+});
+const DELIVERY = {
+  cancellation_delivery_diagnostic_version: 1,
+  cancellation_delivery_end: "sign_out",
+  cancellation_delivery_phase: "waiting_backoff",
+  cancellation_delivery_last_outcome: "timeout",
+  cancellation_delivery_request_count: 2,
+  cancellation_delivery_coalesced: true,
+};
+function deliveryFields(properties: Record<string, unknown> | undefined) {
+  return Object.fromEntries(
+    Object.entries(properties ?? {}).filter(([key]) =>
+      key.startsWith("cancellation_delivery_"),
+    ),
+  );
+}
+it.each<[string, Record<string, unknown>]>([
+  ["no version", { diagnostic_version: OMIT }],
+  ["version 2", { diagnostic_version: 2 }],
+  ["unknown end", { end: "CANARY" }],
+  ["missing phase", { phase: OMIT }],
+  ["raw phase", { phase: "https://CANARY.example" }],
+  ["raw error outcome", { last_outcome: "TypeError: CANARY" }],
+  ["negative count", { request_count: -1 }],
+  ["fractional count", { request_count: 1.5 }],
+  ["unbounded count", { request_count: 101 }],
+  ["string count", { request_count: "2" }],
+  ["string coalesced", { coalesced: "CANARY" }],
+  ["accepted outcome", { outcome: "accepted" }],
+  ["stale outcome", { outcome: "stale_run" }],
+])("drops every delivery field for %s", (_, overrides) => {
+  const properties: Record<string, unknown> = { ...SETTLED_ERROR, ...DELIVERY };
+  for (const [key, value] of Object.entries(overrides)) {
+    const name = key in SETTLED_ERROR ? key : `cancellation_delivery_${key}`;
+    if (value === OMIT) delete properties[name];
+    else properties[name] = value;
+  }
+  const delivered = deliver({
+    event: "agent_run_cancellation_settled",
+    properties,
+  });
+  expect(deliveryFields(delivered.properties)).toEqual({});
+  expect(delivered.properties).toMatchObject({ triggerRunId: "run" });
+  expect(JSON.stringify(delivered)).not.toContain("CANARY");
+});
+it("validates the delivery and response groups independently", () => {
+  const settled = (properties: Record<string, unknown>) =>
+    deliver({
+      event: "agent_run_cancellation_settled",
+      properties: { ...SETTLED_ERROR, ...properties },
+    }).properties;
+  const transport = settled({});
+  expect(
+    settled({
+      ...DELIVERY,
+      ...RECEIPT,
+      cancellation_response_type: "CANARY",
+      cancellation_delivery_error: "CANARY",
+    }),
+  ).toEqual({ ...transport, ...DELIVERY });
+  expect(
+    settled({ ...RECEIPT, ...DELIVERY, cancellation_delivery_phase: "CANARY" }),
+  ).toEqual({ ...transport, ...RECEIPT });
+  expect(
+    deliveryFields(
+      deliver({
+        event: "agent_run_cancellation_requested",
+        properties: { ...SETTLED_ERROR, ...DELIVERY },
+      }).properties,
+    ),
+  ).toEqual({});
+});
+it.each([
+  ["cancellation_delivery_phase", SETTLED_ERROR],
+  ["$current_url", { ...SETTLED_ERROR, ...DELIVERY }],
+  // Without a readable outcome, neither it nor the group bound to it is sent.
+  ["outcome", { ...SETTLED_ERROR, outcome: undefined }],
+])("never invokes an enumerable %s getter", (key, expected) => {
+  const read = jest.fn(() => "error");
+  const properties: Record<string, unknown> = { ...SETTLED_ERROR, ...DELIVERY };
+  Object.defineProperty(properties, key, { get: read, enumerable: true });
+  const delivered = sanitizeAgentCancellationEvent({
+    event: "agent_run_cancellation_settled",
+    properties,
+  });
+  expect(read).not.toHaveBeenCalled();
+  expect(delivered.properties).toEqual(expected);
+});
+
+describe("delivery failures through the cancellation service", () => {
+  const originalFetch = globalThis.fetch;
+  const fetchMock = jest.fn();
+  const hang = () => new Promise<Response>(() => {});
+  const fail = async () => {
+    throw new TypeError("CANARY network failure");
+  };
+  const respond = (status: number) => async () =>
+    ({ ok: status < 400, status }) as Response;
+  let online: jest.SpyInstance;
+  beforeEach(() => {
+    jest.useFakeTimers();
+    globalThis.fetch = fetchMock;
+    online = jest.spyOn(navigator, "onLine", "get").mockReturnValue(true);
+  });
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    online.mockRestore();
+    jest.useRealTimers();
+  });
+
+  // Mirrors useChatHandlers: each caller settles its own event.
+  function cancel(runId: string, action: AgentCancellationAction = "stop") {
+    const settle = prepareAgentCancellationTelemetry("chat", action)(runId);
+    return cancelAgentRunWithRetry("chat", runId).then(
+      ({ outcome }) => settle(outcome === "canceled" ? "accepted" : outcome),
+      (error: unknown) => settle("error", error),
+    );
+  }
+  function settledEvents() {
+    return capture.mock.calls
+      .map(([event]) => deliver(event))
+      .filter(({ event }) => event === "agent_run_cancellation_settled")
+      .map(({ properties }) => properties!);
+  }
+
+  it.each<[string, () => Promise<Response>, number, string, string, number]>([
+    ["first hung request", hang, 5_000, "in_flight", "none", 1],
+    ["backoff after a timeout", hang, 10_500, "waiting_backoff", "timeout", 1],
+    ["second hung request", hang, 11_500, "in_flight", "timeout", 2],
+    ["network failure", fail, 500, "waiting_backoff", "network_error", 1],
+    ["HTTP 408", respond(408), 500, "waiting_backoff", "http_408", 1],
+    ["HTTP 429", respond(429), 500, "waiting_backoff", "http_429", 1],
+    ["HTTP 503", respond(503), 500, "waiting_backoff", "http_5xx", 1],
+  ])(
+    "reports sign-out during %s",
+    async (name, request, elapsed, phase, lastOutcome, count) => {
+      fetchMock.mockImplementation(request);
+      const done = cancel(`signout ${name}`);
+      await jest.advanceTimersByTimeAsync(elapsed);
+      expect(settledEvents()).toEqual([]);
+      await runSignOutHandlers();
+      await done;
+      const events = settledEvents();
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ outcome: "error" });
+      expect(deliveryFields(events[0])).toEqual({
+        cancellation_delivery_diagnostic_version: 1,
+        cancellation_delivery_end: "sign_out",
+        cancellation_delivery_phase: phase,
+        cancellation_delivery_last_outcome: lastOutcome,
+        cancellation_delivery_request_count: count,
+        cancellation_delivery_coalesced: false,
+      });
+      expect(receiptKeys(events[0])).toEqual([]);
+      expect(JSON.stringify(events)).not.toContain("CANARY");
+      expect(fetchMock).toHaveBeenCalledTimes(count);
+      expect(jest.getTimerCount()).toBe(0);
+    },
+  );
+
+  it.each([
+    ["before any request", false, "none", 0],
+    ["after a network failure", true, "network_error", 1],
+  ])(
+    "reports sign-out while offline %s",
+    async (name, startsOnline, lastOutcome, count) => {
+      online.mockReturnValue(startsOnline);
+      fetchMock.mockImplementation(() => {
+        online.mockReturnValue(false);
+        return fail();
+      });
+      const done = cancel(`offline ${name}`);
+      await jest.advanceTimersByTimeAsync(300_000);
+      await runSignOutHandlers();
+      await done;
+      expect(deliveryFields(settledEvents()[0])).toMatchObject({
+        cancellation_delivery_end: "sign_out",
+        cancellation_delivery_phase: "waiting_offline",
+        cancellation_delivery_last_outcome: lastOutcome,
+        cancellation_delivery_request_count: count,
+      });
+    },
+  );
+
+  it.each<[string, boolean, () => Promise<Response>, string, string, number]>([
+    ["backing off", true, fail, "waiting_backoff", "network_error", 100],
+    ["a request is in flight", true, hang, "in_flight", "timeout", 61],
+    ["offline", false, hang, "waiting_offline", "none", 0],
+  ])(
+    "reports the retry window expiring while %s",
+    async (name, isOnline, request, phase, lastOutcome, count) => {
+      online.mockReturnValue(isOnline);
+      fetchMock.mockImplementation(request);
+      const done = cancel(`expiry ${name}`);
+      await jest.advanceTimersByTimeAsync(15 * 60_000 + 10_000);
+      await done;
+      expect(deliveryFields(settledEvents()[0])).toEqual({
+        cancellation_delivery_diagnostic_version: 1,
+        cancellation_delivery_end: "retry_window_expired",
+        cancellation_delivery_phase: phase,
+        cancellation_delivery_last_outcome: lastOutcome,
+        cancellation_delivery_request_count: count,
+        cancellation_delivery_coalesced: false,
+      });
+      // The reported count saturates; the retries themselves do not.
+      if (count === 100)
+        expect(fetchMock.mock.calls.length).toBeGreaterThan(100);
+      else expect(fetchMock).toHaveBeenCalledTimes(count);
+    },
+  );
+
+  it("marks Stop and a later Retry that shared one delivery", async () => {
+    fetchMock.mockImplementation(hang);
+    const stop = cancel("shared-run", "stop");
+    await jest.advanceTimersByTimeAsync(10_500);
+    const retry = cancel("shared-run", "retry");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await runSignOutHandlers();
+    await Promise.all([stop, retry]);
+    const events = settledEvents();
+    expect(events.map(({ action }) => action)).toEqual(["stop", "retry"]);
+    expect(new Set(events.map((e) => e.cancellationId)).size).toBe(2);
+    for (const event of events)
+      expect(deliveryFields(event)).toEqual({
+        ...DELIVERY,
+        cancellation_delivery_request_count: 1,
+      });
+  });
+
+  it("adds no delivery fields once the server answers definitively", async () => {
+    fetchMock
+      .mockImplementationOnce(respond(503))
+      .mockImplementationOnce(respond(200))
+      .mockImplementationOnce(respond(503))
+      .mockImplementationOnce(respond(403));
+    const accepted = cancel("accepted-run");
+    await jest.advanceTimersByTimeAsync(1_000);
+    await accepted;
+    const rejected = cancel("rejected-run");
+    await jest.advanceTimersByTimeAsync(1_000);
+    await rejected;
+    const events = settledEvents();
+    expect(events.map(({ outcome }) => outcome)).toEqual(["accepted", "error"]);
+    expect(events.map(deliveryFields)).toEqual([{}, {}]);
+    expect(events[1]).toMatchObject({ cancellation_response_http_status: 403 });
+  });
+
+  it("does not report a delivery failure to a replacement login", async () => {
+    fetchMock.mockImplementation(hang);
+    const done = cancel("replaced-login-run");
+    identity.mockReturnValue("replacement-user");
+    await runSignOutHandlers();
+    await done;
+    expect(settledEvents()).toEqual([]);
+  });
 });
 it("cannot break cancellation when analytics throws", () => {
   capture.mockImplementation(() => {
