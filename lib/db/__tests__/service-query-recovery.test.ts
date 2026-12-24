@@ -12,6 +12,7 @@ import {
 import {
   runWithServiceQueryRecovery,
   runWithStartupSuspensionReadRecovery,
+  runWithSuspensionReadCaller,
 } from "../service-query-recovery.node";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
 import { ChatSDKError } from "@/lib/errors";
@@ -2049,6 +2050,249 @@ describe("the Agent worker's first access check", () => {
     expectRetryDeadline(() => {
       throw unmeasured();
     }));
+
+  describe("on an HTTP 502 suspension read", () => {
+    const badGateway = (
+      contentType: string | undefined = "text/html; charset=UTF-8",
+      headers: Record<string, string> = {},
+      status = 502,
+    ) => {
+      const response = new Response("<html>PRIVATE_BODY</html>", {
+        status,
+        headers,
+      });
+      // Replace the constructor's default text/plain.
+      response.headers.delete("content-type");
+      if (contentType) response.headers.set("content-type", contentType);
+      return response;
+    };
+    const receipts = () =>
+      jsonEvents().filter(
+        (entry) => entry.event === "convex_service_rpc_failed",
+      );
+    /** Only the new fields, so an unlabeled receipt is an empty object. */
+    const diagnostic = (receipt: Record<string, unknown>) =>
+      Object.fromEntries(
+        Object.entries(receipt).filter(([key]) =>
+          key.startsWith("suspension_502_"),
+        ),
+      );
+    const expectPrivate = () =>
+      expect(
+        JSON.stringify([...warn.mock.calls, ...info.mock.calls]),
+      ).not.toMatch(/PRIVATE|owner|synthetic-read-recovery|fixture\.convex/);
+
+    it("labels each of the worker's five checks at its own call site", () => {
+      const source = fs.readFileSync(
+        path.resolve(__dirname, "../../../trigger/agent-long.ts"),
+        "utf8",
+      );
+      // The startup helper, matched above, applies its own label.
+      expect(
+        source.match(/assertUserCanMakeCostIncurringRequest\(/g),
+      ).toHaveLength(5);
+      const sites = [
+        ['writeAgentLongFastStart(writer, "setup");', "stream_setup"],
+        ["const revalidateAfterApprovalSuspend = async (", "approval"],
+        ["const revalidateAfterUserWait = async (", "user_wait"],
+        ["const revalidateAfterAutoReview = async (", "auto_review"],
+      ];
+      for (const [anchor, label] of sites) {
+        const start = source.indexOf(anchor);
+        expect(start).toBeGreaterThan(-1);
+        expect(
+          /runWithSuspensionReadCaller\(\s*"(\w+)",\s*async \(\) => await assertUserCanMakeCostIncurringRequest\(userId\),\s*\);/.exec(
+            source.slice(start),
+          )?.[1],
+        ).toBe(label);
+      }
+    });
+
+    it("names the startup check without retrying or changing its failure", async () => {
+      const fetch = transport(async () =>
+        badGateway(undefined, {
+          "retry-after": "PRIVATE_RETRY",
+          "cf-mitigated": "PRIVATE_MITIGATION",
+        }),
+      );
+      let outcome: unknown;
+      await inRun(async (stop) => {
+        outcome = await settle(firstCheck(stop.controller.signal));
+      });
+      expect(outcome).toMatchObject({
+        status: "rejected",
+        reason: { message: "<html>PRIVATE_BODY</html>" },
+      });
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(recoveryOutcomes()).toEqual([]);
+      expect(receipts()).toEqual([
+        expect.objectContaining({
+          function_name: SUSPENSION_READ,
+          reason: "http_5xx",
+          status_code: 502,
+        }),
+      ]);
+      expect(diagnostic(receipts()[0])).toEqual({
+        suspension_502_caller_v1: "startup",
+        suspension_502_response_type_v1: "html",
+        suspension_502_retry_after_v1: true,
+        suspension_502_cf_mitigated_v1: true,
+      });
+      expectPrivate();
+    });
+
+    it.each([
+      ["TEXT/HTML", "html"],
+      ["application/json; charset=utf-8", "json"],
+      ["application/problem+json", "json"],
+      ["text/html-PRIVATE", "other"],
+      ["text/plain; note=application/json", "other"],
+      ["", "unknown"],
+    ])("reduces content type %p to %s", async (contentType, expected) => {
+      transport(async () => badGateway(contentType));
+      await expect(
+        runWithSuspensionReadCaller("approval", () => assertAccess("owner")),
+      ).rejects.toThrow("PRIVATE_BODY");
+      expect(receipts().map(diagnostic)).toEqual([
+        {
+          suspension_502_caller_v1: "approval",
+          suspension_502_response_type_v1: expected,
+          suspension_502_retry_after_v1: false,
+          suspension_502_cf_mitigated_v1: false,
+        },
+      ]);
+      expectPrivate();
+    });
+
+    it("keeps overlapping checks on the shared client apart, and others unlabeled", async () => {
+      // Each check's own content type ties its receipt back to its request.
+      const types = {
+        stream_setup: ["text/html", "html"],
+        approval: ["application/json", "json"],
+        user_wait: ["text/plain", "other"],
+        auto_review: ["", "unknown"],
+      } as const;
+      const labels = Object.keys(types) as (keyof typeof types)[];
+      const allSent = Promise.withResolvers<void>();
+      let sent = 0;
+      const fetch = transport(async (_path, _attempt, init) => {
+        if (++sent === labels.length + 1) allSent.resolve();
+        await allSent.promise;
+        const { userId } = JSON.parse(String(init?.body)).args[0];
+        return badGateway(types[userId as keyof typeof types]?.[0]);
+      });
+      let results: PromiseSettledResult<unknown>[] = [];
+      await inRun(async () => {
+        results = await Promise.allSettled([
+          ...labels.map((label) =>
+            runWithSuspensionReadCaller(label, () => assertAccess(label)),
+          ),
+          assertAccess("unlabeled"),
+        ]);
+        // A finished check leaves no label behind for the run's next read.
+        results.push(...(await Promise.allSettled([assertAccess("later")])));
+      });
+      expect(results.map((result) => result.status)).toEqual(
+        Array(labels.length + 2).fill("rejected"),
+      );
+      expect(fetch).toHaveBeenCalledTimes(labels.length + 2);
+      expect(recoveryOutcomes()).toEqual([]);
+      const fields = receipts().map(diagnostic);
+      expect(fields).toHaveLength(labels.length + 2);
+      expect(
+        Object.fromEntries(
+          fields
+            .filter((entry) => Object.keys(entry).length > 0)
+            .map((entry) => [
+              entry.suspension_502_caller_v1,
+              entry.suspension_502_response_type_v1,
+            ]),
+        ),
+      ).toEqual(
+        Object.fromEntries(labels.map((label) => [label, types[label][1]])),
+      );
+      expect(
+        fields.filter((entry) => Object.keys(entry).length === 0),
+      ).toHaveLength(2);
+    });
+
+    it("leaves a web request's 502 receipt unchanged", async () => {
+      const fetch = transport(async () => badGateway());
+      await expect(
+        runWithServiceQueryRecovery(() => assertAccess("owner")),
+      ).rejects.toThrow("PRIVATE_BODY");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(receipts().map(diagnostic)).toEqual([{}]);
+    });
+
+    it.each<
+      [
+        string,
+        {
+          status?: number;
+          name?: string;
+          endpoint?: string;
+          method?: string;
+          args?: Record<string, unknown>;
+        },
+      ]
+    >([
+      ["HTTP 500", { status: 500 }],
+      ["HTTP 503", { status: 503 }],
+      ["HTTP 504", { status: 504 }],
+      ["HTTP 520", { status: 520 }],
+      ["another suspension read", { name: `${SUSPENSION_READ}V2` }],
+      ["the chat status read", { name: "chats:getChatStatusForBackend" }],
+      ["a timestamped query", { endpoint: "query_at_ts" }],
+      ["a mutation", { endpoint: "mutation" }],
+      ["a non-POST query", { method: "PUT" }],
+      ["an unsigned read", { args: {} }],
+    ])("adds nothing for %s inside a labeled check", async (_label, change) => {
+      const {
+        status = 502,
+        name = SUSPENSION_READ,
+        endpoint = "query",
+        method = "POST",
+        args = { serviceKey: secret },
+      } = change;
+      const http = jest.fn(async () => badGateway(undefined, {}, status));
+      const response = await runWithSuspensionReadCaller("user_wait", () =>
+        createServiceFetch(deployment, http)(`${deployment}/api/${endpoint}`, {
+          method,
+          body: JSON.stringify({
+            path: name,
+            format: "convex_encoded_json",
+            args: [args],
+          }),
+        }),
+      );
+      expect(response.status).toBe(status);
+      expect(http).toHaveBeenCalledTimes(1);
+      expect(receipts().map(diagnostic)).toEqual([{}]);
+    });
+
+    it("keeps the receipt and failure when headers are unreadable", async () => {
+      const fetch = transport(async () => {
+        const response = badGateway();
+        for (const method of ["get", "has"] as const)
+          jest.spyOn(response.headers, method).mockImplementation(() => {
+            throw new Error("PRIVATE_HEADER");
+          });
+        return response;
+      });
+      await expect(
+        runWithSuspensionReadCaller("auto_review", () => assertAccess("owner")),
+      ).rejects.toThrow("PRIVATE_BODY");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(receipts().map(diagnostic)).toEqual([
+        {
+          suspension_502_caller_v1: "auto_review",
+          suspension_502_response_type_v1: "unknown",
+        },
+      ]);
+      expectPrivate();
+    });
+  });
 
   describe("on Cloudflare error pages from Production", () => {
     const production = "https://convex.haiusercontent.com";

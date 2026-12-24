@@ -41,6 +41,30 @@ const scopeRuntime = globalThis as typeof globalThis & {
 export const hasServiceQueryRecoveryScope = (): boolean =>
   scopeRuntime[scopeKey]?.getStore() !== undefined;
 
+/** Which agent-long check issued a suspension read. Fixed code labels only. */
+const suspensionReadCallers = [
+  "startup",
+  "stream_setup",
+  "approval",
+  "user_wait",
+  "auto_review",
+] as const;
+export type SuspensionReadCaller = (typeof suspensionReadCallers)[number];
+
+// Separate from the recovery scope: a label never affects a retry decision.
+export const suspensionReadCallerKey = Symbol.for(
+  "hackerai.suspensionReadCaller.v1",
+);
+const callerRuntime = globalThis as typeof globalThis & {
+  [suspensionReadCallerKey]?: { getStore(): unknown };
+};
+
+/** The labeled check this read runs in, or undefined for every other caller. */
+export const getSuspensionReadCaller = (): SuspensionReadCaller | undefined => {
+  const caller = callerRuntime[suspensionReadCallerKey]?.getStore();
+  return suspensionReadCallers.find((label) => label === caller);
+};
+
 const recoverableQueries = new Set([
   "agentGoals:getForBackend",
   "chats:getChatById",

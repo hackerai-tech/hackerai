@@ -2,7 +2,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
   serviceQueryRecoveryKey,
   serviceQueryRecoveryRuntime,
+  suspensionReadCallerKey,
   type ServiceQueryRecoveryAdmission,
+  type SuspensionReadCaller,
 } from "./service-query-recovery";
 
 type Scope = {
@@ -25,10 +27,19 @@ type StartupScope = {
 const scopeKey = Symbol.for("hackerai.serviceQueryRecoveryScope.v1");
 const runtime = globalThis as typeof globalThis & {
   [scopeKey]?: AsyncLocalStorage<Scope | StartupScope>;
+  [suspensionReadCallerKey]?: AsyncLocalStorage<SuspensionReadCaller>;
 };
 const scopes = (runtime[scopeKey] ??= new AsyncLocalStorage<
   Scope | StartupScope
 >());
+const suspensionReadCallers = (runtime[suspensionReadCallerKey] ??=
+  new AsyncLocalStorage<SuspensionReadCaller>());
+
+/** Label one agent-long access check for its failure receipt. Diagnostic only. */
+export const runWithSuspensionReadCaller = <T>(
+  caller: SuspensionReadCaller,
+  operation: () => Promise<T>,
+): Promise<T> => suspensionReadCallers.run(caller, operation);
 
 serviceQueryRecoveryRuntime[serviceQueryRecoveryKey] = (admission) => {
   const store = scopes.getStore();
@@ -105,7 +116,9 @@ export async function runWithStartupSuspensionReadRecovery<T>(
     retries: [],
   };
   try {
-    const result = await scopes.run(startup, operation);
+    const result = await scopes.run(startup, () =>
+      runWithSuspensionReadCaller("startup", operation),
+    );
     // A response can finish just as Stop fires. Do not hand startup a result
     // from that retry after the run has already stopped.
     if (startup.retries.length > 0) stop.throwIfAborted();
