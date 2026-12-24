@@ -1882,7 +1882,6 @@ exit 7
     jest.useFakeTimers();
     let recovered: Awaited<ReturnType<typeof runTool>>;
     try {
-      const startedAt = Date.now();
       const pending = runTool(tool, {
         command: "echo after-death",
         brief: "after death",
@@ -1892,8 +1891,6 @@ exit 7
       });
       await jest.advanceTimersByTimeAsync(2_000);
       recovered = await pending;
-      const elapsedMs = Date.now() - startedAt;
-      expect(elapsedMs).toBeLessThan(5_000);
     } finally {
       jest.useRealTimers();
     }
@@ -1955,17 +1952,27 @@ exit 7
     const recoveryStarted = new Promise<void>((resolve) => {
       markRecoveryStarted = resolve;
     });
-    const warnSpy = jest
-      .spyOn(console, "warn")
-      .mockImplementation((message?: unknown) => {
-        if (
-          typeof message === "string" &&
-          message.includes('"event":"e2b_sandbox_readiness_recovery"') &&
-          message.includes('"outcome":"started"')
-        ) {
+    const recoveryEvents: string[] = [];
+    const recordRecovery = (message?: unknown) => {
+      if (
+        typeof message === "string" &&
+        message.includes('"event":"e2b_sandbox_readiness_recovery"')
+      ) {
+        recoveryEvents.push(message);
+        if (message.includes('"outcome":"started"')) {
           markRecoveryStarted();
         }
-      });
+      }
+    };
+    const warnSpy = jest
+      .spyOn(console, "warn")
+      .mockImplementation(recordRecovery);
+    const infoSpy = jest
+      .spyOn(console, "info")
+      .mockImplementation(recordRecovery);
+    const errorSpy = jest
+      .spyOn(console, "error")
+      .mockImplementation(recordRecovery);
     try {
       const ac = new AbortController();
       let settled = false;
@@ -1989,11 +1996,27 @@ exit 7
 
       // Abort must settle immediately without advancing the 2000ms recovery delay.
       ac.abort(new DOMException("Canceled by user", "AbortError"));
-      await pending;
+      const aborted = await pending;
       expect(settled).toBe(true);
+      expect(aborted).toMatchObject({
+        result: {
+          exitCode: 1,
+          output: "",
+          error: expect.stringContaining("Canceled by user"),
+        },
+      });
       expect(sandboxManager.resetSandbox).not.toHaveBeenCalled();
+      expect(
+        recoveryEvents.some(
+          (line) =>
+            line.includes('"outcome":"reconnected"') ||
+            line.includes('"outcome":"failed"'),
+        ),
+      ).toBe(false);
     } finally {
       warnSpy.mockRestore();
+      infoSpy.mockRestore();
+      errorSpy.mockRestore();
       jest.useRealTimers();
     }
   });

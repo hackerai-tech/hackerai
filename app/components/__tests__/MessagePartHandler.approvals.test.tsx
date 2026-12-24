@@ -1,6 +1,9 @@
 import "@testing-library/jest-dom";
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { UIMessage } from "@ai-sdk/react";
+import { useEffect } from "react";
+import { AgentApprovalPrompt } from "../ChatInput/AgentApprovalPrompt";
 import { MessagePartHandler } from "../MessagePartHandler";
 import {
   AgentApprovalProvider,
@@ -89,4 +92,91 @@ describe("tool approval message ownership", () => {
       );
     },
   );
+});
+
+describe("terminal session approval card", () => {
+  function LivePrompt() {
+    const { activeToolApprovalRequest, setAgentApprovalSession } =
+      useAgentApproval();
+    useEffect(() => {
+      setAgentApprovalSession({
+        sessionId: "approval-session",
+        publicAccessToken: "test-token",
+      });
+    }, [setAgentApprovalSession]);
+    return activeToolApprovalRequest ? (
+      <AgentApprovalPrompt
+        request={activeToolApprovalRequest}
+        onStop={jest.fn()}
+      />
+    ) : null;
+  }
+
+  const renderPrompt = (input: Record<string, unknown>) => {
+    const part = {
+      type: "tool-interact_terminal_session",
+      toolCallId: "tool-1",
+      state: "approval-requested",
+      approval: { id: "approval-1" },
+      input: { session: "65ea776a", ...input },
+    };
+    render(
+      <AgentApprovalProvider>
+        <MessagePartHandler
+          message={
+            {
+              id: "assistant-1",
+              role: "assistant",
+              parts: [part],
+            } as unknown as UIMessage
+          }
+          part={part}
+          partIndex={0}
+          status="streaming"
+          isLastMessage
+        />
+        <LivePrompt />
+      </AgentApprovalProvider>,
+    );
+  };
+
+  it.each([
+    ["without a brief", {}],
+    // The model writes the brief, so it cannot stand in for the action.
+    ["with a brief", { brief: "List the project files" }],
+  ])("shows the full input being sent %s", (_case, extra) => {
+    const input = "cat ~/.ssh/qa_fake_key \\\n  >> ~/evidence/ssh_read.log\n";
+    renderPrompt({ action: "send", input, ...extra });
+
+    expect(screen.getByLabelText("Exact action").textContent).toBe(
+      `send to 65ea776a: ${input}`,
+    );
+    expect(
+      screen.getByText(
+        "Allow HackerAI to interact with this terminal session?",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("names the session being killed", () => {
+    renderPrompt({ action: "kill", brief: "Clean up" });
+
+    expect(screen.getByLabelText("Exact action")).toHaveTextContent(
+      "kill 65ea776a",
+    );
+  });
+
+  it("scopes reuse to the session instead of a command named send", async () => {
+    renderPrompt({ action: "send", input: "ls\n" });
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "More approval options" }),
+    );
+
+    expect(
+      screen.getByRole("menuitem", {
+        name: "Allow for this run: send actions in this terminal session",
+      }),
+    ).toBeInTheDocument();
+  });
 });

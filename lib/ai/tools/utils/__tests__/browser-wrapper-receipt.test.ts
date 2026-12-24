@@ -145,25 +145,39 @@ type SocketFixture =
   | "public_parent"
   | "parent_symlink";
 
-// Extract the generated wrapper template once via AST rather than re-parsing
-// the 1,340-line Python program in a fresh interpreter on every exercise() call.
-const WRAPPER_TEMPLATE = execFileSync(
+const PYTHON_TIMEOUT_MS = 15_000;
+const WRAPPER_ROOT_SENTINEL = "__HACKERAI_WRAPPER_ROOT_SENTINEL__";
+const WRAPPER_REAL_SENTINEL = "__HACKERAI_WRAPPER_REAL_SENTINEL__";
+
+// Extract and %-format the generated wrapper once via Python's real AST and `%`
+// operator (so stray `%` or placeholder mismatches still fail) rather than
+// spawning an outer Python interpreter on every exercise() call.
+const WRAPPER_WITH_SENTINELS = execFileSync(
   "python3",
   [
     "-c",
-    "import ast,sys; tree=ast.parse(sys.stdin.read()); a=next(n for n in ast.walk(tree) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='wrapper' for t in n.targets)); sys.stdout.write(a.value.left.value)",
+    "import ast,json,sys; x=json.loads(sys.stdin.readline()); tree=ast.parse(x['program']); a=next(n for n in ast.walk(tree) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='wrapper' for t in n.targets)); sys.stdout.write(a.value.left.value % (x['root'], x['real'], x['real']))",
   ],
-  { input: BROWSER_SESSION_PROGRAM, encoding: "utf8" },
+  {
+    input:
+      JSON.stringify({
+        program: BROWSER_SESSION_PROGRAM,
+        root: WRAPPER_ROOT_SENTINEL,
+        real: WRAPPER_REAL_SENTINEL,
+      }) + "\n",
+    timeout: PYTHON_TIMEOUT_MS,
+    encoding: "utf8",
+  },
 );
 
 function renderWrapper(root: string, real: string): string {
-  const values = [root, real, real];
-  let idx = 0;
-  return WRAPPER_TEMPLATE.replace(/%[%sr]/g, (token) => {
-    if (token === "%%") return "%";
-    const value = values[idx++];
-    return token === "%r" ? JSON.stringify(value) : value;
-  });
+  return WRAPPER_WITH_SENTINELS.replaceAll(
+    `'${WRAPPER_ROOT_SENTINEL}'`,
+    JSON.stringify(root),
+  )
+    .replaceAll(`'${WRAPPER_REAL_SENTINEL}'`, JSON.stringify(real))
+    .replaceAll(WRAPPER_ROOT_SENTINEL, root)
+    .replaceAll(WRAPPER_REAL_SENTINEL, real);
 }
 
 const isRegularFile = (filePath: string) => {
@@ -256,8 +270,10 @@ const exercise = (
     // Resume verification follows a successful call in the same browser environment.
     const pre = spawnSync("python3", [scriptPath, "snapshot", "-i"], {
       env,
+      timeout: PYTHON_TIMEOUT_MS,
       encoding: "utf8",
     });
+    if (pre.error) throw pre.error;
     if (pre.status !== 0) {
       throw new Error(`verify pre-call failed: ${pre.stderr}`);
     }
@@ -293,7 +309,12 @@ const exercise = (
     pyArgs = ["-c", MONOTONIC_BOOTSTRAP, scriptPath, monotonic, ...args];
   }
 
-  const result = spawnSync("python3", pyArgs, { env, encoding: "utf8" });
+  const result = spawnSync("python3", pyArgs, {
+    env,
+    timeout: PYTHON_TIMEOUT_MS,
+    encoding: "utf8",
+  });
+  if (result.error) throw result.error;
   if (mode === "socket_removed" && existsSync(socketsDir)) {
     for (const entry of readdirSync(socketsDir)) {
       if (entry.endsWith(".sock")) unlinkSync(path.join(socketsDir, entry));
@@ -1032,6 +1053,20 @@ it.each<[string[]]>([
   },
 );
 
+it("marks only the running eval --stdin declaration without keeping its arguments", () => {
+  const result = exercise(root, 37, false, ["eval", "--stdin"]);
+  expect(result.started).toMatchObject({
+    phase: "started",
+    action: "other",
+    k1: 6,
+    e1: 2,
+  });
+  expect(result.started_bytes).toBeLessThanOrEqual(512);
+  expect(result.finished).not.toHaveProperty("e1");
+  expect(JSON.stringify(result)).not.toMatch(/eval|--stdin|PRIVATE/);
+  expect(result.status).toBe(37);
+});
+
 it.each<[string[]]>([
   [["eval"]],
   [["eval", ""]],
@@ -1039,7 +1074,8 @@ it.each<[string[]]>([
   [["eval", "-h"]],
   [["eval", "--version"]],
   [["eval", "-b", "PRIVATE_CODE"]],
-  [["eval", "--stdin"]],
+  [["eval", "--stdin", "PRIVATE_EXTRA"]],
+  [["--json", "eval", "--stdin"]],
   [["eval", "-PRIVATE_CODE"]],
   [["eval", "PRIVATE_CODE", "PRIVATE_EXTRA"]],
   [["eval", "PRIVATE_CODE", "--json"]],

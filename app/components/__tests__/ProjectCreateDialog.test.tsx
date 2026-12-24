@@ -7,7 +7,14 @@ const mockCreateProject = jest.fn<any>();
 const mockPickLocalFolder = jest.fn<any>();
 let mockDesktopBridgeActive = false;
 let mockIsTauriEnvironment = false;
+const mockToastError = jest.fn();
 
+jest.mock("sonner", () => ({
+  toast: {
+    success: jest.fn(),
+    error: (...args: unknown[]) => mockToastError(...args),
+  },
+}));
 jest.mock("@/app/hooks/useProjects", () => ({
   useCreateProject: () => mockCreateProject,
 }));
@@ -22,12 +29,15 @@ jest.mock("@/app/hooks/useTauri", () => ({
   pickLocalFolder: () => mockPickLocalFolder(),
 }));
 
+const { resetMockConvexAuth, setMockConvexAuth } =
+  require("convex/react") as typeof import("../../../__mocks__/convex-react");
 const { ProjectCreateDialog } =
   require("../ProjectCreateDialog") as typeof import("../ProjectCreateDialog");
 
 describe("ProjectCreateDialog", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    resetMockConvexAuth();
     mockDesktopBridgeActive = false;
     mockIsTauriEnvironment = false;
   });
@@ -172,6 +182,56 @@ describe("ProjectCreateDialog", () => {
     await waitFor(() => {
       expect(onCreated).toHaveBeenCalledWith("project-1", "Acme");
       expect(onOpenChange).toHaveBeenCalledWith(false);
+    });
+  });
+
+  it("keeps the project details for a retry while the session is loading", async () => {
+    setMockConvexAuth({ isLoading: true, isAuthenticated: false });
+    mockIsTauriEnvironment = true;
+    mockPickLocalFolder.mockResolvedValue("/Users/hackerai/targets/acme");
+    mockCreateProject.mockResolvedValue("project-1");
+    const user = userEvent.setup();
+    const onCreated = jest.fn();
+    const onOpenChange = jest.fn();
+    const dialog = () => (
+      <ProjectCreateDialog
+        open
+        onCreated={onCreated}
+        onOpenChange={onOpenChange}
+      />
+    );
+    const { rerender } = render(dialog());
+
+    await user.type(screen.getByLabelText("Project name"), "Acme");
+    await user.click(
+      screen.getByRole("button", { name: "Use existing folder" }),
+    );
+    await screen.findByText("/Users/hackerai/targets/acme");
+    await user.click(screen.getByRole("button", { name: "Create project" }));
+
+    expect(mockCreateProject).not.toHaveBeenCalled();
+    expect(mockToastError).toHaveBeenCalledWith(
+      "Your session is still loading. Please try again in a moment.",
+    );
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Project name")).toHaveValue("Acme");
+    expect(
+      screen.getByText("/Users/hackerai/targets/acme"),
+    ).toBeInTheDocument();
+
+    // The session settling must not submit on its own.
+    setMockConvexAuth({ isLoading: false, isAuthenticated: true });
+    rerender(dialog());
+    expect(mockCreateProject).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Create project" }));
+    await waitFor(() =>
+      expect(onCreated).toHaveBeenCalledWith("project-1", "Acme"),
+    );
+    expect(mockCreateProject).toHaveBeenCalledTimes(1);
+    expect(mockCreateProject).toHaveBeenCalledWith({
+      name: "Acme",
+      folderPath: "/Users/hackerai/targets/acme",
     });
   });
 });

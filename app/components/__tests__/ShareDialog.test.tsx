@@ -148,6 +148,26 @@ describe("ShareDialog", () => {
         ).not.toBeInTheDocument();
       });
     });
+
+    it("should update existing share date when existingShareId is provided", async () => {
+      render(
+        <ShareDialog
+          {...defaultProps}
+          open={true}
+          existingShareId="existing-share-123"
+        />,
+      );
+
+      await waitFor(() => {
+        expect(mockUpdateShareDateFn).toHaveBeenCalledWith({
+          chatId: "test-chat-id",
+        });
+        expect(
+          screen.queryByText("Generating share link..."),
+        ).not.toBeInTheDocument();
+      });
+      expect(mockShareChatFn).not.toHaveBeenCalled();
+    });
   });
 
   describe("Error Handling", () => {

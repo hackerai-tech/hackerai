@@ -172,14 +172,12 @@ const buildPendingApprovalRequest = ({
   autoReview,
   source,
   runPermissionMode,
-  isHostSafetyCheck,
 }: {
   approvalId: string;
   request: AgentToolApprovalRequest;
   autoReview?: AgentAutoReviewDecisionWithPhase;
   source: AgentApprovalRequesterSource;
   runPermissionMode: AgentPermissionMode;
-  isHostSafetyCheck: boolean;
 }): AgentToolApprovalPendingRequest => {
   const autoReviewSummary: AgentAutoReviewSummary | undefined =
     autoReview?.rolloutPhase === "enforce"
@@ -206,7 +204,7 @@ const buildPendingApprovalRequest = ({
     ...(request.prefixRule ? { prefixRule: request.prefixRule } : {}),
     ...(autoReviewSummary ? { autoReview: autoReviewSummary } : {}),
     runPermissionMode,
-    ...(isHostSafetyCheck ? { isHostSafetyCheck: true } : {}),
+    ...(request.hostCommandGuard ? { isHostSafetyCheck: true } : {}),
     createdAt: Date.now(),
   };
 };
@@ -233,7 +231,6 @@ const restoreSandboxScopedAgentApprovalTargetGrant = (
 export const buildAgentToolApprovalRequester = ({
   agentPermissionMode,
   runPermissionMode = agentPermissionMode,
-  isHostSafetyCheck = false,
   approvalSessionId,
   approvalSessionWaits,
   writer,
@@ -268,8 +265,6 @@ export const buildAgentToolApprovalRequester = ({
    * which asks like Ask for approval. Display only; it changes no decision.
    */
   runPermissionMode?: AgentPermissionMode;
-  /** Marks the separate host-guard requester used by Full access runs. */
-  isHostSafetyCheck?: boolean;
   approvalSessionId?: string;
   /** Task-owned waits; the task awaits `finish()` before it returns. */
   approvalSessionWaits: AgentApprovalSessionWaits;
@@ -845,7 +840,6 @@ export const buildAgentToolApprovalRequester = ({
           autoReview: autoReviewDecision,
           source,
           runPermissionMode,
-          isHostSafetyCheck,
         }),
         approvalDeadline,
       );
@@ -1037,8 +1031,10 @@ export const buildAgentToolApprovalRequester = ({
             };
           }
 
+          // Older clients can request reuse even for a mandatory host check.
+          // The signed decision still authorizes only this action in that case.
           const approvedTargetGrant =
-            next.output.grant === "target_prefix"
+            !request.hostCommandGuard && next.output.grant === "target_prefix"
               ? deriveApprovedAgentTargetGrant(request, next.output)
               : null;
           if (approvedTargetGrant) {
@@ -1214,7 +1210,6 @@ export const buildAgentApprovalRequesters = (
             ...options,
             agentPermissionMode: "ask_approval",
             runPermissionMode: options.agentPermissionMode,
-            isHostSafetyCheck: true,
           })
         : undefined),
   };

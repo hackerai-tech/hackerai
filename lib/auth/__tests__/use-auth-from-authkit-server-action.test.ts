@@ -254,6 +254,34 @@ describe("useAuthFromAuthKit Server Action diagnostics", () => {
     expect(result.current.isLoading).toBe(true);
   });
 
+  it("reports only the first repeated stale recovery rejection and keeps recovering", async () => {
+    getAccessToken.mockRejectedValue(missingAction());
+    const { result } = renderHook(() => useAuthFromAuthKit(deps));
+    await act(async () => {
+      expect(await result.current.fetchAccessToken()).toBe("current-token");
+    });
+    expect(contexts()).toEqual([expectedContext(1)]);
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(20_000);
+    });
+    expect(contexts()).toEqual([
+      expectedContext(1),
+      {
+        ...expectedContext(2),
+        caller_recognized_rejection_count: 2,
+        auth_recovery_repeat_v1: true,
+      },
+    ]);
+    expect(result.current.isLoading).toBe(true);
+    getAccessToken.mockResolvedValueOnce("current-token");
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(10_000);
+    });
+    expect(result.current.isLoading).toBe(false);
+    expect(readConvexAuthStaleServerAction()).toBe(false);
+    expect(contexts()).toHaveLength(2);
+  });
+
   it("counts only actual AuthKit calls and reports no skipped or validated path", async () => {
     const { result } = renderHook(() => useAuthFromAuthKit(deps));
     const fetch = async (args?: { forceRefreshToken?: boolean }) => {

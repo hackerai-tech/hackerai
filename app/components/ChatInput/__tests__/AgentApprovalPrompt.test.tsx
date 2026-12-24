@@ -718,6 +718,46 @@ describe("AgentApprovalPrompt", () => {
       ).toBeInTheDocument();
     });
 
+    it.each([
+      ["terminal_execute", "printf example"],
+      ["terminal_interact", "send to a1b2c3d4: yes"],
+    ] as const)(
+      "only allows a guarded %s once, even after switching modes",
+      async (operation, target) => {
+        const user = userEvent.setup();
+        const prompt = (
+          selectedPermissionMode: "ask_approval" | "full_access",
+        ) => (
+          <AgentApprovalPrompt
+            request={{
+              ...request,
+              target,
+              operation,
+              prefixRule: undefined,
+              runPermissionMode: "ask_approval",
+              isHostSafetyCheck: true,
+            }}
+            selectedPermissionMode={selectedPermissionMode}
+            onStop={mockOnStop}
+          />
+        );
+        const { rerender } = render(prompt("ask_approval"));
+        rerender(prompt("full_access"));
+
+        expect(mockSendToolApproval).not.toHaveBeenCalled();
+        expect(screen.getByRole("button", { name: "Deny" })).toBeEnabled();
+        expect(
+          screen.queryByRole("button", { name: "More approval options" }),
+        ).not.toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Allow once" }));
+        expect(mockSendToolApproval).toHaveBeenCalledWith({
+          approvalId: request.approvalId,
+          toolCallId: request.toolCallId,
+          decision: "approve",
+        });
+      },
+    );
+
     it("keeps a Full access safety check free of a mismatch notice when the selector differs", () => {
       const safetyCheck =
         "Safety check: this command involves access to SSH keys and config (~/.ssh).";

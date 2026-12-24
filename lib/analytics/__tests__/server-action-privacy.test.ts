@@ -181,6 +181,28 @@ describe("sanitizeServerActionClientContextEvent", () => {
       expected,
     );
 
+  it("exports only a bounded recurrence marker on qualifying token rejections", () => {
+    const repeat = {
+      ...local,
+      caller: "convex_auth_token",
+      matched_pattern: "next_unrecognized_action_message",
+      caller_recognized_rejection_count: 2,
+      auth_recovery_repeat_v1: true,
+    };
+    expect(
+      sanitize({ ...repeat, error: "private", action: REFERENCE })?.properties,
+    ).toEqual({ ...repeat, distinct_id: OWNER });
+    for (const invalid of [
+      { auth_recovery_repeat_v1: "private" },
+      { auth_recovery_repeat_v1: false },
+      { caller: "analytics_consent" },
+      { matched_pattern: "server_action_missing_message" },
+      { reference_shape: "other_or_unavailable" },
+      { caller_recognized_rejection_count: 1 },
+    ])
+      expect(sanitize({ ...repeat, ...invalid })).toBeNull();
+  });
+
   it("rebuilds the event from validated schema and transport fields after enrichment", () => {
     const timestamp = Object.assign(new Date(1_794_094_000_000), {
       private_field: "private",
