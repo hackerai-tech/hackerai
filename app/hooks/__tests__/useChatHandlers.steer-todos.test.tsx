@@ -1713,6 +1713,160 @@ describe("useChatHandlers steer todo handoff", () => {
           expect(mockCaptureCancellationEvent).not.toHaveBeenCalled();
         },
       );
+
+      describe("stream cancel", () => {
+        const WITH = "stream_cancel_with_snapshot_auth_diagnostic";
+        const WITHOUT = "stream_cancel_without_snapshot_auth_diagnostic";
+        // Send now requires the cancel to succeed; Stop and Regenerate do not.
+        // Regenerate skips the save although a partial reply exists.
+        const CANCELS = [
+          ["Stop", "a partial reply", WITH, messages],
+          ["Send now", "a partial reply", WITH, messages],
+          ["Stop", "no reply yet", WITHOUT, messages.slice(0, 1)],
+          ["Send now", "no reply yet", WITHOUT, messages.slice(0, 1)],
+          ["Regenerate", "a partial reply", WITHOUT, messages],
+        ] as const;
+        type Action = (typeof CANCELS)[number][0];
+
+        /** Rejects the action's one cancel, then checks its usual outcome. */
+        const cancelRejected = async (
+          action: Action,
+          currentMessages: readonly ChatMessage[],
+          event: string,
+          error: unknown,
+          between: () => void = () => {},
+        ) => {
+          mockAgentSteeringEnabled = false;
+          mockMessageQueue = [
+            { id: "queued-1", text: "Change direction", timestamp: 1 },
+          ];
+          let reject!: (error: unknown) => void;
+          mockCancelStream.mockImplementationOnce(
+            () => new Promise((_resolve, fail) => (reject = fail)),
+          );
+          const regenerate = jest.fn();
+          const errorSpy = jest
+            .spyOn(console, "error")
+            .mockImplementation(() => {});
+          try {
+            const { result } = renderHook(() =>
+              useChatHandlers({
+                chatId: "chat-1",
+                messages: [...currentMessages],
+                sendMessage: mockSendMessage,
+                stop: mockStop,
+                regenerate,
+                setMessages: mockSetMessages,
+                isExistingChat: true,
+                status: "streaming",
+                isSendingNowRef: { current: false },
+                hasManuallyStoppedRef: { current: false },
+              }),
+            );
+            let acting!: Promise<unknown>;
+            act(() => {
+              acting =
+                action === "Stop"
+                  ? result.current.handleStop()
+                  : action === "Send now"
+                    ? result.current.handleSendNow("queued-1")
+                    : result.current.handleRegenerate();
+            });
+            await waitFor(() =>
+              expect(mockCancelStream).toHaveBeenCalledTimes(1),
+            );
+            // The save, when there is one, is dispatched before the cancel.
+            expect(mockSaveAssistantMessage).toHaveBeenCalledTimes(
+              event === WITH ? 1 : 0,
+            );
+            if (event === WITH)
+              expect(
+                mockSaveAssistantMessage.mock.invocationCallOrder[0],
+              ).toBeLessThan(mockCancelStream.mock.invocationCallOrder[0]);
+            between();
+            await act(async () => {
+              reject(error);
+              const outcome = await acting;
+              if (action === "Stop") expect(outcome).toBe(true);
+            });
+            // The original rejection still reaches each caller's handling.
+            expect(errorSpy).toHaveBeenCalledWith(
+              action === "Send now"
+                ? "Failed to send queued message:"
+                : "Failed to cancel stream:",
+              error,
+            );
+          } finally {
+            errorSpy.mockRestore();
+          }
+          expect(mockCancelStream).toHaveBeenCalledTimes(1);
+          expect(mockSaveAssistantMessage).toHaveBeenCalledTimes(
+            event === WITH ? 1 : 0,
+          );
+          expect(mockSendMessage).not.toHaveBeenCalled();
+          expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
+          expect(regenerate).toHaveBeenCalledTimes(
+            action === "Regenerate" ? 1 : 0,
+          );
+        };
+
+        it.each(CANCELS)(
+          "reports a refused %s cancel with %s once as %s",
+          async (action, _state, event, currentMessages) => {
+            await cancelRejected(action, currentMessages, event, refused());
+            // Exact fields: no IDs, todos, message or error reaches the SDK.
+            expect(
+              mockPostHogCapture.mock.calls.map(([name, properties]) => [
+                name,
+                properties,
+              ]),
+            ).toEqual([
+              [
+                event,
+                {
+                  [`${event}_version`]: 1,
+                  request_convex_auth_state: "authenticated",
+                  convex_auth_state: "authenticated",
+                  request_provider_state: "unavailable",
+                  provider_state: "unavailable",
+                  request_token_mode: "unavailable",
+                  request_token_outcome: "unavailable",
+                  request_token_result: "unavailable",
+                  request_token_age: "unavailable",
+                  request_token_context: "unavailable",
+                  token_attempt: "unavailable",
+                  hackerai_frontend_build_commit: "a".repeat(40),
+                },
+              ],
+            ]);
+          },
+        );
+
+        it.each([
+          [
+            "another owner's ACCESS_DENIED",
+            new ConvexError({
+              code: "ACCESS_DENIED",
+              message: "Unauthorized: Chat does not belong to user",
+            }),
+          ],
+          ["a plain error with the guard text", new Error(GUARD)],
+        ] as [string, Error][])(
+          "reports nothing when the cancel fails with %s",
+          async (_name, error) => {
+            await cancelRejected("Stop", messages, WITH, error);
+            expect(mockCaptureCancellationEvent).not.toHaveBeenCalled();
+          },
+        );
+
+        it("reports nothing for a cancel refused after its owner changed", async () => {
+          await cancelRejected("Stop", messages, WITH, refused(), () => {
+            actualClient.setAuthenticatedAnalyticsUserId("user-b");
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          });
+          expect(mockCaptureCancellationEvent).not.toHaveBeenCalled();
+        });
+      });
     });
 
     it("never steers when the rollout is off, even with Cmd/Ctrl+Enter", async () => {

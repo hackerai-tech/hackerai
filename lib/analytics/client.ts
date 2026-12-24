@@ -125,7 +125,9 @@ function captureWithPostHogClient(
           properties.feedback_create_auth_diagnostic_version === 1) ||
         ((event === "agent_steer_create_auth_diagnostic" ||
           event === "queued_message_steer_auth_diagnostic" ||
-          event === "queued_message_enqueue_auth_diagnostic") &&
+          event === "queued_message_enqueue_auth_diagnostic" ||
+          event === "stream_cancel_with_snapshot_auth_diagnostic" ||
+          event === "stream_cancel_without_snapshot_auth_diagnostic") &&
           properties[`${event}_version`] === 1) ||
         (event === "remote_control_get_token_auth_diagnostic" &&
           properties.remote_control_get_token_auth_diagnostic_version === 1) ||

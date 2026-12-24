@@ -56,6 +56,7 @@ import { sanitizeFileActionAuthDiagnosticEvent } from "@/lib/analytics/file-auth
 import { sanitizeProjectCreateAuthDiagnosticEvent } from "@/lib/analytics/project-create-auth-diagnostics";
 import { sanitizeFeedbackCreateAuthDiagnosticEvent } from "@/lib/analytics/feedback-create-auth-diagnostics";
 import { sanitizeAgentFollowUpAuthDiagnosticEvent } from "@/lib/analytics/agent-follow-up-auth-diagnostics";
+import { sanitizeStreamCancelAuthDiagnosticEvent } from "@/lib/analytics/stream-cancel-auth-diagnostics";
 import { sanitizeRemoteControlGetTokenAuthDiagnosticEvent } from "@/lib/analytics/remote-control-get-token-auth-diagnostics";
 import {
   sanitizeChatEditSaveRejectedEvent,
@@ -350,10 +351,13 @@ export function PostHogProvider({
               ),
               committedDiagnosticExpectation,
             );
-            const sanitizedEvent = sanitizeAgentFollowUpAuthDiagnosticEvent(
-              sanitizeChatShareRejectedEvent(
-                sanitizeChatEditSaveRejectedEvent(
-                  checkedEvent,
+            const sanitizedEvent = sanitizeStreamCancelAuthDiagnosticEvent(
+              sanitizeAgentFollowUpAuthDiagnosticEvent(
+                sanitizeChatShareRejectedEvent(
+                  sanitizeChatEditSaveRejectedEvent(
+                    checkedEvent,
+                    committedDiagnosticExpectation,
+                  ),
                   committedDiagnosticExpectation,
                 ),
                 committedDiagnosticExpectation,
