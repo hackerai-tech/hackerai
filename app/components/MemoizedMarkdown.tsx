@@ -50,6 +50,9 @@ function decodeLocalPath(href: string): string {
   }
 }
 
+// A raw `#L12` or `#L3-L9` points at lines; an escaped `%23` is part of a name.
+const LINE_ANCHOR = /#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i;
+
 interface MemoizedMarkdownProps {
   content: string;
   isAnimating?: boolean;
@@ -79,7 +82,7 @@ const MarkdownLink: NonNullable<Components["a"]> = ({ children, href }) => {
   }
   // Local file paths: clickable in Tauri, plain text on web
   if (isLocalFilePath(href)) {
-    const decodedPath = decodeLocalPath(href!);
+    const decodedPath = decodeLocalPath(href!.replace(LINE_ANCHOR, ""));
     if (isTauriEnvironment()) {
       return (
         <Tooltip>

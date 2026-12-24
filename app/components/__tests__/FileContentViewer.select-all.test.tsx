@@ -81,6 +81,28 @@ describe("FileContentViewer select all", () => {
     }
   });
 
+  it("works on a non-Latin layout without claiming remapped Latin keys", async () => {
+    renderViewer(makeFile("line one", "notes.txt", "text/plain"));
+    await screen.findByText("line one");
+
+    // Ctrl+Q on a French layout sits on the physical A key.
+    expect(
+      fireEvent.keyDown(document.body, {
+        key: "q",
+        code: "KeyA",
+        ctrlKey: true,
+      }),
+    ).toBe(true);
+    expect(
+      fireEvent.keyDown(document.body, {
+        key: "ф",
+        code: "KeyA",
+        ctrlKey: true,
+      }),
+    ).toBe(false);
+    expect(window.getSelection()?.toString()).toBe("line one");
+  });
+
   it("leaves select all to a focused text field", async () => {
     renderViewer(makeFile("line one", "notes.txt", "text/plain"));
     await screen.findByText("line one");

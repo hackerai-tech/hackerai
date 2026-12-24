@@ -191,6 +191,13 @@ describe("MemoizedMarkdown", () => {
       ["/tmp/my%20notes.md", "/tmp/my notes.md"],
       ["/tmp/50%_off%20sale.txt", "/tmp/50%_off sale.txt"],
       ["/tmp/scan%FF.log", "/tmp/scan%FF.log"],
+      // Agents add line anchors; the file manager needs the bare path.
+      ["/tmp/app/Makefile#L12", "/tmp/app/Makefile"],
+      ["~/app/main.ts#L3-L9", "~/app/main.ts"],
+      ["/tmp/main.ts#L3C5-L9C1", "/tmp/main.ts"],
+      // An escaped or unrelated `#` belongs to the file name.
+      ["/tmp/notes%23L12", "/tmp/notes#L12"],
+      ["/tmp/draft#Launch.md", "/tmp/draft#Launch.md"],
     ]) {
       const { unmount } = render(
         <MarkdownLink href={href}>{href}</MarkdownLink>,

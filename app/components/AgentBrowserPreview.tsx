@@ -53,6 +53,7 @@ import {
   subscribeVisualActivity,
   useIsVisuallyActive,
 } from "@/lib/utils/visual-activity";
+import { isShortcutLetter } from "@/lib/keyboard-shortcuts";
 
 type BrowserFrame = {
   image: string;
@@ -1712,7 +1713,7 @@ export function AgentBrowserPreview({
       resumeButtonRef.current?.focus();
       return;
     }
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "v")
+    if ((event.metaKey || event.ctrlKey) && isShortcutLetter(event, "v"))
       return;
     if (
       event.target === keyboardRef.current &&
