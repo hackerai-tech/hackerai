@@ -517,6 +517,57 @@ describe("web request correlation at Agent dispatch", () => {
     );
   });
 
+  describe("Regenerate for a chat that does not exist", () => {
+    it.each(dispatchPaths)(
+      "refuses an empty request at %s (%s) before creating a chat or run",
+      async (endpoint, mode) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+        const response = await start(endpoint, mode, requestId, {
+          regenerate: true,
+          messages: [],
+          savedLoginIds: ["login-a"],
+        });
+
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({
+          code: "bad_request:api",
+          cause:
+            "No message content was found for this request. Please send a new message and try again.",
+          metadata: { empty_prompt: true, new_messages_count: 0 },
+        });
+        expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+        expect(mockGoalMutation).not.toHaveBeenCalled();
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledTimes(1);
+        const warning = JSON.parse(warn.mock.calls[0][0] as string);
+        expect(warning).toMatchObject({
+          event: "agent_empty_message_payload_rejected",
+          reason: "regenerate_missing_chat",
+          endpoint,
+        });
+        expect(warning).not.toHaveProperty("chat_id");
+        expect(warning).not.toHaveProperty("user_id");
+      },
+    );
+
+    // An empty goal resume is covered by the goal reservation tests below.
+    it.each<[string, Record<string, unknown>]>([
+      ["a request that carries its message", {}],
+      ["an empty continuation", { isAutoContinue: true, messages: [] }],
+    ])("still admits %s", async (_kind, body) => {
+      const response = await start("/api/agent", "full_access", requestId, {
+        regenerate: true,
+        ...body,
+      });
+
+      expect(response.status).toBe(200);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it.each(["full_access", "ask_approval"])(
     "persists the authenticated shared usage subject for %s Agent runs",
     async (mode) => {
