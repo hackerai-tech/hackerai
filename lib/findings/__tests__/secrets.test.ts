@@ -591,5 +591,10 @@ describe("secret detection bounds", () => {
         `${maxName}: max_hdr_val_123\n${tooLongName}: skipped_hdr_val`,
       ),
     ).toEqual(["max_hdr_val_123"]);
+    expect(
+      collectCredentialValues(
+        "Host: example.test\u2028X-Api-Key: u2028_secret_val\u2029X-Auth-Token: u2029_secret_val",
+      ),
+    ).toEqual(["u2028_secret_val", "u2029_secret_val"]);
   });
 });

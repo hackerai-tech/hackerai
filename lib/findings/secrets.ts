@@ -278,7 +278,7 @@ const HAS_CONTENT_DISPOSITION = /content-disposition/i;
 // header name does not match CREDENTIAL_NAME. Min keyword length is 3
 // ("pwd"/"jwt"); max is 64 + "authorization"(13) + 64 = 141.
 const TOKEN_HEADER_LINE = new RegExp(
-  String.raw`^[ \t]*(?<name>[A-Za-z0-9_.-]{3,141})[ \t]*:[ \t]*(?<value>[^\r\n]+)`,
+  String.raw`^[ \t]*(?<name>[A-Za-z0-9_.-]{3,141})[ \t]*:[ \t]*(?<value>[^\r\n\u2028\u2029]+)`,
   "gm",
 );
 
