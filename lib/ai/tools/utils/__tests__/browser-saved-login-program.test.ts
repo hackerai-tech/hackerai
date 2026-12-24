@@ -50,12 +50,12 @@ if (process.env.FAKE_NAVIGATION) {
     fs.copyFileSync(previous,current);
   if (op === 'open' && arg.startsWith('http') && fs.existsSync(current))
     fs.copyFileSync(current,previous);
-  if (op === 'open' || op === 'screenshot') {
+  if (op === 'open' || op === 'dblclick') {
     // Simulate Chromium evaluating the installed static rules at each document
     // request. The ledger records only requests that would reach the server.
     const rules = ext ? JSON.parse(fs.readFileSync(path.join(ext,'rules.json'),'utf8')) : [];
     const requests = op === 'open' ? [arg] : [];
-    if (op === 'screenshot' || arg.startsWith('http')) requests.push(target);
+    if (op === 'dblclick' || arg.startsWith('http')) requests.push(target);
     record.sent = [];
     for (const url of requests) {
       if (url.startsWith('http')) {
@@ -73,7 +73,6 @@ if (process.env.FAKE_NAVIGATION) {
       fs.writeFileSync(current, process.env.FAKE_READY_DOCUMENT && url.startsWith('chrome-extension://')
         ? process.env.FAKE_READY_DOCUMENT : url);
     }
-    if (op === 'screenshot') fs.writeFileSync(args.at(-1),'fixture');
   }
   if (op === 'get' && arg === 'title' && ext && !process.env.FAKE_UNAVAILABLE) {
     const id = require('node:crypto').createHash('sha256').update(ext).digest('hex')
@@ -470,7 +469,6 @@ export function verifyBrokerRedirects(action: string) {
       action === "open" ? [accountUrl] : [],
     );
     assert.equal(result.blocked, true);
-    assert.equal(result.imageBase64, undefined);
   });
 }
 
@@ -484,7 +482,7 @@ export function verifyBrokerGate() {
     assert.equal(h.shell(browserSessionCommand("pause", h.root, 0)).status, 0);
     writeFileSync(h.root + "/active-session", "human");
     h.resetCalls();
-    assert.equal(broker(h, "screenshot").ok, false);
+    assert.equal(broker(h, "get_text").ok, false);
     const loading = h.shell(
       savedLoginCommand("load-login", h.root, "saved-admin"),
       {
@@ -507,7 +505,7 @@ function verifyResumedBroker() {
     assert.equal(h.shell(browserSessionCommand("resume", h.root, 0)).status, 0);
     h.resetCalls();
     assert.equal(broker(h, "click").ok, false);
-    assert.equal(broker(h, "screenshot").ok, false);
+    assert.equal(broker(h, "get_text").ok, false);
     assert.equal(broker(h, "snapshot", {}, "saved-other").ok, false);
     // The CLI can exit successfully for help without taking a snapshot.
     const help = broker(h, { action: "snapshot", selector: "--help" });
@@ -744,6 +742,10 @@ const BYPASSES: string[][] = [
   ["click", "@e1", "-h"],
   ["close", "--all"],
   ["wait", "-d", "/tmp/download"],
+  // Page images, which text masking cannot cover.
+  ["screenshot"],
+  ["screenshot", "--full", "/tmp/page.png"],
+  ["pdf", "/tmp/page.pdf"],
   // Subcommands and pages outside the allowlist.
   ["get", "cookies"],
   ["is", "secret"],
@@ -774,7 +776,6 @@ const PAGE_COMMANDS: string[][] = [
   ["is", "visible", "@e1"],
   ["wait", "--text", "Signed in"],
   ["wait", "--load", "networkidle"],
-  ["screenshot", "--full", "/tmp/page.png"],
   ["find", "role", "button", "click", "--name", "Submit"],
   ["tab", "new", "https://app.example.test/"],
   ["scroll", "down", "500"],
@@ -942,6 +943,7 @@ export function verifyProtectedSessionRefusals() {
       const result = protectedCall(args);
       assert.equal(result.status, 75, JSON.stringify(args));
       assert.match(result.stderr, /holds a saved login/);
+      assert.match(result.stderr, /use snapshot or get text/);
       assert.deepEqual(h.calls(), [], JSON.stringify(args));
     }
     // The session can also be chosen by variable or inline.
@@ -1252,6 +1254,18 @@ if (typeof it !== "undefined") {
     "resumed broker requires a successful snapshot of the same session",
     verifyResumedBroker,
   );
+  linux("broker refuses page images before running the CLI", () => {
+    withHarness((h) => {
+      expect(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok).toBe(true);
+      h.resetCalls();
+      const result = broker(h, "screenshot", { FAKE_NAVIGATION: accountUrl });
+      expect(result).toEqual({
+        ok: false,
+        error: expect.stringMatching(/use snapshot or get_text/i),
+      });
+      expect(h.calls()).toEqual([]);
+    });
+  });
   linux("broker rejects option-shaped arguments before dispatch", () => {
     withHarness((h) => {
       const actions: ProtectedBrowserAction[] = [
@@ -1369,7 +1383,7 @@ if (typeof it !== "undefined") {
     "an unavailable origin policy prevents opening the page",
     verifyPolicyUnavailable,
   );
-  for (const action of ["open", "screenshot"]) {
+  for (const action of ["open", "dblclick"]) {
     linux(
       "a protected " + action + " prevents cross-port navigation before commit",
       () => verifyBrokerRedirects(action),

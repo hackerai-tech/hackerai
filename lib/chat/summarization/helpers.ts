@@ -860,7 +860,7 @@ export const generateSummaryText = async (
   const sourceModelMessages =
     modelMessages ??
     (await convertToModelMessagesWithSteers(messagesToSummarize, {
-      tools: tools ? createPromptSerializationTools(tools) : undefined,
+      tools: createPromptSerializationTools(tools ?? {}),
     }));
   let summaryModelMessages: ModelMessage[];
   if (generationOptions?.preservePrefix) {

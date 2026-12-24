@@ -1,4 +1,4 @@
-import type { ToolSet } from "ai";
+import type { JSONValue, ToolSet } from "ai";
 
 type ToolModelOutputArgs = {
   toolCallId?: string;
@@ -42,6 +42,17 @@ const createPureFileModelOutput = ({ output }: ToolModelOutputArgs) => {
   }
 
   return createTextOutput(JSON.stringify(output));
+};
+
+/** Chats saved before page images were refused can still hold one. */
+export const createProtectedBrowserModelOutput = ({
+  output,
+}: ToolModelOutputArgs) => {
+  if (!isRecord(output) || !("imageBase64" in output)) {
+    return { type: "json" as const, value: output as JSONValue };
+  }
+  const { imageBase64: _image, ...value } = output;
+  return { type: "json" as const, value: value as JSONValue };
 };
 
 const OBSERVED_TOOLS = new Set([
@@ -217,12 +228,23 @@ export const createPromptSerializationTools = (
 ): ToolSet => {
   const fileTool = tools.file as (ToolWithModelOutput & object) | undefined;
   const hasFileTool = !!fileTool && typeof fileTool === "object";
+  const protectedBrowserTool = tools.protected_browser as
+    (ToolWithModelOutput & object) | undefined;
+  const protectedBrowserBase =
+    protectedBrowserTool && typeof protectedBrowserTool === "object"
+      ? protectedBrowserTool
+      : {};
 
   if (!onFormatterFailure) {
-    if (!hasFileTool) return tools;
     return {
       ...tools,
-      file: { ...fileTool, toModelOutput: createPureFileModelOutput },
+      ...(hasFileTool
+        ? { file: { ...fileTool, toModelOutput: createPureFileModelOutput } }
+        : {}),
+      protected_browser: {
+        ...protectedBrowserBase,
+        toModelOutput: createProtectedBrowserModelOutput,
+      },
     } as unknown as ToolSet;
   }
 
@@ -231,13 +253,25 @@ export const createPromptSerializationTools = (
     const format =
       name === "file" && hasFileTool
         ? createPureFileModelOutput
-        : (tool as ToolWithModelOutput | undefined)?.toModelOutput;
+        : name === "protected_browser"
+          ? createProtectedBrowserModelOutput
+          : (tool as ToolWithModelOutput | undefined)?.toModelOutput;
     if (typeof format !== "function") continue;
     serializationTools[name] = {
       ...tool,
       toModelOutput: observeFormatter(
         name,
         format as (...args: unknown[]) => unknown,
+        onFormatterFailure,
+      ),
+    };
+  }
+  if (!("protected_browser" in serializationTools)) {
+    serializationTools.protected_browser = {
+      ...protectedBrowserBase,
+      toModelOutput: observeFormatter(
+        "protected_browser",
+        createProtectedBrowserModelOutput as (...args: unknown[]) => unknown,
         onFormatterFailure,
       ),
     };

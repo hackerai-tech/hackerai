@@ -6,21 +6,6 @@ const PNG_SIGNATURE = new Uint8Array([
 export const MAX_VIEW_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_PNG_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
 
-/** Only canonical, bounded PNGs qualify as binary screenshot payloads. */
-export function isScreenshotPng(data: unknown): data is string {
-  if (
-    typeof data !== "string" ||
-    data.length > 4 * Math.ceil(MAX_VIEW_IMAGE_BYTES / 3)
-  )
-    return false;
-  const bytes = Buffer.from(data, "base64");
-  return (
-    bytes.length <= MAX_VIEW_IMAGE_BYTES &&
-    bytes.toString("base64") === data &&
-    validateImageBytes(bytes, "image/png").valid
-  );
-}
-
 export type ImageValidationResult =
   | { valid: true; mediaType: string }
   | { valid: false; reason: string; detectedMediaType?: string };

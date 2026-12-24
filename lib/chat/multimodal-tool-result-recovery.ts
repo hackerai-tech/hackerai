@@ -8,17 +8,8 @@ import {
 const isImageToolResult = (
   name: unknown,
   output: unknown,
-): output is Record<string, unknown> => {
-  if (name === "file") return isImageViewToolOutput(output);
-  return (
-    name === "protected_browser" &&
-    isRecord(output) &&
-    output.ok === true &&
-    typeof output.imageBase64 === "string" &&
-    output.imageBase64.length > 0 &&
-    output.imageOmittedAfterProviderRejection !== true
-  );
-};
+): output is Record<string, unknown> =>
+  name === "file" && isImageViewToolOutput(output);
 
 const isImageToolPart = (
   part: unknown,
@@ -27,6 +18,16 @@ const isImageToolPart = (
   typeof part.type === "string" &&
   part.type.startsWith("tool-") &&
   isImageToolResult(part.type.slice(5), part.output);
+
+/** Historical chats may hold a protected_browser screenshot; never route them to vision, but still strip them on retry. */
+const isLegacyProtectedBrowserImagePart = (
+  part: unknown,
+): part is Record<string, unknown> & { output: Record<string, unknown> } =>
+  isRecord(part) &&
+  part.type === "tool-protected_browser" &&
+  isRecord(part.output) &&
+  "imageBase64" in part.output &&
+  part.output.imageBase64 !== undefined;
 
 const IMAGE_TOOL_RESULT_OMITTED_TEXT =
   "[Image view omitted because the model provider rejected image tool output. Continue without visual inspection. Use text extraction, browser snapshot refs, or ask the user to switch to a vision-capable model if visual inspection is required.]";
@@ -74,7 +75,9 @@ export function omitImageViewToolResultsForProviderRetry(
   const nextMessages = messages.map((message) => {
     let changed = false;
     const parts = message.parts?.map((part) => {
-      if (!isImageToolPart(part)) return part;
+      if (!isImageToolPart(part) && !isLegacyProtectedBrowserImagePart(part)) {
+        return part;
+      }
 
       omittedCount++;
       changed = true;
