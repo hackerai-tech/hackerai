@@ -19,7 +19,9 @@ export const integrationSuites = [
   "redis",
 ];
 const nodeIntegrationSuites = new Set(["build", "redis"]);
-const nodeToolingSuites = new Set(["testing", "markdown", "trigger-runtime"]);
+// Only suites verified to use Node built-ins alone may skip setup-ci-deps;
+// every other suite (and any future suite) fails closed to installing deps.
+const dependencyFreeToolingSuites = new Set(["desktop"]);
 const allTooling = suites.map((suite) => suite.name);
 const critical =
   /^(convex\/|trigger\/|types\/|__mocks__\/|lib\/|app\/(?:api|services)\/|packages\/)/;
@@ -247,8 +249,8 @@ export function planOutputs(plan) {
   const needsNode = plan.integrations.some((name) =>
     nodeIntegrationSuites.has(name),
   );
-  const toolingNeedsNode = plan.tooling.some((name) =>
-    nodeToolingSuites.has(name),
+  const toolingNeedsNode = plan.tooling.some(
+    (name) => !dependencyFreeToolingSuites.has(name),
   );
   return {
     jest: plan.jest,

@@ -168,6 +168,19 @@ test("components, hooks, snapshots, scripts, and inert README/doc assets avoid u
     "docker",
   ]);
 
+  for (const [path, suite] of [
+    ["scripts/diagnostics/login-state.mjs", "diagnostics"],
+    [
+      ".agents/skills/hackerai-user-research/scripts/run-research.mjs",
+      "research",
+    ],
+    ["scripts/billing/import-operating-costs.mjs", "billing"],
+  ]) {
+    const plan = selectPlan([path]);
+    assert.deepEqual(plan.tooling, [suite], path);
+    assert.equal(planOutputs(plan).tooling_needs_node, "true", path);
+  }
+
   const withProd = selectPlan([
     "lib/sandbox/__tests__/cloud-workspace-files.test.ts",
     "lib/sandbox/cloud-workspace-files.ts",
