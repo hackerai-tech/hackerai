@@ -95,6 +95,7 @@ type RecoveryViewReason =
 type ResolvedRecoveryView = RecoveryView & {
   reason?: RecoveryViewReason;
   eligibilityStage?: RecoveryStage;
+  providerIdentityCheck?: ProviderIdentityCheck;
 };
 function eligibilityFailureStatus(error: unknown): "waiting" | "support" {
   // Only retry status reads. Consent and recovery mutations still fail closed.
@@ -244,6 +245,18 @@ type RecoveryStage =
   | "entitlement"
   | "suspension"
   | "disk_recovery";
+// The first check that refused within the provider_identity stage.
+type ProviderIdentityCheck =
+  | "routing"
+  | "lookup"
+  | "sandbox_id"
+  | "paused_state"
+  | "owner"
+  | "cluster"
+  | "template"
+  | "version"
+  | "lifecycle"
+  | "metadata";
 const diskRecoveryStages = new Set([
   "capability",
   "idempotency",
@@ -266,7 +279,10 @@ const diskRecoveryStages = new Set([
 async function assertEligible(
   userId: string,
   consent: RecoveryConsent,
-  reportStage: (stage: RecoveryStage) => void = () => {},
+  reportStage: (
+    stage: RecoveryStage,
+    identityCheck?: ProviderIdentityCheck,
+  ) => void = () => {},
 ): Promise<DiskRecoveryAuthorization> {
   reportStage("manifest");
   const auth = targetAuthorization(userId, consent);
@@ -312,24 +328,32 @@ async function assertEligible(
     throw new RecoveryBusy();
   reportStage("active_runs");
   await assertNoActiveWork(userId);
-  reportStage("provider_identity");
+  reportStage("provider_identity", "routing");
   const cluster = getE2BClusterRouting(auth.region).createCluster;
+  reportStage("provider_identity", "lookup");
   const info = await Sandbox.getInfo(auth.sandboxId, {
     ...cluster.connectionOptions,
     requestTimeoutMs: 10000,
   });
-  if (
-    info.sandboxId !== auth.sandboxId ||
-    info.state !== "paused" ||
-    info.metadata?.userID !== userId ||
-    info.metadata?.e2bCluster !== cluster.cluster ||
-    info.metadata?.template !== auth.expectedTemplate ||
-    info.metadata?.sandboxVersion !== auth.expectedSandboxVersion ||
-    typeof info.lifecycle?.autoResume !== "boolean" ||
-    info.lifecycle?.onTimeout !== "pause" ||
-    hasUnrecognizedWorkspaceMetadata(info.metadata)
-  )
+  const refuseIdentity = (check: ProviderIdentityCheck): never => {
+    reportStage("provider_identity", check);
     throw new RecoveryUnavailable();
+  };
+  if (info.sandboxId !== auth.sandboxId) refuseIdentity("sandbox_id");
+  if (info.state !== "paused") refuseIdentity("paused_state");
+  if (info.metadata?.userID !== userId) refuseIdentity("owner");
+  if (info.metadata?.e2bCluster !== cluster.cluster) refuseIdentity("cluster");
+  if (info.metadata?.template !== auth.expectedTemplate)
+    refuseIdentity("template");
+  if (info.metadata?.sandboxVersion !== auth.expectedSandboxVersion)
+    refuseIdentity("version");
+  if (
+    typeof info.lifecycle?.autoResume !== "boolean" ||
+    info.lifecycle?.onTimeout !== "pause"
+  )
+    refuseIdentity("lifecycle");
+  if (hasUnrecognizedWorkspaceMetadata(info.metadata))
+    refuseIdentity("metadata");
   reportStage("provider_inventory");
   // An exact pin distinguishes the target from retained copies. Inventory reads
   // never connect, pause, delete or otherwise modify any of those other disks.
@@ -364,9 +388,11 @@ async function eligibilityRefusal(
   consent: RecoveryConsent,
 ): Promise<ResolvedRecoveryView | null> {
   let eligibilityStage: RecoveryStage = "manifest";
+  let providerIdentityCheck: ProviderIdentityCheck | undefined;
   try {
-    await assertEligible(userId, consent, (stage) => {
+    await assertEligible(userId, consent, (stage, identityCheck) => {
       eligibilityStage = stage;
+      providerIdentityCheck = identityCheck;
     });
     return null;
   } catch (error) {
@@ -374,6 +400,7 @@ async function eligibilityRefusal(
       status: eligibilityFailureStatus(error),
       reason: "ineligible",
       eligibilityStage,
+      providerIdentityCheck,
     };
   }
 }
@@ -517,7 +544,7 @@ async function currentRecoveryView(
     : { status: "support", reason: "consent_conflict" };
 }
 export async function recoveryView(userId: string): Promise<RecoveryView> {
-  const { reason, eligibilityStage, ...view } =
+  const { reason, eligibilityStage, providerIdentityCheck, ...view } =
     await currentRecoveryView(userId);
   // A hidden view without recorded failures is the ordinary case: no reads.
   if (view.status === "hidden" && !reason) return view;
@@ -538,6 +565,9 @@ export async function recoveryView(userId: string): Promise<RecoveryView> {
     recovery_view_reason: reason,
     recovery_eligibility_stage: eligibilityStage,
     recovery_failure_reason: failureReason ?? "other",
+    ...(providerIdentityCheck && {
+      recovery_provider_identity_check: providerIdentityCheck,
+    }),
   });
   if (view.status === "hidden") return view;
   const incident = consent?.token ?? failures?.attempts[0];
