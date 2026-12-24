@@ -16,6 +16,7 @@ import {
   remarkBareUrlSuffixes,
 } from "@/lib/chat/markdown-autolinks";
 import { rehypeMarkdownDirection } from "@/lib/chat/markdown-direction";
+import { rehypeIpv6LinkHosts } from "@/lib/chat/markdown-ipv6-links";
 import { isInAppHref } from "@/lib/chat/in-app-links";
 import {
   SANDBOX_ATTACHMENT_HREF_PREFIX,
@@ -138,9 +139,11 @@ const MARKDOWN_REMARK_PLUGINS: NonNullable<StreamdownProps["remarkPlugins"]> = [
 ];
 
 // Passing rehypePlugins also replaces the defaults (raw HTML, sanitize,
-// harden), so keep them first. The direction pass runs last and only adds a
-// literal `dir` to top-level blocks, after every URL and attribute check.
+// harden), so keep them. The IPv6 pass runs first, so they still check every
+// URL it changes. The direction pass runs last and only adds a literal `dir`
+// to top-level blocks, after every URL and attribute check.
 const MARKDOWN_REHYPE_PLUGINS: NonNullable<StreamdownProps["rehypePlugins"]> = [
+  rehypeIpv6LinkHosts,
   ...Object.values(defaultRehypePlugins),
   rehypeMarkdownDirection,
 ];

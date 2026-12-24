@@ -4,6 +4,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoizedMarkdown } from "../MemoizedMarkdown";
 import { revealFileInDir } from "@/app/hooks/useTauri";
 import { rehypeMarkdownDirection } from "@/lib/chat/markdown-direction";
+import { rehypeIpv6LinkHosts } from "@/lib/chat/markdown-ipv6-links";
 
 type MockLink = ComponentType<{ href?: string; children?: ReactNode }>;
 
@@ -97,7 +98,8 @@ describe("MemoizedMarkdown", () => {
   // Without the direction pass, Arabic blocks inherit the page's LTR direction
   // and mixed Arabic/Latin clauses render in reverse order. It must run after
   // the default sanitizers, and a stable list keeps finished blocks memoized.
-  it("adds the block direction pass after the default rehype plugins", () => {
+  // IPv6 hosts must be restored before the link check that rejects them.
+  it("runs the IPv6 pass before and the direction pass after the default rehype plugins", () => {
     const { rerender } = render(
       <MemoizedMarkdown
         content={"افتح الملف `/tmp/report.json`"}
@@ -112,6 +114,7 @@ describe("MemoizedMarkdown", () => {
     );
 
     expect(mockRehypePluginLists[0]).toEqual([
+      rehypeIpv6LinkHosts,
       "default-sanitize",
       rehypeMarkdownDirection,
     ]);
