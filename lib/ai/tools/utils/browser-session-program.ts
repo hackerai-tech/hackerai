@@ -318,7 +318,7 @@ def recheck_login(name, url):
         url = url or current_url(name)
         allowed = spec['allowedOrigins']
         memory = login_memory(name)
-        seen = json.loads(memory.read_text()) if memory.exists() else {'cookies': False, 'last_good': None, 'cleared': None}
+        seen = json.loads(memory.read_text()) if memory.exists() else {'cookies': False, 'last_good': None, 'cleared': None, 'cleared_at': 0}
         def off_site(value):
             return origin_of(value) not in allowed and bool(origin_of(value) or value.startswith('chrome-extension://'))
         def cookies_gone():
@@ -337,9 +337,13 @@ def recheck_login(name, url):
             pass  # The address and the cookies can still give a hint.
         hint = [page_location(url), gone, form]
         result = None
+        cleared_fresh = (
+            hint == seen.get('cleared')
+            and (time.time() - seen.get('cleared_at', 0)) < 30
+        )
         if not (off_site(url) or sign_in_page(url) or gone or form):
-            seen.update(last_good=url, cleared=None)
-        elif hint != seen['cleared'] or op in ('open', 'reload', 'back', 'forward'):
+            seen.update(last_good=url, cleared=None, cleared_at=0)
+        elif not cleared_fresh or op in ('open', 'reload', 'back', 'forward'):
             result = {'check': {'url': None, 'marker': None}, 'previous': False, 'cookiesGone': False}
             tab = None
             try:
@@ -351,6 +355,7 @@ def recheck_login(name, url):
                 result['check'] = check_page(name, watched_login['url'], watched_login.get('marker'), allowed)
                 if result['check']['url']:
                     seen['cleared'] = hint
+                    seen['cleared_at'] = time.time()
                     result['cookiesGone'] = cookies_gone()
                     if result['check']['marker'] is None and seen['last_good']:
                         # Without a marker a public check page proves nothing. A page
@@ -1264,9 +1269,12 @@ elif action == 'check-login':
             allowed = navigation_policy(name, json.loads(policy))
         result = check_page(name, url, marker, allowed)
         if policy is not None:
-            # Before any action, so cookies lost at the first one are noticed.
-            listed = lists_sign_in_cookie(name, url, names)
-            login_memory(name).write_text(json.dumps({'cookies': bool(listed), 'last_good': None, 'cleared': None}))
+            try:
+                # Before any action, so cookies lost at the first one are noticed.
+                listed = lists_sign_in_cookie(name, url, names)
+                login_memory(name).write_text(json.dumps({'cookies': bool(listed), 'last_good': None, 'cleared': None, 'cleared_at': 0}))
+            except Exception:
+                pass
     except Exception:
         result = {'url': None, 'marker': None}
     print(json.dumps(result))
@@ -1276,9 +1284,15 @@ elif action == 'close-login':
     cli(name, 'close', timeout=15)
     # A takeover of this session can no longer be verified by a snapshot, and
     # its marker would refuse every other session for the rest of the run.
-    active = root / 'active-session'
-    if active.is_file() and active.read_text().strip() == name:
-        (root / 'verify-required').unlink(missing_ok=True)
+    gate_fd = os.open(str(root / 'gate.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(gate_fd, fcntl.LOCK_EX)
+        active = root / 'active-session'
+        if active.is_file() and active.read_text().strip() == name:
+            (root / 'verify-required').unlink(missing_ok=True)
+    finally:
+        fcntl.flock(gate_fd, fcntl.LOCK_UN)
+        os.close(gate_fd)
 elif action == 'get-url':
     validate()
     name = session_name(sys.argv[3])

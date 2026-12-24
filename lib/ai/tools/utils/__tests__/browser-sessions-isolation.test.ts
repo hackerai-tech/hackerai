@@ -1421,6 +1421,46 @@ describe("lazy isolated browser sandbox runtime", () => {
       await s.owner.cleanup();
     });
 
+    it("withholds page content if another action expires the login during lease renewal", async () => {
+      const s = await signedIn();
+      let releaseRenew!: () => void;
+      const renewStarted = new Promise<void>((resolve) => {
+        jest
+          .spyOn(
+            (
+              s.owner as unknown as {
+                isolatedBrowser: { renewLease: () => Promise<void> };
+              }
+            ).isolatedBrowser,
+            "renewLease",
+          )
+          .mockImplementationOnce(
+            () =>
+              new Promise<void>((done) => {
+                resolve();
+                releaseRenew = done;
+              }),
+          );
+      });
+      s.answer({ ...signedOutPage, signIn: { check: onTarget } });
+      const snapshotPending = s.act({
+        action: "snapshot",
+        session: "saved-admin",
+      });
+      await renewStarted;
+      s.answer({
+        ...signedOutPage,
+        signIn: { check: onTarget, previous: true },
+      });
+      const expiryResult = await s.act(reload);
+      expect(expiryResult).toMatchObject({ ok: false, loginExpired: true });
+      releaseRenew();
+      const snapshotResult = await snapshotPending;
+      expect(snapshotResult).toMatchObject({ ok: false, loginExpired: true });
+      expect(JSON.stringify(snapshotResult)).not.toContain(PAGE);
+      await s.owner.cleanup();
+    });
+
     it.each([
       ["a page refuses the account", {}, undefined],
       [

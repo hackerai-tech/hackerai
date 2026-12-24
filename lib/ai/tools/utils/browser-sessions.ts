@@ -937,16 +937,18 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     sandbox: AnySandbox,
     sessionName: string,
     watch: SavedLoginWatch,
+    signal?: AbortSignal,
   ) {
     if (this.expiredLogins.has(sessionName)) return;
     this.expiredLogins.add(sessionName);
     this.forgetSession(sessionName);
-    await Promise.all([
-      watch.onExpired(),
+    const cleanup = Promise.all([
+      watch.onExpired().catch(() => undefined),
       this.closeSession(sandbox, sessionName).catch(() =>
         console.warn("[browser-sessions] expired login not closed"),
       ),
     ]);
+    await withCancellation(cleanup, signal);
   }
 
   private forgetSession(sessionName: string) {
@@ -976,6 +978,8 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     signal?.throwIfAborted();
     if (this.closed || this.isolatedBrowser.currentSandbox !== session.sandbox)
       throw new Error("Protected browser session expired.");
+    if (this.expiredLogins.has(sessionName))
+      return this.loginExpiredResult(sessionName);
     // Only a loaded saved login is watched, never a page where the user signs in.
     const watch = this.loginWatches.get(sessionName);
     const payload = JSON.stringify({
@@ -1008,7 +1012,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     if (watch && signIn) {
       const status = classifySignInRecheck(watch, signIn);
       if (status === "logged_out")
-        await this.expireLogin(session.sandbox, sessionName, watch);
+        await this.expireLogin(session.sandbox, sessionName, watch, signal);
       else if (status === "unknown") notice = MAYBE_SIGNED_OUT_NOTICE;
     }
     // Another action may have ended this login while this one was running.
@@ -1024,6 +1028,8 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
         this.isolatedBrowser.currentSandbox !== session.sandbox
       )
         throw new Error("Protected browser session expired.");
+      if (this.expiredLogins.has(sessionName))
+        return this.loginExpiredResult(sessionName);
     }
     if (parsed.ok && parsed.closed) this.forgetSession(sessionName);
     if (parsed.blocked) {
