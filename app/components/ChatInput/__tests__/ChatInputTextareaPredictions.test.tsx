@@ -483,6 +483,17 @@ test("on touch, a full-width space adds the suggestion", async () => {
   expect(send).not.toHaveBeenCalled();
 });
 
+test("a full-width space stays literal while an IME is composing", async () => {
+  const textarea = await setup({ acceptKey: "space" });
+  typeSpace(textarea, {
+    target: { value: "\u3000" },
+    data: "\u3000",
+    isComposing: true,
+  });
+  expect(textarea).toHaveValue("\u3000");
+  expect(send).not.toHaveBeenCalled();
+});
+
 test.each([
   ["a desktop", "tab", {}],
   ["a pasted", "space", { inputType: "insertFromPaste" }],
