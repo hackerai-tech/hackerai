@@ -200,7 +200,10 @@ import {
   UsageRefundTracker,
 } from "@/lib/rate-limit";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
-import { runWithStartupSuspensionReadRecovery } from "@/lib/db/service-query-recovery.node";
+import {
+  runWithStartupSuspensionReadRecovery,
+  runWithSuspensionReadCaller,
+} from "@/lib/db/service-query-recovery.node";
 import {
   parseCloudAcquisitionStage,
   type CloudAcquisitionStage,
@@ -2913,7 +2916,10 @@ export const agentLongTask = task({
                 }
               : undefined;
             writeAgentLongFastStart(writer, "setup");
-            await assertUserCanMakeCostIncurringRequest(userId);
+            await runWithSuspensionReadCaller(
+              "stream_setup",
+              async () => await assertUserCanMakeCostIncurringRequest(userId),
+            );
             if (subscription === "free") {
               const lock = await acquireFreeRunConcurrencyLock(
                 freeUsageSubject,
@@ -3105,7 +3111,10 @@ export const agentLongTask = task({
                 );
               }
 
-              await assertUserCanMakeCostIncurringRequest(userId);
+              await runWithSuspensionReadCaller(
+                "approval",
+                async () => await assertUserCanMakeCostIncurringRequest(userId),
+              );
 
               const currentChat = await getChatStatusForBackend({ id: chatId });
               const pendingRequest = currentChat?.active_agent_approval_request;
@@ -3181,7 +3190,10 @@ export const agentLongTask = task({
               }
             };
             const revalidateAfterUserWait = async (toolCallId: string) => {
-              await assertUserCanMakeCostIncurringRequest(userId);
+              await runWithSuspensionReadCaller(
+                "user_wait",
+                async () => await assertUserCanMakeCostIncurringRequest(userId),
+              );
               const currentEntitlement =
                 await getCurrentAgentEntitlementContext({
                   userId,
@@ -3271,7 +3283,10 @@ export const agentLongTask = task({
               approvalId: string;
               toolCallId: string;
             }) => {
-              await assertUserCanMakeCostIncurringRequest(userId);
+              await runWithSuspensionReadCaller(
+                "auto_review",
+                async () => await assertUserCanMakeCostIncurringRequest(userId),
+              );
 
               let currentEntitlement;
               try {

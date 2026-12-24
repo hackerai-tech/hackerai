@@ -1,5 +1,6 @@
 import {
   CONVEX_INTERNAL_ERROR_REPLY,
+  getSuspensionReadCaller,
   reportQueryDnsError,
   reportUnrecoveredQuery520,
   reserveEdgeResponseRecovery,
@@ -117,6 +118,33 @@ function query503Fields(response: Response) {
         query_503_cf_mitigated_v1: presence.mitigated,
       }
     : {};
+}
+
+/** Reduce the declared content type to a closed label; the body is not read. */
+function declaredResponseType(response: Response) {
+  try {
+    const type = response.headers.get("content-type");
+    if (!type) return "unknown";
+    if (/^\s*text\/html\s*(?:;|$)/i.test(type)) return "html";
+    if (/^\s*application\/(?:[\w.-]+\+)?json\s*(?:;|$)/i.test(type))
+      return "json";
+    return "other";
+  } catch {
+    return "unknown";
+  }
+}
+
+/** Which labeled agent-long check got a 502. Other callers add nothing. */
+function suspension502Fields(response: Response) {
+  const caller = getSuspensionReadCaller();
+  if (!caller) return;
+  const presence = edgeHeaderPresence(response);
+  return {
+    suspension_502_caller_v1: caller,
+    suspension_502_response_type_v1: declaredResponseType(response),
+    suspension_502_retry_after_v1: presence?.retryAfter,
+    suspension_502_cf_mitigated_v1: presence?.mitigated,
+  };
 }
 
 /**
@@ -253,6 +281,7 @@ export function createServiceFetch(
     let statusCode: number | undefined;
     let cfRay: string | undefined;
     let query503: ReturnType<typeof query503Fields> | undefined;
+    let suspension502: ReturnType<typeof suspension502Fields>;
     let reported = false;
     /** Emit one bounded failure receipt per RPC without replacing its result. */
     const reportFailure = (
@@ -347,6 +376,7 @@ export function createServiceFetch(
             local_lookup_transport_abort_v1: lookupAbort,
             status_body_sent_wait_ms_v1: statusWaitMs,
             ...query503,
+            ...suspension502,
             ...(cfRay ? { cf_ray: cfRay } : {}),
             ...(["connect", "read", "write", "shutdown"].includes(syscall ?? "")
               ? { transport_syscall: syscall }
@@ -467,6 +497,16 @@ export function createServiceFetch(
         secret
       ) {
         query503 = query503Fields(response);
+      }
+      if (
+        !reported &&
+        statusCode === 502 &&
+        init.method === "POST" &&
+        url.pathname === "/api/query" &&
+        functionName === "userSuspensions:getActiveByUser" &&
+        secret
+      ) {
+        suspension502 = suspension502Fields(response);
       }
       if (statusCode >= 500 && statusCode <= 599) reportFailure("http_5xx");
       else if (browserHandoffRead && statusCode >= 400 && statusCode <= 499)
