@@ -306,7 +306,17 @@ def take_snapshot(name):
     return cli(name, *argv, capture=True, timeout=30).stdout.decode('utf-8', 'replace')
 
 class PageLost(Exception):
-    pass
+    def __init__(self, sign_in=None):
+        super().__init__()
+        self.sign_in = sign_in
+
+def write_login_memory(memory, state):
+    try:
+        tmp = memory.with_name(memory.name + '.tmp.' + str(os.getpid()))
+        tmp.write_text(json.dumps(state))
+        os.replace(str(tmp), str(memory))
+    except OSError:
+        pass
 
 def recheck_login(name, url):
     """Did the site stop accepting this saved login? The page alone never
@@ -318,7 +328,12 @@ def recheck_login(name, url):
         url = url or current_url(name)
         allowed = spec['allowedOrigins']
         memory = login_memory(name)
-        seen = json.loads(memory.read_text()) if memory.exists() else {'cookies': False, 'last_good': None, 'cleared': None, 'cleared_at': 0}
+        try:
+            seen = json.loads(memory.read_text()) if memory.exists() else None
+        except (OSError, ValueError):
+            seen = None
+        if not isinstance(seen, dict):
+            seen = {'cookies': False, 'last_good': None, 'cleared': None, 'cleared_at': 0}
         def off_site(value):
             return origin_of(value) not in allowed and bool(origin_of(value) or value.startswith('chrome-extension://'))
         def cookies_gone():
@@ -376,10 +391,12 @@ def recheck_login(name, url):
                             # snapshot taken before them is of no use.
                             result['output'] = take_snapshot(name)
                             if page_location(current_url(name)) != page_location(url):
-                                raise PageLost()
+                                raise PageLost(result)
+                    except PageLost:
+                        raise
                     except Exception:
-                        raise PageLost()
-        memory.write_text(json.dumps(seen))
+                        raise PageLost(result)
+        write_login_memory(memory, seen)
         return result
     finally:
         recheck_until = None
@@ -396,8 +413,11 @@ def answer(result, url=None):
                 if output is not None and result['ok']:
                     result['output'] = output
                 result['signIn'] = sign_in
-        except PageLost:
+        except PageLost as lost:
             result = {'ok': False, 'error': 'The page was lost while checking the sign-in. Open it again and take a fresh snapshot.'}
+            if isinstance(lost.sign_in, dict):
+                lost.sign_in.pop('output', None)
+                result['signIn'] = lost.sign_in
         except Exception:
             pass
     print(json.dumps(result))
@@ -1272,7 +1292,7 @@ elif action == 'check-login':
             try:
                 # Before any action, so cookies lost at the first one are noticed.
                 listed = lists_sign_in_cookie(name, url, names)
-                login_memory(name).write_text(json.dumps({'cookies': bool(listed), 'last_good': None, 'cleared': None, 'cleared_at': 0}))
+                write_login_memory(login_memory(name), {'cookies': bool(listed), 'last_good': None, 'cleared': None, 'cleared_at': 0})
             except Exception:
                 pass
     except Exception:
