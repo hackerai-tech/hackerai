@@ -9,6 +9,8 @@ export const CHAT_PERSISTENCE_CHECK_REJECTED_EVENT =
 const VERSION_KEY = "chat_persistence_check_rejected_version";
 export const CHAT_EDIT_SAVE_REJECTED_EVENT = "chat_edit_save_rejected";
 const EDIT_VERSION_KEY = "chat_edit_save_rejected_version";
+export const CHAT_SHARE_REJECTED_EVENT = "chat_share_rejected";
+const SHARE_VERSION_KEY = "chat_share_rejected_version";
 const VERSION = 1;
 
 /**
@@ -17,7 +19,17 @@ const VERSION = 1;
  */
 export type ChatPersistenceCheckCaller = "failed_admission" | "retry";
 
-const CALLERS: readonly unknown[] = ["failed_admission", "retry"];
+/**
+ * The two sharedChats:shareChat callers in ShareDialog: the share started by
+ * opening the dialog, and its "Try again" button.
+ */
+export type ChatShareCaller = "automatic" | "manual_retry";
+
+// The closed callers of each event that has more than one.
+const CALLERS: Readonly<Record<string, readonly unknown[] | undefined>> = {
+  [VERSION_KEY]: ["failed_admission", "retry"],
+  [SHARE_VERSION_KEY]: ["automatic", "manual_retry"],
+};
 const CONVEX_CLIENT_AUTH_STATES: readonly unknown[] = [
   "loading",
   "authenticated",
@@ -35,6 +47,13 @@ const QUERY_FAILURE_PREFIX =
 
 const EDIT_FAILURE_PREFIX =
   /^\[CONVEX M\(messages:regenerateWithNewContent\)\] \[Request ID: ([a-f0-9]{16})\] Server Error(?:\n|$)/;
+
+const SHARE_FAILURE_PREFIX =
+  /^\[CONVEX M\(sharedChats:shareChat\)\] \[Request ID: ([a-f0-9]{16})\] Server Error(?:\n|$)/;
+
+export function readChatShareRequestId(error: unknown): string | null {
+  return readServerRequestId(error, SHARE_FAILURE_PREFIX);
+}
 
 export function readChatEditSaveRequestId(error: unknown): string | null {
   return readServerRequestId(error, EDIT_FAILURE_PREFIX);
@@ -77,13 +96,18 @@ export function projectChatPersistenceCheckRejected(read: ReadField) {
   return projectRejection(read, VERSION_KEY);
 }
 
+export function projectChatShareRejected(read: ReadField) {
+  return projectRejection(read, SHARE_VERSION_KEY);
+}
+
 function projectRejection(
   read: ReadField,
-  versionKey: typeof VERSION_KEY | typeof EDIT_VERSION_KEY,
+  versionKey:
+    typeof VERSION_KEY | typeof EDIT_VERSION_KEY | typeof SHARE_VERSION_KEY,
 ): Record<string, unknown> | null {
   const version = read(versionKey);
-  const isQuery = versionKey === VERSION_KEY;
-  const caller = isQuery ? read("caller") : undefined;
+  const callers = CALLERS[versionKey];
+  const caller = callers ? read("caller") : undefined;
   const requestId = read("convex_request_id");
   const requestAuth = read("request_convex_auth_state");
   const auth = read("convex_auth_state");
@@ -92,7 +116,7 @@ function projectRejection(
   const buildCommit = read("hackerai_frontend_build_commit");
 
   if (version !== VERSION) return null;
-  if (isQuery && !CALLERS.includes(caller)) return null;
+  if (callers && !callers.includes(caller)) return null;
   if (typeof requestId !== "string" || !REQUEST_ID.test(requestId)) return null;
   if (
     !CONVEX_CLIENT_AUTH_STATES.includes(requestAuth) ||
@@ -109,7 +133,7 @@ function projectRejection(
 
   return {
     [versionKey]: VERSION,
-    ...(isQuery && { caller }),
+    ...(callers && { caller }),
     convex_request_id: requestId,
     request_convex_auth_state: requestAuth,
     convex_auth_state: auth,
@@ -130,6 +154,18 @@ export function sanitizeChatPersistenceCheckRejectedEvent<T extends object>(
     event,
     CHAT_PERSISTENCE_CHECK_REJECTED_EVENT,
     projectChatPersistenceCheckRejected,
+    resolveExpected,
+  );
+}
+
+export function sanitizeChatShareRejectedEvent<T extends object>(
+  event: T | null,
+  resolveExpected: () => FileActionAuthDiagnosticExpectation,
+): T | null {
+  return sanitizeOwnedAuthDiagnosticEvent(
+    event,
+    CHAT_SHARE_REJECTED_EVENT,
+    projectChatShareRejected,
     resolveExpected,
   );
 }

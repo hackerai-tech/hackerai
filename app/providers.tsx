@@ -59,6 +59,7 @@ import { sanitizeRemoteControlGetTokenAuthDiagnosticEvent } from "@/lib/analytic
 import {
   sanitizeChatEditSaveRejectedEvent,
   sanitizeChatPersistenceCheckRejectedEvent,
+  sanitizeChatShareRejectedEvent,
 } from "@/lib/analytics/chat-persistence-check";
 import { sanitizeAgentHttp413DiagnosticEvent } from "@/lib/analytics/agent-start-privacy";
 import { sanitizeDesktopOperationReadinessEvent } from "@/lib/analytics/desktop-operation-readiness";
@@ -348,8 +349,11 @@ export function PostHogProvider({
               ),
               committedDiagnosticExpectation,
             );
-            const sanitizedEvent = sanitizeChatEditSaveRejectedEvent(
-              checkedEvent,
+            const sanitizedEvent = sanitizeChatShareRejectedEvent(
+              sanitizeChatEditSaveRejectedEvent(
+                checkedEvent,
+                committedDiagnosticExpectation,
+              ),
               committedDiagnosticExpectation,
             );
             if (

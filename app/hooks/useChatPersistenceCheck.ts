@@ -8,9 +8,13 @@ import {
 } from "@/lib/analytics/client";
 import {
   CHAT_PERSISTENCE_CHECK_REJECTED_EVENT,
+  CHAT_SHARE_REJECTED_EVENT,
   projectChatPersistenceCheckRejected,
+  projectChatShareRejected,
   readChatPersistenceCheckRequestId,
+  readChatShareRequestId,
   type ChatPersistenceCheckCaller,
+  type ChatShareCaller,
 } from "@/lib/analytics/chat-persistence-check";
 import {
   readClosedConvexClientAuthState,
@@ -22,23 +26,60 @@ import {
   type ConvexAuthProviderState,
 } from "@/lib/auth/convex-auth-diagnostics";
 
-type CheckDispatch = {
-  caller: ChatPersistenceCheckCaller;
+type ConvexAuth = { isLoading: boolean; isAuthenticated: boolean };
+
+type RejectionDispatch<Caller> = {
+  caller: Caller;
   scope: symbol;
   mount: symbol;
   convexAuth: ConvexClientAuthState;
   providerState: ConvexAuthProviderState;
 };
 
+/** One Convex function's rejection event. Module constants only. */
+type RejectionDiagnostic = {
+  event: string;
+  versionKey: string;
+  readRequestId: (error: unknown) => string | null;
+  project: (read: (key: string) => unknown) => Record<string, unknown> | null;
+};
+
+const PERSISTENCE_CHECK: RejectionDiagnostic = {
+  event: CHAT_PERSISTENCE_CHECK_REJECTED_EVENT,
+  versionKey: "chat_persistence_check_rejected_version",
+  readRequestId: readChatPersistenceCheckRequestId,
+  project: projectChatPersistenceCheckRejected,
+};
+
+const SHARE: RejectionDiagnostic = {
+  event: CHAT_SHARE_REJECTED_EVENT,
+  versionKey: "chat_share_rejected_version",
+  readRequestId: readChatShareRequestId,
+  project: projectChatShareRejected,
+};
+
+/** Observe a messages:isUserMessagePersisted lookup's SDK server failure. */
+export function useChatPersistenceCheck(convexAuth: ConvexAuth) {
+  return useRejectionObserver<ChatPersistenceCheckCaller>(
+    convexAuth,
+    PERSISTENCE_CHECK,
+  );
+}
+
+/** Observe a sharedChats:shareChat mutation's SDK server failure. */
+export function useChatShareObserver(convexAuth: ConvexAuth) {
+  return useRejectionObserver<ChatShareCaller>(convexAuth, SHARE);
+}
+
 /**
- * Observe a messages:isUserMessagePersisted lookup's SDK server failure and
- * record which caller it came from. The check runs exactly once; its result,
- * synchronous throw and rejection reach the caller unchanged.
+ * Record an SDK server failure and which caller it came from. The request runs
+ * exactly once; its result, synchronous throw and rejection reach the caller
+ * unchanged. The returned observer is stable for the component's lifetime.
  */
-export function useChatPersistenceCheck(convexAuth: {
-  isLoading: boolean;
-  isAuthenticated: boolean;
-}) {
+function useRejectionObserver<Caller extends string>(
+  convexAuth: ConvexAuth,
+  diagnostic: RejectionDiagnostic,
+) {
   const renderedAuth = readClosedConvexClientAuthState(() => convexAuth);
   const committedAuth = useRef<ConvexClientAuthState>("unavailable");
   const mountRef = useRef<symbol | null>(null);
@@ -55,17 +96,17 @@ export function useChatPersistenceCheck(convexAuth: {
   }, []);
 
   const settleRejected = useCallback(
-    (dispatch: CheckDispatch, error: unknown) => {
+    (dispatch: RejectionDispatch<Caller>, error: unknown) => {
       try {
         if (
           mountRef.current !== dispatch.mount ||
           getPermittedAnalyticsScope() !== dispatch.scope
         )
           return;
-        const requestId = readChatPersistenceCheckRequestId(error);
+        const requestId = diagnostic.readRequestId(error);
         if (!requestId) return;
         const raw: Record<string, unknown> = {
-          chat_persistence_check_rejected_version: 1,
+          [diagnostic.versionKey]: 1,
           caller: dispatch.caller,
           convex_request_id: requestId,
           request_convex_auth_state: dispatch.convexAuth,
@@ -76,12 +117,10 @@ export function useChatPersistenceCheck(convexAuth: {
           ),
         };
         // The same strict schema before_send applies.
-        const properties = projectChatPersistenceCheckRejected(
-          (key) => raw[key],
-        );
+        const properties = diagnostic.project((key) => raw[key]);
         if (!properties) return;
         captureQueuedAuthenticatedEvent({
-          event: CHAT_PERSISTENCE_CHECK_REJECTED_EVENT,
+          event: diagnostic.event,
           properties,
           dedupeKey: uuidv4(),
         });
@@ -89,12 +128,12 @@ export function useChatPersistenceCheck(convexAuth: {
         // Diagnostics must not change the caller's failure handling.
       }
     },
-    [],
+    [diagnostic],
   );
 
   return useCallback(
-    <T>(caller: ChatPersistenceCheckCaller, check: () => Promise<T>) => {
-      let dispatch: CheckDispatch | null = null;
+    <T>(caller: Caller, request: () => Promise<T>) => {
+      let dispatch: RejectionDispatch<Caller> | null = null;
       try {
         const mount = mountRef.current;
         const scope = getPermittedAnalyticsScope();
@@ -113,7 +152,7 @@ export function useChatPersistenceCheck(convexAuth: {
       }
       let result: Promise<T>;
       try {
-        result = check();
+        result = request();
       } catch (error) {
         // ConvexReactClient.query throws a cached failure synchronously.
         if (dispatch) settleRejected(dispatch, error);
