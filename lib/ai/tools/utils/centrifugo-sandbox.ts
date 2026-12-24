@@ -1,5 +1,6 @@
 import {
   CURL_PROGRESS_WRITE_OUT,
+  curl35Hint,
   getAttachmentDownloadFailureContext,
   recordAttachmentDownloadFailure,
   recordAttachmentDownloadBoundary,
@@ -4886,6 +4887,11 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               ...(result.exitCode === 7 && desktopWindowsCurl
                 ? desktopUploadConnectEvidence(uploadUrl, result.stderr)
                 : {}),
+              // The failed PUT's own TLS wording, not the later HEAD probe's.
+              ...(result.exitCode === 35 &&
+                desktopWindowsCurl && {
+                  desktop_upload_curl35_hint_v1: curl35Hint(result.stderr),
+                }),
               exit_code: Number.isSafeInteger(result.exitCode)
                 ? result.exitCode
                 : null,

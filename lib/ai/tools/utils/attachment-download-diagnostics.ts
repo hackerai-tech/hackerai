@@ -300,6 +300,14 @@ function curl35Context(stderr: string, truncated: boolean) {
   };
 }
 
+/** Use the same scan budget and whole-line rules for a failed upload.
+ * Only the closed hint belongs on the upload event. */
+export function curl35Hint(stderr: unknown) {
+  if (typeof stderr !== "string") return "unclassified";
+  return curl35Context(stderr.slice(0, 8192), stderr.length > 8192)
+    .attachment_download_curl35_hint;
+}
+
 type Curl60Hint =
   | "certificate_expired"
   | "certificate_not_yet_valid"
