@@ -751,13 +751,17 @@ def record_wrapper(phase, status=None, executed=False, close_code=None):
         # Latest-command receipt only, appended last and omitted at the same cap.
         if result is not None and len(json.dumps(dict(latest, lr=result))) <= 512:
             latest = dict(latest, lr=result)
-        # e1: STARTED only, for the exact normalized plain eval with one script argument
-        # that is not option-shaped; any other prefix, option or argv shape is omitted.
-        # A declaration, never the argument, execution or a cause. Appended last and
-        # omitted rather than displacing any field at the same cap.
-        if (phase == 'started' and len(sys.argv) == 5 and sys.argv[1:4] == ['--session', name, 'eval'] and
-                sys.argv[4] and not sys.argv[4].startswith('-') and len(json.dumps(dict(latest, e1=1))) <= 512):
-            latest = dict(latest, e1=1)
+        # e1: exact normalized STARTED eval declaration only. Never read stdin or
+        # record the argument. Append last without displacing earlier receipt fields.
+        if phase == 'started' and len(sys.argv) == 5 and sys.argv[1:4] == ['--session', name, 'eval']:
+            if sys.argv[4] == '--stdin':
+                declaration = 2
+            elif sys.argv[4] and not sys.argv[4].startswith('-'):
+                declaration = 1
+            else:
+                declaration = None
+            if declaration is not None and len(json.dumps(dict(latest, e1=declaration))) <= 512:
+                latest = dict(latest, e1=declaration)
         # Keep wrapped open/close observations even after version/other commands.
         # These are observations, not proof that a browser is still running.
         write_receipt('wrapper-receipt.json', latest)

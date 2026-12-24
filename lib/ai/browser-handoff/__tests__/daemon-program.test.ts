@@ -4592,7 +4592,7 @@ it.each<[string, Record<string, unknown>, DaemonOptions, OwnedState]>([
     { receipt: { ...activeEval, e1: undefined } },
     {},
   ],
-  ...[2, 0, "1", true, [1], null].map(
+  ...[3, 0, "1", "2", true, [1], null].map(
     (e1) =>
       [
         `the malformed code ${JSON.stringify(e1)}`,
@@ -4651,6 +4651,12 @@ it.each<[string, Record<string, unknown>, DaemonOptions, OwnedState]>([
         receipt: { ...activeEval, session_key: "f".repeat(64) },
       },
     },
+  ],
+  [
+    "the reread switches to eval --stdin",
+    openStatus,
+    {},
+    { afterWalk: { receipt: { ...activeEval, e1: 2 } } },
   ],
   [
     "the reread drops the code",
@@ -6831,6 +6837,26 @@ it.each<[string, OwnedState, number, number]>([
     expect(wrapperStatOpens(d)).toBe(wrapperStatOpens(legacy.d) + 4);
   },
 );
+
+it("appends eval --stdin after the existing multi-held packet without changing the deadline", () => {
+  const request = { ...observedStatus, defer_wait: true, defer_open: true };
+  const owned = heldBefore(4243);
+  const prior = liveOtherDeadline(request, { receipt: liveOther }, owned);
+  const options = { receipt: { ...liveOther, e1: 2 } };
+  const { d, text } = liveOtherDeadline(request, options, owned);
+  expect(receiptOpens(d)).toBe(receiptOpens(prior.d));
+  expect(wrapperStatOpens(d)).toBe(wrapperStatOpens(prior.d));
+  expect(JSON.parse(prior.text)).toMatchObject({ m: 2 });
+  expect(JSON.parse(text)).toEqual({ ...JSON.parse(prior.text), e1: 2 });
+  const changed = { receipt: { ...liveOther, e1: 1 } };
+  for (const drift of [
+    { ...owned, afterWalk: changed },
+    { ...owned, beforeConnect: { ...heldOnly(4243), afterWalk: changed } },
+  ]) {
+    expect(liveOtherDeadline(request, options, drift).text).toEqual(prior.text);
+  }
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(544);
+});
 
 it("keeps the opted-in eval declaration beside the multi-held overlap code", () => {
   const request: Record<string, unknown> = {

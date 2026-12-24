@@ -1592,10 +1592,10 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   capture_open_preconnect_held_v1?: "present" | "absent";
   // Opted-in passive status only, beside that queue for the matching successful OPEN
   // with none pending and at least two held: the selected session's live STARTED other
-  // wrapper (its exact incarnation, reread after the sample) declared a plain eval.
+  // wrapper (its exact incarnation, reread after the sample) declared inline or stdin eval.
   // A declaration, not the daemon's active command, its progress or a cause. Absent is
   // unmeasured (older writer or helper, any other argv, count or stage, or budget).
-  capture_active_other_command_v1?: "eval";
+  capture_active_other_command_v1?: "eval" | "eval_stdin";
   // Opted-in passive status only, a delivered exit3 awaiting_response beside the
   // selected session's recent sticky OPEN that completed with exit 1 (so no queue
   // counts above) and its recent live STARTED other wrapper, both matched again
@@ -2703,9 +2703,10 @@ export async function captureBrowserFrame(
                   precondition.capture_wrapper_command_class === "other" &&
                   queue[1] === 0 &&
                   queue[2] >= 2 &&
-                  parsed?.e1 === 1
+                  (parsed?.e1 === 1 || parsed?.e1 === 2)
                 )
-                  precondition.capture_active_other_command_v1 = "eval";
+                  precondition.capture_active_other_command_v1 =
+                    parsed.e1 === 1 ? "eval" : "eval_stdin";
                 // Only this request's own fresh observed status, at its delivered exit3
                 // (never an SDK wait origin), beside the completed OPEN branch above and
                 // the latest wrapper's older completed other command that exited 1.

@@ -530,17 +530,17 @@ function liveOtherPair(latest, sticky, sessionKey) {
 }
 const sameIdentity = (identity, before) => Array.isArray(identity) && Array.isArray(before) &&
   identity.length === 3 && before.length === 3 && identity.every((value, index) => value === before[index]);
-/** Reread both bounded receipts once: true only when they still show that same scoped pair
+/** Reread both bounded receipts once: return the wrapper only for the same pair
  * (wrapper timestamp and PID/start identity, sticky OPEN timestamp) with that exact wrapper
- * incarnation still visible. Consistent observations, not a cause. Any doubt is false.
+ * incarnation still visible. Consistent observations only. Any doubt omits the record.
  */
-function liveOtherPairStill(before, sessionKey) {
+function rereadLiveOther(before, sessionKey) {
   try {
     const latest = readReceipt('wrapper-receipt.json');
     const sticky = readReceipt('open-receipt.json');
-    return liveOtherPair(latest, sticky, sessionKey) && latest.at === before.latestAt &&
-      sameIdentity(latest.process, before.process) && sticky.at === before.stickyAt;
-  } catch { return false; }
+    if (liveOtherPair(latest, sticky, sessionKey) && latest.at === before.latestAt &&
+        sameIdentity(latest.process, before.process) && sticky.at === before.stickyAt) return latest;
+  } catch {}
 }
 /** The sampled daemon PID's start ticks from one bounded owned procfs read; a foreign,
  * missing or malformed view is undefined. Local only, never exported.
@@ -702,10 +702,15 @@ function wrapperReceipt() {
               liveOtherPair(receipt, open, sessionKey) && receipt.at === live.latestAt &&
               sameIdentity(receipt.process, live.process) && open.at === live.stickyAt) {
             const start = daemonStart(queue.pid);
-            if (start !== undefined && start === live.start && liveOtherPairStill(live, sessionKey)) {
+            const latest = start !== undefined && start === live.start && rereadLiveOther(live, sessionKey);
+            if (latest) {
               const kept = [...queue.held].filter(inode => live.queue.held.has(inode)).length;
               if (oneHeld) result.g = kept === 1 ? 1 : 2;
-              else result.m = kept === 0 ? 1 : kept < queue.held.size ? 2 : 3;
+              else {
+                result.m = kept === 0 ? 1 : kept < queue.held.size ? 2 : 3;
+                // Only if all four existing reads agree on the declaration. No stdin or argv.
+                if (deferOpen && live.stdinEval && receipt.e1 === 2 && latest.e1 === 2) result.e1 = 2;
+              }
             }
           }
         }
@@ -953,9 +958,10 @@ function otherPreconnectQueue() {
     const before = { latestAt: latest.at, process: latest.process, stickyAt: sticky.at };
     const stillSelected = completed
       ? completedOpenPairStill(before.latestAt, before.stickyAt, sessionKey)
-      : liveOtherPairStill(before, sessionKey);
+      : rereadLiveOther(before, sessionKey);
     if (stillSelected && process.hrtime.bigint() - started <= budget)
-      return { scope: completed ? 'completed' : 'started', queue, start, ...before };
+      return { stdinEval: !completed && latest.e1 === 2 && stillSelected.e1 === 2,
+        scope: completed ? 'completed' : 'started', queue, start, ...before };
   } catch {}
 }
 /** Only the selected session's still-STARTED WAIT whose exact wrapper incarnation
@@ -1061,6 +1067,9 @@ function finish(code, value) {
     // m likewise, after g: none pending, so the two never share a packet.
     const multiHeldOverlap = value?.m;
     if (multiHeldOverlap !== undefined) delete value.m;
+    // stdin eval is lower priority than the existing packet, including overlap.
+    const stdinEval = value?.e1 === 2;
+    if (stdinEval) delete value.e1;
     // Drop optional codes newest first at the parser cap. The unchecked CLI
     // fallback [1, 0] yields to cp1 (exit2) or e1 (exit3) when that swap alone fits.
     if (value?.op1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.op1;
@@ -1099,6 +1108,9 @@ function finish(code, value) {
     if (multiHeldOverlap !== undefined && value?.q1 !== undefined &&
         Buffer.byteLength(JSON.stringify({ ...value, m: multiHeldOverlap })) <= 544)
       value = { ...value, m: multiHeldOverlap };
+    if (stdinEval && value?.m !== undefined &&
+        Buffer.byteLength(JSON.stringify({ ...value, e1: 2 })) <= 544)
+      value = { ...value, e1: 2 };
   }
   // Helper-selected disposition, not actual exit delivery; exit3 is only this
   // helper's own deadline.

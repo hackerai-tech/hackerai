@@ -167,7 +167,8 @@ const exercise = (
       [
         "-c",
         `import ast,json,os,pathlib,subprocess,sys
-x=json.load(sys.stdin)
+# Read one framed fixture without waiting for the parent to close stdin.
+x=json.loads(sys.stdin.readline())
 os.environ.pop('AGENT_BROWSER_IDLE_TIMEOUT_MS',None)
 if x.get('idleEnv') is not None: os.environ['AGENT_BROWSER_IDLE_TIMEOUT_MS']=x['idleEnv']
 root=pathlib.Path(x['root'])
@@ -213,27 +214,29 @@ observed_open=root/'observed-open.json'
 print(json.dumps({'status':result.returncode,'stdout':result.stdout.decode(),'stderr':result.stderr.decode(),'started_open':json.loads(observed_open.read_text()) if observed_open.exists() else None,'socket_count':len(list(sockets.glob('*.sock'))) if sockets.is_dir() else None,'started':json.loads(observed.read_text()) if observed.exists() else None,'started_bytes':len(observed.read_bytes()) if observed.exists() else None,'wrapper_pid':int((root/'wrapper-pid').read_text()) if (root/'wrapper-pid').exists() else None,'finished':json.loads(receipt.read_text()) if receipt.is_file() else None,'open':json.loads((root/'open-receipt.json').read_text()) if (root/'open-receipt.json').is_file() else None,'close':json.loads((root/'close-receipt.json').read_text()) if (root/'close-receipt.json').is_file() else None,'leftovers':len(list(root.glob('.wrapper-receipt-*'))),'verify_required':(root/'verify-required').exists()}))`,
       ],
       {
-        input: JSON.stringify({
-          root,
-          exit: exitCode,
-          blocked: blockedReceipt,
-          args,
-          verify,
-          idleEnv,
-          initializeHistory,
-          procStat,
-          procStatCloseFails,
-          bootstrap: PROC_STAT_BOOTSTRAP,
-          socket,
-          lstatFault,
-          lstatBootstrap: LSTAT_FAULT_BOOTSTRAP,
-          atDigits,
-          clockBootstrap: CLOCK_BOOTSTRAP,
-          monotonic,
-          monotonicBootstrap: MONOTONIC_BOOTSTRAP,
-          fake: FAKE_BROWSER,
-          program: BROWSER_SESSION_PROGRAM,
-        }),
+        input:
+          JSON.stringify({
+            root,
+            exit: exitCode,
+            blocked: blockedReceipt,
+            args,
+            verify,
+            idleEnv,
+            initializeHistory,
+            procStat,
+            procStatCloseFails,
+            bootstrap: PROC_STAT_BOOTSTRAP,
+            socket,
+            lstatFault,
+            lstatBootstrap: LSTAT_FAULT_BOOTSTRAP,
+            atDigits,
+            clockBootstrap: CLOCK_BOOTSTRAP,
+            monotonic,
+            monotonicBootstrap: MONOTONIC_BOOTSTRAP,
+            fake: FAKE_BROWSER,
+            program: BROWSER_SESSION_PROGRAM,
+          }) + "\n",
+        timeout: 15_000,
         encoding: "utf8",
       },
     ),
@@ -922,6 +925,20 @@ it.each<[string[]]>([
   },
 );
 
+it("marks only the running eval --stdin declaration without keeping its arguments", () => {
+  const result = exercise(root, 37, false, ["eval", "--stdin"]);
+  expect(result.started).toMatchObject({
+    phase: "started",
+    action: "other",
+    k1: 6,
+    e1: 2,
+  });
+  expect(result.started_bytes).toBeLessThanOrEqual(512);
+  expect(result.finished).not.toHaveProperty("e1");
+  expect(JSON.stringify(result)).not.toMatch(/eval|--stdin|PRIVATE/);
+  expect(result.status).toBe(37);
+});
+
 it.each<[string[]]>([
   [["eval"]],
   [["eval", ""]],
@@ -929,7 +946,8 @@ it.each<[string[]]>([
   [["eval", "-h"]],
   [["eval", "--version"]],
   [["eval", "-b", "PRIVATE_CODE"]],
-  [["eval", "--stdin"]],
+  [["eval", "--stdin", "PRIVATE_EXTRA"]],
+  [["--json", "eval", "--stdin"]],
   [["eval", "-PRIVATE_CODE"]],
   [["eval", "PRIVATE_CODE", "PRIVATE_EXTRA"]],
   [["eval", "PRIVATE_CODE", "--json"]],
