@@ -410,6 +410,10 @@ export const createTools = (
   const savedLoginOutput = savedLogins
     ? guardSavedLoginOutput(writer, savedLogins.redactor)
     : undefined;
+  if (savedLogins)
+    browserSessions?.setSessionValuesHandler((values) =>
+      savedLogins.redactor.add(values),
+    );
   if (
     savedLogins &&
     browserSessions &&

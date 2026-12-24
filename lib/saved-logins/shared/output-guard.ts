@@ -135,7 +135,7 @@ export function guardSavedLoginOutput(
       seen.set(value, copy);
       // defineProperty, so a "__proto__" key stays a plain field.
       for (const [key, item] of Object.entries(value))
-        Object.defineProperty(copy, redactor.redact(key), {
+        Object.defineProperty(copy, key, {
           value: redactThrown(item, seen),
           enumerable: true,
           writable: true,
