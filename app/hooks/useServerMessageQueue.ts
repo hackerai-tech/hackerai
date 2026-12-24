@@ -9,6 +9,11 @@ import { api } from "@/convex/_generated/api";
 import type { QueuedMessage } from "@/types/chat";
 import type { FileMessagePart } from "@/types/file";
 import {
+  captureQueuedAuthenticatedEvent,
+  getPermittedAnalyticsScope,
+  getPermittedAnalyticsUserId,
+} from "@/lib/analytics/client";
+import {
   QUEUED_MESSAGE_DISPATCH_CLAIM_TTL_MS,
   QUEUED_MESSAGE_MAX_COUNT,
   isUnavailableLocalAttachment,
@@ -53,8 +58,65 @@ type LocalEntry = {
   storeFailed?: boolean;
   storeAttempts?: number;
   nextStoreAt?: number;
+  /** The owner's analytics consent lifetime at the first store attempt. */
+  storeScope?: symbol;
   deliveryStatus?: QueuedMessage["deliveryStatus"];
   firstAttemptAt?: number;
+};
+
+const CANONICAL_UUID_V4 =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+const readStoreScope = (ownerId: string): symbol | undefined => {
+  try {
+    return getPermittedAnalyticsUserId() === ownerId
+      ? (getPermittedAnalyticsScope() ?? undefined)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * Counts drafts whose first store was refused with ACCESS_DENIED and how their
+ * retries ended: at most two events per draft. A scope is never reused, so one
+ * that still matches means consent and account held since the first attempt.
+ * `retry_acknowledged` means the enqueue mutation resolved, not that the
+ * message was sent.
+ */
+const captureStoreOutcome = (
+  ownerId: string,
+  scope: symbol | undefined,
+  id: string,
+  attempt: number,
+  outcome:
+    | "access_denied"
+    | "retry_acknowledged"
+    | "retry_exhausted"
+    | "retry_rejected",
+) => {
+  try {
+    if (
+      !scope ||
+      readStoreScope(ownerId) !== scope ||
+      typeof id !== "string" ||
+      !CANONICAL_UUID_V4.test(id)
+    )
+      return;
+    captureQueuedAuthenticatedEvent({
+      event: "queued_follow_up_store_diagnostic",
+      properties: {
+        queued_follow_up_store_diagnostic_version: 1,
+        outcome,
+        attempt,
+        follow_up_id: id,
+      },
+      dedupeKey: `${outcome}:${id}`,
+      userId: ownerId,
+    });
+  } catch {
+    // Diagnostics must not change how a draft is stored or retried.
+  }
 };
 
 const errorMessage = (error: unknown) =>
@@ -433,7 +495,13 @@ export function useServerMessageQueue({
           continue;
         }
         const attempts = (local.storeAttempts ?? 0) + 1;
-        patchEntry(queueKey, id, { storing: true, storeAttempts: attempts });
+        const storeScope =
+          attempts === 1 ? readStoreScope(userId) : local.storeScope;
+        patchEntry(queueKey, id, {
+          storing: true,
+          storeAttempts: attempts,
+          storeScope,
+        });
         void enqueue({
           chatId: draftChatId,
           id,
@@ -447,9 +515,18 @@ export function useServerMessageQueue({
         })
           .then(() => {
             patchEntry(queueKey, id, { storing: false, stored: true });
+            const current = entriesFor(queueKey).get(id);
             // Removed while it was being stored: remove the stored copy too.
-            if (entriesFor(queueKey).get(id)?.removed)
+            if (current?.removed)
               removeStoredMessage(queueKey, draftChatId, id);
+            else if (current && attempts > 1)
+              captureStoreOutcome(
+                userId,
+                storeScope,
+                id,
+                attempts,
+                "retry_acknowledged",
+              );
           })
           .catch((error: unknown) => {
             const current = entriesFor(queueKey).get(id);
@@ -469,14 +546,27 @@ export function useServerMessageQueue({
                 ? (error.data as { code?: unknown })?.code
                 : undefined;
             // The draft still sends from this tab; storing only adds recovery.
-            const giveUp =
-              code !== "ACCESS_DENIED" || attempts >= MAX_STORE_ATTEMPTS;
+            const denied = code === "ACCESS_DENIED";
+            const giveUp = !denied || attempts >= MAX_STORE_ATTEMPTS;
             patchEntry(queueKey, id, {
               storing: false,
               ...(giveUp
                 ? { storeFailed: true }
                 : { nextStoreAt: Date.now() + STORE_RETRY_MS }),
             });
+            // Only a denial is retried, so any retry follows a first denial.
+            if (current && (attempts === 1 ? denied : giveUp))
+              captureStoreOutcome(
+                userId,
+                storeScope,
+                id,
+                attempts,
+                attempts === 1
+                  ? "access_denied"
+                  : denied
+                    ? "retry_exhausted"
+                    : "retry_rejected",
+              );
           });
       }
     }
