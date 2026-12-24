@@ -3072,15 +3072,21 @@ describe("createChatLogger provider diagnostics", () => {
         "openrouter_403_response_v1",
       ),
     ).toEqual({ stringValue: "html" });
-    const wrapper = Object.assign(new Error("Retry failed"), {
-      name: "AI_RetryError",
-      errors: [Object.assign(new Error("Failed"), { statusCode: 500 }), error],
-    });
-    expect(
-      (await exportProviderErrorAttributes({}, wrapper)).has(
-        "openrouter_403_response_v1",
-      ),
-    ).toBe(false);
+    const serverError = Object.assign(new Error("Failed"), { statusCode: 500 });
+    for (const errors of [
+      [error, serverError],
+      [serverError, error],
+    ]) {
+      const wrapper = Object.assign(new Error("Retry failed"), {
+        name: "AI_RetryError",
+        errors,
+      });
+      const attributes = await exportProviderErrorAttributes({}, wrapper);
+      expect(attributes.get("provider_error_category")).toEqual({
+        stringValue: errors[0] === error ? "provider_4xx" : "provider_5xx",
+      });
+      expect(attributes.has("openrouter_403_response_v1")).toBe(false);
+    }
   });
 
   it("does not attribute other origins or a nested image refusal to OpenRouter", async () => {
