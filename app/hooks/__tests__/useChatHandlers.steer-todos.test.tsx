@@ -2729,6 +2729,79 @@ describe("useChatHandlers steer todo handoff", () => {
     );
   });
 
+  it.each(["before stop", "during stop", "during goal lookup"] as const)(
+    "keeps an edit unsent when session loading starts %s",
+    async (when) => {
+      const goal = when === "during goal lookup";
+      if (goal) {
+        jest.mocked(globalThis.fetch).mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ enabled: true, goal: { generation: 4 } }),
+        } as Response);
+      }
+      let finishStop!: (value: null) => void;
+      if (when === "during stop") {
+        mockCancelStream.mockImplementationOnce(
+          () =>
+            new Promise<null>((resolve) => {
+              finishStop = resolve;
+            }),
+        );
+      }
+      const regenerate = jest.fn();
+      const { result, rerender } = renderHook(
+        (isLoading: boolean) =>
+          useChatHandlers({
+            chatId: "chat-1",
+            messages: goal
+              ? messages.map((m) =>
+                  m.id === "user-1"
+                    ? { ...m, metadata: { goal: { sent: true } } }
+                    : m,
+                )
+              : messages,
+            goalGeneration: goal ? 4 : undefined,
+            goalState: goal ? "paused" : undefined,
+            sendMessage: mockSendMessage,
+            stop: mockStop,
+            regenerate,
+            setMessages: mockSetMessages,
+            isExistingChat: true,
+            status: goal ? "ready" : "streaming",
+            isSendingNowRef: { current: false },
+            hasManuallyStoppedRef: { current: false },
+            activeTriggerRunRef: { current: goal ? undefined : "run-1" },
+            convexClientAuth: { isLoading, isAuthenticated: !isLoading },
+          }),
+        { initialProps: false },
+      );
+      const edit = result.current.handleEditMessage;
+      if (when === "before stop") rerender(true);
+      let pending!: Promise<void>;
+      act(() => {
+        pending = edit("user-1", "revised");
+      });
+      if (when !== "before stop") rerender(true);
+      await act(async () => {
+        if (when === "during stop") finishStop(null);
+        await expect(pending).rejects.toMatchObject({
+          name: "EditSessionLoadingError",
+          message:
+            "Your session is still loading. Please try again in a moment.",
+        });
+      });
+      if (when === "before stop") {
+        expect(mockCancelStream).not.toHaveBeenCalled();
+        expect(mockStop).not.toHaveBeenCalled();
+      }
+      rerender(false);
+      expect(mockRegenerateWithNewContent).not.toHaveBeenCalled();
+      expect(mockSetMessages).not.toHaveBeenCalled();
+      expect(mockSetTodos).not.toHaveBeenCalled();
+      expect(regenerate).not.toHaveBeenCalled();
+    },
+  );
+
   it("persists and applies cleaned todos when editing a stopped response", async () => {
     const regenerate = jest.fn();
     const { result } = renderHook(() =>

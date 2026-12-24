@@ -523,12 +523,11 @@ export const Messages = memo(function Messages({
           await onEditMessage(editingMessageId, newContent, remainingFileIds);
           setEditingMessageId(null);
         } catch (error) {
-          // The free Agent activation gate cannot accept a history edit; a
-          // retry cannot succeed, so give the one action that works instead.
-          // Matches FreeAskEditBlockedError in useChatHandlers by name.
+          // Local edit guards keep the draft open and supply the next step.
           if (
             error instanceof Error &&
-            error.name === "FreeAskEditBlockedError"
+            (error.name === "FreeAskEditBlockedError" ||
+              error.name === "EditSessionLoadingError")
           ) {
             toast.info(error.message);
             return;
