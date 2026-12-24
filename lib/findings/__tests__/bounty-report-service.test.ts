@@ -497,6 +497,49 @@ describe("the checks lifecycle", () => {
     });
   });
 
+  it("gives two values in the same steps the placeholders the report shows, never the values", async () => {
+    finding.evidence = `Builds ${BUILD_VALUE} and ${OTHER_BUILD_VALUE}.`;
+    const [setup, exploit] = input().steps;
+    const headers: Array<[string, string]> = [
+      ["X-Build", BUILD_VALUE],
+      ["X-Trace", OTHER_BUILD_VALUE],
+    ];
+    const composed = await compose({
+      steps: [setup, exploit].map((step) => ({
+        ...step,
+        request: {
+          method: "GET",
+          url: "https://app.example.test/api/v2/drafts/10482",
+          headers,
+        },
+      })),
+    });
+    const kept = await setBountySecretDecision({
+      ...read,
+      version: 1,
+      secretId: "high_entropy-2",
+      decision: "keep",
+    });
+    if (!composed.success || !kept.success) throw new Error("not saved");
+
+    for (const { secrets } of [composed, kept])
+      expect(
+        secrets
+          .filter(({ confidence }) => confidence === "low")
+          .map(({ steps, placeholder }) => [steps, placeholder]),
+      ).toEqual([
+        [[1, 2], "<REDACTED_HIGH_ENTROPY_1>"],
+        [[1, 2], "<REDACTED_HIGH_ENTROPY_2>"],
+      ]);
+    expect(kept.sections!.steps[1].request!.raw).toContain(
+      "X-Build: <REDACTED_HIGH_ENTROPY_1>\nX-Trace: <REDACTED_HIGH_ENTROPY_2>",
+    );
+    for (const value of [BUILD_VALUE, OTHER_BUILD_VALUE, LEAKED_SESSION]) {
+      expect(JSON.stringify(composed)).not.toContain(value);
+      expect(JSON.stringify(kept)).not.toContain(value);
+    }
+  });
+
   it("does not block on a carried-forward decision but blocks on a new value", async () => {
     await compose();
     await setBountySecretDecision({

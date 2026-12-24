@@ -22,6 +22,7 @@ import {
   bountyReportSections,
   canExportBountyReport,
   checkBountyReportWith,
+  placeholderFor,
   redactBountyReport,
   renderRedactedBountyReportMarkdown,
   type BountyAccount,
@@ -74,6 +75,8 @@ export type BountyReportFailure = {
 export type BountySecretView = {
   id: string;
   kind: string;
+  /** Stands for the value in the report, so a reader can find it there. */
+  placeholder: string;
   confidence: "high" | "low";
   steps: number[];
   decision?: "redact" | "keep";
@@ -323,6 +326,7 @@ const toSecretViews = (
   secrets.map((secret) => ({
     id: secret.id,
     kind: secret.kind,
+    placeholder: placeholderFor(secret),
     confidence: secret.confidence,
     steps: secret.steps,
     ...(secret.decision && { decision: secret.decision }),

@@ -1118,7 +1118,8 @@ const analyze = (report: BountyReport, sourceTexts: readonly string[]) => {
   return { fields, secrets: [...secrets.values()] };
 };
 
-const placeholderFor = (secret: BountySecret) =>
+/** What the report shows instead of a secret; made from its id, never its value. */
+export const placeholderFor = (secret: { id: string }) =>
   `<REDACTED_${secret.id.toUpperCase().replace(/-/g, "_")}>`;
 
 export const findBountyReportSecrets = (report: BountyReport): BountySecret[] =>

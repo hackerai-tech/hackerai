@@ -45,6 +45,7 @@ const resolved: BountyCheck = {
 const token = {
   id: "secret-1",
   kind: "Bearer token",
+  placeholder: "<REDACTED_SECRET_1>",
   confidence: "low",
   steps: [2],
   keepAvailable: true,
@@ -52,6 +53,7 @@ const token = {
 const password = {
   id: "secret-2",
   kind: "Password",
+  placeholder: "<REDACTED_SECRET_2>",
   confidence: "high",
   steps: [1],
   keepAvailable: false,
@@ -660,6 +662,7 @@ it("names a hit's kind in words and calls location 0 the summary", async () => {
           {
             id: "high_entropy-1",
             kind: "high_entropy",
+            placeholder: "<REDACTED_HIGH_ENTROPY_1>",
             confidence: "low",
             steps: [0, 2],
             keepAvailable: true,
@@ -667,6 +670,7 @@ it("names a hit's kind in words and calls location 0 the summary", async () => {
           {
             id: "credential-1",
             kind: "credential",
+            placeholder: "<REDACTED_CREDENTIAL_1>",
             confidence: "low",
             steps: [0],
             keepAvailable: true,
@@ -688,6 +692,47 @@ it("names a hit's kind in words and calls location 0 the summary", async () => {
   expect(panel).not.toHaveTextContent("step 0");
 });
 
+it("tells apart two values found in the same steps, before and after a choice", async () => {
+  const hit = (n: number, decision?: string) => ({
+    id: `high_entropy-${n}`,
+    kind: "high_entropy",
+    placeholder: `<REDACTED_HIGH_ENTROPY_${n}>`,
+    confidence: "low",
+    steps: [2, 3],
+    keepAvailable: true,
+    ...(decision && { decision }),
+  });
+  server.latest = () => reply(200, view(2, { secrets: [hit(1), hit(2)] }));
+  server.decide = ({ secretId, decision }) => {
+    expect([secretId, decision]).toEqual(["high_entropy-2", "keep"]);
+    return reply(200, view(2, { secrets: [hit(1), hit(2, "keep")] }));
+  };
+  renderReport();
+
+  const panel = await screen.findByRole("region", {
+    name: "Before you submit",
+  });
+  const label = "Random-looking value in steps 2, 3";
+  const choice = (n: number) =>
+    within(panel).getByRole("group", {
+      name: `${label}, <REDACTED_HIGH_ENTROPY_${n}>`,
+    });
+  const row = (n: number) => choice(n).closest("li")!;
+  for (const n of [1, 2]) {
+    expect(row(n)).toHaveTextContent(label);
+    expect(
+      within(row(n)).getByText(`<REDACTED_HIGH_ENTROPY_${n}>`),
+    ).toBeVisible();
+  }
+
+  await userEvent.click(
+    within(choice(2)).getByRole("button", { name: "Keep" }),
+  );
+  await waitFor(() => expect(row(2)).toHaveTextContent("Kept"));
+  expect(within(row(2)).getByText("<REDACTED_HIGH_ENTROPY_2>")).toBeVisible();
+  expect(row(1)).toHaveTextContent("Choose Redact or Keep");
+});
+
 it("says why Keep is unavailable on a hit", async () => {
   server.latest = () =>
     reply(
@@ -702,6 +747,7 @@ it("says why Keep is unavailable on a hit", async () => {
           {
             ...token,
             id: "secret-3",
+            placeholder: "<REDACTED_SECRET_3>",
             steps: [3],
             decision: "redact",
             keepAvailable: false,
@@ -730,6 +776,7 @@ it("keeps decided hits and the blocking reason visible while another hit is unde
   const apiKey = {
     id: "secret-3",
     kind: "API key",
+    placeholder: "<REDACTED_SECRET_3>",
     confidence: "low",
     steps: [3],
     keepAvailable: true,
