@@ -1950,24 +1950,52 @@ exit 7
     });
 
     failFirstSandbox = true;
-    const ac = new AbortController();
-    const startedAt = Date.now();
-    const pending = tool.execute!(
-      {
-        command: "echo canceled-during-recovery",
-        brief: "canceled during recovery",
-        is_background: false,
-        timeout: 5,
-        interactive: false,
-      },
-      { toolCallId: "tc-abort-wait", messages: [], abortSignal: ac.signal },
-    );
-    // Abort after a tick while recovery is waiting in abortableDelay(2000).
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    ac.abort(new DOMException("Canceled by user", "AbortError"));
-    await pending;
-    expect(Date.now() - startedAt).toBeLessThan(500);
-    expect(sandboxManager.resetSandbox).not.toHaveBeenCalled();
+    jest.useFakeTimers();
+    let markRecoveryStarted!: () => void;
+    const recoveryStarted = new Promise<void>((resolve) => {
+      markRecoveryStarted = resolve;
+    });
+    const warnSpy = jest
+      .spyOn(console, "warn")
+      .mockImplementation((message?: unknown) => {
+        if (
+          typeof message === "string" &&
+          message.includes('"event":"e2b_sandbox_readiness_recovery"') &&
+          message.includes('"outcome":"started"')
+        ) {
+          markRecoveryStarted();
+        }
+      });
+    try {
+      const ac = new AbortController();
+      let settled = false;
+      const pending = tool.execute!(
+        {
+          command: "echo canceled-during-recovery",
+          brief: "canceled during recovery",
+          is_background: false,
+          timeout: 5,
+          interactive: false,
+        },
+        { toolCallId: "tc-abort-wait", messages: [], abortSignal: ac.signal },
+      ).finally(() => {
+        settled = true;
+      });
+
+      await recoveryStarted;
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      expect(jest.getTimerCount()).toBeGreaterThan(0);
+
+      // Abort must settle immediately without advancing the 2000ms recovery delay.
+      ac.abort(new DOMException("Canceled by user", "AbortError"));
+      await pending;
+      expect(settled).toBe(true);
+      expect(sandboxManager.resetSandbox).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      jest.useRealTimers();
+    }
   });
 
   test("retries transient e2b 2.67 SandboxUnreachableError without tearing down a running sandbox", async () => {
