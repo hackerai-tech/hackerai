@@ -140,6 +140,23 @@ function cookieReaches(domain: string, host: string) {
   return host === base || host.endsWith(`.${base}`);
 }
 
+/**
+ * Names of the cookies a page needs to stay signed in: the HttpOnly ones that
+ * reach every path of its host, or all of those when a site uses no HttpOnly.
+ */
+export function signInCookieNames(state: BrowserState, url: string) {
+  const host = new URL(url).hostname.toLowerCase();
+  const reaching = state.cookies.filter(
+    (cookie) => cookie.path === "/" && cookieReaches(cookie.domain, host),
+  );
+  const httpOnly = reaching.filter((cookie) => cookie.httpOnly);
+  return [
+    ...new Set(
+      (httpOnly.length ? httpOnly : reaching).map((cookie) => cookie.name),
+    ),
+  ];
+}
+
 export type FilteredBrowserState = {
   state: BrowserState;
   plaintext: string;

@@ -103,7 +103,13 @@ def real_cli():
             return str(candidate)
     raise RuntimeError('agent-browser unavailable')
 
+# The saved login this action watches, and the time limit of a running recheck.
+watched_login = None
+recheck_until = None
+
 def cli(name, *args, timeout=30, capture=False):
+    if recheck_until is not None:
+        timeout = min(timeout, max(1, recheck_until - time.monotonic()))
     env = dict(os.environ, AGENT_BROWSER_SOCKET_DIR=str(root / 'sockets'),
                AGENT_BROWSER_CONFIG=str(root / 'config.json'), AGENT_BROWSER_RESTORE_SAVE='never')
     for key in ('AGENT_BROWSER_SESSION', 'AGENT_BROWSER_SESSION_NAME', 'AGENT_BROWSER_PROFILE',
@@ -124,13 +130,13 @@ def cli(name, *args, timeout=30, capture=False):
                               stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
                               timeout=timeout, check=True)
     except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
-        if action != 'broker-action':
+        if action != 'broker-action' or recheck_until is not None:
             raise
         # Never return the command, selector, page text or raw stderr.
         reason = (error.stderr or b'')[:4096].lower()
         if isinstance(error, subprocess.TimeoutExpired) or b'timeout' in reason or b'timed out' in reason:
             message = 'Browser action timed out.'
-        elif b'not found' in reason or b'no element' in reason:
+        elif b'not found' in reason or b'no element' in reason or b'unknown ref' in reason:
             message = 'Element not found. Take a new snapshot.'
         elif b'strict mode' in reason or b'multiple elements' in reason:
             message = 'Multiple elements matched. Use a more specific target.'
@@ -140,7 +146,7 @@ def cli(name, *args, timeout=30, capture=False):
             message = 'Page request failed. Check connectivity and the site address.'
         else:
             message = 'Browser command failed (exit %d).' % error.returncode
-        print(json.dumps({'ok':False,'error':message}))
+        answer({'ok':False,'error':message})
         sys.exit(0)
 
 def protect(name):
@@ -208,6 +214,188 @@ def hold_gate():
 
 def current_url(name):
     return cli(name, 'get', 'url', capture=True, timeout=15).stdout.decode('utf-8', 'replace').strip()
+
+class NavigationBlocked(Exception):
+    pass
+
+def check_page(name, url, marker, allowed):
+    """Open the check page and report where it landed (origin and path, never
+    the query) and whether the identity marker appeared."""
+    parse = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit
+    landed, found = None, None
+    def require_allowed(value):
+        if allowed is not None and origin_of(value) not in allowed:
+            raise NavigationBlocked()
+    try:
+        require_allowed(url)
+        try:
+            cli(name, 'open', url)
+        except subprocess.CalledProcessError:
+            if allowed is not None:
+                # Offline Chrome error pages indicate a transport failure.
+                # A refusal document still indicates a blocked navigation.
+                failed_url = current_url(name)
+                if origin_of(failed_url) or failed_url.startswith('chrome-extension://'):
+                    require_allowed(failed_url)
+            raise
+        deadline = time.monotonic() + 5
+        while True:
+            before = current_url(name)
+            require_allowed(before)
+            parts = parse(before)
+            candidate_url = parts.scheme + '://' + parts.netloc + parts.path
+            if not marker:
+                landed = candidate_url
+                break
+            text = cli(name, 'get', 'text', 'body', capture=True, timeout=10).stdout.decode('utf-8', 'replace')
+            after = current_url(name)
+            require_allowed(after)
+            after_parts = parse(after)
+            after_url = after_parts.scheme + '://' + after_parts.netloc + after_parts.path
+            if after_url != candidate_url:
+                # Document navigated between reads; discard the split pair.
+                landed, found = None, None
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.5)
+                continue
+            landed = candidate_url
+            found = marker in text
+            if found or time.monotonic() >= deadline:
+                break
+            time.sleep(1)
+    except NavigationBlocked:
+        return {'blocked': True, 'url': None, 'marker': False}
+    except Exception:
+        # Never pair an updated URL with a stale marker from an earlier poll.
+        landed, found = None, None
+    return {'url': landed, 'marker': found}
+
+def sign_in_page(url):
+    """Whether the address reads like a sign-in or signed-out page. A hint only."""
+    import re
+    parts = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit(url)
+    pattern = (r'[/_-](log|sign)(ed|ged)?[-_]?(in|on|out)([/._-]|$)'
+               r'|/(o?auth2?|sso|authorize|sessions?/new|session-expired)/?$')
+    # Single-page apps can keep their route after the hash.
+    return any(re.search(pattern, part, re.I) for part in (parts.path, parts.fragment.split('?')[0]))
+
+def login_memory(name):
+    """What the broker remembers about a watched login. last_good can hold a
+    query, so the file stays in this private directory."""
+    return root / ('login-watch-' + __import__('hashlib').sha256(name.encode()).hexdigest())
+
+def lists_sign_in_cookie(name, url, names):
+    """Whether the browser lists any of these cookies for the current page, or
+    None when it cannot tell: it lists only the ones that reach that page."""
+    if not names or origin_of(current_url(name)) != origin_of(url):
+        return None
+    try:
+        listed = json.loads(cli(name, 'cookies', 'get', '--json', capture=True, timeout=10).stdout)
+        return any(cookie['name'] in names for cookie in listed['data']['cookies'])
+    except Exception:
+        return None  # An unreadable list proves nothing.
+
+def take_snapshot(name):
+    argv = ['snapshot']
+    if spec.get('interactive', True): argv.append('-i')
+    if spec.get('compact'): argv.append('-c')
+    if spec.get('full'): argv.append('--full')
+    if isinstance(spec.get('depth'), int): argv.extend(['-d', str(spec['depth'])])
+    if isinstance(spec.get('selector'), str) and spec['selector']: argv.extend(['-s', spec['selector']])
+    return cli(name, *argv, capture=True, timeout=30).stdout.decode('utf-8', 'replace')
+
+class PageLost(Exception):
+    pass
+
+def recheck_login(name, url):
+    """Did the site stop accepting this saved login? The page alone never
+    decides: a hint only opens the login's check page in a separate tab, so the
+    Agent's page survives. Returns None without a hint, else what was seen."""
+    global recheck_until
+    recheck_until = time.monotonic() + 60
+    try:
+        url = url or current_url(name)
+        allowed = spec['allowedOrigins']
+        memory = login_memory(name)
+        seen = json.loads(memory.read_text()) if memory.exists() else {'cookies': False, 'last_good': None, 'cleared': None}
+        def off_site(value):
+            return origin_of(value) not in allowed and bool(origin_of(value) or value.startswith('chrome-extension://'))
+        def cookies_gone():
+            # Gone only if the browser listed one before, at the load check or since.
+            listed = lists_sign_in_cookie(name, watched_login['url'], watched_login['cookies'])
+            if listed:
+                seen['cookies'] = True
+            return listed is False and seen['cookies']
+        gone = cookies_gone()
+        form = False
+        try:
+            if not off_site(url):
+                fields = cli(name, 'get', 'count', 'input[type=password]', capture=True, timeout=10).stdout
+                form = int(fields) > 0
+        except Exception:
+            pass  # The address and the cookies can still give a hint.
+        hint = [page_location(url), gone, form]
+        result = None
+        if not (off_site(url) or sign_in_page(url) or gone or form):
+            seen.update(last_good=url, cleared=None)
+        elif hint != seen['cleared'] or op in ('open', 'reload', 'back', 'forward'):
+            result = {'check': {'url': None, 'marker': None}, 'previous': False, 'cookiesGone': False}
+            tab = None
+            try:
+                import re
+                tabs = cli(name, 'tab', 'list', capture=True, timeout=10).stdout.decode('utf-8', 'replace')
+                current = re.search(r'^\s*\u2192\s*\[(t\d+)\]', tabs, re.M).group(1)
+                cli(name, 'tab', 'new', timeout=10)
+                tab = current
+                result['check'] = check_page(name, watched_login['url'], watched_login.get('marker'), allowed)
+                if result['check']['url']:
+                    seen['cleared'] = hint
+                    result['cookiesGone'] = cookies_gone()
+                    if result['check']['marker'] is None and seen['last_good']:
+                        # Without a marker a public check page proves nothing. A page
+                        # this login opened before and that now asks to sign in does.
+                        cli(name, 'open', seen['last_good'], timeout=30)
+                        landed = current_url(name)
+                        result['previous'] = off_site(landed) or sign_in_page(landed)
+            except Exception:
+                pass  # Keep what was established; a failed read proves nothing.
+            finally:
+                if tab:
+                    recheck_until = time.monotonic() + 20
+                    try:
+                        cli(name, 'tab', 'close', timeout=10)
+                        cli(name, 'tab', tab, timeout=10)
+                        if op == 'snapshot' and not off_site(url):
+                            # Tab commands drop every element ref, so the
+                            # snapshot taken before them is of no use.
+                            result['output'] = take_snapshot(name)
+                            if page_location(current_url(name)) != page_location(url):
+                                raise PageLost()
+                    except Exception:
+                        raise PageLost()
+        memory.write_text(json.dumps(seen))
+        return result
+    finally:
+        recheck_until = None
+
+def answer(result, url=None):
+    """Print the broker's one result, with the recheck of a watched login."""
+    verify = root / 'verify-required'
+    # After a takeover, wait until a snapshot has verified the page.
+    if watched_login and not (verify.exists() and verify.read_text() != 'blocked'):
+        try:
+            sign_in = recheck_login(session_name(sys.argv[3]), url)
+            if sign_in:
+                output = sign_in.pop('output', None)
+                if output is not None and result['ok']:
+                    result['output'] = output
+                result['signIn'] = sign_in
+        except PageLost:
+            result = {'ok': False, 'error': 'The page was lost while checking the sign-in. Open it again and take a fresh snapshot.'}
+        except Exception:
+            pass
+    print(json.dumps(result))
 
 def daemon_generation(name):
     sock = (root / 'sockets' / (name + '.sock')).lstat()
@@ -1067,62 +1255,30 @@ elif action == 'check-login':
     # path, never the query) and whether the identity marker appeared.
     validate()
     name = session_name(sys.argv[3])
-    url, marker = sys.argv[4], (sys.argv[5] if len(sys.argv) > 5 else '')
-    parse = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit
-    landed, found = None, None
+    url, marker, names = sys.argv[4], sys.argv[5], json.loads(sys.argv[6])
     policy = os.environ.get('HACKERAI_BROWSER_ALLOWED_ORIGINS')
-    def require_allowed(value):
-        if policy is not None and origin_of(value) not in allowed:
-            print(json.dumps({'blocked': True, 'url': None, 'marker': False}))
-            sys.exit(0)
+    allowed = None
     try:
         if policy is not None:
             gate = hold_gate()
             allowed = navigation_policy(name, json.loads(policy))
-            require_allowed(url)
-        try:
-            cli(name, 'open', url)
-        except subprocess.CalledProcessError:
-            if policy is not None:
-                # Offline Chrome error pages indicate a transport failure.
-                # A refusal document still indicates a blocked navigation.
-                failed_url = current_url(name)
-                if origin_of(failed_url) or failed_url.startswith('chrome-extension://'):
-                    require_allowed(failed_url)
-            raise
-        deadline = time.monotonic() + 5
-        while True:
-            before = current_url(name)
-            require_allowed(before)
-            parts = parse(before)
-            candidate_url = parts.scheme + '://' + parts.netloc + parts.path
-            if not marker:
-                landed = candidate_url
-                break
-            text = cli(name, 'get', 'text', 'body', capture=True, timeout=10).stdout.decode('utf-8', 'replace')
-            after = current_url(name)
-            require_allowed(after)
-            after_parts = parse(after)
-            after_url = after_parts.scheme + '://' + after_parts.netloc + after_parts.path
-            if after_url != candidate_url:
-                # Document navigated between reads; discard the split pair.
-                landed, found = None, None
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.5)
-                continue
-            landed = candidate_url
-            found = marker in text
-            if found or time.monotonic() >= deadline:
-                break
-            time.sleep(1)
+        result = check_page(name, url, marker, allowed)
+        if policy is not None:
+            # Before any action, so cookies lost at the first one are noticed.
+            listed = lists_sign_in_cookie(name, url, names)
+            login_memory(name).write_text(json.dumps({'cookies': bool(listed), 'last_good': None, 'cleared': None}))
     except Exception:
-        # Never pair an updated URL with a stale marker from an earlier poll.
-        landed, found = None, None
-    print(json.dumps({'url': landed, 'marker': found}))
+        result = {'url': None, 'marker': None}
+    print(json.dumps(result))
 elif action == 'close-login':
     validate()
-    cli(session_name(sys.argv[3]), 'close', timeout=15)
+    name = session_name(sys.argv[3])
+    cli(name, 'close', timeout=15)
+    # A takeover of this session can no longer be verified by a snapshot, and
+    # its marker would refuse every other session for the rest of the run.
+    active = root / 'active-session'
+    if active.is_file() and active.read_text().strip() == name:
+        (root / 'verify-required').unlink(missing_ok=True)
 elif action == 'get-url':
     validate()
     name = session_name(sys.argv[3])
@@ -1186,13 +1342,15 @@ elif action == 'broker-action':
         sys.exit(0)
     protect(name)
     set_active_session(name)
+    if op != 'close':
+        watched_login = spec.get('login')
     before_url = current_url(name)
     def blocked_page(url):
         # A blocked document has no admissible snapshot. Keep the guard and
         # only authorize a recovery operation on this same verified daemon.
         if resuming and op == 'snapshot' and daemon_generation(name) == resumed_daemon:
             verify.write_text('blocked')
-        print(json.dumps({'ok': False, 'blocked': True, 'blockedOrigin': origin_of(url)}))
+        answer({'ok': False, 'blocked': True, 'blockedOrigin': origin_of(url)}, url)
         sys.exit(0)
 
     safe_before = page_location(before_url) if origin_of(before_url) in allowed_origins else ''
@@ -1212,13 +1370,7 @@ elif action == 'broker-action':
         print(json.dumps({'ok': True, 'closed': True}))
         sys.exit(0)
     elif op == 'snapshot':
-        argv = ['snapshot']
-        if spec.get('interactive', True): argv.append('-i')
-        if spec.get('compact'): argv.append('-c')
-        if spec.get('full'): argv.append('--full')
-        if isinstance(spec.get('depth'), int): argv.extend(['-d', str(spec['depth'])])
-        if isinstance(spec.get('selector'), str) and spec['selector']: argv.extend(['-s', spec['selector']])
-        output = cli(name, *argv, capture=True, timeout=30).stdout.decode('utf-8', 'replace')
+        output = take_snapshot(name)
     elif op in ('click', 'dblclick', 'hover', 'focus', 'check', 'uncheck'):
         output = cli(name, op, str(spec['target']), capture=True, timeout=20).stdout.decode('utf-8', 'replace')
     elif op in ('fill','type','select'):
@@ -1268,7 +1420,7 @@ elif action == 'broker-action':
         else:
             # A recovery navigation succeeded. Inspect its new page before acting.
             verify.write_text('')
-    print(json.dumps({'ok': True, 'url': page_location(after_url), 'output': output}))
+    answer({'ok': True, 'url': page_location(after_url), 'output': output}, after_url)
 else:
     raise RuntimeError('Unknown browser session action')
 `;
@@ -1295,8 +1447,8 @@ export function browserSessionCommand(
 }
 
 /**
- * Worker-only saved login commands. Arguments are a session name, a check URL
- * and a marker, never a value: load-login reads its sealed state from the
+ * Worker-only saved login commands. Arguments are a session name, a check URL,
+ * a marker and sign-in cookie names, never a value: load-login reads its sealed state from the
  * HACKERAI_SAVED_LOGIN_STATE environment variable.
  */
 export function savedLoginCommand(
@@ -1304,11 +1456,15 @@ export function savedLoginCommand(
     "save-login" | "load-login" | "check-login" | "close-login" | "get-url",
   directory: string,
   sessionName: string,
-  check?: { url: string; marker?: string },
+  check?: { url: string; marker?: string; cookies?: string[] },
 ): string {
   const args = [BROWSER_SESSION_PROGRAM, action, directory, sessionName];
   if (action === "check-login" && check)
-    args.push(check.url, ...(check.marker ? [check.marker] : []));
+    args.push(
+      check.url,
+      check.marker ?? "",
+      JSON.stringify(check.cookies ?? []),
+    );
   return `python3 -c ${args.map(quote).join(" ")}`;
 }
 

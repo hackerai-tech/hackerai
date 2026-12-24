@@ -1,5 +1,9 @@
 export type SavedLoginCheckStatus = "verified" | "logged_out" | "unknown";
 
+/** Shared by every message about a saved login that is or may be signed out. */
+export const SIGNED_OUT_PAGE_RULE =
+  "Never report the signed-out page, or being asked to sign in, as a finding.";
+
 /** The check page: the check path (default "/") on the first origin. */
 export function savedLoginCheckUrl(
   origins: string[],

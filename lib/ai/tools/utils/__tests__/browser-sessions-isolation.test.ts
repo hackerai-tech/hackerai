@@ -81,6 +81,7 @@ import { encryptSavedLogin } from "@/lib/saved-logins/crypto";
 import { SavedLoginRun } from "@/lib/saved-logins/runtime";
 import { SavedLoginRedactor } from "@/lib/saved-logins/shared/redactor";
 import { ProtectedNavigationBlockedError } from "@/lib/saved-logins/shared/navigation-lock";
+import { phLogger } from "@/lib/posthog/server";
 import { e2bCostPerMs } from "../e2b-cost";
 import { createRunTemplateResolver } from "../e2b-template-build";
 import { CLOUD_WORKSPACE_SIZES } from "../e2b-workspace-size";
@@ -1240,6 +1241,257 @@ describe("lazy isolated browser sandbox runtime", () => {
     expect(owner.hasIsolatedSession()).toBe(true);
     await owner.cleanup();
     expect(created.map((vm) => vm.kill.mock.calls.length)).toEqual([1, 1]);
+  });
+
+  describe("a saved login that expires during the run", () => {
+    const ORIGIN = "https://app.example.test";
+    const PAGE = "Sign in to continue. Forgot password?";
+    const signedOutPage = { ok: true, url: ORIGIN + "/login", output: PAGE };
+    const onTarget = { url: ORIGIN + "/account", marker: null };
+
+    /** The worker's own runtime and tool; only the VM and backend are fake. */
+    async function signedIn(row: { marker?: string; storage?: boolean } = {}) {
+      process.env.SAVED_LOGIN_KEYS = JSON.stringify({
+        active: "k1",
+        keys: { k1: "07".repeat(32) },
+      });
+      let reply: object = { ok: true, url: ORIGIN + "/account", output: "Hi" };
+      const payloads: Record<string, unknown>[] = [];
+      const vm = makeFakeSandbox("saved-vm", async (command, options) => {
+        if (command.includes("' 'check-login' '"))
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ...onTarget,
+              marker: row.marker ? true : null,
+            }),
+          };
+        if (!command.includes("' 'broker-action' '"))
+          return { exitCode: 0, stdout: "" };
+        payloads.push(
+          JSON.parse(options!.envs!.HACKERAI_BROWSER_BROKER_ACTION),
+        );
+        return { exitCode: 0, stdout: JSON.stringify(reply) };
+      });
+      const owner = isolatedOwner(vm);
+      const statuses: unknown[] = [];
+      const state = {
+        ...STATE,
+        origins: row.storage
+          ? [
+              {
+                origin: ORIGIN,
+                localStorage: [{ name: "token", value: VALUE }],
+                sessionStorage: [],
+              },
+            ]
+          : [],
+      };
+      const run = new SavedLoginRun<AnySandbox>(
+        { userId: "user_1", serviceKey: "key", savedLoginIds: ["a"] },
+        () =>
+          ({
+            query: async () => ({
+              _id: "a",
+              user_id: "user_1",
+              scope: "personal",
+              name: "admin",
+              account_role: "admin",
+              origins: [ORIGIN],
+              check_path: "/account",
+              ...(row.marker && { identity_marker: row.marker }),
+              status: "unknown",
+              updated_at: 777,
+              envelope: encryptSavedLogin(
+                { userId: "user_1", name: "admin", origins: [ORIGIN] },
+                JSON.stringify(state),
+              ),
+            }),
+            mutation: async (_ref: never, args: unknown) => {
+              statuses.push(args);
+              return null;
+            },
+          }) as never,
+      );
+      await run.load(owner, vm);
+      const tool = createProtectedBrowser(owner);
+      jest.mocked(phLogger.event).mockClear();
+      return {
+        owner,
+        vm,
+        payloads,
+        statuses,
+        answer: (value: object) => (reply = value),
+        act: (input: object) =>
+          (tool.execute as (input: object, options: object) => Promise<any>)(
+            input,
+            { toolCallId: "t", messages: [] },
+          ),
+        closes: () =>
+          vm.commands.run.mock.calls.filter(([command]) =>
+            command.includes("' 'close-login' '"),
+          ).length,
+      };
+    }
+    const reload = { action: "reload", session: "saved-admin" };
+
+    it.each([
+      [
+        "its check page now redirects to sign in",
+        {},
+        {
+          ...signedOutPage,
+          signIn: { check: { url: ORIGIN + "/login", marker: null } },
+        },
+      ],
+      [
+        "its check page no longer shows the account",
+        { marker: "Signed in" },
+        { ...signedOutPage, signIn: { check: { ...onTarget, marker: false } } },
+      ],
+      [
+        "its check page now leaves for a sign-in service",
+        {},
+        {
+          ok: false,
+          blocked: true,
+          blockedOrigin: "https://id.example.net",
+          signIn: { check: { blocked: true, url: null, marker: false } },
+        },
+      ],
+      [
+        "the last good page now redirects to sign in",
+        {},
+        { ...signedOutPage, signIn: { check: onTarget, previous: true } },
+      ],
+      [
+        "the site removed every sign-in cookie",
+        {},
+        { ...signedOutPage, signIn: { check: onTarget, cookiesGone: true } },
+      ],
+    ])("stops the Agent when %s", async (_case, row, reply) => {
+      const s = await signedIn(row);
+      s.answer(reply);
+      const result = await s.act(reload);
+      expect(result).toEqual({
+        ok: false,
+        session: "saved-admin",
+        loginExpired: true,
+        error: expect.stringMatching(
+          /ask the user to sign in again.*never report.*finding/is,
+        ),
+      });
+      expect(s.statuses.at(-1)).toMatchObject({
+        savedLoginId: "a",
+        status: "logged_out",
+        expectedUpdatedAt: 777,
+      });
+      expect(s.statuses).toHaveLength(2);
+      expect(jest.mocked(phLogger.event).mock.calls).toEqual([
+        ["saved_login_expired", { userId: "user_1" }],
+      ]);
+      expect(s.closes()).toBe(1);
+      expect(s.owner.listProtectedSessions()).toEqual([]);
+      // Nothing reaches the browser through the ended session again.
+      const commands = s.vm.commands.run.mock.calls.length;
+      await expect(
+        s.act({ action: "snapshot", session: "saved-admin" }),
+      ).resolves.toEqual(result);
+      expect(s.vm.commands.run.mock.calls).toHaveLength(commands);
+      await s.owner.cleanup();
+    });
+
+    it("ends it once when two actions notice together, even if it cannot be closed", async () => {
+      const s = await signedIn();
+      s.answer({
+        ...signedOutPage,
+        signIn: { check: onTarget, previous: true },
+      });
+      const run = s.vm.commands.run.getMockImplementation()!;
+      s.vm.commands.run.mockImplementation(async (command, options) => {
+        if (command.includes("' 'close-login' '")) throw new Error("gone");
+        return run(command, options);
+      });
+      const results = await Promise.all([s.act(reload), s.act(reload)]);
+      for (const result of results)
+        expect(result).toMatchObject({ ok: false, loginExpired: true });
+      expect(JSON.stringify(results)).not.toContain(PAGE);
+      expect(s.statuses).toHaveLength(2);
+      expect(s.owner.listProtectedSessions()).toEqual([]);
+      await s.owner.cleanup();
+    });
+
+    it.each([
+      ["a page refuses the account", {}, undefined],
+      [
+        "its marker still shows",
+        { marker: "Signed in" },
+        { check: { ...onTarget, marker: true }, cookiesGone: true },
+      ],
+    ])("keeps the login when %s", async (_case, row, signIn) => {
+      const s = await signedIn(row);
+      s.answer({ ok: true, url: ORIGIN + "/admin", output: "403", signIn });
+      await expect(
+        s.act({
+          action: "open",
+          session: "saved-admin",
+          url: ORIGIN + "/admin",
+        }),
+      ).resolves.toEqual({
+        ok: true,
+        session: "saved-admin",
+        url: ORIGIN + "/admin",
+        output: "403",
+      });
+      expect(s.statuses).toHaveLength(1);
+      expect(s.closes()).toBe(0);
+      expect(s.owner.listProtectedSessions()).toHaveLength(1);
+      await s.owner.cleanup();
+    });
+
+    it.each([
+      ["the check page is public", {}, { check: onTarget }],
+      [
+        "it can also sign in from storage",
+        { storage: true },
+        { check: onTarget, cookiesGone: true },
+      ],
+      [
+        "the check failed",
+        {},
+        { check: { url: null, marker: null }, cookiesGone: true },
+      ],
+    ])("only warns when %s", async (_case, row, signIn) => {
+      const s = await signedIn(row);
+      s.answer({ ...signedOutPage, signIn });
+      await expect(s.act(reload)).resolves.toEqual({
+        ...signedOutPage,
+        session: "saved-admin",
+        notice: expect.stringMatching(/never report.*signed-out page/is),
+      });
+      expect(s.statuses).toHaveLength(1);
+      expect(s.closes()).toBe(0);
+      await s.owner.cleanup();
+    });
+
+    it("watches only loaded logins, never the page where the user signs in", async () => {
+      const s = await signedIn({ marker: "Signed in" });
+      await s.act(reload);
+      s.answer(signedOutPage);
+      const started = await s.act({
+        action: "start_sign_in",
+        url: ORIGIN + "/login",
+      });
+      await expect(
+        s.act({ action: "snapshot", session: started.sessionName }),
+      ).resolves.toEqual({ ...signedOutPage, session: "sign-in" });
+      expect(s.payloads.map((payload) => payload.login)).toEqual([
+        { url: ORIGIN + "/account", marker: "Signed in", cookies: ["sid"] },
+        undefined,
+        undefined,
+      ]);
+      await s.owner.cleanup();
+    });
   });
 
   it("does not offer page images in protected sessions", () => {
