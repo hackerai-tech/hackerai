@@ -3,6 +3,7 @@ import { buildProviderOptions } from "@/lib/api/chat-stream-helpers";
 import type { SelectedModel, SubscriptionTier } from "@/types";
 import {
   SUBAGENT_RESULT_DEADLINE_SECONDS,
+  SUBAGENT_STEP_REMINDER_REMAINING,
   type SubagentProfile,
 } from "./contracts";
 
@@ -33,6 +34,26 @@ export function buildSubagentProviderOptions({
       requestedModelSlug,
     }),
   });
+}
+
+/** Runs usually exhaust their steps long before the time deadline above. */
+export function getSubagentStepReminder({
+  profile,
+  remainingSteps,
+  stepReminderSent,
+}: {
+  profile: SubagentProfile;
+  remainingSteps: number;
+  stepReminderSent: boolean;
+}): string | undefined {
+  if (stepReminderSent || remainingSteps > SUBAGENT_STEP_REMINDER_REMAINING) {
+    return undefined;
+  }
+  return `Exploration steps remaining, including this one: ${remainingSteps}. Finish the check in progress, then submit the best supported structured result. Use ${
+    profile === "security_validation"
+      ? "an inconclusive verdict"
+      : "a partial or blocked status"
+  } when the work is incomplete.`;
 }
 
 export function getSubagentDeadlineReminder({

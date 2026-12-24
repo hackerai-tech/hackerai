@@ -1,3 +1,5 @@
+import { NoObjectGeneratedError } from "ai";
+import type { ZodError } from "zod";
 import {
   SUBAGENT_MAX_RESULT_RECOVERIES,
   SUBAGENT_MAX_RESULT_RECOVERY_FAILURE_RETRIES,
@@ -89,6 +91,7 @@ const ALLOWED_RECOVERY_ERROR_NAMES = new Set([
   "AI_NoOutputGeneratedError",
   "AI_RetryError",
   "AI_TypeValidationError",
+  "SubagentResultRejectedError",
   "AbortError",
   "TimeoutError",
 ]);
@@ -212,8 +215,55 @@ export const buildMissingSubagentResultRecoveryMessage = (
   finalResultToolName = "submit_validation_result",
 ): string =>
   finalResultToolName === "submit_validation_result"
-    ? "You ended the validation without submitting its structured result. Do not repeat completed checks. Use the evidence already gathered, resolve any remaining uncertainty briefly, and call submit_validation_result exactly once. A confirmed result must include at least one reproduction step and one evidence reference. Do not answer with a prose-only conclusion."
-    : `You ended the task without submitting its structured result. Do not repeat completed work. Use the evidence already gathered, state any limitations, and call ${finalResultToolName} exactly once. Do not answer with a prose-only conclusion.`;
+    ? "You ended the validation without an accepted structured result. No tools are available for this request. Do not repeat completed checks. Respond only with the final JSON result matching the provided schema, based on the evidence already gathered. A confirmed result must include at least one reproduction step and one evidence reference. Cite only files you know were saved. Do not answer with a prose-only conclusion."
+    : "You ended the task without an accepted structured result. No tools are available for this request. Do not repeat completed work. Respond only with the final JSON result matching the provided schema, based on the evidence already gathered. State any limitations and cite only files you know were saved. Do not answer with a prose-only conclusion.";
+
+/** A well-formed recovery result that the server refused for a fixable reason. */
+export class SubagentResultRejectedError extends Error {
+  override name = "SubagentResultRejectedError";
+}
+
+/** Tell the one bounded retry what was wrong; provider failures need no note. */
+export const buildSubagentResultRetryMessage = (
+  error: unknown,
+): string | undefined => {
+  if (error instanceof SubagentResultRejectedError) {
+    return `The structured result was not accepted: ${error.message} No tools are available, so remove any reference you cannot correct. Respond again with only the corrected JSON result.`;
+  }
+  let cause = error;
+  for (let depth = 0; depth < 4 && cause; depth += 1) {
+    const issues = (cause as Partial<ZodError>).issues;
+    if (Array.isArray(issues)) {
+      const problems = issues
+        .slice(0, 8)
+        .map(({ path, message }) => `${path.join(".") || "result"}: ${message}`)
+        .join("; ");
+      return `The structured result was not accepted: ${problems}. Respond again with only the corrected JSON result.`;
+    }
+    cause = (cause as { cause?: unknown }).cause;
+  }
+  return NoObjectGeneratedError.isInstance(error)
+    ? "The structured result was not valid JSON. Respond again with only one shorter, complete JSON result matching the provided schema."
+    : undefined;
+};
+
+/**
+ * End a generation on its final submission, except after a first rejection the
+ * child can correct while it still has its tools.
+ */
+export const shouldStopAfterResultSubmission = (
+  steps: ReadonlyArray<{ toolCalls: ReadonlyArray<{ toolName: string }> }>,
+  finalResultToolName: string,
+  submissionClosed: boolean,
+): boolean => {
+  const submitted = (step: (typeof steps)[number] | undefined) =>
+    step?.toolCalls.some(({ toolName }) => toolName === finalResultToolName) ??
+    false;
+  return (
+    submitted(steps.at(-1)) &&
+    (submissionClosed || steps.filter(submitted).length > 1)
+  );
+};
 
 export const pipeSubagentUiMessageStream = async <T>(
   stream: ReadableStream<T>,

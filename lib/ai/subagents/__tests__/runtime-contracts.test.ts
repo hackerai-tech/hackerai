@@ -353,6 +353,7 @@ describe("security validation subagent runtime contracts", () => {
     expect(child).toContain("persistAssistantMessages");
     expect(child).toContain("recordSubagentRecovery");
     expect(child).toContain("hasToolCall(profile.finalResultTool.name)");
+    expect(child).toContain("shouldStopAfterResultSubmission(");
     expect(tools).toContain("failUnattachedSubagent");
     expect(tools).toContain('failureCode: "child_trigger_failed"');
     expect(child).toContain("pipeSubagentUiMessageStream");
@@ -468,7 +469,7 @@ describe("security validation subagent runtime contracts", () => {
       structured_stream:
         /generationWaitPhase = "structured_stream";\s*await generation\.consumeStream\(\);/,
       structured_output:
-        /generationWaitPhase = "structured_output";\s*const recoveredResult = await generation\.output;/,
+        /generationWaitPhase = "structured_output";\s*const recoveredResult = submission[\s\S]{0,120}?: await generation\.output;/,
       ui_stream:
         /generationWaitPhase = "ui_stream";\s*try \{\s*await pipeSubagentUiMessageStream\(/,
       response:

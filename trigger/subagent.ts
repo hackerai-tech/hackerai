@@ -11,6 +11,10 @@ import {
 } from "@/lib/ai/subagents/context";
 import { formatToolStreamError } from "@/lib/chat/tool-stream-error";
 import {
+  addPartialResultLimitations,
+  buildPartialSubagentResult,
+} from "@/lib/ai/subagents/partial-result";
+import {
   verifyResultEvidence,
   evidenceWarningText,
   type CheckedSubagentResult,
@@ -26,6 +30,7 @@ import {
 import {
   convertToModelMessages,
   createUIMessageStream,
+  NoObjectGeneratedError,
   Output,
   hasToolCall,
   stepCountIs,
@@ -83,6 +88,7 @@ import {
 } from "@/lib/ai/subagents/contracts";
 import {
   buildMissingSubagentResultRecoveryMessage,
+  buildSubagentResultRetryMessage,
   canRecoverMissingSubagentResult,
   canStartSubagentResultRecoveryGeneration,
   getSubagentExplorationStepLimit,
@@ -92,6 +98,8 @@ import {
   isTransientProviderCategory,
   pipeSubagentUiMessageStream,
   shouldStartSubagentResultRecovery,
+  shouldStopAfterResultSubmission,
+  SubagentResultRejectedError,
   type SubagentRecoveryErrorDiagnostics,
 } from "@/lib/ai/subagents/runtime-recovery";
 import {
@@ -102,6 +110,7 @@ import { isAgentPermissionMode, type AgentPermissionMode } from "@/types/chat";
 import {
   buildSubagentProviderOptions,
   getSubagentDeadlineReminder,
+  getSubagentStepReminder,
 } from "@/lib/ai/subagents/request-options";
 import {
   resolveSubagentModelForImageToolResults,
@@ -320,6 +329,7 @@ const captureCompletion = (
   durationMs: number,
   resultRecoveryCount: number,
   resultSubmissionCount: number,
+  partialResult: boolean,
 ) => {
   const base = {
     userId: row.user_id,
@@ -338,6 +348,7 @@ const captureCompletion = (
     costDollars,
     resultRecoveryCount,
     resultSubmissionCount,
+    ...(partialResult ? { outcome: "partial_result" } : {}),
   };
   captureSubagentLifecycleEvent("subagent_completed", {
     ...base,
@@ -690,15 +701,20 @@ export const subagentTask = task({
     let runtimeFailureStage: string | undefined;
     let runtimeStage = "authorization";
     let deadlineReminderSent = false;
+    let stepReminderSent = false;
     let providerRetriesUsed = 0;
     let resultRecoveriesUsed = 0;
     let resultRecoveryGenerationAttempts = 0;
     let resultRecoveryRetriesUsed = 0;
     let resultSubmissionAttempts = 0;
+    let partialResultReturned = false;
+    // Final submissions and concluding text, kept in case none is accepted.
+    const finalAnswers: unknown[] = [];
     let generationAttempt = 0;
     let lastRecoveryErrorDiagnostics:
       SubagentRecoveryErrorDiagnostics | undefined;
     let deferredForParentUpdate = false;
+    let submissionsRefused = false;
     let extraUsageConfig:
       Awaited<ReturnType<typeof buildExtraUsageConfig>> | undefined;
     let rateLimitInfo: Awaited<ReturnType<typeof checkSubagentBillingCapacity>>;
@@ -1103,6 +1119,7 @@ export const subagentTask = task({
                 };
               }
               if (finalizing !== "updated") {
+                submissionsRefused = true;
                 return {
                   accepted: false,
                   error: "This subagent is no longer accepting results.",
@@ -1123,6 +1140,79 @@ export const subagentTask = task({
                     ? { task_status: parsed.task_status }
                     : {}),
               };
+            };
+            // Last resort once recovery is spent: hand over the unaccepted
+            // answer, marked partial, without another model request.
+            const acceptPartialResult = async () => {
+              const partial = await buildPartialSubagentResult({
+                profile: row.profile,
+                answers: finalAnswers,
+                maxBytes: profile.finalResultTool.maxBytes,
+              });
+              if (!partial) return;
+              runtimeStage = "evidence_verification";
+              const evidence = await verifySubagentResultAfterHandoff({
+                verify: () =>
+                  verifyResultEvidence({
+                    result: partial,
+                    sandbox,
+                    expectedSandboxIdentity: row.sandbox_identity,
+                    signal: activeAbort.signal,
+                    authorize: assertRuntimeAuthorized,
+                    dropRejected: true,
+                  }),
+                getNotes: getBrowserHandoffNotes,
+                waitForControl: waitForBrowserHandoff,
+                signal: activeAbort.signal,
+                modelNoteIds: modelHandoffNoteIds,
+              });
+              if (!evidence.accepted) return;
+              const gaps: string[] = [];
+              if (evidence.dropped_refs) {
+                gaps.push(
+                  `Evidence references dropped as missing or unreadable: ${evidence.dropped_refs.join(", ")}`,
+                );
+              }
+              runtimeStage = "result_finalization";
+              const finalizing = await observeFinalization(
+                "result_submission",
+                false,
+                () =>
+                  markSubagentFinalizing(
+                    row.subagent_id,
+                    ctx.run.id,
+                    modelHandoffNoteIds,
+                  ),
+              );
+              if (finalizing === "pending_messages") {
+                gaps.push("A late parent update was not taken into account.");
+              } else if (finalizing !== "updated") {
+                return;
+              }
+              resultValue = addPartialResultLimitations(
+                evidence.result,
+                gaps,
+                profile.finalResultTool.maxBytes,
+              );
+              partialResultReturned = true;
+              triggerLogger.warn("[subagent] partial result returned", {
+                event: "subagent_partial_result_returned",
+                service: "hackerai-subagent",
+                environment:
+                  process.env.TRIGGER_ENV ?? process.env.NODE_ENV ?? "unknown",
+                subagent_id: row.subagent_id,
+                parent_trigger_run_id: row.parent_trigger_run_id,
+                trigger_run_id: ctx.run.id,
+                recovered_failure_code:
+                  runtimeFailureCode ?? "structured_result_missing",
+                model: activeModelName,
+                step_count: stepCount,
+                result_submission_count: resultSubmissionAttempts,
+                dropped_evidence_ref_count: evidence.dropped_refs?.length ?? 0,
+              });
+              runtimeFailure = undefined;
+              runtimeFailureCode = undefined;
+              runtimeFailureStage = undefined;
             };
             const submitResult = tool({
               description: profile.finalResultTool.description,
@@ -1752,7 +1842,16 @@ export const subagentTask = task({
                     })
                   : undefined,
                 stopWhen: [
-                  hasToolCall(profile.finalResultTool.name),
+                  structuredResultRecovery
+                    ? hasToolCall(profile.finalResultTool.name)
+                    : ({ steps }) =>
+                        shouldStopAfterResultSubmission(
+                          steps,
+                          profile.finalResultTool.name,
+                          Boolean(resultValue) ||
+                            deferredForParentUpdate ||
+                            submissionsRefused,
+                        ),
                   stepCountIs(attemptStepLimit),
                 ],
                 maxOutputTokens: profile.maxOutputTokens,
@@ -1803,6 +1902,21 @@ export const subagentTask = task({
                         step_count: stepCount,
                       },
                     );
+                  }
+                  const stepReminder = structuredResultRecovery
+                    ? undefined
+                    : getSubagentStepReminder({
+                        profile: row.profile,
+                        remainingSteps: attemptStepLimit - steps.length,
+                        stepReminderSent,
+                      });
+                  if (stepReminder) {
+                    stepReminderSent = true;
+                    modelContext.inject({
+                      role: "user",
+                      content: stepReminder,
+                    });
+                    metadata.set("stepReminderSent", true);
                   }
                   const pendingUpdates = await consumePendingSubagentMessages({
                     subagentId: row.subagent_id,
@@ -1940,8 +2054,19 @@ export const subagentTask = task({
                   if (!resultValue && !activeAbort.signal.aborted)
                     await waitForBrowserHandoff(activeAbort.signal);
                 },
-                onStepFinish: async ({ usage, response, providerMetadata }) => {
+                onStepFinish: async ({
+                  usage,
+                  response,
+                  providerMetadata,
+                  text,
+                  toolCalls,
+                }) => {
                   stepCount += 1;
+                  const submission = toolCalls.find(
+                    ({ toolName }) => toolName === profile.finalResultTool.name,
+                  );
+                  if (submission) finalAnswers.push(submission.input);
+                  else if (toolCalls.length === 0) finalAnswers.push(text);
                   attemptResponseModel = response?.modelId ?? activeModelName;
                   responseModel = attemptResponseModel;
                   const index = usage
@@ -1980,10 +2105,25 @@ export const subagentTask = task({
                 try {
                   generationWaitPhase = "structured_stream";
                   await generation.consumeStream();
+                  // The history is full of tool calls, so a model may still
+                  // answer through the submission tool it is not offered.
+                  const submission = (await generation.toolCalls).find(
+                    ({ toolName }) => toolName === profile.finalResultTool.name,
+                  );
                   generationWaitPhase = "structured_output";
-                  const recoveredResult = await generation.output;
+                  const recoveredResult = submission
+                    ? profile.finalResultTool.schema.parse(submission.input)
+                    : await generation.output;
                   if (recoveredResult) {
-                    await acceptResult(recoveredResult);
+                    const acceptance = await acceptResult(recoveredResult);
+                    // Spend the one retry on a refusal the child can correct.
+                    if (
+                      "error" in acceptance &&
+                      !deferredForParentUpdate &&
+                      !submissionsRefused
+                    ) {
+                      throw new SubagentResultRejectedError(acceptance.error);
+                    }
                   }
                   if (resultValue) {
                     freeMonthlyCostLimitExceeded = false;
@@ -1991,6 +2131,14 @@ export const subagentTask = task({
                   }
                 } catch (error) {
                   attemptError ??= error;
+                  // A step that also called a tool was not kept as an answer.
+                  if (
+                    NoObjectGeneratedError.isInstance(error) &&
+                    error.text &&
+                    !finalAnswers.includes(error.text)
+                  ) {
+                    finalAnswers.push(error.text);
+                  }
                 }
               } else {
                 const attemptStream = generation.toUIMessageStream({
@@ -2086,6 +2234,14 @@ export const subagentTask = task({
                   }
                   if (recoveryRetry.shouldRetry) {
                     resultRecoveryRetriesUsed += 1;
+                    const retryMessage =
+                      buildSubagentResultRetryMessage(attemptError);
+                    if (retryMessage) {
+                      modelContext.appendInstruction({
+                        role: "user",
+                        content: retryMessage,
+                      });
+                    }
                     metadata.set(
                       "resultRecoveryRetryCount",
                       resultRecoveryRetriesUsed,
@@ -2195,6 +2351,31 @@ export const subagentTask = task({
               if (!(await beginStructuredResultRecovery("missing_result"))) {
                 break;
               }
+            }
+            if (
+              !resultValue &&
+              !activeAbort.signal.aborted &&
+              !spendCapExceeded &&
+              !freeMonthlyCostLimitExceeded &&
+              !freeMonthlyAccountingFailed &&
+              !submissionsRefused &&
+              (!runtimeFailure ||
+                runtimeFailureCode === "structured_result_recovery_exhausted")
+            ) {
+              // A failed handover keeps the original failure.
+              await acceptPartialResult().catch((error) => {
+                const diagnostics = getSubagentRecoveryErrorDiagnostics(error);
+                triggerLogger.warn("[subagent] partial result failed", {
+                  event: "subagent_partial_result_failed",
+                  service: "hackerai-subagent",
+                  subagent_id: row.subagent_id,
+                  parent_trigger_run_id: row.parent_trigger_run_id,
+                  trigger_run_id: ctx.run.id,
+                  failure_stage: runtimeStage,
+                  error_category: diagnostics.category,
+                  error_name: diagnostics.errorName,
+                });
+              });
             }
             const warningText = resultValue && evidenceWarningText(resultValue);
             if (warningText) {
@@ -2399,6 +2580,7 @@ export const subagentTask = task({
             result_recovery_retry_count: resultRecoveryRetriesUsed,
             result_submission_count: resultSubmissionAttempts,
             deadline_reminder_sent: deadlineReminderSent,
+            step_reminder_sent: stepReminderSent,
           });
         }
         metadata
@@ -2455,6 +2637,7 @@ export const subagentTask = task({
         Date.now() - startedAt,
         resultRecoveriesUsed,
         resultSubmissionAttempts,
+        partialResultReturned,
       );
       return { subagentId: row.subagent_id, status: "completed" };
     } catch (error) {

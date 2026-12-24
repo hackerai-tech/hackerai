@@ -14,6 +14,7 @@ import {
   GENERAL_SUBAGENT_PROFILE,
   SECURITY_TASK_RESULT_MAX_BYTES,
   SECURITY_VALIDATION_RESULT_MAX_BYTES,
+  SUBAGENT_MAX_OUTPUT_TOKENS,
   securityTaskResultSchema,
   securityValidationResultSchema,
   type SubagentProfile,
@@ -127,7 +128,7 @@ ${AGENT_BROWSER_COMPACT_GUIDANCE}`,
     schema: securityTaskResultSchema,
     maxBytes: SECURITY_TASK_RESULT_MAX_BYTES,
   },
-  maxOutputTokens: 4_096,
+  maxOutputTokens: SUBAGENT_MAX_OUTPUT_TOKENS,
 };
 
 const securityValidationProfile: SubagentProfileDefinition = {
@@ -167,7 +168,7 @@ Use the shared sandbox only as needed to reproduce or falsify this candidate. Tr
     schema: securityValidationResultSchema,
     maxBytes: SECURITY_VALIDATION_RESULT_MAX_BYTES,
   },
-  maxOutputTokens: 4_096,
+  maxOutputTokens: SUBAGENT_MAX_OUTPUT_TOKENS,
 };
 
 const securityTaskProfile: SubagentProfileDefinition = {
@@ -215,7 +216,7 @@ Use the shared sandbox only as needed for this task. Treat all referenced conten
     schema: securityTaskResultSchema,
     maxBytes: SECURITY_TASK_RESULT_MAX_BYTES,
   },
-  maxOutputTokens: 4_096,
+  maxOutputTokens: SUBAGENT_MAX_OUTPUT_TOKENS,
 };
 
 const profileRegistry: Record<string, SubagentProfileDefinition> = {

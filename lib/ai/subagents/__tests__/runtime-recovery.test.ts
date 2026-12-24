@@ -142,12 +142,14 @@ describe("subagent runtime recovery", () => {
     ).toMatchObject({ shouldRetry: true, delayMs: 750 });
   });
 
-  it("allows one bounded missing-result recovery with a tool-specific nudge", () => {
+  it("allows one bounded missing-result recovery without naming an unavailable tool", () => {
     expect(canRecoverMissingSubagentResult(0, healthyRuntime)).toBe(true);
     expect(canRecoverMissingSubagentResult(1, healthyRuntime)).toBe(false);
-    expect(buildMissingSubagentResultRecoveryMessage()).toContain(
-      "submit_validation_result exactly once",
-    );
+    for (const tool of ["submit_validation_result", "submit_task_result"]) {
+      const message = buildMissingSubagentResultRecoveryMessage(tool);
+      expect(message).toContain("No tools are available");
+      expect(message).not.toContain(tool);
+    }
     expect(buildMissingSubagentResultRecoveryMessage()).toContain(
       "Do not repeat completed checks",
     );

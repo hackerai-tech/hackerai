@@ -24,6 +24,10 @@ export const SUBAGENT_MAX_DURATION_SECONDS = 17 * 60;
 export const SUBAGENT_MAX_QUEUE_SECONDS = 5 * 60;
 export const SUBAGENT_WATCHDOG_GRACE_SECONDS = 60;
 export const SUBAGENT_MAX_STEPS = 50;
+/** Shared by reasoning and the answer; result size has its own byte limits. */
+export const SUBAGENT_MAX_OUTPUT_TOKENS = 16_384;
+/** Exploration steps left when the child is told to wrap up. */
+export const SUBAGENT_STEP_REMINDER_REMAINING = 3;
 export const SUBAGENT_MAX_PROVIDER_RECOVERY_RETRIES = 2;
 export const SUBAGENT_MAX_RESULT_RECOVERIES = 1;
 export const SUBAGENT_MAX_RESULT_RECOVERY_FAILURE_RETRIES = 1;
