@@ -752,6 +752,12 @@ export type UnsignedAgentToolApprovalInputRecord = Omit<
 export interface ToolContext {
   browserSessions?: import("@/lib/ai/tools/utils/browser-sessions").BrowserSessions;
   sandboxManager: SandboxManager;
+  /**
+   * Resolves once no wait for the user is pending, during which the cloud
+   * sandbox is left to pause. Rejects once the run has ended. Background work
+   * awaits it before contacting the sandbox, which would wake it.
+   */
+  whenNoHumanWait?: () => Promise<void>;
   writer: UIMessageStreamWriter;
   userLocation: Geo;
   todoManager: TodoManager;

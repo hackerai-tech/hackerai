@@ -295,13 +295,20 @@ describe("scheduled Agent run start", () => {
   });
 
   it("marks the run failed when Trigger never accepted it", async () => {
-    mockTrigger.mockRejectedValue(new Error("trigger down"));
+    jest.useFakeTimers();
+    try {
+      mockTrigger.mockRejectedValue(new Error("trigger down"));
+      const pending = start();
+      const expectation = expect(pending).rejects.toThrow("trigger down");
+      await jest.runAllTimersAsync();
+      await expectation;
 
-    await expect(start()).rejects.toThrow("trigger down");
-
-    expect(mockFinalize).not.toHaveBeenCalled();
-    expect(settled()).toEqual(["failed"]);
-  }, 10_000);
+      expect(mockFinalize).not.toHaveBeenCalled();
+      expect(settled()).toEqual(["failed"]);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
   describe("current usage", () => {
     it.each(["scheduled", "manual"] as const)(

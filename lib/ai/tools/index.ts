@@ -220,6 +220,7 @@ export const createTools = (
   // example the turn-start background inventory) must not keep a lease alive.
   let runLeaseClosed = false;
   let suspendedE2BLeaseWaitCount = 0;
+  const humanWaitListeners = new Set<() => void>();
   let pendingHeartbeatStop: Promise<void> | null = null;
   let currentModelName = modelName;
   let sandboxOperationQueue: Promise<void> = Promise.resolve();
@@ -257,6 +258,17 @@ export const createTools = (
     environment: runtimePolicy.environment,
     runKind:
       runtimePolicy.chargeSandboxRuntime === false ? "subagent" : "parent",
+  };
+
+  const settleHumanWaits = () => {
+    const listeners = Array.from(humanWaitListeners);
+    humanWaitListeners.clear();
+    for (const listener of listeners) listener();
+  };
+  const whenNoHumanWait = async (): Promise<void> => {
+    while (suspendedE2BLeaseWaitCount > 0 && !runLeaseClosed)
+      await new Promise<void>((resolve) => humanWaitListeners.add(resolve));
+    if (runLeaseClosed) throw new Error("This run has ended");
   };
 
   const trackSandboxUsage = (newSandbox: AnySandbox) => {
@@ -398,6 +410,10 @@ export const createTools = (
   const savedLoginOutput = savedLogins
     ? guardSavedLoginOutput(writer, savedLogins.redactor)
     : undefined;
+  if (savedLogins)
+    browserSessions?.setSessionValuesHandler((values) =>
+      savedLogins.redactor.add(values),
+    );
   if (
     savedLogins &&
     browserSessions &&
@@ -408,6 +424,7 @@ export const createTools = (
     );
   }
   const context: ToolContext = {
+    whenNoHumanWait,
     browserSessions,
     sandboxManager,
     writer: savedLoginOutput?.writer ?? writer,
@@ -739,6 +756,7 @@ export const createTools = (
   const stopE2BSandboxRunLeaseHeartbeat = async (): Promise<void> => {
     runLeaseClosed = true;
     suspendedE2BLeaseWaitCount = 0;
+    settleHumanWaits();
     await stopHeartbeat();
   };
 
@@ -759,6 +777,7 @@ export const createTools = (
     if (suspendedE2BLeaseWaitCount > 0) {
       suspendedE2BLeaseWaitCount -= 1;
     }
+    if (suspendedE2BLeaseWaitCount === 0) settleHumanWaits();
     if (
       suspendedE2BLeaseWaitCount === 0 &&
       !runLeaseClosed &&

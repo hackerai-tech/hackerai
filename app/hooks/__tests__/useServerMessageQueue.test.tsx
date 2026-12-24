@@ -51,7 +51,24 @@ jest.mock("convex/values", () => ({
   },
 }));
 jest.mock("sonner", () => ({ toast: { error: jest.fn() } }));
+// Real consent and account scopes; only the capture itself is replaced.
+const mockCapture = jest.fn<boolean, [Record<string, unknown>]>();
+let mockScopeReadFails = false;
+jest.mock("@/lib/analytics/client", () => {
+  const actual = jest.requireActual("@/lib/analytics/client");
+  return {
+    ...actual,
+    captureQueuedAuthenticatedEvent: (event: Record<string, unknown>) =>
+      mockCapture(event),
+    getPermittedAnalyticsScope: () => {
+      if (mockScopeReadFails) throw new Error("analytics unavailable");
+      return actual.getPermittedAnalyticsScope();
+    },
+  };
+});
 
+const { setAuthenticatedAnalyticsUserId } =
+  require("@/lib/analytics/client") as typeof import("@/lib/analytics/client");
 const { useServerMessageQueue, markQueuedHere } =
   require("../useServerMessageQueue") as typeof import("../useServerMessageQueue");
 const { ConvexError } = require("convex/values") as {
@@ -841,6 +858,200 @@ describe("useServerMessageQueue", () => {
       jest.useRealTimers();
     }
   });
+
+  describe("store diagnostics", () => {
+    const ID = "3f2b8c1e-5d4a-4b6f-9a7c-0e1d2c3b4a59";
+    const denied = () =>
+      new ConvexError({ code: "ACCESS_DENIED", message: "Chat not found" });
+    const event = (outcome: string, attempt: number) => ({
+      event: "queued_follow_up_store_diagnostic",
+      properties: {
+        queued_follow_up_store_diagnostic_version: 1,
+        outcome,
+        attempt,
+        follow_up_id: ID,
+      },
+      dedupeKey: `${outcome}:${ID}`,
+      userId: "user-1",
+    });
+    const captured = () => mockCapture.mock.calls.map(([args]) => args);
+    const retry = () =>
+      act(async () => {
+        await jest.advanceTimersByTimeAsync(3_000);
+      });
+    const renderDraft = async (id = ID) => {
+      const view = renderHook(
+        ({ userId }: { userId: string }) =>
+          useServerMessageQueue({ userId, chatId: "chat-1", enabled: true }),
+        { initialProps: { userId: "user-1" } },
+      );
+      await act(async () =>
+        view.result.current.adoptLocalMessages("chat-1", [
+          { id, text: "Private follow-up", timestamp: 5 },
+        ]),
+      );
+      return view;
+    };
+    /** Leaves the next enqueue in flight until the test settles it. */
+    const holdEnqueue = () => {
+      let settle!: { resolve: () => void; reject: (error: Error) => void };
+      mockEnqueue.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            settle = { resolve: () => resolve(null), reject };
+          }),
+      );
+      return () => settle;
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      mockCapture.mockReset().mockReturnValue(true);
+      mockScopeReadFails = false;
+      setAuthenticatedAnalyticsUserId("user-1");
+    });
+    afterEach(() => {
+      setAuthenticatedAnalyticsUserId(null);
+      jest.useRealTimers();
+    });
+
+    it("reports a draft denied on all 40 attempts only twice", async () => {
+      mockEnqueue.mockImplementation(() => Promise.reject(denied()));
+      const { result } = await renderDraft();
+      for (let step = 0; step < 45; step++) await retry();
+      expect(mockEnqueue).toHaveBeenCalledTimes(40);
+      // Exact payloads: no text, chat, URL or error reaches the event.
+      expect(captured()).toEqual([
+        event("access_denied", 1),
+        event("retry_exhausted", 40),
+      ]);
+      expect(result.current.messageQueue).toHaveLength(1);
+    });
+
+    it("reports the attempt at which a denied draft was stored", async () => {
+      mockEnqueue
+        .mockRejectedValueOnce(denied())
+        .mockRejectedValueOnce(denied());
+      await renderDraft();
+      for (let step = 0; step < 5; step++) await retry();
+      expect(mockEnqueue).toHaveBeenCalledTimes(3);
+      expect(captured()).toEqual([
+        event("access_denied", 1),
+        event("retry_acknowledged", 3),
+      ]);
+    });
+
+    it("reports a retry that ends with a different rejection", async () => {
+      mockEnqueue
+        .mockRejectedValueOnce(denied())
+        .mockRejectedValueOnce(new Error("Response lost"));
+      await renderDraft();
+      for (let step = 0; step < 5; step++) await retry();
+      expect(mockEnqueue).toHaveBeenCalledTimes(2);
+      expect(captured()).toEqual([
+        event("access_denied", 1),
+        event("retry_rejected", 2),
+      ]);
+    });
+
+    it.each([
+      ["a first success", ID, () => Promise.resolve(null)],
+      [
+        "an unrelated first failure",
+        ID,
+        () => Promise.reject(new Error("offline")),
+      ],
+      [
+        "a non-string that converts to a UUID",
+        [ID] as unknown as string,
+        () => Promise.reject(denied()),
+      ],
+      ["a non-UUID id", "https://x.test/a", () => Promise.reject(denied())],
+      [
+        "a UUID of another version",
+        "3f2b8c1e-5d4a-1b6f-9a7c-0e1d2c3b4a59",
+        () => Promise.reject(denied()),
+      ],
+    ])("reports nothing for %s", async (_label, id, respond) => {
+      mockEnqueue.mockImplementation(respond);
+      await renderDraft(id);
+      await retry();
+      expect(mockEnqueue).toHaveBeenCalled();
+      expect(mockCapture).not.toHaveBeenCalled();
+    });
+
+    it("reports no outcome for a draft removed during its retry", async () => {
+      mockEnqueue.mockRejectedValueOnce(denied());
+      const inFlight = holdEnqueue();
+      const { result } = await renderDraft();
+      await retry();
+      act(() => result.current.removeQueuedMessage(ID));
+      await act(async () => inFlight().resolve());
+      expect(captured()).toEqual([event("access_denied", 1)]);
+      expect(mockRemove).toHaveBeenCalledTimes(1);
+    });
+
+    it("reports nothing when consent restarts during the first attempt", async () => {
+      const inFlight = holdEnqueue();
+      await renderDraft();
+      setAuthenticatedAnalyticsUserId(null);
+      setAuthenticatedAnalyticsUserId("user-1");
+      await act(async () => inFlight().reject(denied()));
+      await retry();
+      expect(mockEnqueue).toHaveBeenCalledTimes(2);
+      expect(mockCapture).not.toHaveBeenCalled();
+    });
+
+    it("does not join a retry to a denial from an earlier consent", async () => {
+      mockEnqueue.mockRejectedValueOnce(denied());
+      await renderDraft();
+      setAuthenticatedAnalyticsUserId(null);
+      setAuthenticatedAnalyticsUserId("user-1");
+      await retry();
+      expect(mockEnqueue).toHaveBeenCalledTimes(2);
+      expect(captured()).toEqual([event("access_denied", 1)]);
+    });
+
+    it("never reports a draft under another account", async () => {
+      mockEnqueue.mockRejectedValueOnce(denied());
+      const inFlight = holdEnqueue();
+      const { rerender } = await renderDraft();
+      await retry();
+      setAuthenticatedAnalyticsUserId("user-2");
+      rerender({ userId: "user-2" });
+      await act(async () => inFlight().resolve());
+      expect(captured()).toEqual([event("access_denied", 1)]);
+
+      // Analytics can still name the previous account when a draft is stored.
+      mockCapture.mockClear();
+      mockEnqueue.mockRejectedValueOnce(denied());
+      await renderDraft();
+      await retry();
+      expect(mockCapture).not.toHaveBeenCalled();
+    });
+
+    it.each(["capture", "scope read"])(
+      "stores a denied draft exactly once more when the analytics %s throws",
+      async (failure) => {
+        if (failure === "scope read") mockScopeReadFails = true;
+        else
+          mockCapture.mockImplementation(() => {
+            throw new Error("analytics unavailable");
+          });
+        mockEnqueue.mockRejectedValueOnce(denied());
+        const { result } = await renderDraft();
+        expect(result.current.hasPendingDrafts()).toBe(true);
+        for (let step = 0; step < 5; step++) await retry();
+        expect(mockEnqueue).toHaveBeenCalledTimes(2);
+        expect(mockCapture).toHaveBeenCalledTimes(
+          failure === "capture" ? 2 : 0,
+        );
+        expect(result.current.messageQueue).toHaveLength(1);
+        expect(result.current.hasPendingDrafts()).toBe(false);
+      },
+    );
+  });
+
   describe("settings writes and Convex auth", () => {
     type Mode = "ask_approval" | "full_access";
     type Props = {

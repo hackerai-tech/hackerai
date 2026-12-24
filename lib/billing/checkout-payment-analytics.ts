@@ -1,4 +1,5 @@
 import type Stripe from "stripe";
+import { closedBeforeExpiry } from "./checkout-recovery";
 import { rememberCheckoutAttempt } from "./checkout-auth-history";
 import { v5 as uuidv5 } from "uuid";
 import {
@@ -133,6 +134,11 @@ export async function captureCheckoutPaymentAnalytics(
         metadata.checkoutAttemptId,
       ),
       checkout_attribution_source: "session_metadata_at_webhook",
+      // A replaced checkout is not an abandoned one.
+      checkout_closed_early:
+        event.type === "checkout.session.expired"
+          ? closedBeforeExpiry(session, event.created)
+          : undefined,
       checkout_type: "new_subscription",
       source: label(metadata.checkoutSource),
       surface: label(metadata.checkoutSurface),

@@ -135,9 +135,8 @@ notice is best effort: it is sent only while the client is subscribed to the
 relay and shutdown waits at most one second for it. When it is not delivered,
 as after a stop during an outage, a crash or SIGKILL, the run stops when its
 recovery window ends, or at once if this client had not yet proven its session
-to that run. A CLI terminal
-session has no replay, so one open across an outage is settled as an unknown
-outcome, as on Desktop.
+to that run. A CLI terminal session has no replay, so one open across an outage
+is handled as on Desktop: see [Open terminals](#open-terminals).
 
 The backend must accept the capability before a CLI that sends it is
 published: the connect mutation rejects unknown capability fields.
@@ -146,12 +145,12 @@ published: the connect mutation rejects unknown capability fields.
 
 When the same session returns but cannot account for an operation, the run
 continues instead of stopping. This covers a command whose output the session
-no longer retains, and any open terminal, since terminal output is unsequenced
-and has no replay. Each such operation is settled as an unknown outcome before
-dispatch reopens. Its tool call reports `executionOutcome: "unknown"` with the
-same do-not-rerun guidance as Ask mode. A terminal refuses further input. The
-operation stays recorded for the run as unknown. It is never named in a later
-challenge and never published again.
+no longer retains, and a terminal that was open when the host left, since
+terminal output is unsequenced and has no replay. Each such operation is
+settled as an unknown outcome before dispatch reopens. Its tool call reports
+`executionOutcome: "unknown"` with the same do-not-rerun guidance as Ask mode.
+A terminal refuses further input. The operation stays recorded for the run as
+unknown. It is never named in a later challenge and never published again.
 
 An operation can also lose its outcome while the host is verified. Causes
 include a delivery deadline, unavailable output, an unconfirmed Stop, a
@@ -190,3 +189,33 @@ A native write larger than one relay message is sent as a truncating first
 chunk plus appends. If any chunk is unconfirmed, the result is unknown: the
 file may be truncated or partly written. The tool says so and asks for one
 complete rewrite rather than appending the remainder.
+
+## Open terminals
+
+A run waiting for an approval pauses its worker, which drops the worker's own
+relay connections while the host stays connected. That alone does not end an
+open terminal. If the host was not seen leaving, the terminal asks the host:
+a host stays subscribed to a terminal's own channel exactly as long as it
+holds that terminal, so its presence there means the terminal is still open.
+Input waits for that answer and is then sent once. If the host no longer holds
+the terminal, or the worker cannot reconnect in about two minutes, the terminal
+is settled as an unknown outcome as above, and the input is never sent.
+A resumed worker may not have noticed yet that its connection died, so input
+also asks first whenever the connection has been silent for 30 seconds.
+
+Output printed during the interruption is lost. The terminal's results are then
+marked as truncated, and the next one says why. While a terminal waits for an
+approval its idle limit does not run; its lifetime limit still does.
+
+The relay SDK reports every failed reconnect or expired token as an error and
+then retries, so those errors do not end a terminal on a host that can prove its
+session. Only a final disconnect does.
+
+A cloud terminal has no relay, but the same pause breaks its output stream while
+the shell keeps running in the workspace. The terminal reconnects to that shell
+by its process ID. It first waits until no request to the user is pending, since
+contacting a paused workspace wakes it, unless input for the terminal has
+already been approved. It also checks that the run still uses the same
+workspace. Input waits for the reconnection and is sent once. If the shell is
+gone the terminal has exited. If the reconnection fails three times, input is
+refused.

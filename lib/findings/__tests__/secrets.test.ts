@@ -506,4 +506,100 @@ describe("secret detection bounds", () => {
     );
     expect(() => findSecrets("text", values)).toThrow(SecretScanLimitError);
   });
+
+  it("preserves JWT word boundaries, part length limits, and linear '.eyJ' scanning", () => {
+    const valid = "eyJ12345678.eyJ12345678.sig";
+    expect(findSecrets(`-${valid}`).map((m) => [m.start, m.value])).toEqual([
+      [1, valid],
+    ]);
+    expect(findSecrets(`_${valid}`)).toEqual([]);
+    expect(findSecrets(`x${valid}`)).toEqual([]);
+
+    const maxHeader = `eyJ${"a".repeat(4096)}.eyJ${"b".repeat(8)}.s`;
+    expect(findSecrets(maxHeader).map((m) => m.kind)).toEqual(["jwt"]);
+    expect(
+      findSecrets(`eyJ${"a".repeat(4097)}.eyJ${"b".repeat(8)}.s`).filter(
+        (m) => m.kind === "jwt",
+      ),
+    ).toEqual([]);
+    // Signature truncates at 4096 base64url chars rather than rejecting.
+    const longSig = `eyJ${"a".repeat(8)}.eyJ${"b".repeat(8)}.${"c".repeat(4100)}`;
+    const sigMatch = findSecrets(longSig).find((m) => m.kind === "jwt");
+    expect(sigMatch?.end).toBe(3 + 8 + 1 + 3 + 8 + 1 + 4096);
+
+    // Leftmost valid boundary wins when multiple "eyJ" prefixes precede ".eyJ".
+    const multiPrefix = "a-eyJ12345678-eyJ87654321.eyJ12345678.sig";
+    expect(findSecrets(multiPrefix).map((m) => [m.start, m.value])).toEqual([
+      [2, "eyJ12345678-eyJ87654321.eyJ12345678.sig"],
+    ]);
+
+    within(200, () => {
+      expect(findSecrets(".eyJ".repeat(130_000))).toEqual([]);
+    });
+  });
+
+  it("handles common-prefix self-overlaps, non-ASCII, and dense-table overflow in ValueMatcher", () => {
+    // Common prefix itself is a value AND prefixes longer values.
+    expect(
+      findSecrets("x abcdef abcdef1 y", ["abcdef", "abcdef1"]).map((m) => [
+        m.start,
+        m.value,
+      ]),
+    ).toEqual([
+      [2, "abcdef"],
+      [9, "abcdef1"],
+    ]);
+
+    // Self-overlapping common prefix ("abab") and consecutive touch ("eyJhbGeyJhbG2").
+    expect(
+      findSecrets("ababab12 eyJhbG!eyJhbGeyJhbG2", ["abab12", "abab34"]).map(
+        (m) => [m.start, m.value],
+      ),
+    ).toEqual([[2, "abab12"]]);
+    expect(
+      findSecrets("eyJhbG!eyJhbGeyJhbG2 eyJhbG😀", [
+        "eyJhbG1",
+        "eyJhbG2",
+        "eyJhbG😀",
+      ]).map((m) => [m.start, m.value]),
+    ).toEqual([
+      [13, "eyJhbG2"],
+      [21, "eyJhbG😀"],
+    ]);
+
+    // Exceed MAX_DENSE_TABLES (1024) branching nodes to exercise overflowMaps.
+    const overflowValues = Array.from({ length: 1_100 }, (_, i) => {
+      const p = `k${i.toString(36).padStart(3, "0")}__`;
+      return [`${p}a`, `${p}b`, `${p}c`, `${p}d`];
+    }).flat();
+    const hits = findSecrets("k000__a k00z__d k0uj__c", overflowValues);
+    expect(hits.map((m) => [m.start, m.value])).toEqual([
+      [0, "k000__a"],
+      [8, "k00z__d"],
+      [16, "k0uj__c"],
+    ]);
+  });
+
+  it("keeps credential pre-guards exact for nested quotes and max-length header names", () => {
+    expect(
+      collectCredentialValues('foo="a&password=nested_secret_99"'),
+    ).toEqual(["nested_secret_99"]);
+    const maxName = `${"a".repeat(64)}authorization${"b".repeat(64)}`;
+    const tooLongName = `${"a".repeat(65)}token`;
+    expect(
+      collectCredentialValues(
+        `${maxName}: max_hdr_val_123\n${tooLongName}: skipped_hdr_val`,
+      ),
+    ).toEqual(["max_hdr_val_123"]);
+    expect(
+      collectCredentialValues(
+        "Host: example.test\u2028X-Api-Key: u2028_secret_val\u2029X-Auth-Token: u2029_secret_val",
+      ),
+    ).toEqual(["u2028_secret_val\u2029X-Auth-Token: u2029_secret_val"]);
+    expect(
+      findSecrets(
+        "Host: example.test\u2028X-Api-Key: headk3y99\u2028tailsecret77\nX-Api-Key: k3y\u2028tailsecret77",
+      ).map((m) => m.value),
+    ).toEqual(["headk3y99\u2028tailsecret77", "k3y\u2028tailsecret77"]);
+  });
 });

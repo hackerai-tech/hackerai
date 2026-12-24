@@ -127,6 +127,8 @@ function captureWithPostHogClient(
           properties.remote_control_get_token_auth_diagnostic_version === 1) ||
         (event === "chat_edit_save_rejected" &&
           properties.chat_edit_save_rejected_version === 1) ||
+        (event === "chat_share_rejected" &&
+          properties.chat_share_rejected_version === 1) ||
         (event === "chat_persistence_check_rejected" &&
           properties.chat_persistence_check_rejected_version === 1) ||
         (event === DESKTOP_STREAM_CANCEL_NONCONFIRMATION_EVENT &&

@@ -71,6 +71,7 @@ import {
   ISOLATED_BROWSER_SANDBOX_PURPOSE,
   IsolatedBrowserSandboxManager,
 } from "../isolated-browser-sandbox";
+import { BROWSER_STATE_UNCHECKED } from "../browser-session-program";
 import { createProtectedBrowser } from "../../protected-browser";
 import { createTools } from "../../index";
 import {
@@ -157,11 +158,27 @@ function makeFakeSandbox(
         if (command.includes("' 'cleanup' '")) {
           return { exitCode: 0, stdout: "hackerai-browser-root-removed-v1\n" };
         }
-        if (handler) return handler(command, options);
-        return { exitCode: 0, stdout: "" };
+        if (!handler) return { exitCode: 0, stdout: "" };
+        const result = await handler(command, options);
+        if (!command.includes("' 'broker-action' '")) return result;
+        // The broker returns the browser state with every page result.
+        return {
+          ...result,
+          stdout: JSON.stringify({
+            state: { cookies: [], origins: [] },
+            ...JSON.parse(result.stdout),
+          }),
+        };
       }),
     },
   } as unknown as FakeSandbox;
+}
+
+/** The tool factory always gives the owner somewhere to send new values. */
+function maskingOwner(...args: ConstructorParameters<typeof BrowserSessions>) {
+  const owner = new BrowserSessions(...args);
+  owner.setSessionValuesHandler(() => {});
+  return owner;
 }
 
 function isolatedOwner(
@@ -172,7 +189,7 @@ function isolatedOwner(
     userId: scope.userId,
     createSandbox: async () => sandbox,
   });
-  return new BrowserSessions(
+  return maskingOwner(
     options.handoff ? scope : undefined,
     undefined,
     undefined,
@@ -244,7 +261,7 @@ describe("lazy isolated browser sandbox runtime", () => {
       runId: scope.runId,
       createSandbox: async () => isolatedSandbox,
     });
-    const owner = new BrowserSessions(scope, undefined, undefined, manager, [
+    const owner = maskingOwner(scope, undefined, undefined, manager, [
       "https://scope.example.test",
     ]);
 
@@ -367,7 +384,7 @@ describe("lazy isolated browser sandbox runtime", () => {
       userId: scope.userId,
       createSandbox: async () => isolatedSandbox,
     });
-    const owner = new BrowserSessions(scope, undefined, undefined, manager);
+    const owner = maskingOwner(scope, undefined, undefined, manager);
 
     // 1. Attempt to export from an ordinary Agent-VM session -> hard-refused.
     await owner.prepare(agentSandbox as unknown as AnySandbox, "internal");
@@ -449,7 +466,7 @@ describe("lazy isolated browser sandbox runtime", () => {
       userId: scope.userId,
       createSandbox: async () => isolatedSandbox,
     });
-    const owner = new BrowserSessions(scope, undefined, undefined, manager, [
+    const owner = maskingOwner(scope, undefined, undefined, manager, [
       "https://declared-scope.example.test",
     ]);
     const tool = createProtectedBrowser(owner);
@@ -538,7 +555,7 @@ describe("lazy isolated browser sandbox runtime", () => {
     });
     const origins = ["https://app.example.test"];
     const mutation = jest.fn();
-    const owner = new BrowserSessions(
+    const owner = maskingOwner(
       undefined,
       undefined,
       undefined,
@@ -786,7 +803,7 @@ describe("lazy isolated browser sandbox runtime", () => {
         userId: scope.userId,
         createSandbox: async () => makeFakeSandbox("sbx_new_viewer"),
       });
-      const owner = new BrowserSessions(scope, lost, undefined, manager);
+      const owner = maskingOwner(scope, lost, undefined, manager);
       await owner.prepare(makeFakeSandbox("sbx_old_viewer"));
       const poll = owner.waitForAgentControl().catch((error: unknown) => error);
       await readStarted.promise;
@@ -903,7 +920,7 @@ describe("lazy isolated browser sandbox runtime", () => {
         userId: scope.userId,
         createSandbox: async () => isolatedSandbox,
       });
-      const owner = new BrowserSessions(scope, undefined, undefined, manager);
+      const owner = maskingOwner(scope, undefined, undefined, manager);
       await owner.prepare(agentSandbox as unknown as AnySandbox, "internal");
 
       const waiting = owner.waitForAgentControl();
@@ -1038,7 +1055,7 @@ describe("lazy isolated browser sandbox runtime", () => {
       nowPerf: () => now,
       createSandbox: async () => vm,
     });
-    const owner = new BrowserSessions(undefined, undefined, undefined, manager);
+    const owner = maskingOwner(undefined, undefined, undefined, manager);
     await owner.loadSessionState(vm, "saved-test", STATE, [
       "https://app.example.test",
     ]);
@@ -1091,7 +1108,7 @@ describe("lazy isolated browser sandbox runtime", () => {
       exitCode: 0,
       stdout: '{"ok":true}',
     }));
-    const owner = new BrowserSessions(
+    const owner = maskingOwner(
       undefined,
       undefined,
       undefined,
@@ -1139,7 +1156,7 @@ describe("lazy isolated browser sandbox runtime", () => {
   it("reports the loader result when the saved login is blocked after expiry", async () => {
     let now = 0;
     const vm = makeFakeSandbox("stale");
-    const owner = new BrowserSessions(
+    const owner = maskingOwner(
       undefined,
       undefined,
       undefined,
@@ -1197,7 +1214,7 @@ describe("lazy isolated browser sandbox runtime", () => {
         return vm;
       },
     });
-    const owner = new BrowserSessions(scope, undefined, undefined, manager);
+    const owner = maskingOwner(scope, undefined, undefined, manager);
     const load = () =>
       owner.loadSessionState(created[0], "saved-test", STATE, [
         "https://app.example.test",
@@ -1743,6 +1760,328 @@ describe("lazy isolated browser sandbox runtime", () => {
       );
     },
   );
+
+  describe("values a site changes during the run", () => {
+    const COOKIE = "synthetic-rotated-cookie-4d7e";
+    const NESTED = "synthetic-rotated-nested-83bc";
+    const page = `cookie ${COOKIE}, token ${NESTED}`;
+    const url = "https://app.example.test/login";
+    const state = {
+      cookies: [{ name: "refresh", value: COOKIE, httpOnly: true }],
+      origins: [
+        {
+          origin: "https://app.example.test",
+          localStorage: [
+            {
+              name: "auth",
+              value: JSON.stringify({ user: { token: NESTED } }),
+            },
+          ],
+          sessionStorage: [],
+        },
+      ],
+    };
+    const EMPTY = { cookies: [], origins: [] };
+
+    /** A full run whose site answers each action with the next result. */
+    async function siteRun(results: Array<object | string>) {
+      const vm = makeFakeSandbox("sbx_rotation", async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ ok: true, url, output: "" }),
+      }));
+      const run = protectedRun(
+        "run_rotation",
+        new IsolatedBrowserSandboxManager({
+          userId: scope.userId,
+          createSandbox: async () => vm,
+        }),
+      );
+      await openBrowser(run);
+      for (const result of results)
+        vm.commands.run.mockImplementationOnce(async () => ({
+          exitCode: 0,
+          stdout: typeof result === "string" ? result : JSON.stringify(result),
+        }));
+      const act = (action: string) =>
+        (
+          run.tools.protected_browser.execute as (
+            input: unknown,
+            options: { toolCallId: string; messages: unknown[] },
+          ) => Promise<unknown>
+        )(
+          { action, session: "sign-in", target: "@e1" },
+          { toolCallId: action, messages: [] },
+        );
+      return { run, act };
+    }
+
+    it("are masked in the action that shows them and in later ones", async () => {
+      const { run, act } = await siteRun([
+        { ok: true, url: `${url}/${COOKIE}`, output: page, state },
+        { ok: true, url, output: page, state: EMPTY },
+        { ok: false, error: `Failed at ${NESTED}` },
+      ]);
+      const hidden = "cookie [saved login value], token [saved login value]";
+      // Exact results: the state itself never leaves the worker.
+      expect(await act("click")).toEqual({
+        ok: true,
+        session: "sign-in",
+        url: `${url}/[saved login value]`,
+        output: hidden,
+      });
+      expect(await act("get_text")).toEqual({
+        ok: true,
+        session: "sign-in",
+        url,
+        output: hidden,
+      });
+      expect(await act("get_text")).toEqual({
+        ok: false,
+        session: "sign-in",
+        error: "Failed at [saved login value]",
+      });
+      await run.cleanupBrowserSessions();
+    });
+
+    it.each([
+      ["no state", { ok: true, url, output: page }],
+      ["an empty state", { ok: true, url, output: page, state: null }],
+      ["a partial state", { ok: true, output: page, state: { cookies: [] } }],
+    ])("withhold the page when the broker sends %s", async (_name, result) => {
+      const { run, act } = await siteRun([result]);
+      expect(await act("get_text")).toEqual({
+        ok: false,
+        session: "sign-in",
+        error: expect.stringMatching(/could not be checked/),
+      });
+      await run.cleanupBrowserSessions();
+    });
+
+    it("never leave with a failed or unreadable result", async () => {
+      const { run, act } = await siteRun([
+        { ok: false, error: "Element not found.", state },
+        { ok: false, blocked: true, blockedOrigin: null, state },
+        `${COOKIE} ${NESTED}`,
+      ]);
+      expect(await act("click")).toEqual({
+        ok: false,
+        session: "sign-in",
+        error: "Element not found.",
+      });
+      const blocked = await act("click");
+      expect(blocked).toMatchObject({ ok: false, blocked: true });
+      expect(blocked).not.toHaveProperty("state");
+      const thrown = await act("click").catch((error: unknown) => error);
+      expect(thrown).toBeInstanceOf(Error);
+      expect(String((thrown as Error).stack)).not.toContain("synthetic");
+      await run.cleanupBrowserSessions();
+    });
+
+    it("stop the session before they can exhaust the worker's memory", async () => {
+      const results = Array.from({ length: 8 }, (_, index) => ({
+        ok: true,
+        url,
+        output: "page",
+        state: {
+          cookies: [],
+          origins: [
+            {
+              origin: "https://app.example.test",
+              localStorage: [
+                {
+                  name: "session_token",
+                  value: index + "z".repeat(3 * 1024 * 1024),
+                },
+              ],
+              sessionStorage: [],
+            },
+          ],
+        },
+      }));
+      const { run, act } = await siteRun(results);
+      const seen: unknown[] = [];
+      for (let index = 0; index < results.length; index++)
+        seen.push(((await act("get_text")) as { ok: boolean }).ok);
+      expect(seen).toEqual([true, true, true, true, true, false, false, false]);
+      await run.cleanupBrowserSessions();
+    });
+
+    it("keeps normal app data and field names readable while masking rotated secrets", async () => {
+      const randomSecret = "Zt4Kq9Lm2Np7Rs1Vx8Wb3Yc6Hd0Jf5Gk2Mn9Pq4";
+      const normalState = {
+        cookies: [
+          { name: "session_id", value: COOKIE, httpOnly: true },
+          { name: "theme", value: "dark", httpOnly: false },
+        ],
+        origins: [
+          {
+            origin: "https://app.example.test",
+            localStorage: [
+              {
+                name: "invoices",
+                value: JSON.stringify([
+                  {
+                    invoiceId: "INV-2026-0042",
+                    customer: "Alice Smith",
+                    status: "paid",
+                    result: "success",
+                  },
+                ]),
+              },
+              {
+                name: "auth",
+                value: JSON.stringify({
+                  token: NESTED,
+                  token_type: "Bearer",
+                  status: "success",
+                }),
+              },
+              { name: "opaque_value", value: randomSecret },
+            ],
+            sessionStorage: [],
+          },
+        ],
+      };
+      const pageText =
+        `Invoice INV-2026-0042 for Alice Smith is paid (success, dark, Bearer). ` +
+        `Secrets: ${COOKIE} ${NESTED} ${randomSecret}`;
+      const { run, act } = await siteRun([
+        { ok: true, url, output: pageText, state: normalState },
+      ]);
+      expect(await act("get_text")).toEqual({
+        ok: true,
+        session: "sign-in",
+        url,
+        output:
+          "Invoice INV-2026-0042 for Alice Smith is paid (success, dark, Bearer). " +
+          "Secrets: [saved login value] [saved login value] [saved login value]",
+      });
+      await run.cleanupBrowserSessions();
+    });
+
+    it.each([
+      [
+        "broker reports unchecked state",
+        { ok: false, error: BROWSER_STATE_UNCHECKED },
+      ],
+      ["worker rejects missing state", { ok: true, url, output: page }],
+    ])(
+      "closes an opened sign-in session cleanly when %s",
+      async (_label, openReply) => {
+        const vm = makeFakeSandbox("sbx_signin_unchecked");
+        const actions: string[] = [];
+        vm.commands.run.mockImplementation(async (command, options) => {
+          if (command.includes("' 'prepare' '")) {
+            return { exitCode: 0, stdout: "/usr/bin\n" };
+          }
+          if (command.includes("' 'cleanup' '")) {
+            return {
+              exitCode: 0,
+              stdout: "hackerai-browser-root-removed-v1\n",
+            };
+          }
+          if (command.includes("' 'broker-action' '")) {
+            const spec = JSON.parse(
+              options?.envs?.HACKERAI_BROWSER_BROKER_ACTION ?? "{}",
+            ) as { action?: string };
+            actions.push(spec.action ?? "");
+            if (spec.action === "open") {
+              return { exitCode: 0, stdout: JSON.stringify(openReply) };
+            }
+            if (spec.action === "close") {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({ ok: true, closed: true }),
+              };
+            }
+          }
+          return { exitCode: 0, stdout: "" };
+        });
+        const run = protectedRun(
+          "run_signin_unchecked",
+          new IsolatedBrowserSandboxManager({
+            userId: scope.userId,
+            createSandbox: async () => vm,
+          }),
+        );
+        const exec = run.tools.protected_browser.execute as (
+          i: unknown,
+          o: { toolCallId: string; messages: unknown[] },
+        ) => Promise<unknown>;
+        await expect(
+          exec(
+            { action: "start_sign_in", url },
+            { toolCallId: "start-1", messages: [] },
+          ),
+        ).rejects.toThrow(/session was closed\. Start sign-in again/i);
+        expect(actions).toEqual(["open", "close"]);
+        await run.cleanupBrowserSessions();
+      },
+    );
+
+    it("retains a recovery handle when closing an unchecked sign-in session fails", async () => {
+      const vm = makeFakeSandbox("sbx_signin_close_fail");
+      let closeAttempts = 0;
+      vm.commands.run.mockImplementation(async (command, options) => {
+        if (command.includes("' 'prepare' '")) {
+          return { exitCode: 0, stdout: "/usr/bin\n" };
+        }
+        if (command.includes("' 'cleanup' '")) {
+          return { exitCode: 0, stdout: "hackerai-browser-root-removed-v1\n" };
+        }
+        if (command.includes("' 'broker-action' '")) {
+          const spec = JSON.parse(
+            options?.envs?.HACKERAI_BROWSER_BROKER_ACTION ?? "{}",
+          ) as { action?: string };
+          if (spec.action === "open") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                ok: false,
+                error: BROWSER_STATE_UNCHECKED,
+              }),
+            };
+          }
+          if (spec.action === "close") {
+            closeAttempts += 1;
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify(
+                closeAttempts === 1
+                  ? { ok: false, error: "Browser is paused." }
+                  : { ok: true, closed: true },
+              ),
+            };
+          }
+        }
+        return { exitCode: 0, stdout: "" };
+      });
+      const run = protectedRun(
+        "run_signin_close_fail",
+        new IsolatedBrowserSandboxManager({
+          userId: scope.userId,
+          createSandbox: async () => vm,
+        }),
+      );
+      const exec = run.tools.protected_browser.execute as (
+        i: unknown,
+        o: { toolCallId: string; messages: unknown[] },
+      ) => Promise<unknown>;
+      await expect(
+        exec(
+          { action: "start_sign_in", url },
+          { toolCallId: "start-fail", messages: [] },
+        ),
+      ).rejects.toThrow(/could not be confirmed closed/i);
+      expect(
+        await exec(
+          { action: "close", session: "sign-in" },
+          { toolCallId: "close-retry", messages: [] },
+        ),
+      ).toMatchObject({ ok: true, closed: true });
+      await run.cleanupBrowserSessions();
+    });
+  });
 
   it("wires isolated browser cost into e2bCostDollars, keeps regular browsing at zero extra cost, and respects the pause gate", async () => {
     let perfNow = 5000;

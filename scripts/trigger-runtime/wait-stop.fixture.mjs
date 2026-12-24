@@ -505,18 +505,34 @@ const cases = [
     "unknown_completion_deadline",
     { callback: "commit_then_stall", notify: "manual" },
     async () => {
-      await untilWaiting();
-      stopNow();
-      await until(() => current.attempts.length === 1, "callback sent");
-      await new Promise((resolve) =>
-        current.attempts[0].signal.addEventListener("abort", resolve, {
-          once: true,
-        }),
-      );
-      await turns(50);
-      current.pendingAfterDeadline = current.toolSettled === undefined;
-      engine.deliver(current.token);
-      await untilSettled();
+      const realSetTimeout = globalThis.setTimeout;
+      let sawCompletionDeadline = false;
+      globalThis.setTimeout = (fn, delay, ...args) => {
+        if (delay === 10_000) {
+          sawCompletionDeadline = true;
+          return realSetTimeout(fn, 50, ...args);
+        }
+        return realSetTimeout(fn, delay, ...args);
+      };
+      try {
+        await untilWaiting();
+        stopNow();
+        await until(() => current.attempts.length === 1, "callback sent");
+        await new Promise((resolve) =>
+          current.attempts[0].signal.addEventListener("abort", resolve, {
+            once: true,
+          }),
+        );
+        if (!sawCompletionDeadline) {
+          throw new Error("Expected 10_000ms completion deadline timer");
+        }
+        await turns(50);
+        current.pendingAfterDeadline = current.toolSettled === undefined;
+        engine.deliver(current.token);
+        await untilSettled();
+      } finally {
+        globalThis.setTimeout = realSetTimeout;
+      }
     },
   ],
   [

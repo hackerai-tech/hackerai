@@ -154,7 +154,32 @@ test("components, hooks, snapshots, scripts, and inert README/doc assets avoid u
   assert.equal(testOnly.lint, true);
   assert.equal(testOnly.lintFull, false);
   assert.deepEqual(testOnly.integrations, ["redis"]);
+  assert.deepEqual(testOnly.tooling, []);
   assert.deepEqual(testOnly.languages, []);
+
+  const triggerRuntimeDep = selectPlan(["lib/chat/consume-agent-ui-stream.ts"]);
+  assert.deepEqual(triggerRuntimeDep.tooling, ["trigger-runtime"]);
+  assert.equal(planOutputs(triggerRuntimeDep).tooling_needs_node, "true");
+
+  const desktopOnly = selectPlan(["scripts/desktop-qa/qa.mjs"]);
+  assert.deepEqual(desktopOnly.tooling, ["desktop"]);
+  assert.equal(planOutputs(desktopOnly).tooling_needs_node, "false");
+  assert.deepEqual(JSON.parse(planOutputs(desktopOnly).integration_matrix), [
+    "docker",
+  ]);
+
+  for (const [path, suite] of [
+    ["scripts/diagnostics/login-state.mjs", "diagnostics"],
+    [
+      ".agents/skills/hackerai-user-research/scripts/run-research.mjs",
+      "research",
+    ],
+    ["scripts/billing/import-operating-costs.mjs", "billing"],
+  ]) {
+    const plan = selectPlan([path]);
+    assert.deepEqual(plan.tooling, [suite], path);
+    assert.equal(planOutputs(plan).tooling_needs_node, "true", path);
+  }
 
   const withProd = selectPlan([
     "lib/sandbox/__tests__/cloud-workspace-files.test.ts",
@@ -284,7 +309,11 @@ test("main and nightly retain full coverage; manual runs retain the complete PR 
   }
   assert.deepEqual(
     JSON.parse(planOutputs(planForEvent({ GITHUB_EVENT_NAME: "push" })).shards),
-    [1],
+    [1, 2, 3, 4],
+  );
+  assert.equal(
+    planOutputs(planForEvent({ GITHUB_EVENT_NAME: "push" })).shard_count,
+    "4",
   );
   assert.deepEqual(JSON.parse(planOutputs(all).shards), [1, 2, 3, 4]);
   assert.throws(() => jestArgs({ mode: "related", shard: "1/4", paths: [] }));

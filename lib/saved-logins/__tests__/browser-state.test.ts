@@ -266,9 +266,9 @@ describe("filtering a saved browser state", () => {
 });
 
 describe("values a saved login puts in the redactor", () => {
-  it("masks a standalone leaf from deeply nested storage after filtering", () => {
+  it("masks a standalone secret leaf from deeply nested storage after filtering", () => {
     const origin = "https://app.example.test";
-    const leaf = "synthetic-deep-storage-value";
+    const leaf = "Zt4Kq9Lm2Np7Rs1Vx8Wb3Yc6Hd0Jf5Gk2Mn9Pq4";
     const value =
       '{"child":'.repeat(1000) + JSON.stringify(leaf) + "}".repeat(1000);
     const { state } = filterBrowserState(
@@ -283,14 +283,15 @@ describe("values a saved login puts in the redactor", () => {
     expect(redactor.redact(leaf)).toBe(SAVED_LOGIN_REDACTION);
   });
 
-  it("includes cookie values, storage values and JSON string leaves", () => {
+  it("includes cookie secrets, secret-named storage fields and unlabelled random tokens", () => {
+    const unlabelledRandom = "k9M4xQ7pL2nR8vW5zB3cF6hJ9tQ2";
     const values = savedLoginValues({
       cookies: [cookie({ value: "synthetic-cookie-7" })],
       origins: [
         {
           origin: "https://app.example.test",
           localStorage: [
-            { name: "plain", value: "synthetic-plain-8" },
+            { name: "plain", value: unlabelledRandom },
             {
               name: "json",
               value: JSON.stringify({
@@ -307,14 +308,14 @@ describe("values a saved login puts in the redactor", () => {
     expect(values).toEqual(
       expect.arrayContaining([
         "synthetic-cookie-7",
-        "synthetic-plain-8",
+        unlabelledRandom,
         "synthetic-access-9",
         "synthetic-refresh-10",
       ]),
     );
   });
 
-  it("recursively extracts leaves from double-encoded and nested JSON storage values under a depth bound", () => {
+  it("recursively extracts secret leaves from double-encoded and nested JSON storage values under a depth bound", () => {
     const doubleEncoded = JSON.stringify({
       auth: JSON.stringify({
         token: "synthetic-nested-jwt-11",
@@ -323,7 +324,7 @@ describe("values a saved login puts in the redactor", () => {
         }),
       }),
     });
-    const quotedLeaf = JSON.stringify("synthetic-quoted-leaf-13");
+    const quotedLeaf = JSON.stringify("synthetic-quoted-token-13");
     const jsonCookie = JSON.stringify({
       session: JSON.stringify({ id: "synthetic-cookie-nested-14" }),
     });
@@ -339,7 +340,7 @@ describe("values a saved login puts in the redactor", () => {
           origin: "https://app.example.test",
           localStorage: [
             { name: "persist:root", value: doubleEncoded },
-            { name: "quoted", value: quotedLeaf },
+            { name: "api_token", value: quotedLeaf },
             { name: "deep", value: deep },
           ],
           sessionStorage: [],
@@ -349,13 +350,131 @@ describe("values a saved login puts in the redactor", () => {
 
     expect(values).toEqual(
       expect.arrayContaining([
-        doubleEncoded,
         "synthetic-nested-jwt-11",
         'synthetic-quote-"12"\\end',
-        "synthetic-quoted-leaf-13",
+        "synthetic-quoted-token-13",
         "synthetic-cookie-nested-14",
       ]),
     );
     expect(values).not.toContain("synthetic-too-deep-15");
+  });
+
+  it("leaves normal app data unmasked while masking secrets in the same browser state", () => {
+    const sessionCookie = "sess_k9M4xQ7pL2nR8vW5zB3cF6hJ";
+    const jwt =
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    const refreshToken = "rt_9f8a7b6c5d4e3f2a1b0c";
+    const passwordValue = "S3cur3-P@ss-99";
+    const unlabelledRandom = "Zt4Kq9Lm2Np7Rs1Vx8Wb3Yc6Hd0Jf5Gk2Mn9Pq4";
+    const unlabelledHex = "a9f4c2e8b1d7063f9e2a5c8d1b4f70a3";
+
+    const values = savedLoginValues({
+      cookies: [
+        cookie({ name: "sid", value: sessionCookie, httpOnly: true }),
+        cookie({ name: "theme", value: "dark", httpOnly: false }),
+        cookie({ name: "invoice_filter", value: "paid", httpOnly: false }),
+      ],
+      origins: [
+        {
+          origin: "https://app.example.test",
+          localStorage: [
+            {
+              name: "user_profile",
+              value: JSON.stringify({
+                id: "550e8400-e29b-41d4-a716-446655440000",
+                name: "Alice Smith",
+                email: "alice@example.com",
+                role: "admin",
+                status: "success",
+              }),
+            },
+            {
+              name: "invoices",
+              value: JSON.stringify([
+                {
+                  invoiceId: "INV-2026-0042",
+                  customer: "Acme Corp",
+                  status: "paid",
+                  updatedAt: "2026-12-24T06:00:00.000Z",
+                },
+              ]),
+            },
+            {
+              name: "auth",
+              value: JSON.stringify({
+                accessToken: jwt,
+                refresh_token: refreshToken,
+                token_type: "Bearer",
+                expires_at: "2026-12-31T23:59:59Z",
+                status: "success",
+                user: { id: "USR-42", name: "Alice Smith", plan: "paid" },
+              }),
+            },
+            { name: "saved_password", value: passwordValue },
+            { name: "opaque_cache", value: unlabelledRandom },
+            { name: "digest_blob", value: unlabelledHex },
+          ],
+          sessionStorage: [],
+        },
+      ],
+    });
+
+    const redactor = new SavedLoginRedactor();
+    redactor.add(values);
+
+    // Secrets are masked.
+    for (const secret of [
+      sessionCookie,
+      jwt,
+      refreshToken,
+      passwordValue,
+      unlabelledRandom,
+      unlabelledHex,
+    ]) {
+      expect(redactor.redact(`seen=${secret}`)).toBe(
+        `seen=${SAVED_LOGIN_REDACTION}`,
+      );
+    }
+
+    // Normal app words, names, invoice IDs, UUIDs, dates and metadata stay intact.
+    const normalOutput =
+      "User Alice Smith (USR-42, alice@example.com, 550e8400-e29b-41d4-a716-446655440000) viewed INV-2026-0042 for Acme Corp: status paid, result success, theme dark, Bearer.";
+    expect(redactor.redact(normalOutput)).toBe(normalOutput);
+  });
+
+  it("masks dictionary words in explicit credential fields and non-string JSON HttpOnly cookies while skipping sentinels and metadata keys", () => {
+    const values = savedLoginValues({
+      cookies: [
+        cookie({ name: "role_cookie", value: "admin", httpOnly: true }),
+        cookie({
+          name: "numeric_json",
+          value: "[123456789]",
+          httpOnly: true,
+        }),
+        cookie({
+          name: "cookie_consent",
+          value: "accepted",
+          httpOnly: false,
+        }),
+      ],
+      origins: [
+        {
+          origin: "https://app.example.test",
+          localStorage: [
+            { name: "saved_password", value: "password" },
+            { name: "access_token", value: "null" },
+            { name: "session_flag", value: "enabled" },
+          ],
+          sessionStorage: [],
+        },
+      ],
+    });
+
+    expect(values).toEqual(
+      expect.arrayContaining(["admin", "[123456789]", "password"]),
+    );
+    expect(values).not.toContain("null");
+    expect(values).not.toContain("accepted");
+    expect(values).not.toContain("enabled");
   });
 });

@@ -215,8 +215,8 @@ interface UseChatHandlersProps {
   computerTabsEnabled?: boolean;
   /**
    * The caller's existing `useConvexAuth()` result. Stop save diagnostics read
-   * it as closed state; it never gates a save or cancellation. Retry also reads
-   * its committed `isLoading` before the saved-request check.
+   * it as closed state and never gate cancellation. Interactive Retry and
+   * Edit check committed loading state before touching saved history.
    */
   convexClientAuth?: { isLoading: boolean; isAuthenticated: boolean };
 }
@@ -2285,6 +2285,17 @@ export const useChatHandlers = ({
     }
   };
 
+  // The editor closes on resolution. Reject before interrupting a run and
+  // check again after waits, independently of the optional save diagnostics.
+  const editAuthRef = useCommittedRef(convexClientAuth);
+  const checkEditSession = () => {
+    if (editAuthRef.current?.isLoading === true) {
+      const error = new Error(AUTH_LOADING_MESSAGE);
+      error.name = "EditSessionLoadingError";
+      throw error;
+    }
+  };
+
   const handleEditMessageImpl = async (
     messageId: string,
     newContent: string,
@@ -2314,6 +2325,7 @@ export const useChatHandlers = ({
       toast.error("Use Agent mode on a paid plan to rerun a goal message.");
       return;
     }
+    checkEditSession();
     let stoppedGoalRun = false;
     // Fence scheduled continuations as well as an already attached worker.
     if (
@@ -2325,6 +2337,7 @@ export const useChatHandlers = ({
     ) {
       stoppedGoalRun = (await controlSavedGoal("pause")).stoppedRun;
       if (sendDisabledReasonRef.current || !action.ownsChat()) return;
+      checkEditSession();
     }
     setIsAutoResuming(false);
     resetAutoContinueCount?.();
@@ -2398,6 +2411,7 @@ export const useChatHandlers = ({
       discardedMessageIds,
     );
 
+    checkEditSession();
     const editSaveAuth = beginSaveAuth();
     try {
       const edited = await regenerateWithNewContent({

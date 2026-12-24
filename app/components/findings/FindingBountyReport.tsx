@@ -99,6 +99,16 @@ const locationList = (steps: number[]) => {
 const secretLabel = (secret: BountySecretView) =>
   `${kindLabel(secret.kind)} in ${locationList(secret.steps)}`;
 
+/**
+ * The placeholder that stands for a hit in the report. Values of one kind can
+ * share the same steps, so the label alone does not say which one it is.
+ */
+const SecretPlaceholder = ({ secret }: { secret: BountySecretView }) => (
+  <p className="font-mono text-xs break-all text-amber-600 dark:text-amber-400">
+    {secret.placeholder}
+  </p>
+);
+
 const KEEP_UNAVAILABLE = {
   finding_changed:
     "Keep is unavailable: the finding no longer holds this value. Compose the report again to keep it.",
@@ -199,7 +209,11 @@ function DecisionButtons({
 }) {
   const kept = secret.decision === "keep" && !lostKeep(secret);
   return (
-    <div className="flex gap-2">
+    <div
+      role="group"
+      aria-label={`${secretLabel(secret)}, ${secret.placeholder}`}
+      className="flex gap-2"
+    >
       <Button
         type="button"
         size="sm"
@@ -238,6 +252,7 @@ function PendingSecret({
     <li className="space-y-2 py-2">
       <div>
         <p className="font-medium break-words">{secretLabel(secret)}</p>
+        <SecretPlaceholder secret={secret} />
         <p className="text-muted-foreground">
           {lostKeep(secret)
             ? "Kept value changed: the finding no longer holds it, so it can only be redacted."
@@ -270,6 +285,7 @@ function DecidedSecret({
           {secret.decision ? DECISION_LABELS[secret.decision] : null}
         </span>
       </p>
+      <SecretPlaceholder secret={secret} />
       <DecisionButtons secret={secret} pending={pending} onDecide={onDecide} />
       <KeepUnavailable secret={secret} />
     </li>

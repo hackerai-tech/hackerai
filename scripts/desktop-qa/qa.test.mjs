@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import {
   mkdtemp,
   mkdir,
@@ -377,132 +377,137 @@ test("health does not follow redirects, send cookies or read response content", 
   assert.equal(requests, 1);
 });
 
-test(
-  "stop terminates the owned process while preserving unrelated work and discarding raw output",
-  { timeout: 15000 },
-  async (t) => {
-    const dir = await temp(t);
-    const sentinel = spawn(
-      process.execPath,
-      ["-e", "setInterval(() => {}, 1000)"],
-      { stdio: "ignore" },
-    );
-    t.after(() => sentinel.kill());
-    const running = supervise({
-      command: process.execPath,
-      args: [
-        "-e",
-        'console.log("DO_NOT_PRINT"); console.error("tr_dev_DO_NOT_PRINT"); setInterval(() => {}, 1000)',
-      ],
-      cwd: dir,
-      dir,
-    });
-    const status = await waitFor(
-      join(dir, "status.json"),
-      (value) => value.state === "running",
-    );
-    await writeFile(join(dir, "stop.request"), "");
-    assert.equal(await running, "stopped");
-    assert.doesNotThrow(() => process.kill(sentinel.pid, 0));
-    assert.throws(() => process.kill(status.pid, 0), { code: "ESRCH" });
-    assert.equal(
-      JSON.parse(await readFile(join(dir, "status.json"), "utf8")).state,
-      "stopped",
-    );
-    assert.ok(
-      !(await readFile(join(dir, "events.jsonl"), "utf8")).includes(
-        "DO_NOT_PRINT",
-      ),
-    );
-  },
-);
-
-test(
-  "escalates a child that ignores termination and records a failed spawn",
-  { timeout: 15000 },
-  async (t) => {
-    const dir = await temp(t);
-    const running = supervise({
-      command: process.execPath,
-      args: [
-        "-e",
-        'process.on("SIGTERM", () => {}); require("fs").writeFileSync("ready.json", "true"); setInterval(() => {}, 1000)',
-      ],
-      cwd: dir,
-      dir,
-    });
-    await waitFor(join(dir, "ready.json"), Boolean);
-    await writeFile(join(dir, "stop.request"), "");
-    assert.equal(await running, "stopped");
-    assert.equal(
-      JSON.parse(await readFile(join(dir, "status.json"), "utf8")).signal,
-      "SIGKILL",
-    );
-    const failed = join(dir, "failed");
-    await mkdir(failed);
-    assert.equal(
-      await supervise({ command: join(dir, "missing"), cwd: dir, dir: failed }),
-      "failed",
-    );
-  },
-);
-
-test("records only bounded run metadata with explicit observation provenance", async (t) => {
-  const dir = await temp(t);
-  await record(dir, "run_abc123", "completed", "desktop");
-  const value = JSON.parse(
-    (await readFile(join(dir, "observations.jsonl"), "utf8")).trim(),
-  );
-  assert.equal(value.source, "operator-observed");
-  assert.equal(value.transport, "desktop");
-  await assert.rejects(
-    record(dir, "password=DO_NOT_PRINT", "completed", "desktop"),
-  );
-  await assert.rejects(record(dir, "run_ok", "user prompt", "desktop"));
-  assert.ok(
-    !(await readFile(join(dir, "observations.jsonl"), "utf8")).includes(
-      "DO_NOT_PRINT",
-    ),
-  );
-});
-
-test(
-  "stale stop requests never signal recorded PIDs or overwrite another session",
-  { timeout: 12000 },
-  async (t) => {
-    const root = await temp(t);
-    const dir = join(root, ".artifacts/desktop-qa/stale");
-    await mkdir(dir, { recursive: true });
-    const sentinel = spawn(
-      process.execPath,
-      ["-e", "setInterval(() => {}, 1000)"],
-      { stdio: "ignore" },
-    );
-    t.after(() => sentinel.kill());
-    await writeFile(
-      join(dir, "status.json"),
-      JSON.stringify({
-        state: "running",
-        pid: sentinel.pid,
-        heartbeat: "2000-01-01T00:00:00Z",
-      }),
-    );
-    await assert.rejects(main(["stop", "stale"], root), /not acknowledged/);
-    assert.doesNotThrow(() => process.kill(sentinel.pid, 0));
-    await assert.rejects(main(["stop", "../stale"], root), /Invalid session/);
-  },
-);
-
-for (const duringSpawn of [false, true])
+describe("process supervision lifecycle", { concurrency: true }, () => {
   test(
-    `terminal hangup ${duringSpawn ? "during startup" : "while running"} shuts down the owned child`,
+    "stop terminates the owned process while preserving unrelated work and discarding raw output",
     { timeout: 15000 },
     async (t) => {
       const dir = await temp(t);
-      const runnerFile = join(dir, "supervisor.mjs");
+      const sentinel = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 1000)"],
+        { stdio: "ignore" },
+      );
+      t.after(() => sentinel.kill());
+      const running = supervise({
+        command: process.execPath,
+        args: [
+          "-e",
+          'console.log("DO_NOT_PRINT"); console.error("tr_dev_DO_NOT_PRINT"); setInterval(() => {}, 1000)',
+        ],
+        cwd: dir,
+        dir,
+      });
+      const status = await waitFor(
+        join(dir, "status.json"),
+        (value) => value.state === "running",
+      );
+      await writeFile(join(dir, "stop.request"), "");
+      assert.equal(await running, "stopped");
+      assert.doesNotThrow(() => process.kill(sentinel.pid, 0));
+      assert.throws(() => process.kill(status.pid, 0), { code: "ESRCH" });
+      assert.equal(
+        JSON.parse(await readFile(join(dir, "status.json"), "utf8")).state,
+        "stopped",
+      );
+      assert.ok(
+        !(await readFile(join(dir, "events.jsonl"), "utf8")).includes(
+          "DO_NOT_PRINT",
+        ),
+      );
+    },
+  );
+
+  test(
+    "escalates a child that ignores termination and records a failed spawn",
+    { timeout: 15000 },
+    async (t) => {
+      const dir = await temp(t);
+      const running = supervise({
+        command: process.execPath,
+        args: [
+          "-e",
+          'process.on("SIGTERM", () => {}); require("fs").writeFileSync("ready.json", "true"); setInterval(() => {}, 1000)',
+        ],
+        cwd: dir,
+        dir,
+      });
+      await waitFor(join(dir, "ready.json"), Boolean);
+      await writeFile(join(dir, "stop.request"), "");
+      assert.equal(await running, "stopped");
+      assert.equal(
+        JSON.parse(await readFile(join(dir, "status.json"), "utf8")).signal,
+        "SIGKILL",
+      );
+      const failed = join(dir, "failed");
+      await mkdir(failed);
+      assert.equal(
+        await supervise({
+          command: join(dir, "missing"),
+          cwd: dir,
+          dir: failed,
+        }),
+        "failed",
+      );
+    },
+  );
+
+  test("records only bounded run metadata with explicit observation provenance", async (t) => {
+    const dir = await temp(t);
+    await record(dir, "run_abc123", "completed", "desktop");
+    const value = JSON.parse(
+      (await readFile(join(dir, "observations.jsonl"), "utf8")).trim(),
+    );
+    assert.equal(value.source, "operator-observed");
+    assert.equal(value.transport, "desktop");
+    await assert.rejects(
+      record(dir, "password=DO_NOT_PRINT", "completed", "desktop"),
+    );
+    await assert.rejects(record(dir, "run_ok", "user prompt", "desktop"));
+    assert.ok(
+      !(await readFile(join(dir, "observations.jsonl"), "utf8")).includes(
+        "DO_NOT_PRINT",
+      ),
+    );
+  });
+
+  test(
+    "stale stop requests never signal recorded PIDs or overwrite another session",
+    { timeout: 12000 },
+    async (t) => {
+      const root = await temp(t);
+      const dir = join(root, ".artifacts/desktop-qa/stale");
+      await mkdir(dir, { recursive: true });
+      const sentinel = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 1000)"],
+        { stdio: "ignore" },
+      );
+      t.after(() => sentinel.kill());
       await writeFile(
-        runnerFile,
-        `import cp from 'node:child_process';
+        join(dir, "status.json"),
+        JSON.stringify({
+          state: "running",
+          pid: sentinel.pid,
+          heartbeat: "2000-01-01T00:00:00Z",
+        }),
+      );
+      await assert.rejects(main(["stop", "stale"], root), /not acknowledged/);
+      assert.doesNotThrow(() => process.kill(sentinel.pid, 0));
+      await assert.rejects(main(["stop", "../stale"], root), /Invalid session/);
+    },
+  );
+
+  for (const duringSpawn of [false, true])
+    test(
+      `terminal hangup ${duringSpawn ? "during startup" : "while running"} shuts down the owned child`,
+      { timeout: 15000 },
+      async (t) => {
+        const dir = await temp(t);
+        const runnerFile = join(dir, "supervisor.mjs");
+        await writeFile(
+          runnerFile,
+          `import cp from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
 import {writeFileSync} from 'node:fs';
 if (${duringSpawn}) {
@@ -517,42 +522,43 @@ if (${duringSpawn}) {
 }
 const {supervise} = await import(${JSON.stringify(new URL("./qa.mjs", import.meta.url).href)});
 await supervise({command:process.execPath,args:['-e','setInterval(() => {}, 1000)'],cwd:process.cwd(),dir:process.cwd()});`,
-      );
-      const supervisor = spawn(process.execPath, [runnerFile], {
-        cwd: dir,
-        stdio: "ignore",
-      });
-      const exited = new Promise((resolve, reject) => {
-        supervisor.once("exit", (code, signal) => resolve({ code, signal }));
-        supervisor.once("error", reject);
-      });
-      let childPid;
-      t.after(() => {
-        supervisor.kill("SIGTERM");
-        if (childPid) {
-          try {
-            process.kill(childPid, "SIGTERM");
-          } catch (error) {
-            if (error.code !== "ESRCH") throw error;
+        );
+        const supervisor = spawn(process.execPath, [runnerFile], {
+          cwd: dir,
+          stdio: "ignore",
+        });
+        const exited = new Promise((resolve, reject) => {
+          supervisor.once("exit", (code, signal) => resolve({ code, signal }));
+          supervisor.once("error", reject);
+        });
+        let childPid;
+        t.after(() => {
+          supervisor.kill("SIGTERM");
+          if (childPid) {
+            try {
+              process.kill(childPid, "SIGTERM");
+            } catch (error) {
+              if (error.code !== "ESRCH") throw error;
+            }
           }
-        }
-      });
-      const status = await waitFor(
-        join(dir, duringSpawn ? "spawned.json" : "status.json"),
-        (value) => duringSpawn || value.state === "running",
-      );
-      childPid = status.pid;
-      if (!duringSpawn) supervisor.kill("SIGHUP");
-      const outcome = await exited;
-      assert.deepEqual(outcome, { code: 0, signal: null });
-      assert.equal(
-        JSON.parse(await readFile(join(dir, "status.json"), "utf8")).state,
-        "stopped",
-      );
-      assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" });
-      childPid = undefined;
-    },
-  );
+        });
+        const status = await waitFor(
+          join(dir, duringSpawn ? "spawned.json" : "status.json"),
+          (value) => duringSpawn || value.state === "running",
+        );
+        childPid = status.pid;
+        if (!duringSpawn) supervisor.kill("SIGHUP");
+        const outcome = await exited;
+        assert.deepEqual(outcome, { code: 0, signal: null });
+        assert.equal(
+          JSON.parse(await readFile(join(dir, "status.json"), "utf8")).state,
+          "stopped",
+        );
+        assert.throws(() => process.kill(childPid, 0), { code: "ESRCH" });
+        childPid = undefined;
+      },
+    );
+});
 
 test("a synchronous spawn failure restores the callers signal listeners", async (t) => {
   const dir = await temp(t);

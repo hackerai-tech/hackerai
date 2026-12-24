@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
-import { useMutation, useQuery } from "convex/react";
+import React, { useState, useEffect, useRef } from "react";
+import { useConvexAuth, useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import type { PreviewMessage } from "@/types";
 import {
@@ -16,6 +16,7 @@ import { toast } from "sonner";
 import { HackerAISVG } from "@/components/icons/hackerai-svg";
 import { MessagePartHandler } from "@/app/components/MessagePartHandler";
 import { FilePartRenderer } from "@/app/components/FilePartRenderer";
+import { useChatShareObserver } from "@/app/hooks/useChatPersistenceCheck";
 
 interface ShareDialogProps {
   open: boolean;
@@ -39,6 +40,9 @@ export const ShareDialog = ({
 
   const shareChat = useMutation(api.sharedChats.shareChat);
   const updateShareDate = useMutation(api.sharedChats.updateShareDate);
+  // Diagnostics only. The observer is stable; a ref keeps it out of the share
+  // effect's dependencies, so an auth change can never repeat a share.
+  const observeShareRef = useRef(useChatShareObserver(useConvexAuth()));
 
   // Fetch preview messages for the dialog
   const previewMessages = useQuery(
@@ -64,7 +68,9 @@ export const ShareDialog = ({
             setShareUrl(url);
           } else {
             // Create new share
-            const result = await shareChat({ chatId });
+            const result = await observeShareRef.current("automatic", () =>
+              shareChat({ chatId }),
+            );
             const url = `${window.location.origin}/share/${result.shareId}`;
             setShareUrl(url);
           }
@@ -167,7 +173,10 @@ export const ShareDialog = ({
                         `${window.location.origin}/share/${existingShareId}`,
                       );
                     } else {
-                      const result = await shareChat({ chatId });
+                      const result = await observeShareRef.current(
+                        "manual_retry",
+                        () => shareChat({ chatId }),
+                      );
                       setShareUrl(
                         `${window.location.origin}/share/${result.shareId}`,
                       );

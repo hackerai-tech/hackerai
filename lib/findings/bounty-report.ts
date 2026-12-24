@@ -211,12 +211,13 @@ const assertRequest = (request: BountyRequest, where?: string) => {
  * headers. Checked on the request as given and again on every request a
  * report renders, since a placeholder or a restored value changes its size.
  */
+const UTF8_ENCODER = new TextEncoder();
+
 const assertRequestSize = (request: BountyRequest, where?: string) => {
-  const encoder = new TextEncoder();
-  let headBytes = encoder.encode(request.url).length;
+  let headBytes = UTF8_ENCODER.encode(request.url).length;
   request.headers.forEach(([name, value], index) => {
     // As curl receives the -H argument: "Name: value", or "Name;" when empty.
-    const bytes = encoder.encode(`${name}: ${value}`).length;
+    const bytes = UTF8_ENCODER.encode(`${name}: ${value}`).length;
     if (bytes > MAX_CURL_ARGUMENT_BYTES) {
       fail(
         where,
@@ -236,7 +237,7 @@ const assertRequestSize = (request: BountyRequest, where?: string) => {
   if (
     typeof request.body === "string" &&
     (request.body.length > MAX_REQUEST_BODY_BYTES ||
-      encoder.encode(request.body).length > MAX_REQUEST_BODY_BYTES)
+      UTF8_ENCODER.encode(request.body).length > MAX_REQUEST_BODY_BYTES)
   ) {
     fail(
       where,
@@ -444,8 +445,10 @@ const CODE_SPAN = /(?<!`)`([^`]+)`(?!`)/;
  * pipe or a backslash would break a table cell, so it stays escaped text, as
  * does any backtick outside a well-formed span.
  */
-const prose = (value: string) =>
-  plain(value)
+const prose = (value: string) => {
+  const text = plain(value);
+  if (!text.includes("`")) return escapeInline(text);
+  return text
     .split(CODE_SPAN)
     .map((part, index) => {
       if (index % 2 === 0) return escapeInline(part);
@@ -455,6 +458,7 @@ const prose = (value: string) =>
         : span;
     })
     .join("");
+};
 
 /**
  * A code span for a table cell: its delimiter is longer than any backtick
@@ -707,14 +711,16 @@ const stepRequest = (
   number: number,
   resized: boolean,
 ) => {
-  const length = String(new TextEncoder().encode(request.body ?? "").length);
   const raw: BountyRequest = resized
-    ? {
-        ...request,
-        headers: request.headers.map((header) =>
-          isContentLength(header) ? ([header[0], length] as const) : header,
-        ),
-      }
+    ? (() => {
+        const length = String(UTF8_ENCODER.encode(request.body ?? "").length);
+        return {
+          ...request,
+          headers: request.headers.map((header) =>
+            isContentLength(header) ? ([header[0], length] as const) : header,
+          ),
+        };
+      })()
     : request;
   const curl: BountyRequest = resized
     ? {
@@ -725,7 +731,7 @@ const stepRequest = (
   // What is shown, placeholders or restored values included, must still
   // fit the caps the input was checked against.
   assertRequestSize(raw, `Step ${number}`);
-  assertRequestSize(curl, `Step ${number}`);
+  if (curl !== raw) assertRequestSize(curl, `Step ${number}`);
   return { raw: rawHttpRequest(raw), curl: curlCommand(curl) };
 };
 
@@ -1016,8 +1022,19 @@ const scanField = (
   context: FieldContext,
   known: ValueMatcher,
 ): ScannedField => {
+  // When `detectorText(text, context) === text` and the full field is scanned
+  // unsliced, `collectKnownValues` already collected every local credential
+  // value from `text` into `known`. Header, session, and truncated response
+  // body fields can surface values differently without their wrapper/full tail.
+  const alreadyCollected = context.header === undefined && !context.session;
   if (!context.responseBody || text.length <= MAX_RESPONSE_BODY_CHARS) {
-    return { text, matches: findSecrets(text, known), suffix: "" };
+    return {
+      text,
+      matches: findSecrets(text, known, {
+        skipLocalCredentials: alreadyCollected,
+      }),
+      suffix: "",
+    };
   }
   // Trim a long body, never cutting through a secret: a partial token would
   // escape detection and still leak most of its value. Matches do not
@@ -1101,7 +1118,8 @@ const analyze = (report: BountyReport, sourceTexts: readonly string[]) => {
   return { fields, secrets: [...secrets.values()] };
 };
 
-const placeholderFor = (secret: BountySecret) =>
+/** What the report shows instead of a secret; made from its id, never its value. */
+export const placeholderFor = (secret: { id: string }) =>
   `<REDACTED_${secret.id.toUpperCase().replace(/-/g, "_")}>`;
 
 export const findBountyReportSecrets = (report: BountyReport): BountySecret[] =>
@@ -1150,22 +1168,32 @@ export const redactBountyReport = (
   const redacted = mapReportText(report, () => {
     const fieldIndex = index++;
     const field = fields[fieldIndex];
+    if (field.matches.length === 0) return field.text + field.suffix;
     // Matches are sorted and do not overlap.
-    let text = "";
+    const pieces: string[] = [];
+    let offset = 0;
     let cursor = 0;
     field.matches.forEach((match, position) => {
       const secret = field.secrets[position];
       if (secret.confidence === "low") {
         lowConfidenceValues.set(secret.id, match.value);
       }
-      text += field.text.slice(cursor, match.start);
-      const placed = at.get(secret.id) ?? [];
-      placed.push({ field: fieldIndex, offset: text.length });
-      at.set(secret.id, placed);
-      text += placeholderFor(secret);
+      const before = field.text.slice(cursor, match.start);
+      pieces.push(before);
+      offset += before.length;
+      let placed = at.get(secret.id);
+      if (!placed) {
+        placed = [];
+        at.set(secret.id, placed);
+      }
+      placed.push({ field: fieldIndex, offset });
+      const placeholder = placeholderFor(secret);
+      pieces.push(placeholder);
+      offset += placeholder.length;
       cursor = match.end;
     });
-    return text + field.text.slice(cursor) + field.suffix;
+    pieces.push(field.text.slice(cursor), field.suffix);
+    return pieces.join("");
   });
   // A value first seen as a likely secret can turn out to be a credential.
   for (const secret of secrets) {
@@ -1208,28 +1236,29 @@ const resolvePlaceholders = (
   const resized = report.steps.map(() => false);
   let index = 0;
   const shown = mapReportText(report, (text, context) => {
-    const placed = (byField.get(index++) ?? []).sort(
-      (a, b) => a.offset - b.offset,
-    );
-    let result = "";
+    const placed = byField.get(index++);
+    if (!placed || placed.length === 0) return text;
+    placed.sort((a, b) => a.offset - b.offset);
+    let pieces: string[] | undefined;
     let cursor = 0;
     for (const { offset, secret } of placed) {
       const placeholder = placeholderFor(secret);
-      if (
-        offset < cursor ||
-        text.slice(offset, offset + placeholder.length) !== placeholder
-      ) {
+      if (offset < cursor || !text.startsWith(placeholder, offset)) {
         fail(undefined, "the stored report does not match its secret list.");
       }
       if (restores(secret)) {
-        result += text.slice(cursor, offset) + kept.get(secret.id)!;
+        if (!pieces) pieces = cursor > 0 ? [text.slice(0, cursor)] : [];
+        pieces.push(text.slice(cursor, offset), kept.get(secret.id)!);
       } else {
-        result += text.slice(cursor, offset + placeholder.length);
+        if (pieces)
+          pieces.push(text.slice(cursor, offset + placeholder.length));
         if (context.requestBody) resized[context.location - 1] = true;
       }
       cursor = offset + placeholder.length;
     }
-    return result + text.slice(cursor);
+    if (!pieces) return text;
+    pieces.push(text.slice(cursor));
+    return pieces.join("");
   });
   return { shown, resized };
 };

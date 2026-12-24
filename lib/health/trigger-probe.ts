@@ -10,6 +10,7 @@ export type ProbeResult = {
 };
 const TASK_ID = "agent-health-probe";
 export const PROBE_TIMEOUT_MS = 40_000;
+const POLL_INTERVAL_MS = 2_000;
 const runSchema = z.object({
   id: z.string(),
   taskIdentifier: z.literal(TASK_ID),
@@ -61,6 +62,7 @@ function httpFailure(
 export async function runProbe(
   config: TriggerHealthConfig,
   onUnavailable?: (failure: ProbeRequestFailure) => void,
+  onFirstStatusNotFound?: () => void,
 ): Promise<ProbeResult> {
   const checkedAt = new Date().toISOString();
   const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
@@ -72,7 +74,7 @@ export async function runProbe(
   if (config.branch) headers["x-trigger-branch"] = config.branch;
   let pending: ProbeRequestFailure | undefined;
   let statusPoll: "first" | "later" = "first";
-  const request = async (path: string, body?: unknown) => {
+  const request = async (path: string, body?: unknown): Promise<unknown> => {
     pending = {
       probe_request_stage_v1: body ? "dispatch" : "status",
       probe_failure_kind_v1: "fetch",
@@ -99,6 +101,19 @@ export async function runProbe(
             : status === 401 || status === 403
               ? "access_denied"
               : "other";
+        // A just-dispatched run may not be readable yet. Reread it once; every
+        // later 404 is reported.
+        if (status === 404 && statusPoll === "first") {
+          pending = undefined;
+          try {
+            onFirstStatusNotFound?.();
+          } catch {
+            // Collector diagnostics cannot change the probe outcome.
+          }
+          statusPoll = "later";
+          await sleep(POLL_INTERVAL_MS, undefined, { signal });
+          return request(path);
+        }
       }
       throw new Error("probe_api_unavailable");
     }
@@ -142,7 +157,7 @@ export async function runProbe(
         return { status: "failing", checkedAt, error: "trigger_probe_failed" };
       }
       statusPoll = "later";
-      await sleep(2_000, undefined, { signal });
+      await sleep(POLL_INTERVAL_MS, undefined, { signal });
     }
   } catch {
     // Only request failures have a pending stage. Keep it out of public health data.

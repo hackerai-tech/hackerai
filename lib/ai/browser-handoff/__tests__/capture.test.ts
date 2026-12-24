@@ -6097,7 +6097,7 @@ it("adds only the active plain-eval label at the opted-in status deadline", asyn
   expect(JSON.stringify(context)).not.toContain("PRIVATE");
 });
 
-it.each([0, 2, "1", 1.5, true, [1], null])(
+it.each([0, 3, "1", "2", 1.5, true, [1], null])(
   "keeps every prior field and omits the active-eval label for the malformed code %j",
   async (e1) => {
     const { context } = await observeOpenGetFailure(activeEvalPacket({ e1 }));
@@ -7428,15 +7428,21 @@ it.each<[number, string, number, Record<string, boolean>]>([
   },
 );
 
-it("keeps the eval declaration beside the multi-held overlap label", async () => {
-  const { context } = await observeCompletedOpen(multiHeldPacket({ e1: 1 }), {
-    options: openGetOptions,
-  });
-  expect(context).toMatchObject({
-    capture_active_other_command_v1: "eval",
-    capture_multiheld_preconnect_overlap_v1: "some",
-  });
-});
+it.each([
+  [1, "eval"],
+  [2, "eval_stdin"],
+] as const)(
+  "keeps eval declaration %i beside the multi-held overlap label",
+  async (e1, label) => {
+    const { context } = await observeCompletedOpen(multiHeldPacket({ e1 }), {
+      options: openGetOptions,
+    });
+    expect(context).toMatchObject({
+      capture_active_other_command_v1: label,
+      capture_multiheld_preconnect_overlap_v1: "some",
+    });
+  },
+);
 
 it.each([0, 4, -1, 1.5, "2", true, [2], null, {}])(
   "keeps every prior field and omits the multi-held label for the malformed code %j",

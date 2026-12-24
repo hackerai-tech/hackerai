@@ -826,6 +826,35 @@ describe("desktop file probe preparation failure", () => {
   });
 });
 
+describe("runs with nothing to send to the model", () => {
+  const { getEmptyProcessedMessagesMetadata } =
+    require("@/lib/utils/local-attachment-messages") as typeof import("@/lib/utils/local-attachment-messages");
+
+  it.each([
+    ["empty_history", []],
+    [
+      "unusable_input",
+      [{ role: "user", parts: [{ type: "file", storage: "local-desktop" }] }],
+    ],
+  ])("names %s while still counting it as a failure", (category, messages) => {
+    const { reporter, events } = setup();
+    reporter.fail(
+      new ChatSDKError(
+        "bad_request:api",
+        "nothing usable",
+        getEmptyProcessedMessagesMetadata(messages),
+      ),
+    );
+    reporter.finalize({ canceled: false });
+    const run = events().find((event) => event.event === "hackerai-agent_run");
+    expect(run?.properties).toMatchObject({
+      outcome: "error",
+      failure_kind: "error",
+      failure_category: category,
+    });
+  });
+});
+
 describe("first local stop cause", () => {
   const CONNECTION = "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
   const localStop = () =>

@@ -3533,6 +3533,7 @@ async function handleSubscriptionWebhook(
     diagnostic.phase = "checkout_recovery";
     const request = checkoutRecoveryRequest(
       event.data.object as Stripe.Checkout.Session,
+      event.created,
     );
     if (request) {
       try {

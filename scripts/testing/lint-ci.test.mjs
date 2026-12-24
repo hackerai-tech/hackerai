@@ -119,3 +119,82 @@ test("shared runtime PR edits lint only changed files while config changes still
   f.commit();
   assert.equal(f.run(next).status, 1);
 });
+
+test("multithreaded cached full lint matches violations and reuses .eslintcache on warm runs", async (t) => {
+  const { existsSync, readFileSync } = await import("node:fs");
+  const { lintConcurrency } = await import("./lint-ci.mjs");
+  assert.equal(lintConcurrency(50, 8), "off");
+  assert.equal(lintConcurrency(51, 8), 4);
+  assert.equal(lintConcurrency(51, 2), 2);
+
+  const f = fixture(t);
+  const markerPath = join(f.root, ".lint-executions");
+  f.put(
+    "eslint.config.mjs",
+    `import { appendFileSync } from "node:fs";
+const markerPlugin = {
+  rules: {
+    record: {
+      create(context) {
+        return {
+          Program() {
+            appendFileSync(${JSON.stringify(markerPath)}, context.filename + "\\n");
+          },
+        };
+      },
+    },
+  },
+};
+export default [
+  {
+    plugins: { marker: markerPlugin },
+    rules: { "no-debugger": "error", "marker/record": "error" },
+  },
+];
+`,
+  );
+  for (let i = 0; i < 55; i++) {
+    f.put(`lib/file-${i}.js`, `export const n${i} = ${i};\n`);
+  }
+  const base = f.commit();
+  const readExecutions = () =>
+    existsSync(markerPath)
+      ? readFileSync(markerPath, "utf8").trim().split("\n").filter(Boolean)
+      : [];
+  const runCached = () =>
+    spawnSync(process.execPath, [script], {
+      cwd: f.root,
+      env: {
+        ...cleanEnv,
+        GITHUB_EVENT_NAME: "push",
+        CI_BASE_SHA: base,
+        CI_ESLINT_CACHE: "1",
+      },
+      encoding: "utf8",
+    });
+
+  const first = runCached();
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stdout, /Linted 56 source files/);
+  assert.equal(existsSync(join(f.root, ".eslintcache")), true);
+  assert.equal(readExecutions().length, 56);
+
+  const warm = runCached();
+  assert.equal(warm.status, 0, warm.stderr);
+  assert.match(warm.stdout, /Linted 56 source files/);
+  assert.equal(
+    readExecutions().length,
+    56,
+    "warm cached run must not re-execute lint rules on unchanged files",
+  );
+
+  // Content strategy catches an edit even if cache already exists and only re-lints the changed file.
+  f.put("lib/file-10.js", "debugger;\n");
+  f.commit();
+  const broken = runCached();
+  assert.equal(broken.status, 1);
+  assert.match(broken.stdout, /no-debugger/);
+  const afterEdit = readExecutions();
+  assert.equal(afterEdit.length, 57);
+  assert.match(afterEdit[56], /lib[\\/]file-10\.js$/);
+});

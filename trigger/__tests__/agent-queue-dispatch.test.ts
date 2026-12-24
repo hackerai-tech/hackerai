@@ -338,54 +338,76 @@ describe("server dispatch of queued follow-ups", () => {
   });
 
   it("returns the message to the queue when no run could be started", async () => {
-    mockSaveMessage.mockRejectedValueOnce(new Error("save failed"));
-    await expect(dispatch()).rejects.toThrow("save failed");
-    expect(releaseCalls()).toHaveLength(1);
+    jest.useFakeTimers();
+    try {
+      mockSaveMessage.mockRejectedValueOnce(new Error("save failed"));
+      await expect(dispatch()).rejects.toThrow("save failed");
+      expect(releaseCalls()).toHaveLength(1);
 
-    mockMutation.mockClear();
-    // Every start attempt fails: no run exists, so the user can send it.
-    (tasks.trigger as jest.Mock).mockRejectedValue(new Error("trigger down"));
-    await expect(dispatch()).rejects.toThrow("trigger down");
-    expect(tasks.trigger).toHaveBeenCalledTimes(3);
-    expect(releaseCalls()).toHaveLength(1);
-    expect(callsTo("complete")).toHaveLength(0);
-  }, 15_000);
+      mockMutation.mockClear();
+      // Every start attempt fails: no run exists, so the user can send it.
+      (tasks.trigger as jest.Mock).mockRejectedValue(new Error("trigger down"));
+      const pending = dispatch();
+      const expectation = expect(pending).rejects.toThrow("trigger down");
+      await jest.runAllTimersAsync();
+      await expectation;
+      expect(tasks.trigger).toHaveBeenCalledTimes(3);
+      expect(releaseCalls()).toHaveLength(1);
+      expect(callsTo("complete")).toHaveLength(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
   it("retries a failed start with the same key, so it never starts twice", async () => {
-    (tasks.trigger as jest.Mock)
-      .mockRejectedValueOnce(new Error("blip"))
-      .mockResolvedValue({ id: "run-next" });
-    await expect(dispatch()).resolves.toEqual(
-      expect.objectContaining({ outcome: "started" }),
-    );
-    const keys = (tasks.trigger as jest.Mock).mock.calls.map(
-      ([, , options]) => options.idempotencyKey,
-    );
-    expect(new Set(keys).size).toBe(1);
-    // The row leaves the queue only once the run is attached to the chat.
-    expect(callsTo("complete")).toHaveLength(1);
-    expect(mockFinalize.mock.invocationCallOrder[0]).toBeLessThan(
-      mockMutation.mock.invocationCallOrder[
-        mockMutation.mock.calls.findIndex(([fn]) => fn === "complete")
-      ],
-    );
-  }, 15_000);
+    jest.useFakeTimers();
+    try {
+      (tasks.trigger as jest.Mock)
+        .mockRejectedValueOnce(new Error("blip"))
+        .mockResolvedValue({ id: "run-next" });
+      const pending = dispatch();
+      await jest.runAllTimersAsync();
+      await expect(pending).resolves.toEqual(
+        expect.objectContaining({ outcome: "started" }),
+      );
+      const keys = (tasks.trigger as jest.Mock).mock.calls.map(
+        ([, , options]) => options.idempotencyKey,
+      );
+      expect(new Set(keys).size).toBe(1);
+      // The row leaves the queue only once the run is attached to the chat.
+      expect(callsTo("complete")).toHaveLength(1);
+      expect(mockFinalize.mock.invocationCallOrder[0]).toBeLessThan(
+        mockMutation.mock.invocationCallOrder[
+          mockMutation.mock.calls.findIndex(([fn]) => fn === "complete")
+        ],
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
   it("reports a started send even when retiring its queued row fails", async () => {
-    mockMutation.mockImplementation(async (fn: string) => {
-      if (fn === "complete") throw new Error("convex blip");
-      return null;
-    });
-    await expect(dispatch()).resolves.toEqual(
-      expect.objectContaining({ outcome: "started" }),
-    );
-    expect(callsTo("complete")).toHaveLength(3);
-    expect(releaseCalls()).toHaveLength(0);
-    expect(mockCapture).not.toHaveBeenCalledWith(
-      "queue_dispatch_failed",
-      expect.anything(),
-    );
-  }, 15_000);
+    jest.useFakeTimers();
+    try {
+      mockMutation.mockImplementation(async (fn: string) => {
+        if (fn === "complete") throw new Error("convex blip");
+        return null;
+      });
+      const pending = dispatch();
+      await jest.runAllTimersAsync();
+      await expect(pending).resolves.toEqual(
+        expect.objectContaining({ outcome: "started" }),
+      );
+      expect(callsTo("complete")).toHaveLength(3);
+      expect(releaseCalls()).toHaveLength(0);
+      expect(mockCapture).not.toHaveBeenCalledWith(
+        "queue_dispatch_failed",
+        expect.anything(),
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
   it("never returns a message whose run started but could not be attached", async () => {
     mockFinalize.mockRejectedValueOnce(new Error("another run started"));

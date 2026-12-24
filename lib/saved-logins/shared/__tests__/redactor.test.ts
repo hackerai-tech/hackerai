@@ -138,25 +138,47 @@ describe("saved login redaction", () => {
       expect(redactor.redact(text)).toBe(text);
   });
 
-  it("masks object keys and null-prototype objects", () => {
+  it("masks a large browser state that keeps changing", () => {
     const redactor = new SavedLoginRedactor();
-    redactor.add(["synthetic-key-value-8e1f"]);
+    const values: string[] = [];
+    for (let round = 0; round < 8; round++) {
+      const leaves = Array.from(
+        { length: 1500 },
+        (_, index) => `synthetic-${round}-${index}-${"x".repeat(24)}`,
+      );
+      redactor.add([JSON.stringify(leaves), ...leaves]);
+      values.push(leaves[0], leaves[1499]);
+    }
+    const text = `start ${values.join(" and ")} end`;
+    const expected = `start ${values.map(() => SAVED_LOGIN_REDACTION).join(" and ")} end`;
+    expect(redactor.redact(text)).toBe(expected);
+    const stream = redactor.stream();
+    let out = "";
+    for (let i = 0; i < text.length; i += 7)
+      out += stream.push(text.slice(i, i + 7));
+    expect(out + stream.flush()).toBe(expected);
+  });
+
+  it("preserves object field names while masking values inside plain and null-prototype objects", () => {
+    const redactor = new SavedLoginRedactor();
+    redactor.add(["synthetic-key-value-8e1f", "status", "paid"]);
     const bare = Object.assign(Object.create(null), {
-      note: "synthetic-key-value-8e1f",
+      status: "synthetic-key-value-8e1f",
       nested: Object.assign(Object.create(null), {
-        "synthetic-key-value-8e1f": 1,
+        paid: "synthetic-key-value-8e1f",
       }),
     });
     const out = redactor.redactValue({
+      status: "ok",
       "synthetic-key-value-8e1f": "v",
       bare,
     });
-    expect(JSON.stringify(out)).not.toContain("synthetic-key-value-8e1f");
     expect(out).toEqual({
-      [SAVED_LOGIN_REDACTION]: "v",
+      status: "ok",
+      "synthetic-key-value-8e1f": "v",
       bare: {
-        note: SAVED_LOGIN_REDACTION,
-        nested: { [SAVED_LOGIN_REDACTION]: 1 },
+        status: SAVED_LOGIN_REDACTION,
+        nested: { paid: SAVED_LOGIN_REDACTION },
       },
     });
   });
@@ -243,5 +265,57 @@ describe("saved login redaction", () => {
       out += stream.flush();
       expect(out).toBe(chainedExpected);
     }
+  });
+
+  it("handles long near-matches and long overlaps without quadratic blowup", () => {
+    const nearMatch = "a".repeat(32_000) + "b";
+    const overlapTail = "b" + "c".repeat(16_000);
+    const redactor = withValues(nearMatch, overlapTail);
+    const haystack = "a".repeat(128_000);
+
+    const startedAt = performance.now();
+    expect(redactor.redact(haystack)).toBe(haystack);
+
+    const stream = redactor.stream();
+    let streamed = "";
+    for (let i = 0; i < haystack.length; i += 16_384) {
+      streamed += stream.push(haystack.slice(i, i + 16_384));
+    }
+    streamed += stream.flush();
+    expect(streamed).toBe(haystack);
+
+    expect(redactor.redact(haystack + "b" + "c".repeat(16_000) + "!")).toBe(
+      "a".repeat(128_000 - 32_000) + SAVED_LOGIN_REDACTION + "!",
+    );
+
+    const splitStream = redactor.stream();
+    const splitOut =
+      splitStream.push("x" + "a".repeat(31_999)) +
+      splitStream.push("ab" + "c".repeat(16_000) + "y") +
+      splitStream.flush();
+    expect(splitOut).toBe(`x${SAVED_LOGIN_REDACTION}y`);
+    expect(performance.now() - startedAt).toBeLessThan(1_000);
+  });
+
+  it("handles repeated short matches with absent long values and self-overlapping long values linearly", () => {
+    const absentLong = "z".repeat(1_024);
+    const shortAndLong = withValues("true", absentLong);
+    const manyShort = "true ".repeat(100_000);
+
+    const startedAt = performance.now();
+    const redactedShort = shortAndLong.redact(manyShort);
+    expect(redactedShort.startsWith(`${SAVED_LOGIN_REDACTION} `)).toBe(true);
+    expect(redactedShort).not.toContain("true");
+
+    const selfOverlap = withValues("a".repeat(16_000));
+    const repeated = "a".repeat(128_000);
+    expect(selfOverlap.redact(repeated)).toBe(SAVED_LOGIN_REDACTION);
+    const stream = selfOverlap.stream();
+    let streamed = "";
+    for (let i = 0; i < repeated.length; i += 16_384) {
+      streamed += stream.push(repeated.slice(i, i + 16_384));
+    }
+    expect(streamed + stream.flush()).toBe(SAVED_LOGIN_REDACTION);
+    expect(performance.now() - startedAt).toBeLessThan(1_000);
   });
 });

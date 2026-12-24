@@ -63,7 +63,7 @@ const DAEMON_STATE = {
     {
       origin: ORIGIN,
       localStorage: [{ name: "token", value: STORAGE }],
-      sessionStorage: [{ name: "tab", value: TAB }],
+      sessionStorage: [{ name: "tab_session", value: TAB }],
     },
   ],
 };
@@ -206,10 +206,10 @@ describe("saving a login from a takeover", () => {
         {
           origin: "https://tracker.test",
           localStorage: [
-            { name: "a", value: DROPPED_LOCAL },
+            { name: "auth_token", value: DROPPED_LOCAL },
             { name: "j", value: JSON.stringify({ token: JSON_LEAF }) },
           ],
-          sessionStorage: [{ name: "b", value: DROPPED_TAB }],
+          sessionStorage: [{ name: "session_token", value: DROPPED_TAB }],
         },
       ],
     };

@@ -120,6 +120,62 @@ function makeRequest(
   } as any;
 }
 
+/** An open checkout exactly as /api/subscribe creates it for user_123. */
+function openCheckout(
+  plan: string,
+  {
+    metadata,
+    priceId = "price_other",
+    ...overrides
+  }: Record<string, unknown> & {
+    metadata?: Record<string, string>;
+    priceId?: string;
+  } = {},
+) {
+  return {
+    id: "cs_existing",
+    mode: "subscription",
+    payment_status: "unpaid",
+    url: "https://stripe.example/existing-checkout",
+    expires_at: Math.floor(Date.now() / 1000) + 12 * 60 * 60,
+    success_url: "https://hackerai.example/?refresh=entitlements",
+    cancel_url: "https://hackerai.example/#pricing",
+    line_items: { data: [{ price: { id: priceId } }], has_more: false },
+    custom_text: {
+      submit: {
+        message: "Renews monthly until cancelled. Cancel anytime in Settings.",
+      },
+    },
+    metadata: {
+      userId: "user_123",
+      workOSOrganizationId: "org_team",
+      requestedPlan: plan,
+      resolvedPriceLookupKey: plan,
+      checkoutType: "new_subscription",
+      ...metadata,
+    },
+    ...overrides,
+  };
+}
+
+function mockOpenCheckouts(...sessions: unknown[]) {
+  mockListOrganizationMemberships.mockResolvedValue({
+    data: [{ organizationId: "org_team", role: { slug: "admin" } }],
+  } as never);
+  mockGetOrganization.mockResolvedValue({
+    id: "org_team",
+    stripeCustomerId: "cus_existing_org",
+  } as never);
+  mockRetrieveCustomer.mockResolvedValue({
+    id: "cus_existing_org",
+    metadata: { workOSOrganizationId: "org_team" },
+  } as never);
+  mockListCheckoutSessions.mockResolvedValue({
+    data: sessions,
+    has_more: false,
+  } as never);
+}
+
 describe("POST /api/subscribe", () => {
   it("rejects a sibling-origin checkout attempt before authentication", async () => {
     const request = makeRequest({ plan: "pro-monthly-plan" });
@@ -518,22 +574,8 @@ describe("POST /api/subscribe", () => {
       if (reused) {
         mockListCheckoutSessions.mockResolvedValueOnce({
           data: [
-            {
-              id: "cs_existing",
-              url: "https://stripe.example/existing-checkout",
-              success_url: "https://hackerai.example/?refresh=entitlements",
-              cancel_url: "https://hackerai.example/#pricing",
-              metadata: {
-                workOSOrganizationId: "org_team",
-                requestedPlan: "ultra-monthly-plan",
-              },
-              custom_text: {
-                submit: {
-                  message:
-                    "Renews monthly until cancelled. Cancel anytime in Settings.",
-                },
-              },
-            },
+            openCheckout("ultra-monthly-plan"),
+            openCheckout("pro-monthly-plan", { id: "cs_older" }),
           ],
           has_more: false,
         } as never);
@@ -685,121 +727,143 @@ describe("POST /api/subscribe", () => {
   });
 
   it.each([
-    ["pro-monthly-plan", "price_pro_29"],
-    ["pro-yearly-plan", "price_pro_288"],
+    ["pro-monthly-plan", "price_pro_29", "monthly"],
+    ["pro-yearly-plan", "price_pro_288", "yearly"],
+    ["pro-plus-monthly-plan", "price_other", "monthly"],
+    ["pro-plus-yearly-plan", "price_other", "yearly"],
+    ["ultra-monthly-plan", "price_other", "monthly"],
+    ["ultra-yearly-plan", "price_other", "yearly"],
   ])(
-    "creates a fresh %s checkout instead of reusing an old-price session",
-    async (plan, priceId) => {
-      mockListOrganizationMemberships.mockResolvedValue({
-        data: [{ organizationId: "org_team", role: { slug: "admin" } }],
-      } as never);
-      mockGetOrganization.mockResolvedValue({
-        id: "org_team",
-        stripeCustomerId: "cus_existing_org",
-      } as never);
-      mockRetrieveCustomer.mockResolvedValue({
-        id: "cus_existing_org",
-        metadata: { workOSOrganizationId: "org_team" },
-      } as never);
-      mockListCheckoutSessions.mockResolvedValue({
-        data: [
-          {
-            id: "cs_old_25",
-            url: "https://stripe.example/old-checkout",
-            success_url: "https://hackerai.example/?refresh=entitlements",
-            cancel_url: "https://hackerai.example/#pricing",
-            metadata: {
-              workOSOrganizationId: "org_team",
-              requestedPlan: plan,
-              resolvedPriceLookupKey: plan,
+    "reopens the same %s checkout while it still holds the current Price",
+    async (plan, priceId, cadence) => {
+      mockOpenCheckouts(
+        openCheckout(plan, {
+          priceId,
+          custom_text: {
+            submit: {
+              message: `Renews ${cadence} until cancelled. Cancel anytime in Settings.`,
             },
           },
-        ],
-        has_more: false,
-      } as never);
-      const { POST } = await import("../route");
-      const response = await POST(makeRequest({ plan }));
-      expect(response.status).toBe(200);
-      expect(mockUpdateCheckoutSession).not.toHaveBeenCalled();
-      expect(mockCreateCheckoutSession).toHaveBeenCalledWith(
-        expect.objectContaining({
-          line_items: [{ price: priceId, quantity: 1 }],
         }),
       );
-    },
-  );
-
-  it.each([
-    {
-      plan: "pro-plus-monthly-plan",
-      savedCadence: "monthly",
-      expectedPath: "checkout",
-    },
-    {
-      plan: "pro-plus-yearly-plan",
-      savedCadence: "yearly",
-      expectedPath: "checkout",
-    },
-    {
-      plan: "ultra-yearly-plan",
-      savedCadence: "monthly",
-      expectedPath: "checkout",
-    },
-    {
-      plan: "ultra-yearly-plan",
-      savedCadence: "yearly",
-      expectedPath: "existing-checkout",
-    },
-    {
-      plan: "ultra-monthly-plan",
-      savedCadence: "monthly",
-      expectedPath: "existing-checkout",
-    },
-  ])(
-    "returns $expectedPath for $plan with saved $savedCadence renewal terms",
-    async ({ plan, savedCadence, expectedPath }) => {
-      mockListOrganizationMemberships.mockResolvedValue({
-        data: [{ organizationId: "org_team", role: { slug: "admin" } }],
-      } as never);
-      mockGetOrganization.mockResolvedValue({
-        id: "org_team",
-        stripeCustomerId: "cus_existing_org",
-      } as never);
-      mockRetrieveCustomer.mockResolvedValue({
-        id: "cus_existing_org",
-        metadata: { workOSOrganizationId: "org_team" },
-      } as never);
-      mockListCheckoutSessions.mockResolvedValue({
-        data: [
-          {
-            id: "cs_existing",
-            url: "https://stripe.example/existing-checkout",
-            success_url: "https://hackerai.example/?refresh=entitlements",
-            cancel_url: "https://hackerai.example/#pricing",
-            metadata: {
-              workOSOrganizationId: "org_team",
-              requestedPlan: plan,
-              resolvedPriceLookupKey: plan,
-            },
-            custom_text: {
-              submit: {
-                message: `Renews ${savedCadence} until cancelled. Cancel anytime in Settings.`,
-              },
-            },
-          },
-        ],
-        has_more: false,
-      } as never);
-
       const { POST } = await import("../route");
       const response = await POST(makeRequest({ plan }));
 
       expect(response.status).toBe(200);
       await expect(response.json()).resolves.toMatchObject({
-        url: `https://stripe.example/${expectedPath}`,
+        url: "https://stripe.example/existing-checkout",
       });
+      expect(mockCreateCheckoutSession).not.toHaveBeenCalled();
+      expect(mockExpireCheckoutSession).not.toHaveBeenCalled();
+      // Without the expansion Stripe omits the Price and nothing is reusable.
+      expect(mockListCheckoutSessions).toHaveBeenCalledWith(
+        expect.objectContaining({ expand: ["data.line_items"] }),
+      );
     },
   );
+
+  it.each([
+    ["holds a previous Price", { priceId: "price_pro_25" }],
+    ["does not show its Price", { line_items: undefined }],
+    [
+      "is about to expire",
+      { expires_at: Math.floor(Date.now() / 1000) + 5 * 60 },
+    ],
+    [
+      "returns to another chat",
+      { cancel_url: "https://hackerai.example/c/chat_1#pricing" },
+    ],
+    [
+      "shows other renewal terms",
+      { custom_text: { submit: { message: "Renews yearly." } } },
+    ],
+  ])(
+    "replaces and closes an open Pro checkout that %s",
+    async (_label, overrides) => {
+      mockOpenCheckouts(
+        openCheckout("pro-monthly-plan", {
+          priceId: "price_pro_29",
+          ...overrides,
+        }),
+      );
+      const { POST } = await import("../route");
+      const response = await POST(makeRequest({ plan: "pro-monthly-plan" }));
+
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toMatchObject({
+        url: "https://stripe.example/checkout",
+      });
+      expect(mockUpdateCheckoutSession).not.toHaveBeenCalled();
+      expect(mockCreateCheckoutSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          line_items: [{ price: "price_pro_29", quantity: 1 }],
+        }),
+      );
+      expect(mockExpireCheckoutSession.mock.calls).toEqual([["cs_existing"]]);
+      // The buyer never loses the old checkout before the new one exists.
+      expect(
+        mockCreateCheckoutSession.mock.invocationCallOrder[0],
+      ).toBeLessThan(mockExpireCheckoutSession.mock.invocationCallOrder[0]);
+    },
+  );
+
+  it("keeps one personal checkout and leaves every other kind open", async () => {
+    mockOpenCheckouts(
+      openCheckout("pro-monthly-plan", { priceId: "price_pro_29" }),
+      openCheckout("pro-monthly-plan", {
+        id: "cs_duplicate",
+        priceId: "price_pro_29",
+      }),
+      openCheckout("ultra-yearly-plan", { id: "cs_other_plan" }),
+      openCheckout("team-monthly-plan", { id: "cs_team" }),
+      openCheckout("pro-monthly-plan", {
+        id: "cs_other_user",
+        metadata: { userId: "user_456" },
+      }),
+      openCheckout("pro-monthly-plan", {
+        id: "cs_other_org",
+        metadata: { workOSOrganizationId: "org_other" },
+      }),
+      openCheckout("pro-monthly-plan", {
+        id: "cs_resume",
+        metadata: { checkoutType: "pause_resume" },
+      }),
+      openCheckout("pro-monthly-plan", { id: "cs_credits", mode: "payment" }),
+    );
+    const { POST } = await import("../route");
+    const response = await POST(makeRequest({ plan: "pro-monthly-plan" }));
+
+    await expect(response.json()).resolves.toMatchObject({
+      url: "https://stripe.example/existing-checkout",
+    });
+    expect(mockExpireCheckoutSession.mock.calls).toEqual([
+      ["cs_duplicate"],
+      ["cs_other_plan"],
+    ]);
+  });
+
+  it("does not close a personal checkout when the user starts a Team checkout", async () => {
+    mockOpenCheckouts(openCheckout("pro-monthly-plan"));
+    const { POST } = await import("../route");
+    const response = await POST(
+      makeRequest({ plan: "team-monthly-plan", quantity: 2 }),
+    );
+    expect(response.status).toBe(200);
+    expect(mockExpireCheckoutSession).not.toHaveBeenCalled();
+  });
+
+  it("still opens the new checkout when Stripe refuses to close the old one", async () => {
+    mockOpenCheckouts(openCheckout("ultra-monthly-plan"));
+    mockExpireCheckoutSession.mockRejectedValueOnce(
+      new Error("Only Checkout Sessions with a status in [open]") as never,
+    );
+    const { POST } = await import("../route");
+    const response = await POST(makeRequest({ plan: "pro-monthly-plan" }));
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      url: "https://stripe.example/checkout",
+    });
+  });
 
   it("returns Preview checkout to its branch and rejects a matching session from another branch", async () => {
     const originalEnv = {

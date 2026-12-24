@@ -1624,6 +1624,7 @@ describe("HybridSandboxManager reset cleanup", () => {
       persisted ? [healthy] : [unresponsive, healthy],
     );
 
+    jest.useFakeTimers();
     try {
       const manager = new HybridSandboxManager(
         "user-1",
@@ -1634,12 +1635,12 @@ describe("HybridSandboxManager reset cleanup", () => {
         "pro",
       );
 
-      await expect(
-        manager.quarantineLocalConnection(
-          "conn-unresponsive",
-          "command_unresponsive",
-        ),
-      ).resolves.toBeUndefined();
+      const pending = manager.quarantineLocalConnection(
+        "conn-unresponsive",
+        "command_unresponsive",
+      );
+      await jest.runAllTimersAsync();
+      await expect(pending).resolves.toBeUndefined();
       expect(mockConvexMutation).toHaveBeenCalledTimes(3);
 
       const freshManager = new HybridSandboxManager(
@@ -1652,6 +1653,7 @@ describe("HybridSandboxManager reset cleanup", () => {
       );
       await expect(freshManager.listConnections()).resolves.toEqual([healthy]);
     } finally {
+      jest.useRealTimers();
       warnSpy.mockRestore();
     }
   });
@@ -1669,26 +1671,30 @@ describe("HybridSandboxManager reset cleanup", () => {
       "pro",
     );
 
+    jest.useFakeTimers();
     try {
-      await expect(
-        manager.quarantineLocalConnection(
-          "conn-unresponsive",
-          "command_unresponsive",
-        ),
-      ).rejects.toThrow("Convex unavailable");
+      const first = manager.quarantineLocalConnection(
+        "conn-unresponsive",
+        "command_unresponsive",
+      );
+      const firstExpect = expect(first).rejects.toThrow("Convex unavailable");
+      await jest.runAllTimersAsync();
+      await firstExpect;
       expect(mockConvexMutation).toHaveBeenCalledTimes(3);
       await expect(manager.getSandbox()).rejects.toThrow(
         "The selected local sandbox stopped responding",
       );
 
-      await expect(
-        manager.quarantineLocalConnection(
-          "conn-unresponsive",
-          "command_unresponsive",
-        ),
-      ).rejects.toThrow("Convex unavailable");
+      const second = manager.quarantineLocalConnection(
+        "conn-unresponsive",
+        "command_unresponsive",
+      );
+      const secondExpect = expect(second).rejects.toThrow("Convex unavailable");
+      await jest.runAllTimersAsync();
+      await secondExpect;
       expect(mockConvexMutation).toHaveBeenCalledTimes(6);
     } finally {
+      jest.useRealTimers();
       warnSpy.mockRestore();
       errorSpy.mockRestore();
     }

@@ -4509,6 +4509,33 @@ describe("Chat Component Integration", () => {
         expect(saves[1][1]).toEqual(firstInit);
       });
 
+      it("does not stop the first send after a page load before it has a run", async () => {
+        mockRouteParams = { id: "origin-chat" };
+        mockRestoredChat = { id: "origin-chat", default_model_slug: "agent" };
+        const fetchMock = startStreamingRun(() => ({ ok: true, status: 200 }));
+        const streaming = mockUseChat();
+        mockUseChat.mockReturnValue({ ...streaming, status: "ready" });
+        const view = () => (
+          <TestWrapper>
+            <Chat autoResume={false} />
+          </TestWrapper>
+        );
+        const { rerender } = render(view());
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(500);
+        });
+
+        // Sent, but the server has not answered with a run or a refusal yet.
+        mockUseChat.mockReturnValue({ ...streaming, status: "submitted" });
+        await act(async () => rerender(view()));
+        await act(async () => {
+          await jest.advanceTimersByTimeAsync(10_000);
+        });
+
+        expect(mockStop).not.toHaveBeenCalled();
+        expect(partialSaveCalls(fetchMock)).toHaveLength(0);
+      });
+
       describe("detached chat state", () => {
         const activeChat = () => ({
           id: "origin-chat",

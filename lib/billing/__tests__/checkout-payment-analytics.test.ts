@@ -181,14 +181,20 @@ describe("initial subscription Checkout analytics", () => {
     },
   );
 
-  it("captures expiration without claiming the customer did not attempt payment", async () => {
-    await captureCheckoutPaymentAnalytics(
-      stripe,
-      event("checkout.session.expired", session),
-    );
+  it.each([
+    ["closed early", session.expires_at - 1, true],
+    ["timed out", session.expires_at, false],
+  ])("captures a checkout that %s", async (_label, created, closedEarly) => {
+    await captureCheckoutPaymentAnalytics(stripe, {
+      ...event("checkout.session.expired", session),
+      created,
+    } as Stripe.Event);
     expect(phLogger.event).toHaveBeenCalledWith(
       "checkout_expired",
-      expect.objectContaining({ stripe_checkout_session_id: "cs_checkout" }),
+      expect.objectContaining({
+        stripe_checkout_session_id: "cs_checkout",
+        checkout_closed_early: closedEarly,
+      }),
     );
     expect(list).not.toHaveBeenCalled();
     expect(retrieveCharge).not.toHaveBeenCalled();

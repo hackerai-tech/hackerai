@@ -1067,6 +1067,74 @@ const createRateLimiter = (
   };
 };
 
+const getContinueWithCreditsHint = (subscription: SubscriptionTier): string => {
+  if (subscription === "team")
+    return "Ask your team admin to add team extra usage credits to keep going now.";
+  const upgradeHint =
+    subscription === "pro"
+      ? " or upgrade to Pro+ or Ultra for higher limits"
+      : subscription === "pro-plus"
+        ? " or upgrade to Ultra for higher limits"
+        : "";
+  return `To keep going now, add extra usage credits in Settings${upgradeHint}.`;
+};
+
+const getPaidLimitMetadata = (
+  subscription: SubscriptionTier,
+  extraUsageConfig: ExtraUsageConfig | undefined,
+  reset: number,
+  capReason: LimitCapReason,
+  extra: Record<string, unknown> = {},
+) => ({
+  resetTimestamp: reset,
+  subscription,
+  capReason,
+  extraUsageEnabled: extraUsageConfig?.enabled ?? false,
+  extraUsageHasBalance: extraUsageConfig?.hasBalance ?? false,
+  extraUsageAutoReloadEnabled: extraUsageConfig?.autoReloadEnabled ?? false,
+  ...(extraUsageConfig?.balanceDollars !== undefined && {
+    extraUsageBalanceDollars: extraUsageConfig.balanceDollars,
+  }),
+  ...(extraUsageConfig?.monthlyCapDollars !== undefined && {
+    extraUsageMonthlyCapDollars: extraUsageConfig.monthlyCapDollars,
+  }),
+  ...(extraUsageConfig?.monthlySpentDollars !== undefined && {
+    extraUsageMonthlySpentDollars: extraUsageConfig.monthlySpentDollars,
+  }),
+  ...(extraUsageConfig?.monthlyRemainingDollars !== undefined && {
+    extraUsageMonthlyRemainingDollars: extraUsageConfig.monthlyRemainingDollars,
+  }),
+  ...getLimitPressureContext({ subscription, capReason }),
+  ...extra,
+});
+
+const createMonthlyLimitError = (
+  subscription: SubscriptionTier,
+  extraUsageConfig: ExtraUsageConfig | undefined,
+  reset: number,
+  extra?: Record<string, unknown>,
+) =>
+  new ChatSDKError(
+    "rate_limit:chat",
+    `You've hit your monthly usage limit.\n\nYour limit resets ${formatTimeRemaining(new Date(reset))}. ${getContinueWithCreditsHint(subscription)}`,
+    getPaidLimitMetadata(
+      subscription,
+      extraUsageConfig,
+      reset,
+      "monthly_exhausted",
+      extra,
+    ),
+  );
+
+/** Whether admission tries to charge Extra Usage for what the plan can't cover. */
+const wouldChargeExtraUsage = (
+  extraUsageConfig: ExtraUsageConfig | undefined,
+): boolean =>
+  Boolean(
+    extraUsageConfig?.enabled &&
+    (extraUsageConfig.hasBalance || extraUsageConfig.autoReloadEnabled),
+  );
+
 /**
  * Check rate limit using token bucket and deduct estimated input cost upfront.
  * Used for all paid users (Pro, Pro+, Ultra, Team) in both agent and ask modes.
@@ -1128,16 +1196,7 @@ export const checkTokenBucketLimit = async (
       modelName,
     );
 
-    const upgradeHint =
-      subscription === "pro"
-        ? " or upgrade to Pro+ or Ultra for higher limits"
-        : subscription === "pro-plus"
-          ? " or upgrade to Ultra for higher limits"
-          : "";
-    const continueWithCreditsHint =
-      subscription === "team"
-        ? "Ask your team admin to add team extra usage credits to keep going now."
-        : `To keep going now, add extra usage credits in Settings${upgradeHint}.`;
+    const continueWithCreditsHint = getContinueWithCreditsHint(subscription);
     const emptyCreditsHint =
       subscription === "team"
         ? "your team's extra usage balance is empty"
@@ -1145,43 +1204,24 @@ export const checkTokenBucketLimit = async (
     const limitMetadata = (
       reset: number,
       capReason: LimitCapReason,
-      extra: Record<string, unknown> = {},
-    ) => ({
-      resetTimestamp: reset,
-      subscription,
-      capReason,
-      extraUsageEnabled: extraUsageConfig?.enabled ?? false,
-      extraUsageHasBalance: extraUsageConfig?.hasBalance ?? false,
-      extraUsageAutoReloadEnabled: extraUsageConfig?.autoReloadEnabled ?? false,
-      ...(extraUsageConfig?.balanceDollars !== undefined && {
-        extraUsageBalanceDollars: extraUsageConfig.balanceDollars,
-      }),
-      ...(extraUsageConfig?.monthlyCapDollars !== undefined && {
-        extraUsageMonthlyCapDollars: extraUsageConfig.monthlyCapDollars,
-      }),
-      ...(extraUsageConfig?.monthlySpentDollars !== undefined && {
-        extraUsageMonthlySpentDollars: extraUsageConfig.monthlySpentDollars,
-      }),
-      ...(extraUsageConfig?.monthlyRemainingDollars !== undefined && {
-        extraUsageMonthlyRemainingDollars:
-          extraUsageConfig.monthlyRemainingDollars,
-      }),
-      ...getLimitPressureContext({ subscription, capReason }),
-      ...extra,
-    });
-
-    const monthlyLimitError = (reset: number) => {
-      const resetTime = formatTimeRemaining(new Date(reset));
-      return new ChatSDKError(
-        "rate_limit:chat",
-        `You've hit your monthly usage limit.\n\nYour limit resets ${resetTime}. ${continueWithCreditsHint}`,
-        limitMetadata(reset, "monthly_exhausted", {
-          ...(admissionOperationId && {
-            extraUsageAdmissionOperationId: admissionOperationId,
-          }),
-        }),
+      extra?: Record<string, unknown>,
+    ) =>
+      getPaidLimitMetadata(
+        subscription,
+        extraUsageConfig,
+        reset,
+        capReason,
+        extra,
       );
-    };
+    const monthlyLimitError = (reset: number) =>
+      createMonthlyLimitError(
+        subscription,
+        extraUsageConfig,
+        reset,
+        admissionOperationId
+          ? { extraUsageAdmissionOperationId: admissionOperationId }
+          : undefined,
+      );
 
     let effectiveMonthlyLimit = monthlyLimit;
 
@@ -1256,10 +1296,7 @@ export const checkTokenBucketLimit = async (
 
     // If we're over limit, try extra usage (prepaid balance)
     if (extraUsageShortfall > 0) {
-      if (
-        extraUsageConfig?.enabled &&
-        (extraUsageConfig.hasBalance || extraUsageConfig.autoReloadEnabled)
-      ) {
+      if (wouldChargeExtraUsage(extraUsageConfig)) {
         // Team users draw from the org's shared pool with per-member caps;
         // everyone else hits their personal balance.
         const isTeamPool = subscription === "team" && !!organizationId;
@@ -1419,13 +1456,7 @@ export const checkTokenBucketLimit = async (
       }
 
       // No extra usage enabled - throw standard rate limit error
-      const resetTime = formatTimeRemaining(new Date(monthlyCheck.reset));
-      const msg = `You've hit your monthly usage limit.\n\nYour limit resets ${resetTime}. ${continueWithCreditsHint}`;
-      throw new ChatSDKError(
-        "rate_limit:chat",
-        msg,
-        limitMetadata(monthlyCheck.reset, "monthly_exhausted"),
-      );
+      throw monthlyLimitError(monthlyCheck.reset);
     }
 
     // Step 3: Have capacity, deduct from monthly bucket
@@ -1456,6 +1487,36 @@ export const checkTokenBucketLimit = async (
         : undefined,
     );
   }
+};
+
+/**
+ * The refusal `checkTokenBucketLimit` is certain to give any request on an
+ * empty plan, found without debiting anything. Undefined whenever the answer
+ * depends on more than the plan: any allowance is left, or Extra Usage would be
+ * tried first and can succeed or fail for its own reasons.
+ */
+export const findExhaustedPlanError = async (
+  userId: string,
+  subscription: SubscriptionTier,
+  extraUsageConfig?: ExtraUsageConfig,
+  organizationId?: string,
+): Promise<ChatSDKError | undefined> => {
+  if (wouldChargeExtraUsage(extraUsageConfig)) return undefined;
+  const plan = await checkTokenBucketLimit(
+    userId,
+    subscription,
+    0,
+    extraUsageConfig,
+    undefined,
+    organizationId,
+  );
+  return plan.remaining > 0
+    ? undefined
+    : createMonthlyLimitError(
+        subscription,
+        extraUsageConfig,
+        plan.resetTime.getTime(),
+      );
 };
 
 /**

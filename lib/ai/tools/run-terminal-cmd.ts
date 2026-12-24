@@ -9,6 +9,7 @@ import type {
   ToolContext,
 } from "@/types";
 import { createTerminalHandler } from "@/lib/utils/terminal-executor";
+import { abortableDelay } from "@/lib/utils/abortable-delay";
 import { CURRENT_TOOL_OUTPUT_LIMITS } from "@/lib/experiments/agent-output-limits";
 import {
   SAVED_TERMINAL_OUTPUT_MAX_TOKENS,
@@ -638,6 +639,18 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                 cols,
                 rows,
                 envs: agentBrowserEnv,
+                beforeReconnect: async (needed) => {
+                  await Promise.race([needed, context.whenNoHumanWait?.()]);
+                  // Renews the lease, and refuses a workspace that has since
+                  // been replaced: this terminal is not in the new one.
+                  const { sandbox: current } =
+                    await context.sandboxManager.getSandbox();
+                  if (
+                    !isE2BSandbox(current) ||
+                    current.sandboxId !== sandbox.sandboxId
+                  )
+                    throw new Error("The terminal's workspace was replaced");
+                },
               });
             },
           });
@@ -870,7 +883,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                 : undefined,
               initialFailureReason,
             });
-            await new Promise((resolve) => setTimeout(resolve, 2000));
+            await abortableDelay(2000, abortSignal);
 
             // Reset only the cached SDK instance.
             await sandboxManager.resetSandbox?.("terminal_health_check_failed");

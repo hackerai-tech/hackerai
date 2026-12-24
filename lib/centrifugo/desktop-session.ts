@@ -101,6 +101,14 @@ export interface PublishedDesktopCommand {
    * resumes; it must not report back to the gate.
    */
   abandon(namedInChallenge?: boolean): void;
+  /**
+   * Asked before abandon() when the host itself was never seen leaving, so
+   * only this run's own connection was interrupted (its worker is paused
+   * while it waits for an approval). An open terminal may still be there.
+   * True means the operation finds that out from the host itself, sends no
+   * input until it knows, and reports its own unknown outcome if not.
+   */
+  reattach?(): boolean;
 }
 
 /** A published execution whose outcome became unknown; content-free. */

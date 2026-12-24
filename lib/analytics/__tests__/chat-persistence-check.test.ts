@@ -5,6 +5,8 @@ import {
   readChatEditSaveRequestId,
   projectChatPersistenceCheckRejected,
   readChatPersistenceCheckRequestId,
+  projectChatShareRejected,
+  readChatShareRequestId,
 } from "@/lib/analytics/chat-persistence-check";
 
 const ID = "0123456789abcdef";
@@ -96,6 +98,82 @@ describe("projectChatPersistenceCheckRejected", () => {
     ["an unknown auth state", { convex_auth_state: "signed_in" }],
     ["an unknown provider state", { provider_state: "private" }],
     ["another version", { chat_persistence_check_rejected_version: 2 }],
+    ["a malformed build commit", { hackerai_frontend_build_commit: "main" }],
+  ])("rejects %s", (_, override) => {
+    expect(project({ ...valid, ...override })).toBeNull();
+  });
+});
+
+describe("share diagnostic", () => {
+  const failure = REDACTED.replace(
+    "Q(messages:isUserMessagePersisted)",
+    "M(sharedChats:shareChat)",
+  );
+
+  it("reads the request ID of only a plain shareChat mutation failure", () => {
+    expect(readChatShareRequestId(new Error(failure))).toBe(ID);
+    expect(readChatPersistenceCheckRequestId(new Error(failure))).toBeNull();
+    expect(readChatEditSaveRequestId(new Error(failure))).toBeNull();
+  });
+
+  it.each<[string, () => unknown]>([
+    [
+      "refreshing an existing share",
+      () => new Error(failure.replace("shareChat", "updateShareDate")),
+    ],
+    [
+      "a query of the same name",
+      () => new Error(failure.replace("CONVEX M(", "CONVEX Q(")),
+    ],
+    [
+      "a noncanonical request ID",
+      () => new Error(failure.replace(ID, ID.toUpperCase())),
+    ],
+    [
+      "a client-side failure",
+      () => new Error(failure.replace("Server Error", "Connection lost")),
+    ],
+    ["a typed ConvexError", () => new ConvexError(failure)],
+    [
+      "a message getter",
+      () =>
+        Object.defineProperty(new Error(), "message", { get: () => failure }),
+    ],
+  ])("ignores %s", (_, make) => {
+    expect(readChatShareRequestId(make())).toBeNull();
+  });
+
+  const valid = {
+    chat_share_rejected_version: 1,
+    caller: "manual_retry",
+    convex_request_id: ID,
+    request_convex_auth_state: "loading",
+    convex_auth_state: "authenticated",
+    request_provider_state: "token_recovery",
+    provider_state: "ready",
+    hackerai_frontend_build_commit: "a".repeat(40),
+  };
+  const project = (properties: Record<string, unknown>) =>
+    projectChatShareRejected((key) => properties[key]);
+
+  it("rebuilds only the closed fields", () => {
+    expect(
+      project({
+        ...valid,
+        chat_id: "private",
+        share_url: "private",
+        error_message: "private",
+      }),
+    ).toEqual(valid);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["a missing caller", { caller: undefined }],
+    ["a persistence check caller", { caller: "retry" }],
+    ["another version", { chat_share_rejected_version: 2 }],
+    ["a malformed request ID", { convex_request_id: "private" }],
+    ["an unknown dispatch state", { request_convex_auth_state: "private" }],
+    ["an unknown provider state", { provider_state: "private" }],
     ["a malformed build commit", { hackerai_frontend_build_commit: "main" }],
   ])("rejects %s", (_, override) => {
     expect(project({ ...valid, ...override })).toBeNull();
