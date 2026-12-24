@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { changedSince, selectPlan } from "./ci-plan.mjs";
@@ -7,6 +8,7 @@ import { changedSince, selectPlan } from "./ci-plan.mjs";
 const source = /\.[cm]?[jt]sx?$/;
 const configuration =
   /^(?:eslint\.config\.|\.eslint|\.github\/|scripts\/testing\/|package\.json$|pnpm-|tsconfig)/;
+const MULTITHREAD_MIN_FILES = 50;
 
 /** Config changes, unknown paths, and unavailable history lint every tracked source. */
 export function lintTargets(paths, tracked, root) {
@@ -20,6 +22,11 @@ export function lintTargets(paths, tracked, root) {
       !path.startsWith("third_party/") &&
       existsSync(resolve(root, path)),
   );
+}
+
+export function lintConcurrency(targetCount, cpus = availableParallelism()) {
+  if (targetCount <= MULTITHREAD_MIN_FILES) return "off";
+  return Math.max(1, Math.min(4, cpus));
 }
 
 export async function runLint(env = process.env, root = process.cwd()) {
@@ -43,15 +50,31 @@ export async function runLint(env = process.env, root = process.cwd()) {
     .split("\0")
     .filter(Boolean);
   const { ESLint } = await import("eslint");
-  const eslint = new ESLint({ cwd: root, globInputPaths: false });
+  const ignoreCheck = new ESLint({ cwd: root, globInputPaths: false });
   const targets = [];
   for (const path of lintTargets(changed, tracked, root)) {
-    if (!(await eslint.isPathIgnored(path))) targets.push(path);
+    if (!(await ignoreCheck.isPathIgnored(path))) targets.push(path);
   }
   if (!targets.length) {
     console.log("No applicable lint sources.");
     return 0;
   }
+  const concurrency = lintConcurrency(targets.length);
+  const useCache =
+    env.CI_ESLINT_CACHE === "1" && targets.length > MULTITHREAD_MIN_FILES;
+  const eslint =
+    concurrency === "off" && !useCache
+      ? ignoreCheck
+      : new ESLint({
+          cwd: root,
+          globInputPaths: false,
+          concurrency,
+          ...(useCache && {
+            cache: true,
+            cacheStrategy: "content",
+            cacheLocation: resolve(root, ".eslintcache"),
+          }),
+        });
   const results = await eslint.lintFiles(targets);
   const formatter = await eslint.loadFormatter("stylish");
   console.log(formatter.format(results));

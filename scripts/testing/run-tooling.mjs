@@ -150,10 +150,25 @@ export function selectSuites(paths) {
   return suites.filter((suite) => selected.has(suite.name));
 }
 
+// Schedule long-running isolated test files first so Node's concurrent test
+// runner saturates workers from t=0 instead of hitting a single-file tail.
+const slowToolingFileRank = new Map([
+  ["scripts/trigger-runtime/completion-ack.test.mjs", 0],
+  ["scripts/trigger-runtime/wait-stop.test.mjs", 1],
+  ["scripts/desktop-qa/qa.test.mjs", 2],
+  ["scripts/markdown/sandbox-download.test.mjs", 3],
+]);
+
 /** Run selected Node tooling suites concurrently across isolated test-file processes. */
 export function runSuites(selected, cwd = root) {
   if (!selected.length) return 0;
-  const files = selected.flatMap((suite) => suite.files);
+  const files = selected
+    .flatMap((suite) => suite.files)
+    .sort((a, b) => {
+      const rankA = slowToolingFileRank.get(a) ?? Number.MAX_SAFE_INTEGER;
+      const rankB = slowToolingFileRank.get(b) ?? Number.MAX_SAFE_INTEGER;
+      return rankA - rankB;
+    });
   if (!files.length) return 0;
   console.log(
     `Tooling tests: ${selected.map((suite) => suite.name).join(", ")}`,

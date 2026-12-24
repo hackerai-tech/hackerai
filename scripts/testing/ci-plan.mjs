@@ -19,6 +19,9 @@ export const integrationSuites = [
   "redis",
 ];
 const nodeIntegrationSuites = new Set(["build", "redis"]);
+// Only suites verified to use Node built-ins alone may skip setup-ci-deps;
+// every other suite (and any future suite) fails closed to installing deps.
+const dependencyFreeToolingSuites = new Set(["desktop"]);
 const allTooling = suites.map((suite) => suite.name);
 const critical =
   /^(convex\/|trigger\/|types\/|__mocks__\/|lib\/|app\/(?:api|services)\/|packages\/)/;
@@ -125,7 +128,9 @@ export function selectPlan(
       // These isolated suites currently execute JavaScript and JSON fixtures.
       // A new source/runtime type needs the broad checks until classified.
       if (!/\.(?:[cm]?js|json|md)$/.test(path)) return complete();
-      for (const suite of selectSuites([path])) tooling.add(suite.name);
+      for (const suite of selectSuites([path])) {
+        if (suite.name !== "testing") tooling.add(suite.name);
+      }
       if (/\.[cm]?js$/.test(path) && !codeqlIgnoredJsTest.test(path))
         security.add("javascript-typescript");
       continue;
@@ -161,7 +166,9 @@ export function selectPlan(
       jest = "full";
       typecheck = true;
       if (redisScripts.test(path)) integrations.add("redis");
-      for (const suite of selectSuites([path])) tooling.add(suite.name);
+      for (const suite of selectSuites([path])) {
+        if (suite.name !== "testing") tooling.add(suite.name);
+      }
       if (/\.[cm]?[jt]sx?$/.test(path) && !codeqlIgnoredJsTest.test(path))
         security.add("javascript-typescript");
       continue;
@@ -188,7 +195,9 @@ export function selectPlan(
       } else if (!/^packages\//.test(path)) {
         integrations.add("redis");
       }
-      for (const suite of selectSuites([path])) tooling.add(suite.name);
+      for (const suite of selectSuites([path])) {
+        if (suite.name !== "testing") tooling.add(suite.name);
+      }
       if (/\.[cm]?[jt]sx?$/.test(path) && !codeqlIgnoredJsTest.test(path))
         security.add("javascript-typescript");
       continue;
@@ -236,19 +245,27 @@ export function planForEvent(env = process.env, root = process.cwd()) {
 }
 
 export function planOutputs(plan) {
-  const shards = plan.coverage || plan.jest !== "full" ? [1] : [1, 2, 3, 4];
+  const shards = plan.jest === "full" ? [1, 2, 3, 4] : [1];
   const needsNode = plan.integrations.some((name) =>
     nodeIntegrationSuites.has(name),
+  );
+  const toolingNeedsNode = plan.tooling.some(
+    (name) => !dependencyFreeToolingSuites.has(name),
   );
   return {
     jest: plan.jest,
     typecheck: String(plan.typecheck),
     integrations: String(plan.integrations.length > 0),
     integration_suites: JSON.stringify(plan.integrations),
+    integration_matrix: JSON.stringify(
+      plan.integrations.length ? plan.integrations : ["docker"],
+    ),
     integration_needs_node: String(needsNode),
     lint: String(plan.lint),
+    lint_full: String(plan.lintFull),
     tooling: String(plan.tooling.length > 0),
     tooling_suites: JSON.stringify(plan.tooling),
+    tooling_needs_node: String(toolingNeedsNode),
     security: String(plan.languages.length > 0),
     languages: JSON.stringify(
       plan.languages.length ? plan.languages : ["javascript-typescript"],

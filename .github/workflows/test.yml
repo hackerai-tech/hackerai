@@ -28,10 +28,13 @@ jobs:
       jest: ${{ steps.plan.outputs.jest }}
       typecheck: ${{ steps.plan.outputs.typecheck }}
       lint: ${{ steps.plan.outputs.lint }}
+      lint_full: ${{ steps.plan.outputs.lint_full }}
       tooling: ${{ steps.plan.outputs.tooling }}
       tooling_suites: ${{ steps.plan.outputs.tooling_suites }}
+      tooling_needs_node: ${{ steps.plan.outputs.tooling_needs_node }}
       integrations: ${{ steps.plan.outputs.integrations }}
       integration_suites: ${{ steps.plan.outputs.integration_suites }}
+      integration_matrix: ${{ steps.plan.outputs.integration_matrix }}
       integration_needs_node: ${{ steps.plan.outputs.integration_needs_node }}
       security: ${{ steps.plan.outputs.security }}
       languages: ${{ steps.plan.outputs.languages }}
@@ -41,7 +44,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          filter: ${{ github.event_name == 'pull_request' && 'blob:none' || '' }}
           persist-credentials: false
       - name: Verify planning and failure propagation
         run: node --test scripts/testing/ci.test.mjs
@@ -61,12 +65,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          filter: ${{ github.event_name == 'pull_request' && 'blob:none' || '' }}
           persist-credentials: false
       - uses: ./.github/actions/setup-ci-deps
+      - name: Restore ESLint cache for full lint runs
+        id: eslint-cache
+        if: github.event_name != 'pull_request' || needs.changes.outputs.lint_full == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .eslintcache
+          key: eslint-v1-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml') }}-${{ github.sha }}
+          restore-keys: |
+            eslint-v1-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml') }}-
       - name: Lint relevant source without autofix
         env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          CI_ESLINT_CACHE: "1"
         run: node scripts/testing/lint-ci.mjs
+      - name: Save ESLint cache on main
+        if: github.ref == 'refs/heads/main' && steps.eslint-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .eslintcache
+          key: eslint-v1-${{ hashFiles('eslint.config.mjs', 'pnpm-lock.yaml') }}-${{ github.sha }}
 
   typecheck:
     name: Typecheck and skill integrity
@@ -110,6 +131,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: ${{ needs.changes.outputs.jest == 'related' && '0' || '1' }}
+          filter: ${{ needs.changes.outputs.jest == 'related' && 'blob:none' || '' }}
           persist-credentials: false
       - uses: ./.github/actions/setup-ci-deps
       - name: Run selected tests
@@ -131,41 +153,46 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-ci-deps
+        if: needs.changes.outputs.tooling_needs_node == 'true'
       - name: Run selected tooling suites
         env:
           CI_TOOLING_SUITES: ${{ needs.changes.outputs.tooling_suites }}
         run: node scripts/testing/ci.mjs tooling
 
   integrations:
-    name: Linux safety integrations
+    name: Linux safety integrations (${{ matrix.suite }})
     needs: changes
     if: needs.changes.outputs.integrations == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.changes.outputs.integration_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-ci-deps
-        if: needs.changes.outputs.integration_needs_node == 'true'
+        if: matrix.suite == 'build' || matrix.suite == 'redis'
       - name: Test pip bootstrap integrity
-        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'docker')
+        if: matrix.suite == 'docker'
         run: python3 -B -m unittest discover -s docker -p 'test_pip_bootstrap.py' -v
 
       - name: Test benchmark controller lifecycle fences
-        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'benchmarks')
+        if: matrix.suite == 'benchmarks'
         run: python3 -B -m unittest discover -s scripts/benchmarks/controller -p 'test_*.py' -v
 
       - name: Test sandbox decoder package integrity
-        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'docker')
+        if: matrix.suite == 'docker'
         run: python3 -B -m unittest discover -s docker -p 'test_brotli.py' -v
 
       - name: Test sandbox scanner archive integrity
-        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'docker')
+        if: matrix.suite == 'docker'
         run: python3 -B -m unittest discover -s docker -p 'test_trivy.py' -v
 
       - name: Verify native Linux scanner release and offline finding
-        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'docker')
+        if: matrix.suite == 'docker'
         run: |
           sudo sh docker/install_trivy.sh
           fixture=$(mktemp -d)
@@ -182,30 +209,45 @@ jobs:
           print("Verified scanner detects root-user fixture without network access")
           PYTHON
 
-      - name: Verify egress attribution with distro Dante and PAM
-        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'egress')
+      - name: Set up Docker Buildx for egress tests
+        if: matrix.suite == 'egress'
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Build egress attribution test image
+        if: matrix.suite == 'egress'
         timeout-minutes: 8
-        # Only scripts/egress is the build context; the test run has no network.
-        run: |
-          docker build --file scripts/egress/tests/Dockerfile --tag hackerai-egress-attribution-test scripts/egress
-          docker run --rm --network none hackerai-egress-attribution-test
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: scripts/egress
+          file: scripts/egress/tests/Dockerfile
+          tags: hackerai-egress-attribution-test
+          load: true
+          push: false
+          cache-from: type=gha,scope=egress-test
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=egress-test' || '' }}
+
+      - name: Verify egress attribution with distro Dante and PAM
+        if: matrix.suite == 'egress'
+        timeout-minutes: 5
+        # The test run has no network.
+        run: docker run --rm --network none hackerai-egress-attribution-test
 
       - name: Verify build compiler isolation and failure gate
-        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'build')
+        if: matrix.suite == 'build'
         run: node --test scripts/build.test.mjs
 
       - name: Verify Debian post-install helpers cannot hang installation
-        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'desktop-linux')
+        if: matrix.suite == 'desktop-linux'
         run: node --test packages/desktop/src-tauri/scripts/deb-postinstall.test.mjs
 
       - name: Test Linux AppImage child library isolation
-        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'desktop-linux')
+        if: matrix.suite == 'desktop-linux'
         run: |
           rustc --edition 2021 --test packages/desktop/src-tauri/src/child_environment.rs -o "$RUNNER_TEMP/appimage-child-environment-tests"
           "$RUNNER_TEMP/appimage-child-environment-tests"
 
       - name: Install Redis
-        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'redis')
+        if: matrix.suite == 'redis'
         timeout-minutes: 5
         run: |
           bash .github/scripts/prefer-ubuntu-apt-mirror.sh
@@ -213,11 +255,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends redis-server
 
       - name: Verify usage and Cloud recovery transactions against Redis
-        if: contains(fromJSON(needs.changes.outputs.integration_suites), 'redis')
+        if: matrix.suite == 'redis'
         run: |
-          node scripts/verify-paid-usage-ledger.mjs
-          node scripts/verify-cloud-recovery-admission.mjs
-          pnpm exec jest --runInBand --testMatch "**/scripts/tests/*.integration.ts"
+          status=0
+          node scripts/verify-paid-usage-ledger.mjs & p1=$!
+          node scripts/verify-cloud-recovery-admission.mjs & p2=$!
+          pnpm exec jest --maxWorkers=3 --testMatch "**/scripts/tests/*.integration.ts" & p3=$!
+          wait "$p1" || status=$?
+          wait "$p2" || status=$?
+          wait "$p3" || status=$?
+          exit "$status"
 
   codeql:
     name: CodeQL (${{ matrix.language }})
@@ -237,6 +284,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Restore Cargo registry cache for Rust CodeQL
+        id: codeql-cargo-cache
+        if: matrix.language == 'rust'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: codeql-cargo-v1-${{ hashFiles('packages/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            codeql-cargo-v1-
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
         with:
           languages: ${{ matrix.language }}
@@ -251,6 +311,16 @@ jobs:
           # During migration, default setup stays active while this replacement
           # is verified. Remove the temporary repository variable after handoff.
           upload: ${{ vars.HACKERAI_CODEQL_UPLOAD == 'false' && 'never' || 'always' }}
+      - name: Save Cargo registry cache for Rust CodeQL on main
+        if: matrix.language == 'rust' && github.ref == 'refs/heads/main' && steps.codeql-cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+          key: codeql-cargo-v1-${{ hashFiles('packages/desktop/src-tauri/Cargo.lock') }}
       - name: Preserve security analysis evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
