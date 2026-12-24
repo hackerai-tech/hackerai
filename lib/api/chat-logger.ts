@@ -263,6 +263,41 @@ const FAILED_IMAGE_REFERENCE_CANDIDATE_COUNTS: Record<
   true
 > = { none: true, one: true, multiple: true };
 
+// Only the failing SDK call can identify the response. Never combine a
+// wrapper's status with a previous attempt's headers or inspect the body.
+function openRouterForbiddenResponse(error: unknown) {
+  try {
+    if (
+      !(error instanceof Error) ||
+      error.name !== "AI_APICallError" ||
+      !("statusCode" in error) ||
+      error.statusCode !== 403 ||
+      !("url" in error) ||
+      (error.url !== "https://openrouter.ai/api/v1/chat/completions" &&
+        error.url !== "https://us.openrouter.ai/api/v1/chat/completions")
+    )
+      return;
+    // The AI SDK extracts fetch headers into a lowercase string record.
+    const headers = "responseHeaders" in error && error.responseHeaders;
+    if (!headers || typeof headers !== "object") return "unknown";
+    if ("cf-mitigated" in headers && headers["cf-mitigated"] === "challenge")
+      return "challenge";
+    const type = "content-type" in headers && headers["content-type"];
+    if (typeof type !== "string" || !type) return "unknown";
+    switch (type.split(";", 1)[0].trim().toLowerCase()) {
+      case "text/html":
+        return "html";
+      case "application/json":
+        return "json";
+      default:
+        return "other";
+    }
+  } catch {
+    // An unreadable diagnostic must not replace the original failure.
+    return;
+  }
+}
+
 /**
  * Flat, parseable image-fetch evidence for a rejected provider request. The
  * PostHog OTLP exporter truncates each attribute to 2,000 characters and keeps
@@ -1045,9 +1080,16 @@ export function createChatLogger(config: ChatLoggerConfig) {
         category,
         providerRequest,
       );
+      const forbiddenResponse =
+        !browserHandoffRead && providerStatusCode === 403
+          ? openRouterForbiddenResponse(error)
+          : undefined;
       const phContext = {
         ...builder.getDiagnosticContext(),
         // Keep within the first OTLP attributes; see getProviderImageDiagnostic.
+        ...(forbiddenResponse && {
+          openrouter_403_response_v1: forbiddenResponse,
+        }),
         ...(providerImageDiagnostic && {
           provider_image_diagnostic_v1: providerImageDiagnostic,
         }),
