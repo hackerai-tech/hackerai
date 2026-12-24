@@ -8,6 +8,10 @@ import { getTriggerHealthConfig, healthCacheKey } from "../config";
 import { getReport } from "../trigger-report";
 import { runProbe } from "../trigger-probe";
 
+jest.mock("node:timers/promises", () => ({
+  ...jest.requireActual("node:timers/promises"),
+  setTimeout: jest.fn().mockResolvedValue(undefined),
+}));
 const mockGet = jest.fn();
 const mockSet = jest.fn();
 const mockEval = jest.fn();
@@ -296,11 +300,11 @@ it.each([
         ok: true,
         json: async () => ({ id: "run_PRIVATE" }),
       })
-      .mockResolvedValueOnce({ ok: false, status, statusText: "PRIVATE" });
+      .mockResolvedValue({ ok: false, status, statusText: "PRIVATE" });
     global.fetch = fetch;
     try {
       expect(await refreshTriggerHealth()).toEqual({ ok: true });
-      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(fetch).toHaveBeenCalledTimes(status === 404 ? 3 : 2);
       expect(console.info).toHaveBeenCalledTimes(1);
       expect(JSON.parse(jest.mocked(console.info).mock.calls[0][0])).toEqual({
         event: "trigger_health_collected",
@@ -309,7 +313,8 @@ it.each([
         probe_request_stage_v1: "status",
         probe_failure_kind_v1: status === 404 ? "http_4xx" : "http_5xx",
         ...(status === 404 && {
-          probe_status_poll_v1: "first",
+          probe_first_status_404_v1: true,
+          probe_status_poll_v1: "later",
           probe_status_4xx_v1: "not_found",
         }),
         report_status: "healthy",
@@ -332,3 +337,42 @@ it.each([
     }
   },
 );
+
+it("keeps a recovered first status 404 in collector diagnostics only", async () => {
+  const { runProbe: realProbe } =
+    jest.requireActual<typeof import("../trigger-probe")>("../trigger-probe");
+  probeFetch.mockImplementationOnce(realProbe);
+  const originalFetch = global.fetch;
+  const id = "run_PRIVATE";
+  let nonce: string;
+  global.fetch = jest
+    .fn()
+    .mockImplementationOnce(async (_url, options) => {
+      nonce = JSON.parse(options.body).payload.nonce;
+      return { ok: true, json: async () => ({ id }) };
+    })
+    .mockResolvedValueOnce({ ok: false, status: 404 })
+    .mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        id,
+        taskIdentifier: "agent-health-probe",
+        status: "COMPLETED",
+        output: { nonce },
+      }),
+    });
+  try {
+    expect(await refreshTriggerHealth()).toEqual({ ok: true });
+    expect(JSON.parse(jest.mocked(console.info).mock.calls[0][0])).toEqual({
+      event: "trigger_health_collected",
+      probe_status: "healthy",
+      probe_first_status_404_v1: true,
+      report_status: "healthy",
+      report_reused: false,
+      published: true,
+    });
+    expect(published()).toEqual(snapshot());
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
