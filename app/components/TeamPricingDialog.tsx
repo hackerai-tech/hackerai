@@ -16,6 +16,28 @@ import UpgradeConfirmationDialog from "./UpgradeConfirmationDialog";
 import { PRICING } from "@/lib/pricing/features";
 import { recordTeamHistoryWrite } from "@/lib/posthog/team-history-write-diagnostics";
 
+// Safari throws after 100 History writes in 10 seconds, a budget shared with
+// Next's router, which may also write when it commits a URL change.
+const URL_SYNC_INTERVAL_MS = 500;
+
+function replaceTeamUrl(
+  url: URL,
+  site: "team_seat_sync" | "team_close_cleanup",
+) {
+  recordTeamHistoryWrite(site, url.href === window.location.href);
+  try {
+    window.history.replaceState({}, "", url.toString());
+  } catch (error) {
+    // A shared History budget can still be exhausted on close. Report the
+    // rejection without blocking checkout or the dialog's state reset.
+    if (!(error instanceof DOMException && error.name === "SecurityError")) {
+      throw error;
+    }
+    if (typeof window.reportError === "function") window.reportError(error);
+    else console.error("Team seat URL update rejected", error);
+  }
+}
+
 interface TeamPricingDialogProps {
   isOpen: boolean;
   onClose: () => void;
@@ -41,6 +63,8 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
     React.useState(false);
   const [targetPlanForConfirmation, setTargetPlanForConfirmation] =
     React.useState<string>("");
+  const lastUrlSyncAtRef = React.useRef<number | null>(null);
+  const flushUrlSyncRef = React.useRef<(() => void) | null>(null);
 
   const formatNumber = (num: number) => {
     return num.toLocaleString("en-US");
@@ -85,6 +109,8 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
     }
 
     // For free users: proceed to checkout
+    // Save the latest selection for Back before leaving the page.
+    flushUrlSyncRef.current?.();
     const result = await handleUpgrade(
       planKey,
       undefined,
@@ -105,20 +131,60 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
     setTargetPlanForConfirmation("");
   };
 
-  // Sync state with URL (only after initial state is loaded from URL/props)
+  // Sync state with URL (only after initial state is loaded from URL/props).
+  // The first write is immediate; later ones are at most one per interval.
   React.useEffect(() => {
     if (!isOpen || !isInitialized) {
+      lastUrlSyncAtRef.current = null;
       return;
     }
-    const url = new URL(window.location.href);
-    url.searchParams.set("numSeats", seats.toString());
-    url.searchParams.set(
-      "selectedPlan",
-      billingPeriod === "yearly" ? "yearly" : "monthly",
-    );
-    url.hash = "team-pricing-seat-selection";
-    recordTeamHistoryWrite("team_seat_sync", url.href === window.location.href);
-    window.history.replaceState({}, "", url.toString());
+    const writeUrl = () => {
+      lastUrlSyncAtRef.current = performance.now();
+      const url = new URL(window.location.href);
+      url.searchParams.set("numSeats", seats.toString());
+      url.searchParams.set(
+        "selectedPlan",
+        billingPeriod === "yearly" ? "yearly" : "monthly",
+      );
+      url.hash = "team-pricing-seat-selection";
+      replaceTeamUrl(url, "team_seat_sync");
+    };
+
+    const lastSyncAt = lastUrlSyncAtRef.current;
+    const delay =
+      lastSyncAt === null
+        ? 0
+        : lastSyncAt + URL_SYNC_INTERVAL_MS - performance.now();
+    if (delay <= 0) {
+      writeUrl();
+      return;
+    }
+
+    // A deferred write belongs to the page it was scheduled on. Router
+    // navigations fire no event, so also compare the location when it runs.
+    const getPage = () => {
+      const { pathname, hash, searchParams } = new URL(window.location.href);
+      return JSON.stringify([
+        pathname,
+        hash,
+        searchParams.get("numSeats"),
+        searchParams.get("selectedPlan"),
+      ]);
+    };
+    const scheduledPage = getPage();
+    const cancel = () => {
+      clearTimeout(timer);
+      window.removeEventListener("popstate", cancel);
+      flushUrlSyncRef.current = null;
+    };
+    const flush = () => {
+      cancel();
+      if (getPage() === scheduledPage) writeUrl();
+    };
+    const timer = setTimeout(flush, delay);
+    window.addEventListener("popstate", cancel);
+    flushUrlSyncRef.current = flush;
+    return cancel;
   }, [isOpen, seats, billingPeriod, isInitialized]);
 
   // Initialize from URL params or props when dialog opens
@@ -150,11 +216,7 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
       url.searchParams.delete("numSeats");
       url.searchParams.delete("selectedPlan");
       url.hash = "";
-      recordTeamHistoryWrite(
-        "team_close_cleanup",
-        url.href === window.location.href,
-      );
-      window.history.replaceState({}, "", url.toString());
+      replaceTeamUrl(url, "team_close_cleanup");
       setIsInitialized(false);
     }
   }, [isOpen, isInitialized, initialSeats, initialPlan, minSeats, maxSeats]);
