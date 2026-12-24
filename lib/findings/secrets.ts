@@ -241,16 +241,21 @@ const AUTH_SCHEMES = "bearer|basic|token|digest|negotiate|ntlm|apikey";
  * included) and inside a single- or double-quoted curl -H argument (the value
  * ends at that quote).
  */
+const curlHeaderPatterns = (name: string, value: (chars: string) => string) =>
+  [
+    new RegExp(
+      `(?:-H|--header)[ \\t]{1,16}'${name}[ \\t]*:[ \\t]*${value(`[^'\\r\\n]`)}`,
+      "gi",
+    ),
+    new RegExp(
+      `(?:-H|--header)[ \\t]{1,16}"${name}[ \\t]*:[ \\t]*${value(`[^"\\r\\n]`)}`,
+      "gi",
+    ),
+  ] as const;
+
 const headerPatterns = (name: string, value: (chars: string) => string) => [
   new RegExp(`^[ \\t]*${name}[ \\t]*:[ \\t]*${value("[^\\r\\n]")}`, "gim"),
-  new RegExp(
-    `(?:-H|--header)[ \\t]{1,16}'${name}[ \\t]*:[ \\t]*${value(`[^'\\r\\n]`)}`,
-    "gi",
-  ),
-  new RegExp(
-    `(?:-H|--header)[ \\t]{1,16}"${name}[ \\t]*:[ \\t]*${value(`[^"\\r\\n]`)}`,
-    "gi",
-  ),
+  ...curlHeaderPatterns(name, value),
 ];
 const AUTHORIZATION_HEADERS = headerPatterns(
   "(?:proxy-)?authorization",
@@ -274,15 +279,18 @@ const HAS_AUTHORIZATION = /authorization/i;
 const HAS_COOKIE = /cookie/i;
 const HAS_SET_COOKIE = /set-cookie/i;
 const HAS_CONTENT_DISPOSITION = /content-disposition/i;
-// Raw line-start header matcher avoiding prefix backtracking on lines whose
-// header name does not match CREDENTIAL_NAME. Min keyword length is 3
-// ("pwd"/"jwt"); max is 64 + "authorization"(13) + 64 = 141.
+// Raw line-start header name matcher avoiding prefix backtracking on lines
+// whose header name does not match CREDENTIAL_NAME. Matches only the name
+// prefix so a non-credential header never consumes past U+2028/U+2029, while a
+// credential header reads its full [^\r\n]+ value via sticky LINE_REST.
+// Min keyword length is 3 ("pwd"/"jwt"); max is 64 + "authorization"(13) + 64 = 141.
 const TOKEN_HEADER_LINE = new RegExp(
-  String.raw`^[ \t]*(?<name>[A-Za-z0-9_.-]{3,141})[ \t]*:[ \t]*(?<value>[^\r\n\u2028\u2029]+)`,
+  String.raw`^[ \t]*(?<name>[A-Za-z0-9_.-]{3,141})[ \t]*:[ \t]*`,
   "gm",
 );
+const LINE_REST = /[^\r\n]+/y;
 
-const TOKEN_HEADERS = headerPatterns(
+const [TOKEN_CURL_SINGLE_HEADER, TOKEN_CURL_DOUBLE_HEADER] = curlHeaderPatterns(
   `(?<name>${CREDENTIAL_NAME})`,
   (chars) => `(?<value>${chars}+)`,
 );
@@ -506,18 +514,23 @@ export const collectCredentialValues = (text: string): string[] => {
     };
 
     if (hasColon) {
-      for (const { groups } of text.matchAll(TOKEN_HEADER_LINE)) {
-        if (CREDENTIAL_NAME_EXACT.test(groups!.name)) {
-          visitNamed(groups!, false);
-        }
+      TOKEN_HEADER_LINE.lastIndex = 0;
+      for (let m; (m = TOKEN_HEADER_LINE.exec(text));) {
+        const name = m.groups!.name;
+        if (!CREDENTIAL_NAME_EXACT.test(name)) continue;
+        LINE_REST.lastIndex = TOKEN_HEADER_LINE.lastIndex;
+        const value = LINE_REST.exec(text)?.[0];
+        if (value === undefined) continue;
+        visitNamed({ name, value }, false);
+        TOKEN_HEADER_LINE.lastIndex = LINE_REST.lastIndex;
       }
       if (hasCurlSingle) {
-        for (const { groups } of text.matchAll(TOKEN_HEADERS[1])) {
+        for (const { groups } of text.matchAll(TOKEN_CURL_SINGLE_HEADER)) {
           visitNamed(groups!, false);
         }
       }
       if (hasCurlDouble) {
-        for (const { groups } of text.matchAll(TOKEN_HEADERS[2])) {
+        for (const { groups } of text.matchAll(TOKEN_CURL_DOUBLE_HEADER)) {
           visitNamed(groups!, false);
         }
       }
@@ -553,17 +566,6 @@ export const collectCredentialValues = (text: string): string[] => {
   return [...values];
 };
 
-const shannonEntropyFallback = (value: string): number => {
-  const counts = new Map<string, number>();
-  for (const char of value) counts.set(char, (counts.get(char) ?? 0) + 1);
-  let entropy = 0;
-  for (const count of counts.values()) {
-    const p = count / value.length;
-    entropy -= p * Math.log2(p);
-  }
-  return entropy;
-};
-
 const MIN_LIKELY_SECRET_CHARS = 32;
 const MIN_ENTROPY_BITS_PER_CHAR = 4;
 const UUID_EXACT =
@@ -575,6 +577,7 @@ const UUID_EXACT =
 const OPAQUE_COUNTS = new Uint32Array(128);
 const OPAQUE_TOUCHED = new Uint8Array(128);
 
+// Callers pass runs of ASCII IS_OPAQUE characters (< 128).
 const looksLikeOpaqueSecretSlice = (
   text: string,
   start: number,
@@ -593,19 +596,6 @@ const looksLikeOpaqueSecretSlice = (
 
   for (let i = start; i < end; i++) {
     const c = text.charCodeAt(i);
-    if (c >= 128) {
-      for (let k = 0; k < distinct; k++) OPAQUE_COUNTS[OPAQUE_TOUCHED[k]] = 0;
-      const slice = text.slice(start, end);
-      return (
-        !/^[0-9a-f]+$/i.test(slice) &&
-        !UUID_EXACT.test(slice) &&
-        !/^\/|\/\//.test(slice) &&
-        /[a-z]/.test(slice) &&
-        /[A-Z]/.test(slice) &&
-        /[0-9]/.test(slice) &&
-        shannonEntropyFallback(slice) >= MIN_ENTROPY_BITS_PER_CHAR
-      );
-    }
     if (c === 47) {
       if (prevSlash) {
         for (let k = 0; k < distinct; k++) OPAQUE_COUNTS[OPAQUE_TOUCHED[k]] = 0;
@@ -683,8 +673,9 @@ const findHighEntropySecrets = (
 };
 
 /**
- * Known values may hold this many characters in total. The matcher uses
- * about 20 bytes per character, so this bounds it near 20 MB.
+ * Known values may hold this many characters in total. The flat trie stores
+ * six Int32Arrays (~24 bytes/char steady-state, ~34 bytes/char build peak, plus
+ * bounded dense transition tables), capping matcher memory around ~35 MB.
  */
 export const MAX_KNOWN_VALUE_TOTAL_CHARS = 1_048_576;
 /** Value occurrences one scan may visit, overlapping ones included. */

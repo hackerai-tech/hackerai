@@ -595,6 +595,11 @@ describe("secret detection bounds", () => {
       collectCredentialValues(
         "Host: example.test\u2028X-Api-Key: u2028_secret_val\u2029X-Auth-Token: u2029_secret_val",
       ),
-    ).toEqual(["u2028_secret_val", "u2029_secret_val"]);
+    ).toEqual(["u2028_secret_val\u2029X-Auth-Token: u2029_secret_val"]);
+    expect(
+      findSecrets(
+        "Host: example.test\u2028X-Api-Key: headk3y99\u2028tailsecret77\nX-Api-Key: k3y\u2028tailsecret77",
+      ).map((m) => m.value),
+    ).toEqual(["headk3y99\u2028tailsecret77", "k3y\u2028tailsecret77"]);
   });
 });
