@@ -494,6 +494,33 @@ const parseAgentTriggerRequestBody = async (
   };
 };
 
+/**
+ * True only when the worker's own history query, read to its end, has no
+ * message for this chat. Filtered rows can leave an empty page that is not the
+ * end. That page, or a failed or timed-out read, proves nothing, so the start
+ * continues and the worker decides.
+ */
+const isSavedHistoryEmpty = async (
+  chatId: string,
+  userId: string,
+): Promise<boolean> => {
+  try {
+    const { page, isDone } = await withAgentConvexScope(
+      "startChatRead",
+      ({ client }) =>
+        client.query(api.messages.getMessagesPageForBackend, {
+          serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+          chatId,
+          userId,
+          paginationOpts: { numItems: 1, cursor: null },
+        }),
+    );
+    return isDone === true && page.length === 0;
+  } catch {
+    return false;
+  }
+};
+
 /** Share recovery across admission reads without replaying persistence or run dispatch. */
 export const createAgentTriggerPost = ({
   endpoint,
@@ -759,7 +786,9 @@ export const createAgentTriggerPost = ({
 
       const requestMessages = Array.isArray(messages) ? messages : [];
       const hasNoRequestMessages = requestMessages.length === 0;
-      const rejectEmptyPrompt = (reason?: "regenerate_missing_chat") => {
+      const rejectEmptyPrompt = (
+        reason?: "regenerate_missing_chat" | "regenerate_empty_history",
+      ) => {
         console.warn(
           JSON.stringify({
             level: "warn",
@@ -826,13 +855,9 @@ export const createAgentTriggerPost = ({
       // Regenerate reads its prompt from saved history and never saves one, so
       // without a chat it would create an empty one and a run that must fail.
       // Goal runs and continuations keep their own admission.
-      if (
-        regenerate &&
-        !existingChat &&
-        hasNoRequestMessages &&
-        !isAutoContinue &&
-        !goalRequest
-      )
+      const regeneratesFromSavedHistory =
+        regenerate && hasNoRequestMessages && !isAutoContinue && !goalRequest;
+      if (regeneratesFromSavedHistory && !existingChat)
         throw rejectEmptyPrompt("regenerate_missing_chat");
 
       stage = "reconcile_goal";
@@ -871,10 +896,16 @@ export const createAgentTriggerPost = ({
           "bad_request:api",
           "Restore the goal’s original sandbox, model and permission mode before resuming.",
         );
+      stage = "resolve_execution_context";
+      // A chat can be saved while its first message was refused.
+      if (
+        regeneratesFromSavedHistory &&
+        (await isSavedHistoryEmpty(chatId, userId))
+      )
+        throw rejectEmptyPrompt("regenerate_empty_history");
       // Fetch existing chat to: (a) detect isNewChat for title generation,
       // (b) pass to handleInitialChatAndUserMessage so it skips saveChat on
       //     regenerate/auto-continue and does the ownership check instead.
-      stage = "resolve_execution_context";
       const [projectContext, extraUsageConfig] = await Promise.all([
         resolveProjectExecutionContext({
           chat: existingChat,
