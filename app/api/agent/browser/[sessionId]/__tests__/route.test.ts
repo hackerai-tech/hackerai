@@ -1326,6 +1326,40 @@ const multiHeldContext: Partial<BrowserCaptureFailureContext> = {
   capture_multiheld_preconnect_overlap_v1: "some",
 };
 
+it("keeps eval --stdin only in a spare slot after negotiated overlap and write progress", async () => {
+  const query = "deferOpen=1&deferWait=1";
+  const context = {
+    ...multiHeldContext,
+    capture_active_other_command_v1: "eval_stdin",
+  } as const;
+  const fields = await failedOpenGet(context, query);
+  expect(fields).toMatchObject({
+    capture_active_other_command_v1: "eval_stdin",
+    capture_sdk_delivered_exit_progress_v1: "write_deadline",
+    capture_multiheld_preconnect_overlap_v1: "some",
+  });
+  jest.mocked(phLogger.info).mockClear();
+  const full = await failedOpenGet(
+    {
+      ...Object.fromEntries(
+        Array.from({ length: 73 - Object.keys(fields).length }, (_, i) => [
+          "field_" + i,
+          i,
+        ]),
+      ),
+      ...context,
+    },
+    query,
+  );
+  expect(Object.keys(full)).toHaveLength(72);
+  expect(full).not.toHaveProperty("capture_active_other_command_v1");
+  expect(full.capture_multiheld_preconnect_overlap_v1).toBe("some");
+  jest.mocked(phLogger.info).mockClear();
+  expect(await failedOpenGet(context, "")).not.toHaveProperty(
+    "capture_active_other_command_v1",
+  );
+});
+
 it.each([
   ["no negotiation", ""],
   ["an OPEN negotiation", "deferOpen=1&deferWait=1"],

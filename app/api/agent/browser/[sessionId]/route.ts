@@ -732,6 +732,14 @@ const unavailableGet = (
     };
     phLogger.info("agent_browser_preview_get_unavailable", {
       ...overlapFields,
+      // Keep the existing write progress and overlap evidence ahead of stdin eval.
+      // This status exit and the SDK timeout below are mutually exclusive.
+      ...(activeOtherCommand === "eval_stdin" &&
+        (negotiatedDeferrals === "open" || negotiatedDeferrals === "both") &&
+        "capture_multiheld_preconnect_overlap_v1" in overlapFields &&
+        Object.keys(overlapFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_active_other_command_v1: activeOtherCommand,
+        }),
       // Only beside a logged status wait marker with the rpc_deadline origin, in
       // a slot left after every other field, so it never displaces one.
       ...(stage === "capture_frame" &&
