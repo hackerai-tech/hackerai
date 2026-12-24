@@ -52,6 +52,10 @@ jest.mock("../cloud-workspace-guard", () => ({
   registerE2BWorkspaceLease: jest.fn(),
 }));
 jest.mock("@/lib/posthog/server", () => ({ phLogger: { event: jest.fn() } }));
+const mockConvexQuery = jest.fn();
+jest.mock("@/lib/db/convex-client", () => ({
+  getConvexClient: () => ({ query: mockConvexQuery }),
+}));
 
 const ensure = jest.mocked(ensureSandboxConnection);
 const read = jest.mocked(readCloudWorkspaceState);
@@ -180,6 +184,32 @@ describe("E2B cloud acquisition", () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it("reads the selected size while the workspace checks are still running", async () => {
+    process.env.CONVEX_SERVICE_ROLE_KEY = "test-service-key";
+    mockConvexQuery.mockResolvedValue({ size: "performance" });
+    let finishLookup!: () => void;
+    read.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishLookup = () => resolve(recovered);
+      }),
+    );
+    read.mockResolvedValue(recovered);
+    const acquired = ensureCloudSandboxConnection({
+      userId: "user-1",
+      setSandbox: jest.fn(),
+    });
+    // A resume waits for this lookup, so it must not start after the checks.
+    expect(mockConvexQuery).toHaveBeenCalledTimes(1);
+    expect(ensure).not.toHaveBeenCalled();
+
+    finishLookup();
+    await acquired;
+    await expect(ensure.mock.calls[0][1]?.workspaceSize).resolves.toBe(
+      "performance",
+    );
+    expect(mockConvexQuery).toHaveBeenCalledTimes(1);
   });
 
   it("publishes only an authorized E2B result with one acquisition outcome", async () => {

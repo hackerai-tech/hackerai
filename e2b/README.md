@@ -90,8 +90,8 @@ size only when it creates or resumes a workspace. CPU can go up or down; memory
 only grows. A workspace created from an earlier, fixed-size build keeps its size
 for life, and E2B refuses a new size with HTTP 400 before resuming anything.
 
-With the `cloud-workspace-resizing` flag on, a paid user can choose Standard
-(4 vCPU, 4 GB) or Performance (4 vCPU, 8 GB) in Settings → Agents. A paused
+Paid users can choose Standard (4 vCPU, 4 GB) or Performance (4 vCPU, 8 GB) in
+Settings → Agents. If the choice cannot be read, Standard applies. A paused
 workspace resumes at the chosen size, and a new one is created at it. An
 out-of-memory kill is recorded for diagnostics. Increasing memory requires
 selecting Performance. Sandbox time is charged for what runs, capped at the
@@ -103,9 +103,8 @@ events: `cloud_workspace_resized`, `cloud_workspace_resize_refused` and
 workspaces larger than Standard).
 
 Resizing requires resizable templates to be enabled for the E2B team, whose
-limit is 8 vCPU and 8 GiB per sandbox. Rebuild and promote each template before turning the
-flag on; until then every workspace is fixed-size and the flag has no effect
-beyond the refusals.
+limit is 8 vCPU and 8 GiB per sandbox. In an environment without them every
+workspace is fixed-size, and choosing Performance only records a refusal.
 
 ## Upgrading envd and existing workspaces
 

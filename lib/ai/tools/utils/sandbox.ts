@@ -195,6 +195,8 @@ export const ensureSandboxConnection = async (
     reservation?: ProvisioningWorkspace;
     resolveTemplateBuild?: typeof resolveE2BTemplateBuild;
     workspaceOrigin?: RecoveredWorkspace["origin"];
+    /** A size lookup the caller already started; must never reject. */
+    workspaceSize?: ReturnType<typeof resolveCloudWorkspaceSize>;
   } = {},
 ): Promise<{ sandbox: Sandbox }> => {
   const { userID, setSandbox, onBoot } = context;
@@ -211,7 +213,8 @@ export const ensureSandboxConnection = async (
   }
   const startedAt = performance.now();
   // Resolved alongside the provider lookups; never rejects.
-  const workspaceSize = resolveCloudWorkspaceSize(userID);
+  const workspaceSize =
+    options.workspaceSize ?? resolveCloudWorkspaceSize(userID);
   let phase: E2BAcquisitionPhase = "routing";
   let connectState: "running" | "paused" | null = null;
   let connectSelectionSource: "pinned" | "inventory" | null = null;

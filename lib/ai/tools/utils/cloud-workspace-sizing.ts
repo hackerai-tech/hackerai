@@ -1,14 +1,10 @@
 import { SandboxError, type Sandbox } from "@e2b/code-interpreter";
 import { api } from "@/convex/_generated/api";
 import { getConvexClient } from "@/lib/db/convex-client";
-import {
-  getPostHogBooleanFlagDecisionForUser,
-  phLogger,
-} from "@/lib/posthog/server";
+import { phLogger } from "@/lib/posthog/server";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import {
   billedResources,
-  CLOUD_WORKSPACE_RESIZING_FLAG,
   CLOUD_WORKSPACE_SIZES,
   isCloudWorkspaceSize,
   rememberE2BSandboxBilledResources,
@@ -19,43 +15,29 @@ import {
 
 const RESOLVE_TIMEOUT_MS = 3_000;
 
-async function readSelectedSize(
-  userId: string,
-): Promise<CloudWorkspaceSize | null> {
-  const enabled = await getPostHogBooleanFlagDecisionForUser(
-    CLOUD_WORKSPACE_RESIZING_FLAG,
-    userId,
-    undefined,
-    { sendFeatureFlagEvents: false },
-  );
-  if (enabled !== true) return null;
+async function readSelectedSize(userId: string): Promise<CloudWorkspaceSize> {
   const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
   if (!serviceKey) return "standard";
-  try {
-    const { size } = await getConvexClient().query(
-      api.userCustomization.getCloudWorkspaceSizeForBackend,
-      { serviceKey, userId },
-    );
-    return isCloudWorkspaceSize(size) ? size : "standard";
-  } catch {
-    // Never run or charge a size the user may not have chosen.
-    return "standard";
-  }
+  const { size } = await getConvexClient().query(
+    api.userCustomization.getCloudWorkspaceSizeForBackend,
+    { serviceKey, userId },
+  );
+  return isCloudWorkspaceSize(size) ? size : "standard";
 }
 
 /**
- * The user's selected size when resizing is enabled for them, else null.
- * Never rejects, and gives up after a few seconds so a slow flag service
- * cannot hold a workspace's resume.
+ * The user's selected size. Never rejects, and gives up after a few seconds so
+ * a slow lookup cannot hold a workspace's resume. An unknown choice is
+ * Standard: never run or charge a size the user may not have chosen.
  */
 export function resolveCloudWorkspaceSize(
   userId: string,
-): Promise<CloudWorkspaceSize | null> {
+): Promise<CloudWorkspaceSize> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
-    readSelectedSize(userId).catch(() => null),
-    new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), RESOLVE_TIMEOUT_MS);
+    readSelectedSize(userId).catch(() => "standard" as const),
+    new Promise<"standard">((resolve) => {
+      timer = setTimeout(() => resolve("standard"), RESOLVE_TIMEOUT_MS);
     }),
   ]).finally(() => clearTimeout(timer));
 }
@@ -143,8 +125,7 @@ const isFixedSizeRefusal = (error: unknown) =>
   );
 
 export type WorkspaceSizing = {
-  /** The selected size, or null when resizing is not enabled for the user. */
-  size: CloudWorkspaceSize | null;
+  size: CloudWorkspaceSize;
   /** The size the workspace had before this connection, when known. */
   current: WorkspaceResources | undefined;
   /** The size this connection asked E2B to resume the workspace with. */
@@ -157,9 +138,6 @@ export type WorkspaceSizing = {
   /** Look for out-of-memory kills now that the workspace is connected. */
   observe: boolean;
 };
-
-const sizeOf = (size: CloudWorkspaceSize | null) =>
-  CLOUD_WORKSPACE_SIZES[size ?? "standard"];
 
 const knownResources = (
   value: Partial<WorkspaceResources> | null | undefined,
@@ -196,7 +174,7 @@ export async function connectAtWorkspaceSize<T>(options: {
   sandboxId: string;
   paused: boolean;
   current: Partial<WorkspaceResources> | undefined;
-  size: Promise<CloudWorkspaceSize | null>;
+  size: Promise<CloudWorkspaceSize>;
   connect: (onResume?: WorkspaceResources) => Promise<T>;
 }): Promise<{ sandbox: T; sizing: WorkspaceSizing }> {
   const current = knownResources(options.current);
@@ -214,7 +192,7 @@ export async function connectAtWorkspaceSize<T>(options: {
     confirm: true,
     observe: true,
   };
-  if (!size || !current) return { sandbox: await options.connect(), sizing };
+  if (!current) return { sandbox: await options.connect(), sizing };
   // The fixed-size guard only matters when the size would change.
   const requested = resumeResources(current, size);
   if (!requested || (await readSizeState(options.sandboxId)).fixedSize)
@@ -241,7 +219,7 @@ export async function connectAtWorkspaceSize<T>(options: {
  * size refuses before creating anything, so it is created at its own size.
  */
 export async function createAtWorkspaceSize<T>(
-  size: CloudWorkspaceSize | null,
+  size: CloudWorkspaceSize,
   create: (resources?: WorkspaceResources) => Promise<T>,
 ): Promise<{ sandbox: T; sizing: WorkspaceSizing }> {
   const sizing = {
@@ -250,7 +228,7 @@ export async function createAtWorkspaceSize<T>(
     observe: false,
   };
   if (size !== "performance") return { sandbox: await create(), sizing };
-  const requested = sizeOf(size);
+  const requested = CLOUD_WORKSPACE_SIZES[size];
   try {
     return {
       sandbox: await create(requested),
@@ -284,11 +262,9 @@ export function trackWorkspaceSize(
   sandbox: SizedSandbox,
   sizing: WorkspaceSizing,
 ): void {
-  const selected = sizing.size ?? "standard";
+  const { size } = sizing;
   const known = sizing.current ?? CLOUD_WORKSPACE_SIZES.standard;
-  rememberE2BSandboxBilledResources(sandbox, billedResources(known, selected));
-  const size = sizing.size;
-  if (!size) return;
+  rememberE2BSandboxBilledResources(sandbox, billedResources(known, size));
   if (sizing.current) tracked.set(sandbox, { size, resources: sizing.current });
   void (async () => {
     const actual =
@@ -296,10 +272,7 @@ export function trackWorkspaceSize(
         ? await readResources(sandbox)
         : sizing.current;
     if (actual && sizing.confirm) {
-      rememberE2BSandboxBilledResources(
-        sandbox,
-        billedResources(actual, selected),
-      );
+      rememberE2BSandboxBilledResources(sandbox, billedResources(actual, size));
       tracked.set(sandbox, { size, resources: actual });
     }
     if (sizing.requested && sizing.current)

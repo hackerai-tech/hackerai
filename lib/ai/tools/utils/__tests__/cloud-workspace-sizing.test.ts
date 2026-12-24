@@ -63,11 +63,9 @@ jest.mock("../cloud-workspace-identity", () => ({
   })),
   finishWorkspaceCreation: jest.fn(async () => {}),
 }));
-const flag = jest.fn();
 const event = jest.fn();
 jest.mock("@/lib/posthog/server", () => ({
   ...jest.requireActual("@/lib/posthog/server"),
-  getPostHogBooleanFlagDecisionForUser: (...args: unknown[]) => flag(...args),
   phLogger: {
     event: (...args: unknown[]) => event(...args),
     info: jest.fn(),
@@ -171,7 +169,6 @@ afterAll(() => {
 beforeEach(() => {
   jest.clearAllMocks();
   hashes.clear();
-  flag.mockResolvedValue(true);
   convexQuery.mockResolvedValue({ size: "standard" });
 });
 
@@ -347,21 +344,46 @@ describe("resuming an existing workspace", () => {
     expect(getE2BSandboxBilledResources(running)).toEqual(standard);
   });
 
-  it("leaves sizes and the setting alone without the rollout", async () => {
-    flag.mockResolvedValue(false);
-    hashes.set(cloudWorkspaceSizeStateKey("sandbox-1"), { grow_memory: 1 });
+  it("uses the size lookup its caller already started", async () => {
     listed("paused");
-    const resumed = workspace(standard, { oomKills: 3 });
-    api.connect.mockResolvedValue(resumed);
+    api.connect.mockResolvedValue(workspace(performance));
 
-    await acquire();
-    await settled();
+    await ensureSandboxConnection(
+      { userID: "user-1", setSandbox: jest.fn() },
+      { workspaceSize: Promise.resolve("performance") },
+    );
 
-    expect(api.connect.mock.calls[0][1]).not.toHaveProperty("onResume");
+    expect(api.connect.mock.calls[0][1]).toMatchObject({
+      onResume: performance,
+    });
     expect(convexQuery).not.toHaveBeenCalled();
-    expect(resumed.commands.run).not.toHaveBeenCalled();
-    expect(getE2BSandboxBilledResources(resumed)).toEqual(standard);
   });
+
+  it.each([
+    ["fails", () => Promise.reject(new Error("offline"))],
+    ["never answers", () => new Promise(() => {})],
+  ])(
+    "resumes and charges at Standard when the size lookup %s",
+    async (_case, lookup) => {
+      jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+      try {
+        convexQuery.mockImplementation(lookup);
+        listed("paused");
+        const resumed = workspace(standard);
+        api.connect.mockResolvedValue(resumed);
+
+        const acquired = acquire();
+        await jest.advanceTimersByTimeAsync(3_000);
+        await expect(acquired).resolves.toEqual({ sandbox: resumed });
+
+        expect(api.connect).toHaveBeenCalledTimes(1);
+        expect(api.connect.mock.calls[0][1]).not.toHaveProperty("onResume");
+        expect(getE2BSandboxBilledResources(resumed)).toEqual(standard);
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
 });
 
 describe("creating a workspace", () => {
