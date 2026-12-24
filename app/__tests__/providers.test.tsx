@@ -827,6 +827,22 @@ describe("PostHogProvider", () => {
       },
     ],
     [
+      "stream_cancel_with_snapshot_auth_diagnostic",
+      {
+        stream_cancel_with_snapshot_auth_diagnostic_version: 1,
+        ...mutationAuthFields,
+        hackerai_frontend_build_commit: "a".repeat(40),
+      },
+    ],
+    [
+      "stream_cancel_without_snapshot_auth_diagnostic",
+      {
+        stream_cancel_without_snapshot_auth_diagnostic_version: 1,
+        ...mutationAuthFields,
+        hackerai_frontend_build_commit: "a".repeat(40),
+      },
+    ],
+    [
       "remote_control_get_token_auth_diagnostic",
       {
         remote_control_get_token_auth_diagnostic_version: 1,

@@ -20,6 +20,10 @@ import {
   AGENT_STEER_CREATE_AUTH_DIAGNOSTIC,
   QUEUED_MESSAGE_STEER_AUTH_DIAGNOSTIC,
 } from "@/lib/analytics/agent-follow-up-auth-diagnostics";
+import {
+  STREAM_CANCEL_WITH_SNAPSHOT_AUTH_DIAGNOSTIC,
+  STREAM_CANCEL_WITHOUT_SNAPSHOT_AUTH_DIAGNOSTIC,
+} from "@/lib/analytics/stream-cancel-auth-diagnostics";
 import { cancelDesktopRunLocally } from "@/app/services/desktop-command-cancellation";
 import { cancelAgentRunWithRetry } from "@/app/services/agent-run-cancellation";
 import { isTauriEnvironment } from "@/app/hooks/useTauri";
@@ -539,6 +543,15 @@ export const useChatHandlers = ({
   const cancelStreamMutation = useMutation(
     api.chatStreams.cancelStreamFromClient,
   );
+  // One write either way; only a missing-identity report differs.
+  const cancelStreamWithSnapshot = useMutationAuthDiagnostic(
+    cancelStreamMutation,
+    STREAM_CANCEL_WITH_SNAPSHOT_AUTH_DIAGNOSTIC,
+  );
+  const cancelStreamWithoutSnapshot = useMutationAuthDiagnostic(
+    cancelStreamMutation,
+    STREAM_CANCEL_WITHOUT_SNAPSHOT_AUTH_DIAGNOSTIC,
+  );
   const markMessageUserStopped = useMutation(
     api.chatStreams.markMessageUserStopped,
   );
@@ -880,7 +893,10 @@ export const useChatHandlers = ({
               if (options?.requireSaveSuccess) throw error;
             })
         : Promise.resolve();
-    const cancelPromise = cancelStreamMutation({
+    const cancelStream = snapshot
+      ? cancelStreamWithSnapshot
+      : cancelStreamWithoutSnapshot;
+    const cancelPromise = cancelStream({
       chatId,
       skipSave: options?.skipSave || undefined,
       // Omit the entire malformed snapshot, preserving the stored plan. A
