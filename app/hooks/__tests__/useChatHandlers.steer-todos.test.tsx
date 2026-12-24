@@ -150,8 +150,12 @@ jest.mock("posthog-js", () => ({
   },
 }));
 
+let mockIsAuthenticated = true;
 jest.mock("convex/react", () => ({
-  useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
+  useConvexAuth: () => ({
+    isLoading: false,
+    isAuthenticated: mockIsAuthenticated,
+  }),
   useMutation: (mutation: string) => {
     switch (mutation) {
       case "cancelStreamFromClient":
@@ -1861,6 +1865,146 @@ describe("useChatHandlers steer todo handoff", () => {
 
         it("reports nothing for a cancel refused after its owner changed", async () => {
           await cancelRejected("Stop", messages, WITH, refused(), () => {
+            actualClient.setAuthenticatedAnalyticsUserId("user-b");
+            actualClient.setAuthenticatedAnalyticsUserId("user-a");
+          });
+          expect(mockCaptureCancellationEvent).not.toHaveBeenCalled();
+        });
+      });
+
+      describe("stop marker", () => {
+        const EVENT = "stream_stop_marker_auth_diagnostic";
+        const auth = jest.requireActual<
+          typeof import("@/lib/auth/convex-auth-diagnostics")
+        >("@/lib/auth/convex-auth-diagnostics");
+
+        /**
+         * Acknowledges a Stop, then rejects its one marker write after sign-in
+         * state and the latest token attempt changed. Stop still succeeds.
+         */
+        const markerRejected = async (
+          error: unknown,
+          between: () => void = () => {},
+        ) => {
+          mockChatMode = "ask";
+          const tokens = auth.createConvexAuthTokenDecisionOwner();
+          const beginToken = auth.beginConvexAuthTokenDecision;
+          beginToken(tokens, "ordinary", true)("token", true);
+          let unpublish = auth.publishConvexAuthProviderState("ready", tokens);
+          let reject!: (error: unknown) => void;
+          mockCancelStream.mockResolvedValueOnce(true);
+          mockMarkUserStopped.mockImplementationOnce(
+            () => new Promise((_resolve, fail) => (reject = fail)),
+          );
+          const errorSpy = jest
+            .spyOn(console, "error")
+            .mockImplementation(() => {});
+          try {
+            const { result, rerender } = renderHook(() =>
+              useChatHandlers({
+                chatId: "chat-1",
+                messages,
+                sendMessage: mockSendMessage,
+                stop: mockStop,
+                regenerate: jest.fn(),
+                setMessages: mockSetMessages,
+                isExistingChat: true,
+                status: "streaming",
+                isSendingNowRef: { current: false },
+                hasManuallyStoppedRef: { current: false },
+              }),
+            );
+            let stopping!: Promise<boolean>;
+            act(() => {
+              stopping = result.current.handleStop();
+            });
+            await waitFor(() =>
+              expect(mockMarkUserStopped).toHaveBeenCalledTimes(1),
+            );
+            beginToken(tokens, "forced_refresh", true)("null", false);
+            unpublish = auth.publishConvexAuthProviderState(
+              "token_recovery",
+              tokens,
+            );
+            mockIsAuthenticated = false;
+            rerender();
+            between();
+            await act(async () => {
+              reject(error);
+              expect(await stopping).toBe(true);
+            });
+            // Signing back in does not replay the refused write.
+            mockIsAuthenticated = true;
+            await act(async () => rerender());
+            expect(errorSpy.mock.calls).toEqual([
+              ["Failed to record the stopped turn:", error],
+            ]);
+          } finally {
+            errorSpy.mockRestore();
+            unpublish();
+            mockIsAuthenticated = true;
+          }
+          expect(mockCancelStream).toHaveBeenCalledTimes(1);
+          expect(mockSaveAssistantMessage).toHaveBeenCalledTimes(1);
+          expect(mockMarkUserStopped.mock.calls).toEqual([
+            [{ chatId: "chat-1", messageId: "assistant-1", role: "assistant" }],
+          ]);
+          // No local "stopped" marker for a write that was refused.
+          expect(
+            mockSetMessages.mock.calls.filter(
+              ([update]) => typeof update === "function",
+            ),
+          ).toEqual([]);
+        };
+
+        it("reports a marker refused after an acknowledged Stop once, across an auth change", async () => {
+          await markerRejected(refused());
+          // Exact fields: no chat, message, role or error reaches the SDK.
+          expect(
+            mockPostHogCapture.mock.calls.map(([name, properties]) => [
+              name,
+              properties,
+            ]),
+          ).toEqual([
+            [
+              EVENT,
+              {
+                [`${EVENT}_version`]: 1,
+                request_convex_auth_state: "authenticated",
+                convex_auth_state: "unauthenticated",
+                request_provider_state: "ready",
+                provider_state: "token_recovery",
+                request_token_mode: "ordinary",
+                request_token_outcome: "token",
+                request_token_result: "token",
+                request_token_age: "lt_1s",
+                request_token_context: "same",
+                token_attempt: "changed",
+                hackerai_frontend_build_commit: "a".repeat(40),
+              },
+            ],
+          ]);
+        });
+
+        it.each([
+          [
+            "another owner's ACCESS_DENIED",
+            new ConvexError({
+              code: "ACCESS_DENIED",
+              message: "Unauthorized: Chat does not belong to user",
+            }),
+          ],
+          ["a plain error with the guard text", new Error(GUARD)],
+        ] as [string, Error][])(
+          "reports nothing when the marker fails with %s",
+          async (_name, error) => {
+            await markerRejected(error);
+            expect(mockCaptureCancellationEvent).not.toHaveBeenCalled();
+          },
+        );
+
+        it("reports nothing for a marker refused after its owner changed", async () => {
+          await markerRejected(refused(), () => {
             actualClient.setAuthenticatedAnalyticsUserId("user-b");
             actualClient.setAuthenticatedAnalyticsUserId("user-a");
           });
