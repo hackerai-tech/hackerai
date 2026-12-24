@@ -277,15 +277,33 @@ export class SavedLoginRedactor {
           }
         }
       }
-      for (const entry of this.effectiveLongValues) {
-        const minOverlapStart = Math.max(
-          start + 1,
-          end - entry.value.length + 1,
-        );
-        if (minOverlapStart >= end) continue;
-        const idx = text.indexOf(entry.value, minOverlapStart);
-        if (idx !== -1 && idx < end && idx + entry.value.length > end) {
-          end = idx + entry.value.length;
+      for (let i = 0; i < this.effectiveLongValues.length; i++) {
+        const cached = cursor.longMatches[i];
+        if (cached === -1 || cached === undefined || cached >= end) continue;
+        const entry = this.effectiveLongValues[i];
+        const pattern = entry.value;
+        const minOverlapStart = Math.max(start + 1, end - pattern.length + 1);
+        const scanStart = Math.max(cached, minOverlapStart);
+        if (scanStart >= end) continue;
+        const lps = (entry.lps ??= computeKmpLps(pattern));
+        let matched = 0;
+        let nextEnd = end;
+        for (let k = scanStart; k < text.length; k++) {
+          if (k - matched >= nextEnd) break;
+          const ch = text.charCodeAt(k);
+          while (matched > 0 && pattern.charCodeAt(matched) !== ch) {
+            matched = lps[matched - 1];
+          }
+          if (pattern.charCodeAt(matched) === ch) {
+            matched++;
+            if (matched === pattern.length) {
+              if (k + 1 > nextEnd) nextEnd = k + 1;
+              matched = lps[matched - 1];
+            }
+          }
+        }
+        if (nextEnd > end) {
+          end = nextEnd;
           extended = true;
         }
       }

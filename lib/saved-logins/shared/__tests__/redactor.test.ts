@@ -295,4 +295,26 @@ describe("saved login redaction", () => {
     expect(splitOut).toBe(`x${SAVED_LOGIN_REDACTION}y`);
     expect(performance.now() - startedAt).toBeLessThan(1_000);
   });
+
+  it("handles repeated short matches with absent long values and self-overlapping long values linearly", () => {
+    const absentLong = "z".repeat(1_024);
+    const shortAndLong = withValues("true", absentLong);
+    const manyShort = "true ".repeat(100_000);
+
+    const startedAt = performance.now();
+    const redactedShort = shortAndLong.redact(manyShort);
+    expect(redactedShort.startsWith(`${SAVED_LOGIN_REDACTION} `)).toBe(true);
+    expect(redactedShort).not.toContain("true");
+
+    const selfOverlap = withValues("a".repeat(16_000));
+    const repeated = "a".repeat(128_000);
+    expect(selfOverlap.redact(repeated)).toBe(SAVED_LOGIN_REDACTION);
+    const stream = selfOverlap.stream();
+    let streamed = "";
+    for (let i = 0; i < repeated.length; i += 16_384) {
+      streamed += stream.push(repeated.slice(i, i + 16_384));
+    }
+    expect(streamed + stream.flush()).toBe(SAVED_LOGIN_REDACTION);
+    expect(performance.now() - startedAt).toBeLessThan(1_000);
+  });
 });

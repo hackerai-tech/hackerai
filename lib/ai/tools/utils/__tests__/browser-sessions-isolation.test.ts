@@ -1667,6 +1667,69 @@ describe("lazy isolated browser sandbox runtime", () => {
         await run.cleanupBrowserSessions();
       },
     );
+
+    it("retains a recovery handle when closing an unchecked sign-in session fails", async () => {
+      const vm = makeFakeSandbox("sbx_signin_close_fail");
+      let closeAttempts = 0;
+      vm.commands.run.mockImplementation(async (command, options) => {
+        if (command.includes("' 'prepare' '")) {
+          return { exitCode: 0, stdout: "/usr/bin\n" };
+        }
+        if (command.includes("' 'cleanup' '")) {
+          return { exitCode: 0, stdout: "hackerai-browser-root-removed-v1\n" };
+        }
+        if (command.includes("' 'broker-action' '")) {
+          const spec = JSON.parse(
+            options?.envs?.HACKERAI_BROWSER_BROKER_ACTION ?? "{}",
+          ) as { action?: string };
+          if (spec.action === "open") {
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                ok: false,
+                error: BROWSER_STATE_UNCHECKED,
+              }),
+            };
+          }
+          if (spec.action === "close") {
+            closeAttempts += 1;
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify(
+                closeAttempts === 1
+                  ? { ok: false, error: "Browser is paused." }
+                  : { ok: true, closed: true },
+              ),
+            };
+          }
+        }
+        return { exitCode: 0, stdout: "" };
+      });
+      const run = protectedRun(
+        "run_signin_close_fail",
+        new IsolatedBrowserSandboxManager({
+          userId: scope.userId,
+          createSandbox: async () => vm,
+        }),
+      );
+      const exec = run.tools.protected_browser.execute as (
+        i: unknown,
+        o: { toolCallId: string; messages: unknown[] },
+      ) => Promise<unknown>;
+      await expect(
+        exec(
+          { action: "start_sign_in", url },
+          { toolCallId: "start-fail", messages: [] },
+        ),
+      ).rejects.toThrow(/could not be confirmed closed/i);
+      expect(
+        await exec(
+          { action: "close", session: "sign-in" },
+          { toolCallId: "close-retry", messages: [] },
+        ),
+      ).toMatchObject({ ok: true, closed: true });
+      await run.cleanupBrowserSessions();
+    });
   });
 
   it("wires isolated browser cost into e2bCostDollars, keeps regular browsing at zero extra cost, and respects the pause gate", async () => {

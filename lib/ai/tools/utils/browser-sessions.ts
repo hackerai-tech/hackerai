@@ -814,17 +814,24 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       if (result.blocked)
         throw new ProtectedNavigationBlockedError(result.blockedOrigin ?? null);
       if (!result.ok || result.closed) {
-        if (!result.closed) {
-          await this.runProtectedAction(
+        let closed = Boolean(result.closed);
+        if (!closed) {
+          const closeResult = await this.runProtectedAction(
             sessionName,
             { action: "close" },
             allowedOrigins,
             signal,
-          ).catch(() => undefined);
+          ).catch(() => null);
+          closed = Boolean(closeResult?.ok && closeResult.closed);
+        }
+        if (!closed) {
+          this.protectedSessionOrigins.set(sessionName, allowedOrigins);
         }
         throw new Error(
           result.error === BROWSER_STATE_UNCHECKED
-            ? "Could not check cookies and storage on the sign-in page, so the session was closed. Start sign-in again."
+            ? closed
+              ? "Could not check cookies and storage on the sign-in page, so the session was closed. Start sign-in again."
+              : "Could not check cookies and storage on the sign-in page, and the session could not be confirmed closed. Close the session before starting again."
             : (result.error ?? "Could not open sign-in page."),
         );
       }
