@@ -2716,6 +2716,25 @@ it("lets Android unidentified key events reach native input instead of cancellin
   ).toEqual([{ kind: "text", text: "Android" }]);
 });
 
+it("leaves paste to the browser on a non-Latin layout", async () => {
+  await mount();
+  await takeControl();
+  const surface = screen.getByRole("application", { hidden: true });
+  await act(async () => {
+    // Ctrl+V on a Russian layout, where canceling the key stops the paste.
+    expect(
+      fireEvent.keyDown(surface, { key: "м", code: "KeyV", ctrlKey: true }),
+    ).toBe(true);
+    // A remapped Latin layout types a different letter on the same key.
+    expect(
+      fireEvent.keyDown(surface, { key: "k", code: "KeyV", ctrlKey: true }),
+    ).toBe(false);
+  });
+  expect(
+    actions.filter((a) => a.action === "input").flatMap((a) => a.inputs),
+  ).toEqual([{ kind: "key", key: "k", code: "KeyV", modifiers: 2 }]);
+});
+
 it("never leaks a keyboard placeholder into the remote input", async () => {
   await mount();
   await takeControl();
