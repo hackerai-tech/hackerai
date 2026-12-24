@@ -568,6 +568,173 @@ describe("web request correlation at Agent dispatch", () => {
     });
   });
 
+  describe("Regenerate for a saved chat without messages", () => {
+    const { getFunctionName } = jest.requireActual<any>("convex/server");
+    const emptyHistory = { page: [], isDone: true, continueCursor: "" };
+    const savedMessage = {
+      id: "message-1",
+      role: "user",
+      parts: [{ type: "text", text: "Saved request" }],
+    };
+    let readHistory: () => Promise<unknown>;
+    const historyReads = () =>
+      mockGoalQuery.mock.calls.filter(
+        ([query]) =>
+          getFunctionName(query) === "messages:getMessagesPageForBackend",
+      );
+    const saveChat = (fields: Record<string, unknown> = {}) =>
+      persistedChats.set("chat-1", {
+        id: "chat-1",
+        user_id: "user-1",
+        update_time: 1,
+        ...fields,
+      });
+    const regenerate = (
+      endpoint: "/api/agent" | "/api/agent-long" = "/api/agent",
+      mode = "full_access",
+      body: Record<string, unknown> = {},
+    ) =>
+      start(endpoint, mode, requestId, {
+        regenerate: true,
+        messages: [],
+        ...body,
+      });
+
+    beforeEach(() => {
+      saveChat();
+      readHistory = async () => emptyHistory;
+      mockGoalQuery.mockImplementation(async (query: unknown) =>
+        getFunctionName(query) === "messages:getMessagesPageForBackend"
+          ? readHistory()
+          : null,
+      );
+    });
+    afterEach(() => {
+      mockGoalQuery.mockReset();
+      mockGoalMutation.mockReset();
+    });
+
+    it.each(dispatchPaths)(
+      "refuses a confirmed empty history at %s (%s) without replacing the saved run",
+      async (endpoint, mode) => {
+        saveChat({ active_trigger_run_id: "run-previous" });
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+        const response = await regenerate(endpoint, mode);
+
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({
+          code: "bad_request:api",
+          cause:
+            "No message content was found for this request. Please send a new message and try again.",
+          metadata: { empty_prompt: true, new_messages_count: 0 },
+        });
+        expect(historyReads()).toHaveLength(1);
+        expect(historyReads()[0][1]).toMatchObject({
+          chatId: "chat-1",
+          userId: "user-1",
+          paginationOpts: { numItems: 1, cursor: null },
+        });
+        expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+        expect(mockGoalMutation).not.toHaveBeenCalled();
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+        expect(mockCancelAgentTriggerRun).not.toHaveBeenCalled();
+        expect(mockCloseAgentApprovalSession).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledTimes(1);
+        const logged = warn.mock.calls[0][0] as string;
+        expect(JSON.parse(logged)).toMatchObject({
+          event: "agent_empty_message_payload_rejected",
+          reason: "regenerate_empty_history",
+          endpoint,
+        });
+        expect(logged).not.toContain("chat-1");
+        expect(logged).not.toContain("user-1");
+      },
+    );
+
+    // Only an exhausted empty read proves there is nothing to regenerate.
+    it.each<[string, () => Promise<unknown>]>([
+      [
+        "a saved message",
+        async () => ({ ...emptyHistory, page: [savedMessage] }),
+      ],
+      [
+        "an empty page with more rows to read",
+        async () => ({
+          ...emptyHistory,
+          isDone: false,
+          continueCursor: "next",
+        }),
+      ],
+      [
+        "a failed read",
+        async () => {
+          throw new Error("private-read-canary");
+        },
+      ],
+    ])("still starts the run after %s", async (_kind, read) => {
+      readHistory = read;
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      const error = jest.spyOn(console, "error").mockImplementation(() => {});
+
+      const response = await regenerate();
+
+      expect(response.status).toBe(200);
+      expect(historyReads()).toHaveLength(1);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+      expect(warn).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ["a regenerate that carries its message", { messages: [savedMessage] }],
+      ["an empty continuation", { isAutoContinue: true }],
+      ["a goal resume", { goal: { action: "resume", expectedGeneration: 5 } }],
+      ["a new message", { regenerate: false, messages: [savedMessage] }],
+    ])("does not read history for %s", async (_kind, body) => {
+      mockGoalMutation.mockResolvedValue({ generation: 6 });
+
+      const response = await regenerate("/api/agent", "full_access", body);
+
+      expect(response.status).toBe(200);
+      expect(historyReads()).toHaveLength(0);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<[string, Record<string, unknown>, number]>([
+      ["another owner's chat", { user_id: "user-2" }, 403],
+      ["a chat being deleted", { deletion_started_at: 1 }, 404],
+      [
+        "a chat waiting for a reply",
+        { active_agent_user_wait: { id: "wait-1" } },
+        409,
+      ],
+    ])("keeps the existing refusal for %s", async (_kind, fields, status) => {
+      saveChat(fields);
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+
+      const response = await regenerate();
+
+      expect(response.status).toBe(status);
+      expect(historyReads()).toHaveLength(0);
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+    });
+
+    it("keeps the active goal's own refusal", async () => {
+      mockReconcileGoal.mockResolvedValueOnce({ state: "running" });
+
+      const response = await regenerate();
+
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({
+        cause: expect.stringContaining("Pause the goal"),
+      });
+      expect(historyReads()).toHaveLength(0);
+    });
+  });
+
   it.each(["full_access", "ask_approval"])(
     "persists the authenticated shared usage subject for %s Agent runs",
     async (mode) => {
