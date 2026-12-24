@@ -10,6 +10,7 @@ import { isE2BSandbox } from "./sandbox-types";
 import { buildSandboxCommandOptions } from "./sandbox-command-options";
 import {
   BROWSER_SESSION_ROOT_REMOVED,
+  BROWSER_STATE_UNCHECKED,
   brokerBrowserCommand,
   browserSessionCommand,
   savedLoginCommand,
@@ -28,6 +29,7 @@ import { CloudNetworkOfflineError } from "@/lib/cloud-network/policy";
 import { phLogger } from "@/lib/posthog/server";
 import {
   SavedLoginStateError,
+  browserStateValues,
   openAgentBrowserState,
   sealAgentBrowserState,
   type BrowserState,
@@ -117,6 +119,12 @@ const ABANDON_ATTEMPTS = 3;
 const ABANDON_ATTEMPT_TIMEOUT_MS = 10_000;
 // Worker/backend clock skew must not turn a defeated deadline into a hot loop.
 const ABANDON_RECHECK_MS = 5_000;
+
+/**
+ * New cookie and storage text one run may collect for masking. A site that
+ * rewrites large storage on every action would otherwise fill the worker.
+ */
+const MAX_SESSION_VALUE_CHARS = 16 * 1024 * 1024;
 
 type AbandonResult = "abandoned" | "not_due" | null | "unknown";
 
@@ -256,6 +264,9 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   private abandonment?: Promise<AbandonResult>;
   private abandonNotBefore = 0;
   private loginSaveHandler?: LoginSaveHandler;
+  private sessionValuesHandler?: (values: string[]) => void;
+  private readonly sessionValues = new Set<string>();
+  private sessionValueChars = 0;
   private loginSave?: { sessionId: string; promise: Promise<boolean> };
 
   /**
@@ -909,10 +920,23 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     if (result.exitCode !== 0) {
       throw new Error("Protected browser action failed.");
     }
-    const parsed = JSON.parse(result.stdout) as Omit<
-      ProtectedBrowserActionResult,
-      "session"
-    >;
+    let reply: Omit<ProtectedBrowserActionResult, "session"> & {
+      state?: unknown;
+    };
+    try {
+      reply = JSON.parse(result.stdout);
+    } catch {
+      // The parser's own message quotes the page.
+      throw new Error("Protected browser action failed.");
+    }
+    // The state holds live cookies. It ends here, whatever the result is.
+    const { state, ...parsed } = reply;
+    if (parsed.ok && !parsed.closed && !this.maskSessionState(state))
+      return {
+        ok: false,
+        session: sessionName,
+        error: BROWSER_STATE_UNCHECKED,
+      };
     if (parsed.ok && !parsed.blocked && !parsed.closed) {
       if (this.isolatedBrowser.currentSandbox !== session.sandbox)
         throw new Error("Protected browser session expired.");
@@ -942,6 +966,34 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       };
     }
     return { ...parsed, session: sessionName };
+  }
+
+  /**
+   * Hands the values a protected session holds now to the run's redactor,
+   * before the page text that may show them is returned. False when they
+   * cannot all be masked: the caller must then withhold that text.
+   */
+  private maskSessionState(state: unknown): boolean {
+    const raw = state as { cookies?: unknown; origins?: unknown } | null;
+    if (
+      !this.sessionValuesHandler ||
+      !Array.isArray(raw?.cookies) ||
+      !Array.isArray(raw.origins)
+    )
+      return false;
+    const added = [...new Set(browserStateValues(raw))].filter(
+      (value) => !this.sessionValues.has(value),
+    );
+    this.sessionValueChars += added.reduce(
+      (sum, { length }) => sum + length,
+      0,
+    );
+    // Deliberately final: values left out here could show up on any later page,
+    // so the count is kept and the run reads no protected page again.
+    if (this.sessionValueChars > MAX_SESSION_VALUE_CHARS) return false;
+    for (const value of added) this.sessionValues.add(value);
+    this.sessionValuesHandler(added);
+    return true;
   }
 
   /** Query the owned daemon without launching it; each check has its own deadline. */
@@ -1226,6 +1278,11 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     // tool. Resume only admits work after the private note and browser gate
     // have been committed; no foreground sandbox timer needs to finish.
     await this.waitForAgentControl(signal);
+  }
+
+  /** Receives every value a protected session holds, for the run's redactor. */
+  setSessionValuesHandler(handler: (values: string[]) => void) {
+    this.sessionValuesHandler = handler;
   }
 
   /** Set by the Trigger worker when saved logins are enabled for the run. */

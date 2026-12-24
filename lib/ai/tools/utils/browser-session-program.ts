@@ -4,6 +4,10 @@
  */
 export const BROWSER_SESSION_ROOT_REMOVED = "hackerai-browser-root-removed-v1";
 
+/** A page result nobody may read, because its secrets could not be listed. */
+export const BROWSER_STATE_UNCHECKED =
+  "The result was withheld because the cookies and storage of the site could not be checked. The action may have run. Take a new snapshot, or close the session.";
+
 // Runs inside the cloud sandbox. No authentication data or encryption keys are
 // embedded in this program, its arguments, or its output.
 export const BROWSER_SESSION_PROGRAM = String.raw`
@@ -208,6 +212,81 @@ def hold_gate():
 
 def current_url(name):
     return cli(name, 'get', 'url', capture=True, timeout=15).stdout.decode('utf-8', 'replace').strip()
+
+def browser_state(name, origins):
+    """Every cookie of the browser, HttpOnly included, and the localStorage and
+    sessionStorage of the allowed origins on its pages, in the shape of a saved
+    state. The daemon's own export opens a tab to read each embedded site, which
+    hides the page and closes its menus, so ask Chromium directly instead.
+    Returns the whole state each time: a list of what was already sent would
+    lose a value for good whenever the worker misses one reply."""
+    url = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit(
+        cli(name, 'get', 'cdp-url', capture=True, timeout=10).stdout.decode().strip())
+    if url.scheme != 'ws' or url.hostname not in ('127.0.0.1', 'localhost'):
+        raise RuntimeError('Unexpected browser endpoint')
+    budget, deadline, last = [4194304], time.monotonic() + 10, [0]
+    with socket.create_connection(('127.0.0.1', url.port), timeout=5) as connection, connection.makefile('rb') as reader:
+        def read(size):
+            budget[0] -= size
+            if budget[0] < 0 or time.monotonic() > deadline:
+                raise RuntimeError('Browser state is too large')
+            data = reader.read(size)
+            if len(data) != size:
+                raise RuntimeError('Browser connection closed')
+            return data
+        def call(method, params={}, session=None):
+            last[0] += 1
+            message = {'id': last[0], 'method': method, 'params': params}
+            if session: message['sessionId'] = session
+            body = json.dumps(message).encode()
+            # Clients must mask their frames; an all-zero mask changes no byte.
+            connection.sendall(b'\x81\xfe' + len(body).to_bytes(2, 'big') + bytes(4) + body)
+            while True:
+                data, final = b'', False
+                while not final:
+                    head = read(2)
+                    size = head[1] & 127
+                    if size > 125: size = int.from_bytes(read(2 if size == 126 else 8), 'big')
+                    final = bool(head[0] & 128)
+                    data += read(size)
+                    if head[0] & 15 > 2: data, final = b'{}', True
+                reply = json.loads(data)
+                if reply.get('id') == last[0]:
+                    if 'error' in reply: raise LookupError(reply['error'].get('message'))
+                    return reply['result']
+        connection.sendall(('GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+            'Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n' % (url.path, url.port,
+            __import__('base64').b64encode(os.urandom(16)).decode())).encode())
+        if b' 101 ' not in reader.readline(1024):
+            raise RuntimeError('Browser connection refused')
+        while reader.readline(4096).strip(): pass
+        storage = []
+        for target in call('Target.getTargets')['targetInfos']:
+            if target['type'] not in ('page', 'iframe'): continue
+            try:
+                session = call('Target.attachToTarget', {'targetId': target['targetId'], 'flatten': True})['sessionId']
+                pending, found = [call('Page.getFrameTree', session=session)['frameTree']], set()
+            except LookupError:
+                # An advert that is gone or unreadable must not hide the page.
+                if origin_of(target['url']) in origins: raise
+                continue
+            while pending:
+                tree = pending.pop()
+                pending += tree.get('childFrames', [])
+                if tree['frame']['securityOrigin'] not in origins: continue
+                try:
+                    call('Storage.getStorageKeyForFrame', {'frameId': tree['frame']['id']}, session)
+                except LookupError as error:
+                    # A sandboxed frame shows its site's origin but has no storage.
+                    if 'opaque origin' in str(error): continue
+                found.add(tree['frame']['securityOrigin'])
+            for origin in sorted(found):
+                entry = {'origin': origin}
+                for key, local in (('localStorage', True), ('sessionStorage', False)):
+                    entry[key] = [{'name': k, 'value': v} for k, v in call('DOMStorage.getDOMStorageItems',
+                        {'storageId': {'securityOrigin': origin, 'isLocalStorage': local}}, session)['entries']]
+                storage.append(entry)
+        return {'cookies': call('Storage.getCookies')['cookies'], 'origins': storage}
 
 def daemon_generation(name):
     sock = (root / 'sockets' / (name + '.sock')).lstat()
@@ -1259,6 +1338,18 @@ elif action == 'broker-action':
     after_origin = origin_of(after_url)
     if after_url.lower() != 'about:blank' and (not after_origin or after_origin not in allowed_origins):
         blocked_page(after_url)
+    # Read last, so whatever the action changed is already in the state. The
+    # worker masks these values in this same result before anyone sees it.
+    for attempt in range(3):
+        try:
+            state = browser_state(name, allowed_origins)
+            break
+        except Exception:
+            # A frame can navigate between two reads.
+            time.sleep(0.2)
+    else:
+        print(json.dumps({'ok': False, 'error': '${BROWSER_STATE_UNCHECKED}'}))
+        sys.exit(0)
     if resuming:
         if daemon_generation(name) != resumed_daemon:
             print(json.dumps({'ok': False, 'error': 'Browser session changed during handoff.'}))
@@ -1268,7 +1359,7 @@ elif action == 'broker-action':
         else:
             # A recovery navigation succeeded. Inspect its new page before acting.
             verify.write_text('')
-    print(json.dumps({'ok': True, 'url': page_location(after_url), 'output': output}))
+    print(json.dumps({'ok': True, 'url': page_location(after_url), 'output': output, 'state': state}))
 else:
     raise RuntimeError('Unknown browser session action')
 `;

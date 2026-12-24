@@ -9,9 +9,6 @@ export const SAVED_LOGIN_REDACTION = "[saved login value]";
 /** Shorter values match too much ordinary text to be worth masking. */
 const MIN_VALUE_LENGTH = 4;
 
-const escapeRegExp = (value: string) =>
-  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
 /** Lone UTF-16 surrogates as U+FFFD, which is how UTF-8 output carries them. */
 const wellFormed = (value: string) =>
   value.replace(
@@ -40,34 +37,45 @@ export type RedactionStream = {
 
 export class SavedLoginRedactor {
   private readonly values = new Set<string>();
-  private readonly byFirstChar = new Map<string, string[]>();
-  private pattern?: RegExp;
+  /**
+   * Values by their first characters, longest first. A run can hold megabytes
+   * of browser storage, and one pattern over it would stop compiling: V8 then
+   * throws an error whose message quotes every value.
+   */
+  private readonly byPrefix = new Map<string, string[]>();
+  /** The first one to three characters, for the end of a stream chunk. */
+  private readonly shortPrefixes = new Set<string>();
   private longest = 0;
 
   get active() {
-    return this.pattern !== undefined;
+    return this.values.size > 0;
   }
 
   add(values: Iterable<string>) {
-    const before = this.values.size;
+    const changed = new Set<string[]>();
     for (const value of values) {
       // The floor applies to the value itself: a short value is skipped in
       // every form, even when an encoded form would be long enough.
       if (value.length < MIN_VALUE_LENGTH) continue;
-      for (const form of valueForms(value)) this.values.add(form);
+      for (const form of valueForms(value)) {
+        if (this.values.has(form)) continue;
+        this.values.add(form);
+        this.longest = Math.max(this.longest, form.length);
+        for (let length = 1; length < MIN_VALUE_LENGTH; length++)
+          this.shortPrefixes.add(form.slice(0, length));
+        const prefix = form.slice(0, MIN_VALUE_LENGTH);
+        const bucket = this.byPrefix.get(prefix) ?? [];
+        bucket.push(form);
+        this.byPrefix.set(prefix, bucket);
+        changed.add(bucket);
+      }
     }
-    if (this.values.size === before) return;
-    const sorted = [...this.values].sort((a, b) => b.length - a.length);
-    this.longest = sorted[0].length;
-    this.byFirstChar.clear();
-    for (const item of sorted) {
-      const first = item[0];
-      if (!first) continue;
-      const bucket = this.byFirstChar.get(first);
-      if (bucket) bucket.push(item);
-      else this.byFirstChar.set(first, [item]);
-    }
-    this.pattern = new RegExp(sorted.map(escapeRegExp).join("|"), "g");
+    for (const bucket of changed) bucket.sort((a, b) => b.length - a.length);
+  }
+
+  /** The values that could start at `index`, longest first. */
+  private candidates(text: string, index: number) {
+    return this.byPrefix.get(text.slice(index, index + MIN_VALUE_LENGTH));
   }
 
   /**
@@ -79,17 +87,18 @@ export class SavedLoginRedactor {
     text: string,
     from: number,
   ): { start: number; end: number } | null {
-    const pattern = this.pattern;
-    if (!pattern) return null;
-    pattern.lastIndex = from;
-    const match = pattern.exec(text);
-    if (!match) return null;
-    const start = match.index;
-    let end = start + match[0].length;
+    let start = from;
+    let first: string | undefined;
+    for (; start <= text.length - MIN_VALUE_LENGTH; start++) {
+      first = this.candidates(text, start)?.find((value) =>
+        text.startsWith(value, start),
+      );
+      if (first) break;
+    }
+    if (!first) return null;
+    let end = start + first.length;
     for (let j = start + 1; j < end; j++) {
-      const candidates = this.byFirstChar.get(text[j]);
-      if (!candidates) continue;
-      for (const value of candidates) {
+      for (const value of this.candidates(text, j) ?? []) {
         if (j + value.length <= end) break;
         if (text.startsWith(value, j)) {
           end = j + value.length;
@@ -101,7 +110,7 @@ export class SavedLoginRedactor {
   }
 
   redact(text: string): string {
-    if (!this.pattern) return text;
+    if (!this.active) return text;
     let match = this.nextMergedMatch(text, 0);
     if (!match) return text;
     let out = "";
@@ -119,7 +128,7 @@ export class SavedLoginRedactor {
    * objects and arrays; other values pass through.
    */
   redactValue<T>(value: T): T {
-    if (!this.pattern) return value;
+    if (!this.active) return value;
     if (typeof value === "string") return this.redact(value) as T;
     if (Array.isArray(value))
       return value.map((item) => this.redactValue(item)) as T;
@@ -138,10 +147,9 @@ export class SavedLoginRedactor {
   private hasLongerPrefix(text: string, index: number): boolean {
     const remaining = text.length - index;
     if (remaining <= 0 || remaining >= this.longest) return false;
-    const candidates = this.byFirstChar.get(text[index]);
-    if (!candidates) return false;
     const suffix = text.slice(index);
-    for (const value of candidates) {
+    if (remaining < MIN_VALUE_LENGTH) return this.shortPrefixes.has(suffix);
+    for (const value of this.candidates(text, index) ?? []) {
       if (value.length > remaining && value.startsWith(suffix)) return true;
     }
     return false;
@@ -191,7 +199,7 @@ export class SavedLoginRedactor {
     };
     return {
       push: (chunk) => {
-        if (!this.pattern) return chunk;
+        if (!this.active) return chunk;
         const text = carry + chunk;
         return consume(text, text.length - this.trailingPrefixLength(text));
       },

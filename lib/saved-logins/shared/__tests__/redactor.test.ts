@@ -138,6 +138,27 @@ describe("saved login redaction", () => {
       expect(redactor.redact(text)).toBe(text);
   });
 
+  it("masks a large browser state that keeps changing", () => {
+    const redactor = new SavedLoginRedactor();
+    const values: string[] = [];
+    for (let round = 0; round < 8; round++) {
+      const leaves = Array.from(
+        { length: 1500 },
+        (_, index) => `synthetic-${round}-${index}-${"x".repeat(24)}`,
+      );
+      redactor.add([JSON.stringify(leaves), ...leaves]);
+      values.push(leaves[0], leaves[1499]);
+    }
+    const text = `start ${values.join(" and ")} end`;
+    const expected = `start ${values.map(() => SAVED_LOGIN_REDACTION).join(" and ")} end`;
+    expect(redactor.redact(text)).toBe(expected);
+    const stream = redactor.stream();
+    let out = "";
+    for (let i = 0; i < text.length; i += 7)
+      out += stream.push(text.slice(i, i + 7));
+    expect(out + stream.flush()).toBe(expected);
+  });
+
   it("masks object keys and null-prototype objects", () => {
     const redactor = new SavedLoginRedactor();
     redactor.add(["synthetic-key-value-8e1f"]);
