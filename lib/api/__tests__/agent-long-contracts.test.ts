@@ -1121,7 +1121,6 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
 
   test("carries paid daily allowance rescue through the Agent task", () => {
     expect(routeSrc).toMatch(/isLimitRescueRequest\(body\.limitRescue\)/);
-    expect(routeSrc).toMatch(/limitRescue,\s*isNewChat/);
     expect(taskSrc).toMatch(/limitRescue\?:\s*LimitRescueRequest/);
     expect(taskSrc).toMatch(/attemptPaidDailyFreeAllowanceRescue/);
     expect(chatHandlerSrc).toMatch(/attemptPaidDailyFreeAllowanceRescue/);

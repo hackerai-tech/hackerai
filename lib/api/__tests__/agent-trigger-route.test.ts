@@ -5105,10 +5105,6 @@ describe("agent_run_admitted at Agent start", () => {
       ["an automatic step", { isAutomaticContinuation: true }],
       ["a regeneration", { regenerate: true, messages: [] }],
       [
-        "an explicit rescue",
-        { limitRescue: { type: "paid_daily_free_allowance" } },
-      ],
-      [
         "an attachment",
         {
           messages: [
@@ -5130,6 +5126,16 @@ describe("agent_run_admitted at Agent start", () => {
       expect(mockTriggerTask.mock.calls[0][1]).not.toHaveProperty(
         "continuationGuardKey",
       );
+    });
+
+    it("passes an explicit allowance rescue to the worker without applying the pause", async () => {
+      const limitRescue = { type: "paid_daily_free_allowance" };
+      const response = await start({ isAutoContinue: true, limitRescue });
+      expect(response.status).toBe(200);
+      expect(pttl).not.toHaveBeenCalled();
+      const payload = mockTriggerTask.mock.calls[0][1];
+      expect(payload).toMatchObject({ limitRescue, isNewChat: false });
+      expect(payload).not.toHaveProperty("continuationGuardKey");
     });
 
     it("skips the guard on a free plan", async () => {
