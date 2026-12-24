@@ -51,6 +51,25 @@ export function spokenShortcutKey(key: string): string {
   return names[key] ?? key;
 }
 
+const isNonAsciiCharacter = (key: string): boolean =>
+  key.length === 1 && /[^\x00-\x7f]/.test(key);
+
+/**
+ * Matches a lowercase shortcut letter. Non-Latin layouts type another script
+ * on that key, so they match by position. Remapped Latin layouts (e.g. Dvorak)
+ * match only the letter they type.
+ */
+export function isShortcutLetter(
+  event: Pick<KeyboardEvent, "key" | "code">,
+  letter: string,
+): boolean {
+  return (
+    event.key.toLowerCase() === letter ||
+    (isNonAsciiCharacter(event.key) &&
+      event.code === `Key${letter.toUpperCase()}`)
+  );
+}
+
 export function matchesShortcut(
   event: KeyboardEvent,
   id: ShortcutId,
@@ -78,15 +97,9 @@ export function matchesShortcut(
   if (event.shiftKey !== Boolean(binding.shift)) return false;
   const key = event.key;
   if (key.toLowerCase() === binding.key.toLowerCase()) return true;
-  const nonAsciiCharacter = key.length === 1 && /[^\x00-\x7f]/.test(key);
-  if (id === "shortcuts") return nonAsciiCharacter && event.code === "Slash";
-  // Keep letter bindings usable with non-Latin layouts, without confusing
-  // remapped Latin keys (e.g. Dvorak) with their physical positions.
-  return (
-    /^[a-z]$/i.test(binding.key) &&
-    nonAsciiCharacter &&
-    event.code === `Key${binding.key.toUpperCase()}`
-  );
+  if (id === "shortcuts")
+    return isNonAsciiCharacter(key) && event.code === "Slash";
+  return /^[a-z]$/.test(binding.key) && isShortcutLetter(event, binding.key);
 }
 
 export function isShortcutTargetBlocked(event: KeyboardEvent): boolean {

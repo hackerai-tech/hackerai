@@ -10,7 +10,7 @@ import {
 import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
-import { isMacPlatform } from "@/lib/keyboard-shortcuts";
+import { isMacPlatform, isShortcutLetter } from "@/lib/keyboard-shortcuts";
 import { downloadFile, startBlobDownload } from "@/lib/utils/file-download";
 import { isPdfFile, isTextViewableFile } from "@/lib/utils/file-utils";
 import {
@@ -257,7 +257,7 @@ export const FileContentViewer = ({
       const isMac = isMacPlatform();
       if (
         preRef.current &&
-        e.key.toLowerCase() === "a" &&
+        isShortcutLetter(e, "a") &&
         (isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) &&
         !e.shiftKey &&
         !e.altKey &&
