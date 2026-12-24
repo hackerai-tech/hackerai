@@ -11,6 +11,7 @@ let mockSidebarOpen = false;
 let mockSidebarContent: SidebarContent | null = null;
 
 jest.mock("convex/react", () => ({
+  useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
   useMutation: () => jest.fn(async () => undefined),
 }));
 

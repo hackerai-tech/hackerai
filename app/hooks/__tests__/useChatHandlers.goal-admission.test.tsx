@@ -32,6 +32,7 @@ jest.mock("@/convex/_generated/api", () => ({
 }));
 
 jest.mock("convex/react", () => ({
+  useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
   useMutation: () => jest.fn(async () => null),
 }));
 

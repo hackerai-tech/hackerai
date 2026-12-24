@@ -51,6 +51,14 @@ jest.mock("convex/values", () => ({
   },
 }));
 jest.mock("sonner", () => ({ toast: { error: jest.fn() } }));
+const mockPostHogCapture = jest.fn();
+jest.mock("posthog-js", () => ({
+  __esModule: true,
+  default: {
+    __loaded: true,
+    capture: (...args: unknown[]) => mockPostHogCapture(...args),
+  },
+}));
 // Real consent and account scopes; only the capture itself is replaced.
 const mockCapture = jest.fn<boolean, [Record<string, unknown>]>();
 let mockScopeReadFails = false;
@@ -74,6 +82,13 @@ const { useServerMessageQueue, markQueuedHere } =
 const { ConvexError } = require("convex/values") as {
   ConvexError: new (data: { code: string; message: string }) => Error;
 };
+
+/** requireUserId's exact missing-identity rejection. */
+const unauthorized = () =>
+  new ConvexError({
+    code: "UNAUTHORIZED",
+    message: "Unauthorized: User not authenticated",
+  });
 
 const render = () =>
   renderHook(() =>
@@ -954,12 +969,116 @@ describe("useServerMessageQueue", () => {
       ]);
     });
 
+    const enqueueRefusal = {
+      event: "queued_message_enqueue_auth_diagnostic",
+      properties: {
+        queued_message_enqueue_auth_diagnostic_version: 1,
+        request_convex_auth_state: "authenticated",
+        convex_auth_state: "authenticated",
+        request_provider_state: "unavailable",
+        provider_state: "unavailable",
+        request_token_mode: "unavailable",
+        request_token_outcome: "unavailable",
+        request_token_result: "unavailable",
+        request_token_age: "unavailable",
+        request_token_context: "unavailable",
+        token_attempt: "unavailable",
+      },
+      dedupeKey: expect.any(String),
+    };
+
+    it("reports a store refused for missing identity once and keeps the draft", async () => {
+      mockEnqueue.mockRejectedValueOnce(unauthorized());
+      const { result } = await renderDraft();
+      for (let step = 0; step < 5; step++) await retry();
+      // The refusal still ends storing; this tab can still send the draft.
+      expect(mockEnqueue).toHaveBeenCalledTimes(1);
+      expect(result.current.messageQueue).toEqual([
+        { id: ID, text: "Private follow-up", files: undefined, timestamp: 5 },
+      ]);
+      expect(result.current.hasPendingDrafts()).toBe(true);
+      expect(captured()).toEqual([enqueueRefusal]);
+    });
+
+    it("keeps the denial outcomes beside a retry refused for missing identity", async () => {
+      mockEnqueue
+        .mockRejectedValueOnce(denied())
+        .mockRejectedValueOnce(unauthorized());
+      await renderDraft();
+      for (let step = 0; step < 5; step++) await retry();
+      expect(mockEnqueue).toHaveBeenCalledTimes(2);
+      expect(captured()).toEqual([
+        event("access_denied", 1),
+        enqueueRefusal,
+        event("retry_rejected", 2),
+      ]);
+    });
+
+    it.each<[string, (string | null)[]]>([
+      ["another account", ["user-2"]],
+      ["a switch back to the same account", ["user-2", "user-1"]],
+      ["withdrawn consent", [null]],
+    ])("drops a missing-identity refusal after %s", async (_label, owners) => {
+      const inFlight = holdEnqueue();
+      await renderDraft();
+      for (const owner of owners) setAuthenticatedAnalyticsUserId(owner);
+      await act(async () => inFlight().reject(unauthorized()));
+      await retry();
+      expect(mockEnqueue).toHaveBeenCalledTimes(1);
+      expect(mockCapture).not.toHaveBeenCalled();
+    });
+
+    it("attributes a missing-identity refusal to the loaded build", async () => {
+      const client = jest.requireActual<
+        typeof import("@/lib/analytics/client")
+      >("@/lib/analytics/client");
+      const env = { ...process.env };
+      process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test";
+      process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = "A".repeat(40);
+      try {
+        await client.loadPostHogClient();
+        client.confirmAuthenticatedAnalyticsUserId("user-1");
+        mockCapture.mockImplementation((input) =>
+          client.captureQueuedAuthenticatedEvent(
+            input as Parameters<
+              typeof client.captureQueuedAuthenticatedEvent
+            >[0],
+          ),
+        );
+        mockEnqueue.mockRejectedValueOnce(unauthorized());
+        await renderDraft();
+        expect(mockPostHogCapture.mock.calls).toEqual([
+          [
+            enqueueRefusal.event,
+            {
+              ...enqueueRefusal.properties,
+              hackerai_frontend_build_commit: "a".repeat(40),
+            },
+            expect.anything(),
+          ],
+        ]);
+      } finally {
+        process.env = env;
+      }
+    });
+
     it.each([
       ["a first success", ID, () => Promise.resolve(null)],
       [
         "an unrelated first failure",
         ID,
         () => Promise.reject(new Error("offline")),
+      ],
+      [
+        "another guard's UNAUTHORIZED message",
+        ID,
+        () =>
+          Promise.reject(
+            new ConvexError({
+              code: "UNAUTHORIZED",
+              message: "Not authenticated",
+            }),
+          ),
       ],
       [
         "a non-string that converts to a UUID",
@@ -1060,11 +1179,6 @@ describe("useServerMessageQueue", () => {
     };
     const ask = { agentPermissionMode: "ask_approval" as Mode };
     const full = { agentPermissionMode: "full_access" as Mode };
-    const unauthorized = () =>
-      new ConvexError({
-        code: "UNAUTHORIZED",
-        message: "Unauthorized: User not authenticated",
-      });
     const renderSettings = (initialProps: Props) =>
       renderHook(
         ({ userId, settings }: Props) =>

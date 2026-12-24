@@ -30,6 +30,7 @@ let mockMessageQueue: QueuedMessage[] = [];
 const originalFetch = globalThis.fetch;
 
 jest.mock("convex/react", () => ({
+  useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
   useMutation: () => mockMutation,
 }));
 

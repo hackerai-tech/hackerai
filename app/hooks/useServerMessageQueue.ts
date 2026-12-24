@@ -8,6 +8,8 @@ import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 import type { QueuedMessage } from "@/types/chat";
 import type { FileMessagePart } from "@/types/file";
+import { useMutationAuthDiagnostic } from "@/app/hooks/useMutationAuthDiagnostic";
+import { QUEUED_MESSAGE_ENQUEUE_AUTH_DIAGNOSTIC } from "@/lib/analytics/agent-follow-up-auth-diagnostics";
 import {
   captureQueuedAuthenticatedEvent,
   getPermittedAnalyticsScope,
@@ -154,7 +156,10 @@ export function useServerMessageQueue({
     api.queuedMessages.list,
     active ? { chatId: chatId! } : "skip",
   );
-  const enqueue = useMutation(api.queuedMessages.enqueue);
+  const enqueue = useMutationAuthDiagnostic(
+    useMutation(api.queuedMessages.enqueue),
+    QUEUED_MESSAGE_ENQUEUE_AUTH_DIAGNOSTIC,
+  );
   const update = useMutation(api.queuedMessages.update);
   const remove = useMutation(api.queuedMessages.remove);
   const applySettings = useMutation(api.queuedMessages.applySettings);
