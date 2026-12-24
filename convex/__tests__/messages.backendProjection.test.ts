@@ -126,6 +126,7 @@ function createPaginatedHistoryCtx(
                     : messagesDesc;
                 return {
                   order: jest.fn().mockReturnValue({
+                    filter: jest.fn().mockReturnThis(),
                     paginate: jest
                       .fn<any>()
                       .mockImplementation(

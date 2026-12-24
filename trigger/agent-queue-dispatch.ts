@@ -196,6 +196,7 @@ export const agentQueueDispatch = task({
         baseTodos: [],
         isAutoContinue: false,
         isAutomaticContinuation: false,
+        continuationGuardKey: undefined,
         regenerate: false,
         isNewChat: false,
         limitRescue: undefined,

@@ -96,6 +96,18 @@ const withMessagePageReadLimit = (
   ),
 });
 
+// Hidden restart signals can fill many pages without a single saved turn.
+// Filter before pagination, bounding both scanned rows and bytes even when
+// there are no matching messages. Keep tighter caller limits intact.
+const MAX_HISTORY_ROWS_READ = 2048;
+const historyPageLimits = (options: PaginationOptions): PaginationOptions => ({
+  ...withMessagePageReadLimit(options),
+  maximumRowsRead: Math.min(
+    options.maximumRowsRead ?? MAX_HISTORY_ROWS_READ,
+    MAX_HISTORY_ROWS_READ,
+  ),
+});
+
 /** Saved downloads have their own cursor: reopening Files must not depend on
  * which conversation pages the user has scrolled into view. Only persisted
  * file references are returned; resolving bytes never requires a workspace. */
@@ -1405,12 +1417,10 @@ export const getMessagesByChatId = query({
         .query("messages")
         .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
         .order("desc")
-        .paginate(withMessagePageReadLimit(args.paginationOpts));
+        .filter((q) => q.neq(q.field("is_hidden"), true))
+        .paginate(historyPageLimits(args.paginationOpts));
 
-      // Filter hidden messages (e.g. auto-continue rows) from the page.
-      // This is applied post-pagination; hidden messages are rare so page
-      // sizes remain effectively unchanged.
-      const visiblePage = result.page.filter((m) => m.is_hidden !== true);
+      const visiblePage = result.page;
 
       // OPTIMIZATION: Batch fetch all files and URLs upfront to avoid N+1 queries
 
@@ -2622,11 +2632,16 @@ export const getMessagesPageForBackend = query({
           : q.eq("chat_id", args.chatId),
       )
       .order("desc")
-      .paginate(withMessagePageReadLimit(args.paginationOpts));
+      // Only model history can include private browser takeover notes.
+      .filter((q) =>
+        q.or(
+          q.neq(q.field("is_hidden"), true),
+          q.eq(q.field("is_browser_handoff"), true),
+        ),
+      )
+      .paginate(historyPageLimits(args.paginationOpts));
 
-    // Takeover notes are private user instructions needed by subsequent runs.
-    // Client history, search and sharing still exclude every hidden message.
-    const allVisiblePage = result.page.filter(isBackendVisibleMessage);
+    const allVisiblePage = result.page;
     let visiblePage = allVisiblePage;
     let stoppedAtCutoff = false;
     if (args.stopAtMessageId) {

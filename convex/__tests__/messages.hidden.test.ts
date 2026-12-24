@@ -1157,6 +1157,49 @@ describe("saveMessage — is_hidden handling", () => {
   });
 });
 
+// Evaluate the query predicate before the page fills, like Convex. A filter
+// applied to the returned array is too late to recover an all-hidden page.
+function paginatedHistory(rows: Record<string, any>[]) {
+  let matches: (row: Record<string, any>) => boolean = () => true;
+  const paginate = jest
+    .fn<any>()
+    .mockImplementation(async ({ numItems, maximumRowsRead }) => {
+      const eligible = rows.slice(0, maximumRowsRead).filter(matches);
+      const page = eligible.slice(0, numItems);
+      return {
+        page,
+        isDone:
+          (maximumRowsRead === undefined || maximumRowsRead >= rows.length) &&
+          page.length === eligible.length,
+        continueCursor: "",
+      };
+    });
+  return {
+    filter(predicate: (q: any) => boolean) {
+      matches = (row) =>
+        predicate({
+          field: (name: string) => row[name],
+          eq: (a: unknown, b: unknown) => a === b,
+          neq: (a: unknown, b: unknown) => a !== b,
+          or: (a: boolean, b: boolean) => a || b,
+        });
+      return this;
+    },
+    paginate,
+  };
+}
+
+function buriedHistory() {
+  return [
+    ...Array.from({ length: 1300 }, (_, i) =>
+      makeMessage({ id: "continue-" + i, is_hidden: true }),
+    ),
+    makeMessage({ id: "takeover", is_hidden: true, is_browser_handoff: true }),
+    makeMessage({ id: "answer", role: "assistant" }),
+    makeMessage({ id: "question" }),
+  ];
+}
+
 describe("getMessagesByChatId — is_hidden filtering", () => {
   let mockCtx: any;
 
@@ -1181,11 +1224,7 @@ describe("getMessagesByChatId — is_hidden filtering", () => {
     messages: Record<string, any>[],
     continuation?: Record<string, unknown>,
   ) {
-    const paginateMock = jest.fn<any>().mockResolvedValue({
-      page: messages,
-      isDone: true,
-      continueCursor: "",
-    });
+    const history = paginatedHistory(messages);
     mockCtx.db.query.mockImplementation((table: string) =>
       table === "agent_local_auto_continues"
         ? {
@@ -1205,14 +1244,22 @@ describe("getMessagesByChatId — is_hidden filtering", () => {
             }
           : {
               withIndex: jest.fn().mockReturnValue({
-                order: jest.fn().mockReturnValue({
-                  paginate: paginateMock,
-                }),
+                order: jest.fn().mockReturnValue(history),
               }),
             },
     );
-    return paginateMock;
+    return history.paginate;
   }
+
+  it("shows the saved chat on reload even behind many failed continuations", async () => {
+    setupPaginatedMessages(buriedHistory());
+    const { getMessagesByChatId } = await import("../messages");
+    const { page } = await getMessagesByChatId.handler(mockCtx, {
+      chatId: CHAT_ID,
+      paginationOpts: { numItems: 14, cursor: null },
+    });
+    expect(page.map((row: any) => row.id)).toEqual(["answer", "question"]);
+  });
 
   it.each([
     [{}, "run_next"],
@@ -1290,6 +1337,7 @@ describe("getMessagesByChatId — is_hidden filtering", () => {
         numItems: 10,
         cursor: null,
         maximumBytesRead: 4 * 1024 * 1024,
+        maximumRowsRead: 2048,
       });
     },
   );
@@ -1430,11 +1478,7 @@ describe("getMessagesPageForBackend — is_hidden filtering", () => {
     messages: Record<string, any>[],
     chat: Record<string, any> | null = { id: CHAT_ID, user_id: USER_ID },
   ) {
-    const paginateMock = jest.fn<any>().mockResolvedValue({
-      page: messages,
-      isDone: true,
-      continueCursor: "",
-    });
+    const history = paginatedHistory(messages);
     mockCtx.db.query.mockImplementation((table: string) =>
       table === "chats"
         ? {
@@ -1444,14 +1488,44 @@ describe("getMessagesPageForBackend — is_hidden filtering", () => {
           }
         : {
             withIndex: jest.fn().mockReturnValue({
-              order: jest.fn().mockReturnValue({
-                paginate: paginateMock,
-              }),
+              order: jest.fn().mockReturnValue(history),
             }),
           },
     );
-    return paginateMock;
+    return history.paginate;
   }
+
+  it("finds saved Agent context behind many failed continuations including the private takeover note", async () => {
+    setupPaginatedMessages(buriedHistory());
+    const { getMessagesPageForBackend } = await import("../messages");
+    const { page } = await getMessagesPageForBackend.handler(mockCtx, {
+      serviceKey: SERVICE_KEY,
+      userId: USER_ID,
+      chatId: CHAT_ID,
+      paginationOpts: { numItems: 24, cursor: null },
+    });
+    expect(page.map((row: any) => row.id)).toEqual([
+      "takeover",
+      "answer",
+      "question",
+    ]);
+  });
+
+  it("retains a tighter scan limit and allows a following page when all rows read are hidden", async () => {
+    setupPaginatedMessages([
+      makeMessage({ id: "restart", is_hidden: true }),
+      makeMessage({ id: "saved" }),
+    ]);
+    const { getMessagesPageForBackend } = await import("../messages");
+    const result = await getMessagesPageForBackend.handler(mockCtx, {
+      serviceKey: SERVICE_KEY,
+      userId: USER_ID,
+      chatId: CHAT_ID,
+      paginationOpts: { numItems: 24, cursor: null, maximumRowsRead: 1 },
+    });
+    expect(result.page).toEqual([]);
+    expect(result.isDone).toBe(false);
+  });
 
   it("rehydrates takeover context for a new Agent run while excluding auto-continue signals", async () => {
     setupPaginatedMessages([
@@ -1587,6 +1661,7 @@ describe("getMessagesPageForBackend — is_hidden filtering", () => {
       numItems: 10,
       cursor: null,
       maximumBytesRead: 4 * 1024 * 1024,
+      maximumRowsRead: 2048,
     });
   });
 

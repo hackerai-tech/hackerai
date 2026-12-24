@@ -150,6 +150,14 @@ jest.mock("@/lib/saved-logins/shared/policy", () => ({
   isSavedTestLoginsEnabled: async () => mockSavedLoginsEnabled,
 }));
 
+// Unconfigured by default, as in every other suite here. Tests that exercise
+// the Continue guard install a fake client for their own duration.
+let mockSharedRedis: unknown = null;
+jest.mock("@/lib/rate-limit/redis", () => ({
+  ...jest.requireActual<any>("@/lib/rate-limit/redis"),
+  createRedisClient: () => mockSharedRedis,
+}));
+
 jest.mock("@trigger.dev/sdk", () => ({
   auth: { createPublicToken: mockCreatePublicToken },
   idempotencyKeys: { create: jest.fn() },
@@ -5003,6 +5011,149 @@ describe("agent_run_admitted at Agent start", () => {
     expect(await response.json()).toMatchObject({
       runId: "run-admitted",
       publicAccessToken: "test-token",
+    });
+  });
+
+  describe("paid Continue after repeated pre-model failures", () => {
+    const { sessions } = require("@trigger.dev/sdk");
+    const pttl = jest.fn<any>();
+    beforeEach(() => {
+      persistedChats.set("chat-1", {
+        id: "chat-1",
+        user_id: "user-1",
+        update_time: 1000,
+      });
+      sessions.start
+        .mockReset()
+        .mockResolvedValue({ runId: "run-next", isCached: false });
+      pttl.mockReset().mockResolvedValue(180_000);
+      mockSharedRedis = { get: async () => null, eval: async () => 1, pttl };
+    });
+    afterEach(() => {
+      mockSharedRedis = null;
+    });
+
+    it.each([
+      ["tasks.trigger", {}],
+      [
+        "sessions.start",
+        { sandboxPreference: "desktop-environment:computer-1" },
+      ],
+    ] as const)(
+      "refuses a paused Continue before persistence or %s",
+      async (_method, placement) => {
+        const response = await start({ ...placement, isAutoContinue: true });
+        expect(response.status).toBe(429);
+        expect(response.headers.get("Retry-After")).toBe("180");
+        expect(await response.json()).toMatchObject({
+          code: "bad_request:api",
+          cause: expect.stringMatching(/3 minutes.*new message/),
+        });
+        expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(mockSetActiveTriggerRun).not.toHaveBeenCalled();
+        expect(mockReplaceActiveTriggerRun).not.toHaveBeenCalled();
+        expect(admittedEvents()).toHaveLength(0);
+        const receipts = jest
+          .mocked(console.warn)
+          .mock.calls.map(([line]) => String(line))
+          .filter((line) => line.includes("agent_continue_paused_rejected"));
+        expect(receipts).toHaveLength(1);
+        for (const raw of ["user-1", "chat-1", PROMPT])
+          expect(receipts[0]).not.toContain(raw);
+      },
+    );
+
+    it("uses the same server scope across new hidden IDs and legacy requests, until visible activity changes", async () => {
+      pttl.mockResolvedValueOnce(-2);
+      const request = {
+        isAutoContinue: true,
+        continuationGuardKey: "client-supplied",
+      };
+      expect((await start(request)).status).toBe(200);
+      const key = mockTriggerTask.mock.calls[0][1].continuationGuardKey;
+      expect(key).toMatch(/^[a-f0-9]{32}$/);
+      const [readKey] = pttl.mock.calls[0] as [string];
+      expect(readKey).toContain(key);
+      pttl.mockImplementation(async (k: string) =>
+        k === readKey ? 180000 : -2,
+      );
+      const retry = {
+        isAutoContinue: true,
+        messages: [
+          {
+            id: "changed",
+            role: "user",
+            metadata: { isAutoContinue: true },
+            parts: [{ type: "text", text: PROMPT }],
+          },
+        ],
+      };
+      expect((await start(retry)).status).toBe(429);
+      expect((await start({ ...request, messages: [] })).status).toBe(429);
+      persistedChats.set("chat-1", {
+        id: "chat-1",
+        user_id: "user-1",
+        update_time: 2000,
+      });
+      expect((await start(retry)).status).toBe(200);
+    });
+
+    it.each<[string, Record<string, unknown>]>([
+      ["a new message", { isAutoContinue: false }],
+      ["an automatic step", { isAutomaticContinuation: true }],
+      ["a regeneration", { regenerate: true, messages: [] }],
+      [
+        "an attachment",
+        {
+          messages: [
+            {
+              id: "file",
+              role: "user",
+              parts: [
+                { type: "file", fileId: "attachment", mediaType: "text/plain" },
+              ],
+            },
+          ],
+        },
+      ],
+    ])("leaves %s outside the pause", async (_label, overrides) => {
+      expect((await start({ isAutoContinue: true, ...overrides })).status).toBe(
+        200,
+      );
+      expect(pttl).not.toHaveBeenCalled();
+      expect(mockTriggerTask.mock.calls[0][1]).not.toHaveProperty(
+        "continuationGuardKey",
+      );
+    });
+
+    it("passes an explicit allowance rescue to the worker without applying the pause", async () => {
+      const limitRescue = { type: "paid_daily_free_allowance" };
+      const response = await start({ isAutoContinue: true, limitRescue });
+      expect(response.status).toBe(200);
+      expect(pttl).not.toHaveBeenCalled();
+      const payload = mockTriggerTask.mock.calls[0][1];
+      expect(payload).toMatchObject({ limitRescue, isNewChat: false });
+      expect(payload).not.toHaveProperty("continuationGuardKey");
+    });
+
+    it("skips the guard on a free plan", async () => {
+      mockGetUserIDAndPro.mockResolvedValue({
+        userId: "user-1",
+        subscription: "free",
+      });
+      await start({
+        isAutoContinue: true,
+        sandboxPreference: "desktop-environment:computer-1",
+      });
+      expect(pttl).not.toHaveBeenCalled();
+    });
+
+    it("admits a legitimate retry when the guard is unavailable", async () => {
+      pttl.mockRejectedValue(new Error("unavailable"));
+      expect((await start({ isAutoContinue: true })).status).toBe(200);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(1);
     });
   });
 });
