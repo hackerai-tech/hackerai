@@ -6,8 +6,6 @@
  */
 export type CloudWorkspaceSize = "standard" | "performance";
 
-/** Gates explicit workspace size selection. */
-export const CLOUD_WORKSPACE_RESIZING_FLAG = "cloud-workspace-resizing";
 export type WorkspaceResources = { cpuCount: number; memoryMB: number };
 
 export const CLOUD_WORKSPACE_SIZES = {

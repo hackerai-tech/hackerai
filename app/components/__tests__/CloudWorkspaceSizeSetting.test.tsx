@@ -14,32 +14,24 @@ jest.mock("convex/react", () => ({
   useQuery: (...args: unknown[]) => useQuery(...args),
   useMutation: () => save,
 }));
-const fetchMock = jest.fn();
-const availability = (available: boolean) => ({
-  ok: true,
-  json: async () => ({ available }),
-});
 
 beforeEach(() => {
   jest.clearAllMocks();
   HTMLElement.prototype.scrollIntoView = jest.fn();
-  global.fetch = fetchMock;
-  useQuery.mockImplementation((_query, args) =>
-    args === "skip" ? undefined : { size: "standard" },
-  );
+  useQuery.mockReturnValue({ size: "standard" });
 });
 
-it("stays hidden and does not read the setting without the rollout", async () => {
-  fetchMock.mockResolvedValue(availability(false));
+it.each([
+  ["while the saved size loads", undefined],
+  ["when signed out", null],
+])("stays hidden %s", (_case, saved) => {
+  useQuery.mockReturnValue(saved);
   const { container } = render(<CloudWorkspaceSizeSetting />);
-  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
   expect(container).toBeEmptyDOMElement();
-  expect(useQuery).not.toHaveBeenCalledWith(expect.anything(), {});
   expect(capture).not.toHaveBeenCalled();
 });
 
 it("saves Performance and explains when it applies", async () => {
-  fetchMock.mockResolvedValue(availability(true));
   let finish!: () => void;
   save.mockReturnValue(new Promise<void>((resolve) => (finish = resolve)));
   render(<CloudWorkspaceSizeSetting />);
@@ -66,7 +58,6 @@ it("saves Performance and explains when it applies", async () => {
 });
 
 it("returns to the saved size when saving fails", async () => {
-  fetchMock.mockResolvedValue(availability(true));
   save.mockRejectedValue(new Error("offline"));
   render(<CloudWorkspaceSizeSetting />);
   const select = await screen.findByRole("combobox", {

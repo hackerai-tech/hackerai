@@ -28,6 +28,7 @@ import {
   E2BAcquisitionError,
   type CloudCreateStep,
 } from "./sandbox";
+import { resolveCloudWorkspaceSize } from "./cloud-workspace-sizing";
 import type { resolveE2BTemplateBuild } from "./e2b-template-build";
 import { isE2BSandbox } from "./sandbox-types";
 import { phLogger } from "@/lib/posthog/server";
@@ -154,6 +155,8 @@ export async function ensureCloudSandboxConnection(options: {
 
   try {
     options.signal?.throwIfAborted();
+    // A paused resume waits for the size, so read it during the checks below.
+    const workspaceSize = resolveCloudWorkspaceSize(options.userId);
     reportStage("workspace_lookup");
     let state = await readCloudWorkspaceState(options.userId);
     options.signal?.throwIfAborted();
@@ -281,6 +284,7 @@ export async function ensureCloudSandboxConnection(options: {
         destinationId,
         reservation: state?.phase === "provisioning" ? state : undefined,
         workspaceOrigin: state?.phase === "e2b" ? state.origin : undefined,
+        workspaceSize,
       },
     );
     workspaceVerificationPhase = "stage_report";

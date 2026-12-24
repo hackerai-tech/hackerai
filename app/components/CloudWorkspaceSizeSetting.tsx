@@ -30,45 +30,20 @@ const OPTIONS: Array<{ value: CloudWorkspaceSize; label: string }> = [
 
 /** Settings > Agents row for the cloud workspace's CPU and memory. */
 export function CloudWorkspaceSizeSetting() {
-  const [available, setAvailable] = useState(false);
-  const saved = useQuery(
-    api.userCustomization.getCloudWorkspaceSize,
-    available ? {} : "skip",
-  );
+  const saved = useQuery(api.userCustomization.getCloudWorkspaceSize);
   const save = useMutation(api.userCustomization.setCloudWorkspaceSize);
   const [pending, setPending] = useState<CloudWorkspaceSize | null>(null);
   const posthog = usePostHog();
   const titleId = useId();
   const descriptionId = useId();
-  const shown = available && Boolean(saved);
-
-  useEffect(() => {
-    let cancelled = false;
-    fetch("/api/sandbox/size", {
-      credentials: "same-origin",
-      cache: "no-store",
-    })
-      .then(async (response) =>
-        response.ok
-          ? ((await response.json()) as { available?: unknown }).available ===
-            true
-          : false,
-      )
-      .catch(() => false)
-      .then((value) => {
-        if (!cancelled) setAvailable(value);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+  const shown = Boolean(saved);
 
   useEffect(() => {
     if (shown) posthog?.capture("cloud_workspace_size_settings_viewed");
   }, [shown, posthog]);
 
-  // Hidden while loading, without the rollout, and when signed out.
-  if (!shown || !saved) return null;
+  // Hidden while loading and when signed out.
+  if (!saved) return null;
 
   const handleChange = async (value: string) => {
     if (!isCloudWorkspaceSize(value) || value === saved.size) return;
