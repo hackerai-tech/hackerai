@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useConvexAuth } from "convex/react";
 import { FolderOpen, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -17,6 +18,7 @@ import { Label } from "@/components/ui/label";
 import type { Id } from "@/convex/_generated/dataModel";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useCommittedRef } from "@/app/hooks/useLatestRef";
 import { useCreateProject } from "@/app/hooks/useProjects";
 import { isTauriEnvironment, pickLocalFolder } from "@/app/hooks/useTauri";
 
@@ -39,6 +41,7 @@ export function ProjectCreateDialog({
   showSuccessToast = true,
 }: ProjectCreateDialogProps) {
   const createProject = useCreateProject();
+  const isAuthLoadingRef = useCommittedRef(useConvexAuth().isLoading);
   const isMobile = useIsMobile();
   const { desktopBridgeActive } = useGlobalState();
   const [name, setName] = useState("");
@@ -82,6 +85,14 @@ export function ProjectCreateDialog({
     event.preventDefault();
     const trimmedName = name.trim();
     if (!trimmedName || isSaving) return;
+    // The backend rejects a project sent while the session is still loading.
+    // The open dialog keeps the name and folder for an explicit retry.
+    if (isAuthLoadingRef.current) {
+      toast.error(
+        "Your session is still loading. Please try again in a moment.",
+      );
+      return;
+    }
 
     setIsSaving(true);
     try {
