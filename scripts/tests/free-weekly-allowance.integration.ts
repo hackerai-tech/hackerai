@@ -354,6 +354,8 @@ describe("recurring weekly allowance", () => {
     const seeded = record();
 
     // A recreated account on an empty month bucket, then an alias.
+    pinNow(monthEnd + DAY_MS);
+    expect(await remaining()).toBe(2500);
     await expect(
       claimFreeRecurringWeeklyOwner(SUBJECT, {
         userId: "user_recreated",
