@@ -72,6 +72,15 @@ jest.mock("../utils/pty-wait-utils", () => {
   };
 });
 
+jest.mock("../utils/terminal-execution-record", () => {
+  const actual = jest.requireActual("../utils/terminal-execution-record");
+  return {
+    ...actual,
+    createTerminalRecordStore: jest.fn(actual.createTerminalRecordStore),
+  };
+});
+
+import { createTerminalRecordStore } from "../utils/terminal-execution-record";
 import {
   TERMINAL_OUTPUT_GAP_WARNING,
   waitForOutput,
@@ -1881,5 +1890,29 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     expect(streamed).toContain(SAVED_LOGIN_REDACTION);
     expect(streamed).not.toContain("synthetic-long-session-");
     expect(streamed).not.toContain("-end88");
+  });
+
+  test("does not join a saved login that a recovered record splits", async () => {
+    const redactor = new SavedLoginRedactor();
+    redactor.add(["hunter2secret"]);
+    const { context } = makeContext({ sandbox: makeFakeE2BSandbox() });
+    context.redactSavedLoginText = (text) => redactor.redact(text);
+    const tool = createInteractTerminalSession(context);
+    const read = async (output: string) => {
+      (createTerminalRecordStore as jest.Mock).mockReturnValueOnce({
+        read: async () => ({ output, status: "completed", exitCode: 0 }),
+        pathFor: () => "/tmp/record.json",
+      });
+      const result = await runTool(tool, { action: "view", session: "gone" });
+      const model = await (tool.toModelOutput as any)({ output: result });
+      return JSON.parse(model.value).result;
+    };
+
+    expect(await read("ok\x1bPq~\x1b\\done")).toMatchObject({
+      recovered: true,
+      output: "okdone",
+    });
+    const split = await read("hunter\x1bPq~\x1b\\2secret");
+    expect(split.output).toBe("hunterq~2secret");
   });
 });

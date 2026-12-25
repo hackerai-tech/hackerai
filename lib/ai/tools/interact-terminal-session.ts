@@ -790,7 +790,10 @@ export const createInteractTerminalSession = (context: ToolContext) => {
                 exitReason: record.exitReason,
                 sandboxInstance: record.sandboxInstance,
                 updatedAt: record.updatedAt,
-                ...terminalOutputFields(record.output),
+                ...terminalOutputFields(
+                  record.output,
+                  context.redactSavedLoginText,
+                ),
                 outputTruncated: record.outputTruncated,
                 ...(record.outputIncomplete && {
                   outputIncomplete: true as const,
