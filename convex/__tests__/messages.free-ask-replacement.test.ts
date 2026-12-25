@@ -52,9 +52,6 @@ jest.mock("convex/values", () => {
 });
 jest.mock("../_generated/api", () => ({
   internal: {
-    messages: {
-      verifyChatOwnership: "internal.messages.verifyChatOwnership",
-    },
     s3Cleanup: {
       deleteS3ObjectAction: "internal.s3Cleanup.deleteS3ObjectAction",
     },

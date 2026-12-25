@@ -284,9 +284,6 @@ export const fitsDeepSeekFlashRecoveryContext = ({
     modelId: DEEPSEEK_1214_SLUG,
   });
 
-/** @deprecated Use fitsDeepSeekFlashRecoveryContext for new code. */
-export const fitsDeepSeek1017RecoveryContext = fitsDeepSeekFlashRecoveryContext;
-
 /**
  * Return the next bounded app-side recovery after a failed recovery leg.
  * A Max Bedrock recovery can continue on DeepSeek when its context fits, and
