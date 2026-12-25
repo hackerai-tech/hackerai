@@ -23,14 +23,11 @@ const scripts = (source, name) =>
       .slice(source.indexOf(`export async function ${name}(`))
       .matchAll(/\.eval\(\s*`([\s\S]*?)`/g),
   ].map((match) => match[1]);
-const selection = readFileSync(
-  new URL(
-    "../lib/ai/tools/utils/cloud-workspace-selection.ts",
-    import.meta.url,
-  ),
+const options = readFileSync(
+  new URL("../lib/ai/tools/utils/cloud-workspace-options.ts", import.meta.url),
   "utf8",
 );
-const [selectionLua] = scripts(selection, "selectWorkspaceRegion");
+const [selectionLua] = scripts(options, "chooseWorkspace");
 assert.ok(selectionLua);
 const [admitLua] = scripts(guard, "assertCloudWorkspaceAvailable");
 const [recordFailureLua] = scripts(store, "recordResumeFailure");
@@ -180,47 +177,81 @@ try {
     if (i === 99) throw new Error("Local Redis failed to start");
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  // Execute the real selection CAS: a second tab and concurrent preservation
-  // fences must never replace the winning workspace binding.
+  // Execute the real selection CAS: a second tab, stale previous bindings, and
+  // concurrent preservation fences must never replace the winning workspace binding.
   const selectionKeys = [
     "selection-region",
     "selection-migration",
     "selection-failures",
     "selection-consent",
     "selection-result",
+    "selection-activity",
+    "selection-history",
   ];
-  const selectRegion = (region) =>
+  const makeSelectionBinding = (destinationId, region, token) => ({
+    version: 1,
+    phase: "e2b",
+    token,
+    sourceId: destinationId,
+    destinationId,
+    region,
+    origin: "selected",
+  });
+  const selectWorkspace = (expectedRegion, expectedExisting, region, binding) =>
     command(
       "EVAL",
       selectionLua,
       selectionKeys.length,
       ...selectionKeys,
+      expectedRegion,
+      expectedExisting ? JSON.stringify(expectedExisting) : "",
       region,
-      JSON.stringify({
-        version: 1,
-        phase: "e2b",
-        token: "selected",
-        sourceId: "chosen",
-        destinationId: "chosen",
-        region,
-        origin: "selected",
-      }),
+      JSON.stringify(binding),
     );
+  const firstBinding = makeSelectionBinding(
+    "chosen-eu",
+    "eu-central-1",
+    "selected-1",
+  );
+  const secondBinding = makeSelectionBinding(
+    "chosen-us",
+    "us-east-1",
+    "selected-2",
+  );
   command("DEL", ...selectionKeys);
-  assert.equal(selectRegion("eu-central-1"), 1);
-  assert.equal(selectRegion("us-east-1"), 0);
+  assert.equal(selectWorkspace("", null, "eu-central-1", firstBinding), 1);
+  assert.equal(selectWorkspace("", null, "us-east-1", secondBinding), 0);
   assert.equal(command("GET", selectionKeys[0]), "eu-central-1");
   assert.equal(command("TTL", selectionKeys[0]), -1);
   assert.equal(
     JSON.parse(command("GET", selectionKeys[1])).destinationId,
-    "chosen",
+    "chosen-eu",
   );
   assert.equal(command("TTL", selectionKeys[1]), -1);
-  for (const fence of selectionKeys.slice(1)) {
+  assert.equal(
+    selectWorkspace("eu-central-1", firstBinding, "us-east-1", secondBinding),
+    1,
+  );
+  assert.equal(
+    selectWorkspace("eu-central-1", firstBinding, "eu-central-1", firstBinding),
+    0,
+  );
+  assert.equal(command("GET", selectionKeys[0]), "us-east-1");
+  assert.equal(
+    JSON.parse(command("GET", selectionKeys[1])).destinationId,
+    "chosen-us",
+  );
+  assert.equal(
+    JSON.parse(command("HGET", selectionKeys[6], firstBinding.token))
+      .destinationId,
+    "chosen-eu",
+  );
+  for (const fence of selectionKeys.slice(2, 6)) {
     command("DEL", ...selectionKeys);
     command("SET", fence, "preserved");
-    assert.equal(selectRegion("us-east-1"), 0);
+    assert.equal(selectWorkspace("", null, "us-east-1", secondBinding), 0);
     assert.equal(command("GET", selectionKeys[0]), null);
+    assert.equal(command("GET", selectionKeys[1]), null);
     assert.equal(command("GET", fence), "preserved");
   }
   command("DEL", ...selectionKeys);
