@@ -75,6 +75,29 @@ export function wrapDesktopPosixUpload(program: string): string {
   return `/bin/sh -c '${literal}'`;
 }
 
+/** Git Bash's bundled curl can lose characters in file names and fail to
+ * read files that Bash itself opens. ASCII paths keep curl's own
+ * open, as do names with a second colon (NTFS streams), which Bash cannot open.
+ */
+function bashOpensWindowsFile(path: string): boolean {
+  return /^[A-Za-z]:\/[^:]*$/.test(path) && /[^\x00-\x7f]/.test(path);
+}
+
+/** Open the file once on FD 5, before any probe, so only curl reads it and a
+ * failed open can never become an empty PUT. Keep curl's read-failure exit code
+ * but none of Bash's error text, which contains the path. MSYS can resolve a
+ * missing `name` to a sibling `name.exe`; never upload that other file.
+ * Do not use `command exec`: Bash 3.2 then spins when this subshell exits.
+ */
+function openWindowsFileInBash(path: string): string {
+  const file = quote(path);
+  return `
+{ [ -f ${file} ] && ! [ ${file} -ef ${quote(`${path}.exe`)} ] && exec 5<${file}; } 2>/dev/null || {
+  printf 'Failed to open upload file\\n' >&2
+  exit 26
+}`;
+}
+
 /** POSIX curl PUT with a private, transient response file. Never print its body.
  * If diagnostic tools/storage are unavailable, preserve the ordinary upload.
  */
@@ -86,9 +109,16 @@ export function buildPosixCurlUploadCommand(
     sslNoRevoke?: boolean;
     signedContentLength?: number;
     reportDesktopHttp?: boolean;
+    /** Desktop Windows Git Bash only: see `bashOpensWindowsFile`. */
+    desktopWindowsBash?: boolean;
   } = {},
 ): string {
-  const request = `-X PUT -H ${quote(`Content-Type: ${contentType}`)} --connect-timeout 15 --data-binary @${quote(path)} ${quote(url)}`;
+  const bashOpensFile =
+    options.desktopWindowsBash === true && bashOpensWindowsFile(path);
+  const input = bashOpensFile
+    ? `--data-binary @- ${quote(url)} <&5`
+    : `--data-binary @${quote(path)} ${quote(url)}`;
+  const request = `-X PUT -H ${quote(`Content-Type: ${contentType}`)} --connect-timeout 15 ${input}`;
   const tlsFlags = options.sslNoRevoke ? " --ssl-no-revoke" : "";
   const signedLength = options.signedContentLength;
   const signedLengthArgument =
@@ -101,7 +131,7 @@ export function buildPosixCurlUploadCommand(
   // FD 4 streams the response through a bounded, best-effort file sink. Always
   // drain the rest so a failed diagnostic write cannot cause curl's EPIPE/23.
   // FD 3 returns HTTP status and curl exit status independently of that sink.
-  return `(
+  return `(${bashOpensFile ? openWindowsFileInBash(path) : ""}
 case "$(command -v curl)" in
   */snap/bin/curl)
     ${ordinaryUpload}

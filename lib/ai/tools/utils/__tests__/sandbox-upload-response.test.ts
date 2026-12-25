@@ -76,11 +76,13 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
       desktopShell?: string;
       signedContentLength?: number;
       reportDesktopHttp?: boolean;
+      desktopWindowsBash?: boolean;
     } = {},
   ) {
     const program = buildPosixCurlUploadCommand(file, endpoint, "text/plain", {
       signedContentLength: options.signedContentLength,
       reportDesktopHttp: options.reportDesktopHttp,
+      desktopWindowsBash: options.desktopWindowsBash,
     });
     return run(
       options.desktopShell ?? "/bin/bash",
@@ -444,6 +446,117 @@ curl() { if [ "$1" = '--help' ]; then return 0; fi; command curl "$@"; }
       expect((await readdir(directory)).sort()).toEqual(before);
     },
   );
+
+  describe("non-ASCII Windows drive paths through Git Bash", () => {
+    const name = "C:/測 試's $(touch expanded) `touch expanded` $HOME.txt";
+    let bin: string;
+    let calls: string;
+
+    // Model Git Bash curl, which cannot open these names itself. "C:" is a
+    // plain directory here; the Windows suite covers the real shell and curl.
+    beforeEach(async () => {
+      bin = path.join(directory, "bin");
+      calls = path.join(directory, "calls");
+      await mkdir(bin);
+      await mkdir(path.join(directory, "C:"));
+      await writeFile(
+        path.join(bin, "curl"),
+        `#!/bin/sh
+if [ "$1" = --help ]; then
+  cat >/dev/null
+  [ -n "$LEGACY_CURL" ] || echo --fail-with-body
+  exit 0
+fi
+echo put >> '${calls}'
+for arg in "$@"; do
+  case "$arg" in @[A-Za-z]:*) echo "curl: cannot open $arg" >&2; exit 26 ;; esac
+done
+exec /usr/bin/curl "$@"
+`,
+        { mode: 0o700 },
+      );
+      await writeFile(
+        path.join(bin, "uname"),
+        '#!/bin/sh\nprintf "MINGW64_NT-10.0\\n"\n',
+        { mode: 0o700 },
+      );
+    });
+
+    const uploadDrivePath = (
+      file: string,
+      {
+        prefix = "",
+        tempDirectory = directory,
+        desktopWindowsBash = true,
+      } = {},
+    ) =>
+      upload(tempDirectory, file, {
+        path: `${bin}:/usr/bin:/bin`,
+        prefix: `cd '${directory}'; exec </dev/null; ${prefix}`,
+        desktopWindowsBash,
+      });
+
+    it.each([
+      ["current curl", 200, "", false],
+      ["current curl", 403, "", false],
+      ["curl without fail-with-body", 200, "export LEGACY_CURL=1; ", false],
+      ["curl without fail-with-body", 403, "export LEGACY_CURL=1; ", false],
+      ["no response storage", 200, "", true],
+      ["no response storage", 403, "", true],
+      ["a strict POSIX-mode shell", 200, "set -e -o posix; ", false],
+    ] as const)(
+      "sends one exact PUT with %s (HTTP %s)",
+      async (_case, httpStatus, prefix, noStorage) => {
+        const bytes = Buffer.from([0, 13, 10, 26, 255, 10, 0]);
+        await writeFile(path.join(directory, name), bytes);
+        status = httpStatus;
+        body = "<Code>AccessDenied</Code>PRIVATE";
+        const result = await uploadDrivePath(name, {
+          prefix,
+          ...(noStorage && { tempDirectory: path.join(directory, "missing") }),
+        });
+        expect(result.code).toBe(httpStatus === 403 ? 22 : 0);
+        expect(result.stdout).toBe("");
+        expect(result.stderr).not.toContain("PRIVATE");
+        expect(requests).toEqual([bytes]);
+        expect(await readFile(calls, "utf8")).toBe("put\n");
+        expect((await readdir(directory)).sort()).toEqual(
+          ["C:", "bin", "calls", path.basename(source)].sort(),
+        );
+      },
+    );
+
+    it.each([
+      ["missing file", "", async () => {}],
+      ["missing file in POSIX mode", "set -e -o posix; ", async () => {}],
+      ["directory", "", (target: string) => mkdir(target)],
+    ] as const)(
+      "fails with 26 before any PUT for a %s",
+      async (_case, prefix, prepare) => {
+        await prepare(path.join(directory, name));
+        const result = await uploadDrivePath(name, { prefix });
+        expect(result).toMatchObject({
+          code: 26,
+          stdout: "",
+          stderr: "Failed to open upload file\n",
+        });
+        expect(requests).toEqual([]);
+        expect(existsSync(calls)).toBe(false);
+      },
+    );
+
+    it.each([
+      ["an ASCII drive path", "C:/report.txt", true],
+      ["an NTFS stream", "C:/測試.txt:stream", true],
+      ["a shell other than Desktop Git Bash", name, false],
+    ])("leaves opening %s to curl", async (_case, file, desktopWindowsBash) => {
+      await writeFile(path.join(directory, file), payload);
+      const result = await uploadDrivePath(file, { desktopWindowsBash });
+      expect(result.code).toBe(26);
+      expect(result.stderr).toContain(`cannot open @${file}`);
+      expect(requests).toEqual([]);
+    });
+  });
 
   it.each([200, 403])(
     "preserves HTTP %s when the OS rejects diagnostic file writes",
