@@ -1,7 +1,8 @@
 // Explicit Redis integration suite, run by CI after redis-server installation.
 // The HAC-281 Free allowance Lua runs unchanged in isolated Redis: the
-// capped refill sums the same month buckets every other policy writes, and
-// the legacy weekly arm shadows into them, so a mocked eval cannot prove it.
+// capped refill sums the same month buckets every other policy writes, the
+// legacy weekly arm shadows into them, and the recurring weekly ledger is
+// seeded from and charged by all of them, so a mocked eval cannot prove it.
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -41,6 +42,7 @@ import {
 import {
   checkFreeMonthlyCostLimit,
   claimFreeAllowanceSubjectOwner,
+  claimFreeRecurringWeeklyOwner,
   extendFreeIntroLedger,
   recordFreeMonthlyCost,
   recordFreeMonthlySubagentCost,
@@ -48,7 +50,9 @@ import {
 import {
   FREE_ALLOWANCE_WEEK_MS,
   getFreeIntroAllowancePolicy,
+  getFreeRecurringWeeklyAllowancePolicy,
   getFreeWeeklyAllowanceWindow,
+  type FreeAllowancePolicy,
 } from "../../lib/rate-limit/free-allowance-period";
 
 let directory: string;
@@ -218,6 +222,313 @@ describe("capped refill", () => {
         ),
       }),
     });
+  });
+});
+
+describe("recurring weekly allowance", () => {
+  const WEEK = FREE_ALLOWANCE_WEEK_MS;
+  const HOUR_MS = 60 * 60 * 1000;
+  const monthEnd = nextMonthStart(MID_MONTH);
+  // An existing account from well over a year ago whose signup-aligned
+  // window starts three days before a month ends, at 05:00 UTC.
+  const anchorMs = monthEnd - 3 * DAY_MS + 5 * HOUR_MS - 70 * WEEK;
+  const transitionStart = anchorMs + 70 * WEEK;
+  const owner = { userId: "user_owner", anchorMs };
+  const recordKey = `free_recurring_weekly:v1:${SUBJECT}`;
+  const weeklyAt = (now: number) =>
+    getFreeRecurringWeeklyAllowancePolicy(anchorMs, now);
+  const remaining = async (policy?: FreeAllowancePolicy) => {
+    try {
+      return (await checkFreeMonthlyCostLimit(SUBJECT, undefined, policy))
+        .monthlyRemainingAtStart;
+    } catch (error) {
+      expect(error).toMatchObject({
+        metadata: expect.objectContaining({
+          capReason: "free_monthly_exhausted",
+        }),
+      });
+      return 0;
+    }
+  };
+  const record = () =>
+    mockCommand("HGETALL", recordKey) as Record<string, string> | string[];
+
+  it("keeps an existing account's monthly balance through the partial week, across the month, then resets", async () => {
+    // $0.20 of shared monthly spend before enrollment.
+    pinNow(monthEnd - 2 * DAY_MS);
+    await recordFreeMonthlyCost(SUBJECT, 0.2);
+    await expect(
+      claimFreeRecurringWeeklyOwner(SUBJECT, owner),
+    ).resolves.toEqual({ status: "claimed", owner });
+
+    const enrollment = weeklyAt(Date.now());
+    expect(enrollment.windowStartMs).toBe(transitionStart);
+    // Not a clean $0.25: the $0.05 monthly balance carries the partial week.
+    await expect(
+      checkFreeMonthlyCostLimit(SUBJECT, undefined, enrollment),
+    ).resolves.toMatchObject({
+      allowancePeriod: "weekly",
+      monthlyLimitPoints: 2500,
+      monthlyRemainingAtStart: 500,
+      monthlyResetTime: new Date(transitionStart + WEEK),
+    });
+    await recordFreeMonthlyCost(SUBJECT, 0.04, enrollment);
+    expect(await remaining(enrollment)).toBe(100);
+
+    // The UTC month changes inside the enrollment week: monthly alone would
+    // be fresh, but the weekly balance does not reset until the boundary.
+    pinNow(monthEnd + DAY_MS);
+    expect(await remaining()).toBe(2500);
+    expect(await remaining(weeklyAt(Date.now()))).toBe(100);
+
+    // The next signup-aligned boundary, in the new month: a fresh $0.25.
+    pinNow(transitionStart + WEEK);
+    expect(await remaining(weeklyAt(Date.now()))).toBe(2500);
+    // Weekly spend also counts in the month a rollback would check.
+    await recordFreeMonthlyCost(SUBJECT, 0.1, weeklyAt(Date.now()));
+    expect(points(monthKey(Date.now()))).toBe(1000);
+  });
+
+  it("never grants a fresh allowance to a subject that already spent its month", async () => {
+    pinNow(transitionStart + 2 * DAY_MS);
+    await recordFreeMonthlyCost(SUBJECT, 0.3);
+    await claimFreeRecurringWeeklyOwner(SUBJECT, owner);
+
+    await expect(
+      checkFreeMonthlyCostLimit(SUBJECT, undefined, weeklyAt(Date.now())),
+    ).rejects.toMatchObject({
+      metadata: expect.objectContaining({
+        allowancePeriod: "weekly",
+        resetTimestamp: transitionStart + WEEK,
+      }),
+    });
+    pinNow(transitionStart + WEEK);
+    expect(await remaining(weeklyAt(Date.now()))).toBe(2500);
+  });
+
+  it.each(["control", "test"] as const)(
+    "seeds only a recorded capped test across months (%s)",
+    async (variant) => {
+      const signup = monthEnd - 8 * DAY_MS;
+      const account = { anchorMs: signup, userId: "user_prior" };
+      pinNow(signup);
+      await claimFreeAllowanceSubjectOwner(SUBJECT, { ...account, variant });
+      await recordFreeMonthlyCost(SUBJECT, 0.1);
+      pinNow(monthEnd + DAY_MS);
+      await recordFreeMonthlyCost(SUBJECT, 0.05);
+      await claimFreeRecurringWeeklyOwner(SUBJECT, account);
+      const policy = getFreeRecurringWeeklyAllowancePolicy(signup, Date.now());
+      expect(await remaining(policy)).toBe(variant === "test" ? 3500 : 2000);
+    },
+  );
+
+  it("keeps a capped-refill subject's earned refill and cumulative spend", async () => {
+    const signup = MID_MONTH - 9 * DAY_MS;
+    pinNow(MID_MONTH - 5 * DAY_MS);
+    await recordFreeMonthlyCost(
+      SUBJECT,
+      0.3,
+      getFreeIntroAllowancePolicy(signup, Date.now()),
+    );
+    pinNow(MID_MONTH);
+    const intro = getFreeIntroAllowancePolicy(signup, Date.now())!;
+    expect(intro.period).toBe("intro");
+    const capped = { userId: "user_new", anchorMs: signup };
+    await claimFreeAllowanceSubjectOwner(SUBJECT, {
+      ...capped,
+      variant: "test",
+    });
+    await claimFreeRecurringWeeklyOwner(SUBJECT, capped);
+
+    // $0.50 cumulative intro allowance less $0.30 spent.
+    const policy = getFreeRecurringWeeklyAllowancePolicy(signup, Date.now());
+    expect(await remaining(policy)).toBe(2000);
+    // Its signup week has already passed: the next boundary is day 14.
+    expect(policy.windowStartMs).toBe(signup + WEEK);
+  });
+
+  it("follows the recorded owner for aliases and recreated accounts without reseeding", async () => {
+    pinNow(transitionStart + DAY_MS);
+    await recordFreeMonthlyCost(SUBJECT, 0.2);
+    await claimFreeRecurringWeeklyOwner(SUBJECT, owner);
+    const seeded = record();
+
+    // A recreated account on an empty month bucket, then an alias.
+    pinNow(monthEnd + DAY_MS);
+    expect(await remaining()).toBe(2500);
+    await expect(
+      claimFreeRecurringWeeklyOwner(SUBJECT, {
+        userId: "user_recreated",
+        anchorMs: Date.now(),
+      }),
+    ).resolves.toEqual({ status: "owner", owner });
+    await expect(claimFreeRecurringWeeklyOwner(SUBJECT, null)).resolves.toEqual(
+      { status: "owner", owner },
+    );
+    expect(record()).toEqual(seeded);
+    expect(await remaining(weeklyAt(Date.now()))).toBe(500);
+  });
+
+  it("takes a recorded capped-refill or legacy weekly owner as the seed owner", async () => {
+    pinNow(transitionStart + DAY_MS);
+    mockCommand(
+      "SET",
+      `free_weekly_allowance_owner:v1:${SUBJECT}`,
+      `test:${anchorMs}:user_legacy`,
+    );
+    const legacy = { userId: "user_legacy", anchorMs };
+    await expect(claimFreeRecurringWeeklyOwner(SUBJECT, null)).resolves.toEqual(
+      { status: "seed", owner: legacy },
+    );
+    // Another expected owner is refused without writing anything.
+    await expect(
+      claimFreeRecurringWeeklyOwner(SUBJECT, owner),
+    ).resolves.toEqual({ status: "seed", owner: legacy });
+    expect(mockCommand("EXISTS", recordKey)).toBe(0);
+
+    // The capped-refill owner takes precedence over the legacy one.
+    mockCommand(
+      "SET",
+      `free_capped_refill_owner:v1:${SUBJECT}`,
+      `control:${anchorMs + 1}:user_capped`,
+    );
+    const capped = { userId: "user_capped", anchorMs: anchorMs + 1 };
+    await expect(
+      claimFreeRecurringWeeklyOwner(SUBJECT, capped),
+    ).resolves.toEqual({ status: "claimed", owner: capped });
+    // The replaced weekly ledger is never read.
+    expect(mockCommand("KEYS", "free_weekly_cost:*")).toEqual([]);
+  });
+
+  it("lets only the first of competing claims seed the subject", async () => {
+    pinNow(transitionStart + DAY_MS);
+    await recordFreeMonthlyCost(SUBJECT, 0.1);
+    const first = { userId: "user_a", anchorMs };
+    const results = await Promise.all(
+      ["user_a", "user_b", "user_c"].map((userId) =>
+        claimFreeRecurringWeeklyOwner(SUBJECT, { userId, anchorMs }),
+      ),
+    );
+    expect(results).toEqual([
+      { status: "claimed", owner: first },
+      { status: "owner", owner: first },
+      { status: "owner", owner: first },
+    ]);
+    // Later claims saw the record and seeded nothing: one $0.15 balance.
+    await recordFreeMonthlyCost(SUBJECT, 0.05);
+    expect(await remaining(weeklyAt(Date.now()))).toBe(1000);
+  });
+
+  it("charges every policy's writes to the window, so toggling never reopens it", async () => {
+    pinNow(transitionStart + WEEK + DAY_MS);
+    await claimFreeRecurringWeeklyOwner(SUBJECT, owner);
+    const week = weeklyAt(Date.now());
+    await recordFreeMonthlyCost(SUBJECT, 0.1, week);
+
+    // Flag off: monthly and capped-refill runs, and an older child worker.
+    await recordFreeMonthlyCost(SUBJECT, 0.05);
+    await recordFreeMonthlyCost(SUBJECT, 0.01, {
+      period: "intro",
+      anchorMs: Date.now() - 10 * DAY_MS,
+    });
+    await recordFreeMonthlySubagentCost(SUBJECT, "child_monthly", 0.02);
+    // Monthly fallback sees all $0.18 as well.
+    expect(await remaining()).toBe(700);
+
+    // Flag on again: the window is not reopened, and the seed is untouched.
+    expect(await remaining(weeklyAt(Date.now()))).toBe(700);
+    await expect(
+      claimFreeRecurringWeeklyOwner(SUBJECT, {
+        userId: "user_other",
+        anchorMs,
+      }),
+    ).resolves.toEqual({ status: "owner", owner });
+    expect(await remaining(weeklyAt(Date.now()))).toBe(700);
+  });
+
+  it("charges a replayed child once whichever policy settles it", async () => {
+    pinNow(transitionStart + WEEK + DAY_MS);
+    await claimFreeRecurringWeeklyOwner(SUBJECT, owner);
+    const week = weeklyAt(Date.now());
+    const child = (cost: number, policy?: FreeAllowancePolicy) =>
+      recordFreeMonthlySubagentCost(
+        SUBJECT,
+        "child_1",
+        cost,
+        undefined,
+        policy,
+      );
+
+    await expect(child(0.05, week)).resolves.toEqual({
+      usedPoints: 500,
+      limitPoints: 2500,
+    });
+    await expect(child(0.05, week)).resolves.toEqual({
+      usedPoints: 500,
+      limitPoints: 2500,
+    });
+    // An older monthly-path worker settling the same child.
+    await child(0.05);
+    await expect(child(0.08, week)).resolves.toEqual({
+      usedPoints: 800,
+      limitPoints: 2500,
+    });
+    expect(points(monthKey(Date.now()))).toBe(800);
+    // A frozen child after its window rolled keeps charging that window.
+    pinNow(week.windowStartMs + WEEK + HOUR_MS);
+    await expect(child(0.1, week)).resolves.toEqual({
+      usedPoints: 1000,
+      limitPoints: 2500,
+    });
+    expect(await remaining(weeklyAt(Date.now()))).toBe(2500);
+  });
+
+  it("returns after skipped weeks to one fresh allowance and prunes old windows", async () => {
+    pinNow(transitionStart + DAY_MS);
+    await claimFreeRecurringWeeklyOwner(SUBJECT, owner);
+    for (let week = 1; week <= 2; week += 1) {
+      pinNow(transitionStart + week * WEEK + DAY_MS);
+      await recordFreeMonthlyCost(SUBJECT, 0.25, weeklyAt(Date.now()));
+    }
+    // Five idle weeks: no accumulation.
+    pinNow(transitionStart + 8 * WEEK + DAY_MS);
+    const policy = weeklyAt(Date.now());
+    await expect(
+      checkFreeMonthlyCostLimit(SUBJECT, undefined, policy),
+    ).resolves.toMatchObject({
+      monthlyLimitPoints: 2500,
+      monthlyRemainingAtStart: 2500,
+    });
+    await recordFreeMonthlyCost(SUBJECT, 0.01, policy);
+    const fields = Object.keys(
+      Object.fromEntries(
+        (mockCommand("HKEYS", recordKey) as string[]).map((field) => [
+          field,
+          true,
+        ]),
+      ),
+    ).filter((field) => field.startsWith("w:"));
+    expect(fields).toEqual([`w:${policy.windowStartMs}`]);
+  });
+
+  it("fails closed when the record is gone or belongs to another anchor", async () => {
+    pinNow(transitionStart + DAY_MS);
+    const policy = weeklyAt(Date.now());
+    expect(await remaining(policy)).toBe(0);
+    await claimFreeRecurringWeeklyOwner(SUBJECT, {
+      userId: "user_other",
+      anchorMs: anchorMs + 1,
+    });
+    expect(await remaining(policy)).toBe(0);
+  });
+
+  it("refuses to seed from a malformed month bucket", async () => {
+    pinNow(transitionStart + DAY_MS);
+    mockCommand("SET", monthKey(Date.now()), "1.5");
+    await expect(
+      claimFreeRecurringWeeklyOwner(SUBJECT, owner),
+    ).rejects.toThrow();
+    expect(mockCommand("EXISTS", recordKey)).toBe(0);
   });
 });
 

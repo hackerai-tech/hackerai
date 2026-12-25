@@ -2,6 +2,7 @@ import { describe, expect, it } from "@jest/globals";
 import {
   FREE_ALLOWANCE_WEEK_MS,
   getFreeIntroAllowancePolicy,
+  getFreeRecurringWeeklyAllowancePolicy,
   getFreeWeeklyAllowanceWindow,
   parseFreeAllowancePolicy,
 } from "../free-allowance-period";
@@ -73,6 +74,10 @@ describe("free allowance policy task payloads", () => {
       "an in-flight legacy weekly window",
       getFreeWeeklyAllowanceWindow(anchor, Date.now()),
     ],
+    [
+      "a recurring weekly window",
+      getFreeRecurringWeeklyAllowancePolicy(anchor, Date.now()),
+    ],
   ])("round-trips %s", (_label, policy) => {
     expect(
       parseFreeAllowancePolicy(JSON.parse(JSON.stringify(policy))),
@@ -96,6 +101,28 @@ describe("free allowance policy task payloads", () => {
     ],
     ["a refill stage without its signup", { period: "refill" }],
     ["an intro stage with a string signup", { period: "intro", anchorMs: "1" }],
+    [
+      "a recurring window off the signup's 168-hour grid",
+      {
+        period: "recurring_weekly",
+        anchorMs: anchor,
+        windowStartMs: anchor + FREE_ALLOWANCE_WEEK_MS + 1,
+      },
+    ],
+    [
+      "a recurring window before signup",
+      {
+        period: "recurring_weekly",
+        anchorMs: anchor,
+        windowStartMs: anchor - FREE_ALLOWANCE_WEEK_MS,
+      },
+    ],
+    [
+      // Older workers must never read it as the legacy weekly arm, and this
+      // worker never reads a legacy window as recurring.
+      "a recurring window without its signup",
+      { period: "recurring_weekly", windowStartMs: anchor },
+    ],
   ])("keeps the monthly policy for %s", (_label, value) => {
     expect(parseFreeAllowancePolicy(value)).toBeUndefined();
   });

@@ -605,8 +605,8 @@ export const createChatHandler = () => {
         projectId: projectContext.projectId,
       });
 
-      // The capped-refill stage is frozen for this request's check and
-      // settlement.
+      // The recurring weekly window or capped-refill stage is frozen for this
+      // request's check and settlement.
       const freeAllowanceResetAssignment =
         await freeAllowanceResetAssignmentPromise;
       const freeAllowance = freeAllowancePolicyForAssignment(
@@ -625,6 +625,7 @@ export const createChatHandler = () => {
                 posthog,
                 userId,
                 assignment: freeAllowanceResetAssignment,
+                allowance: freeAllowance,
                 surface: isAgentMode(mode) ? "agent" : "ask",
                 mode,
                 dedupeId: requestId,

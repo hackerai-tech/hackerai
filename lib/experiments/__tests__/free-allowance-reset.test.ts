@@ -3,6 +3,8 @@ import { ChatSDKError } from "@/lib/errors";
 import {
   FREE_CAPPED_REFILL_EXPOSURE_EVENT,
   FREE_CAPPED_REFILL_KEY,
+  FREE_RECURRING_WEEKLY_EXPOSURE_EVENT,
+  FREE_RECURRING_WEEKLY_KEY,
   checkFreeCostCapWithExposure,
   freeAllowancePolicyForAssignment,
   parseFreeAllowanceResetAssignment,
@@ -38,15 +40,38 @@ describe("free capped refill assignment", () => {
     >();
   const extendLedger =
     jest.fn<(subject: string, anchorMs: number) => Promise<void>>();
+  type WeeklyOwner = { userId: string; anchorMs: number };
+  type WeeklyClaim =
+    | { status: "owner" | "claimed" | "seed"; owner: WeeklyOwner }
+    | { status: "none" };
+  const claimRecurringWeekly =
+    jest.fn<
+      (subject: string, expected: WeeklyOwner | null) => Promise<WeeklyClaim>
+    >();
   let production = true;
   const dependencies = {
     claimSubject,
     extendLedger,
+    claimRecurringWeekly,
     isProduction: () => production,
   };
-  const flags = (byUser: Record<string, FlagResult | undefined>) =>
-    getFeatureFlagResult.mockImplementation(
-      async (_key, distinctId) => byUser[distinctId],
+  // Capped-refill results by account, and recurring weekly results by
+  // account (none by default: that flag is unavailable).
+  let weeklyFlags: Record<string, FlagResult | undefined> = {};
+  const flags = (
+    byUser: Record<string, FlagResult | undefined>,
+    weekly: Record<string, FlagResult | undefined> = weeklyFlags,
+  ) => {
+    weeklyFlags = weekly;
+    getFeatureFlagResult.mockImplementation(async (key, distinctId) =>
+      key === FREE_RECURRING_WEEKLY_KEY
+        ? weeklyFlags[distinctId]
+        : byUser[distinctId],
+    );
+  };
+  const cappedFlagCalls = () =>
+    getFeatureFlagResult.mock.calls.filter(
+      ([key]) => key === FREE_CAPPED_REFILL_KEY,
     );
   const on = (variant = "test"): FlagResult => ({
     enabled: true,
@@ -77,7 +102,11 @@ describe("free capped refill assignment", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     production = true;
-    flags({ user_1: on(), user_owner: on() });
+    flags({ user_1: on(), user_owner: on() }, {});
+    // No recurring weekly record or seed owner; a claim succeeds.
+    claimRecurringWeekly.mockImplementation(async (_subject, expected) =>
+      expected ? { status: "claimed", owner: expected } : { status: "none" },
+    );
     // An unclaimed subject: the candidate becomes the owner.
     claimSubject.mockImplementation(async (_subject, candidate) => candidate);
     extendLedger.mockResolvedValue(undefined);
@@ -95,7 +124,7 @@ describe("free capped refill assignment", () => {
         variant,
         anchorMs: Date.parse(CREATED_AT),
       });
-      expect(getFeatureFlagResult).toHaveBeenCalledTimes(1);
+      expect(cappedFlagCalls()).toHaveLength(1);
       expect(getFeatureFlagResult).toHaveBeenCalledWith(
         FREE_CAPPED_REFILL_KEY,
         "user_1",
@@ -335,11 +364,194 @@ describe("free capped refill assignment", () => {
     });
     expect(
       parseFreeAllowanceResetAssignment({
-        version: 3,
+        version: 4,
         variant: "test",
         anchorMs,
       }),
     ).toBeUndefined();
+  });
+
+  describe("recurring weekly rollout", () => {
+    const ON: FlagResult = { enabled: true };
+    const CREATED_MS = Date.parse(CREATED_AT);
+    const weekly = (anchorMs = CREATED_MS, follows = false) => ({
+      version: 3,
+      anchorMs,
+      ...(follows ? { followsSubjectOwner: true } : {}),
+    });
+    const claims = () =>
+      claimRecurringWeekly.mock.calls.filter(([, expected]) => expected);
+
+    it("enrolls an existing account seeded from the monthly allowance it leaves", async () => {
+      // Capped-refill off, and a signup long before any cutoff.
+      flags({ user_1: OFF }, { user_1: ON });
+      const existing = "2025-03-09T04:05:06.000Z";
+
+      await expect(resolve({ accountCreatedAt: existing })).resolves.toEqual(
+        weekly(Date.parse(existing)),
+      );
+      expect(claims()).toEqual([
+        [SUBJECT, { userId: "user_1", anchorMs: Date.parse(existing) }],
+      ]);
+      expect(getFeatureFlagResult).toHaveBeenCalledWith(
+        FREE_RECURRING_WEEKLY_KEY,
+        "user_1",
+        expect.objectContaining({ sendFeatureFlagEvents: false }),
+      );
+    });
+
+    it("does not newly enroll a weekly owner in the capped refill", async () => {
+      flags({ user_1: on("test") }, { user_1: ON });
+      await expect(resolve()).resolves.toEqual(weekly());
+      expect(claimSubject).not.toHaveBeenCalled();
+      expect(cappedFlagCalls()).toEqual([]);
+    });
+
+    it("takes the existing capped-refill or legacy weekly owner as the weekly owner", async () => {
+      // An alias whose own weekly flag is off: the seed owner's decides.
+      flags({ user_1: OFF }, { user_1: OFF, user_owner: ON });
+      claimRecurringWeekly.mockImplementation(async (_subject, expected) =>
+        expected
+          ? { status: "claimed", owner: expected }
+          : { status: "seed", owner: { userId: "user_owner", anchorMs: 7 } },
+      );
+
+      await expect(
+        resolve({ freeUsageSubject: GMAIL_SUBJECT }),
+      ).resolves.toEqual(weekly(7, true));
+      expect(claims()[0][1]).toEqual({ userId: "user_owner", anchorMs: 7 });
+    });
+
+    it("lets every account on a recorded subject follow its owner's flag only", async () => {
+      claimRecurringWeekly.mockResolvedValue({
+        status: "owner",
+        owner: { userId: "user_owner", anchorMs: 7 },
+      });
+
+      flags({ user_1: on() }, { user_1: OFF, user_owner: ON });
+      await expect(resolve()).resolves.toEqual(weekly(7, true));
+
+      // Owner left the staggered rollout: the alias leaves too, even though
+      // its own flag is on, and returns to the capped refill or monthly.
+      flags({ user_1: on("control") }, { user_1: ON, user_owner: OFF });
+      await expect(resolve()).resolves.toMatchObject({
+        version: 2,
+        variant: "control",
+      });
+      // A recorded subject is never claimed or reseeded.
+      expect(claims()).toEqual([]);
+    });
+
+    it("never reseeds a recreated account that reuses the subject", async () => {
+      claimRecurringWeekly.mockResolvedValue({
+        status: "owner",
+        owner: { userId: "user_deleted", anchorMs: 7 },
+      });
+      flags({ user_1: on() }, { user_deleted: ON });
+
+      await expect(resolve()).resolves.toEqual(weekly(7, true));
+      expect(claims()).toEqual([]);
+    });
+
+    it("follows a concurrent claimant only when that owner is in the rollout", async () => {
+      const winner = { userId: "user_alias", anchorMs: 9 };
+      claimRecurringWeekly.mockImplementation(async (_subject, expected) =>
+        expected ? { status: "owner", owner: winner } : { status: "none" },
+      );
+
+      flags({ user_1: OFF }, { user_1: ON, user_alias: ON });
+      await expect(resolve()).resolves.toEqual(weekly(9, true));
+
+      flags({ user_1: OFF }, { user_1: ON, user_alias: OFF });
+      await expect(resolve()).resolves.toBeUndefined();
+    });
+
+    it("does not enroll when a seed owner appears during the claim", async () => {
+      claimRecurringWeekly.mockImplementation(async (_subject, expected) =>
+        expected
+          ? { status: "seed", owner: { userId: "user_owner", anchorMs: 7 } }
+          : { status: "none" },
+      );
+      flags({ user_1: OFF }, { user_1: ON, user_owner: ON });
+      await expect(resolve()).resolves.toBeUndefined();
+    });
+
+    it.each<[string, FlagResult | undefined]>([
+      ["off", OFF],
+      ["unavailable", undefined],
+      // A multivariate configuration must not put control users on weekly.
+      ["multivariate", { enabled: true, variant: "control" }],
+    ])(
+      "keeps the capped refill when the weekly flag is %s",
+      async (_label, result) => {
+        flags({ user_1: on("test") }, { user_1: result });
+        await expect(resolve()).resolves.toMatchObject({
+          version: 2,
+          variant: "test",
+        });
+        expect(claims()).toEqual([]);
+      },
+    );
+
+    it("keeps the capped refill or monthly when the weekly ledger fails", async () => {
+      claimRecurringWeekly.mockRejectedValue(new Error("redis"));
+      flags({ user_1: on("test") }, { user_1: ON });
+      await expect(resolve()).resolves.toMatchObject({ version: 2 });
+
+      flags({ user_1: OFF }, { user_1: ON });
+      await expect(resolve()).resolves.toBeUndefined();
+    });
+
+    it.each<[string, Partial<FreeAllowanceResetInput>]>([
+      ["paid accounts", { subscription: "pro" }],
+      ["Team members", { subscription: "team" }],
+      [
+        "restricted Free policies",
+        { freeLimits: { dailyRequests: 5, monthlyCostDollars: 0.1 } },
+      ],
+      [
+        "internal accounts in Production",
+        { analyticsAccountCohort: "internal" },
+      ],
+    ])("never enrolls %s", async (_label, overrides) => {
+      flags({ user_1: OFF }, { user_1: ON });
+      await expect(resolve(overrides)).resolves.toBeUndefined();
+      expect(claimRecurringWeekly).not.toHaveBeenCalled();
+    });
+
+    it("lets Preview QA accounts enroll", async () => {
+      production = false;
+      flags({ user_1: OFF }, { user_1: ON });
+      await expect(
+        resolve({ analyticsAccountCohort: "internal" }),
+      ).resolves.toEqual(weekly());
+    });
+
+    it("derives a frozen signup-aligned window and parses Agent payloads", () => {
+      const assignment = parseFreeAllowanceResetAssignment(
+        JSON.parse(JSON.stringify(weekly(CREATED_MS, true))),
+      );
+      expect(assignment).toEqual(weekly(CREATED_MS, true));
+      // The window comes from the run's creation, not the attempt's clock.
+      expect(
+        freeAllowancePolicyForAssignment(
+          assignment,
+          CREATED_MS + 15 * DAY_MS,
+          CREATED_MS + 13 * DAY_MS,
+        ),
+      ).toEqual({
+        period: "recurring_weekly",
+        anchorMs: CREATED_MS,
+        windowStartMs: CREATED_MS + 7 * DAY_MS,
+      });
+      for (const invalid of [
+        { version: 3 },
+        { version: 3, anchorMs: "1" },
+        { version: 3, anchorMs: 1, followsSubjectOwner: false },
+      ]) {
+        expect(parseFreeAllowanceResetAssignment(invalid)).toBeUndefined();
+      }
+    });
   });
 });
 
@@ -484,6 +696,86 @@ describe("free capped refill exposure", () => {
       }, exposure()),
     ).rejects.toBe(error);
     expect(capture).not.toHaveBeenCalled();
+  });
+
+  describe("recurring weekly", () => {
+    const anchorMs = Date.now() - 400 * DAY_MS;
+    const weekly = (follows = false) => ({
+      version: 3 as const,
+      anchorMs,
+      ...(follows ? { followsSubjectOwner: true as const } : {}),
+    });
+    const allowance = {
+      period: "recurring_weekly" as const,
+      anchorMs,
+      windowStartMs: anchorMs + 57 * 7 * DAY_MS,
+    };
+
+    it("records every owner check, allowed or blocked, without content", async () => {
+      await checkFreeCostCapWithExposure(
+        async () => ({ rateLimitSkipped: false }),
+        exposure({
+          assignment: weekly(),
+          allowance,
+          surface: "ask",
+          mode: "ask",
+        }),
+      );
+      await expect(
+        checkFreeCostCapWithExposure(
+          async () => {
+            throw exhausted();
+          },
+          exposure({ assignment: weekly(), allowance, dedupeId: "run_2" }),
+        ),
+      ).rejects.toBeInstanceOf(ChatSDKError);
+
+      const events = capture.mock.calls.map(([message]) => message) as Array<{
+        event: string;
+        uuid: string;
+        properties: Record<string, unknown>;
+      }>;
+      expect(events.map(({ event }) => event)).toEqual([
+        FREE_RECURRING_WEEKLY_EXPOSURE_EVENT,
+        FREE_RECURRING_WEEKLY_EXPOSURE_EVENT,
+      ]);
+      expect(events[0].properties).toEqual({
+        flag_key: FREE_RECURRING_WEEKLY_KEY,
+        [`$feature/${FREE_RECURRING_WEEKLY_KEY}`]: true,
+        allowance_period: "weekly",
+        allowance_week_index: 57,
+        exposure_surface: "ask",
+        mode: "ask",
+        subscription_tier: "free",
+        blocked: false,
+        account_age_days: 400,
+        $process_person_profile: false,
+      });
+      expect(events[1].properties).toMatchObject({ blocked: true });
+    });
+
+    it("dedupes a retried request and skips followers and skipped checks", async () => {
+      await checkFreeCostCapWithExposure(
+        async () => ({}),
+        exposure({ assignment: weekly(), allowance }),
+      );
+      await checkFreeCostCapWithExposure(
+        async () => ({}),
+        exposure({ assignment: weekly(), allowance }),
+      );
+      await checkFreeCostCapWithExposure(
+        async () => ({}),
+        exposure({ assignment: weekly(true), allowance }),
+      );
+      await checkFreeCostCapWithExposure(
+        async () => ({ rateLimitSkipped: true }),
+        exposure({ assignment: weekly(), allowance, dedupeId: "run_3" }),
+      );
+
+      const ids = capture.mock.calls.map(([message]) => message.uuid);
+      expect(ids).toHaveLength(2);
+      expect(ids[0]).toBe(ids[1]);
+    });
   });
 
   it("keeps the billing decision when capture fails", async () => {
