@@ -142,7 +142,7 @@ describe("ChatLayout responsive accessibility", () => {
     }
   });
 
-  it("opens Account settings from a billing email link, once", async () => {
+  it("opens Account settings from a billing email link until they are closed", async () => {
     window.history.replaceState(null, "", "/?utm_source=hackerai#billing");
     mockDynamicProps.length = 0;
     await act(async () => {
@@ -152,9 +152,11 @@ describe("ChatLayout responsive accessibility", () => {
         </ChatLayout>,
       );
     });
-    expect(mockDynamicProps).toContainEqual(
-      expect.objectContaining({ open: true, initialTab: "Account" }),
-    );
+    const settings = mockDynamicProps.find(
+      (props) => props.open === true && props.initialTab === "Account",
+    ) as { onOpenChange: (open: boolean) => void } | undefined;
+    expect(settings).toBeDefined();
+    act(() => settings!.onOpenChange(false));
     expect(window.location.hash).toBe("");
     expect(window.location.search).toBe("?utm_source=hackerai");
   });

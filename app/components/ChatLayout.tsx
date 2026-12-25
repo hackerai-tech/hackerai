@@ -152,15 +152,21 @@ function ChatLayoutContent({
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled || window.location.hash !== "#billing") return;
-      const url = new URL(window.location.href);
-      url.hash = "";
-      window.history.replaceState(window.history.state, "", url.toString());
       handleOpenSettings("Account");
     });
     return () => {
       cancelled = true;
     };
   }, [handleOpenSettings]);
+
+  // Cleared on close: the router restores the hash if it goes during hydration,
+  // and a reload would then open Settings again.
+  const handleSettingsOpenChange = (open: boolean) => {
+    setSettingsDialogOpen(open);
+    if (open || window.location.hash !== "#billing") return;
+    const { pathname, search } = window.location;
+    window.history.replaceState(null, "", `${pathname}${search}`);
+  };
 
   useEffect(() => {
     const handleHashChange = () => {
@@ -418,7 +424,7 @@ function ChatLayoutContent({
           {hasOpenedSettingsDialog && (
             <SettingsDialog
               open={settingsDialogOpen}
-              onOpenChange={setSettingsDialogOpen}
+              onOpenChange={handleSettingsOpenChange}
               initialTab={settingsDialogTab}
             />
           )}
