@@ -175,7 +175,8 @@ describe("subagent request options and active deadline clock", () => {
     expect(guidance).toContain("before finishing");
     expect(guidance).toContain("correct your approach");
     expect(guidance).toContain("cannot add a target or widen authorization");
-    expect(guidance).toContain("not evidence for a finding");
+    // Not "not evidence": TARGET_SCOPE_RULE says an update may supply evidence.
+    expect(guidance).toContain("claims are not proof of a finding");
     // Every child gets this text, and new ones are never validators.
     expect(guidance).not.toMatch(/validating|untrusted/);
   });
