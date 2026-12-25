@@ -8,20 +8,35 @@ import {
   type FreeLimitPolicy,
 } from "@/lib/rate-limit/free-config";
 import {
+  FREE_ALLOWANCE_WEEK_MS,
   getFreeIntroAllowancePolicy,
+  getFreeRecurringWeeklyAllowancePolicy,
   getFreeWeeklyAllowanceWindow,
   isWithinFreeIntroAllowance,
   type FreeAllowancePolicy,
 } from "@/lib/rate-limit/free-allowance-period";
 import {
   claimFreeAllowanceSubjectOwner,
+  claimFreeRecurringWeeklyOwner,
   extendFreeIntroLedger,
   type FreeAllowanceSubjectOwner,
+  type FreeRecurringWeeklyClaim,
+  type FreeRecurringWeeklyOwner,
 } from "@/lib/rate-limit/free-monthly-cost";
 import type { ChatMode, SubscriptionTier } from "@/types";
 
 export const FREE_CAPPED_REFILL_KEY = "free_capped_refill_v1";
 export const FREE_CAPPED_REFILL_EXPOSURE_EVENT = "free_capped_refill_exposed";
+/**
+ * Boolean rollout of the recurring weekly allowance for every default-policy
+ * Free quota owner, existing and new. It takes precedence over the capped
+ * refill; off, unavailable or not boolean keeps the capped refill or monthly.
+ * The replaced weekly experiment (free_weekly_allowance_reset_v1) is never
+ * read again.
+ */
+export const FREE_RECURRING_WEEKLY_KEY = "free_recurring_weekly_v1";
+export const FREE_RECURRING_WEEKLY_EXPOSURE_EVENT =
+  "free_recurring_weekly_exposed";
 
 export type FreeAllowanceResetVariant = "control" | "test";
 
@@ -37,7 +52,7 @@ export type FreeAllowanceResetVariant = "control" | "test";
  * version 2 reject it and run the monthly allowance, which reads the same
  * month buckets the capped refill charges.
  */
-export type FreeAllowanceResetAssignment = {
+export type FreeCappedRefillAssignment = {
   version: 1 | 2;
   variant: FreeAllowanceResetVariant;
   /** The quota subject owner's WorkOS creation instant. */
@@ -50,6 +65,24 @@ export type FreeAllowanceResetAssignment = {
   followsSubjectOwner?: true;
 };
 
+/**
+ * Version 3 is the recurring weekly rollout. It carries only the subject
+ * owner's signup: each request, and each Agent run at its creation time
+ * (stable across retries), derives its own frozen window, so a payload
+ * reused by a goal successor or queued follow-up never inherits a stale
+ * week. Workers deployed before version 3 reject it and run the monthly
+ * allowance, which still counts every weekly cost.
+ */
+export type FreeRecurringWeeklyAssignment = {
+  version: 3;
+  anchorMs: number;
+  /** Another account owns the subject: no exposure for this account. */
+  followsSubjectOwner?: true;
+};
+
+export type FreeAllowanceResetAssignment =
+  FreeCappedRefillAssignment | FreeRecurringWeeklyAssignment;
+
 const isVariant = (value: unknown): value is FreeAllowanceResetVariant =>
   value === "control" || value === "test";
 
@@ -61,6 +94,20 @@ export function parseFreeAllowanceResetAssignment(
     string,
     unknown
   >;
+  if (version === 3) {
+    if (
+      !Number.isSafeInteger(anchorMs) ||
+      (anchorMs as number) <= 0 ||
+      (followsSubjectOwner !== undefined && followsSubjectOwner !== true)
+    ) {
+      return undefined;
+    }
+    return {
+      version,
+      anchorMs: anchorMs as number,
+      ...(followsSubjectOwner ? { followsSubjectOwner } : {}),
+    };
+  }
   if (
     (version !== 1 && version !== 2) ||
     !isVariant(variant) ||
@@ -79,13 +126,22 @@ export function parseFreeAllowanceResetAssignment(
 }
 
 /**
- * The test arm's policy at `nowMs`: the capped-refill stage through day 30,
- * then the monthly allowance. Control and absent assignments stay monthly.
+ * The policy at `nowMs`: the recurring weekly window containing `windowAtMs`
+ * (an Agent run's creation, so retries keep their week), or the capped-refill
+ * test arm's stage through day 30, then the monthly allowance. Control and
+ * absent assignments stay monthly.
  */
 export function freeAllowancePolicyForAssignment(
   assignment: FreeAllowanceResetAssignment | undefined,
   nowMs = Date.now(),
+  windowAtMs = nowMs,
 ): FreeAllowancePolicy | undefined {
+  if (assignment?.version === 3) {
+    return getFreeRecurringWeeklyAllowancePolicy(
+      assignment.anchorMs,
+      windowAtMs,
+    );
+  }
   if (assignment?.variant !== "test") return undefined;
   return assignment.version === 1
     ? getFreeWeeklyAllowanceWindow(assignment.anchorMs, nowMs)
@@ -162,11 +218,88 @@ type ResolveDependencies = {
     candidate: FreeAllowanceSubjectOwner | null,
   ) => Promise<FreeAllowanceSubjectOwner | null>;
   extendLedger: (subject: string, anchorMs: number) => Promise<void>;
+  claimRecurringWeekly: (
+    subject: string,
+    expected: FreeRecurringWeeklyOwner | null,
+  ) => Promise<FreeRecurringWeeklyClaim>;
   isProduction: () => boolean;
 };
 
+type ResolveContext = {
+  input: FreeAllowanceResetInput;
+  posthog: Pick<PostHog, "getFeatureFlagResult">;
+  createdMs: number;
+  dependencies: ResolveDependencies;
+};
+
+const flagOptions = {
+  sendFeatureFlagEvents: false,
+  personProperties: { subscription: "free", subscription_tier: "free" },
+};
+
 /**
- * Assign an eligible Free account without recording exposure. The arm belongs
+ * The recurring weekly window for this subject if its owner's flag is on.
+ * The owner is the subject's recorded weekly owner, else its capped-refill or
+ * legacy weekly owner, else this account; the owner's own evaluation decides
+ * for every account sharing the subject, so a staggered rollout never splits
+ * one ledger. The claim reads prior spending and any existing capped
+ * entitlement atomically, without enrolling anyone in the old experiment.
+ */
+async function resolveRecurringWeekly({
+  input,
+  posthog,
+  createdMs,
+  dependencies,
+}: ResolveContext): Promise<FreeRecurringWeeklyAssignment | undefined> {
+  const isOn = async (distinctId: string): Promise<boolean> => {
+    const result = await posthog.getFeatureFlagResult(
+      FREE_RECURRING_WEEKLY_KEY,
+      distinctId,
+      flagOptions,
+    );
+    // Boolean only: a multivariate result is a misconfiguration, not "on".
+    return result?.enabled === true && result.variant === undefined;
+  };
+  const subject = input.freeUsageSubject;
+  const read = await dependencies.claimRecurringWeekly(subject, null);
+  let owner: FreeRecurringWeeklyOwner;
+  if (read.status === "owner") {
+    if (!(await isOn(read.owner.userId))) return undefined;
+    owner = read.owner;
+  } else {
+    const expected =
+      read.status === "seed"
+        ? read.owner
+        : { userId: input.userId, anchorMs: createdMs };
+    if (!(await isOn(expected.userId))) return undefined;
+    const claim = await dependencies.claimRecurringWeekly(subject, expected);
+    if (claim.status === "claimed") {
+      owner = claim.owner;
+    } else if (
+      claim.status === "owner" &&
+      (claim.owner.userId === expected.userId ||
+        (await isOn(claim.owner.userId)))
+    ) {
+      // Another account claimed first; its record is authoritative.
+      owner = claim.owner;
+    } else {
+      // A seed owner appeared concurrently; the next request re-decides.
+      return undefined;
+    }
+  }
+  return {
+    version: 3,
+    anchorMs: owner.anchorMs,
+    ...(owner.userId !== input.userId
+      ? { followsSubjectOwner: true as const }
+      : {}),
+  };
+}
+
+/**
+ * Assign an eligible Free account without recording exposure. The recurring
+ * weekly rollout comes first (see resolveRecurringWeekly); otherwise the
+ * capped-refill experiment below applies. Its arm belongs
  * to the quota subject: the first account created on or after the cutoff that
  * uses it claims it with its own variant and signup time, and every account
  * sharing the subject follows that record. The owner's own flag evaluation
@@ -181,6 +314,7 @@ export async function resolveFreeAllowanceResetAssignment(
   dependencies: ResolveDependencies = {
     claimSubject: claimFreeAllowanceSubjectOwner,
     extendLedger: extendFreeIntroLedger,
+    claimRecurringWeekly: claimFreeRecurringWeeklyOwner,
     isProduction: isProductionRuntime,
   },
 ): Promise<FreeAllowanceResetAssignment | undefined> {
@@ -205,14 +339,33 @@ export async function resolveFreeAllowanceResetAssignment(
       return undefined;
     }
 
+    const context = { input, posthog, createdMs, dependencies };
+    try {
+      const weekly = await resolveRecurringWeekly(context);
+      if (weekly) return weekly;
+    } catch {
+      // A weekly ledger or flag failure keeps the capped refill or monthly.
+    }
+    return await resolveCappedRefill(context);
+  } catch {
+    // Assignment availability must never change the baseline allowance.
+    return undefined;
+  }
+}
+
+/** The capped-refill experiment, unchanged while the weekly flag is off. */
+async function resolveCappedRefill({
+  input,
+  posthog,
+  createdMs,
+  dependencies,
+}: ResolveContext): Promise<FreeAllowanceResetAssignment | undefined> {
+  try {
     const evaluate = async (distinctId: string): Promise<FlagEvaluation> => {
       const result = await posthog.getFeatureFlagResult(
         FREE_CAPPED_REFILL_KEY,
         distinctId,
-        {
-          sendFeatureFlagEvents: false,
-          personProperties: { subscription: "free", subscription_tier: "free" },
-        },
+        flagOptions,
       );
       if (!result) return { state: "unavailable" };
       if (result.enabled === false) return { state: "off" };
@@ -274,6 +427,8 @@ export type FreeAllowanceResetExposure = {
   posthog: Pick<PostHog, "capture"> | null;
   userId: string;
   assignment: FreeAllowanceResetAssignment | undefined;
+  /** The policy the check enforces; gives a recurring exposure its week. */
+  allowance?: FreeAllowancePolicy;
   surface: "ask" | "agent";
   mode: ChatMode;
   /** Request or Trigger run ID; a retried run reuses its event UUID. */
@@ -289,7 +444,48 @@ function captureExposure(
   nowMs: number,
 ) {
   if (!exposure.posthog) return;
+  const accountAgeDays = Math.max(
+    0,
+    Math.floor((nowMs - assignment.anchorMs) / DAY_MS),
+  );
+  const shared = {
+    exposure_surface: exposure.surface,
+    mode: exposure.mode,
+    subscription_tier: "free",
+    blocked,
+    account_age_days: accountAgeDays,
+    $process_person_profile: false,
+  };
   try {
+    if (assignment.version === 3) {
+      const windowStartMs =
+        exposure.allowance?.period === "recurring_weekly"
+          ? exposure.allowance.windowStartMs
+          : getFreeWeeklyAllowanceWindow(assignment.anchorMs, nowMs)
+              .windowStartMs;
+      exposure.posthog.capture({
+        distinctId: exposure.userId,
+        event: FREE_RECURRING_WEEKLY_EXPOSURE_EVENT,
+        uuid: uuidv5(
+          `${FREE_RECURRING_WEEKLY_KEY}:${exposure.dedupeId}`,
+          uuidv5.URL,
+        ),
+        properties: {
+          flag_key: FREE_RECURRING_WEEKLY_KEY,
+          [`$feature/${FREE_RECURRING_WEEKLY_KEY}`]: true,
+          allowance_period: "weekly",
+          // 0 is the signup week; the enrollment week is the first exposed.
+          allowance_week_index: Math.max(
+            0,
+            Math.floor(
+              (windowStartMs - assignment.anchorMs) / FREE_ALLOWANCE_WEEK_MS,
+            ),
+          ),
+          ...shared,
+        },
+      });
+      return;
+    }
     exposure.posthog.capture({
       distinctId: exposure.userId,
       event: FREE_CAPPED_REFILL_EXPOSURE_EVENT,
@@ -301,15 +497,7 @@ function captureExposure(
         experiment_key: FREE_CAPPED_REFILL_KEY,
         variant: assignment.variant,
         [`$feature/${FREE_CAPPED_REFILL_KEY}`]: assignment.variant,
-        exposure_surface: exposure.surface,
-        mode: exposure.mode,
-        subscription_tier: "free",
-        blocked,
-        account_age_days: Math.max(
-          0,
-          Math.floor((nowMs - assignment.anchorMs) / DAY_MS),
-        ),
-        $process_person_profile: false,
+        ...shared,
       },
     });
   } catch {
@@ -322,11 +510,27 @@ const isFreeCostCapBlock = (error: unknown): boolean =>
   error.type === "rate_limit" &&
   error.metadata?.capReason === "free_monthly_exhausted";
 
+/** Exposures are recorded only for the owner, never a following account. */
+const isExposedAssignment = (
+  assignment: FreeAllowanceResetAssignment | undefined,
+  nowMs: number,
+): assignment is FreeAllowanceResetAssignment => {
+  if (!assignment || assignment.followsSubjectOwner) return false;
+  // Every recurring weekly check is an exposure while the rollout runs.
+  if (assignment.version === 3) return true;
+  // The capped-refill arms differ only for 30 days after the owner's signup.
+  return (
+    assignment.version === 2 &&
+    isWithinFreeIntroAllowance(assignment.anchorMs, nowMs)
+  );
+};
+
 /**
- * Run the first cost-cap check of a request or run and record exposure for
- * either arm, including a blocked check, while the arms differ: the first 30
- * days after the owner's signup. Skipped checks (no limiter outside
- * production), infrastructure failures, following accounts and legacy weekly
+ * Run the first cost-cap check of a request or run and record exposure,
+ * including a blocked check, once per request or run (a retry reuses the
+ * event id): every recurring weekly check, and either capped-refill arm
+ * while the arms differ. Skipped checks (no limiter outside production),
+ * infrastructure failures, following accounts and legacy weekly
  * assignments are not exposures.
  */
 export async function checkFreeCostCapWithExposure<
@@ -334,13 +538,7 @@ export async function checkFreeCostCapWithExposure<
 >(check: () => Promise<T>, exposure: FreeAllowanceResetExposure): Promise<T> {
   const { assignment } = exposure;
   const nowMs = Date.now();
-  if (
-    assignment?.version !== 2 ||
-    assignment.followsSubjectOwner ||
-    !isWithinFreeIntroAllowance(assignment.anchorMs, nowMs)
-  ) {
-    return check();
-  }
+  if (!isExposedAssignment(assignment, nowMs)) return check();
   let snapshot: T;
   try {
     snapshot = await check();

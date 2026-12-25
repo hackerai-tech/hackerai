@@ -13,6 +13,7 @@ export const isFreeQuotaSubjectRateLimitKey = (
     key.startsWith(`free_weekly_cost:v1:${freeQuotaSubject}:`) ||
     key === `free_weekly_allowance_owner:v1:${freeQuotaSubject}` ||
     key === `free_capped_refill_owner:v1:${freeQuotaSubject}` ||
+    key === `free_recurring_weekly:v1:${freeQuotaSubject}` ||
     key === `free_usage_budget_started:v1:${freeQuotaSubject}` ||
     key === `free_run_lock:${freeQuotaSubject}` ||
     key === `free_agent_activation:v1:${freeQuotaSubject}`

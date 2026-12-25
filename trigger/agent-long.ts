@@ -1591,8 +1591,9 @@ export type AgentLongPayload = {
   organizationId?: string;
   freeQuotaSubject?: string;
   /**
-   * Free capped-refill experiment arm (version 2), or a legacy weekly arm
-   * (version 1) from a run queued before it. Absent (old payloads): monthly.
+   * Free recurring weekly rollout (version 3), capped-refill experiment arm
+   * (version 2), or a legacy weekly arm (version 1) from a run queued before
+   * it. Absent (old payloads): monthly.
    */
   freeAllowanceReset?: FreeAllowanceResetAssignment;
   regionalSubscriptionCountry?: string;
@@ -1869,10 +1870,15 @@ export const agentLongTask = task({
     const taskStartTime = Date.now();
     // Frozen for this run attempt: every gate, settlement and delegated child
     // uses the capped-refill stage (or a legacy payload's week) in which it
-    // started.
+    // started. A recurring weekly window is taken at the run's creation, so
+    // every retry of the run keeps the same week.
     const freeAllowance = freeAllowancePolicyForAssignment(
       freeAllowanceReset,
       taskStartTime,
+      ctx.run.createdAt instanceof Date &&
+        Number.isFinite(ctx.run.createdAt.getTime())
+        ? ctx.run.createdAt.getTime()
+        : taskStartTime,
     );
     const agentLongMaxDurationMs = getAgentLongMaxDurationMs(subscription);
     const runTimingTracker = new AgentRunTimingTracker();
@@ -2462,6 +2468,7 @@ export const agentLongTask = task({
             posthog,
             userId,
             assignment: freeAllowanceReset,
+            allowance: freeAllowance,
             surface: "agent",
             mode,
             dedupeId: ctx.run.id,
