@@ -9,7 +9,10 @@ import {
  * says which client-side step failed; it does not establish broker delivery,
  * non-execution or customer recovery. The optional rejection code category names
  * the rejection's observed public numeric code, not its physical cause or the
- * layer that produced it; v1 events without it remain valid and unmeasured.
+ * layer that produced it. The optional client state is the relay client's own
+ * connection state as the failure is reported, not when the operation started,
+ * its subscription's state or a cause. v1 events without either remain valid
+ * and unmeasured.
  * Captured once per failed operation on the
  * existing relay error event, outside the shared relay summary buffer, which
  * can outlive an account switch.
@@ -29,6 +32,13 @@ const REJECTION_CODES = new Set([
   "transport_write_error",
   "connection_closed",
   "other_code",
+  "unavailable",
+]);
+const CLIENT_STATE = "operation_readiness_client_state";
+const CLIENT_STATES = new Set<unknown>([
+  "connected",
+  "connecting",
+  "disconnected",
   "unavailable",
 ]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -82,6 +92,7 @@ export function projectDesktopOperationReadiness(
   const kind = read("operation_readiness_kind");
   const operationId = read("operation_readiness_operation_id");
   const rejectionCode = read(REJECTION_CODE);
+  const clientState = read(CLIENT_STATE);
   const connectionId = read("connectionId");
   const buildState = read("build_state");
   const buildCommit = read("hackerai_frontend_build_commit");
@@ -89,12 +100,13 @@ export function projectDesktopOperationReadiness(
   if (version !== DESKTOP_OPERATION_READINESS_VERSION) return null;
   if (typeof phase !== "string" || !PHASES.has(phase)) return null;
   if (typeof kind !== "string" || !KINDS.has(kind)) return null;
-  // Optional: earlier v1 events did not measure it.
+  // Optional: earlier v1 events did not measure these.
   if (
     rejectionCode !== undefined &&
     (typeof rejectionCode !== "string" || !REJECTION_CODES.has(rejectionCode))
   )
     return null;
+  if (clientState !== undefined && !CLIENT_STATES.has(clientState)) return null;
   if (!isUuid(operationId) || !isUuid(connectionId)) return null;
   // Native capture overwrites an invalid build commit with null.
   const build =
@@ -116,6 +128,7 @@ export function projectDesktopOperationReadiness(
     operation_readiness_kind: kind,
     operation_readiness_operation_id: operationId,
     ...(rejectionCode !== undefined && { [REJECTION_CODE]: rejectionCode }),
+    ...(clientState !== undefined && { [CLIENT_STATE]: clientState }),
     ...build,
   };
 }
@@ -132,6 +145,8 @@ export function captureDesktopOperationReadinessFailure(input: {
   kind: unknown;
   operationId: unknown;
   rejectionCode: unknown;
+  /** Raw SDK value; anything unrecognized is reported only as unavailable. */
+  clientState: unknown;
 }): boolean {
   try {
     const { owner } = input;
@@ -152,6 +167,9 @@ export function captureDesktopOperationReadinessFailure(input: {
       operation_readiness_kind: input.kind,
       operation_readiness_operation_id: input.operationId,
       [REJECTION_CODE]: input.rejectionCode,
+      [CLIENT_STATE]: CLIENT_STATES.has(input.clientState)
+        ? input.clientState
+        : "unavailable",
       ...readBuildContext(),
     };
     const properties = projectDesktopOperationReadiness((key) =>
@@ -224,12 +242,10 @@ export function sanitizeDesktopOperationReadinessEvent<T extends object>(
     const read = (key: string) => readOwnData(properties, key)?.value;
     // A queued event must not be exported under a different current owner.
     if (read("distinct_id") !== owner) return null;
-    // The optional category, when present in any form, must be an own string.
-    if (
-      REJECTION_CODE in properties &&
-      typeof read(REJECTION_CODE) !== "string"
-    )
-      return null;
+    // An optional category, when present in any form, must be an own string.
+    for (const key of [REJECTION_CODE, CLIENT_STATE]) {
+      if (key in properties && typeof read(key) !== "string") return null;
+    }
     const schema = projectDesktopOperationReadiness(read);
     if (!schema) return null;
 
