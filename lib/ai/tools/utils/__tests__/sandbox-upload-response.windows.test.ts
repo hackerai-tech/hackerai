@@ -139,11 +139,12 @@ windowsDescribe("native Windows curl through Git Bash", () => {
           "\\",
           "/",
         );
+        // Git for Windows 2.56 moved x64 tools from mingw64 to ucrt64.
         const select =
           client === "system"
             ? `curl() { ${quote(systemCurl)} "$@"; }`
-            : `export PATH="/mingw64/bin:/clangarm64/bin:$PATH"
-case "$(command -v curl)" in /mingw64/bin/*|/clangarm64/bin/*|/usr/bin/*) ;; *) exit 97 ;; esac`;
+            : `export PATH="/ucrt64/bin:/mingw64/bin:/clangarm64/bin:$PATH"
+case "$(command -v curl)" in /ucrt64/bin/*|/mingw64/bin/*|/clangarm64/bin/*|/usr/bin/*) ;; *) exit 97 ;; esac`;
         // Shell redirection must also work without MSYS argument conversion.
         const conversion = name.includes("$(")
           ? "export MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1"
