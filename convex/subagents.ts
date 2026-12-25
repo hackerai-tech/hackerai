@@ -1131,14 +1131,9 @@ export const markFinalizingForBackend = mutation({
     ) {
       return "stale" as const;
     }
-    const pendingMessage = await ctx.db
-      .query("subagent_messages")
-      .withIndex("by_subagent_and_delivery_status", (q) =>
-        q.eq("subagent_id", args.subagentId).eq("delivery_status", "pending"),
-      )
-      .first();
-    if (pendingMessage) return "pending_messages" as const;
-    // Serialize result acceptance with takeover. Once finalizing commits,
+    // Serialize result acceptance with takeover before checking pending parent
+    // updates, so a browser takeover always blocks finalization even when a
+    // late parent message is also waiting. Once finalizing commits,
     // browserHandoffs rejects new claims because the child is no longer running.
     const handoff = await ctx.db
       .query("browser_handoffs")
@@ -1158,6 +1153,13 @@ export const markFinalizingForBackend = mutation({
           )))
     )
       return "pending_browser_handoff" as const;
+    const pendingMessage = await ctx.db
+      .query("subagent_messages")
+      .withIndex("by_subagent_and_delivery_status", (q) =>
+        q.eq("subagent_id", args.subagentId).eq("delivery_status", "pending"),
+      )
+      .first();
+    if (pendingMessage) return "pending_messages" as const;
     await ctx.db.patch(row._id, {
       status: "finalizing",
       updated_at: Date.now(),

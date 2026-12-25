@@ -138,10 +138,13 @@ export async function verifyEvidenceReferences(args: {
   expectedSandboxIdentity: string | undefined;
   signal: AbortSignal;
   authorize: () => Promise<void>;
+  /** Drop missing or forbidden references instead of rejecting the result. */
+  dropRejected?: boolean;
 }): Promise<
   | {
       accepted: true;
       evidence_refs: string[];
+      dropped_refs?: string[];
       evidence_verification?: EvidenceVerification;
     }
   | { accepted: false; error: string }
@@ -199,15 +202,17 @@ export async function verifyEvidenceReferences(args: {
   assertSubagentSandboxIdentity(sandbox, args.expectedSandboxIdentity);
   const refsWithState = (state: FileState) =>
     refs.filter((ref) => states.get(pathsByRef.get(ref) ?? "") === state);
-  if (refsWithState("forbidden").length) {
+  const missing = refsWithState("missing");
+  const forbidden = refsWithState("forbidden");
+  const dropped = args.dropRejected ? [...missing, ...forbidden] : [];
+  if (!args.dropRejected && forbidden.length) {
     return {
       accepted: false,
       error:
         "Evidence access was denied in the authorized sandbox. Remove the inaccessible reference or supply evidence you are authorized to read; no attachment was accepted.",
     };
   }
-  const missing = refsWithState("missing");
-  if (missing.length)
+  if (!args.dropRejected && missing.length)
     return {
       accepted: false,
       error: `Evidence references do not identify existing files in the current sandbox: ${missing.join(", ")}. Correct the paths or save the missing captures, then submit again.`,
@@ -218,7 +223,10 @@ export async function verifyEvidenceReferences(args: {
     : undefined;
   return {
     accepted: true,
-    evidence_refs: refs.filter((ref) => !unavailable.includes(ref)),
+    evidence_refs: refs.filter(
+      (ref) => !unavailable.includes(ref) && !dropped.includes(ref),
+    ),
+    ...(dropped.length ? { dropped_refs: dropped } : {}),
     evidence_verification: {
       checked_refs: refsWithState("exists"),
       unavailable_refs: unavailable,
@@ -232,7 +240,7 @@ export async function verifyResultEvidence(
     result: SubagentStructuredResult;
   },
 ): Promise<
-  | { accepted: true; result: CheckedSubagentResult }
+  | { accepted: true; result: CheckedSubagentResult; dropped_refs?: string[] }
   | { accepted: false; error: string }
 > {
   const { result } = args;
@@ -249,15 +257,21 @@ export async function verifyResultEvidence(
     [...new Set(refs)].filter((ref) => checked.evidence_refs.includes(ref));
   return {
     accepted: true,
+    ...(checked.dropped_refs ? { dropped_refs: checked.dropped_refs } : {}),
     result: {
       ...result,
       evidence_refs: retained(result.evidence_refs),
       ...(coverage
         ? {
-            coverage: coverage.map((entry) => ({
-              ...entry,
-              evidence_refs: retained(entry.evidence_refs),
-            })),
+            coverage: coverage
+              .map((entry) => ({
+                ...entry,
+                evidence_refs: retained(entry.evidence_refs),
+              }))
+              // Coverage that lost all its evidence is no longer supported.
+              .filter(
+                (entry) => !args.dropRejected || entry.evidence_refs.length > 0,
+              ),
           }
         : {}),
       ...(checked.evidence_verification
