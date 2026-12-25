@@ -244,6 +244,7 @@ it("stops at the coalesced chunk cap with a typed, payload-free limit error", as
     replay_message_count: 1,
     // The crossing text delta is not accepted: 4,095 deltas plus `start`.
     replay_accepted_tool_chunks_v1: 0,
+    replay_accepted_tool_input_deltas_v1: 0,
     replay_accepted_step_boundaries_v1: 0,
     replay_accepted_content_deltas_v1: 4095,
   });
@@ -252,8 +253,8 @@ it("stops at the coalesced chunk cap with a typed, payload-free limit error", as
 });
 
 it("attributes the accepted chunk-cap prefix to tools, steps and content deltas across messages", async () => {
-  // Coalesced runs count once, discarded records and the crossing tool chunk
-  // not at all, and both message groups contribute.
+  // Coalesced runs count once, discarded records and the crossing tool input
+  // delta not at all, and both message groups contribute.
   const first = [
     { type: "start", messageId: "private-first" },
     { type: "start-step" }, // step 1
@@ -272,7 +273,7 @@ it("attributes the accepted chunk-cap prefix to tools, steps and content deltas 
       type: "tool-input-delta",
       toolCallId: "private-call",
       inputTextDelta: "private",
-    })), // tool 2
+    })), // tool 2, input delta 1 (three raw deltas)
     {
       type: "tool-input-available",
       toolCallId: "private-call",
@@ -291,18 +292,29 @@ it("attributes the accepted chunk-cap prefix to tools, steps and content deltas 
   const secondStart = [
     { type: "start", messageId: "private-second" },
     { type: "start-step" }, // step 3
+    // Interleaved parallel calls fragment into separate retained deltas; only
+    // the adjacent repeat coalesces, and an empty fragment still takes a chunk.
+    ...[
+      ["private-a", "private"], // tool 5, input delta 2
+      ["private-a", "private"],
+      ["private-b", ""], // tool 6, input delta 3
+      ["private-a", "private"], // tool 7, input delta 4
+    ].map(([toolCallId, inputTextDelta]) => ({
+      type: "tool-input-delta",
+      toolCallId,
+      inputTextDelta,
+    })),
   ];
-  // Accepted so far: 12 coalesced chunks in the first message, 2 in the second.
-  const filler = Array.from({ length: 4096 - 14 }, (_, n) => ({
+  // Accepted so far: 12 coalesced chunks in the first message, 5 in the second.
+  const filler = Array.from({ length: 4096 - 17 }, (_, n) => ({
     type: "text-delta",
     id: `private-filler-${n % 2}`,
     delta: "private",
   }));
   const crossing = {
-    type: "tool-input-available",
+    type: "tool-input-delta",
     toolCallId: "private-crossing",
-    toolName: "private-tool",
-    input: { command: "private" },
+    inputTextDelta: "private",
   };
   const records = [...first, discarded, ...secondStart, ...filler, crossing];
   mockRead.mockResolvedValue(stream(records));
@@ -316,7 +328,8 @@ it("attributes the accepted chunk-cap prefix to tools, steps and content deltas 
     replay_bytes: serializedBytes(records),
     replay_discarded_prefix_bytes: serializedBytes([discarded]),
     replay_message_count: 2,
-    replay_accepted_tool_chunks_v1: 4,
+    replay_accepted_tool_chunks_v1: 7,
+    replay_accepted_tool_input_deltas_v1: 4,
     replay_accepted_step_boundaries_v1: 3,
     replay_accepted_content_deltas_v1: 2 + filler.length,
   });
