@@ -55,6 +55,7 @@ describe("Desktop callback entry diagnostic", () => {
       boundary: "handler",
       route_kind: "desktop_oauth_callback",
       vercel_request_id: requestId,
+      fetch_metadata_v1: "absent",
       web_build_commit: "a".repeat(40),
     });
   });
@@ -75,8 +76,83 @@ describe("Desktop callback entry diagnostic", () => {
       boundary: "handler",
       route_kind: "desktop_oauth_callback",
       vercel_request_id: requestId,
+      fetch_metadata_v1: "absent",
     });
   });
+
+  const mode = "sec-fetch-mode";
+  const dest = "sec-fetch-dest";
+  it.each([
+    ["navigate", "document", "document_navigation"],
+    ["navigate", "iframe", "other"],
+    ["cors", "empty", "other"],
+    ["navigate", null, "partial_or_unknown"],
+    [null, "document", "partial_or_unknown"],
+    ["", "", "partial_or_unknown"],
+    ["navigate, navigate", "document", "partial_or_unknown"],
+    ["navigate", "document, document", "partial_or_unknown"],
+    ["Navigate", "document", "partial_or_unknown"],
+    ["private-mode-value", "document", "partial_or_unknown"],
+    ["navigate", "private-dest-value", "partial_or_unknown"],
+  ])(
+    "classifies mode %s and destination %s without logging inputs",
+    async (modeValue, destValue, expected) => {
+      const request = callbackRequest(requestId);
+      if (modeValue !== null) request.headers.set(mode, modeValue);
+      if (destValue !== null) request.headers.set(dest, destValue);
+      const response = await GET(request);
+      expect(response.status).toBe(400);
+      expect(verifyAndConsumeOAuthState).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledTimes(1);
+      // Exact equality also proves no header or input value reaches the event.
+      expect(JSON.parse(info.mock.calls[0][0])).toEqual({
+        event: "desktop_sign_in_callback_entry",
+        diagnostic_version: 1,
+        boundary: "handler",
+        route_kind: "desktop_oauth_callback",
+        vercel_request_id: requestId,
+        fetch_metadata_v1: expected,
+        web_build_commit: "a".repeat(40),
+      });
+    },
+  );
+
+  it.each([mode, dest])(
+    "keeps the entry event and state lookup when reading %s throws",
+    async (throwingHeader) => {
+      jest
+        .mocked(verifyAndConsumeOAuthState)
+        .mockResolvedValueOnce({ valid: false });
+      const request = callbackRequest(requestId, false);
+      request.headers.set(mode, "navigate");
+      request.headers.set(dest, "document");
+      const get = request.headers.get.bind(request.headers);
+      jest.spyOn(request.headers, "get").mockImplementation((name) => {
+        if (name.toLowerCase() === throwingHeader) {
+          throw new Error("synthetic header failure");
+        }
+        return get(name);
+      });
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+
+      const response = await GET(request);
+
+      expect(response.status).toBe(400);
+      expect(verifyAndConsumeOAuthState).toHaveBeenCalledTimes(1);
+      expect(verifyAndConsumeOAuthState).toHaveBeenCalledWith(
+        "private-oauth-state",
+      );
+      expect(info).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(info.mock.calls[0][0])).toEqual({
+        event: "desktop_sign_in_callback_entry",
+        diagnostic_version: 1,
+        boundary: "handler",
+        route_kind: "desktop_oauth_callback",
+        vercel_request_id: requestId,
+        web_build_commit: "a".repeat(40),
+      });
+    },
+  );
 
   it.each([undefined, "private-invalid-request-id"])(
     "skips requests without a valid correlation ID",
