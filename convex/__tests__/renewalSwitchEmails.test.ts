@@ -141,11 +141,14 @@ function harness() {
 }
 
 test("the email offers both ways out and opens billing settings", async () => {
-  const { ctx, enqueue, row, attempt } = harness();
+  const { ctx, enqueue, row, attempt, deliveryDelays } = harness();
   await expect(enqueue()).resolves.toEqual({ queued: true });
   await attempt();
 
-  await attempt(); // A replayed delivery must not send it again.
+  // Neither a replayed delivery nor the renewal's next retry sends it again.
+  await attempt();
+  await expect(enqueue()).resolves.toMatchObject({ queued: false });
+  expect(deliveryDelays()).toHaveLength(1);
   expect(row()).toMatchObject({ status: "sent", sent_at: NOW });
   expect(fetchMock).toHaveBeenCalledTimes(1);
   const body = JSON.parse(fetchMock.mock.calls[0][1].body);
@@ -284,6 +287,7 @@ test("a provider outage retries, but an ambiguous send never does", async () => 
   fetchMock.mockResolvedValue(new Response("{}", { status: 503 }));
   await attempt();
   await attempt();
+  await expect(enqueue()).resolves.toMatchObject({ queued: false });
   expect(fetchMock).toHaveBeenCalledTimes(1);
   expect(row()).toMatchObject({
     status: "uncertain",
