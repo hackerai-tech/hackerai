@@ -521,6 +521,14 @@ describe("Agent approval lifecycle guards", () => {
           version: 1,
         },
       ],
+      finding_independent_checks: [
+        {
+          _id: "check-1",
+          user_id: "user-1",
+          chat_id: "chat-1",
+          finding_id: "finding-1",
+        },
+      ],
     };
     const deletedIds: string[] = [];
     const query = jest.fn((table: string) => ({
@@ -584,6 +592,7 @@ describe("Agent approval lifecycle guards", () => {
     expect(tables.subagent_work_items).toHaveLength(0);
     expect(tables.subagent_runs).toHaveLength(0);
     expect(tables.chats).toHaveLength(0);
+    expect(tables.finding_independent_checks).toHaveLength(0);
     expect(tables.finding_bounty_reports.map((row) => row._id)).toEqual([
       "bounty-report-other-chat",
     ]);
@@ -635,6 +644,14 @@ describe("Agent approval lifecycle guards", () => {
           markdown: "x".repeat(900 * 1024 - 2),
           secrets: [],
         })),
+        finding_independent_checks: [
+          {
+            _id: "check-1",
+            user_id: "user-1",
+            chat_id: "chat-1",
+            finding_id: "finding-1",
+          },
+        ],
       };
       const tableOf = (id: string) =>
         Object.keys(tables).find((table) =>
@@ -709,6 +726,7 @@ describe("Agent approval lifecycle guards", () => {
         "agent_goals",
         "agent_steers",
         "finding_bounty_reports",
+        "finding_independent_checks",
       ])
         expect(tables[table]).toEqual([]);
     },

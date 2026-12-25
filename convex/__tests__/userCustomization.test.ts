@@ -9,10 +9,12 @@ jest.mock("../lib/userDeletionFence", () => ({
 
 import {
   getCloudWorkspaceSizeForBackend,
+  getFindingAutoCheckPreference,
   getUserCustomization,
   getUserCustomizationForBackend,
   saveUserCustomization,
   setCloudWorkspaceSize,
+  setFindingAutoCheckPreference,
 } from "../userCustomization";
 import { validateServiceKey } from "../lib/utils";
 import { isUserDeletionFenced } from "../lib/userDeletionFence";
@@ -158,5 +160,60 @@ describe("cloud workspace size", () => {
       invoke(setCloudWorkspaceSize, ctx, { size: "performance" }),
     ).rejects.toThrow();
     expect(ctx.db.patch).not.toHaveBeenCalled();
+  });
+});
+
+describe("automatic finding checks", () => {
+  const withRow = (row: Record<string, unknown> | null) => {
+    const ctx = context();
+    ctx.db.query.mockReturnValue({
+      withIndex: jest.fn(() => ({
+        first: jest.fn().mockResolvedValue(row),
+      })),
+    } as never);
+    return ctx;
+  };
+
+  it.each([
+    [null, true],
+    [legacyRow, true],
+    [{ ...legacyRow, auto_check_high_findings: false }, false],
+  ])("reads %j as enabled: %s", async (row, enabled) => {
+    await expect(
+      invoke(getFindingAutoCheckPreference, withRow(row)),
+    ).resolves.toEqual({ enabled });
+  });
+
+  it("saves only this preference, with or without existing ones", async () => {
+    const existing = withRow(legacyRow);
+    await invoke(setFindingAutoCheckPreference, existing, { enabled: false });
+    expect(existing.db.patch).toHaveBeenCalledWith("customization", {
+      auto_check_high_findings: false,
+      updated_at: expect.any(Number),
+    });
+
+    const first = withRow(null);
+    await invoke(setFindingAutoCheckPreference, first, { enabled: false });
+    expect(first.db.insert).toHaveBeenCalledWith("user_customization", {
+      user_id: "owner",
+      auto_check_high_findings: false,
+      updated_at: expect.any(Number),
+    });
+  });
+
+  it("refuses to save when signed out or while the account is deleted", async () => {
+    const signedOut = withRow(legacyRow);
+    signedOut.auth.getUserIdentity.mockResolvedValue(null);
+    await expect(
+      invoke(setFindingAutoCheckPreference, signedOut, { enabled: false }),
+    ).rejects.toThrow();
+    expect(signedOut.db.patch).not.toHaveBeenCalled();
+
+    const deleting = withRow(legacyRow);
+    jest.mocked(isUserDeletionFenced).mockResolvedValueOnce(true);
+    await expect(
+      invoke(setFindingAutoCheckPreference, deleting, { enabled: false }),
+    ).rejects.toThrow();
+    expect(deleting.db.patch).not.toHaveBeenCalled();
   });
 });

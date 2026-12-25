@@ -16,6 +16,7 @@ import {
   preloadRelevantNotesSection,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
+import { FINDING_INDEPENDENT_CHECK_FLAG } from "@/lib/findings/independent-check-policy";
 import { FINDING_BOUNTY_REPORT_FLAG } from "@/lib/findings/bounty-policy";
 import { FINDING_PROJECT_OCCURRENCES_FLAG } from "@/lib/findings/project-occurrences-policy";
 import { canUseSchedules } from "@/lib/schedules/access";
@@ -446,7 +447,12 @@ import {
   createListAgentsTool,
   createSendMessageToAgentTool,
   createWaitForAgentsTool,
+  type SubagentToolsRuntimeConfig,
 } from "@/lib/ai/tools/subagent-tools";
+import {
+  findingCheckUserScope,
+  startFindingCheck,
+} from "@/lib/ai/tools/finding-check";
 import {
   createLoadSkillTool,
   createSearchSkillsTool,
@@ -2710,6 +2716,9 @@ export const agentLongTask = task({
         loadDecision: () =>
           getPostHogBooleanFlagDecisionsForUser(
             [
+              ...(subagentsEnabled && subscription !== "free"
+                ? [FINDING_INDEPENDENT_CHECK_FLAG]
+                : []),
               ...(hasSavedLoginRuntimeIsolation()
                 ? [SAVED_TEST_LOGINS_FLAG]
                 : []),
@@ -2724,6 +2733,9 @@ export const agentLongTask = task({
             userId,
           ),
       });
+      const findingCheckAssignment = lateRunFlags.then(
+        (flags) => flags?.[FINDING_INDEPENDENT_CHECK_FLAG] === true,
+      );
       const savedLoginAssignment = lateRunFlags.then(
         (flags) => flags?.[SAVED_TEST_LOGINS_FLAG] === true,
       );
@@ -3557,6 +3569,44 @@ export const agentLongTask = task({
             const requestHostCommandApproval = keepFreeRunLock(
               approvalRequesters.requestHostCommandApproval,
             );
+            // What the user adds during this run can narrow a check's scope.
+            const userFollowUps: string[] = [];
+            const delegationConfig = (): SubagentToolsRuntimeConfig => {
+              const parentSubagentModel = activeAbliteratedExperiment
+                ? activeAbliteratedExperiment.baselineModel
+                : selectedModel;
+              const parentSubagentSelectedModel: SelectedModel | undefined =
+                subscription === "free" || paidDailyFreeAllowanceReservation
+                  ? undefined
+                  : (selectedModelOverride ?? "auto");
+              return {
+                organizationId,
+                sandboxPreference,
+                localConnectionPin,
+                localConnectionWorkerVersion: localConnectionPin
+                  ? ctx.deployment?.version
+                  : undefined,
+                permissionMode: agentPermissionMode,
+                subscription,
+                parentModel: parentSubagentModel,
+                parentSelectedModel: parentSubagentSelectedModel,
+                billingPolicy:
+                  subagentBillingPolicyFromParent(extraUsageConfig),
+                freeQuotaSubject,
+                freeAllowance,
+                triggerRegion,
+                approvalSessionId,
+                autoReviewAssignment,
+                autoReviewAuthorizationContext:
+                  extractAgentAutoReviewAuthorizationContext(
+                    messagesForProcessing,
+                  ),
+                autoReviewConversationContext:
+                  extractAgentAutoReviewConversationContext(
+                    messagesForProcessing,
+                  ),
+              };
+            };
             const {
               cloudNetworkPrompt,
               tools: baseTools,
@@ -3632,6 +3682,20 @@ export const agentLongTask = task({
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
                 projectFindingsEnabled: await projectFindingsAssignment,
+                // A run rescued by the daily free allowance has no budget left
+                // for a check on the paid model.
+                ...((await findingCheckAssignment) &&
+                  !paidDailyFreeAllowanceReservation && {
+                    checkCreatedFinding: (toolContext, created) =>
+                      startFindingCheck(toolContext, delegationConfig(), {
+                        ...created,
+                        origin: "automatic",
+                        userScope: findingCheckUserScope(
+                          messagesForProcessing,
+                          userFollowUps,
+                        ),
+                      }),
+                  }),
                 localConnectionPin,
                 ...(scheduleToolsEnabled && {
                   scheduleTools: {
@@ -3686,46 +3750,16 @@ export const agentLongTask = task({
                           : "wait_for_user",
                       ),
                     revalidateAfterSuspend: revalidateAfterUserWait,
+                    onReply: (text) => userFollowUps.push(text),
                   }),
                   ...(subagentsEnabled
                     ? (() => {
-                        const parentSubagentModel = activeAbliteratedExperiment
-                          ? activeAbliteratedExperiment.baselineModel
-                          : selectedModel;
-                        const parentSubagentSelectedModel:
-                          SelectedModel | undefined =
-                          subscription === "free" ||
-                          paidDailyFreeAllowanceReservation
-                            ? undefined
-                            : (selectedModelOverride ?? "auto");
+                        const config = delegationConfig();
                         return {
-                          delegate_task: createDelegateTaskTool(toolContext, {
-                            organizationId,
-                            sandboxPreference,
-                            localConnectionPin,
-                            localConnectionWorkerVersion: localConnectionPin
-                              ? ctx.deployment?.version
-                              : undefined,
-                            permissionMode: agentPermissionMode,
-                            subscription,
-                            parentModel: parentSubagentModel,
-                            parentSelectedModel: parentSubagentSelectedModel,
-                            billingPolicy:
-                              subagentBillingPolicyFromParent(extraUsageConfig),
-                            freeQuotaSubject,
-                            freeAllowance,
-                            triggerRegion,
-                            approvalSessionId,
-                            autoReviewAssignment,
-                            autoReviewAuthorizationContext:
-                              extractAgentAutoReviewAuthorizationContext(
-                                messagesForProcessing,
-                              ),
-                            autoReviewConversationContext:
-                              extractAgentAutoReviewConversationContext(
-                                messagesForProcessing,
-                              ),
-                          }),
+                          delegate_task: createDelegateTaskTool(
+                            toolContext,
+                            config,
+                          ),
                           continue_agent: createContinueAgentTool(toolContext, {
                             organizationId,
                             sandboxPreference,
@@ -3735,8 +3769,8 @@ export const agentLongTask = task({
                               : undefined,
                             permissionMode: agentPermissionMode,
                             subscription,
-                            parentModel: parentSubagentModel,
-                            parentSelectedModel: parentSubagentSelectedModel,
+                            parentModel: config.parentModel,
+                            parentSelectedModel: config.parentSelectedModel,
                             billingPolicy:
                               subagentBillingPolicyFromParent(extraUsageConfig),
                             freeQuotaSubject,
@@ -4546,7 +4580,8 @@ export const agentLongTask = task({
                   error_name:
                     error instanceof Error ? error.name : "UnknownError",
                 }),
-              onClaimed: (steers) =>
+              onClaimed: (steers) => {
+                userFollowUps.push(...steers.map((steer) => steer.text));
                 void captureAgentFollowUp("steer_read", {
                   userId,
                   chatId,
@@ -4555,7 +4590,8 @@ export const agentLongTask = task({
                   steerCount: steers.length,
                   dedupeKey: steers.map((steer) => steer.id).join(","),
                   followUpIds: steers.map((steer) => steer.id),
-                }),
+                });
+              },
             });
             const budgetFinishAssignment = await budgetFinishDecision;
             let budgetExposed = false;

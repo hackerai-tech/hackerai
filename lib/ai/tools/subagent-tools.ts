@@ -106,7 +106,7 @@ export type SubagentToolsRuntimeConfig = {
   autoReviewConversationContext?: AgentAutoReviewConversationContext;
 };
 
-const writeLifecycle = (
+export const writeLifecycle = (
   writer: UIMessageStreamWriter,
   data: SubagentLifecycleData,
 ): void => {
@@ -128,6 +128,91 @@ const reservationError = (outcome: string): string =>
     spend_limit: "This parent run has reached its subagent spend limit.",
     chat_missing: "The chat is unavailable or no longer owned by this user.",
   })[outcome] ?? "The subagent could not be created.";
+
+/**
+ * Start the worker of a reserved child. When it cannot start, the reservation
+ * is failed so that it never stays queued. Returns whether it started.
+ */
+export const triggerReservedSubagent = async ({
+  context,
+  config,
+  subagentId,
+  parentTriggerRunId,
+  parentToolCallId,
+  profile,
+  priority = 0,
+  selectedModelOverride,
+}: {
+  context: ToolContext;
+  config: SubagentToolsRuntimeConfig;
+  subagentId: string;
+  parentTriggerRunId: string;
+  parentToolCallId: string;
+  profile: SubagentProfile;
+  priority?: number;
+  selectedModelOverride?: SelectedModel;
+}): Promise<boolean> => {
+  try {
+    const key = await idempotencyKeys.create([profile, subagentId], {
+      scope: "global",
+    });
+    await tasks.trigger<typeof subagentTask>(
+      "hackerai-subagent",
+      {
+        subagentId,
+        convexUrl: getConvexUrl(),
+        triggerRegion: config.triggerRegion,
+        ...(config.localConnectionPin && {
+          localConnectionPin: config.localConnectionPin,
+        }),
+        ...(config.freeAllowance && {
+          freeAllowance: config.freeAllowance,
+        }),
+        ...(selectedModelOverride && { selectedModelOverride }),
+      },
+      {
+        idempotencyKey: key,
+        idempotencyKeyTTL: "6h",
+        priority,
+        tags: [
+          `subagent_${subagentId}`,
+          `parent_${parentTriggerRunId}`,
+          `user_${context.userID}`,
+          `profile_${profile}`,
+        ],
+        metadata: {
+          subagentId,
+          parentTriggerRunId,
+          parentToolCallId,
+          profile,
+        },
+        region: config.triggerRegion,
+        ...(config.localConnectionWorkerVersion && {
+          version: config.localConnectionWorkerVersion,
+        }),
+      },
+    );
+    return true;
+  } catch {
+    const failed = await failUnattachedSubagent({
+      subagentId,
+      parentTriggerRunId,
+      failureCode: "child_trigger_failed",
+      summary: "Subagent could not be started.",
+    }).catch(() => false);
+    if (failed) {
+      captureSubagentTerminalOutcome({
+        userId: context.userID,
+        subagentId,
+        parentTriggerRunId,
+        profile,
+        status: "failed",
+        errorCategory: "child_trigger_failed",
+      });
+    }
+    return false;
+  }
+};
 
 export const createDelegateTaskTool = (
   context: ToolContext,
@@ -406,80 +491,31 @@ export const createDelegateTaskTool = (
       }
 
       if (record.status === "queued" && !record.trigger_run_id) {
-        try {
-          const childSelectedModelOverride =
+        const started = await triggerReservedSubagent({
+          context,
+          config,
+          subagentId,
+          parentTriggerRunId,
+          parentToolCallId: execution.toolCallId,
+          profile,
+          priority: resolveSubagentTriggerPriority({
+            capabilities: parsed.capabilities,
+            complexity: parsed.complexity,
+            expectedDurationMinutes: parsed.expected_duration_minutes,
+            outputKind: parsed.output_kind,
+          }),
+          selectedModelOverride:
             coerceSelectedModel(record.selected_model_override ?? null) ??
             (reservation.outcome === "created"
               ? resolvedSubagentModelOverride
-              : undefined);
-          const key = await idempotencyKeys.create([profile, subagentId], {
-            scope: "global",
-          });
-          await tasks.trigger<typeof subagentTask>(
-            "hackerai-subagent",
-            {
-              subagentId,
-              convexUrl: getConvexUrl(),
-              triggerRegion: config.triggerRegion,
-              ...(config.localConnectionPin && {
-                localConnectionPin: config.localConnectionPin,
-              }),
-              ...(config.freeAllowance && {
-                freeAllowance: config.freeAllowance,
-              }),
-              ...(childSelectedModelOverride && {
-                selectedModelOverride: childSelectedModelOverride,
-              }),
-            },
-            {
-              idempotencyKey: key,
-              idempotencyKeyTTL: "6h",
-              priority: resolveSubagentTriggerPriority({
-                capabilities: parsed.capabilities,
-                complexity: parsed.complexity,
-                expectedDurationMinutes: parsed.expected_duration_minutes,
-                outputKind: parsed.output_kind,
-              }),
-              tags: [
-                `subagent_${subagentId}`,
-                `parent_${parentTriggerRunId}`,
-                `user_${context.userID}`,
-                `profile_${profile}`,
-              ],
-              metadata: {
-                subagentId,
-                parentTriggerRunId,
-                parentToolCallId: execution.toolCallId,
-                profile,
-              },
-              region: config.triggerRegion,
-              ...(config.localConnectionWorkerVersion && {
-                version: config.localConnectionWorkerVersion,
-              }),
-            },
-          );
-        } catch {
+              : undefined),
+        });
+        if (!started) {
           captureCreateFailure(
             "child_trigger",
             "child_trigger_failed",
             subagentId,
           );
-          const failed = await failUnattachedSubagent({
-            subagentId,
-            parentTriggerRunId,
-            failureCode: "child_trigger_failed",
-            summary: "Subagent could not be started.",
-          }).catch(() => false);
-          if (failed) {
-            captureSubagentTerminalOutcome({
-              userId: context.userID,
-              subagentId,
-              parentTriggerRunId,
-              profile,
-              status: "failed",
-              errorCategory: "child_trigger_failed",
-            });
-          }
           record = (await getSubagent(subagentId)) ?? record;
           writeLifecycle(context.writer, {
             subagent_id: subagentId,
@@ -716,7 +752,7 @@ export const createSendMessageToAgentTool = (context: ToolContext) =>
         });
         throw error;
       })) as {
-        outcome: "delivered" | "not_found" | "not_active";
+        outcome: "delivered" | "not_found" | "not_active" | "independent_check";
         subagentId?: string;
         messageId?: string;
         agentName?: string;
@@ -757,7 +793,9 @@ export const createSendMessageToAgentTool = (context: ToolContext) =>
           error:
             delivery.outcome === "not_active"
               ? `${delivery.agentName ?? "That subagent"} is no longer active.`
-              : "The target subagent was not found in this chat.",
+              : delivery.outcome === "independent_check"
+                ? "An independent check does not accept messages. Wait for its result with wait_for_agents."
+                : "The target subagent was not found in this chat.",
         };
       }
 

@@ -14,6 +14,7 @@ import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import { deleteFindingRetestsForChatBatch } from "./findingRetests";
 import { deleteFindingAgentRetestsForChatBatch } from "./findingAgentRetests";
 import { deleteFindingHuntsForChatBatch } from "./findingHunts";
+import { deleteFindingChecksForChatBatch } from "./findingIndependentChecks";
 import { deleteFindingBountyReportsForChatBatch } from "./findingBountyReports";
 import { deleteFindingOccurrencesForChatBatch } from "./findings";
 import { query, mutation, internalMutation } from "./lib/serviceFunctions";
@@ -465,6 +466,7 @@ async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
     )) ||
     (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingAgentRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
+    (await deleteFindingChecksForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingsForChatBatch(ctx, chat))
   ) {
@@ -561,6 +563,7 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
     )) ||
     (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingAgentRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
+    (await deleteFindingChecksForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingsForChatBatch(ctx, chat))
   ) {

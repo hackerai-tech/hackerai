@@ -45,6 +45,7 @@ const execute = async (
       toolCallId: string,
       markCheck: (check: WaitRevalidationCheck) => void,
     ) => Promise<void>;
+    onReply?: (text: string) => void;
   } = {},
   toolCallId = "tool-1",
 ) => {
@@ -92,11 +93,13 @@ describe("wait_for_user", () => {
 
   it("parks the current run, returns the matching reply, and clears the wait", async () => {
     const abortRun = jest.fn();
-    await expect(execute({}, { abortRun })).resolves.toMatchObject({
+    const onReply = jest.fn();
+    await expect(execute({}, { abortRun, onReply })).resolves.toMatchObject({
       success: true,
       wait_outcome: "message_arrived",
       reply: "Option A",
     });
+    expect(onReply).toHaveBeenCalledWith("Option A");
     expect(createToken).toHaveBeenCalledWith({
       idempotencyKey: "agent-user-wait:run-1:tool-1",
       timeout: "3h",

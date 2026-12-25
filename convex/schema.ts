@@ -23,6 +23,11 @@ import {
   findingRevisionValidator,
   findingFeedbackValidator,
 } from "./findingValidators";
+import {
+  findingCheckOriginValidator,
+  findingCheckResultFields,
+  findingCheckStatusValidator,
+} from "./findingIndependentCheckValidators";
 import { analyticsFields } from "./lib/influencerAnalytics";
 import { defineSchema, defineTable } from "convex/server";
 import {
@@ -1080,6 +1085,26 @@ export default defineSchema({
     .index("by_user_and_started", ["user_id", "started_at"])
     .index("by_user_and_chat", ["user_id", "chat_id"]),
 
+  // One independent check of a finding by a separate validator run. The latest
+  // row by started_at is the finding's current state; no row means not checked.
+  // A record never changes the finding itself.
+  finding_independent_checks: defineTable({
+    user_id: v.string(),
+    chat_id: v.string(),
+    finding_id: v.string(),
+    subagent_id: v.string(),
+    origin: findingCheckOriginValidator,
+    // The claim and evidence as they were when the check started.
+    claim_revision: v.string(),
+    status: findingCheckStatusValidator,
+    ...findingCheckResultFields,
+    started_at: v.number(),
+    finished_at: v.optional(v.number()),
+  })
+    .index("by_finding_and_started", ["finding_id", "started_at"])
+    .index("by_subagent_id", ["subagent_id"])
+    .index("by_user_and_chat", ["user_id", "chat_id"]),
+
   // One Agent hunt for surfaces sharing a finding's root cause. Provenance is
   // server-supplied. Candidates are saved one at a time, are immutable, and are
   // never findings; the seed finding is never changed.
@@ -1522,6 +1547,8 @@ export default defineSchema({
     // A saved product preference, not consent or eligibility for a data export.
     predictions_enabled: v.optional(v.boolean()),
     require_manual_desktop_resume: v.optional(v.boolean()),
+    // Independent checks of new High and Critical findings; missing is on.
+    auto_check_high_findings: v.optional(v.boolean()),
     // Applies when a cloud workspace is created or resumes; missing is standard.
     cloud_workspace_size: v.optional(
       v.union(v.literal("standard"), v.literal("performance")),
@@ -2816,6 +2843,11 @@ export default defineSchema({
       }),
     ),
     candidate_fingerprint: v.string(),
+    // Set when this run is an independent check of a saved finding. Only an
+    // automatic check has a key; the keys count toward this run's limit.
+    finding_check: v.optional(
+      v.object({ finding_id: v.string(), key: v.optional(v.string()) }),
+    ),
     context_refs: v.array(v.any()),
     sandbox_preference: v.optional(v.string()),
     sandbox_identity: v.optional(v.string()),

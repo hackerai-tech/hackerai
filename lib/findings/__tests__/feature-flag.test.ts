@@ -11,6 +11,10 @@ import {
 } from "../bounty-policy";
 import { FINDING_HUNTS_FLAG, isFindingHuntsEnabled } from "../hunt-policy";
 import {
+  FINDING_INDEPENDENT_CHECK_FLAG,
+  isFindingIndependentCheckEnabled,
+} from "../independent-check-policy";
+import {
   FINDING_RETESTS_FLAG,
   isFindingRetestsEnabled,
 } from "../retest-policy";
@@ -18,6 +22,11 @@ import {
 describe.each<[string, string, (userId: string) => Promise<boolean>]>([
   ["hunts", FINDING_HUNTS_FLAG, isFindingHuntsEnabled],
   ["retests", FINDING_RETESTS_FLAG, isFindingRetestsEnabled],
+  [
+    "independent check",
+    FINDING_INDEPENDENT_CHECK_FLAG,
+    isFindingIndependentCheckEnabled,
+  ],
   [
     "bug bounty report",
     FINDING_BOUNTY_REPORT_FLAG,
