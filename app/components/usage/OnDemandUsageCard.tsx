@@ -40,7 +40,11 @@ const OnDemandUsageCard = ({ subscription }: OnDemandUsageCardProps) => {
     isTeam ? "skip" : {},
   );
 
-  const { data: teamStatus, isLoading: isFetchingTeamStatus } = useSWR(
+  const {
+    data: teamStatus,
+    error: teamStatusError,
+    isLoading: isFetchingTeamStatus,
+  } = useSWR(
     isTeam && user && !authLoading
       ? (["team-extra-usage-status", user.id, subscription] as const)
       : null,
@@ -60,7 +64,10 @@ const OnDemandUsageCard = ({ subscription }: OnDemandUsageCardProps) => {
   };
 
   if (isTeam) {
-    const isTeamLoading = authLoading || isFetchingTeamStatus;
+    // SWR also reports a retry after a failed first load as loading. Keep the
+    // error on screen until a request succeeds.
+    const isTeamLoading =
+      authLoading || (isFetchingTeamStatus && !teamStatusError);
     const hasMemberCap = teamStatus?.memberMonthlyLimitDollars != null;
     const primarySpentDollars = hasMemberCap
       ? teamStatus.memberMonthlySpentDollars

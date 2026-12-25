@@ -202,6 +202,39 @@ describe("IncludedUsageCard", () => {
     }
   });
 
+  it("keeps the load error visible while a retry is pending", async () => {
+    jest.useFakeTimers();
+    const retryJitter = jest.spyOn(Math, "random").mockReturnValue(0.5);
+    const logError = jest.spyOn(console, "error").mockImplementation(() => {});
+    const retry = deferred();
+    mockGetStatus
+      .mockRejectedValueOnce(new Error("Temporary balance service error"))
+      .mockReturnValueOnce(retry.promise);
+    const { unmount } = renderCard("pro");
+
+    try {
+      expect(screen.getByText("Loading...")).toBeInTheDocument();
+      await act(() => jest.advanceTimersByTimeAsync(0));
+      expect(screen.getByText("Unable to load usage.")).toBeInTheDocument();
+
+      await act(() => jest.advanceTimersByTimeAsync(60_000));
+      expect(mockGetStatus).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("Unable to load usage.")).toBeInTheDocument();
+      expect(screen.queryByText("Loading...")).not.toBeInTheDocument();
+
+      await act(async () => retry.resolve(status(350_000)));
+      expect(screen.getByText("$35.00")).toBeInTheDocument();
+      expect(
+        screen.queryByText("Unable to load usage."),
+      ).not.toBeInTheDocument();
+    } finally {
+      unmount();
+      retryJitter.mockRestore();
+      logError.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+
   it("does not request a paid balance for Free", () => {
     renderCard("free");
 
