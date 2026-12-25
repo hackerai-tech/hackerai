@@ -18,6 +18,15 @@ type UserReply = {
   text: string;
 };
 
+/** Where an acquired wait failed. Closed values only: never error or reply data. */
+type WaitFailureStage =
+  | "setup"
+  | "original_wait"
+  | "resume"
+  | "invalid_reply"
+  | "revalidation"
+  | "release";
+
 export const createWaitForUserTool = (
   context: ToolContext,
   options: {
@@ -92,6 +101,23 @@ export const createWaitForUserTool = (
       // Timeout and mismatch results abort the run themselves; only a reply
       // can still be overtaken by a product stop during the release below.
       let replied = false;
+      let stage: WaitFailureStage = "setup";
+      // Call before abortRun("failed"), which aborts the same signal. An earlier
+      // stop already explains the run's end, so it is not a wait failure.
+      const reportFailure = (failureStage: WaitFailureStage) => {
+        if (options.signal?.aborted) return;
+        try {
+          phLogger.event("agent_wait_for_user_failed", {
+            userId: context.userID,
+            chat_id: context.chatId,
+            trigger_run_id: runId,
+            version: 1,
+            failure_stage: failureStage,
+          });
+        } catch {
+          // A diagnostic must not affect the failure, its abort or the release.
+        }
+      };
       try {
         // A stop while acquiring must not park; finally releases the slot.
         options.signal?.throwIfAborted();
@@ -118,6 +144,7 @@ export const createWaitForUserTool = (
         // and usage pause only when it settles. A stop completes this token so
         // the waiter can settle, then the first stop reason wins over any
         // reply, timeout or SDK error without reading the output.
+        stage = "original_wait";
         const waiting = wait.forToken<UserReply>(token);
         let originalWaitSettled = false;
         // A stopped wait's completion receipt, recorded once the request
@@ -146,6 +173,7 @@ export const createWaitForUserTool = (
           originalWaitSettled = true;
           await stopCompletion.settle();
         }
+        stage = "resume";
         options.resumeActiveTime?.();
         activeTimePaused = false;
         if (waitLeaseSuspended) {
@@ -161,6 +189,7 @@ export const createWaitForUserTool = (
             error: "The user did not reply before this wait expired.",
           };
         }
+        stage = "invalid_reply";
         const reply = result.output;
         if (
           reply.chatId !== identity.chatId ||
@@ -170,12 +199,14 @@ export const createWaitForUserTool = (
           typeof reply.text !== "string" ||
           !reply.text.trim()
         ) {
+          reportFailure(stage);
           options.abortRun?.("failed");
           return {
             success: false,
             error: "The reply did not match this Agent wait.",
           };
         }
+        stage = "revalidation";
         await options.revalidateAfterSuspend?.(execution.toolCallId);
         options.signal?.throwIfAborted();
         phLogger.event("agent_wait_for_user_resumed", {
@@ -194,6 +225,7 @@ export const createWaitForUserTool = (
         waitFailed = true;
         // Read the first stop before abortRun, which aborts the same signal.
         const thrown = options.signal?.aborted ? options.signal.reason : error;
+        reportFailure(stage);
         options.abortRun?.("failed");
         throw thrown;
       } finally {
@@ -212,7 +244,11 @@ export const createWaitForUserTool = (
           } catch {
             if (attempt === 2) {
               if (!waitFailed) {
-                if (replied) options.signal?.throwIfAborted();
+                // A timeout or mismatch already ended the run without a reply.
+                if (replied) {
+                  options.signal?.throwIfAborted();
+                  reportFailure("release");
+                }
                 options.abortRun?.("failed");
                 throw new Error("Could not release the Agent reply wait");
               }

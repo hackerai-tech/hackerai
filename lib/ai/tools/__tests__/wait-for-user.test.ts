@@ -52,6 +52,21 @@ const execute = async (
   return waitTool.execute?.({}, { toolCallId } as any);
 };
 
+const FAILURE_EVENT = "agent_wait_for_user_failed";
+const failureEvents = () =>
+  captureEvent.mock.calls
+    .filter(([name]) => name === FAILURE_EVENT)
+    .map(([, fields]) => fields);
+
+/** The whole allowed payload: one closed stage and existing opaque IDs. */
+const failureReceipt = (failureStage: string) => ({
+  userId: context.userID,
+  chat_id: context.chatId,
+  trigger_run_id: context.triggerRunId,
+  version: 1,
+  failure_stage: failureStage,
+});
+
 describe("wait_for_user", () => {
   beforeEach(() => {
     jest.resetAllMocks();
@@ -98,6 +113,7 @@ describe("wait_for_user", () => {
       "agent_wait_for_user_started",
       expect.not.objectContaining({ reply: expect.anything() }),
     );
+    expect(failureEvents()).toEqual([]);
     expect(abortRun).not.toHaveBeenCalled();
   });
 
@@ -118,6 +134,34 @@ describe("wait_for_user", () => {
     });
     expect(setActiveWait).toHaveBeenCalledTimes(2);
     expect(abortRun).toHaveBeenCalledTimes(1);
+    expect(failureEvents()).toEqual([failureReceipt("invalid_reply")]);
+  });
+
+  it("attributes an unreadable reply to the reply, not the wait", async () => {
+    const abortRun = jest.fn();
+    forToken.mockResolvedValue({ ok: true, output: undefined });
+    await expect(execute({}, { abortRun })).rejects.toThrow(TypeError);
+    expect(abortRun).toHaveBeenCalledWith("failed");
+    expect(failureEvents()).toEqual([failureReceipt("invalid_reply")]);
+  });
+
+  it("attributes a failure to resume the run separately from the wait", async () => {
+    const abortRun = jest.fn();
+    const error = new Error("could not resume the lease");
+    await expect(
+      execute(
+        {},
+        {
+          abortRun,
+          onWaitSuspend: async () => {},
+          onWaitResume: () => {
+            throw error;
+          },
+        },
+      ),
+    ).rejects.toBe(error);
+    expect(abortRun).toHaveBeenCalledWith("failed");
+    expect(failureEvents()).toEqual([failureReceipt("resume")]);
   });
 
   it("does not park when a newer run owns the chat", async () => {
@@ -136,6 +180,7 @@ describe("wait_for_user", () => {
     expect(setActiveWait).toHaveBeenCalledTimes(2);
     expect(abortRun).toHaveBeenCalledTimes(1);
     expect(abortRun).toHaveBeenCalledWith("timed_out");
+    expect(failureEvents()).toEqual([]);
   });
 
   it("aborts if preparation fails before the wait starts", async () => {
@@ -155,6 +200,7 @@ describe("wait_for_user", () => {
     expect(abortRun).toHaveBeenCalledTimes(1);
     expect(forToken).not.toHaveBeenCalled();
     expect(setActiveWait).toHaveBeenCalledTimes(2);
+    expect(failureEvents()).toEqual([failureReceipt("setup")]);
   });
 
   it("aborts if Trigger rejects while suspended", async () => {
@@ -164,6 +210,7 @@ describe("wait_for_user", () => {
     await expect(execute({}, { abortRun })).rejects.toBe(error);
     expect(abortRun).toHaveBeenCalledTimes(1);
     expect(setActiveWait).toHaveBeenCalledTimes(2);
+    expect(failureEvents()).toEqual([failureReceipt("original_wait")]);
   });
 
   it("aborts if authorization changed before resuming", async () => {
@@ -182,6 +229,7 @@ describe("wait_for_user", () => {
     ).rejects.toBe(error);
     expect(abortRun).toHaveBeenCalledTimes(1);
     expect(setActiveWait).toHaveBeenCalledTimes(2);
+    expect(failureEvents()).toEqual([failureReceipt("revalidation")]);
   });
 
   it("recovers a failed release so the same run can ask another question", async () => {
@@ -221,16 +269,32 @@ describe("wait_for_user", () => {
     });
     expect(activeTool).toBeUndefined();
     expect(abortRun).not.toHaveBeenCalled();
+    expect(failureEvents()).toEqual([]);
   });
 
-  it.each([false, true])(
-    "aborts on persistent release failure without masking an existing error (%s)",
-    async (alreadyFailed) => {
+  // A release that fails after another outcome is secondary: only the first
+  // failure is attributed, and a timeout is not a failure.
+  it.each<[string, string[]]>([
+    ["a reply", ["release"]],
+    ["a failed wait", ["original_wait"]],
+    ["a timeout", []],
+    ["a mismatched reply", ["invalid_reply"]],
+  ])(
+    "aborts on persistent release failure after %s without masking an existing error",
+    async (outcome, stages) => {
+      const alreadyFailed = outcome === "a failed wait";
       jest.useFakeTimers();
       try {
         const abortRun = jest.fn();
         const originalError = new Error("waitpoint unavailable");
         if (alreadyFailed) forToken.mockRejectedValue(originalError);
+        if (outcome === "a timeout")
+          forToken.mockResolvedValue({ ok: false, error: originalError });
+        if (outcome === "a mismatched reply")
+          forToken.mockResolvedValue({
+            ok: true,
+            output: { ...contextToIdentity("another-tool"), text: "Option A" },
+          });
         setActiveWait
           .mockResolvedValueOnce("acquired")
           .mockRejectedValue(new Error("database unavailable"));
@@ -244,10 +308,55 @@ describe("wait_for_user", () => {
         await expectation;
         expect(abortRun).toHaveBeenCalled();
         const releases = setActiveWait.mock.calls.slice(1);
-        expect(releases.length).toBeGreaterThan(1);
-        expect(releases.length).toBeLessThanOrEqual(3);
+        expect(releases).toHaveLength(3);
         for (const [identity] of releases)
           expect(identity).toEqual(contextToIdentity("tool-1"));
+        expect(failureEvents()).toEqual(stages.map(failureReceipt));
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  it.each(["a failed wait", "a mismatched reply", "a failed release"])(
+    "keeps the outcome, abort and slot release when recording %s throws",
+    async (failure) => {
+      jest.useFakeTimers();
+      try {
+        captureEvent.mockImplementation((name: unknown) => {
+          if (name === FAILURE_EVENT) throw new Error("analytics unavailable");
+        });
+        const abortRun = jest.fn();
+        const error = new Error("waitpoint unavailable");
+        if (failure === "a failed wait") forToken.mockRejectedValue(error);
+        if (failure === "a mismatched reply")
+          forToken.mockResolvedValue({
+            ok: true,
+            output: { ...contextToIdentity("another-tool"), text: "Option A" },
+          });
+        if (failure === "a failed release")
+          setActiveWait
+            .mockResolvedValueOnce("acquired")
+            .mockRejectedValue(new Error("database unavailable"));
+        const result = execute({}, { abortRun });
+        const expectation =
+          failure === "a failed wait"
+            ? expect(result).rejects.toBe(error)
+            : failure === "a mismatched reply"
+              ? expect(result).resolves.toEqual({
+                  success: false,
+                  error: "The reply did not match this Agent wait.",
+                })
+              : expect(result).rejects.toThrow(
+                  "Could not release the Agent reply wait",
+                );
+        await jest.runAllTimersAsync();
+        await expectation;
+        expect(failureEvents()).toHaveLength(1);
+        expect(abortRun.mock.calls).toEqual([["failed"]]);
+        expect(setActiveWait).toHaveBeenLastCalledWith(
+          contextToIdentity("tool-1"),
+        );
       } finally {
         jest.useRealTimers();
       }
@@ -715,6 +824,7 @@ describe("wait_for_user product stop", () => {
     stop.abort(reason);
     rejectWait(new Error("waitpoint unavailable"));
     await expect(result).rejects.toBe(reason);
+    expect(failureEvents()).toEqual([]);
   });
 
   it("aborts its own in-flight completion once the original wait settles", async () => {
@@ -867,6 +977,7 @@ describe("wait_for_user product stop", () => {
         ? Number(phase === "acquiring the slot")
         : 2,
     );
+    expect(failureEvents()).toEqual([]);
   });
 
   it.each(["busy", "stale"])(
@@ -893,6 +1004,10 @@ describe("wait_for_user product stop", () => {
       const abortRun = jest.fn(() => stop.abort());
       await expect(execute({}, { signal: stop.signal, abortRun })).rejects.toBe(
         error,
+      );
+      // Only an acquired wait's failure aborts the run and is attributed.
+      expect(failureEvents()).toEqual(
+        phase === "the wait" ? [failureReceipt("original_wait")] : [],
       );
     },
   );
@@ -937,6 +1052,7 @@ describe("wait_for_user product stop", () => {
         Array(3).fill([contextToIdentity("tool-1")]),
       );
       expect(abortRun).not.toHaveBeenCalled();
+      expect(failureEvents()).toEqual([]);
     } finally {
       jest.useRealTimers();
     }
