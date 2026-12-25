@@ -4713,6 +4713,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         route: DesktopUploadExitRoute,
         http?: DesktopUploadHttp,
         responseBytesObserved?: boolean,
+        redirected?: boolean,
       ) => void,
     ): Promise<void> => {
       const { useBash, path, nativePath, escapePath, escapeValue } =
