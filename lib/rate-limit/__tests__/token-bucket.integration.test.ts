@@ -1479,6 +1479,7 @@ describe("token-bucket async functions", () => {
   describe("refundUsage", () => {
     it("atomically refunds bucket tokens with a stable idempotency marker", async () => {
       const { refundUsage } = getIsolatedModule();
+      mockEvalFn.mockResolvedValueOnce([1, 51_000, 1_000]);
 
       const result = await refundUsage(
         "user-123",
@@ -1538,6 +1539,7 @@ describe("token-bucket async functions", () => {
 
     it("reports a failed extra-usage refund without hiding the included refund", async () => {
       const { refundUsage } = getIsolatedModule();
+      mockEvalFn.mockResolvedValueOnce([1, 51_000, 1_000]);
       mockRefundToBalance.mockResolvedValueOnce({
         success: false,
         newBalanceDollars: 0,
@@ -1581,6 +1583,25 @@ describe("token-bucket async functions", () => {
       });
     });
 
+    it("reports only the points restored when the allocation caps a refund", async () => {
+      const { refundUsage } = getIsolatedModule();
+      mockEvalFn.mockResolvedValueOnce([1, 250_000, 400]);
+      const result = await refundUsage(
+        "user-123",
+        "pro",
+        1000,
+        0,
+        undefined,
+        "capped",
+        undefined,
+        held(1000),
+      );
+      expect(result).toMatchObject({
+        includedPointsRefunded: 400,
+        includedRefundFailed: false,
+      });
+    });
+
     it("cannot restore included points without a debit identity", async () => {
       const { refundUsage } = getIsolatedModule();
       const result = await refundUsage("user-123", "pro", 1000, 0);
@@ -1595,7 +1616,7 @@ describe("token-bucket async functions", () => {
         .mockImplementation(() => undefined);
       mockEvalFn
         .mockRejectedValueOnce(new Error("response lost after execution"))
-        .mockResolvedValueOnce([0, 51_000]);
+        .mockResolvedValueOnce([0, 51_000, 1_000]);
 
       await expect(
         refundUsage(

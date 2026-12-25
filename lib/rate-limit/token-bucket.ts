@@ -733,6 +733,8 @@ local targetRemaining = math.max(0, targetAllocation - consumed)
 local targetOffset = math.max(0, consumed - (targetAllocation - targetRemaining))
 local pointsRemoved = math.max(0, currentTokens - targetRemaining)
 
+-- A refund during a payment hold must not exceed the lowered allocation.
+redis.call("HDEL", key, "preHoldAllocation")
 if targetRefilledAt >= 0 then
   redis.call(
     "HSET",
@@ -801,12 +803,18 @@ end
 allocation = math.max(0, math.min(tierMax, allocation))
 local remaining = math.max(0, math.min(allocation, currentTokens))
 local cycleStartedAt = tonumber(redis.call("HGET", bucketKey, "cycleStartedAt")) or nowMs
+-- Refunds of usage from the already-paid cycle can still return its points up
+-- to this allocation. Another failed invoice must not lower it to the held balance.
+local preHoldAllocation = existingTransitionType == "payment_failed"
+  and tonumber(redis.call("HGET", bucketKey, "preHoldAllocation"))
+  or allocation
 
 redis.call(
   "HSET",
   bucketKey,
   "tokens", remaining,
   "cycleAllocation", remaining,
+  "preHoldAllocation", preHoldAllocation,
   "cycleTierMax", tierMax,
   "cycleStartedAt", cycleStartedAt,
   "refilledAt", nowMs,
@@ -1860,15 +1868,26 @@ local currentTokens = tonumber(redis.call("HGET", bucketKey, "tokens") or "0")
 if not ARGV[4] or redis.call("HGET", bucketKey, "debitCycleId") ~= ARGV[4] then
   return {2, currentTokens}
 end
-if redis.call("HEXISTS", bucketKey, refundField) == 1 then
-  return {0, currentTokens}
+local previouslyRestored = redis.call("HGET", bucketKey, refundField)
+if previouslyRestored then
+  return {0, currentTokens, tonumber(previouslyRestored)}
 end
 
 local cycleAllocation = tonumber(redis.call("HGET", bucketKey, "cycleAllocation"))
 local refundCap = cycleAllocation or defaultLimit
+-- A payment hold lowers the allocation to the remaining balance. The debit
+-- still belongs to the paid cycle, so its refund may raise that held balance.
+if redis.call("HGET", bucketKey, "billingTransitionType") == "payment_failed" then
+  local preHoldAllocation = tonumber(redis.call("HGET", bucketKey, "preHoldAllocation"))
+  refundCap = math.max(refundCap, preHoldAllocation or 0)
+end
 local nextTokens = math.min(currentTokens + pointsToRefund, refundCap)
-redis.call("HSET", bucketKey, "tokens", nextTokens, refundField, pointsToRefund)
-return {1, nextTokens}
+local restored = math.max(0, nextTokens - currentTokens)
+redis.call("HSET", bucketKey, "tokens", nextTokens, refundField, restored)
+if cycleAllocation and nextTokens > cycleAllocation then
+  redis.call("HSET", bucketKey, "cycleAllocation", nextTokens)
+end
+return {1, nextTokens, restored}
 `;
 
 const refundBucketTokens = async (
@@ -1889,12 +1908,15 @@ const refundBucketTokens = async (
   const monthlyKey = getMonthlyBucketKey(userId, subscription);
 
   try {
-    const [outcome] = await redis.eval<(string | number)[], [number, number]>(
+    const [outcome, , restored] = await redis.eval<
+      (string | number)[],
+      [number, number, number?]
+    >(
       REFUND_BUCKET_TOKENS_SCRIPT,
       [monthlyKey],
       [`usage-refund:${refundId}`, refundable, monthlyLimit, debit.cycleId],
     );
-    return outcome === 2 ? 0 : refundable;
+    return outcome === 2 ? 0 : (restored ?? 0);
   } catch (error) {
     console.error("Failed to refund bucket tokens:", error);
     return null;
