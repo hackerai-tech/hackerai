@@ -89,6 +89,7 @@ import {
   paymentRiskShadowEnabled,
 } from "@/lib/billing/payment-risk-shadow-intake";
 import { isAutoReloadShadowCandidate } from "@/lib/billing/payment-risk-shadow-rule";
+import { evaluateRenewalSwitchBilling } from "@/lib/billing/renewal-switch.server";
 
 const WEBHOOK_LOG_PREFIX = "[Subscription Webhook]";
 const WEBHOOK_LOG_CONTEXT = {
@@ -2275,6 +2276,67 @@ async function handleInvoicePaymentFailed(
     tier: resolved?.kind === "resolved" ? resolved.tier : undefined,
     price,
   });
+
+  if (
+    resolved?.kind === "resolved" &&
+    resolved.tier === "ultra" &&
+    subscription?.status === "past_due" &&
+    subscription.items.data.length === 1 &&
+    subscription.items.data[0].quantity === 1 &&
+    price?.recurring?.interval === "month" &&
+    price.recurring.interval_count === 1 &&
+    failureInvoice.billing_reason === "subscription_cycle" &&
+    failureInvoice.status === "open" &&
+    userIds.length === 1
+  ) {
+    const renewal = {
+      userId: userIds[0],
+      customerId,
+      subscriptionId,
+      invoiceId: failureInvoice.id,
+      firstFailedAt: firstFailureAt ?? eventOccurredAtMs,
+    };
+    // Optional: it must not delay, fail or retry the billing webhook. The next
+    // failed attempt tries again.
+    after(() => queueRenewalSwitchEmail(renewal));
+  }
+}
+
+async function queueRenewalSwitchEmail(renewal: {
+  userId: string;
+  customerId: string;
+  subscriptionId: string;
+  invoiceId: string;
+  firstFailedAt: number;
+}): Promise<void> {
+  const appUrl = process.env.NEXT_PUBLIC_BASE_URL;
+  if (!appUrl) return;
+  const logFields = {
+    userId: renewal.userId,
+    stripe_invoice_id: renewal.invoiceId,
+  };
+  try {
+    // Never email a choice that the billing notice would not offer.
+    const decision = await evaluateRenewalSwitchBilling({
+      userId: renewal.userId,
+      stripeCustomerId: renewal.customerId,
+    });
+    const result = decision.eligible
+      ? await getConvexClient().mutation(api.renewalSwitchEmails.enqueue, {
+          serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+          appUrl,
+          ...renewal,
+        })
+      : { queued: false, reason: decision.reason };
+    phLogger.info("renewal_switch_email_queued", {
+      ...logFields,
+      queued: result.queued,
+      reason: result.reason,
+    });
+  } catch (error) {
+    phLogger.warn("renewal_switch_email_queue_failed", { ...logFields, error });
+  }
+  await phLogger.flush();
 }
 
 function customerPaymentMethodChanged(

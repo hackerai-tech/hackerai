@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom";
 import type { ReactNode } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 
 let mockIsMobile = true;
@@ -20,6 +20,9 @@ jest.mock("next/dynamic", () => ({
   },
 }));
 jest.mock("../KeyboardShortcuts", () => ({ KeyboardShortcuts: () => null }));
+jest.mock("../RenewalSwitchDialog", () => ({
+  RenewalSwitchDialog: () => null,
+}));
 jest.mock("next/navigation", () => ({
   usePathname: () => mockPathname,
 }));
@@ -137,6 +140,25 @@ describe("ChatLayout responsive accessibility", () => {
     } finally {
       log.mockRestore();
     }
+  });
+
+  it("opens Account settings from a billing email link until they are closed", async () => {
+    window.history.replaceState(null, "", "/?utm_source=hackerai#billing");
+    mockDynamicProps.length = 0;
+    await act(async () => {
+      render(
+        <ChatLayout>
+          <main>Task content</main>
+        </ChatLayout>,
+      );
+    });
+    const settings = mockDynamicProps.find(
+      (props) => props.open === true && props.initialTab === "Account",
+    ) as { onOpenChange: (open: boolean) => void } | undefined;
+    expect(settings).toBeDefined();
+    act(() => settings!.onOpenChange(false));
+    expect(window.location.hash).toBe("");
+    expect(window.location.search).toBe("?utm_source=hackerai");
   });
 
   it("gives the mobile task sidebar dialog an accessible name", () => {

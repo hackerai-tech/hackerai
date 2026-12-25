@@ -19,6 +19,12 @@ describe("getAuthRedirectPath", () => {
     ).toBe("/#pricing");
   });
 
+  it("returns a signed-out billing email reader to billing settings", () => {
+    expect(
+      getAuthRedirectPath(new URL("https://hackerai.co/login?intent=billing")),
+    ).toBe("/#billing");
+  });
+
   it("preserves allowlisted plan and billing cadence for individual plans", () => {
     expect(
       getAuthRedirectPath(

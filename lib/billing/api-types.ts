@@ -67,6 +67,15 @@ export type SubscriptionCancellationStatus = {
   pause?: SubscriptionPauseStatusSummary;
   /** Present when a cheaper plan is scheduled for the next renewal. */
   pendingPlanChange?: SubscriptionPendingPlanChange;
+  /** Present when a failed Ultra renewal can be replaced by Pro+ today. */
+  renewalSwitch?: RenewalSwitchOffer;
+};
+
+/** Display only. The server rechecks eligibility before canceling anything. */
+export type RenewalSwitchOffer = {
+  targetPlan: "pro-plus-monthly-plan";
+  targetAmountDollars: number;
+  currency: string;
 };
 
 export type BillingPortalFlow = "payment_method";
@@ -170,8 +179,11 @@ export type RetentionOffers = {
   downgrade: RetentionDowngradeOffer;
 };
 
-export type DowngradeSubscriptionInput = {
-  cancellationReason: CancellationReasonInput;
+export type DowngradeSubscriptionInput = (
+  | { cancellationReason: CancellationReasonInput }
+  /** Accepted on a failed-renewal notice, which has no cancellation survey. */
+  | { renewalSwitchSurface: BillingRecoverySurface }
+) & {
   /** Opaque UUID of the offer impression being accepted. Analytics only. */
   offerImpressionId?: string;
   /**

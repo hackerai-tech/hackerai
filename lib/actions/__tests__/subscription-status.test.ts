@@ -29,6 +29,11 @@ jest.mock("@/app/api/stripe", () => ({
   },
 }));
 
+const mockEvaluateRenewalSwitch = jest.fn();
+jest.mock("@/lib/billing/renewal-switch.server", () => ({
+  evaluateRenewalSwitch: mockEvaluateRenewalSwitch,
+}));
+
 jest.mock("@/lib/actions/billing-context", () => ({
   getBillingStatusContext: mockGetBillingStatusContext,
 }));
@@ -604,6 +609,56 @@ describe("blocked-chat renewal recovery eligibility", () => {
       });
     },
   );
+  describe("Pro+ switch", () => {
+    const withPlan = (lookupKey: string) =>
+      mockListSubscriptions.mockResolvedValue({
+        data: [
+          {
+            ...subscription,
+            items: { data: [{ price: { lookup_key: lookupKey } }] },
+          },
+        ],
+      } as never);
+    const offer = {
+      targetPlan: "pro-plus-monthly-plan",
+      targetAmountDollars: 60,
+      currency: "usd",
+    };
+
+    it("is offered beside a failed Ultra renewal", async () => {
+      withPlan("ultra-monthly-plan");
+      mockEvaluateRenewalSwitch.mockResolvedValue({
+        eligible: true,
+        offer,
+      } as never);
+      const { default: getStatus } = await import("../subscription-status");
+      expect(await getStatus()).toMatchObject({ renewalSwitch: offer });
+      expect(mockEvaluateRenewalSwitch).toHaveBeenCalledWith({
+        userId: "user_test",
+        stripeCustomerId: "cus_test",
+      });
+    });
+
+    it("is not looked up for other plans", async () => {
+      withPlan("pro-plus-monthly-plan");
+      const { default: getStatus } = await import("../subscription-status");
+      expect(await getStatus()).not.toHaveProperty("renewalSwitch");
+      expect(mockEvaluateRenewalSwitch).not.toHaveBeenCalled();
+    });
+
+    it("never hides payment recovery when its lookup fails", async () => {
+      withPlan("ultra-monthly-plan");
+      mockEvaluateRenewalSwitch.mockRejectedValue(new Error("down") as never);
+      const { default: getStatus } = await import("../subscription-status");
+      const status = await getStatus();
+      expect(status).toMatchObject({
+        renewalPaymentRequired: true,
+        latestInvoiceId: "in_renewal",
+      });
+      expect(status).not.toHaveProperty("renewalSwitch");
+    });
+  });
+
   it("reports a safe decline category from the open invoice's latest payment attempt", async () => {
     mockListSubscriptions.mockResolvedValue({
       data: [

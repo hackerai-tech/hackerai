@@ -143,6 +143,9 @@ jest.mock("@/convex/_generated/api", () => ({
     checkoutRecovery: {
       enqueue: "checkoutRecovery.enqueue",
     },
+    renewalSwitchEmails: {
+      enqueue: "renewalSwitchEmails.enqueue",
+    },
     subscriptionPauses: {
       markPauseEffective: "subscriptionPauses.markPauseEffective",
       getActivePauseForUser: "subscriptionPauses.getActivePauseForUser",
@@ -160,6 +163,11 @@ jest.mock("@/lib/rate-limit", () => ({
   stashTierChangeBucketState: mockStashTierChangeBucketState,
   applyProratedTierChangeBucket: mockApplyProratedTierChangeBucket,
   clearOrgRemovedUsage: mockClearOrgRemovedUsage,
+}));
+
+const mockEvaluateRenewalSwitchBilling = jest.fn();
+jest.mock("@/lib/billing/renewal-switch.server", () => ({
+  evaluateRenewalSwitchBilling: mockEvaluateRenewalSwitchBilling,
 }));
 
 jest.mock("@/lib/posthog/server", () => ({
@@ -411,7 +419,9 @@ function mockInvoicePaymentFailedAnalytics({
   subscriptionStatus,
   eventCreated = 1_782_000_100,
   eventAttempt = 2,
+  lookupKey = "pro-plus-monthly-plan",
 }: {
+  lookupKey?: string;
   eventAttempt?: number;
   invoicePaymentIntent?:
     | ReturnType<typeof expandedInvoicePaymentIntent>
@@ -470,7 +480,7 @@ function mockInvoicePaymentFailedAnalytics({
           quantity: 1,
           price: {
             id: "price_pro_plus",
-            lookup_key: "pro-plus-monthly-plan",
+            lookup_key: lookupKey,
             recurring: { interval: "month", interval_count: 1 },
             product: {
               id: "prod_pro_plus",
@@ -4255,6 +4265,99 @@ describe("POST /api/subscription/webhook", () => {
     expect(console.warn).toHaveBeenCalledWith(
       '[Subscription Webhook] Subscription sub_hackerai_deleted missing price lookup_key, resolved tier "pro-plus" from product fallback',
     );
+  });
+
+  describe("Pro+ switch email for a failed Ultra renewal", () => {
+    const originalBaseUrl = process.env.NEXT_PUBLIC_BASE_URL;
+    beforeEach(() => {
+      process.env.NEXT_PUBLIC_BASE_URL = "https://hackerai.example";
+      mockEvaluateRenewalSwitchBilling.mockResolvedValue({
+        eligible: true,
+      } as never);
+    });
+    const deliver = async () => {
+      const { POST } = await import("../route");
+      const { after } = await import("next/server");
+      const callbacks = jest.mocked(after).mock;
+      const first = callbacks.results.length;
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      await Promise.all(callbacks.results.slice(first).map((r) => r.value));
+    };
+    afterEach(() => {
+      if (originalBaseUrl === undefined)
+        delete process.env.NEXT_PUBLIC_BASE_URL;
+      else process.env.NEXT_PUBLIC_BASE_URL = originalBaseUrl;
+    });
+    const failedRenewal = {
+      billingReason: "subscription_cycle",
+      subscriptionStatus: "past_due",
+      lookupKey: "ultra-monthly-plan",
+    };
+    const queued = () =>
+      mockConvexMutation.mock.calls.filter(
+        ([name]) => name === "renewalSwitchEmails.enqueue",
+      );
+
+    it("is timed from the first failure, not from the current retry", async () => {
+      mockInvoicePaymentFailedAnalytics(failedRenewal);
+      mockConvexMutation.mockImplementation((mutation) =>
+        Promise.resolve(
+          mutation === "involuntaryChurn.recordEvent"
+            ? { firstFailureAt: 1_781_000_000_000 }
+            : { alreadyProcessed: false, queued: true },
+        ),
+      );
+      await deliver();
+      expect(queued()).toEqual([
+        [
+          "renewalSwitchEmails.enqueue",
+          {
+            serviceKey: "service_key",
+            userId: "user_payment_failed",
+            customerId: "cus_payment_failed",
+            subscriptionId: "sub_payment_failed",
+            invoiceId: "in_payment_failed",
+            firstFailedAt: 1_781_000_000_000,
+            appUrl: "https://hackerai.example",
+          },
+        ],
+      ]);
+    });
+
+    it.each([
+      ["another plan", { lookupKey: "pro-plus-monthly-plan" }],
+      ["an upgrade charge", { billingReason: "subscription_update" }],
+      ["a renewal that has since been paid", { subscriptionStatus: "active" }],
+    ])("is not queued for %s", async (_label, overrides) => {
+      mockInvoicePaymentFailedAnalytics({ ...failedRenewal, ...overrides });
+      await deliver();
+      expect(queued()).toEqual([]);
+    });
+
+    it("is not queued when the billing notice would not offer the switch", async () => {
+      mockInvoicePaymentFailedAnalytics(failedRenewal);
+      mockEvaluateRenewalSwitchBilling.mockResolvedValue({
+        eligible: false,
+        reason: "previous_renewal_needs_review",
+      } as never);
+      await deliver();
+      expect(mockEvaluateRenewalSwitchBilling).toHaveBeenCalledWith({
+        userId: "user_payment_failed",
+        stripeCustomerId: "cus_payment_failed",
+      });
+      expect(queued()).toEqual([]);
+    });
+
+    it("cannot fail the billing webhook", async () => {
+      mockInvoicePaymentFailedAnalytics(failedRenewal);
+      mockConvexMutation.mockImplementation((mutation) =>
+        mutation === "renewalSwitchEmails.enqueue"
+          ? Promise.reject(new Error("down"))
+          : Promise.resolve({ alreadyProcessed: false }),
+      );
+      await deliver();
+      expect(queued()).toHaveLength(1);
+    });
   });
 
   it("captures classified billing failure analytics for subscription invoice failures", async () => {

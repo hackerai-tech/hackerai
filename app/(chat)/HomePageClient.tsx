@@ -94,6 +94,8 @@ const UnauthenticatedContent = () => {
         navigateToAuth("/signup?intent=pricing", {
           preferSignInForReturningUser: true,
         });
+      } else if (window.location.hash === "#billing") {
+        navigateToAuth("/login?intent=billing");
       } else if (window.location.hash === "#team-pricing-seat-selection") {
         // Keep Team buyers on seat selection after sign-in.
         const billing =

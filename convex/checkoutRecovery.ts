@@ -1,7 +1,13 @@
-import { v, type Infer } from "convex/values";
+import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
-import type { QueryCtx } from "./_generated/server";
+import {
+  isAccountBeingDeleted,
+  lifecycleEmailBlocker,
+  lifecycleEmailBlockerValidator,
+  lifecycleEmailOptOut,
+  randomUnsubscribeToken,
+} from "./lib/lifecycleEmail";
 import {
   internalMutation,
   internalQuery,
@@ -59,64 +65,6 @@ function holdsWindow(row: Doc<"checkout_recovery_emails">, now: number) {
   }
 }
 
-const optOutValidator = v.union(
-  v.literal("unsubscribed"),
-  v.literal("consent_declined"),
-);
-
-/**
- * A decline outlives the reminder cooldown. A later checkout with opt_in
- * or no recorded preference does not reset it.
- */
-async function reminderOptOut(
-  ctx: Pick<QueryCtx, "db">,
-  userId: string,
-): Promise<Infer<typeof optOutValidator> | undefined> {
-  const unsubscribed = await ctx.db
-    .query("email_opt_outs")
-    .withIndex("by_user_and_kind", (q) =>
-      q.eq("user_id", userId).eq("kind", "lifecycle"),
-    )
-    .first();
-  if (unsubscribed) return "unsubscribed";
-  const declined = await ctx.db
-    .query("checkout_recovery_emails")
-    .withIndex("by_user_and_promotions_consent", (q) =>
-      q.eq("user_id", userId).eq("promotions_consent", "opt_out"),
-    )
-    .first();
-  return declined ? "consent_declined" : undefined;
-}
-
-// Any active suspension, including a billing hold, blocks upgrade reminders.
-async function isSuspended(ctx: Pick<QueryCtx, "db">, userId: string) {
-  return (
-    (await ctx.db
-      .query("user_suspensions")
-      .withIndex("by_user_and_status", (q) =>
-        q.eq("user_id", userId).eq("status", "active"),
-      )
-      .first()) !== null
-  );
-}
-
-async function isBeingDeleted(ctx: Pick<QueryCtx, "db">, userId: string) {
-  return (
-    (await ctx.db
-      .query("user_deletion_fences")
-      .withIndex("by_user_id", (q) => q.eq("user_id", userId))
-      .first()) !== null
-  );
-}
-
-function randomToken(): string {
-  const bytes = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(
-    "",
-  );
-}
-
 export const enqueue = mutation({
   args: {
     serviceKey: v.string(),
@@ -158,7 +106,7 @@ export const enqueue = mutation({
     if (!declined && !notifyMailConfigured())
       return { queued: false, reason: "not_configured" };
     // A delayed webhook must not recreate rows for a deleted account.
-    if (await isBeingDeleted(ctx, args.userId))
+    if (await isAccountBeingDeleted(ctx, args.userId))
       return { queued: false, reason: "account_deleted" };
 
     const sessionRows = await ctx.db
@@ -193,7 +141,7 @@ export const enqueue = mutation({
 
     let skipReason: string | undefined = declined
       ? "consent_declined"
-      : await reminderOptOut(ctx, args.userId);
+      : await lifecycleEmailOptOut(ctx, args.userId);
     if (!skipReason) {
       const recent = await ctx.db
         .query("checkout_recovery_emails")
@@ -213,7 +161,7 @@ export const enqueue = mutation({
       stripe_customer_id: args.customerId,
       requested_plan: args.requestedPlan,
       app_url: args.appUrl,
-      unsubscribe_token: randomToken(),
+      unsubscribe_token: randomUnsubscribeToken(),
       promotions_consent: args.promotionsConsent,
       ...(earlyAuth
         ? {
@@ -278,11 +226,8 @@ export const claim = internalMutation({
     if (Date.now() > sendBy) return cancel("stale");
     // The user may unsubscribe, decline promotions on another checkout, be
     // suspended or start account deletion while a retry waits.
-    const optOut = await reminderOptOut(ctx, row.user_id);
-    if (optOut) return cancel(optOut);
-    if (await isSuspended(ctx, row.user_id)) return cancel("account_suspended");
-    if (await isBeingDeleted(ctx, row.user_id))
-      return cancel("account_deleted");
+    const blocker = await lifecycleEmailBlocker(ctx, row.user_id);
+    if (blocker) return cancel(blocker);
 
     const attempt = row.attempts + 1;
     await ctx.db.patch(recoveryId, {
@@ -324,19 +269,8 @@ export const claim = internalMutation({
  */
 export const sendBlocker = internalQuery({
   args: { userId: v.string() },
-  returns: v.union(
-    v.null(),
-    optOutValidator,
-    v.literal("account_suspended"),
-    v.literal("account_deleted"),
-  ),
-  handler: async (ctx, { userId }) => {
-    const optOut = await reminderOptOut(ctx, userId);
-    if (optOut) return optOut;
-    if (await isSuspended(ctx, userId)) return "account_suspended";
-    if (await isBeingDeleted(ctx, userId)) return "account_deleted";
-    return null;
-  },
+  returns: v.union(v.null(), lifecycleEmailBlockerValidator),
+  handler: (ctx, { userId }) => lifecycleEmailBlocker(ctx, userId),
 });
 
 export const finish = internalMutation({
@@ -402,19 +336,26 @@ export const expireClaim = internalMutation({
   },
 });
 
-/** Called by the unsubscribe route with the token from the email link. */
+/** Called by the unsubscribe route with the token from any lifecycle email. */
 export const unsubscribe = mutation({
   args: { serviceKey: v.string(), token: v.string() },
   returns: v.object({ unsubscribed: v.boolean() }),
   handler: async (ctx, { serviceKey, token }) => {
     validateServiceKey(serviceKey);
     if (!/^[0-9a-f]{64}$/.test(token)) return { unsubscribed: false };
-    const row = await ctx.db
-      .query("checkout_recovery_emails")
-      .withIndex("by_unsubscribe_token", (q) =>
-        q.eq("unsubscribe_token", token),
-      )
-      .first();
+    const row =
+      (await ctx.db
+        .query("checkout_recovery_emails")
+        .withIndex("by_unsubscribe_token", (q) =>
+          q.eq("unsubscribe_token", token),
+        )
+        .first()) ??
+      (await ctx.db
+        .query("renewal_switch_emails")
+        .withIndex("by_unsubscribe_token", (q) =>
+          q.eq("unsubscribe_token", token),
+        )
+        .first());
     if (!row) return { unsubscribed: false };
     const existing = await ctx.db
       .query("email_opt_outs")

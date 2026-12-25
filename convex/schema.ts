@@ -2045,6 +2045,34 @@ export default defineSchema({
     .index("by_unsubscribe_token", ["unsubscribe_token"])
     .index("by_user_and_promotions_consent", ["user_id", "promotions_consent"]),
 
+  // One email per failed monthly Ultra renewal, offering Pro+ instead.
+  renewal_switch_emails: defineTable({
+    user_id: v.string(),
+    stripe_customer_id: v.string(),
+    stripe_subscription_id: v.string(),
+    stripe_invoice_id: v.string(),
+    app_url: v.string(),
+    unsubscribe_token: v.string(),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("sending"),
+      v.literal("sent"),
+      v.literal("failed"),
+      v.literal("uncertain"),
+      v.literal("canceled"),
+    ),
+    attempts: v.number(),
+    error: v.optional(v.string()),
+    // Planned delivery. The email is stale a day later.
+    send_at: v.number(),
+    created_at: v.number(),
+    updated_at: v.number(),
+    sent_at: v.optional(v.number()),
+  })
+    .index("by_invoice", ["stripe_invoice_id"])
+    .index("by_user_and_created", ["user_id", "created_at"])
+    .index("by_unsubscribe_token", ["unsubscribe_token"]),
+
   // Users who unsubscribed from lifecycle email such as checkout reminders.
   email_opt_outs: defineTable({
     user_id: v.string(),

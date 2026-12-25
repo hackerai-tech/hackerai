@@ -30,6 +30,7 @@ import { KeyboardShortcuts } from "./KeyboardShortcuts";
 import { hasOpenShortcutOverlay } from "@/lib/keyboard-shortcuts";
 import { ConvexErrorBoundary } from "./ConvexErrorBoundary";
 import { AgentInputNotifications } from "./AgentInputNotifications";
+import { RenewalSwitchDialog } from "./RenewalSwitchDialog";
 import { getRouteChatIdFromPathname } from "./chat-route";
 import {
   loadSettingsDialog,
@@ -145,6 +146,27 @@ function ChatLayoutContent({
     () => onOpenSettingsDialog(handleOpenSettings),
     [handleOpenSettings],
   );
+
+  // Billing emails link here; Account settings shows every way to fix payment.
+  useEffect(() => {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || window.location.hash !== "#billing") return;
+      handleOpenSettings("Account");
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [handleOpenSettings]);
+
+  // Cleared on close: the router restores the hash if it goes during hydration,
+  // and a reload would then open Settings again.
+  const handleSettingsOpenChange = (open: boolean) => {
+    setSettingsDialogOpen(open);
+    if (open || window.location.hash !== "#billing") return;
+    const { pathname, search } = window.location;
+    window.history.replaceState(null, "", `${pathname}${search}`);
+  };
 
   useEffect(() => {
     const handleHashChange = () => {
@@ -402,10 +424,11 @@ function ChatLayoutContent({
           {hasOpenedSettingsDialog && (
             <SettingsDialog
               open={settingsDialogOpen}
-              onOpenChange={setSettingsDialogOpen}
+              onOpenChange={handleSettingsOpenChange}
               initialTab={settingsDialogTab}
             />
           )}
+          <RenewalSwitchDialog />
         </div>
       </ChatLayoutListsProvider>
     </PersistentChatHostContext.Provider>

@@ -4,6 +4,7 @@ import { render, screen, waitFor, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { BillingRecoveryPanel } from "../BillingRecoveryPanel";
 import type { SubscriptionCancellationStatus } from "@/lib/billing/api-types";
+import { onOpenRenewalSwitch } from "@/lib/billing/renewal-switch-dialog";
 
 const mockInvoice = jest.fn();
 const mockPortal = jest.fn();
@@ -118,6 +119,89 @@ describe("BillingRecoveryPanel", () => {
     await waitFor(() => expect(window.location.hash).toBe("#invoice"));
     expect(mockInvoice).toHaveBeenCalledWith();
     expect(mockPortal).not.toHaveBeenCalled();
+  });
+
+  describe("Pro+ switch for a failed Ultra renewal", () => {
+    const status: SubscriptionCancellationStatus = {
+      ...overdue,
+      renewalInvoiceAmountRemaining: 20_000,
+      renewalSwitch: {
+        targetPlan: "pro-plus-monthly-plan",
+        targetAmountDollars: 60,
+        currency: "usd",
+      },
+    };
+    const drawVariant = (
+      variant: "compact" | "full",
+      props: Partial<ComponentProps<typeof BillingRecoveryPanel>> = {},
+    ) =>
+      render(
+        <BillingRecoveryPanel
+          status={status}
+          subscription="ultra"
+          surface="chat_notice"
+          variant={variant}
+          onCheck={async () => status}
+          {...props}
+        />,
+      );
+
+    it.each([
+      ["compact", "Or switch to Pro+ for $60/month"],
+      ["full", "Switch to Pro+"],
+    ] as const)(
+      "opens the switch from the %s notice with the unpaid balance",
+      async (variant, name) => {
+        const opened = jest.fn();
+        const stop = onOpenRenewalSwitch(opened);
+        drawVariant(variant);
+        await userEvent.click(screen.getByRole("button", { name }));
+        stop();
+        expect(opened).toHaveBeenCalledWith(
+          expect.objectContaining({
+            offer: status.renewalSwitch,
+            surface: "chat_notice",
+            renewalAmount: "$200.00",
+          }),
+        );
+      },
+    );
+
+    it("cannot cancel Ultra while chat work is in flight", () => {
+      drawVariant("compact", { actionDisabled: true });
+      expect(
+        screen.getByRole("button", { name: /switch to Pro\+/ }),
+      ).toBeDisabled();
+    });
+
+    it("counts one offer, only when it was on screen", () => {
+      const offered = () =>
+        mockPostHogCapture.mock.calls.filter(
+          ([event]) => event === "renewal_switch_offered",
+        );
+      identifyAnalyticsOwner("user_1");
+      const view = render(
+        <BillingRecoveryPanel
+          status={overdue}
+          subscription="ultra"
+          surface="chat_notice"
+          variant="compact"
+          onCheck={async () => overdue}
+        />,
+      );
+      expect(offered()).toHaveLength(0);
+      for (let i = 0; i < 2; i += 1)
+        view.rerender(
+          <BillingRecoveryPanel
+            status={{ ...status }}
+            subscription="ultra"
+            surface="chat_notice"
+            variant="compact"
+            onCheck={async () => overdue}
+          />,
+        );
+      expect(offered()).toHaveLength(1);
+    });
   });
 
   it("opens card update directly and returns to the same chat", async () => {

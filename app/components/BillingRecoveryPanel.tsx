@@ -29,6 +29,8 @@ import {
   PAID_FUNNEL_EVENTS,
   paidFunnelProperties,
 } from "@/lib/analytics/paid-funnel";
+import { formatPlanPrice } from "@/lib/billing/plan-price";
+import { openRenewalSwitch } from "@/lib/billing/renewal-switch-dialog";
 import { reloadWithEntitlementRefresh } from "@/lib/auth/entitlement-refresh-navigation";
 import recoverCanceledRenewal from "@/lib/actions/recover-canceled-renewal";
 import type { SubscriptionTier } from "@/types";
@@ -39,6 +41,7 @@ import type { SubscriptionTier } from "@/types";
  * the authoritative status check after return.
  */
 export const BILLING_RECOVERY_HANDOFF_EVENT = "billing_recovery_handoff";
+const RENEWAL_SWITCH_OFFERED_EVENT = "renewal_switch_offered";
 
 type Props = {
   status: SubscriptionCancellationStatus;
@@ -140,6 +143,9 @@ export function BillingRecoveryPanel({
   const recovery = !review && status.renewalPaymentRequired === true;
   const compact = variant === "compact";
   const visible = compact ? recovery && overdue : overdue || review;
+  // The server checks eligibility; it is only shown beside a payable renewal.
+  const renewalSwitch = recovery && overdue ? status.renewalSwitch : undefined;
+  const renewalSwitchOffered = renewalSwitch !== undefined;
 
   useEffect(() => {
     if (
@@ -191,6 +197,42 @@ export function BillingRecoveryPanel({
     subscription,
     surface,
   ]);
+
+  // The offer can appear after the panel, so it has its own exposure.
+  useEffect(() => {
+    if (
+      !renewalSwitchOffered ||
+      !analyticsOwner ||
+      (scopeKey && !scopeKey.startsWith(`${analyticsOwner}:`))
+    )
+      return;
+    const encounter = JSON.stringify([
+      RENEWAL_SWITCH_OFFERED_EVENT,
+      analyticsOwner,
+      surface,
+      status.latestInvoiceId ?? null,
+    ]);
+    if (emittedImpressions.current.has(encounter)) return;
+    emittedImpressions.current.add(encounter);
+    captureRecoveryEvent(
+      RENEWAL_SWITCH_OFFERED_EVENT,
+      {
+        surface,
+        from_tier: "ultra",
+        to_tier: "pro-plus",
+        ...(status.latestInvoiceId && {
+          stripe_invoice_id: status.latestInvoiceId,
+        }),
+      },
+      encounter,
+    );
+  }, [
+    analyticsOwner,
+    renewalSwitchOffered,
+    scopeKey,
+    status.latestInvoiceId,
+    surface,
+  ]);
   /** False once unmounted or the account/organization changed since start. */
   const isCurrent = (startedScope: string | null | undefined) =>
     mounted.current && currentScope.current === startedScope;
@@ -228,6 +270,19 @@ export function BillingRecoveryPanel({
               : 100),
         )
       : null;
+
+  const switchPrice =
+    renewalSwitch &&
+    formatPlanPrice(renewalSwitch.targetAmountDollars, renewalSwitch.currency);
+  const openSwitch = () => {
+    if (!renewalSwitch) return;
+    openRenewalSwitch({
+      offer: renewalSwitch,
+      surface,
+      renewalAmount: amount,
+      onChanged: onCheck,
+    });
+  };
 
   const open = async (action: "invoice" | "card") => {
     if (opening || checking || recovering || actionDisabled) return;
@@ -483,8 +538,8 @@ export function BillingRecoveryPanel({
           aria-hidden="true"
           className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 sm:mt-0 dark:text-amber-400"
         />
-        <div className="flex min-w-0 flex-1 flex-col items-start gap-2 sm:flex-row sm:items-center sm:gap-2.5">
-          <p className="flex min-w-0 flex-1 flex-wrap gap-x-1 leading-5">
+        <div className="grid min-w-0 flex-1 justify-items-start gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center sm:gap-x-2.5 sm:gap-y-0">
+          <p className="flex min-w-0 flex-wrap gap-x-1 leading-5">
             <span className="text-foreground">{title}</span>
             {message ? (
               <span role="status" className="text-foreground">
@@ -504,7 +559,7 @@ export function BillingRecoveryPanel({
               </span>
             )}
           </p>
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5 sm:row-span-2">
             <Button
               size="sm"
               className="h-8 shrink-0 px-3.5 text-[13px] sm:h-7 sm:px-3 sm:text-xs"
@@ -527,6 +582,17 @@ export function BillingRecoveryPanel({
               </Button>
             )}
           </div>
+          {renewalSwitch && (
+            <button
+              type="button"
+              disabled={!!opening || actionDisabled}
+              title={busyTitle}
+              onClick={openSwitch}
+              className="-my-1 cursor-pointer rounded-sm py-1 text-left leading-5 text-muted-foreground underline underline-offset-3 transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50 sm:-mb-1 sm:mt-0 sm:pt-0"
+            >
+              {`Or switch to Pro+ for ${switchPrice}/month`}
+            </button>
+          )}
         </div>
         {onDismiss && (
           <button
@@ -656,6 +722,21 @@ export function BillingRecoveryPanel({
           Access returns after payment succeeds. Updating your card may trigger
           a retry of this renewal.
         </p>
+      )}
+      {renewalSwitch && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-t border-amber-500/20 pt-4">
+          <p className="min-w-0 flex-1 basis-60 text-muted-foreground">
+            {`Or switch to Pro+ for ${switchPrice}/month. This cancels the unpaid Ultra renewal.`}
+          </p>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!!opening || checking || recovering}
+            onClick={openSwitch}
+          >
+            Switch to Pro+
+          </Button>
+        </div>
       )}
       {message && (
         <p role="status" className="mt-3 text-sm text-foreground">

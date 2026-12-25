@@ -3,6 +3,7 @@ import { NextResponse, after } from "next/server";
 
 import downgradeSubscription from "@/lib/actions/downgrade-subscription";
 import { billingRouteErrorResponse } from "@/lib/billing/api-response";
+import { isRenewalSwitchSurface } from "@/lib/billing/renewal-switch";
 import { phLogger } from "@/lib/posthog/server";
 import { rejectUnsafeRequest } from "@/lib/security/same-origin-request";
 
@@ -19,7 +20,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function parseDowngradeSubscriptionInput(
   body: unknown,
 ): DowngradeSubscriptionRouteInput | Error {
-  if (!isRecord(body) || !isRecord(body.cancellationReason)) {
+  if (!isRecord(body)) {
+    return new Error("Please select the main cancellation reason");
+  }
+  if (isRenewalSwitchSurface(body.renewalSwitchSurface)) {
+    return {
+      renewalSwitchSurface: body.renewalSwitchSurface,
+      offerTiming: body.offerTiming,
+    };
+  }
+  if (!isRecord(body.cancellationReason)) {
     return new Error("Please select the main cancellation reason");
   }
 
