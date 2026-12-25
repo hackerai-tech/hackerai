@@ -21,6 +21,7 @@ import {
   isCloudSandbox,
 } from "./utils/sandbox-types";
 import { SandboxNotRunningError } from "./utils/e2b-errors";
+import { CloudAcquisitionBudgetExhaustedError } from "./utils/cloud-acquisition-budget";
 import { waitForForegroundCommands } from "./utils/foreground-commands";
 import {
   SandboxFileNotFoundError,
@@ -38,6 +39,23 @@ import {
   createGetTerminalFilesToolSchema,
   getTerminalFilesTool,
 } from "./schemas";
+
+/** Cloud state after a spent budget, read only from the budget's typed error. */
+const getCloudAvailabilityState = (
+  error: unknown,
+): "cooldown" | "disabled" | undefined => {
+  try {
+    if (!(error instanceof CloudAcquisitionBudgetExhaustedError))
+      return undefined;
+    const { retryAfterMs, disabledReason } = error;
+    if (disabledReason === undefined)
+      return Number.isFinite(retryAfterMs) ? "cooldown" : undefined;
+    return retryAfterMs === undefined ? "disabled" : undefined;
+  } catch {
+    // An unreadable optional detail must not suppress the setup warning.
+    return undefined;
+  }
+};
 
 export const createGetTerminalFiles = (context: ToolContext) => {
   const { sandboxManager, backgroundProcessTracker } = context;
@@ -616,6 +634,10 @@ export const createGetTerminalFiles = (context: ToolContext) => {
         };
       } catch (error) {
         if (setupStage !== null) {
+          const cloudAvailabilityState =
+            setupStage === "initial_acquisition"
+              ? getCloudAvailabilityState(error)
+              : undefined;
           try {
             // Record the interrupted step, not a guessed cause. Errors and file
             // paths can contain private content; cancellation is presence only.
@@ -625,6 +647,9 @@ export const createGetTerminalFiles = (context: ToolContext) => {
               chat_id: context.chatId.slice(0, 128),
               trigger_run_id: context.triggerRunId?.slice(0, 128) ?? null,
               requested_file_count: files.length,
+              ...(cloudAvailabilityState && {
+                cloud_availability_state: cloudAvailabilityState,
+              }),
             });
           } catch {
             // Diagnostics must preserve the original failed-batch result.
