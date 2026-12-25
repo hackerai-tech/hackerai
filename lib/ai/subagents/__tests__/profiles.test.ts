@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@jest/globals";
 
+import { createRunTerminalCmdToolSchema } from "@/lib/ai/tools/schemas";
 import {
   getSubagentProfileDefinition,
   resolveSubagentAllowedToolNames,
@@ -59,7 +60,6 @@ describe("subagent profiles", () => {
       "run_terminal_cmd",
       "browser_handoff",
       "interact_terminal_session",
-      "get_terminal_files",
       "file",
       "file_edit",
       "file_write",
@@ -70,6 +70,22 @@ describe("subagent profiles", () => {
       "report_to_parent",
       "update_work_ledger",
     ]);
+  });
+  // A child's get_terminal_files call reported success, but nothing passed the
+  // file on to the parent or the chat.
+  it("hands a child's files to the parent instead of claiming delivery", () => {
+    const profile = getSubagentProfileDefinition("general");
+    const instructions = [
+      profile.buildSystemPrompt({ objective: "Write a report" }),
+      profile.buildPrompt({ objective: "Write a report" }, []),
+      createRunTerminalCmdToolSchema().description,
+    ].join("\n");
+
+    expect(profile.allowedToolNames).not.toContain("get_terminal_files");
+    expect(instructions).not.toContain("get_terminal_files");
+    expect(instructions).toContain(
+      "You can't send files to the user. List deliverable paths in artifacts",
+    );
   });
   it("defines a generic security task with fixed tools and assigned skills", () => {
     const profile = getSubagentProfileDefinition("security_task");

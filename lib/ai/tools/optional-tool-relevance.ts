@@ -41,9 +41,6 @@ const FINDING_WORKFLOW_TOOL_NAMES = new Set([
 const FINDING_WORKFLOW_PROMPT_PATTERN =
   /\b(?:re-?test(?:s|ed|ing)?|start_finding_retest|get_finding_retests|complete_finding_retest|variant\s+hunt(?:s|ing)?|sibling\s+surface(?:s)?|start_finding_hunt|get_finding_hunts|record_finding_hunt_candidate|complete_finding_hunt|hunt\s+for\s+(?:variants?|similar)|similar\s+issue(?:s)?|verify\s+(?:the\s+|this\s+)?(?:fix|patch|remediation|finding)|still\s+vulnerable|saved\s+finding(?:s)?|finding_id|get_report)\b/i;
 
-const SCHEDULE_PROMPT_PATTERN =
-  /\b(?:schedul(?:e[sdr]?|ing)|manage_schedules|recurring|cron|periodic(?:ally)?|every\s+(?:\d+\s*)?(?:hour|hours|hr|hrs|day|days|week|weeks|month|months|morning|night|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|daily|weekly|hourly|remind(?:er|ers)?|re-?run\s+(?:later|tomorrow|automatically)|automate\s+(?:this\s+)?(?:scan|check|report))\b/i;
-
 function extractUserText(message: MessageLike): string[] {
   if (message.role !== "user") return [];
   const texts: string[] = [];
@@ -123,26 +120,5 @@ export function shouldExposeFindingWorkflowTools(
     extractUserText(message).some((text) =>
       FINDING_WORKFLOW_PROMPT_PATTERN.test(text),
     ),
-  );
-}
-
-/**
- * Expose `manage_schedules` only when the chat already used schedules or a user
- * prompt mentions scheduling, recurring runs, or reminders.
- */
-export function shouldExposeScheduleTools(
-  messages: readonly MessageLike[],
-): boolean {
-  if (
-    hasToolInvocation(
-      messages,
-      new Set(["tool-manage_schedules"]),
-      new Set(["manage_schedules"]),
-    )
-  ) {
-    return true;
-  }
-  return messages.some((message) =>
-    extractUserText(message).some((text) => SCHEDULE_PROMPT_PATTERN.test(text)),
   );
 }

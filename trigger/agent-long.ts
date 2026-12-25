@@ -6,10 +6,7 @@ import {
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import { clearFinishedAgentRun } from "@/lib/api/agent-run-cleanup";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
-import {
-  shouldExposeFindingWorkflowTools,
-  shouldExposeScheduleTools,
-} from "@/lib/ai/tools/optional-tool-relevance";
+import { shouldExposeFindingWorkflowTools } from "@/lib/ai/tools/optional-tool-relevance";
 import { SavedLoginRun } from "@/lib/saved-logins/runtime";
 import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
 import {
@@ -2644,9 +2641,7 @@ export const agentLongTask = task({
         isFindingBountyReportEnabled(userId);
       const projectFindingsAssignment =
         isFindingProjectOccurrencesEnabled(userId);
-      const scheduleToolsEnabled =
-        canUseSchedules(subscription) &&
-        shouldExposeScheduleTools(processedMessages);
+      const scheduleToolsEnabled = canUseSchedules(subscription);
       const notesEnabled = userCustomization?.include_notes ?? true;
       // Evaluated once per task run and shared by the tools and recall.
       const notesRecallAssignment = notesEnabled

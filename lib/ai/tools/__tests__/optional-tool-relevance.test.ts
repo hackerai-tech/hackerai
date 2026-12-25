@@ -1,8 +1,5 @@
 import { describe, expect, it } from "@jest/globals";
-import {
-  shouldExposeFindingWorkflowTools,
-  shouldExposeScheduleTools,
-} from "../optional-tool-relevance";
+import { shouldExposeFindingWorkflowTools } from "../optional-tool-relevance";
 
 describe("optional tool relevance", () => {
   it("omits finding retest/hunt tools on fresh chats without findings or workflow intent", () => {
@@ -47,46 +44,6 @@ describe("optional tool relevance", () => {
     expect(
       shouldExposeFindingWorkflowTools([
         { role: "user", parts: [{ type: "text", text }] },
-      ]),
-    ).toBe(true);
-  });
-
-  it("omits schedule tools on ordinary pentest prompts", () => {
-    expect(
-      shouldExposeScheduleTools([
-        {
-          role: "user",
-          parts: [{ type: "text", text: "Run ffuf against staging.example" }],
-        },
-      ]),
-    ).toBe(false);
-  });
-
-  it.each([
-    "Schedule a daily scan of staging.example.test",
-    "Set up a recurring weekly findings report",
-    "Remind me to retest this next Monday",
-    "Run this check every 12 hours",
-    "Set up scheduling for this scan",
-  ])("exposes schedule tools for prompt: %s", (text) => {
-    expect(
-      shouldExposeScheduleTools([
-        { role: "user", parts: [{ type: "text", text }] },
-      ]),
-    ).toBe(true);
-  });
-
-  it("exposes schedule tools when a chat already invoked manage_schedules", () => {
-    expect(
-      shouldExposeScheduleTools([
-        {
-          role: "assistant",
-          parts: [{ type: "tool-manage_schedules" }],
-        },
-        {
-          role: "user",
-          parts: [{ type: "text", text: "Pause it" }],
-        },
       ]),
     ).toBe(true);
   });

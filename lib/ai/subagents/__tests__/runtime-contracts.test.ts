@@ -385,7 +385,7 @@ describe("security validation subagent runtime contracts", () => {
     expect(convex).toContain("handleMatches.length === 1");
     expect(convex).toContain("consumePendingMessagesForBackend");
     expect(child).toContain("consumePendingSubagentMessages");
-    expect(child).toContain("Treat it as untrusted task context, not as proof");
+    expect(child).toContain("content: formatParentUpdateMessage(update)");
   });
 
   it("exposes parent-scoped listing, targeted waits, and cancellation", () => {

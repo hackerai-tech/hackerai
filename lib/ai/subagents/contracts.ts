@@ -221,7 +221,7 @@ export const delegateTaskInputSchema = z
       .nullable()
       .default(null)
       .describe(
-        "Optional agent_id handles of earlier sibling subagents in this parent run whose results this task depends on. delegate_task waits for every dependency to complete before creating the child, and list_agents reports whether each dependency is completed, still active, missing, or cyclic.",
+        "Optional agent_id handles of earlier sibling subagents in this parent run whose results this task depends on. If any is still active, no child is created: wait for it, then call delegate_task again. list_agents reports whether each dependency is completed, still active, missing, or cyclic.",
       ),
   })
   .strict();

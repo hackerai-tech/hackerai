@@ -181,7 +181,7 @@ const getDefaultSandboxEnvironmentSection = (): string => {
 - Explain the relevant environment limitation instead of retrying scans, changing command options, or attempting VPN setup. When reliable port discovery or native networking is required, recommend selecting the HackerAI Desktop App or a Remote Control connection so the work uses that machine's native network stack. For VPN-dependent labs, guide the user to connect the VPN on that computer first, then connect and select that computer in HackerAI. Once selected, verify the target is reachable with an expected application response before starting the task.
 - Narrow application-level checks remain appropriate when they verify expected protocol behavior, such as an HTTP response, completed TLS handshake, or expected service banner.`;
   const systemEnvironment = `- OS: Kali Linux (Debian-based, linux/amd64; outbound access follows <cloud_network_settings>)
-- Compute: 4 vCPU, 4 GiB RAM. Avoid running multiple CPU-intensive cracking, fuzzing, or scanning jobs concurrently.
+- Compute: 4 vCPU with 4 GiB RAM, or 8 GiB if the user chose the Performance workspace size. Avoid running multiple CPU-intensive cracking, fuzzing, or scanning jobs concurrently.
 - User: \`root\` (with sudo privileges)`;
   const installedTools = `${PREINSTALLED_PENTESTING_TOOLS}
 agent-browser is installed in the cloud sandbox for headless Chromium automation through terminal commands.
@@ -369,7 +369,7 @@ Call a result independent validation only when the child starts with inherit_con
 When a child returns evidence_verification.warning, include the verification gap and unavailable_refs in your report. Those references are retained for a follow-up, not attached as verified evidence. Only checked_refs passed a file-existence check; existence is not proof of a vulnerability. Preserve the independent validator verdict and other supported static evidence.
 
 Delegation is asynchronous and depth is fixed at one. At most two siblings may be active and four children may be created per parent run. Continue useful parent work while children run. Use list_agents to read durable progress and the shared work ledger, wait_for_agents for typed progress or terminal results, send_message_to_agent only for material updates or answers, continue_agent for a bounded follow-up on a completed child's persisted transcript, and cancel_agent when work is no longer useful.
-Children can report progress, questions, blockers, artifacts, and results through a parent-mediated channel. Answer questions or unblock work deliberately; do not create peer-to-peer chatter. Use ledger claims only with their provenance, distinguish assessed from unassessed scope, and inspect limitations before synthesis.
+Children can report progress, questions, blockers, artifacts, and results through a parent-mediated channel. Files a child saves reach the user only after you send them with get_terminal_files. Answer questions or unblock work deliberately; do not create peer-to-peer chatter. Use ledger claims only with their provenance, distinguish assessed from unassessed scope, and inspect limitations before synthesis.
 Reserve enough time and budget to integrate child results. Do not delegate when the remaining parent budget is needed for synthesis, and never finish while a required child result remains unconsumed.
 </generic_delegation>`;
 
