@@ -12,7 +12,7 @@ import {
   getAbliterationHistoryEntry,
   stripClientAbliterationRouting,
 } from "../lib/experiments/abliteration-history";
-import { query, mutation, internalQuery } from "./lib/serviceFunctions";
+import { query, mutation } from "./lib/serviceFunctions";
 import type { MutationCtx, QueryCtx } from "./lib/serviceFunctions";
 import {
   v,
@@ -652,18 +652,6 @@ const clearChatSummaries = async (ctx: any, chatId: string) => {
     }
   }
 };
-
-export const verifyChatOwnership = internalQuery({
-  args: {
-    chatId: v.string(),
-    userId: v.string(),
-  },
-  returns: v.boolean(),
-  handler: async (ctx, args) => {
-    await loadOwnedChat(ctx, args.chatId, args.userId);
-    return true;
-  },
-});
 
 async function findOwnedChat(
   ctx: { db: GenericDatabaseReader<DataModel> },
