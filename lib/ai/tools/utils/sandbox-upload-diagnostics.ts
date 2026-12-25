@@ -87,12 +87,14 @@ function bashOpensWindowsFile(path: string): boolean {
  * failed open can never become an empty PUT. Keep curl's read-failure exit code
  * but none of Bash's error text, which contains the path. MSYS can resolve a
  * missing `name` to a sibling `name.exe`; never upload that other file.
- * Do not use `command exec`: Bash 3.2 then spins when this subshell exits.
+ * Open on the group: POSIX shells can exit on a redirection error on the
+ * special builtin `exec` before the handler runs. Only duplicate the open FD
+ * inside it. `command exec` can spin on Bash 3.2 when this subshell exits.
  */
 function openWindowsFileInBash(path: string): string {
   const file = quote(path);
   return `
-{ [ -f ${file} ] && ! [ ${file} -ef ${quote(`${path}.exe`)} ] && exec 5<${file}; } 2>/dev/null || {
+{ [ -f ${file} ] && ! [ ${file} -ef ${quote(`${path}.exe`)} ] && { exec 5<&0; } <${file}; } 2>/dev/null || {
   printf 'Failed to open upload file\\n' >&2
   exit 26
 }`;

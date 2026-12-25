@@ -8412,7 +8412,7 @@ describe("CentrifugoSandbox", () => {
         const uploads = commands.filter((cmd) => cmd.includes("--data-binary"));
         expect(uploads).toHaveLength(1);
         expect(uploads[0].includes("--data-binary @- ")).toBe(shellOpens);
-        expect(uploads[0].includes("exec 5<'C:/測試/a.txt'")).toBe(shellOpens);
+        expect(uploads[0].includes("<'C:/測試/a.txt'")).toBe(shellOpens);
       },
     );
 

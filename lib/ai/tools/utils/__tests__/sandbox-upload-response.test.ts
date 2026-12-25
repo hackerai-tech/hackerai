@@ -545,6 +545,25 @@ exec /usr/bin/curl "$@"
       },
     );
 
+    // Root can read mode-000 files, so it cannot exercise this open failure.
+    const unprivilegedTest = process.getuid?.() === 0 ? it.skip : it;
+    unprivilegedTest(
+      "reports an unreadable regular file in POSIX mode before invoking curl",
+      async () => {
+        await writeFile(path.join(directory, name), payload, { mode: 0o000 });
+        const result = await uploadDrivePath(name, {
+          prefix: "set -e -o posix; ",
+        });
+        expect(result).toMatchObject({
+          code: 26,
+          stdout: "",
+          stderr: "Failed to open upload file\n",
+        });
+        expect(requests).toEqual([]);
+        expect(existsSync(calls)).toBe(false);
+      },
+    );
+
     it.each([
       ["an ASCII drive path", "C:/report.txt", true],
       ["an NTFS stream", "C:/測試.txt:stream", true],
