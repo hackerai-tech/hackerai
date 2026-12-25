@@ -29,6 +29,7 @@ const diagnostic = {
   operation_readiness_kind: "file",
   operation_readiness_operation_id: OPERATION_ID,
   operation_readiness_rejection_code: "timeout",
+  operation_readiness_client_state: "connected",
   build_state: "measured",
   hackerai_frontend_build_commit: "b".repeat(40),
 };
@@ -50,6 +51,7 @@ describe("captureDesktopOperationReadinessFailure", () => {
     kind: "file",
     operationId: OPERATION_ID,
     rejectionCode: "timeout",
+    clientState: "connected",
   };
 
   it("captures the finite tuple with the measured or unavailable build", () => {
@@ -66,6 +68,24 @@ describe("captureDesktopOperationReadinessFailure", () => {
         { ...unmeasured, build_state: "unavailable" },
       ],
     ]);
+  });
+
+  it.each([
+    ["connecting", "connecting"],
+    ["disconnected", "disconnected"],
+    [undefined, "unavailable"],
+    ["PRIVATE", "unavailable"],
+    [{ toString: () => "connected", token: "PRIVATE" }, "unavailable"],
+  ])("reports client state %p as %s", (clientState, reported) => {
+    expect(
+      captureDesktopOperationReadinessFailure({ ...failure, clientState }),
+    ).toBe(true);
+    const [[, properties]] = jest.mocked(captureAuthenticatedEvent).mock.calls;
+    expect(properties).toMatchObject({
+      operation_readiness_rejection_code: "timeout",
+      operation_readiness_client_state: reported,
+    });
+    expect(JSON.stringify(properties)).not.toMatch(/PRIVATE/);
   });
 
   it.each([
@@ -165,15 +185,18 @@ describe("sanitizeDesktopOperationReadinessEvent", () => {
     ).toEqual({ ...transport, ...unmeasured, build_state: "unavailable" });
   });
 
-  it("keeps an earlier v1 diagnostic without the rejection code unmeasured", () => {
-    const { operation_readiness_rejection_code: _code, ...earlier } =
+  it("keeps earlier v1 diagnostics without the later categories unmeasured", () => {
+    const { operation_readiness_client_state: _state, ...withCode } =
       diagnostic;
-    expect(
-      sanitizeDesktopOperationReadinessEvent(
-        event({ ...transport, ...earlier }),
-        expected,
-      )?.properties,
-    ).toEqual({ ...transport, ...earlier });
+    const { operation_readiness_rejection_code: _code, ...original } = withCode;
+    for (const earlier of [withCode, original]) {
+      expect(
+        sanitizeDesktopOperationReadinessEvent(
+          event({ ...transport, ...earlier }),
+          expected,
+        )?.properties,
+      ).toEqual({ ...transport, ...earlier });
+    }
   });
 
   it.each([
@@ -185,6 +208,9 @@ describe("sanitizeDesktopOperationReadinessEvent", () => {
       "undefined rejection code",
       { operation_readiness_rejection_code: undefined },
     ],
+    ["client state", { operation_readiness_client_state: "PRIVATE" }],
+    ["null client state", { operation_readiness_client_state: null }],
+    ["undefined client state", { operation_readiness_client_state: undefined }],
     ["phase", { operation_readiness_phase: "execution" }],
     ["kind", { operation_readiness_kind: "terminal" }],
     ["operation ID", { operation_readiness_operation_id: "PRIVATE" }],
@@ -217,25 +243,27 @@ describe("sanitizeDesktopOperationReadinessEvent", () => {
     }
   });
 
-  it("drops an accessor, inherited or throwing proxy diagnostic or rejection code without throwing", () => {
+  it("drops an accessor, inherited or throwing proxy diagnostic or optional category without throwing", () => {
     const getter = jest.fn(() => 1);
     const accessorVersion = Object.defineProperty(
       { ...transport, ...diagnostic },
       "operation_readiness_version",
       { get: getter, enumerable: true },
     );
-    const { operation_readiness_rejection_code: _code, ...earlier } =
-      diagnostic;
-    const accessorCode = Object.defineProperty(
-      { ...transport, ...earlier },
+    const optionalCategories = [
       "operation_readiness_rejection_code",
-      { get: getter, enumerable: true },
-    );
-    const inheritedCode = Object.assign(
-      Object.create({ operation_readiness_rejection_code: "timeout" }),
-      transport,
-      earlier,
-    );
+      "operation_readiness_client_state",
+    ] as const;
+    const unreadableCategories = optionalCategories.flatMap((key) => {
+      const { [key]: value, ...earlier } = diagnostic;
+      return [
+        Object.defineProperty({ ...transport, ...earlier }, key, {
+          get: getter,
+          enumerable: true,
+        }),
+        Object.assign(Object.create({ [key]: value }), transport, earlier),
+      ];
+    });
     const inherited = Object.assign(Object.create(diagnostic), transport);
     const hostile = new Proxy(
       { ...transport, ...diagnostic },
@@ -252,8 +280,7 @@ describe("sanitizeDesktopOperationReadinessEvent", () => {
     );
     for (const candidate of [
       event(accessorVersion),
-      event(accessorCode),
-      event(inheritedCode),
+      ...unreadableCategories.map(event),
       event(inherited),
       event(hostile),
       accessorBag,

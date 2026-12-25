@@ -2774,6 +2774,13 @@ export class DesktopSandboxBridge {
           this.connectionId !== connectionId
         )
           return;
+        // Read now: the router closes this route as soon as this returns.
+        let clientState: unknown;
+        try {
+          clientState = client.state;
+        } catch {
+          // An unreadable state must not drop the failure itself.
+        }
         captureDesktopOperationReadinessFailure({
           owner: userId,
           connectionId,
@@ -2781,6 +2788,7 @@ export class DesktopSandboxBridge {
           kind,
           operationId: id,
           rejectionCode,
+          clientState,
         });
       },
     );

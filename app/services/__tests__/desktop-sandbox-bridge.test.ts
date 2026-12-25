@@ -462,6 +462,7 @@ describe("operation readiness failure diagnostics", () => {
               operation_readiness_kind: "command",
               operation_readiness_operation_id: commandId,
               operation_readiness_rejection_code: rejectionCode,
+              operation_readiness_client_state: "connected",
               build_state: "measured",
               hackerai_frontend_build_commit: "a".repeat(40),
             },
@@ -498,6 +499,92 @@ describe("operation readiness failure diagnostics", () => {
     },
   );
 
+  function replaceClientState(get: () => unknown) {
+    Object.defineProperty(mockClient, "state", {
+      get,
+      configurable: true,
+      enumerable: true,
+    });
+  }
+
+  function restoreClientState() {
+    Object.defineProperty(mockClient, "state", {
+      value: "connected",
+      configurable: true,
+      enumerable: true,
+      writable: true,
+    });
+  }
+
+  it("reports the client state at the rejection, not at dispatch or after cleanup", async () => {
+    let reject!: (error: Error) => void;
+    const { bridge, operation, consoleError, deliver } =
+      await startWithOperation((operation) => {
+        operation.ready.mockReturnValue(
+          new Promise<void>((_resolve, fail) => {
+            reject = fail;
+          }),
+        );
+        // The router closes the route right after the failure callback.
+        operation.unsubscribe.mockImplementation(() => {
+          mockClient.state = "disconnected";
+        });
+      });
+    try {
+      deliver();
+      await waitFor(() => expect(operation.ready).toHaveBeenCalled());
+      expect(mockClient.state).toBe("connected");
+      mockClient.state = "connecting";
+      reject(Object.assign(new Error("timeout"), { code: 1 }));
+      await waitFor(() => expect(consoleError).toHaveBeenCalled());
+      expect(mockClient.state).toBe("disconnected");
+      expect(readinessEvents()).toEqual([
+        [
+          "desktop_bridge_relay_error",
+          expect.objectContaining({
+            operation_readiness_phase: "subscription_ready",
+            operation_readiness_rejection_code: "timeout",
+            operation_readiness_client_state: "connecting",
+          }),
+        ],
+      ]);
+    } finally {
+      consoleError.mockRestore();
+      await bridge.stop();
+    }
+  });
+
+  it("still reports the failure when the client state cannot be read", async () => {
+    const { bridge, operation, consoleError, deliver } =
+      await startWithOperation((operation) =>
+        operation.ready.mockRejectedValue(
+          Object.assign(new Error("timeout"), { code: 1 }),
+        ),
+      );
+    try {
+      replaceClientState(() => {
+        throw new Error("PRIVATE accessor");
+      });
+      deliver();
+      await waitFor(() => expect(consoleError).toHaveBeenCalled());
+      expect(readinessEvents()).toEqual([
+        [
+          "desktop_bridge_relay_error",
+          expect.objectContaining({
+            operation_readiness_rejection_code: "timeout",
+            operation_readiness_client_state: "unavailable",
+          }),
+        ],
+      ]);
+      expect(JSON.stringify(readinessEvents())).not.toMatch(/PRIVATE/);
+      expect(mockClient.removeSubscription).toHaveBeenCalledWith(operation);
+    } finally {
+      restoreClientState();
+      consoleError.mockRestore();
+      await bridge.stop();
+    }
+  });
+
   it.each([
     [
       "the analytics owner switched accounts",
@@ -529,7 +616,7 @@ describe("operation readiness failure diagnostics", () => {
     }
   });
 
-  it("does not report a readiness rejection that settles after the bridge stopped", async () => {
+  it("neither reports nor reads client state for a rejection that settles after the bridge stopped", async () => {
     let reject!: (error: Error) => void;
     const { bridge, operation, consoleError, deliver } =
       await startWithOperation((operation) =>
@@ -543,10 +630,14 @@ describe("operation readiness failure diagnostics", () => {
       deliver();
       await waitFor(() => expect(operation.ready).toHaveBeenCalled());
       await bridge.stop();
+      const readState = jest.fn(() => "disconnected");
+      replaceClientState(readState);
       reject(new Error("unsubscribed"));
       await waitFor(() => expect(consoleError).toHaveBeenCalled());
       expect(readinessEvents()).toEqual([]);
+      expect(readState).not.toHaveBeenCalled();
     } finally {
+      restoreClientState();
       consoleError.mockRestore();
     }
   });
