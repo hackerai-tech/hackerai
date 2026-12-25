@@ -60,7 +60,7 @@ type CancelSubscriptionInput = {
  * renewal, and the analytics name the cheaper-plan offer that led to it.
  */
 type CancelSubscriptionOptions = {
-  immediateRetentionDowngrade?: boolean;
+  immediateRetentionDowngrade?: { surface: string };
 };
 
 type SubscriptionItemContext = {
@@ -203,7 +203,7 @@ export default async function cancelSubscriptionAction(
         cancellationReason,
         startedAt,
         guard,
-        options.immediateRetentionDowngrade === true,
+        options.immediateRetentionDowngrade,
       ),
   );
 }
@@ -213,7 +213,7 @@ async function cancelWithinOperation(
   cancellationReason: ReturnType<typeof parseCancellationReasonInput>,
   startedAt: number,
   guard: SubscriptionOperation,
-  immediateRetentionDowngrade: boolean,
+  immediateRetentionDowngrade: CancelSubscriptionOptions["immediateRetentionDowngrade"],
 ) {
   const { organizationId, user, stripeCustomerId } = context;
   const billingFields = {
@@ -255,7 +255,11 @@ async function cancelWithinOperation(
     throw new Error(BILLING_ERRORS.retentionOfferUnavailable);
   }
   const retentionOfferProperties = immediateRetentionDowngrade
-    ? { retention_offer: "downgrade", downgrade_offer_timing: "now" }
+    ? {
+        retention_offer: "downgrade",
+        downgrade_offer_timing: "now",
+        retention_offer_surface: immediateRetentionDowngrade.surface,
+      }
     : {};
 
   if (subscriptionContext.cancelAtPeriodEnd && !cancelImmediately) {

@@ -14,11 +14,13 @@ import type { SubscriptionCancellationStatus } from "@/lib/billing/api-types";
 import {
   subscriptionCurrentPeriodEndMs,
   subscriptionPlanFromPrice,
+  subscriptionTierFromPrice,
 } from "@/lib/billing/current-subscription";
 import { subscriptionPauseFromMetadata } from "@/lib/billing/retention-offers";
 import { resolvePendingPlanChange } from "@/lib/billing/subscription-schedule";
 import { hasRecentCanceledRenewalAtRisk } from "@/lib/billing/canceled-renewal-invoice";
 import { isPayableRenewalInvoice } from "@/lib/billing/renewal-invoice";
+import { evaluateRenewalSwitch } from "@/lib/billing/renewal-switch.server";
 import { planLookupKeyToTier } from "@/lib/analytics/paid-funnel";
 import {
   invoicePaymentIntentId,
@@ -202,6 +204,24 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
     invoice.collection_method === "charge_automatically" &&
     invoice.billing_reason === "subscription_cycle" &&
     invoice.amount_remaining > 0;
+  // Started here so its lookups overlap the ones below. Never let the optional
+  // Pro+ offer hide the payment recovery it sits beside.
+  const renewalSwitchLookup =
+    renewalPaymentRequired &&
+    subscriptionTierFromPrice(currentSubscription.items?.data[0]?.price) ===
+      "ultra"
+      ? evaluateRenewalSwitch({
+          userId: context.user.id,
+          stripeCustomerId,
+        }).catch((error) => {
+          phLogger.error("billing_renewal_switch_lookup_failed", {
+            event: "billing_renewal_switch_lookup_failed",
+            ...billingFields,
+            error,
+          });
+          return undefined;
+        })
+      : undefined;
   const latestInvoiceId = stripeObjectId(currentSubscription.latest_invoice);
   let renewalPaymentFailure: SubscriptionCancellationStatus["renewalPaymentFailure"];
   if (renewalPaymentRequired && typeof invoice === "object" && invoice) {
@@ -276,6 +296,7 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
     });
     return null;
   });
+  const renewalSwitch = await renewalSwitchLookup;
   return {
     billingAccountAvailable: true,
     ...(pendingUltraUpgrade && { pendingUltraUpgrade }),
@@ -291,6 +312,7 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
           stripeCustomerId,
         ),
       }),
+    ...(renewalSwitch?.eligible && { renewalSwitch: renewalSwitch.offer }),
     ...(canSwitchToAnnual && { canSwitchToAnnual: true }),
     hasActiveSubscription: true,
     cancelAtPeriodEnd,

@@ -8,12 +8,20 @@ import {
   PAID_FUNNEL_EVENTS,
   paidFunnelProperties,
 } from "@/lib/analytics/paid-funnel";
-import type { DowngradeSubscriptionResult } from "@/lib/billing/api-types";
+import type {
+  BillingRecoverySurface,
+  DowngradeSubscriptionResult,
+} from "@/lib/billing/api-types";
 import { BILLING_ERRORS } from "@/lib/billing/billing-errors";
 import {
   parseCancellationReasonInput,
   type CancellationReasonInputLike,
 } from "@/lib/billing/cancellation-reason-input";
+import {
+  RENEWAL_SWITCH_CANCELLATION_REASON,
+  isRenewalSwitchSurface,
+} from "@/lib/billing/renewal-switch";
+import { evaluateRenewalSwitch } from "@/lib/billing/renewal-switch.server";
 import { evaluateRetentionOffersForUser } from "@/lib/billing/retention-offer-evaluation";
 import {
   RETENTION_DOWNGRADE_CHECKOUT_SOURCE,
@@ -27,6 +35,12 @@ import { phLogger } from "@/lib/posthog/server";
 
 type DowngradeSubscriptionInput = {
   cancellationReason?: CancellationReasonInputLike;
+  /**
+   * Set when a failed-renewal notice, not the cancel dialog, made the offer.
+   * It replaces the survey and only ever accepts the immediate Ultra to Pro+
+   * switch.
+   */
+  renewalSwitchSurface?: BillingRecoverySurface;
   /** Client UUID of the accepted offer impression. Analytics only. */
   offerImpressionId?: unknown;
   /** Timing of the offer the customer saw; anything but "now" is period end. */
@@ -61,21 +75,43 @@ function parseCreatedAtMs(value: unknown): number | undefined {
 export default async function downgradeSubscriptionAction(
   input: DowngradeSubscriptionInput,
 ): Promise<DowngradeSubscriptionResult> {
-  const cancellationReason = parseCancellationReasonInput(
-    input.cancellationReason,
-  );
+  const { renewalSwitchSurface } = input;
+  if (
+    renewalSwitchSurface !== undefined &&
+    !isRenewalSwitchSurface(renewalSwitchSurface)
+  ) {
+    throw new Error(BILLING_ERRORS.retentionOfferUnavailable);
+  }
+  const cancellationReason = renewalSwitchSurface
+    ? RENEWAL_SWITCH_CANCELLATION_REASON
+    : parseCancellationReasonInput(input.cancellationReason);
   const offerImpressionId = parseRetentionOfferImpressionId(
     input.offerImpressionId,
   );
   const acceptedTiming = input.offerTiming === "now" ? "now" : "period_end";
   const { organizationId, user, stripeCustomerId } =
     await getBillingActionContext();
-  const evaluation = await evaluateRetentionOffersForUser({
-    userId: user.id,
-    stripeCustomerId,
-    reasonCategory: cancellationReason.reasonCategory,
-    reasonSubcategory: cancellationReason.reasonSubcategory,
-  });
+  const renewalSwitch = renewalSwitchSurface
+    ? await evaluateRenewalSwitch({ userId: user.id, stripeCustomerId })
+    : undefined;
+  if (renewalSwitch && !renewalSwitch.eligible) {
+    phLogger.warn("retention_downgrade_rejected", {
+      userId: user.id,
+      org_id: organizationId,
+      stripe_customer_id: stripeCustomerId,
+      reason: renewalSwitch.reason,
+      surface: renewalSwitchSurface,
+    });
+    throw new Error(BILLING_ERRORS.retentionOfferUnavailable);
+  }
+  const evaluation =
+    renewalSwitch?.evaluation ??
+    (await evaluateRetentionOffersForUser({
+      userId: user.id,
+      stripeCustomerId,
+      reasonCategory: cancellationReason.reasonCategory,
+      reasonSubcategory: cancellationReason.reasonSubcategory,
+    }));
   const { subscription, downgrade, downgradeTarget } = evaluation;
   const billingFields = {
     userId: user.id,
@@ -109,6 +145,7 @@ export default async function downgradeSubscriptionAction(
     throw new Error(BILLING_ERRORS.retentionOfferUnavailable);
   }
 
+  const surface = renewalSwitchSurface ?? "cancel_subscription_dialog";
   const sharedOfferProperties = {
     userId: user.id,
     org_id: organizationId,
@@ -131,8 +168,8 @@ export default async function downgradeSubscriptionAction(
         : subscription.unitAmountDollars * subscription.quantity,
     target_amount_dollars: downgradeTarget.unitAmountDollars,
     currency: downgradeTarget.currency,
-    surface: "cancel_subscription_dialog",
-    source: "account_settings",
+    surface,
+    source: renewalSwitchSurface ? "failed_renewal" : "account_settings",
     stripe_customer_id: stripeCustomerId,
     stripe_subscription_id: subscription.id,
     stripe_price_id: subscription.priceId,
@@ -155,7 +192,7 @@ export default async function downgradeSubscriptionAction(
     // really ends here, and the cheaper plan is a new subscription.
     await cancelSubscriptionAction(
       { cancellationReason },
-      { immediateRetentionDowngrade: true },
+      { immediateRetentionDowngrade: { surface } },
     );
     phLogger.event(PAID_FUNNEL_EVENTS.retentionOfferAccepted, {
       ...paidFunnelProperties(sharedOfferProperties),

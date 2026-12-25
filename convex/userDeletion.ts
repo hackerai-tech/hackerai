@@ -66,6 +66,7 @@ export const USER_DELETION_TABLE_POLICY = {
     "saved_logins",
     "browser_handoffs",
     "checkout_recovery_emails",
+    "renewal_switch_emails",
     "email_opt_outs",
     // Account deletion is refused while a hold is active, so these rows
     // describe holds that have already ended.
@@ -637,6 +638,11 @@ async function cleanupUserDataForUser(
   >(ctx, budget, "checkout_recovery_emails", "by_user_and_created", (q) =>
     q.eq("user_id", userId),
   );
+  const renewalSwitchEmailsBatch = await collectByIndexBatch<
+    Doc<"renewal_switch_emails">
+  >(ctx, budget, "renewal_switch_emails", "by_user_and_created", (q) =>
+    q.eq("user_id", userId),
+  );
   const emailOptOutsBatch = await collectByIndexBatch<Doc<"email_opt_outs">>(
     ctx,
     budget,
@@ -1095,6 +1101,13 @@ async function cleanupUserDataForUser(
     stats,
     "checkout_recovery_emails",
     checkoutRecoveryEmailsBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "renewal_switch_emails",
+    renewalSwitchEmailsBatch.docs,
     mode,
   );
   await deleteDocs(ctx, stats, "email_opt_outs", emailOptOutsBatch.docs, mode);

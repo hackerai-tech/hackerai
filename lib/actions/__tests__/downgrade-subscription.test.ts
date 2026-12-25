@@ -58,6 +58,11 @@ jest.mock("@/lib/actions/cancel-subscription", () => ({
   default: mockCancelSubscriptionAction,
 }));
 
+const mockEvaluateRenewalSwitch = jest.fn();
+jest.mock("@/lib/billing/renewal-switch.server", () => ({
+  evaluateRenewalSwitch: mockEvaluateRenewalSwitch,
+}));
+
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: () => ({
     mutation: mockConvexMutation,
@@ -376,7 +381,9 @@ describe("downgradeSubscriptionAction", () => {
     // records the reason; it must refuse anything but an immediate cancel.
     expect(mockCancelSubscriptionAction).toHaveBeenCalledWith(
       { cancellationReason: validInput.cancellationReason },
-      { immediateRetentionDowngrade: true },
+      {
+        immediateRetentionDowngrade: { surface: "cancel_subscription_dialog" },
+      },
     );
     // Nothing is scheduled, and the reason is not marked as retained: the
     // cheaper plan exists only once checkout completes.
@@ -399,6 +406,84 @@ describe("downgradeSubscriptionAction", () => {
       expect.anything(),
     );
   });
+
+  it("accepts the switch from a failed Ultra renewal notice without a survey", async () => {
+    mockEvaluateRenewalSwitch.mockResolvedValue({
+      eligible: true,
+      evaluation: {
+        subscription: {
+          id: "sub_ultra",
+          tier: "ultra",
+          plan: "ultra-monthly-plan",
+          status: "past_due",
+        },
+        downgrade: {
+          eligible: true,
+          timing: "now",
+          target: { tier: "pro-plus", lookupKey: "pro-plus-monthly-plan" },
+        },
+        downgradeTarget: {
+          priceId: "price_pro_plus",
+          lookupKey: "pro-plus-monthly-plan",
+          unitAmountDollars: 60,
+          currency: "usd",
+        },
+      },
+    } as never);
+    const { default: downgradeSubscriptionAction } =
+      await import("../downgrade-subscription");
+
+    await expect(
+      downgradeSubscriptionAction({
+        renewalSwitchSurface: "chat_notice",
+        offerTiming: "now",
+      }),
+    ).resolves.toMatchObject({
+      checkoutRequired: true,
+      toPlan: "pro-plus-monthly-plan",
+    });
+    // The record says what happened; it never invents customer feedback.
+    expect(mockCancelSubscriptionAction).toHaveBeenCalledWith(
+      {
+        cancellationReason: expect.objectContaining({
+          reasonDetails: expect.stringContaining("[Automatic note]"),
+        }),
+      },
+      { immediateRetentionDowngrade: { surface: "chat_notice" } },
+    );
+    expect(mockPostHogEvent).toHaveBeenCalledWith(
+      PAID_FUNNEL_EVENTS.retentionOfferAccepted,
+      expect.objectContaining({
+        surface: "chat_notice",
+        source: "failed_renewal",
+        from_tier: "ultra",
+        to_tier: "pro-plus",
+      }),
+    );
+  });
+
+  it.each([
+    ["the offer no longer applies", "chat_notice"],
+    ["the surface is unknown", "somewhere_else"],
+  ])(
+    "cancels nothing from a renewal notice when %s",
+    async (_label, surface) => {
+      mockEvaluateRenewalSwitch.mockResolvedValue({
+        eligible: false,
+        reason: "account_suspended",
+      } as never);
+      const { default: downgradeSubscriptionAction } =
+        await import("../downgrade-subscription");
+
+      await expect(
+        downgradeSubscriptionAction({
+          renewalSwitchSurface: surface as "chat_notice",
+          offerTiming: "now",
+        }),
+      ).rejects.toThrow(BILLING_ERRORS.retentionOfferUnavailable);
+      expect(mockCancelSubscriptionAction).not.toHaveBeenCalled();
+    },
+  );
 
   it("reports no acceptance when the failed renewal cannot be canceled", async () => {
     mockListSubscriptions.mockResolvedValue({

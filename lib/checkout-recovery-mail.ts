@@ -151,7 +151,7 @@ export function buildCheckoutAuthImmediateEmail({
   return withUnsubscribeHeaders(message, unsubscribeUrl);
 }
 
-function withUnsubscribeHeaders(
+export function withUnsubscribeHeaders(
   message: NoticeMessage,
   unsubscribeUrl: string,
 ): NoticeMessage {

@@ -30,6 +30,7 @@ import { KeyboardShortcuts } from "./KeyboardShortcuts";
 import { hasOpenShortcutOverlay } from "@/lib/keyboard-shortcuts";
 import { ConvexErrorBoundary } from "./ConvexErrorBoundary";
 import { AgentInputNotifications } from "./AgentInputNotifications";
+import { RenewalSwitchDialog } from "./RenewalSwitchDialog";
 import { getRouteChatIdFromPathname } from "./chat-route";
 import {
   loadSettingsDialog,
@@ -145,6 +146,21 @@ function ChatLayoutContent({
     () => onOpenSettingsDialog(handleOpenSettings),
     [handleOpenSettings],
   );
+
+  // Billing emails link here; Account settings shows every way to fix payment.
+  useEffect(() => {
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || window.location.hash !== "#billing") return;
+      const url = new URL(window.location.href);
+      url.hash = "";
+      window.history.replaceState(window.history.state, "", url.toString());
+      handleOpenSettings("Account");
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [handleOpenSettings]);
 
   useEffect(() => {
     const handleHashChange = () => {
@@ -406,6 +422,7 @@ function ChatLayoutContent({
               initialTab={settingsDialogTab}
             />
           )}
+          <RenewalSwitchDialog />
         </div>
       </ChatLayoutListsProvider>
     </PersistentChatHostContext.Provider>

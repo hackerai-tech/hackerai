@@ -21,6 +21,8 @@ export type CheckoutRecoveryAnalytics = {
     userId: string,
     flag?: string,
   ): Promise<CheckoutRecoveryVariant | "off" | "unavailable">;
+  /** A boolean rollout flag. "unavailable": evaluation failed. */
+  enabled(userId: string, flag: string): Promise<boolean | "unavailable">;
   capture(
     userId: string,
     event: string,
@@ -52,6 +54,14 @@ export function checkoutRecoveryAnalytics(): CheckoutRecoveryAnalytics | null {
         );
         if (variant === "control" || variant === "test") return variant;
         return variant === false ? "off" : "unavailable";
+      } catch {
+        return "unavailable";
+      }
+    },
+    async enabled(userId, flag) {
+      try {
+        const value = await getPostHogFlagWithoutExposure(client, flag, userId);
+        return typeof value === "boolean" ? value : "unavailable";
       } catch {
         return "unavailable";
       }

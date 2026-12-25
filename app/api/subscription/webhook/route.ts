@@ -2275,6 +2275,56 @@ async function handleInvoicePaymentFailed(
     tier: resolved?.kind === "resolved" ? resolved.tier : undefined,
     price,
   });
+
+  if (
+    resolved?.kind === "resolved" &&
+    resolved.tier === "ultra" &&
+    subscription?.status === "past_due" &&
+    subscription.items.data.length === 1 &&
+    subscription.items.data[0].quantity === 1 &&
+    price?.recurring?.interval === "month" &&
+    price.recurring.interval_count === 1 &&
+    failureInvoice.billing_reason === "subscription_cycle" &&
+    failureInvoice.status === "open" &&
+    userIds.length === 1
+  ) {
+    await queueRenewalSwitchEmail({
+      userId: userIds[0],
+      customerId,
+      subscriptionId,
+      invoiceId: failureInvoice.id,
+      firstFailedAt: firstFailureAt ?? eventOccurredAtMs,
+    });
+  }
+}
+
+/** Optional email. It must never fail or retry the billing webhook. */
+async function queueRenewalSwitchEmail(renewal: {
+  userId: string;
+  customerId: string;
+  subscriptionId: string;
+  invoiceId: string;
+  firstFailedAt: number;
+}): Promise<void> {
+  const appUrl = process.env.NEXT_PUBLIC_BASE_URL;
+  if (!appUrl) return;
+  const logFields = {
+    userId: renewal.userId,
+    stripe_invoice_id: renewal.invoiceId,
+  };
+  try {
+    const result = await getConvexClient().mutation(
+      api.renewalSwitchEmails.enqueue,
+      { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, appUrl, ...renewal },
+    );
+    phLogger.info("renewal_switch_email_queued", {
+      ...logFields,
+      queued: result.queued,
+      reason: result.reason,
+    });
+  } catch (error) {
+    phLogger.warn("renewal_switch_email_queue_failed", { ...logFields, error });
+  }
 }
 
 function customerPaymentMethodChanged(

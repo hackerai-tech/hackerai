@@ -5,6 +5,7 @@ const VALID_PRICING_BILLING = new Set(["monthly", "yearly"]);
 
 export const AUTH_REDIRECT_INTENTS: Record<string, string> = {
   pricing: "/#pricing",
+  billing: "/#billing",
   "migrate-pentestgpt": "/?confirm-migrate-pentestgpt=true",
 };
 

@@ -2,8 +2,7 @@
 
 import { PROMOTIONS_CONSENT_UNAVAILABLE_KEY } from "../lib/billing/checkout-recovery";
 import { createHash } from "node:crypto";
-import Stripe from "stripe";
-import { WorkOS } from "@workos-inc/node";
+import type Stripe from "stripe";
 
 import { v } from "convex/values";
 
@@ -22,7 +21,12 @@ import {
   buildCheckoutAuthImmediateEmail,
   buildCheckoutRecoveryEmail,
 } from "../lib/checkout-recovery-mail";
-import { sendNotice, type NoticeOutcome } from "../lib/notify-mail";
+import {
+  lifecycleEmailStripe,
+  lookupLifecycleEmail,
+  type LifecycleEmailOutcome,
+} from "../lib/lifecycle-email-lookups";
+import { sendNotice } from "../lib/notify-mail";
 import {
   CHECKOUT_RECOVERY_EMAIL_EXPOSURE,
   CHECKOUT_RECOVERY_EMAIL_FLAG,
@@ -36,34 +40,6 @@ const CHECKOUT_AUTH_IMMEDIATE_FLAG = "checkout-auth-immediate";
 
 type Claim = { sessionId: string; requestedPlan: string; appUrl: string };
 
-let stripeInstance: Stripe | null = null;
-let workosInstance: WorkOS | null = null;
-
-function getStripe(): Stripe {
-  if (!stripeInstance) {
-    const key = process.env.STRIPE_SECRET_KEY;
-    if (!key) throw new Error("STRIPE_SECRET_KEY not configured");
-    stripeInstance = new Stripe(key, { maxNetworkRetries: 0, timeout: 20_000 });
-  }
-  return stripeInstance;
-}
-
-function getWorkOS(): WorkOS {
-  if (!workosInstance) {
-    const apiKey = process.env.WORKOS_API_KEY;
-    const clientId = process.env.WORKOS_CLIENT_ID;
-    if (!apiKey || !clientId)
-      throw new Error("WORKOS_API_KEY and WORKOS_CLIENT_ID not configured");
-    // The reminder queue owns retries. Keep each lookup to one attempt.
-    workosInstance = new WorkOS(apiKey, {
-      clientId,
-      timeout: 20_000,
-      maxRetries: 0,
-    });
-  }
-  return workosInstance;
-}
-
 // Any of these means the customer already pays, owes, or is mid-payment.
 const SUBSCRIBED_STATUSES = new Set<Stripe.Subscription.Status>([
   "active",
@@ -74,10 +50,6 @@ const SUBSCRIBED_STATUSES = new Set<Stripe.Subscription.Status>([
   "paused",
 ]);
 
-type Outcome = Omit<NoticeOutcome, "status"> & {
-  status: NoticeOutcome["status"] | "canceled";
-};
-
 // Stop paging well inside the claim lease.
 const SUBSCRIPTION_SCAN_BUDGET_MS = 30_000;
 // The lease is 120s and the send is capped at 15s. Provider timeouts only
@@ -85,10 +57,12 @@ const SUBSCRIPTION_SCAN_BUDGET_MS = 30_000;
 // retries instead of sending after the lease could have expired.
 const SEND_DEADLINE_MS = 90_000;
 
-async function checkCustomer(customerId: string): Promise<Outcome | null> {
+async function checkCustomer(
+  customerId: string,
+): Promise<LifecycleEmailOutcome | null> {
   const deadline = Date.now() + SUBSCRIPTION_SCAN_BUDGET_MS;
   try {
-    const stripe = getStripe();
+    const stripe = lifecycleEmailStripe();
     const customer = await stripe.customers.retrieve(customerId);
     if (customer.deleted)
       return { status: "canceled", error: "customer_deleted" };
@@ -112,21 +86,6 @@ async function checkCustomer(customerId: string): Promise<Outcome | null> {
     }
   } catch {
     return { status: "retry", error: "stripe_lookup_failed" };
-  }
-}
-
-async function lookupEmail(
-  userId: string,
-): Promise<{ email: string } | Outcome> {
-  try {
-    const user = await getWorkOS().userManagement.getUser(userId);
-    if (user.id !== userId)
-      return { status: "failed", error: "workos_user_mismatch" };
-    if (!user.emailVerified)
-      return { status: "canceled", error: "account_email_unverified" };
-    return { email: user.email };
-  } catch {
-    return { status: "retry", error: "workos_lookup_failed" };
   }
 }
 
@@ -180,10 +139,12 @@ export const deliver = internalAction({
     let variant: CheckoutRecoveryVariant | undefined = claim.early
       ? undefined
       : claim.variant;
-    let outcome: Outcome | null = await checkCustomer(claim.customerId);
+    let outcome: LifecycleEmailOutcome | null = await checkCustomer(
+      claim.customerId,
+    );
     let email: string | undefined;
     if (!outcome) {
-      const lookup = await lookupEmail(claim.userId);
+      const lookup = await lookupLifecycleEmail(claim.userId);
       if ("email" in lookup) email = lookup.email;
       else outcome = lookup;
     }
@@ -207,11 +168,14 @@ export const deliver = internalAction({
           outcome = { status: "canceled", error: "immediate_control" };
         else {
           try {
-            const recovery = await findCheckoutAuthRecovery(getStripe(), {
-              userId: claim.userId,
-              customerId: claim.customerId,
-              expectedSessionId: claim.sessionId,
-            });
+            const recovery = await findCheckoutAuthRecovery(
+              lifecycleEmailStripe(),
+              {
+                userId: claim.userId,
+                customerId: claim.customerId,
+                expectedSessionId: claim.sessionId,
+              },
+            );
             const mismatch = earlyCheckoutMismatch(
               recovery,
               claim,
@@ -270,11 +234,14 @@ export const deliver = internalAction({
         CHECKOUT_AUTH_RECOVERY_FLAG,
       );
       if (arm === "control" || arm === "test") {
-        const recovery = await findCheckoutAuthRecovery(getStripe(), {
-          userId: claim.userId,
-          customerId: claim.customerId,
-          expectedSessionId: claim.sessionId,
-        }).catch(() => null);
+        const recovery = await findCheckoutAuthRecovery(
+          lifecycleEmailStripe(),
+          {
+            userId: claim.userId,
+            customerId: claim.customerId,
+            expectedSessionId: claim.sessionId,
+          },
+        ).catch(() => null);
         if (
           recovery?.status === "expired" &&
           recovery.plan === claim.requestedPlan
