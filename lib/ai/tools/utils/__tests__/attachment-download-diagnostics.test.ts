@@ -7,6 +7,7 @@ import {
   recordAttachmentDownloadRoute,
   recordAttachmentCommandSetupAttempt,
   readAttachmentCommandReceiverClientError,
+  classifyAttachmentCommandWait,
   type AttachmentCommandReceiver,
 } from "../attachment-download-diagnostics";
 
@@ -2483,5 +2484,79 @@ describe("attachment command terminal source", () => {
       shellContextDetectResult: "nonzero_exit_minus_one",
     });
     expect(terminalFields(reused)).toEqual({});
+  });
+});
+
+describe("remote exit 124 wait", () => {
+  it.each([
+    [0, "under_half"],
+    [59_999, "under_half"],
+    [60_000, "half_to_near"],
+    [113_999, "half_to_near"],
+    [114_000, "near_deadline"],
+    [120_000, "near_deadline"],
+    [132_000, "near_deadline"],
+    [132_001, "beyond_deadline"],
+    [-1, undefined],
+    [Number.NaN, undefined],
+    [Number.POSITIVE_INFINITY, undefined],
+  ])("reduces a %sms wait on a 120s command to %s", (elapsed, wait) => {
+    expect(classifyAttachmentCommandWait(elapsed, 120_000)).toBe(wait);
+  });
+
+  it("scales with the configured timeout and rejects an unusable one", () => {
+    expect(classifyAttachmentCommandWait(30_000, 30_000)).toBe("near_deadline");
+    expect(classifyAttachmentCommandWait(30_000, 0)).toBeUndefined();
+  });
+
+  it.each([
+    ["PRIVATE\n[Command timed out and was terminated]", true],
+    ["[Command timed out and was terminated]", false],
+    ["\n[Command timed out and was terminated] PRIVATE", false],
+  ] as const)(
+    "checks only the complete runner suffix (case %#)",
+    (stderr, expected) => {
+      const context = getAttachmentDownloadFailureContext(
+        recordAttachmentDownloadFailure(
+          {},
+          {
+            ...input,
+            platform: "posix",
+            shell: "bash",
+            httpClient: "curl",
+            exitCode: 124,
+            remoteCommandWait: "near_deadline",
+            stderr,
+          },
+        ),
+      );
+      expect(context?.attachment_download_exit124_timeout_marker).toBe(
+        expected,
+      );
+      expect(JSON.stringify(context)).not.toMatch(/PRIVATE|timed out/);
+    },
+  );
+
+  it("omits the group for a wait outside the closed set and never reads getters", () => {
+    const getter = jest.fn(() => "near_deadline");
+    const base = {
+      ...input,
+      platform: "posix" as const,
+      exitCode: 124,
+      terminal: { type: "exit" as const },
+    };
+    for (const candidate of [
+      { ...base, remoteCommandWait: "PRIVATE 120000ms" as never },
+      { ...base, remoteCommandWait: 120_000 as never },
+      Object.defineProperty({ ...base }, "remoteCommandWait", { get: getter }),
+      base,
+    ]) {
+      const context = getAttachmentDownloadFailureContext(
+        recordAttachmentDownloadFailure(new Error("x"), candidate),
+      );
+      expect(context).toMatchObject({ attachment_download_exit_code: 124 });
+      expect(JSON.stringify(context)).not.toMatch(/exit124|PRIVATE|120000/);
+    }
+    expect(getter).not.toHaveBeenCalled();
   });
 });
