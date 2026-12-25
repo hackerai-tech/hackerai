@@ -176,7 +176,10 @@ export const deliver = internalAction({
     const claimedAt = Date.now();
 
     const analytics = checkoutRecoveryAnalytics();
-    let variant: CheckoutRecoveryVariant | undefined = claim.variant;
+    // The expiry reminder's experiment arm. Unset for an early reminder.
+    let variant: CheckoutRecoveryVariant | undefined = claim.early
+      ? undefined
+      : claim.variant;
     let outcome: Outcome | null = await checkCustomer(claim.customerId);
     let email: string | undefined;
     if (!outcome) {
@@ -226,9 +229,11 @@ export const deliver = internalAction({
         }
       }
     }
-    // Eligible from here on. The flag is the kill switch, so every attempt
-    // checks it; a retry keeps its first arm and is not exposed again.
-    if (!outcome) {
+    // The expiry reminder is eligible from here on. The flag is its kill
+    // switch, so every attempt checks it; a retry keeps its first arm and is
+    // not exposed again. The early reminder has its own flag, assigned above
+    // and exposed by the webhook, so it never enters this experiment.
+    if (!outcome && !claim.early) {
       const assignment = analytics
         ? await analytics.assign(claim.userId)
         : "off";
@@ -239,8 +244,6 @@ export const deliver = internalAction({
         };
       else if (assignment === "unavailable")
         outcome = { status: "retry", error: "experiment_unavailable" };
-      else if (claim.early && variant && assignment !== variant)
-        outcome = { status: "canceled", error: "assignment_changed" };
       else if (!variant) {
         variant = assignment;
         analytics?.capture(claim.userId, CHECKOUT_RECOVERY_EMAIL_EXPOSURE, {
@@ -281,13 +284,11 @@ export const deliver = internalAction({
         }
       }
     }
-    if (
-      !outcome &&
-      variant === "test" &&
-      Date.now() - claimedAt > SEND_DEADLINE_MS
-    )
+    if (!outcome && variant === "control")
+      outcome = { status: "canceled", error: "holdout" };
+    if (!outcome && Date.now() - claimedAt > SEND_DEADLINE_MS)
       outcome = { status: "retry", error: "lookup_slow" };
-    if (!outcome && variant === "test") {
+    if (!outcome) {
       const blocker = await ctx.runQuery(
         internal.checkoutRecovery.sendBlocker,
         { userId: claim.userId },
@@ -300,8 +301,6 @@ export const deliver = internalAction({
       (Date.now() > claim.early.sendBy || !earlyAmount)
     )
       outcome = { status: "canceled", error: "stale" };
-    if (!outcome && variant === "control")
-      outcome = { status: "canceled", error: "holdout" };
     if (!outcome) {
       outcome = await sendNotice(
         email!,
