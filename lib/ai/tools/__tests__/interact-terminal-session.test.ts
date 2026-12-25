@@ -449,13 +449,18 @@ describe("interact_terminal_session — PTY action dispatch", () => {
       await reconnecting.promise;
       expect(pty.sendInput).not.toHaveBeenCalled();
       controller.abort();
-      connected.resolve();
+      // Stop must return even if transport recovery is still blocked.
       const result = await pending;
       expect(pty.sendInput).not.toHaveBeenCalled();
       expect(result).toMatchObject({
         result: { error: expect.stringContaining("canceled") },
       });
+      connected.resolve();
+      const next = new TextEncoder().encode("next\n");
+      await session.handle.sendInput(next);
+      expect(pty.sendInput.mock.calls).toEqual([[42, next]]);
     } finally {
+      connected.resolve();
       await ptySessionManager.closeAll("chat-1");
     }
   });

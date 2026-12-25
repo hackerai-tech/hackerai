@@ -2224,6 +2224,51 @@ exit 7
       expect(options).not.toHaveProperty("envVars");
   });
 
+  test("Stop during Cloud shell creation releases the unused shell and its slot", async () => {
+    const stop = new AbortController();
+    const exit = Promise.withResolvers<{ exitCode: number }>();
+    const pty = {
+      create: async () => {
+        stop.abort();
+        return { pid: 42, wait: () => exit.promise };
+      },
+      kill: jest.fn(async () => {
+        exit.resolve({ exitCode: 0 });
+        return true;
+      }),
+      sendInput: jest.fn(),
+    };
+    const { context, ptySessionManager } = makeContext({
+      sandbox: { ...makeFakeE2BSandbox(), pty },
+    });
+    mockCreateE2BPtyHandle.mockImplementationOnce(
+      jest.requireActual<typeof import("../utils/e2b-pty-adapter")>(
+        "../utils/e2b-pty-adapter",
+      ).createE2BPtyHandle,
+    );
+    try {
+      const result = await runTool(
+        createRunTerminalCmd(context),
+        {
+          command: "echo fixture",
+          brief: "open shell",
+          interactive: true,
+          is_background: false,
+          timeout: 5,
+        },
+        stop.signal,
+      );
+      expect(result).toMatchObject({
+        result: { error: expect.stringContaining("canceled") },
+      });
+      expect(pty.sendInput).not.toHaveBeenCalled();
+      expect(pty.kill).toHaveBeenCalledWith(42);
+      expect(ptySessionManager.list("chat-1")).toEqual([]);
+    } finally {
+      await ptySessionManager.closeAll("chat-1");
+    }
+  });
+
   test("owns a cloud shell's browser state before a later browser command", async () => {
     const fakeHandle = makeFakeHandle();
     const e2b = makeFakeE2BSandbox();

@@ -51,6 +51,7 @@ import {
   augmentCommandPath,
 } from "./utils/sandbox-command-options";
 import { createE2BPtyHandle } from "./utils/e2b-pty-adapter";
+import { TerminalInputCanceledError } from "./utils/pty-exited-promise";
 import {
   createCommandSessionHandle,
   type CommandSessionHandle,
@@ -719,6 +720,10 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             },
           };
         } catch (err) {
+          // No initial input reached this new shell, and the caller never
+          // received its ID. Close it before returning the cancellation.
+          if (err instanceof TerminalInputCanceledError && activePtySessionId)
+            await ptySessionManager.close(ptyScopeId, activePtySessionId);
           // A creation published but never confirmed may already be running.
           if (hasUnknownExecutionOutcome(err))
             return {
