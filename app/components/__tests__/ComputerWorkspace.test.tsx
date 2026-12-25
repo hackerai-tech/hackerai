@@ -441,6 +441,16 @@ it.each([{ isComposing: true }, { keyCode: 229 }])(
     fireEvent.keyDown(search, { key: "Escape", ...composition });
     expect(onClose).not.toHaveBeenCalled();
 
+    fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
+    fireEvent.keyDown(search, { key: "Escape", ...composition });
+    expect(
+      screen.getByRole("dialog", { name: "Computer workspace" }),
+    ).toBeVisible();
+
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
     fireEvent.keyDown(search, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
   },
