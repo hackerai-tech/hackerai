@@ -680,8 +680,12 @@ describe("early reminder after a verification failure on an open checkout", () =
 
   test("is sent once at seven minutes with the approved copy and its own telemetry", async () => {
     const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-    // An unrelated pricing-dialog holdout must not veto a permitted email.
-    flags({ "checkout-auth-recovery": { enabled: true, variant: "control" } });
+    // Neither the pricing-dialog holdout nor turning off the expiry reminder
+    // may veto a permitted email.
+    flags({
+      "checkout-auth-recovery": { enabled: true, variant: "control" },
+      "checkout-recovery-email": { enabled: false },
+    });
     const { ctx, now, early, attempt, rows } = earlyHarness();
 
     await expect(early()).resolves.toEqual({ queued: true });
@@ -718,15 +722,10 @@ describe("early reminder after a verification failure on an open checkout", () =
       new RegExp(`cs_open|pi_1|ch_1|pm_1|cus_1|${attemptDigest}`),
     );
 
-    expect(exposures()).toHaveLength(1);
+    // The webhook records this reminder's exposure; it joins no other test.
+    expect(exposures()).toHaveLength(0);
+    expect(rows()[0].variant).toBeUndefined();
     expect(events("checkout_auth_recovery_exposure")).toHaveLength(0);
-    expect(events("checkout_recovery_email_exposure")).toEqual([
-      expect.objectContaining({
-        "$feature/checkout-recovery-email": "test",
-        variant: "test",
-        reminder_timing: "immediate",
-      }),
-    ]);
     expect(events("checkout_recovery_email_outcome")).toEqual([
       expect.objectContaining({
         outcome: "sent",
@@ -890,6 +889,21 @@ describe("early reminder after a verification failure on an open checkout", () =
     await expect(expiry()).resolves.toEqual({ queued: true });
   });
 
+  test.each([
+    ["held out", { enabled: true, variant: "control" }],
+    ["unavailable", undefined],
+  ])("is sent while the expiry reminder is %s", async (_case, result) => {
+    const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+    flags({ "checkout-recovery-email": result });
+    const { now, early, attempt, rows } = earlyHarness();
+    await early();
+    now.mockReturnValue(failedAt + minutes(7));
+    await attempt(rows()[0]._id);
+    expect(rows()[0]).toMatchObject({ status: "sent" });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(exposures()).toHaveLength(0);
+  });
+
   test("an account reminded recently gets no early reminder", async () => {
     jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
     findCheckoutAuthRecovery.mockResolvedValue(null);
@@ -920,16 +934,6 @@ describe("early reminder after a verification failure on an open checkout", () =
       "immediate off",
       arm("checkout-auth-immediate", { enabled: false }),
       "immediate_off",
-    ],
-    [
-      "email holdout",
-      arm("checkout-recovery-email", { enabled: true, variant: "control" }),
-      "holdout",
-    ],
-    [
-      "email off",
-      arm("checkout-recovery-email", { enabled: false }),
-      "experiment_off",
     ],
     [
       "PostHog unconfigured",
@@ -982,7 +986,7 @@ describe("early reminder after a verification failure on an open checkout", () =
 
       expect(rows()[0]).toMatchObject({ status: "canceled", error });
       expect(fetch).not.toHaveBeenCalled();
-      expect(exposures()).toHaveLength(error === "holdout" ? 1 : 0);
+      expect(exposures()).toHaveLength(0);
       if (error === "consent_declined")
         expect(rows()[0].promotions_consent).toBe("opt_out");
       expect(events("checkout_auth_recovery_exposure")).toHaveLength(0);
