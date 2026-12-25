@@ -9,9 +9,11 @@ import {
   recordAttachmentCommandSetupAttempt,
   readAttachmentCommandReceiverClientError,
   classifyRunnerSpawnError,
+  classifyAttachmentCommandWait,
   type AttachmentClientSelection,
   type AttachmentCommandTerminal,
   type AttachmentCommandReceiverClientError,
+  type AttachmentCommandWait,
   type AttachmentDownloadBoundary,
   type AttachmentDownloadShellContextObservation,
 } from "./attachment-download-diagnostics";
@@ -4512,12 +4514,16 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         try {
           let result: Awaited<ReturnType<typeof this.commands.run>> | null =
             null;
+          // Always replaced together with `result`, so it describes only the
+          // selected attempt. Diagnostic only; never read by the retry policy.
+          let resultWait: AttachmentCommandWait | undefined;
           for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             diagnosticAttempt = attempt;
             resultState = "not_observed";
             phase = "download_command";
             signal?.throwIfAborted();
             try {
+              const awaitStartedAt = performance.now();
               result = await runAttachmentCommand(this, command, signal, {
                 displayName:
                   attempt === 1
@@ -4525,6 +4531,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                     : `Downloading: ${fileName} (retry ${attempt - 1})`,
                 timeoutMs: FILE_DOWNLOAD_TIMEOUT_MS,
               });
+              resultWait = classifyAttachmentCommandWait(
+                performance.now() - awaitStartedAt,
+                FILE_DOWNLOAD_TIMEOUT_MS,
+              );
               resultState = result.exitCode === 0 ? "success" : "nonzero";
               phase = "check_result";
             } catch (error) {
@@ -4681,6 +4691,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               clientSelection,
               ...(curlProgress && { curlProgressStdout: result.stdout }),
               terminal: commandReceipt?.terminal,
+              ...(this.connectionInfo.isDesktop === false && {
+                remoteCommandWait: resultWait,
+              }),
               desktopNativeCommandTimedOut:
                 commandReceipt?.desktopNativeCommandTimedOut,
             });

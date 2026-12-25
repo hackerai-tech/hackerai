@@ -70,6 +70,39 @@ function readTerminal(input: unknown): AttachmentCommandTerminal | undefined {
     : { type };
 }
 
+/** The server's whole await for one command (dispatch, execution and delivery)
+ * relative to that command's configured timeout. A runner's own timer cannot
+ * have elapsed when this is clearly early; a near-deadline wait does not prove
+ * it fired. */
+export type AttachmentCommandWait =
+  "under_half" | "half_to_near" | "near_deadline" | "beyond_deadline";
+const COMMAND_WAITS = new Set<unknown>([
+  "under_half",
+  "half_to_near",
+  "near_deadline",
+  "beyond_deadline",
+] satisfies AttachmentCommandWait[]);
+
+/** Reduce a monotonic wait to a coarse bucket; the raw time is never kept.
+ * The near band is 95% to 110%, to allow for clock drift and relay latency. */
+export function classifyAttachmentCommandWait(
+  elapsedMs: number,
+  timeoutMs: number,
+): AttachmentCommandWait | undefined {
+  if (
+    !Number.isFinite(elapsedMs) ||
+    !Number.isFinite(timeoutMs) ||
+    elapsedMs < 0 ||
+    timeoutMs <= 0
+  )
+    return undefined;
+  if (elapsedMs * 2 < timeoutMs) return "under_half";
+  if (elapsedMs * 100 < timeoutMs * 95) return "half_to_near";
+  return elapsedMs * 100 <= timeoutMs * 110
+    ? "near_deadline"
+    : "beyond_deadline";
+}
+
 type DownloadInput = {
   platform: "windows" | "posix" | "unknown";
   shell: "bash" | "cmd";
@@ -95,8 +128,12 @@ type DownloadInput = {
   /** Set only by the generic E2B caller for its confirmed command exit, so
    * a local transport with an unrecognized OS never reads cloud-only wording. */
   cloudCurlExitObserved?: true;
-  /** The selected result's own relay terminal. Read only for exit -1. */
+  /** The selected result's own relay terminal. Read only for exit -1, or for
+   * exit 124 beside `remoteCommandWait`. */
   terminal?: AttachmentCommandTerminal;
+  /** Set only by a remote (non-Desktop) connection, for the selected result's
+   * own await. Read only for a POSIX Bash curl exit 124. */
+  remoteCommandWait?: AttachmentCommandWait;
   /** This result's native timeout terminal had its Desktop ACK published. */
   desktopNativeCommandTimedOut?: true;
 };
@@ -529,6 +566,33 @@ function downloadTerminalContext(input: DownloadInput) {
   };
 }
 
+/** Only for a remote connection's selected POSIX Bash curl exit 124. The local
+ * runner's own timeout uses 124, but so can a wrapped command; neither field
+ * says which. A missing receipt stays explicit rather than assumed delivered. */
+function remoteExit124Context(input: DownloadInput) {
+  const wait = ownDataValue(input, "remoteCommandWait");
+  if (
+    input.platform !== "posix" ||
+    input.shell !== "bash" ||
+    input.httpClient !== "curl" ||
+    input.exitCode !== 124 ||
+    !COMMAND_WAITS.has(wait)
+  )
+    return {};
+  return {
+    attachment_download_exit124_version: 1 as const,
+    // packages/local emits this final stderr line on timeout. Command output
+    // can imitate it and delivery can be incomplete, so report wording only.
+    attachment_download_exit124_timeout_marker: input.stderr.endsWith(
+      "\n[Command timed out and was terminated]",
+    ),
+    attachment_download_exit124_wait: wait as AttachmentCommandWait,
+    attachment_download_exit124_receipt:
+      readTerminal(ownDataValue(input, "terminal"))?.type ??
+      ("unavailable" as const),
+  };
+}
+
 /** Selected client/shell and reported OS are not executable identity. The shell
  * command can fail in mkdir before its client runs; stderr hints are not cause proof. */
 function summarize(input: DownloadInput) {
@@ -631,6 +695,7 @@ function summarize(input: DownloadInput) {
       ? directoryProbeContext(input.directoryProbe)
       : {}),
     ...downloadTerminalContext(input),
+    ...remoteExit124Context(input),
     // The wording gates only whether to keep the caller's closed value.
     ...(input.httpClient === "curl" &&
     input.exitCode === 127 &&
