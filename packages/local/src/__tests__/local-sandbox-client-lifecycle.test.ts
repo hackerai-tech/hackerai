@@ -507,6 +507,41 @@ describe("LocalSandboxClient cleanup", () => {
     }
   });
 
+  // Node's fetch reports every transport failure as "fetch failed" and keeps
+  // the TLS code in nested causes.
+  it.each([
+    ["SELF_SIGNED_CERT_IN_CHAIN", true],
+    ["UNABLE_TO_GET_ISSUER_CERT_LOCALLY", true],
+    // An extra CA certificate cannot fix these.
+    ["CERT_HAS_EXPIRED", false],
+    ["ECONNREFUSED", false],
+  ])("on %s, explains an untrusted certificate: %s", async (code, explains) => {
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    const logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
+    const client = new LocalSandboxClient(config);
+    const failure = new TypeError("fetch failed", {
+      cause: new Error("request failed", {
+        cause: Object.assign(new Error("tls"), { code }),
+      }),
+    });
+    (
+      client as unknown as { convexHttp: { mutation: jest.Mock } }
+    ).convexHttp.mutation = jest.fn().mockRejectedValue(failure);
+    try {
+      await expect(client.start()).rejects.toBe(failure);
+      const output = errorSpy.mock.calls.flat().join("\n");
+      expect(output).toContain("fetch failed");
+      expect(output.includes("NODE_EXTRA_CA_CERTS")).toBe(explains);
+      expect(output.includes(code)).toBe(explains);
+      expect(output).not.toContain(config.token);
+      expect(output).not.toContain(config.convexUrl);
+    } finally {
+      await client.cleanup();
+      errorSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
   describe("relay heartbeat", () => {
     // Mirrors the server presence sweep: a registered connection missing from
     // the relay is retired once its last heartbeat is older than this.

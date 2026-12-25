@@ -54,6 +54,29 @@ export function truncateOutput(
   return head + TRUNCATION_MARKER + tail;
 }
 
+const UNTRUSTED_CERTIFICATE_CODES = new Set([
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+]);
+
+/**
+ * Finds the TLS code of a certificate chain this computer does not trust.
+ * Node's fetch hides it in `cause` behind a generic "fetch failed". Expired
+ * certificates and wrong hosts are left out: an extra CA cannot fix those.
+ */
+export function untrustedCertificateCode(error: unknown): string | undefined {
+  let current = error as { code?: unknown; cause?: unknown } | undefined;
+  for (let depth = 0; current && depth < 4; depth += 1) {
+    const { code } = current;
+    if (typeof code === "string" && UNTRUSTED_CERTIFICATE_CODES.has(code))
+      return code;
+    current = current.cause as typeof current;
+  }
+  return undefined;
+}
+
 export interface ShellConfig {
   shell: string;
   shellFlag: string;
