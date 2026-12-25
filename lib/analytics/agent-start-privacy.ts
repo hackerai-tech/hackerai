@@ -24,6 +24,19 @@ export const AGENT_PARTIAL_SAVE_BODY_BUCKETS = [
 ] as const;
 export type AgentPartialSaveBodyBucket =
   (typeof AGENT_PARTIAL_SAVE_BODY_BUCKETS)[number];
+/**
+ * What pushes a partial-save body over the app's 4 MiB cap: one serialized
+ * message part that exceeds it alone, several parts that exceed it only
+ * together, or fields outside `message.parts`. Reported only for a body above
+ * 4 MiB; omitted whenever it was not measured.
+ */
+export const AGENT_PARTIAL_SAVE_OVERSIZE_SOURCES = [
+  "single_part",
+  "combined_parts",
+  "envelope",
+] as const;
+export type AgentPartialSaveOversizeSource =
+  (typeof AGENT_PARTIAL_SAVE_OVERSIZE_SOURCES)[number];
 
 export type AgentStartRequestBodyState =
   "measured" | "unmeasured_budget" | "unmeasured_unsupported" | "absent";
@@ -43,6 +56,9 @@ const MARKER_STATES = new Set(["known", "absent", "other", "unreadable"]);
 const REQUEST_ID_STATES = new Set(["valid", "absent", "invalid", "unreadable"]);
 const PARTIAL_SAVE_BODY_BUCKETS = new Set<string>(
   AGENT_PARTIAL_SAVE_BODY_BUCKETS,
+);
+const PARTIAL_SAVE_OVERSIZE_SOURCES = new Set<string>(
+  AGENT_PARTIAL_SAVE_OVERSIZE_SOURCES,
 );
 
 /** The compiled 40-hex frontend commit; this event is not auto-tagged. */
@@ -155,7 +171,8 @@ export function projectAgentStartHttp413Diagnostic(
 
 /**
  * The Agent partial-save schema: a coarse body-size bucket, never a byte
- * count. Any missing, malformed or inconsistent field rejects the diagnostic.
+ * count. Any missing, malformed or inconsistent field rejects the diagnostic;
+ * only the oversize source may be absent, as it is from unmeasured attempts.
  */
 export function projectAgentPartialSaveHttp413Diagnostic(
   read: Read,
@@ -163,11 +180,19 @@ export function projectAgentPartialSaveHttp413Diagnostic(
   const version = read("agent_partial_save_http413_diagnostic_version");
   const status = read("http_status");
   const bodyBucket = read("request_body_utf8_bucket");
+  const oversizeSource = read("request_body_oversize_source");
   const vercelError = read("vercel_error_state");
 
   if (version !== AGENT_PARTIAL_SAVE_HTTP413_DIAGNOSTIC_VERSION) return null;
   if (status !== 413) return null;
   if (!isClosed(PARTIAL_SAVE_BODY_BUCKETS, bodyBucket)) return null;
+  if (
+    oversizeSource !== undefined &&
+    (!isClosed(PARTIAL_SAVE_OVERSIZE_SOURCES, oversizeSource) ||
+      bodyBucket === "lte_4_mib" ||
+      bodyBucket === "unknown")
+  )
+    return null;
   if (!isClosed(MARKER_STATES, vercelError)) return null;
   const requestId = projectPlatformRequestId(read);
   if (!requestId) return null;
@@ -178,6 +203,9 @@ export function projectAgentPartialSaveHttp413Diagnostic(
     agent_partial_save_http413_diagnostic_version: version,
     http_status: status,
     request_body_utf8_bucket: bodyBucket,
+    ...(oversizeSource !== undefined && {
+      request_body_oversize_source: oversizeSource,
+    }),
     vercel_error_state: vercelError,
     ...requestId,
     ...build,

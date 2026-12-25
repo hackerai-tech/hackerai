@@ -12,6 +12,7 @@ import {
   AGENT_START_HTTP413_DIAGNOSTIC_VERSION,
   getAgentStartBuildContext,
   type AgentPartialSaveBodyBucket,
+  type AgentPartialSaveOversizeSource,
   type AgentStartHeaderMarkerState,
   type AgentStartRequestBodyState,
   type AgentStartRequestIdState,
@@ -90,6 +91,82 @@ export function getAgentPartialSaveBodyBucket(
   return "gt_8_mib";
 }
 
+const [QUOTE, BACKSLASH, OPEN_BRACE, CLOSE_BRACE, OPEN_BRACKET, CLOSE_BRACKET] =
+  [...'"\\{}[]'].map((char) => char.charCodeAt(0));
+
+/** The exact prefix the chat writer serializes, up to the `[` of the parts. */
+const PARTIAL_SAVE_PARTS_PREFIX =
+  /^\{"chatId":"[^"\\]{1,128}","message":\{"id":"[^"\\]{1,128}","role":"assistant","parts":(?=\[)/;
+
+/**
+ * Which part of an above-4-MiB partial-save body exceeds the cap. One pass
+ * over the JSON.stringify output, within the diagnostic scan budget, tracks
+ * only string and bracket boundaries: nothing is parsed, copied or retained.
+ * Skip unknown prefixes, over-budget bodies and unterminated parts arrays.
+ * The caller supplies serialized snapshots, so this is not a JSON validator.
+ */
+export function getAgentPartialSaveOversizeSource(
+  body: unknown,
+): AgentPartialSaveOversizeSource | undefined {
+  if (
+    typeof body !== "string" ||
+    body.length > AGENT_START_BODY_SCAN_LIMIT_CODE_UNITS
+  )
+    return undefined;
+  const start = PARTIAL_SAVE_PARTS_PREFIX.exec(body)?.[0].length;
+  if (start === undefined) return undefined;
+  let bytes = 0;
+  let bytesBeforePart = 0;
+  let hasOversizePart = false;
+  let depth = 0;
+  let inString = false;
+  for (let index = start; index < body.length; index += 1) {
+    const unit = body.charCodeAt(index);
+    // JSON.stringify escapes lone surrogates, so each half is 2 of 4 bytes.
+    if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800 || (unit >= 0xd800 && unit <= 0xdfff)) bytes += 2;
+    else bytes += 3;
+
+    if (inString) {
+      if (unit === BACKSLASH) {
+        // The escaped unit is always ASCII.
+        bytes += 1;
+        index += 1;
+      } else if (unit === QUOTE) inString = false;
+    } else if (unit === QUOTE) inString = true;
+    else if (unit === OPEN_BRACE || unit === OPEN_BRACKET) {
+      if (depth === 1) bytesBeforePart = bytes - 1;
+      depth += 1;
+    } else if (unit === CLOSE_BRACE || unit === CLOSE_BRACKET) {
+      depth -= 1;
+      if (depth === 1 && bytes - bytesBeforePart > 4 * MIB)
+        hasOversizePart = true;
+      if (depth === 0) {
+        if (unit !== CLOSE_BRACKET) return undefined;
+        if (hasOversizePart) return "single_part";
+        return bytes > 4 * MIB ? "combined_parts" : "envelope";
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Locates the excess only for a body already known to exceed 4 MiB. */
+function measurePartialSaveBody(body: unknown): {
+  request_body_utf8_bucket: AgentPartialSaveBodyBucket;
+  request_body_oversize_source?: AgentPartialSaveOversizeSource;
+} {
+  const bucket = getAgentPartialSaveBodyBucket(body);
+  const source =
+    bucket === "lte_4_mib" || bucket === "unknown"
+      ? undefined
+      : getAgentPartialSaveOversizeSource(body);
+  return {
+    request_body_utf8_bucket: bucket,
+    ...(source && { request_body_oversize_source: source }),
+  };
+}
+
 const UNREADABLE = Symbol("unreadable");
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -154,8 +231,8 @@ export function beginAgentStartDiagnostic(body: unknown): AgentStartDiagnostic {
 }
 
 /**
- * The same one-attempt lifecycle for an Agent partial-save POST. Reports a
- * coarse body-size bucket instead of a byte count and reads no app marker.
+ * The same one-attempt lifecycle for an Agent partial-save POST. Reports
+ * coarse labels instead of a byte count and reads no app marker.
  */
 export function beginAgentPartialSaveDiagnostic(
   body: unknown,
@@ -234,8 +311,7 @@ function beginAgentHttp413Diagnostic(
                     agent_partial_save_http413_diagnostic_version:
                       AGENT_PARTIAL_SAVE_HTTP413_DIAGNOSTIC_VERSION,
                     http_status: 413,
-                    request_body_utf8_bucket:
-                      getAgentPartialSaveBodyBucket(requestBody),
+                    ...measurePartialSaveBody(requestBody),
                     vercel_error_state: vercelError,
                     ...requestId,
                     ...getAgentStartBuildContext(),
